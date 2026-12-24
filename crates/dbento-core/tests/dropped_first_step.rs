@@ -26,6 +26,12 @@ async fn abandon_piece(script: &mut dbento_core::Script<'_>, limits: Limits) {
     }
 }
 
+/// Fails a test that hangs. Its connections, and so its locks, are gone before the panic.
+pub(crate) async fn bounded(test: impl std::future::Future<Output = ()>) {
+    let ended = tokio::time::timeout(Duration::from_secs(60), test).await;
+    assert!(ended.is_ok(), "the test did not finish within 60 s");
+}
+
 /// Settles `s`, failing the test if it never returns.
 pub(crate) async fn settled(s: &mut Session) -> Result<(), ExecuteError> {
     tokio::time::timeout(Duration::from_secs(15), s.settle())
@@ -1443,6 +1449,233 @@ mod postgres {
         assert!(matches!(r, Ok(Ok(()))), "{r:?}");
         assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
         closed(s).await.unwrap();
+    }
+
+    /// The holder's lock on the test database's own trigger catalog, which only the last lookup
+    /// of `relation_objects` reads. An insert on a table without triggers does not wait on it.
+    const HOLD_TRIGGERS: &str = "BEGIN; LOCK TABLE pg_catalog.pg_trigger IN ACCESS EXCLUSIVE MODE";
+
+    /// How far a lookup of `t`'s objects gets before its future is dropped.
+    #[derive(Debug, Clone, Copy)]
+    enum LookupDrop {
+        /// Its query waits on the holder's lock, which goes once the lookup is dropped.
+        Querying,
+        /// As `Querying`, but the holder keeps its lock.
+        Blocked,
+        /// Its open is sent and no answer to it is read.
+        Opening,
+    }
+
+    /// Drops a lookup of `t`'s objects at `at`.
+    async fn drop_a_lookup(held: &mut Held, at: LookupDrop) {
+        let t = dbento_core::RelationRef::new("public", "t");
+        match at {
+            LookupDrop::Querying | LookupDrop::Blocked => {
+                held.holder.batch_execute(HOLD_TRIGGERS).await.unwrap();
+                let lookup = held.s.relation_objects(&t);
+                let r = tokio::time::timeout(Duration::from_millis(500), lookup).await;
+                assert!(r.is_err(), "the lookup answered: {r:?}");
+                assert!(
+                    waiting_on_a_lock(&held.fx, &held.pid).await,
+                    "the lookup never waited"
+                );
+                if matches!(at, LookupDrop::Querying) {
+                    held.holder.batch_execute("ROLLBACK").await.unwrap();
+                }
+            }
+            LookupDrop::Opening => {
+                {
+                    let mut lookup = std::pin::pin!(held.s.relation_objects(&t));
+                    let first =
+                        std::future::poll_fn(|cx| std::task::Poll::Ready(lookup.as_mut().poll(cx)))
+                            .await;
+                    assert!(first.is_pending(), "the lookup answered on its first poll");
+                }
+                let opened = format!(
+                    "SELECT count(*)::text FROM pg_stat_activity WHERE pid = {} \
+                     AND state LIKE 'idle in transaction%' AND query LIKE '%pg_catalog%'",
+                    held.pid
+                );
+                assert!(
+                    until(|| async { held.fx.db.scalar(&opened).await.as_deref() == Some("1") })
+                        .await,
+                    "the open never reached the server"
+                );
+            }
+        }
+    }
+
+    /// Runs `sql`, none of whose statements may fail or wait for long.
+    async fn run_all(s: &mut Session, sql: &str, label: &str) {
+        let ran = run(s, sql, Limits::default());
+        let ran = tokio::time::timeout(Duration::from_secs(15), ran).await;
+        for r in ran.unwrap_or_else(|_| panic!("{label}: {sql} still waits")) {
+            assert!(r.is_ok(), "{label}: {sql}: {:?}", r.err());
+        }
+    }
+
+    async fn a_write_after_a_dropped_lookup_is_committed(at: LookupDrop) {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            drop_a_lookup(&mut held, at).await;
+            let state = held.s.transaction_state();
+            assert_eq!(
+                state,
+                TxnState::Idle,
+                "the lookup's block reads as the user's"
+            );
+            run_all(&mut held.s, "INSERT INTO t VALUES (1, 'after')", "outside").await;
+            let saved = values(&held.fx).await;
+            assert_eq!(saved.as_deref(), Some("after"), "the write was not saved");
+            let state = held.s.transaction_state();
+            assert_eq!(state, TxnState::Idle, "a transaction was left open");
+            assert!(
+                idle_and_unlocked(&held.fx, &held.pid).await,
+                "the session is not idle"
+            );
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_dropped_while_it_waits_leaves_no_transaction_open() {
+        a_write_after_a_dropped_lookup_is_committed(LookupDrop::Querying).await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_dropped_while_it_opens_leaves_no_transaction_open() {
+        a_write_after_a_dropped_lookup_is_committed(LookupDrop::Opening).await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_dropped_behind_a_held_lock_does_not_hold_up_the_next_write() {
+        a_write_after_a_dropped_lookup_is_committed(LookupDrop::Blocked).await;
+    }
+
+    async fn a_dropped_lookup_keeps_the_users_transaction(at: LookupDrop) {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "CREATE SCHEMA mine").await;
+            let begin = "BEGIN; SET LOCAL search_path = mine, public; \
+                     INSERT INTO t VALUES (1, 'before')";
+            run_all(&mut held.s, begin, "begin").await;
+            drop_a_lookup(&mut held, at).await;
+            let shown = first_cell(&mut held.s, "SHOW search_path");
+            let shown = tokio::time::timeout(Duration::from_secs(15), shown).await;
+            let path = shown.expect("SHOW still waits behind the dropped lookup");
+            assert_eq!(path, text("mine, public"), "the user's path changed");
+            let state = held.s.transaction_state();
+            assert_eq!(state, TxnState::Open, "the user's block is not open");
+            run_all(&mut held.s, "INSERT INTO t VALUES (2, 'after')", "inside").await;
+            assert_eq!(values(&held.fx).await, None, "the block had ended");
+            held.s.commit().await.unwrap();
+            let saved = values(&held.fx).await;
+            assert_eq!(saved.as_deref(), Some("before,after"), "a write was lost");
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_dropped_while_it_waits_keeps_the_users_transaction() {
+        a_dropped_lookup_keeps_the_users_transaction(LookupDrop::Querying).await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_dropped_while_it_opens_keeps_the_users_transaction() {
+        a_dropped_lookup_keeps_the_users_transaction(LookupDrop::Opening).await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_dropped_behind_a_held_lock_keeps_the_users_transaction() {
+        a_dropped_lookup_keeps_the_users_transaction(LookupDrop::Blocked).await;
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_lookup_does_not_wait_for_its_lock() {
+        bounded(async {
+            for begin in [false, true] {
+                let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+                if begin {
+                    held.s.begin().await.unwrap();
+                }
+                drop_a_lookup(&mut held, LookupDrop::Blocked).await;
+                closed(held.s).await.unwrap();
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_dropped_on_a_read_only_session_does_not_hold_up_the_next_read() {
+        bounded(async {
+            let mut held = behind_a_holder(read_only(), "SELECT 1").await;
+            drop_a_lookup(&mut held, LookupDrop::Blocked).await;
+            run_all(&mut held.s, "SELECT 1", "read-only").await;
+            let refused = run(
+                &mut held.s,
+                "INSERT INTO t VALUES (1, 'x')",
+                Limits::default(),
+            )
+            .await
+            .remove(0)
+            .map(|_| ());
+            assert!(
+                matches!(refused, Err(ExecuteError::ReadOnlyViolation { .. })),
+                "{refused:?}"
+            );
+            assert!(
+                idle_and_unlocked(&held.fx, &held.pid).await,
+                "the session is not idle"
+            );
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_settle_dropped_while_it_cancels_a_dropped_lookup_still_owes_the_close() {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            drop_a_lookup(&mut held, LookupDrop::Blocked).await;
+            {
+                // Polled once, which sends the cancel. It is dropped once that has landed, so it
+                // never gets to the close.
+                let mut settle = std::pin::pin!(held.s.settle());
+                let first =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(settle.as_mut().poll(cx)))
+                        .await;
+                assert!(first.is_pending(), "the settle had nothing to cancel");
+                assert!(
+                    not_active(&held.fx, &held.pid).await,
+                    "the cancel never landed"
+                );
+            }
+            settled(&mut held.s).await.unwrap();
+            run_all(&mut held.s, "INSERT INTO t VALUES (1, 'after')", "later").await;
+            assert_eq!(values(&held.fx).await.as_deref(), Some("after"));
+            assert_eq!(held.s.transaction_state(), TxnState::Idle);
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_dropped_in_a_failed_transaction_leaves_it_to_roll_back() {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            held.s.begin().await.unwrap();
+            let failed = run(&mut held.s, "SELECT 1 / 0", Limits::default()).await;
+            assert!(failed[0].is_err(), "the statement did not fail");
+            drop_a_lookup(&mut held, LookupDrop::Opening).await;
+            settled(&mut held.s).await.unwrap();
+            assert_eq!(held.s.transaction_state(), TxnState::Failed);
+            held.s.rollback().await.unwrap();
+            run_all(&mut held.s, "INSERT INTO t VALUES (1, 'after')", "later").await;
+            assert_eq!(values(&held.fx).await.as_deref(), Some("after"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
     }
 }
 
