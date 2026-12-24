@@ -966,9 +966,7 @@ mod postgres {
         let stop = s.cancel_handle();
         {
             let mut script = s.script(&format!("{SLEEPS_AFTER_A_ROW}; SELECT 1"));
-            let mut one_row = Limits::default();
-            one_row.max_rows = Some(1);
-            let first = collect(script.next().await.unwrap().unwrap(), one_row)
+            let first = collect(script.next().await.unwrap().unwrap(), one_row())
                 .await
                 .unwrap();
             assert!(first.outcome.truncated);
@@ -1051,6 +1049,233 @@ mod postgres {
         assert!(matches!(r, Err(ExecuteError::Timeout)), "{r:?}");
         settled(&mut s).await.unwrap();
         assert_eq!(s.transaction_state(), TxnState::Failed);
+        closed(s).await.unwrap();
+    }
+
+    /// Under `one_row` it is cut after its first row and divides by zero while it is drained.
+    const FAILS_ONCE_CUT: &str =
+        "SELECT repeat('x', 20000), 1 / (4 - g) FROM generate_series(1, 4) g";
+
+    fn one_row() -> Limits {
+        let mut limits = Limits::default();
+        limits.max_rows = Some(1);
+        limits
+    }
+
+    /// Runs every statement of `sql`, each cut after one row; none may fail.
+    async fn run_cut(s: &mut Session, sql: &str) {
+        for (i, ran) in run(s, sql, one_row()).await.into_iter().enumerate() {
+            assert!(ran.is_ok(), "statement {i} of {sql}: {:?}", ran.err());
+        }
+    }
+
+    async fn plain_session() -> (PgFixture, Session) {
+        let fx = pg_fixture("").await;
+        let s = fx.session(SessionOptions::default()).await;
+        (fx, s)
+    }
+
+    /// The division by zero is reported by the next settle, and only by that one.
+    async fn reported_once(label: &str, s: &mut Session) {
+        let r = settled(s).await;
+        assert!(division_by_zero(&r), "{label}: {r:?}");
+        let again = settled(s).await;
+        assert!(again.is_ok(), "{label}: {again:?}");
+    }
+
+    #[tokio::test]
+    async fn a_typed_rollback_discards_a_read_error_of_its_transaction() {
+        for end in ["ROLLBACK", "ABORT", "ROLLBACK AND CHAIN"] {
+            let script = format!("BEGIN; {FAILS_ONCE_CUT}; {end}; SELECT 1");
+            let (_fx, mut s) = plain_session().await;
+            run_cut(&mut s, &script).await;
+            let r = settled(&mut s).await;
+            assert!(r.is_ok(), "{end}, settle: {r:?}");
+            run_cut(&mut s, &format!("ROLLBACK; {script}")).await;
+            let c = closed(s).await;
+            assert!(c.is_ok(), "{end}, close: {c:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_rollback_discards_a_read_error_of_its_transaction() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        run_cut(&mut s, FAILS_ONCE_CUT).await;
+        s.rollback().await.unwrap();
+        let r = settled(&mut s).await;
+        assert!(r.is_ok(), "{r:?}");
+        closed(s).await.unwrap();
+    }
+
+    /// A failed read in a transaction, then a ROLLBACK that was sent and dropped before its answer.
+    async fn dropped_rollback_after_a_failed_read() -> (PgFixture, Session) {
+        let (fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        run_cut(&mut s, FAILS_ONCE_CUT).await;
+        {
+            let mut script = s.script("ROLLBACK");
+            let pending = script.next().await.unwrap().unwrap();
+            let mut execute = Box::pin(pending.execute(Limits::default()));
+            let polled = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(Future::poll(execute.as_mut(), cx).is_pending())
+            })
+            .await;
+            assert!(polled, "the ROLLBACK answered on its first poll");
+        }
+        (fx, s)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_rollback_discards_a_read_error_once_it_is_settled() {
+        let (_fx, mut s) = dropped_rollback_after_a_failed_read().await;
+        let r = settled(&mut s).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(s.transaction_state(), TxnState::Idle);
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_rollback_discards_a_read_error() {
+        let (_fx, s) = dropped_rollback_after_a_failed_read().await;
+        let c = closed(s).await;
+        assert!(c.is_ok(), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_commit_keeps_the_read_error_past_the_rollback() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        run_cut(&mut s, FAILS_ONCE_CUT).await;
+        let c = s.commit().await;
+        assert!(matches!(c, Err(TxnError::Failed)), "{c:?}");
+        s.rollback().await.unwrap();
+        reported_once("refused commit", &mut s).await;
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_statement_refused_by_the_failed_block_keeps_the_read_error_past_the_rollback() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        let mut ran = run(&mut s, &format!("{FAILS_ONCE_CUT}; SELECT 1"), one_row()).await;
+        let refused = ran.pop().unwrap().map(|_| ());
+        assert!(
+            matches!(&refused, Err(ExecuteError::Database { code, .. }) if code == "25P02"),
+            "{refused:?}"
+        );
+        run_cut(&mut s, "ROLLBACK").await;
+        reported_once("refused statement", &mut s).await;
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_typed_commit_of_a_failed_transaction_still_reports_the_read_error() {
+        for end in [
+            "COMMIT",
+            "END",
+            "PREPARE TRANSACTION 'never_prepared'",
+            "COMMIT AND CHAIN; ROLLBACK",
+            "COMMIT; BEGIN; ROLLBACK",
+        ] {
+            let (_fx, mut s) = plain_session().await;
+            run_cut(&mut s, &format!("BEGIN; {FAILS_ONCE_CUT}; {end}")).await;
+            reported_once(end, &mut s).await;
+            assert_eq!(s.transaction_state(), TxnState::Idle, "{end}");
+            closed(s).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rollback_to_a_savepoint_still_reports_the_read_error() {
+        let (_fx, mut s) = plain_session().await;
+        run_cut(
+            &mut s,
+            &format!("BEGIN; SAVEPOINT a; {FAILS_ONCE_CUT}; ROLLBACK TO a"),
+        )
+        .await;
+        reported_once("rollback to", &mut s).await;
+        assert_eq!(s.transaction_state(), TxnState::Open);
+        closed(s).await.unwrap();
+    }
+
+    /// Prepares `sql` and cancels before its execute, so it is never sent.
+    async fn cancelled_unsent(s: &mut Session, sql: &str) {
+        let stop = s.cancel_handle();
+        let mut script = s.script(sql);
+        let pending = script.next().await.unwrap().unwrap();
+        stop.cancel();
+        let r = pending.execute(Limits::default()).await.map(|_| ());
+        assert!(matches!(r, Err(ExecuteError::Cancelled)), "{sql}: {r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_rollback_cancelled_before_it_is_sent_still_reports_the_read_error() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        run_cut(&mut s, FAILS_ONCE_CUT).await;
+        cancelled_unsent(&mut s, "ROLLBACK").await;
+        reported_once("unsent rollback", &mut s).await;
+        assert_eq!(s.transaction_state(), TxnState::Failed);
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_commit_cancelled_before_it_is_sent_leaves_the_error_to_the_rollback() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        run_cut(&mut s, FAILS_ONCE_CUT).await;
+        cancelled_unsent(&mut s, "COMMIT").await;
+        run_cut(&mut s, "ROLLBACK").await;
+        let r = settled(&mut s).await;
+        assert!(r.is_ok(), "{r:?}");
+        closed(s).await.unwrap();
+    }
+
+    fn duplicate_key(r: &Result<(), ExecuteError>) -> bool {
+        matches!(r, Err(ExecuteError::Database { code, .. }) if code == "23505")
+    }
+
+    #[tokio::test]
+    async fn a_later_rollback_keeps_an_earlier_autocommit_writes_error() {
+        let (_fx, mut s) = dropped_behind_a_holder("COMMIT").await;
+        run_cut(&mut s, "BEGIN; ROLLBACK").await;
+        let r = settled(&mut s).await;
+        assert!(duplicate_key(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rollback_keeps_the_error_of_a_write_in_its_transaction() {
+        let Held {
+            fx: _fx,
+            holder,
+            mut s,
+            ..
+        } = behind_a_holder(SessionOptions::default(), HOLD_KEY).await;
+        s.begin().await.unwrap();
+        abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+        holder.batch_execute("COMMIT").await.unwrap();
+        s.rollback().await.unwrap();
+        let r = settled(&mut s).await;
+        assert!(duplicate_key(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_writes_error_after_a_reads_keeps_the_first_past_the_rollback() {
+        let Held {
+            fx: _fx,
+            holder,
+            mut s,
+            ..
+        } = behind_a_holder(SessionOptions::default(), HOLD_KEY).await;
+        s.begin().await.unwrap();
+        run_cut(
+            &mut s,
+            &format!("SAVEPOINT a; {FAILS_ONCE_CUT}; ROLLBACK TO a"),
+        )
+        .await;
+        abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+        holder.batch_execute("COMMIT").await.unwrap();
+        s.rollback().await.unwrap();
+        reported_once("read then write", &mut s).await;
         closed(s).await.unwrap();
     }
 

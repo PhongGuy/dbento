@@ -72,6 +72,23 @@ async fn query_streams_postgres_json() {
 }
 
 #[tokio::test]
+async fn a_rolled_back_read_error_leaves_the_script_clean() {
+    let db = pg_db().await;
+    let ws = workspace(&db, &[]);
+    // --max-rows cuts the SELECT, which divides by zero while the ROLLBACK's prepare drains it.
+    let sql = "BEGIN; SELECT repeat('x', 20000), 1 / (4 - g) FROM generate_series(1, 4) g; \
+               ROLLBACK; SELECT 1";
+    let args = ["query", "pg", sql, "--format", "json", "--max-rows", "1"];
+    let out = dbento_pg(&db, &ws, &args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(!err.contains("after the last statement"), "{err}");
+    let shown = &json(&out)["statements"];
+    assert_eq!(shown[1]["truncated"], true, "{shown}");
+    assert_eq!(shown[3]["status"], "ok", "{shown}");
+}
+
+#[tokio::test]
 async fn table_output_and_a_copy_refusal() {
     let db = pg_db().await;
     table_t(&db).await;

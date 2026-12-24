@@ -43,7 +43,7 @@ use tokio_postgres::{
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::ca::CaPem;
-use crate::classify::{PgReach, pg_classification, pg_reach};
+use crate::classify::{BlockEnd, PgReach, pg_classification, pg_reach};
 use crate::introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,
     SchemaInfo, capped,
@@ -632,16 +632,43 @@ struct Owed {
     leftover: Option<Box<Unread>>,
     /// An error that no caller has reported, written by `keep`; `close` or `Session::settle`
     /// reports it.
-    unreported: Option<ExecuteError>,
+    unreported: Option<Kept>,
+}
+
+/// An error waiting to be reported.
+struct Kept {
+    error: ExecuteError,
+    /// A rollback of the transaction makes it moot: it is a read's, and nothing has told the
+    /// user yet that the block failed.
+    undoable: bool,
 }
 
 impl Owed {
     /// Keeps `e` for the next settle or close unless one is kept already. Ignores what a
     /// statement of this effect need not tell; see `Effect::keeps`.
     fn keep(&mut self, effect: Effect, e: ExecuteError) {
-        if effect.keeps(&e) {
-            self.unreported.get_or_insert(e);
+        if !effect.keeps(&e) {
+            return;
         }
+        let undoable = effect == Effect::InBlock;
+        match &mut self.unreported {
+            // The first error stands for the later one too, so a write's keeps it from vanishing.
+            Some(kept) => kept.undoable &= undoable,
+            None => self.unreported = Some(Kept { error: e, undoable }),
+        }
+    }
+
+    /// The user learns that the block failed, or commits it, so the kept error is due whatever
+    /// a rollback undoes.
+    fn pin(&mut self) {
+        if let Some(kept) = &mut self.unreported {
+            kept.undoable = false;
+        }
+    }
+
+    /// The server rolled the user's whole transaction back.
+    fn rolled_back(&mut self) {
+        self.unreported.take_if(|kept| kept.undoable);
     }
 }
 
@@ -727,12 +754,19 @@ enum Effect {
     /// In the user's open block: an abort loses nothing, but a failure fails the block.
     InBlock,
     MayWrite,
+    /// COMMIT, END or PREPARE TRANSACTION. Otherwise as `MayWrite`.
+    EndsBlock,
+    /// ROLLBACK or ABORT of the whole transaction. Otherwise as `MayWrite`.
+    RollsBack,
 }
 
 impl Effect {
     /// Aborting the statement loses nothing.
     fn abortable(self) -> bool {
-        self != Effect::MayWrite
+        match self {
+            Effect::None | Effect::InBlock => true,
+            Effect::MayWrite | Effect::EndsBlock | Effect::RollsBack => false,
+        }
     }
 
     /// Whether `e` is kept for the caller, even once the statement was dropped. The user's own
@@ -741,7 +775,7 @@ impl Effect {
         match self {
             Effect::None => false,
             Effect::InBlock => !matches!(e, ExecuteError::Cancelled),
-            Effect::MayWrite => true,
+            Effect::MayWrite | Effect::EndsBlock | Effect::RollsBack => true,
         }
     }
 }
@@ -844,18 +878,12 @@ async fn settle_owed(
         if let Some(unread) = lent.ended() {
             let Unread { kind, error, .. } = *unread;
             match (kind, error) {
-                (_, None) => {}
                 (Leftover::Truncated(effect), Some(e)) if !effect.keeps(&e) => {
                     drain_error = Some(e);
                 }
-                // A stopped statement has its own answer.
-                (_, Some(_)) if matches!(end, End::Stopped) => {}
                 // Kept before anything else can fail, so `close` still has it when the session
                 // is lost.
-                (_, Some(e)) => owed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .keep(kind.effect(), e),
+                (kind, error) => finished(owed, kind.effect(), &end, error),
             }
         }
         match end {
@@ -876,6 +904,17 @@ async fn settle_owed(
         return Err(ExecuteError::SessionClosed);
     }
     drain_error.map_or(Ok(()), Err)
+}
+
+/// Notes what a dropped statement's end means for the kept error: its own error is kept, and a
+/// ROLLBACK that succeeded discards one. A stopped statement has its own answer.
+fn finished(owed: &SharedOwed, effect: Effect, end: &End, error: Option<ExecuteError>) {
+    let mut owed = owed.lock().unwrap_or_else(PoisonError::into_inner);
+    match (end, error) {
+        (End::Ended | End::Lost, Some(e)) => owed.keep(effect, e),
+        (End::Ended, None) if effect == Effect::RollsBack => owed.rolled_back(),
+        (End::Ended | End::Stopped | End::Lost, _) => {}
+    }
 }
 
 /// How an owed result ended.
@@ -1174,6 +1213,14 @@ fn take_unreported(owed: &SharedOwed) -> Option<ExecuteError> {
         .unwrap_or_else(PoisonError::into_inner)
         .unreported
         .take()
+        .map(|kept| kept.error)
+}
+
+/// Pins the kept error once the user was told, by `e`, that the block had already failed.
+fn pin_if_block_failed(owed: &SharedOwed, e: &ExecuteError) {
+    if matches!(e, ExecuteError::Database { code, .. } if code == "25P02") {
+        owed.lock().unwrap_or_else(PoisonError::into_inner).pin();
+    }
 }
 
 pub(crate) struct PgDriver {
@@ -1575,7 +1622,14 @@ impl Driver for PgDriver {
                 .await
             }
             None if script.read_only => (script.client.prepare(&sent).await, Effect::None),
-            None => (script.client.prepare(&sent).await, Effect::MayWrite),
+            None => {
+                let effect = match class.block_end {
+                    Some(BlockEnd::Commit) => Effect::EndsBlock,
+                    Some(BlockEnd::Rollback) => Effect::RollsBack,
+                    None => Effect::MayWrite,
+                };
+                (script.client.prepare(&sent).await, effect)
+            }
         };
         script.current_effect = effect;
         match prepared {
@@ -1646,7 +1700,18 @@ impl Driver for PgDriver {
                     .query_text(&statement, b.texts.iter().map(|t| TextParam(t.as_deref())))
                     .await
             }
-            None => script.client.simple_query_raw(&sql).await,
+            None => {
+                // Pinned in the poll that sends the COMMIT: on a failed block the server rolls
+                // back and calls that a success.
+                if script.current_effect == Effect::EndsBlock {
+                    script
+                        .owed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .pin();
+                }
+                script.client.simple_query_raw(&sql).await
+            }
         };
         let piece = bound.map(|b| b.piece);
         let rows = match sent {
@@ -1711,6 +1776,13 @@ impl Driver for PgDriver {
                 // The query stream drops first: tokio-postgres discards its last message.
                 Some(Ok(SimpleQueryMessage::CommandComplete(n))) => {
                     stream.rows = None;
+                    if stream.effect == Effect::RollsBack {
+                        stream
+                            .owed
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .rolled_back();
+                    }
                     stream.settle().await?;
                     // A tag without a count reads as 0, so only DML-shaped text keeps a 0.
                     let counted = n > 0 || crate::classify::counts_rows(&stream.sql);
@@ -1838,7 +1910,7 @@ impl Driver for PgDriver {
         // arrived, so they are aborted. Any other statement may write, so it is drained under
         // the cap and its failed commit is reported; past the cap it is cancelled, and reported
         // stopped only once the server confirms it.
-        let mut failure = take_unreported(&owed);
+        let mut own = None;
         // Declared after `_orphans`, so it drops first: a close dropped midway puts the result
         // back before the guard looks for it and stops it under the cap.
         let mut lent = Lent::take(&owed);
@@ -1852,18 +1924,18 @@ impl Driver for PgDriver {
                         .unwrap_or_else(PoisonError::into_inner)
                         .keep(effect, e);
                 }
-                failure = failure.or_else(|| take_unreported(&owed));
             } else {
                 let end = finish(unread, &cancel, &connection.abort_handle()).await;
-                let read = lent.ended().and_then(|u| u.error);
-                let error = match end {
-                    End::Ended => read,
+                finished(&owed, effect, &end, lent.ended().and_then(|u| u.error));
+                own = match end {
+                    End::Ended => None,
                     End::Stopped => Some(ExecuteError::StoppedAtDrainCap),
-                    End::Lost => read.or(Some(ExecuteError::SessionClosed)),
+                    End::Lost => Some(ExecuteError::SessionClosed),
                 };
-                failure = failure.or(error);
             }
         }
+        // Taken last, since the end of a dropped ROLLBACK may discard it.
+        let failure = take_unreported(&owed).or(own);
         drop(client);
         let _ = connection.await;
         failure.map_or(Ok(()), Err)
@@ -2009,10 +2081,14 @@ impl PgDriver {
         self.settle_for_txn().await?;
         match self.transaction_state() {
             TxnState::Open => {}
-            TxnState::Failed => return Err(TxnError::Failed),
+            TxnState::Failed => {
+                self.lock_owed().pin();
+                return Err(TxnError::Failed);
+            }
             TxnState::Idle => return Err(TxnError::NotOpen),
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
+        self.lock_owed().pin();
         let sent = self.client.batch_execute("COMMIT").await;
         match self.txn_result(sent).await {
             Ok(()) => Ok(()),
@@ -2042,7 +2118,13 @@ impl PgDriver {
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
         let sent = self.client.batch_execute("ROLLBACK").await;
-        Ok(self.txn_result(sent).await?)
+        self.txn_result(sent).await?;
+        self.lock_owed().rolled_back();
+        Ok(())
+    }
+
+    fn lock_owed(&self) -> std::sync::MutexGuard<'_, Owed> {
+        self.owed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Settles before a transaction command, so the status byte is the last statement's.
@@ -2413,6 +2495,7 @@ impl PgStream {
             execute_error(e, &self.cancel, Some(&self.sql)),
             self.piece.as_ref(),
         );
+        pin_if_block_failed(&self.owed, &err);
         let held = HeldError {
             owed: &self.owed,
             effect: self.effect,
@@ -2550,6 +2633,7 @@ async fn fail_script(
     script.ended = true;
     let answered = e.as_db_error().is_some();
     let err = execute_error(e, &script.cancel, sql);
+    pin_if_block_failed(&script.owed, &err);
     let _ = settle(&script.client, &script.owed, &script.close, &script.cancel).await;
     await_ready(&script.client, answered).await;
     err
