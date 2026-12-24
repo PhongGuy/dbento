@@ -30,6 +30,7 @@ fn query_json(ws: &TempDir, sql: &str, extra: &[&str]) -> (Option<i32>, Value) {
         .current_dir(ws.path())
         .args(["query", "duck", sql, "--format", "json"])
         .args(extra)
+        .timeout(Duration::from_secs(60))
         .output()
         .unwrap();
     let doc = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
