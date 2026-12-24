@@ -111,6 +111,8 @@ fn the_status_bar_shows_the_drain_and_the_notice(cx: &mut TestAppContext) {
     assert!(!present(cx, o.win, "status-session"));
     m.update(cx, |m, cx| {
         m.apply(Event::SettleFailed {
+            run_id: Some(m.run_id()),
+            stmt: Some(0),
             message: "boom".into(),
         });
         cx.notify();

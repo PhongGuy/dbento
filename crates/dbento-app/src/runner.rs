@@ -20,9 +20,9 @@ use dbento_core::{
     CaPem, CancelHandle, ColumnInfo, ConnectError, ConnectionConfig, EditTarget, Engine, EnvUse,
     ExecuteError, ExplainMode, ExplainOutput, ExplainRequest, ForeignKey, HintAudience,
     KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate, Outcome,
-    ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream, Secret,
-    SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, TxnError, TxnState,
-    Unguarded, ValueCursor, Workspace, WriteQuestion, Writes, connect, proxy_secret_for,
+    ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream, RunTrail,
+    Secret, SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, TxnError,
+    TxnState, Unguarded, ValueCursor, Workspace, WriteQuestion, Writes, connect, proxy_secret_for,
     release_secret, resolve_key_passphrase, secret_hint_for, write_question,
 };
 use futures_util::FutureExt as _;
@@ -301,9 +301,12 @@ pub enum Event {
     Settling {
         run_id: u64,
     },
-    /// Settling after a run reported an error. The session is kept, unless the error is a write
-    /// that was never confirmed: then `Disconnected` follows.
+    /// Settling what a finished statement left owed reported an error: `stmt` of run `run_id`,
+    /// or no one statement (None). `run_id` is None for an export or a count. The session is
+    /// kept unless the error closed it: then `Disconnected` follows.
     SettleFailed {
+        run_id: Option<u64>,
+        stmt: Option<usize>,
         message: String,
     },
     /// The session's transaction changed: sent after a statement or a run only when it
@@ -866,6 +869,7 @@ async fn run(
                 .filter(|s| s.engine() == Engine::Sqlite)
                 .and_then(|_| sqlite_file(&spec)),
             txn: &txn,
+            trail: Mutex::default(),
             executed: AtomicU64::new(0),
             unreported: AtomicU64::new(0),
         };
@@ -891,13 +895,14 @@ async fn run(
                         after,
                         After::Next(Command::Export { .. } | Command::Count { .. })
                     );
+                    let trail = lock(&cx.trail).clone();
                     finish(
                         &mut session,
                         &mut lost_settings,
                         &txn,
                         tail,
                         keep,
-                        run_id,
+                        Some((run_id, trail)),
                         &events,
                     )
                     .await;
@@ -974,8 +979,8 @@ async fn whole_export(
         Err(ExportError::SessionLost(e)) => Tail::lost(e),
         Ok(_) | Err(_) => Tail::Clean,
     };
-    // Only a Cut tail sends `Settling`, so the run id it would carry is never read.
-    finish(session, lost, txn, tail, false, 0, events).await;
+    // An export is no run, so a late error names none and the tab records none.
+    finish(session, lost, txn, tail, false, None, events).await;
     let result = result.map_err(ExportFailed::Export);
     let _ = events.send(Event::ExportDone { export_id, result }).await;
     after
@@ -1008,7 +1013,7 @@ async fn whole_count(
         Err(CountError::SessionLost(e)) => Tail::lost(e),
         Ok(_) | Err(_) => Tail::Clean,
     };
-    finish(session, lost, txn, tail, false, 0, events).await;
+    finish(session, lost, txn, tail, false, None, events).await;
     let result = result.map_err(CountFailed::Count);
     let _ = events.send(Event::CountDone { count_id, result }).await;
     after
@@ -1223,17 +1228,26 @@ pub const SETTINGS_LOST: &str = "The connection was reopened and this session's 
 /// Ends a run's use of the session. A cut-short read-only result closes it outright, unless
 /// `keep_state` asks to keep the session, when the cut is cancelled and settled; any other
 /// run settles, reporting a drain error or closing the session past the drain cap. A session
-/// that closed on an unconfirmed write says so and never claims a rollback.
+/// that closed on an unconfirmed write says so and never claims a rollback. `run` is the run's
+/// id and trail, which name the statement a late error belongs to; None for an export or a count.
 async fn finish(
     session: &mut Option<Session>,
     lost: &mut bool,
     txn: &Mutex<TxnTrack>,
     tail: Tail,
     keep_state: bool,
-    run_id: u64,
+    run: Option<(u64, RunTrail)>,
     events: &Sender<Event>,
 ) {
     let Some(s) = session.as_mut() else { return };
+    let engine = s.engine();
+    let failed = |e: &ExecuteError| {
+        let (run_id, stmt) = match &run {
+            Some((id, trail)) => (Some(*id), trail.blamed(e)),
+            None => (None, None),
+        };
+        settle_failed(run_id, stmt, engine, e)
+    };
     // None when the session closed on a write the database never confirmed.
     let reason = match tail {
         Tail::Lost => Some(LOST.to_owned()),
@@ -1246,7 +1260,9 @@ async fn finish(
                 if s.is_read_only() {
                     s.cancel_handle().cancel();
                 }
-                let _ = events.send(Event::Settling { run_id }).await;
+                if let Some((run_id, _)) = run {
+                    let _ = events.send(Event::Settling { run_id }).await;
+                }
             }
             match s.settle().await {
                 Ok(()) => return,
@@ -1254,15 +1270,14 @@ async fn finish(
                 // landing late, not a failure.
                 Err(ExecuteError::Cancelled) if matches!(tail, Tail::Cut) => return,
                 Err(ExecuteError::SessionClosed) => Some(LOST.to_owned()),
-                Err(ExecuteError::WriteUnconfirmed) => {
-                    let _ = events.send(settle_unconfirmed()).await;
+                Err(e @ ExecuteError::WriteUnconfirmed) => {
+                    let _ = events.send(failed(&e)).await;
                     None
                 }
                 // A write stopped at the drain cap or a session that ended: its own words say why.
                 Err(e) if e.closes_session() => Some(e.to_string()),
                 Err(e) => {
-                    let message = e.to_string();
-                    let _ = events.send(Event::SettleFailed { message }).await;
+                    let _ = events.send(failed(&e)).await;
                     return;
                 }
             }
@@ -1280,11 +1295,23 @@ async fn finish(
     report_loss(txn, events).await;
 }
 
-/// The tab's word for a write whose loss came up while its unread rows were discarded; the
+/// The report of `e`, met while settling what statement `stmt` of run `run_id` left owed; the
 /// tab's history then no longer shows that statement as fine.
-fn settle_unconfirmed() -> Event {
+fn settle_failed(
+    run_id: Option<u64>,
+    stmt: Option<usize>,
+    engine: Engine,
+    e: &ExecuteError,
+) -> Event {
+    let message = if matches!(e, ExecuteError::WriteUnconfirmed) {
+        WRITE_UNCONFIRMED.to_owned()
+    } else {
+        e.message_for(engine)
+    };
     Event::SettleFailed {
-        message: WRITE_UNCONFIRMED.to_owned(),
+        run_id,
+        stmt,
+        message,
     }
 }
 
@@ -1413,10 +1440,10 @@ async fn end_transaction(
         .await;
 }
 
-/// The runner's transaction memory; a panic while it was held cannot leave it half-written,
-/// so a poisoned lock is taken as is.
-fn lock(txn: &Mutex<TxnTrack>) -> std::sync::MutexGuard<'_, TxnTrack> {
-    txn.lock().unwrap_or_else(PoisonError::into_inner)
+/// The runner's own memory, of its transaction or a run's trail; a panic while it was held
+/// cannot leave it half-written, so a poisoned lock is taken as is.
+fn lock<T>(memory: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    memory.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Takes a session the runner will reopen later, marking `lost` if it carried USE/SET changes.
@@ -1636,6 +1663,8 @@ struct Ctx<'a> {
     file: Option<PathBuf>,
     /// The last transaction state reported, shared with the runner's loop.
     txn: &'a Mutex<TxnTrack>,
+    /// Which statements this run executed and cut, to name the one a late error belongs to.
+    trail: Mutex<RunTrail>,
     /// Statements of this run that reached `Executing`.
     executed: AtomicU64,
     /// Statements executed since the last report was weighed.
@@ -1648,8 +1677,9 @@ impl Ctx<'_> {
         self.events.send(event).await.is_ok()
     }
 
-    /// Counts a statement that began executing.
-    fn executing(&self) {
+    /// Counts statement `stmt`, which began executing.
+    fn executing(&self, stmt: usize) {
+        lock(&self.trail).executed(stmt);
         self.executed.fetch_add(1, Ordering::Relaxed);
         self.unreported.fetch_add(1, Ordering::Relaxed);
         lock(self.txn).executing();
@@ -1769,7 +1799,14 @@ async fn run_script(
     let ask = !read_only;
     let run_id = cx.run_id;
     let engine = session.engine();
+    // A cut statement still owes its drain, so the trail remembers it before the tab hears.
     let done = |stmt, end, elapsed| {
+        if matches!(
+            end,
+            StatementEnd::Truncated(_) | StatementEnd::Stopped { .. }
+        ) {
+            lock(&cx.trail).cut(stmt);
+        }
         cx.send(Event::StatementDone {
             run_id,
             stmt,
@@ -1815,16 +1852,19 @@ async fn run_script(
         // The clock starts after preparing, as in `dbento run`, so a prepare error takes none.
         let mut pending = match script.next().await {
             None => return (After::Idle, tail),
-            // Asking for the next statement sends no write, so the unconfirmed one was already
-            // running: the statement before, or a later part of its batch. No new one is blamed.
-            Some(Err(ExecuteError::WriteUnconfirmed)) => {
-                cx.send(settle_unconfirmed()).await;
-                return (After::Idle, Tail::Unconfirmed);
-            }
+            // Preparing settles what ran before, so the error may be an earlier statement's; the
+            // next one never ran then and is not blamed.
             Some(Err(e)) => {
+                let owner = lock(&cx.trail).owns(engine, &e);
+                if let Some(earlier) = owner {
+                    cx.send(settle_failed(Some(run_id), earlier, engine, &e))
+                        .await;
+                }
                 let end = StatementEnd::Failed(e);
                 tail = Tail::of(&end).unwrap_or(tail);
-                done(stmt, end, Duration::ZERO).await;
+                if owner.is_none() {
+                    done(stmt, end, Duration::ZERO).await;
+                }
                 return (After::Idle, tail);
             }
             // Core settles any earlier leftover before it prepares, so nothing is left to drain.
@@ -1915,7 +1955,7 @@ async fn run_script(
             sql: text.clone(),
         })
         .await;
-        cx.executing();
+        cx.executing(stmt);
         // Declared before the stream so it drops after it on every exit.
         let parked = cx.file.clone().filter(|_| registers).map(Parked::hold);
         let mut stream = match pending.execute(core_limits).await {
@@ -2721,11 +2761,12 @@ async fn answer(
 mod tests {
     use super::{
         AfterPark, AppLimits, Command, Event, RunnerSpec, RunnerTuning, StatementEnd, Tail,
-        after_park, lost_connection, spawn_gated, spawn_tuned, sqlite_file,
+        after_park, lost_connection, settle_failed, spawn_gated, spawn_tuned, sqlite_file,
     };
     use crate::parks;
     use crate::results::ResultLedger;
-    use dbento_core::ExecuteError;
+    use crate::txn::WRITE_UNCONFIRMED;
+    use dbento_core::{Engine, ExecuteError};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -3010,6 +3051,23 @@ mod tests {
         ] {
             assert!(!lost_connection(code, sqlstate), "{code} {sqlstate:?}");
         }
+    }
+
+    #[test]
+    fn a_late_stop_on_sql_server_says_the_batch_may_have_kept_its_changes() {
+        let message = |engine, e| {
+            let event = settle_failed(Some(1), Some(0), engine, &e);
+            let Event::SettleFailed { message, .. } = event else {
+                panic!("{event:?}");
+            };
+            message
+        };
+        for e in [ExecuteError::Cancelled, ExecuteError::Timeout] {
+            let text = message(Engine::Mssql, e);
+            assert!(text.contains("may have kept what they wrote"), "{text}");
+        }
+        let lost = message(Engine::Postgres, ExecuteError::WriteUnconfirmed);
+        assert_eq!(lost, WRITE_UNCONFIRMED);
     }
 
     #[test]
