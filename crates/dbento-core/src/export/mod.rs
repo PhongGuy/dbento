@@ -16,6 +16,7 @@ pub use insert::{InsertTarget, sql_literal};
 use text::{TextFormat, escape_hidden_json, holds_hidden_cell_char};
 pub use text::{cell_text, document_json, json_literal};
 #[cfg(feature = "libsql")]
+pub(crate) use whole::ARG_PRAGMAS;
 pub(crate) use whole::pragma_admitted;
 pub use whole::{
     Availability, CountError, CountJob, CountRefusal, CountSummary, ExportCancel, ExportJob,

@@ -52,8 +52,10 @@ async fn force_read_only_blocks_the_query_only_and_attach_escapes() {
         Limits::default(),
     )
     .await;
-    assert!(r[0].is_ok(), "the pragma itself runs");
-    assert!(matches!(r[1], Err(ExecuteError::ReadOnlyViolation { .. })));
+    assert_eq!(r.len(), 1, "the refused pragma ends the script");
+    assert!(matches!(r[0], Err(ExecuteError::Unsupported { .. })));
+    let r = run(&mut s, "INSERT INTO t VALUES (4)", Limits::default()).await;
+    assert!(matches!(r[0], Err(ExecuteError::ReadOnlyViolation { .. })));
 
     let r = run(
         &mut s,
