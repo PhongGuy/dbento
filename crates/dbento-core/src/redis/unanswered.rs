@@ -4,11 +4,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// The session's one flag, the signal that keeps an idle loss from raising it, and what an open
+/// What the session owes a warning for, the signal that keeps an idle loss from raising it, and what an open
 /// transaction holds.
 #[derive(Debug, Default)]
 pub(crate) struct Unanswered {
-    open: AtomicBool,
+    /// The statement under way may have saved something, and no reply has come.
+    own: AtomicBool,
+    /// A statement before it, whose caller went away, may have.
+    earlier: AtomicBool,
     /// Set once redis-rs has noticed that the connection is gone; see `disconnected`.
     disconnected: Arc<AtomicBool>,
     queue: Mutex<Queue>,
@@ -20,6 +23,13 @@ impl Unanswered {
         Arc::clone(&self.disconnected)
     }
 
+    /// A statement starts, so what the one before it left unanswered is an earlier debt.
+    pub(crate) fn starting(&self) {
+        if self.own.swap(false, Ordering::SeqCst) {
+            self.earlier.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Notes the command `name`, handed to the connection now; `may_write` is whether it could
     /// change data on its own. A connection already known to be gone sends nothing.
     pub(crate) fn sending(&self, name: &[u8], may_write: bool) {
@@ -27,13 +37,25 @@ impl Unanswered {
             return;
         }
         if self.queue().sending(name, may_write) {
-            self.open.store(true, Ordering::SeqCst);
+            self.own.store(true, Ordering::SeqCst);
         }
     }
 
     /// A reply came. Replies keep the order of their commands, so every earlier one was answered.
     pub(crate) fn answered(&self) {
-        self.open.store(false, Ordering::SeqCst);
+        self.own.store(false, Ordering::SeqCst);
+        self.earlier.store(false, Ordering::SeqCst);
+    }
+
+    /// The statement under way was stopped, which has its own words for its fate; an earlier
+    /// debt stays.
+    pub(crate) fn stopped(&self) {
+        self.own.store(false, Ordering::SeqCst);
+    }
+
+    /// The server answered `MULTI` with `OK`, so a new transaction is open.
+    pub(crate) fn multi_opened(&self) {
+        *self.queue() = Queue::Reads;
     }
 
     /// The server refused a `MULTI` sent outside a transaction.
@@ -41,14 +63,26 @@ impl Unanswered {
         self.queue().multi_refused();
     }
 
+    /// The server answered a command with `QUEUED`, which only an open transaction does.
+    pub(crate) fn queued(&self, may_write: bool) {
+        self.queue().queued(may_write);
+    }
+
+    /// The server refused a command it would have queued, so the transaction can only abort.
+    pub(crate) fn refused(&self) {
+        self.queue().refused();
+    }
+
     /// Whether a warning is owed; it is told once, so asking spends it.
     pub(crate) fn take(&self) -> bool {
-        self.open.swap(false, Ordering::SeqCst)
+        let own = self.own.swap(false, Ordering::SeqCst);
+        self.earlier.swap(false, Ordering::SeqCst) || own
     }
 
     /// Whether the connection is gone with a write unanswered, before any call has met the loss.
     pub(crate) fn lost(&self) -> bool {
-        self.open.load(Ordering::SeqCst) && self.disconnected.load(Ordering::SeqCst)
+        let owed = self.own.load(Ordering::SeqCst) || self.earlier.load(Ordering::SeqCst);
+        owed && self.disconnected.load(Ordering::SeqCst)
     }
 
     fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
@@ -66,6 +100,8 @@ enum Queue {
     Reads,
     /// Holds a command that may write, which only `EXEC` applies.
     Writes,
+    /// Holds a refused command, so `EXEC` applies nothing.
+    Aborted,
 }
 
 impl Queue {
@@ -91,6 +127,21 @@ impl Queue {
                 }
                 false
             }
+            Queue::Aborted => false,
+        }
+    }
+
+    fn queued(&mut self, may_write: bool) {
+        match *self {
+            Queue::Closed | Queue::Reads if may_write => *self = Queue::Writes,
+            Queue::Closed => *self = Queue::Reads,
+            Queue::Reads | Queue::Writes | Queue::Aborted => {}
+        }
+    }
+
+    fn refused(&mut self) {
+        if *self != Queue::Closed {
+            *self = Queue::Aborted;
         }
     }
 

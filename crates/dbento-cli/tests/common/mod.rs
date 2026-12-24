@@ -85,3 +85,39 @@ pub fn redact(stdout: &[u8]) -> String {
     out.push_str(rest);
     out
 }
+
+/// A port that relays to `host:port` until a client sends `needle`, which it keeps to itself
+/// while it drops that connection. It runs on threads, since the tests wait for the CLI.
+pub fn cut_at(host: &str, port: u16, needle: &'static str) -> u16 {
+    use std::io::{Read as _, Write as _};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let here = listener.local_addr().expect("address").port();
+    let host = host.to_owned();
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            let Ok(mut server) = TcpStream::connect((host.as_str(), port)) else {
+                continue;
+            };
+            let mut answers = server.try_clone().expect("clone");
+            let mut back = client.try_clone().expect("clone");
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut answers, &mut back);
+                let _ = back.shutdown(Shutdown::Both);
+            });
+            std::thread::spawn(move || {
+                let mut asked = [0; 64 * 1024];
+                while let Ok(read @ 1..) = client.read(&mut asked) {
+                    let sent = &asked[..read];
+                    let cut = sent.windows(needle.len()).any(|w| w == needle.as_bytes());
+                    if cut || server.write_all(sent).is_err() {
+                        break;
+                    }
+                }
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = server.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    here
+}

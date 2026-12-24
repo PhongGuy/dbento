@@ -187,6 +187,7 @@ impl Shared {
     /// `one` for the user's command `name`, noted as unanswered from the moment it is handed over
     /// when it `may_write`.
     async fn statement(&self, cmd: &Cmd, name: &[u8], may_write: bool) -> Result<Value, Failure> {
+        self.unanswered.starting();
         let mut conn = self.connection()?;
         self.guarded(async move {
             self.unanswered.sending(name, may_write);
@@ -196,12 +197,17 @@ impl Shared {
     }
 
     /// `failure` as the session reports it: the end of the connection says once that a write went
-    /// unanswered, and a timeout or cancel has its own words for that.
+    /// unanswered. A timeout or cancel speaks for its own statement only.
     fn failed(&self, failure: Failure) -> ExecuteError {
-        let owed = self.unanswered.take();
         match failure {
-            Failure::Ended(reason) if owed => ExecuteError::answer_lost(reason, false),
-            other @ (Failure::Ended(_) | Failure::Timeout | Failure::Cancelled) => other.into(),
+            Failure::Ended(reason) if self.unanswered.take() => {
+                ExecuteError::answer_lost(reason, false)
+            }
+            other @ (Failure::Timeout | Failure::Cancelled) => {
+                self.unanswered.stopped();
+                other.into()
+            }
+            other @ Failure::Ended(_) => other.into(),
         }
     }
 
@@ -291,11 +297,10 @@ impl Shared {
         }
     }
 
-    /// Follows `SELECT`, `MULTI`, `EXEC` and `DISCARD` from their replies. A `SELECT` queued in
-    /// a transaction answers `QUEUED` and moves the DB only at `EXEC`, so after an `EXEC` that
-    /// ended a `MULTI` the server is asked where it is. A failure to answer that ends the session
-    /// but not the `EXEC`, whose own reply already came.
-    async fn track(&self, args: &[Vec<u8>], reply: &Value) {
+    /// Follows the DB and the transaction from the replies. A queued `SELECT` moves the DB only at
+    /// `EXEC`, so the server is then asked where it is; a failure to answer ends the session but
+    /// not the `EXEC`, whose own reply already came.
+    async fn track(&self, args: &[Vec<u8>], reply: &Value, may_write: bool) {
         let Some(name) = args.first() else {
             return;
         };
@@ -313,8 +318,14 @@ impl Shared {
                     self.settings_changed.store(true, Ordering::Relaxed);
                 }
             }
-            b"MULTI" if ok => self.state().in_multi = true,
+            b"MULTI" if ok => {
+                self.state().in_multi = true;
+                self.unanswered.multi_opened();
+            }
             b"MULTI" if !self.in_multi() => self.unanswered.multi_refused(),
+            // Refused inside a transaction these two abort it on Valkey but not on Redis, so a
+            // cut EXEC stays in doubt.
+            b"MULTI" | b"WATCH" => {}
             b"DISCARD" => self.state().in_multi = false,
             b"EXEC" => {
                 let ended_multi = std::mem::replace(&mut self.state().in_multi, false);
@@ -333,6 +344,10 @@ impl Shared {
                     self.settings_changed.store(true, Ordering::Relaxed);
                 }
             }
+            _ if matches!(reply, Value::SimpleString(s) if s == "QUEUED") => {
+                self.unanswered.queued(may_write);
+            }
+            _ if matches!(reply, Value::ServerError(_)) => self.unanswered.refused(),
             _ => {}
         }
     }
@@ -682,7 +697,7 @@ impl Driver for RedisSession {
             .statement(&cmd, name, may_write)
             .await
             .map_err(|failure| shared.failed(failure))?;
-        shared.track(&statement.args, &reply).await;
+        shared.track(&statement.args, &reply, may_write).await;
         // The ACL fencing a command that may write is the read-only session working as meant.
         if let Value::ServerError(e) = &reply
             && e.code() == "NOPERM"

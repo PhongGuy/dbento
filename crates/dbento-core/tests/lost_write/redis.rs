@@ -1,6 +1,6 @@
 use super::*;
 use crate::ssh_support::engine_tunnel;
-use crate::support::{RdFixture, blocked_clients, forced, rd, read, text};
+use crate::support::{RdFixture, blocked_clients, forced, rd, text};
 use dbento_core::export::{
     ExportCancel, ExportError, ExportFormat, ExportJob, ExportOptions, ExportRefusal,
     export_statement,
@@ -241,6 +241,98 @@ async fn a_cancelled_write_is_not_reported_again() {
     must_not_warn(&[&settled, &next, &closed]);
 }
 
+/// Leaves a blocking write behind, then stops `text`, which waits after it, by the statement
+/// timeout or by a cancel. The stop keeps its own answer, and what is left of the session.
+async fn stopped_behind_a_dropped_write(text: &str, cancel: bool) -> Session {
+    let mut opts = SessionOptions::default();
+    if !cancel {
+        opts.statement_timeout = Some(Duration::from_secs(1));
+    }
+    let (_fx, _cutter, mut s) = behind_as(Writer, opts).await;
+    abandon(&mut s, BLOCKED).await;
+    let handle = s.cancel_handle();
+    let (r, ()) = tokio::join!(last(&mut s, text), async {
+        if cancel {
+            tokio::time::sleep(QUIET).await;
+            handle.cancel();
+        }
+    });
+    let r = r.map(|_| ());
+    match cancel {
+        true => assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}"),
+        false => assert!(matches!(r, Err(ExecuteError::Timeout)), "{r:?}"),
+    }
+    s
+}
+
+#[tokio::test]
+async fn a_write_dropped_before_a_timed_out_statement_is_told_by_the_settle() {
+    for text in ["GET str", "INCR n"] {
+        let s = stopped_behind_a_dropped_write(text, false).await;
+        let after = aftermath(ENGINE, s, NEXT).await;
+        must_warn(ENGINE, &after[0], "timed out", false, &after[1..]);
+    }
+}
+
+#[tokio::test]
+async fn a_write_dropped_before_a_cancelled_statement_is_told_by_the_settle() {
+    for text in ["GET str", "INCR n"] {
+        let s = stopped_behind_a_dropped_write(text, true).await;
+        let after = aftermath(ENGINE, s, NEXT).await;
+        must_warn(ENGINE, &after[0], "was cancelled", false, &after[1..]);
+    }
+}
+
+#[tokio::test]
+async fn a_write_dropped_before_a_timed_out_statement_is_told_without_a_settle() {
+    let s = stopped_behind_a_dropped_write("GET str", false).await;
+    let closed = within("close", s.close()).await;
+    must_warn(ENGINE, &closed, "timed out", false, &[]);
+    let mut s = stopped_behind_a_dropped_write("GET str", false).await;
+    let r = last(&mut s, NEXT).await;
+    let after = aftermath(ENGINE, s, NEXT).await;
+    must_warn(ENGINE, &r, "timed out", false, &after);
+}
+
+/// Redis keeps the first transaction open here and its EXEC saves; Valkey aborts it. The refusal
+/// does not tell which, so a cut EXEC warns on both.
+#[tokio::test]
+async fn an_exec_after_a_dropped_multi_and_a_refused_one_warns() {
+    let (_fx, cutter, mut s) = behind().await;
+    // The server reaches the dropped MULTI only once this has ended.
+    abandon(&mut s, "BLPOP nosuch 2").await;
+    abandon(&mut s, "MULTI").await;
+    let second = last(&mut s, "MULTI").await.map(|_| ());
+    assert!(
+        matches!(second, Err(ExecuteError::Database { .. })),
+        "{second:?}"
+    );
+    last(&mut s, "INCR n").await.unwrap();
+    cutter.arm("EXEC", ANSWERED);
+    let r = last(&mut s, "EXEC").await;
+    let after = aftermath(ENGINE, s, NEXT).await;
+    must_warn(ENGINE, &r, REASON, false, &after);
+}
+
+#[tokio::test]
+async fn an_exec_after_a_refused_command_does_not_warn() {
+    let (fx, cutter, mut s) = behind().await;
+    last(&mut s, "MULTI\nINCR n").await.unwrap();
+    let refused = last(&mut s, "NOSUCHCMD a").await.map(|_| ());
+    assert!(
+        matches!(refused, Err(ExecuteError::Database { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(cutter.sent("NOSUCHCMD").len(), 1, "never sent");
+    cutter.arm("EXEC", ANSWERED);
+    let r = last(&mut s, "EXEC").await.map(|_| ());
+    let did = landed(&fx).await;
+    let [settled, next, closed] = aftermath(ENGINE, s, NEXT).await;
+    assert!(!did, "it was saved after all");
+    plainly_ended(&r);
+    must_not_warn(&[&settled, &next, &closed]);
+}
+
 /// A session whose INCR landed after its caller had gone; its answer never came, and the
 /// connection is still up.
 async fn dropped_write() -> (RdFixture, Cutter, Session) {
@@ -374,7 +466,7 @@ async fn over_ssh_a_cut_write_warns_and_an_idle_cut_does_not() {
     };
 
     let mut s = within("connect", tunnel.session("rd", None)).await.unwrap();
-    read(&mut s, "SET other 1").await;
+    last(&mut s, "SET other 1").await.unwrap();
     kill().await;
     let r = last(&mut s, "INCR n").await.map(|_| ());
     plainly_ended(&r);
