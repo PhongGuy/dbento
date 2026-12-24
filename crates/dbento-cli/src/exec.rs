@@ -488,7 +488,7 @@ fn run_error<'e>(
     settled: Option<&'e ExecuteError>,
     closed: Option<&'e ExecuteError>,
 ) -> Option<&'e ExecuteError> {
-    let unconfirmed = |e: &&ExecuteError| matches!(e, ExecuteError::WriteUnconfirmed);
+    let unconfirmed = |e: &&ExecuteError| e.write_unconfirmed();
     closed.filter(unconfirmed).or(settled).or(closed)
 }
 
@@ -747,6 +747,10 @@ mod tests {
         let pg = Engine::Postgres;
         let settles = |e: &ExecuteError| settles_earlier(&trail, pg, e, next, false);
         assert_eq!(settles(&ExecuteError::WriteUnconfirmed), Some(Some(1)));
+        for open in [true, false] {
+            let lost = ExecuteError::answer_lost("lost", open);
+            assert_eq!(settles(&lost), Some(Some(1)));
+        }
         assert_eq!(settles(&ExecuteError::StoppedAtDrainCap), Some(Some(1)));
         let closed = &ExecuteError::SessionClosed;
         assert_eq!(settles(closed), None);
@@ -784,6 +788,7 @@ mod tests {
     #[test]
     fn the_run_error_is_the_unconfirmed_write_whichever_step_met_it() {
         let lost = &ExecuteError::WriteUnconfirmed;
+        let unanswered = &ExecuteError::answer_lost("lost", false);
         let stop = &ExecuteError::StoppedAtDrainCap;
         let closed = &ExecuteError::SessionClosed;
         let is = |got: Option<&ExecuteError>, want| got.is_some_and(|e| std::ptr::eq(e, want));
@@ -793,6 +798,8 @@ mod tests {
         assert!(run_error(None, None).is_none());
         assert!(is(run_error(Some(lost), Some(closed)), lost));
         assert!(is(run_error(Some(stop), Some(lost)), lost));
+        assert!(is(run_error(Some(stop), Some(unanswered)), unanswered));
+        assert!(is(run_error(Some(unanswered), Some(closed)), unanswered));
     }
 
     #[test]

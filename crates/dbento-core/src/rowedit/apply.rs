@@ -113,6 +113,7 @@ impl Applied {
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
             | ExecuteError::SessionEnded { .. }
+            | ExecuteError::AnswerLost { .. }
             | ExecuteError::IncompleteResult { .. }) => ApplyError::CommitUnknown(other),
         })
     }
@@ -467,6 +468,7 @@ fn failure_message(e: ExecuteError) -> String {
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
         | ExecuteError::SessionEnded { .. }
+        | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => other.to_string(),
     }
 }

@@ -193,10 +193,9 @@ fn ended(
         (None, Ok(())) => Err(on(&ExecuteError::WriteUnconfirmed)),
         (Some(Err(stop)), closed) if stop.code() == "cancelled" => {
             // Close knows better when it saw the write fail or cannot tell what became of it.
-            let better = closed.err().filter(|e| {
-                matches!(e, ExecuteError::WriteUnconfirmed)
-                    || on(e).run_class() == Some(RunClass::Failed)
-            });
+            let better = closed
+                .err()
+                .filter(|e| e.write_unconfirmed() || on(e).run_class() == Some(RunClass::Failed));
             Err(match better {
                 Some(e) if stop.run_class() != Some(RunClass::NotSent) => on(&e),
                 _ => {
@@ -579,6 +578,38 @@ mod tests {
                 history: History::Failed("check the data", true),
                 recorded: None,
             });
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_leaves_the_grant_unknown_and_warns_once() {
+        for (open, code) in [(false, "session_closed"), (true, "database")] {
+            let lost = || ExecuteError::answer_lost("broken pipe", open);
+            for engine in [Engine::Redis, Engine::Surrealdb, Engine::Dynamodb] {
+                let on = |e: &ExecuteError| ToolError::from_execute_on(e, engine);
+                for (name, answered, closed) in [
+                    ("lost", Some(Err(on(&lost()))), Ok(())),
+                    ("no answer, lost at close", None, Err(lost())),
+                    (
+                        "stopped, lost at close",
+                        Some(Err(on(&ExecuteError::Cancelled))),
+                        Err(lost()),
+                    ),
+                ] {
+                    let end = ended(engine, answered, closed);
+                    let Err(e) = &end.ran else {
+                        panic!("{name}: reads as a success");
+                    };
+                    assert_eq!(e.code(), code, "{name}");
+                    assert_eq!(end.recorded, None, "{name}");
+                    let HistoryOutcome::Failed { message } = &end.history else {
+                        panic!("{name}: {:?}", end.history);
+                    };
+                    assert!(message.contains("broken pipe"), "{name}: {message}");
+                    let warnings = message.matches("may or may not").count();
+                    assert_eq!(warnings, 1, "{name}: {message}");
+                }
+            }
         }
     }
 
