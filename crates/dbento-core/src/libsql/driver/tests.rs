@@ -2266,6 +2266,126 @@ async fn a_row_limit_under_close_still_closes_the_session_in_the_grace() {
     );
 }
 
+/// `call`, which must answer within five seconds.
+async fn promptly<F: Future>(call: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("answers in time")
+}
+
+/// Runs `sql` alone under `limits`, which cut its two rows after the first and close the session.
+async fn cut_under_close(s: &mut Session, sql: &str, limits: Limits) {
+    let mut script = s.script(sql);
+    {
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(limits).await.unwrap();
+        while stream.next_batch().await.unwrap().is_some() {}
+        assert!(stream.outcome().unwrap().truncated);
+    }
+    assert!(script.next().await.is_none(), "the script ends quietly");
+}
+
+/// A session that was closed by a cut of `sql`'s rows. `before` answers what it ran first.
+async fn closed_by_a_cut(sql: &str, limits: Limits, before: Before) -> (Routed, Session) {
+    let rows = chunked(&[head("c9").as_str(), BEGIN, ROW, ROW], true);
+    let (first, autocommit) = match before {
+        Before::Nothing => (None, Vec::new()),
+        Before::OwedFailure => (Some(failing_reply("c1")), Vec::new()),
+        Before::OpenTransaction => (Some(ending_reply("c1")), vec![false]),
+    };
+    let replies = first.into_iter().chain([rows]).collect();
+    let server = routed(hrana(replies, autocommit)).await;
+    let mut s = session(&server).await;
+    match before {
+        Before::Nothing => {}
+        // The next statement drains it, and its failure stays untold.
+        Before::OwedFailure => promptly(owe_write(&mut s, FAILED_WRITE)).await,
+        Before::OpenTransaction => promptly(read(&mut s, "BEGIN")).await.1.unwrap(),
+    }
+    promptly(cut_under_close(&mut s, sql, limits)).await;
+    (server, s)
+}
+
+/// What a session ran before the statement that is cut.
+#[derive(Clone, Copy)]
+enum Before {
+    Nothing,
+    OwedFailure,
+    OpenTransaction,
+}
+
+fn unsaved(e: &Result<(), ExecuteError>) -> bool {
+    matches!(e, Err(ExecuteError::WriteUnconfirmed))
+}
+
+#[tokio::test]
+async fn settle_says_once_that_a_write_cut_under_close_is_unconfirmed() {
+    for sql in [RETURNING, "/*unknown*/ UPDATE t SET x = 1 RETURNING x"] {
+        for limits in [limited(1, OnTruncate::Close), one_byte(OnTruncate::Close)] {
+            let (_server, mut s) = closed_by_a_cut(sql, limits, Before::Nothing).await;
+            let settled = promptly(s.settle()).await;
+            assert!(unsaved(&settled), "{sql}: {settled:?}");
+            promptly(s.settle()).await.expect("told once");
+            promptly(s.close()).await.expect("told once");
+        }
+    }
+}
+
+#[tokio::test]
+async fn close_says_that_a_write_cut_under_close_is_unconfirmed() {
+    let limits = limited(1, OnTruncate::Close);
+    let (_server, s) = closed_by_a_cut(RETURNING, limits, Before::Nothing).await;
+    let closed = promptly(s.close()).await;
+    assert!(unsaved(&closed), "{closed:?}");
+}
+
+#[tokio::test]
+async fn an_older_failure_does_not_hide_a_write_cut_under_close() {
+    let cut = || {
+        let limits = limited(1, OnTruncate::Close);
+        closed_by_a_cut(RETURNING, limits, Before::OwedFailure)
+    };
+    let (_server, mut s) = cut().await;
+    let settled = promptly(s.settle()).await;
+    assert!(unsaved(&settled), "{settled:?}");
+    let settled = promptly(s.settle()).await;
+    assert!(constraint(&settled), "{settled:?}");
+    let (_server, s) = cut().await;
+    let closed = promptly(s.close()).await;
+    assert!(unsaved(&closed), "{closed:?}");
+}
+
+#[tokio::test]
+async fn a_cut_write_told_by_the_next_statement_is_only_a_closed_session_later() {
+    let limits = limited(1, OnTruncate::Close);
+    let (_server, mut s) = closed_by_a_cut(RETURNING, limits, Before::Nothing).await;
+    let (_, next) = promptly(read(&mut s, "SELECT 1")).await;
+    assert!(unsaved(&next), "{next:?}");
+    let closed = promptly(s.close()).await;
+    assert!(
+        matches!(closed, Err(ExecuteError::SessionClosed)),
+        "{closed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_read_or_a_write_rolled_back_by_a_cut_under_close_is_not_unconfirmed() {
+    let cases = [
+        ("SELECT x FROM t", Before::Nothing),
+        ("SELECT x FROM t", Before::OpenTransaction),
+        (RETURNING, Before::OpenTransaction),
+    ];
+    for (sql, before) in cases {
+        let limits = limited(1, OnTruncate::Close);
+        let (_server, mut s) = closed_by_a_cut(sql, limits, before).await;
+        let settled = promptly(s.settle()).await;
+        assert!(settled.is_ok(), "{sql}: {settled:?}");
+        let (_server, s) = closed_by_a_cut(sql, limits, before).await;
+        let closed = promptly(s.close()).await;
+        assert!(closed.is_ok(), "{sql}: {closed:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_write_stopped_before_its_head_is_never_parked() {
     let rows = chunked(&[head("c1").as_str(), BEGIN, ROW, ROW, END], true);
@@ -4486,6 +4606,7 @@ async fn bare_driver(server: &Routed, drain: Duration) -> LibsqlDriver {
             timeout: None,
             drain,
             cancel: Arc::new(LibsqlCancel::new()),
+            cut_write: AtomicBool::new(false),
             state: Mutex::new(State::Idle { baton: None }),
             ended: watch::Sender::new(None),
             unreported: Mutex::default(),

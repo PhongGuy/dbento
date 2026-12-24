@@ -182,6 +182,10 @@ impl PgDb {
     }
 }
 
+/// How long a test waits for its database to go. The wait blocks the test's own thread, where no
+/// time limit of the test can end it.
+const DROP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl Drop for PgDb {
     // Removing a container removes its databases. On a shared server the drop runs on its own
     // thread and runtime, so joining it is safe inside a test's runtime; it never panics,
@@ -213,17 +217,29 @@ impl Drop for PgDb {
                 let (client, connection) =
                     config.connect(NoTls).await.map_err(|e| e.to_string())?;
                 tokio::spawn(connection);
-                client
-                    .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                for role in roles {
+                let work = async {
+                    // FORCE ends sessions only once it has the database's lock. A backend still
+                    // starting holds that lock, and may itself wait for one of those sessions.
                     client
-                        .batch_execute(&format!("DROP ROLE IF EXISTS \"{role}\""))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(())
+                        .batch_execute(&format!(
+                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                             WHERE datname = '{name}'"
+                        ))
+                        .await?;
+                    client
+                        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                        .await?;
+                    for role in roles {
+                        client
+                            .batch_execute(&format!("DROP ROLE IF EXISTS \"{role}\""))
+                            .await?;
+                    }
+                    Ok::<(), tokio_postgres::Error>(())
+                };
+                tokio::time::timeout(DROP_WAIT, work)
+                    .await
+                    .map_err(|_| format!("no answer within {} s", DROP_WAIT.as_secs()))?
+                    .map_err(|e| e.to_string())
             })
         })
         .join();

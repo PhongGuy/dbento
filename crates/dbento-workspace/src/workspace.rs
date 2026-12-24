@@ -2645,7 +2645,7 @@ impl ConnectionConfig {
                 name: name.clone(),
                 message: format!("`ai.hidden` entry `{name}` {message}"),
             };
-            let column = HiddenColumn::parse(&name, engine).map_err(&refuse)?;
+            let column = HiddenColumn::parse(&name, engine).map_err(refuse)?;
             if self.databases.is_some() && column.database().is_none() {
                 return Err(refuse(
                     "needs database.schema.table.column on a connection with `databases`"

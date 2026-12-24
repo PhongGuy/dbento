@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -403,6 +403,9 @@ pub(crate) struct Shared {
     /// may overrun it by up to `CHECK_FLOOR`.
     pub(crate) drain: Duration,
     pub(crate) cancel: Arc<LibsqlCancel>,
+    /// A cut under `OnTruncate::Close` left a write's fate unknown; `settle` or `close` tells it
+    /// before any older failure, also after a next statement already has.
+    pub(crate) cut_write: AtomicBool,
     /// A `std::sync::Mutex`, never held across an `.await`: take, work, put back.
     pub(crate) state: Mutex<State>,
     /// Mirrors `State::Ended` for `closed()`; written only by `end`.
@@ -1519,6 +1522,10 @@ impl LibsqlStream {
             }
             (OnTruncate::Close, TruncatedBy::Rows | TruncatedBy::Bytes) => {
                 if let Some(cursor) = self.cursor.take() {
+                    // One that its open transaction takes back with it is surely not saved.
+                    if self.may_land && !self.fate.rolls_back_at_cap {
+                        self.shared.cut_write.store(true, Ordering::SeqCst);
+                    }
                     self.shared.stop_cursor(cursor, End::Closed);
                 }
                 Ok(self.truncated(by))
@@ -1787,6 +1794,7 @@ impl Driver for LibsqlDriver {
                 timeout: params.timeout,
                 drain: params.bounds.drain.unwrap_or(DRAIN_CAP),
                 cancel: Arc::new(LibsqlCancel::new()),
+                cut_write: AtomicBool::new(false),
                 state: Mutex::new(State::Idle { baton: None }),
                 ended: watch::Sender::new(None),
                 unreported: Mutex::default(),
@@ -2058,6 +2066,10 @@ impl Driver for LibsqlDriver {
             None => Settled::session(Ok(())),
         };
         self.shared.cancel.spend();
+        // Told before any older failure, which must not hide a write whose fate is unknown.
+        if self.shared.cut_write.swap(false, Ordering::SeqCst) {
+            return Err(ExecuteError::SessionClosed);
+        }
         if !settled.failed {
             settled.session?;
         }

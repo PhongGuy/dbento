@@ -214,6 +214,33 @@ async fn close_on_truncate_closes_the_session() {
     ));
 }
 
+#[tokio::test]
+async fn a_write_cut_under_close_is_unconfirmed_at_settle_and_close() {
+    const BOUND: Duration = Duration::from_secs(20);
+    let fx = lq("").await;
+    fx.exec("CREATE TABLE lq_close_ins(x)").await;
+    let insert = "INSERT INTO lq_close_ins WITH RECURSIVE c(x) AS \
+                  (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 5000) SELECT x FROM c RETURNING x";
+    for settles in [true, false] {
+        let mut s = fx.session("rw", rw(), SessionOptions::default()).await;
+        let cut = read_parked(&mut s, insert, limited(5, OnTruncate::Close));
+        let (rows, outcome) = tokio::time::timeout(BOUND, cut).await.unwrap();
+        assert_eq!((rows, outcome.truncated), (5, true));
+        let end = async move {
+            if settles {
+                s.settle().await
+            } else {
+                s.close().await
+            }
+        };
+        let end = tokio::time::timeout(BOUND, end).await.unwrap();
+        assert!(
+            matches!(end, Err(ExecuteError::WriteUnconfirmed)),
+            "settles {settles}: {end:?}"
+        );
+    }
+}
+
 /// Cancels `s`'s running statement after 300 ms, while `sql` runs.
 async fn cancelled(s: &mut Session, sql: &str) -> ExecuteError {
     let cancel = s.cancel_handle();
