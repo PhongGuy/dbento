@@ -5,7 +5,7 @@ use dbento_app::runner::{Event, StatementEnd, StopReason};
 use dbento_app::tab_model::{Aftermath, CUT_WRITE, TabModel};
 use dbento_app::txn::{TXN_UNDONE, TxnOutcome};
 use dbento_core::{
-    Engine, ExecuteError, ExplainMode, Outcome, TransactionMode, TxnState, explain_request,
+    CellRef, Engine, ExecuteError, ExplainMode, Outcome, TransactionMode, TxnState, explain_request,
 };
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::time::{Duration, Instant};
@@ -121,6 +121,57 @@ fn cancel_while_a_roll_back_waits_on_a_paused_write_ends_the_block(cx: &mut Test
     ended(cx, &m);
     m.read_with(cx, |m, _| assert_ne!(m.notice(), Some(TXN_UNDONE)));
     assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+}
+
+/// libSQL never says whether a block is open, so the first Stop treats one as open.
+#[gpui_kit::test]
+fn the_first_stop_finishes_a_paused_libsql_write_and_the_second_cancels(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let server = rt.block_on(dbento_testkit::libsql_server());
+    let (_dir, spec) = support::libsql_spec(&server);
+    for (table, stops) in [("stop_once", 1), ("stop_twice", 2)] {
+        let create = format!("CREATE TABLE {table}(x)");
+        rt.block_on(server.run(&[&create]));
+        let m = cx.new(|_| TabModel::new(spec.clone()));
+        let into = |sql: String| sql.replace("INTO t ", &format!("INTO {table} "));
+        let sql = into(format!(
+            "BEGIN; INSERT INTO t VALUES (0); {}",
+            write(20_000)
+        ));
+        m.update(cx, |m, cx| {
+            m.set_max_rows(None);
+            m.run(sql, cx);
+        });
+        wait_real(cx, "the pause", |cx| {
+            m.read_with(cx, |m, _| m.paused().is_some())
+        });
+        m.update(cx, |m, _| {
+            m.cancel();
+            assert_eq!(m.cancels_fired(), 0, "the block may hold earlier work");
+            if stops == 2 {
+                m.cancel();
+                assert_eq!(m.cancels_fired(), 1, "the user insists");
+            }
+        });
+        ended(cx, &m);
+        if stops == 2 {
+            continue;
+        }
+        assert!(shown_done(cx, &m), "the write ran to its end");
+        m.update(cx, |m, cx| {
+            m.run(format!("SELECT CAST(count(*) AS TEXT) FROM {table}"), cx)
+        });
+        ended(cx, &m);
+        m.read_with(cx, |m, _| {
+            assert_eq!(
+                m.results()[0].store.cell(0, 0),
+                Some(CellRef::Text("20001")),
+                "the block kept both writes"
+            );
+        });
+    }
 }
 
 /// Runs `first; second` in Manual mode, whose first write is cut at the row cap and whose second

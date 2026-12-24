@@ -1229,8 +1229,9 @@ impl TabModel {
     /// gets a `Stop`, which skips that statement and ends the script; no cancel fires, so none
     /// stays armed. A parked stream gets a `Stop` too, and the cancel at once when it is
     /// read-only, freeing a read-ahead blocked on slow rows, or a write that stands alone. A
-    /// write in an open transaction reads to its end, since a cancel could undo the block's
-    /// earlier work; there, and on a read-write read, only a second Cancel fires the handle.
+    /// write in an open transaction, or on an engine that never tells of one, reads to its end,
+    /// since a cancel could undo the block's earlier work; there, and on a read-write read, only
+    /// a second Cancel fires the handle.
     /// A run still connecting gets a `Stop`, so it starts no statement.
     /// A table still being described stops loading instead: its catalog read is interrupted
     /// and its answer dropped. With nothing executing, draining or loading, it does nothing.
@@ -1276,7 +1277,7 @@ impl TabModel {
                     run_id: self.run_id,
                 });
                 // A runner that holds a Commit for the write reads no Stop, so the cancel goes too.
-                let alone = !self.txn.open() || self.txn.ending();
+                let alone = (self.tracks_txn() && !self.txn.open()) || self.txn.ending();
                 if self.read_only == Some(true) || (self.paused_write() && alone) {
                     self.fire_cancel();
                 } else {
@@ -1303,6 +1304,12 @@ impl TabModel {
             }
             _ => {}
         }
+    }
+
+    // Whether the connection's engine tells when a transaction is open.
+    fn tracks_txn(&self) -> bool {
+        let conn = self.spec.workspace.connection(&self.spec.connection);
+        conn.is_some_and(|c| c.engine().capabilities().manual_transactions)
     }
 
     // Whether the stream waiting at its first-rows pause may write.
