@@ -1837,8 +1837,8 @@ impl Session {
     /// cap; reports a drain error. Idempotent; a no-op when idle. Past the cap the session
     /// is closed and this returns [`ExecuteError::StoppedAtDrainCap`] for a statement that
     /// may write, or [`ExecuteError::SessionClosed`] as on a session whose connection ended;
-    /// on Postgres a write that ends within 2 s of the cap's cancel instead keeps the session
-    /// and returns its own error, or `Ok`.
+    /// on Postgres a write that ends while that stop is awaited instead keeps the session and
+    /// returns its own error, or `Ok`.
     /// MySQL kills the statement with `KILL QUERY` and reads on while its result still arrives,
     /// giving up after 2 s with nothing arriving or 15 s in all once the kill has landed, which
     /// may itself take up to 10 s: `StoppedAtDrainCap` once the server reports it interrupted,
@@ -1850,10 +1850,13 @@ impl Session {
     /// this returns [`ExecuteError::SessionClosed`], its fate unknown, except after the head of
     /// a libSQL statement inside a transaction it does not end: `StoppedAtDrainCap`.
     /// Postgres first waits for the write to end, under the cap, and past it cancels the write:
-    /// `StoppedAtDrainCap` once the server confirms the stop within 2 s, otherwise
-    /// `SessionClosed` with the session closed, its fate unknown; a dropped read's failure is
-    /// never reported, and the transaction state may not reflect a dropped statement until a
-    /// settle.
+    /// `StoppedAtDrainCap` once the server confirms the stop, awaited until no further row has
+    /// arrived for 2 s and for 15 s at most once the cancel is done, otherwise `SessionClosed`
+    /// with the session closed, its fate unknown; a dropped read's failure is reported, once,
+    /// only when it failed the caller's open transaction, and the transaction state may not
+    /// reflect a dropped statement until a settle. A rollback of the transaction discards such a
+    /// read's failure, unless a refused statement or a commit already met the failed block, and
+    /// a later write's failure or unknown fate is reported in its place.
     /// SurrealDB reports its failure, or the stop that ended it, here once: it stops a dropped
     /// read, and lets a dropped write run on under the cap.
     /// MongoDB runs a dropped, cancelled or timed-out write on in a task and reports its failure
@@ -2714,15 +2717,17 @@ impl Session {
     /// Closes the connection and waits for the engine to let go of it. A truncated write's
     /// unread rows are drained first, so its commit is kept; an error from that drain, or one
     /// an earlier drain left unreported, is returned. Past the drain cap Postgres cancels the
-    /// write and returns [`ExecuteError::StoppedAtDrainCap`] once the server confirms the stop
-    /// within 2 s, the write's own error or `Ok` when it ends in that time, and otherwise
+    /// write and returns [`ExecuteError::StoppedAtDrainCap`] once the server confirms the stop,
+    /// awaited as `settle` does, the write's own error or `Ok` when it ends first, and otherwise
     /// [`ExecuteError::SessionClosed`]. MySQL kills the statement with `KILL QUERY` and returns
     /// as Postgres does, reading on while its result still arrives, until 2 s with nothing
     /// arriving or 15 s in all once the kill has landed, which may itself take up to 10 s;
     /// SQLite and DuckDB return `StoppedAtDrainCap` for a
     /// write the cap stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its
     /// fate unknown.
-    /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it.
+    /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it; on
+    /// Postgres a read that failed the open transaction is too, if its error was already read
+    /// and no rollback or later write took its place.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
     /// [`ExecuteError::WriteUnconfirmed`].
     pub async fn close(self) -> Result<(), ExecuteError> {

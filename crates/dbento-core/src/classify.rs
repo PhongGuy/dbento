@@ -943,6 +943,17 @@ pub(crate) struct PgClass {
     /// A top-level SET or RESET changes session settings (not SET TRANSACTION or SESSION
     /// CHARACTERISTICS, nor a SET clause nested in another statement).
     pub(crate) sets_session: bool,
+    /// How the text, a lone transaction command, ends the whole open block.
+    pub(crate) block_end: Option<BlockEnd>,
+}
+
+/// The two ways a command ends the open transaction block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockEnd {
+    /// COMMIT, END or PREPARE TRANSACTION; on a failed block the server rolls back instead.
+    Commit,
+    /// ROLLBACK or ABORT of the whole transaction, not to a savepoint.
+    Rollback,
 }
 
 impl PgClass {
@@ -959,6 +970,7 @@ impl PgClass {
             },
             refusal,
             sets_session: false,
+            block_end: None,
         }
     }
 }
@@ -1080,6 +1092,23 @@ fn pg_tree_classification(parsed: &pg_query::ParseResult) -> PgClass {
         },
         refusal,
         sets_session,
+        block_end: pg_block_end(parsed),
+    }
+}
+
+/// How a script of one statement ends the whole open block, if it does.
+fn pg_block_end(parsed: &pg_query::ParseResult) -> Option<BlockEnd> {
+    use pg_query::protobuf::TransactionStmtKind as Kind;
+    let [only] = parsed.protobuf.stmts.as_slice() else {
+        return None;
+    };
+    let Some(NodeEnum::TransactionStmt(t)) = only.stmt.as_ref()?.node.as_ref() else {
+        return None;
+    };
+    match Kind::try_from(t.kind) {
+        Ok(Kind::TransStmtCommit | Kind::TransStmtPrepare) => Some(BlockEnd::Commit),
+        Ok(Kind::TransStmtRollback) => Some(BlockEnd::Rollback),
+        _ => None,
     }
 }
 
@@ -1381,6 +1410,34 @@ mod pg_tests {
             "SET search_path = app",
         ] {
             assert!(pg_classification(sql).refusal.is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_a_lone_commit_or_whole_rollback_ends_the_block() {
+        use BlockEnd::{Commit, Rollback};
+        for (sql, want) in [
+            ("BEGIN", None),
+            ("START TRANSACTION", None),
+            ("COMMIT", Some(Commit)),
+            ("END", Some(Commit)),
+            ("COMMIT AND CHAIN", Some(Commit)),
+            ("PREPARE TRANSACTION 'x'", Some(Commit)),
+            ("ROLLBACK", Some(Rollback)),
+            ("ABORT", Some(Rollback)),
+            ("/* a */ rollback work and chain;", Some(Rollback)),
+            ("SAVEPOINT a", None),
+            ("RELEASE a", None),
+            ("ROLLBACK TO a", None),
+            ("ROLLBACK TO SAVEPOINT a", None),
+            ("COMMIT PREPARED 'x'", None),
+            ("ROLLBACK PREPARED 'x'", None),
+            ("ROLLBACK; SELECT 1", None),
+            ("SELECT 'ROLLBACK'", None),
+            ("ROLLBACK nonsense here", None),
+            ("", None),
+        ] {
+            assert_eq!(pg_classification(sql).block_end, want, "{sql}");
         }
     }
 
