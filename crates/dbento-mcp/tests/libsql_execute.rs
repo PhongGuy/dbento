@@ -363,8 +363,9 @@ async fn classifying_a_write_leaves_no_write_lock() {
     let mcp = TestServer::libsql(&server, json!({}), "").await;
     let e = refused(&mcp, "execute", "DELETE FROM ex_lock").await;
     assert_eq!(e["code"], "approval_required", "{e}");
+    // Shorter than sqld keeps an idle stream, so a leaked one still holds its lock here.
     let direct = server.run(&["INSERT INTO ex_lock VALUES (3)"]);
-    tokio::time::timeout(Duration::from_secs(20), direct)
+    tokio::time::timeout(Duration::from_secs(3), direct)
         .await
         .expect("a direct write goes through at once");
     assert_eq!(rows(&mcp, "ex_lock").await, "3");
