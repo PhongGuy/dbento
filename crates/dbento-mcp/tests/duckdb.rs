@@ -96,3 +96,23 @@ async fn a_query_cannot_write_or_reach_files() {
     }
     assert!(!out.exists());
 }
+
+/// DuckDB's crate runs all but the last statement of a text while preparing it, so a text
+/// only DuckDB can read must be counted as DuckDB counts it.
+#[tokio::test]
+async fn several_statements_only_duckdb_can_read_are_refused_by_every_tool() {
+    let server = duck_server("CREATE TABLE t(a INTEGER)").await;
+    for sql in [
+        "SELECT 1a; PRAGMA threads=2; SELECT 1",
+        "SELECT 1a; INSERT INTO t VALUES (1)",
+        "SELECT 1 AS `'`; PRAGMA threads=2; SELECT 2 AS `'`",
+    ] {
+        for tool in ["query", "execute", "export"] {
+            let e = server.err(tool, q(sql)).await;
+            assert_eq!(e["code"], "one_statement", "{tool} {sql}: {e}");
+        }
+    }
+    // One statement with a semicolon in its backticks is still one.
+    let out = server.ok("query", q("SELECT 2 AS `;`")).await;
+    assert_eq!(out["rows"], json!([["2"]]), "{out}");
+}
