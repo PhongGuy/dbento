@@ -23,8 +23,7 @@ use dbento_core::{
     Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream,
     RunTrail, Secret, SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy,
     TxnError, TxnState, Unguarded, ValueCursor, Workspace, WriteQuestion, Writes, connect,
-    leading_keyword, proxy_secret_for, release_secret, resolve_key_passphrase, secret_hint_for,
-    write_question,
+    proxy_secret_for, release_secret, resolve_key_passphrase, secret_hint_for, write_question,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
@@ -1770,15 +1769,10 @@ impl Trail {
     }
 }
 
-/// How `Executing` tells a statement of `class`. SQLite and libSQL call a COMMIT a read, yet one
-/// that is cut may still commit, and there a RELEASE can commit too.
-fn cut_writes(sql: &str, class: &Classification) -> Writes {
-    let commits = ["COMMIT", "END", "RELEASE", "EXEC"];
-    let keyword = leading_keyword(sql);
-    if class.writes == Writes::No
-        && class.transaction_control
-        && commits.iter().any(|w| w.eq_ignore_ascii_case(keyword))
-    {
+/// How `Executing` tells a statement of `class`. Some engines call a COMMIT a read, yet one that
+/// is cut may still commit.
+fn cut_writes(engine: Engine, sql: &str, class: &Classification) -> Writes {
+    if class.writes == Writes::No && class.may_commit(engine, sql) {
         return Writes::Yes;
     }
     class.writes
@@ -2112,7 +2106,7 @@ async fn run_script(
             OnTruncate::Drain
         };
         let writes = pending.classification().writes;
-        let told = cut_writes(&text, pending.classification());
+        let told = cut_writes(engine, &text, pending.classification());
         let gated = writes == Writes::No && !open;
         // A last read that may pause registers for a commit's release, capped or not; an
         // unlimited read inside an open transaction does not, since the transaction holds the lock.
