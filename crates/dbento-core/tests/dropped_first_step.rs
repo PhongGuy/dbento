@@ -1244,7 +1244,7 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn a_commit_past_a_savepoint_keeps_the_read_error_past_a_later_rollback() {
+    async fn a_commit_past_a_savepoint_that_undid_the_read_has_nothing_to_report() {
         let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
         run_cut(
             &mut s,
@@ -1252,9 +1252,8 @@ mod postgres {
         )
         .await;
         s.commit().await.unwrap();
-        s.begin().await.unwrap();
-        s.rollback().await.unwrap();
-        reported_once("commit past a savepoint", &mut s).await;
+        let r = settled(&mut s).await;
+        assert!(r.is_ok(), "{r:?}");
         closed(s).await.unwrap();
     }
 
@@ -1290,15 +1289,34 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn a_rollback_to_a_savepoint_still_reports_the_read_error() {
+    async fn a_rollback_to_a_savepoint_discards_a_read_error() {
         let (_fx, mut s) = plain_session().await;
         run_cut(
             &mut s,
             &format!("BEGIN; SAVEPOINT a; {FAILS_ONCE_CUT}; ROLLBACK TO a"),
         )
         .await;
-        reported_once("rollback to", &mut s).await;
+        let r = settled(&mut s).await;
+        assert!(r.is_ok(), "{r:?}");
         assert_eq!(s.transaction_state(), TxnState::Open);
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_statement_refused_before_a_rollback_to_a_savepoint_keeps_the_read_error() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        let sql = format!("SAVEPOINT a; {FAILS_ONCE_CUT}; SELECT 1");
+        let refused = run(&mut s, &sql, one_row())
+            .await
+            .pop()
+            .unwrap()
+            .map(|_| ());
+        assert!(
+            matches!(&refused, Err(ExecuteError::Database { code, .. }) if code == "25P02"),
+            "{refused:?}"
+        );
+        run_cut(&mut s, "ROLLBACK TO a").await;
+        reported_once("refused before rollback to", &mut s).await;
         closed(s).await.unwrap();
     }
 

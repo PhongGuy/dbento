@@ -731,7 +731,8 @@ struct Kept {
 /// Whose error is kept, which decides what may still take its place.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Standing {
-    /// A read's, untold: a rollback discards it, a later write's fate replaces it.
+    /// A read's, untold: a rollback discards it, a later write's fate replaces it. One to a
+    /// savepoint does too: the read failed the block, which takes no savepoint after that.
     Read,
     /// A read's, after the user was told that the block failed or committed it: a rollback
     /// keeps it, a later write's fate replaces it.
@@ -803,7 +804,7 @@ impl Owed {
         }
     }
 
-    /// The server rolled the user's whole transaction back.
+    /// The server rolled the user's transaction back, whole or to a savepoint.
     fn rolled_back(&mut self) {
         self.unreported
             .take_if(|kept| kept.standing == Standing::Read);
@@ -893,7 +894,7 @@ enum Effect {
     MayWrite,
     /// COMMIT, END or PREPARE TRANSACTION. Otherwise as `MayWrite`.
     EndsBlock,
-    /// ROLLBACK or ABORT of the whole transaction. Otherwise as `MayWrite`.
+    /// ROLLBACK or ABORT, of the whole transaction or to a savepoint. Otherwise as `MayWrite`.
     RollsBack,
 }
 
@@ -1864,7 +1865,7 @@ impl Driver for PgDriver {
             None => {
                 let effect = match class.block_end {
                     Some(BlockEnd::Commit) => Effect::EndsBlock,
-                    Some(BlockEnd::Rollback) => Effect::RollsBack,
+                    Some(BlockEnd::Rollback | BlockEnd::RollbackTo) => Effect::RollsBack,
                     None => Effect::MayWrite,
                 };
                 (script.client.prepare(&sent).await, effect)
