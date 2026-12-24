@@ -333,7 +333,8 @@ pub(crate) struct Shared {
     /// may overrun it by up to `CHECK_FLOOR`.
     pub(crate) drain: Duration,
     pub(crate) cancel: Arc<LibsqlCancel>,
-    /// A cut under `OnTruncate::Close` left a write's fate unknown; `settle` or `close` tells it.
+    /// A cut under `OnTruncate::Close` left a write's fate unknown; `settle` or `close` tells it
+    /// before any older failure, also after a next statement already has.
     pub(crate) cut_write: AtomicBool,
     /// A `std::sync::Mutex`, never held across an `.await`: take, work, put back.
     pub(crate) state: Mutex<State>,
