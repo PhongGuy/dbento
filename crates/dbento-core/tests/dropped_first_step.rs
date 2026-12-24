@@ -534,7 +534,20 @@ mod postgres {
             after.as_millis()
         );
         abandon(&mut s, &sql).await;
+        assert!(stubborn_sleeps(&fx).await, "the insert never slept");
         (fx, s)
+    }
+
+    /// Waits until `stubborn` sleeps, or its row is there because it already ended. A cancel
+    /// that comes before the sleep is not swallowed: it stops the statement for real.
+    async fn stubborn_sleeps(fx: &PgFixture) -> bool {
+        let asleep = "SELECT count(*)::text FROM pg_stat_activity \
+            WHERE datname = current_database() AND wait_event = 'PgSleep'";
+        until(|| async {
+            fx.db.scalar(asleep).await.as_deref() == Some("1")
+                || values(fx).await.as_deref() == Some("session")
+        })
+        .await
     }
 
     /// Waits until the insert that outlived its session has committed its row.
@@ -586,6 +599,7 @@ mod postgres {
         }
         assert_eq!(s.transaction_state(), TxnState::Open);
         abandon(&mut s, "COMMIT").await;
+        assert!(stubborn_sleeps(&fx).await, "the commit never slept");
         let r = settled(&mut s).await;
         assert!(matches!(r, Err(ExecuteError::WriteUnconfirmed)), "{r:?}");
         let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
