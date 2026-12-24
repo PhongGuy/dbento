@@ -3,7 +3,7 @@
 use crate::support::{self, Fx, fixture, init_tokio, spec, wait_real};
 use dbento_app::runner::{Event, StatementEnd, StopReason};
 use dbento_app::tab_model::{Aftermath, CUT_WRITE, TabModel};
-use dbento_app::txn::TxnOutcome;
+use dbento_app::txn::{TXN_UNDONE, TxnOutcome};
 use dbento_core::{
     Engine, ExecuteError, ExplainMode, Outcome, TransactionMode, TxnState, explain_request,
 };
@@ -100,6 +100,27 @@ fn a_second_cancel_on_a_paused_write_in_a_block_fires(cx: &mut TestAppContext) {
     m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 1));
     ended(cx, &m);
     assert!(!shown_done(cx, &m), "the cancel cut it");
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.notice(), Some(TXN_UNDONE));
+        assert!(!m.txn().open(), "SQLite undid the block");
+    });
+}
+
+#[gpui_kit::test]
+fn cancel_while_a_roll_back_waits_on_a_paused_write_ends_the_block(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let sql = format!("BEGIN; INSERT INTO t VALUES (0); {}", write(200_000));
+    let m = paused(cx, &fx, sql);
+    let done = m.update(cx, |m, cx| {
+        let done = m.end_txn(false, cx).unwrap();
+        m.cancel();
+        done
+    });
+    wait_real(cx, "the rollback's answer", |_| !done.is_empty());
+    assert_eq!(done.try_recv().unwrap(), TxnOutcome::Ended);
+    ended(cx, &m);
+    m.read_with(cx, |m, _| assert_ne!(m.notice(), Some(TXN_UNDONE)));
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
 }
 
 /// Runs `first; second` in Manual mode, whose first write is cut at the row cap and whose second
@@ -187,7 +208,7 @@ fn cancel_while_a_commit_waits_on_a_paused_write_fires_and_fails_the_commit(
     wait_real(cx, "the commit's answer", |_| !done.is_empty());
     assert_eq!(
         done.try_recv().unwrap(),
-        TxnOutcome::Failed(dbento_app::runner::NOT_COMMITTED.into())
+        TxnOutcome::Failed(TXN_UNDONE.into())
     );
     ended(cx, &m);
     assert_eq!(fx.count("SELECT count(*) FROM t"), 0);

@@ -8,7 +8,9 @@ use dbento_app::runner::{
     AppLimits, Command, Event, NOT_COMMITTED, Runner, RunnerTuning, StatementEnd, StopReason,
     spawn_on, spawn_tuned,
 };
-use dbento_app::txn::{COMMIT_UNCONFIRMED, COMMIT_UNCONFIRMED_REFUSED, refused_text};
+use dbento_app::txn::{
+    COMMIT_UNCONFIRMED, COMMIT_UNCONFIRMED_REFUSED, TXN_UNDONE, TXN_UNSURE, refused_text,
+};
 use dbento_core::{CancelHandle, ExecuteError, TxnState};
 use std::time::Duration;
 
@@ -295,6 +297,40 @@ fn last_end(seen: &[Event]) -> &StatementEnd {
         })
         .unwrap_or_else(|| panic!("no statement ended: {seen:?}"))
 }
+/// Every word on a transaction that failed in `seen`, each marked unknown or not.
+fn txn_failures(seen: &[Event]) -> Vec<(&str, bool)> {
+    seen.iter()
+        .filter_map(|e| {
+            if let Event::TransactionFailed { message, unknown } = e {
+                Some((message.as_str(), *unknown))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+/// `seen` says once that the block is gone, in `text`, before the Idle report, which the tab
+/// would read as a waiting Commit's success.
+fn told_gone(seen: &[Event], text: &str, label: &str) {
+    assert_eq!(
+        txn_failures(seen),
+        [(text, text == TXN_UNSURE)],
+        "{label}: {seen:?}"
+    );
+    let told = seen
+        .iter()
+        .position(|e| matches!(e, Event::TransactionFailed { .. }));
+    let (before, after) = seen.split_at(told.unwrap());
+    assert!(
+        !reports(before).iter().any(|r| r.0 == TxnState::Idle),
+        "{label}: {seen:?}"
+    );
+    assert_eq!(
+        reports(after).last(),
+        Some(&(TxnState::Idle, 0)),
+        "{label}: {seen:?}"
+    );
+}
 /// Where in `seen` the waiting Commit was answered as not done.
 fn refused_at(seen: &[Event]) -> Option<usize> {
     seen.iter().position(
@@ -402,21 +438,15 @@ async fn a_commit_waiting_on_a_cancelled_sqlite_write_is_refused_before_the_bloc
         ),
         "{seen:?}"
     );
-    let refused = refused_at(&seen).unwrap_or_else(|| panic!("not refused: {seen:?}"));
-    assert_eq!(reports(&seen[..refused]), [], "{seen:?}");
-    assert_eq!(
-        reports(&seen[refused..]).last(),
-        Some(&(TxnState::Idle, 0)),
-        "the interrupted write took the block with it: {seen:?}"
-    );
+    told_gone(&seen, TXN_UNDONE, "a waiting commit");
     assert_eq!(executed(&run_done(&ev, 2).await), [0], "the Run still runs");
     assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
 }
 
-/// On run 10 and up, creates `p()`, a MySQL-family CALL that writes a row, returns 10,000 and
-/// fails after `pause` seconds. The server keeps the block and its earlier row, so a Commit
+/// On run 10 and up, creates `p()`, a MySQL-family CALL that writes a row, runs `then`, returns
+/// 10,000 and fails after `pause` seconds. Unless `then` commits, the server keeps the block and its earlier row, so a Commit
 /// would save half of what the user agreed to.
-async fn late_failure(r: &Runner, pause: u32) {
+async fn late_failure(r: &Runner, pause: u32, then: &str) {
     let digits = "(SELECT 0 d UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 \
                   UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9)";
     let ev = r.events();
@@ -427,7 +457,7 @@ async fn late_failure(r: &Runner, pause: u32) {
              FROM {digits} a, {digits} b, {digits} c, {digits} e"
         ),
         format!(
-            "DELIMITER //\nCREATE PROCEDURE p() BEGIN INSERT INTO t VALUES (1); \
+            "DELIMITER //\nCREATE PROCEDURE p() BEGIN INSERT INTO t VALUES (1); {then} \
              SELECT x FROM many; DO SLEEP({pause}); \
              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'too late'; END //"
         ),
@@ -480,7 +510,7 @@ fn manual_call(run_id: u64, max_rows: Option<u64>) -> Command {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_waiting_on_a_write_that_fails_late_saves_nothing() {
     for (label, db, _dir, r) in my_runners().await {
-        late_failure(&r, 0).await;
+        late_failure(&r, 0, "").await;
         let ev = r.events();
         for (run_id, max_rows) in [(20, None), (21, Some(3000))] {
             r.send(manual_call(run_id, max_rows));
@@ -498,11 +528,131 @@ async fn a_commit_waiting_on_a_write_that_fails_late_saves_nothing() {
     }
 }
 
+/// SQLite undoes the whole block with an interrupted write, met in its stream or in its execute.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_sqlite_write_says_the_block_was_undone() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let (ev, cancel) = paused_run(&r, &two_writes(200_000), uncapped()).await;
+    r.send(Command::Stop { run_id: 1 });
+    cancel.cancel();
+    told_gone(&run_done(&ev, 1).await, TXN_UNDONE, "a paused write");
+    let long = "INSERT INTO t VALUES (0); UPDATE t SET x = (WITH RECURSIVE r(x) AS (SELECT 1 \
+                UNION ALL SELECT x + 1 FROM r WHERE x < 100000000) SELECT count(*) FROM r) WHERE x = 0";
+    r.send(manual_cmd(2, long, false));
+    let executing = |e: &Event| matches!(e, Event::Executing { stmt: 1, .. });
+    until_event(&ev, executing).await;
+    // A cancel before its first step would leave the block alone; it runs for seconds.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.send(Command::Stop { run_id: 2 });
+    cancel.cancel();
+    told_gone(&run_done(&ev, 2).await, TXN_UNDONE, "a running update");
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+}
+
+/// The user asked for the block to go, so its loss is no news.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_waiting_on_a_cancelled_sqlite_write_ends_without_a_failure() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let (ev, cancel) = paused_run(&r, &two_writes(200_000), uncapped()).await;
+    r.send(Command::Rollback);
+    cancel.cancel();
+    r.send(run_cmd(2, "SELECT 1", None));
+    let mut seen = run_done(&ev, 1).await;
+    seen.extend(run_done(&ev, 2).await);
+    assert_eq!(txn_failures(&seen), [], "{seen:?}");
+    assert_eq!(
+        reports(&seen).last(),
+        Some(&(TxnState::Idle, 0)),
+        "{seen:?}"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_failure_that_took_the_block_says_so() {
+    let fx = fixture("CREATE TABLE t(x UNIQUE);", "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    for (n, sql) in [
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (1)",
+        "BEGIN; INSERT INTO t VALUES (2); COMMIT",
+        "BEGIN; INSERT INTO t VALUES (3); ROLLBACK",
+        "BEGIN; INSERT INTO t VALUES (3); COMMIT; INSERT INTO t VALUES (1)",
+        "BEGIN; INSERT INTO t VALUES (4); INSERT INTO t VALUES (1)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run_id = n as u64 + 1;
+        r.send(run_cmd(run_id, sql, None));
+        let seen = run_done(&ev, run_id).await;
+        assert_eq!(txn_failures(&seen), [], "{sql}: {seen:?}");
+        let failed = matches!(last_end(&seen), StatementEnd::Failed(_));
+        assert_eq!(failed, sql.ends_with("(1)") && n > 0, "{sql}: {seen:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_postgres_commit_that_fails_says_the_block_was_undone() {
+    let (_db, _dir, spec) = pg_spec("").await;
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(run_cmd(
+        1,
+        "CREATE TABLE u(x int UNIQUE DEFERRABLE INITIALLY DEFERRED); \
+         BEGIN; INSERT INTO u VALUES (1), (1); COMMIT",
+        None,
+    ));
+    told_gone(&run_done(&ev, 1).await, TXN_UNDONE, "a deferred check");
+}
+
+/// The CALL committed the block itself before it failed, so nothing may claim a rollback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_committed_and_then_failed_leaves_the_block_unsure() {
+    for (label, db, _dir, r) in my_runners().await {
+        late_failure(&r, 0, "COMMIT;").await;
+        let ev = r.events();
+        for (run_id, max_rows, commit) in
+            [(20, None, true), (21, Some(3000), true), (22, None, false)]
+        {
+            r.send(manual_call(run_id, max_rows));
+            pause_of(&ev, run_id).await;
+            r.send(if commit {
+                Command::Commit
+            } else {
+                Command::Stop { run_id }
+            });
+            let label = format!("{label}, cap {max_rows:?}, commit {commit}");
+            told_gone(&run_done(&ev, run_id).await, TXN_UNSURE, &label);
+        }
+        let saved = db.scalar("SELECT COUNT(*) FROM t").await;
+        assert_eq!(saved.as_deref(), Some("6"), "{label}");
+    }
+}
+
+/// A CALL cut at its cap fails only in the run's own settle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capped_call_that_took_the_block_says_so_when_it_settles() {
+    for (label, _db, _dir, r) in my_runners().await {
+        late_failure(&r, 0, "COMMIT;").await;
+        r.send(manual_cmd(20, "INSERT INTO t VALUES (0); CALL p()", false));
+        let seen = run_done(&r.events(), 20).await;
+        let settled = seen
+            .iter()
+            .any(|e| matches!(e, Event::SettleFailed { stmt: Some(1), .. }));
+        assert!(settled, "{label}: {seen:?}");
+        told_gone(&seen, TXN_UNSURE, &label);
+    }
+}
+
 /// The Commit came while the write read on by itself, so it is still queued when the read fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_queued_behind_a_failing_write_is_refused_too() {
     for (label, db, _dir, r) in my_runners().await {
-        late_failure(&r, 3).await;
+        late_failure(&r, 3, "").await;
         drop(r);
         let (_dir, spec) = my_spec(&db, "");
         let tuning = RunnerTuning {

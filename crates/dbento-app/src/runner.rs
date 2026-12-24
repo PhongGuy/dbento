@@ -37,8 +37,8 @@ use crate::parks::{self, Parked};
 use crate::results::{AUTO_LOAD_ROWS, OwnLimit, ResultLedger, own_pause};
 use crate::ssh::{self, not_trusted, ssh_hint, unknown_key};
 use crate::txn::{
-    COMMIT_UNCONFIRMED, COMMIT_UNKNOWN, NOTHING_OPEN, Refusal, TxnTrack, WRITE_UNCONFIRMED,
-    refused_text,
+    COMMIT_UNCONFIRMED, COMMIT_UNKNOWN, NOTHING_OPEN, Refusal, TXN_UNDONE, TXN_UNSURE, TxnTrack,
+    WRITE_UNCONFIRMED, refused_text,
 };
 
 /// The answer to `Command::SourceColumns`: per column, the relation's column it reads.
@@ -876,6 +876,8 @@ async fn run(
             executed: AtomicU64::new(0),
             unreported: AtomicU64::new(0),
             to_end: AtomicBool::new(false),
+            undoes: AtomicBool::new(false),
+            unfinished: AtomicBool::new(false),
             refused: AtomicBool::new(false),
         };
         let mut settings_changed = false;
@@ -911,9 +913,11 @@ async fn run(
                         &events,
                     )
                     .await;
-                    // Refused before the report below, whose Idle the tab reads as committed.
-                    if !settled && session.is_some() && cx.to_end.load(Ordering::Relaxed) {
-                        after = cx.refuse_commit(after).await;
+                    // Before the report below, whose Idle the tab reads as committed.
+                    if (!settled || cx.unfinished.load(Ordering::Relaxed))
+                        && let Some(s) = session.as_mut()
+                    {
+                        after = cx.did_not_finish(s.transaction_state(), after).await;
                     }
                     if let Some(s) = session.as_mut() {
                         if began
@@ -1232,7 +1236,7 @@ const LOST: &str = "the session closed; a transaction not yet committed is lost"
 /// Why a Commit or Rollback that raised no error still failed: the state after it is unknown.
 const END_UNCONFIRMED: &str = "the session cannot tell whether the transaction ended";
 /// Why a Commit that waited on a write was not sent: the write did not finish.
-pub const NOT_COMMITTED: &str = "Not committed: the last statement did not finish. Check the transaction, then commit or roll back.";
+pub const NOT_COMMITTED: &str = "Commit not sent: the last statement did not finish. Check the transaction, then commit or roll back.";
 /// Added to a SQLite commit that failed while another tab's read still held the file.
 const READ_HOLDS: &str = "a query in another tab still reads this file, so the transaction is \
                           still open: commit again once that query ends";
@@ -1244,8 +1248,8 @@ pub const SETTINGS_LOST: &str = "The connection was reopened and this session's 
 /// run settles, reporting a drain error the `tail` does not [explain](Tail::expects_cancel) or
 /// closing the session past the drain cap. A session that closed on an unconfirmed write says
 /// so and never claims a rollback. `run` is the run's id and trail, which name the statement a
-/// late error belongs to; None for an export or a count. Returns whether nothing failed and the
-/// session is kept.
+/// late error belongs to; None for an export or a count. Returns whether nothing failed or was cut
+/// by a cancel, and the session is kept.
 async fn finish(
     session: &mut Option<Session>,
     lost: &mut bool,
@@ -1290,7 +1294,10 @@ async fn finish(
             }
             match s.settle().await {
                 Ok(()) => return true,
-                Err(ExecuteError::Cancelled) if tail.expects_cancel(engine) => return true,
+                // Nothing is reported, but a statement that was cut did not finish.
+                Err(ExecuteError::Cancelled) if tail.expects_cancel(engine) => {
+                    return !matches!(tail, Tail::Cut { .. });
+                }
                 Err(ExecuteError::SessionClosed) => Some(LOST.to_owned()),
                 Err(e @ ExecuteError::WriteUnconfirmed) => {
                     let _ = events.send(failed(&e)).await;
@@ -1798,6 +1805,10 @@ struct Ctx<'a> {
     unreported: AtomicU64,
     /// The last statement executed is one a Commit waits for (see [`Plan::to_end`]).
     to_end: AtomicBool,
+    /// An open transaction gone after the last statement executed failed was surely undone.
+    undoes: AtomicBool,
+    /// The last statement executed failed, so the run's end looks once more for a lost block.
+    unfinished: AtomicBool,
     /// A Commit of this run was refused, so the state is reported even when unchanged.
     refused: AtomicBool,
 }
@@ -1856,28 +1867,49 @@ impl Ctx<'_> {
         }
     }
 
-    /// What runs after a statement that did not finish: `next`, or else what is queued. A Commit
-    /// among them is refused, since the user agreed to commit that statement's work too.
-    async fn refuse_commit(&self, mut next: After) -> After {
-        loop {
-            match next {
-                After::Next(Command::Commit) => {
-                    self.refused.store(true, Ordering::Relaxed);
-                    self.send(Event::TransactionFailed {
-                        message: NOT_COMMITTED.to_owned(),
-                        unknown: false,
-                    })
-                    .await;
+    /// After the last statement executed did not finish and left the transaction in `state`: says
+    /// what became of an open one, refuses a waiting Commit, since the user agreed to commit that
+    /// statement's work too, and only then reports, as the tab reads Idle as its Commit's success.
+    /// Returns what runs next: `next`, or else what is queued.
+    async fn did_not_finish(&self, state: TxnState, mut next: After) -> After {
+        self.unfinished.store(true, Ordering::Relaxed);
+        let gone = state == TxnState::Idle && lock(self.txn).holds_block();
+        if gone || self.to_end.load(Ordering::Relaxed) {
+            let mut commit = false;
+            loop {
+                match next {
+                    After::Next(Command::Commit) => commit = true,
+                    // This run's own Stop reads as Idle too: it is spent, so the reading goes on.
+                    After::Idle => {}
+                    After::Next(_) | After::Hangup => break,
                 }
-                After::Idle => {}
-                After::Next(_) | After::Hangup => return next,
+                next = After::Idle;
+                let Some(queued) = self.interrupted().await else {
+                    break;
+                };
+                next = queued;
             }
-            // This run's own Stop reads as Idle here: it is spent, so the reading goes on.
-            match self.interrupted().await {
-                Some(queued) => next = queued,
-                None => return After::Idle,
+            let unsure = gone && !self.undoes.load(Ordering::Relaxed);
+            // A waiting Rollback wants the block gone, so its loss is no news.
+            let message = match (gone, unsure) {
+                (true, _) if !commit && matches!(next, After::Next(Command::Rollback)) => None,
+                (true, true) => Some(TXN_UNSURE),
+                (true, false) => Some(TXN_UNDONE),
+                (false, _) => commit.then_some(NOT_COMMITTED),
+            };
+            if let Some(message) = message {
+                self.send(Event::TransactionFailed {
+                    message: message.to_owned(),
+                    unknown: unsure,
+                })
+                .await;
+            }
+            if commit {
+                self.refused.store(true, Ordering::Relaxed);
             }
         }
+        self.report(state).await;
+        next
     }
 
     /// Waits for a `Pull` or `Stop` of this run, a `Run`, an `Explain` or a `Close`, skipping anything
@@ -2021,6 +2053,8 @@ async fn run_script(
                 tail = Tail::of(&end, Writes::No).unwrap_or(tail);
                 if owner.is_none() {
                     done(stmt, end, Duration::ZERO).await;
+                } else {
+                    cx.unfinished.store(true, Ordering::Relaxed);
                 }
                 return (After::Idle, tail);
             }
@@ -2106,7 +2140,12 @@ async fn run_script(
             OnTruncate::Drain
         };
         let writes = pending.classification().writes;
-        let told = cut_writes(engine, &text, pending.classification());
+        let class = pending.classification();
+        let told = cut_writes(engine, &text, class);
+        let undoes = class.failure_undid_block(engine, &text);
+        cx.undoes.store(undoes, Ordering::Relaxed);
+        // Until its columns say otherwise.
+        cx.to_end.store(writes != Writes::No, Ordering::Relaxed);
         let gated = writes == Writes::No && !open;
         // A last read that may pause registers for a commit's release, capped or not; an
         // unlimited read inside an open transaction does not, since the transaction holds the lock.
@@ -2128,8 +2167,8 @@ async fn run_script(
                 let end = StatementEnd::Failed(e);
                 tail = Tail::of(&end, writes).unwrap_or(tail);
                 done(stmt, end, started.elapsed()).await;
-                cx.report(script.transaction_state()).await;
-                return (After::Idle, tail);
+                let state = script.transaction_state();
+                return (cx.did_not_finish(state, After::Idle).await, tail);
             }
         };
         cx.send(Event::StatementStarted {
@@ -2229,17 +2268,13 @@ async fn run_script(
         // a commit's release stops waiting on this read before the report goes out.
         drop(stream);
         drop(parked);
-        let mut next = tally.then.take().map_or(After::Idle, After::Next);
-        // Refused before the report: an engine that undid the block reports Idle, which the tab
-        // reads as committed.
-        if failed && plan.to_end {
-            next = cx.refuse_commit(next).await;
+        let next = tally.then.take().map_or(After::Idle, After::Next);
+        if failed {
+            let state = script.transaction_state();
+            return (cx.did_not_finish(state, next).await, tail);
         }
         if ended {
             cx.report(script.transaction_state()).await;
-        }
-        if failed {
-            return (next, tail);
         }
         // The Stop still ends the script, and its cancel may be left for the settle to spend.
         if tally.stop_seen {
@@ -2845,7 +2880,7 @@ async fn unless_released<T>(parked: Option<&Parked>, wait: impl Future<Output = 
 
 /// How a failed read ends the stream. A Stop sent with a cancel makes the read fail, so a
 /// cancelled read yields to a cut waiting in the inbox; a Count or Export there is refused. A
-/// write keeps the engine's answer and leaves the inbox to [`Ctx::refuse_commit`].
+/// write keeps the engine's answer and leaves the inbox to [`Ctx::did_not_finish`].
 async fn failed(e: ExecuteError, cx: &Ctx<'_>, plan: &Plan) -> Flow {
     if matches!(e, ExecuteError::Cancelled) && !plan.to_end {
         while let Ok(command) = cx.inbox.try_recv() {
