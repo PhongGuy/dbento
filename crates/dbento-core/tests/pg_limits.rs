@@ -3,7 +3,7 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use crate::support::{PgFixture, collect, pg_fixture, run, text};
-use dbento_core::{ExecuteError, Limits, SessionOptions};
+use dbento_core::{Engine, ExecuteError, Limits, SessionOptions};
 
 /// About 30 s of 10 kB rows; each row is flushed as it is produced.
 const SLOW: &str = "SELECT repeat('x', 10000), pg_sleep(0.1) FROM generate_series(1, 300)";
@@ -219,6 +219,58 @@ async fn a_cancel_between_prepare_and_execute_is_a_cancel() {
             "{:?}",
             r.as_ref().err()
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancelled_call_keeps_what_its_procedure_already_committed() {
+    bounded(async {
+        let fx = pg_fixture("").await;
+        fx.db
+            .admin()
+            .await
+            .batch_execute(
+                "CREATE TABLE w(a int);
+                 CREATE PROCEDURE p() LANGUAGE plpgsql AS $$
+                 BEGIN
+                     INSERT INTO w VALUES (1);
+                     COMMIT;
+                     INSERT INTO w VALUES (2);
+                     PERFORM pg_sleep(60);
+                 END $$",
+            )
+            .await
+            .unwrap();
+        let mut s = fx.session(SessionOptions::default()).await;
+        let cancel = s.cancel_handle();
+        let sql = "CALL p()";
+        let mut script = s.script(sql);
+        let call = script.next().await.unwrap().unwrap();
+        // Cancel only once the first commit shows, so the stop lands in the sleep.
+        let stop = async {
+            for _ in 0..100 {
+                if fx.db.scalar("SELECT count(*) FROM w").await.as_deref() == Some("1") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            cancel.cancel();
+        };
+        let (ran, ()) = tokio::join!(collect(call, Limits::default()), stop);
+        assert!(
+            matches!(ran, Err(ExecuteError::Cancelled)),
+            "{:?}",
+            ran.as_ref().err()
+        );
+        assert_eq!(
+            fx.db
+                .scalar("SELECT string_agg(a::text, ',') FROM w")
+                .await
+                .as_deref(),
+            Some("1")
+        );
+        assert!(ExecuteError::cancelled_write(Engine::Postgres, sql).is_some());
     })
     .await;
 }
