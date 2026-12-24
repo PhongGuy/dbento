@@ -24,8 +24,8 @@ use super::wire::{Reading, STRING_CAST, WireError, call_error, field, statement_
 use crate::introspect::{ColumnMeta, IntrospectError, RelationRef, SchemaInfo, capped};
 use crate::objects::RelationObjects;
 use crate::session::{
-    Classification, ExecuteError, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement,
-    TruncatedBy, Writes,
+    Classification, ExecuteError, Handed, Limits, OnTruncate, Outcome, Prepared,
+    ReadOnlyEnforcement, TruncatedBy, Writes,
 };
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
 use crate::workspace::AuthLevel;
@@ -52,7 +52,7 @@ pub(crate) enum Request {
     },
 }
 
-type NextReply = oneshot::Sender<Option<Result<Prepared, ExecuteError>>>;
+type NextReply = oneshot::Sender<Option<Result<Handed, ExecuteError>>>;
 type ColumnsReply = oneshot::Sender<Result<Vec<ColumnInfo>, Failure>>;
 /// The execute side of a result's columns or its failure.
 pub(crate) type ColumnsWait = oneshot::Receiver<Result<Vec<ColumnInfo>, Failure>>;
@@ -200,6 +200,12 @@ pub(crate) fn take_owed(debts: &Debts) -> Option<ExecuteError> {
     debts.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
+/// The owed error that closed the session, ahead of a statement's own.
+fn take_closing(debts: &Debts) -> Option<ExecuteError> {
+    let mut owed = debts.lock().unwrap_or_else(PoisonError::into_inner);
+    owed.closing.take()
+}
+
 /// One unit on the wire.
 struct Run {
     frames: Frames,
@@ -240,6 +246,38 @@ impl Run {
             rolled_back: self.rolled_back(),
             consumed_capacity: None,
         }
+    }
+}
+
+/// A unit not yet sent, handed over as its first result.
+fn first_result(unit: &str, class: &Classification) -> Handed {
+    Handed {
+        prepared: Prepared {
+            sql: unit.to_owned(),
+            column_count: None,
+            classification: class.clone(),
+        },
+        continues: false,
+    }
+}
+
+/// A later result of the running `unit`. It asks for no confirmation, since the unit's first
+/// result did, but carries the unit's writes.
+fn later_result(unit: &str) -> Handed {
+    Handed {
+        prepared: Prepared {
+            sql: unit.to_owned(),
+            column_count: None,
+            classification: Classification {
+                writes: surreal_classification(unit).writes,
+                unguarded: Vec::new(),
+                transaction_control: false,
+                categories: Vec::new(),
+                implicit_commit: false,
+                session_only: false,
+            },
+        },
+        continues: true,
     }
 }
 
@@ -306,6 +344,12 @@ impl Served {
         self.rpc.ended().map(|why| self.closed(why))
     }
 
+    // Why nothing more can run. The stop that made Dbento close the socket comes first: the close
+    // may not have landed yet, and a plain loss would hide it.
+    fn end_for_next(&self) -> Option<ExecuteError> {
+        take_closing(&self.owed).or_else(|| self.gone())
+    }
+
     fn close_quietly(&mut self, why: &str) {
         self.quiet = true;
         self.rpc.close(why.to_owned());
@@ -339,7 +383,7 @@ impl Served {
                     let _ = reply.send(last);
                 }
                 Ctl::Next { reply } => {
-                    if let Some(e) = self.gone() {
+                    if let Some(e) = self.end_for_next() {
                         let _ = reply.send(Some(Err(e)));
                         handed = None;
                         queue = [].iter().enumerate();
@@ -350,26 +394,19 @@ impl Served {
                             self.skip_statement(current).await;
                             later = false;
                         }
-                        // A later statement confirms nothing: the unit's first one did.
                         if current.index < current.expected && !current.ended {
-                            let class = surreal_classification(&current.text);
                             later = true;
-                            let _ = reply.send(Some(Ok(Prepared {
-                                sql: current.text.clone(),
-                                column_count: None,
-                                classification: Classification {
-                                    writes: class.writes,
-                                    unguarded: Vec::new(),
-                                    transaction_control: false,
-                                    categories: Vec::new(),
-                                    implicit_commit: false,
-                                    session_only: false,
-                                },
-                            })));
+                            let _ = reply.send(Some(Ok(later_result(&current.text))));
                             continue;
                         }
                         if let Some(done) = run.take() {
                             self.finish(done).await;
+                            // A socket lost under what was read past must not read as its end.
+                            if let Some(e) = self.end_for_next() {
+                                let _ = reply.send(Some(Err(e)));
+                                queue = [].iter().enumerate();
+                                continue;
+                            }
                         }
                     }
                     handed = queue.next().map(|(at, unit)| {
@@ -382,11 +419,7 @@ impl Served {
                         self.cancel.end();
                     }
                     let _ = reply.send(handed.as_ref().map(|(_, unit, _, class)| {
-                        Ok(Prepared {
-                            sql: text[unit.range.clone()].to_owned(),
-                            column_count: None,
-                            classification: class.clone(),
-                        })
+                        Ok(first_result(&text[unit.range.clone()], class))
                     }));
                 }
                 Ctl::Execute {
@@ -1327,6 +1360,19 @@ async fn sleep_or_never(bound: Option<Duration>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_later_result_continues_its_unit_and_it_keeps_the_units_writes() {
+        let unit = "RETURN 1; DELETE t";
+        let first = first_result(unit, &surreal_classification(unit));
+        assert!(!first.continues);
+        assert!(!first.prepared.classification.unguarded.is_empty());
+        let later = later_result(unit);
+        assert!(later.continues);
+        assert_eq!(later.prepared.sql, unit);
+        assert_eq!(later.prepared.classification.writes, Writes::Yes);
+        assert!(later.prepared.classification.unguarded.is_empty());
+    }
 
     fn out(writes: Writes, owed: &Debts) -> (Out, ColumnsWait, mpsc::Receiver<Event>) {
         let (reply, wait) = oneshot::channel();

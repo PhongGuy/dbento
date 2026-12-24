@@ -304,6 +304,15 @@ fn transaction_control(batch: &str) -> bool {
     })
 }
 
+/// Whether the batch runs a procedure or dynamic SQL, whose text Dbento cannot see.
+pub(crate) fn mssql_executes(batch: &str) -> bool {
+    tsql_tokens(batch).into_iter().any(|t| {
+        let word = &batch[t.range];
+        t.kind == TsqlKind::Word
+            && (word.eq_ignore_ascii_case("EXEC") || word.eq_ignore_ascii_case("EXECUTE"))
+    })
+}
+
 /// Whether the batch switches database with USE or changes a session option with SET, at
 /// paren depth 0; strings, quoted names, comments and `SET @variable` never count.
 pub(crate) fn mssql_changes_settings(batch: &str) -> bool {

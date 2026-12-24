@@ -305,13 +305,15 @@ mod postgres {
         gone_and_empty(&fx, &holder, &pid).await;
     }
 
-    /// `stubborn(deadline, fail)` sleeps in short steps until `deadline`, swallowing every
-    /// cancel, then returns `'session'`; with `fail` a caught cancel raises a unique violation.
+    /// `stubborn(deadline, fail)` sleeps until `deadline`, swallowing every cancel, then returns
+    /// `'session'`; with `fail` a caught cancel raises a unique violation. It sleeps in one go,
+    /// since a cancel that lands between two sleeps is not caught and stops the statement.
     const STUBBORN: &str = "CREATE TABLE t(k int PRIMARY KEY, v text); \
         CREATE FUNCTION stubborn(deadline timestamptz, fail bool) RETURNS text \
         LANGUAGE plpgsql VOLATILE AS $$ BEGIN \
           WHILE clock_timestamp() < deadline LOOP \
-            BEGIN PERFORM pg_sleep(0.05); \
+            BEGIN PERFORM pg_sleep(greatest(0, \
+              extract(epoch FROM deadline - clock_timestamp())::float8)); \
             EXCEPTION WHEN query_canceled THEN \
               IF fail THEN RAISE EXCEPTION 'gave up' USING ERRCODE = '23505'; END IF; \
             END; \
@@ -340,10 +342,10 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn a_dropped_write_that_ignores_the_cap_cancel_reports_session_closed() {
+    async fn a_dropped_write_that_ignores_the_cap_cancel_reports_it_unconfirmed() {
         let (fx, mut s) = dropped_stubborn(Duration::from_secs(6), false).await;
         let r = settled(&mut s).await;
-        assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+        assert!(matches!(r, Err(ExecuteError::WriteUnconfirmed)), "{r:?}");
         let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
         assert!(
             matches!(next, Err(ExecuteError::SessionClosed)),
@@ -354,11 +356,44 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn closing_after_a_dropped_write_that_ignores_the_cap_cancel_reports_session_closed() {
+    async fn closing_after_a_dropped_write_that_ignores_the_cap_cancel_reports_it_unconfirmed() {
         let (fx, s) = dropped_stubborn(Duration::from_secs(6), false).await;
         let c = closed(s).await;
-        assert!(matches!(c, Err(ExecuteError::SessionClosed)), "{c:?}");
+        assert!(matches!(c, Err(ExecuteError::WriteUnconfirmed)), "{c:?}");
         assert!(row_appears(&fx).await, "the write never committed");
+    }
+
+    /// A deferred trigger on `t` whose COMMIT outlasts every cancel for 6 s, then succeeds.
+    const STUBBORN_COMMIT: &str = "CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS \
+        $$ BEGIN PERFORM stubborn(statement_timestamp() + interval '6 s', false); \
+        RETURN NULL; END $$; \
+        CREATE CONSTRAINT TRIGGER lingers AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
+        FOR EACH ROW EXECUTE FUNCTION linger()";
+
+    #[tokio::test]
+    async fn a_dropped_typed_commit_that_ignores_the_cap_cancel_reports_it_unconfirmed() {
+        let fx = pg_fixture("").await;
+        let admin = fx.db.admin().await;
+        admin.batch_execute(STUBBORN).await.unwrap();
+        admin.batch_execute(STUBBORN_COMMIT).await.unwrap();
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_millis(300));
+        let mut s = fx.session(opts).await;
+        let typed = "BEGIN; INSERT INTO t VALUES (1, 'session')";
+        for r in run(&mut s, typed, Limits::default()).await {
+            r.unwrap();
+        }
+        assert_eq!(s.transaction_state(), TxnState::Open);
+        abandon(&mut s, "COMMIT").await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::WriteUnconfirmed)), "{r:?}");
+        let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+        assert!(
+            matches!(next, Err(ExecuteError::SessionClosed)),
+            "{:?}",
+            next.map(|_| ())
+        );
+        assert!(row_appears(&fx).await, "the transaction never committed");
     }
 
     #[tokio::test]
@@ -709,12 +744,12 @@ mod mysql {
         s
     }
 
-    /// The severed connection leaves the write's fate unknown, so every later call says
-    /// `SessionClosed`.
+    /// The severed connection leaves the write's fate unknown: the first call says so, and every
+    /// later one says `SessionClosed`.
     async fn closed_everywhere(label: &str, mut s: Session) {
         let r = settled(&mut s).await;
         assert!(
-            matches!(r, Err(ExecuteError::SessionClosed)),
+            matches!(r, Err(ExecuteError::WriteUnconfirmed)),
             "{label}: {r:?}"
         );
         let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
@@ -731,7 +766,7 @@ mod mysql {
     }
 
     #[tokio::test]
-    async fn a_dropped_write_that_fails_reports_session_closed_and_leaves_no_row() {
+    async fn a_dropped_write_that_fails_reports_it_unconfirmed_and_leaves_no_row() {
         for (label, fx) in my_fixtures("").await {
             let s = dropped_behind_a_holder(&label, &fx, "COMMIT").await;
             closed_everywhere(&label, s).await;
@@ -744,12 +779,12 @@ mod mysql {
     }
 
     #[tokio::test]
-    async fn closing_after_a_dropped_write_without_a_settle_reports_session_closed() {
+    async fn closing_after_a_dropped_write_without_a_settle_reports_it_unconfirmed() {
         for (label, fx) in my_fixtures("").await {
             let s = dropped_behind_a_holder(&label, &fx, "ROLLBACK").await;
             let c = closed(s).await;
             assert!(
-                matches!(c, Err(ExecuteError::SessionClosed)),
+                matches!(c, Err(ExecuteError::WriteUnconfirmed)),
                 "{label}: {c:?}"
             );
             assert_eq!(
@@ -761,7 +796,7 @@ mod mysql {
     }
 
     #[tokio::test]
-    async fn a_dropped_write_that_succeeds_reports_session_closed_and_keeps_its_row() {
+    async fn a_dropped_write_that_succeeds_reports_it_unconfirmed_and_keeps_its_row() {
         for (label, fx) in my_fixtures("").await {
             let s = dropped_behind_a_holder(&label, &fx, "ROLLBACK").await;
             closed_everywhere(&label, s).await;
@@ -1062,7 +1097,7 @@ mod mongodb {
         let dropped = Instant::now();
         let r = settled(&mut s).await;
         let took = dropped.elapsed();
-        assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+        assert!(matches!(r, Err(ExecuteError::WriteUnconfirmed)), "{r:?}");
         assert!(took < Duration::from_secs(2), "settle took {took:?}");
         let next = run(&mut s, "db.w.find()", Limits::default())
             .await
@@ -1077,14 +1112,14 @@ mod mongodb {
     }
 
     #[tokio::test]
-    async fn closing_after_a_dropped_write_past_the_drain_cap_reports_session_closed() {
+    async fn closing_after_a_dropped_write_past_the_drain_cap_reports_it_unconfirmed() {
         let fx = two_docs(false).await;
         let mut opts = SessionOptions::default();
         opts.bounds.drain = Some(Duration::from_millis(200));
         let mut s = fx.session(Writer, opts).await;
         abandon(&mut s, &slow_update(2000)).await;
         let c = closed(s).await;
-        assert!(matches!(c, Err(ExecuteError::SessionClosed)), "{c:?}");
+        assert!(matches!(c, Err(ExecuteError::WriteUnconfirmed)), "{c:?}");
     }
 
     #[tokio::test]

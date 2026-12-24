@@ -4,6 +4,7 @@ use dbento_app::app::AppPaths;
 use dbento_app::history::{HistoryLog, history_outcome};
 use dbento_app::runner::{Event, StatementEnd, StopReason};
 use dbento_app::tab_model::TabModel;
+use dbento_app::txn::COMMIT_UNCONFIRMED;
 use dbento_core::{ExecuteError, History, HistoryEntry, HistoryFilter, HistoryOutcome};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::path::{Path, PathBuf};
@@ -81,6 +82,56 @@ fn a_skip_and_a_settle_failure_are_recorded(cx: &mut TestAppContext) {
     assert_eq!(e[0].sql(), "UPDATE t SET x = 0");
     assert!(
         matches!(e[0].outcome(), HistoryOutcome::Failed { message } if message.contains("deferred constraint failed"))
+    );
+}
+
+#[gpui_kit::test]
+fn a_commit_cut_before_its_answer_is_recorded_as_failed_and_the_insert_keeps_its_result(
+    cx: &mut TestAppContext,
+) {
+    let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+    let (m, path) = logged(cx, &fx, dir.path());
+    // A real run gives the INSERT its own outcome; the cut COMMIT follows as the runner tells it.
+    m.update(cx, |m, cx| {
+        m.run("BEGIN; INSERT INTO t VALUES (4)".into(), cx)
+    });
+    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+    m.update(cx, |m, cx| {
+        let run_id = m.run_id();
+        m.apply(Event::Executing {
+            run_id,
+            stmt: 2,
+            sql: "COMMIT".into(),
+        });
+        m.apply(Event::StatementDone {
+            run_id,
+            stmt: 2,
+            end: StatementEnd::Failed(ExecuteError::WriteUnconfirmed),
+            elapsed: Duration::ZERO,
+        });
+        m.apply(Event::Disconnected {
+            reason: COMMIT_UNCONFIRMED.into(),
+        });
+        m.apply(Event::TransactionFailed {
+            message: COMMIT_UNCONFIRMED.into(),
+            unknown: true,
+        });
+        m.flush_history(cx);
+    });
+    wait_real(cx, "three entries", |_| entries(&path).len() == 3);
+    let e = entries(&path);
+    assert_eq!(e[0].sql(), "COMMIT");
+    assert_eq!(
+        e[0].outcome(),
+        &HistoryOutcome::Failed {
+            message: ExecuteError::WriteUnconfirmed.to_string()
+        }
+    );
+    assert_eq!(e[1].sql(), "INSERT INTO t VALUES (4)");
+    assert!(
+        matches!(e[1].outcome(), HistoryOutcome::Ok { .. }),
+        "{:?}",
+        e[1].outcome()
     );
 }
 

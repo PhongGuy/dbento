@@ -44,7 +44,7 @@ use gpui_kit::{
     FocusHandle, Focusable as _, FontWeight, InteractiveElement, IntoElement,
     ModifiersChangedEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Render, Role,
     ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, StyleRefinement,
-    Styled, Subscription, Task, TestSupportExt, WeakEntity, Window, div, img, px,
+    Styled, Subscription, Task, TestSupportExt, WeakEntity, Window, canvas, div, img, px,
     transparent_black,
 };
 
@@ -738,6 +738,8 @@ pub struct Shell {
     start_needed: [Option<Pixels>; 1],
     // The tab strip's sideways scroll, so the active tab can be brought into view.
     tab_scroll: ScrollHandle,
+    // The strip's width at the last frame; a change re-scrolls the active tab into view.
+    tab_bar_width: Rc<Cell<Option<Pixels>>>,
     // The root's focus, so window-wide actions reach the shell from any view.
     focus: FocusHandle,
     _os_appearance: Subscription,
@@ -1026,6 +1028,7 @@ impl Shell {
             start_level: 0,
             start_needed: [None],
             tab_scroll: ScrollHandle::new(),
+            tab_bar_width: Rc::default(),
             focus,
             _os_appearance: os_appearance,
             settings,
@@ -7804,7 +7807,29 @@ impl Shell {
                     .map(|(ix, label)| self.tab_handle(ix, label, cx))
                     .collect::<Vec<_>>()
             });
+        // Narrowing the strip (a dock, a resize, a splitter) brings the active tab back into
+        // view. The watcher comes before "tab-scroll" so its request lands in that frame's scroll.
+        let watcher = {
+            let (scroll, width, active) = (
+                self.tab_scroll.clone(),
+                Rc::clone(&self.tab_bar_width),
+                self.active,
+            );
+            canvas(
+                move |bounds, _, _| {
+                    if width.replace(Some(bounds.size.width)) != Some(bounds.size.width)
+                        && let Some(ix) = active
+                    {
+                        scroll.scroll_to_item(ix);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+        };
         let strip = strip
+            .child(watcher)
             .child(tabs)
             .child(
                 div()

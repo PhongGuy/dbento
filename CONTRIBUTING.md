@@ -132,7 +132,7 @@ Open an issue with one of the templates: bug report, feature request, looks wron
 
 ## Sending a pull request
 
-- One pull request per issue, with `Closes #N` in its body.
+- One pull request per issue, with `Closes #N` in its body. Small or closely related bugs can share one, with a `Closes #N` line for each; features and risky changes get their own.
 - The pull request carries its issue's label (`feature`, `bug`, `ux`, `accessibility`, `perf`, `docs` or `chore`); the release notes group merged pull requests by label through `.github/release.yml`, and `chore`, `ci`, `dependencies` and `skip-changelog` are left out of them.
 - Give it a title in plain words, not a Conventional Commits prefix.
 - Write commit messages in the [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) style, such as `fix(core): ...`, with the types `feat`, `fix`, `chore`, `refactor`, `docs` and `test`.

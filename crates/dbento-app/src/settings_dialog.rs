@@ -167,6 +167,37 @@ const CONTROL_MAX: f32 = 300.;
 // One row of `keymap::commands`: its id, its name and its effective keys.
 type Command = (&'static str, &'static str, Vec<SharedString>);
 
+// A whole-number setting offered as a segmented choice: its ids are `settings-<slug>-<n>`,
+// with `zero` naming the 0 choice, and `read` and `write` reach the one field it sets.
+struct NumberChoice {
+    slug: &'static str,
+    zero: &'static str,
+    read: fn(&Settings) -> u32,
+    write: fn(&mut Settings, u32),
+    choices: fn(u32) -> Vec<u32>,
+    label: fn(u32) -> String,
+}
+
+// How long a paused result stays open.
+const STREAM_LIFETIME: NumberChoice = NumberChoice {
+    slug: "stream-lifetime",
+    zero: "never",
+    read: |s| s.stream_lifetime_minutes,
+    write: |s, n| s.stream_lifetime_minutes = n,
+    choices: stream_lifetime_choices,
+    label: stream_lifetime_label,
+};
+
+// The memory all open results may hold together.
+const RESULTS_MEMORY: NumberChoice = NumberChoice {
+    slug: "results-memory",
+    zero: "off",
+    read: |s| s.results_memory_gib,
+    write: |s, n| s.results_memory_gib = n,
+    choices: results_memory_choices,
+    label: results_memory_label,
+};
+
 /// The Settings dialog's content, over the installed settings store.
 pub struct SettingsView {
     store: Entity<SettingsStore>,
@@ -534,8 +565,8 @@ impl SettingsView {
             "keymap-file" => self.keymap_file_control(cx),
             "keymap-problems" => Self::keymap_problems_control(cx),
             "load-on-scroll" => self.load_on_scroll_control(cx),
-            "stream-lifetime" => self.stream_lifetime_control(window, cx),
-            "results-memory" => self.results_memory_control(window, cx),
+            "stream-lifetime" => self.number_choice_control(&STREAM_LIFETIME, window, cx),
+            "results-memory" => self.number_choice_control(&RESULTS_MEMORY, window, cx),
             "check-updates" => self.check_updates_control(cx),
             "check-now" => Self::check_now_control(cx),
             key if key.starts_with("ai-") => return self.ai_row(entry, narrow, cx),
@@ -969,65 +1000,37 @@ impl SettingsView {
             .into_any_element()
     }
 
-    // The paused-result lifetime; a hand-edited value shows as its own choice until another is picked.
-    fn stream_lifetime_control(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    // One whole-number setting as a segmented choice; a hand-edited value shows as its own
+    // choice until another is picked.
+    fn number_choice_control(
+        &self,
+        spec: &NumberChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let store = self.store.clone();
-        let current = self.store.read(cx).get().stream_lifetime_minutes;
-        let choices = stream_lifetime_choices(current);
+        let current = (spec.read)(self.store.read(cx).get());
+        let choices = (spec.choices)(current);
+        let (slug, zero, label) = (spec.slug, spec.zero, spec.label);
         let options = choices
             .iter()
-            .map(|&m| {
-                let id = match m {
-                    0 => SharedString::from("settings-stream-lifetime-never"),
-                    n => SharedString::from(format!("settings-stream-lifetime-{n}")),
+            .map(|&n| {
+                let id = match n {
+                    0 => SharedString::from(format!("settings-{slug}-{zero}")),
+                    n => SharedString::from(format!("settings-{slug}-{n}")),
                 };
-                (
-                    ElementId::from(id),
-                    SharedString::from(stream_lifetime_label(m)),
-                )
+                (ElementId::from(id), SharedString::from(label(n)))
             })
             .collect();
-        let selected = choices.iter().position(|&m| m == current).unwrap_or(0);
+        let selected = choices.iter().position(|&n| n == current).unwrap_or(0);
+        let write = spec.write;
         ui::segmented_owned(
-            "settings-stream-lifetime",
+            SharedString::from(format!("settings-{slug}")),
             options,
             selected,
             move |ix, _, cx| {
                 let to = choices[*ix];
-                store.update(cx, |s, cx| s.change(cx, |v| v.stream_lifetime_minutes = to));
-            },
-            window,
-            cx,
-        )
-        .into_any_element()
-    }
-
-    // The total result memory; a hand-edited value shows as its own choice until another is picked.
-    fn results_memory_control(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let store = self.store.clone();
-        let current = self.store.read(cx).get().results_memory_gib;
-        let choices = results_memory_choices(current);
-        let options = choices
-            .iter()
-            .map(|&g| {
-                let id = match g {
-                    0 => SharedString::from("settings-results-memory-off"),
-                    n => SharedString::from(format!("settings-results-memory-{n}")),
-                };
-                (
-                    ElementId::from(id),
-                    SharedString::from(results_memory_label(g)),
-                )
-            })
-            .collect();
-        let selected = choices.iter().position(|&g| g == current).unwrap_or(0);
-        ui::segmented_owned(
-            "settings-results-memory",
-            options,
-            selected,
-            move |ix, _, cx| {
-                let to = choices[*ix];
-                store.update(cx, |s, cx| s.change(cx, |v| v.results_memory_gib = to));
+                store.update(cx, |s, cx| s.change(cx, |v| write(v, to)));
             },
             window,
             cx,

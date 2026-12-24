@@ -108,6 +108,7 @@ impl Applied {
             | ExecuteError::UnboundParameters { .. }
             | ExecuteError::TransactionControl { .. }
             | ExecuteError::SessionClosed
+            | ExecuteError::WriteUnconfirmed
             | ExecuteError::StoppedAtDrainCap
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
@@ -461,6 +462,7 @@ fn failure_message(e: ExecuteError) -> String {
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
+        | ExecuteError::WriteUnconfirmed
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired

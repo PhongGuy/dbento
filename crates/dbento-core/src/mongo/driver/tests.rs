@@ -164,18 +164,28 @@ async fn a_cancel_during_the_call_drops_it() {
 
 // A client whose every command fails server selection, without a server or a wait.
 async fn lost_server() -> MongoDriver {
-    let uri = "mongodb://127.0.0.1:1/?directConnection=true&serverSelectionTimeoutMS=50";
-    let client = Client::with_options(ClientOptions::parse(uri).await.unwrap()).unwrap();
-    MongoDriver {
-        client,
-        socks: None,
-        server: ServerInfo {
-            flavor: Flavor::MongoDb,
-            version: (8, 0, 0),
-        },
-        uri_database: "test".to_owned(),
-        shared: Arc::new(Shared::new("test".to_owned(), None, None, DRAIN_CAP)),
-        cancel: Arc::new(MongoCancel::new()),
+    MongoDriver::unreachable(Duration::from_millis(50), DRAIN_CAP).await
+}
+
+impl MongoDriver {
+    /// A session with no server, whose commands look for one for `selection` before they fail.
+    pub(crate) async fn unreachable(selection: Duration, drain: Duration) -> MongoDriver {
+        let uri = format!(
+            "mongodb://127.0.0.1:1/?directConnection=true&serverSelectionTimeoutMS={}",
+            selection.as_millis()
+        );
+        let client = Client::with_options(ClientOptions::parse(uri).await.unwrap()).unwrap();
+        MongoDriver {
+            client,
+            socks: None,
+            server: ServerInfo {
+                flavor: Flavor::MongoDb,
+                version: (8, 0, 0),
+            },
+            uri_database: "test".to_owned(),
+            shared: Arc::new(Shared::new("test".to_owned(), None, None, drain)),
+            cancel: Arc::new(MongoCancel::new()),
+        }
     }
 }
 
@@ -199,7 +209,7 @@ async fn a_write_that_loses_the_server_closes_the_session() {
     let failure = MongoDriver::execute(&mut script, Limits::default())
         .await
         .err();
-    assert!(matches!(failure, Some(ExecuteError::SessionClosed)));
+    assert!(matches!(failure, Some(ExecuteError::SessionEnded { .. })));
     assert!(matches!(
         MongoDriver::prepare_next(&mut script).await,
         Some(Err(ExecuteError::SessionClosed))
@@ -222,7 +232,7 @@ async fn closing_after_a_lost_server_was_reported_is_ok() {
     let failure = MongoDriver::execute(&mut script, Limits::default())
         .await
         .err();
-    assert!(matches!(failure, Some(ExecuteError::SessionClosed)));
+    assert!(matches!(failure, Some(ExecuteError::SessionEnded { .. })));
     assert!(driver.close().await.is_ok());
 }
 
@@ -576,5 +586,51 @@ fn the_drivers_tls_file_refusals_name_the_setting_and_keep_the_path_apart() {
     assert!(
         matches!(&kept, ConnectError::Tls { message, .. } if message.contains("UnknownIssuer")),
         "{kept:?}"
+    );
+}
+
+// The driver would dial again, so without the check a later read could still answer.
+#[tokio::test]
+async fn nothing_runs_after_a_parked_write_that_lost_the_server() {
+    let shared = Arc::new(Shared::new(
+        "app".to_owned(),
+        None,
+        None,
+        Duration::from_secs(5),
+    ));
+    let owner = Arc::clone(&shared);
+    let step = async move {
+        tokio::task::yield_now().await;
+        owner.closed.store(true, Ordering::Relaxed);
+        Err::<(), _>(ExecuteError::SessionClosed)
+    };
+    // Dropped after its first poll, which parks the write.
+    drop(futures_util::poll!(std::pin::pin!(
+        shared.first_step(Writes::Yes, step)
+    )));
+    let next = shared.drain_first().await;
+    assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
+}
+
+// Its own answer says it was never sent, so the wait for it must not lose that.
+#[tokio::test]
+async fn a_parked_write_that_found_no_server_gives_its_own_reason() {
+    let mut driver = lost_server().await;
+    let mut script = driver.start_script("db.t.insertOne({a: 1})\ndb.t.find()");
+    let prepared = MongoDriver::prepare_next(&mut script).await;
+    prepared.unwrap().unwrap();
+    // Dropped after its first poll, which parks the write while it looks for a server.
+    drop(futures_util::poll!(std::pin::pin!(MongoDriver::execute(
+        &mut script,
+        Limits::default()
+    ))));
+    let prepared = MongoDriver::prepare_next(&mut script).await;
+    prepared.unwrap().unwrap();
+    let failure = MongoDriver::execute(&mut script, Limits::default())
+        .await
+        .err();
+    assert!(
+        matches!(failure, Some(ExecuteError::SessionEnded { .. })),
+        "{failure:?}"
     );
 }

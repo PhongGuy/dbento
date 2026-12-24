@@ -45,6 +45,20 @@ pub(crate) struct SurrealDriver {
 pub(crate) struct SurrealScript {
     ctl: mpsc::UnboundedSender<Ctl>,
     owed: Debts,
+    /// The result last handed over belongs to the unit already running.
+    continues: bool,
+}
+
+#[cfg(test)]
+impl SurrealScript {
+    /// A script whose worker the test plays, at the other end of `ctl`.
+    pub(crate) fn hand_fed(ctl: mpsc::UnboundedSender<Ctl>) -> Self {
+        SurrealScript {
+            ctl,
+            owed: Debts::default(),
+            continues: false,
+        }
+    }
 }
 
 pub(crate) struct SurrealStream {
@@ -259,15 +273,27 @@ impl Driver for SurrealDriver {
         SurrealScript {
             ctl,
             owed: Arc::clone(&self.owed),
+            continues: false,
         }
     }
 
+    fn continues(script: &SurrealScript) -> bool {
+        script.continues
+    }
+
     async fn prepare_next(script: &mut SurrealScript) -> Option<Result<Prepared, ExecuteError>> {
+        script.continues = false;
         let (reply, wait) = oneshot::channel();
         if script.ctl.send(Ctl::Next { reply }).is_err() {
             return Some(Err(ExecuteError::SessionClosed));
         }
-        wait.await.unwrap_or(Some(Err(ExecuteError::SessionClosed)))
+        let handed = wait
+            .await
+            .unwrap_or(Some(Err(ExecuteError::SessionClosed)))?;
+        Some(handed.map(|handed| {
+            script.continues = handed.continues;
+            handed.prepared
+        }))
     }
 
     async fn is_last(script: &mut SurrealScript) -> bool {

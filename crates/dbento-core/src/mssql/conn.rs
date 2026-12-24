@@ -29,8 +29,8 @@ use crate::classify::mssql::{mssql_changes_settings, mssql_classification, mssql
 use crate::introspect::{quote_ident, quote_literal};
 use crate::ranges::mssql_ranges;
 use crate::session::{
-    Classification, ConnectError, DRAIN_CAP, ExecuteError, Flavor, Limits, OnTruncate, Outcome,
-    Prepared, ServerInfo, TruncatedBy, Writes,
+    Classification, ConnectError, DRAIN_CAP, ExecuteError, Flavor, Handed, Limits, OnTruncate,
+    Outcome, Prepared, ServerInfo, TruncatedBy, Writes,
 };
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DbStream, DialError, dial};
@@ -83,7 +83,7 @@ pub(crate) enum TxnCommand {
 
 pub(crate) enum Ctl {
     Next {
-        reply: oneshot::Sender<Option<Result<Prepared, ExecuteError>>>,
+        reply: NextReply,
     },
     IsLast {
         reply: oneshot::Sender<bool>,
@@ -865,6 +865,7 @@ impl Owed {
             | ExecuteError::Unsupported { .. }
             | ExecuteError::UnboundParameters { .. }
             | ExecuteError::TransactionControl { .. }
+            | ExecuteError::WriteUnconfirmed
             | ExecuteError::StoppedAtDrainCap
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
@@ -877,6 +878,15 @@ impl Owed {
     fn keep_closed(&mut self) {
         self.send_failed = true;
         self.closing.get_or_insert(ExecuteError::SessionClosed);
+    }
+
+    /// Passes on a client lost after its send's outcome went out: no call is left waiting to
+    /// answer the loss, so it is kept for the next one.
+    fn unheard(&mut self, lost: Lost) -> Lost {
+        if matches!(lost.0, ExecuteError::SessionClosed) {
+            self.keep_closed();
+        }
+        lost
     }
 
     fn take(&mut self) -> Option<ExecuteError> {
@@ -1087,7 +1097,39 @@ impl<'c> Reader<'c> {
 }
 
 /// The reply a `Next` waits on.
-type NextReply = oneshot::Sender<Option<Result<Prepared, ExecuteError>>>;
+type NextReply = oneshot::Sender<Option<Result<Handed, ExecuteError>>>;
+
+/// A send not yet sent, handed over as its first result.
+fn first_result(send: &Send<'_>) -> Handed {
+    Handed {
+        prepared: Prepared {
+            sql: send.text.to_owned(),
+            column_count: None,
+            classification: send.class.clone(),
+        },
+        continues: false,
+    }
+}
+
+/// A later result of the running `send`. It asks for no confirmation, since the send's first
+/// result did, but carries the send's writes.
+fn later_result(send: &Send<'_>) -> Handed {
+    Handed {
+        prepared: Prepared {
+            sql: send.text.to_owned(),
+            column_count: None,
+            classification: Classification {
+                writes: send.class.writes,
+                unguarded: Vec::new(),
+                transaction_control: false,
+                categories: Vec::new(),
+                implicit_commit: false,
+                session_only: false,
+            },
+        },
+        continues: true,
+    }
+}
 
 /// Serves one script until it drops its sender. `Next` hands out each send's first result
 /// under a generation of its own, and executing it sends the batch; skipping it skips that
@@ -1129,13 +1171,7 @@ async fn serve_script(
                     Some(_) => g = cancel.begin(),
                     None => cancel.end(),
                 }
-                let _ = reply.send(handed.map(|send| {
-                    Ok(Prepared {
-                        sql: send.text.to_owned(),
-                        column_count: None,
-                        classification: send.class.clone(),
-                    })
-                }));
+                let _ = reply.send(handed.map(|send| Ok(first_result(send))));
             }
             Ctl::IsLast { reply } => drop(reply.send(handed.is_none_or(|send| send.last))),
             Ctl::Execute {
@@ -1193,7 +1229,13 @@ async fn serve_script(
                 // descriptor saw, so the server is asked before the state is published.
                 let failed = owed.send_failed || guard.stopped().is_some();
                 if failed && session.txn.wants_probe() && !matches!(after, After::Cut { .. }) {
-                    session.txn.probed(probe_transaction(client).await?);
+                    let state = match probe_transaction(client).await {
+                        Ok(state) => state,
+                        // A waiting `Next` answers the loss itself.
+                        Err(lost) if matches!(after, After::Next(_)) => return Err(lost),
+                        Err(lost) => return Err(owed.unheard(lost)),
+                    };
+                    session.txn.probed(state);
                 }
                 // The response is read out: publish before a carried `Next` is answered.
                 session.txn.response_end(client.transaction_descriptor());
@@ -1455,7 +1497,7 @@ async fn serve_send(
                     Ok(_) => halted(why, ctl, owed).await,
                     Err(lost) => {
                         owed.keep(why.error());
-                        Err(lost)
+                        Err(owed.unheard(lost))
                     }
                 };
             }
@@ -1468,22 +1510,13 @@ async fn serve_send(
                     drop(reader);
                     let drained = drain_stopped(client, guard).await;
                     let _ = reply.send(Some(Err(why.error())));
-                    return drained.map(|_| After::Ended);
+                    return drained
+                        .map(|_| After::Ended)
+                        .map_err(|lost| owed.unheard(lost));
                 }
                 Ok(Ahead::Item(lead)) => {
                     handed = Some(lead);
-                    let _ = reply.send(Some(Ok(Prepared {
-                        sql: send.text.to_owned(),
-                        column_count: None,
-                        classification: Classification {
-                            writes: send.class.writes,
-                            unguarded: Vec::new(),
-                            transaction_control: false,
-                            categories: Vec::new(),
-                            implicit_commit: false,
-                            session_only: false,
-                        },
-                    })));
+                    let _ = reply.send(Some(Ok(later_result(send))));
                 }
                 Ok(Ahead::Ended) => {
                     let _ = reply.send(None);
@@ -1542,12 +1575,7 @@ async fn serve_send(
             }
             Ok(After::Gone)
         }
-        Err(lost) => {
-            if matches!(lost.0, ExecuteError::SessionClosed) {
-                owed.keep_closed();
-            }
-            Err(lost)
-        }
+        Err(lost) => Err(owed.unheard(lost)),
     }
 }
 
@@ -1615,7 +1643,7 @@ async fn settle_item(
                 if let Some(why) = out.halt().await {
                     owed.keep(why.error());
                 }
-                Err(Lost(ExecuteError::SessionClosed))
+                Err(owed.unheard(Lost(ExecuteError::SessionClosed)))
             }
         };
     }
@@ -1624,7 +1652,10 @@ async fn settle_item(
             let guard = reader.guard;
             // The item's error went out; later ones in the response are not reported.
             let drain = async { reader.drain().await.map(|_| None) };
-            capped(guard, owed, drain).await.map(|_| Settled::Ended)
+            let drained = capped(guard, owed, drain).await;
+            drained
+                .map(|_| Settled::Ended)
+                .map_err(|lost| owed.unheard(lost))
         }
         Ok(false) => Ok(Settled::Goes),
         Err(lost) => {
@@ -1651,7 +1682,7 @@ async fn stopped(
             if let Some(why) = owed {
                 unread.keep(why.error());
             }
-            Err(lost)
+            Err(unread.unheard(lost))
         }
     }
 }
@@ -1913,6 +1944,7 @@ impl<'a> Out<'a> {
             (None, None) => Some(e),
         };
         if let Some(e) = undelivered {
+            let Lost(e) = owed.unheard(Lost(e));
             owed.keep(e);
         }
     }
@@ -2301,6 +2333,33 @@ mod tests {
         assert!(matches!(owed.take(), Some(ExecuteError::Database { code, .. }) if code == "8134"));
         assert!(matches!(owed.take(), Some(ExecuteError::StoppedAtDrainCap)));
         assert!(owed.take().is_none());
+    }
+
+    // A close that finds nothing owed reads as clean, so a loss nobody met is kept for it.
+    #[test]
+    fn a_client_lost_after_its_outcome_went_out_is_kept_for_the_close() {
+        let mut owed = Owed::default();
+        let lost = owed.unheard(Lost(ExecuteError::SessionClosed));
+        owed.keep(lost.0);
+        assert!(matches!(owed.take(), Some(ExecuteError::SessionClosed)));
+        assert!(owed.take().is_none());
+        let lost = owed.unheard(Lost(ExecuteError::StoppedAtDrainCap));
+        owed.keep(lost.0);
+        assert!(matches!(owed.take(), Some(ExecuteError::StoppedAtDrainCap)));
+        assert!(owed.take().is_none());
+    }
+
+    #[test]
+    fn only_a_later_result_continues_its_send_and_it_keeps_the_sends_writes() {
+        let batches = sends("SELECT 1; DELETE FROM dbo.t");
+        let first = first_result(&batches[0]);
+        assert!(!first.continues);
+        assert!(!first.prepared.classification.unguarded.is_empty());
+        let later = later_result(&batches[0]);
+        assert!(later.continues);
+        assert_eq!(later.prepared.sql, first.prepared.sql);
+        assert_eq!(later.prepared.classification.writes, Writes::Yes);
+        assert!(later.prepared.classification.unguarded.is_empty());
     }
 
     #[test]

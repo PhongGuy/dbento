@@ -848,6 +848,7 @@ fn fail(e: ExecuteError, progress: &ImportProgress, sent: u64) -> ImportError {
         | ExecuteError::Unsupported { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
+        | ExecuteError::WriteUnconfirmed
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
