@@ -630,9 +630,19 @@ struct Owed {
     /// The unread rest of a truncated or dropped result. Kept rather than dropped, since
     /// tokio-postgres would drain a dropped stream where no cap reaches it.
     leftover: Option<Box<Unread>>,
-    /// A drain error worth keeping (`Effect::keeps_error`) that no caller has reported; `close`
-    /// or `Session::settle` does.
+    /// An error that no caller has reported, written by `keep`; `close` or `Session::settle`
+    /// reports it.
     unreported: Option<ExecuteError>,
+}
+
+impl Owed {
+    /// Keeps `e` for the next settle or close unless one is kept already. Ignores what a
+    /// statement of this effect need not tell; see `Effect::keeps`.
+    fn keep(&mut self, effect: Effect, e: ExecuteError) {
+        if effect.keeps(&e) {
+            self.unreported.get_or_insert(e);
+        }
+    }
 }
 
 /// An unfinished result the session owes, and what it is.
@@ -725,9 +735,14 @@ impl Effect {
         self != Effect::MayWrite
     }
 
-    /// Its error is kept for the caller, even once the statement was dropped.
-    fn keeps_error(self) -> bool {
-        self != Effect::None
+    /// Whether `e` is kept for the caller, even once the statement was dropped. The user's own
+    /// cancel is no news in their block; a possible write's stays, since the write is undone.
+    fn keeps(self, e: &ExecuteError) -> bool {
+        match self {
+            Effect::None => false,
+            Effect::InBlock => !matches!(e, ExecuteError::Cancelled),
+            Effect::MayWrite => true,
+        }
     }
 }
 
@@ -827,19 +842,20 @@ async fn settle_owed(
         let end = Box::pin(finish(unread, cancel, abort)).await;
         // No await until the error is kept: a drop from here on finds the result gone.
         if let Some(unread) = lent.ended() {
-            if unread.kind.effect().keeps_error() {
-                // Kept before anything else can fail, so `close` still has it when the session
-                // is lost. A stopped statement has its own answer.
-                if !matches!(end, End::Stopped)
-                    && let Some(e) = unread.error
-                {
-                    owed.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .unreported
-                        .get_or_insert(e);
+            let Unread { kind, error, .. } = *unread;
+            match (kind, error) {
+                (_, None) => {}
+                (Leftover::Truncated(effect), Some(e)) if !effect.keeps(&e) => {
+                    drain_error = Some(e);
                 }
-            } else if let Leftover::Truncated(_) = unread.kind {
-                drain_error = unread.error;
+                // A stopped statement has its own answer.
+                (_, Some(_)) if matches!(end, End::Stopped) => {}
+                // Kept before anything else can fail, so `close` still has it when the session
+                // is lost.
+                (_, Some(e)) => owed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .keep(kind.effect(), e),
             }
         }
         match end {
@@ -1831,8 +1847,12 @@ impl Driver for PgDriver {
             if effect.abortable() {
                 connection.abort();
                 // An error that an earlier, dropped settle had already read is still told.
-                let read = lent.ended().filter(|_| effect.keeps_error());
-                failure = failure.or(read.and_then(|u| u.error));
+                if let Some(e) = lent.ended().and_then(|u| u.error) {
+                    owed.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .keep(effect, e);
+                }
+                failure = failure.or_else(|| take_unreported(&owed));
             } else {
                 let end = finish(unread, &cancel, &connection.abort_handle()).await;
                 let read = lent.ended().and_then(|u| u.error);
@@ -1952,8 +1972,8 @@ impl PgDriver {
         script
     }
 
-    /// Settles what earlier statements owe, leaving a write's drain error unreported for
-    /// `Session::settle` or `close`.
+    /// Settles what earlier statements owe, leaving the drain error of a write, or of a read in
+    /// the user's open block, unreported for `Session::settle` or `close`.
     async fn settle_session(&self) -> Result<(), ExecuteError> {
         let abort = self.connection.abort_handle();
         let result = settle(&self.client, &self.owed, &abort, &self.cancel).await;
@@ -2385,8 +2405,8 @@ impl PgStream {
     }
 
     /// The statement's error, after its wrapper has ended; a failed ending has already
-    /// closed the session, so the next request reports that. An error worth keeping is left
-    /// unreported for `close` or `Session::settle` by a drop during the wait.
+    /// closed the session, so the next request reports that. A drop during the wait
+    /// hands the error to `Owed::keep`.
     async fn fail(&self, e: tokio_postgres::Error) -> ExecuteError {
         let answered = e.as_db_error().is_some();
         let err = map_position(
@@ -2394,7 +2414,8 @@ impl PgStream {
             self.piece.as_ref(),
         );
         let held = HeldError {
-            owed: self.effect.keeps_error().then_some(&self.owed),
+            owed: &self.owed,
+            effect: self.effect,
             err: Some(err),
         };
         let _ = self.settle().await;
@@ -2404,9 +2425,10 @@ impl PgStream {
 }
 
 /// A statement's error held across the waits that end its wrapper. Dropped before `release`,
-/// it puts the error into the session's unreported slot when `owed` is set.
+/// it hands the error to `Owed::keep`.
 struct HeldError<'a> {
-    owed: Option<&'a SharedOwed>,
+    owed: &'a SharedOwed,
+    effect: Effect,
     err: Option<ExecuteError>,
 }
 
@@ -2418,11 +2440,11 @@ impl HeldError<'_> {
 
 impl Drop for HeldError<'_> {
     fn drop(&mut self) {
-        if let (Some(owed), Some(e)) = (self.owed, self.err.take()) {
-            owed.lock()
+        if let Some(e) = self.err.take() {
+            self.owed
+                .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .unreported
-                .get_or_insert(e);
+                .keep(self.effect, e);
         }
     }
 }

@@ -840,18 +840,24 @@ mod postgres {
                 "the write never ended"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let mut read = std::pin::pin!(stream.next_batch());
-            let polled = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(std::future::Future::poll(read.as_mut(), cx))
-            })
-            .await;
-            assert!(
-                polled.is_pending(),
-                "the batch read answered on its first poll: {:?}",
-                polled.map(|r| r.map(|b| b.map(|b| b.len())))
-            );
+            drop_a_batch_read_after_one_poll(&mut stream).await;
         }
         (fx, s)
+    }
+
+    /// Polls the next batch read exactly once and drops it while it waits. With an error already
+    /// in, that is the wait that follows reading it.
+    async fn drop_a_batch_read_after_one_poll(stream: &mut dbento_core::ResultStream<'_>) {
+        let mut read = std::pin::pin!(stream.next_batch());
+        let polled = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(read.as_mut(), cx))
+        })
+        .await;
+        assert!(
+            polled.is_pending(),
+            "the batch read answered on its first poll: {:?}",
+            polled.map(|r| r.map(|b| b.map(|b| b.len())))
+        );
     }
 
     #[tokio::test]
@@ -939,6 +945,112 @@ mod postgres {
         assert!(division_by_zero(&r), "{r:?}");
         settled(&mut s).await.unwrap();
         s.rollback().await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    /// A session with `opts` and an open transaction.
+    async fn in_a_transaction(opts: SessionOptions) -> (PgFixture, Session) {
+        let fx = pg_fixture("").await;
+        let mut s = fx.session(opts).await;
+        s.begin().await.unwrap();
+        (fx, s)
+    }
+
+    /// Sends its first row at once, since it outgrows the server's send buffer, then sleeps.
+    const SLEEPS_AFTER_A_ROW: &str = "SELECT repeat('x', 20000), \
+        CASE WHEN g > 2 THEN pg_sleep(30)::text END FROM generate_series(1, 3) g";
+
+    #[tokio::test]
+    async fn stopping_a_cut_select_in_a_transaction_leaves_nothing_to_report() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        let stop = s.cancel_handle();
+        {
+            let mut script = s.script(&format!("{SLEEPS_AFTER_A_ROW}; SELECT 1"));
+            let mut one_row = Limits::default();
+            one_row.max_rows = Some(1);
+            let first = collect(script.next().await.unwrap().unwrap(), one_row)
+                .await
+                .unwrap();
+            assert!(first.outcome.truncated);
+            // The next prepare drains the cut rows; the cancel stops that drain.
+            let (next, ()) = tokio::join!(script.next(), async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                stop.cancel();
+            });
+            let next = next.expect("a second piece").map(|_| ());
+            assert!(
+                matches!(&next, Err(ExecuteError::Database { code, .. }) if code == "25P02"),
+                "{next:?}"
+            );
+        }
+        let r = settled(&mut s).await;
+        assert!(r.is_ok(), "{r:?}");
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_a_dropped_select_in_a_transaction_leaves_nothing_to_report() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        let stop = s.cancel_handle();
+        abandon(&mut s, "SELECT pg_sleep(30)").await;
+        let (r, ()) = tokio::join!(settled(&mut s), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stop.cancel();
+        });
+        assert!(r.is_ok(), "{r:?}");
+        let again = settled(&mut s).await;
+        assert!(again.is_ok(), "{again:?}");
+        assert_eq!(s.transaction_state(), TxnState::Failed);
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stopped_batch_read_dropped_in_a_transaction_leaves_nothing_to_report() {
+        let (fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        let pid = match first_cell(&mut s, "SELECT pg_backend_pid()::text").await {
+            crate::support::Cell::Text(t) => t,
+            other @ (crate::support::Cell::Null | crate::support::Cell::Bytes(_)) => {
+                panic!("{other:?}")
+            }
+        };
+        let stop = s.cancel_handle();
+        {
+            let mut script = s.script(SLEEPS_AFTER_A_ROW);
+            let pending = script.next().await.unwrap().unwrap();
+            let mut stream = pending.execute(Limits::default()).await.unwrap();
+            // Every row that is out is read first, so the one poll below meets the error.
+            while let Ok(batch) =
+                tokio::time::timeout(Duration::from_millis(300), stream.next_batch()).await
+            {
+                assert!(batch.unwrap().is_some(), "the read ended before the cancel");
+            }
+            stop.cancel();
+            let probe = format!("SELECT state FROM pg_stat_activity WHERE pid = {pid}");
+            assert!(
+                until(|| async {
+                    fx.db.scalar(&probe).await.as_deref() == Some("idle in transaction (aborted)")
+                })
+                .await,
+                "the cancel never landed"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop_a_batch_read_after_one_poll(&mut stream).await;
+        }
+        let r = settled(&mut s).await;
+        assert!(r.is_ok(), "{r:?}");
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_select_that_times_out_in_a_transaction_reports_it_once() {
+        let mut opts = SessionOptions::default();
+        opts.statement_timeout = Some(Duration::from_secs(1));
+        let (_fx, mut s) = in_a_transaction(opts).await;
+        abandon(&mut s, "SELECT pg_sleep(30)").await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Timeout)), "{r:?}");
+        settled(&mut s).await.unwrap();
+        assert_eq!(s.transaction_state(), TxnState::Failed);
         closed(s).await.unwrap();
     }
 
