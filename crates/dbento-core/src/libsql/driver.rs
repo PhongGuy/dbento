@@ -1,6 +1,7 @@
 //! The libsql session: one `Shared` holds the client, the token's scope and the server-side
 //! state, which keeps a baton only while the server has a transaction open.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -331,9 +332,9 @@ pub(crate) struct Shared {
     pub(crate) state: Mutex<State>,
     /// Mirrors `State::Ended` for `closed()`; written only by `end`.
     pub(crate) ended: watch::Sender<Option<End>>,
-    /// What a dropped call left untold, a statement's own failure or the session's end; `settle`
-    /// or `close` tells it.
-    pub(crate) unreported: Mutex<Option<ExecuteError>>,
+    /// What dropped calls and results left untold: the session's end in front, then statements' own
+    /// failures, oldest first. Each `settle` tells one, and `close` only the first.
+    pub(crate) unreported: Mutex<VecDeque<ExecuteError>>,
 }
 
 impl Shared {
@@ -428,12 +429,31 @@ impl Shared {
         }
     }
 
-    /// Keeps what a dropped call did not tell for `settle` or `close`; the first one stands.
+    fn unreported(&self) -> MutexGuard<'_, VecDeque<ExecuteError>> {
+        self.unreported.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps what a dropped call or result did not tell for `settle` or `close`. A session's end
+    /// goes in front, since no failure before it may hide a write whose fate is unknown.
     fn keep_unreported(&self, e: ExecuteError) {
-        self.unreported
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert(e);
+        let mut unreported = self.unreported();
+        if e.closes_session() {
+            unreported.push_front(e);
+        } else {
+            unreported.push_back(e);
+        }
+    }
+
+    /// Keeps `e`, the end a dropped result had yet to tell. A stop or a cut says nothing of the
+    /// session, and `settle` would pass it for one that goes on, so the session's own end goes in
+    /// its place.
+    fn keep_untold(&self, e: ExecuteError) {
+        let own = matches!(
+            e,
+            ExecuteError::Database { .. } | ExecuteError::StoppedAtDrainCap
+        );
+        let end = (!own).then(|| *self.ended.borrow()).flatten();
+        self.keep_unreported(end.map_or(e, End::error));
     }
 
     /// Ends the session for good, giving the error later calls see too.
@@ -559,8 +579,7 @@ impl Shared {
 
     /// After a terminal entry: reads the body's end, then runs the check, both within `bound`.
     /// The outcome is known by now, so neither the bound nor a cancel undoes it. `failed` is the
-    /// owner's slot for the statement's own error; a call dropped here leaves in it what it had
-    /// yet to tell, the session's end included.
+    /// owner's slot, filled as `Concluding` says.
     async fn conclude(
         self: &Arc<Self>,
         mut cursor: Cursor,
@@ -589,10 +608,9 @@ impl Shared {
         checked
     }
 
-    /// Reads `cursor` to its terminal entry within `bound`, discarding rows, then checks it in
-    /// what is left. A body that breaks first or outlasts the bound ends the session. It works in
-    /// its owner's slots: a call dropped before the terminal entry leaves the cursor in its own, to
-    /// drain again, and one dropped after it leaves `failed` as `conclude` does.
+    /// Reads `slot`'s cursor to its terminal entry within `bound`, discarding rows, then checks it in
+    /// what is left. A body that breaks first or outlasts the bound ends the session. The cursor
+    /// stays in its owner's `slot` up to the terminal entry, so a dropped call can be repeated.
     async fn drain(
         self: &Arc<Self>,
         slot: &mut Option<Cursor>,
@@ -1169,9 +1187,6 @@ pub(crate) struct LibsqlStream {
     failed: Option<ExecuteError>,
     /// `Done`'s outcome, returned as `failed` is, which goes before it.
     outcome: Option<Outcome>,
-    /// Set while a call reads the statement's end, so still set if that call was dropped: what it
-    /// left in `failed` no caller has seen coming, and is owed to `settle`.
-    settling: bool,
 }
 
 impl LibsqlStream {
@@ -1260,13 +1275,9 @@ impl LibsqlStream {
             cancels: true,
         };
         let leaves = self.fate.leaves(self.failed.is_some());
-        self.settling = true;
-        let shared = &self.shared;
-        let checked = shared
+        self.shared
             .conclude(cursor, &mut self.failed, leaves, bound)
-            .await;
-        self.settling = false;
-        checked
+            .await
     }
 
     /// `terminal` for a statement that ended in its own error, which stands whatever the check
@@ -1418,12 +1429,10 @@ impl LibsqlStream {
             Ok(self.truncated(by))
         } else {
             self.draining = Some(by);
-            self.settling = true;
             let shared = &self.shared;
             let drained = shared
                 .drain(&mut self.cursor, &mut self.failed, self.fate, shared.drain)
                 .await;
-            self.settling = false;
             self.draining = None;
             match (drained, self.failed.take()) {
                 (Drained::Ended(_), Some(e)) => Err(e),
@@ -1450,7 +1459,6 @@ impl LibsqlStream {
         }
         let (failed, outcome) = (self.failed.take(), self.outcome.take());
         let drained = self.draining.take().map(|by| self.truncated(by));
-        self.settling = false;
         match failed {
             Some(e) => Some(Err(e)),
             None => outcome.or(drained).map(|o| Ok(StreamItem::Done(o))),
@@ -1498,21 +1506,16 @@ impl LibsqlStream {
 impl Drop for LibsqlStream {
     fn drop(&mut self) {
         // A read under the drop exception is abandoned; any other statement dropped before its
-        // terminal entry is owed to the next call, which drains it. Past it, what a dropped call
-        // left untold goes to `settle`.
-        let Some(cursor) = self.cursor.take() else {
-            if self.settling
-                && let Some(e) = self.failed.take()
-            {
-                self.shared.keep_unreported(e);
+        // terminal entry is owed to the next call, which drains it, and past it an error not yet
+        // told is owed to `settle`.
+        match (self.cursor.take(), self.failed.take()) {
+            (Some(cursor), _) if self.abandon => {
+                drop(cursor);
+                self.shared.put_idle(None);
             }
-            return;
-        };
-        if self.abandon {
-            drop(cursor);
-            self.shared.put_idle(None);
-        } else {
-            self.shared.owe(Box::new(cursor), self.fate);
+            (Some(cursor), _) => self.shared.owe(Box::new(cursor), self.fate),
+            (None, Some(e)) if !self.abandon => self.shared.keep_untold(e),
+            (None, _) => {}
         }
     }
 }
@@ -1669,7 +1672,7 @@ impl Driver for LibsqlDriver {
                 cancel: Arc::new(LibsqlCancel::new()),
                 state: Mutex::new(State::Idle { baton: None }),
                 ended: watch::Sender::new(None),
-                unreported: Mutex::new(None),
+                unreported: Mutex::default(),
             }),
         })
     }
@@ -1856,7 +1859,6 @@ impl Driver for LibsqlDriver {
             draining: None,
             failed: None,
             outcome: None,
-            settling: false,
         };
         let columns = stream.begin().await?;
         Ok((columns, stream))
@@ -1925,7 +1927,7 @@ impl Driver for LibsqlDriver {
 
     /// Drains a cursor a dropped stream left owed, then spends any cancel issued meanwhile. Returns
     /// what ended the session, unless the owed statement itself failed: the next statement tells
-    /// that end. Else returns the first failure still untold, once, which may be an older one.
+    /// that end. Else returns the first of what is still untold, which may be an older failure.
     async fn settle(&mut self) -> Result<(), ExecuteError> {
         let settled = match self.shared.take_owed() {
             Some(took) => self.shared.settle_took(took).await,
@@ -1935,13 +1937,7 @@ impl Driver for LibsqlDriver {
         if !settled.failed {
             settled.session?;
         }
-        let unreported = self
-            .shared
-            .unreported
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        unreported.map_or(Ok(()), Err)
+        self.shared.unreported().pop_front().map_or(Ok(()), Err)
     }
 
     /// Settles first, then closes; a failed settle is returned once the session is closed.
