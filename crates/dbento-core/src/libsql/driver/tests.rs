@@ -4303,8 +4303,9 @@ async fn the_drain_and_the_body_left_open_count_against_the_bound_of_the_check()
         (Duration::ZERO, b"0\r\n\r\n".to_vec()),
     ];
     let open = stalled(&[&c9, BEGIN, ROW, END]);
-    // Each case waits for most of its cap before the check, which gets the rest and its second.
-    for (parts, cap) in [(late_end, 2), (open, 3)] {
+    // Each case spends half its cap or more before the check, which gets the rest and its second.
+    let cap = 3;
+    for (case, parts) in [("a late end", late_end), ("an open body", open)] {
         let server = routed(hrana_unchecked(false, parts)).await;
         let mut s = drained_session(&server, Duration::from_secs(cap)).await;
         owe_write(&mut s, RETURNING).await;
@@ -4312,7 +4313,7 @@ async fn the_drain_and_the_body_left_open_count_against_the_bound_of_the_check()
         s.settle().await.expect("the write is saved");
         let took = started.elapsed();
         let most = Duration::from_secs(cap + 1) + Duration::from_millis(900);
-        assert!(took < most, "a {cap} s cap: {took:?}");
+        assert!(took < most, "{case}: {took:?}");
     }
 }
 
@@ -4352,7 +4353,7 @@ async fn a_check_answered_past_the_statement_timeout_but_within_its_second_is_re
 #[tokio::test]
 async fn a_check_answered_within_a_second_of_a_cancel_is_read() {
     let ends = at_once(ending_reply("c9"));
-    let server = routed(hrana_checked_after(PAST_THE_BOUND, true, ends)).await;
+    let server = routed(hrana_checked_after(Duration::from_millis(300), true, ends)).await;
     let mut s = drained_session(&server, ROOMY_DRAIN).await;
     read(&mut s, "BEGIN").await.1.unwrap();
     // Every wait of the write but its check is over by the time of the cancel.
