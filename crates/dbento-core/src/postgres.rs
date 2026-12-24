@@ -625,6 +625,9 @@ impl Block {
 struct Owed {
     /// The open block whose close is owed; set before its open is sent.
     block: Block,
+    /// The block whose close was sent and is not answered yet, so the client may still report the
+    /// block as open.
+    closing: Block,
     /// An explain's or a lookup's request was sent and may still run: it is cancelled before
     /// the close.
     request_running: bool,
@@ -712,6 +715,11 @@ impl Owed {
         } else {
             self.cut = Cut::Read;
         }
+    }
+
+    /// Whether the block the client may report as open is an explain's or a lookup's own.
+    fn own_begin(&self) -> bool {
+        self.block == Block::Begin || self.closing == Block::Begin
     }
 
     /// Whether a cut ended the session under a possible write.
@@ -927,6 +935,16 @@ async fn settle_owed(
     if lock(owed).lost_a_write() {
         return Err(ExecuteError::SessionClosed);
     }
+    // A settle dropped after it sent a close left the answer unread. It is waited out and never
+    // sent again: a second ROLLBACK TO would fail the user's block.
+    let closing = lock(owed).closing;
+    if closing != Block::None {
+        if client.batch_execute("").await.is_err() {
+            abort.abort();
+            return Err(ExecuteError::SessionClosed);
+        }
+        lock(owed).closing = Block::None;
+    }
     // Everything stays owed through every await, so a settle dropped midway leaves it for the
     // next one; each part is cleared only once its work is done.
     let mut lent = Lent::take(owed);
@@ -970,7 +988,11 @@ async fn settle_owed(
         cancel.spend().await;
     }
     // Taken in the same poll that sends the close, since `batch_execute` sends on first poll.
-    let block = std::mem::take(&mut lock(owed).block);
+    let block = {
+        let mut o = lock(owed);
+        o.closing = std::mem::take(&mut o.block);
+        o.closing
+    };
     if let Some(close) = block.close()
         && let Err(e) = client.batch_execute(close).await
     {
@@ -984,6 +1006,7 @@ async fn settle_owed(
         }
         await_ready(client, true).await;
     }
+    lock(owed).closing = Block::None;
     drain_error.map_or(Ok(()), Err)
 }
 
@@ -1331,7 +1354,14 @@ struct OrphanGuard {
 
 impl Drop for OrphanGuard {
     fn drop(&mut self) {
-        let leftover = lock(&self.owed).leftover.take();
+        let (running, leftover) = {
+            let mut o = lock(&self.owed);
+            (o.request_running, o.leftover.take())
+        };
+        // A dropped lookup or explain may wait on a lock, and its backend would wait with it.
+        if running {
+            self.cancel.cancel();
+        }
         let Some(mut unread) = leftover else {
             return;
         };
@@ -2289,8 +2319,13 @@ impl PgDriver {
             if self.read_only {
                 lock(&self.owed).block = Block::ReadOnly;
                 self.client.batch_execute("BEGIN READ ONLY").await?;
+                // Only in the wrapper: a cancel of a bare query could fail the user's block, so
+                // a dropped one is waited out.
+                lock(&self.owed).request_running = true;
             }
-            self.client.query(sql, params).await
+            let rows = self.client.query(sql, params).await;
+            lock(&self.owed).request_running = false;
+            rows
         }
         .await
         .map_err(|e| self.catalog_error(e));
@@ -2479,7 +2514,7 @@ impl PgDriver {
 fn txn_state(client: &Client, owed: &SharedOwed, read_only: bool) -> TxnState {
     if client.is_closed() || lock(owed).lost_a_write() {
         TxnState::Unknown
-    } else if read_only || lock(owed).block == Block::Begin {
+    } else if read_only || lock(owed).own_begin() {
         TxnState::Idle
     } else {
         TxnState::from_ready_status(client.transaction_status())

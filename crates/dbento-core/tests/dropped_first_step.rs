@@ -1677,6 +1677,226 @@ mod postgres {
         })
         .await;
     }
+
+    /// The holder's lock on the test database's own constraint catalog, which `foreign_keys` reads.
+    const HOLD_CONSTRAINTS: &str =
+        "BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE";
+
+    /// Drops a lookup of `t`'s foreign keys while it waits on the holder, who keeps its lock.
+    async fn drop_a_bare_lookup(held: &mut Held) {
+        held.holder.batch_execute(HOLD_CONSTRAINTS).await.unwrap();
+        let t = dbento_core::RelationRef::new("public", "t");
+        let r = tokio::time::timeout(Duration::from_millis(500), held.s.foreign_keys(&t)).await;
+        assert!(r.is_err(), "the lookup answered: {r:?}");
+        assert!(
+            waiting_on_a_lock(&held.fx, &held.pid).await,
+            "the lookup never waited"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bare_lookup_dropped_on_a_read_only_session_does_not_hold_up_the_next_read() {
+        bounded(async {
+            let mut held = behind_a_holder(read_only(), "SELECT 1").await;
+            drop_a_bare_lookup(&mut held).await;
+            run_all(&mut held.s, "SELECT 1", "read-only").await;
+            assert!(
+                idle_and_unlocked(&held.fx, &held.pid).await,
+                "the session is not idle"
+            );
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn closing_a_read_only_session_does_not_wait_for_a_dropped_bare_lookup() {
+        bounded(async {
+            let mut held = behind_a_holder(read_only(), "SELECT 1").await;
+            drop_a_bare_lookup(&mut held).await;
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    // It has no savepoint of its own, so cancelling it would fail the user's block.
+    #[tokio::test]
+    async fn a_bare_lookup_dropped_in_the_users_transaction_is_waited_out() {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            let begin = "BEGIN; INSERT INTO t VALUES (1, 'before')";
+            run_all(&mut held.s, begin, "begin").await;
+            drop_a_bare_lookup(&mut held).await;
+            {
+                let mut script = held.s.script("INSERT INTO t VALUES (2, 'after')");
+                let next = tokio::time::timeout(Duration::from_millis(500), script.next()).await;
+                assert!(next.is_err(), "the next statement did not wait");
+            }
+            assert!(
+                waiting_on_a_lock(&held.fx, &held.pid).await,
+                "the lookup was cancelled"
+            );
+            held.holder.batch_execute("ROLLBACK").await.unwrap();
+            run_all(&mut held.s, "INSERT INTO t VALUES (2, 'after')", "inside").await;
+            tokio::time::timeout(Duration::from_secs(15), held.s.commit())
+                .await
+                .expect("commit returns")
+                .unwrap();
+            assert_eq!(values(&held.fx).await.as_deref(), Some("before,after"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    /// Polls `f` once and drops it, returning what it answered.
+    async fn polled_once<F: Future>(f: F) -> std::task::Poll<F::Output> {
+        let mut f = std::pin::pin!(f);
+        std::future::poll_fn(|cx| std::task::Poll::Ready(f.as_mut().poll(cx))).await
+    }
+
+    /// Drops a lookup once its block is open, then a settle that has sent the block's close. The
+    /// single-threaded runtime reads no answer to it before the caller's next await.
+    async fn drop_a_lookups_close(held: &mut Held) {
+        drop_a_lookup(held, LookupDrop::Opening).await;
+        let r = polled_once(held.s.settle()).await;
+        assert!(r.is_pending(), "the settle had nothing to close: {r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_transaction_begins_while_a_dropped_lookups_close_is_in_flight() {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            drop_a_lookups_close(&mut held).await;
+            let state = held.s.transaction_state();
+            assert_eq!(
+                state,
+                TxnState::Idle,
+                "the lookup's block reads as the user's"
+            );
+            held.s.begin().await.unwrap();
+            assert_eq!(held.s.transaction_state(), TxnState::Open);
+            run_all(&mut held.s, "INSERT INTO t VALUES (1, 'mine')", "inside").await;
+            held.s.commit().await.unwrap();
+            assert_eq!(values(&held.fx).await.as_deref(), Some("mine"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_lookup_or_explain_runs_while_a_dropped_lookups_close_is_in_flight() {
+        bounded(async {
+            let plan = explain_request(Engine::Postgres, "SELECT 1", ExplainMode::Plan).unwrap();
+            let t = dbento_core::RelationRef::new("public", "t");
+            for explain in [false, true] {
+                let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+                drop_a_lookups_close(&mut held).await;
+                if explain {
+                    held.s.explain(&plan).await.unwrap();
+                } else {
+                    held.s.relation_objects(&t).await.unwrap();
+                }
+                run_all(&mut held.s, "INSERT INTO t VALUES (1, 'after')", "later").await;
+                assert_eq!(held.s.transaction_state(), TxnState::Idle);
+                closed(held.s).await.unwrap();
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_lookups_close_in_flight_keeps_the_users_transaction() {
+        bounded(async {
+            let t = dbento_core::RelationRef::new("public", "t");
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            let begin = "BEGIN; INSERT INTO t VALUES (1, 'before')";
+            run_all(&mut held.s, begin, "begin").await;
+            drop_a_lookups_close(&mut held).await;
+            assert_eq!(held.s.transaction_state(), TxnState::Open);
+            held.s.relation_objects(&t).await.unwrap();
+            assert_eq!(held.s.transaction_state(), TxnState::Open);
+            run_all(&mut held.s, "INSERT INTO t VALUES (2, 'after')", "inside").await;
+            held.s.commit().await.unwrap();
+            assert_eq!(values(&held.fx).await.as_deref(), Some("before,after"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    /// Runs `sql`, whose result is far larger than the socket buffers, and cuts it under Close
+    /// after one row. The script's end must answer at once if `at_end`.
+    async fn cut_under_close(s: &mut Session, sql: &str, at_end: bool) {
+        let mut limits = Limits::default();
+        limits.max_rows = Some(1);
+        limits.on_truncate = OnTruncate::Close;
+        let mut script = s.script(sql);
+        let cut = collect(script.next().await.unwrap().unwrap(), limits).await;
+        assert!(cut.unwrap().outcome.truncated, "{sql} was not cut");
+        if at_end {
+            let end = polled_once(script.next()).await.map(|r| r.map(|r| r.err()));
+            assert!(matches!(end, std::task::Poll::Ready(None)), "{end:?}");
+        }
+    }
+
+    // One poll sends nothing and waits for nothing, so the answer cannot depend on the server.
+    #[tokio::test]
+    async fn a_cut_after_a_dropped_lookups_close_answers_without_waiting() {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            drop_a_lookups_close(&mut held).await;
+            let write = "INSERT INTO t SELECT g, repeat('x', 1000) \
+                         FROM generate_series(1, 20000) g RETURNING *";
+            cut_under_close(&mut held.s, write, false).await;
+            let r = polled_once(held.s.settle()).await;
+            assert!(
+                matches!(
+                    r,
+                    std::task::Poll::Ready(Err(ExecuteError::WriteUnconfirmed))
+                ),
+                "{r:?}"
+            );
+            closed(held.s).await.unwrap();
+
+            let mut held = behind_a_holder(read_only(), "SELECT 1").await;
+            drop_a_lookups_close(&mut held).await;
+            let read = "SELECT repeat('x', 1000) FROM generate_series(1, 20000)";
+            cut_under_close(&mut held.s, read, true).await;
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_session_after_a_dropped_lookup_stops_it() {
+        bounded(async {
+            for bare in [false, true] {
+                let opts = if bare {
+                    read_only()
+                } else {
+                    SessionOptions::default()
+                };
+                let mut held = behind_a_holder(opts, "SELECT 1").await;
+                if bare {
+                    drop_a_bare_lookup(&mut held).await;
+                } else {
+                    drop_a_lookup(&mut held, LookupDrop::Blocked).await;
+                }
+                let Held {
+                    fx, holder, s, pid, ..
+                } = held;
+                drop(s);
+                let gone = format!("SELECT count(*)::text FROM pg_stat_activity WHERE pid = {pid}");
+                let gone = until(|| async { fx.db.scalar(&gone).await.as_deref() == Some("0") });
+                let gone = tokio::time::timeout(Duration::from_secs(5), gone).await;
+                assert!(
+                    matches!(gone, Ok(true)),
+                    "bare {bare}: the backend outlived its session"
+                );
+                drop(holder);
+            }
+        })
+        .await;
+    }
 }
 
 mod mysql {

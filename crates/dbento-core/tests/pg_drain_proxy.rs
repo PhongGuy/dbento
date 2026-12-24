@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dbento_core::{ExecuteError, Limits, Script, Session, SessionOptions};
+use dbento_core::{ExecuteError, Limits, RelationRef, Script, Session, SessionOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -28,8 +28,8 @@ enum Flow {
     UpToError {
         end: bool,
     },
-    /// Passes whole messages up to the next error and `ready` ReadyForQuery messages past it,
-    /// then acts as `Hold`.
+    /// Passes whole messages up to the next error, already `seen` if there is none to wait for,
+    /// and `ready` ReadyForQuery messages past it, then acts as `Hold`.
     PastError {
         seen: bool,
         ready: usize,
@@ -569,6 +569,35 @@ async fn a_dropped_prepare_that_fails_outside_a_transaction_stays_quiet() {
             assert!(next.is_ok(), "{label}: {:?}", next.err());
             closed(s).await.unwrap();
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_lookup_dropped_while_its_own_close_is_in_flight_lets_the_next_one_run() {
+    bounded(async {
+        let (fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        let t = RelationRef::new("public", "t");
+        // The first lookup's open, prepare and query answer; the answer to its close is held.
+        proxy.flow.send_replace(Flow::PastError {
+            seen: true,
+            ready: 3,
+        });
+        let lookup = tokio::time::timeout(Duration::from_millis(500), s.relation_objects(&t)).await;
+        assert!(lookup.is_err(), "the lookup answered through the hold");
+        let closed_block = "SELECT count(*)::text FROM pg_stat_activity \
+             WHERE datname = current_database() AND state = 'idle' AND query = 'ROLLBACK'";
+        assert!(
+            until(|| async { fx.db.scalar(closed_block).await.as_deref() == Some("1") }).await,
+            "the lookup was not dropped at its close"
+        );
+        proxy.flow.send_replace(Flow::Open);
+        s.relation_objects(&t).await.unwrap();
+        let next = run(&mut s, "INSERT INTO t VALUES (1)", Limits::default())
+            .await
+            .remove(0);
+        assert!(next.is_ok(), "{:?}", next.err());
+        closed(s).await.unwrap();
     })
     .await;
 }
