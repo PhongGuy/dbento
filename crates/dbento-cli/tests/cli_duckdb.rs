@@ -151,3 +151,47 @@ fn a_missing_duckdb_file_is_exit_3_and_stays_missing() {
     assert_eq!((code, doc), (Some(3), Value::Null));
     assert!(!ws.path().join("data/app.duckdb").exists());
 }
+
+/// Runs `sql` on `duck` in the text format: exit code and stderr.
+fn query_text(ws: &TempDir, sql: &str, extra: &[&str]) -> (Option<i32>, String) {
+    let out = dbento()
+        .current_dir(ws.path())
+        .args(["query", "duck", sql])
+        .args(extra)
+        .timeout(Duration::from_secs(60))
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn a_delete_of_all_rows_is_refused_without_yes_however_it_is_written() {
+    for sql in [
+        "DELETE FROM t",
+        "DELETE\u{a0}FROM t",
+        "\u{feff}DELETE FROM t",
+        "DELETE FROM t RETURNING 1a",
+        "WITH x AS (SELECT 1a) DELETE FROM t",
+        "EXPLAIN\u{a0}ANALYZE DELETE FROM t",
+    ] {
+        let ws = duck_ws("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1), (2), (3)");
+        let left = || {
+            let (code, doc) = query_json(&ws, "SELECT count(*) FROM t", &[]);
+            assert_eq!(code, Some(0), "{sql:?}: {doc}");
+            doc["statements"][0]["rows"][0][0].clone()
+        };
+        let (code, stderr) = query_text(&ws, sql, &[]);
+        assert_eq!(code, Some(2), "{sql:?}: {stderr}");
+        assert!(
+            stderr.contains("refused: statement 1: DELETE without WHERE; pass --yes to run it"),
+            "{sql:?}: {stderr}"
+        );
+        assert_eq!(left(), "3", "{sql:?}");
+        let (code, stderr) = query_text(&ws, sql, &["--yes"]);
+        assert_eq!(code, Some(0), "{sql:?}: {stderr}");
+        assert_eq!(left(), "0", "{sql:?}");
+    }
+}

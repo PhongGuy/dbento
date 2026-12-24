@@ -1,4 +1,6 @@
 use crate::support::{LONG, MANY, fixture, my_spec, spec};
+#[cfg(feature = "duckdb")]
+use crate::support::{duck_spec, until_event};
 use async_channel::Receiver;
 use dbento_app::runner::{
     AppLimits, Command, Event, RunnerSpec, RunnerTuning, StatementEnd, guarded, spawn_on,
@@ -578,6 +580,45 @@ async fn read_only_refuses_without_asking() {
             | Event::CountProgress { .. }
             | Event::CountDone { .. } => {}
         }
+    }
+}
+
+/// Texts Postgres reads otherwise or not at all, on which DuckDB still deletes every row.
+#[cfg(feature = "duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duckdb_delete_only_duckdb_can_read_waits_and_skip_runs_nothing() {
+    for sql in [
+        "\u{feff}DELETE FROM t",
+        "DELETE FROM t RETURNING 1a",
+        "EXPLAIN\u{a0}ANALYZE DELETE FROM t",
+    ] {
+        let (_dir, spec) = duck_spec("CREATE TABLE t(a INT); INSERT INTO t VALUES (1), (2), (3);");
+        let r = spawn_on(&here(), spec);
+        let ev = r.events();
+        r.send(run(1, sql));
+        next(&ev).await; // Connected
+        let asked = next(&ev).await;
+        assert!(
+            matches!(&asked, Event::NeedsConfirm { run_id: 1, stmt: 0, kinds, .. }
+                if kinds == &[Unguarded::DeleteWithoutWhere]),
+            "{sql:?}: {asked:?}"
+        );
+        r.send(Command::Skip { run_id: 1, stmt: 0 });
+        let skipped = next(&ev).await;
+        assert!(
+            matches!(
+                skipped,
+                Event::StatementDone {
+                    end: StatementEnd::Skipped,
+                    ..
+                }
+            ),
+            "{sql:?}: {skipped:?}"
+        );
+        assert!(matches!(next(&ev).await, Event::RunDone { run_id: 1 }));
+        r.send(run(2, "SELECT a FROM t"));
+        let (_, rows) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 2 })).await;
+        assert_eq!(rows, 3, "{sql:?}");
     }
 }
 
