@@ -743,7 +743,11 @@ pub(super) fn stopped_or(
 /// DuckDB's `<Class> Error: <message>` as code and message; on a read-only session its
 /// read-only and lock refusals are `ReadOnlyViolation`.
 pub(crate) fn map_error(e: &::duckdb::Error, read_only: bool) -> ExecuteError {
-    let text = e.to_string();
+    map_message(e.to_string(), read_only)
+}
+
+/// `map_error` for an error's text.
+pub(super) fn map_message(text: String, read_only: bool) -> ExecuteError {
     let refused = [
         "attached in read-only mode",
         "transaction is launched in read-only mode",

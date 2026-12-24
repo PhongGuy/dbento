@@ -27,6 +27,8 @@ pub(crate) use cancel::DuckCancel;
 use cancel::WorkerGuard;
 pub(crate) use lex::{Lead, rerun};
 use registry::Mode;
+#[cfg(test)]
+pub(crate) use replay::CHANGES;
 use worker::{Ctl, Event, Job, Reply, Request, Shared};
 
 use crate::first_step::{FirstStep, Unreported, take_unreported};

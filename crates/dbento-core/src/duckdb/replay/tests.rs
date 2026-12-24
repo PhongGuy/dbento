@@ -159,7 +159,13 @@ fn refusal(ran: Result<(), ExecuteError>) -> Option<String> {
 #[test]
 fn a_plan_is_judged_by_the_names_on_its_own_lines() {
     let plan = |name: &str| format!("[\n  {{\n    \"name\": \"{name}\",\n  }}\n]\n");
-    for name in ["ENABLE_LOGGING", "enable_logging", "ENABLE_LOGGING "] {
+    for name in [
+        "ENABLE_LOGGING",
+        "enable_logging",
+        "ENABLE_LOGGING ",
+        "ENABLE_LOGGING a.b",
+        "ENABLE_LOGGING\\nx",
+    ] {
         let why = refusal(judge(&plan(name))).unwrap_or_else(|| panic!("{name:?} passed"));
         assert!(why.contains("enable_logging()"), "{why}");
     }

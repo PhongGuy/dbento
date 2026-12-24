@@ -1,13 +1,11 @@
 //! What running a statement again may not do on a writable session: call a table function whose
 //! effect a rolled-back transaction leaves behind.
 
-use std::borrow::Cow;
-
 use ::duckdb::{Connection, Statement};
 
 use super::cancel::DuckCancel;
 use super::lex::{Planned, pivots, planned};
-use super::worker::stopped_or;
+use super::worker::{map_message, stopped_or};
 use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
 use crate::session::ExecuteError;
 
@@ -16,7 +14,7 @@ mod tests;
 
 /// The table functions of the pinned DuckDB and its own extensions that change something a
 /// rollback leaves. A test sorts every function DuckDB lists into this half or a reading one.
-const CHANGES: &[&str] = &[
+pub(crate) const CHANGES: &[&str] = &[
     "enable_logging",
     "disable_logging",
     "truncate_duckdb_logs",
@@ -67,7 +65,12 @@ fn judge(plan: &str) -> Result<(), ExecuteError> {
             continue;
         };
         named = true;
-        let name = name.trim_matches([' ', ',', '"']);
+        // A scan can print more after its function's name.
+        let name = name.trim_start_matches([' ', '"']);
+        let name = name
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or_default();
         if name.eq_ignore_ascii_case("SECURE_VIEW") {
             return Err(refused(
                 "DuckDB hides what a secure view runs, so the statement is not run again; \
@@ -92,18 +95,29 @@ pub(super) fn check(
     if let Some(name) = changing_call(text) {
         return Err(changes(name));
     }
-    let explained: Cow<'_, str> = match planned(text) {
-        Planned::Text(text) => text,
+    let start = match planned(text) {
+        Planned::From(start) => start,
         Planned::Nothing => return Ok(()),
         Planned::Unclear => return Err(unseen()),
     };
-    let mut explain = match conn.prepare(&format!("EXPLAIN (FORMAT json) {explained}")) {
+    let (head, statement) = text.split_at(start);
+    let failed = |e: &::duckdb::Error| {
+        cancel.stopped().map_or_else(
+            || map_message(as_written(&e.to_string(), head), true),
+            ExecuteError::from,
+        )
+    };
+    // On a line of its own and with blanks for the `head`, so that an error's line is cut and
+    // pointed into as in the user's text.
+    let blank = head.replace(|c| !matches!(c, '\n' | '\r'), " ");
+    let explain = format!("EXPLAIN (FORMAT json)\n{blank}{statement}");
+    let mut explain = match conn.prepare(&explain) {
         Ok(st) => st,
-        Err(e) => return Err(own_error(conn, cancel, text, &e)),
+        Err(e) => return Err(own_error(conn, cancel, text).unwrap_or_else(|| failed(&e))),
     };
     // One that was planned and still fails to start, as a write or a missing parameter does,
     // fails for the statement's own reason.
-    let plan = plan(&mut explain).map_err(|e| stopped_or(cancel, &e, true))?;
+    let plan = plan(&mut explain).map_err(|e| failed(&e))?;
     if let Some(stop) = cancel.stopped() {
         return Err(stop.into());
     }
@@ -121,27 +135,45 @@ fn plan(explain: &mut Statement<'_>) -> ::duckdb::Result<String> {
     Ok(plan)
 }
 
-/// The error of `text` itself, whose EXPLAIN could not be prepared for `explain`: `text` is
-/// prepared to read it and never executed. One that prepares well is refused.
-fn own_error(
-    conn: &Connection,
-    cancel: &DuckCancel,
-    text: &str,
-    explain: &::duckdb::Error,
-) -> ExecuteError {
+/// The error of `text` itself, whose EXPLAIN could not be prepared: `text` is prepared to read
+/// it and never executed, and is refused when it prepares well. `None` leaves the EXPLAIN's own.
+fn own_error(conn: &Connection, cancel: &DuckCancel, text: &str) -> Option<ExecuteError> {
     // Preparing a PIVOT would run its source again, and a stop needs no other error.
     if pivots(text) || cancel.stopped().is_some() {
-        return stopped_or(cancel, explain, true);
+        return None;
     }
     // The failed EXPLAIN left the transaction aborted.
     let _ = conn.execute_batch("ROLLBACK");
-    if conn.execute_batch("BEGIN TRANSACTION READ ONLY").is_err() {
-        return stopped_or(cancel, explain, true);
-    }
-    match conn.prepare(text) {
+    conn.execute_batch("BEGIN TRANSACTION READ ONLY").ok()?;
+    Some(match conn.prepare(text) {
         Err(e) => stopped_or(cancel, &e, true),
         Ok(_) => cancel.stopped().map_or_else(unseen, ExecuteError::from),
-    }
+    })
+}
+
+/// The `error` of a text explained on the line below its EXPLAIN, as the user's text gives it:
+/// `LINE 3: ...` is their line 2, and starts with the last line of `head` where that stood.
+fn as_written(error: &str, head: &str) -> String {
+    let written = || {
+        let (message, shown) = error.rsplit_once("\n\nLINE ")?;
+        let (number, shown) = shown.split_once(": ")?;
+        let line = number.parse::<usize>().ok()?.checked_sub(1)?;
+        let own = line.to_string();
+        // The caret stands under the text, which a shorter number moves to the left.
+        let shown = if own.len() < number.len() {
+            shown.replacen("\n ", "\n", 1)
+        } else {
+            shown.to_owned()
+        };
+        let head = head.replace("\r\n", "\n").replace('\r', "\n");
+        let last = head.rsplit('\n').next()?;
+        let shown = match shown.strip_prefix(&" ".repeat(last.chars().count())) {
+            Some(rest) if line == head.split('\n').count() => format!("{last}{rest}"),
+            Some(_) | None => shown,
+        };
+        (line > 0).then(|| format!("{message}\n\nLINE {own}: {shown}"))
+    };
+    written().unwrap_or_else(|| error.to_owned())
 }
 
 fn changes(name: &str) -> ExecuteError {

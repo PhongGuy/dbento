@@ -2,8 +2,6 @@
 //!
 //! The tokens come from `duck_lex`; this half judges what running them again would do.
 
-use std::borrow::Cow;
-
 use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
 
 /// What a statement does when it is run again, told from its first word.
@@ -138,9 +136,9 @@ pub(crate) fn pivots(sql: &str) -> bool {
 
 /// What to explain to see what running a statement would do.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Planned<'a> {
-    /// This statement: the text itself, or the one an EXPLAIN ANALYZE runs.
-    Text(Cow<'a, str>),
+pub(crate) enum Planned {
+    /// The text from this byte on: all of it, or the statement an EXPLAIN ANALYZE runs.
+    From(usize),
     /// Nothing: a plain EXPLAIN does not run its statement.
     Nothing,
     /// The analyzed statement would read otherwise when it stands alone.
@@ -148,22 +146,22 @@ pub(crate) enum Planned<'a> {
 }
 
 /// What to explain to see what running the one statement of `sql` would do.
-pub(crate) fn planned(sql: &str) -> Planned<'_> {
+pub(crate) fn planned(sql: &str) -> Planned {
     let text = strip_unicode_spaces(sql);
     let mut tokens = Tokens::new(&text);
     let first = tokens.find(|t| *t != Token::Symbol(b';'));
     if !first.is_some_and(|t| t.is_word(&["EXPLAIN"])) {
-        return Planned::Text(Cow::Borrowed(sql));
+        return Planned::From(0);
     }
     if !analyzes(&mut tokens) {
         return Planned::Nothing;
     }
     // DuckDB strips by the quotes before a space, which the part alone no longer has.
-    match std::str::from_utf8(tokens.rest()) {
-        Ok(alone) if *strip_unicode_spaces(alone) == *alone.as_bytes() => {
-            Planned::Text(Cow::Owned(alone.to_owned()))
-        }
-        Ok(_) | Err(_) => Planned::Unclear,
+    let rest = tokens.rest();
+    let start = text.len() - rest.len();
+    match sql.get(start..) {
+        Some(alone) if *strip_unicode_spaces(alone) == *rest => Planned::From(start),
+        Some(_) | None => Planned::Unclear,
     }
 }
 
@@ -377,27 +375,30 @@ mod tests {
 
     #[test]
     fn an_analyzed_statement_is_planned_from_where_it_starts() {
-        let text = |s: &'static str| Planned::Text(s.into());
         let table = [
-            ("FROM v", text("FROM v")),
-            ("\u{feff}FROM v", text("\u{feff}FROM v")),
-            ("EXPLAIN FROM v", Planned::Nothing),
-            ("EXPLAIN (FORMAT json) FROM v", Planned::Nothing),
-            ("EXPLAIN (FROM v)", Planned::Nothing),
-            ("EXPLAIN ANALYZE FROM v", text(" FROM v")),
-            ("EXPLAIN ANALYZE(FROM v)", text("(FROM v)")),
-            (
-                "/* a */ explain (FORMAT json, ANALYZE) FROM v",
-                text(" FROM v"),
-            ),
-            ("EXPLAIN ANALYZE (FORMAT json) (FROM v)", text(" (FROM v)")),
-            ("EXPLAIN ANALYZE\u{a0}FROM\u{a0}v", text("  FROM  v")),
-            ("EXPLAIN ANALYZE SELECT '\u{a0}'", text(" SELECT '\u{a0}'")),
-            ("EXPLAIN /* ' */ ANALYZE FROM\u{a0}vv", Planned::Unclear),
+            ("FROM v", "FROM v"),
+            ("\u{feff}FROM v", "\u{feff}FROM v"),
+            ("EXPLAIN ANALYZE FROM v", " FROM v"),
+            ("EXPLAIN ANALYZE(FROM v)", "(FROM v)"),
+            ("/* a */ explain (FORMAT json, ANALYZE) FROM v", " FROM v"),
+            ("EXPLAIN ANALYZE (FORMAT json) (FROM v)", " (FROM v)"),
+            ("EXPLAIN ANALYZE\u{a0}FROM\u{a0}v", "\u{a0}FROM\u{a0}v"),
+            ("EXPLAIN ANALYZE SELECT '\u{a0}'", " SELECT '\u{a0}'"),
         ];
         for (sql, want) in table {
-            assert_eq!(planned(sql), want, "{sql:?}");
+            let start = sql.len() - want.len();
+            assert_eq!(planned(sql), Planned::From(start), "{sql:?}");
+            assert!(sql.ends_with(want), "{sql:?}");
         }
+        for sql in [
+            "EXPLAIN FROM v",
+            "EXPLAIN (FORMAT json) FROM v",
+            "EXPLAIN (FROM v)",
+        ] {
+            assert_eq!(planned(sql), Planned::Nothing, "{sql:?}");
+        }
+        let hidden = "EXPLAIN /* ' */ ANALYZE FROM\u{a0}vv";
+        assert_eq!(planned(hidden), Planned::Unclear);
     }
 
     #[test]

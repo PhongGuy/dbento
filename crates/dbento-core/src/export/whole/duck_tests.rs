@@ -5,6 +5,7 @@ use super::{
     CountError, CountJob, ExportCancel, ExportJob, ExportProgress, count_statement,
     export_statement,
 };
+use crate::duckdb::CHANGES;
 use crate::export::{ExportError, ExportFormat, ExportOptions, ExportRefusal, ExportSummary};
 use crate::session::TestBounds;
 use crate::{CellRef, ExecuteError, Limits, Session, SessionOptions, Workspace, connect};
@@ -298,12 +299,8 @@ async fn a_re_run_never_calls_a_function_that_changes_the_session() {
 
 #[tokio::test]
 async fn every_listed_function_is_refused_by_name_and_by_plan() {
-    let named = [
-        "enable_logging",
-        "disable_logging",
-        "truncate_duckdb_logs",
-        "enable_profiling",
-        "disable_profiling",
+    // These need an extension, a resource or a grammar before they can be planned.
+    let unplanned = [
         "add_grammar_extension",
         "remove_grammar_extension",
         "register_external_resource_type",
@@ -311,28 +308,13 @@ async fn every_listed_function_is_refused_by_name_and_by_plan() {
         "destroy_external_resource",
         "register_external_resource",
         "deregister_external_resource",
-        "checkpoint",
-        "force_checkpoint",
         "json_execute_serialized_sql",
     ];
-    // The others need an extension, a resource or a grammar before they can be planned.
-    let planned = [
-        "enable_logging",
-        "disable_logging",
-        "truncate_duckdb_logs",
-        "enable_profiling",
-        "disable_profiling",
-        "checkpoint",
-        "force_checkpoint",
-    ];
-    let texts: Vec<(String, String)> = named
+    let planned = CHANGES.iter().filter(|f| !unplanned.contains(f));
+    let texts: Vec<(String, String)> = CHANGES
         .iter()
         .map(|f| (format!("FROM {f}()"), format!("{f}()")))
-        .chain(
-            planned
-                .iter()
-                .map(|f| (format!("FROM query('FROM {f}()')"), format!("{f}()"))),
-        )
+        .chain(planned.map(|f| (format!("FROM query('FROM {f}()')"), format!("{f}()"))))
         .collect();
     let texts: Vec<_> = texts
         .iter()
@@ -455,7 +437,28 @@ async fn a_read_only_session_exports_a_secure_view_and_keeps_its_settings() {
 async fn a_failing_statement_reports_its_own_error() {
     let (dir, ws) = duck(TABLE);
     let mut s = session(&ws, SessionOptions::default()).await;
+    // The line DuckDB shows is numbered, cut and pointed into by where the error stands.
+    let long = format!(
+        "PIVOT (SELECT a{}) ON a",
+        ", a AS b".repeat(40) + ", nope FROM t"
+    );
+    let line = |n: usize| "\n".repeat(n - 1) + "(PIVOT nope ON a)";
+    let (ninth, tenth) = (format!("FROM{}", line(9)), format!("FROM{}", line(10)));
+    let analyzed_ninth = format!("EXPLAIN ANALYZE FROM{}", line(9));
     let texts = [
+        "PIVOT nope ON a",
+        "PIVOT t ON nope USING count(*)",
+        "PIVOT (SELECT a, a AS b, a AS c, a AS d, nope FROM t) ON a",
+        "FROM t\n  PIVOT (count(*) FOR nope IN (1))",
+        "PIVOT t ON",
+        "EXPLAIN ANALYZE PIVOT nope ON a",
+        "EXPLAIN /* \u{e9} */ (ANALYZE,\r\nFORMAT json) PIVOT nope ON a",
+        "EXPLAIN ANALYZE\nPIVOT nope ON a",
+        "EXPLAIN PIVOT nope ON a",
+        &long,
+        &ninth,
+        &tenth,
+        &analyzed_ninth,
         "SELECT nope FROM t",
         "SELECT a FROM nope",
         "SELECT a FROM t WHERE",
@@ -464,6 +467,7 @@ async fn a_failing_statement_reports_its_own_error() {
         "SELECT CAST(a::VARCHAR || 'x' AS INTEGER) FROM t",
         "EXPLAIN ANALYZE SELECT nope FROM t",
     ];
+    let mut wrong = Vec::new();
     for sql in texts {
         let own = rows(&mut s, sql).await.unwrap_err().to_string();
         let exported = export(&mut s, &dir, sql).await.unwrap_err();
@@ -472,9 +476,13 @@ async fn a_failing_statement_reports_its_own_error() {
         else {
             panic!("{sql}: not the statement's error")
         };
-        assert_eq!(exported.to_string(), own, "{sql}");
-        assert_eq!(counted.to_string(), own, "{sql}");
+        for told in [exported, counted].map(|e| e.to_string()) {
+            if told != own {
+                wrong.push(format!("{sql:?}:\n{told}\nnot\n{own}"));
+            }
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     exec(&mut s, "CREATE SEQUENCE s").await;
     let r = export(&mut s, &dir, "SELECT nextval('s')").await;
     assert!(
