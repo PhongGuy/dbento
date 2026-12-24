@@ -16,7 +16,7 @@ use crate::session::{ExecuteError, Limits, OnTruncate};
 
 /// Runs `sql` through `execute` with a cancel that reached it after `begin` and whose every
 /// fire was cleared by DuckDB, as when prepare and execution start swallow them all.
-fn execute_after_a_swallowed_cancel(sql: &str) -> Option<Result<usize, ExecuteError>> {
+fn execute_after_a_swallowed_cancel(sql: &str, wrap: bool) -> Option<Result<usize, ExecuteError>> {
     let conn = Connection::open_in_memory().unwrap();
     let shared = Shared::new(false, true, true);
     let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
@@ -39,7 +39,7 @@ fn execute_after_a_swallowed_cancel(sql: &str) -> Option<Result<usize, ExecuteEr
     let ran = execute(
         &conn,
         &shared,
-        shared.read_only,
+        Hold::of(&shared, wrap),
         &cancel,
         job,
         &mut answer,
@@ -58,7 +58,7 @@ fn execute_after_a_swallowed_cancel(sql: &str) -> Option<Result<usize, ExecuteEr
 
 #[test]
 fn a_cancel_before_the_columns_fails_a_select_at_execute() {
-    let answer = execute_after_a_swallowed_cancel("SELECT 1");
+    let answer = execute_after_a_swallowed_cancel("SELECT 1", false);
     assert!(
         matches!(answer, Some(Err(ExecuteError::Cancelled))),
         "{answer:?}"
@@ -67,8 +67,17 @@ fn a_cancel_before_the_columns_fails_a_select_at_execute() {
 
 #[test]
 fn a_cancel_before_the_columns_keeps_an_applied_write_reported() {
-    let answer = execute_after_a_swallowed_cancel("CREATE TABLE t AS SELECT 1 AS a");
+    let answer = execute_after_a_swallowed_cancel("CREATE TABLE t AS SELECT 1 AS a", false);
     assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+}
+
+#[test]
+fn a_cancel_during_a_re_runs_check_stops_the_statement_before_it_runs() {
+    let answer = execute_after_a_swallowed_cancel("CREATE TABLE t AS SELECT 1 AS a", true);
+    assert!(
+        matches!(answer, Some(Err(ExecuteError::Cancelled))),
+        "{answer:?}"
+    );
 }
 
 #[test]
@@ -483,4 +492,40 @@ fn a_dropped_write_refused_for_display_lands_and_is_not_kept() {
     // DuckDB applies a RETURNING write at execute, before the renderer refuses the column.
     assert_eq!(count(&conn, "t"), 1);
     assert!(owed.is_none(), "{owed:?}");
+}
+
+#[test]
+fn a_text_of_several_statements_is_refused_before_duckdb_prepares_it() {
+    let conn = Connection::open_in_memory().unwrap();
+    let shared = Shared::new(false, true, true);
+    let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+    let (tx, _rx) = oneshot::channel();
+    let (events, _keep) = mpsc::channel(16);
+    let job = StatementJob {
+        text: "CREATE TABLE t(a INTEGER); SELECT 1a",
+        generation: cancel.next_generation(),
+        timeout: None,
+        limits: Limits::default(),
+        resume: None,
+    };
+    let mut answer = FirstAnswer {
+        reply: Some(tx),
+        applied: false,
+    };
+    let ran = execute(
+        &conn,
+        &shared,
+        Hold::of(&shared, false),
+        &cancel,
+        job,
+        &mut answer,
+        &events,
+    );
+    cancel.shut();
+    assert!(matches!(ran, Err(ExecuteError::Unsupported { .. })));
+    assert!(!answer.applied && answer.reply.is_some());
+    let tables: i64 = conn
+        .query_row("SELECT count(*) FROM duckdb_tables()", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tables, 0, "the first statement ran");
 }

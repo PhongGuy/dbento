@@ -1453,3 +1453,20 @@ fn a_null_key_part_still_refuses_the_wrapped_continuation() {
         assert_eq!(keyset_fits(&t, &b), Err(BrowseError::Keyset), "{key:?}");
     }
 }
+
+#[test]
+fn a_duckdb_filter_is_refused_only_when_duckdb_reads_it_as_open_or_as_several() {
+    use super::check_filter;
+    for open in ["a = 'x", "a = \"x", "a = `x", "a = $$x", "a = 1 /* x"] {
+        let r = check_filter(Engine::Duckdb, open);
+        assert_eq!(r, Err(BrowseError::Unterminated), "{open}");
+    }
+    let several = "true); DROP TABLE t; SELECT (1a";
+    assert_eq!(
+        check_filter(Engine::Duckdb, several),
+        Err(BrowseError::MultipleStatements)
+    );
+    for one in ["`a;b` = 1", "a = 'x;' -- c", "a = 1 /* /* ; */ */"] {
+        assert_eq!(check_filter(Engine::Duckdb, one), Ok(()), "{one}");
+    }
+}
