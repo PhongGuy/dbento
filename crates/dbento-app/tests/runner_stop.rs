@@ -1034,6 +1034,32 @@ async fn a_capped_write_cancelled_in_its_drain_is_recorded_as_cancelled() {
     assert_eq!(saved.as_deref(), Some("0"));
 }
 
+/// EXECUTE hides what it runs, so its cancelled drain may not claim that nothing was saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capped_execute_cancelled_in_its_drain_may_have_been_saved() {
+    let (db, _dir, spec) = pg_spec("").await;
+    db.admin()
+        .await
+        .batch_execute(&lingering_commit("t(v text)"))
+        .await
+        .unwrap();
+    let (seen, _r) = stop_behind_the_cap(
+        spec,
+        "PREPARE p AS INSERT INTO t SELECT repeat('x', 10000) FROM generate_series(1, 5) \
+         RETURNING v",
+        "EXECUTE p; SELECT 1",
+        Duration::from_millis(100),
+    )
+    .await;
+    let unsure = dbento_core::ExecuteError::cancelled_write(Engine::Postgres, "EXECUTE p");
+    assert_eq!(
+        settle_failures(&seen),
+        [(Some(0), unsure.unwrap().as_str())],
+        "{seen:?}"
+    );
+    assert!(!executed(&seen, 1), "{seen:?}");
+}
+
 // A cancel that comes after the capped write already ended must not make the settle call it
 // cancelled: it was saved.
 #[tokio::test(flavor = "multi_thread")]

@@ -120,6 +120,61 @@ pub const COLUMNS_RELOADED: &str =
 pub const COLUMNS_BLOCKED: &str = "The table's columns changed since it loaded. Saving is off \
     so no staged edit lands on the wrong column; run the table again to load it fresh.";
 
+/// What to say of a write that was cut before the database answered for it.
+pub const CUT_WRITE: &str = "the write may or may not have been saved: it was cut short, so \
+    check before running it again";
+
+/// What a statement's end leaves to say beyond the end itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Aftermath {
+    /// Nothing: its end says it all.
+    #[default]
+    Plain,
+    /// A stopped write that surely saved nothing.
+    NotSaved,
+    /// A stopped write that may have been saved, in the words to show.
+    Unsure(String),
+    /// It ended well, then settling it failed with this message.
+    Failed(String),
+}
+
+impl Aftermath {
+    /// What the runner's own end `raw` of `sql`, one statement's text, leaves unsaid on `engine`.
+    /// `writes` is None for a statement that never executed.
+    pub fn of(
+        raw: &StatementEnd,
+        engine: Option<Engine>,
+        writes: Option<Writes>,
+        sql: &str,
+    ) -> Aftermath {
+        if matches!(writes, None | Some(Writes::No)) {
+            return Aftermath::Plain;
+        }
+        match raw {
+            // The engine answered the cancel, so it knows best what such a write leaves.
+            StatementEnd::Failed(ExecuteError::Cancelled) => match engine {
+                Some(engine) => ExecuteError::cancelled_write(engine, sql)
+                    .map_or(Aftermath::NotSaved, Aftermath::Unsure),
+                None => Aftermath::Unsure(CUT_WRITE.to_owned()),
+            },
+            StatementEnd::Stopped {
+                reason:
+                    StopReason::User | StopReason::NewRun | StopReason::Closed | StopReason::Lost,
+                ..
+            } => Aftermath::Unsure(CUT_WRITE.to_owned()),
+            StatementEnd::Stopped {
+                reason: StopReason::MemoryBudget,
+                ..
+            }
+            | StatementEnd::Complete(_)
+            | StatementEnd::Truncated(_)
+            | StatementEnd::Skipped
+            | StatementEnd::Failed(_)
+            | StatementEnd::Planned => Aftermath::Plain,
+        }
+    }
+}
+
 /// One statement of the current run.
 pub struct StatementResult {
     /// The statement's index in the script.
@@ -598,8 +653,8 @@ pub struct TabModel {
     banner: Option<String>,
     /// The statement a Fetch or continuation is loading more of, and when it began.
     ticking: Option<(usize, Instant)>,
-    /// The statement the runner last began executing, and when.
-    executing: Option<(usize, Instant)>,
+    /// The statement the runner last began executing, when, and whether it may write.
+    executing: Option<(usize, Instant, Writes)>,
     /// The result row of each change of the batch in flight, in batch order.
     save_rows: Vec<GridRow>,
     /// The run id when the prompt was answered; a newer run skips the commit's re-run.
@@ -1659,7 +1714,7 @@ impl TabModel {
             Event::Paused { run_id, stmt } if run_id == self.run_id => {
                 self.paused = Some(stmt);
                 self.waited = Some(stmt);
-                if let Some((_, at)) = self.executing.filter(|&(s, _)| s == stmt) {
+                if let Some((_, at, _)) = self.executing.filter(|&(s, ..)| s == stmt) {
                     self.first_rows.get_or_insert((stmt, at.elapsed()));
                 }
                 if self.append.as_ref().is_some_and(|a| !a.drifted) {
@@ -1719,11 +1774,14 @@ impl TabModel {
                 }
             }
             // A continuation keeps result 0's text and store; its SQL is only how it resumes.
-            Event::Executing { run_id, stmt, sql }
-                if run_id == self.run_id && self.append.is_none() =>
-            {
+            Event::Executing {
+                run_id,
+                stmt,
+                sql,
+                writes,
+            } if run_id == self.run_id && self.append.is_none() => {
                 self.mark_started(stmt);
-                self.executing = Some((stmt, Instant::now()));
+                self.executing = Some((stmt, Instant::now(), writes));
                 // A plan result names the user's statement, not the EXPLAIN text sent.
                 let entry = self.entry(stmt);
                 if entry.plan.is_none() {
@@ -1878,6 +1936,16 @@ impl TabModel {
                     cap.fetching = false;
                 }
                 self.stopping = false;
+                // Recorded by the runner's own end: `as_user_stop` hides the engine's answer.
+                if self.append.is_none() {
+                    let entry = self.entry(stmt);
+                    if entry.plan.is_none() {
+                        let (sql, engine) = (entry.sql.clone(), entry.engine);
+                        let outcome = self.outcome_of(stmt, &sql, engine, &end);
+                        let record = self.history_entry(stmt, &sql, elapsed, outcome);
+                        self.record(record);
+                    }
+                }
                 let end = self.as_user_stop(stmt, end);
                 // Judged on the raw end, before a continuation's is rewritten to Truncated. A
                 // memory-budget stop latches too, harmlessly: that result is final either way.
@@ -1888,16 +1956,7 @@ impl TabModel {
                 }
                 let end = match self.append.is_some() {
                     true => self.appended_end(stmt, end),
-                    false => {
-                        let entry = self.entry(stmt);
-                        if entry.plan.is_none() {
-                            let sql = entry.sql.clone();
-                            let outcome = history_outcome(&end);
-                            let record = self.history_entry(stmt, &sql, elapsed, outcome);
-                            self.record(record);
-                        }
-                        end
-                    }
+                    false => end,
                 };
                 let complete = matches!(end, StatementEnd::Complete(_));
                 self.ticking = None;
@@ -4792,9 +4851,9 @@ impl TabModel {
     /// time since it began executing while the run goes on; else None.
     pub fn elapsed_at(&self, stmt: usize, now: Instant) -> Option<Duration> {
         let Some(reported) = self.results.iter().find(|r| r.stmt == stmt)?.elapsed else {
-            let (_, at) = self
+            let (_, at, _) = self
                 .executing
-                .filter(|&(s, _)| s == stmt && self.running())?;
+                .filter(|&(s, ..)| s == stmt && self.running())?;
             return Some(now.saturating_duration_since(at));
         };
         let since = (self.ticking)
@@ -4815,7 +4874,7 @@ impl TabModel {
     /// Whether a Fetch, a continuation or a statement that has not reported yet is loading,
     /// so a shown time is still counting.
     pub fn ticking(&self) -> bool {
-        let unreported = self.executing.is_some_and(|(stmt, _)| {
+        let unreported = self.executing.is_some_and(|(stmt, ..)| {
             self.running()
                 && self
                     .results
@@ -5008,6 +5067,20 @@ impl TabModel {
         }
     }
 
+    // How the history records the runner's own end `raw` of `stmt`. Only `Executing` tells whether
+    // a statement wrote: one stopped before its columns were known reports nothing else.
+    fn outcome_of(
+        &self,
+        stmt: usize,
+        sql: &str,
+        engine: Option<Engine>,
+        raw: &StatementEnd,
+    ) -> HistoryOutcome {
+        let ran = self.executing.filter(|&(s, ..)| s == stmt);
+        let after = Aftermath::of(raw, engine, ran.map(|(.., writes)| writes), sql);
+        history_outcome(raw, engine, &after)
+    }
+
     fn mark_started(&mut self, stmt: usize) {
         self.started.entry(stmt).or_insert_with(SystemTime::now);
     }
@@ -5099,7 +5172,8 @@ impl TabModel {
                 let elapsed = (r.elapsed)
                     .or_else(|| self.first_rows_time(r.stmt))
                     .unwrap_or(wall);
-                self.history_entry(r.stmt, &r.sql, elapsed, history_outcome(&end))
+                let outcome = self.outcome_of(r.stmt, &r.sql, r.engine, &end);
+                self.history_entry(r.stmt, &r.sql, elapsed, outcome)
             })
             .collect();
         cut.into_iter().for_each(|e| self.record(e));

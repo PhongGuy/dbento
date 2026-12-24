@@ -207,6 +207,9 @@ pub enum Event {
         run_id: u64,
         stmt: usize,
         sql: String,
+        /// Whether the statement may write; a cancelled one may never report `StatementStarted`.
+        /// `No` for an explain, whose ANALYZE is rolled back.
+        writes: Writes,
     },
     StatementStarted {
         run_id: u64,
@@ -1249,7 +1252,7 @@ async fn finish(
     txn: &Mutex<TxnTrack>,
     tail: Tail,
     keep_state: bool,
-    run: Option<(u64, RunTrail)>,
+    run: Option<(u64, Trail)>,
     events: &Sender<Event>,
 ) -> bool {
     let Some(s) = session.as_mut() else {
@@ -1257,11 +1260,14 @@ async fn finish(
     };
     let engine = s.engine();
     let failed = |e: &ExecuteError| {
-        let (run_id, stmt) = match &run {
-            Some((id, trail)) => (Some(*id), trail.blamed(e)),
-            None => (None, None),
+        let Some((id, trail)) = &run else {
+            return settle_failed(None, None, engine, e, None);
         };
-        settle_failed(run_id, stmt, engine, e)
+        let stmt = trail.run.blamed(e);
+        // When several were cut none is named, but these tails still owe the last one's write.
+        let owing = matches!(tail, Tail::Answered | Tail::Cut { quiet: false });
+        let of = stmt.or_else(|| trail.run.last().filter(|_| owing));
+        settle_failed(Some(*id), stmt, engine, e, of.and_then(|n| trail.write(n)))
     };
     // None when the session closed on a write the database never confirmed.
     let reason = match tail {
@@ -1315,17 +1321,21 @@ async fn finish(
 }
 
 /// The report of `e`, met while settling what statement `stmt` of run `run_id` left owed; the
-/// tab's history then no longer shows that statement as fine.
+/// tab's history then no longer shows that statement as fine. `write` is the statement's own text
+/// when it may have written, so a cancel says whether it may have been saved.
 fn settle_failed(
     run_id: Option<u64>,
     stmt: Option<usize>,
     engine: Engine,
     e: &ExecuteError,
+    write: Option<&str>,
 ) -> Event {
-    let message = if matches!(e, ExecuteError::WriteUnconfirmed) {
-        WRITE_UNCONFIRMED.to_owned()
-    } else {
-        e.message_for(engine)
+    let message = match (e, write) {
+        (ExecuteError::WriteUnconfirmed, _) => WRITE_UNCONFIRMED.to_owned(),
+        (ExecuteError::Cancelled, Some(sql)) => {
+            ExecuteError::cancelled_write(engine, sql).unwrap_or_else(|| e.message_for(engine))
+        }
+        _ => e.message_for(engine),
     };
     Event::SettleFailed {
         run_id,
@@ -1702,6 +1712,22 @@ impl Tail {
     }
 }
 
+/// What one run executed, to name the statement a late error belongs to and its own text.
+#[derive(Clone, Default)]
+struct Trail {
+    run: RunTrail,
+    /// Each executed statement that may write, with its text.
+    writes: Vec<(usize, String)>,
+}
+
+impl Trail {
+    /// The text of `stmt` when it may have written.
+    fn write(&self, stmt: usize) -> Option<&str> {
+        let found = self.writes.iter().find(|(n, _)| *n == stmt);
+        found.map(|(_, sql)| sql.as_str())
+    }
+}
+
 /// One run's view of the runner's channels.
 struct Ctx<'a> {
     run_id: u64,
@@ -1715,7 +1741,7 @@ struct Ctx<'a> {
     /// The last transaction state reported, shared with the runner's loop.
     txn: &'a Mutex<TxnTrack>,
     /// Which statements this run executed and cut, to name the one a late error belongs to.
-    trail: Mutex<RunTrail>,
+    trail: Mutex<Trail>,
     /// Statements of this run that reached `Executing`.
     executed: AtomicU64,
     /// Statements executed since the last report was weighed.
@@ -1732,9 +1758,14 @@ impl Ctx<'_> {
         self.events.send(event).await.is_ok()
     }
 
-    /// Counts statement `stmt`, which began executing.
-    fn executing(&self, stmt: usize) {
-        lock(&self.trail).executed(stmt);
+    /// Counts statement `stmt`, whose text is `sql` and which began executing.
+    fn executing(&self, stmt: usize, sql: &str, writes: Writes) {
+        let mut trail = lock(&self.trail);
+        trail.run.executed(stmt);
+        if writes != Writes::No {
+            trail.writes.push((stmt, sql.to_owned()));
+        }
+        drop(trail);
         self.executed.fetch_add(1, Ordering::Relaxed);
         self.unreported.fetch_add(1, Ordering::Relaxed);
         lock(self.txn).executing();
@@ -1884,7 +1915,7 @@ async fn run_script(
             end,
             StatementEnd::Truncated(_) | StatementEnd::Stopped { .. }
         ) {
-            lock(&cx.trail).cut(stmt);
+            lock(&cx.trail).run.cut(stmt);
         }
         cx.send(Event::StatementDone {
             run_id,
@@ -1934,9 +1965,11 @@ async fn run_script(
             // Preparing settles what ran before, so the error may be an earlier statement's; the
             // next one never ran then and is not blamed.
             Some(Err(e)) => {
-                let owner = lock(&cx.trail).owns(engine, &e);
+                let trail = lock(&cx.trail).clone();
+                let owner = trail.run.owns(engine, &e);
                 if let Some(earlier) = owner {
-                    cx.send(settle_failed(Some(run_id), earlier, engine, &e))
+                    let write = earlier.and_then(|n| trail.write(n));
+                    cx.send(settle_failed(Some(run_id), earlier, engine, &e, write))
                         .await;
                 }
                 let end = StatementEnd::Failed(e);
@@ -2037,9 +2070,10 @@ async fn run_script(
             run_id,
             stmt,
             sql: text.clone(),
+            writes,
         })
         .await;
-        cx.executing(stmt);
+        cx.executing(stmt, &text, writes);
         // Declared before the stream so it drops after it on every exit.
         let parked = cx.file.clone().filter(|_| registers).map(Parked::hold);
         let mut stream = match pending.execute(core_limits).await {
@@ -2258,6 +2292,7 @@ async fn run_explain(
         run_id,
         stmt: 0,
         sql: pending.sql().to_owned(),
+        writes: Writes::No,
     })
     .await;
     let result = pending.run().await;
@@ -3180,19 +3215,50 @@ mod tests {
 
     #[test]
     fn a_late_stop_on_sql_server_says_the_batch_may_have_kept_its_changes() {
-        let message = |engine, e| {
-            let event = settle_failed(Some(1), Some(0), engine, &e);
+        let message = |engine, e, write| {
+            let event = settle_failed(Some(1), Some(0), engine, &e, write);
             let Event::SettleFailed { message, .. } = event else {
                 panic!("{event:?}");
             };
             message
         };
+        let insert = "INSERT INTO t VALUES (1)";
         for e in [ExecuteError::Cancelled, ExecuteError::Timeout] {
-            let text = message(Engine::Mssql, e);
+            let text = message(Engine::Mssql, e, Some(insert));
             assert!(text.contains("may have kept what they wrote"), "{text}");
         }
-        let lost = message(Engine::Postgres, ExecuteError::WriteUnconfirmed);
+        let lost = message(
+            Engine::Postgres,
+            ExecuteError::WriteUnconfirmed,
+            Some("CALL p()"),
+        );
         assert_eq!(lost, WRITE_UNCONFIRMED);
+    }
+
+    #[test]
+    fn a_late_stop_of_a_write_says_when_it_may_have_been_saved() {
+        let message = |engine, write| {
+            let event = settle_failed(Some(1), Some(0), engine, &ExecuteError::Cancelled, write);
+            let Event::SettleFailed { message, .. } = event else {
+                panic!("{event:?}");
+            };
+            message
+        };
+        let insert = "INSERT INTO t VALUES (1)";
+        for (engine, sql) in [
+            (Engine::Mssql, insert),
+            (Engine::Mysql, insert),
+            (Engine::Postgres, "CALL p()"),
+        ] {
+            assert_eq!(
+                Some(message(engine, Some(sql))),
+                ExecuteError::cancelled_write(engine, sql),
+                "{engine:?}"
+            );
+        }
+        let plain = ExecuteError::Cancelled.to_string();
+        assert_eq!(message(Engine::Postgres, Some(insert)), plain);
+        assert_eq!(message(Engine::Mysql, None), plain, "only a read was cut");
     }
 
     #[test]
