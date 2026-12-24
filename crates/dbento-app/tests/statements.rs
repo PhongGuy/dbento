@@ -14,10 +14,20 @@ const SQLITE: &str = "SELECT 1;\n-- a comment; still a comment\nSELECT 'a;b' FRO
 const PG: &str = "SELECT 1; SELECT $$ a ; b $$ FROM t; /* x; /* y; */ z; */ SELECT \"a;\" FROM u;\n\
     SELECT x FROM ";
 
+const DUCK: &str = "SELECT 1a; PRAGMA threads=2;; SELECT 2 AS `;`; /* x; /* y; */ z; */ SELECT $$ ; $$;\n\
+    SELECT x FROM ";
+const DUCK_WIDE: &str = "\u{feff}SELECT 'æ;' AS ø; /* ' */;\u{a0}SELECT 1 AS a\u{a0}$$; SELECT 2$$; -- é;\r\n\
+    SELECT $é$;$é$; SELECT x FROM ";
+
 // Typing, deleting and jumping the caret around must find what a full split finds.
 #[test]
 fn the_index_agrees_with_a_full_split_through_edits() {
-    for (engine, sql) in [(Engine::Sqlite, SQLITE), (Engine::Postgres, PG)] {
+    for (engine, sql) in [
+        (Engine::Sqlite, SQLITE),
+        (Engine::Postgres, PG),
+        (Engine::Duckdb, DUCK),
+        (Engine::Duckdb, DUCK_WIDE),
+    ] {
         let mut ix = StatementIndex::new(engine);
         let mut text = sql.to_owned();
         let mut check = |text: &str| {
@@ -35,7 +45,7 @@ fn the_index_agrees_with_a_full_split_through_edits() {
             text.push(c);
             check(&text);
         }
-        text.insert_str(10, "UPDATE t SET y = 2;");
+        text.insert_str(text.ceil_char_boundary(10), "UPDATE t SET y = 2;");
         check(&text);
         text.replace_range(0..3, "");
         check(&text);
@@ -65,6 +75,7 @@ fn a_space_after_the_last_word_keeps_the_statement_open() {
         Engine::Surrealdb,
         Engine::Sqlite,
         Engine::Postgres,
+        Engine::Duckdb,
     ] {
         let mut ix = StatementIndex::new(engine);
         let mut text = String::new();
@@ -83,23 +94,31 @@ fn a_space_after_the_last_word_keeps_the_statement_open() {
 // A keystroke in the middle of a big buffer splits the statements around it, not the buffer.
 #[test]
 fn a_keystroke_splits_only_near_the_caret() {
-    let stmt = "INSERT INTO t VALUES (1, 'some text; with a semicolon');\n";
-    let mut text = stmt.repeat(20_000);
-    let caret = text.len() / 2 - text.len() / 2 % stmt.len() + 12;
-    let mut ix = StatementIndex::new(Engine::Sqlite);
-    ix.around(&Rope::from(text.as_str()), caret);
-    text.insert(caret, 'x');
-    let rope = Rope::from(text.as_str());
-    assert_eq!(
-        ix.around(&rope, caret + 1),
-        full(Engine::Sqlite, &text, caret + 1)
-    );
-    assert!(
-        ix.last_split_bytes() < 64 * 1024,
-        "split {} of {} bytes",
-        ix.last_split_bytes(),
-        text.len()
-    );
+    let ascii = "INSERT INTO t VALUES (1, 'some text; with a semicolon');\n";
+    let wide = "INSERT INTO t VALUES (1a,\u{a0}'blåbær; `grød`', 2 AS `;`);\n";
+    for (engine, stmt) in [
+        (Engine::Sqlite, ascii),
+        (Engine::Duckdb, ascii),
+        (Engine::Duckdb, wide),
+    ] {
+        let mut text = stmt.repeat(20_000);
+        let caret = text.len() / 2 - text.len() / 2 % stmt.len() + 12;
+        let mut ix = StatementIndex::new(engine);
+        ix.around(&Rope::from(text.as_str()), caret);
+        text.insert(caret, 'x');
+        let rope = Rope::from(text.as_str());
+        assert_eq!(
+            ix.around(&rope, caret + 1),
+            full(engine, &text, caret + 1),
+            "{engine:?}"
+        );
+        assert!(
+            ix.last_split_bytes() < 64 * 1024,
+            "{engine:?} split {} of {} bytes",
+            ix.last_split_bytes(),
+            text.len()
+        );
+    }
 }
 
 /// Times a keystroke's completion in the middle of a 5 MB buffer: the old path copies the rope

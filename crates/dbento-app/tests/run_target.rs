@@ -1,5 +1,5 @@
 use dbento_app::run_target::{run_range, statement_at};
-use dbento_core::Engine::{Postgres, Sqlite};
+use dbento_core::Engine::{Duckdb, Postgres, Sqlite};
 
 #[test]
 fn the_caret_picks_the_statement_on_its_line() {
@@ -60,6 +60,15 @@ fn a_selection_runs_as_is_and_a_blank_one_falls_back_to_the_caret() {
         Some(0..13)
     );
     assert_eq!(run_range(Sqlite, "", 0..0), None);
+}
+
+// The PRAGMA must not ride along with the statement before it.
+#[test]
+fn a_caret_in_text_only_duckdb_reads_runs_its_own_statement() {
+    let sql = "SELECT 1a; PRAGMA threads=2; SELECT 1";
+    assert_eq!(run_range(Duckdb, sql, 3..3), Some(0..10));
+    assert_eq!(run_range(Duckdb, sql, 15..15), Some(10..28));
+    assert_eq!(run_range(Duckdb, sql, 33..33), Some(28..37));
 }
 
 #[cfg(not(target_os = "macos"))]

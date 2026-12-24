@@ -279,3 +279,127 @@ fn mongodb_ranges_split_at_semicolons_and_line_breaks() {
         ]
     );
 }
+
+fn duck(sql: &str) -> Vec<&str> {
+    texts(Engine::Duckdb, sql)
+}
+
+#[test]
+fn duckdb_ranges_split_where_duckdb_ends_a_statement() {
+    let table: &[(&str, &[&str])] = &[
+        ("SELECT 1; SELECT 2", &["SELECT 1;", "SELECT 2"]),
+        ("SELECT 1; SELECT 2;\n", &["SELECT 1;", "SELECT 2;"]),
+        // Text the Postgres lexer refuses or cuts elsewhere.
+        (
+            "SELECT 1a; PRAGMA threads=2; SELECT 1",
+            &["SELECT 1a;", "PRAGMA threads=2;", "SELECT 1"],
+        ),
+        (
+            "SELECT 1 AS a; SELECT 2 AS `;`",
+            &["SELECT 1 AS a;", "SELECT 2 AS `;`"],
+        ),
+        (
+            "SELECT 1 AS `a``;`; FROM t",
+            &["SELECT 1 AS `a``;`;", "FROM t"],
+        ),
+        // Quoted text of every kind.
+        (
+            "SELECT ';', 'it''s;'; FROM t",
+            &["SELECT ';', 'it''s;';", "FROM t"],
+        ),
+        (
+            "SELECT \"a;\"\"b;\"; FROM t",
+            &["SELECT \"a;\"\"b;\";", "FROM t"],
+        ),
+        ("SELECT E'\\';'; FROM t", &["SELECT E'\\';';", "FROM t"]),
+        ("SELECT x'\\'; FROM t", &["SELECT x'\\';", "FROM t"]),
+        ("SELECT $$;$$; FROM t", &["SELECT $$;$$;", "FROM t"]),
+        (
+            "SELECT $a$ $$ ; $a$; FROM t",
+            &["SELECT $a$ $$ ; $a$;", "FROM t"],
+        ),
+        ("SELECT $é$;$é$; FROM t", &["SELECT $é$;$é$;", "FROM t"]),
+        // A parameter's dollar quotes nothing.
+        (
+            "SELECT $1; SELECT $1$;$1$",
+            &["SELECT $1;", "SELECT $1$;", "$1$"],
+        ),
+        // Comments, which nest, stay with the statement after them.
+        (
+            "SELECT 1 /* /* ; */ ; */; -- c;\nSELECT 2",
+            &["SELECT 1 /* /* ; */ ; */;", "-- c;\nSELECT 2"],
+        ),
+        ("SELECT 1; -- tail;", &["SELECT 1;"]),
+        (
+            "SELECT 1 -- a\r; SELECT 2",
+            &["SELECT 1 -- a\r;", "SELECT 2"],
+        ),
+        // Blank pieces are omitted.
+        (";; SELECT 1;; /* ; */ ; -- end\n;", &["SELECT 1;"]),
+        ("SELECT 1; \u{a0} ; SELECT 2", &["SELECT 1;", "SELECT 2"]),
+        ("", &[]),
+        (" \r\n", &[]),
+        (";", &[]),
+        ("-- only", &[]),
+        ("/* only */ ;", &[]),
+        ("\u{feff}", &[]),
+        // Trimming takes the trailing space, which DuckDB would have read as a letter.
+        ("\u{feff}\u{a0}", &[]),
+        ("SELECT 1; /* ' */\u{a0}", &["SELECT 1;"]),
+        ("SELECT 1;\r\nSELECT 2;\r\n", &["SELECT 1;", "SELECT 2;"]),
+        // An unterminated quote or comment spares the statements before it.
+        (
+            "SELECT 1; SELECT 'open; FROM t",
+            &["SELECT 1;", "SELECT 'open; FROM t"],
+        ),
+        (
+            "SELECT 1; SELECT `open; FROM t",
+            &["SELECT 1;", "SELECT `open; FROM t"],
+        ),
+        (
+            "SELECT 1; SELECT $$open; FROM t",
+            &["SELECT 1;", "SELECT $$open; FROM t"],
+        ),
+        (
+            "SELECT 1; SELECT /* open; FROM t",
+            &["SELECT 1;", "SELECT /* open; FROM t"],
+        ),
+        ("SELECT 1; /* open; FROM t", &["SELECT 1;"]),
+        // A CASE ends no differently inside a macro, and BEGIN opens no block.
+        (
+            "CREATE MACRO f(x) AS CASE WHEN x THEN 1 END; BEGIN; SELECT f(true); END;",
+            &[
+                "CREATE MACRO f(x) AS CASE WHEN x THEN 1 END;",
+                "BEGIN;",
+                "SELECT f(true);",
+                "END;",
+            ],
+        ),
+        (
+            "SELECT 'æøå;'; SELECT 'ø'",
+            &["SELECT 'æøå;';", "SELECT 'ø'"],
+        ),
+        // Each piece is read alone: the quote in the first comment does not keep the space
+        // that joins the dollars to a name in the second.
+        (
+            "SELECT /* ' */ 1; SELECT 1 AS a\u{a0}$$; SELECT 2$$",
+            &["SELECT /* ' */ 1;", "SELECT 1 AS a\u{a0}$$; SELECT 2$$"],
+        ),
+    ];
+    let wrong: Vec<_> = table
+        .iter()
+        .filter(|(sql, want)| duck(sql) != *want)
+        .map(|(sql, want)| format!("{sql:?}: {:?}, not {want:?}", duck(sql)))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn duckdb_ranges_run_from_the_last_semicolon_to_after_their_own() {
+    let ranges = |sql: &str| statement_ranges(Engine::Duckdb, sql);
+    assert_eq!(ranges("SELECT 1a; -- c\nSELECT 2 "), [0..10, 10..25]);
+    assert_eq!(ranges(";; SELECT 1a ;; SELECT 2;\n"), [2..14, 15..25]);
+    assert_eq!(ranges("\u{feff}SELECT 1a;\r\nSELECT 2"), [0..13, 13..23]);
+    assert_eq!(ranges("SELECT 'é;' AS `;`;\u{a0}SELECT 2"), [0..20, 20..30]);
+    assert_eq!(ranges("SELECT 1; SELECT 'x "), [0..9, 9..20]);
+}

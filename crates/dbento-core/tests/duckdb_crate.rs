@@ -240,3 +240,92 @@ fn an_interrupt_reaches_only_its_own_clone() {
     firing.join().unwrap();
     assert_eq!(n, 300_000_000);
 }
+
+const LOGGED: &str = "SELECT message FROM duckdb_logs WHERE type = 'QueryLog'";
+
+/// A connection that logs the text of every statement DuckDB parses.
+fn logging() -> (tempfile::TempDir, Connection) {
+    let (dir, conn) = fresh();
+    conn.execute_batch("CALL enable_logging('QueryLog')")
+        .unwrap();
+    (dir, conn)
+}
+
+/// The statements logged so far, without the reads of the log itself.
+fn logged(conn: &Connection) -> Vec<String> {
+    let mut st = conn.prepare(LOGGED).unwrap();
+    let all: Result<Vec<String>, _> = st.query_map([], |r| r.get(0)).unwrap().collect();
+    let mut all = all.unwrap();
+    all.retain(|m| m != LOGGED);
+    all
+}
+
+/// Prepares and runs `sql` as the driver does, reading its rows to the end.
+fn run_text(conn: &Connection, sql: &str) {
+    let mut st = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql:?}: {e}"));
+    let mut rows = st.query([]).unwrap_or_else(|e| panic!("{sql:?}: {e}"));
+    while rows.next().unwrap().is_some() {}
+}
+
+/// The splitter against DuckDB's own: a whole text's logged statements are its ranges, and a
+/// range prepared alone is one statement.
+#[test]
+fn duckdb_logs_the_statements_the_ranges_name() {
+    use dbento_core::{Engine, statement_ranges};
+    let texts = [
+        "SELECT 1; SELECT 2",
+        "SELECT 1a; SET threads=2; SELECT 1",
+        "SELECT 1 AS \"a;\"; SELECT 2 AS `;`; SELECT 3 AS `a``;`",
+        "SELECT 1 AS `'`; SELECT 2; SELECT 3 AS `'`",
+        ";; SELECT 1 ;; -- end\n; /* ; */ ;",
+        "SELECT 1 /* /* ; */ ; */; SELECT 2",
+        "SELECT $$;$$; SELECT $a$ ; $a$; SELECT $$ $a$ ; $$",
+        "SELECT E'\\';' ; SELECT 'it''s;'; SELECT x'00'; SELECT '\\'",
+        "SELECT 1;\r\nSELECT 2;\r\n",
+        "SELECT 1 -- a\r; SELECT 2",
+        "-- c;\nSELECT 1; -- tail",
+        "CREATE MACRO f(x) AS CASE WHEN x THEN 1 END; SELECT f(true)",
+        "BEGIN; SELECT 1; END;",
+        "SELECT 1e5; SELECT .5e1; SELECT 1_0; SELECT 2 AS a$$; SELECT 3 AS b$$",
+    ];
+    // Stripping reads these by what came before in the text, so only the pieces are held.
+    let pieces_only = [
+        "\u{feff}SELECT 1; SELECT 2",
+        "SELECT 1;\u{feff}SELECT 2; \u{a0} ; SELECT '\u{a0};'",
+        "SELECT 'æøå;'; SELECT $é$;$é$; SELECT 1 AS ø",
+        "SELECT /* ' */ 1 AS a\u{a0}$$; SELECT 1 AS b$$",
+        "SELECT 1 AS a\u{1680}; SELECT 2 AS a\u{85}b",
+    ];
+    for sql in texts.iter().chain(&pieces_only) {
+        let ranges = statement_ranges(Engine::Duckdb, sql);
+        if texts.contains(sql) {
+            let (_dir, conn) = logging();
+            run_text(&conn, sql);
+            let log = logged(&conn);
+            // Once when prepared, once when run.
+            assert_eq!(log.len(), 2 * ranges.len(), "{sql:?}: {log:?}");
+            for (pair, range) in log.chunks(2).zip(&ranges) {
+                assert_eq!(pair[0], pair[1], "{sql:?}");
+                // DuckDB counts the blank pieces around a statement as part of its text.
+                let piece = sql[range.clone()].trim();
+                let at = pair[0].find(piece);
+                let at = at.unwrap_or_else(|| panic!("{piece:?} is not {:?}", pair[0]));
+                for blank in [&pair[0][..at], &pair[0][at + piece.len()..]] {
+                    let rest = statement_ranges(Engine::Duckdb, blank);
+                    assert!(rest.is_empty(), "{sql:?}: {:?} holds more", pair[0]);
+                }
+            }
+        }
+        // In order on one connection, since a later piece may need an earlier one.
+        let (_dir, conn) = logging();
+        for range in ranges {
+            let piece = sql[range].trim();
+            let before = logged(&conn).len();
+            conn.prepare(piece)
+                .map(drop)
+                .unwrap_or_else(|e| panic!("{piece:?}: {e}"));
+            assert_eq!(logged(&conn).len(), before + 1, "{piece:?} alone");
+            run_text(&conn, piece);
+        }
+    }
+}

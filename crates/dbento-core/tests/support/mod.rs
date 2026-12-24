@@ -3,6 +3,7 @@ pub mod ai_ms;
 pub mod ai_my;
 pub mod ai_pg;
 pub mod paging;
+pub mod pg_proxy;
 
 use std::sync::Arc;
 

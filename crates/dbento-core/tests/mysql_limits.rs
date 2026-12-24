@@ -596,3 +596,140 @@ async fn a_statement_that_outlasts_the_kill_wait_closes_the_session() {
         .await;
     }
 }
+
+/// Who asks first after a cut under Close.
+#[derive(Debug, Clone, Copy)]
+enum Asks {
+    Next,
+    Settle,
+    Close,
+}
+
+/// Runs `sql` cut after one row under Close, which must not wait the statement out, and returns
+/// what `asks` hears first; the call after it always hears that the session is closed.
+async fn first_answer_after_a_close_cut(
+    fx: &MyFixture,
+    opts: SessionOptions,
+    sql: &str,
+    asks: Asks,
+    label: &str,
+) -> Option<ExecuteError> {
+    let mut s = fx.session(opts).await;
+    let mut script = s.script(sql);
+    let mut stream = script
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .execute(limits(Some(1), None, OnTruncate::Close))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    assert_eq!(values(&mut stream).await.len(), 1, "{label}");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "{label}: {took:?}");
+    assert_eq!(
+        stream.outcome().unwrap().truncated_by,
+        Some(TruncatedBy::Rows),
+        "{label}"
+    );
+    drop(stream);
+    let first = match asks {
+        Asks::Next => script.next().await.and_then(Result::err),
+        Asks::Settle => {
+            drop(script);
+            s.settle().await.err()
+        }
+        Asks::Close => {
+            drop(script);
+            return s.close().await.err();
+        }
+    };
+    let again = s.settle().await;
+    assert!(
+        matches!(again, Err(ExecuteError::SessionClosed)),
+        "{label}: {again:?}"
+    );
+    first
+}
+
+/// Creates `t_held` and `hold(id)`, which returns two rows, sleeps in its handler, then saves
+/// `id`. The kill only cuts the SLEEP short.
+async fn holding_call(fx: &MyFixture) {
+    let mut admin = fx.db.admin().await;
+    for sql in [
+        "CREATE TABLE t_held (id INT) ENGINE=InnoDB".to_owned(),
+        format!(
+            "CREATE PROCEDURE hold(IN saved INT) BEGIN \
+             DECLARE EXIT HANDLER FOR SQLSTATE '45000' \
+             BEGIN DO SLEEP(10); INSERT INTO t_held VALUES (saved); END; \
+             {TWO_ROWS}; SIGNAL SQLSTATE '45000'; END"
+        ),
+    ] {
+        admin.query_drop(sql).await.unwrap();
+    }
+}
+
+/// True once `t_held` has `id`, polled for up to 20 s.
+async fn saves(fx: &MyFixture, id: usize) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let sql = format!("SELECT COUNT(*) FROM t_held WHERE id = {id}");
+    while Instant::now() < deadline {
+        if fx.db.scalar(&sql).await.as_deref() == Some("1") {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+// The cut closes at once, but the CALL survives its kill and still commits, so whoever asks
+// first is told that the write is unconfirmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_cut_under_close_is_unconfirmed_once_and_may_still_commit() {
+    for (server, fx) in fixtures().await {
+        holding_call(&fx).await;
+        for (id, asks) in [Asks::Next, Asks::Settle, Asks::Close]
+            .into_iter()
+            .enumerate()
+        {
+            let label = format!("{server} {asks:?}");
+            within(&label, async {
+                let sql = format!("CALL hold({id})");
+                let opts = SessionOptions::default();
+                let first = first_answer_after_a_close_cut(&fx, opts, &sql, asks, &label).await;
+                assert!(
+                    matches!(first, Some(ExecuteError::WriteUnconfirmed)),
+                    "{label}: {first:?}"
+                );
+                assert!(saves(&fx, id).await, "{label}: the CALL never committed");
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_under_close_that_can_save_nothing_answers_session_closed() {
+    for (server, fx) in fixtures().await {
+        holding_call(&fx).await;
+        let mut read_only = SessionOptions::default();
+        read_only.force_read_only = true;
+        for asks in [Asks::Next, Asks::Settle, Asks::Close] {
+            for (sql, opts) in [
+                (HUGE, SessionOptions::default()),
+                ("CALL hold(1)", read_only.clone()),
+            ] {
+                let label = format!("{server} {asks:?} {sql}");
+                within(&label, async {
+                    let first = first_answer_after_a_close_cut(&fx, opts, sql, asks, &label).await;
+                    assert!(
+                        matches!(first, Some(ExecuteError::SessionClosed)),
+                        "{label}: {first:?}"
+                    );
+                })
+                .await;
+            }
+        }
+    }
+}
