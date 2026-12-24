@@ -2,6 +2,7 @@ use crate::support;
 use crate::support::{LONG, fixture, init_tokio, opened, spec, wait_real};
 use dbento_app::app::AppPaths;
 use dbento_app::history::{HistoryLog, history_outcome};
+use dbento_app::result_body::{ResultBody, result_body};
 use dbento_app::runner::{Event, StatementEnd, StopReason};
 use dbento_app::tab_model::{Aftermath, CUT_WRITE, TabModel};
 use dbento_app::txn::COMMIT_UNCONFIRMED;
@@ -377,6 +378,89 @@ fn a_write_cut_by_a_new_run_is_recorded_as_unknown(cx: &mut TestAppContext) {
     let e = entries(&path);
     assert_eq!((e[1].sql(), e[1].outcome()), (write, &failed(CUT_WRITE)));
     assert_eq!(e[0].sql(), "SELECT 1");
+}
+
+/// SQLite calls COMMIT a read, yet one cut in its busy wait may still commit. The history says
+/// so, and so does the pane of a tab whose results stay.
+#[gpui_kit::test]
+fn a_commit_cut_in_its_busy_wait_is_recorded_as_unknown(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    for close in [false, true] {
+        let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+        let (m, path) = logged_on(cx, spec(&fx, "lite"), dir.path());
+        let reader = rusqlite::Connection::open(support::db(&fx)).unwrap();
+        let mut held = reader.prepare("SELECT x FROM t").unwrap();
+        let mut rows = held.query([]).unwrap();
+        assert!(rows.next().unwrap().is_some(), "the read holds the file");
+        m.update(cx, |m, cx| {
+            m.run("BEGIN; INSERT INTO t VALUES (4); COMMIT".into(), cx)
+        });
+        wait_real(cx, "the commit's start", |cx| {
+            m.read_with(cx, |m, _| m.results().len() == 3)
+        });
+        let _closing = m.update(cx, |m, cx| {
+            assert!(m.results()[2].store.end().is_none(), "the commit waits");
+            if close {
+                return Some(m.close(cx));
+            }
+            m.run("SELECT 1".into(), cx);
+            None
+        });
+        let commit = |path: &Path| entries(path).into_iter().find(|e| e.sql() == "COMMIT");
+        wait_real(cx, "the commit's entry", |_| commit(&path).is_some());
+        assert_eq!(commit(&path).unwrap().outcome(), &failed(CUT_WRITE));
+        if close {
+            m.read_with(cx, |m, _| {
+                assert_eq!(m.results()[2].after, Aftermath::Unsure(CUT_WRITE.into()));
+                let ResultBody::Stopped(text) = result_body(m.results(), Some(2)) else {
+                    panic!("the pane does not read as stopped");
+                };
+                assert_eq!(text, "Stopped. The write may or may not have been saved.");
+            });
+        }
+    }
+}
+
+/// The tab leaves before it hears that the confirmed write began, so the answer to the question
+/// is all it knows.
+#[gpui_kit::test]
+fn a_confirmed_write_cut_before_it_was_heard_of_is_recorded_as_unknown(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    for (all, close) in [(false, false), (true, false), (false, true)] {
+        let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+        let (m, path) = logged_on(cx, spec(&fx, "lite"), dir.path());
+        m.update(cx, |m, cx| m.run("DELETE FROM t".into(), cx));
+        wait_real(cx, "the question", |cx| {
+            m.read_with(cx, |m, _| m.confirm().is_some())
+        });
+        let _closing = m.update(cx, |m, cx| {
+            match all {
+                true => m.answer_all(cx),
+                false => m.answer(true, cx),
+            }
+            if close {
+                return Some(m.close(cx));
+            }
+            m.run("SELECT 1".into(), cx);
+            None
+        });
+        let delete = |path: &Path| entries(path).into_iter().find(|e| e.sql() != "SELECT 1");
+        wait_real(cx, "the delete's entry", |_| delete(&path).is_some());
+        assert_eq!(delete(&path).unwrap().outcome(), &failed(CUT_WRITE));
+    }
+}
+
+#[gpui_kit::test]
+fn a_write_replaced_at_its_question_is_recorded_as_cancelled(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+    let (m, path) = logged(cx, &fx, dir.path());
+    m.update(cx, |m, cx| m.run("DELETE FROM t".into(), cx));
+    wait_real(cx, "the question", |cx| {
+        m.read_with(cx, |m, _| m.confirm().is_some())
+    });
+    m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "two entries", |_| entries(&path).len() == 2);
+    assert_eq!(entries(&path)[1].outcome(), &HistoryOutcome::Cancelled);
 }
 
 // A cancelled write can end before its columns are known, so only `Executing` tells it wrote.

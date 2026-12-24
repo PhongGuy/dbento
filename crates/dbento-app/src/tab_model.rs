@@ -659,6 +659,8 @@ pub struct TabModel {
     ticking: Option<(usize, Instant)>,
     /// The statement the runner last began executing, when, and whether it may write.
     executing: Option<(usize, Instant, Writes)>,
+    /// The statement of this run whose write the user last confirmed; it may run unheard of.
+    confirmed: Option<usize>,
     /// The result row of each change of the batch in flight, in batch order.
     save_rows: Vec<GridRow>,
     /// The run id when the prompt was answered; a newer run skips the commit's re-run.
@@ -877,6 +879,7 @@ impl TabModel {
             banner: None,
             ticking: None,
             executing: None,
+            confirmed: None,
             save_rows: Vec::new(),
             finish_run: 0,
             discard: None,
@@ -1065,6 +1068,7 @@ impl TabModel {
         self.auto_blocked = false;
         self.ticking = None;
         self.executing = None;
+        self.confirmed = None;
         self.results.clear();
         self.count_before = None;
         // Only the commit's own re-run checks its candidates; any other run drops them.
@@ -1127,6 +1131,7 @@ impl TabModel {
         let (run_id, stmt) = (p.run_id, p.stmt);
         if run {
             r.send(Command::Confirm { run_id, stmt });
+            self.confirmed = Some(stmt);
         } else {
             r.send(Command::Stop { run_id });
             self.withdrawn = true;
@@ -1147,6 +1152,7 @@ impl TabModel {
             run_id: p.run_id,
             stmt: p.stmt,
         });
+        self.confirmed = Some(p.stmt);
         cx.notify();
     }
 
@@ -5083,8 +5089,8 @@ impl TabModel {
         }
     }
 
-    // What the runner's own end `raw` of `stmt` leaves to say. Only `Executing` tells whether a
-    // statement wrote: one stopped before its columns were known reports nothing else.
+    // What the runner's own end `raw` of `stmt` leaves to say. `Executing` tells whether a
+    // statement wrote; before it is heard, a confirmed write counts as one that may have run.
     fn aftermath_of(
         &self,
         stmt: usize,
@@ -5093,7 +5099,9 @@ impl TabModel {
         raw: &StatementEnd,
     ) -> Aftermath {
         let ran = self.executing.filter(|&(s, ..)| s == stmt);
-        Aftermath::of(raw, engine, ran.map(|(.., writes)| writes), sql)
+        let writes = ran.map(|(.., writes)| writes);
+        let confirmed = (self.confirmed == Some(stmt)).then_some(Writes::Yes);
+        Aftermath::of(raw, engine, writes.or(confirmed), sql)
     }
 
     // The notice of a run whose Stop let its statement finish: nothing else on screen says the

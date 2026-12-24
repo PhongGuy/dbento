@@ -17,13 +17,14 @@ use dbento_core::message::{
     GroupInfo, MessageError, MessagePage, MessageRead, Position, SourceRef,
 };
 use dbento_core::{
-    CaPem, CancelHandle, ColumnInfo, ConnectError, ConnectionConfig, EditTarget, Engine, EnvUse,
-    ExecuteError, ExplainMode, ExplainOutput, ExplainRequest, ForeignKey, HintAudience,
-    KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate, Outcome,
-    ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream, RunTrail,
-    Secret, SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, TxnError,
-    TxnState, Unguarded, ValueCursor, Workspace, WriteQuestion, Writes, connect, proxy_secret_for,
-    release_secret, resolve_key_passphrase, secret_hint_for, write_question,
+    CaPem, CancelHandle, Classification, ColumnInfo, ConnectError, ConnectionConfig, EditTarget,
+    Engine, EnvUse, ExecuteError, ExplainMode, ExplainOutput, ExplainRequest, ForeignKey,
+    HintAudience, KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate,
+    Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream,
+    RunTrail, Secret, SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy,
+    TxnError, TxnState, Unguarded, ValueCursor, Workspace, WriteQuestion, Writes, connect,
+    leading_keyword, proxy_secret_for, release_secret, resolve_key_passphrase, secret_hint_for,
+    write_question,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
@@ -207,8 +208,8 @@ pub enum Event {
         run_id: u64,
         stmt: usize,
         sql: String,
-        /// Whether the statement may write; a cancelled one may never report `StatementStarted`.
-        /// `No` for an explain, whose ANALYZE is rolled back.
+        /// Whether cutting the statement leaves a doubt about what was saved, so a statement that
+        /// may commit counts as a write. `No` for an explain, which is never recorded.
         writes: Writes,
     },
     StatementStarted {
@@ -1264,10 +1265,13 @@ async fn finish(
             return settle_failed(None, None, engine, e, None);
         };
         let stmt = trail.run.blamed(e);
-        // When several were cut none is named, but these tails still owe the last one's write.
-        let owing = matches!(tail, Tail::Answered | Tail::Cut { quiet: false });
-        let of = stmt.or_else(|| trail.run.last().filter(|_| owing));
-        settle_failed(Some(*id), stmt, engine, e, of.and_then(|n| trail.write(n)))
+        // When several were cut none is named, but a write among them keeps its doubt. One that
+        // was only answered was not cut, yet its batch may go on.
+        let write = match stmt {
+            Some(n) => trail.write(n),
+            None => trail.unsure(engine, tail == Tail::Answered),
+        };
+        settle_failed(Some(*id), stmt, engine, e, write)
     };
     // None when the session closed on a write the database never confirmed.
     let reason = match tail {
@@ -1716,16 +1720,68 @@ impl Tail {
 #[derive(Clone, Default)]
 struct Trail {
     run: RunTrail,
-    /// Each executed statement that may write, with its text.
-    writes: Vec<(usize, String)>,
+    /// The statements that may have written, of those cut and the last one executed.
+    writes: Vec<TrailWrite>,
+}
+
+/// One statement of a [`Trail`] that may have written.
+#[derive(Clone)]
+struct TrailWrite {
+    stmt: usize,
+    sql: String,
+    cut: bool,
 }
 
 impl Trail {
+    /// Records that `stmt`, whose text is `sql`, is being executed.
+    fn executed(&mut self, stmt: usize, sql: &str, writes: Writes) {
+        self.run.executed(stmt);
+        // A late error is never about an earlier statement that ran to its end.
+        self.writes.retain(|w| w.cut);
+        if writes != Writes::No {
+            self.writes.push(TrailWrite {
+                stmt,
+                sql: sql.to_owned(),
+                cut: false,
+            });
+        }
+    }
+
+    /// Records that `stmt`'s result was cut short.
+    fn cut(&mut self, stmt: usize) {
+        self.run.cut(stmt);
+        if let Some(w) = self.writes.iter_mut().find(|w| w.stmt == stmt) {
+            w.cut = true;
+        }
+    }
+
     /// The text of `stmt` when it may have written.
     fn write(&self, stmt: usize) -> Option<&str> {
-        let found = self.writes.iter().find(|(n, _)| *n == stmt);
-        found.map(|(_, sql)| sql.as_str())
+        let found = self.writes.iter().find(|w| w.stmt == stmt);
+        found.map(|w| w.sql.as_str())
     }
+
+    /// The text of a write that a cancel on `engine` may have left saved, when no one statement
+    /// is blamed: any that was cut, and with `last` also the last one executed.
+    fn unsure(&self, engine: Engine, last: bool) -> Option<&str> {
+        let owed = self.writes.iter().filter(|w| w.cut || last);
+        owed.map(|w| w.sql.as_str())
+            .find(|sql| ExecuteError::cancelled_write(engine, sql).is_some())
+    }
+}
+
+/// How `Executing` tells a statement of `class`. SQLite and libSQL call a COMMIT a read, yet one
+/// that is cut may still commit, and there a RELEASE can commit too.
+fn cut_writes(sql: &str, class: &Classification) -> Writes {
+    let commits = ["COMMIT", "END", "RELEASE", "EXEC"];
+    let keyword = leading_keyword(sql);
+    if class.writes == Writes::No
+        && class.transaction_control
+        && commits.iter().any(|w| w.eq_ignore_ascii_case(keyword))
+    {
+        return Writes::Yes;
+    }
+    class.writes
 }
 
 /// One run's view of the runner's channels.
@@ -1760,12 +1816,7 @@ impl Ctx<'_> {
 
     /// Counts statement `stmt`, whose text is `sql` and which began executing.
     fn executing(&self, stmt: usize, sql: &str, writes: Writes) {
-        let mut trail = lock(&self.trail);
-        trail.run.executed(stmt);
-        if writes != Writes::No {
-            trail.writes.push((stmt, sql.to_owned()));
-        }
-        drop(trail);
+        lock(&self.trail).executed(stmt, sql, writes);
         self.executed.fetch_add(1, Ordering::Relaxed);
         self.unreported.fetch_add(1, Ordering::Relaxed);
         lock(self.txn).executing();
@@ -1915,7 +1966,7 @@ async fn run_script(
             end,
             StatementEnd::Truncated(_) | StatementEnd::Stopped { .. }
         ) {
-            lock(&cx.trail).run.cut(stmt);
+            lock(&cx.trail).cut(stmt);
         }
         cx.send(Event::StatementDone {
             run_id,
@@ -2061,6 +2112,7 @@ async fn run_script(
             OnTruncate::Drain
         };
         let writes = pending.classification().writes;
+        let told = cut_writes(&text, pending.classification());
         let gated = writes == Writes::No && !open;
         // A last read that may pause registers for a commit's release, capped or not; an
         // unlimited read inside an open transaction does not, since the transaction holds the lock.
@@ -2070,10 +2122,10 @@ async fn run_script(
             run_id,
             stmt,
             sql: text.clone(),
-            writes,
+            writes: told,
         })
         .await;
-        cx.executing(stmt, &text, writes);
+        cx.executing(stmt, &text, told);
         // Declared before the stream so it drops after it on every exit.
         let parked = cx.file.clone().filter(|_| registers).map(Parked::hold);
         let mut stream = match pending.execute(core_limits).await {

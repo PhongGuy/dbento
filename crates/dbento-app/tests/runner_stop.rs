@@ -1060,6 +1060,98 @@ async fn a_capped_execute_cancelled_in_its_drain_may_have_been_saved() {
     assert!(!executed(&seen, 1), "{seen:?}");
 }
 
+/// SQLite calls every one of these a read; only the ones that may commit are told as writes,
+/// and what the statement reports of itself stays the classification.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_that_may_commit_begins_as_a_write() {
+    use dbento_core::Writes;
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    let sql = "BEGIN; ROLLBACK; SAVEPOINT a; ROLLBACK TO a; RELEASE a; BEGIN; COMMIT; BEGIN; END";
+    r.send(run_cmd(1, sql, None));
+    let (seen, _) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
+    let began: Vec<Writes> = (seen.iter())
+        .filter_map(|e| {
+            if let Event::Executing { writes, .. } = e {
+                Some(*writes)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let (no, yes) = (Writes::No, Writes::Yes);
+    assert_eq!(began, [no, no, no, no, yes, no, yes, no, yes]);
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, Event::StatementStarted { writes, .. } if *writes != no)),
+        "{seen:?}"
+    );
+}
+
+/// Runs `slow` as the second of three capped statements, stops it while the third one's prepare
+/// drains it, and returns the settle failures told as (statement, message).
+async fn stop_in_the_third_prepare(
+    spec: RunnerSpec,
+    setup: &str,
+    slow: &str,
+) -> Vec<(Option<usize>, String)> {
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(run_cmd(0, setup, None));
+    let Event::Connected { cancel, .. } = next_event(&ev).await else {
+        panic!("the runner did not connect first");
+    };
+    until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 0 })).await;
+    let sql = format!("SELECT generate_series(1, 5); {slow}; SELECT 1");
+    r.send(run_cmd(1, &sql, Some(1)));
+    until_event(&ev, |e| {
+        matches!(
+            e,
+            Event::StatementDone {
+                stmt: 1,
+                end: StatementEnd::Truncated(_),
+                ..
+            }
+        )
+    })
+    .await;
+    until_event(&ev, |e| matches!(e, Event::Settling { run_id: 1 })).await;
+    r.send(Command::Stop { run_id: 1 });
+    cancel.cancel();
+    let seen = rest_of(&ev, 1).await;
+    assert!(!executed(&seen, 2), "{seen:?}");
+    let told = settle_failures(&seen).into_iter();
+    told.map(|(stmt, m)| (stmt, m.to_owned())).collect()
+}
+
+/// Two statements were cut, so none is named, but one of them may have been saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_after_several_cuts_keeps_the_doubt_of_a_write_among_them() {
+    let (db, _dir, spec) = pg_spec("").await;
+    let setup = lingering_commit("t(v text)");
+    db.admin().await.batch_execute(&setup).await.unwrap();
+    let told = stop_in_the_third_prepare(
+        spec,
+        "PREPARE p AS INSERT INTO t SELECT repeat('x', 10000) FROM generate_series(1, 5) \
+         RETURNING v",
+        "EXECUTE p",
+    )
+    .await;
+    let unsure = dbento_core::ExecuteError::cancelled_write(Engine::Postgres, "EXECUTE p");
+    assert_eq!(told, [(None, unsure.unwrap())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_after_several_cut_reads_adds_no_doubt() {
+    let (_db, _dir, spec) = pg_spec("").await;
+    let slow = "SELECT pg_sleep(0.05), repeat('x', 20000) FROM generate_series(1, 400)";
+    let told = stop_in_the_third_prepare(spec, "SELECT 1", slow).await;
+    let plain = dbento_core::ExecuteError::Cancelled.to_string();
+    assert_eq!(told, [(None, plain)]);
+}
+
 // A cancel that comes after the capped write already ended must not make the settle call it
 // cancelled: it was saved.
 #[tokio::test(flavor = "multi_thread")]
