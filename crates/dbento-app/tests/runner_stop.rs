@@ -5,6 +5,8 @@ use crate::support::{
 };
 use std::time::Duration;
 
+#[cfg(feature = "duckdb")]
+use crate::support::duck_spec;
 use async_channel::Receiver;
 use dbento_app::runner::{
     Command, Event, Runner, RunnerSpec, RunnerTuning, StatementEnd, StopReason, spawn_on,
@@ -141,28 +143,6 @@ async fn a_sqlite_idle_stop_and_cancel_leave_the_next_run_whole() {
          SELECT count(*) FROM r",
     )
     .await;
-}
-
-/// A runner spec on a fresh DuckDB file that `setup` built, as connection `duck`.
-#[cfg(feature = "duckdb")]
-fn duck_spec(setup: &str) -> (tempfile::TempDir, RunnerSpec) {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("data")).unwrap();
-    dbento_testkit::duckdb_file(&dir.path().join("data/app.duckdb"), setup);
-    std::fs::write(
-        dir.path().join("dbento.toml"),
-        "dbento = 1\n[connections.duck]\nengine = \"duckdb\"\npath = \"data/app.duckdb\"\n",
-    )
-    .unwrap();
-    let spec = RunnerSpec {
-        workspace: std::sync::Arc::new(dbento_core::Workspace::open(dir.path()).unwrap()),
-        connection: "duck".into(),
-        store: std::sync::Arc::new(dbento_core::MemoryStore::new()),
-        env: std::sync::Arc::new(|_| None),
-        ssh: dbento_app::ssh::SshContext::none(),
-        untrusted_file: false,
-    };
-    (dir, spec)
 }
 
 #[cfg(feature = "duckdb")]
@@ -783,23 +763,28 @@ async fn a_stop_and_cancel_of_a_duckdb_returning_write_tells_what_was_saved() {
 #[cfg(feature = "duckdb")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_while_a_duckdb_write_returns_its_rows_tells_what_was_saved() {
-    let (_dir, spec) = duck_spec("CREATE TABLE t(x INT);");
-    let tuning = RunnerTuning {
-        first_rows: u64::MAX,
-        ..RunnerTuning::default()
-    };
-    let (r, ev, cancel) = held_runner(spec, tuning, "SELECT 1").await;
-    let sql = "INSERT INTO t SELECT * FROM range(200000) RETURNING x";
-    r.send(run_cmd(1, sql, None));
-    until_event(&ev, |e| matches!(e, Event::Batch { .. })).await;
-    filled(&ev).await;
-    r.send(Command::Stop { run_id: 1 });
-    cancel.cancel();
-    let seen = rest_of(&ev, 1).await;
-    r.send(run_cmd(2, "SELECT 1 FROM t LIMIT 1", None));
-    let (_, rows) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 2 })).await;
-    told_the_truth(&seen, rows == 1);
-    assert_eq!(settle_failures(&seen), [], "{seen:?}");
+    for sql in [
+        "INSERT INTO t SELECT * FROM range(200000) RETURNING x",
+        // To all but DuckDB its first word is SELECT.
+        "/* /* */ SELECT */ INSERT INTO t SELECT * FROM range(200000) RETURNING [x]",
+    ] {
+        let (_dir, spec) = duck_spec("CREATE TABLE t(x INT);");
+        let tuning = RunnerTuning {
+            first_rows: u64::MAX,
+            ..RunnerTuning::default()
+        };
+        let (r, ev, cancel) = held_runner(spec, tuning, "SELECT 1").await;
+        r.send(run_cmd(1, sql, None));
+        until_event(&ev, |e| matches!(e, Event::Batch { .. })).await;
+        filled(&ev).await;
+        r.send(Command::Stop { run_id: 1 });
+        cancel.cancel();
+        let seen = rest_of(&ev, 1).await;
+        r.send(run_cmd(2, "SELECT 1 FROM t LIMIT 1", None));
+        let (_, rows) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 2 })).await;
+        told_the_truth(&seen, rows == 1);
+        assert_eq!(settle_failures(&seen), [], "{seen:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

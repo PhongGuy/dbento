@@ -2,7 +2,9 @@
 //! timeout, and an approved write through the classify-then-write sequence.
 #![cfg(feature = "duckdb")]
 use crate::common::TestServer;
-use dbento_core::Decision;
+use std::time::Duration;
+
+use dbento_core::{Decision, Unguarded, Writes};
 use serde_json::{Value, json};
 
 const DUCK_TOML: &str =
@@ -115,4 +117,134 @@ async fn several_statements_only_duckdb_can_read_are_refused_by_every_tool() {
     // One statement with a semicolon in its backticks is still one.
     let out = server.ok("query", q("SELECT 2 AS `;`")).await;
     assert_eq!(out["rows"], json!([["2"]]), "{out}");
+}
+
+const THREE_ROWS: &str = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1), (2), (3)";
+
+/// Each deletes every row of `t`, and Postgres reads all but the first otherwise or not at all.
+const DELETES: [&str; 5] = [
+    "DELETE FROM t",
+    "DELETE\u{a0}FROM t",
+    "\u{feff}DELETE FROM t",
+    "DELETE FROM t RETURNING 1a",
+    "WITH x AS (SELECT 1a) DELETE FROM t",
+];
+
+/// Deletes that look like reads to all but DuckDB.
+const HIDDEN: [&str; 2] = [
+    "EXPLAIN\u{a0}ANALYZE DELETE FROM t",
+    "/* /* */ SELECT */ DELETE FROM t RETURNING [1]",
+];
+
+/// A bound on everything one text goes through, far past what it takes.
+async fn within(sql: &str, work: impl Future<Output = ()>) {
+    tokio::time::timeout(Duration::from_secs(60), work)
+        .await
+        .unwrap_or_else(|_| panic!("{sql:?} never ended"));
+}
+
+async fn rows_left(server: &TestServer) -> Value {
+    server.ok("query", q("SELECT count(*) FROM t")).await["rows"][0][0].clone()
+}
+
+#[tokio::test]
+async fn a_delete_only_duckdb_can_read_runs_once_and_only_when_approved() {
+    for sql in DELETES.into_iter().chain(HIDDEN) {
+        within(sql, async {
+            let server = duck_server(THREE_ROWS).await;
+            let e = server.err("execute", q(sql)).await;
+            assert_eq!(e["code"], "approval_required", "{sql:?}: {e}");
+            assert_eq!(rows_left(&server).await, "3", "{sql:?}");
+
+            let filed = server.approvals().pending();
+            assert_eq!(filed.len(), 1, "{sql:?}");
+            assert_eq!(filed[0].sql(), sql);
+            assert_ne!(filed[0].writes(), Writes::No, "{sql:?}");
+            if HIDDEN.contains(&sql) {
+                assert_eq!(filed[0].writes(), Writes::Yes, "{sql:?}");
+            }
+            assert_eq!(
+                filed[0].unguarded(),
+                [Unguarded::DeleteWithoutWhere],
+                "{sql:?}"
+            );
+
+            let id = e["request_id"].as_str().unwrap();
+            server.approvals().decide(id, Decision::Approve).unwrap();
+            server.ok("execute", q(sql)).await;
+            assert_eq!(rows_left(&server).await, "0", "{sql:?}");
+            let e = server.err("execute", q(sql)).await;
+            assert_eq!(e["code"], "approval_required", "{sql:?}: {e}");
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_hidden_delete_with_a_where_is_filed_as_a_write_without_a_warning() {
+    let sql = "EXPLAIN\u{a0}ANALYZE DELETE FROM t WHERE a = 1";
+    within(sql, async {
+        let server = duck_server(THREE_ROWS).await;
+        let e = server.err("execute", q(sql)).await;
+        assert_eq!(e["code"], "approval_required", "{e}");
+        let filed = server.approvals().pending();
+        assert_eq!(filed[0].writes(), Writes::Yes);
+        assert_eq!(filed[0].unguarded(), []);
+        assert_eq!(rows_left(&server).await, "3");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_approval_covers_no_text_that_differs_only_by_an_invisible_character() {
+    let texts = &DELETES[..3];
+    for approved in texts {
+        within(approved, async {
+            let server = duck_server(THREE_ROWS).await;
+            server.decided("duck", approved, Decision::Approve).await;
+            for other in texts.iter().filter(|t| *t != approved) {
+                let e = server.err("execute", q(other)).await;
+                assert_eq!(
+                    e["code"], "approval_required",
+                    "{approved:?} let {other:?}: {e}"
+                );
+                assert_eq!(rows_left(&server).await, "3", "{approved:?} ran {other:?}");
+            }
+            // The grant was not spent on the others.
+            server.ok("execute", q(approved)).await;
+            assert_eq!(rows_left(&server).await, "0", "{approved:?}");
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_query_never_deletes_through_a_text_only_duckdb_can_read() {
+    for sql in DELETES.into_iter().chain(HIDDEN) {
+        within(sql, async {
+            let server = duck_server(THREE_ROWS).await;
+            let e = server.err("query", q(sql)).await;
+            assert_eq!(e["code"], "read_only", "{sql:?}: {e}");
+            assert_eq!(rows_left(&server).await, "3", "{sql:?}");
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn execute_still_tells_control_and_reads_from_writes() {
+    let sql = "\u{feff}COMMIT";
+    within(sql, async {
+        let server = duck_server(THREE_ROWS).await;
+        for (sql, code) in [
+            (sql, "transaction_control"),
+            ("EXPLAIN ANALYZE COMMIT", "transaction_control"),
+            ("SELECT 1", "not_a_write"),
+        ] {
+            let e = server.err("execute", q(sql)).await;
+            assert_eq!(e["code"], code, "{sql:?}: {e}");
+        }
+        assert!(server.approvals().pending().is_empty());
+    })
+    .await;
 }

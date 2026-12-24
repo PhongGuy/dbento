@@ -357,3 +357,47 @@ fn sql_server_still_asks_for_blocks_variables_and_unread_batches() {
         assert!(mssql(sql).is_some(), "{sql}");
     }
 }
+
+/// The label for `sql` on DuckDB when it writes.
+fn duck_label(sql: &str) -> String {
+    write_question(Engine::Duckdb, sql, &literal(Writes::Yes))
+        .unwrap()
+        .label
+}
+
+#[test]
+fn a_duckdb_statement_is_named_only_by_a_word_duckdb_reads_first() {
+    for (sql, label) in [
+        ("delete FROM t", "DELETE"),
+        ("-- c\n/* c */ UPDATE t SET a = 1", "UPDATE"),
+        ("EXPLAIN ANALYZE DELETE FROM t", "DELETE"),
+        ("WITH x AS (SELECT 1) DELETE FROM t", "statement"),
+        // The keyword is looked for after the first `*/`, where DuckDB nests the comment.
+        ("/* /* */ SELECT */ DELETE FROM t", "statement"),
+        ("\u{feff}DELETE FROM t", "statement"),
+        ("-- SELECT\rDELETE FROM t\nWHERE true", "statement"),
+        ("-- c\rDELETE FROM t\nSELECT", "statement"),
+        ("DELETE\u{a0}FROM t", "DELETE"),
+    ] {
+        assert_eq!(duck_label(sql), label, "{sql:?}");
+    }
+    // Other engines keep the keyword as their own comments leave it.
+    assert_eq!(
+        pg("-- c\rDELETE FROM t WHERE true\nSELECT 1")
+            .map(|q| q.label)
+            .as_deref(),
+        Some("SELECT")
+    );
+}
+
+#[test]
+fn a_comment_that_never_ends_after_explain_still_asks() {
+    for sql in ["EXPLAIN /*", "EXPLAIN ANALYZE --", "EXPLAIN ANALYZE -- a"] {
+        let question = write_question(Engine::Postgres, sql, &literal(Writes::Unknown));
+        assert_eq!(
+            question,
+            Some(WriteQuestion::new("EXPLAIN", true)),
+            "{sql:?}"
+        );
+    }
+}
