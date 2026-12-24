@@ -4,7 +4,7 @@ use crate::support;
 use std::time::{Duration, Instant};
 
 use crate::support::{Later, my_fixtures, my_thread_id, run, text};
-use dbento_core::{ExecuteError, Limits, SessionOptions};
+use dbento_core::{ExecuteError, Limits, OnTruncate, Session, SessionOptions};
 use dbento_testkit::NUMS_SQL;
 use mysql_async::prelude::*;
 
@@ -255,5 +255,114 @@ async fn a_stream_cancel_whose_kill_cannot_connect_closes_the_session_at_once() 
             "{label}: waited {:?}",
             started.elapsed()
         );
+    }
+}
+
+/// Runs `sql`, cuts it under Drain after its first row and cancels what is left of it.
+async fn cut_then_cancel(s: &mut Session, sql: &str, label: &str) {
+    let cancel = s.cancel_handle();
+    let mut limits = Limits::default();
+    limits.max_rows = Some(1);
+    limits.on_truncate = OnTruncate::Drain;
+    let mut script = s.script(sql);
+    let pending = script.next().await.unwrap().unwrap();
+    let mut stream = pending.execute(limits).await.unwrap();
+    while stream.next_batch().await.unwrap().is_some() {}
+    let cut = stream.outcome().is_some_and(|o| o.truncated);
+    assert!(cut, "{label}: not cut");
+    cancel.cancel();
+}
+
+/// `outlive()` returns two rows, sleeps, then saves one.
+async fn outliving_call(fx: &support::MyFixture) {
+    let mut admin = fx.db.admin().await;
+    for sql in [
+        NUMS_SQL,
+        "CREATE TABLE t_outlive (id INT) ENGINE=InnoDB",
+        "CREATE PROCEDURE outlive() BEGIN SELECT n FROM nums ORDER BY n LIMIT 2; \
+         DO SLEEP(60); INSERT INTO t_outlive VALUES (1); END",
+    ] {
+        admin.query_drop(sql).await.unwrap();
+    }
+}
+
+const HUGE: &str = "SELECT a.n FROM nums a, nums b, nums c";
+
+// The connection is cut under a CALL nobody could stop, so it may still save its row, and the
+// first answer after the cancel has to say so.
+#[tokio::test]
+async fn a_cut_write_whose_kill_cannot_connect_is_unconfirmed_once() {
+    for (server, mut fx) in my_fixtures("").await {
+        outliving_call(&fx).await;
+        for (sql, closes) in [
+            ("CALL outlive()", false),
+            ("CALL outlive()", true),
+            (HUGE, false),
+            (HUGE, true),
+        ] {
+            let label = format!("{server} {sql}, closes {closes}");
+            // The proxy lets only its first connection through, so each session gets its own.
+            fx = fx.proxied(Later::Refuse).await;
+            let mut s = fx.session(SessionOptions::default()).await;
+            let id = my_thread_id(&mut s).await;
+            cut_then_cancel(&mut s, sql, &label).await;
+            let started = Instant::now();
+            let first = if closes {
+                s.close().await
+            } else {
+                let first = s.settle().await;
+                let again = s.settle().await;
+                assert!(
+                    matches!(again, Err(ExecuteError::SessionClosed)),
+                    "{label}: {again:?}"
+                );
+                first
+            };
+            let took = started.elapsed();
+            // Nothing else ends the CALL left behind; one that already ended is fine too.
+            let mut admin = fx.db.admin().await;
+            let _ = admin.query_drop(format!("KILL {id}")).await;
+            assert!(took < Duration::from_secs(5), "{label}: {took:?}");
+            let told = match first {
+                Err(ExecuteError::WriteUnconfirmed) => sql != HUGE,
+                Err(ExecuteError::Cancelled) => sql == HUGE,
+                _ => false,
+            };
+            assert!(told, "{label}: {first:?}");
+        }
+    }
+}
+
+// Here the server says that the kill ended the statement, a CALL that may write included, so
+// nothing is unconfirmed.
+#[tokio::test]
+async fn a_cut_statement_whose_kill_arrives_is_cancelled_and_keeps_the_session() {
+    for (server, fx) in my_fixtures("").await {
+        outliving_call(&fx).await;
+        fx.exec(&format!(
+            "CREATE PROCEDURE scans() BEGIN SELECT n FROM nums ORDER BY n LIMIT 2; {HUGE}; END"
+        ))
+        .await;
+        for sql in ["CALL scans()", HUGE] {
+            let label = format!("{server} {sql}");
+            let mut s = fx.session(SessionOptions::default()).await;
+            cut_then_cancel(&mut s, sql, &label).await;
+            let settled = s.settle().await;
+            assert!(
+                matches!(settled, Err(ExecuteError::Cancelled)),
+                "{label}: {settled:?}"
+            );
+            let after = run(&mut s, "SELECT 7", Limits::default())
+                .await
+                .remove(0)
+                .unwrap();
+            assert_eq!(after.rows, vec![vec![text("7")]], "{label}");
+            cut_then_cancel(&mut s, sql, &label).await;
+            let closed = s.close().await;
+            assert!(
+                matches!(closed, Err(ExecuteError::Cancelled)),
+                "{label}: {closed:?}"
+            );
+        }
     }
 }
