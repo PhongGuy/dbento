@@ -145,9 +145,9 @@ pub enum OnTruncate {
     Drain,
     /// Close the session at once, stopping the statement where the engine can; later statements
     /// return [`ExecuteError::SessionClosed`], or [`ExecuteError::SessionEnded`] on Redis. A cut
-    /// statement that may have saved changes can still finish on the server: on MySQL the next
-    /// statement, settle or close returns [`ExecuteError::WriteUnconfirmed`] instead, and other
-    /// engines may not warn. SurrealDB closes only for a read and drains a write.
+    /// statement that may have saved changes can still finish on the server: on MySQL, Postgres and
+    /// libSQL the next statement, settle or close returns [`ExecuteError::WriteUnconfirmed`]
+    /// instead, and other engines may not warn. SurrealDB closes only for a read and drains a write.
     Close,
     /// Keep the statement open at a row cut; see [`ResultStream::extend`]. A byte cut drains.
     Park,
@@ -2751,7 +2751,8 @@ impl Session {
     /// Postgres a read that failed the open transaction is too, if its error was already read
     /// and no rollback or later write took its place.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
-    /// [`ExecuteError::WriteUnconfirmed`].
+    /// [`ExecuteError::WriteUnconfirmed`]. An earlier write's own error goes before it on
+    /// Postgres and after it on libSQL, so a caller that wants both answers settles first.
     pub async fn close(self) -> Result<(), ExecuteError> {
         let mut unconfirmed = self.unconfirmed;
         let closed = match self.inner {

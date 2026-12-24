@@ -144,6 +144,53 @@ async fn a_shared_server_database_is_dropped_when_its_handle_drops() {
     drop(open);
 }
 
+/// A backend that starts while its catalog cache file is gone waits for a lock on `pg_trigger`,
+/// and DROP DATABASE waits for that backend, so a drop has to end the lock's holder first.
+#[tokio::test]
+async fn a_database_whose_catalog_is_locked_is_still_dropped() {
+    let Some(url) = shared_url() else { return };
+    let db = pg_db_at(&url).await;
+    let name = db.database().to_owned();
+    let holder = db.admin().await;
+    holder
+        .batch_execute(
+            "DO $$ BEGIN EXECUTE format('COPY (SELECT 1) TO PROGRAM %L', \
+             'rm -f ' || current_setting('data_directory') || '/base/' || \
+             (SELECT oid FROM pg_database WHERE datname = current_database()) || \
+             '/pg_internal.init'); END $$; \
+             BEGIN; LOCK TABLE pg_catalog.pg_trigger IN ACCESS EXCLUSIVE MODE",
+        )
+        .await
+        .unwrap();
+    let mut config: tokio_postgres::Config = url.parse().expect("server URL");
+    config.dbname(&name);
+    let starting = tokio::spawn(async move { config.connect(tokio_postgres::NoTls).await.is_ok() });
+    let blocked = "SELECT count(*)::text FROM pg_locks \
+         WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid))";
+    let mut waits = false;
+    for _ in 0..100 {
+        let row = holder.query_one(blocked, &[]).await.unwrap();
+        waits = row.get::<_, String>(0) == "1";
+        if waits {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(waits, "no starting backend waited on the lock");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(db);
+        let _ = tx.send(());
+    });
+    let dropped = rx.recv_timeout(Duration::from_secs(10));
+    // Lets a drop that still waits finish, so a failure leaves no database behind.
+    let _ = tokio::time::timeout(Duration::from_secs(5), holder.batch_execute("ROLLBACK")).await;
+    assert!(dropped.is_ok(), "the drop still waits for the lock");
+    assert_eq!(database_count(&url, &name).await, 0, "{name} was kept");
+    starting.abort();
+}
+
 #[tokio::test]
 async fn a_panicking_test_still_drops_its_database() {
     let Some(url) = shared_url() else { return };
