@@ -6470,6 +6470,13 @@ async fn a_pragma_is_never_described_in_any_session() {
         ("-- c\nPRAGMA user_version", Writes::No),
         ("\u{feff}PRAGMA user_version", Writes::No),
         ("PRAGMA foreign_keys = ON", Writes::Unknown),
+        ("/* c */ \x0bPRAGMA user_version", Writes::No),
+        ("\u{feff}\x0bPRAGMA user_version", Writes::No),
+        ("EXPLAIN \x0bPRAGMA hard_heap_limit = 1000", Writes::Unknown),
+        (
+            "EXPLAIN \x0bQUERY \x0bPLAN \x0bPRAGMA user_version",
+            Writes::Unknown,
+        ),
         ("\u{feff} PRAGMA foreign_keys = ON", Writes::Unknown),
         ("EXPLAIN PRAGMA hard_heap_limit = 1000", Writes::Unknown),
         ("explain query plan pragma user_version", Writes::Unknown),
@@ -6507,7 +6514,11 @@ async fn a_pragma_is_never_described_in_any_session() {
 #[tokio::test]
 async fn attach_and_detach_are_described_only_in_a_writable_session() {
     for read_only in [true, false] {
-        for sql in ["ATTACH 'x' AS y", "\u{feff}DETACH y"] {
+        for sql in [
+            "ATTACH 'x' AS y",
+            "\u{feff}DETACH y",
+            "/* c */ \x0bATTACH 'x' AS y",
+        ] {
             let server = routed(hrana(Vec::new(), Vec::new())).await;
             let mut s = session_that(&server, read_only).await;
             let mut script = s.script(sql);
@@ -6643,6 +6654,8 @@ fn the_lead_of_a_statement_is_past_filler_and_byte_order_marks_in_any_order() {
             "SELECT 1",
         ),
         ("-- c\n\u{feff}-- d\nSELECT 1", "SELECT 1"),
+        ("/* c */ \x0bATTACH 'x' AS y", "ATTACH 'x' AS y"),
+        ("\u{feff}\x0b\u{feff} \x0b/* c */\x0bSELECT 1", "SELECT 1"),
         ("SELECT '\u{feff}'", "SELECT '\u{feff}'"),
         ("EXPLAIN SELECT 1", "EXPLAIN SELECT 1"),
         ("/* open", ""),
@@ -6664,6 +6677,8 @@ fn past_explain_reads_the_statement_an_explain_wraps() {
             "PRAGMA x",
         ),
         ("EXPLAIN SELECT 'PRAGMA'", "SELECT 'PRAGMA'"),
+        ("EXPLAIN \x0bPRAGMA x", "PRAGMA x"),
+        ("EXPLAIN \x0bQUERY \x0bPLAN \x0bPRAGMA x", "PRAGMA x"),
         ("explained PRAGMA x", "explained PRAGMA x"),
         ("EXPLAIN", ""),
     ] {
@@ -6679,6 +6694,8 @@ fn the_gate_refuses_by_the_keyword_whatever_the_class_and_by_the_class_otherwise
         "; pragma user_version",
         "\u{feff}PRAGMA user_version",
         "/* c */\u{feff}ATTACH 'x' AS y",
+        "/* c */ \x0bATTACH 'x' AS y",
+        "\u{feff}\x0bPRAGMA user_version",
         "DETACH y",
     ] {
         for writes in all {

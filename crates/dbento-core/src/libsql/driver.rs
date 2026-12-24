@@ -172,12 +172,13 @@ fn capped(rolls_back_at_cap: bool) -> ExecuteError {
     }
 }
 
-/// `sql` past the filler and the byte order marks that open it, in any order and number; SQLite
-/// reads a mark as whitespace. For reading what a statement is: the text sent keeps them.
+/// `sql` past the filler, byte order marks and vertical tabs that open it, in any order and
+/// number; SQLite takes both for whitespace, `past_filler` neither. For reading what a statement
+/// is: the text sent keeps them.
 fn lead(sql: &str) -> &str {
     let mut rest = sql;
     loop {
-        let next = past_filler(rest).trim_start_matches('\u{feff}');
+        let next = past_filler(rest).trim_start_matches(['\u{feff}', '\x0b']);
         if next.len() == rest.len() {
             return rest;
         }
