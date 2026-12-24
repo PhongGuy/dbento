@@ -82,10 +82,95 @@ async fn a_rolled_back_read_error_leaves_the_script_clean() {
     let out = dbento_pg(&db, &ws, &args);
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
-    assert!(!err.contains("after the last statement"), "{err}");
+    assert!(!err.contains("error:"), "{err}");
     let shown = &json(&out)["statements"];
     assert_eq!(shown[1]["truncated"], true, "{shown}");
     assert_eq!(shown[3]["status"], "ok", "{shown}");
+}
+
+/// A read that fails on a row long past the first, so `--max-rows 1` cuts it before the error.
+const FAILS_LATE: &str = "SELECT 1 / (x - 3000) FROM generate_series(1, 5000) x";
+
+/// Like [`FAILS_LATE`], but its volatile function may write, so its error is told outside a
+/// transaction too, and close drains it instead of cancelling it.
+const FAILS_LATE_MAY_WRITE: &str =
+    "SELECT 1 / (x - 3000), pg_sleep(0) FROM generate_series(1, 5000) x";
+
+const LATER_RAN: &str = "note: later statements ran; check what was saved";
+
+/// Runs `sql` with `--max-rows 1`, and returns its exit code and stderr.
+fn cut_at_one_row(db: &PgDb, sql: &str) -> (Option<i32>, String) {
+    let ws = workspace(db, &[]);
+    let out = dbento_pg(db, &ws, &["query", "pg", sql, "--max-rows", "1"]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    (out.status.code(), err)
+}
+
+#[tokio::test]
+async fn a_late_error_before_a_savepoint_rollback_names_the_cut_statement() {
+    let db = pg_db().await;
+    table_t(&db).await;
+    let sql = format!(
+        "BEGIN; SAVEPOINT a; {FAILS_LATE}; ROLLBACK TO a; INSERT INTO t VALUES (3, 'x'); COMMIT"
+    );
+    let (code, err) = cut_at_one_row(&db, &sql);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("error: after statement 3: division by zero (22012)\n"),
+        "{err}"
+    );
+    assert!(err.contains(LATER_RAN), "{err}");
+    let saved = db.scalar("SELECT count(*) FROM t WHERE id = 3").await;
+    assert_eq!(saved.as_deref(), Some("1"));
+}
+
+#[tokio::test]
+async fn a_late_error_that_undid_the_commit_names_the_cut_statement() {
+    let db = pg_db().await;
+    let (code, err) = cut_at_one_row(&db, &format!("BEGIN; {FAILS_LATE}; COMMIT; SELECT 1"));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("error: after statement 2: division by zero (22012)\n"),
+        "{err}"
+    );
+    assert!(err.contains(LATER_RAN), "{err}");
+}
+
+#[tokio::test]
+async fn a_late_error_after_two_cut_statements_names_neither() {
+    let db = pg_db().await;
+    let sql = format!("{FAILS_LATE_MAY_WRITE}; SELECT generate_series(1, 5); SELECT 1");
+    let (code, err) = cut_at_one_row(&db, &sql);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("error: after the script: division by zero (22012)\n"),
+        "{err}"
+    );
+    assert!(err.contains(LATER_RAN), "{err}");
+}
+
+#[tokio::test]
+async fn a_late_error_of_the_last_statement_names_it_without_a_note() {
+    let db = pg_db().await;
+    let (code, err) = cut_at_one_row(&db, &format!("SELECT 1; {FAILS_LATE_MAY_WRITE}"));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("error: after statement 2: division by zero (22012)\n"),
+        "{err}"
+    );
+    assert!(!err.contains("later statements"), "{err}");
+}
+
+#[tokio::test]
+async fn a_late_error_of_the_only_statement_needs_no_number() {
+    let db = pg_db().await;
+    let (code, err) = cut_at_one_row(&db, FAILS_LATE_MAY_WRITE);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("error: after the statement: division by zero (22012)\n"),
+        "{err}"
+    );
+    assert!(!err.contains("later statements"), "{err}");
 }
 
 #[tokio::test]

@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use dbento_core::export::{ExportFormatKind, InsertTarget};
 use dbento_core::{
     CancelHandle, Classification, ColumnInfo, ConnectError, ConnectionConfig, Engine, ExecuteError,
-    Limits, Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, ResultBatch, Secret, Session,
-    SessionOptions, Workspace, connect, default_schema, proxy_password_env_var, proxy_secret_for,
-    read_only_residual, release_secret, resolve_key_passphrase, result_ranges, single_source,
-    ssh_secrets_for, statement_count, write_question,
+    Limits, Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, ResultBatch, RunTrail, Secret,
+    Session, SessionOptions, Workspace, connect, default_schema, proxy_password_env_var,
+    proxy_secret_for, read_only_residual, release_secret, resolve_key_passphrase, result_ranges,
+    single_source, ssh_secrets_for, statement_count, write_question,
 };
 
 use crate::Exit;
@@ -439,22 +439,33 @@ struct Run<'a> {
 /// Runs the script, closes the session, then ends the sink, so a failure known only at close
 /// still reaches the output before it is finished.
 async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink) -> Exit {
-    let (result, settled) = match run_script(&mut session, run, sink).await {
+    let mut trail = RunTrail::default();
+    let (result, settled) = match run_script(&mut session, run, sink, &mut trail).await {
         Ok((exit, settled)) => (Ok(exit), settled),
         Err(e) => (Err(e), None),
     };
     let engine = session.engine();
     if let Some(s) = &settled {
         eprintln!(
-            "error: after statement {}: {}",
-            s.after,
+            "error: after {}: {}",
+            place(s.after, false),
             described(&s.error, engine)
         );
     }
     // Close drains a cut-short write, so its failed commit is only known here.
     let closed = session.close().await.err();
     if let Some(e) = &closed {
-        eprintln!("error: after the last statement: {}", described(e, engine));
+        let blamed = trail.blamed(e);
+        let alone = trail.last() == Some(0) && statement_count(engine, run.sql) == 1;
+        eprintln!(
+            "error: after {}: {}",
+            place(blamed, alone),
+            described(e, engine)
+        );
+        // Whether the later statements' work survived depends on the script's transactions.
+        if blamed != trail.last() {
+            eprintln!("note: later statements ran; check what was saved");
+        }
     }
     let closing = run_error(settled.as_ref().map(|s| &s.error), closed.as_ref());
     let failed = closing.is_some();
@@ -465,6 +476,16 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
         Exit::Failed
     });
     if failed { exit.max(Exit::Failed) } else { exit }
+}
+
+/// How a late error's message names the statement it follows, given counted from 0; `None` is
+/// one nobody can name, and `alone` says the script has no other statement.
+fn place(stmt: Option<usize>, alone: bool) -> String {
+    match stmt {
+        Some(_) if alone => "the statement".to_owned(),
+        Some(n) => format!("statement {}", n + 1),
+        None => "the script".to_owned(),
+    }
 }
 
 /// The one error the run reports, from what settling and closing answered: an unconfirmed write
@@ -480,8 +501,8 @@ fn run_error<'e>(
 /// A failure settling what a finished statement left owed, such as its drain past the cap,
 /// met while preparing the next one. It belongs to the run, not to a statement.
 struct Settled {
-    /// The finished statement it follows, counted from 1.
-    after: usize,
+    /// The finished statement it follows, counted from 0; `None` when none can be named.
+    after: Option<usize>,
     error: ExecuteError,
 }
 
@@ -491,12 +512,13 @@ struct Stop<'a> {
     cancel: &'a CancelHandle,
 }
 
-/// Streams every statement to `sink`, stopping at the first failure or Ctrl-C; the caller
-/// ends the sink with the [`Settled`] failure, if any.
+/// Streams every statement to `sink` and records it in `trail`, stopping at the first failure
+/// or Ctrl-C; the caller ends the sink with the [`Settled`] failure, if any.
 async fn run_script(
     session: &mut Session,
     run: &Run<'_>,
     sink: &mut impl Sink,
+    trail: &mut RunTrail,
 ) -> io::Result<(Exit, Option<Settled>)> {
     let Run {
         connection,
@@ -539,11 +561,8 @@ async fn run_script(
             Err(e) => {
                 exit = Exit::Failed;
                 let (text, continues) = prepare_failure(sql, &ranges, index);
-                if index > 0 && settles_earlier(&e, text, continues) {
-                    settled = Some(Settled {
-                        after: index,
-                        error: e,
-                    });
+                if let Some(after) = settles_earlier(trail, engine, &e, text, continues) {
+                    settled = Some(Settled { after, error: e });
                 } else {
                     sink.failed(index, text, &e, started.elapsed())?;
                 }
@@ -561,6 +580,7 @@ async fn run_script(
             exit = Exit::Refused;
             break;
         }
+        trail.executed(index);
         let mut stream = match pending.execute(limits).await {
             Ok(s) => s,
             Err(e) => {
@@ -599,6 +619,9 @@ async fn run_script(
             exit = Exit::Failed;
             break;
         };
+        if outcome.truncated {
+            trail.cut(index);
+        }
         sink.finished(&outcome, started.elapsed())?;
         index += 1;
     }
@@ -609,15 +632,20 @@ async fn run_script(
     Ok((exit, settled))
 }
 
-/// Whether an error from preparing statement `text` settled what ran before it: past the script's
-/// end, inside the previous result's unit, or an error only what already ran can raise.
-fn settles_earlier(e: &ExecuteError, text: Option<&str>, continues: bool) -> bool {
-    text.is_none()
-        || continues
-        || matches!(
-            e,
-            ExecuteError::StoppedAtDrainCap | ExecuteError::WriteUnconfirmed
-        )
+/// The statement an error from preparing statement `text` belongs to when it settled what ran
+/// before it: an error the trail owns, or one past the script's end or inside the previous
+/// result's unit. `None` when it is `text`'s own, `Some(None)` when nobody can be named.
+fn settles_earlier(
+    trail: &RunTrail,
+    engine: Engine,
+    e: &ExecuteError,
+    text: Option<&str>,
+    continues: bool,
+) -> Option<Option<usize>> {
+    trail.owns(engine, e).or_else(|| {
+        let ran = trail.last().is_some() && (text.is_none() || continues);
+        ran.then(|| trail.last())
+    })
 }
 
 /// The one question to ask before `sql` runs, or None when it needs no yes: its first unguarded
@@ -719,12 +747,44 @@ mod tests {
     #[test]
     fn an_unconfirmed_write_belongs_to_the_statement_that_ran() {
         let next = Some("SELECT 2");
-        let settles = |e: &ExecuteError| settles_earlier(e, next, false);
-        assert!(settles(&ExecuteError::WriteUnconfirmed));
-        assert!(settles(&ExecuteError::StoppedAtDrainCap));
-        assert!(!settles(&ExecuteError::SessionClosed));
-        assert!(settles_earlier(&ExecuteError::SessionClosed, None, false));
-        assert!(settles_earlier(&ExecuteError::SessionClosed, next, true));
+        let mut trail = RunTrail::default();
+        trail.executed(0);
+        trail.executed(1);
+        let pg = Engine::Postgres;
+        let settles = |e: &ExecuteError| settles_earlier(&trail, pg, e, next, false);
+        assert_eq!(settles(&ExecuteError::WriteUnconfirmed), Some(Some(1)));
+        assert_eq!(settles(&ExecuteError::StoppedAtDrainCap), Some(Some(1)));
+        let closed = &ExecuteError::SessionClosed;
+        assert_eq!(settles(closed), None);
+        let first = RunTrail::default();
+        assert_eq!(settles_earlier(&first, pg, closed, None, true), None);
+        assert_eq!(
+            settles_earlier(&trail, pg, closed, None, false),
+            Some(Some(1))
+        );
+        assert_eq!(
+            settles_earlier(&trail, pg, closed, next, true),
+            Some(Some(1))
+        );
+    }
+
+    #[test]
+    fn a_stop_answered_to_the_next_batch_belongs_to_the_cut_one_on_sql_server() {
+        let mut trail = RunTrail::default();
+        trail.executed(0);
+        let settles = |trail: &RunTrail, engine| {
+            settles_earlier(
+                trail,
+                engine,
+                &ExecuteError::Cancelled,
+                Some("SELECT 2"),
+                false,
+            )
+        };
+        assert_eq!(settles(&trail, Engine::Mssql), None);
+        trail.cut(0);
+        assert_eq!(settles(&trail, Engine::Mssql), Some(Some(0)));
+        assert_eq!(settles(&trail, Engine::Postgres), None);
     }
 
     #[test]

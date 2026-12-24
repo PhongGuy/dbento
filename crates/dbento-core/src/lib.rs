@@ -205,6 +205,8 @@ pub use params::{
 };
 mod pool;
 mod proxy_route;
+mod run_trail;
+pub use run_trail::RunTrail;
 mod session;
 mod split;
 mod surreal;
