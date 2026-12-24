@@ -18,3 +18,5 @@ pub(crate) mod shape;
 pub(crate) mod stream;
 #[cfg(feature = "redis")]
 pub(crate) mod table;
+#[cfg(feature = "redis")]
+pub(crate) mod unanswered;

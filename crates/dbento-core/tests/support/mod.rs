@@ -897,6 +897,26 @@ impl RdFixture {
     }
 }
 
+/// Waits until the server holds `n` blocked clients.
+#[cfg(feature = "redis")]
+pub async fn blocked_clients(db: &dbento_testkit::RedisDb, n: u64) {
+    for _ in 0..100 {
+        let info = db.text(&["INFO", "clients"]).await.unwrap();
+        let now = info
+            .lines()
+            .find_map(|l| l.strip_prefix("blocked_clients:"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+        if now == n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("blocked clients never reached {n}");
+}
+
 /// One `field=value` of the session's own `CLIENT INFO` line.
 #[cfg(feature = "redis")]
 pub async fn client_field(s: &mut Session, field: &str) -> String {
