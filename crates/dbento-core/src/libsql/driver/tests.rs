@@ -3482,30 +3482,6 @@ async fn sqld_an_explain_of_an_unknown_table_keeps_the_transaction() {
 // A COMMIT the server confirmed, whose check afterwards fails: it is saved.
 
 #[tokio::test]
-async fn a_confirmed_transaction_end_whose_check_fails_is_not_called_rolled_back() {
-    let mut wrong = Vec::new();
-    for sql in ["COMMIT", "END"] {
-        for answer in [Vec::new(), gateway_error("502 Bad Gateway")] {
-            let inner = hrana(vec![ending_reply("c1"), ending_reply("c2")], vec![false]);
-            let server = routed(move |path: &str, body: &Value| {
-                if body["requests"][0]["type"] == "get_autocommit" && body["baton"] == "c2" {
-                    return at_once(answer.clone());
-                }
-                inner(path, body)
-            })
-            .await;
-            let mut s = session(&server).await;
-            read(&mut s, "BEGIN").await.1.unwrap();
-            let (_, end) = read(&mut s, sql).await;
-            if says_rolled_back(&end) {
-                wrong.push(format!("{sql}: {end:?}"));
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-#[tokio::test]
 async fn sqld_a_confirmed_commit_whose_check_fails_is_not_called_rolled_back() {
     let table = "unchecked_commit";
     for instead in [Vec::new(), gateway_error("502 Bad Gateway")] {
@@ -3554,8 +3530,8 @@ fn what_a_statement_leaves_open_follows_its_end_and_its_keyword() {
         ("; BEGIN", Open, Open),
         ("-- a\nbegin immediate", Open, Open),
         ("SAVEPOINT s", Open, Open),
-        ("\u{feff}COMMIT", unread, unread),
-        ("\u{feff}BEGIN", unread, unread),
+        ("\u{feff}COMMIT", unconfirmed, unconfirmed),
+        ("\u{feff}BEGIN", unconfirmed, unconfirmed),
         ("INSERT INTO t VALUES (1)", Open, Nothing),
         ("SELECT 'COMMIT'", Open, Nothing),
         ("EXPLAIN COMMIT", Open, Nothing),
@@ -3618,6 +3594,8 @@ async fn an_unreadable_check_ends_the_session_only_where_a_transaction_may_be_op
         ("SELECT 1", false, None),
         (FAILED_WRITE, false, None),
         ("RELEASE s", true, Some(UNCONFIRMED)),
+        ("\u{feff}COMMIT", true, Some(UNCONFIRMED)),
+        ("\u{feff}INSERT INTO t VALUES (1)", false, Some(UNCONFIRMED)),
         ("ROLLBACK", true, Some(STATE_UNREAD)),
         (FAILED_WRITE, true, Some(STATE_UNREAD)),
         ("SELECT 1", true, Some(STATE_UNREAD)),
@@ -3766,7 +3744,7 @@ const UNSURE: [(&str, &str); 4] = [
     ("ROLLBACK TO s", STATE_UNREAD),
     ("ROLLBACK TRANSACTION TO SAVEPOINT s", STATE_UNREAD),
     ("RELEASE s", UNCONFIRMED),
-    ("\u{feff}RELEASE s", STATE_UNREAD),
+    ("\u{feff}RELEASE s", UNCONFIRMED),
 ];
 
 /// A check's answer: whether a transaction is `open`, then `probe` for the statement after it.
@@ -4838,7 +4816,7 @@ async fn an_earlier_failure_does_not_hide_the_unknown_fate_of_the_owed_write() {
     owe_write(&mut s, FAILED_WRITE).await;
     let settled = s.settle().await;
     assert!(
-        matches!(settled, Err(ExecuteError::SessionClosed)),
+        matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
         "{settled:?}"
     );
     let settled = s.settle().await;

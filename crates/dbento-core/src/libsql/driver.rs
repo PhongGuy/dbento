@@ -114,7 +114,8 @@ pub(crate) fn leaves(sql: &str, held: bool, failed: bool) -> Leaves {
         // It may be a ROLLBACK TO, which leaves the transaction open.
         "ROLLBACK" if held => Leaves::Unsure(End::Ended(STATE_UNREAD)),
         // SQLite runs text this scan finds no keyword in, such as one behind a byte order mark.
-        "" => Leaves::Unsure(End::Ended(STATE_UNREAD)),
+        // It may be a COMMIT, so it is never promised a rollback.
+        "" => Leaves::Unsure(End::Ended(UNCONFIRMED)),
         _ => before,
     }
 }
@@ -480,9 +481,8 @@ impl Shared {
     }
 
     /// Asks a finished statement's stream whether a transaction is open, and settles the session
-    /// by the answer and `leaves`. For `Unsure`, "none is open" may also mean the server took the
-    /// transaction back; that fails the stream's next statement, so one is run, and its failure
-    /// counts as an unread state, as does no answer within `bound` and the floor after it.
+    /// by the answer and `leaves`. No answer within `bound` and the floor after it counts as unread.
+    /// For `Unsure` it also runs a statement, which fails if the server took the transaction back.
     async fn check(
         self: &Arc<Self>,
         baton: Option<String>,
@@ -527,10 +527,9 @@ impl Shared {
         }
     }
 
-    /// Settles the session by the server's answer: `open` says whether a transaction is open,
-    /// `None` when that could not be read, and `next` is the stream's newest baton. The session
-    /// goes on holding the open transaction or none; it ends when the one the statement should
-    /// have left is gone, or may be. A stream not kept is closed in the background.
+    /// Settles the session by whether a transaction is `open`, `None` when that could not be read,
+    /// and `next`, the stream's newest baton. The session ends when the transaction the statement
+    /// should have left is gone, or may be. A stream not kept is closed in the background.
     fn judge(
         self: &Arc<Self>,
         open: Option<bool>,
@@ -564,8 +563,7 @@ impl Shared {
         settled
     }
 
-    /// After a terminal entry: reads the body's end, bounded so a server that holds it open does
-    /// not hold the call, then runs the check on the cursor header's baton, both within `bound`.
+    /// After a terminal entry: reads the body's end, then runs the check, both within `bound`.
     /// The outcome is known by now, so neither the bound nor a cancel undoes it, and a call dropped
     /// here takes the statement's own error out of `failed` and keeps it for `settle`.
     async fn conclude(
@@ -597,9 +595,8 @@ impl Shared {
     }
 
     /// Reads `cursor` to its terminal entry within `bound`, discarding rows, then checks it in
-    /// what is left. A body that breaks first ends the session; one past the bound is stopped by
-    /// dropping it, with a best-effort `close`, and the session is closed. A call dropped before
-    /// the terminal entry leaves the cursor owed again.
+    /// what is left. A body that breaks first or outlasts the bound ends the session. A call
+    /// dropped before the terminal entry leaves the cursor owed again.
     async fn drain(self: &Arc<Self>, cursor: Cursor, fate: Fate, bound: Duration) -> Drained {
         let started = Instant::now();
         let mut draining = Draining {
@@ -1881,9 +1878,9 @@ impl Driver for LibsqlDriver {
         CancelHandle::libsql(Arc::clone(&self.shared.cancel))
     }
 
-    /// Drains a cursor a dropped stream left owed, then spends any cancel issued meanwhile. The
-    /// owed statement's own failure is returned first, and the end of its session by the next
-    /// statement; else what ended the session, then whatever a dropped call left untold, once.
+    /// Drains a cursor a dropped stream left owed, then spends any cancel issued meanwhile. Returns
+    /// what ended the session, unless the owed statement itself failed: the next statement tells
+    /// that end. Else returns the first failure still untold, once, which may be an older one.
     async fn settle(&mut self) -> Result<(), ExecuteError> {
         let settled = match self.shared.take_owed() {
             Some(took) => self.shared.settle_took(took).await,
