@@ -4,6 +4,7 @@ use aws_sdk_dynamodb::error::{DisplayErrorContext, ProvideErrorMetadata, SdkErro
 
 use super::client::CallError;
 use super::ops::DynamoOp;
+use super::statement::Kind;
 use crate::aws::seeded::refresh_failure;
 use crate::aws::tunnel::{TunnelDown, TunnelRefused, in_chain};
 use crate::session::{ConnectError, ExecuteError};
@@ -12,6 +13,9 @@ use crate::session::{ConnectError, ExecuteError};
 pub(crate) const THROTTLED_HINT: &str = "the table's capacity is exhausted; retry later";
 /// The hint on a ValidationException for a request that carried a `NextToken`.
 pub(crate) const STALE_TOKEN_HINT: &str = "run the query again";
+
+/// Why the session ended with its SSH link.
+const TUNNEL_CLOSED: &str = "the SSH tunnel closed";
 
 const THROTTLING: [&str; 3] = [
     "ProvisionedThroughputExceededException",
@@ -28,8 +32,12 @@ const AUTH: [&str; 4] = [
 /// What went wrong, independent of whether a statement or the ping asked.
 enum Failure {
     Refused(DynamoOp),
-    /// The SSH link carrying the requests is gone; the text names the route.
-    TunnelDown(String),
+    /// The SSH link carrying the requests is gone; the text names the route. `sent` when the
+    /// request may have gone out first.
+    TunnelDown {
+        message: String,
+        sent: bool,
+    },
     /// The SSH server would not open a channel to the endpoint, or the proxy refused it.
     TunnelRefused(ConnectError),
     /// The credentials provider failed to refresh, so nothing was sent.
@@ -38,7 +46,16 @@ enum Failure {
         hint: Option<String>,
     },
     Timeout(String),
-    Unreachable(String),
+    /// The transport failed; `sent` when the request had a connection to go out on.
+    Unreachable {
+        cause: String,
+        sent: bool,
+    },
+    /// The answer broke off after a head that was no refusal.
+    Cut {
+        status: u16,
+        cause: String,
+    },
     Service {
         code: String,
         message: String,
@@ -49,7 +66,8 @@ enum Failure {
 
 /// Sorts a call failure: the SSH tunnel's own failures first, then a failed credentials
 /// refresh, since nothing was sent; then a coded reply, a codeless reply by its status, and
-/// the transport. A dispatch that timed out counts as a timeout, any other as unreachable.
+/// the transport. A dispatch that timed out counts as a timeout, any other as unreachable, sent
+/// only when hyper failed after it had connected.
 fn classify<E>(error: CallError<E>) -> Failure
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
@@ -59,7 +77,10 @@ where
         CallError::Sdk(error) => *error,
     };
     if let Some(down) = in_chain::<TunnelDown>(&error) {
-        return Failure::TunnelDown(down.to_string());
+        return Failure::TunnelDown {
+            message: down.to_string(),
+            sent: down.sent,
+        };
     }
     if let Some(refused) = in_chain::<TunnelRefused>(&error) {
         return Failure::TunnelRefused(refused.0.clone());
@@ -76,14 +97,26 @@ where
             message: error.message().unwrap_or_default().to_owned(),
         };
     }
-    if let Some(response) = error.raw_response() {
-        return Failure::Http(response.status().as_u16());
-    }
     let cause = DisplayErrorContext(&error).to_string();
+    if let Some(response) = error.raw_response() {
+        let status = response.status();
+        // The SDK keeps the body only once all of it came; a refusal is one without its text.
+        if response.body().bytes().is_none() && !status.is_client_error() {
+            let status = status.as_u16();
+            return Failure::Cut { status, cause };
+        }
+        return Failure::Http(status.as_u16());
+    }
     match &error {
         SdkError::TimeoutError(_) => Failure::Timeout(cause),
         SdkError::DispatchFailure(failure) if failure.is_timeout() => Failure::Timeout(cause),
-        SdkError::DispatchFailure(_) => Failure::Unreachable(cause),
+        SdkError::DispatchFailure(_) => {
+            // The SDK also reports what fails before hyper has the request this way, such as
+            // credentials that never came, an endpoint it cannot use or a failed signature.
+            let hyper = in_chain::<hyper_util::client::legacy::Error>(&error);
+            let sent = hyper.is_some_and(|e| !e.is_connect());
+            Failure::Unreachable { cause, sent }
+        }
         SdkError::ConstructionFailure(_)
         | SdkError::ResponseError(_)
         | SdkError::ServiceError(_) => Failure::Other(cause),
@@ -92,17 +125,40 @@ where
     }
 }
 
-/// SDK and gate failures of a statement or catalog call.
+/// The failure of a statement. One that may write and may have been sent says that it may have
+/// been saved; over HTTP the session goes on, unless its tunnel is gone.
+pub(crate) fn statement_error<E>(error: CallError<E>, kind: Kind) -> ExecuteError
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    let failure = classify(error);
+    if kind != Kind::Select {
+        if let Failure::TunnelDown { sent: true, .. } = &failure {
+            return ExecuteError::answer_lost(TUNNEL_CLOSED, false);
+        }
+        if let Failure::Unreachable { cause, sent: true } | Failure::Cut { cause, .. } = &failure {
+            return ExecuteError::answer_lost(cause.as_str(), true);
+        }
+    }
+    plain(failure)
+}
+
+/// SDK and gate failures of a catalog call.
 pub(crate) fn execute_error<E>(error: CallError<E>) -> ExecuteError
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
-    match classify(error) {
+    plain(classify(error))
+}
+
+/// `failure` of a call that saves nothing.
+fn plain(failure: Failure) -> ExecuteError {
+    match failure {
         Failure::Refused(op) => ExecuteError::ReadOnlyViolation {
             message: format!("{} is not allowed on a read-only connection", op.name()),
         },
-        Failure::TunnelDown(_) => ExecuteError::SessionEnded {
-            reason: "the SSH tunnel closed; reconnect".to_owned(),
+        Failure::TunnelDown { .. } => ExecuteError::SessionEnded {
+            reason: format!("{TUNNEL_CLOSED}; reconnect"),
         },
         Failure::TunnelRefused(e) if is_proxy(&e) => ExecuteError::database("proxy", e.to_string()),
         Failure::TunnelRefused(e) => ExecuteError::database("ssh", e.to_string()),
@@ -123,11 +179,11 @@ where
                 error
             }
         }
-        Failure::Http(status) => ExecuteError::database(
+        Failure::Http(status) | Failure::Cut { status, .. } => ExecuteError::database(
             format!("HTTP {status}"),
             format!("the endpoint answered HTTP {status} with a body that is not DynamoDB JSON"),
         ),
-        Failure::Unreachable(cause) | Failure::Other(cause) => {
+        Failure::Unreachable { cause, .. } | Failure::Other(cause) => {
             ExecuteError::database("transport", cause)
         }
     }
@@ -169,7 +225,7 @@ where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
     let message = match classify(error) {
-        Failure::TunnelDown(message) => return Some(ConnectError::SshTunnel { message }),
+        Failure::TunnelDown { message, .. } => return Some(ConnectError::SshTunnel { message }),
         Failure::TunnelRefused(e) if is_proxy(&e) => return Some(e),
         Failure::TunnelRefused(e) => {
             return Some(ConnectError::SshTunnel {
@@ -185,10 +241,10 @@ where
             None => format!("{target}: {message}"),
         },
         Failure::Service { code, message } => format!("{target}: {code}: {message}"),
-        Failure::Timeout(cause) | Failure::Unreachable(cause) => {
+        Failure::Timeout(cause) | Failure::Unreachable { cause, .. } => {
             format!("{target}: cannot reach the endpoint: {cause}")
         }
-        Failure::Http(status) => format!(
+        Failure::Http(status) | Failure::Cut { status, .. } => format!(
             "{target}: the endpoint answered HTTP {status} with a body that is not DynamoDB JSON"
         ),
         Failure::Refused(op) => format!("{target}: {} was refused", op.name()),

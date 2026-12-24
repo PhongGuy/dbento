@@ -2,6 +2,9 @@
 //! A transaction span or a `LET` keeps later statements in its own call, and a literal
 //! top-level `USE` becomes no text at all. The driver spec's "Scripts and units" has the rules.
 
+#[cfg(feature = "surrealdb")]
+pub(crate) mod saves;
+
 use std::ops::Range;
 
 use super::lex::{Kind, LexError, Tok, alternate, lex, on_path};

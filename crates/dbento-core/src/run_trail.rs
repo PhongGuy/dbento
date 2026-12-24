@@ -55,10 +55,7 @@ impl RunTrail {
             && matches!(e, ExecuteError::Cancelled | ExecuteError::Timeout)
             && self.last.is_some()
             && self.cut == self.last;
-        let ran = matches!(
-            e,
-            ExecuteError::WriteUnconfirmed | ExecuteError::StoppedAtDrainCap
-        );
+        let ran = e.write_unconfirmed() || matches!(e, ExecuteError::StoppedAtDrainCap);
         (stopped || ran).then_some(self.last)
     }
 }
@@ -118,6 +115,8 @@ mod tests {
         for engine in [Engine::Postgres, Engine::Mysql, Engine::Mssql] {
             for e in [
                 ExecuteError::WriteUnconfirmed,
+                ExecuteError::answer_lost("the connection was lost", false),
+                ExecuteError::answer_lost("dispatch failure", true),
                 ExecuteError::StoppedAtDrainCap,
             ] {
                 assert_eq!(trail(3, &[]).owns(engine, &e), Some(Some(2)));

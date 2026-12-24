@@ -716,6 +716,16 @@ pub enum ExecuteError {
         /// Why it ended.
         reason: String,
     },
+    /// The connection was lost before the database answered a statement that may have saved
+    /// changes. Built with [`ExecuteError::answer_lost`].
+    #[error("{}", answer_lost_text(reason, *session_open))]
+    #[non_exhaustive]
+    AnswerLost {
+        /// Why the answer never came.
+        reason: String,
+        /// Whether the session can still run statements, as over HTTP.
+        session_open: bool,
+    },
     /// The server's answer ended before the statement did; never a success or a truncation.
     #[error("{}", incomplete_text(*began))]
     IncompleteResult {
@@ -736,6 +746,19 @@ fn incomplete_text(began: bool) -> &'static str {
         "the server ended the statement before it started (a proxy, the network or a server \
          refusal)"
     }
+}
+
+/// The text of `AnswerLost`: only a closed session is called closed.
+fn answer_lost_text(reason: &str, session_open: bool) -> String {
+    let closed = if session_open {
+        ""
+    } else {
+        "the session is closed: "
+    };
+    format!(
+        "{closed}{reason}; the database never confirmed the last write, so it may or may not \
+         have been saved; check the data before running it again"
+    )
 }
 
 impl ExecuteError {
@@ -819,7 +842,30 @@ impl ExecuteError {
                 | ExecuteError::WriteUnconfirmed
                 | ExecuteError::SessionEnded { .. }
                 | ExecuteError::StoppedAtDrainCap
+                | ExecuteError::AnswerLost {
+                    session_open: false,
+                    ..
+                }
         )
+    }
+
+    /// True when a write may or may not have been saved, so the data needs a check before the
+    /// statement runs again.
+    pub fn write_unconfirmed(&self) -> bool {
+        matches!(
+            self,
+            ExecuteError::WriteUnconfirmed | ExecuteError::AnswerLost { .. }
+        )
+    }
+
+    /// The error of a write whose answer was lost for `reason`; `session_open` says whether the
+    /// session can still run statements. `reason` must not itself say that the session is closed,
+    /// since the text adds that when it is.
+    pub fn answer_lost(reason: impl Into<String>, session_open: bool) -> Self {
+        ExecuteError::AnswerLost {
+            reason: reason.into(),
+            session_open,
+        }
     }
 
     /// A database error with only a code and a message; every other field is empty.
@@ -3459,6 +3505,49 @@ mod tests {
             ExecuteError::Timeout.message_for(Engine::Mysql),
             "the statement timed out"
         );
+    }
+
+    #[test]
+    fn a_lost_answer_keeps_its_reason_and_says_to_check() {
+        let warning = "the database never confirmed the last write, so it may or may not have \
+                       been saved; check the data before running it again";
+        let open = ExecuteError::answer_lost("dispatch failure", true);
+        assert_eq!(open.to_string(), format!("dispatch failure; {warning}"));
+        let closed = ExecuteError::answer_lost("the connection was lost", false);
+        assert_eq!(
+            closed.to_string(),
+            format!("the session is closed: the connection was lost; {warning}")
+        );
+        for e in [open, closed] {
+            for engine in [Engine::Redis, Engine::Surrealdb, Engine::Dynamodb] {
+                assert_eq!(e.message_for(engine), e.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_closes_the_session_only_when_it_says_so() {
+        assert!(ExecuteError::answer_lost("lost", false).closes_session());
+        assert!(!ExecuteError::answer_lost("lost", true).closes_session());
+    }
+
+    #[test]
+    fn only_a_write_nobody_confirmed_is_unconfirmed() {
+        assert!(ExecuteError::WriteUnconfirmed.write_unconfirmed());
+        for open in [true, false] {
+            assert!(ExecuteError::answer_lost("lost", open).write_unconfirmed());
+        }
+        for e in [
+            ExecuteError::SessionClosed,
+            ExecuteError::SessionEnded {
+                reason: "lost".into(),
+            },
+            ExecuteError::StoppedAtDrainCap,
+            ExecuteError::Timeout,
+            ExecuteError::database("transport", "dispatch failure"),
+        ] {
+            assert!(!e.write_unconfirmed(), "{e}");
+        }
     }
 
     #[test]

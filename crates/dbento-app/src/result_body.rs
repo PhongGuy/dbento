@@ -202,6 +202,13 @@ pub fn error_view_timed(r: &StatementResult, timeout: Option<Duration>) -> Optio
         v.hint = hint.clone();
         v.position = *position;
     }
+    // The same loss of a read is a transport failure, and the session goes on after both.
+    if let ExecuteError::AnswerLost {
+        session_open: true, ..
+    } = e
+    {
+        v.code = Some("transport".to_owned());
+    }
     // Keep any engine-specific tail after the core's own wording of a timeout.
     if let (ExecuteError::Timeout, Some(limit)) = (e, timeout) {
         let base = ExecuteError::Timeout.to_string();

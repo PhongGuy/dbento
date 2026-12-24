@@ -262,6 +262,33 @@ fn an_empty_database_code_shows_no_code() {
 }
 
 #[test]
+fn a_lost_answer_keeps_the_transport_code_only_while_the_session_is_open() {
+    for (open, code) in [(true, Some("transport")), (false, None)] {
+        let mut store = ResultStore::new(Arc::from(Vec::new()));
+        let lost = ExecuteError::answer_lost("dispatch failure", open);
+        store.finish(StatementEnd::Failed(lost));
+        let r = StatementResult {
+            stmt: 0,
+            sql: "INSERT INTO \"h\" VALUE {'id': '1'}".into(),
+            engine: Some(Engine::Dynamodb),
+            epoch: 0,
+            store,
+            elapsed: None,
+            source: None,
+            plan: None,
+            writes: None,
+            session_gen: 0,
+            count: CountState::Idle,
+            after: Default::default(),
+        };
+        let v = error_view(&r).unwrap();
+        assert_eq!(v.code.as_deref(), code);
+        assert!(v.message.contains("may or may not have been saved"));
+        assert_eq!(code_label(Some(Engine::Dynamodb), &v).as_deref(), code);
+    }
+}
+
+#[test]
 fn a_timeout_names_the_configured_statement_timeout() {
     let timed_out = |engine| {
         let mut store = ResultStore::new(Arc::from(Vec::new()));
