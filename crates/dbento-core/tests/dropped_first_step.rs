@@ -1451,9 +1451,10 @@ mod postgres {
         closed(s).await.unwrap();
     }
 
-    /// The holder's lock on the test database's own trigger catalog, which only the last lookup
-    /// of `relation_objects` reads. An insert on a table without triggers does not wait on it.
-    const HOLD_TRIGGERS: &str = "BEGIN; LOCK TABLE pg_catalog.pg_trigger IN ACCESS EXCLUSIVE MODE";
+    /// The holder's lock on the constraint catalog, which `relation_objects` reads. A backend that
+    /// starts never reads it, unlike `pg_trigger`, so the tests' own probes can still connect.
+    const HOLD_CONSTRAINTS: &str =
+        "BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE";
 
     /// How far a lookup of `t`'s objects gets before its future is dropped.
     #[derive(Debug, Clone, Copy)]
@@ -1471,7 +1472,7 @@ mod postgres {
         let t = dbento_core::RelationRef::new("public", "t");
         match at {
             LookupDrop::Querying | LookupDrop::Blocked => {
-                held.holder.batch_execute(HOLD_TRIGGERS).await.unwrap();
+                held.holder.batch_execute(HOLD_CONSTRAINTS).await.unwrap();
                 let lookup = held.s.relation_objects(&t);
                 let r = tokio::time::timeout(Duration::from_millis(500), lookup).await;
                 assert!(r.is_err(), "the lookup answered: {r:?}");
@@ -1677,10 +1678,6 @@ mod postgres {
         })
         .await;
     }
-
-    /// The holder's lock on the test database's own constraint catalog, which `foreign_keys` reads.
-    const HOLD_CONSTRAINTS: &str =
-        "BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE";
 
     /// Drops a lookup of `t`'s foreign keys while it waits on the holder, who keeps its lock.
     async fn drop_a_bare_lookup(held: &mut Held) {
