@@ -4131,7 +4131,7 @@ async fn an_autocommit_read_answered_by_a_proxy_does_not_say_it_may_have_committ
 
 use super::{Client, Driver, LibsqlCancel, LibsqlDriver, Shared, State, probe};
 use crate::libsql::fake::conn;
-use crate::session::StreamItem;
+use crate::session::{StreamItem, TruncatedBy};
 
 /// `hrana_then`, except that the check on the baton c9 is never answered.
 fn hrana_unchecked(
@@ -4821,4 +4821,248 @@ async fn an_earlier_failure_does_not_hide_the_unknown_fate_of_the_owed_write() {
     );
     let settled = s.settle().await;
     assert!(constraint(&settled), "{settled:?}");
+}
+
+// A stream read again after a call on it was dropped gives what that call had read or would have
+// read: the rows first, then the statement's real end.
+
+/// A session whose next cursor answers `parts`; when `held`, inside a transaction that every later
+/// check says is still open.
+async fn holding(parts: Parts, held: bool) -> (Routed, Session) {
+    let (before, autocommit) = if held {
+        (vec![ending_reply("c1")], vec![false; 8])
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let server = routed(hrana_then(before, autocommit, parts)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    if held {
+        read(&mut s, "BEGIN").await.1.unwrap();
+    }
+    (server, s)
+}
+
+/// Two rows at once, then `end` and the body's end `AFTER_THE_DROP`.
+fn ends_after_the_drop(end: &str) -> Parts {
+    let mut parts = at_once(chunked(&[&head("c9"), BEGIN, ROW, ROW], false));
+    let line = format!("{:x}\r\n{end}\n\r\n0\r\n\r\n", end.len() + 1);
+    parts.push((AFTER_THE_DROP, line.into_bytes()));
+    parts
+}
+
+/// What a stream gave once the calls on it before were dropped.
+#[derive(Debug)]
+struct ReadAgain {
+    /// The rows of each batch, in order.
+    batches: Vec<usize>,
+    end: Result<Outcome, ExecuteError>,
+}
+
+/// Runs `sql` under `limits`, drops `drops` reads of its stream while they wait, then reads the
+/// same stream to its end.
+async fn read_again(s: &mut Session, sql: &str, limits: Limits, drops: usize) -> ReadAgain {
+    let mut script = s.script(sql);
+    let p = script.next().await.unwrap().unwrap();
+    let mut stream = p.execute(limits).await.unwrap();
+    for _ in 0..drops {
+        dropped_waiting(stream.next_batch()).await;
+    }
+    let mut batches = Vec::new();
+    let rest = async {
+        loop {
+            match stream.next_batch().await {
+                Ok(Some(b)) => batches.push(b.len()),
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        }
+    };
+    let end = tokio::time::timeout(PAST_THE_CAP, rest)
+        .await
+        .expect("the repeated read answers");
+    let end = end.map(|()| stream.outcome().cloned().expect("an outcome once done"));
+    ReadAgain { batches, end }
+}
+
+/// The one row came once and first, then a clean end that counts it, cut short by `cut`.
+fn done_after_its_row(again: &ReadAgain, cut: Option<TruncatedBy>) -> bool {
+    again.batches == [1]
+        && again.end.as_ref().is_ok_and(|o| {
+            o.rows == 1
+                && o.truncated == cut.is_some()
+                && o.truncated_by == cut
+                && o.rows_affected.is_none()
+        })
+}
+
+/// The one row came once and first, then an error `is` accepts.
+fn failed_after_its_row(
+    again: ReadAgain,
+    is: impl FnOnce(&Result<(), ExecuteError>) -> bool,
+) -> bool {
+    again.batches == [1] && is(&again.end.map(|_| ()))
+}
+
+/// Nothing is told twice, and `sql` was sent once: `before` counts the cursors ahead of it.
+async fn assert_told_and_sent_once(server: &Routed, s: &mut Session, before: bool, case: &str) {
+    let settled = s.settle().await;
+    assert!(settled.is_ok(), "{case}, told already: {settled:?}");
+    let cursors = sent(server, "cursor").len();
+    assert_eq!(cursors, 1 + usize::from(before), "{case}: sent once");
+}
+
+#[tokio::test]
+async fn a_stream_read_again_after_a_dropped_drain_does_not_say_the_session_closed() {
+    for held in [false, true] {
+        for fails in [false, true] {
+            for drops in [1, 2] {
+                let case = format!("held {held}, fails {fails}, {drops} drops");
+                let parts = ends_after_the_drop(if fails { FAILED } else { END });
+                let (server, mut s) = holding(parts, held).await;
+                let limits = limited(1, OnTruncate::Drain);
+                let again = read_again(&mut s, RETURNING, limits, drops).await;
+                let seen = format!("{case}: {again:?}");
+                let right = if fails {
+                    failed_after_its_row(again, constraint)
+                } else {
+                    done_after_its_row(&again, Some(TruncatedBy::Rows))
+                };
+                assert!(right, "{seen}");
+                assert_told_and_sent_once(&server, &mut s, held, &case).await;
+                goes_on(&mut s).await;
+            }
+        }
+    }
+}
+
+/// Drops a read in the wait after each end of `READ_ENDS` that `fails` or not, live or at the end
+/// of a truncating drain, then reads the stream again.
+async fn assert_dropped_checks_are_told(fails: bool) {
+    for cut in [None, Some(TruncatedBy::Rows)] {
+        for tail in [true, false] {
+            for (sql, held, _, why) in READ_ENDS.into_iter().filter(|end| end.2 == fails) {
+                let case = format!("{sql}, held {held}, tail {tail}, cut {cut:?}");
+                let limits = match cut {
+                    Some(_) => limited(0, OnTruncate::Drain),
+                    None => Limits::default(),
+                };
+                let (server, mut s) = held_up_after_its_end(tail, held, fails).await;
+                // A drain that starts at the first row has none to give.
+                let rows = usize::from(cut.is_none());
+                let again = read_again(&mut s, sql, limits, 1).await;
+                assert_eq!(again.batches, vec![1; rows], "{case}: {again:?}");
+                match (fails, why) {
+                    (true, _) => {
+                        let end = again.end.map(|_| ());
+                        assert!(constraint(&end), "{case}: {end:?}");
+                    }
+                    (false, Some(why)) => {
+                        let end = again.end.map(|_| ());
+                        assert!(ended_with(&end, why), "{case}: {end:?}");
+                    }
+                    (false, None) => {
+                        let o = again.end.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                        assert_eq!((o.rows, o.truncated_by), (rows as u64, cut), "{case}");
+                    }
+                }
+                assert_told_and_sent_once(&server, &mut s, held, &case).await;
+                let (_, next) = read(&mut s, "SELECT 1").await;
+                match why {
+                    Some(why) => assert!(ended_with(&next, why), "{case}, next: {next:?}"),
+                    None => assert!(next.is_ok(), "{case}, next: {next:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stream_read_again_after_a_dropped_check_does_not_say_the_session_closed() {
+    assert_dropped_checks_are_told(false).await;
+}
+
+#[tokio::test]
+async fn a_stream_read_again_after_a_failures_dropped_check_does_not_say_the_session_closed() {
+    assert_dropped_checks_are_told(true).await;
+}
+
+#[tokio::test]
+async fn a_stream_read_again_after_a_dropped_check_keeps_its_count_of_changed_rows() {
+    let server = routed(hrana_unchecked(false, at_once(affecting_reply("c9")))).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    let again = read_again(&mut s, FAILED_WRITE, Limits::default(), 1).await;
+    let affected = again.end.map(|o| o.rows_affected);
+    assert!(matches!(affected, Ok(Some(1))), "{affected:?}");
+}
+
+#[tokio::test]
+async fn a_resumed_drain_past_its_cap_says_what_became_of_the_write() {
+    for held in [false, true] {
+        let c9 = head("c9");
+        let (server, mut s) = stalling_session(&[&c9, BEGIN, ROW, ROW], held).await;
+        let limits = limited(1, OnTruncate::Drain);
+        let again = read_again(&mut s, RETURNING, limits, 1).await;
+        let seen = format!("held {held}: {again:?}");
+        let right = failed_after_its_row(again, |end| match end {
+            Err(ExecuteError::StoppedAtDrainCap) => held,
+            Err(ExecuteError::WriteUnconfirmed) => !held,
+            _ => false,
+        });
+        assert!(right, "{seen}");
+        assert_told_and_sent_once(&server, &mut s, held, &seen).await;
+        let (_, next) = read(&mut s, "SELECT 1").await;
+        assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_stream_dropped_between_its_kept_rows_and_its_kept_failure_leaves_it_to_settle() {
+    let (_server, mut s) = held_up_after_its_end(false, false, true).await;
+    {
+        let mut script = s.script(RETURNING);
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(Limits::default()).await.unwrap();
+        dropped_waiting(stream.next_batch()).await;
+        let batch = stream.next_batch().await.expect("the rows come first");
+        assert_eq!(batch.expect("a batch").len(), 1);
+    }
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+    s.settle().await.expect("told once");
+}
+
+#[tokio::test]
+async fn an_execute_dropped_in_a_held_failures_check_tells_the_failure_and_the_end() {
+    let whole = chunked(&[&head("c9"), FAILED], true);
+    let server = routed(hrana_unchecked(true, at_once(whole))).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    {
+        let mut script = s.script(FAILED_WRITE);
+        let p = script.next().await.unwrap().unwrap();
+        dropped_waiting(p.execute(Limits::default())).await;
+    }
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(ended_with(&next, STATE_UNREAD), "{next:?}");
+}
+
+#[tokio::test]
+async fn an_execute_dropped_before_its_columns_is_settled_later() {
+    let c9 = head("c9");
+    let mut parts = at_once(chunked(&[&c9], false));
+    let rest = chunked(&[BEGIN, ROW, FAILED], true);
+    let at = rest.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    parts.push((AFTER_THE_DROP, rest[at..].to_vec()));
+    let (server, mut s) = holding(parts, false).await;
+    {
+        let mut script = s.script(RETURNING);
+        let p = script.next().await.unwrap().unwrap();
+        dropped_waiting(p.execute(Limits::default())).await;
+    }
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+    assert_told_and_sent_once(&server, &mut s, false, "before its columns").await;
+    goes_on(&mut s).await;
 }

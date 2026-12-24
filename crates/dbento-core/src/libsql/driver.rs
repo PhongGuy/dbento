@@ -286,16 +286,10 @@ pub(crate) enum Took {
 }
 
 /// How draining a cursor to its end went.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a return value matched at once, never stored"
-)]
 enum Drained {
-    /// It reached its terminal entry and was checked; `failed` is the statement's own error.
-    Ended {
-        failed: Option<ExecuteError>,
-        checked: Result<(), ExecuteError>,
-    },
+    /// It reached its terminal entry and was checked, with this answer; the statement's own error
+    /// is in the caller's slot.
+    Ended(Result<(), ExecuteError>),
     /// The body broke before its terminal entry; the session ended.
     Cut,
     /// It ran past the drain bound and was stopped; the session is closed.
@@ -564,8 +558,9 @@ impl Shared {
     }
 
     /// After a terminal entry: reads the body's end, then runs the check, both within `bound`.
-    /// The outcome is known by now, so neither the bound nor a cancel undoes it, and a call dropped
-    /// here takes the statement's own error out of `failed` and keeps it for `settle`.
+    /// The outcome is known by now, so neither the bound nor a cancel undoes it. `failed` is the
+    /// owner's slot for the statement's own error; a call dropped here leaves in it what it had
+    /// yet to tell, the session's end included.
     async fn conclude(
         self: &Arc<Self>,
         mut cursor: Cursor,
@@ -595,28 +590,31 @@ impl Shared {
     }
 
     /// Reads `cursor` to its terminal entry within `bound`, discarding rows, then checks it in
-    /// what is left. A body that breaks first or outlasts the bound ends the session. A call
-    /// dropped before the terminal entry leaves the cursor owed again.
-    async fn drain(self: &Arc<Self>, cursor: Cursor, fate: Fate, bound: Duration) -> Drained {
+    /// what is left. A body that breaks first or outlasts the bound ends the session. It works in
+    /// its owner's slots: a call dropped before the terminal entry leaves the cursor in its own, to
+    /// drain again, and one dropped after it leaves `failed` as `conclude` does.
+    async fn drain(
+        self: &Arc<Self>,
+        slot: &mut Option<Cursor>,
+        failed: &mut Option<ExecuteError>,
+        fate: Fate,
+        bound: Duration,
+    ) -> Drained {
         let started = Instant::now();
-        let mut draining = Draining {
-            shared: self,
-            cursor: Some(cursor),
-            fate,
-        };
-        let read = tokio::time::timeout(bound, draining.read_to_end()).await;
-        let Some(cursor) = draining.cursor.take() else {
+        let read = tokio::time::timeout(bound, read_to_end(slot)).await;
+        // Nothing awaits between here and the end of the session or the guard of `conclude`.
+        let Some(cursor) = slot.take() else {
             return Drained::Cut;
         };
         match read {
-            Ok(Some(mut failed)) => {
+            Ok(Some(own)) => {
+                *failed = own;
                 let leaves = fate.leaves(failed.is_some());
                 let bound = Bound {
                     left: bound.saturating_sub(started.elapsed()),
                     cancels: false,
                 };
-                let checked = self.conclude(cursor, &mut failed, leaves, bound).await;
-                Drained::Ended { failed, checked }
+                Drained::Ended(self.conclude(cursor, failed, leaves, bound).await)
             }
             Ok(None) => {
                 self.stop_cursor(cursor, cut_end(fate.rolls_back_at_cap));
@@ -632,17 +630,23 @@ impl Shared {
     /// Drains an owed cursor. Its statement's own failure is kept unreported for `settle` or
     /// `close`, and only what the drain did to the session is in `session`.
     async fn settle_owed(self: &Arc<Self>, cursor: Cursor, fate: Fate, bound: Duration) -> Settled {
-        let (failed, session) = match self.drain(cursor, fate, bound).await {
-            Drained::Ended { failed, checked } => (failed, checked),
-            Drained::Cut => (None, Err(cut_end(fate.rolls_back_at_cap).error())),
-            Drained::Capped => (None, Err(capped(fate.rolls_back_at_cap))),
+        let mut owed = Draining {
+            shared: self,
+            cursor: Some(cursor),
+            failed: None,
+            fate,
         };
-        let kept = failed.is_some();
-        if let Some(e) = failed {
-            self.keep_unreported(e);
-        }
+        let drained = self
+            .drain(&mut owed.cursor, &mut owed.failed, fate, bound)
+            .await;
+        let session = match drained {
+            Drained::Ended(checked) => checked,
+            Drained::Cut => Err(cut_end(fate.rolls_back_at_cap).error()),
+            Drained::Capped => Err(capped(fate.rolls_back_at_cap)),
+        };
+        // `owed` keeps the failure as it goes, here as in a dropped call.
         Settled {
-            failed: kept,
+            failed: owed.failed.is_some(),
             session,
         }
     }
@@ -979,45 +983,45 @@ impl Drop for Taken<'_> {
     }
 }
 
-/// A cursor being drained, out of its stream's reach. Dropped before its terminal entry is read,
-/// the call was dropped mid-way, and the cursor is owed again to the next one.
-struct Draining<'a> {
-    shared: &'a Arc<Shared>,
-    /// `None` once its terminal entry was read or it was given up: a finished cursor owed again
-    /// would read as a cut.
-    cursor: Option<Cursor>,
-    fate: Fate,
-}
-
-impl Draining<'_> {
-    /// Reads on to the terminal entry, discarding rows. `Some` holds the statement's own failure,
-    /// if it ended in one; `None` is a cut.
-    async fn read_to_end(&mut self) -> Option<Option<ExecuteError>> {
-        let cursor = self.cursor.as_mut()?;
-        loop {
-            match cursor.next().await {
-                Ok(Some(Entry::Row(_) | Entry::Begin(_))) => {}
-                Ok(Some(Entry::End { .. })) => return Some(None),
-                Ok(Some(Entry::Failed { code, message })) => {
-                    return Some(Some(ExecuteError::database(code, message)));
-                }
-                Ok(None) | Err(_) => return None,
+/// Reads the cursor in `slot` on to its terminal entry, discarding rows. `Some` holds the
+/// statement's own failure, if it ended in one; `None` is a cut.
+async fn read_to_end(slot: &mut Option<Cursor>) -> Option<Option<ExecuteError>> {
+    let cursor = slot.as_mut()?;
+    loop {
+        match cursor.next().await {
+            Ok(Some(Entry::Row(_) | Entry::Begin(_))) => {}
+            Ok(Some(Entry::End { .. })) => return Some(None),
+            Ok(Some(Entry::Failed { code, message })) => {
+                return Some(Some(ExecuteError::database(code, message)));
             }
+            Ok(None) | Err(_) => return None,
         }
     }
+}
+
+/// The owner of a cursor a dropped call left owed, while a later call drains it. Dropped before
+/// the terminal entry is read, it owes the cursor again; after it, what is still in `failed` is
+/// kept for `settle` or `close`.
+struct Draining<'a> {
+    shared: &'a Arc<Shared>,
+    cursor: Option<Cursor>,
+    failed: Option<ExecuteError>,
+    fate: Fate,
 }
 
 impl Drop for Draining<'_> {
     fn drop(&mut self) {
         if let Some(cursor) = self.cursor.take() {
             self.shared.owe(Box::new(cursor), self.fate);
+        } else if let Some(e) = self.failed.take() {
+            self.shared.keep_unreported(e);
         }
     }
 }
 
 /// A statement whose end was read and whose check is not done. Dropped while armed, its call was
-/// dropped: the session settles as after an unreadable check, and what the call would have told
-/// is kept for `settle` or `close`.
+/// dropped: the session settles as after an unreadable check, and an end that gives is left in
+/// `failed` for its owner, unless the statement's own error is there already.
 struct Concluding<'a> {
     shared: &'a Arc<Shared>,
     baton: Option<String>,
@@ -1037,12 +1041,8 @@ impl Drop for Concluding<'_> {
         if !self.armed {
             return;
         }
-        // The first one kept stands, so the statement's own failure goes before the end.
-        if let Some(e) = self.failed.take() {
-            self.shared.keep_unreported(e);
-        }
         if let Err(end) = self.shared.judge(None, self.baton.take(), self.leaves) {
-            self.shared.keep_unreported(end);
+            self.failed.get_or_insert(end);
         }
     }
 }
@@ -1162,10 +1162,16 @@ pub(crate) struct LibsqlStream {
     grace: Option<Grace>,
     /// The bound a row met in the grace: later rows are discarded up to the end.
     skipping: Option<TruncatedBy>,
-    /// Returned by the call after the flushed batch.
+    /// Set while a truncating drain runs: a call dropped in it leaves the next one to resume it,
+    /// or to tell its end.
+    draining: Option<TruncatedBy>,
+    /// Returned by the call after the flushed batch, or after a call dropped in the check.
     failed: Option<ExecuteError>,
-    /// `Done`'s outcome, returned by the call after the flushed batch.
+    /// `Done`'s outcome, returned as `failed` is, which goes before it.
     outcome: Option<Outcome>,
+    /// Set while a call reads the statement's end, so still set if that call was dropped: what it
+    /// left in `failed` no caller has seen coming, and is owed to `settle`.
+    settling: bool,
 }
 
 impl LibsqlStream {
@@ -1239,8 +1245,9 @@ impl LibsqlStream {
 
     /// After a terminal entry: reads the body's end, so the connection can be reused, then runs
     /// the check on the cursor header's baton, in what is left of the grace or of the statement
-    /// timeout. `failed` is the statement's own error, kept for `settle` if this call is dropped.
-    async fn terminal(&mut self, mut failed: Option<ExecuteError>) -> Result<(), ExecuteError> {
+    /// timeout. The caller has put the answer in `failed` or `outcome`, where a dropped call leaves
+    /// it, and takes it back out.
+    async fn terminal(&mut self) -> Result<(), ExecuteError> {
         let Some(cursor) = self.cursor.take() else {
             return Ok(());
         };
@@ -1252,16 +1259,23 @@ impl LibsqlStream {
             },
             cancels: true,
         };
-        let leaves = self.fate.leaves(failed.is_some());
+        let leaves = self.fate.leaves(self.failed.is_some());
+        self.settling = true;
         let shared = &self.shared;
-        shared.conclude(cursor, &mut failed, leaves, bound).await
+        let checked = shared
+            .conclude(cursor, &mut self.failed, leaves, bound)
+            .await;
+        self.settling = false;
+        checked
     }
 
     /// `terminal` for a statement that ended in its own error, which stands whatever the check
     /// finds.
     async fn ended_in_error(&mut self, code: String, message: String) -> ExecuteError {
         let error = || ExecuteError::database(code.clone(), message.clone());
-        let _ = self.terminal(Some(error())).await;
+        self.failed = Some(error());
+        let _ = self.terminal().await;
+        self.failed = None;
         error()
     }
 
@@ -1389,39 +1403,57 @@ impl LibsqlStream {
                 Ok(self.truncated(by))
             }
             (OnTruncate::Drain, TruncatedBy::Rows | TruncatedBy::Bytes)
-            | (OnTruncate::Park, TruncatedBy::Bytes) => self.drain(by).await,
+            | (OnTruncate::Park, TruncatedBy::Bytes) => return self.drain(by).await,
         };
         let batch = self.flush();
         self.deliver(batch, end)
     }
 
-    /// Ends a cut-short statement: abandoned at once under the drop exception, else read to its
-    /// end and checked within the drain bound.
-    async fn drain(&mut self, by: TruncatedBy) -> Result<Outcome, ExecuteError> {
-        if self.abandon {
+    /// Ends a cut-short statement, then hands over the rows still held: abandoned at once under the
+    /// drop exception, else read to its end and checked within the drain bound. Called again after
+    /// a dropped call, it goes on where that one stopped, under a new bound.
+    async fn drain(&mut self, by: TruncatedBy) -> Result<StreamItem, ExecuteError> {
+        let end = if self.abandon {
             self.stop();
-            return Ok(self.truncated(by));
-        }
-        let Some(cursor) = self.cursor.take() else {
-            return Err(ExecuteError::SessionClosed);
+            Ok(self.truncated(by))
+        } else {
+            self.draining = Some(by);
+            self.settling = true;
+            let shared = &self.shared;
+            let drained = shared
+                .drain(&mut self.cursor, &mut self.failed, self.fate, shared.drain)
+                .await;
+            self.settling = false;
+            self.draining = None;
+            match (drained, self.failed.take()) {
+                (Drained::Ended(_), Some(e)) => Err(e),
+                (Drained::Ended(checked), None) => checked.map(|()| self.truncated(by)),
+                (Drained::Cut, _) => Err(ExecuteError::IncompleteResult {
+                    rows_delivered: self.rows,
+                    began: true,
+                }),
+                (Drained::Capped, _) => Err(capped(self.fate.rolls_back_at_cap)),
+            }
         };
-        match self
-            .shared
-            .drain(cursor, self.fate, self.shared.drain)
-            .await
-        {
-            Drained::Ended {
-                failed: Some(e), ..
-            } => Err(e),
-            Drained::Ended {
-                failed: None,
-                checked,
-            } => checked.map(|()| self.truncated(by)),
-            Drained::Cut => Err(ExecuteError::IncompleteResult {
-                rows_delivered: self.rows,
-                began: true,
-            }),
-            Drained::Capped => Err(capped(self.fate.rolls_back_at_cap)),
+        let batch = self.flush();
+        self.deliver(batch, end)
+    }
+
+    /// What earlier calls left to say, once the statement's end was read: the rows still held, then
+    /// the error, else the outcome. `None` when there is nothing.
+    fn left_untold(&mut self) -> Option<Result<StreamItem, ExecuteError>> {
+        if self.failed.is_none() && self.outcome.is_none() && self.draining.is_none() {
+            return None;
+        }
+        if let Some(batch) = self.flush() {
+            return Some(Ok(StreamItem::Batch(batch)));
+        }
+        let (failed, outcome) = (self.failed.take(), self.outcome.take());
+        let drained = self.draining.take().map(|by| self.truncated(by));
+        self.settling = false;
+        match failed {
+            Some(e) => Some(Err(e)),
+            None => outcome.or(drained).map(|o| Ok(StreamItem::Done(o))),
         }
     }
 
@@ -1441,11 +1473,9 @@ impl LibsqlStream {
     /// The statement reached `step_end`: the check, then its outcome, cut short if its grace
     /// discarded rows.
     async fn ended(&mut self, affected: u64) -> Result<StreamItem, ExecuteError> {
-        let checked = self.terminal(None).await;
-        let batch = self.flush();
         let counts =
             self.columns.is_empty() && (counts_rows(past_filler(&self.sql)) || affected > 0);
-        let end = checked.map(|()| match self.skipping {
+        let outcome = match self.skipping {
             Some(by) => self.truncated(by),
             None => Outcome {
                 rows: self.rows,
@@ -1456,16 +1486,26 @@ impl LibsqlStream {
                 rolled_back: false,
                 consumed_capacity: None,
             },
-        });
-        self.deliver(batch, end)
+        };
+        self.outcome = Some(outcome.clone());
+        let checked = self.terminal().await;
+        self.outcome = None;
+        let batch = self.flush();
+        self.deliver(batch, checked.map(|()| outcome))
     }
 }
 
 impl Drop for LibsqlStream {
     fn drop(&mut self) {
         // A read under the drop exception is abandoned; any other statement dropped before its
-        // terminal entry is owed to the next call, which drains it.
+        // terminal entry is owed to the next call, which drains it. Past it, what a dropped call
+        // left untold goes to `settle`.
         let Some(cursor) = self.cursor.take() else {
+            if self.settling
+                && let Some(e) = self.failed.take()
+            {
+                self.shared.keep_unreported(e);
+            }
             return;
         };
         if self.abandon {
@@ -1813,19 +1853,24 @@ impl Driver for LibsqlDriver {
             budget,
             grace,
             skipping: None,
+            draining: None,
             failed: None,
             outcome: None,
+            settling: false,
         };
         let columns = stream.begin().await?;
         Ok((columns, stream))
     }
 
     async fn next_event(stream: &mut LibsqlStream) -> Result<StreamItem, ExecuteError> {
-        if let Some(e) = stream.failed.take() {
-            return Err(e);
+        // A drain whose call was dropped goes on first; only then is there an end to tell.
+        if let Some(by) = stream.draining
+            && stream.cursor.is_some()
+        {
+            return stream.drain(by).await;
         }
-        if let Some(outcome) = stream.outcome.take() {
-            return Ok(StreamItem::Done(outcome));
+        if let Some(left) = stream.left_untold() {
+            return left;
         }
         if stream.parked {
             return Ok(StreamItem::Done(stream.truncated(TruncatedBy::Rows)));
