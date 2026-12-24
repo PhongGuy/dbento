@@ -4159,7 +4159,7 @@ async fn an_autocommit_read_answered_by_a_proxy_does_not_say_it_may_have_committ
 // The drain cap bounds the check after a drain too, and what a dropped drain had not read or
 // not told stays owed to a later call.
 
-use super::{Client, Driver, LibsqlCancel, LibsqlDriver, Shared, State, probe};
+use super::{Client, Driver, LibsqlCancel, LibsqlDriver, Shared, State, Stop, probe};
 use crate::classify::sqlite_classification;
 use crate::libsql::fake::conn;
 use crate::session::{StreamItem, TruncatedBy};
@@ -5903,39 +5903,65 @@ async fn a_cancel_stops_rows_without_end_on_many_threads() {
     assert_flooded_read_is_cancelled().await;
 }
 
-/// Reads `sql`, whose row and end arrive together half a second into its one second, on a thread
-/// kept busy past it: they are there when it looks again, and no time is left.
-async fn read_with_its_time_gone(sql: &str) -> (usize, Result<(), ExecuteError>) {
-    let mut parts = late(&[&head("c9"), BEGIN], &[&format!("{ROW}\n{END}")], WHOLE);
-    parts[1].0 = Duration::from_millis(500);
-    let server = routed(hrana_paced(parts)).await;
-    let mut s = timed_session(&server, Duration::from_secs(1)).await;
-    let mut script = s.script(sql);
-    let p = script.next().await.unwrap().unwrap();
-    let mut stream = p.execute(Limits::default()).await.unwrap();
-    let busy = async { std::thread::sleep(Duration::from_millis(1500)) };
-    let (mut next, ()) = tokio::join!(stream.next_batch(), busy);
-    let mut rows = 0;
-    loop {
-        match next {
-            Ok(Some(b)) => rows += b.len(),
-            Ok(None) => return (rows, Ok(())),
-            Err(e) => return (rows, Err(e)),
-        }
-        next = stream.next_batch().await;
+/// Reads `sql`, whose row and end arrive together with its columns, from when it has no time left,
+/// with a cancel already pending when `cancelled`: the rows, the end, and how it was stopped.
+async fn read_with_its_time_gone(
+    sql: &str,
+    cancelled: bool,
+) -> (usize, Result<(), ExecuteError>, Option<Stop>) {
+    let whole = chunked(&[&head("c9"), &format!("{BEGIN}\n{ROW}\n{END}")], true);
+    let server = routed(hrana(vec![whole], Vec::new())).await;
+    let mut driver = bare_driver(&server, ROOMY_DRAIN).await;
+    let mut script = driver.start_script(sql);
+    LibsqlDriver::prepare_next(&mut script)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, mut stream) = LibsqlDriver::execute(&mut script, Limits::default())
+        .await
+        .unwrap();
+    stream.budget = Some(Duration::ZERO);
+    if cancelled {
+        driver.shared.cancel.cancel();
     }
+    let mut rows = 0;
+    let end = loop {
+        match LibsqlDriver::next_event(&mut stream).await {
+            Ok(StreamItem::Batch(b)) => rows += b.len(),
+            Ok(StreamItem::Done(_)) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    (rows, end, stream.grace.map(|grace| grace.stop))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_statement_with_no_time_left_is_stopped_though_its_end_is_there() {
-    let (rows, end) = read_with_its_time_gone(PLAIN).await;
+    let (rows, end, _) = read_with_its_time_gone(PLAIN, false).await;
     assert!(
-        rows == 1 && matches!(end, Err(ExecuteError::Timeout)),
+        rows == 0 && matches!(end, Err(ExecuteError::Timeout)),
         "{rows} rows, {end:?}"
     );
     // One that may write still gets its grace, and the answer that is there.
-    let (rows, end) = read_with_its_time_gone(RETURNING).await;
-    assert!(rows == 1 && end.is_ok(), "{rows} rows, {end:?}");
+    let (rows, end, stop) = read_with_its_time_gone(RETURNING, false).await;
+    assert!(
+        rows == 1 && end.is_ok() && matches!(stop, Some(Stop::Timeout)),
+        "{rows} rows, {end:?}, {stop:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_cancel_wins_over_a_timeout_already_spent_and_gets_its_own_grace() {
+    let (rows, end, stop) = read_with_its_time_gone(RETURNING, true).await;
+    assert!(
+        rows == 1 && end.is_ok() && matches!(stop, Some(Stop::Cancelled)),
+        "{rows} rows, {end:?}, {stop:?}"
+    );
+    let (rows, end, _) = read_with_its_time_gone(PLAIN, true).await;
+    assert!(
+        rows == 0 && matches!(end, Err(ExecuteError::Cancelled)),
+        "{rows} rows, {end:?}"
+    );
 }
 
 /// Rows come 126 a chunk: with the read of a chunk itself, a turn of 128 ends just as the next
@@ -6199,35 +6225,49 @@ async fn time_the_caller_takes_before_execute_does_not_count() {
     assert_eq!(batch.map(|b| b.len()), Some(1));
 }
 
-/// The describe's answer is there when its busy thread looks again, but its time is over.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_describe_that_used_the_whole_timeout_leaves_nothing_to_send() {
-    let begin = ending_reply("c1");
-    let slow = Duration::from_millis(200);
-    let server = routed(slowed(slow, Duration::ZERO, vec![begin], vec![false; 4])).await;
-    let mut s = timed_session(&server, Duration::from_millis(500)).await;
-    read(&mut s, "BEGIN").await.1.unwrap();
-    {
-        let mut script = s.script(PLAIN);
-        let busy = async {
-            while sent(&server, "describe").len() < 2 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            std::thread::sleep(Duration::from_millis(700));
-        };
-        let (next, ()) = tokio::join!(script.next(), busy);
-        let p = next.unwrap().unwrap();
-        let end = p.execute(Limits::default()).await.map(|_| ());
-        assert!(matches!(end, Err(ExecuteError::Timeout)), "{end:?}");
+    for held in [false, true] {
+        for sql in [PLAIN, FAILED_WRITE] {
+            let server = routed(hrana(vec![ending_reply("c1")], vec![!held; 4])).await;
+            let mut driver = bare_driver(&server, ROOMY_DRAIN).await;
+            let first = if held { "BEGIN" } else { "SELECT 0" };
+            let mut script = driver.start_script(&format!("{first}; {sql}; SELECT 1"));
+            LibsqlDriver::prepare_next(&mut script)
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, mut stream) = LibsqlDriver::execute(&mut script, Limits::default())
+                .await
+                .unwrap();
+            while let StreamItem::Batch(_) = LibsqlDriver::next_event(&mut stream).await.unwrap() {}
+            drop(stream);
+
+            LibsqlDriver::prepare_next(&mut script)
+                .await
+                .unwrap()
+                .unwrap();
+            script.current.as_mut().unwrap().budget = Some(Duration::ZERO);
+            let end = LibsqlDriver::execute(&mut script, Limits::default())
+                .await
+                .map(|_| ());
+            assert!(
+                matches!(end, Err(ExecuteError::Timeout)),
+                "{sql}, held {held}: {end:?}"
+            );
+            assert_eq!(sent(&server, "cursor").len(), 1, "only {first} was sent");
+
+            let next = LibsqlDriver::prepare_next(&mut script).await.unwrap();
+            assert!(
+                next.is_ok(),
+                "{sql}, held {held}: the session goes on: {:?}",
+                next.err()
+            );
+            // The baton the describe before it came back with.
+            let baton = &sent(&server, "describe")[2]["baton"];
+            assert_eq!(baton.is_string(), held, "{sql}, held {held}: {baton}");
+        }
     }
-    assert_eq!(sent(&server, "cursor").len(), 1, "only the BEGIN was sent");
-    s.settle().await.unwrap();
-    goes_on(&mut s).await;
-    assert_eq!(
-        sent(&server, "describe")[2]["baton"],
-        "p1",
-        "the transaction's baton was kept"
-    );
 }
 
 #[tokio::test]

@@ -1112,7 +1112,8 @@ impl Grace {
     }
 }
 
-/// `f` under the cancel and what is left of the statement timeout.
+/// `f` under the cancel and what is left of the statement timeout. An unspent cancel wins; with no
+/// time left it is a timeout, and either way `f` is never polled.
 async fn guarded<F: Future>(
     cancel: &LibsqlCancel,
     budget: Option<Duration>,
@@ -1120,6 +1121,8 @@ async fn guarded<F: Future>(
 ) -> Result<F::Output, ExecuteError> {
     let bounded = async move {
         match budget {
+            // A timer polls `f` first, so what is always ready would outrun one that starts spent.
+            Some(Duration::ZERO) => Err(ExecuteError::Timeout),
             Some(left) => tokio::time::timeout(left, f)
                 .await
                 .map_err(|_| ExecuteError::Timeout),
@@ -1247,16 +1250,9 @@ impl LibsqlStream {
                 Some(grace) => Some(grace.left()),
                 None => self.budget,
             };
-            // Checked before the poll: each entry starts a new timer, which polls the cursor
-            // first, so rows that are always ready would outrun them all.
-            let next = if left.is_some_and(|left| left.is_zero()) {
-                Err(ExecuteError::Timeout)
-            } else {
-                let since = Instant::now();
-                let next = guarded(&self.shared.cancel, left, cursor.next()).await;
-                draw(&mut self.budget, since);
-                next
-            };
+            let since = Instant::now();
+            let next = guarded(&self.shared.cancel, left, cursor.next()).await;
+            draw(&mut self.budget, since);
             match (next, self.grace) {
                 (Ok(next), _) => return Ok(next),
                 (Err(_), Some(grace)) => return Err(grace.stop.error()),
@@ -1834,10 +1830,6 @@ impl Driver for LibsqlDriver {
         if let Err(e) = shared.cancel.guard(std::future::ready(())).await {
             taken.restore();
             return Err(e);
-        }
-        if budget.is_some_and(|left| left.is_zero()) {
-            taken.restore();
-            return Err(ExecuteError::Timeout);
         }
         taken.writes = writes;
         let held = taken.held();
