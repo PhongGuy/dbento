@@ -10,7 +10,9 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::dropped_first_step::{abandon, closed, dropped_settle, settled, until};
+use crate::dropped_first_step::{
+    abandon, closed, division_by_zero, dropped_settle, duplicate_key, settled, until,
+};
 use crate::support::pg_proxy::{proxied_fixture, route_through};
 use crate::support::{PgFixture, pg_fixture, run};
 
@@ -161,10 +163,6 @@ async fn through_a_proxy() -> (PgFixture, Proxy) {
     (fx, proxy)
 }
 
-fn duplicate_key(r: &Result<(), ExecuteError>) -> bool {
-    matches!(r, Err(ExecuteError::Database { code, .. }) if code == "23505")
-}
-
 #[tokio::test]
 async fn a_settle_dropped_after_the_caps_cancel_still_reports_the_stop() {
     let (fx, proxy) = through_a_proxy().await;
@@ -270,12 +268,18 @@ async fn closing_reports_an_error_a_dropped_settle_had_read_in_a_transaction() {
         .batch_execute("SELECT pg_advisory_unlock(42)")
         .await
         .unwrap();
+    // The proxy holds again once it has let the error through, so the settle finds it.
+    let mut flow = proxy.flow.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        flow.wait_for(|f| matches!(f, Flow::Hold)),
+    )
+    .await
+    .expect("the error never reached the proxy")
+    .unwrap();
     dropped_settle(&mut s, Duration::from_millis(500)).await;
     let c = closed(s).await;
-    assert!(
-        matches!(&c, Err(ExecuteError::Database { code, .. }) if code == "22012"),
-        "{c:?}"
-    );
+    assert!(division_by_zero(&c), "{c:?}");
 }
 
 #[tokio::test]

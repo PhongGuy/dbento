@@ -46,6 +46,16 @@ pub(crate) async fn closed(s: Session) -> Result<(), ExecuteError> {
         .expect("close returns")
 }
 
+/// Whether `r` is Postgres's unique violation.
+pub(crate) fn duplicate_key(r: &Result<(), ExecuteError>) -> bool {
+    matches!(r, Err(ExecuteError::Database { code, .. }) if code == "23505")
+}
+
+/// Whether `r` is Postgres's division by zero.
+pub(crate) fn division_by_zero(r: &Result<(), ExecuteError>) -> bool {
+    matches!(r, Err(ExecuteError::Database { code, .. }) if code == "22012")
+}
+
 /// Polls `probe` every 100 ms until it holds, for up to 10 s.
 pub(crate) async fn until<F, Fut>(mut probe: F) -> bool
 where
@@ -97,10 +107,6 @@ mod postgres {
         let mut opts = SessionOptions::default();
         opts.force_read_only = true;
         opts
-    }
-
-    fn division_by_zero(r: &Result<(), ExecuteError>) -> bool {
-        matches!(r, Err(ExecuteError::Database { code, .. }) if code == "22012")
     }
 
     /// Waits until the backend `pid` is waiting on a lock.
@@ -402,10 +408,7 @@ mod postgres {
         dropped_settle(&mut s, Duration::from_millis(200)).await;
         holder.batch_execute("COMMIT").await.unwrap();
         let r = settled(&mut s).await;
-        assert!(
-            matches!(&r, Err(ExecuteError::Database { code, .. }) if code == "23505"),
-            "{r:?}"
-        );
+        assert!(duplicate_key(&r), "{r:?}");
         settled(&mut s).await.unwrap();
         assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
         closed(s).await.unwrap();
@@ -1270,10 +1273,6 @@ mod postgres {
         let r = settled(&mut s).await;
         assert!(r.is_ok(), "{r:?}");
         closed(s).await.unwrap();
-    }
-
-    fn duplicate_key(r: &Result<(), ExecuteError>) -> bool {
-        matches!(r, Err(ExecuteError::Database { code, .. }) if code == "23505")
     }
 
     #[tokio::test]

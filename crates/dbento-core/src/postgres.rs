@@ -16,7 +16,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -701,11 +701,7 @@ struct Lent<'a> {
 
 impl<'a> Lent<'a> {
     fn take(owed: &'a SharedOwed) -> Self {
-        let unread = owed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .leftover
-            .take();
+        let unread = lock(owed).leftover.take();
         Lent { owed, unread }
     }
 
@@ -719,10 +715,7 @@ impl<'a> Lent<'a> {
 impl Drop for Lent<'_> {
     fn drop(&mut self) {
         if let Some(unread) = self.unread.take() {
-            self.owed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .leftover = Some(unread);
+            lock(self.owed).leftover = Some(unread);
         }
     }
 }
@@ -801,6 +794,11 @@ impl Leftover {
 /// One per `PgDriver`, shared with its scripts and streams.
 type SharedOwed = Arc<Mutex<Owed>>;
 
+/// Locks through poison: a panic elsewhere must not hide what the session owes.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Reads the rest of an unfinished result for at most the session's drain cap, closing the
 /// session past it, then sends the open block's close. ROLLBACK discards the statement's
 /// transactional effects, and the read-only wrapper's unlock drops session-level advisory locks.
@@ -843,18 +841,13 @@ async fn settle_owed(
 ) -> Result<(), ExecuteError> {
     // Everything stays owed through every await, so a settle dropped midway leaves it for the
     // next one; each part is cleared only once its work is done.
-    let running = owed
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .request_running;
+    let running = lock(owed).request_running;
     let mut lent = Lent::take(owed);
     // A dropped explain may still be running: stop it, and let the cancel land before the close.
     if running {
         cancel.cancel();
         cancel.spend().await;
-        owed.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .request_running = false;
+        lock(owed).request_running = false;
     }
     let mut drain_error = None;
     if let Some(unread) = lent.unread.as_deref_mut() {
@@ -895,7 +888,7 @@ async fn settle_owed(
         cancel.spend().await;
     }
     // Taken in the same poll that sends the close, since `batch_execute` sends on first poll.
-    let block = std::mem::take(&mut owed.lock().unwrap_or_else(PoisonError::into_inner).block);
+    let block = std::mem::take(&mut lock(owed).block);
     if let Some(close) = block.close()
         && client.batch_execute(close).await.is_err()
     {
@@ -909,7 +902,7 @@ async fn settle_owed(
 /// Notes what a dropped statement's end means for the kept error: its own error is kept, and a
 /// ROLLBACK that succeeded discards one. A stopped statement has its own answer.
 fn finished(owed: &SharedOwed, effect: Effect, end: &End, error: Option<ExecuteError>) {
-    let mut owed = owed.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut owed = lock(owed);
     match (end, error) {
         (End::Ended | End::Lost, Some(e)) => owed.keep(effect, e),
         (End::Ended, None) if effect == Effect::RollsBack => owed.rolled_back(),
@@ -927,11 +920,9 @@ enum End {
     Lost,
 }
 
-/// Reads `u` to its end under the drain cap. Past it, aborts what cannot write and cancels the
-/// rest, which `read_stopped` then reads on: a statement that survives the cancel may still
-/// commit, so it is never reported stopped. On `Stopped` and `Lost` the connection has been
-/// aborted. Dropped midway, `u` keeps its error, its phase and the time left, and reads on
-/// from there.
+/// Reads `u` to its end under the drain cap; past it, aborts what cannot write and cancels the
+/// rest, which it then reads on, since that may still commit. `Stopped` and `Lost` leave the
+/// connection aborted. Dropped midway, `u` keeps its place and can be read on.
 async fn finish(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
     let Unread {
         rows,
@@ -1209,17 +1200,13 @@ async fn nothing_volatile(client: &Client, check: &ReadCheckState, reach: Option
 
 /// Takes the drain error no caller has reported yet.
 fn take_unreported(owed: &SharedOwed) -> Option<ExecuteError> {
-    owed.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .unreported
-        .take()
-        .map(|kept| kept.error)
+    lock(owed).unreported.take().map(|kept| kept.error)
 }
 
 /// Pins the kept error once the user was told, by `e`, that the block had already failed.
 fn pin_if_block_failed(owed: &SharedOwed, e: &ExecuteError) {
     if matches!(e, ExecuteError::Database { code, .. } if code == "25P02") {
-        owed.lock().unwrap_or_else(PoisonError::into_inner).pin();
+        lock(owed).pin();
     }
 }
 
@@ -1249,12 +1236,7 @@ struct OrphanGuard {
 
 impl Drop for OrphanGuard {
     fn drop(&mut self) {
-        let leftover = self
-            .owed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .leftover
-            .take();
+        let leftover = lock(&self.owed).leftover.take();
         let Some(mut unread) = leftover else {
             return;
         };
@@ -1508,7 +1490,7 @@ impl Driver for PgDriver {
         // wrapper is open. Anything else may write, so it drains here, since an abort could roll it back.
         let last = script.ended || script.pieces.as_slice().is_empty();
         let (abortable_leftover, wrapper) = {
-            let o = script.owed.lock().unwrap_or_else(PoisonError::into_inner);
+            let o = lock(&script.owed);
             (
                 o.leftover
                     .as_ref()
@@ -1598,11 +1580,7 @@ impl Driver for PgDriver {
         // so the statement cannot make the transaction read-write. It is owed from before
         // it is sent, so any failure after this point ends it.
         if script.read_only {
-            script
-                .owed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .block = Block::ReadOnly;
+            lock(&script.owed).block = Block::ReadOnly;
             if let Err(e) = script
                 .client
                 .batch_execute("BEGIN READ ONLY; SELECT 1")
@@ -1672,12 +1650,7 @@ impl Driver for PgDriver {
             script.settings_changed.store(true, Ordering::SeqCst);
         }
         // Read before the send, while the state is still the one the statement starts in.
-        let cancel_safe = script
-            .owed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .block
-            == Block::ReadOnly
+        let cancel_safe = lock(&script.owed).block == Block::ReadOnly
             || block_state(&script.client) == TxnState::Idle;
         // A bound statement runs over the extended protocol with text values and text results;
         // its rows arrive as the same stream a simple query yields, so the drain is unchanged.
@@ -1704,11 +1677,7 @@ impl Driver for PgDriver {
                 // Pinned in the poll that sends the COMMIT: on a failed block the server rolls
                 // back and calls that a success.
                 if script.current_effect == Effect::EndsBlock {
-                    script
-                        .owed
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .pin();
+                    lock(&script.owed).pin();
                 }
                 script.client.simple_query_raw(&sql).await
             }
@@ -1777,11 +1746,7 @@ impl Driver for PgDriver {
                 Some(Ok(SimpleQueryMessage::CommandComplete(n))) => {
                     stream.rows = None;
                     if stream.effect == Effect::RollsBack {
-                        stream
-                            .owed
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .rolled_back();
+                        lock(&stream.owed).rolled_back();
                     }
                     stream.settle().await?;
                     // A tag without a count reads as 0, so only DML-shaped text keeps a 0.
@@ -1920,9 +1885,7 @@ impl Driver for PgDriver {
                 connection.abort();
                 // An error that an earlier, dropped settle had already read is still told.
                 if let Some(e) = lent.ended().and_then(|u| u.error) {
-                    owed.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .keep(effect, e);
+                    lock(&owed).keep(effect, e);
                 }
             } else {
                 let end = finish(unread, &cancel, &connection.abort_handle()).await;
@@ -2082,13 +2045,13 @@ impl PgDriver {
         match self.transaction_state() {
             TxnState::Open => {}
             TxnState::Failed => {
-                self.lock_owed().pin();
+                lock(&self.owed).pin();
                 return Err(TxnError::Failed);
             }
             TxnState::Idle => return Err(TxnError::NotOpen),
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
-        self.lock_owed().pin();
+        lock(&self.owed).pin();
         let sent = self.client.batch_execute("COMMIT").await;
         match self.txn_result(sent).await {
             Ok(()) => Ok(()),
@@ -2119,12 +2082,8 @@ impl PgDriver {
         }
         let sent = self.client.batch_execute("ROLLBACK").await;
         self.txn_result(sent).await?;
-        self.lock_owed().rolled_back();
+        lock(&self.owed).rolled_back();
         Ok(())
-    }
-
-    fn lock_owed(&self) -> std::sync::MutexGuard<'_, Owed> {
-        self.owed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Settles before a transaction command, so the status byte is the last statement's.
@@ -2191,10 +2150,7 @@ impl PgDriver {
         }
         let result = async {
             if self.read_only {
-                self.owed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .block = Block::ReadOnly;
+                lock(&self.owed).block = Block::ReadOnly;
                 self.client.batch_execute("BEGIN READ ONLY").await?;
             }
             self.client.query(sql, params).await
@@ -2229,10 +2185,7 @@ impl PgDriver {
         let mut unsettled = false;
         let result = async {
             if self.read_only {
-                self.owed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .block = Block::ReadOnly;
+                lock(&self.owed).block = Block::ReadOnly;
                 self.client
                     .batch_execute("BEGIN READ ONLY; SET LOCAL search_path = pg_catalog")
                     .await?;
@@ -2311,10 +2264,7 @@ impl PgDriver {
         } else {
             Block::Begin
         };
-        self.owed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .block = block;
+        lock(&self.owed).block = block;
         let result = match self.client.batch_execute(block.open()).await {
             Err(e) => {
                 // A cancel that broke the open was aimed at this explain.
@@ -2327,10 +2277,7 @@ impl PgDriver {
                     // The savepoint may not exist, so its close is sent here and may fail
                     // harmlessly; it stays owed until that close is sent.
                     self.cancel.spend().await;
-                    self.owed
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .block = Block::None;
+                    lock(&self.owed).block = Block::None;
                     let _ = self
                         .client
                         .batch_execute(Block::Savepoint.close().unwrap_or_default())
@@ -2341,15 +2288,9 @@ impl PgDriver {
             // A cancel that came during the open was aimed at this explain: the request never runs.
             Ok(()) if self.cancel.requested.load(Ordering::SeqCst) => Err(ExecuteError::Cancelled),
             Ok(()) => {
-                self.owed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .request_running = true;
+                lock(&self.owed).request_running = true;
                 let sent = self.client.simple_query(sql).await;
-                self.owed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .request_running = false;
+                lock(&self.owed).request_running = false;
                 sent.map_err(|e| execute_error(e, &self.cancel, Some(sql)))
                     .and_then(|messages| first_cell(&messages))
             }
@@ -2473,10 +2414,7 @@ impl PgStream {
                 cancel: self.effect.abortable() && self.cancel_safe,
             }
         };
-        self.owed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .leftover = Some(Box::new(Unread {
+        lock(&self.owed).leftover = Some(Box::new(Unread {
             rows,
             kind,
             error: None,
@@ -2527,10 +2465,7 @@ impl HeldError<'_> {
 impl Drop for HeldError<'_> {
     fn drop(&mut self) {
         if let Some(e) = self.err.take() {
-            self.owed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .keep(self.effect, e);
+            lock(self.owed).keep(self.effect, e);
         }
     }
 }
