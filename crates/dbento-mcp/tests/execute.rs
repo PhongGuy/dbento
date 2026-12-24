@@ -66,6 +66,18 @@ async fn the_identical_retry_keeps_one_request_and_any_change_files_another() {
 }
 
 #[tokio::test]
+async fn a_byte_order_mark_does_not_hide_the_unguarded_kind_of_a_filed_write() {
+    let server = TestServer::sqlite(SETUP, "").await;
+    let sql = "\u{feff}DELETE FROM t";
+    let e = exec(&server, sql).await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    let pending = server.approvals().pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].sql(), sql);
+    assert_eq!(pending[0].unguarded(), [Unguarded::DeleteWithoutWhere]);
+}
+
+#[tokio::test]
 async fn refusals_file_nothing() {
     let server = TestServer::sqlite(SETUP, "").await;
     for (sql, code) in [

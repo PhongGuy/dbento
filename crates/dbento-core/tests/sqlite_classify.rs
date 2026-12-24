@@ -125,3 +125,55 @@ fn every_unguarded_kind_has_one_label_for_every_shell() {
     assert_eq!(Unguarded::Drop.label(), "DROP");
     assert_eq!(Unguarded::Truncate.label(), "TRUNCATE");
 }
+
+/// Each statement's unguarded kinds, read before it runs, and the rows it then changed.
+async fn warned_then_ran(sql: &str) -> (Vec<Unguarded>, Option<u64>) {
+    let fx = sqlite_fixture("CREATE TABLE t(a); INSERT INTO t VALUES (1), (2)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let warned = {
+        let mut script = s.script(sql);
+        let pending = script.next().await.unwrap().unwrap();
+        let c = pending.classification().clone();
+        assert_eq!(c.writes, Writes::Yes, "{sql:?}");
+        pending.skip();
+        c.unguarded
+    };
+    let ran = run(&mut s, sql, Limits::default()).await.remove(0);
+    let ran = ran.unwrap_or_else(|e| panic!("SQLite runs {sql:?}: {e}"));
+    (warned, ran.outcome.rows_affected)
+}
+
+#[tokio::test]
+async fn a_leading_byte_order_mark_hides_neither_the_warning_nor_the_row_count() {
+    use Unguarded::{DeleteWithoutWhere as D, Drop, UpdateWithoutWhere as U};
+    let cases: &[(&str, &[Unguarded], Option<u64>)] = &[
+        ("\u{feff}DELETE FROM t", &[D], Some(2)),
+        ("\u{feff}\u{feff}DELETE FROM t", &[D], Some(2)),
+        ("/* c */\u{feff}DELETE FROM t", &[D], Some(2)),
+        ("; \u{feff}DELETE FROM t", &[D], Some(2)),
+        ("\u{feff}-- c\n \x0bUPDATE t SET a = 9", &[U], Some(2)),
+        ("\u{feff}DROP TABLE t", &[Drop], None),
+        ("\u{feff}DELETE FROM t WHERE a = 1", &[], Some(1)),
+        ("\u{feff}DELETE FROM t WHERE a = 9", &[], Some(0)),
+    ];
+    for (sql, unguarded, rows) in cases {
+        assert_eq!(
+            warned_then_ran(sql).await,
+            (unguarded.to_vec(), *rows),
+            "{sql:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_statement_behind_a_byte_order_mark_keeps_its_text_and_its_transaction_control() {
+    let fx = sqlite_fixture("", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    for sql in ["\u{feff}BEGIN", "\u{feff}COMMIT"] {
+        let mut script = s.script(sql);
+        let pending = script.next().await.unwrap().unwrap();
+        assert!(pending.classification().transaction_control, "{sql:?}");
+        assert_eq!(pending.sql(), sql, "the text itself keeps its mark");
+        pending.skip();
+    }
+}

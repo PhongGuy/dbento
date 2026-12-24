@@ -913,8 +913,9 @@ fn serve_script(
                             // Read before binding, so the expanded text never holds a value.
                             let expanded = stmt.expanded_sql();
                             let sql = statement_text(&stmt, sql, &mut cursor, expanded.as_deref());
-                            // The checks read the statement itself, past any `;` or comment before it.
-                            let body = past_filler(&sql);
+                            // The checks read the statement itself, past any `;`, comment or byte
+                            // order mark before it.
+                            let body = lead(&sql);
                             let classification = sqlite_classification(body, stmt.readonly());
                             let column_count = Some(stmt.column_count());
                             prepared += 1;
@@ -1072,6 +1073,20 @@ fn skip_filler(b: &[u8]) -> usize {
 /// is; the text sent and shown keeps its filler.
 pub(crate) fn past_filler(sql: &str) -> &str {
     &sql[skip_filler(sql.as_bytes())..]
+}
+
+/// `sql` past the filler, byte order marks and vertical tabs that open it, in any order and
+/// number; SQLite takes both for whitespace, `past_filler` neither. For reading what a statement
+/// is: the text sent keeps them.
+pub(crate) fn lead(sql: &str) -> &str {
+    let mut rest = sql;
+    loop {
+        let next = past_filler(rest).trim_start_matches(['\u{feff}', '\x0b']);
+        if next.len() == rest.len() {
+            return rest;
+        }
+        rest = next;
+    }
 }
 
 /// Binds `values` by SQLite's own parameter names, so a name the detector read differently
