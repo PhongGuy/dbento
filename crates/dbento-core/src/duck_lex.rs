@@ -147,6 +147,12 @@ impl<'a> Tokens<'a> {
         Tokens { text, pos: 0 }
     }
 
+    /// The text no token has been taken from yet.
+    #[cfg(feature = "duckdb")]
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        &self.text[self.pos..]
+    }
+
     /// Reads on until after the next `;`, or to the end of the text.
     pub(crate) fn piece(&mut self) -> Piece {
         let mut code = false;

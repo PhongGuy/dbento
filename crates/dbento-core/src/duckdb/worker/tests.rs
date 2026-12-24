@@ -16,7 +16,7 @@ use crate::session::{ExecuteError, Limits, OnTruncate};
 
 /// Runs `sql` through `execute` with a cancel that reached it after `begin` and whose every
 /// fire was cleared by DuckDB, as when prepare and execution start swallow them all.
-fn execute_after_a_swallowed_cancel(sql: &str) -> Option<Result<usize, ExecuteError>> {
+fn execute_after_a_swallowed_cancel(sql: &str, wrap: bool) -> Option<Result<usize, ExecuteError>> {
     let conn = Connection::open_in_memory().unwrap();
     let shared = Shared::new(false, true, true);
     let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
@@ -39,7 +39,7 @@ fn execute_after_a_swallowed_cancel(sql: &str) -> Option<Result<usize, ExecuteEr
     let ran = execute(
         &conn,
         &shared,
-        shared.read_only,
+        Hold::of(&shared, wrap),
         &cancel,
         job,
         &mut answer,
@@ -58,7 +58,7 @@ fn execute_after_a_swallowed_cancel(sql: &str) -> Option<Result<usize, ExecuteEr
 
 #[test]
 fn a_cancel_before_the_columns_fails_a_select_at_execute() {
-    let answer = execute_after_a_swallowed_cancel("SELECT 1");
+    let answer = execute_after_a_swallowed_cancel("SELECT 1", false);
     assert!(
         matches!(answer, Some(Err(ExecuteError::Cancelled))),
         "{answer:?}"
@@ -67,8 +67,17 @@ fn a_cancel_before_the_columns_fails_a_select_at_execute() {
 
 #[test]
 fn a_cancel_before_the_columns_keeps_an_applied_write_reported() {
-    let answer = execute_after_a_swallowed_cancel("CREATE TABLE t AS SELECT 1 AS a");
+    let answer = execute_after_a_swallowed_cancel("CREATE TABLE t AS SELECT 1 AS a", false);
     assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
+}
+
+#[test]
+fn a_cancel_during_a_re_runs_check_stops_the_statement_before_it_runs() {
+    let answer = execute_after_a_swallowed_cancel("CREATE TABLE t AS SELECT 1 AS a", true);
+    assert!(
+        matches!(answer, Some(Err(ExecuteError::Cancelled))),
+        "{answer:?}"
+    );
 }
 
 #[test]
@@ -503,7 +512,15 @@ fn a_text_of_several_statements_is_refused_before_duckdb_prepares_it() {
         reply: Some(tx),
         applied: false,
     };
-    let ran = execute(&conn, &shared, false, &cancel, job, &mut answer, &events);
+    let ran = execute(
+        &conn,
+        &shared,
+        Hold::of(&shared, false),
+        &cancel,
+        job,
+        &mut answer,
+        &events,
+    );
     cancel.shut();
     assert!(matches!(ran, Err(ExecuteError::Unsupported { .. })));
     assert!(!answer.applied && answer.reply.is_some());

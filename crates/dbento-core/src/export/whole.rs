@@ -501,7 +501,8 @@ async fn pump(
     }
     // DuckDB settings outlive the re-run's rolled-back transaction, and preparing a text runs
     // all but its last statement. The text judged is the one that is prepared: the script may
-    // have cut blank pieces off the user's, which can change how DuckDB reads the rest.
+    // have cut blank pieces off the user's, which can change how DuckDB reads the rest. What a
+    // query calls is only known from its plan, so the worker judges that when it executes.
     #[cfg(feature = "duckdb")]
     let duck = on_duckdb.then(|| crate::duckdb::rerun(pending.sql()));
     #[cfg(feature = "duckdb")]

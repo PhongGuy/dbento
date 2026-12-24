@@ -2,6 +2,8 @@
 //!
 //! The tokens come from `duck_lex`; this half judges what running them again would do.
 
+use std::borrow::Cow;
+
 use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
 
 /// What a statement does when it is run again, told from its first word.
@@ -116,34 +118,74 @@ const ANALYZE: &[&str] = &["ANALYZE", "ANALYSE"];
 /// or as an option of any value, runs the statement, so only then does that statement decide.
 /// A PIVOT runs a query for its columns even when only explained, and its CTEs with it.
 fn explained(mut tokens: Tokens<'_>) -> Lead {
-    let mut analyze = false;
-    let mut next = tokens.next();
-    if next.is_some_and(|t| t.is_word(ANALYZE)) {
-        analyze = true;
-        next = tokens.next();
-    }
-    // A parenthesis opens either the options or a query; no query starts with an option's name.
-    let opens_options = next == Some(Token::Symbol(b'('))
-        && tokens
-            .clone()
-            .next()
-            .is_some_and(|t| t.is_name(ANALYZE) || t.is_name(&["FORMAT", "SQL"]));
-    if opens_options {
-        analyze |= options_analyze(&mut tokens);
-        next = tokens.next();
-    }
-    if analyze {
-        would_run(next, tokens)
-    } else if copies_in_cte(tokens.clone())
-        && next
-            .into_iter()
-            .chain(tokens)
-            .any(|t| t.is_word(&["PIVOT", "PIVOT_WIDER"]))
-    {
+    if analyzes(&mut tokens) {
+        would_run(tokens.next(), tokens)
+    } else if copies_in_cte(tokens.clone()) && has_pivot(tokens) {
         Lead::Other
     } else {
         Lead::Reads
     }
+}
+
+fn has_pivot(mut tokens: Tokens<'_>) -> bool {
+    tokens.any(|t| t.is_word(&["PIVOT", "PIVOT_WIDER"]))
+}
+
+/// Whether `sql` holds a PIVOT, whose source runs while the statement is only prepared.
+pub(crate) fn pivots(sql: &str) -> bool {
+    has_pivot(Tokens::new(&strip_unicode_spaces(sql)))
+}
+
+/// What to explain to see what running a statement would do.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Planned<'a> {
+    /// This statement: the text itself, or the one an EXPLAIN ANALYZE runs.
+    Text(Cow<'a, str>),
+    /// Nothing: a plain EXPLAIN does not run its statement.
+    Nothing,
+    /// The analyzed statement would read otherwise when it stands alone.
+    Unclear,
+}
+
+/// What to explain to see what running the one statement of `sql` would do.
+pub(crate) fn planned(sql: &str) -> Planned<'_> {
+    let text = strip_unicode_spaces(sql);
+    let mut tokens = Tokens::new(&text);
+    let first = tokens.find(|t| *t != Token::Symbol(b';'));
+    if !first.is_some_and(|t| t.is_word(&["EXPLAIN"])) {
+        return Planned::Text(Cow::Borrowed(sql));
+    }
+    if !analyzes(&mut tokens) {
+        return Planned::Nothing;
+    }
+    // DuckDB strips by the quotes before a space, which the part alone no longer has.
+    match std::str::from_utf8(tokens.rest()) {
+        Ok(alone) if *strip_unicode_spaces(alone) == *alone.as_bytes() => {
+            Planned::Text(Cow::Owned(alone.to_owned()))
+        }
+        Ok(_) | Err(_) => Planned::Unclear,
+    }
+}
+
+/// Takes what stands between an EXPLAIN and its statement, and says whether ANALYZE is there.
+fn analyzes(tokens: &mut Tokens<'_>) -> bool {
+    let mut ahead = tokens.clone();
+    let mut analyze = ahead.next().is_some_and(|t| t.is_word(ANALYZE));
+    if analyze {
+        *tokens = ahead;
+    }
+    // A parenthesis opens either the options or a query; no query starts with an option's name.
+    let mut ahead = tokens.clone();
+    if ahead.next() == Some(Token::Symbol(b'('))
+        && ahead
+            .clone()
+            .next()
+            .is_some_and(|t| t.is_name(ANALYZE) || t.is_name(&["FORMAT", "SQL"]))
+    {
+        analyze |= options_analyze(&mut ahead);
+        *tokens = ahead;
+    }
+    analyze
 }
 
 /// Takes an option group up to its closing parenthesis and says whether ANALYZE is one of them.
@@ -186,7 +228,7 @@ fn any_is(words: &[&str], text: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lead, rerun};
+    use super::{Lead, Planned, pivots, planned, rerun};
 
     /// Every text with another count or lead than its row says.
     fn wrong(table: &[(&str, usize, Lead)]) -> Vec<String> {
@@ -331,6 +373,49 @@ mod tests {
         ];
         let wrong = wrong(&table);
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn an_analyzed_statement_is_planned_from_where_it_starts() {
+        let text = |s: &'static str| Planned::Text(s.into());
+        let table = [
+            ("FROM v", text("FROM v")),
+            ("\u{feff}FROM v", text("\u{feff}FROM v")),
+            ("EXPLAIN FROM v", Planned::Nothing),
+            ("EXPLAIN (FORMAT json) FROM v", Planned::Nothing),
+            ("EXPLAIN (FROM v)", Planned::Nothing),
+            ("EXPLAIN ANALYZE FROM v", text(" FROM v")),
+            ("EXPLAIN ANALYZE(FROM v)", text("(FROM v)")),
+            (
+                "/* a */ explain (FORMAT json, ANALYZE) FROM v",
+                text(" FROM v"),
+            ),
+            ("EXPLAIN ANALYZE (FORMAT json) (FROM v)", text(" (FROM v)")),
+            ("EXPLAIN ANALYZE\u{a0}FROM\u{a0}v", text("  FROM  v")),
+            ("EXPLAIN ANALYZE SELECT '\u{a0}'", text(" SELECT '\u{a0}'")),
+            ("EXPLAIN /* ' */ ANALYZE FROM\u{a0}vv", Planned::Unclear),
+        ];
+        for (sql, want) in table {
+            assert_eq!(planned(sql), want, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn a_pivot_is_found_anywhere_but_in_a_quote() {
+        for sql in [
+            "PIVOT t ON a",
+            "FROM (FROM t pivot_wider (x))",
+            "EXPLAIN PIVOT t ON a",
+        ] {
+            assert!(pivots(sql), "{sql}");
+        }
+        for sql in [
+            "UNPIVOT t ON a",
+            "SELECT 'PIVOT', \"PIVOT\"",
+            "FROM t -- PIVOT",
+        ] {
+            assert!(!pivots(sql), "{sql}");
+        }
     }
 
     #[test]

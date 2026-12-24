@@ -544,10 +544,10 @@ async fn a_duckdb_statement_that_changes_the_session_is_never_re_run() {
 }
 
 /// The Postgres lexer reads none of these as several statements, and DuckDB's crate runs all
-/// but the last while preparing, so the count must be DuckDB's own.
+/// but the last while preparing, so the split must be DuckDB's own.
 #[cfg(feature = "duckdb")]
 #[tokio::test]
-async fn a_duckdb_text_the_splitter_cannot_read_never_runs_its_first_statements() {
+async fn a_duckdb_text_of_several_statements_never_runs_its_first_ones() {
     let texts = [
         "SELECT 1a; PRAGMA threads=2; SELECT 1",
         "SELECT 1 AS `'`; PRAGMA threads=2; SELECT 2 AS `'`",

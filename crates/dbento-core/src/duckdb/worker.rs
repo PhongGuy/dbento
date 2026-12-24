@@ -16,6 +16,7 @@ use super::classify::{duckdb_classification, duckdb_has_returning, duckdb_sets_s
 use super::lex::rerun;
 use super::registry::Lease;
 use super::render::Renderer;
+use super::replay;
 use crate::classify::leading_keyword;
 use crate::first_step::{FirstReply, StepFailed, Unreported, fail_first};
 use crate::introspect::quote_ident;
@@ -38,7 +39,8 @@ pub(crate) enum Request {
     Script {
         sql: String,
         ctl: std_mpsc::Receiver<Ctl>,
-        /// Holds each statement to its own read-only transaction, as `Shared::wrapped` does.
+        /// Holds each statement to its own read-only transaction, as `Shared::wrapped` does,
+        /// and refuses one that would change the session.
         wrap: bool,
     },
     /// Answered once every earlier script has let go of its statements.
@@ -178,11 +180,13 @@ pub(crate) fn serve(
 }
 
 /// How one script is held to read-only: `wrapped` runs each statement in its own read-only
-/// transaction, `read_only` reports its refusals as read-only violations.
+/// transaction, `read_only` reports its refusals as read-only violations, and `checked` refuses
+/// a statement whose effect that transaction's rollback would leave.
 #[derive(Clone, Copy)]
 struct Hold {
     wrapped: bool,
     read_only: bool,
+    checked: bool,
 }
 
 impl Hold {
@@ -191,6 +195,7 @@ impl Hold {
         Hold {
             wrapped: shared.wrapped || wrap,
             read_only: shared.read_only || wrap,
+            checked: wrap,
         }
     }
 }
@@ -384,15 +389,7 @@ fn run_statement(
         applied: false,
     };
     let ran = catch_unwind(AssertUnwindSafe(|| {
-        execute(
-            conn,
-            shared,
-            hold.read_only,
-            cancel,
-            job,
-            &mut answer,
-            events,
-        )
+        execute(conn, shared, hold, cancel, job, &mut answer, events)
     }));
     // Ended before the rollback, so no late fire can interrupt it.
     cancel.end();
@@ -430,7 +427,7 @@ fn run_statement(
 fn execute(
     conn: &Connection,
     shared: &Shared,
-    read_only: bool,
+    hold: Hold,
     cancel: &DuckCancel,
     job: StatementJob<'_>,
     answer: &mut FirstAnswer,
@@ -442,7 +439,7 @@ fn execute(
         resume,
         ..
     } = job;
-    let fail = |e: ::duckdb::Error| stopped_or(cancel, &e, read_only);
+    let fail = |e: ::duckdb::Error| stopped_or(cancel, &e, hold.read_only);
     // `Next` already refused text it could not check, so a failure here only loses detail.
     let writes = duckdb_classification(text).map_or(Writes::Unknown, |c| c.writes);
     // The crate's `prepare` runs every statement but the last. The splitter hands over one at a
@@ -452,6 +449,9 @@ fn execute(
             reason: "DuckDB reads this text as several statements; run them one at a time"
                 .to_owned(),
         });
+    }
+    if hold.checked {
+        replay::check(conn, cancel, text)?;
     }
     let mut st = conn.prepare(text).map_err(fail)?;
     // Executing through `stream_arrow` fixes the schema and applies any write; a SELECT does
@@ -537,7 +537,7 @@ fn execute(
         limits,
         events,
         resume.as_ref(),
-        read_only,
+        hold.read_only,
         cancel,
     ))
 }
@@ -730,7 +730,11 @@ pub(crate) fn run_read<T>(
 }
 
 /// A stopped statement's error is its stop, whatever DuckDB's text; any other maps as usual.
-fn stopped_or(cancel: &DuckCancel, e: &::duckdb::Error, read_only: bool) -> ExecuteError {
+pub(super) fn stopped_or(
+    cancel: &DuckCancel,
+    e: &::duckdb::Error,
+    read_only: bool,
+) -> ExecuteError {
     cancel
         .stopped()
         .map_or_else(|| map_error(e, read_only), ExecuteError::from)
