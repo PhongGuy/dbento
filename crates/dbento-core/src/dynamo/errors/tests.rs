@@ -396,14 +396,17 @@ async fn a_link_that_dies_mid_statement_ends_the_session_without_a_retry() {
 
 #[tokio::test]
 async fn a_dead_pooled_channel_with_the_link_up_loses_a_writes_answer() {
-    // The server drops every request after the first unanswered; the link stays up.
-    let unrelated = Arc::new(AtomicBool::new(true));
-    let server = FakeServer::start(None, true, Some((1, unrelated))).await;
-    let dials = Dials::default();
-    let client = tunnelled(&dials, server.port, up());
-    client.list_tables(None, Some(1)).await.unwrap();
-    answer_lost(&failed(&client).await, "dispatch failure", true);
-    transport(selected(&client).await);
+    within(async {
+        // The server drops every request after the first unanswered; the link stays up.
+        let unrelated = Arc::new(AtomicBool::new(true));
+        let server = FakeServer::start(None, true, Some((1, unrelated))).await;
+        let dials = Dials::default();
+        let client = tunnelled(&dials, server.port, up());
+        client.list_tables(None, Some(1)).await.unwrap();
+        answer_lost(&failed(&client).await, "dispatch failure", true);
+        transport(selected(&client).await);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -580,16 +583,51 @@ async fn a_write_is_in_doubt_only_when_the_tunnel_closed_after_it_was_sent() {
 
 #[tokio::test]
 async fn a_write_refused_by_a_link_that_just_died_was_never_sent() {
-    let flag = Arc::new(AtomicBool::new(true));
-    let dying = Arc::clone(&flag);
-    let dial: crate::aws::tunnel::DialFn = Arc::new(move |host: String, port: u16| {
-        dying.store(false, Ordering::SeqCst);
-        let refused = crate::aws::tunnel::fake_server::refusal(&host, port);
-        Box::pin(async move { Err(crate::ssh::stream::DialError::Route(refused)) })
-    });
-    let mut settings = test_settings(false, None);
-    settings.endpoint = Some("http://dynamodb.test.invalid:8000".to_owned());
-    let http = tunnelled_client_with(dial, alive(&flag), Vec::new());
-    let e = failed(&DynamoClient::new(settings, http)).await;
-    assert!(matches!(&e, ExecuteError::SessionEnded { .. }), "{e:?}");
+    within(async {
+        let flag = Arc::new(AtomicBool::new(true));
+        let dying = Arc::clone(&flag);
+        let dial: crate::aws::tunnel::DialFn = Arc::new(move |host: String, port: u16| {
+            dying.store(false, Ordering::SeqCst);
+            let refused = crate::aws::tunnel::fake_server::refusal(&host, port);
+            Box::pin(async move { Err(crate::ssh::stream::DialError::Route(refused)) })
+        });
+        let mut settings = test_settings(false, None);
+        settings.endpoint = Some("http://dynamodb.test.invalid:8000".to_owned());
+        let http = tunnelled_client_with(dial, alive(&flag), Vec::new());
+        let e = failed(&DynamoClient::new(settings, http)).await;
+        assert!(matches!(&e, ExecuteError::SessionEnded { .. }), "{e:?}");
+    })
+    .await;
+}
+
+/// The refresh outlasts its bound, so the SDK gives up before there is a request to send.
+#[tokio::test(start_paused = true)]
+async fn a_write_whose_credentials_never_came_was_never_sent() {
+    use crate::aws::fake::{Fake, Outcome};
+    use aws_sdk_dynamodb::config::SharedCredentialsProvider;
+    within(async {
+        let (hung, calls) = Fake::new(Outcome::Hang);
+        let replay = Replay::new(vec![]);
+        let client = replay.client_with(crate::dynamo::client::ClientSettings {
+            credentials: SharedCredentialsProvider::new(hung),
+            ..test_settings(false, None)
+        });
+        let message = transport(failed(&client).await);
+        assert!(message.contains("identity resolver timed out"), "{message}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(replay.seen().is_empty(), "nothing goes out unsigned");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_write_whose_endpoint_is_no_url_was_never_sent() {
+    within(async {
+        let mut settings = test_settings(false, None);
+        settings.endpoint = Some("not a url".to_owned());
+        let replay = Replay::new(vec![]);
+        transport(failed(&replay.client_with(settings)).await);
+        assert!(replay.seen().is_empty(), "a request went out after all");
+    })
+    .await;
 }

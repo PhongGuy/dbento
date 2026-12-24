@@ -458,21 +458,39 @@ async fn credentials_resolve_on_the_direct_client_and_only_the_api_rides_the_tun
 /// the session open must come from the statement alone.
 #[tokio::test]
 async fn a_lost_answer_is_told_by_its_statement_and_never_by_a_settle_or_a_close() {
-    let replay = Replay::new(vec![ping()]);
-    let mut s = session(&replay, false, false).await;
-    // The replay has no more answers, so each request fails in dispatch.
-    let r = run(&mut s, "INSERT INTO \"t\" VALUE {'pk': '1'}").await;
-    assert!(
-        matches!(
-            r,
-            Err(ExecuteError::AnswerLost {
-                session_open: true,
-                ..
-            })
-        ),
-        "{r:?}"
-    );
-    assert!(s.settle().await.is_ok());
-    assert!(s.settle().await.is_ok());
-    assert!(s.close().await.is_ok());
+    use crate::aws::tunnel::fake_server::FakeServer;
+    use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // The server answers the ping and drops the next request's connection unanswered.
+        let dropped = Arc::new(AtomicBool::new(true));
+        let server = FakeServer::start(None, true, Some((1, dropped))).await;
+        let mut settings = test_settings(false, None);
+        settings.endpoint = Some(format!("http://127.0.0.1:{}", server.port));
+        let http = crate::aws::https_client();
+        let mut s = DynamoSession::open(settings, TARGET.to_owned(), false, http)
+            .await
+            .unwrap();
+        let r = run(&mut s, "INSERT INTO \"t\" VALUE {'pk': '1'}").await;
+        assert!(
+            matches!(
+                r,
+                Err(ExecuteError::AnswerLost {
+                    session_open: true,
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+        let writes = server
+            .seen()
+            .into_iter()
+            .filter(|s| s.target.as_deref() == Some("DynamoDB_20120810.ExecuteStatement"));
+        assert_eq!(writes.count(), 1, "the write went out once");
+        assert!(s.settle().await.is_ok());
+        assert!(s.settle().await.is_ok());
+        assert!(s.close().await.is_ok());
+    })
+    .await
+    .expect("the test did not end within 30 s");
 }

@@ -46,7 +46,7 @@ enum Failure {
         hint: Option<String>,
     },
     Timeout(String),
-    /// The transport failed; `sent` unless it never got as far as a connection.
+    /// The transport failed; `sent` when the request had a connection to go out on.
     Unreachable {
         cause: String,
         sent: bool,
@@ -67,7 +67,7 @@ enum Failure {
 /// Sorts a call failure: the SSH tunnel's own failures first, then a failed credentials
 /// refresh, since nothing was sent; then a coded reply, a codeless reply by its status, and
 /// the transport. A dispatch that timed out counts as a timeout, any other as unreachable, sent
-/// unless hyper failed to connect.
+/// only when hyper failed after it had connected.
 fn classify<E>(error: CallError<E>) -> Failure
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
@@ -111,8 +111,10 @@ where
         SdkError::TimeoutError(_) => Failure::Timeout(cause),
         SdkError::DispatchFailure(failure) if failure.is_timeout() => Failure::Timeout(cause),
         SdkError::DispatchFailure(_) => {
+            // The SDK also reports what fails before hyper has the request this way, such as
+            // credentials that never came, an endpoint it cannot use or a failed signature.
             let hyper = in_chain::<hyper_util::client::legacy::Error>(&error);
-            let sent = !hyper.is_some_and(|e| e.is_connect());
+            let sent = hyper.is_some_and(|e| !e.is_connect());
             Failure::Unreachable { cause, sent }
         }
         SdkError::ConstructionFailure(_)
