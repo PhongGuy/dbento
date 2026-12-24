@@ -200,6 +200,17 @@ pub(crate) fn owe(debts: &Debts, e: ExecuteError) {
     debts.lock().unwrap_or_else(PoisonError::into_inner).keep(e);
 }
 
+/// Owes the end of the session that a `Next` was sent and nobody received. A plain end holds
+/// nothing to check, and every later call repeats it.
+pub(crate) fn owe_unheard(debts: &Debts, e: ExecuteError) {
+    if !matches!(
+        e,
+        ExecuteError::SessionEnded { .. } | ExecuteError::SessionClosed
+    ) {
+        owe(debts, e);
+    }
+}
+
 pub(crate) fn take_owed(debts: &Debts) -> Option<ExecuteError> {
     debts.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
@@ -367,19 +378,27 @@ impl Served {
         take_closing(&self.owed).or_else(|| self.gone())
     }
 
+    // Answers a `Next` with the end of the session, which is owed if that caller has gone.
+    fn tell_end(&self, reply: NextReply, e: ExecuteError) {
+        if let Err(Some(Err(e))) = reply.send(Some(Err(e))) {
+            owe_unheard(&self.owed, e);
+        }
+    }
+
     fn close_quietly(&mut self, why: &str) {
         self.quiet = true;
         self.rpc.close(why.to_owned());
     }
 
-    // The first caller hears why the session ended, with a warning if a write was unsettled, and
-    // any later one that it did.
+    // The first caller hears why the session ended and any later one that it did, but a write
+    // still unsettled is always warned of.
     fn closed(&self, why: String) -> ExecuteError {
         let unsettled = self.unsettled.swap(false, Ordering::Relaxed);
-        if self.quiet || self.told.swap(true, Ordering::Relaxed) {
-            ExecuteError::SessionClosed
-        } else if unsettled {
+        let told = self.told.swap(true, Ordering::Relaxed);
+        if unsettled && !self.quiet {
             ExecuteError::answer_lost(why, false)
+        } else if self.quiet || told {
+            ExecuteError::SessionClosed
         } else {
             ExecuteError::SessionEnded { reason: why }
         }
@@ -404,15 +423,16 @@ impl Served {
                     let _ = reply.send(last);
                 }
                 Ctl::Next { reply } => {
-                    // Answers that came before the loss are still unread and may settle a write.
-                    if let Some(current) = run.as_mut()
-                        && !current.ended
-                        && self.rpc.ended().is_some()
-                    {
-                        self.read_past(current, None).await;
-                    }
-                    if let Some(e) = self.end_for_next() {
-                        let _ = reply.send(Some(Err(e)));
+                    // Answers that came before a loss are handed over first; the result that
+                    // has none meets the end itself.
+                    let unread = run.as_ref().is_some_and(|r| !r.ended);
+                    let end = if unread {
+                        take_closing(&self.owed)
+                    } else {
+                        self.end_for_next()
+                    };
+                    if let Some(e) = end {
+                        self.tell_end(reply, e);
                         handed = None;
                         queue = [].iter().enumerate();
                         continue;
@@ -431,7 +451,7 @@ impl Served {
                             self.finish(done).await;
                             // A socket lost under what was read past must not read as its end.
                             if let Some(e) = self.end_for_next() {
-                                let _ = reply.send(Some(Err(e)));
+                                self.tell_end(reply, e);
                                 queue = [].iter().enumerate();
                                 continue;
                             }

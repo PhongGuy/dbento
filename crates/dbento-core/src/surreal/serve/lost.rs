@@ -40,6 +40,26 @@ fn failed(index: i64) -> Vec<u8> {
         ("code", Param::Int(-32000)),
         ("message", Param::Text("early")),
     ];
+    finished_with(index, error)
+}
+
+/// The end of a statement that found the login's session over.
+fn expired(index: i64) -> Vec<u8> {
+    let kind = |name| ("kind", Param::Text(name));
+    let detail = Param::Object(vec![kind("SessionExpired")]);
+    let error = vec![
+        ("code", Param::Int(-32000)),
+        ("message", Param::Text("over")),
+        kind("NotAllowed"),
+        (
+            "details",
+            Param::Object(vec![kind("Auth"), ("details", detail)]),
+        ),
+    ];
+    finished_with(index, error)
+}
+
+fn finished_with(index: i64, error: Vec<(&'static str, Param<'static>)>) -> Vec<u8> {
     let fields = vec![
         ("index", Param::Int(index)),
         ("error", Param::Object(error)),
@@ -214,28 +234,117 @@ async fn a_loss_after_the_last_write_of_a_unit_does_not_warn() {
     assert!(ran.last().is_some_and(quiet_end), "{ran:?}");
 }
 
-/// The answer came but no caller had read it when the socket was lost.
+/// A script on `requests` whose caller asks for one result at a time.
+fn script(requests: &Requests, sql: &str) -> mpsc::UnboundedSender<Ctl> {
+    let (ctl, rx) = mpsc::unbounded_channel();
+    let text = sql.to_owned();
+    assert!(requests.send(Request::Script { text, ctl: rx }).is_ok());
+    ctl
+}
+
+/// Asks for the next result; `None` at the end of the script.
+async fn next(ctl: &mpsc::UnboundedSender<Ctl>) -> Option<Result<(), ExecuteError>> {
+    let (reply, wait) = oneshot::channel();
+    assert!(ctl.send(Ctl::Next { reply }).is_ok());
+    wait.await.unwrap().map(|r| r.map(|_| ()))
+}
+
+/// Reads the LET of `LET_THEN_WRITE`, whose CREATE is answered with `create`, and waits until
+/// the socket is lost with that answer unread.
+async fn unread_at_the_loss(create: Vec<u8>) -> (Requests, mpsc::UnboundedSender<Ctl>) {
+    let frames = vec![begin(3), finished(0), create];
+    let requests = session(frames, Then::HangUp).await;
+    let ctl = script(&requests, LET_THEN_WRITE);
+    assert!(matches!(next(&ctl).await, Some(Ok(()))));
+    assert!(execute(&ctl, Limits::default()).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    (requests, ctl)
+}
+
 #[tokio::test]
-async fn a_write_answered_but_unread_at_the_loss_does_not_warn() {
+async fn a_saved_write_unread_at_the_loss_is_told_before_the_end() {
     within(async {
-        let frames = vec![begin(3), finished(0), finished(1)];
-        let requests = session(frames, Then::HangUp).await;
-        let (ctl, rx) = mpsc::unbounded_channel();
-        let text = LET_THEN_WRITE.to_owned();
-        assert!(requests.send(Request::Script { text, ctl: rx }).is_ok());
-        let (reply, wait) = oneshot::channel();
-        assert!(ctl.send(Ctl::Next { reply }).is_ok());
-        assert!(matches!(wait.await, Ok(Some(Ok(_)))));
-        assert!(execute(&ctl, Limits::default()).await.is_ok());
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let (reply, wait) = oneshot::channel();
-        assert!(ctl.send(Ctl::Next { reply }).is_ok());
-        let next = wait.await.unwrap().unwrap().map(|_| ());
-        assert!(quiet_end(&next), "{next:?}");
+        let (requests, ctl) = unread_at_the_loss(finished(1)).await;
+        assert!(matches!(next(&ctl).await, Some(Ok(()))), "the CREATE");
+        let created = execute(&ctl, Limits::default()).await;
+        assert!(created.is_ok(), "{created:?}");
+        // The RETURN has no answer, so it ends the script without a warning.
+        let end = match next(&ctl).await {
+            Some(Ok(())) => execute(&ctl, Limits::default()).await.map(|_| ()),
+            other => other.expect("the end of the session"),
+        };
+        assert!(quiet_end(&end), "{end:?}");
         drop(ctl);
         assert!(settle(&requests).await.is_ok());
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_failed_write_unread_at_the_loss_is_told_before_the_end() {
+    within(async {
+        let (requests, ctl) = unread_at_the_loss(failed(1)).await;
+        assert!(matches!(next(&ctl).await, Some(Ok(()))), "the CREATE");
+        let created = execute(&ctl, Limits::default()).await;
+        assert!(
+            matches!(&created, Err(ExecuteError::Database { message, .. })
+                if message.starts_with("early")),
+            "{created:?}"
+        );
+        drop(ctl);
+        assert!(settle(&requests).await.is_ok());
+        let ran = run(&requests, "RETURN 1", Limits::default()).await;
+        assert!(quiet_end(&ran[0]), "{ran:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_write_nobody_asked_for_after_the_loss_is_told_by_the_settle() {
+    within(async {
+        let (requests, ctl) = unread_at_the_loss(failed(1)).await;
+        drop(ctl);
+        let settled = settle(&requests).await;
+        assert!(
+            matches!(&settled, Err(ExecuteError::Database { message, .. })
+                if message.starts_with("early")),
+            "{settled:?}"
+        );
+    })
+    .await;
+}
+
+/// The caller skips the CREATE and gives up its `next`, and the socket goes while it drains.
+#[tokio::test]
+async fn a_warning_whose_next_was_dropped_is_told_by_the_settle() {
+    within(async {
+        let frames = vec![begin(3), finished(0)];
+        let requests = session(frames, Then::HangUpLater).await;
+        let ctl = script(&requests, LET_THEN_WRITE);
+        assert!(matches!(next(&ctl).await, Some(Ok(()))));
+        assert!(execute(&ctl, Limits::default()).await.is_ok());
+        assert!(matches!(next(&ctl).await, Some(Ok(()))), "the CREATE");
+        let gave_up = tokio::time::timeout(Duration::from_millis(50), next(&ctl)).await;
+        assert!(gave_up.is_err(), "answered before the loss: {gave_up:?}");
+        drop(ctl);
+        let settled = settle(&requests).await;
+        assert!(warns(&settled, "lost"), "{settled:?}");
+        assert!(settle(&requests).await.is_ok(), "told twice");
+    })
+    .await;
+}
+
+/// The login's end is told by the statement that met it, and the write behind it by the settle.
+#[tokio::test]
+async fn a_write_behind_an_expired_login_is_told_by_the_settle() {
+    let frames = vec![begin(3), expired(0)];
+    let (ran, after) = lost(LET_THEN_WRITE, frames).await;
+    assert!(
+        matches!(&ran[0], Err(ExecuteError::SessionEnded { reason }) if reason.contains("expired")),
+        "{ran:?}"
+    );
+    assert!(warns(&after[0], "expired"), "{after:?}");
+    assert!(after[1].is_ok(), "told twice: {after:?}");
 }
 
 #[tokio::test]
