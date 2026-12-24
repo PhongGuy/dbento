@@ -1958,6 +1958,11 @@ async fn run_script(
             pending.skip();
             return (after, tail);
         }
+        // A cut statement's own end reported nothing; the prepare has settled it, so the tab
+        // learns of its block before this statement runs. With none executed there is no news.
+        if cx.unreported.load(Ordering::Relaxed) > 0 {
+            cx.report(pending.transaction_state()).await;
+        }
         // In Manual mode, once the script has ended the transaction, no later statement may
         // run outside it: the run stops here, before any prompt asks about the statement.
         if manual && pending.transaction_state() == TxnState::Idle {
@@ -2136,8 +2141,8 @@ async fn run_script(
         };
         tail = after.or_else(|| Tail::of(&end, writes)).unwrap_or(tail);
         let failed = matches!(end, StatementEnd::Failed(_));
-        // A statement that ran to its end reports at once; a cut one owes a settle first,
-        // so the run's end reports it.
+        // A statement that ran to its end reports at once; a cut one owes a settle first, so
+        // the next statement's prepare or the run's end reports it.
         let ended = failed || matches!(end, StatementEnd::Complete(_));
         done(stmt, end, plan.ran(&tally)).await;
         // The stream borrows the script, whose state is read next. Its lock is gone with it, so

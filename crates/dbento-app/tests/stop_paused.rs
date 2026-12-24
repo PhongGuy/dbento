@@ -4,7 +4,7 @@ use crate::support::{self, Fx, fixture, init_tokio, spec, wait_real};
 use dbento_app::runner::{StatementEnd, StopReason};
 use dbento_app::tab_model::TabModel;
 use dbento_app::txn::TxnOutcome;
-use dbento_core::TxnState;
+use dbento_core::{TransactionMode, TxnState};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
 const T: &str = "CREATE TABLE t(x);";
@@ -97,6 +97,74 @@ fn a_second_cancel_on_a_paused_write_in_a_block_fires(cx: &mut TestAppContext) {
     m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 1));
     ended(cx, &m);
     assert!(!shown_done(cx, &m), "the cancel cut it");
+}
+
+/// Runs `first; second` in Manual mode, whose first write is cut at the row cap and whose second
+/// pauses, then stops once and commits. The first one's work must outlive the Stop.
+fn stop_after_a_capped_write(
+    cx: &mut TestAppContext,
+    spec: dbento_app::runner::RunnerSpec,
+    sql: String,
+) {
+    let m = cx.new(|_| TabModel::new(spec));
+    m.update(cx, |m, cx| {
+        m.set_max_rows(Some(3_000));
+        assert!(
+            m.set_txn_mode(TransactionMode::Manual, cx),
+            "the mode is free"
+        );
+        m.run(sql, cx);
+    });
+    wait_real(cx, "the pause", |cx| {
+        m.read_with(cx, |m, _| m.paused() == Some(1))
+    });
+    m.read_with(cx, |m, _| {
+        let first = m.results()[0].store.end();
+        assert!(
+            matches!(first, Some(StatementEnd::Truncated(_))),
+            "{first:?}"
+        );
+    });
+    m.update(cx, |m, _| m.cancel());
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.cancels_fired(), 0, "the block holds the first write");
+        let report = m.txn().report();
+        assert_eq!(
+            (report.state, report.statements),
+            (TxnState::Open, 1),
+            "told before the pause"
+        );
+    });
+    ended(cx, &m);
+    assert!(shown_done(cx, &m), "the second write ran to its end");
+    let done = m.update(cx, |m, cx| m.end_txn(true, cx)).unwrap();
+    wait_real(cx, "the commit", |_| !done.is_empty());
+    assert_eq!(done.try_recv().unwrap(), TxnOutcome::Ended, "committed");
+}
+
+#[gpui_kit::test]
+fn cancel_on_a_paused_write_keeps_a_capped_write_before_it(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    init_tokio(cx);
+    let sql = format!("{}; {}", write(4_000), write(2_500));
+    stop_after_a_capped_write(cx, spec(&fx, "lite"), sql);
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 6_500);
+}
+
+#[gpui_kit::test]
+fn cancel_on_a_paused_postgres_write_keeps_a_capped_write_before_it(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (db, _dir, spec) = rt.block_on(support::pg_spec(""));
+    rt.block_on(async {
+        let admin = db.admin().await;
+        admin.batch_execute("CREATE TABLE t(x int)").await.unwrap();
+    });
+    let write = |rows| format!("INSERT INTO t SELECT generate_series(1, {rows}) RETURNING x");
+    stop_after_a_capped_write(cx, spec, format!("{}; {}", write(4_000), write(2_500)));
+    let saved = rt.block_on(db.scalar("SELECT count(*) FROM t"));
+    assert_eq!(saved.as_deref(), Some("6500"));
 }
 
 /// The runner reads no Stop while a Commit waits, so only the cancel can end the write.
