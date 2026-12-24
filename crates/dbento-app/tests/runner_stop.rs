@@ -693,41 +693,159 @@ async fn a_stopped_write_past_its_first_rows_does_not_park() {
     stop_while_it_streams(tuning, |e| matches!(e, Event::Executing { .. })).await;
 }
 
-/// The tab may stop a stream that reads on by itself without a cancel, so nothing would bound
-/// reading on to its end.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stop_still_cuts_a_write_that_reads_on_after_a_pause() {
-    // Once by itself when the pause ran out, once for a Pull.
-    stop_after_a_pause(Duration::from_millis(50), false).await;
-    stop_after_a_pause(Duration::from_secs(60), true).await;
+/// When a Stop reaches a write that has paused.
+#[derive(Debug, Clone, Copy)]
+enum After {
+    /// While it waits at the pause.
+    Pause,
+    /// While it reads on because the pause ran out.
+    Idle,
+    /// While it reads on for a Pull.
+    Pull,
 }
 
-async fn stop_after_a_pause(idle_complete: Duration, pull: bool) {
-    let fx = fixture("CREATE TABLE t(x);", "");
+/// Runs the write `sql` as run 1 and sends a Stop, with `fire` the cancel too, at `after`.
+async fn stop_after_a_pause(
+    spec: RunnerSpec,
+    setup: &str,
+    sql: &str,
+    after: After,
+    fire: bool,
+) -> (Vec<Event>, Runner) {
+    let idle_complete = match after {
+        After::Idle => Duration::from_millis(50),
+        After::Pause | After::Pull => Duration::from_secs(60),
+    };
     let tuning = RunnerTuning {
         first_rows: 1,
         idle_complete,
         ..RunnerTuning::default()
     };
-    let (r, ev, _) = held_runner(spec(&fx, "lite"), tuning, "SELECT 1").await;
-    r.send(run_cmd(1, MANY_WRITTEN, None));
+    let (r, ev, cancel) = held_runner(spec, tuning, setup).await;
+    r.send(run_cmd(1, sql, None));
     until_event(&ev, |e| matches!(e, Event::Paused { .. })).await;
-    if pull {
-        r.send(Command::Pull { run_id: 1 });
+    match after {
+        After::Pause => {}
+        After::Idle => filled(&ev).await,
+        After::Pull => {
+            r.send(Command::Pull { run_id: 1 });
+            filled(&ev).await;
+        }
     }
-    filled(&ev).await;
     r.send(Command::Stop { run_id: 1 });
+    if fire {
+        cancel.cancel();
+    }
+    (rest_of(&ev, 1).await, r)
+}
+
+/// Its rows were written before the first came back, so the Stop reads the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_of_a_paused_write_reads_it_to_its_end() {
+    for after in [After::Pause, After::Idle, After::Pull] {
+        let fx = fixture("CREATE TABLE t(x);", "");
+        let lite = spec(&fx, "lite");
+        let (seen, _r) = stop_after_a_pause(lite, "SELECT 1", MANY_WRITTEN, after, false).await;
+        assert_eq!(fx.count("SELECT count(*) FROM t"), 5000, "every row saved");
+        assert!(
+            matches!(first_end(&seen), StatementEnd::Complete(o) if o.rows == 5000),
+            "{after:?}: {seen:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_and_cancel_of_a_paused_sqlite_write_tells_what_was_saved() {
+    // The short one is read whole before the cancel lands, the long one is cut by it.
+    for rows in [5_000, 200_000] {
+        for after in [After::Pause, After::Idle, After::Pull] {
+            let fx = fixture("CREATE TABLE t(x);", "");
+            let lite = spec(&fx, "lite");
+            let sql = MANY_WRITTEN.replace("5000", &rows.to_string());
+            let (seen, _r) = stop_after_a_pause(lite, "SELECT 1", &sql, after, true).await;
+            told_the_truth(&seen, fx.count("SELECT count(*) FROM t") == rows);
+            assert_eq!(settle_failures(&seen), [], "{seen:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_and_cancel_of_a_paused_postgres_write_tells_what_was_saved() {
+    for after in [After::Pause, After::Idle, After::Pull] {
+        let (db, _dir, spec) = pg_spec("").await;
+        let setup = "CREATE TABLE t(x int)";
+        let sql = "INSERT INTO t SELECT generate_series(1, 200000) RETURNING x";
+        let (seen, _r) = stop_after_a_pause(spec, setup, sql, after, true).await;
+        let saved = db.scalar("SELECT count(*) FROM t").await;
+        told_the_truth(&seen, saved.as_deref() == Some("200000"));
+        assert_eq!(settle_failures(&seen), [], "{seen:?}");
+    }
+}
+
+#[cfg(feature = "duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_and_cancel_of_a_paused_duckdb_write_tells_what_was_saved() {
+    for after in [After::Pause, After::Idle, After::Pull] {
+        let (_dir, spec) = duck_spec("CREATE TABLE t(x INT);");
+        let sql = "INSERT INTO t SELECT * FROM range(200000) RETURNING x";
+        let (seen, r) = stop_after_a_pause(spec, "SELECT 1", sql, after, true).await;
+        let ev = r.events();
+        r.send(run_cmd(2, "SELECT 1 FROM t LIMIT 1", None));
+        let (_, rows) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 2 })).await;
+        told_the_truth(&seen, rows == 1);
+        assert_eq!(settle_failures(&seen), [], "{seen:?}");
+    }
+}
+
+/// The engine's own answer to the cancel is the write's end, though the Stop sent with it was
+/// still queued when the read failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_write_ends_as_the_engine_answered_while_its_stop_is_queued() {
+    let (db, _dir, spec) = pg_spec("").await;
+    let tuning = RunnerTuning {
+        first_rows: u64::MAX,
+        ..RunnerTuning::default()
+    };
+    let r = spawn_tuned(&here(), spec, tuning);
+    let ev = r.events();
+    // Once every row is in, the runner's read waits for the commit, which sleeps.
+    db.admin()
+        .await
+        .batch_execute(&lingering_commit("t(x int)"))
+        .await
+        .unwrap();
+    r.send(run_cmd(0, "SELECT 1", None));
+    let Event::Connected { cancel, .. } = next_event(&ev).await else {
+        panic!("the runner did not connect first");
+    };
+    until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 0 })).await;
+    let sql = "INSERT INTO t SELECT generate_series(1, 2048) RETURNING x";
+    r.send(run_cmd(1, sql, None));
+    let (mut seen, _) = until_event(&ev, |e| {
+        matches!(e, Event::Batch { .. } | Event::RunDone { run_id: 1 })
+    })
+    .await;
+    while let Ok(e) = tokio::time::timeout(Duration::from_millis(500), ev.recv()).await {
+        seen.push(e.unwrap());
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, Event::Paused { .. } | Event::StatementDone { .. })),
+        "the runner is not in a read: {seen:?}"
+    );
+    r.send(Command::Stop { run_id: 1 });
+    cancel.cancel();
     let seen = rest_of(&ev, 1).await;
     assert!(
         matches!(
             first_end(&seen),
-            StatementEnd::Stopped {
-                reason: StopReason::User,
-                ..
-            }
+            StatementEnd::Failed(dbento_core::ExecuteError::Cancelled)
         ),
         "{seen:?}"
     );
+    let saved = db.scalar("SELECT count(*) FROM t").await;
+    assert_eq!(saved.as_deref(), Some("0"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -877,6 +995,17 @@ async fn stop_behind_the_cap(
     (seen, r)
 }
 
+/// Creates `table` (`t(...)`), whose inserts sleep 30 s in their commit.
+fn lingering_commit(table: &str) -> String {
+    format!(
+        "CREATE TABLE {table}; \
+         CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_sleep(30); RETURN NULL; END $$; \
+         CREATE CONSTRAINT TRIGGER lingers AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
+         FOR EACH ROW EXECUTE FUNCTION linger()"
+    )
+}
+
 /// Postgres runs a RETURNING write whole before its first row, so only the commit can still be
 /// running in the drain: a deferred trigger sleeps in it.
 #[tokio::test(flavor = "multi_thread")]
@@ -884,13 +1013,7 @@ async fn a_capped_write_cancelled_in_its_drain_is_recorded_as_cancelled() {
     let (db, _dir, spec) = pg_spec("").await;
     db.admin()
         .await
-        .batch_execute(
-            "CREATE TABLE t(v text); \
-             CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN PERFORM pg_sleep(30); RETURN NULL; END $$; \
-             CREATE CONSTRAINT TRIGGER lingers AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
-             FOR EACH ROW EXECUTE FUNCTION linger()",
-        )
+        .batch_execute(&lingering_commit("t(v text)"))
         .await
         .unwrap();
     let (seen, _r) = stop_behind_the_cap(

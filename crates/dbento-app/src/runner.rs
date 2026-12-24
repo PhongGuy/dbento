@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -872,12 +872,14 @@ async fn run(
             trail: Mutex::default(),
             executed: AtomicU64::new(0),
             unreported: AtomicU64::new(0),
+            to_end: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
         };
         let mut settings_changed = false;
         let after = match session.as_mut() {
             Some(s) => {
                 // An explain settles its own block, so it leaves the session clean.
-                let (after, tail) = match &work {
+                let (mut after, tail) = match &work {
                     Work::Script(sql, limits, confirm, params, manual) => {
                         run_script(s, sql, *limits, *confirm, params, *manual, &cx).await
                     }
@@ -896,7 +898,7 @@ async fn run(
                         After::Next(Command::Export { .. } | Command::Count { .. })
                     );
                     let trail = lock(&cx.trail).clone();
-                    finish(
+                    let settled = finish(
                         &mut session,
                         &mut lost_settings,
                         &txn,
@@ -906,6 +908,10 @@ async fn run(
                         &events,
                     )
                     .await;
+                    // Refused before the report below, whose Idle the tab reads as committed.
+                    if !settled && session.is_some() && cx.to_end.load(Ordering::Relaxed) {
+                        after = cx.refuse_commit(after).await;
+                    }
                     if let Some(s) = session.as_mut() {
                         if began
                             && cx.executed.load(Ordering::Relaxed) == 0
@@ -915,6 +921,9 @@ async fn run(
                         }
                         // Settled now, so a cut or parked statement's state is exact.
                         cx.report(s.transaction_state()).await;
+                    }
+                    if cx.refused.load(Ordering::Relaxed) {
+                        report_end(&mut session, &txn, &events).await;
                     }
                 }
                 after
@@ -1219,6 +1228,8 @@ const CUT_READ_ONLY: &str = "the read-only session closed to end a cut-short res
 const LOST: &str = "the session closed; a transaction not yet committed is lost";
 /// Why a Commit or Rollback that raised no error still failed: the state after it is unknown.
 const END_UNCONFIRMED: &str = "the session cannot tell whether the transaction ended";
+/// Why a Commit that waited on a write was not sent: the write did not finish.
+pub const NOT_COMMITTED: &str = "Not committed: the last statement did not finish. Check the transaction, then commit or roll back.";
 /// Added to a SQLite commit that failed while another tab's read still held the file.
 const READ_HOLDS: &str = "a query in another tab still reads this file, so the transaction is \
                           still open: commit again once that query ends";
@@ -1230,7 +1241,8 @@ pub const SETTINGS_LOST: &str = "The connection was reopened and this session's 
 /// run settles, reporting a drain error the `tail` does not [explain](Tail::expects_cancel) or
 /// closing the session past the drain cap. A session that closed on an unconfirmed write says
 /// so and never claims a rollback. `run` is the run's id and trail, which name the statement a
-/// late error belongs to; None for an export or a count.
+/// late error belongs to; None for an export or a count. Returns whether nothing failed and the
+/// session is kept.
 async fn finish(
     session: &mut Option<Session>,
     lost: &mut bool,
@@ -1239,8 +1251,10 @@ async fn finish(
     keep_state: bool,
     run: Option<(u64, RunTrail)>,
     events: &Sender<Event>,
-) {
-    let Some(s) = session.as_mut() else { return };
+) -> bool {
+    let Some(s) = session.as_mut() else {
+        return false;
+    };
     let engine = s.engine();
     let failed = |e: &ExecuteError| {
         let (run_id, stmt) = match &run {
@@ -1266,8 +1280,8 @@ async fn finish(
                 }
             }
             match s.settle().await {
-                Ok(()) => return,
-                Err(ExecuteError::Cancelled) if tail.expects_cancel(engine) => return,
+                Ok(()) => return true,
+                Err(ExecuteError::Cancelled) if tail.expects_cancel(engine) => return true,
                 Err(ExecuteError::SessionClosed) => Some(LOST.to_owned()),
                 Err(e @ ExecuteError::WriteUnconfirmed) => {
                     let _ = events.send(failed(&e)).await;
@@ -1282,7 +1296,7 @@ async fn finish(
                 Err(e) if e.closes_session() => Some(e.message_for(engine)),
                 Err(e) => {
                     let _ = events.send(failed(&e)).await;
-                    return;
+                    return false;
                 }
             }
         }
@@ -1293,10 +1307,11 @@ async fn finish(
     }
     let Some(reason) = reason else {
         report_unconfirmed(txn, events).await;
-        return;
+        return false;
     };
     let _ = events.send(Event::Disconnected { reason }).await;
     report_loss(txn, events).await;
+    false
 }
 
 /// The report of `e`, met while settling what statement `stmt` of run `run_id` left owed; the
@@ -1431,6 +1446,11 @@ async fn end_transaction(
             let _ = events.send(Event::Disconnected { reason }).await;
         }
     }
+    report_end(session, txn, events).await;
+}
+
+/// The state after a Commit or Rollback was answered, sent whether or not it changed.
+async fn report_end(session: &mut Option<Session>, txn: &Mutex<TxnTrack>, events: &Sender<Event>) {
     let state = session
         .as_mut()
         .map_or(TxnState::Idle, Session::transaction_state);
@@ -1700,6 +1720,10 @@ struct Ctx<'a> {
     executed: AtomicU64,
     /// Statements executed since the last report was weighed.
     unreported: AtomicU64,
+    /// The last statement executed is one a Commit waits for (see [`Plan::to_end`]).
+    to_end: AtomicBool,
+    /// A Commit of this run was refused, so the state is reported even when unchanged.
+    refused: AtomicBool,
 }
 
 impl Ctx<'_> {
@@ -1752,6 +1776,30 @@ impl Ctx<'_> {
                 Err(TryRecvError::Closed) => return Some(After::Hangup),
                 Err(TryRecvError::Empty) => return None,
                 Ok(_) => {}
+            }
+        }
+    }
+
+    /// What runs after a statement that did not finish: `next`, or else what is queued. A Commit
+    /// among them is refused, since the user agreed to commit that statement's work too.
+    async fn refuse_commit(&self, mut next: After) -> After {
+        loop {
+            match next {
+                After::Next(Command::Commit) => {
+                    self.refused.store(true, Ordering::Relaxed);
+                    self.send(Event::TransactionFailed {
+                        message: NOT_COMMITTED.to_owned(),
+                        unknown: false,
+                    })
+                    .await;
+                }
+                After::Idle => {}
+                After::Next(_) | After::Hangup => return next,
+            }
+            // This run's own Stop reads as Idle here: it is spent, so the reading goes on.
+            match self.interrupted().await {
+                Some(queued) => next = queued,
+                None => return After::Idle,
             }
         }
     }
@@ -2017,9 +2065,10 @@ async fn run_script(
             base_bytes: limits.base_bytes,
             life: limits.stream_life,
             gated,
-            writes,
+            to_end: writes != Writes::No || stream.columns().is_empty(),
             started,
         };
+        cx.to_end.store(plan.to_end, Ordering::Relaxed);
         let mut tally = Tally::default();
         let end = match pump(&mut stream, cx, &plan, parked.as_ref(), &mut tally).await {
             Flow::Ended(end) => end,
@@ -2039,7 +2088,8 @@ async fn run_script(
                 };
                 let tail = Tail::of(&end, writes).unwrap_or(tail);
                 done(stmt, end, plan.ran(&tally)).await;
-                return (command.map_or(After::Idle, After::Next), tail);
+                let next = command.or(tally.then.take());
+                return (next.map_or(After::Idle, After::Next), tail);
             }
             // Returned at once like a cut: the script is not asked for another statement. Only a
             // read is ever held.
@@ -2094,15 +2144,21 @@ async fn run_script(
         // a commit's release stops waiting on this read before the report goes out.
         drop(stream);
         drop(parked);
+        let mut next = tally.then.take().map_or(After::Idle, After::Next);
+        // Refused before the report: an engine that undid the block reports Idle, which the tab
+        // reads as committed.
+        if failed && plan.to_end {
+            next = cx.refuse_commit(next).await;
+        }
         if ended {
             cx.report(script.transaction_state()).await;
         }
         if failed {
-            return (After::Idle, tail);
+            return (next, tail);
         }
         // The Stop still ends the script, and its cancel may be left for the settle to spend.
         if tally.stop_seen {
-            return (After::Idle, if ended { Tail::Answered } else { tail });
+            return (next, if ended { Tail::Answered } else { tail });
         }
         stmt += 1;
     }
@@ -2287,8 +2343,9 @@ struct Plan {
     /// A hold (own auto-load limit or a full ledger) may end the stream. False for a write or
     /// inside an open transaction, whose rows complete whatever is held.
     gated: bool,
-    /// Whether the statement may write, as the engine classified it.
-    writes: Writes,
+    /// The statement may write or returns no columns: its work may be done before its rows are
+    /// read, so a Stop, Commit or Rollback reads on to the engine's own answer.
+    to_end: bool,
     started: Instant,
 }
 
@@ -2310,12 +2367,30 @@ struct Tally {
     capped: Option<Outcome>,
     /// When the stream must close; set at its first pause.
     deadline: Option<tokio::time::Instant>,
-    /// This run's Stop reached a write or a statement without columns, which reads on to its
-    /// real end and then ends the script.
+    /// This run's Stop, or a Commit or Rollback, reached a statement that reads on to its real
+    /// end (see [`Plan::to_end`]) and then ends the script.
     stop_seen: bool,
+    /// The Commit or Rollback that runs once the statement has ended. While it waits the inbox
+    /// is left unread, so nothing queued behind it can replace it.
+    then: Option<Command>,
 }
 
 impl Tally {
+    // Notes a command that lets a statement read on to its real end, and gives back any other.
+    // The stream must not park again after one, since nothing would end that wait.
+    fn reads_on(&mut self, command: Command, plan: &Plan, run_id: u64) -> Option<Command> {
+        let stop = matches!(command, Command::Stop { run_id: r } if r == run_id);
+        let end = matches!(command, Command::Commit | Command::Rollback);
+        if !plan.to_end || !(stop || end) {
+            return Some(command);
+        }
+        self.stop_seen = true;
+        if end {
+            self.then = Some(command);
+        }
+        None
+    }
+
     // The clock starts at the stream's first pause; later pauses keep it running.
     fn pause(&mut self, life: Option<Duration>) {
         if self.deadline.is_none() {
@@ -2352,8 +2427,9 @@ impl Tally {
 /// for a Fetch (see [`at_cap`]). A commit's release ends both waits: a paused stream reads
 /// on to its end or cap, and a park at the cap ends there. A stream that reads on though
 /// nobody asked ends instead at its own auto-load limit or while the ledger is full (see
-/// [`held_end`]). `parked` is the read's registration for a commit's release, owned by the
-/// caller so it outlives the stream.
+/// [`held_end`]). A Commit or Rollback a write reads on for is left in `tally.then`. `parked`
+/// is the read's registration for a commit's release, owned by the caller so it outlives the
+/// stream.
 async fn pump(
     stream: &mut ResultStream<'_>,
     cx: &Ctx<'_>,
@@ -2371,10 +2447,10 @@ async fn pump(
     let mut paused_sent = false;
     let mut held: Option<ResultBatch> = None;
     loop {
-        // Between batches a new Run, a Close or this run's Stop cuts the stream (a Stop spares
-        // a write and a statement without columns); a Count or Export is refused and the rest
-        // is dropped.
-        loop {
+        // Between batches a new Run, a Close, a Commit, a Rollback or this run's Stop cuts the
+        // stream, though the last three only end a write (see `Plan::to_end`) once it is read;
+        // a Count or Export is refused and the rest is dropped.
+        while tally.then.is_none() {
             match cx.inbox.try_recv() {
                 // On a held stream a Pull turns an automatic completion back into a park, so
                 // Fetch next fills on; one released or past its lifetime may not wait again.
@@ -2397,23 +2473,14 @@ async fn pump(
                 Ok(c @ (Command::Export { .. } | Command::Count { .. })) => {
                     refuse_busy(c, cx.events).await;
                 }
-                // A write may have finished inside execute, so its Stop reads on to the
-                // engine's answer; the cancel fired with the Stop bounds that read. Once a
-                // pause was announced a Stop may come without a cancel, so it cuts.
-                Ok(Command::Stop { run_id })
-                    if run_id == cx.run_id
-                        && (stream.columns().is_empty()
-                            || (plan.writes != Writes::No && !paused_sent)) =>
-                {
-                    tally.stop_seen = true;
-                    // The Stop is spent, so the stream must not park to wait for another.
-                    (parks, automatic) = (false, false);
-                }
-                Ok(c) => {
-                    if let Some(flow) = cut_by(c, cx.run_id) {
-                        return flow;
+                Ok(c) => match tally.reads_on(c, plan, cx.run_id) {
+                    None => (parks, automatic) = (false, false),
+                    Some(c) => {
+                        if let Some(flow) = cut_by(c, cx.run_id) {
+                            return flow;
+                        }
                     }
-                }
+                },
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Closed) => return Flow::Hangup,
             }
@@ -2438,7 +2505,7 @@ async fn pump(
                         }
                         AtCap::End(flow) => return flow,
                     },
-                    Err(e) => return failed(e, cx).await,
+                    Err(e) => return failed(e, cx, plan).await,
                 }
                 // The inbox is read again before a held end, so a Pull sent during the read
                 // parks the stream again, as a park's own wait would keep it.
@@ -2486,9 +2553,17 @@ async fn pump(
                     refuse_busy(c, cx.events).await;
                     continue; // park again
                 }
-                Some(Ok(Some(c))) => match cut_by(c, cx.run_id) {
-                    Some(flow) => return flow,
-                    None => continue, // park again
+                // The held batch goes next, then the rest up to the cap, the memory budget or
+                // the cancel of a further Stop.
+                Some(Ok(Some(c))) => match tally.reads_on(c, plan, cx.run_id) {
+                    None => {
+                        (parks, automatic) = (false, false);
+                        continue;
+                    }
+                    Some(c) => match cut_by(c, cx.run_id) {
+                        Some(flow) => return flow,
+                        None => continue, // park again
+                    },
                 },
                 Some(Ok(None)) => return Flow::Hangup,
             }
@@ -2527,7 +2602,7 @@ async fn pump(
                 AtCap::Resume => (parks, automatic) = (false, false),
                 AtCap::End(flow) => return flow,
             },
-            Err(e) => return failed(e, cx).await,
+            Err(e) => return failed(e, cx, plan).await,
         }
     }
 }
@@ -2683,9 +2758,10 @@ async fn unless_released<T>(parked: Option<&Parked>, wait: impl Future<Output = 
 }
 
 /// How a failed read ends the stream. A Stop sent with a cancel makes the read fail, so a
-/// cancelled read yields to a cut waiting in the inbox; a Count or Export there is refused.
-async fn failed(e: ExecuteError, cx: &Ctx<'_>) -> Flow {
-    if matches!(e, ExecuteError::Cancelled) {
+/// cancelled read yields to a cut waiting in the inbox; a Count or Export there is refused. A
+/// write keeps the engine's answer and leaves the inbox to [`Ctx::refuse_commit`].
+async fn failed(e: ExecuteError, cx: &Ctx<'_>, plan: &Plan) -> Flow {
+    if matches!(e, ExecuteError::Cancelled) && !plan.to_end {
         while let Ok(command) = cx.inbox.try_recv() {
             if matches!(command, Command::Export { .. } | Command::Count { .. }) {
                 refuse_busy(command, cx.events).await;

@@ -519,7 +519,7 @@ pub struct TabModel {
     first_rows: Option<(usize, Duration)>,
     /// The statement that has parked at its row cap in this run, and where it stands.
     cap: Option<Cap>,
-    /// A read-write Stop of the parked result is draining; a further Cancel fires the handle.
+    /// A Stop without a cancel is ending the parked result; a further Cancel fires the handle.
     stopping: bool,
     settling: bool,
     /// The run was stopped at a confirmation and executes nothing more, so Cancel has no target.
@@ -1133,9 +1133,10 @@ impl TabModel {
 
     /// Stops the running statement. At a confirmation the question is withdrawn and the run
     /// gets a `Stop`, which skips that statement and ends the script; no cancel fires, so none
-    /// stays armed. A parked stream gets a `Stop` too. A read-only one also gets the cancel at
-    /// once, freeing a read-ahead blocked on slow rows; a read-write one drains so a write in
-    /// the result commits, and only a second Cancel fires the handle (settle spends it).
+    /// stays armed. A parked stream gets a `Stop` too, and the cancel at once when it is
+    /// read-only, freeing a read-ahead blocked on slow rows, or a write that stands alone. A
+    /// write in an open transaction reads to its end, since a cancel could undo the block's
+    /// earlier work; there, and on a read-write read, only a second Cancel fires the handle.
     /// A run still connecting gets a `Stop`, so it starts no statement.
     /// A table still being described stops loading instead: its catalog read is interrupted
     /// and its answer dropped. With nothing executing, draining or loading, it does nothing.
@@ -1179,7 +1180,9 @@ impl TabModel {
                 r.send(Command::Stop {
                     run_id: self.run_id,
                 });
-                if self.read_only == Some(true) {
+                // A runner that holds a Commit for the write reads no Stop, so the cancel goes too.
+                let alone = !self.txn.open() || self.txn.ending();
+                if self.read_only == Some(true) || (self.paused_write() && alone) {
                     self.fire_cancel();
                 } else {
                     self.stopping = true;
@@ -1205,6 +1208,14 @@ impl TabModel {
             }
             _ => {}
         }
+    }
+
+    // Whether the stream waiting at its first-rows pause may write.
+    fn paused_write(&self) -> bool {
+        self.paused.is_some_and(|stmt| {
+            let paused = self.results.iter().find(|r| r.stmt == stmt);
+            paused.is_some_and(|r| r.writes != Some(Writes::No))
+        })
     }
 
     /// Cancels any statement, asks the runner to close its session and drops the runner and

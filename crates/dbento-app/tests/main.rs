@@ -299,6 +299,7 @@ mod statement_states;
 mod statements;
 mod status_bar;
 mod status_segments;
+mod stop_paused;
 mod stream_lifetime;
 mod support;
 mod tab_menu;
