@@ -1,6 +1,8 @@
 //! What every tool call shares: the session it opened, cancellation and the history.
 
+use std::future::poll_fn;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -199,6 +201,45 @@ pub(crate) async fn first_cancel<T>(
     }
 }
 
+/// The longest engine bound on a stop (10 s), plus 2 s for its answer to arrive.
+pub(crate) const STOP_WAIT: Duration = Duration::from_secs(12);
+
+/// `work`'s own answer, even once the client cancels the request: the cancel fires `cancel` and
+/// `work` then has `STOP_WAIT` to say what really happened. `None` when it did not, with `work`
+/// dropped; a cancel seen before `work` started answers `not_sent` and never starts it.
+pub(crate) async fn until_answered<T>(
+    context: &RequestContext<RoleServer>,
+    cancel: &CancelHandle,
+    work: impl Future<Output = Result<T, ToolError>>,
+) -> Option<Result<T, ToolError>> {
+    answered_within(context.ct.cancelled(), || cancel.cancel(), STOP_WAIT, work).await
+}
+
+/// `until_answered` with its cancel, stop and bound given.
+pub(crate) async fn answered_within<T>(
+    cancelled: impl Future<Output = ()>,
+    stop: impl FnOnce(),
+    wait: Duration,
+    work: impl Future<Output = Result<T, ToolError>>,
+) -> Option<Result<T, ToolError>> {
+    let mut work = pin!(work);
+    let mut started = false;
+    // Biased, so a cancel that came first leaves the work unstarted and nothing sent.
+    tokio::select! {
+        biased;
+        () = cancelled => {}
+        r = poll_fn(|cx| {
+            started = true;
+            work.as_mut().poll(cx)
+        }) => return Some(r),
+    }
+    if !started {
+        return Some(Err(ToolError::not_sent()));
+    }
+    stop();
+    tokio::time::timeout(wait, work).await.ok()
+}
+
 /// A session on one exposed connection, with where it came from.
 pub(crate) struct Opened {
     /// The workspace folder the connection was read from.
@@ -223,7 +264,10 @@ pub(crate) async fn record(path: &Path, entry: HistoryEntry) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+    use crate::error::RunClass;
 
     #[test]
     fn a_libsql_listing_says_the_level_follows_the_token() {
@@ -272,6 +316,100 @@ mod tests {
             first_cancel(std::future::pending(), async { 7 }).await,
             Some(7)
         );
+    }
+
+    /// A cancel that arrives once the work has started.
+    async fn cancel_after_the_start() {
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_already_fired_answers_not_sent_without_polling_the_work() {
+        // An unbiased select picks a ready branch at random, so many rounds catch it.
+        for _ in 0..64 {
+            let (polled, stops) = (Cell::new(false), Cell::new(0));
+            let work = async {
+                polled.set(true);
+                Ok(1)
+            };
+            let answer = answered_within(
+                std::future::ready(()),
+                || stops.set(stops.get() + 1),
+                Duration::from_secs(5),
+                work,
+            )
+            .await;
+            let Some(Err(e)) = answer else {
+                panic!("{answer:?}");
+            };
+            assert_eq!(e.run_class(), Some(RunClass::NotSent));
+            assert!(!polled.get(), "the work was polled after the cancel");
+            assert_eq!(stops.get(), 0, "there was nothing to stop");
+        }
+    }
+
+    #[tokio::test]
+    async fn work_that_answers_after_the_stop_is_believed() {
+        for refused in [false, true] {
+            let stops = Cell::new(0);
+            let (stopped, heard) = tokio::sync::oneshot::channel();
+            let work = async {
+                heard.await.unwrap();
+                if refused {
+                    Err(ToolError::new("database", "refused".to_owned()))
+                } else {
+                    Ok(7)
+                }
+            };
+            let answer = answered_within(
+                cancel_after_the_start(),
+                || {
+                    stops.set(stops.get() + 1);
+                    stopped.send(()).unwrap();
+                },
+                Duration::from_secs(5),
+                work,
+            )
+            .await;
+            match answer {
+                Some(Ok(7)) if !refused => {}
+                Some(Err(e)) if refused => assert_eq!(e.code(), "database"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(stops.get(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn work_silent_past_the_bound_is_given_up() {
+        let stops = Cell::new(0);
+        let answer = answered_within::<()>(
+            cancel_after_the_start(),
+            || stops.set(stops.get() + 1),
+            Duration::from_millis(50),
+            std::future::pending(),
+        )
+        .await;
+        assert!(answer.is_none(), "{answer:?}");
+        assert_eq!(stops.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_stopped_without_a_cancel() {
+        let stops = Cell::new(0);
+        let work = async {
+            tokio::task::yield_now().await;
+            Ok(7)
+        };
+        let answer = answered_within(
+            std::future::pending(),
+            || stops.set(stops.get() + 1),
+            Duration::ZERO,
+            work,
+        )
+        .await;
+        assert!(matches!(answer, Some(Ok(7))), "{answer:?}");
+        assert_eq!(stops.get(), 0);
     }
 
     #[test]

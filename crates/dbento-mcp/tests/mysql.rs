@@ -4,8 +4,12 @@
 use std::time::Duration;
 
 use crate::common::TestServer;
-use dbento_core::Unguarded;
-use dbento_testkit::{MyDb, my_matrix};
+use crate::common::proxy::HoldProxy;
+use dbento_core::{
+    Decision, GrantState, HistoryOutcome, Limits, Secret, Session, SessionOptions, Unguarded,
+    Workspace, connect,
+};
+use dbento_testkit::{MyDb, my_matrix, mysql_db};
 use serde_json::{Value, json};
 
 fn q(sql: &str) -> Value {
@@ -256,4 +260,63 @@ async fn a_call_reports_its_later_result_sets_in_extra_results() {
         let r = server.ok("query", q("SELECT 1 AS a")).await;
         assert_eq!(r["extra_results"], 0, "{label}: {r}");
     }
+}
+
+/// A direct session holding every row of `t` locked until it commits.
+async fn locked_rows(db: &MyDb) -> Session {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!("dbento = 1\n{}", db.connection_toml("my", ""));
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    let secret = Secret::new(db.password().to_owned());
+    let mut session = connect(
+        &ws,
+        ws.declared("my").unwrap(),
+        Some(secret),
+        SessionOptions::default(),
+    )
+    .await
+    .unwrap();
+    session.begin().await.unwrap();
+    {
+        let mut script = session.script("SELECT a FROM t FOR UPDATE");
+        let pending = script.next().await.unwrap().unwrap();
+        let mut rows = pending.execute(Limits::default()).await.unwrap();
+        while rows.next_batch().await.unwrap().is_some() {}
+    }
+    session
+}
+
+/// The write lands but its answer never arrives, so the records must not say it was stopped.
+#[tokio::test]
+async fn a_cancelled_write_with_no_answer_is_recorded_as_unsure() {
+    let db = mysql_db().await;
+    db.scalar("CREATE TABLE t (a INT)").await;
+    db.scalar("INSERT INTO t VALUES (1)").await;
+    let proxy = HoldProxy::start(db.host(), db.port()).await;
+    let server = TestServer::mysql_through(&db, proxy.port).await;
+    let sql = "UPDATE t SET a = 2";
+    let id = server.decided("my", sql, Decision::Approve).await;
+    let mut locker = locked_rows(&db).await;
+    let handle = server.start_call("execute", q(sql)).await;
+    // The row lock stops only the run, never its prepare, so the hold can catch only its answer.
+    let blocked = format!(
+        "SELECT COUNT(*) FROM information_schema.processlist WHERE db = '{}' \
+         AND info = '{sql}' AND command <> 'Prepare' AND state = 'updating'",
+        db.database()
+    );
+    assert!(until(&db, &blocked, "1").await, "the update never started");
+    proxy.hold();
+    locker.commit().await.unwrap();
+    assert!(
+        until(&db, "SELECT a FROM t", "2").await,
+        "the update never committed"
+    );
+    handle.cancel(None).await.expect("cancel sent");
+    let outcome = server.recorded(sql).await;
+    let HistoryOutcome::Failed { message } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(message.contains("may or may not have"), "{message}");
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Started);
 }

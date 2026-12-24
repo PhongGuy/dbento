@@ -1,12 +1,12 @@
 //! Truncation policy, settling, reconnecting, and the panic path of the runner.
 use crate::support::{
-    MANY, fixture, here, next_event, pg_spec, prod_cmd, run_cmd, spec, until_event,
+    MANY, fixture, here, my_spec, next_event, pg_spec, prod_cmd, run_cmd, spec, until_event,
 };
 use dbento_app::runner::{
     Command, Event, RunnerTuning, SessionSlot, StatementEnd, guarded, spawn_tuned,
 };
 use dbento_app::txn::WRITE_UNCONFIRMED;
-use dbento_core::{Unguarded, WriteQuestion};
+use dbento_core::{Engine, ExecuteError, Unguarded, WriteQuestion};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -105,7 +105,7 @@ async fn a_drain_error_is_reported() {
     assert!(
         has(
             &seen,
-            |e| matches!(e, Event::SettleFailed { message } if message.contains("division by zero"))
+            |e| matches!(e, Event::SettleFailed { message, .. } if message.contains("division by zero"))
         ),
         "{seen:?}"
     );
@@ -126,7 +126,7 @@ async fn cancel_stops_a_drain_and_keeps_the_session() {
     assert!(
         has(
             &seen,
-            |e| matches!(e, Event::SettleFailed { message } if message.contains("cancelled"))
+            |e| matches!(e, Event::SettleFailed { message, .. } if message.contains("cancelled"))
         ),
         "{seen:?}"
     );
@@ -144,15 +144,126 @@ async fn a_drain_past_the_cap_disconnects() {
     let ev = r.events();
     r.send(run_cmd(1, SLOW, Some(1)));
     let seen = run_done(&ev, 1).await;
+    stopped_at_the_cap(&seen, 1, &ExecuteError::StoppedAtDrainCap.to_string());
+    r.send(run_cmd(2, "SELECT 1", Some(10)));
+    assert!(matches!(next_event(&ev).await, Event::Connected { .. }));
+}
+
+/// Asserts that run `id` reported statement 0 stopped at the drain cap exactly once, in the
+/// words of `text`, and that the closed session gives the same reason.
+fn stopped_at_the_cap(seen: &[Event], id: u64, text: &str) {
+    assert_eq!(settle_failures(seen, id), [(Some(0), text)], "{seen:?}");
+    let reasons: Vec<&str> = seen
+        .iter()
+        .filter_map(|e| {
+            if let Event::Disconnected { reason } = e {
+                Some(reason.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(reasons, [text], "{seen:?}");
+}
+
+/// A MySQL write outside a transactional engine outlives the stop, so neither the report nor
+/// the reason may claim a rollback, whether the cut statement was the last one or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mysql_drain_past_the_cap_never_promises_a_rollback() {
+    let slow = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 300) \
+                SELECT REPEAT('x', 20000), SLEEP(0.1) FROM r";
+    let text = ExecuteError::StoppedAtDrainCap.message_for(Engine::Mysql);
+    assert!(text.contains("may have kept"), "{text}");
+    for (label, db) in dbento_testkit::my_matrix().await {
+        eprintln!("{label}");
+        for sql in [slow.to_owned(), format!("{slow}; SELECT 1")] {
+            let (_dir, spec) = my_spec(&db, "");
+            let r = spawn_tuned(&here(), spec, tuning());
+            let ev = r.events();
+            r.send(run_cmd(1, &sql, Some(1)));
+            stopped_at_the_cap(&run_done(&ev, 1).await, 1, &text);
+        }
+    }
+}
+
+/// The statement and message of every settle failure in `seen`, all of them run `id`'s own.
+fn settle_failures(seen: &[Event], id: u64) -> Vec<(Option<usize>, &str)> {
+    seen.iter()
+        .filter_map(|e| {
+            let Event::SettleFailed {
+                run_id,
+                stmt,
+                message,
+            } = e
+            else {
+                return None;
+            };
+            assert_eq!(*run_id, Some(id), "{seen:?}");
+            Some((*stmt, message.as_str()))
+        })
+        .collect()
+}
+
+// Row 11 proves the cut before the failing row is reached, so no timing decides these.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_error_names_the_one_cut_statement_not_the_last_one() {
+    let (db, _dir, spec) = pg_spec("").await;
+    db.admin()
+        .await
+        .batch_execute("CREATE TABLE t(x int)")
+        .await
+        .unwrap();
+    let r = spawn_tuned(&here(), spec, tuning());
+    let ev = r.events();
+    let cut = "SELECT generate_series(1, 5000)";
+    for (id, sql, stmt) in [
+        (1, format!("BEGIN; {DIV}; COMMIT; SELECT 1"), Some(1)),
+        (
+            2,
+            format!("BEGIN; SAVEPOINT a; {DIV}; ROLLBACK TO a; INSERT INTO t VALUES (3); COMMIT"),
+            Some(2),
+        ),
+        (3, format!("BEGIN; {cut}; {DIV}; COMMIT; SELECT 1"), None),
+    ] {
+        r.send(run_cmd(id, &sql, Some(10)));
+        let seen = run_done(&ev, id).await;
+        let failures = settle_failures(&seen, id);
+        assert!(
+            matches!(&failures[..], [(s, m)] if *s == stmt && m.contains("division by zero")),
+            "{sql}: {seen:?}"
+        );
+    }
+    let saved = db.scalar("SELECT count(*) FROM t WHERE x = 3").await;
+    assert_eq!(saved.as_deref(), Some("1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_past_the_cap_is_blamed_on_the_cut_statement_not_the_next_one() {
+    let (_db, _dir, spec) = pg_spec("").await;
+    let r = spawn_tuned(&here(), spec, tuning());
+    let ev = r.events();
+    r.send(run_cmd(1, &format!("{SLOW}; SELECT 1"), Some(1)));
+    let seen = run_done(&ev, 1).await;
+    let stopped = ExecuteError::StoppedAtDrainCap.to_string();
+    assert_eq!(
+        settle_failures(&seen, 1),
+        [(Some(0), stopped.as_str())],
+        "{seen:?}"
+    );
     assert!(
         has(
             &seen,
-            |e| matches!(e, Event::Disconnected { reason } if reason.contains("rolled back"))
+            |e| matches!(e, Event::Disconnected { reason } if *reason == stopped)
         ),
         "{seen:?}"
     );
-    r.send(run_cmd(2, "SELECT 1", Some(10)));
-    assert!(matches!(next_event(&ev).await, Event::Connected { .. }));
+    assert!(
+        !has(&seen, |e| matches!(
+            e,
+            Event::Executing { stmt: 1, .. } | Event::StatementDone { stmt: 1, .. }
+        )),
+        "the second statement never ran: {seen:?}"
+    );
 }
 
 /// Rows cut by the row limit while their commit still runs: the deferred trigger swallows the
@@ -188,9 +299,9 @@ async fn a_cut_write_that_outlives_the_drain_cap_says_it_may_have_been_saved() {
         Some(1),
     ));
     let seen = run_done(&ev, 1).await;
-    let failed = seen
-        .iter()
-        .position(|e| matches!(e, Event::SettleFailed { message } if message == WRITE_UNCONFIRMED));
+    let failed = seen.iter().position(
+        |e| matches!(e, Event::SettleFailed { message, .. } if message == WRITE_UNCONFIRMED),
+    );
     let closed = seen
         .iter()
         .position(|e| matches!(e, Event::Disconnected { reason } if reason == WRITE_UNCONFIRMED));
@@ -346,7 +457,7 @@ async fn a_truncated_write_whose_commit_fails_is_reported() {
     assert!(
         has(
             &seen,
-            |e| matches!(e, Event::SettleFailed { message } if message.contains("23503"))
+            |e| matches!(e, Event::SettleFailed { message, .. } if message.contains("23503"))
         ),
         "{seen:?}"
     );
@@ -546,7 +657,6 @@ async fn a_run_that_moves_the_search_path_reports_the_schema() {
 #[test]
 fn the_database_label_names_what_moved() {
     use dbento_app::runner::database_label;
-    use dbento_core::Engine;
     assert_eq!(database_label(Engine::Mysql, "analytics"), "db: analytics");
     assert_eq!(
         database_label(Engine::Surrealdb, "app/prod"),

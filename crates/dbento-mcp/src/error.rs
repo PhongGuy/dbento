@@ -30,11 +30,13 @@ pub(crate) struct ToolError {
     run_class: Option<RunClass>,
 }
 
-/// What a failed statement proves about its write; no class means it is unknown.
+/// What a failed call proves about its write; no class means it is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunClass {
     /// The database refused the statement, so nothing it wrote stays.
     Failed,
+    /// The call was cancelled before the statement was sent, so nothing ran.
+    NotSent,
 }
 
 impl ToolError {
@@ -53,6 +55,16 @@ impl ToolError {
             ceiling: None,
             run_class: None,
         }
+    }
+
+    /// The client cancelled the call before its statement was sent.
+    pub(crate) fn not_sent() -> Self {
+        let mut error = ToolError::new(
+            "cancelled",
+            "the call was cancelled before the statement was sent, so nothing ran".to_owned(),
+        );
+        error.run_class = Some(RunClass::NotSent);
+        error
     }
 
     /// The workspace stopped loading between calls.
@@ -346,7 +358,7 @@ impl ToolError {
         self
     }
 
-    /// What this failure proves about a statement that was sent, when it proves anything.
+    /// What this failure proves about the statement's write, when it proves anything.
     pub(crate) fn run_class(&self) -> Option<RunClass> {
         self.run_class
     }
