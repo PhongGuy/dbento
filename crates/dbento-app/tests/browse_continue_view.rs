@@ -7,6 +7,7 @@ use dbento_app::results::OwnLimit;
 use dbento_app::results_pane::{MORE_ROWS_RELEASED, fetch_next_label, skip_notice};
 use dbento_app::runner::{Event, ParkEnd};
 use dbento_app::staged::GridRow;
+use dbento_app::tab_model::Aftermath;
 use dbento_core::RelationKind;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -434,6 +435,10 @@ fn a_late_failure_outranks_the_continuing_note(cx: &mut TestAppContext) {
         label_of(cx, o.win, "footer-note").as_deref(),
         Some("failed afterwards: boom")
     );
+    assert!(
+        !present(cx, o.win, "status-paused"),
+        "the status bar offers no more rows beside a failure"
+    );
     cx.update_window(o.win, |_, w, cx| w.click("fetch-next", cx))
         .unwrap();
     wait_real(cx, "the second thousand", |cx| {
@@ -443,4 +448,22 @@ fn a_late_failure_outranks_the_continuing_note(cx: &mut TestAppContext) {
         label_of(cx, o.win, "footer-note").as_deref(),
         Some("failed afterwards: boom")
     );
+}
+
+/// The runner answers a refused run with no statement event, so nothing newer replaces the failure.
+#[gpui_kit::test]
+fn a_refused_continuation_keeps_the_late_failure(cx: &mut TestAppContext) {
+    let o = expired_big(cx, None);
+    o.model(cx).update(cx, |m, cx| {
+        m.apply(Event::SettleFailed {
+            run_id: Some(m.run_id()),
+            stmt: Some(0),
+            message: "boom".into(),
+        });
+        assert!(m.continue_browse(cx), "the continuation is sent");
+        let run_id = m.run_id();
+        m.apply(Event::SettingsLost { run_id });
+        m.apply(Event::RunDone { run_id });
+        assert_eq!(m.results()[0].after, Aftermath::Failed("boom".into()));
+    });
 }

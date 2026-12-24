@@ -307,9 +307,11 @@ pub fn status_bar(
                 .child(text),
         );
     }
-    // A browse that can continue lost nothing, so it reads as more rows, like its footer.
+    // A browse that can continue lost nothing, so it reads as more rows, like its footer; a late
+    // failure outranks that in both.
     let paused = subject
         .filter(|r| r.stmt == 0 && model.continuation().is_some())
+        .filter(|r| !matches!(r.after, Aftermath::Failed(_)))
         .map(|_| MORE_ROWS_RELEASED.to_owned());
     let cut = truncation_text(
         subject.and_then(|r| r.store.end()),

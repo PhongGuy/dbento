@@ -364,3 +364,86 @@ fn a_stopped_sqlite_write_says_nothing_was_saved(cx: &mut TestAppContext) {
         Some("Stopped. Nothing was saved.")
     );
 }
+
+fn fails_late(cx: &mut TestAppContext, o: &Opened, message: &str) {
+    o.model(cx).update(cx, |m, cx| {
+        m.apply(Event::SettleFailed {
+            run_id: Some(m.run_id()),
+            stmt: Some(0),
+            message: message.into(),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// What the tab, the footer and the body say of the first statement.
+fn told(cx: &mut TestAppContext, o: &Opened, body: &'static str) -> [Option<String>; 3] {
+    [
+        label_of(cx, o.win, ("statement-result", 0usize)),
+        label_of(cx, o.win, "footer-note"),
+        label_of(cx, o.win, body),
+    ]
+}
+
+#[gpui_kit::test]
+fn a_late_failure_of_an_unsure_write_keeps_the_doubt_everywhere(cx: &mut TestAppContext) {
+    const BODY: &str = "Stopped, then failed. The write may or may not have been saved.";
+    let core = ExecuteError::cancelled_write(Engine::Duckdb, "INSERT INTO t VALUES (9)").unwrap();
+    for (message, shown) in [
+        ("boom", "boom; may or may not have been saved"),
+        // Core's own words already carry the doubt.
+        (core.as_str(), core.as_str()),
+    ] {
+        let o = cut(cx, Writes::Yes, false, stop(StopReason::User));
+        // A second late failure must not lose what the first one kept.
+        for _ in 0..2 {
+            fails_late(cx, &o, message);
+            let want = [
+                format!("stopped, then failed: {shown}"),
+                format!("failed afterwards: {shown}"),
+                BODY.to_owned(),
+            ];
+            assert_eq!(told(cx, &o, "result-stopped"), want.map(Some));
+        }
+    }
+    let o = cut(cx, Writes::No, false, stop(StopReason::User));
+    fails_late(cx, &o, "boom");
+    let want = [
+        "stopped, then failed: boom",
+        "failed afterwards: boom",
+        "Stopped, then failed",
+    ];
+    assert_eq!(
+        told(cx, &o, "result-stopped"),
+        want.map(|w| Some(w.to_owned()))
+    );
+}
+
+/// libSQL words the same doubt its own way.
+#[test]
+fn a_late_libsql_stop_keeps_its_doubt_in_the_body() {
+    let sql = "INSERT INTO t VALUES (9)";
+    let mut r = ended(0, sql, Some(stop(StopReason::User)));
+    r.engine = Some(Engine::Libsql);
+    r.after = Aftermath::Failed(ExecuteError::cancelled_write(Engine::Libsql, sql).unwrap());
+    assert_eq!(
+        dbento_app::result_body::result_body(&[r], None),
+        dbento_app::result_body::ResultBody::Stopped(
+            "Stopped, then failed. The write may or may not have been saved.".into()
+        )
+    );
+}
+
+#[gpui_kit::test]
+fn a_late_failure_without_rows_does_not_say_no_rows(cx: &mut TestAppContext) {
+    let done = StatementEnd::Complete(Outcome::complete(0));
+    for (end, want) in [
+        (done, "0 rows, then failed"),
+        (stop(StopReason::User), "Stopped, then failed"),
+    ] {
+        let o = cut(cx, Writes::No, true, end);
+        fails_late(cx, &o, "boom");
+        assert_eq!(label_of(cx, o.win, "result-empty").as_deref(), Some(want));
+    }
+}

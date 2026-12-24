@@ -203,6 +203,33 @@ pub struct StatementResult {
     pub after: Aftermath,
 }
 
+impl StatementResult {
+    /// Whether what it left to say includes that its write may or may not have been saved.
+    pub fn unsure(&self) -> bool {
+        match &self.after {
+            Aftermath::Plain | Aftermath::NotSaved => false,
+            Aftermath::Unsure(_) => true,
+            Aftermath::Failed(message) => self.says_unsure(message),
+        }
+    }
+
+    // Whether `message` tells that doubt itself; some engines word a stopped write their own way.
+    fn says_unsure(&self, message: &str) -> bool {
+        let core = |engine| ExecuteError::cancelled_write(engine, &self.sql);
+        message.contains("may or may not have")
+            || self.engine.and_then(core).as_deref() == Some(message)
+    }
+
+    // Keeps a late failure beside its rows and its own end, and any doubt already told.
+    fn fail_late(&mut self, message: &str) {
+        let doubt = self.unsure() && !self.says_unsure(message);
+        self.after = Aftermath::Failed(match doubt {
+            true => format!("{message}; may or may not have been saved"),
+            false => message.to_owned(),
+        });
+    }
+}
+
 /// What a whole-result export of one shown result re-runs, and on which session.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
@@ -1813,6 +1840,9 @@ impl TabModel {
                     if let Some(r) = &self.runner {
                         r.send(Command::Stop { run_id });
                     }
+                } else if let Some(r) = self.results.first_mut() {
+                    // Only a continuation that really began outdates an earlier late failure.
+                    r.after = Aftermath::Plain;
                 }
             }
             Event::StatementStarted {
@@ -1950,15 +1980,16 @@ impl TabModel {
                 }
                 self.stopping = false;
                 // Judged by the runner's own end: `as_user_stop` hides the engine's answer.
-                let mut after = Aftermath::Plain;
+                let mut after = None;
                 if self.append.is_none() {
                     let entry = self.entry(stmt);
                     if entry.plan.is_none() {
                         let (sql, engine) = (entry.sql.clone(), entry.engine);
-                        after = self.aftermath_of(stmt, &sql, engine, &end);
-                        let outcome = history_outcome(&end, engine, &after);
+                        let left = self.aftermath_of(stmt, &sql, engine, &end);
+                        let outcome = history_outcome(&end, engine, &left);
                         let record = self.history_entry(stmt, &sql, elapsed, outcome);
                         self.record(record);
+                        after = Some(left);
                     }
                 }
                 let end = self.as_user_stop(stmt, end);
@@ -1979,7 +2010,10 @@ impl TabModel {
                 let entry = self.entry(stmt);
                 entry.store.finish(end);
                 entry.elapsed = Some(elapsed);
-                entry.after = after;
+                // A continuation adds nothing to say of the browse it continues.
+                if let Some(after) = after {
+                    entry.after = after;
+                }
                 if stmt == 0 {
                     self.check_kept(complete);
                 }
@@ -4688,7 +4722,6 @@ impl TabModel {
         self.withdrawn = false;
         self.notice = None;
         self.results[0].store.reopen();
-        self.results[0].after = Aftermath::Plain;
         if let Some(r) = &self.runner {
             r.send(Command::Run {
                 run_id: self.run_id,
@@ -5105,7 +5138,7 @@ impl TabModel {
     }
 
     // The notice of a run whose Stop let its statement finish: nothing else on screen says the
-    // later ones never ran. A SurrealDB unit is sent whole, so there they may have run.
+    // later ones never ran. SurrealDB and SQL Server are sent several at once, which may have run.
     fn skipped_rest(&self) -> Option<String> {
         let quiet = self.notice.is_some() || self.append.is_some() || self.explain.is_some();
         if !self.stop_asked || quiet {
@@ -5118,7 +5151,7 @@ impl TabModel {
             Some(StatementEnd::Complete(_) | StatementEnd::Truncated(_))
         );
         let rest = finished
-            && *engine != Engine::Surrealdb
+            && !matches!(engine, Engine::Surrealdb | Engine::Mssql)
             && result_ranges(*engine, text).len() > last.stmt + 1;
         rest.then(|| {
             format!(
@@ -5160,12 +5193,11 @@ impl TabModel {
             Some(id) if id != self.run_id => format!("previous run: {message}"),
             Some(_) => {
                 self.record_settle_failure(stmt, &message);
-                // Its rows and its own end stay, so the late failure is kept beside them.
                 let blamed = self.results.iter_mut().find(|r| Some(r.stmt) == stmt);
                 if let Some(r) = blamed
                     && !r.store.end().is_some_and(failed_or_skipped)
                 {
-                    r.after = Aftermath::Failed(message.clone());
+                    r.fail_late(&message);
                 }
                 // Naming the only statement would tell the user nothing.
                 match stmt {
@@ -5248,7 +5280,9 @@ impl TabModel {
         let cut = !ends.is_empty();
         for (ix, end, after) in ends {
             self.results[ix].store.finish(end);
-            self.results[ix].after = after;
+            if self.append.is_none() {
+                self.results[ix].after = after;
+            }
         }
         if cut && let Some(append) = &self.append {
             self.cap = Some(Self::restored_cap(append));

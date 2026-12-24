@@ -8,7 +8,7 @@ use dbento_core::{
     Engine, ExecuteError, ExplainMode, Outcome, TransactionMode, TxnState, explain_request,
 };
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const T: &str = "CREATE TABLE t(x);";
 
@@ -279,17 +279,56 @@ fn a_stopped_explain_says_nothing_of_later_statements(cx: &mut TestAppContext) {
     assert_eq!(notice, None);
 }
 
-/// SurrealDB sends a unit whole, so its later statements may have run.
+/// SurrealDB sends a unit whole and SQL Server a batch, so their later statements may have run.
 #[gpui_kit::test]
-fn a_stopped_surreal_script_claims_nothing_of_later_statements(cx: &mut TestAppContext) {
+fn a_stopped_script_sent_whole_claims_nothing_of_later_statements(cx: &mut TestAppContext) {
     let more = "[connections.sr]\nengine = \"surrealdb\"\nhost = \"127.0.0.1\"\nport = 9\n\
-                namespace = \"app\"\ndatabase = \"main\"\n";
+                namespace = \"app\"\ndatabase = \"main\"\n\
+                [connections.ms]\nengine = \"mssql\"\nhost = \"127.0.0.1\"\nport = 9\n\
+                user = \"u\"\ndatabase = \"d\"\n";
     let fx = fixture(T, more);
     init_tokio(cx);
-    let m = cx.new(|_| TabModel::new(spec(&fx, "sr")));
-    let notice = m.update(cx, |m, cx| {
-        m.run("CREATE a:1; CREATE a:2;".into(), cx);
-        first_ends(m, true, complete())
+    for (name, sql) in [
+        ("sr", "CREATE a:1; CREATE a:2;"),
+        ("ms", "SELECT 1\nGO\nSELECT 2\n"),
+    ] {
+        let m = cx.new(|_| TabModel::new(spec(&fx, name)));
+        let notice = m.update(cx, |m, cx| {
+            m.run(sql.into(), cx);
+            first_ends(m, true, complete())
+        });
+        assert_eq!(notice, None, "{name}");
+    }
+}
+
+/// The tab hears nothing until this test lets it, so it holds no cancel handle yet and Stop only
+/// queues: the statement under way finishes and the runner ends the script after it.
+#[gpui_kit::test]
+fn a_real_stop_that_lets_a_write_finish_says_the_rest_did_not_run(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    init_tokio(cx);
+    let m = cx.new(|_| TabModel::new(spec(&fx, "lite")));
+    let sql = "INSERT INTO t VALUES (1); \
+               INSERT INTO t WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
+               WHERE x < 5000000) SELECT count(*) FROM r; \
+               INSERT INTO t VALUES (3)";
+    m.update(cx, |m, cx| m.run(sql.into(), cx));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fx.count("SELECT count(*) FROM t") == 0 {
+        assert!(Instant::now() < deadline, "the first write never landed");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    m.update(cx, |m, _| m.cancel());
+    m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 0));
+    ended(cx, &m);
+    // The Stop is read before the second write or after it; the third never runs.
+    let saved = fx.count("SELECT count(*) FROM t");
+    assert!((1..3).contains(&saved), "{saved} saved");
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.results().len() as i64, saved, "each one shown was saved");
+        assert_eq!(
+            m.notice(),
+            Some(format!("stopped after statement {saved}; later statements did not run").as_str())
+        );
     });
-    assert_eq!(notice, None);
 }
