@@ -144,6 +144,7 @@
     ("WITH d AS (TRUNCATE t) SELECT 1", Writes::No, &[], false, false),
     ("/* /* */ SELECT */ MERGE INTO t USING (SELECT [1] AS x) q ON true WHEN MATCHED THEN DELETE", Writes::No, &[], false, false),
     ("EXPLAIN\u{a0}ANALYZE DELETE FROM t WHERE true", Writes::No, &[], false, false),
+    ("/* /* */ COMMIT */ SELECT 1", Writes::No, &[], true, false),
     ("EXPLAIN ANALYZE COMMIT", Writes::Unknown, &[], false, false),
     ("EXPLAIN ANALYZE EXECUTE p", Writes::No, &[], false, false),
     ("EXPLAIN ANALYZE CREATE TABLE z AS SELECT 1", Writes::No, &[], false, false),

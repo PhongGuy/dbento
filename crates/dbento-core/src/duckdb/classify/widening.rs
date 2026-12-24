@@ -77,6 +77,17 @@ fn a_commit_after_a_byte_order_mark_controls_the_transaction() {
     assert!(class.transaction_control && !class.session_only);
 }
 
+/// The keyword is in a comment, but the leading-keyword scan ends that comment too early.
+#[test]
+fn control_that_only_the_postgres_reading_sees_is_kept() {
+    let sql = "/* /* */ COMMIT */ SELECT 1";
+    let class = duckdb_classification(sql).unwrap();
+    assert_eq!(class.writes, Writes::No);
+    assert!(class.unguarded.is_empty() && !class.session_only);
+    assert!(class.transaction_control);
+    assert!(!crate::duckdb::lex::reading(sql).transaction_control);
+}
+
 #[test]
 fn a_write_the_postgres_reading_takes_for_a_read_counts() {
     let writes = |sql: &str| duckdb_classification(sql).unwrap().writes;
@@ -251,6 +262,8 @@ const FRAGMENTS: &[&str] = &[
     "1a",
     "é",
     "/* ' */",
+    "/* /* */ COMMIT */",
+    "/* /* */ BEGIN */",
     "-",
     ".",
     ",",

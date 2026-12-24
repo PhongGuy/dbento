@@ -160,11 +160,9 @@ pub(crate) fn mysql_changes_settings(sql: &str) -> bool {
     set(sql) || mysql_readings(&mysql_lexemes(sql, true), false).is_some_and(|[code, _]| set(&code))
 }
 
-/// The run of ASCII letters that opens `sql` once whitespace, `--` line comments and
-/// `/* */` block comments are skipped; an unterminated block comment swallows the rest.
-/// A plain scan rather than sqlite3-parser, so text the parser rejects still classifies.
-/// The keyword is always a slice of `sql`, in its own case; it is empty when no letter opens
-/// the text.
+/// The ASCII letters that open `sql` past whitespace, `--` and `/* */` comments, parsable or not.
+/// Always a slice of `sql` in its own case; empty when no letter opens the text, or when a block
+/// comment never ends.
 pub fn leading_keyword(sql: &str) -> &str {
     let mut rest = sql;
     loop {
