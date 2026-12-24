@@ -56,6 +56,19 @@ const CLOSE_BOUND: Duration = Duration::from_secs(2);
 const TAIL_BOUND: Duration = Duration::from_secs(2);
 /// How long a statement stopped after its request went out waits for the server's answer.
 const STOP_GRACE: Duration = Duration::from_secs(1);
+/// What the check after a statement gets once its bound is over or a cancel cut it short: the
+/// answer says whether the session can go on, so it is worth a moment more.
+const CHECK_FLOOR: Duration = Duration::from_secs(1);
+
+/// How long the end of a statement may take to settle, past its terminal entry.
+#[derive(Debug, Clone, Copy)]
+struct Bound {
+    /// Shared by the body's end and the check, which may overrun it by up to `CHECK_FLOOR`.
+    left: Duration,
+    /// Whether a cancel cuts it to `CHECK_FLOOR`. Only a statement's own live call listens: a
+    /// later call that settles it would spend a cancel meant for the next statement.
+    cancels: bool,
+}
 
 /// The drop exception: a statement that described as a read and started with no baton held.
 pub(crate) fn abandons_at_once(writes: Writes, baton_held: bool) -> bool {
@@ -294,9 +307,11 @@ pub(crate) struct Shared {
     /// Requested (config or caller) or forced by a ReadOnly token scope.
     pub(crate) read_only: bool,
     /// The statement timeout: a budget of server waits per statement. A statement that may
-    /// write, or runs inside a transaction, may overrun it by up to the stop grace.
+    /// write, or runs inside a transaction, may overrun it by up to the stop grace. The check
+    /// after a statement's end may overrun either by up to `CHECK_FLOOR`.
     pub(crate) timeout: Option<Duration>,
-    /// How long a cut-short or owed statement may take to drain.
+    /// How long a cut-short or owed statement may take to drain, its check included; the check
+    /// may overrun it by up to `CHECK_FLOOR`.
     pub(crate) drain: Duration,
     pub(crate) cancel: Arc<LibsqlCancel>,
     /// A `std::sync::Mutex`, never held across an `.await`: take, work, put back.
@@ -448,11 +463,13 @@ impl Shared {
     /// After a statement's terminal entry, asks its stream (`baton`, from the cursor's header)
     /// whether a transaction is open, and settles the session by the answer and `leaves`. For
     /// `Unsure`, "none is open" may also mean the server took the transaction back; that fails the
-    /// stream's next statement, so one is run, and its failure counts as an unread state.
+    /// stream's next statement, so one is run, and its failure counts as an unread state. So does
+    /// no answer within `bound` and the floor after it.
     async fn check(
         self: &Arc<Self>,
         baton: Option<String>,
         leaves: Leaves,
+        bound: Bound,
     ) -> Result<(), ExecuteError> {
         let Some(baton) = baton else {
             return self.judge(None, None, leaves);
@@ -463,13 +480,32 @@ impl Shared {
             // Last, so that it also meets a transaction taken back right after the state was read.
             requests.push(catalog::execute("SELECT 1", &[]));
         }
-        match self.client.pipeline(Some(&baton), &requests).await {
-            Ok(p) => {
+        // The baton is spent once sent, so past the bound the same request is waited for, never
+        // sent again.
+        let answer = {
+            let mut call = std::pin::pin!(self.client.pipeline(Some(&baton), &requests));
+            match self.within(bound, call.as_mut()).await {
+                Some(answer) => Some(answer),
+                None => tokio::time::timeout(CHECK_FLOOR, call).await.ok(),
+            }
+        };
+        match answer {
+            Some(Ok(p)) => {
                 let goes_on = !probed || matches!(p.results.get(1), Some(StreamResult::Ok(_)));
                 let open = open_in(p.results.first()).filter(|_| goes_on);
                 self.judge(open, p.baton, leaves)
             }
-            Err(_) => self.judge(None, Some(baton), leaves),
+            Some(Err(_)) | None => self.judge(None, Some(baton), leaves),
+        }
+    }
+
+    /// `f` within `bound`; `None` once it is over, or cut short by a cancel, which is then spent.
+    async fn within<F: Future>(&self, bound: Bound, f: F) -> Option<F::Output> {
+        let timed = tokio::time::timeout(bound.left, f);
+        if bound.cancels {
+            self.cancel.guard(timed).await.ok()?.ok()
+        } else {
+            timed.await.ok()
         }
     }
 
@@ -511,26 +547,35 @@ impl Shared {
     }
 
     /// After a terminal entry: reads the body's end, bounded so a server that holds it open does
-    /// not hold the call, then runs the check on the cursor header's baton.
+    /// not hold the call, then runs the check on the cursor header's baton, both within `bound`.
+    /// The statement's outcome is known by now, so neither the bound nor a cancel undoes it.
     async fn conclude(
         self: &Arc<Self>,
         mut cursor: Cursor,
         leaves: Leaves,
+        bound: Bound,
     ) -> Result<(), ExecuteError> {
         let settling = Settling::arm(self, cursor.baton());
-        let _ = tokio::time::timeout(TAIL_BOUND, cursor.next()).await;
+        let started = Instant::now();
+        let tail = tokio::time::timeout(TAIL_BOUND, cursor.next());
+        // `None` leaves the check its floor alone, whether the time or a cancel used up the bound.
+        let left = match self.within(bound, tail).await {
+            Some(_) => bound.left.saturating_sub(started.elapsed()),
+            None => Duration::ZERO,
+        };
         let baton = cursor.baton().map(str::to_owned);
         drop(cursor);
-        let checked = self.check(baton, leaves).await;
+        let checked = self.check(baton, leaves, Bound { left, ..bound }).await;
         settling.disarm();
         checked
     }
 
-    /// Reads `cursor` to its terminal entry within `bound`, discarding rows, then checks it. A
-    /// body that breaks first ends the session; one past the bound is stopped by dropping it,
-    /// with a best-effort `close`, and the session is closed.
+    /// Reads `cursor` to its terminal entry within `bound`, discarding rows, then checks it in
+    /// what is left. A body that breaks first ends the session; one past the bound is stopped by
+    /// dropping it, with a best-effort `close`, and the session is closed.
     async fn drain(self: &Arc<Self>, mut cursor: Cursor, fate: Fate, bound: Duration) -> Drained {
         let settling = Settling::arm(self, cursor.baton());
+        let started = Instant::now();
         // `Some` holds the statement's own failure, if it ended in one; `None` is a cut.
         let to_end = async {
             loop {
@@ -549,9 +594,13 @@ impl Shared {
         match read {
             Ok(Some(failed)) => {
                 let leaves = fate.leaves(failed.is_some());
+                let bound = Bound {
+                    left: bound.saturating_sub(started.elapsed()),
+                    cancels: false,
+                };
                 Drained::Ended {
                     failed,
-                    checked: self.conclude(cursor, leaves).await,
+                    checked: self.conclude(cursor, leaves, bound).await,
                 }
             }
             Ok(None) => {
@@ -1131,12 +1180,22 @@ impl LibsqlStream {
     }
 
     /// After a terminal entry: reads the body's end, so the connection can be reused, then runs
-    /// the check on the cursor header's baton. `failed`: the entry was the statement's own error.
+    /// the check on the cursor header's baton, in what is left of the grace or of the statement
+    /// timeout. `failed`: the entry was the statement's own error.
     async fn terminal(&mut self, failed: bool) -> Result<(), ExecuteError> {
         let Some(cursor) = self.cursor.take() else {
             return Ok(());
         };
-        self.shared.conclude(cursor, self.fate.leaves(failed)).await
+        let bound = Bound {
+            left: match (self.grace, self.budget) {
+                (Some(grace), _) => grace.left(),
+                (None, Some(budget)) => budget.min(self.shared.drain),
+                (None, None) => self.shared.drain,
+            },
+            cancels: true,
+        };
+        let leaves = self.fate.leaves(failed);
+        self.shared.conclude(cursor, leaves, bound).await
     }
 
     /// The statement stopped before its terminal entry. A read with no baton held is abandoned

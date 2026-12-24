@@ -4058,3 +4058,370 @@ async fn an_autocommit_read_answered_by_a_proxy_does_not_say_it_may_have_committ
         goes_on(&mut s).await;
     }
 }
+
+// The drain cap bounds the check after a drain too, and what a dropped drain had not read or
+// not told stays owed to a later call.
+
+use super::{Client, Driver, LibsqlCancel, LibsqlDriver, Shared, State, probe};
+use crate::libsql::fake::conn;
+use crate::session::StreamItem;
+
+/// `hrana_then`, except that the check on the baton c9 is never answered.
+fn hrana_unchecked(
+    held: bool,
+    cursor: Parts,
+) -> impl Fn(&str, &Value) -> Parts + Send + Sync + 'static {
+    hrana_checked_after(Duration::from_secs(60), held, cursor)
+}
+
+/// `hrana_then`, except that the check on the baton c9 is answered `delay` late. Inside a
+/// transaction when `held`, which that answer says is still open.
+fn hrana_checked_after(
+    delay: Duration,
+    held: bool,
+    cursor: Parts,
+) -> impl Fn(&str, &Value) -> Parts + Send + Sync + 'static {
+    let (before, autocommit) = if held {
+        (vec![ending_reply("c1")], vec![false, false])
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let inner = hrana_then(before, autocommit, cursor);
+    move |path, body| {
+        let mut parts = inner(path, body);
+        if body["requests"][0]["type"] == "get_autocommit" && body["baton"] == "c9" {
+            parts.insert(0, (delay, Vec::new()));
+        }
+        parts
+    }
+}
+
+/// Well past a 300 ms drain cap, and well short of the 30 s a request may take.
+const PAST_THE_CAP: Duration = Duration::from_secs(3);
+
+/// A session at a 300 ms drain cap whose next statement returns two rows and ends at once, and
+/// whose check is then never answered.
+async fn unchecked_session(held: bool) -> (Routed, Session) {
+    let lines = [head("c9"), BEGIN.into(), ROW.into(), ROW.into(), END.into()];
+    let whole = chunked(&lines.each_ref().map(String::as_str), true);
+    let server = routed(hrana_unchecked(held, at_once(whole))).await;
+    let mut s = drained_session(&server, Duration::from_millis(300)).await;
+    if held {
+        read(&mut s, "BEGIN").await.1.unwrap();
+    }
+    (server, s)
+}
+
+#[tokio::test]
+async fn a_settle_whose_check_is_never_answered_keeps_the_drain_cap() {
+    for held in [false, true] {
+        let (_server, mut s) = unchecked_session(held).await;
+        owe_write(&mut s, RETURNING).await;
+        let settled = tokio::time::timeout(PAST_THE_CAP, s.settle()).await;
+        assert!(settled.is_ok(), "held {held}: settle outlasts its cap");
+    }
+}
+
+#[tokio::test]
+async fn a_truncated_write_whose_check_is_never_answered_keeps_the_drain_cap() {
+    for held in [false, true] {
+        let (_server, mut s) = unchecked_session(held).await;
+        let mut script = s.script(RETURNING);
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(limited(1, OnTruncate::Drain)).await.unwrap();
+        let end = tokio::time::timeout(PAST_THE_CAP, async {
+            while let Ok(Some(_)) = stream.next_batch().await {}
+        })
+        .await;
+        assert!(end.is_ok(), "held {held}: the drain outlasts its cap");
+    }
+}
+
+/// How many checks went out on the baton c9.
+fn checks_on_c9(server: &Routed) -> usize {
+    let checks = sent(server, "get_autocommit");
+    checks.iter().filter(|b| b["baton"] == "c9").count()
+}
+
+/// Statements that end cleanly, whether they run in a transaction, and why the session has ended
+/// when the check after them is not answered; `None` is a statement that stands.
+const UNCHECKED: [(&str, bool, Option<&str>); 3] = [
+    ("COMMIT", true, None),
+    (FAILED_WRITE, false, None),
+    (FAILED_WRITE, true, Some(STATE_UNREAD)),
+];
+
+/// The confirmed statement stands or its session ended, as `UNCHECKED` says; its check was sent
+/// once and its stream closed.
+async fn assert_unchecked(
+    server: &Routed,
+    s: &mut Session,
+    end: Result<(), ExecuteError>,
+    (sql, held, why): (&str, bool, Option<&str>),
+) {
+    match why {
+        None => {
+            assert!(end.is_ok(), "{sql}, held {held}: {end:?}");
+            goes_on(s).await;
+        }
+        Some(why) => {
+            let (_, next) = read(s, "SELECT 1").await;
+            assert!(
+                ended_with(&end, why) && ended_with(&next, why),
+                "{sql}, held {held}: {end:?}, then {next:?}"
+            );
+        }
+    }
+    assert_eq!(checks_on_c9(server), 1, "{sql}, held {held}: sent once");
+    assert!(
+        eventually(server, "close", "c9").await,
+        "{sql}, held {held}: its stream is closed"
+    );
+}
+
+/// How long a statement whose check is never answered may take: a 500 ms bound, the second the
+/// check always gets, and some room.
+const BOUND_AND_FLOOR: Duration = Duration::from_millis(2300);
+
+#[tokio::test]
+async fn a_check_never_answered_keeps_the_statement_timeout() {
+    for case in UNCHECKED {
+        let (sql, held, _) = case;
+        let server = routed(hrana_unchecked(held, at_once(ending_reply("c9")))).await;
+        let mut s = timed_session(&server, Duration::from_millis(500)).await;
+        if held {
+            read(&mut s, "BEGIN").await.1.unwrap();
+        }
+        let ran = tokio::time::timeout(BOUND_AND_FLOOR, read(&mut s, sql)).await;
+        let (_, end) = ran.unwrap_or_else(|_| panic!("{sql}, held {held}: outlasts its timeout"));
+        assert_unchecked(&server, &mut s, end, case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_during_a_check_never_answered_leaves_it_one_second() {
+    for case in UNCHECKED {
+        let (sql, held, _) = case;
+        let server = routed(hrana_unchecked(held, at_once(ending_reply("c9")))).await;
+        let mut s = drained_session(&server, ROOMY_DRAIN).await;
+        if held {
+            read(&mut s, "BEGIN").await.1.unwrap();
+        }
+        let handle = s.cancel_handle();
+        let cancel = async {
+            while checks_on_c9(&server) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            handle.cancel();
+        };
+        let run = async { tokio::join!(read(&mut s, sql), cancel).0 };
+        let ran = tokio::time::timeout(BOUND_AND_FLOOR, run).await;
+        let (_, end) = ran.unwrap_or_else(|_| panic!("{sql}, held {held}: outlasts its cancel"));
+        assert_unchecked(&server, &mut s, end, case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_wait_for_the_body_to_close_leaves_the_check_one_second() {
+    for case in UNCHECKED {
+        let (sql, held, _) = case;
+        let c9 = head("c9");
+        let server = routed(hrana_unchecked(held, stalled(&[&c9, BEGIN_NONE, END]))).await;
+        let mut s = drained_session(&server, ROOMY_DRAIN).await;
+        if held {
+            read(&mut s, "BEGIN").await.1.unwrap();
+        }
+        let seen = cancelled_after_columns(&mut s, sql, Limits::default()).await;
+        assert!(
+            seen.took < Duration::from_millis(1900),
+            "{sql}, held {held}: the body and the check are not waited for in turn: {seen:?}"
+        );
+        assert_unchecked(&server, &mut s, seen.answer.map(|_| ()), case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_check_never_answered_in_a_grace_keeps_the_grace() {
+    for case in UNCHECKED {
+        let (sql, held, _) = case;
+        let c9 = head("c9");
+        let parts = late(&[&c9, BEGIN_NONE], &[END], WHOLE);
+        let server = routed(hrana_unchecked(held, parts)).await;
+        let mut s = drained_session(&server, ROOMY_DRAIN).await;
+        if held {
+            read(&mut s, "BEGIN").await.1.unwrap();
+        }
+        let seen = cancelled_after_columns(&mut s, sql, Limits::default()).await;
+        assert!(
+            seen.took < SOON + Duration::from_millis(2800),
+            "{sql}, held {held}: a second of grace, then one for the check: {seen:?}"
+        );
+        assert_unchecked(&server, &mut s, seen.answer.map(|_| ()), case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_body_left_open_after_its_end_counts_against_the_drain_cap() {
+    for (delay, most) in [
+        (Duration::ZERO, Duration::from_millis(1200)),
+        (Duration::from_secs(60), Duration::from_millis(1900)),
+    ] {
+        let c9 = head("c9");
+        let open = stalled(&[&c9, BEGIN, ROW, END]);
+        let server = routed(hrana_checked_after(delay, false, open)).await;
+        let mut s = drained_session(&server, Duration::from_millis(300)).await;
+        owe_write(&mut s, RETURNING).await;
+        let started = Instant::now();
+        s.settle().await.expect("the write is saved");
+        let took = started.elapsed();
+        assert!(took < most, "check {delay:?} late: {took:?}");
+        goes_on(&mut s).await;
+    }
+}
+
+#[tokio::test]
+async fn the_drain_and_the_body_left_open_count_against_the_bound_of_the_check() {
+    let c9 = head("c9");
+    let begun = [c9.as_str(), BEGIN, ROW];
+    let end = format!("{:x}\r\n{END}\n\r\n", END.len() + 1).into_bytes();
+    let late_end = vec![
+        (Duration::ZERO, chunked(&begun, false)),
+        (Duration::from_millis(1500), end),
+        (Duration::ZERO, b"0\r\n\r\n".to_vec()),
+    ];
+    let open = stalled(&[&c9, BEGIN, ROW, END]);
+    // Each case waits for most of its cap before the check, which gets the rest and its second.
+    for (parts, cap) in [(late_end, 2), (open, 3)] {
+        let server = routed(hrana_unchecked(false, parts)).await;
+        let mut s = drained_session(&server, Duration::from_secs(cap)).await;
+        owe_write(&mut s, RETURNING).await;
+        let started = Instant::now();
+        s.settle().await.expect("the write is saved");
+        let took = started.elapsed();
+        let most = Duration::from_secs(cap + 1) + Duration::from_millis(900);
+        assert!(took < most, "a {cap} s cap: {took:?}");
+    }
+}
+
+/// After the 300 ms bound of the tests below, and inside the second the check always gets.
+const PAST_THE_BOUND: Duration = Duration::from_millis(800);
+
+/// The write in a transaction whose check came late is `end`, and the transaction goes on.
+async fn assert_late_check_read(server: &Routed, s: &mut Session, end: Result<(), ExecuteError>) {
+    assert!(end.is_ok(), "the late answer is read: {end:?}");
+    assert_eq!(checks_on_c9(server), 1, "the check is not sent again");
+    s.script("SELECT 1").next().await.unwrap().unwrap();
+    let baton = sent(server, "describe").pop().unwrap()["baton"].clone();
+    assert!(baton.is_string(), "the transaction goes on: {baton}");
+}
+
+#[tokio::test]
+async fn a_check_answered_past_the_drain_cap_but_within_its_second_is_read() {
+    let ends = at_once(chunked(&[&head("c9"), BEGIN, ROW, END], true));
+    let server = routed(hrana_checked_after(PAST_THE_BOUND, true, ends)).await;
+    let mut s = drained_session(&server, Duration::from_millis(300)).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    owe_write(&mut s, RETURNING).await;
+    let settled = s.settle().await;
+    assert_late_check_read(&server, &mut s, settled).await;
+}
+
+#[tokio::test]
+async fn a_check_answered_past_the_statement_timeout_but_within_its_second_is_read() {
+    let ends = at_once(ending_reply("c9"));
+    let server = routed(hrana_checked_after(PAST_THE_BOUND, true, ends)).await;
+    let mut s = timed_session(&server, Duration::from_millis(300)).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let (_, end) = read(&mut s, FAILED_WRITE).await;
+    assert_late_check_read(&server, &mut s, end).await;
+}
+
+#[tokio::test]
+async fn a_check_answered_within_a_second_of_a_cancel_is_read() {
+    let ends = at_once(ending_reply("c9"));
+    let server = routed(hrana_checked_after(PAST_THE_BOUND, true, ends)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    // Every wait of the write but its check is over by the time of the cancel.
+    let handle = s.cancel_handle();
+    let cancel = async {
+        while checks_on_c9(&server) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        handle.cancel();
+    };
+    let ((_, end), ()) = tokio::join!(read(&mut s, FAILED_WRITE), cancel);
+    assert_late_check_read(&server, &mut s, end).await;
+}
+
+/// A driver with no session around it, so a test can execute a statement that was prepared
+/// before the one ahead of it ended: preparing spends the cancels so far, executing does not.
+async fn bare_driver(server: &Routed, drain: Duration) -> LibsqlDriver {
+    let client = Client::new(&conn(&server.url), None, None).unwrap();
+    let scope = probe(&client).await.unwrap();
+    LibsqlDriver {
+        shared: Arc::new(Shared {
+            client,
+            scope,
+            read_only: false,
+            timeout: None,
+            drain,
+            cancel: Arc::new(LibsqlCancel::new()),
+            state: Mutex::new(State::Idle { baton: None }),
+            ended: watch::Sender::new(None),
+            unreported: Mutex::new(None),
+        }),
+    }
+}
+
+/// Prepares a write and a read, executes the write, and cancels while its check is unanswered:
+/// at its live end, or when `owed` while the read drains it. Gives what the read's execute says
+/// and how many statements were sent.
+async fn cancelled_in_the_check_before_a_read(owed: bool) -> (Result<(), ExecuteError>, usize) {
+    let ends = at_once(chunked(&[&head("c9"), BEGIN, ROW, END], true));
+    let server = routed(hrana_unchecked(false, ends)).await;
+    let mut driver = bare_driver(&server, ROOMY_DRAIN).await;
+    let mut write = driver.start_script(RETURNING);
+    let mut next = driver.start_script("SELECT 1");
+    LibsqlDriver::prepare_next(&mut write)
+        .await
+        .unwrap()
+        .unwrap();
+    LibsqlDriver::prepare_next(&mut next)
+        .await
+        .unwrap()
+        .unwrap();
+    let cancel = async {
+        while checks_on_c9(&server) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        driver.shared.cancel.cancel();
+    };
+    let run = async {
+        let (_, mut stream) = LibsqlDriver::execute(&mut write, Limits::default()).await?;
+        if !owed {
+            while let StreamItem::Batch(_) = LibsqlDriver::next_event(&mut stream).await? {}
+        }
+        drop(stream);
+        LibsqlDriver::execute(&mut next, Limits::default())
+            .await
+            .map(|_| ())
+    };
+    let (end, ()) = tokio::join!(run, cancel);
+    (end, sent(&server, "cursor").len())
+}
+
+#[tokio::test]
+async fn a_cancel_spent_on_a_live_check_does_not_stop_the_next_statement() {
+    let (end, sent) = cancelled_in_the_check_before_a_read(false).await;
+    assert!(end.is_ok() && sent == 2, "{end:?}, {sent} sent");
+}
+
+#[tokio::test]
+async fn a_cancel_while_an_owed_statement_is_checked_stops_the_next_one() {
+    let (end, sent) = cancelled_in_the_check_before_a_read(true).await;
+    assert!(
+        matches!(end, Err(ExecuteError::Cancelled)) && sent == 1,
+        "{end:?}, {sent} sent"
+    );
+}
