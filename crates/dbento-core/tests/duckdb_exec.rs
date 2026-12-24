@@ -329,3 +329,32 @@ async fn a_use_of_an_attached_database_is_the_current_database() {
     assert_eq!(s.current_database().await, None, "back on its own");
     s.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_text_only_duckdb_reads_runs_each_statement_on_its_own() {
+    let fx = duckdb_fixture("", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let threads = "SELECT current_setting('threads')::VARCHAR";
+    let before = run(&mut s, "SET threads = 3", Limits::default()).await;
+    assert!(before.iter().all(Result::is_ok));
+    let sql = "SELECT 1a; PRAGMA threads=2; SELECT 1";
+    // Only the first statement runs, so the PRAGMA after it has no effect yet.
+    {
+        let mut script = s.script(sql);
+        let first = script.next().await.unwrap().unwrap();
+        assert_eq!(first.sql(), "SELECT 1a;");
+        let ran = support::collect(first, Limits::default()).await.unwrap();
+        assert_eq!(ran.rows, [vec![text("1")]]);
+    }
+    let r = run(&mut s, threads, Limits::default()).await.remove(0);
+    assert_eq!(r.unwrap().rows, [vec![text("3")]]);
+    let all: Vec<_> = run(&mut s, sql, Limits::default())
+        .await
+        .into_iter()
+        .map(|r| r.unwrap().sql)
+        .collect();
+    assert_eq!(all, ["SELECT 1a;", "PRAGMA threads=2;", "SELECT 1"]);
+    let r = run(&mut s, threads, Limits::default()).await.remove(0);
+    assert_eq!(r.unwrap().rows, [vec![text("2")]]);
+    s.close().await.unwrap();
+}

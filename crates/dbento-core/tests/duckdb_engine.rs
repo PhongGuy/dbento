@@ -116,12 +116,14 @@ fn the_form_is_one_required_path_with_the_read_only_cost() {
 }
 
 #[test]
-fn duckdb_text_uses_the_postgres_dialect_rules() {
-    let sql = "SELECT $$a;b$$, E'x\\';y'; /* a /* b; */ c */ SELECT 2";
+fn duckdb_names_quote_as_postgres_names_and_its_text_splits_by_its_own_rules() {
+    let shared = "SELECT $$a;b$$, E'x\\';y'; /* a /* b; */ c */ SELECT 2";
     assert_eq!(
-        statement_ranges(Engine::Duckdb, sql),
-        statement_ranges(Engine::Postgres, sql)
+        statement_ranges(Engine::Duckdb, shared),
+        statement_ranges(Engine::Postgres, shared)
     );
+    let backticks = "SELECT 2 AS `;`; SELECT 1a";
+    assert_eq!(statement_ranges(Engine::Duckdb, backticks), [0..16, 16..26]);
     assert_eq!(quote_ident(Engine::Duckdb, "users"), "users");
     assert_eq!(quote_ident(Engine::Duckdb, "Users"), "\"Users\"");
     let (_dir, ws) = ws_with(DUCK);

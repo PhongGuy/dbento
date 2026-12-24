@@ -11,7 +11,9 @@ use crate::tsql::{TsqlKind, TsqlToken, tsql_tokens};
 /// range ends after its `;` (before it on MySQL, or at the end of the text), and its trimmed text equals that
 /// statement's `Pending::sql()`. Blank pieces are omitted. On SQLite, empty `;` statements
 /// and blank text join the statement after them; a lexical error makes the rest one range.
-/// On Postgres, a lexical error makes the whole text one range. On MySQL a range stops before
+/// On Postgres, a lexical error makes the whole text one range. On DuckDB every `;` outside
+/// quotes and comments ends a range, each range is read afresh, and an unterminated quote or
+/// comment makes the rest one range. On MySQL a range stops before
 /// its delimiter, `DELIMITER` lines belong to no range, and an unterminated quote makes the
 /// rest one range. On SQL Server a range is a batch ending before its GO line, GO lines
 /// belong to no range, and an unterminated string, name or comment makes the rest one batch.
@@ -28,8 +30,8 @@ pub fn statement_ranges(engine: Engine, sql: &str) -> Vec<Range<usize>> {
         Engine::Sqlite => sqlite_ranges(sql),
         Engine::Mysql => mysql_ranges(sql),
         Engine::Mssql => mssql_ranges(sql).into_iter().map(|b| b.range).collect(),
-        // DuckDB's parser is libpg_query's, so its statement boundaries are Postgres's.
-        Engine::Duckdb => statement_ranges(Engine::Postgres, sql),
+        // DuckDB splits with its own tokenizer, which accepts text the Postgres lexer refuses.
+        Engine::Duckdb => crate::duck_lex::statement_ranges(sql),
         Engine::Mongodb => crate::mongo::split::statement_ranges(sql),
         Engine::Surrealdb => crate::surreal::units::statement_ranges(sql),
         Engine::Redis => crate::redis::lex::statement_ranges(sql),
