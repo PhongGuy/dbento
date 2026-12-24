@@ -3603,16 +3603,14 @@ mod tests {
         (cancel, rx)
     }
 
-    /// A drain that ends as `ended` after `after`, just as a cancel sends its KILL.
+    /// A drain that ends as `ended` just as a cancel sends its KILL.
     fn ends_as_a_kill_leaves(
         conn: Guarded,
         cancel: &Arc<MysqlCancel>,
-        after: Duration,
         ended: mysql_async::Result<u32>,
     ) -> Drain {
         let cancel = Arc::clone(cancel);
         Drain::uncounted(Box::pin(async move {
-            tokio::time::sleep(after).await;
             cancel.stop(1, Stop::Cancelled);
             (conn, ended)
         }))
@@ -3645,11 +3643,15 @@ mod tests {
         MysqlDriver::next_event(stream).await.err()
     }
 
-    /// Long enough for a loopback round trip, so a statement sent too early is seen.
-    const HOLD: Duration = Duration::from_millis(300);
+    /// Long enough for a loopback round trip, so a statement sent too early is seen, and for
+    /// `SPENT` to pass.
+    const HOLD: Duration = Duration::from_millis(700);
 
-    /// Polls `work` while its KILL is held, checks that it sent nothing, then lets the KILL
-    /// finish and returns what `work` answers.
+    /// A settle budget that runs out during `HOLD`, yet outlasts a stalled machine's first poll.
+    const SPENT: Duration = Duration::from_millis(500);
+
+    /// Polls `work` while its KILL is held, checks that it sent nothing, then lets that KILL and
+    /// any later one finish and returns what `work` answers.
     async fn waits_for_the_kill<T>(
         label: &str,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<KillJob>,
@@ -3666,7 +3668,18 @@ mod tests {
         assert!(!early, "{label}: ended while a KILL was in flight");
         let (_, done) = rx.try_recv().expect("no KILL was sent");
         done.send(()).unwrap();
-        work.await
+        let later = async {
+            while let Some((_, done)) = rx.recv().await {
+                let _ = done.send(());
+            }
+            std::future::pending().await
+        };
+        let later = std::pin::pin!(later);
+        let answer = futures_util::future::select(work, later);
+        match tokio::time::timeout(DRAIN_CAP * 2, answer).await {
+            Ok(Either::Left((out, _)) | Either::Right((out, _))) => out,
+            Err(_) => panic!("{label}: hung after its KILL finished"),
+        }
     }
 
     // A KILL still being sent when its statement ends would land on the next thing the
@@ -3680,7 +3693,7 @@ mod tests {
         ] {
             let (conn, queries) = recorded_after_an_error().await;
             let (cancel, mut rx) = held_kills();
-            let drain = ends_as_a_kill_leaves(conn, &cancel, Duration::ZERO, Ok(0));
+            let drain = ends_as_a_kill_leaves(conn, &cancel, Ok(0));
             let shared = slot(Held::Draining(drain));
             {
                 let mut slot = lock(&shared);
@@ -3705,8 +3718,7 @@ mod tests {
             let shared = at_rest();
             lock(&shared).read_only = own == "ROLLBACK";
             lock(&shared).owed_rollback = own == "ROLLBACK";
-            let drain =
-                ends_as_a_kill_leaves(conn, &cancel, Duration::ZERO, Err(server_error(1146)));
+            let drain = ends_as_a_kill_leaves(conn, &cancel, Err(server_error(1146)));
             let mut stream = draining_stream(&shared, &cancel, drain);
             let read = next_error(&mut stream);
             let ended = waits_for_the_kill(own, &mut rx, &queries, read).await;
@@ -3739,11 +3751,10 @@ mod tests {
         }
     }
 
-    // The wait for a KILL is not the drain's, so a drain that spent the settle's budget does not
-    // cost a healthy session, even when the caller cuts the settle during that wait.
+    // The wait for a KILL is not the drain's, so it does not cost a healthy session when the
+    // drain's budget runs out in it, even when the caller cuts the settle meanwhile.
     #[tokio::test]
     async fn a_settle_with_its_budget_spent_still_waits_for_a_kill_in_flight() {
-        let budget = Duration::from_millis(100);
         for (own, cut) in [
             ("ROLLBACK", false),
             ("ROLLBACK", true),
@@ -3753,11 +3764,11 @@ mod tests {
             let label = format!("{own}, cut {cut}");
             let (conn, queries) = recorded_after_an_error().await;
             let (cancel, mut rx) = held_kills();
-            let drain = ends_as_a_kill_leaves(conn, &cancel, budget / 2, Ok(0));
+            let drain = ends_as_a_kill_leaves(conn, &cancel, Ok(0));
             let shared = slot(Held::Draining(drain));
             {
                 let mut slot = lock(&shared);
-                slot.settle_budget = Some(budget);
+                slot.settle_budget = Some(SPENT);
                 slot.read_only = own == "ROLLBACK";
                 slot.owed_rollback = own == "ROLLBACK";
             }
@@ -3788,7 +3799,7 @@ mod tests {
             let (cancel, mut rx) = held_kills();
             let shared = at_rest();
             lock(&shared).owed_rollback = true;
-            let drain = ends_as_a_kill_leaves(conn, &cancel, Duration::ZERO, ended);
+            let drain = ends_as_a_kill_leaves(conn, &cancel, ended);
             let mut stream = draining_stream(&shared, &cancel, drain);
             let cut = tokio::time::timeout(HOLD, next_error(&mut stream)).await;
             assert!(cut.is_err(), "{expected}: {cut:?}");
@@ -3816,8 +3827,7 @@ mod tests {
             let shared = at_rest();
             lock(&shared).owed_rollback = true;
             lock(&shared).unreported = earlier.then_some(ExecuteError::Timeout);
-            let drain =
-                ends_as_a_kill_leaves(conn, &cancel, Duration::ZERO, Err(server_error(1146)));
+            let drain = ends_as_a_kill_leaves(conn, &cancel, Err(server_error(1146)));
             let mut stream = draining_stream(&shared, &cancel, drain);
             let cut = tokio::time::timeout(HOLD, next_error(&mut stream)).await;
             assert!(cut.is_err(), "{cut:?}");
