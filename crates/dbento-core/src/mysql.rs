@@ -566,10 +566,9 @@ impl Future for Drain {
     }
 }
 
-/// A statement of Dbento's own under DRAIN_CAP, shaped as a drain that read no result sets;
-/// its result is `None` once that cap cut it, and the connection then needs a kill. Never
-/// polled again after the cut. It first waits out the KILLs it was given, outside that cap, so
-/// none meant for the user's statement lands on it.
+/// A statement of Dbento's own: it waits out the KILLs it was given, then runs under DRAIN_CAP,
+/// shaped as a drain that read no result sets. `None` means the cap cut it: the connection then
+/// needs a kill, and the future is never polled again.
 type ChoreFut = BoxFuture<'static, (Guarded, Option<mysql_async::Result<u32>>)>;
 
 /// The connection at rest, or inside a row read or a drain still in flight. Every await
@@ -615,7 +614,8 @@ struct Slot {
     unread: bool,
     /// A drain error not yet reported to the caller.
     unreported: Option<ExecuteError>,
-    /// What is left of the drain cap after settles cut short; `None` is the full `DRAIN_CAP`.
+    /// What a settle cut short left for the next one, more than the cap when KILLs were still
+    /// in flight; `None` is the full `DRAIN_CAP`.
     settle_budget: Option<Duration>,
     /// What is left of the wait for a killed statement's end after settles cut short; `None`
     /// until a cap begins one, and again once a settle finishes.
@@ -2483,8 +2483,8 @@ async fn failed(
     err
 }
 
-/// Ends the read-only transaction `conn` holds, if one is owed, under DRAIN_CAP. A non-fatal
-/// ROLLBACK error is kept as unreported; a fatal one, or the cap, closes the session.
+/// Ends the read-only transaction `conn` holds, if one is owed, as `rollback` does. A
+/// non-fatal ROLLBACK error is kept as unreported; a fatal one, or the cap, closes the session.
 async fn end_read_only(
     shared: &Shared,
     door: &Arc<KillDoor>,
