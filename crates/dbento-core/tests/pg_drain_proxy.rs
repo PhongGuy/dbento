@@ -378,6 +378,32 @@ async fn dropped_behind_held_rows() -> (PgFixture, Proxy, Session) {
     (fx, proxy, s)
 }
 
+/// `SessionOptions` with a 300 ms drain cap.
+fn short_drain() -> SessionOptions {
+    let mut opts = SessionOptions::default();
+    opts.bounds.drain = Some(Duration::from_millis(300));
+    opts
+}
+
+// Dropping a finished statement asks the server to free it, and that answer never comes.
+#[tokio::test]
+async fn closing_on_a_server_that_stopped_answering_returns() {
+    bounded(async {
+        let (fx, proxy, mut s) = beside_a_table(short_drain()).await;
+        {
+            let mut script = s.script("INSERT INTO t VALUES (1)");
+            let pending = script.next().await.unwrap().unwrap();
+            let stream = pending.execute(Limits::default()).await.unwrap();
+            proxy.flow.send_replace(Flow::Hold);
+            drop(stream);
+        }
+        closed(s).await.unwrap();
+        let saved = fx.db.scalar("SELECT count(*)::text FROM t").await;
+        assert_eq!(saved.as_deref(), Some("1"), "the answered insert was lost");
+    })
+    .await;
+}
+
 /// Waits until the cap's cancel has reached the proxy.
 async fn cancel_sent(proxy: &Proxy) {
     let sent = until(|| async { proxy.cancels.load(Ordering::SeqCst) == 1 }).await;

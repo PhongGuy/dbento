@@ -2022,7 +2022,7 @@ impl Driver for PgDriver {
     async fn close(self) -> Result<(), ExecuteError> {
         let PgDriver {
             client,
-            connection,
+            mut connection,
             owed,
             cancel,
             // Held to the end, so it stops a leftover this close is dropped before finishing.
@@ -2063,7 +2063,15 @@ impl Driver for PgDriver {
         // write's closed session, so a caller that wants both answers settles first.
         let failure = take_unreported(&owed).or(own);
         drop(client);
-        let _ = connection.await;
+        // The task ends only once every request is answered, the freeing of a dropped statement
+        // included, and a server that went silent never answers.
+        if tokio::time::timeout(cancel.drain_cap, &mut connection)
+            .await
+            .is_err()
+        {
+            connection.abort();
+            let _ = connection.await;
+        }
         failure.map_or(Ok(()), Err)
     }
 
