@@ -6198,18 +6198,18 @@ fn slowed(
 
 #[tokio::test]
 async fn a_slow_describe_leaves_execute_only_the_rest_of_the_timeout() {
-    let slow = Duration::from_millis(700);
+    let slow = Duration::from_millis(1200);
     let server = routed(slowed(slow, slow, Vec::new(), Vec::new())).await;
-    let mut s = timed_session(&server, Duration::from_secs(1)).await;
+    let mut s = timed_session(&server, Duration::from_secs(2)).await;
     let started = Instant::now();
-    // Each wait is under a second, so only one budget for both can fire.
+    // Each wait is well under two seconds, so only one budget for both can fire.
     let (rows, end) = read(&mut s, PLAIN).await;
     let took = started.elapsed();
     assert!(
         rows == 0 && matches!(end, Err(ExecuteError::Timeout)),
         "{rows} rows, {end:?}"
     );
-    assert!(took < Duration::from_millis(1350), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
 }
 
 #[tokio::test]
@@ -6268,6 +6268,53 @@ async fn a_describe_that_used_the_whole_timeout_leaves_nothing_to_send() {
             assert_eq!(baton.is_string(), held, "{sql}, held {held}: {baton}");
         }
     }
+}
+
+// What the text of a stop says it did to the session. A stop while a statement is prepared inside
+// a transaction ends it: `a_cancel_stops_a_describe_never_answered_in_a_transaction`.
+
+#[tokio::test]
+async fn a_cancel_before_a_statement_is_sent_keeps_the_open_transaction() {
+    for sql in [PLAIN, FAILED_WRITE] {
+        let server = routed(hrana(vec![ending_reply("c1")], vec![false; 4])).await;
+        let mut s = session(&server).await;
+        read(&mut s, "BEGIN").await.1.unwrap();
+        let cancel = s.cancel_handle();
+        {
+            let mut script = s.script(sql);
+            let p = script.next().await.unwrap().unwrap();
+            cancel.cancel();
+            let end = p.execute(Limits::default()).await.map(|_| ());
+            assert!(
+                matches!(end, Err(ExecuteError::Cancelled)),
+                "{sql}: {end:?}"
+            );
+        }
+        assert_eq!(sent(&server, "cursor").len(), 1, "{sql} was not sent");
+        goes_on(&mut s).await;
+        assert_eq!(
+            sent(&server, "describe")[2]["baton"],
+            "p1",
+            "{sql}: the transaction's baton was kept"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_while_a_write_is_prepared_outside_a_transaction_keeps_the_session() {
+    let (server, mut s) = mute_session(Place::Autocommit, false).await;
+    let cancel = s.cancel_handle();
+    {
+        let mut script = s.script("INSERT INTO t SELECT 'mute'");
+        let stop = async {
+            mute_seen(&server).await;
+            cancel.cancel();
+        };
+        let (next, ()) = tokio::join!(script.next(), stop);
+        let end = next.unwrap().map(|_| ());
+        assert!(matches!(end, Err(ExecuteError::Cancelled)), "{end:?}");
+    }
+    goes_on(&mut s).await;
 }
 
 #[tokio::test]

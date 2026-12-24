@@ -1185,7 +1185,8 @@ pub(crate) struct LibsqlStream {
     /// The row that met a `Park` cut, kept for `extend`.
     held_row: Option<Vec<HValue>>,
     parked: bool,
-    /// What is left of the statement timeout: only waits on the server draw from it.
+    /// What is left of the statement timeout: only waits on the server draw from it, and not one
+    /// whose call was dropped.
     budget: Option<Duration>,
     /// Set once the statement was stopped. It lives here, so a call dropped and repeated keeps
     /// the deadline.
@@ -1826,11 +1827,6 @@ impl Driver for LibsqlDriver {
         };
         let shared = Arc::clone(&script.shared);
         let mut taken = Taken::take(&shared).await?;
-        // An unspent cancel stops the statement before anything is sent.
-        if let Err(e) = shared.cancel.guard(std::future::ready(())).await {
-            taken.restore();
-            return Err(e);
-        }
         taken.writes = writes;
         let held = taken.held();
         let abandon = abandons_at_once(writes, held);
@@ -1840,6 +1836,7 @@ impl Driver for LibsqlDriver {
         let fate = Fate::of(&sql, held);
         taken.fate = fate;
         let since = Instant::now();
+        // An unspent cancel or a spent budget sends nothing, and `stopped` puts the baton back.
         let sent = guarded(&shared.cancel, budget, taken.cursor(&sql)).await;
         draw(&mut budget, since);
         let (cursor, grace) = match sent {
