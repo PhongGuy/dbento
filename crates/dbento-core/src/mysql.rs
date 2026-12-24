@@ -200,6 +200,13 @@ type KillJob = (u64, tokio::sync::oneshot::Sender<()>);
 /// Resolves once a KILL finished, or could not be sent.
 type KillDone = futures_util::future::Shared<tokio::sync::oneshot::Receiver<()>>;
 
+/// Waits until every one of `kills` finished.
+async fn finished(kills: Vec<KillDone>) {
+    for kill in kills {
+        let _ = kill.await;
+    }
+}
+
 impl std::fmt::Debug for MysqlCancel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MysqlCancel").finish_non_exhaustive()
@@ -303,11 +310,19 @@ impl MysqlCancel {
     async fn spend(&self) {
         // Each KILL leaves the list only once it is known to be finished, so a caller dropped
         // mid-wait leaves the rest for the next one to wait out.
-        let sent = lock(&self.inflight).clone();
-        for kill in sent {
-            let _ = kill.await;
-        }
+        finished(self.kills_sent()).await;
         lock(&self.inflight).retain(|kill| kill.peek().is_none());
+    }
+
+    /// The KILLs sent and not yet finished. Taken after the statement's `end()` or `finish()`,
+    /// it is every KILL that can still land: one queued later finds its statement over.
+    fn kills_sent(&self) -> Vec<KillDone> {
+        // Polled rather than peeked, since a KILL nobody awaited yet does not know it finished.
+        lock(&self.inflight)
+            .iter()
+            .filter(|kill| (*kill).clone().now_or_never().is_none())
+            .cloned()
+            .collect()
     }
 
     /// Waits out every KILL sent so far, then starts the next statement; `None` when a
@@ -553,7 +568,8 @@ impl Future for Drain {
 
 /// A statement of Dbento's own under DRAIN_CAP, shaped as a drain that read no result sets;
 /// its result is `None` once that cap cut it, and the connection then needs a kill. Never
-/// polled again after the cut.
+/// polled again after the cut. It first waits out the KILLs it was given, outside that cap, so
+/// none meant for the user's statement lands on it.
 type ChoreFut = BoxFuture<'static, (Guarded, Option<mysql_async::Result<u32>>)>;
 
 /// The connection at rest, or inside a row read or a drain still in flight. Every await
@@ -676,12 +692,13 @@ fn publish_flags(shared: &Shared, conn: &mut Guarded) -> bool {
 async fn publish_at_rest(
     shared: &Shared,
     door: &Arc<KillDoor>,
+    cancel: &MysqlCancel,
     mut conn: Guarded,
 ) -> Option<Guarded> {
     if !publish_flags(shared, &mut conn) {
         return Some(conn);
     }
-    let (conn, probed) = probe(conn).await;
+    let (conn, probed) = probe(cancel.kills_sent(), conn).await;
     probe_ended(shared, door, conn, probed).await
 }
 
@@ -807,6 +824,11 @@ impl Drop for MysqlStream {
         }
         if let Some(held) = self.held.take() {
             slot.held = Some(held);
+        }
+        // Dropped while its ROLLBACK or probe ran, the stream never told how the statement
+        // failed. A stop it did tell is not here: `next_event` answers one only before an ending.
+        if let Some(Err(e)) = self.ending.take() {
+            slot.unreported.get_or_insert(e);
         }
         slot.unread |= self.unread || !self.finished;
     }
@@ -1117,7 +1139,7 @@ impl MysqlDriver {
                 } else {
                     cancel.finish(g)
                 };
-                if let Some(held) = publish_at_rest(&self.shared, &self.door, held).await {
+                if let Some(held) = publish_at_rest(&self.shared, &self.door, cancel, held).await {
                     lock(&self.shared).held = Some(Held::Idle(held));
                 }
                 finished?;
@@ -1128,7 +1150,7 @@ impl MysqlDriver {
             Err(e) if !e.is_fatal() => {
                 let err = execute_error(&e, cancel.stopped(g));
                 cancel.end();
-                if let Some(held) = publish_at_rest(&self.shared, &self.door, held).await {
+                if let Some(held) = publish_at_rest(&self.shared, &self.door, cancel, held).await {
                     lock(&self.shared).held = Some(Held::Idle(held));
                 }
                 Err(err)
@@ -1477,18 +1499,18 @@ impl Driver for MysqlDriver {
                     let finished = cancel.finish(g);
                     match (
                         finished,
-                        end_read_only(&script.shared, &script.door, held).await,
+                        end_read_only(&script.shared, &script.door, &cancel, held).await,
                     ) {
                         // A probe that severed leaves an empty guard, which the next request
                         // finds closed; this statement still succeeded.
                         (Ok(()), Ok(conn)) => {
-                            held = publish_at_rest(&script.shared, &script.door, conn)
+                            held = publish_at_rest(&script.shared, &script.door, &cancel, conn)
                                 .await
                                 .unwrap_or(Guarded(None));
                         }
                         (Err(stop), Ok(conn)) => {
                             if let Some(conn) =
-                                publish_at_rest(&script.shared, &script.door, conn).await
+                                publish_at_rest(&script.shared, &script.door, &cancel, conn).await
                             {
                                 lock(&script.shared).held = Some(Held::Idle(conn));
                             }
@@ -1539,8 +1561,9 @@ impl Driver for MysqlDriver {
 
     async fn next_event(stream: &mut MysqlStream) -> Result<StreamItem, ExecuteError> {
         // A stopped statement hands out no more rows: the rest, and the server's 1317, are
-        // left for the next settle to drain.
+        // left for the next settle to drain. One that already ended keeps its own ending.
         if stream.done.is_none()
+            && stream.ending.is_none()
             && let Some(stop) = stream.cancel.stopped(stream.g)
         {
             stream.unread = true;
@@ -1807,7 +1830,8 @@ impl MysqlStream {
             return;
         }
         if let Some(Held::Idle(conn)) = self.held.take() {
-            self.held = Some(Held::Housekeeping(Chore::Probe, probe(conn)));
+            let kills = self.cancel.kills_sent();
+            self.held = Some(Held::Housekeeping(Chore::Probe, probe(kills, conn)));
         }
         let Some(Held::Housekeeping(_, probing)) = self.held.as_mut() else {
             return;
@@ -1826,7 +1850,8 @@ impl MysqlStream {
             return Ok(());
         }
         if let Some(Held::Idle(conn)) = self.held.take_if(|h| matches!(h, Held::Idle(_))) {
-            self.held = Some(Held::Housekeeping(Chore::Rollback, rollback(conn)));
+            let kills = self.cancel.kills_sent();
+            self.held = Some(Held::Housekeeping(Chore::Rollback, rollback(kills, conn)));
         }
         let Some(Held::Housekeeping(_, rolling)) = self.held.as_mut() else {
             return Err(ExecuteError::SessionClosed);
@@ -1878,6 +1903,23 @@ struct Lent<'a> {
     held: Option<Held>,
     unread: bool,
     budget: Option<(Duration, Instant)>,
+}
+
+impl Lent<'_> {
+    /// Makes room for a chore that first waits out `kills`: the budget left, which a settle that
+    /// resumes the chore gets, covers their whole reach and the chore. Returns the deadline that
+    /// gives this settle as much, or `None` when there is nothing to wait for.
+    fn outlast(&mut self, kills: &[KillDone]) -> Option<tokio::time::Instant> {
+        if kills.is_empty() {
+            return None;
+        }
+        let room = KILL_TIMEOUT + KILL_QUIET;
+        let left = self
+            .budget
+            .map_or(DRAIN_CAP, |(b, start)| b.saturating_sub(start.elapsed()));
+        self.budget = Some((left.max(room), Instant::now()));
+        Some(tokio::time::Instant::now() + room)
+    }
 }
 
 impl Drop for Lent<'_> {
@@ -1956,10 +1998,14 @@ async fn settle_lent(
                 // Nothing runs now, so a deadline passing cannot KILL the ROLLBACK or the SET.
                 cancel.end();
                 if let Some(Held::Idle(conn)) = lent.held.take() {
+                    let kills = cancel.kills_sent();
+                    if let Some(by) = lent.outlast(&kills) {
+                        deadline = deadline.max(by);
+                    }
                     lent.held = Some(match version {
-                        None => Held::Housekeeping(Chore::Rollback, rollback(conn)),
+                        None => Held::Housekeeping(Chore::Rollback, rollback(kills, conn)),
                         Some(v) => {
-                            Held::Housekeeping(Chore::Restore, restore_json_version(conn, v))
+                            Held::Housekeeping(Chore::Restore, restore_json_version(kills, conn, v))
                         }
                     });
                 }
@@ -2071,7 +2117,10 @@ async fn probe_lent(
     // Nothing runs now, so a deadline passing cannot KILL the probe.
     cancel.end();
     if let Some(Held::Idle(conn)) = lent.held.take() {
-        lent.held = Some(Held::Housekeeping(Chore::Probe, probe(conn)));
+        // Nothing here caps the probe but its own cap; the budget is for a settle that resumes it.
+        let kills = cancel.kills_sent();
+        lent.outlast(&kills);
+        lent.held = Some(Held::Housekeeping(Chore::Probe, probe(kills, conn)));
     }
     let Some(Held::Housekeeping(_, probing)) = lent.held.as_mut() else {
         return Ok(());
@@ -2244,20 +2293,22 @@ async fn read_killed(
     Some((conn, cap_end(Some(ended))))
 }
 
-/// Ends the read-only transaction under DRAIN_CAP, shaped as a drain that read no result sets.
-fn rollback(held: Guarded) -> ChoreFut {
-    capped_drop(held, "ROLLBACK")
+/// Ends the read-only transaction once `kills` finished, as `capped_drop` does.
+fn rollback(kills: Vec<KillDone>, held: Guarded) -> ChoreFut {
+    capped_drop(kills, held, "ROLLBACK")
 }
 
 /// Asks the server for the transaction state with a statement that changes nothing; its OK
-/// packet carries the status flags. Shaped as a drain under DRAIN_CAP.
-fn probe(held: Guarded) -> ChoreFut {
-    capped_drop(held, "DO 0")
+/// packet carries the status flags. Sent once `kills` finished, as `capped_drop` does.
+fn probe(kills: Vec<KillDone>, held: Guarded) -> ChoreFut {
+    capped_drop(kills, held, "DO 0")
 }
 
-/// Runs `sql`, which returns no rows, under DRAIN_CAP, shaped as a drain that read no result sets.
-fn capped_drop(mut held: Guarded, sql: &'static str) -> ChoreFut {
+/// Runs `sql`, which returns no rows, once `kills` finished and then under DRAIN_CAP, shaped as a
+/// drain that read no result sets.
+fn capped_drop(kills: Vec<KillDone>, mut held: Guarded, sql: &'static str) -> ChoreFut {
     Box::pin(async move {
+        finished(kills).await;
         let ended = match held.conn() {
             Ok(conn) => tokio::time::timeout(DRAIN_CAP, conn.query_drop(sql))
                 .await
@@ -2269,10 +2320,11 @@ fn capped_drop(mut held: Guarded, sql: &'static str) -> ChoreFut {
     })
 }
 
-/// Sets the session's `explain_json_format_version` back to `value` under DRAIN_CAP, shaped as
-/// a drain that read no result sets; a server error's message names the variable and value.
-fn restore_json_version(mut held: Guarded, value: u32) -> ChoreFut {
+/// Sets the session's `explain_json_format_version` back to `value` once `kills` finished, as
+/// `capped_drop` does; a server error's message names the variable and value.
+fn restore_json_version(kills: Vec<KillDone>, mut held: Guarded, value: u32) -> ChoreFut {
     Box::pin(async move {
+        finished(kills).await;
         let sql = format!("SET SESSION explain_json_format_version = {value}");
         let ended = match held.conn() {
             Ok(conn) => tokio::time::timeout(DRAIN_CAP, conn.query_drop(sql))
@@ -2419,9 +2471,9 @@ async fn failed(
         lock(shared).txn.close();
         return err;
     }
-    match end_read_only(shared, door, conn).await {
+    match end_read_only(shared, door, cancel, conn).await {
         Ok(conn) => {
-            if let Some(conn) = publish_at_rest(shared, door, conn).await {
+            if let Some(conn) = publish_at_rest(shared, door, cancel, conn).await {
                 lock(shared).held = Some(Held::Idle(conn));
             }
         }
@@ -2436,12 +2488,13 @@ async fn failed(
 async fn end_read_only(
     shared: &Shared,
     door: &Arc<KillDoor>,
+    cancel: &MysqlCancel,
     conn: Guarded,
 ) -> Result<Guarded, ExecuteError> {
     if !std::mem::take(&mut lock(shared).owed_rollback) {
         return Ok(conn);
     }
-    let (conn, ended) = rollback(conn).await;
+    let (conn, ended) = rollback(cancel.kills_sent(), conn).await;
     rollback_ended(shared, door, conn, ended).await
 }
 
@@ -3466,5 +3519,343 @@ mod tests {
         stopper.join().unwrap();
         assert_eq!(rx.try_recv().map(|(g, _)| g).ok(), Some(1));
         assert_eq!(lock(&cancel.inflight).len(), 1);
+    }
+
+    /// Frames `payload` as packet `seq` of the MySQL protocol.
+    fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
+        [&len[..3], &[seq], payload].concat()
+    }
+
+    /// A connection to a tiny server that answers OK to every query, except 1146 to `FAIL`,
+    /// and the queries it received, in order.
+    async fn recorded() -> (Guarded, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn read(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+            let mut head = [0; 4];
+            socket.read_exact(&mut head).await.ok()?;
+            let len = u32::from_le_bytes([head[0], head[1], head[2], 0]);
+            let mut body = vec![0; usize::try_from(len).ok()?];
+            socket.read_exact(&mut body).await.ok()?;
+            Some(body)
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&queries);
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Protocol 4.1, transactions, secure connection and auth plugins; autocommit is on.
+            let hello = [
+                b"\x0a8.0.36\0\x01\0\0\0abcdefgh\0".as_slice(),
+                b"\x00\xa2\x2d\x02\0\x08\0\x15",
+                &[0; 10],
+                b"ijklmnopqrst\0mysql_native_password\0",
+            ]
+            .concat();
+            let ok = packet(2, b"\0\0\0\x02\0\0\0");
+            socket.write_all(&packet(0, &hello)).await.unwrap();
+            read(&mut socket).await.unwrap();
+            socket.write_all(&ok).await.unwrap();
+            while let Some(command) = read(&mut socket).await {
+                let Some(sql) = command.strip_prefix(b"\x03") else {
+                    return;
+                };
+                let sql = String::from_utf8(sql.to_vec()).unwrap();
+                let answer = if sql == "FAIL" {
+                    packet(1, b"\xff\x7a\x04#42S02no such table")
+                } else {
+                    lock(&seen).push(sql);
+                    packet(1, b"\0\0\0\x02\0\0\0")
+                };
+                socket.write_all(&answer).await.unwrap();
+            }
+        });
+        let opts = OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(port)
+            .prefer_socket(false)
+            .max_allowed_packet(Some(1 << 20))
+            .wait_timeout(Some(60));
+        let conn = Conn::new(Opts::from(opts)).await.unwrap();
+        (Guarded::new(conn), queries)
+    }
+
+    /// As `recorded`, its last answer an error, so only a probe can tell its transaction state.
+    async fn recorded_after_an_error() -> (Guarded, Arc<Mutex<Vec<String>>>) {
+        let (mut conn, queries) = recorded().await;
+        assert!(conn.conn().unwrap().query_drop("FAIL").await.is_err());
+        (conn, queries)
+    }
+
+    /// Statement 1 runs, and the test receives its KILLs in place of the killer thread, so a
+    /// KILL stays in flight until the test drops or answers its job.
+    fn held_kills() -> (
+        Arc<MysqlCancel>,
+        tokio::sync::mpsc::UnboundedReceiver<KillJob>,
+    ) {
+        let cancel = Arc::new(MysqlCancel::new(closed_door()));
+        let (jobs, rx) = tokio::sync::mpsc::unbounded_channel::<KillJob>();
+        assert!(cancel.killer.set(Ok(jobs)).is_ok());
+        lock(&cancel.target).running = Some(1);
+        (cancel, rx)
+    }
+
+    /// A drain that ends as `ended` after `after`, just as a cancel sends its KILL.
+    fn ends_as_a_kill_leaves(
+        conn: Guarded,
+        cancel: &Arc<MysqlCancel>,
+        after: Duration,
+        ended: mysql_async::Result<u32>,
+    ) -> Drain {
+        let cancel = Arc::clone(cancel);
+        Drain::uncounted(Box::pin(async move {
+            tokio::time::sleep(after).await;
+            cancel.stop(1, Stop::Cancelled);
+            (conn, ended)
+        }))
+    }
+
+    /// A stream whose result was read to its last drain.
+    fn draining_stream(shared: &Shared, cancel: &Arc<MysqlCancel>, drain: Drain) -> MysqlStream {
+        MysqlStream {
+            shared: Arc::clone(shared),
+            held: Some(Held::Draining(drain)),
+            columns: Arc::from(Vec::new()),
+            kinds: Vec::new(),
+            builder: BatchBuilder::new(0),
+            delivered: 0,
+            limits: Limits::default(),
+            peeked: None,
+            door: closed_door(),
+            cancel: Arc::clone(cancel),
+            g: 1,
+            done: None,
+            finished: true,
+            unread: false,
+            drain_by: None,
+            ending: None,
+        }
+    }
+
+    /// The error the stream's next event is; `None` when it is not one.
+    async fn next_error(stream: &mut MysqlStream) -> Option<ExecuteError> {
+        MysqlDriver::next_event(stream).await.err()
+    }
+
+    /// Long enough for a loopback round trip, so a statement sent too early is seen.
+    const HOLD: Duration = Duration::from_millis(300);
+
+    /// Polls `work` while its KILL is held, checks that it sent nothing, then lets the KILL
+    /// finish and returns what `work` answers.
+    async fn waits_for_the_kill<T>(
+        label: &str,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<KillJob>,
+        queries: &Mutex<Vec<String>>,
+        work: impl Future<Output = T>,
+    ) -> T {
+        let mut work = std::pin::pin!(work);
+        let early = tokio::time::timeout(HOLD, work.as_mut()).await.is_ok();
+        let sent = lock(queries).clone();
+        assert!(
+            sent.is_empty(),
+            "{label}: {sent:?} sent while a KILL was in flight"
+        );
+        assert!(!early, "{label}: ended while a KILL was in flight");
+        let (_, done) = rx.try_recv().expect("no KILL was sent");
+        done.send(()).unwrap();
+        work.await
+    }
+
+    // A KILL still being sent when its statement ends would land on the next thing the
+    // connection runs, so Dbento's own statements wait for it too.
+    #[tokio::test]
+    async fn a_settles_own_statements_wait_for_a_kill_in_flight() {
+        for own in [
+            "ROLLBACK",
+            "SET SESSION explain_json_format_version = 2",
+            "DO 0",
+        ] {
+            let (conn, queries) = recorded_after_an_error().await;
+            let (cancel, mut rx) = held_kills();
+            let drain = ends_as_a_kill_leaves(conn, &cancel, Duration::ZERO, Ok(0));
+            let shared = slot(Held::Draining(drain));
+            {
+                let mut slot = lock(&shared);
+                slot.read_only = own != "DO 0";
+                slot.owed_rollback = own == "ROLLBACK";
+                slot.owed_json_version = own.starts_with("SET").then_some(2);
+            }
+            let door = closed_door();
+            let settled =
+                waits_for_the_kill(own, &mut rx, &queries, settle(&shared, &door, &cancel)).await;
+            assert!(settled.is_ok(), "{own}: {settled:?}");
+            assert_eq!(*lock(&queries), [own]);
+            assert!(matches!(lock(&shared).held, Some(Held::Idle(_))), "{own}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streams_own_statements_wait_for_a_kill_in_flight() {
+        for own in ["ROLLBACK", "DO 0"] {
+            let (conn, queries) = recorded_after_an_error().await;
+            let (cancel, mut rx) = held_kills();
+            let shared = at_rest();
+            lock(&shared).read_only = own == "ROLLBACK";
+            lock(&shared).owed_rollback = own == "ROLLBACK";
+            let drain =
+                ends_as_a_kill_leaves(conn, &cancel, Duration::ZERO, Err(server_error(1146)));
+            let mut stream = draining_stream(&shared, &cancel, drain);
+            let read = next_error(&mut stream);
+            let ended = waits_for_the_kill(own, &mut rx, &queries, read).await;
+            assert!(
+                matches!(ended, Some(ExecuteError::Database { ref code, .. }) if code == "1146"),
+                "{own}: {ended:?}"
+            );
+            assert_eq!(*lock(&queries), [own]);
+        }
+    }
+
+    // `failed` ends every execute that errors, and shares its helpers with one that succeeds.
+    #[tokio::test]
+    async fn a_failed_executes_own_statements_wait_for_a_kill_in_flight() {
+        for own in ["ROLLBACK", "DO 0"] {
+            let (conn, queries) = recorded_after_an_error().await;
+            let (cancel, mut rx) = held_kills();
+            let shared = at_rest();
+            lock(&shared).read_only = own == "ROLLBACK";
+            lock(&shared).owed_rollback = own == "ROLLBACK";
+            cancel.stop(1, Stop::Cancelled);
+            let (door, error) = (closed_door(), server_error(1146));
+            let ending = failed(&shared, &door, &cancel, 1, conn, &error);
+            let ended = waits_for_the_kill(own, &mut rx, &queries, ending).await;
+            assert!(
+                matches!(ended, ExecuteError::Database { ref code, .. } if code == "1146"),
+                "{own}: {ended:?}"
+            );
+            assert_eq!(*lock(&queries), [own]);
+        }
+    }
+
+    // The wait for a KILL is not the drain's, so a drain that spent the settle's budget does not
+    // cost a healthy session, even when the caller cuts the settle during that wait.
+    #[tokio::test]
+    async fn a_settle_with_its_budget_spent_still_waits_for_a_kill_in_flight() {
+        let budget = Duration::from_millis(100);
+        for (own, cut) in [
+            ("ROLLBACK", false),
+            ("ROLLBACK", true),
+            ("DO 0", false),
+            ("DO 0", true),
+        ] {
+            let label = format!("{own}, cut {cut}");
+            let (conn, queries) = recorded_after_an_error().await;
+            let (cancel, mut rx) = held_kills();
+            let drain = ends_as_a_kill_leaves(conn, &cancel, budget / 2, Ok(0));
+            let shared = slot(Held::Draining(drain));
+            {
+                let mut slot = lock(&shared);
+                slot.settle_budget = Some(budget);
+                slot.read_only = own == "ROLLBACK";
+                slot.owed_rollback = own == "ROLLBACK";
+            }
+            let door = closed_door();
+            if cut {
+                let first = tokio::time::timeout(HOLD, settle(&shared, &door, &cancel)).await;
+                assert!(first.is_err(), "{label}: {first:?}");
+            }
+            let settled =
+                waits_for_the_kill(&label, &mut rx, &queries, settle(&shared, &door, &cancel))
+                    .await;
+            assert!(settled.is_ok(), "{label}: {settled:?}");
+            assert_eq!(*lock(&queries), [own], "{label}");
+            assert!(matches!(lock(&shared).held, Some(Held::Idle(_))), "{label}");
+        }
+    }
+
+    // The statement had already ended when its caller was dropped, so a second call answers how
+    // it ended, not the stop that came too late for it.
+    #[tokio::test]
+    async fn a_stream_cut_while_it_waits_for_a_kill_ends_as_it_had() {
+        for (ended, expected) in [
+            (Err(server_error(1146)), "1146"),
+            (Err(server_error(1317)), "cancelled"),
+            (Ok(0), "cancelled"),
+        ] {
+            let (conn, queries) = recorded_after_an_error().await;
+            let (cancel, mut rx) = held_kills();
+            let shared = at_rest();
+            lock(&shared).owed_rollback = true;
+            let drain = ends_as_a_kill_leaves(conn, &cancel, Duration::ZERO, ended);
+            let mut stream = draining_stream(&shared, &cancel, drain);
+            let cut = tokio::time::timeout(HOLD, next_error(&mut stream)).await;
+            assert!(cut.is_err(), "{expected}: {cut:?}");
+            let read = next_error(&mut stream);
+            let answer = waits_for_the_kill(expected, &mut rx, &queries, read).await;
+            let answer = match answer {
+                Some(ExecuteError::Database { code, .. }) => code,
+                Some(ExecuteError::Cancelled) => "cancelled".to_owned(),
+                other => format!("{other:?}"),
+            };
+            assert_eq!(answer, expected);
+            drop(stream);
+            assert_eq!(*lock(&queries), ["ROLLBACK"]);
+            let slot = lock(&shared);
+            assert!(slot.unreported.is_none(), "{:?}", slot.unreported);
+            assert!(matches!(slot.held, Some(Held::Idle(_))), "{expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_dropped_while_it_waits_for_a_kill_leaves_its_error_for_one_settle() {
+        for earlier in [false, true] {
+            let (conn, queries) = recorded_after_an_error().await;
+            let (cancel, mut rx) = held_kills();
+            let shared = at_rest();
+            lock(&shared).owed_rollback = true;
+            lock(&shared).unreported = earlier.then_some(ExecuteError::Timeout);
+            let drain =
+                ends_as_a_kill_leaves(conn, &cancel, Duration::ZERO, Err(server_error(1146)));
+            let mut stream = draining_stream(&shared, &cancel, drain);
+            let cut = tokio::time::timeout(HOLD, next_error(&mut stream)).await;
+            assert!(cut.is_err(), "{cut:?}");
+            drop(stream);
+            let door = closed_door();
+            let settling = settle(&shared, &door, &cancel);
+            let settled = waits_for_the_kill("drop", &mut rx, &queries, settling).await;
+            assert!(settled.is_ok(), "{settled:?}");
+            let left = lock(&shared).unreported.take();
+            match earlier {
+                true => assert!(matches!(left, Some(ExecuteError::Timeout)), "{left:?}"),
+                false => assert!(
+                    matches!(left, Some(ExecuteError::Database { ref code, .. }) if code == "1146"),
+                    "{left:?}"
+                ),
+            }
+            let again = settle(&shared, &door, &cancel).await;
+            assert!(again.is_ok(), "{again:?}");
+            assert!(lock(&shared).unreported.is_none());
+        }
+    }
+
+    // The stop was the stream's answer already, so the interruption it caused is not news.
+    #[tokio::test]
+    async fn a_stop_the_stream_reported_is_not_left_for_the_next_settle() {
+        let (conn, _queries) = recorded().await;
+        let (cancel, mut rx) = held_kills();
+        let shared = at_rest();
+        let drain = Drain::uncounted(Box::pin(async { (conn, Err(server_error(1317))) }));
+        let mut stream = draining_stream(&shared, &cancel, drain);
+        cancel.stop(1, Stop::Cancelled);
+        let told = next_error(&mut stream).await;
+        assert!(matches!(told, Some(ExecuteError::Cancelled)), "{told:?}");
+        drop(stream);
+        rx.try_recv().unwrap().1.send(()).unwrap();
+        let settled = settle(&shared, &closed_door(), &cancel).await;
+        assert!(settled.is_ok(), "{settled:?}");
+        let left = lock(&shared).unreported.take();
+        assert!(left.is_none(), "{left:?}");
     }
 }
