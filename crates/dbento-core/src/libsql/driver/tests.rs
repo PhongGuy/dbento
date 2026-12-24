@@ -6472,20 +6472,11 @@ async fn a_pragma_is_never_described_in_any_session() {
         ("PRAGMA foreign_keys = ON", Writes::Unknown),
         ("/* c */ \x0bPRAGMA user_version", Writes::No),
         ("\u{feff}\x0bPRAGMA user_version", Writes::No),
-        ("EXPLAIN \x0bPRAGMA hard_heap_limit = 1000", Writes::Unknown),
-        (
-            "EXPLAIN \x0bQUERY \x0bPLAN \x0bPRAGMA user_version",
-            Writes::Unknown,
-        ),
         ("\u{feff} PRAGMA foreign_keys = ON", Writes::Unknown),
         ("EXPLAIN PRAGMA hard_heap_limit = 1000", Writes::Unknown),
         ("explain query plan pragma user_version", Writes::Unknown),
         (
             "EXPLAIN/* c */QUERY PLAN -- d\n PRAGMA user_version",
-            Writes::Unknown,
-        ),
-        (
-            "\u{feff}EXPLAIN \u{feff}PRAGMA user_version",
             Writes::Unknown,
         ),
     ];
@@ -6726,6 +6717,51 @@ fn the_gate_refuses_by_the_keyword_whatever_the_class_and_by_the_class_otherwise
                 gate(false, sql, writes).is_none(),
                 "a writable session runs {sql}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_mistyped_pragma_is_refused_unsent_and_the_next_statement_runs_as_if_it_was_not_there() {
+    for (held, read_only) in [(true, false), (true, true), (false, false), (false, true)] {
+        for sql in [
+            "PRAGMA table_info(",
+            "/* c */ \x0bPRAGMA user_version = ",
+            "EXPLAIN PRAGMA",
+            "\u{feff}PRAGMA table_info('t",
+            // sqld's own parser takes neither mark between two words, though SQLite does.
+            "EXPLAIN \x0bPRAGMA hard_heap_limit = 1000",
+            "EXPLAIN \x0bQUERY \x0bPLAN \x0bPRAGMA user_version",
+            "\u{feff}EXPLAIN \u{feff}PRAGMA user_version",
+        ] {
+            let (before, open) = if held {
+                (vec![ending_reply("c1")], vec![false; 4])
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let server = routed(hrana(before, open)).await;
+            let mut s = session_that(&server, read_only).await;
+            if held {
+                soon(read(&mut s, "BEGIN")).await.1.unwrap();
+            }
+            let requests = server.seen.lock().unwrap().len();
+            {
+                let mut script = s.script(sql);
+                let end = soon(script.next()).await.unwrap().map(|_| ());
+                assert!(
+                    matches!(&end, Err(ExecuteError::Database { code, message, .. })
+                        if code == "SQL_INPUT_ERROR" && !message.contains("Pos")),
+                    "held {held}, read-only {read_only}, {sql:?}: {end:?}"
+                );
+            }
+            let sent_now = server.seen.lock().unwrap().len();
+            assert_eq!(sent_now, requests, "{sql:?}: a request was sent");
+            let (rows, next) = soon(read(&mut s, "SELECT 1")).await;
+            assert_eq!((rows, next.is_ok()), (1, true), "after {sql:?}: {next:?}");
+            let describes = sent(&server, "describe");
+            let baton = &describes.last().unwrap()["baton"];
+            let want = if held { json!("p0") } else { Value::Null };
+            assert_eq!(*baton, want, "after {sql:?}");
         }
     }
 }

@@ -236,6 +236,8 @@ async fn a_statement_the_server_cannot_prepare_keeps_the_open_transaction() {
         ("SELEC 1", "syntax error"),
         ("SELECT * FROM lq_prep_nope", "no such table"),
         ("SELECT nope FROM lq_prep", "no such column"),
+        ("PRAGMA table_info(", "unexpected end of input"),
+        ("PRAGMA table_info('lq_prep", "non-terminated literal"),
     ] {
         let e = failure(&mut s, sql).await;
         let ExecuteError::Database { code, message, .. } = &e else {
@@ -249,6 +251,57 @@ async fn a_statement_the_server_cannot_prepare_keeps_the_open_transaction() {
     }
     one(&mut s, "COMMIT", Limits::default()).await;
     assert_eq!(fx.text("SELECT count(*) FROM lq_prep").await, "1");
+}
+
+#[tokio::test]
+async fn a_pragma_the_server_runs_is_not_refused_by_the_local_parser() {
+    let fx = lq("").await;
+    fx.exec("CREATE TABLE lq_pragma(x)").await;
+    let mut refused = Vec::new();
+    for sql in [
+        "PRAGMA user_version",
+        "PRAGMA main.user_version",
+        "PRAGMA main.user_version;",
+        "PRAGMA user_version = 0",
+        "PRAGMA user_version = -1",
+        "PRAGMA user_version = +0",
+        "PRAGMA user_version(0)",
+        "PRAGMA user_version = - 1",
+        "PRAGMA user_version = 0x10",
+        "PRAGMA 'main'.user_version",
+        "PRAGMA foreign_keys = DELETE",
+        "PRAGMA foreign_keys = DEFAULT",
+        "PRAGMA foreign_keys = ON",
+        "PRAGMA foreign_keys = 'on'",
+        "PRAGMA foreign_keys = true;",
+        "PRAGMA table_info(lq_pragma)",
+        "PRAGMA table_info('lq_pragma');",
+        "PRAGMA main.table_info(\"lq_pragma\")",
+        "/* c */ pragma /* d */ table_info -- e\n (lq_pragma) /* f */ ;",
+        "-- c\nPRAGMA user_version -- d",
+        "EXPLAIN PRAGMA user_version",
+        "EXPLAIN QUERY PLAN PRAGMA user_version",
+    ] {
+        // A session each, so one that sqld refuses with an HTTP status costs only itself.
+        let mut s = fx.session("rw", rw(), SessionOptions::default()).await;
+        let ran = run(&mut s, sql, Limits::default());
+        let ran = tokio::time::timeout(Duration::from_secs(20), ran);
+        if let Err(e) = ran.await.expect("in time").remove(0) {
+            refused.push(format!("{sql:?}: {e:?}"));
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
+    // SQLite reads these, but sqld refuses both once they run, so they only have to prepare.
+    let mut s = fx.session("rw", rw(), SessionOptions::default()).await;
+    for sql in [
+        "\u{feff}PRAGMA user_version",
+        "PRAGMA \"main\".[user_version];",
+    ] {
+        let mut script = s.script(sql);
+        let prepared = tokio::time::timeout(Duration::from_secs(20), script.next()).await;
+        let e = prepared.expect("in time").unwrap().err();
+        assert!(e.is_none(), "{sql:?}: {e:?}");
+    }
 }
 
 #[tokio::test]

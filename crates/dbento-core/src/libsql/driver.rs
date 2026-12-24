@@ -16,7 +16,7 @@ use super::client::{Client, Head, HeadError, HttpError, StreamResult, unsent};
 use super::cursor::{Cursor, Cut, Entry};
 use super::probe::{Scope, probe};
 use super::value::{Cell, HValue, ValueError, cell};
-use crate::classify::{counts_rows, leading_keyword, sqlite_classification};
+use crate::classify::{counts_rows, leading_keyword, sqlite_classification, sqlite_syntax_error};
 use crate::export::pragma_admitted;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
@@ -51,6 +51,9 @@ pub(crate) const UNANSWERED: &str = "a statement that may write, or ran inside a
      expires it, within 10 s";
 pub(crate) const INTERRUPTED: &str = "a call was stopped or dropped while the server held \
      an open transaction, so the session ended; the transaction is rolled back";
+
+/// The code sqld's describe gives a statement SQLite cannot parse.
+const SYNTAX_CODE: &str = "SQL_INPUT_ERROR";
 
 /// How long a best-effort `close` of a held stream may take.
 const CLOSE_BOUND: Duration = Duration::from_secs(2);
@@ -206,8 +209,7 @@ fn past_explain(sql: &str) -> &str {
 /// SQLite applies some pragmas while it compiles them, even behind EXPLAIN, so no session
 /// describes a PRAGMA; a read-only session refuses ATTACH and DETACH whatever a describe says.
 fn undescribed(read_only: bool, sql: &str) -> Option<Writes> {
-    let keyword = leading_keyword(past_explain(sql));
-    if keyword.eq_ignore_ascii_case("PRAGMA") {
+    if names_pragma(sql) {
         return Some(if pragma_admitted(lead(sql)) {
             Writes::No
         } else {
@@ -215,6 +217,11 @@ fn undescribed(read_only: bool, sql: &str) -> Option<Writes> {
         });
     }
     (read_only && attaches(leading_keyword(lead(sql)))).then_some(Writes::No)
+}
+
+/// Whether `sql` is a PRAGMA, or an EXPLAIN of one.
+fn names_pragma(sql: &str) -> bool {
+    leading_keyword(past_explain(sql)).eq_ignore_ascii_case("PRAGMA")
 }
 
 fn attaches(keyword: &str) -> bool {
@@ -1804,9 +1811,10 @@ impl Driver for LibsqlDriver {
     /// a held baton's session. A cancel or the statement timeout, which the describe draws from,
     /// stops the statement itself, never leaving its class unknown, and ends a held baton's
     /// session too. A PRAGMA is never described, nor ATTACH or DETACH in a read-only session: see
-    /// `undescribed`. A placeholder is `UnboundParameters`, except under EXPLAIN. A read-only
-    /// session gets a write's class here and its refusal from `execute`; only a describe that
-    /// failed is an error already, with the describe's own.
+    /// `undescribed`; a PRAGMA that does not parse is an error here, unsent. A placeholder is
+    /// `UnboundParameters`, except under EXPLAIN. A read-only session gets a write's class here
+    /// and its refusal from `execute`; only a describe that failed is an error already, with the
+    /// describe's own.
     async fn prepare_next(script: &mut LibsqlScript) -> Option<Result<Prepared, ExecuteError>> {
         script.current = None;
         let range = script.ranges.get(script.next)?.clone();
@@ -1821,6 +1829,13 @@ impl Driver for LibsqlDriver {
         let read_only = script.shared.read_only;
         if let Some(writes) = undescribed(read_only, &sql) {
             taken.restore();
+            // sqld answers a cursor it cannot parse by dropping the stream and its transaction,
+            // so a mistyped PRAGMA gets here the error its describe would have given.
+            if names_pragma(&sql)
+                && let Some(why) = sqlite_syntax_error(lead(&sql))
+            {
+                return Some(Err(ExecuteError::database(SYNTAX_CODE.to_owned(), why)));
+            }
             let budget = script.shared.timeout;
             return Some(Ok(script.prepared(sql, writes, budget)));
         }
