@@ -878,6 +878,7 @@ async fn run(
             to_end: AtomicBool::new(false),
             undoes: AtomicBool::new(false),
             unfinished: AtomicBool::new(false),
+            block_gone: AtomicBool::new(false),
             refused: AtomicBool::new(false),
         };
         let mut settings_changed = false;
@@ -1809,6 +1810,8 @@ struct Ctx<'a> {
     undoes: AtomicBool,
     /// The last statement executed failed, so the run's end looks once more for a lost block.
     unfinished: AtomicBool,
+    /// This run already said that a failure took the open transaction.
+    block_gone: AtomicBool,
     /// A Commit of this run was refused, so the state is reported even when unchanged.
     refused: AtomicBool,
 }
@@ -1889,18 +1892,24 @@ impl Ctx<'_> {
                 };
                 next = queued;
             }
-            let unsure = gone && !self.undoes.load(Ordering::Relaxed);
+            let said = self.block_gone.fetch_or(gone, Ordering::Relaxed);
             // A waiting Rollback wants the block gone, so its loss is no news.
-            let message = match (gone, unsure) {
-                (true, _) if !commit && matches!(next, After::Next(Command::Rollback)) => None,
-                (true, true) => Some(TXN_UNSURE),
-                (true, false) => Some(TXN_UNDONE),
-                (false, _) => commit.then_some(NOT_COMMITTED),
+            let news = gone && !matches!(next, After::Next(Command::Rollback));
+            let unsure = (gone || said) && !self.undoes.load(Ordering::Relaxed);
+            // The tab shows the last word, so a late Commit repeats what became of the block.
+            let message = if state != TxnState::Idle {
+                NOT_COMMITTED
+            } else if unsure {
+                TXN_UNSURE
+            } else if gone || said {
+                TXN_UNDONE
+            } else {
+                NOTHING_OPEN
             };
-            if let Some(message) = message {
+            if commit || news {
                 self.send(Event::TransactionFailed {
                     message: message.to_owned(),
-                    unknown: unsure,
+                    unknown: message == TXN_UNSURE,
                 })
                 .await;
             }
@@ -3001,14 +3010,16 @@ async fn answer(
 #[cfg(test)]
 mod tests {
     use super::{
-        AfterPark, AppLimits, Command, Event, RunnerSpec, RunnerTuning, StatementEnd, StopReason,
-        Tail, after_park, lost_connection, settle_failed, spawn_gated, spawn_tuned, sqlite_file,
+        After, AfterPark, AppLimits, Command, Ctx, Event, NOT_COMMITTED, RunnerSpec, RunnerTuning,
+        StatementEnd, StopReason, Tail, after_park, lost_connection, settle_failed, spawn_gated,
+        spawn_tuned, sqlite_file,
     };
     use crate::parks;
     use crate::results::ResultLedger;
-    use crate::txn::WRITE_UNCONFIRMED;
-    use dbento_core::{Engine, ExecuteError, Outcome, Writes};
-    use std::sync::Arc;
+    use crate::txn::{NOTHING_OPEN, TXN_UNDONE, TXN_UNSURE, TxnTrack, WRITE_UNCONFIRMED};
+    use dbento_core::{Engine, ExecuteError, Outcome, TxnState, Writes};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     const MANY: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
@@ -3108,6 +3119,63 @@ mod tests {
         );
         until(ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
         assert_eq!(parks::holding(file), 0, "and not leaked after it");
+    }
+
+    /// What a write that failed in `state` says each time its run looks at the transaction, with
+    /// a Commit arriving before the last look only.
+    async fn told(open: bool, undoes: bool, state: TxnState, looks: usize) -> Vec<(String, bool)> {
+        let (commands, inbox) = async_channel::unbounded();
+        let (events, seen) = async_channel::unbounded();
+        let mut track = TxnTrack::default();
+        if open {
+            track.began();
+        }
+        let cx = Ctx {
+            run_id: 1,
+            inbox: &inbox,
+            events: &events,
+            tuning: RunnerTuning::default(),
+            ledger: &ResultLedger::new(),
+            file: None,
+            txn: &Mutex::new(track),
+            trail: Mutex::default(),
+            executed: 1.into(),
+            unreported: 1.into(),
+            to_end: AtomicBool::new(true),
+            undoes: AtomicBool::new(undoes),
+            unfinished: AtomicBool::new(false),
+            block_gone: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+        };
+        for look in 1..=looks {
+            if look == looks {
+                commands.try_send(Command::Commit).unwrap();
+            }
+            let next = cx.did_not_finish(state, After::Idle).await;
+            assert!(matches!(next, After::Idle), "the Commit is never sent on");
+        }
+        let mut said = Vec::new();
+        while let Ok(e) = seen.try_recv() {
+            if let Event::TransactionFailed { message, unknown } = e {
+                said.push((message, unknown));
+            }
+        }
+        said
+    }
+
+    /// The tab shows the last word, so a late Commit repeats what became of the block.
+    #[tokio::test]
+    async fn a_commit_refused_with_no_block_open_never_asks_to_check_one() {
+        let say = |text: &str, unknown| (text.to_owned(), unknown);
+        let (undone, unsure) = (say(TXN_UNDONE, false), say(TXN_UNSURE, true));
+        let late = told(true, true, TxnState::Idle, 2).await;
+        assert_eq!(late, [undone.clone(), undone], "after a rollback");
+        let late = told(true, false, TxnState::Idle, 2).await;
+        assert_eq!(late, [unsure.clone(), unsure], "after an unsure end");
+        let none = told(false, true, TxnState::Idle, 1).await;
+        assert_eq!(none, [say(NOTHING_OPEN, false)], "with none open before");
+        let open = told(true, true, TxnState::Open, 1).await;
+        assert_eq!(open, [say(NOT_COMMITTED, false)], "with the block open");
     }
 
     #[tokio::test(flavor = "multi_thread")]
