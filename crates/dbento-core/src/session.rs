@@ -821,10 +821,12 @@ impl ExecuteError {
 }
 
 /// What a stopped libSQL statement did to the session: true of the drop exception, of a statement
-/// that was rolled back, and of a COMMIT or autocommit write whose fate is unknown.
+/// stopped before it was sent or while it was prepared, of one that was rolled back, and of a
+/// COMMIT or autocommit write whose fate is unknown.
 const LIBSQL_DROP_TAIL: &str = "closing the request stops a statement still running on the \
      server; a read outside a transaction, or a statement stopped before it was sent, keeps the \
-     session; anything else ended it: an open transaction is rolled back, but a COMMIT, or a \
+     session, unless it was stopped while being prepared inside a transaction; anything else \
+     ended it: an open transaction is rolled back, but a COMMIT, or a \
      write outside a transaction, may already have finished and then keeps its changes; check \
      before running it again";
 
@@ -1849,6 +1851,9 @@ impl Session {
     /// once; MySQL has closed the connection, and libSQL past the cap closes the session, so
     /// this returns [`ExecuteError::SessionClosed`], its fate unknown, except after the head of
     /// a libSQL statement inside a transaction it does not end: `StoppedAtDrainCap`.
+    /// libSQL also reports a failure left in a result dropped later, a read's inside a
+    /// transaction included, and why the session ended if a dropped call or result had not told
+    /// it: one per settle.
     /// Postgres first waits for the write to end, under the cap, and past it cancels the write:
     /// `StoppedAtDrainCap` once the server confirms the stop, awaited until no further row has
     /// arrived for 2 s and for 15 s at most once the cancel is done, otherwise `SessionClosed`
@@ -3490,7 +3495,9 @@ mod tests {
             );
             assert!(
                 m.contains(
-                    "a read outside a transaction, or a statement stopped before it was sent, keeps the session"
+                    "a read outside a transaction, or a statement stopped before it was sent, keeps \
+                     the session, unless it was stopped while being prepared inside a \
+                     transaction; anything else ended it"
                 ),
                 "{m}"
             );

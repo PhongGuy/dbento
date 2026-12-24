@@ -3,7 +3,10 @@
 use std::time::{Duration, Instant};
 
 use crate::support::{failure, lq, one, text};
-use dbento_core::{ExecuteError, Limits, OnTruncate, Session, SessionOptions, TruncatedBy};
+use dbento_core::{
+    Engine, ExecuteError, ExplainMode, Limits, OnTruncate, Session, SessionOptions, TruncatedBy,
+    explain_request,
+};
 use serde_json::json;
 
 /// About 300 million rows: never read to its end inside a test.
@@ -321,4 +324,30 @@ async fn a_timed_out_read_keeps_the_session() {
         one(&mut s, "SELECT 1", Limits::default()).await.rows,
         [vec![text("1")]]
     );
+}
+
+#[tokio::test]
+async fn a_statement_and_its_plan_run_under_a_timeout_in_and_out_of_a_transaction() {
+    let fx = lq("").await;
+    fx.exec("CREATE TABLE lq_timed(x); INSERT INTO lq_timed VALUES (1)")
+        .await;
+    let mut o = SessionOptions::default();
+    o.statement_timeout = Some(Duration::from_secs(10));
+    let mut s = fx.session("rw", rw(), o).await;
+    let sql = "SELECT x FROM lq_timed";
+    let plan = explain_request(Engine::Libsql, sql, ExplainMode::Plan).unwrap();
+    for held in [false, true] {
+        if held {
+            one(&mut s, "BEGIN", Limits::default()).await;
+        }
+        let raw = s.explain(&plan).await.unwrap().raw;
+        assert!(raw.contains("SCAN lq_timed"), "held {held}: {raw}");
+        assert_eq!(
+            one(&mut s, sql, Limits::default()).await.rows,
+            [vec![text("1")]],
+            "held {held}"
+        );
+    }
+    one(&mut s, "COMMIT", Limits::default()).await;
+    s.close().await.unwrap();
 }

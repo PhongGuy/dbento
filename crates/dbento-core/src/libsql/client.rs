@@ -14,6 +14,7 @@ use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde_json::Value;
+use tokio::task::coop::consume_budget;
 use tokio_rustls::TlsConnector;
 
 use crate::libsql::cursor::Cursor;
@@ -581,7 +582,12 @@ where
 /// A whole body, refused past `MAX_LINE`.
 async fn read_all(mut body: Incoming) -> Result<Vec<u8>, HttpError> {
     let mut bytes = Vec::new();
-    while let Some(frame) = body.frame().await {
+    loop {
+        // Frames already received would otherwise hide the caller's timer.
+        consume_budget().await;
+        let Some(frame) = body.frame().await else {
+            return Ok(bytes);
+        };
         let frame = frame.map_err(|e| hyper_error(&e))?;
         if let Ok(data) = frame.into_data() {
             if bytes.len() + data.len() > MAX_LINE {
@@ -593,7 +599,6 @@ async fn read_all(mut body: Incoming) -> Result<Vec<u8>, HttpError> {
             bytes.extend_from_slice(&data);
         }
     }
-    Ok(bytes)
 }
 
 /// An unparsable answer is `Protocol`; anything else failed on the socket.
