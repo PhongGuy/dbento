@@ -78,7 +78,9 @@ mod postgres {
     use std::future::Future;
 
     use crate::support::{PgFixture, collect, named, pg_fixture, values as bind};
-    use dbento_core::{OnTruncate, SessionOptions, TxnError, TxnState};
+    use dbento_core::{
+        Engine, ExplainMode, OnTruncate, SessionOptions, TxnError, TxnState, explain_request,
+    };
 
     /// The holder's open insert of `(1, 'holder')`, which the session's insert of key 1 waits on.
     const HOLD_KEY: &str = "BEGIN; INSERT INTO t VALUES (1, 'holder')";
@@ -1162,6 +1164,50 @@ mod postgres {
         );
         run_cut(&mut s, "ROLLBACK").await;
         reported_once("refused statement", &mut s).await;
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_explain_refused_by_the_failed_block_keeps_the_read_error_past_the_rollback() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        run_cut(&mut s, FAILS_ONCE_CUT).await;
+        let plan = explain_request(Engine::Postgres, "SELECT 1", ExplainMode::Plan).unwrap();
+        let refused = s.explain(&plan).await.map(|_| ());
+        assert!(
+            matches!(&refused, Err(ExecuteError::Database { code, .. }) if code == "25P02"),
+            "{refused:?}"
+        );
+        s.rollback().await.unwrap();
+        reported_once("refused explain", &mut s).await;
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_commit_past_a_savepoint_keeps_the_read_error_past_a_later_rollback() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        run_cut(
+            &mut s,
+            &format!("SAVEPOINT a; {FAILS_ONCE_CUT}; ROLLBACK TO a"),
+        )
+        .await;
+        s.commit().await.unwrap();
+        s.begin().await.unwrap();
+        s.rollback().await.unwrap();
+        reported_once("commit past a savepoint", &mut s).await;
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_a_cut_select_while_it_settles_answers_cancelled_once() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        let stop = s.cancel_handle();
+        run_cut(&mut s, SLEEPS_AFTER_A_ROW).await;
+        let (r, ()) = tokio::join!(settled(&mut s), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stop.cancel();
+        });
+        assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
+        settled(&mut s).await.unwrap();
         closed(s).await.unwrap();
     }
 

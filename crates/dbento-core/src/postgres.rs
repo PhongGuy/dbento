@@ -2354,6 +2354,9 @@ impl PgDriver {
                     .and_then(|messages| first_cell(&messages))
             }
         };
+        if let Err(e) = &result {
+            pin_if_block_failed(&self.owed, e);
+        }
         // The settle spends any cancel still in flight, then sends the close.
         if let Err(e) = self.settle_session().await
             && e.closes_session()
