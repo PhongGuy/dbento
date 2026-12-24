@@ -2,7 +2,9 @@
 //! records it, writes a canned reply raw, and closes. `serve` answers in a fixed order, `routed`
 //! by a function of the request.
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -185,4 +187,15 @@ pub(crate) fn paced(lines: &[&str], gap: Duration) -> Parts {
     }
     parts.push((Duration::ZERO, b"0\r\n\r\n".to_vec()));
     parts
+}
+
+/// Whether `f` waits when polled with the task's turn all spent, though what it reads is there.
+/// A timer beside a future that does not is never looked at while there is more to read.
+pub(crate) fn gives_way<F: Future>(f: Pin<&mut F>) -> bool {
+    let mut cx = Context::from_waker(Waker::noop());
+    while pin!(tokio::task::coop::consume_budget())
+        .poll(&mut cx)
+        .is_ready()
+    {}
+    f.poll(&mut cx).is_pending()
 }

@@ -592,9 +592,9 @@ enum Block {
     None,
     /// The read-only wrapper; its close also drops advisory locks, which survive a rollback.
     ReadOnly,
-    /// An explain's own `BEGIN` on a writable session.
+    /// An explain's or a lookup's own `BEGIN` on a writable session.
     Begin,
-    /// An explain's savepoint inside the user's block, so only the explain is rolled back.
+    /// Their savepoint inside the user's block, so only their own work is rolled back.
     Savepoint,
 }
 
@@ -604,7 +604,7 @@ impl Block {
             Block::None => "",
             Block::ReadOnly => "BEGIN READ ONLY; SELECT 1",
             Block::Begin => "BEGIN",
-            Block::Savepoint => "SAVEPOINT dbento_explain",
+            Block::Savepoint => "SAVEPOINT dbento_own",
         }
     }
 
@@ -614,7 +614,7 @@ impl Block {
             Block::ReadOnly => Some("ROLLBACK; SELECT pg_advisory_unlock_all()"),
             Block::Begin => Some("ROLLBACK"),
             Block::Savepoint => {
-                Some("ROLLBACK TO SAVEPOINT dbento_explain; RELEASE SAVEPOINT dbento_explain")
+                Some("ROLLBACK TO SAVEPOINT dbento_own; RELEASE SAVEPOINT dbento_own")
             }
         }
     }
@@ -625,7 +625,11 @@ impl Block {
 struct Owed {
     /// The open block whose close is owed; set before its open is sent.
     block: Block,
-    /// An explain's request was sent and may still run: it is cancelled before the close.
+    /// The block whose close was sent and is not answered yet, so the client may still report the
+    /// block as open.
+    closing: Block,
+    /// An explain's or a lookup's request was sent and may still run: it is cancelled before
+    /// the close.
     request_running: bool,
     /// The unread rest of a truncated or dropped result. Kept rather than dropped, since
     /// tokio-postgres would drain a dropped stream where no cap reaches it.
@@ -633,6 +637,21 @@ struct Owed {
     /// An error that no caller has reported, written by `keep`; `close` or `Session::settle`
     /// reports it.
     unreported: Option<Kept>,
+    /// Set once a cut under `OnTruncate::Close` has ended the session.
+    cut: Cut,
+}
+
+/// A cut under `OnTruncate::Close`, and whether the statement it ended may have written.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Cut {
+    #[default]
+    None,
+    /// It ended a read, which is no news to anyone.
+    Read,
+    /// It ended a possible write, and no answer has said so yet.
+    Untold,
+    /// It ended a possible write, and a settle, a next statement or a transaction command said so.
+    Told,
 }
 
 /// An error waiting to be reported.
@@ -684,6 +703,35 @@ impl Owed {
             && kept.standing == Standing::Read
         {
             kept.standing = Standing::ReadTold;
+        }
+    }
+
+    /// A cut ends the session under its statement. A write's fate matters more than why an
+    /// earlier read failed.
+    fn ended_by_cut(&mut self, may_have_written: bool) {
+        if may_have_written {
+            self.drop_read();
+            self.cut = Cut::Untold;
+        } else {
+            self.cut = Cut::Read;
+        }
+    }
+
+    /// Whether the block the client may report as open is an explain's or a lookup's own.
+    fn own_begin(&self) -> bool {
+        self.block == Block::Begin || self.closing == Block::Begin
+    }
+
+    /// Whether a cut ended the session under a possible write.
+    fn lost_a_write(&self) -> bool {
+        matches!(self.cut, Cut::Untold | Cut::Told)
+    }
+
+    /// The caller is about to hear that the session closed, so `close` need not repeat it. Only
+    /// for an answer that passes through `Unconfirmed`, which turns it into the warning.
+    fn told(&mut self) {
+        if self.cut == Cut::Untold {
+            self.cut = Cut::Told;
         }
     }
 
@@ -866,22 +914,41 @@ async fn settle_quietly(
     }
 }
 
+/// Stops the request of a dropped explain or lookup, if one may still run, and lets the cancel
+/// land. Dropped midway, the request still counts as running.
+async fn stop_request(owed: &SharedOwed, cancel: &PgCancel) {
+    let running = lock(owed).request_running;
+    if running {
+        cancel.cancel();
+        cancel.spend().await;
+        lock(owed).request_running = false;
+    }
+}
+
 async fn settle_owed(
     client: &Client,
     owed: &SharedOwed,
     abort: &AbortHandle,
     cancel: &PgCancel,
 ) -> Result<(), ExecuteError> {
+    // Answered from here, since the client reads as closed only once the aborted task has ended.
+    if lock(owed).lost_a_write() {
+        return Err(ExecuteError::SessionClosed);
+    }
+    // A settle dropped after it sent a close left the answer unread. It is waited out and never
+    // sent again: a second ROLLBACK TO would fail the user's block.
+    let closing = lock(owed).closing;
+    if closing != Block::None {
+        if client.batch_execute("").await.is_err() {
+            abort.abort();
+            return Err(ExecuteError::SessionClosed);
+        }
+        lock(owed).closing = Block::None;
+    }
     // Everything stays owed through every await, so a settle dropped midway leaves it for the
     // next one; each part is cleared only once its work is done.
-    let running = lock(owed).request_running;
     let mut lent = Lent::take(owed);
-    // A dropped explain may still be running: stop it, and let the cancel land before the close.
-    if running {
-        cancel.cancel();
-        cancel.spend().await;
-        lock(owed).request_running = false;
-    }
+    stop_request(owed, cancel).await;
     let mut drain_error = None;
     if let Some(unread) = lent.unread.as_deref_mut() {
         // An unanswered read is stopped before its reply is read when that fails no block of
@@ -921,14 +988,25 @@ async fn settle_owed(
         cancel.spend().await;
     }
     // Taken in the same poll that sends the close, since `batch_execute` sends on first poll.
-    let block = std::mem::take(&mut lock(owed).block);
+    let block = {
+        let mut o = lock(owed);
+        o.closing = std::mem::take(&mut o.block);
+        o.closing
+    };
     if let Some(close) = block.close()
-        && client.batch_execute(close).await.is_err()
+        && let Err(e) = client.batch_execute(close).await
     {
-        // The transaction state is unknown, so the session must not run anything else.
-        abort.abort();
-        return Err(ExecuteError::SessionClosed);
+        // The user's block had failed and refused the savepoint, so nothing of ours is open.
+        let never_opened =
+            block == Block::Savepoint && e.code().is_some_and(|c| c.code() == "3B001");
+        if !never_opened {
+            // The transaction state is unknown, so the session must not run anything else.
+            abort.abort();
+            return Err(ExecuteError::SessionClosed);
+        }
+        await_ready(client, true).await;
     }
+    lock(owed).closing = Block::None;
     drain_error.map_or(Ok(()), Err)
 }
 
@@ -1276,7 +1354,14 @@ struct OrphanGuard {
 
 impl Drop for OrphanGuard {
     fn drop(&mut self) {
-        let leftover = lock(&self.owed).leftover.take();
+        let (running, leftover) = {
+            let mut o = lock(&self.owed);
+            (o.request_running, o.leftover.take())
+        };
+        // A dropped lookup or explain may wait on a lock, and its backend would wait with it.
+        if running {
+            self.cancel.cancel();
+        }
         let Some(mut unread) = leftover else {
             return;
         };
@@ -1314,6 +1399,8 @@ pub(crate) struct PgScript {
     current_bound: Option<Box<Bound>>,
     /// What the prepared statement may do.
     current_effect: Effect,
+    /// The prepared statement was not proven a read by its text.
+    current_may_write: bool,
     /// The prepared statement is a top-level SET or RESET, which marks the session once sent.
     current_sets: bool,
     settings_changed: Arc<AtomicBool>,
@@ -1351,6 +1438,8 @@ pub(crate) struct PgStream {
     cancel_safe: bool,
     close_on_truncate: bool,
     effect: Effect,
+    /// The statement was not proven a read by its text; see `PgScript::current_may_write`.
+    may_write: bool,
     /// The statement's text as sent, which an error's position counts into.
     sql: String,
     /// Held until the stream ends, so the server's prepared statement outlives its portal.
@@ -1510,6 +1599,7 @@ impl Driver for PgDriver {
             current: None,
             current_bound: None,
             current_effect: Effect::MayWrite,
+            current_may_write: true,
             current_sets: false,
             settings_changed: Arc::clone(&self.settings_changed),
             ended: false,
@@ -1529,15 +1619,21 @@ impl Driver for PgDriver {
         // the script they stay owed for `close` to abort or a later script to settle, unless a
         // wrapper is open. Anything else may write, so it drains here, since an abort could roll it back.
         let last = script.ended || script.pieces.as_slice().is_empty();
-        let (abortable_leftover, wrapper) = {
+        let (abortable_leftover, wrapper, read_cut) = {
             let o = lock(&script.owed);
             (
                 o.leftover
                     .as_ref()
                     .is_some_and(|u| u.kind.effect().abortable()),
                 o.block == Block::ReadOnly,
+                o.cut == Cut::Read,
             )
         };
+        // A read's cut closed the session on purpose, and its wrapper with it.
+        if last && read_cut {
+            script.ended = true;
+            return None;
+        }
         if last && abortable_leftover {
             script.ended = true;
             // An open wrapper would hold its snapshot and locks until the next request, so its
@@ -1557,7 +1653,11 @@ impl Driver for PgDriver {
         if let Err(e) =
             settle_quietly(&script.client, &script.owed, &script.close, &script.cancel).await
         {
-            script.ended = true;
+            lock(&script.owed).told();
+            // Answered once, so a caller that goes on past errors comes to an end.
+            if std::mem::replace(&mut script.ended, true) {
+                return None;
+            }
             return Some(Err(e));
         }
         if script.ended {
@@ -1612,6 +1712,7 @@ impl Driver for PgDriver {
         }
         let classification = class.classification;
         script.current_sets = class.sets_session;
+        script.current_may_write = classification.writes != Writes::No;
         // A read in a read-write session can still write through a volatile function, so its
         // reach is checked against the catalog alongside the prepare, pipelined.
         let reach =
@@ -1626,9 +1727,16 @@ impl Driver for PgDriver {
                 .batch_execute("BEGIN READ ONLY; SELECT 1")
                 .await
             {
-                return Some(Err(fail_script(script, e, None).await));
+                return Some(Err(fail_script(script, e, None, None, Effect::None).await));
             }
         }
+        // What a failed prepare means, whatever the statement is: in the user's open block it
+        // fails the block, elsewhere nothing happened. Read before the send, which moves the state.
+        let failed_effect = if !script.read_only && block_state(&script.client) == TxnState::Open {
+            Effect::InBlock
+        } else {
+            Effect::None
+        };
         // Prepare runs nothing and rejects multi-statement text, so a failure ends the script
         // before any of the statement's effects.
         let (prepared, effect) = match reach {
@@ -1661,10 +1769,17 @@ impl Driver for PgDriver {
                     column_count,
                 }))
             }
-            Err(e) => Some(Err(map_position(
-                fail_script(script, e, Some(&sent)).await,
-                bound.as_ref().map(|b| &b.piece),
-            ))),
+            Err(e) => {
+                let piece = bound.as_ref().map(|b| &b.piece);
+                Some(Err(fail_script(
+                    script,
+                    e,
+                    Some(&sent),
+                    piece,
+                    failed_effect,
+                )
+                .await))
+            }
         }
     }
 
@@ -1749,6 +1864,7 @@ impl Driver for PgDriver {
             cancel_safe,
             close_on_truncate: false,
             effect: script.current_effect,
+            may_write: script.current_may_write,
             sql,
             _statement: statement.clone(),
             piece,
@@ -1897,7 +2013,9 @@ impl Driver for PgDriver {
     }
 
     async fn settle(&mut self) -> Result<(), ExecuteError> {
-        self.settle_session().await?;
+        let settled = self.settle_session().await;
+        lock(&self.owed).told();
+        settled?;
         take_unreported(&self.owed).map_or(Ok(()), Err)
     }
 
@@ -1916,6 +2034,8 @@ impl Driver for PgDriver {
         // the cap and its failed commit is reported; past the cap it is cancelled, and reported
         // stopped only once the server confirms it.
         let mut own = None;
+        // A dropped lookup may wait on a lock, and the connection only ends after its answer.
+        stop_request(&owed, &cancel).await;
         // Declared after `_orphans`, so it drops first: a close dropped midway puts the result
         // back before the guard looks for it and stops it under the cap.
         let mut lent = Lent::take(&owed);
@@ -1937,7 +2057,10 @@ impl Driver for PgDriver {
                 };
             }
         }
-        // Taken last, since the end of a dropped ROLLBACK may discard it.
+        let untold = lock(&owed).cut == Cut::Untold;
+        let own = own.or_else(|| untold.then_some(ExecuteError::SessionClosed));
+        // Taken last, since the end of a dropped ROLLBACK may discard it. It goes before a cut
+        // write's closed session, so a caller that wants both answers settles first.
         let failure = take_unreported(&owed).or(own);
         drop(client);
         let _ = connection.await;
@@ -2062,7 +2185,7 @@ impl PgDriver {
 
     /// The session's transaction state; see `txn_state`.
     pub(crate) fn transaction_state(&self) -> TxnState {
-        txn_state(&self.client, self.read_only)
+        txn_state(&self.client, &self.owed, self.read_only)
     }
 
     /// Opens a transaction block with a plain `BEGIN`, once the session owes nothing and no
@@ -2128,7 +2251,9 @@ impl PgDriver {
 
     /// Settles before a transaction command, so the status byte is the last statement's.
     async fn settle_for_txn(&self) -> Result<(), TxnError> {
-        crate::txn::settled_for_txn(self.settle_session().await)
+        let settled = self.settle_session().await;
+        lock(&self.owed).told();
+        crate::txn::settled_for_txn(settled)
     }
 
     /// Whether a transaction block is open, read from the last ReadyForQuery status; `None`
@@ -2192,8 +2317,13 @@ impl PgDriver {
             if self.read_only {
                 lock(&self.owed).block = Block::ReadOnly;
                 self.client.batch_execute("BEGIN READ ONLY").await?;
+                // Only in the wrapper: a cancel of a bare query could fail the user's block, so
+                // a dropped one is waited out.
+                lock(&self.owed).request_running = true;
             }
-            self.client.query(sql, params).await
+            let rows = self.client.query(sql, params).await;
+            lock(&self.owed).request_running = false;
+            rows
         }
         .await
         .map_err(|e| self.catalog_error(e));
@@ -2221,53 +2351,33 @@ impl PgDriver {
         {
             return Err(ExecuteError::SessionClosed.into());
         }
-        // Set when a block this lookup opened may still be open on a live connection.
-        let mut unsettled = false;
+        // Any state but idle is the user's block; an aborted one's SAVEPOINT fails and
+        // reports it.
+        let block = if self.read_only {
+            Block::ReadOnly
+        } else if block_state(&self.client) != TxnState::Idle {
+            Block::Savepoint
+        } else {
+            Block::Begin
+        };
+        let open = if block == Block::Savepoint {
+            "SAVEPOINT dbento_own; SET LOCAL search_path = pg_catalog"
+        } else {
+            "BEGIN READ ONLY; SET LOCAL search_path = pg_catalog"
+        };
+        // Owed from before the open is sent, so a lookup dropped at any point is still closed.
+        lock(&self.owed).block = block;
         let result = async {
-            if self.read_only {
-                lock(&self.owed).block = Block::ReadOnly;
-                self.client
-                    .batch_execute("BEGIN READ ONLY; SET LOCAL search_path = pg_catalog")
-                    .await?;
-                return self.client.query(sql, params).await;
-            }
-            // Any state but idle is the user's block; an aborted one's SAVEPOINT fails and
-            // reports it.
-            let in_block = block_state(&self.client) != TxnState::Idle;
-            let (open, close) = if in_block {
-                (
-                    "SAVEPOINT dbento_catalog; SET LOCAL search_path = pg_catalog",
-                    "ROLLBACK TO SAVEPOINT dbento_catalog; RELEASE SAVEPOINT dbento_catalog",
-                )
-            } else {
-                (
-                    "BEGIN READ ONLY; SET LOCAL search_path = pg_catalog",
-                    "ROLLBACK",
-                )
-            };
-            // A failed open may have got as far as its BEGIN or SAVEPOINT, so the close always runs.
-            let opened = self.client.batch_execute(open).await;
-            let rows = match &opened {
-                Ok(()) => self.client.query(sql, params).await,
-                Err(_) => Ok(Vec::new()),
-            };
-            let closed = self.client.batch_execute(close).await;
-            // In the user's block a failed SAVEPOINT leaves nothing to close, so that close may
-            // fail harmlessly; any other failed close leaves a block nobody tracks.
-            unsettled =
-                closed.is_err() && !(in_block && opened.is_err()) && !self.client.is_closed();
-            opened?;
-            let rows = rows?;
-            closed?;
-            Ok(rows)
+            self.client.batch_execute(open).await?;
+            // Only from here on: a cancel that hit the SAVEPOINT would fail the user's block.
+            lock(&self.owed).request_running = true;
+            let rows = self.client.query(sql, params).await;
+            lock(&self.owed).request_running = false;
+            rows
         }
         .await
         .map_err(|e| self.catalog_error(e));
-        if unsettled {
-            // As in `settle_owed`: the transaction state is unknown, so the session must end.
-            self.connection.abort_handle().abort();
-            return Err(ExecuteError::SessionClosed.into());
-        }
+        // The settle sends the close, also after a failed open.
         if let Err(e) = self.settle_session().await
             && e.closes_session()
         {
@@ -2397,11 +2507,12 @@ impl PgDriver {
 }
 
 /// The transaction state the server last reported. A closed session is `Unknown`; a read-only
-/// one is `Idle`, since its only block is Dbento's own read-only wrapper.
-fn txn_state(client: &Client, read_only: bool) -> TxnState {
-    if client.is_closed() {
+/// one is `Idle`, since its only block is Dbento's own read-only wrapper, and so is one whose
+/// open block is an explain's or a lookup's own.
+fn txn_state(client: &Client, owed: &SharedOwed, read_only: bool) -> TxnState {
+    if client.is_closed() || lock(owed).lost_a_write() {
         TxnState::Unknown
-    } else if read_only {
+    } else if read_only || lock(owed).own_begin() {
         TxnState::Idle
     } else {
         TxnState::from_ready_status(client.transaction_status())
@@ -2411,7 +2522,7 @@ fn txn_state(client: &Client, read_only: bool) -> TxnState {
 impl PgScript {
     /// The session's transaction state after the script's last statement; see `txn_state`.
     pub(crate) fn transaction_state(&self) -> TxnState {
-        txn_state(&self.client, self.read_only)
+        txn_state(&self.client, &self.owed, self.read_only)
     }
 }
 
@@ -2443,6 +2554,9 @@ impl PgStream {
             return;
         };
         if self.close_on_truncate {
+            // Noted before the abort, so no caller can find the session closed without it.
+            let may_have_written = self.may_write && !self.effect.abortable();
+            lock(&self.owed).ended_by_cut(may_have_written);
             self.abort.abort();
             return;
         }
@@ -2602,19 +2716,27 @@ fn map_position(mut err: ExecuteError, piece: Option<&PgPiece>) -> ExecuteError 
 }
 
 /// Ends the script on a failed wrapper or prepare: the wrapper ends, and the statement's
-/// own error is what the caller sees.
+/// own error is what the caller sees. A drop during the waits hands it to `Owed::keep` with
+/// `effect`, which is the failure's and not the statement's.
 async fn fail_script(
     script: &mut PgScript,
     e: tokio_postgres::Error,
     sql: Option<&str>,
+    piece: Option<&PgPiece>,
+    effect: Effect,
 ) -> ExecuteError {
     script.ended = true;
     let answered = e.as_db_error().is_some();
-    let err = execute_error(e, &script.cancel, sql);
+    let err = map_position(execute_error(e, &script.cancel, sql), piece);
     pin_if_block_failed(&script.owed, &err);
+    let held = HeldError {
+        owed: &script.owed,
+        effect,
+        err: Some(err),
+    };
     let _ = settle(&script.client, &script.owed, &script.close, &script.cancel).await;
     await_ready(&script.client, answered).await;
-    err
+    held.release()
 }
 
 /// After the server answered a request with an error, waits until that request's

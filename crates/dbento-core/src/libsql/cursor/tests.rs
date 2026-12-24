@@ -1,3 +1,4 @@
+use std::pin::pin;
 use std::time::Duration;
 
 use serde_json::json;
@@ -6,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::{Cut, Entry, Lines, entry};
 use crate::Secret;
 use crate::libsql::client::{Client, HttpError};
-use crate::libsql::fake::{chunked, conn, read_request, reply, serve};
+use crate::libsql::fake::{chunked, conn, gives_way, read_request, reply, serve};
 use crate::libsql::value::{Cell, cell};
 use crate::session::ExecuteError;
 
@@ -96,6 +97,25 @@ async fn a_whole_body_yields_its_entries_then_ends() {
         sent,
         json!({"baton": null, "batch": {"steps": [{"stmt": {"sql": "SELECT x FROM t", "want_rows": true}}]}})
     );
+}
+
+#[tokio::test]
+async fn entries_already_received_wait_for_the_tasks_next_turn_and_none_is_lost() {
+    // One chunk, so every line is there once the first is.
+    let body = [HEAD, BEGIN, ROW, ROW, END].join("\n");
+    let fake = serve(vec![chunked(&[&body], true)]).await;
+    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok")), None).unwrap();
+    let mut c = client.cursor(None, "SELECT x FROM t").await.unwrap();
+    assert!(matches!(c.next().await, Ok(Some(Entry::Begin(_)))));
+    // Each call is dropped where it gave way.
+    assert!(gives_way(pin!(c.next())), "before a row");
+    assert!(matches!(c.next().await, Ok(Some(Entry::Row(_)))));
+    assert!(gives_way(pin!(c.next())), "between rows");
+    assert!(matches!(c.next().await, Ok(Some(Entry::Row(_)))));
+    assert!(matches!(c.next().await, Ok(Some(Entry::End { .. }))));
+    // The connection has read the body's end by then.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(gives_way(pin!(c.next())), "after the end");
 }
 
 #[tokio::test]
