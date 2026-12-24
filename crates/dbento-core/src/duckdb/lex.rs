@@ -1,8 +1,8 @@
 //! DuckDB's own reading of a text: how many statements it holds and what the first one is.
 //!
-//! DuckDB splits a text with its own tokenizer, which differs from the Postgres lexer on nested
-//! comments, backticks, numbers and Unicode spaces. This is a port of the boundaries alone:
-//! `Parser::StripUnicodeSpaces`, then `Tokenizer::TokenizeInputInternal`.
+//! The tokens come from `duck_lex`; this half judges what running them again would do.
+
+use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
 
 /// What a statement does when it is run again, told from its first word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,15 +27,15 @@ pub(crate) struct Rerun {
 /// Reads `sql` as DuckDB would. Never fails: an unterminated quote or comment runs to the end
 /// of the text, so DuckDB's own error can still be shown.
 pub(crate) fn rerun(sql: &str) -> Rerun {
-    let text = strip_unicode_spaces(sql.as_bytes());
+    let text = strip_unicode_spaces(sql);
     let mut statements = 0;
-    let mut inside = false;
-    for token in Tokens::new(&text) {
-        let ends = token == Token::Symbol(b';');
-        if !ends && !inside {
-            statements += 1;
+    let mut tokens = Tokens::new(&text);
+    loop {
+        let piece = tokens.piece();
+        statements += usize::from(piece.code);
+        if !piece.ended {
+            break;
         }
-        inside = !ends;
     }
     Rerun {
         statements,
@@ -166,18 +166,6 @@ fn options_analyze(tokens: &mut Tokens<'_>) -> bool {
     analyze
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Token<'a> {
-    /// A keyword or a bare name.
-    Word(&'a [u8]),
-    /// A quoted name, without its quotes.
-    Quoted(&'a [u8]),
-    /// A string or a number.
-    Literal,
-    /// One byte of punctuation; an operator of several bytes is several of these.
-    Symbol(u8),
-}
-
 impl Token<'_> {
     /// Whether this is one of the keywords `words`; a quoted name never is.
     fn is_word(self, words: &[&str]) -> bool {
@@ -194,255 +182,6 @@ fn any_is(words: &[&str], text: &[u8]) -> bool {
     words
         .iter()
         .any(|w| w.as_bytes().eq_ignore_ascii_case(text))
-}
-
-/// The tokens of a text whose Unicode spaces are already stripped; comments are skipped.
-#[derive(Clone)]
-struct Tokens<'a> {
-    text: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Iterator for Tokens<'a> {
-    type Item = Token<'a>;
-
-    fn next(&mut self) -> Option<Token<'a>> {
-        loop {
-            let c = self.at(self.pos)?;
-            let next = self.at(self.pos + 1);
-            return Some(match c {
-                b'-' if next == Some(b'-') => {
-                    self.line_comment();
-                    continue;
-                }
-                b'/' if next == Some(b'*') => {
-                    self.block_comment();
-                    continue;
-                }
-                _ if is_space(c) => {
-                    self.pos += 1;
-                    continue;
-                }
-                b'\'' => self.string(1, false),
-                b'E' | b'e' if next == Some(b'\'') => self.string(2, true),
-                b'N' | b'n' | b'X' | b'x' | b'B' | b'b' if next == Some(b'\'') => {
-                    self.string(2, false)
-                }
-                b'"' | b'`' => self.quoted(c),
-                b'$' => self.dollar(),
-                b'0'..=b'9' => self.number(),
-                b'.' if next.is_some_and(|n| n.is_ascii_digit()) => self.number(),
-                _ if is_symbol(c) => {
-                    self.pos += 1;
-                    Token::Symbol(c)
-                }
-                _ => self.word(),
-            });
-        }
-    }
-}
-
-impl<'a> Tokens<'a> {
-    fn new(text: &'a [u8]) -> Self {
-        Tokens { text, pos: 0 }
-    }
-
-    fn at(&self, pos: usize) -> Option<u8> {
-        self.text.get(pos).copied()
-    }
-
-    /// The first position from `from` on whose byte `stop` accepts, or the end of the text.
-    fn find_from(&self, from: usize, stop: impl Fn(u8) -> bool) -> usize {
-        let mut pos = from;
-        while self.at(pos).is_some_and(|c| !stop(c)) {
-            pos += 1;
-        }
-        pos
-    }
-
-    fn line_comment(&mut self) {
-        self.pos = self.find_from(self.pos, |c| matches!(c, b'\n' | b'\r'));
-    }
-
-    fn block_comment(&mut self) {
-        self.pos += 2;
-        let mut depth = 1usize;
-        while depth > 0
-            && let Some(c) = self.at(self.pos)
-        {
-            match (c, self.at(self.pos + 1)) {
-                (b'/', Some(b'*')) => {
-                    depth += 1;
-                    self.pos += 2;
-                }
-                (b'*', Some(b'/')) => {
-                    depth -= 1;
-                    self.pos += 2;
-                }
-                _ => self.pos += 1,
-            }
-        }
-    }
-
-    /// Moves past the closing `quote` from `self.pos` on; a doubled one stays inside, and so
-    /// does whatever a backslash precedes when `escapes`.
-    fn close_quote(&mut self, quote: u8, escapes: bool) {
-        while let Some(c) = self.at(self.pos) {
-            let next = self.at(self.pos + 1);
-            if (escapes && c == b'\\' && next.is_some()) || (c == quote && next == Some(quote)) {
-                self.pos += 2;
-            } else {
-                self.pos += 1;
-                if c == quote {
-                    return;
-                }
-            }
-        }
-    }
-
-    /// A string whose text starts `open` bytes on.
-    fn string(&mut self, open: usize, escapes: bool) -> Token<'a> {
-        self.pos += open;
-        self.close_quote(b'\'', escapes);
-        Token::Literal
-    }
-
-    fn quoted(&mut self, quote: u8) -> Token<'a> {
-        let start = self.pos + 1;
-        self.pos = start;
-        self.close_quote(quote, false);
-        // An unterminated name can end before its closing quote would, so the range is checked.
-        Token::Quoted(self.text.get(start..self.pos - 1).unwrap_or_default())
-    }
-
-    /// `$tag$ ... $tag$`, or the bare `$` of a parameter.
-    fn dollar(&mut self) -> Token<'a> {
-        let end = self.find_from(self.pos + 1, |c| !is_tag(c));
-        let numbered = self.at(self.pos + 1).is_some_and(|c| c.is_ascii_digit());
-        if numbered || self.at(end) != Some(b'$') {
-            self.pos += 1;
-            return Token::Symbol(b'$');
-        }
-        let marker = &self.text[self.pos..=end];
-        let body = &self.text[end + 1..];
-        self.pos = body
-            .windows(marker.len())
-            .position(|w| w == marker)
-            .map_or(self.text.len(), |at| end + 1 + at + marker.len());
-        Token::Literal
-    }
-
-    /// A number, given back up to its last digit or point when what follows is not part of it:
-    /// `1a` is `1` and `a`, and `1e'x'` is `1` and the escape string `e'x'`.
-    fn number(&mut self) -> Token<'a> {
-        let start = self.pos;
-        let digit = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_digit());
-        let exponent = |c: u8| matches!(c, b'e' | b'E');
-        let mut pos = start + 1;
-        while let Some(c) = self.at(pos) {
-            let before = self.text[pos - 1];
-            let goes_on = match c {
-                b'0'..=b'9' | b'.' => true,
-                b'_' => before.is_ascii_digit() && digit(self.at(pos + 1)),
-                b'e' | b'E' => {
-                    !exponent(before) && (digit(self.at(start)) || before.is_ascii_digit())
-                }
-                b'+' | b'-' => exponent(before),
-                _ => false,
-            };
-            if !goes_on {
-                while !matches!(self.text[pos - 1], b'0'..=b'9' | b'.') {
-                    pos -= 1;
-                }
-                break;
-            }
-            pos += 1;
-        }
-        self.pos = pos;
-        Token::Literal
-    }
-
-    fn word(&mut self) -> Token<'a> {
-        let start = self.pos;
-        self.pos = self.find_from(start, |c| c != b'$' && (is_symbol(c) || is_space(c)));
-        Token::Word(&self.text[start..self.pos])
-    }
-}
-
-/// The ASCII spaces, the vertical tab among them, which `is_ascii_whitespace` leaves out.
-fn is_space(c: u8) -> bool {
-    matches!(c, b' ' | b'\t'..=b'\r')
-}
-
-fn is_symbol(c: u8) -> bool {
-    c.is_ascii_punctuation() && c != b'_'
-}
-
-fn is_tag(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || !c.is_ascii()
-}
-
-/// `text` with the Unicode spaces DuckDB strips turned into ASCII ones, byte for byte. DuckDB
-/// does this before it reads tokens, by simpler rules that know no block comment, backtick or
-/// escape string; the same rules are kept so that the same spaces are missed.
-fn strip_unicode_spaces(text: &[u8]) -> Vec<u8> {
-    let mut out = text.to_vec();
-    let mut pos = 0;
-    // The last two bytes are never looked at.
-    while let Some(&[a, b, c]) = text.get(pos..pos + 3) {
-        let width = match [a, b, c] {
-            [0xC2, 0xA0, _] => 2,
-            [0xE2, 0x80, 0x80..=0x8B | 0xAF]
-            | [0xE2, 0x81, 0x9F | 0xA0]
-            | [0xE3, 0x80, 0x80]
-            | [0xEF, 0xBB, 0xBF] => 3,
-            _ => 0,
-        };
-        out[pos..pos + width].fill(b' ');
-        pos = match a {
-            b'"' | b'\'' => after_quote(text, pos + 1, a),
-            b'$' if b == b'$' || (is_tag(b) && !b.is_ascii_digit()) => after_dollar(text, pos + 1),
-            b'-' if b == b'-' => text[pos..]
-                .iter()
-                .position(|c| matches!(c, b'\n' | b'\r'))
-                .map_or(text.len(), |at| pos + at),
-            _ => pos + 1,
-        };
-    }
-    out
-}
-
-/// Where stripping resumes after a quote whose text starts at `pos`.
-fn after_quote(text: &[u8], mut pos: usize, quote: u8) -> usize {
-    while let Some(&[c, next]) = text.get(pos..pos + 2) {
-        match (c == quote, next == quote) {
-            (true, true) => pos += 2,
-            (true, false) => return pos + 1,
-            (false, _) => pos += 1,
-        }
-    }
-    text.len()
-}
-
-/// Where stripping resumes after a `$` whose tag starts at `start`: at the last `$` of the
-/// closing marker, or at the byte that shows there is no tag.
-fn after_dollar(text: &[u8], start: usize) -> usize {
-    let mut end = start;
-    while text.get(end).is_some_and(|&c| is_tag(c)) {
-        end += 1;
-    }
-    if end + 2 >= text.len() {
-        return text.len();
-    }
-    if text[end] != b'$' {
-        return end;
-    }
-    // The search starts at the opening marker's own last `$`, as DuckDB's does.
-    let marker = &text[start - 1..=end];
-    text[end..]
-        .windows(marker.len())
-        .position(|w| w == marker)
-        .map_or(text.len(), |at| end + at + marker.len() - 1)
 }
 
 #[cfg(test)]

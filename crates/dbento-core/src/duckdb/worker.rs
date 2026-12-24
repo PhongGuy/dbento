@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::cancel::DuckCancel;
 use super::classify::{duckdb_classification, duckdb_has_returning, duckdb_sets_session};
+use super::lex::rerun;
 use super::registry::Lease;
 use super::render::Renderer;
 use crate::classify::leading_keyword;
@@ -444,6 +445,14 @@ fn execute(
     let fail = |e: ::duckdb::Error| stopped_or(cancel, &e, read_only);
     // `Next` already refused text it could not check, so a failure here only loses detail.
     let writes = duckdb_classification(text).map_or(Writes::Unknown, |c| c.writes);
+    // The crate's `prepare` runs every statement but the last. The splitter hands over one at a
+    // time, so this only holds the line if it ever does not.
+    if rerun(text).statements > 1 {
+        return Err(ExecuteError::Unsupported {
+            reason: "DuckDB reads this text as several statements; run them one at a time"
+                .to_owned(),
+        });
+    }
     let mut st = conn.prepare(text).map_err(fail)?;
     // Executing through `stream_arrow` fixes the schema and applies any write; a SELECT does
     // its work in `step`, so its runtime errors arrive there. Its start clears earlier

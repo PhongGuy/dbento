@@ -544,7 +544,7 @@ async fn a_duckdb_statement_that_changes_the_session_is_never_re_run() {
 }
 
 /// The Postgres lexer reads none of these as several statements, and DuckDB's crate runs all
-/// but the last while preparing.
+/// but the last while preparing, so the count must be DuckDB's own.
 #[cfg(feature = "duckdb")]
 #[tokio::test]
 async fn a_duckdb_text_the_splitter_cannot_read_never_runs_its_first_statements() {

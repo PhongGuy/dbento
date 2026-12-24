@@ -484,3 +484,31 @@ fn a_dropped_write_refused_for_display_lands_and_is_not_kept() {
     assert_eq!(count(&conn, "t"), 1);
     assert!(owed.is_none(), "{owed:?}");
 }
+
+#[test]
+fn a_text_of_several_statements_is_refused_before_duckdb_prepares_it() {
+    let conn = Connection::open_in_memory().unwrap();
+    let shared = Shared::new(false, true, true);
+    let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+    let (tx, _rx) = oneshot::channel();
+    let (events, _keep) = mpsc::channel(16);
+    let job = StatementJob {
+        text: "CREATE TABLE t(a INTEGER); SELECT 1a",
+        generation: cancel.next_generation(),
+        timeout: None,
+        limits: Limits::default(),
+        resume: None,
+    };
+    let mut answer = FirstAnswer {
+        reply: Some(tx),
+        applied: false,
+    };
+    let ran = execute(&conn, &shared, false, &cancel, job, &mut answer, &events);
+    cancel.shut();
+    assert!(matches!(ran, Err(ExecuteError::Unsupported { .. })));
+    assert!(!answer.applied && answer.reply.is_some());
+    let tables: i64 = conn
+        .query_row("SELECT count(*) FROM duckdb_tables()", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tables, 0, "the first statement ran");
+}
