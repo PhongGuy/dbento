@@ -1,12 +1,12 @@
 //! Truncation policy, settling, reconnecting, and the panic path of the runner.
 use crate::support::{
-    MANY, fixture, here, next_event, pg_spec, prod_cmd, run_cmd, spec, until_event,
+    MANY, fixture, here, my_spec, next_event, pg_spec, prod_cmd, run_cmd, spec, until_event,
 };
 use dbento_app::runner::{
     Command, Event, RunnerTuning, SessionSlot, StatementEnd, guarded, spawn_tuned,
 };
 use dbento_app::txn::WRITE_UNCONFIRMED;
-use dbento_core::{ExecuteError, Unguarded, WriteQuestion};
+use dbento_core::{Engine, ExecuteError, Unguarded, WriteQuestion};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -144,15 +144,46 @@ async fn a_drain_past_the_cap_disconnects() {
     let ev = r.events();
     r.send(run_cmd(1, SLOW, Some(1)));
     let seen = run_done(&ev, 1).await;
-    assert!(
-        has(
-            &seen,
-            |e| matches!(e, Event::Disconnected { reason } if reason.contains("rolled back"))
-        ),
-        "{seen:?}"
-    );
+    stopped_at_the_cap(&seen, 1, &ExecuteError::StoppedAtDrainCap.to_string());
     r.send(run_cmd(2, "SELECT 1", Some(10)));
     assert!(matches!(next_event(&ev).await, Event::Connected { .. }));
+}
+
+/// Asserts that run `id` reported statement 0 stopped at the drain cap exactly once, in the
+/// words of `text`, and that the closed session gives the same reason.
+fn stopped_at_the_cap(seen: &[Event], id: u64, text: &str) {
+    assert_eq!(settle_failures(seen, id), [(Some(0), text)], "{seen:?}");
+    let reasons: Vec<&str> = seen
+        .iter()
+        .filter_map(|e| {
+            if let Event::Disconnected { reason } = e {
+                Some(reason.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(reasons, [text], "{seen:?}");
+}
+
+/// A MySQL write outside a transactional engine outlives the stop, so neither the report nor
+/// the reason may claim a rollback, whether the cut statement was the last one or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mysql_drain_past_the_cap_never_promises_a_rollback() {
+    let slow = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 300) \
+                SELECT REPEAT('x', 20000), SLEEP(0.1) FROM r";
+    let text = ExecuteError::StoppedAtDrainCap.message_for(Engine::Mysql);
+    assert!(text.contains("may have kept"), "{text}");
+    for (label, db) in dbento_testkit::my_matrix().await {
+        eprintln!("{label}");
+        for sql in [slow.to_owned(), format!("{slow}; SELECT 1")] {
+            let (_dir, spec) = my_spec(&db, "");
+            let r = spawn_tuned(&here(), spec, tuning());
+            let ev = r.events();
+            r.send(run_cmd(1, &sql, Some(1)));
+            stopped_at_the_cap(&run_done(&ev, 1).await, 1, &text);
+        }
+    }
 }
 
 /// The statement and message of every settle failure in `seen`, all of them run `id`'s own.
@@ -626,7 +657,6 @@ async fn a_run_that_moves_the_search_path_reports_the_schema() {
 #[test]
 fn the_database_label_names_what_moved() {
     use dbento_app::runner::database_label;
-    use dbento_core::Engine;
     assert_eq!(database_label(Engine::Mysql, "analytics"), "db: analytics");
     assert_eq!(
         database_label(Engine::Surrealdb, "app/prod"),

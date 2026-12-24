@@ -1252,7 +1252,7 @@ async fn finish(
     let reason = match tail {
         Tail::Lost => Some(LOST.to_owned()),
         Tail::Unconfirmed => None,
-        Tail::StoppedAtCap => Some(ExecuteError::StoppedAtDrainCap.to_string()),
+        Tail::StoppedAtCap => Some(ExecuteError::StoppedAtDrainCap.message_for(engine)),
         Tail::Cut if s.is_read_only() && !keep_state => Some(CUT_READ_ONLY.to_owned()),
         Tail::Clean | Tail::Cut => {
             if matches!(tail, Tail::Cut) {
@@ -1274,8 +1274,13 @@ async fn finish(
                     let _ = events.send(failed(&e)).await;
                     None
                 }
-                // A write stopped at the drain cap or a session that ended: its own words say why.
-                Err(e) if e.closes_session() => Some(e.to_string()),
+                // The statement was reported before its drain, so its stop is reported here.
+                Err(e @ ExecuteError::StoppedAtDrainCap) => {
+                    let _ = events.send(failed(&e)).await;
+                    Some(e.message_for(engine))
+                }
+                // A session that ended: its own words say why.
+                Err(e) if e.closes_session() => Some(e.message_for(engine)),
                 Err(e) => {
                     let _ = events.send(failed(&e)).await;
                     return;
