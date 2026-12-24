@@ -1,8 +1,11 @@
+use std::pin::pin;
+use std::time::Duration;
+
 use serde_json::json;
 
-use super::{Client, HttpError, Origin, StreamResult};
+use super::{Client, HttpError, Origin, StreamResult, read_all};
 use crate::Secret;
-use crate::libsql::fake::{conn, reply, serve};
+use crate::libsql::fake::{conn, gives_way, reply, serve};
 
 fn body_of(request: &str) -> serde_json::Value {
     serde_json::from_str(&request[request.find("\r\n\r\n").unwrap() + 4..]).unwrap()
@@ -212,4 +215,16 @@ fn a_refused_tls_ca_file_names_the_urls_host() {
     };
     assert_eq!(host, "db.example.com");
     assert_eq!(setting, crate::TlsSetting::Ca);
+}
+
+#[tokio::test]
+async fn an_answer_already_received_waits_for_the_tasks_next_turn() {
+    let fake = serve(vec![reply("200 OK", "", "whole")]).await;
+    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok")), None).unwrap();
+    let (_conn, response) = client.post("v3/pipeline", b"{}".to_vec()).await.unwrap();
+    // The connection has read the whole body by then.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut read = pin!(read_all(response.into_body()));
+    assert!(gives_way(read.as_mut()));
+    assert_eq!(read.await.unwrap(), b"whole");
 }
