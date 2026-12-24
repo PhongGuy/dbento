@@ -794,8 +794,9 @@ impl ExecuteError {
         }
     }
 
-    /// What to say of the write `sql` that `engine` reports as cancelled; None only where such a
-    /// write surely saved nothing.
+    /// What to say of the write `sql` that `engine` reports as cancelled; None only where its own
+    /// transaction surely saved nothing, which leaves out a sequence moved by `setval` or a remote
+    /// commit by `dblink_exec`. `sql` must be one statement's text, never a whole script.
     pub fn cancelled_write(engine: Engine, sql: &str) -> Option<String> {
         if crate::classify::cancel_saves_nothing(engine, sql) {
             return None;

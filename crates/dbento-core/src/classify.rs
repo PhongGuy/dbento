@@ -1100,8 +1100,10 @@ fn pg_tree_classification(parsed: &pg_query::ParseResult) -> PgClass {
     }
 }
 
-/// Whether the statement `sql`, reported as cancelled by `engine`, is sure to have saved nothing.
-/// Each engine lists the kinds known to be atomic, so a forgotten or future kind reads as unsure.
+/// Whether the own transaction of `sql`, reported as cancelled by `engine`, is sure to have saved
+/// nothing; a sequence moved by `setval` or a remote commit by `dblink_exec` is outside it. `sql`
+/// must be one statement's text, never a whole script. Each engine lists the kinds known to be
+/// atomic, so a forgotten or future kind reads as unsure.
 pub(crate) fn cancel_saves_nothing(engine: Engine, sql: &str) -> bool {
     match engine {
         Engine::Postgres => with_pg_tree(sql, pg_is_atomic).unwrap_or(false),
