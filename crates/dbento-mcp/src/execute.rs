@@ -210,7 +210,8 @@ fn ended(
     };
     let history = match &ran {
         Err(e) if e.code() == "cancelled" && !nothing_saved => HistoryOutcome::Failed {
-            message: if stop_saves_nothing(engine) {
+            // libSQL's own text for a stop already says to check before running it again.
+            message: if stop_saves_nothing(engine) || engine == Engine::Libsql {
                 e.message().to_owned()
             } else {
                 format!("{}{UNSURE}", e.message())
@@ -560,6 +561,9 @@ mod tests {
                     code: "cancelled",
                     history: if sure {
                         History::Cancelled
+                    } else if engine == Engine::Libsql {
+                        // Its own text already says the write may stand.
+                        History::Failed("may already have finished", false)
                     } else {
                         History::Failed("cancelled", true)
                     },
