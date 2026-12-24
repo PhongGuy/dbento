@@ -907,9 +907,9 @@ impl DbentoServer {
                        closes the request unless another call still waits on it. It \
                        answers `connection_changed` with a new request when the connection's target or session settings \
                        changed since the approval. Reads go through `query`; \
-                       transaction control and read-only connections are refused. A call \
-                       cancelled after its statement committed still answers `cancelled`, \
-                       though the write took effect: check before retrying it. S3 sends no \
+                       transaction control and read-only connections are refused. A \
+                       cancelled call gets no answer, and its write may have taken effect: check \
+                       the data before asking to run it again. S3 sends no \
                        writes, so every S3 command answers `not_a_write`.",
         annotations(
             read_only_hint = false,

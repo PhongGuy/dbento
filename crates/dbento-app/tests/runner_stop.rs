@@ -5,10 +5,12 @@ use crate::support::{
 };
 use std::time::Duration;
 
+use async_channel::Receiver;
 use dbento_app::runner::{
-    Command, Event, RunnerSpec, RunnerTuning, StatementEnd, StopReason, spawn_on, spawn_tuned,
+    Command, Event, Runner, RunnerSpec, RunnerTuning, StatementEnd, StopReason, spawn_on,
+    spawn_tuned,
 };
-use dbento_core::{Engine, ExplainMode, explain_request};
+use dbento_core::{Engine, ExplainMode, TxnState, explain_request};
 
 /// Runs `sql` with a one-row cap, so its first statement is cut and its slow leftover is
 /// drained by the next statement's prepare. On that drain's `Settling` it sends Stop and then
@@ -141,15 +143,12 @@ async fn a_sqlite_idle_stop_and_cancel_leave_the_next_run_whole() {
     .await;
 }
 
+/// A runner spec on a fresh DuckDB file that `setup` built, as connection `duck`.
 #[cfg(feature = "duckdb")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_duckdb_idle_stop_and_cancel_leave_the_next_run_whole() {
+fn duck_spec(setup: &str) -> (tempfile::TempDir, RunnerSpec) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("data")).unwrap();
-    dbento_testkit::duckdb_file(
-        &dir.path().join("data/app.duckdb"),
-        "CREATE TABLE t(x INT);",
-    );
+    dbento_testkit::duckdb_file(&dir.path().join("data/app.duckdb"), setup);
     std::fs::write(
         dir.path().join("dbento.toml"),
         "dbento = 1\n[connections.duck]\nengine = \"duckdb\"\npath = \"data/app.duckdb\"\n",
@@ -163,6 +162,13 @@ async fn a_duckdb_idle_stop_and_cancel_leave_the_next_run_whole() {
         ssh: dbento_app::ssh::SshContext::none(),
         untrusted_file: false,
     };
+    (dir, spec)
+}
+
+#[cfg(feature = "duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duckdb_idle_stop_and_cancel_leave_the_next_run_whole() {
+    let (_dir, spec) = duck_spec("CREATE TABLE t(x INT);");
     stop_and_cancel_when_idle_then_run(spec, "SELECT count(*) FROM range(50000000)").await;
 }
 
@@ -388,7 +394,7 @@ async fn cut_after_execute(
     sql: &str,
     cut: Command,
     cancel: bool,
-) -> (Vec<Event>, dbento_app::runner::Runner) {
+) -> (Vec<Event>, Runner) {
     let tuning = RunnerTuning {
         events_capacity: 1,
         ..RunnerTuning::default()
@@ -536,4 +542,451 @@ async fn a_stop_and_cancel_after_a_postgres_write_ran_never_reads_as_stopped() {
         "{seen:?}"
     );
     drop(r);
+}
+
+/// Rows enough for several batches, each written before the first is read back.
+const MANY_WRITTEN: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
+                            WHERE x < 5000) INSERT INTO t SELECT x FROM r RETURNING x";
+
+/// Connects with `tuning` on a one-event channel, runs `setup` as run 0, and leaves the channel
+/// empty. Returns the runner, its events and the session's cancel handle.
+async fn held_runner(
+    spec: RunnerSpec,
+    tuning: RunnerTuning,
+    setup: &str,
+) -> (Runner, Receiver<Event>, dbento_core::CancelHandle) {
+    let tuning = RunnerTuning {
+        events_capacity: 1,
+        ..tuning
+    };
+    let r = spawn_tuned(&here(), spec, tuning);
+    let ev = r.events();
+    r.send(run_cmd(0, setup, None));
+    let Event::Connected { cancel, .. } = next_event(&ev).await else {
+        panic!("the runner did not connect first");
+    };
+    until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 0 })).await;
+    (r, ev, cancel)
+}
+
+/// Waits until an event fills the one-event channel, so the runner is ahead of the test.
+async fn filled(ev: &Receiver<Event>) {
+    while ev.is_empty() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// The events up to run `run_id`'s end, failing after 10 s.
+async fn rest_of(ev: &Receiver<Event>, run_id: u64) -> Vec<Event> {
+    let ended = until_event(
+        ev,
+        |e| matches!(e, Event::RunDone { run_id: r } if *r == run_id),
+    );
+    tokio::time::timeout(Duration::from_secs(10), ended)
+        .await
+        .expect("the run never ended")
+        .0
+}
+
+/// Whether statement `stmt` reached `Executing` in `seen`.
+fn executed(seen: &[Event], stmt: usize) -> bool {
+    seen.iter()
+        .any(|e| matches!(e, Event::Executing { stmt: s, .. } if *s == stmt))
+}
+
+/// The settle failures in `seen`, as statement and message.
+fn settle_failures(seen: &[Event]) -> Vec<(Option<usize>, &str)> {
+    seen.iter()
+        .filter_map(|e| {
+            if let Event::SettleFailed { stmt, message, .. } = e {
+                Some((*stmt, message.as_str()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Asserts that a stopped write's end tells what the database kept: complete with its row, or
+/// cancelled without it.
+fn told_the_truth(seen: &[Event], saved: bool) {
+    let end = first_end(seen);
+    let told = if saved {
+        matches!(end, StatementEnd::Complete(_))
+    } else {
+        matches!(
+            end,
+            StatementEnd::Failed(dbento_core::ExecuteError::Cancelled)
+                | StatementEnd::Stopped {
+                    reason: StopReason::User,
+                    ..
+                }
+        )
+    };
+    assert!(told, "saved {saved}, shown {end:?}: {seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_stop_of_a_sqlite_returning_write_shows_it_done_and_ends_the_script() {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let (seen, _r) = cut_after_execute(
+        spec(&fx, "lite"),
+        "SELECT 1",
+        "INSERT INTO t VALUES (1) RETURNING x; INSERT INTO t VALUES (2)",
+        Command::Stop { run_id: 1 },
+        false,
+    )
+    .await;
+    assert!(
+        matches!(first_end(&seen), StatementEnd::Complete(o) if o.rows == 1),
+        "{seen:?}"
+    );
+    assert!(!executed(&seen, 1), "{seen:?}");
+    assert!(
+        !seen.iter().any(|e| matches!(
+            e,
+            Event::Settling { .. } | Event::SettleFailed { .. } | Event::Disconnected { .. }
+        )),
+        "nothing was cut, so nothing is drained: {seen:?}"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 1);
+}
+
+/// Stops a SQLite write of several batches once an event that `at` accepts arrived and the next
+/// one waits, and asserts it still ends complete with every row and without a pause.
+async fn stop_while_it_streams(tuning: RunnerTuning, at: impl Fn(&Event) -> bool) {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let (r, ev, _) = held_runner(spec(&fx, "lite"), tuning, "SELECT 1").await;
+    r.send(run_cmd(1, MANY_WRITTEN, None));
+    until_event(&ev, at).await;
+    filled(&ev).await;
+    r.send(Command::Stop { run_id: 1 });
+    let seen = rest_of(&ev, 1).await;
+    assert!(
+        matches!(first_end(&seen), StatementEnd::Complete(o) if o.rows == 5000),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|e| matches!(e, Event::Paused { .. })),
+        "a stream whose Stop is spent must not wait for one: {seen:?}"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 5000, "every row saved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_between_a_writes_batches_reads_it_to_its_end() {
+    let tuning = RunnerTuning {
+        first_rows: u64::MAX,
+        ..RunnerTuning::default()
+    };
+    stop_while_it_streams(tuning, |e| matches!(e, Event::Batch { .. })).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_write_past_its_first_rows_does_not_park() {
+    let tuning = RunnerTuning {
+        first_rows: 1,
+        idle_complete: Duration::from_secs(60),
+        ..RunnerTuning::default()
+    };
+    // Before the first batch: the pause is announced right behind the second one.
+    stop_while_it_streams(tuning, |e| matches!(e, Event::Executing { .. })).await;
+}
+
+/// The tab may stop a stream that reads on by itself without a cancel, so nothing would bound
+/// reading on to its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_still_cuts_a_write_that_reads_on_after_a_pause() {
+    // Once by itself when the pause ran out, once for a Pull.
+    stop_after_a_pause(Duration::from_millis(50), false).await;
+    stop_after_a_pause(Duration::from_secs(60), true).await;
+}
+
+async fn stop_after_a_pause(idle_complete: Duration, pull: bool) {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let tuning = RunnerTuning {
+        first_rows: 1,
+        idle_complete,
+        ..RunnerTuning::default()
+    };
+    let (r, ev, _) = held_runner(spec(&fx, "lite"), tuning, "SELECT 1").await;
+    r.send(run_cmd(1, MANY_WRITTEN, None));
+    until_event(&ev, |e| matches!(e, Event::Paused { .. })).await;
+    if pull {
+        r.send(Command::Pull { run_id: 1 });
+    }
+    filled(&ev).await;
+    r.send(Command::Stop { run_id: 1 });
+    let seen = rest_of(&ev, 1).await;
+    assert!(
+        matches!(
+            first_end(&seen),
+            StatementEnd::Stopped {
+                reason: StopReason::User,
+                ..
+            }
+        ),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_and_cancel_of_a_sqlite_returning_write_tells_what_was_saved() {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let (seen, _r) = cut_after_execute(
+        spec(&fx, "lite"),
+        "SELECT 1",
+        "INSERT INTO t VALUES (1) RETURNING x",
+        Command::Stop { run_id: 1 },
+        true,
+    )
+    .await;
+    told_the_truth(&seen, fx.count("SELECT count(*) FROM t") == 1);
+    assert_eq!(settle_failures(&seen), [], "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_and_cancel_of_a_postgres_returning_write_tells_what_was_saved() {
+    let (db, _dir, spec) = pg_spec("").await;
+    let (seen, _r) = cut_after_execute(
+        spec,
+        "CREATE TABLE t(x int)",
+        "INSERT INTO t VALUES (1) RETURNING x",
+        Command::Stop { run_id: 1 },
+        true,
+    )
+    .await;
+    let saved = db.scalar("SELECT count(*) FROM t").await;
+    told_the_truth(&seen, saved.as_deref() == Some("1"));
+    assert_eq!(settle_failures(&seen), [], "{seen:?}");
+}
+
+#[cfg(feature = "duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_and_cancel_of_a_duckdb_returning_write_tells_what_was_saved() {
+    for sql in [
+        "INSERT INTO t VALUES (1) RETURNING x",
+        "INSERT INTO t SELECT * FROM range(200000) RETURNING x",
+    ] {
+        let (_dir, spec) = duck_spec("CREATE TABLE t(x INT);");
+        let stop = Command::Stop { run_id: 1 };
+        let (seen, r) = cut_after_execute(spec, "SELECT 1", sql, stop, true).await;
+        let ev = r.events();
+        r.send(run_cmd(2, "SELECT 1 FROM t LIMIT 1", None));
+        let (_, rows) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 2 })).await;
+        told_the_truth(&seen, rows == 1);
+        assert_eq!(settle_failures(&seen), [], "{seen:?}");
+    }
+}
+
+/// The cancel lands between two batches, so on a write that DuckDB has already executed.
+#[cfg(feature = "duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_while_a_duckdb_write_returns_its_rows_tells_what_was_saved() {
+    let (_dir, spec) = duck_spec("CREATE TABLE t(x INT);");
+    let tuning = RunnerTuning {
+        first_rows: u64::MAX,
+        ..RunnerTuning::default()
+    };
+    let (r, ev, cancel) = held_runner(spec, tuning, "SELECT 1").await;
+    let sql = "INSERT INTO t SELECT * FROM range(200000) RETURNING x";
+    r.send(run_cmd(1, sql, None));
+    until_event(&ev, |e| matches!(e, Event::Batch { .. })).await;
+    filled(&ev).await;
+    r.send(Command::Stop { run_id: 1 });
+    cancel.cancel();
+    let seen = rest_of(&ev, 1).await;
+    r.send(run_cmd(2, "SELECT 1 FROM t LIMIT 1", None));
+    let (_, rows) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 2 })).await;
+    told_the_truth(&seen, rows == 1);
+    assert_eq!(settle_failures(&seen), [], "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_stop_of_a_set_keeps_the_read_only_session() {
+    for cancel in [false, true] {
+        let (_db, _dir, spec) = pg_spec("read_only = true").await;
+        let (seen, r) = cut_after_execute(
+            spec,
+            "SELECT 1",
+            "SET search_path TO public",
+            Command::Stop { run_id: 1 },
+            cancel,
+        )
+        .await;
+        assert!(complete(&seen, 1) || cancel, "{seen:?}");
+        let ev = r.events();
+        r.send(run_cmd(2, "SHOW search_path", None));
+        let next = rest_of(&ev, 2).await;
+        assert!(complete(&next, 2), "{next:?}");
+        assert!(
+            !seen.iter().chain(&next).any(|e| matches!(
+                e,
+                Event::Disconnected { .. } | Event::Connected { .. } | Event::SettingsLost { .. }
+            )),
+            "{seen:?} {next:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_after_a_read_only_sqlite_read_executed_still_stops_it() {
+    let fx = fixture("CREATE TABLE t(x);", "read_only = true");
+    let (seen, _r) = cut_after_execute(
+        spec(&fx, "lite"),
+        "SELECT 1",
+        "SELECT 1; SELECT 2",
+        Command::Stop { run_id: 1 },
+        false,
+    )
+    .await;
+    assert!(
+        matches!(
+            first_end(&seen),
+            StatementEnd::Stopped {
+                reason: StopReason::User,
+                ..
+            }
+        ),
+        "{seen:?}"
+    );
+    assert!(!executed(&seen, 1), "{seen:?}");
+}
+
+/// Runs `sql` with a one-row cap and holds the runner once the write's cut end is known but
+/// not yet delivered, for `wait`; then sends Stop and the cancel. Returns the run's events.
+async fn stop_behind_the_cap(
+    spec: RunnerSpec,
+    setup: &str,
+    sql: &str,
+    wait: Duration,
+) -> (Vec<Event>, Runner) {
+    let (r, ev, cancel) = held_runner(spec, RunnerTuning::default(), setup).await;
+    r.send(run_cmd(1, sql, Some(1)));
+    let (mut seen, _) = until_event(&ev, |e| matches!(e, Event::StatementStarted { .. })).await;
+    // The one row now fills the channel, so the runner waits there with the end in hand.
+    filled(&ev).await;
+    tokio::time::sleep(wait).await;
+    r.send(Command::Stop { run_id: 1 });
+    cancel.cancel();
+    seen.extend(rest_of(&ev, 1).await);
+    assert!(
+        matches!(first_end(&seen), StatementEnd::Truncated(o) if o.rows == 1),
+        "{seen:?}"
+    );
+    (seen, r)
+}
+
+/// Postgres runs a RETURNING write whole before its first row, so only the commit can still be
+/// running in the drain: a deferred trigger sleeps in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capped_write_cancelled_in_its_drain_is_recorded_as_cancelled() {
+    let (db, _dir, spec) = pg_spec("").await;
+    db.admin()
+        .await
+        .batch_execute(
+            "CREATE TABLE t(v text); \
+             CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_sleep(30); RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER lingers AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
+             FOR EACH ROW EXECUTE FUNCTION linger()",
+        )
+        .await
+        .unwrap();
+    let (seen, _r) = stop_behind_the_cap(
+        spec,
+        "SELECT 1",
+        "INSERT INTO t SELECT repeat('x', 10000) FROM generate_series(1, 5) RETURNING v; SELECT 1",
+        Duration::from_millis(100),
+    )
+    .await;
+    let cancelled = dbento_core::ExecuteError::Cancelled.to_string();
+    assert_eq!(
+        settle_failures(&seen),
+        [(Some(0), cancelled.as_str())],
+        "{seen:?}"
+    );
+    assert!(!executed(&seen, 1), "{seen:?}");
+    let saved = db.scalar("SELECT count(*) FROM t").await;
+    assert_eq!(saved.as_deref(), Some("0"));
+}
+
+// A cancel that comes after the capped write already ended must not make the settle call it
+// cancelled: it was saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_cancel_never_calls_a_saved_capped_postgres_write_cancelled() {
+    let (db, _dir, spec) = pg_spec("").await;
+    let (seen, _r) = stop_behind_the_cap(
+        spec,
+        "CREATE TABLE t(x int)",
+        "INSERT INTO t VALUES (1), (2), (3) RETURNING x",
+        Duration::from_millis(500),
+    )
+    .await;
+    let saved = db.scalar("SELECT count(*) FROM t").await;
+    assert_eq!(saved.as_deref(), Some("3"));
+    assert_eq!(settle_failures(&seen), [], "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_cancel_never_calls_a_saved_capped_sqlite_write_cancelled() {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let (seen, _r) = stop_behind_the_cap(
+        spec(&fx, "lite"),
+        "SELECT 1",
+        "INSERT INTO t VALUES (1), (2), (3) RETURNING x",
+        Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 3);
+    assert_eq!(settle_failures(&seen), [], "{seen:?}");
+}
+
+/// A late Stop of a RETURNING write inside a block shows it done and leaves the block open, so
+/// a rollback still undoes it.
+async fn a_late_stop_leaves_the_block_open(spec: RunnerSpec) {
+    let (seen, r) = cut_after_execute(
+        spec,
+        "CREATE TABLE b(x int); BEGIN",
+        "INSERT INTO b VALUES (1) RETURNING x",
+        Command::Stop { run_id: 1 },
+        false,
+    )
+    .await;
+    assert!(complete(&seen, 1), "{seen:?}");
+    assert!(
+        !seen.iter().any(|e| matches!(
+            e,
+            Event::Transaction {
+                state: TxnState::Idle | TxnState::Failed,
+                ..
+            } | Event::TransactionLost { .. }
+        )),
+        "{seen:?}"
+    );
+    let ev = r.events();
+    for (run_id, sql, rows) in [
+        (2, "SELECT x FROM b", 1),
+        (3, "ROLLBACK; SELECT x FROM b", 0),
+    ] {
+        r.send(run_cmd(run_id, sql, None));
+        let (next, n) = until_event(
+            &ev,
+            |e| matches!(e, Event::RunDone { run_id: r } if *r == run_id),
+        )
+        .await;
+        assert_eq!(n, rows, "{sql}: {next:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_stop_of_a_returning_write_in_a_sqlite_block_keeps_the_block() {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    a_late_stop_leaves_the_block_open(spec(&fx, "lite")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_stop_of_a_returning_write_in_a_postgres_block_keeps_the_block() {
+    let (_db, _dir, spec) = pg_spec("").await;
+    a_late_stop_leaves_the_block_open(spec).await;
 }
