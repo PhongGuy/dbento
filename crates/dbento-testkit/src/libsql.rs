@@ -1,6 +1,7 @@
 //! A sqld (libSQL server) container shared by every handle of this process, killed when the last
-//! one drops. Every handle shares one database, so tests name their tables uniquely. Each
-//! container gets a fresh Ed25519 key, and tokens are minted in memory; nothing touches disk.
+//! one drops, or a private one on request. The shared one holds one database, so tests name
+//! their tables uniquely. Each container gets a fresh Ed25519 key, and tokens are minted in
+//! memory; nothing touches disk.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -71,7 +72,7 @@ impl Drop for Sqld {
     }
 }
 
-/// A handle on this process's sqld container; one database shared by every handle.
+/// A handle on a sqld container: the one this process shares, or a private one.
 pub struct LibsqlServer {
     sqld: Arc<Sqld>,
 }
@@ -213,6 +214,13 @@ pub async fn libsql_server() -> LibsqlServer {
     let sqld = Arc::new(start().await);
     *shared = Arc::downgrade(&sqld);
     LibsqlServer { sqld }
+}
+
+/// A container of its own, for a test that could leave its server unable to answer.
+pub async fn private_libsql_server() -> LibsqlServer {
+    LibsqlServer {
+        sqld: Arc::new(start().await),
+    }
 }
 
 // A fresh Ed25519 key per container; sqld takes the raw public key, URL-safe and unpadded.

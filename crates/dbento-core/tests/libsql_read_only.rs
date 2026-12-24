@@ -1,8 +1,16 @@
 //! Read-only libsql sessions: the token's refusal, the keyword layer and the describe gate.
 #![cfg(feature = "libsql")]
 use crate::support::{failure, lq, one, text};
+use dbento_core::export::{
+    ExportCancel, ExportError, ExportFormat, ExportJob, ExportOptions, ExportRefusal,
+    export_statement,
+};
 use dbento_core::{ExecuteError, Limits, ReadOnlyEnforcement, SessionOptions, Writes};
 use serde_json::json;
+use std::time::Duration;
+
+/// Well past what one statement takes on the shared sqld.
+const HANG: Duration = Duration::from_secs(60);
 
 #[tokio::test]
 async fn a_read_only_token_makes_a_read_write_config_read_only_and_refuses_writes_unsent() {
@@ -109,4 +117,80 @@ async fn a_read_write_session_runs_what_describe_cannot_classify() {
         Err(other) => panic!("{other:?}"),
         Ok(ran) => panic!("{:?}", ran.outcome),
     }
+}
+
+#[tokio::test]
+async fn a_write_is_classified_in_a_read_only_session_and_changes_no_row_when_refused() {
+    let test = async {
+        let fx = lq("").await;
+        fx.exec("CREATE TABLE lq_ro_gate(x); INSERT INTO lq_ro_gate VALUES (1)")
+            .await;
+        // The connection's own setting on a writing token: nothing but the gate stops a write.
+        let mut s = fx.session("ro", json!({}), SessionOptions::default()).await;
+        for sql in [
+            "INSERT INTO lq_ro_gate VALUES (2)",
+            "INSERT INTO lq_ro_gate VALUES (2) RETURNING x",
+            "\u{feff}DELETE FROM lq_ro_gate",
+        ] {
+            let mut script = s.script(sql);
+            let p = script.next().await.unwrap().unwrap();
+            assert_eq!(p.classification().writes, Writes::Yes, "{sql:?}");
+            let end = p.execute(Limits::default()).await.map(|_| ());
+            assert!(
+                matches!(end, Err(ExecuteError::ReadOnlyViolation { .. })),
+                "{sql:?}: {end:?}"
+            );
+            drop(script);
+            assert_eq!(fx.text("SELECT count(*) FROM lq_ro_gate").await, "1");
+        }
+        s.close().await.unwrap();
+        assert_eq!(fx.text("SELECT sum(x) FROM lq_ro_gate").await, "1");
+    };
+    tokio::time::timeout(HANG, test).await.expect("in time");
+}
+
+#[tokio::test]
+async fn an_export_of_a_write_is_refused_and_changes_nothing() {
+    let test = async {
+        let fx = lq("").await;
+        fx.exec("CREATE TABLE lq_ro_export(x); INSERT INTO lq_ro_export VALUES (1)")
+            .await;
+        // A read-only token reaches the write's class; the setting alone is never enforced enough.
+        for (name, claims, want) in [
+            ("rw", json!({"a": "ro"}), ExportRefusal::Writes),
+            ("ro", json!({}), ExportRefusal::NotEnforced),
+        ] {
+            let mut s = fx.session(name, claims, SessionOptions::default()).await;
+            let out = fx.dir.path().join("write.csv");
+            let job = ExportJob::new(
+                "INSERT INTO lq_ro_export VALUES (2) RETURNING x",
+                ExportFormat::Csv,
+                &out,
+                ExportOptions::default(),
+            );
+            let r = export_statement(&mut s, job, &ExportCancel::new(), &|_| {}).await;
+            assert!(
+                matches!(&r, Err(ExportError::Refused(got)) if *got == want),
+                "{name}: {r:?}"
+            );
+            assert!(!out.exists(), "{name}: no file is left");
+        }
+        assert_eq!(fx.text("SELECT count(*) FROM lq_ro_export").await, "1");
+    };
+    tokio::time::timeout(HANG, test).await.expect("in time");
+}
+
+#[tokio::test]
+async fn an_unbound_placeholder_is_named_while_prepared() {
+    let test = async {
+        let fx = lq("").await;
+        let mut s = fx.session("ro", json!({}), SessionOptions::default()).await;
+        let e = failure(&mut s, "SELECT ?, :x, ?5").await;
+        let ExecuteError::UnboundParameters { names } = e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(names, ["?1", ":x", "?3", "?4", "?5"]);
+        one(&mut s, "EXPLAIN SELECT ?", Limits::default()).await;
+    };
+    tokio::time::timeout(HANG, test).await.expect("in time");
 }

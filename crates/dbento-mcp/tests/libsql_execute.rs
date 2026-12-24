@@ -1,0 +1,387 @@
+//! `execute` on libSQL against a test sqld: what files an approval request, what runs once
+//! approved and what refuses. Tests share one database, so each names its own tables.
+#![cfg(feature = "libsql")]
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::common::TestServer;
+use dbento_core::{Decision, GrantState, Unguarded, Writes};
+use dbento_mcp::McpOptions;
+use dbento_testkit::{LIBSQL_SECRET_VAR, LibsqlServer, libsql_server, private_libsql_server};
+use serde_json::{Value, json};
+
+/// Well past what one call takes on the shared sqld.
+const HANG: Duration = Duration::from_secs(60);
+
+fn lq(sql: &str) -> Value {
+    json!({"connection": "lq", "sql": sql})
+}
+
+async fn within<T>(what: &str, work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(HANG, work)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not finish in {HANG:?}"))
+}
+
+/// The error `tool` answers `sql` with.
+async fn refused(mcp: &TestServer, tool: &str, sql: &str) -> Value {
+    within(sql, mcp.err(tool, lq(sql))).await
+}
+
+/// The result `tool` answers `sql` with.
+async fn answered(mcp: &TestServer, tool: &str, sql: &str) -> Value {
+    within(sql, mcp.ok(tool, lq(sql))).await
+}
+
+/// Files `sql`, answers the request with `decision` and returns its id.
+async fn decided(mcp: &TestServer, sql: &str, decision: Decision) -> String {
+    within(sql, mcp.decided("lq", sql, decision)).await
+}
+
+/// How many rows `table` holds, read through `query`.
+async fn rows(mcp: &TestServer, table: &str) -> String {
+    let r = answered(mcp, "query", &format!("SELECT count(*) FROM {table}")).await;
+    r["rows"][0][0].as_str().expect("a count").to_owned()
+}
+
+/// Creates `table` holding the rows 1 and 2.
+async fn seed(server: &LibsqlServer, table: &str) {
+    server
+        .run(&[
+            &format!("CREATE TABLE {table}(a INTEGER)"),
+            &format!("INSERT INTO {table} VALUES (1), (2)"),
+        ])
+        .await;
+}
+
+/// A server whose connection `lq` reads its token from `token` at each connect.
+async fn with_token(
+    server: &LibsqlServer,
+    token: &Arc<Mutex<String>>,
+    configure: impl FnOnce(McpOptions) -> McpOptions,
+) -> TestServer {
+    let toml = format!("dbento = 1\n{}", server.connection_toml("lq", ""));
+    let token = Arc::clone(token);
+    TestServer::start_with(&toml, move |o| {
+        configure(
+            o.env_lookup(move |v| (v == LIBSQL_SECRET_VAR).then(|| token.lock().unwrap().clone())),
+        )
+    })
+    .await
+}
+
+fn grant_file(mcp: &TestServer, id: &str) -> std::path::PathBuf {
+    mcp.approvals_dir()
+        .join("grants")
+        .join(format!("{id}.json"))
+}
+
+#[tokio::test]
+async fn a_write_files_a_request_and_runs_nothing() {
+    let server = libsql_server().await;
+    server
+        .run(&["CREATE TABLE ex_file(id INTEGER PRIMARY KEY)"])
+        .await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    let e = refused(&mcp, "execute", "INSERT INTO ex_file VALUES (1)").await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    assert_eq!(mcp.approvals().pending().len(), 1);
+    assert_eq!(rows(&mcp, "ex_file").await, "0", "nothing ran");
+}
+
+#[tokio::test]
+async fn an_approved_write_runs_once_and_a_repeat_asks_again() {
+    let server = libsql_server().await;
+    seed(&server, "ex_once").await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    let sql = "INSERT INTO ex_once VALUES (3)";
+    let id = decided(&mcp, sql, Decision::Approve).await;
+    let out = answered(&mcp, "execute", sql).await;
+    assert_eq!(out["rows_affected"], 1, "{out}");
+    assert_eq!(rows(&mcp, "ex_once").await, "3");
+    assert_eq!(mcp.approvals().grant_state(&id), GrantState::Ran);
+    let e = refused(&mcp, "execute", sql).await;
+    assert_eq!(e["code"], "approval_required", "the grant was spent: {e}");
+    assert_eq!(rows(&mcp, "ex_once").await, "3");
+}
+
+#[tokio::test]
+async fn a_grant_for_one_text_does_not_cover_another() {
+    let server = libsql_server().await;
+    seed(&server, "ex_text").await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    decided(&mcp, "DELETE FROM ex_text WHERE a = 1", Decision::Approve).await;
+    let e = refused(&mcp, "execute", "DELETE FROM ex_text WHERE a = 2").await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    assert_eq!(rows(&mcp, "ex_text").await, "2");
+}
+
+#[tokio::test]
+async fn a_denial_answers_the_next_call_once_with_its_reason() {
+    let server = libsql_server().await;
+    seed(&server, "ex_deny").await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    let sql = "DELETE FROM ex_deny";
+    let e = refused(&mcp, "execute", sql).await;
+    let id = e["request_id"].as_str().expect("request_id").to_owned();
+    mcp.approvals()
+        .decide_with_reason(&id, Decision::Deny, Some("archive them instead"))
+        .unwrap();
+    let e = refused(&mcp, "execute", sql).await;
+    assert_eq!(e["code"], "denied", "{e}");
+    assert_eq!(e["request_id"], id.as_str(), "{e}");
+    assert_eq!(e["reason"], "archive them instead", "{e}");
+    let e = refused(&mcp, "execute", sql).await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    assert_eq!(rows(&mcp, "ex_deny").await, "2");
+}
+
+#[tokio::test]
+async fn no_answer_closes_the_request_and_answers_no_response() {
+    let server = libsql_server().await;
+    seed(&server, "ex_wait").await;
+    let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+    let mcp = with_token(&server, &token, |o| {
+        o.approval_wait(Duration::from_secs(1))
+            .approval_poll(Duration::from_millis(20))
+    })
+    .await;
+    let e = refused(&mcp, "execute", "DELETE FROM ex_wait").await;
+    assert_eq!(e["code"], "no_response", "{e}");
+    let id = e["request_id"].as_str().expect("request_id");
+    assert!(mcp.approvals().pending().is_empty(), "the request closed");
+    let denial = mcp
+        .approvals_dir()
+        .join("denied")
+        .join(format!("{id}.json"));
+    assert!(!denial.exists(), "closing is not a denial");
+    assert_eq!(rows(&mcp, "ex_wait").await, "2");
+}
+
+#[tokio::test]
+async fn a_grant_never_runs_on_a_connection_changed_after_approval() {
+    let server = libsql_server().await;
+    seed(&server, "ex_moved").await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    let sql = "DELETE FROM ex_moved WHERE a = 1";
+    let old = decided(&mcp, sql, Decision::Approve).await;
+    // A new address is already refused for its unpinned secret, so a session setting changes.
+    let toml = mcp.root().join("dbento.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    let edited = text.replace(
+        "engine = \"libsql\"",
+        "engine = \"libsql\"\nstatement_timeout = \"5s\"",
+    );
+    assert_ne!(edited, text);
+    std::fs::write(&toml, edited).unwrap();
+    let e = refused(&mcp, "execute", sql).await;
+    assert_eq!(e["code"], "connection_changed", "{e}");
+    let new = e["request_id"].as_str().expect("request_id");
+    assert_ne!(new, old);
+    let message = e["message"].as_str().unwrap();
+    assert!(message.contains(&old), "{message}");
+    let pending = mcp.approvals().pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id(), new);
+    assert!(grant_file(&mcp, &old).exists(), "the old grant is unspent");
+    assert_eq!(rows(&mcp, "ex_moved").await, "2");
+}
+
+#[tokio::test]
+async fn a_read_only_connection_refuses_and_files_nothing() {
+    let server = libsql_server().await;
+    seed(&server, "ex_ro_conn").await;
+    let mcp = TestServer::libsql(&server, json!({}), "read_only = true").await;
+    let e = refused(&mcp, "execute", "DELETE FROM ex_ro_conn").await;
+    assert_eq!(e["code"], "read_only_connection", "{e}");
+    assert!(mcp.approvals().pending().is_empty());
+    assert_eq!(rows(&mcp, "ex_ro_conn").await, "2");
+}
+
+#[tokio::test]
+async fn a_read_only_token_refuses_a_write_and_files_nothing() {
+    let server = libsql_server().await;
+    seed(&server, "ex_ro_tok").await;
+    let mcp = TestServer::libsql(&server, json!({"a": "ro"}), "").await;
+    for sql in ["DELETE FROM ex_ro_tok", "PRAGMA user_version = 3"] {
+        let e = refused(&mcp, "execute", sql).await;
+        assert_eq!(e["code"], "read_only_connection", "{sql}: {e}");
+        let message = e["message"].as_str().unwrap();
+        assert!(
+            message.contains("auth token")
+                && message.contains("is read-only; `execute` can never run"),
+            "{message}"
+        );
+        assert!(e.get("request_id").is_none(), "{sql}: {e}");
+    }
+    assert!(mcp.approvals().pending().is_empty());
+    // What no token could run keeps its own answer.
+    for (sql, code) in [
+        ("SELECT 1", "not_a_write"),
+        ("BEGIN", "transaction_control"),
+    ] {
+        let e = refused(&mcp, "execute", sql).await;
+        assert_eq!(e["code"], code, "{sql}: {e}");
+    }
+    assert_eq!(rows(&mcp, "ex_ro_tok").await, "2");
+}
+
+#[tokio::test]
+async fn a_read_only_token_leaves_an_existing_grant_unspent() {
+    let server = libsql_server().await;
+    seed(&server, "ex_ro_grant").await;
+    let writing = server.mint(&json!({}));
+    let token = Arc::new(Mutex::new(writing.clone()));
+    let mcp = with_token(&server, &token, |o| o).await;
+    let sql = "DELETE FROM ex_ro_grant WHERE a = 1";
+    let id = decided(&mcp, sql, Decision::Approve).await;
+    *token.lock().unwrap() = server.mint(&json!({"a": "ro"}));
+    let e = refused(&mcp, "execute", sql).await;
+    assert_eq!(e["code"], "read_only_connection", "{e}");
+    assert!(grant_file(&mcp, &id).exists(), "the grant is unspent");
+    assert!(mcp.approvals().pending().is_empty());
+    assert_eq!(rows(&mcp, "ex_ro_grant").await, "2");
+    // The grant still covers the call once the token can write again.
+    *token.lock().unwrap() = writing;
+    let out = answered(&mcp, "execute", sql).await;
+    assert_eq!(out["rows_affected"], 1, "{out}");
+    assert_eq!(rows(&mcp, "ex_ro_grant").await, "1");
+}
+
+#[tokio::test]
+async fn unguarded_writes_carry_their_kind_also_behind_a_byte_order_mark() {
+    let server = libsql_server().await;
+    seed(&server, "ex_bare").await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    for (sql, kind) in [
+        ("DELETE FROM ex_bare", Unguarded::DeleteWithoutWhere),
+        ("UPDATE ex_bare SET a = 9", Unguarded::UpdateWithoutWhere),
+        ("DROP TABLE ex_bare", Unguarded::Drop),
+    ] {
+        for sql in [sql.to_owned(), format!("\u{feff}{sql}")] {
+            let e = refused(&mcp, "execute", &sql).await;
+            assert_eq!(e["code"], "approval_required", "{sql:?}: {e}");
+            let pending = mcp.approvals().pending();
+            let request = pending
+                .iter()
+                .find(|p| Some(p.id()) == e["request_id"].as_str())
+                .unwrap_or_else(|| panic!("{sql:?} filed nothing"));
+            assert_eq!(request.sql(), sql);
+            assert_eq!(request.writes(), Writes::Yes, "{sql:?}");
+            assert_eq!(request.unguarded(), [kind], "{sql:?}");
+        }
+    }
+    assert_eq!(rows(&mcp, "ex_bare").await, "2");
+}
+
+#[tokio::test]
+async fn each_kind_of_statement_answers_as_on_sqlite_and_only_writes_file() {
+    let server = libsql_server().await;
+    seed(&server, "ex_kinds").await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    let lite = TestServer::sqlite(
+        "CREATE TABLE ex_kinds(a INTEGER); INSERT INTO ex_kinds VALUES (1), (2);",
+        "",
+    )
+    .await;
+    let two = "INSERT INTO ex_kinds VALUES (3); INSERT INTO ex_kinds VALUES (4)";
+    for (sql, code, says) in [
+        ("SELECT a FROM ex_kinds", "not_a_write", ""),
+        ("BEGIN", "transaction_control", ""),
+        ("BEGIN IMMEDIATE", "transaction_control", ""),
+        ("COMMIT", "transaction_control", ""),
+        ("SAVEPOINT s", "transaction_control", ""),
+        (two, "one_statement", ""),
+        ("", "one_statement", ""),
+        ("-- c", "one_statement", ""),
+        (
+            "INSERT INTO ex_nope VALUES (1)",
+            "database",
+            "no such table",
+        ),
+        ("DELETE FRM ex_kinds", "database", "syntax error"),
+        (
+            "INSERT INTO ex_kinds VALUES (?)",
+            "unbound_parameters",
+            "?1",
+        ),
+        ("PRAGMA user_version", "not_a_write", ""),
+        ("ATTACH ':memory:' AS x", "not_a_write", ""),
+        ("PRAGMA user_version = 3", "approval_required", ""),
+        ("INSERT INTO ex_kinds VALUES (3)", "approval_required", ""),
+    ] {
+        let on_lite = json!({"connection": "lite", "sql": sql});
+        for (engine, e) in [
+            ("libsql", refused(&mcp, "execute", sql).await),
+            ("sqlite", within(sql, lite.err("execute", on_lite)).await),
+        ] {
+            assert_eq!(e["code"], code, "{engine} {sql:?}: {e}");
+            let message = e["message"].as_str().unwrap();
+            assert!(message.contains(says), "{engine} {sql:?}: {message}");
+        }
+    }
+    let mut filed: Vec<(String, Writes)> = mcp
+        .approvals()
+        .pending()
+        .iter()
+        .map(|p| (p.sql().to_owned(), p.writes()))
+        .collect();
+    filed.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        filed,
+        [
+            ("INSERT INTO ex_kinds VALUES (3)".to_owned(), Writes::Yes),
+            ("PRAGMA user_version = 3".to_owned(), Writes::Unknown),
+        ]
+    );
+    assert_eq!(rows(&mcp, "ex_kinds").await, "2");
+}
+
+#[tokio::test]
+async fn query_and_explain_still_refuse_a_write() {
+    let server = libsql_server().await;
+    seed(&server, "ex_read").await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    for (tool, sql, code) in [
+        ("query", "DELETE FROM ex_read", "read_only"),
+        ("query", "BEGIN IMMEDIATE", "read_only"),
+        ("explain", "DELETE FROM ex_read", "read_only"),
+        ("explain", "BEGIN IMMEDIATE", "not_explainable"),
+    ] {
+        let e = refused(&mcp, tool, sql).await;
+        assert_eq!(e["code"], code, "{tool} {sql}: {e}");
+    }
+    assert!(mcp.approvals().pending().is_empty());
+    assert_eq!(rows(&mcp, "ex_read").await, "2");
+}
+
+#[tokio::test]
+async fn classifying_a_write_leaves_no_write_lock() {
+    let server = libsql_server().await;
+    seed(&server, "ex_lock").await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    let e = refused(&mcp, "execute", "DELETE FROM ex_lock").await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    // Shorter than sqld keeps an idle stream, so a leaked one still holds its lock here.
+    let direct = server.run(&["INSERT INTO ex_lock VALUES (3)"]);
+    tokio::time::timeout(Duration::from_secs(3), direct)
+        .await
+        .expect("a direct write goes through at once");
+    assert_eq!(rows(&mcp, "ex_lock").await, "3");
+}
+
+/// SQLite applies this pragma while compiling it, which leaves the server without memory for any
+/// later request, so the test has a server of its own.
+#[tokio::test]
+async fn an_explained_pragma_never_reaches_the_server() {
+    let server = private_libsql_server().await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    let sql = "EXPLAIN PRAGMA hard_heap_limit = 1000";
+    let e = refused(&mcp, "query", sql).await;
+    assert_eq!(e["code"], "read_only", "{e}");
+    let e = refused(&mcp, "execute", sql).await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    let r = answered(&mcp, "query", "SELECT 1").await;
+    assert_eq!(r["rows"], json!([["1"]]), "{r}");
+}

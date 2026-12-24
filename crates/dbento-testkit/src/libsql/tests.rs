@@ -1,4 +1,4 @@
-use super::libsql_server;
+use super::{libsql_server, private_libsql_server};
 
 #[tokio::test]
 async fn handles_share_one_loopback_container_until_the_last_one_drops() {
@@ -25,6 +25,14 @@ async fn handles_share_one_loopback_container_until_the_last_one_drops() {
         first,
         "the last drop removed the old container"
     );
+}
+
+// Takes no shared handle, which would keep alive the container the test above expects to go.
+#[tokio::test]
+async fn private_servers_are_never_shared() {
+    let (a, b) = tokio::join!(private_libsql_server(), private_libsql_server());
+    assert_ne!(a.container_id(), b.container_id());
+    assert_ne!(a.url(), b.url());
 }
 
 /// The panic message a spawned future ended with.

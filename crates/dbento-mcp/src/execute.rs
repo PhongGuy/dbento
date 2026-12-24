@@ -5,8 +5,8 @@ use std::time::{Instant, SystemTime};
 
 use dbento_core::{
     ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, Classification, Engine, ExecuteError,
-    HistoryEntry, HistoryOutcome, HistorySource, Limits, Outcome, RunOutcome, RunTicket, Session,
-    Writes, statement_count,
+    HistoryEntry, HistoryOutcome, HistorySource, Limits, Outcome, ReadOnlyEnforcement, RunOutcome,
+    RunTicket, Session, Writes, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -58,7 +58,10 @@ pub(crate) async fn run(
     if statement_count(found.conn.engine(), &args.sql) != 1 {
         return Err(one_statement("execute"));
     }
-    let classification = classify(server, &found, &args, context).await?;
+    let Classified {
+        classification,
+        read_only_token,
+    } = classify(server, &found, &args, context).await?;
     // SQLite calls `BEGIN` read-only, so transaction control is refused first.
     if classification.transaction_control {
         return Err(ToolError::new(
@@ -71,6 +74,17 @@ pub(crate) async fn run(
         return Err(ToolError::new(
             "not_a_write",
             "the statement only reads; run it with the `query` tool".to_owned(),
+        ));
+    }
+    // Refused before the store is touched: an approved run could never succeed, and an
+    // existing grant stays for a token that can write.
+    if read_only_token {
+        return Err(ToolError::new(
+            "read_only_connection",
+            format!(
+                "the auth token of connection {:?} is read-only; `execute` can never run with it",
+                args.connection
+            ),
         ));
     }
     let Some(dir) = server.approvals().map(PathBuf::from) else {
@@ -341,15 +355,27 @@ async fn run_once(
         .ok_or_else(|| ToolError::new("internal", "the result ended without an outcome".to_owned()))
 }
 
-/// Prepares the statement in a forced read-only session for its classification only.
+/// What `classify` learned without running anything.
+struct Classified {
+    classification: Classification,
+    /// The connection's own token refuses every write, whatever the user approves.
+    read_only_token: bool,
+}
+
+/// Prepares the statement in a forced read-only session, for its classification and whether the
+/// connection's token is itself read-only.
 async fn classify(
     server: &DbentoServer,
     found: &Found,
     args: &ExecuteArgs,
     context: &RequestContext<RoleServer>,
-) -> Result<Classification, ToolError> {
+) -> Result<Classified, ToolError> {
     let mut opened = server.open(found).await?;
     let engine = opened.session.engine();
+    // The session is always asked to be read-only, and only libSQL's level tells what the token
+    // itself allows.
+    let read_only_token = engine == Engine::Libsql
+        && opened.session.read_only_enforcement() == Some(ReadOnlyEnforcement::Database);
     let cancel = opened.session.cancel_handle();
     let work = async {
         let mut script = opened.session.script(&args.sql);
@@ -366,7 +392,10 @@ async fn classify(
     let classified = until_cancelled(context, &cancel, engine, work).await;
     // A skipped statement leaves nothing for close to report.
     let _ = opened.session.close().await;
-    classified
+    classified.map(|classification| Classified {
+        classification,
+        read_only_token,
+    })
 }
 
 /// The `approvals_unavailable` answer. Its message is fixed, so no local path reaches the
