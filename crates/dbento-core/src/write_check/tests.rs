@@ -357,3 +357,15 @@ fn sql_server_still_asks_for_blocks_variables_and_unread_batches() {
         assert!(mssql(sql).is_some(), "{sql}");
     }
 }
+
+#[test]
+fn a_comment_that_never_ends_after_explain_still_asks() {
+    for sql in ["EXPLAIN /*", "EXPLAIN ANALYZE --", "EXPLAIN ANALYZE -- a"] {
+        let question = write_question(Engine::Postgres, sql, &literal(Writes::Unknown));
+        assert_eq!(
+            question,
+            Some(WriteQuestion::new("EXPLAIN", true)),
+            "{sql:?}"
+        );
+    }
+}
