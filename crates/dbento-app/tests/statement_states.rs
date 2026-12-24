@@ -9,7 +9,8 @@ use dbento_app::runner::{Event, StatementEnd, StopReason};
 use dbento_app::status_bar::{StatusMark, statement_mark, status_mark};
 use dbento_app::tab_model::{Aftermath, CUT_WRITE, CountState, PlanResult, StatementResult};
 use dbento_core::{ColumnInfo, Engine, ExecuteError, ExplainMode, Outcome, Writes};
-use gpui_kit::TestAppContext;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Bounds, Pixels, TestAppContext, px, size};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -445,5 +446,54 @@ fn a_late_failure_without_rows_does_not_say_no_rows(cx: &mut TestAppContext) {
         let o = cut(cx, Writes::No, true, end);
         fails_late(cx, &o, "boom");
         assert_eq!(label_of(cx, o.win, "result-empty").as_deref(), Some(want));
+    }
+}
+
+fn bounds(cx: &mut TestAppContext, o: &Opened, id: &'static str) -> Bounds<Pixels> {
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        w.find(id).bounds()
+    })
+    .unwrap()
+}
+
+/// Narrows the window until the results pane is about 270 px wide.
+fn narrow(cx: &mut TestAppContext, o: &Opened) {
+    let mut width = 900.;
+    for _ in 0..4 {
+        cx.simulate_window_resize(o.win, size(px(width), px(800.)));
+        cx.run_until_parked();
+        width -= f32::from(bounds(cx, o, "result-grid").size.width) - 270.;
+    }
+    let pane = f32::from(bounds(cx, o, "result-grid").size.width);
+    assert!((250. ..290.).contains(&pane), "the pane is {pane} wide");
+}
+
+#[gpui_kit::test]
+fn a_result_message_wraps_inside_a_narrow_pane(cx: &mut TestAppContext) {
+    let done = || StatementEnd::Complete(Outcome::complete(0));
+    // The body without columns, with a stop or a change, and the text over an empty grid.
+    for (end, columns, late, id) in [
+        (stop(StopReason::User), false, false, "result-message-text"),
+        (done(), false, true, "result-message-text"),
+        (done(), true, true, "result-empty"),
+    ] {
+        let label = format!("{id} {end:?}");
+        let o = cut(cx, Writes::Yes, columns, end);
+        if late {
+            fails_late(cx, &o, CUT_WRITE);
+        }
+        narrow(cx, &o);
+        let (pane, text) = (bounds(cx, &o, "result-grid"), bounds(cx, &o, id));
+        assert!(
+            text.left() >= pane.left() + px(8.) && text.right() <= pane.right() - px(8.),
+            "{label}: the text {text:?} leaves the pane {pane:?}"
+        );
+        assert!(
+            text.size.height > px(30.),
+            "{label}: it takes more than one line"
+        );
+        let off = f32::from(text.center().x - pane.center().x).abs();
+        assert!(off <= 1., "{label}: {off} px off the middle");
     }
 }

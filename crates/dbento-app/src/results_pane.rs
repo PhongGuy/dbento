@@ -26,10 +26,10 @@ use gpui_kit::component::table::{
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Pixels, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    TestSupportExt, WeakEntity, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable as _,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Pixels,
+    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Task, TestSupportExt, WeakEntity, Window, div, px,
 };
 use gpui_kit::{DismissEvent, FocusHandle, MouseButton, MouseDownEvent, Point, anchored, deferred};
 
@@ -2887,17 +2887,17 @@ impl ResultsPane {
             .flex_col()
             .items_center()
             .gap_2()
+            .px_3()
             .when(header_shown, |d| d.pt_4())
             .when(!header_shown, |d| d.justify_center())
             .text_sm()
             .text_color(theme::dim(cx))
             .child(
-                div()
+                message_text(text.clone())
                     .id("result-empty")
                     .role(Role::Status)
-                    .aria_label(text.clone())
-                    .test_support()
-                    .child(text),
+                    .aria_label(text)
+                    .test_support(),
             )
             .children(clear)
             .into_any_element()
@@ -4536,6 +4536,11 @@ fn value_label(id: &'static str, text: String) -> impl IntoElement + Styled + us
         .child(text)
 }
 
+/// `text` centred, wrapping where the pane is narrower than it.
+fn message_text(text: String) -> Div {
+    div().min_w_0().max_w_full().text_center().child(text)
+}
+
 /// A centred status line filling the body, labelled by its text.
 fn status_body(id: &'static str, text: String) -> impl IntoElement {
     div()
@@ -4547,8 +4552,9 @@ fn status_body(id: &'static str, text: String) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_center()
+        .px_3()
         .text_sm()
-        .child(text)
+        .child(message_text(text).id("result-message-text").test_support())
 }
 
 /// What the plan view was built from; any change rebuilds it.
