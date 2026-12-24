@@ -2,8 +2,12 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
+use crate::dropped_first_step::{abandon, division_by_zero};
 use crate::support::{PgFixture, collect, pg_fixture, run, text};
-use dbento_core::{ExecuteError, Limits, SessionOptions};
+use dbento_core::{
+    Engine, ExecuteError, ExplainMode, Limits, OnTruncate, Session, SessionOptions, TxnError,
+    TxnState, explain_request,
+};
 
 /// About 30 s of 10 kB rows; each row is flushed as it is produced.
 const SLOW: &str = "SELECT repeat('x', 10000), pg_sleep(0.1) FROM generate_series(1, 300)";
@@ -935,6 +939,303 @@ async fn a_read_write_session_dropped_with_rows_unread_stops_at_the_cap() {
         }
         assert!(gone, "the server still runs the dropped session's query");
         about_ten_seconds(dropped.elapsed());
+    })
+    .await;
+}
+
+/// Who asks first after a cut under Close.
+#[derive(Debug, Clone, Copy)]
+enum Asks {
+    /// `Script::next` once the script has no statement left.
+    End,
+    /// `Script::next` with a statement still to prepare.
+    Next,
+    Settle,
+    Close,
+}
+
+/// Far more rows than the socket buffers hold, so the server is still sending when it is cut.
+const BIG_WRITE: &str =
+    "INSERT INTO t SELECT g, repeat('x', 1000) FROM generate_series(1, 20000) g RETURNING *";
+const BIG_READ: &str = "SELECT g, repeat('x', 1000) FROM generate_series(1, 20000) g";
+
+/// Limits that end the session once a second row arrives.
+fn one_row_then_close() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_rows = Some(1);
+    limits.on_truncate = OnTruncate::Close;
+    limits
+}
+
+/// Runs `sql` cut after one row under Close, then asks its script for more if `asks` says so.
+async fn asked(s: &mut Session, asks: Asks, sql: &str) -> Option<ExecuteError> {
+    let more = if matches!(asks, Asks::Next) {
+        "; SELECT 1"
+    } else {
+        ""
+    };
+    let mut script = s.script(&format!("{sql}{more}"));
+    let cut = collect(script.next().await.unwrap().unwrap(), one_row_then_close())
+        .await
+        .unwrap();
+    let got = (cut.outcome.rows, cut.outcome.truncated);
+    assert_eq!(got, (1, true), "{sql} was not cut after one row");
+    match asks {
+        Asks::End | Asks::Next => {
+            let first = script.next().await.and_then(Result::err);
+            // A caller that goes on past errors must still come to an end.
+            let again = script.next().await.map(|r| r.err());
+            assert!(again.is_none(), "{asks:?}: {first:?}, then {again:?}");
+            first
+        }
+        Asks::Settle | Asks::Close => None,
+    }
+}
+
+/// A session on a database with an empty table `t`.
+async fn beside_a_table(opts: SessionOptions) -> (PgFixture, Session) {
+    let fx = pg_fixture("").await;
+    let admin = fx.db.admin().await;
+    admin
+        .batch_execute("CREATE TABLE t(k int, v text)")
+        .await
+        .unwrap();
+    let s = fx.session(opts).await;
+    (fx, s)
+}
+
+/// Runs `sql` cut after one row under Close and returns what `asks` hears first. No later call
+/// may warn of the write again.
+async fn first_answer_after_a_close_cut(sql: &str, asks: Asks) -> Option<ExecuteError> {
+    let (_fx, mut s) = beside_a_table(SessionOptions::default()).await;
+    let mut first = asked(&mut s, asks, sql).await;
+    match asks {
+        Asks::End | Asks::Next => {}
+        Asks::Settle => first = s.settle().await.err(),
+        Asks::Close => return s.close().await.err(),
+    }
+    let again = s.settle().await;
+    assert!(
+        first.is_none() || matches!(again, Err(ExecuteError::SessionClosed)),
+        "{asks:?}: {first:?}, then {again:?}"
+    );
+    let c = s.close().await;
+    assert!(c.is_ok(), "{asks:?}: {c:?}");
+    first
+}
+
+/// Whether `r` warns that the last write may not have been saved.
+fn unconfirmed(r: &Result<(), ExecuteError>) -> bool {
+    matches!(r, Err(ExecuteError::WriteUnconfirmed))
+}
+
+fn session_closed(r: &Result<(), ExecuteError>) -> bool {
+    matches!(r, Err(ExecuteError::SessionClosed))
+}
+
+/// A session whose write was cut under Close, with nobody told yet.
+async fn after_a_cut_write() -> (PgFixture, Session) {
+    let (fx, mut s) = beside_a_table(SessionOptions::default()).await;
+    asked(&mut s, Asks::Settle, BIG_WRITE).await;
+    (fx, s)
+}
+
+async fn a_cut_write_is_unconfirmed(asks: Asks) {
+    bounded(async {
+        let first = first_answer_after_a_close_cut(BIG_WRITE, asks).await;
+        assert!(
+            matches!(first, Some(ExecuteError::WriteUnconfirmed)),
+            "{asks:?}: {first:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_write_cut_under_close_is_unconfirmed_at_the_scripts_end() {
+    a_cut_write_is_unconfirmed(Asks::End).await;
+}
+
+#[tokio::test]
+async fn a_write_cut_under_close_is_unconfirmed_at_the_next_statement() {
+    a_cut_write_is_unconfirmed(Asks::Next).await;
+}
+
+#[tokio::test]
+async fn a_write_cut_under_close_is_unconfirmed_at_a_settle() {
+    a_cut_write_is_unconfirmed(Asks::Settle).await;
+}
+
+// The connection ends on another thread here, so the settle can meet it before or after its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_cut_under_close_is_unconfirmed_at_a_settle_on_many_threads() {
+    a_cut_write_is_unconfirmed(Asks::Settle).await;
+}
+
+#[tokio::test]
+async fn a_write_cut_under_close_is_unconfirmed_when_the_session_closes() {
+    a_cut_write_is_unconfirmed(Asks::Close).await;
+}
+
+#[tokio::test]
+async fn a_read_cut_under_close_gives_no_warning() {
+    bounded(async {
+        for asks in [Asks::End, Asks::Next, Asks::Settle, Asks::Close] {
+            let first = first_answer_after_a_close_cut(BIG_READ, asks).await;
+            assert!(
+                !matches!(first, Some(ExecuteError::WriteUnconfirmed)),
+                "{asks:?}: {first:?}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_write_whose_answered_stream_is_dropped_under_close_is_unconfirmed() {
+    bounded(async {
+        for asks in [Asks::End, Asks::Settle, Asks::Close] {
+            let (_fx, mut s) = beside_a_table(SessionOptions::default()).await;
+            let mut limits = one_row_then_close();
+            limits.max_rows = None;
+            let mut script = s.script(BIG_WRITE);
+            let stream = script.next().await.unwrap().unwrap().execute(limits).await;
+            drop(stream.unwrap());
+            let at_end = if matches!(asks, Asks::End) {
+                script.next().await.and_then(Result::err)
+            } else {
+                None
+            };
+            drop(script);
+            let first = match asks {
+                Asks::End | Asks::Next => at_end.map_or(Ok(()), Err),
+                Asks::Settle => s.settle().await,
+                Asks::Close => s.close().await,
+            };
+            assert!(unconfirmed(&first), "{asks:?}: {first:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_catalog_call_after_a_cut_write_leaves_the_warning_for_close() {
+    bounded(async {
+        let explain = explain_request(Engine::Postgres, "SELECT 1", ExplainMode::Plan).unwrap();
+        for call in ["schemas", "schema_objects", "explain"] {
+            let (_fx, mut s) = after_a_cut_write().await;
+            let refused = match call {
+                "schemas" => s.schemas().await.is_err(),
+                "schema_objects" => s.schema_objects("public").await.is_err(),
+                _ => s.explain(&explain).await.is_err(),
+            };
+            assert!(refused, "{call} answered on a closed session");
+            let c = s.close().await;
+            assert!(unconfirmed(&c), "{call}: {c:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_transaction_command_after_a_cut_write_warns_once() {
+    bounded(async {
+        for command in ["begin", "commit", "rollback"] {
+            let (_fx, mut s) = after_a_cut_write().await;
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "{command}");
+            let mut answers = Vec::new();
+            for _ in 0..2 {
+                answers.push(match command {
+                    "begin" => s.begin().await,
+                    "commit" => s.commit().await,
+                    _ => s.rollback().await,
+                });
+            }
+            assert!(
+                matches!(
+                    answers[..],
+                    [
+                        Err(TxnError::Session(ExecuteError::WriteUnconfirmed)),
+                        Err(TxnError::Session(ExecuteError::SessionClosed))
+                    ]
+                ),
+                "{command}: {answers:?}"
+            );
+            s.close().await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// `after_a_cut_write` on a session that still keeps an earlier dropped write's error.
+async fn after_a_failed_and_a_cut_write() -> (PgFixture, Session) {
+    let (fx, mut s) = beside_a_table(SessionOptions::default()).await;
+    // Void's text is empty, so this divides by zero once it has slept.
+    let fails = "INSERT INTO t(k) SELECT 1 / length(pg_sleep(1)::text)";
+    abandon(&mut s, fails).await;
+    asked(&mut s, Asks::Settle, BIG_WRITE).await;
+    (fx, s)
+}
+
+#[tokio::test]
+async fn a_close_after_a_cut_write_reports_an_earlier_writes_error_first() {
+    bounded(async {
+        let (_fx, s) = after_a_failed_and_a_cut_write().await;
+        let c = s.close().await;
+        assert!(division_by_zero(&c), "{c:?}");
+
+        // Settling first tells both.
+        let (_fx, mut s) = after_a_failed_and_a_cut_write().await;
+        let first = s.settle().await;
+        assert!(unconfirmed(&first), "{first:?}");
+        let again = s.settle().await;
+        assert!(session_closed(&again), "{again:?}");
+        let c = s.close().await;
+        assert!(division_by_zero(&c), "{c:?}");
+    })
+    .await;
+}
+
+// The open transaction undoes the write, so its fate is known; only the session's end is news.
+#[tokio::test]
+async fn a_write_cut_under_close_in_a_transaction_says_only_that_the_session_closed() {
+    bounded(async {
+        let (fx, mut s) = beside_a_table(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        asked(&mut s, Asks::Close, BIG_WRITE).await;
+        let c = s.close().await;
+        assert!(session_closed(&c), "{c:?}");
+        let rows = fx.db.scalar("SELECT count(*)::text FROM t").await;
+        assert_eq!(rows.as_deref(), Some("0"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_cut_under_close_ends_its_script_and_closes_quietly() {
+    bounded(async {
+        const UNPROVEN: &str =
+            "SELECT random(), repeat('x', 1000) FROM generate_series(1, 20000) g";
+        let mut read_only = SessionOptions::default();
+        read_only.force_read_only = true;
+        let writable = SessionOptions::default;
+        for (label, opts, sql, begin) in [
+            ("proven", writable(), BIG_READ, false),
+            ("unproven", writable(), UNPROVEN, false),
+            ("in a transaction", writable(), BIG_READ, true),
+            ("read-only", read_only, BIG_READ, false),
+        ] {
+            for asks in [Asks::End, Asks::Close] {
+                let (_fx, mut s) = beside_a_table(opts.clone()).await;
+                if begin {
+                    s.begin().await.unwrap();
+                }
+                let end = asked(&mut s, asks, sql).await;
+                assert!(end.is_none(), "{label}, {asks:?}: {end:?}");
+                let c = s.close().await;
+                assert!(c.is_ok(), "{label}, {asks:?}: {c:?}");
+            }
+        }
     })
     .await;
 }

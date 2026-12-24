@@ -1,4 +1,5 @@
 //! The vendored tokio-postgres's `Client::transaction_status`: the last ReadyForQuery's byte.
+use crate::dropped_first_step::bounded;
 use dbento_testkit::pg_db;
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -53,4 +54,29 @@ async fn a_dropped_stream_still_moves_the_status() {
     // The connection pages through the abandoned rest; the next request finds the block open.
     c.batch_execute("SELECT 1").await.unwrap();
     assert_eq!(c.transaction_status(), b'T');
+}
+
+// Closing a savepoint that was never set has to be told from a close that failed for real.
+#[tokio::test]
+async fn a_failed_block_answers_a_missing_savepoint_with_its_own_code() {
+    bounded(async {
+        let db = pg_db().await;
+        let c = db.admin().await;
+        c.batch_execute("BEGIN").await.unwrap();
+        assert!(c.batch_execute("SELECT 1/0").await.is_err());
+        let open = c.batch_execute("SAVEPOINT missing").await.unwrap_err();
+        assert_eq!(open.code().map(|c| c.code()), Some("25P02"));
+        let close = "ROLLBACK TO SAVEPOINT missing; RELEASE SAVEPOINT missing";
+        let e = c.batch_execute(close).await.unwrap_err();
+        assert_eq!(e.code().map(|c| c.code()), Some("3B001"));
+        c.batch_execute("").await.unwrap();
+        assert_eq!(
+            c.transaction_status(),
+            b'E',
+            "the block is still the user's"
+        );
+        c.batch_execute("ROLLBACK").await.unwrap();
+        assert_eq!(c.transaction_status(), b'I');
+    })
+    .await;
 }
