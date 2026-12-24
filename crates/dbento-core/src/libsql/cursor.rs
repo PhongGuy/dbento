@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use serde::Deserialize;
+use tokio::task::coop::consume_budget;
 
 use crate::Secret;
 use crate::libsql::client::{Conn, Origin, park, quote};
@@ -226,7 +227,11 @@ impl Cursor {
 
     async fn read(&mut self) -> Result<Option<Entry>, Cut> {
         loop {
-            while let Some(line) = self.queue.pop_front() {
+            // What is already received never waits, and a timer beside this call is looked at only
+            // when it does, so every line and frame counts against the task's turn. It gives way
+            // before a line is taken, so a dropped call loses none.
+            consume_budget().await;
+            if let Some(line) = self.queue.pop_front() {
                 if !self.header {
                     self.read_header(&line)?;
                     continue;
@@ -278,6 +283,8 @@ impl Cursor {
         self.queue.clear();
         let Some(conn) = self.conn.take() else { return };
         loop {
+            // As in `read`: a body that goes on must not hide the bound on it.
+            consume_budget().await;
             match self.body.frame().await {
                 Some(Ok(_)) => {}
                 Some(Err(_)) => return,

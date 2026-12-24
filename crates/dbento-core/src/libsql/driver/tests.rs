@@ -2018,53 +2018,13 @@ async fn a_cancel_in_the_grace_of_a_timeout_returns_the_timeout() {
     );
 }
 
-/// A front for `upstream` that follows the first answer holding a row with rows without end, as
-/// fast as the client takes them.
-async fn flooding_front(upstream: &str) -> String {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let upstream = upstream.trim_start_matches("http://").to_owned();
-    let line = format!("{ROW}\n");
-    let flood = format!("{:x}\r\n{line}\r\n", line.len()).repeat(1000);
-    tokio::spawn(async move {
-        while let Ok((client, _)) = listener.accept().await {
-            let (upstream, flood) = (upstream.clone(), flood.clone());
-            tokio::spawn(async move {
-                let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
-                let (mut client_read, mut client_write) = client.into_split();
-                let (mut server_read, mut server_write) = server.into_split();
-                let up = tokio::io::copy(&mut client_read, &mut server_write);
-                let down = async {
-                    let mut buffer = vec![0u8; 64 * 1024];
-                    while let Ok(read @ 1..) = server_read.read(&mut buffer).await {
-                        let chunk = &buffer[..read];
-                        if client_write.write_all(chunk).await.is_err() {
-                            return;
-                        }
-                        if String::from_utf8_lossy(chunk).contains(ROW) {
-                            while client_write.write_all(flood.as_bytes()).await.is_ok() {}
-                            return;
-                        }
-                    }
-                };
-                tokio::select! {
-                    _ = up => {}
-                    () = down => {}
-                }
-            });
-        }
-    });
-    url
-}
-
 /// Cancels a write whose rows never end, before or after its head: the answer, the rows and how
 /// long it took from the stop.
 async fn flooded(before_head: bool) -> (Result<Outcome, ExecuteError>, usize, Duration) {
     let endless = chunked(&[head("c1").as_str(), BEGIN, ROW], false);
     let (open, server) = gated_hrana(vec![endless], Vec::new()).await;
     let front = Routed {
-        url: flooding_front(&server.url).await,
+        url: flooding_for(&server.url, ROW, ROW, 1, Vec::new()).await,
         seen: Arc::clone(&server.seen),
     };
     open.send_replace(!before_head);
@@ -5672,4 +5632,310 @@ async fn an_extended_stream_read_again_after_its_byte_bound_drain_was_dropped_en
     }
     assert_told_and_sent_once(&server, &mut s, false, "extended").await;
     goes_on(&mut s).await;
+}
+
+// Limits against a body that always has more to read. Every flood ends by itself, so a call that
+// outruns its limit still returns.
+
+use crate::value::CellRef;
+
+/// How long a flood goes on, well past every limit under test.
+const FLOOD: Duration = Duration::from_secs(5);
+/// The latest a 300 ms limit may answer, with room for a loaded machine and still far from the
+/// flood's end.
+const LIMIT_AND_ROOM: Duration = Duration::from_millis(2500);
+/// How many lines one chunk of a flood carries: a frame each, or a thousand in one frame.
+const CHUNKINGS: [usize; 2] = [1, 1000];
+
+/// A front for `upstream` that follows the first answer holding `after` with `line` for `FLOOD`,
+/// as fast as the client takes it, then with `last`.
+async fn flooding_for(
+    upstream: &str,
+    after: &'static str,
+    line: &str,
+    per_chunk: usize,
+    last: Vec<u8>,
+) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = upstream.trim_start_matches("http://").to_owned();
+    let lines = format!("{line}\n").repeat(per_chunk);
+    let chunk = format!("{:x}\r\n{lines}\r\n", lines.len());
+    let flood = Arc::new(chunk.repeat((1000 / per_chunk).max(1)));
+    let first = Arc::new(AtomicBool::new(true));
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let (upstream, flood, last) = (upstream.clone(), Arc::clone(&flood), last.clone());
+            let first = Arc::clone(&first);
+            tokio::spawn(async move {
+                let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let up = tokio::io::copy(&mut client_read, &mut server_write);
+                let down = async {
+                    let mut buffer = vec![0u8; 64 * 1024];
+                    while let Ok(read @ 1..) = server_read.read(&mut buffer).await {
+                        let chunk = &buffer[..read];
+                        if client_write.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        if String::from_utf8_lossy(chunk).contains(after)
+                            && first.swap(false, Ordering::SeqCst)
+                        {
+                            let started = Instant::now();
+                            while started.elapsed() < FLOOD {
+                                if client_write.write_all(flood.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = client_write.write_all(&last).await;
+                            return;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = up => {}
+                    () = down => {}
+                }
+            });
+        }
+    });
+    url
+}
+
+/// The end of a flood of rows: a clean end and the terminating chunk.
+fn flood_end() -> Vec<u8> {
+    format!("{:x}\r\n{END}\n\r\n0\r\n\r\n", END.len() + 1).into_bytes()
+}
+
+/// A server whose first cursor answers `lines` and then floods as `flooding_for` says.
+async fn flooded_after(
+    lines: &[&str],
+    after: &'static str,
+    line: &str,
+    per_chunk: usize,
+    last: Vec<u8>,
+) -> Routed {
+    let server = routed(hrana(vec![chunked(lines, false)], Vec::new())).await;
+    Routed {
+        url: flooding_for(&server.url, after, line, per_chunk, last).await,
+        seen: server.seen,
+    }
+}
+
+/// `f` and how long it took, given well past the end of a flood.
+async fn measured<F: Future>(f: F) -> (F::Output, Duration) {
+    let started = Instant::now();
+    let out = tokio::time::timeout(FLOOD * 4, f)
+        .await
+        .expect("the flood ends");
+    (out, started.elapsed())
+}
+
+/// A row of a hundred NULLs: cheap to send and slow to read, so the next is always there.
+fn wide_row() -> String {
+    let cells = [r#"{"type":"null"}"#; 100].join(",");
+    format!(r#"{{"type":"row","row":[{cells}]}}"#)
+}
+
+/// A line that is no entry, so a read of the cursor goes on past any number of them.
+const INDEX: &str = r#"{"type":"replication_index","replication_index":1}"#;
+
+/// Settles an owed write whose rows, or lines that are none, keep coming, under a 300 ms drain cap.
+async fn assert_flooded_drain_keeps_its_cap() {
+    let mut late = Vec::new();
+    for (shape, row) in [
+        ("narrow", ROW.to_owned()),
+        ("wide", wide_row()),
+        ("index", INDEX.to_owned()),
+    ] {
+        for per_chunk in CHUNKINGS {
+            let lines = [&head("c9"), BEGIN, ROW];
+            let front = flooded_after(&lines, ROW, &row, per_chunk, flood_end()).await;
+            let mut s = drained_session(&front, Duration::from_millis(300)).await;
+            owe_write(&mut s, RETURNING).await;
+            let (settled, took) = measured(s.settle()).await;
+            if took > LIMIT_AND_ROOM || !matches!(settled, Err(ExecuteError::WriteUnconfirmed)) {
+                late.push((shape, per_chunk, took, settled));
+            }
+        }
+    }
+    assert!(late.is_empty(), "a 300 ms drain cap: {late:?}");
+}
+
+#[tokio::test]
+async fn rows_without_end_do_not_outrun_the_drain_cap() {
+    assert_flooded_drain_keeps_its_cap().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_without_end_do_not_outrun_the_drain_cap_on_many_threads() {
+    assert_flooded_drain_keeps_its_cap().await;
+}
+
+/// Reads every batch of a read whose rows keep coming, under a 300 ms statement timeout.
+async fn assert_flooded_statement_keeps_its_timeout() {
+    let mut late = Vec::new();
+    for per_chunk in CHUNKINGS {
+        let lines = [&head("c9"), BEGIN, ROW];
+        let front = flooded_after(&lines, ROW, ROW, per_chunk, flood_end()).await;
+        let mut s = timed_session(&front, Duration::from_millis(300)).await;
+        let ((rows, end), took) = measured(read(&mut s, "SELECT x FROM t")).await;
+        if took > LIMIT_AND_ROOM || !matches!(end, Err(ExecuteError::Timeout)) {
+            late.push((per_chunk, took, rows, end));
+        }
+    }
+    assert!(late.is_empty(), "a 300 ms timeout: {late:?}");
+}
+
+#[tokio::test]
+async fn rows_without_end_do_not_outrun_the_statement_timeout() {
+    assert_flooded_statement_keeps_its_timeout().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_without_end_do_not_outrun_the_statement_timeout_on_many_threads() {
+    assert_flooded_statement_keeps_its_timeout().await;
+}
+
+/// A statement whose body goes on after its end: read live, for the two seconds the tail may
+/// take, and owed, under a 300 ms drain cap.
+async fn assert_flooded_tail_keeps_its_bound() {
+    let mut late = Vec::new();
+    let last = b"0\r\n\r\n".to_vec();
+    for per_chunk in CHUNKINGS {
+        let lines = [&head("c9"), BEGIN, ROW, END];
+        let front = flooded_after(&lines, END, ROW, per_chunk, last.clone()).await;
+        let mut s = drained_session(&front, ROOMY_DRAIN).await;
+        let ((_, end), took) = measured(read(&mut s, RETURNING)).await;
+        if took > Duration::from_secs(4) || end.is_err() {
+            late.push(("live", per_chunk, took, end));
+        }
+
+        let front = flooded_after(&lines, END, ROW, per_chunk, last.clone()).await;
+        let mut s = drained_session(&front, Duration::from_millis(300)).await;
+        owe_write(&mut s, RETURNING).await;
+        let (end, took) = measured(s.settle()).await;
+        if took > LIMIT_AND_ROOM || end.is_err() {
+            late.push(("owed", per_chunk, took, end));
+        }
+    }
+    assert!(late.is_empty(), "the tail outran its bound: {late:?}");
+}
+
+#[tokio::test]
+async fn bytes_after_the_end_do_not_outrun_the_tail_bound() {
+    assert_flooded_tail_keeps_its_bound().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bytes_after_the_end_do_not_outrun_the_tail_bound_on_many_threads() {
+    assert_flooded_tail_keeps_its_bound().await;
+}
+
+/// Cancels a read with no limit of its own, whose rows, or lines that are none, keep coming.
+async fn assert_flooded_read_is_cancelled() {
+    for (line, per_chunk) in [(ROW, 1), (ROW, 1000), (INDEX, 1000)] {
+        let lines = [&head("c9"), BEGIN, ROW];
+        let front = flooded_after(&lines, ROW, line, per_chunk, flood_end()).await;
+        let mut s = session(&front).await;
+        let handle = s.cancel_handle();
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            handle.cancel();
+        };
+        let run = async { tokio::join!(read(&mut s, PLAIN), cancel) };
+        let (((rows, end), ()), took) = measured(run).await;
+        assert!(
+            took < LIMIT_AND_ROOM && matches!(end, Err(ExecuteError::Cancelled)),
+            "{line}, {per_chunk} a chunk: {took:?}, {rows} rows, {end:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_stops_rows_without_end() {
+    assert_flooded_read_is_cancelled().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_stops_rows_without_end_on_many_threads() {
+    assert_flooded_read_is_cancelled().await;
+}
+
+/// Reads `sql`, whose row and end arrive together half a second into its one second, on a thread
+/// kept busy past it: they are there when it looks again, and no time is left.
+async fn read_with_its_time_gone(sql: &str) -> (usize, Result<(), ExecuteError>) {
+    let mut parts = late(&[&head("c9"), BEGIN], &[&format!("{ROW}\n{END}")], WHOLE);
+    parts[1].0 = Duration::from_millis(500);
+    let server = routed(hrana_paced(parts)).await;
+    let mut s = timed_session(&server, Duration::from_secs(1)).await;
+    let mut script = s.script(sql);
+    let p = script.next().await.unwrap().unwrap();
+    let mut stream = p.execute(Limits::default()).await.unwrap();
+    let busy = async { std::thread::sleep(Duration::from_millis(1500)) };
+    let (mut next, ()) = tokio::join!(stream.next_batch(), busy);
+    let mut rows = 0;
+    loop {
+        match next {
+            Ok(Some(b)) => rows += b.len(),
+            Ok(None) => return (rows, Ok(())),
+            Err(e) => return (rows, Err(e)),
+        }
+        next = stream.next_batch().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_with_no_time_left_is_stopped_though_its_end_is_there() {
+    let (rows, end) = read_with_its_time_gone(PLAIN).await;
+    assert!(
+        rows == 1 && matches!(end, Err(ExecuteError::Timeout)),
+        "{rows} rows, {end:?}"
+    );
+    // One that may write still gets its grace, and the answer that is there.
+    let (rows, end) = read_with_its_time_gone(RETURNING).await;
+    assert!(rows == 1 && end.is_ok(), "{rows} rows, {end:?}");
+}
+
+/// Rows come 126 a chunk: with the read of a chunk itself, a turn of 128 ends just as the next
+/// chunk is in and before its first row is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_dropped_between_rows_loses_none() {
+    const ROWS: usize = 126 * 40;
+    let row = |i: usize| format!(r#"{{"type":"row","row":[{{"type":"integer","value":"{i}"}}]}}"#);
+    let mut lines = vec![head("c9"), BEGIN.to_owned()];
+    let rows: Vec<String> = (0..ROWS).map(row).collect();
+    lines.extend(rows.chunks(126).map(|chunk| chunk.join("\n")));
+    lines.push(END.to_owned());
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let whole = chunked(&lines, true);
+    let server = routed(hrana(vec![whole], Vec::new())).await;
+    let mut s = session(&server).await;
+    let mut script = s.script(PLAIN);
+    let p = script.next().await.unwrap().unwrap();
+    let mut stream = p.execute(Limits::default()).await.unwrap();
+    let (mut got, mut dropped) = (Vec::new(), 0);
+    loop {
+        // A fresh turn, then one look: a call that waits is dropped there.
+        tokio::task::yield_now().await;
+        let looked = tokio::select! {
+            biased;
+            next = stream.next_batch() => Some(next.unwrap()),
+            () = std::future::ready(()) => None,
+        };
+        match looked {
+            None => dropped += 1,
+            Some(None) => break,
+            Some(Some(b)) => got.extend((0..b.len()).map(|r| {
+                let CellRef::Text(i) = b.cell(r, 0) else {
+                    panic!("row {r} is no number");
+                };
+                i.parse::<usize>().unwrap()
+            })),
+        }
+    }
+    assert!(dropped > 1, "calls were dropped between rows: {dropped}");
+    assert_eq!(got, (0..ROWS).collect::<Vec<_>>());
 }

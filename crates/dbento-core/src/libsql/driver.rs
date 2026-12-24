@@ -1226,29 +1226,28 @@ impl LibsqlStream {
         }
     }
 
-    /// The cursor's next entry, under the cancel and the statement timeout's budget. The first
-    /// stop of a statement that `may_land` starts its grace; a stop in the grace, or its end,
-    /// returns the first stop.
+    /// The cursor's next entry, under the cancel and the statement timeout's budget. With no time
+    /// left it is a timeout, even with an entry received. The first stop of a statement that
+    /// `may_land` starts its grace; a stop in the grace, or its end, returns the first stop.
     async fn next_entry(&mut self) -> Result<Result<Option<Entry>, Cut>, ExecuteError> {
         loop {
             let Some(cursor) = self.cursor.as_mut() else {
                 return Err(ExecuteError::SessionClosed);
             };
             let left = match self.grace {
-                Some(grace) => {
-                    // Checked before the poll: a timeout polls the cursor first, so rows that
-                    // are always ready would outrun it.
-                    let left = grace.left();
-                    if left.is_zero() {
-                        return Err(grace.stop.error());
-                    }
-                    Some(left)
-                }
+                Some(grace) => Some(grace.left()),
                 None => self.budget,
             };
-            let since = Instant::now();
-            let next = guarded(&self.shared.cancel, left, cursor.next()).await;
-            draw(&mut self.budget, since);
+            // Checked before the poll: each entry starts a new timer, which polls the cursor
+            // first, so rows that are always ready would outrun them all.
+            let next = if left.is_some_and(|left| left.is_zero()) {
+                Err(ExecuteError::Timeout)
+            } else {
+                let since = Instant::now();
+                let next = guarded(&self.shared.cancel, left, cursor.next()).await;
+                draw(&mut self.budget, since);
+                next
+            };
             match (next, self.grace) {
                 (Ok(next), _) => return Ok(next),
                 (Err(_), Some(grace)) => return Err(grace.stop.error()),
