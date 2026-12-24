@@ -656,6 +656,28 @@ pub fn ms_spec(db: &dbento_testkit::MsDb, extra: &str) -> (tempfile::TempDir, Ru
     (dir, spec)
 }
 
+/// A runner spec on a fresh DuckDB file that `setup` built, as connection `duck`.
+#[cfg(feature = "duckdb")]
+pub fn duck_spec(setup: &str) -> (tempfile::TempDir, RunnerSpec) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    dbento_testkit::duckdb_file(&dir.path().join("data/app.duckdb"), setup);
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        "dbento = 1\n[connections.duck]\nengine = \"duckdb\"\npath = \"data/app.duckdb\"\n",
+    )
+    .unwrap();
+    let spec = RunnerSpec {
+        workspace: Arc::new(Workspace::open(dir.path()).unwrap()),
+        connection: "duck".into(),
+        store: Arc::new(dbento_core::MemoryStore::new()),
+        env: Arc::new(|_| None),
+        ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
+    };
+    (dir, spec)
+}
+
 /// A runner spec on connection `rd` from `conn_toml`, its secret the reader's password.
 #[cfg(feature = "redis")]
 pub fn redis_spec(

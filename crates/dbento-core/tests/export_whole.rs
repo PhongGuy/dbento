@@ -571,12 +571,17 @@ async fn a_duckdb_copy_the_parser_cannot_read_writes_no_file() {
         "WITH c AS NOT MATERIALIZED (COPY (SELECT 1a) TO 'LEAK') SELECT * FROM c",
         "WITH b AS (SELECT 1), c AS MATERIALIZED (COPY (SELECT 1a) TO 'LEAK') SELECT * FROM c",
         "EXPLAIN ANALYZE WITH c AS (COPY t TO 'LEAK') SELECT * FROM c",
-        "EXPLAIN WITH c AS (COPY t TO 'LEAK') PIVOT t ON a USING count(*)",
-        "EXPLAIN WITH c AS (COPY t TO 'LEAK') PIVOT_WIDER t ON a USING count(*)",
-        "EXPLAIN WITH c AS (COPY t TO 'LEAK') FROM t PIVOT (count(*) FOR a IN (1))",
         "SELECT * FROM (WITH c AS (COPY (SELECT 1a) TO 'LEAK') SELECT * FROM c)",
     ];
     let wrong = duck_unrefused(ExportRefusal::NoColumns, &texts).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Only explained, but the PIVOT runs its CTEs all the same, so the COPY counts as a write.
+    let run_by_a_pivot = [
+        "EXPLAIN WITH c AS (COPY t TO 'LEAK') PIVOT t ON a USING count(*)",
+        "EXPLAIN WITH c AS (COPY t TO 'LEAK') PIVOT_WIDER t ON a USING count(*)",
+        "EXPLAIN WITH c AS (COPY t TO 'LEAK') FROM t PIVOT (count(*) FOR a IN (1))",
+    ];
+    let wrong = duck_unrefused(ExportRefusal::Writes, &run_by_a_pivot).await;
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
