@@ -142,7 +142,12 @@ pub enum OnTruncate {
     /// Discard the remaining rows and keep the session.
     #[default]
     Drain,
-    /// Close the session at once; later calls return [`ExecuteError::SessionClosed`].
+    /// Close the session at once, stopping the statement where the engine can; later statements
+    /// return [`ExecuteError::SessionClosed`], or [`ExecuteError::SessionEnded`] on Redis. A cut
+    /// statement that may have saved changes can still finish on the server: on MySQL the first
+    /// call after it, a settle or close included, returns [`ExecuteError::WriteUnconfirmed`]
+    /// instead, and other engines may not warn. SurrealDB closes only for a read and drains a
+    /// write.
     Close,
     /// Keep the statement open at a row cut; see [`ResultStream::extend`]. A byte cut drains.
     Park,
