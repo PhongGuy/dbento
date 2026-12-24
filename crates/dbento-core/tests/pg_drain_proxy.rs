@@ -404,6 +404,51 @@ async fn closing_on_a_server_that_stopped_answering_returns() {
     .await;
 }
 
+#[tokio::test]
+async fn closing_after_a_dropped_commit_the_server_never_answered_is_an_error() {
+    bounded(async {
+        let (_fx, proxy, mut s) = beside_a_table(short_drain()).await;
+        s.begin().await.unwrap();
+        run(&mut s, "INSERT INTO t VALUES (1)", Limits::default())
+            .await
+            .remove(0)
+            .unwrap();
+        proxy.flow.send_replace(Flow::Hold);
+        let commit = tokio::time::timeout(Duration::from_millis(300), s.commit()).await;
+        assert!(commit.is_err(), "the commit answered through the hold");
+        let c = closed(s).await;
+        assert!(matches!(c, Err(ExecuteError::SessionClosed)), "{c:?}");
+    })
+    .await;
+}
+
+// The error arrives but the end of the commit does not, so the dropped commit holds the error.
+#[tokio::test]
+async fn a_commit_dropped_after_it_read_its_error_reports_it_once() {
+    bounded(async {
+        let (fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        let admin = fx.db.admin().await;
+        admin
+            .batch_execute("CREATE TABLE d(k int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+            .await
+            .unwrap();
+        s.begin().await.unwrap();
+        run(&mut s, "INSERT INTO d VALUES (1), (1)", Limits::default())
+            .await
+            .remove(0)
+            .unwrap();
+        proxy.flow.send_replace(Flow::UpToError { end: false });
+        let commit = tokio::time::timeout(Duration::from_millis(500), s.commit()).await;
+        assert!(commit.is_err(), "the commit answered through the hold");
+        proxy.flow.send_replace(Flow::Open);
+        let r = settled(&mut s).await;
+        assert!(duplicate_key(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
 /// Waits until the cap's cancel has reached the proxy.
 async fn cancel_sent(proxy: &Proxy) {
     let sent = until(|| async { proxy.cancels.load(Ordering::SeqCst) == 1 }).await;

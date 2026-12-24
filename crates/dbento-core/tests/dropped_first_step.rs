@@ -740,6 +740,53 @@ mod postgres {
         assert_eq!(values(&fx).await, None, "the failed commit kept a row");
     }
 
+    /// A session whose open transaction inserted the keys of `keys`, checked only at COMMIT, and
+    /// whose commit is sent and dropped before its answer.
+    async fn dropped_session_commit(keys: &str) -> (PgFixture, Session) {
+        let (fx, mut s) = plain_session().await;
+        fx.db
+            .admin()
+            .await
+            .batch_execute("CREATE TABLE d(k int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+            .await
+            .unwrap();
+        s.begin().await.unwrap();
+        run_all(&mut s, &format!("INSERT INTO d VALUES {keys}"), "insert").await;
+        let sent = polled_once(s.commit()).await;
+        assert!(sent.is_pending(), "the commit answered on its first poll");
+        (fx, s)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_session_commit_that_fails_reports_its_error_once() {
+        bounded(async {
+            let (_fx, mut s) = dropped_session_commit("(1), (1)").await;
+            let r = settled(&mut s).await;
+            assert!(duplicate_key(&r), "{r:?}");
+            settled(&mut s).await.unwrap();
+            assert_eq!(s.transaction_state(), TxnState::Idle);
+            closed(s).await.unwrap();
+
+            let (_fx, s) = dropped_session_commit("(1), (1)").await;
+            let c = closed(s).await;
+            assert!(duplicate_key(&c), "{c:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_session_commit_that_succeeds_stays_quiet_and_keeps_its_row() {
+        bounded(async {
+            let (fx, mut s) = dropped_session_commit("(1)").await;
+            settled(&mut s).await.unwrap();
+            assert_eq!(s.transaction_state(), TxnState::Idle);
+            closed(s).await.unwrap();
+            let saved = fx.db.scalar("SELECT count(*)::text FROM d").await;
+            assert_eq!(saved.as_deref(), Some("1"));
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_dropped_write_inside_a_transaction_leaves_it_failed_and_reports_once() {
         let Held {

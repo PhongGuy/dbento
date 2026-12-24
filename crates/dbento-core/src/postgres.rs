@@ -2210,7 +2210,8 @@ impl PgDriver {
     }
 
     /// Commits the open block. A failed block is refused unsent, since the server would only
-    /// roll it back; a COMMIT whose session ends before the answer is `CommitUnknown`.
+    /// roll it back; a COMMIT whose session ends before the answer is `CommitUnknown`. Dropped
+    /// before the answer, the COMMIT stays owed, so the next settle or close tells its fate.
     pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
         self.settle_for_txn().await?;
         match self.transaction_state() {
@@ -2223,12 +2224,43 @@ impl PgDriver {
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
         lock(&self.owed).pin();
-        let sent = self.client.batch_execute("COMMIT").await;
-        match self.txn_result(sent).await {
-            Ok(()) => Ok(()),
-            Err(lost) if lost.closes_session() => Err(TxnError::CommitUnknown(lost)),
-            Err(other) => Err(TxnError::Session(other)),
+        let Err(e) = self.answered("COMMIT", Effect::EndsBlock).await else {
+            return Ok(());
+        };
+        let answered = e.as_db_error().is_some();
+        let held = HeldError {
+            owed: &self.owed,
+            effect: Effect::EndsBlock,
+            err: Some(self.catalog_error(e)),
+        };
+        await_ready(&self.client, answered).await;
+        match held.release() {
+            lost if lost.closes_session() => Err(TxnError::CommitUnknown(lost)),
+            other => Err(TxnError::Session(other)),
         }
+    }
+
+    /// Runs one command to its end or its first error. Dropped before that, the command is owed
+    /// with `effect`, so the next settle or close waits for its answer.
+    async fn answered(&self, sql: &str, effect: Effect) -> Result<(), tokio_postgres::Error> {
+        // Sent and guarded in one poll, so no drop can fall between the two.
+        let mut sent = Sent {
+            owed: &self.owed,
+            rows: Some(Box::pin(self.client.simple_query_raw(sql).await?)),
+            effect,
+            left: self.cancel.drain_cap,
+        };
+        while let Some(rows) = sent.rows.as_mut() {
+            match rows.next().await {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    sent.rows = None;
+                    return Err(e);
+                }
+                None => sent.rows = None,
+            }
+        }
+        Ok(())
     }
 
     /// Maps a transaction command's result through `catalog_error`, once its status is read.
@@ -2607,6 +2639,32 @@ impl PgStream {
         let _ = self.settle().await;
         await_ready(&self.client, answered).await;
         held.release()
+    }
+}
+
+/// A command of the session's own whose answer is awaited. Dropped before `rows` is cleared, it
+/// leaves the command owed.
+struct Sent<'a> {
+    owed: &'a SharedOwed,
+    rows: Option<Pin<Box<SimpleQueryStream>>>,
+    effect: Effect,
+    left: Duration,
+}
+
+impl Drop for Sent<'_> {
+    fn drop(&mut self) {
+        if let Some(rows) = self.rows.take() {
+            lock(self.owed).leftover = Some(Box::new(Unread {
+                rows,
+                kind: Leftover::Unanswered {
+                    effect: self.effect,
+                    cancel: false,
+                },
+                error: None,
+                phase: Phase::Draining,
+                left: self.left,
+            }));
+        }
     }
 }
 
