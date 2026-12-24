@@ -448,7 +448,7 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
     if let Some(s) = &settled {
         eprintln!(
             "error: after {}: {}",
-            place(s.after, false),
+            place(s.after),
             described(&s.error, engine)
         );
     }
@@ -456,15 +456,10 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
     let closed = session.close().await.err();
     if let Some(e) = &closed {
         let blamed = trail.blamed(e);
-        let alone = trail.last() == Some(0) && statement_count(engine, run.sql) == 1;
-        eprintln!(
-            "error: after {}: {}",
-            place(blamed, alone),
-            described(e, engine)
-        );
-        // Whether the later statements' work survived depends on the script's transactions.
+        eprintln!("error: after {}: {}", place(blamed), described(e, engine));
+        // Whether the other statements' work survived depends on the script's transactions.
         if blamed != trail.last() {
-            eprintln!("note: later statements ran; check what was saved");
+            eprintln!("note: other statements ran; check what was saved");
         }
     }
     let closing = run_error(settled.as_ref().map(|s| &s.error), closed.as_ref());
@@ -479,10 +474,9 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
 }
 
 /// How a late error's message names the statement it follows, given counted from 0; `None` is
-/// one nobody can name, and `alone` says the script has no other statement.
-fn place(stmt: Option<usize>, alone: bool) -> String {
+/// one nobody can name.
+fn place(stmt: Option<usize>) -> String {
     match stmt {
-        Some(_) if alone => "the statement".to_owned(),
         Some(n) => format!("statement {}", n + 1),
         None => "the script".to_owned(),
     }
@@ -501,7 +495,7 @@ fn run_error<'e>(
 /// A failure settling what a finished statement left owed, such as its drain past the cap,
 /// met while preparing the next one. It belongs to the run, not to a statement.
 struct Settled {
-    /// The finished statement it follows, counted from 0; `None` when none can be named.
+    /// The finished statement it follows, counted from 0; `None` when none was executed.
     after: Option<usize>,
     error: ExecuteError,
 }
@@ -634,7 +628,7 @@ async fn run_script(
 
 /// The statement an error from preparing statement `text` belongs to when it settled what ran
 /// before it: an error the trail owns, or one past the script's end or inside the previous
-/// result's unit. `None` when it is `text`'s own, `Some(None)` when nobody can be named.
+/// result's unit. `None` when it is `text`'s own, `Some(None)` when nothing was executed.
 fn settles_earlier(
     trail: &RunTrail,
     engine: Engine,

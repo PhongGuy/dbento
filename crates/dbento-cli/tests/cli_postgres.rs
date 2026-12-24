@@ -96,7 +96,7 @@ const FAILS_LATE: &str = "SELECT 1 / (x - 3000) FROM generate_series(1, 5000) x"
 const FAILS_LATE_MAY_WRITE: &str =
     "SELECT 1 / (x - 3000), pg_sleep(0) FROM generate_series(1, 5000) x";
 
-const LATER_RAN: &str = "note: later statements ran; check what was saved";
+const OTHERS_RAN: &str = "note: other statements ran; check what was saved";
 
 /// Runs `sql` with `--max-rows 1`, and returns its exit code and stderr.
 fn cut_at_one_row(db: &PgDb, sql: &str) -> (Option<i32>, String) {
@@ -119,7 +119,7 @@ async fn a_late_error_before_a_savepoint_rollback_names_the_cut_statement() {
         err.contains("error: after statement 3: division by zero (22012)\n"),
         "{err}"
     );
-    assert!(err.contains(LATER_RAN), "{err}");
+    assert!(err.contains(OTHERS_RAN), "{err}");
     let saved = db.scalar("SELECT count(*) FROM t WHERE id = 3").await;
     assert_eq!(saved.as_deref(), Some("1"));
 }
@@ -133,7 +133,7 @@ async fn a_late_error_that_undid_the_commit_names_the_cut_statement() {
         err.contains("error: after statement 2: division by zero (22012)\n"),
         "{err}"
     );
-    assert!(err.contains(LATER_RAN), "{err}");
+    assert!(err.contains(OTHERS_RAN), "{err}");
 }
 
 #[tokio::test]
@@ -146,7 +146,7 @@ async fn a_late_error_after_two_cut_statements_names_neither() {
         err.contains("error: after the script: division by zero (22012)\n"),
         "{err}"
     );
-    assert!(err.contains(LATER_RAN), "{err}");
+    assert!(err.contains(OTHERS_RAN), "{err}");
 }
 
 #[tokio::test]
@@ -158,19 +158,19 @@ async fn a_late_error_of_the_last_statement_names_it_without_a_note() {
         err.contains("error: after statement 2: division by zero (22012)\n"),
         "{err}"
     );
-    assert!(!err.contains("later statements"), "{err}");
+    assert!(!err.contains("other statements"), "{err}");
 }
 
 #[tokio::test]
-async fn a_late_error_of_the_only_statement_needs_no_number() {
+async fn a_late_error_of_the_only_statement_names_it_without_a_note() {
     let db = pg_db().await;
     let (code, err) = cut_at_one_row(&db, FAILS_LATE_MAY_WRITE);
     assert_eq!(code, Some(1), "{err}");
     assert!(
-        err.contains("error: after the statement: division by zero (22012)\n"),
+        err.contains("error: after statement 1: division by zero (22012)\n"),
         "{err}"
     );
-    assert!(!err.contains("later statements"), "{err}");
+    assert!(!err.contains("other statements"), "{err}");
 }
 
 #[tokio::test]

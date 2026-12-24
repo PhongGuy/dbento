@@ -32,9 +32,11 @@ impl RunTrail {
         self.last
     }
 
-    /// The statement a settle or close error belongs to; `None` when several could have raised it.
+    /// The statement a settle or close error belongs to: the last one executed when the error
+    /// closed the session, else the one cut. `None` when several were cut, or none executed.
     pub fn blamed(&self, e: &ExecuteError) -> Option<usize> {
-        if of_the_running(e) {
+        // The session was still open when the last statement started.
+        if e.closes_session() {
             self.last
         } else if self.several {
             None
@@ -44,8 +46,8 @@ impl RunTrail {
     }
 
     /// Whose an error met while asking for the next statement is: `None` when it is that next
-    /// statement's own, else `Some` with the statement that already ran, which is `Some(None)`
-    /// when none can be named.
+    /// statement's own, else `Some` with the last statement executed, so `Some(None)` means
+    /// that nothing was executed, never that several statements were cut.
     pub fn owns(&self, engine: Engine, e: &ExecuteError) -> Option<Option<usize>> {
         // SQL Server answers a stop of a cut batch's unread rest to the next request. Other
         // engines can really stop the next statement's own prepare.
@@ -53,16 +55,12 @@ impl RunTrail {
             && matches!(e, ExecuteError::Cancelled | ExecuteError::Timeout)
             && self.last.is_some()
             && self.cut == self.last;
-        (stopped || of_the_running(e)).then_some(self.last)
+        let ran = matches!(
+            e,
+            ExecuteError::WriteUnconfirmed | ExecuteError::StoppedAtDrainCap
+        );
+        (stopped || ran).then_some(self.last)
     }
-}
-
-/// Whether only the statement still running can have ended the session with `e`.
-fn of_the_running(e: &ExecuteError) -> bool {
-    matches!(
-        e,
-        ExecuteError::WriteUnconfirmed | ExecuteError::StoppedAtDrainCap
-    )
 }
 
 #[cfg(test)]
@@ -101,10 +99,14 @@ mod tests {
             for e in [failed(), ExecuteError::Cancelled, ExecuteError::Timeout] {
                 assert_eq!(trail.blamed(&e), want, "{ran} {cuts:?} {e}");
             }
-            // Only the statement still running can end the session this way.
+            // The session was still open for every statement before the last.
             for e in [
                 ExecuteError::WriteUnconfirmed,
                 ExecuteError::StoppedAtDrainCap,
+                ExecuteError::SessionClosed,
+                ExecuteError::SessionEnded {
+                    reason: "the server went away".to_owned(),
+                },
             ] {
                 assert_eq!(trail.blamed(&e), ran.checked_sub(1), "{ran} {cuts:?} {e}");
             }
