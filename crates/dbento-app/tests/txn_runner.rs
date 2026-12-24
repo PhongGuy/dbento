@@ -537,17 +537,37 @@ async fn a_cancelled_sqlite_write_says_the_block_was_undone() {
     r.send(Command::Stop { run_id: 1 });
     cancel.cancel();
     told_gone(&run_done(&ev, 1).await, TXN_UNDONE, "a paused write");
-    let long = "INSERT INTO t VALUES (0); UPDATE t SET x = (WITH RECURSIVE r(x) AS (SELECT 1 \
-                UNION ALL SELECT x + 1 FROM r WHERE x < 100000000) SELECT count(*) FROM r) WHERE x = 0";
-    r.send(manual_cmd(2, long, false));
-    let executing = |e: &Event| matches!(e, Event::Executing { stmt: 1, .. });
-    until_event(&ev, executing).await;
-    // A cancel before its first step would leave the block alone; it runs for seconds.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    r.send(Command::Stop { run_id: 2 });
-    cancel.cancel();
-    told_gone(&run_done(&ev, 2).await, TXN_UNDONE, "a running update");
     assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+    r.send(run_cmd(2, "INSERT INTO t VALUES (0)", None));
+    run_done(&ev, 2).await;
+    let long = "UPDATE t SET x = (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 \
+                FROM r WHERE x < 100000000) SELECT count(*) FROM r) WHERE x = 0";
+    r.send(manual_cmd(3, long, false));
+    // A cancel before the first step would leave the block alone, and that step takes the lock.
+    write_locked(&fx).await;
+    r.send(Command::Stop { run_id: 3 });
+    cancel.cancel();
+    let seen = run_done(&ev, 3).await;
+    assert_eq!(txn_failures(&seen), [(TXN_UNDONE, false)], "{seen:?}");
+    assert_eq!(reports(&seen), [], "none had shown the block: {seen:?}");
+    assert_eq!(fx.count("SELECT x FROM t"), 0, "the update was undone");
+}
+
+/// Waits up to 20 s until another connection holds the write lock of the fixture's file.
+async fn write_locked(fx: &crate::support::Fx) {
+    let probe = rusqlite::Connection::open(fx.dir.path().join("data/app.db")).unwrap();
+    probe.busy_timeout(Duration::ZERO).unwrap();
+    let held = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match probe.execute_batch("BEGIN IMMEDIATE; ROLLBACK") {
+                Ok(()) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(e) => break e.sqlite_error_code(),
+            }
+        }
+    })
+    .await;
+    let busy = Some(rusqlite::ErrorCode::DatabaseBusy);
+    assert_eq!(held, Ok(busy), "the write never took the lock");
 }
 
 /// The user asked for the block to go, so its loss is no news.

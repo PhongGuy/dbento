@@ -380,11 +380,17 @@ fn a_real_stop_that_lets_a_write_finish_says_the_rest_did_not_run(cx: &mut TestA
     let fx = fixture(T, "");
     init_tokio(cx);
     let m = cx.new(|_| TabModel::new(spec(&fx, "lite")));
-    let sql = "INSERT INTO t VALUES (1); \
-               INSERT INTO t WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
-               WHERE x < 5000000) SELECT count(*) FROM r; \
-               INSERT INTO t VALUES (3)";
-    m.update(cx, |m, cx| m.run(sql.into(), cx));
+    let path = fx.dir.path().join("data/held.db");
+    let held = rusqlite::Connection::open(&path).unwrap();
+    // The second write waits here for up to SQLite's lock wait, so the third cannot come first.
+    held.execute_batch("CREATE TABLE h(x); BEGIN IMMEDIATE")
+        .unwrap();
+    let sql = format!(
+        "ATTACH '{}' AS side; INSERT INTO t VALUES (1); INSERT INTO side.h VALUES (2); \
+         INSERT INTO t VALUES (3)",
+        path.display()
+    );
+    m.update(cx, |m, cx| m.run(sql, cx));
     let deadline = Instant::now() + Duration::from_secs(10);
     while fx.count("SELECT count(*) FROM t") == 0 {
         assert!(Instant::now() < deadline, "the first write never landed");
@@ -392,15 +398,19 @@ fn a_real_stop_that_lets_a_write_finish_says_the_rest_did_not_run(cx: &mut TestA
     }
     m.update(cx, |m, _| m.cancel());
     m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 0));
+    held.execute_batch("ROLLBACK").unwrap();
     ended(cx, &m);
     // The Stop is read before the second write or after it; the third never runs.
-    let saved = fx.count("SELECT count(*) FROM t");
-    assert!((1..3).contains(&saved), "{saved} saved");
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 1, "the third never ran");
+    let second: i64 = held
+        .query_row("SELECT count(*) FROM h", [], |r| r.get(0))
+        .unwrap();
+    let ran = 2 + second;
     m.read_with(cx, |m, _| {
-        assert_eq!(m.results().len() as i64, saved, "each one shown was saved");
+        assert_eq!(m.results().len() as i64, ran, "each one shown ran");
         assert_eq!(
             m.notice(),
-            Some(format!("stopped after statement {saved}; later statements did not run").as_str())
+            Some(format!("stopped after statement {ran}; later statements did not run").as_str())
         );
     });
 }
