@@ -628,6 +628,9 @@ struct Slot {
     /// The value a pinned EXPLAIN still owes the session's `explain_json_format_version`;
     /// settle sets it back once nothing is unread.
     owed_json_version: Option<u32>,
+    /// A settle severed the connection under a statement whose KILL never arrived, so the
+    /// statement was stopped and its end was not seen. Never reset: the session is closed.
+    end_unseen: Arc<AtomicBool>,
 }
 
 impl Slot {
@@ -645,6 +648,7 @@ impl Slot {
             stop_reported: false,
             owed_rollback: false,
             owed_json_version: None,
+            end_unseen: Arc::default(),
         }
     }
 }
@@ -837,6 +841,12 @@ impl Drop for MysqlStream {
 impl MysqlDriver {
     pub(crate) fn server(&self) -> ServerInfo {
         self.server
+    }
+
+    /// Reads true once a settle or close answered for a statement it stopped without seeing its
+    /// end. Shared, so it can still be read after `close` took the driver.
+    pub(crate) fn end_unseen(&self) -> Arc<AtomicBool> {
+        Arc::clone(&lock(&self.shared).end_unseen)
     }
 
     pub(crate) fn settings_changed(&self) -> bool {
@@ -2091,8 +2101,12 @@ async fn settle_lent(
 /// connection severs it, and the session is closed at once with the stop not yet reported.
 fn settle_abandoned(lent: &mut Lent<'_>, cancel: &MysqlCancel) -> ExecuteError {
     lent.held = None;
-    lock(lent.shared).txn.close();
-    let reported = std::mem::take(&mut lock(lent.shared).stop_reported);
+    let reported = {
+        let mut slot = lock(lent.shared);
+        slot.txn.close();
+        slot.end_unseen.store(true, Ordering::SeqCst);
+        std::mem::take(&mut slot.stop_reported)
+    };
     match cancel.running_stop() {
         Some(stop) if !reported => stop.error(),
         _ => ExecuteError::SessionClosed,
@@ -3176,6 +3190,7 @@ mod tests {
             stop_reported: false,
             owed_rollback: false,
             owed_json_version: None,
+            end_unseen: Arc::default(),
         }))
     }
 
@@ -3444,6 +3459,45 @@ mod tests {
         assert!(matches!(ended, ExecuteError::Timeout), "{ended:?}");
     }
 
+    fn end_unseen(shared: &Shared) -> bool {
+        lock(shared).end_unseen.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_settle_whose_stop_never_arrived_says_the_end_was_not_seen() {
+        for reported in [false, true] {
+            let shared = slot(Held::Draining(stalled()));
+            lock(&shared).stop_reported = reported;
+            let settled = settle(&shared, &closed_door(), &unreachable_stop()).await;
+            assert!(settled.is_err(), "reported {reported}");
+            assert!(end_unseen(&shared), "reported {reported}: {settled:?}");
+        }
+    }
+
+    // The 1317 is the statement's own end, so losing the session to the probe after it leaves
+    // nothing unknown.
+    #[tokio::test]
+    async fn a_settle_that_saw_its_statement_interrupted_saw_its_end() {
+        for (last, kept) in [("FAIL", true), ("LEAVE", false)] {
+            let (mut conn, _queries) = recorded().await;
+            assert!(conn.conn().unwrap().query_drop(last).await.is_err());
+            let cancel = unreachable_stop();
+            cancel.abandoned.send_replace(0);
+            let ended = Err(server_error(1317));
+            let drain = Drain::uncounted(Box::pin(async move { (conn, ended) }));
+            let shared = slot(Held::Draining(drain));
+            let settled = settle(&shared, &closed_door(), &cancel).await;
+            assert!(settled.is_ok(), "{last}: {settled:?}");
+            assert_eq!(lock(&shared).held.is_some(), kept, "{last}");
+            assert!(!end_unseen(&shared), "{last}");
+            let left = lock(&shared).unreported.take();
+            assert!(
+                matches!(left, Some(ExecuteError::Timeout)),
+                "{last}: {left:?}"
+            );
+        }
+    }
+
     // A caller dropped while the cap waits out its kill leaves the drain's answer in place and
     // the kill still tracked, so the next settle waits for the kill, then reads the answer.
     #[tokio::test]
@@ -3527,8 +3581,8 @@ mod tests {
         [&len[..3], &[seq], payload].concat()
     }
 
-    /// A connection to a tiny server that answers OK to every query, except 1146 to `FAIL`,
-    /// and the queries it received, in order.
+    /// A connection to a tiny server that answers OK to every query, except 1146 to `FAIL` and
+    /// `LEAVE`, and the queries it received, in order. After `LEAVE` it hangs up on the next one.
     async fn recorded() -> (Guarded, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         async fn read(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
@@ -3559,12 +3613,17 @@ mod tests {
             socket.write_all(&packet(0, &hello)).await.unwrap();
             read(&mut socket).await.unwrap();
             socket.write_all(&ok).await.unwrap();
+            let mut leaving = false;
             while let Some(command) = read(&mut socket).await {
                 let Some(sql) = command.strip_prefix(b"\x03") else {
                     return;
                 };
                 let sql = String::from_utf8(sql.to_vec()).unwrap();
-                let answer = if sql == "FAIL" {
+                if leaving {
+                    return;
+                }
+                leaving = sql == "LEAVE";
+                let answer = if leaving || sql == "FAIL" {
                     packet(1, b"\xff\x7a\x04#42S02no such table")
                 } else {
                     lock(&seen).push(sql);

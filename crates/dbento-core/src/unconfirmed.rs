@@ -89,6 +89,23 @@ impl Unconfirmed {
         })
     }
 
+    /// Passes a settle's or close's answer on, before `settled` or `seen`: a stop whose
+    /// statement's end was `unseen` becomes `WriteUnconfirmed` under an unconfirmed statement.
+    pub(crate) fn unheard<T>(
+        &mut self,
+        r: Result<T, ExecuteError>,
+        unseen: bool,
+    ) -> Result<T, ExecuteError> {
+        r.map_err(|e| {
+            let stopped = matches!(e, ExecuteError::Cancelled | ExecuteError::Timeout);
+            if unseen && stopped && std::mem::take(&mut self.open) {
+                ExecuteError::WriteUnconfirmed
+            } else {
+                e
+            }
+        })
+    }
+
     /// A result was read to its end. Where one batch gives several results, that proves nothing
     /// about the statements after it.
     pub(crate) fn done(&mut self) {
@@ -682,6 +699,39 @@ mod tests {
                 "{sent}, ended {ended}: {cut:?}, {later:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_stop_whose_end_was_not_seen_is_unconfirmed_once() {
+        for stop in [|| ExecuteError::Cancelled, || ExecuteError::Timeout] {
+            let mut flag = after(&[WRITE]);
+            let first = flag.unheard::<()>(Err(stop()), true);
+            assert!(unconfirmed(&first), "{first:?}");
+            let second = flag.unheard::<()>(Err(stop()), true);
+            assert_eq!(second.unwrap_err().to_string(), stop().to_string());
+            let later = flag.seen(CLOSED);
+            assert!(plain(&later), "{later:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_unseen_stop_of_an_unconfirmed_write_is_upgraded() {
+        let error = || ExecuteError::database("23505", "duplicate key");
+        let cases = [
+            ("seen", WRITE, ExecuteError::Cancelled, false),
+            ("a read", "SELECT 1", ExecuteError::Cancelled, true),
+            ("another error", WRITE, error(), true),
+            ("closed", WRITE, ExecuteError::SessionClosed, true),
+        ];
+        for (label, sent, e, unseen) in cases {
+            let told = e.to_string();
+            let mut flag = after(&[sent]);
+            let passed = flag.unheard::<()>(Err(e), unseen).unwrap_err();
+            assert_eq!(passed.to_string(), told, "{label}");
+            assert_eq!(flag.open, sent == WRITE, "{label}");
+        }
+        let mut flag = after(&[WRITE]);
+        assert!(flag.unheard(Ok(()), true).is_ok() && flag.open);
     }
 
     #[test]

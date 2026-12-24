@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::ai_access::AiAccessError;
@@ -1867,7 +1868,11 @@ impl Session {
         let settled = match &mut self.inner {
             SessionInner::Sqlite(d) => d.settle().await,
             SessionInner::Postgres(d) => d.settle().await,
-            SessionInner::Mysql(d) => d.settle().await,
+            SessionInner::Mysql(d) => {
+                let settled = d.settle().await;
+                let unseen = d.end_unseen().load(Ordering::SeqCst);
+                self.unconfirmed.unheard(settled, unseen)
+            }
             SessionInner::Mssql(d) => d.settle().await,
             #[cfg(feature = "duckdb")]
             SessionInner::Duckdb(d) => d.settle().await,
@@ -2725,7 +2730,11 @@ impl Session {
         let closed = match self.inner {
             SessionInner::Sqlite(d) => d.close().await,
             SessionInner::Postgres(d) => d.close().await,
-            SessionInner::Mysql(d) => d.close().await,
+            SessionInner::Mysql(d) => {
+                let unseen = d.end_unseen();
+                let closed = d.close().await;
+                unconfirmed.unheard(closed, unseen.load(Ordering::SeqCst))
+            }
             SessionInner::Mssql(d) => d.close().await,
             #[cfg(feature = "duckdb")]
             SessionInner::Duckdb(d) => d.close().await,
