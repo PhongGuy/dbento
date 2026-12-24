@@ -343,6 +343,42 @@ async fn a_cancelled_drain_before_a_clean_end_still_reports() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+// The Stop's cancel lands on the drain that the next statement's prepare runs. The failed block
+// shows on that statement; the Stop itself is no failure of the settle after the run.
+async fn a_stop_between_two_statements_of_a_transaction_settles_clean() {
+    let (_db, _dir, spec) = pg_spec("").await;
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(run_cmd(
+        1,
+        "BEGIN; SELECT pg_sleep(0.05), repeat('x', 20000) FROM generate_series(1, 400); SELECT 1",
+        Some(1),
+    ));
+    let Event::Connected { cancel, .. } = next_event(&ev).await else {
+        panic!("the runner did not connect first");
+    };
+    let (mut seen, _) = until_event(&ev, |e| matches!(e, Event::Settling { run_id: 1 })).await;
+    r.send(Command::Stop { run_id: 1 });
+    cancel.cancel();
+    let (rest, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })),
+    )
+    .await
+    .expect("the drain outlived the cancel");
+    seen.extend(rest);
+    assert!(
+        !seen.iter().any(|e| matches!(
+            e,
+            Event::SettleFailed { .. }
+                | Event::Disconnected { .. }
+                | Event::Executing { stmt: 2, .. }
+        )),
+        "{seen:?}"
+    );
+}
+
 /// Runs `setup`, then sends `cut` (and with `cancel` the engine cancel) once run 1's `sql`
 /// has executed statement 0 but not yet read it: a one-event channel holds the runner there.
 /// Returns run 1's events and the runner.
