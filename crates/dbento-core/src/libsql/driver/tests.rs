@@ -573,10 +573,10 @@ async fn an_unknown_class_drains_to_its_end_under_drain() {
     );
 }
 
-#[tokio::test]
-async fn a_call_dropped_during_the_check_ends_the_session_and_closed_resolves() {
+/// A session whose checks answer too late for their caller, after `sql` was run to its check and
+/// that call dropped.
+async fn dropped_in_the_check(sql: &str) -> Session {
     let inner = hrana(Vec::new(), Vec::new());
-    // The check answers too late for its caller.
     let server = routed(move |path: &str, body: &Value| {
         let mut parts = inner(path, body);
         if body["requests"][0]["type"] == "get_autocommit" {
@@ -587,7 +587,7 @@ async fn a_call_dropped_during_the_check_ends_the_session_and_closed_resolves() 
     .await;
     let mut s = session(&server).await;
     {
-        let mut script = s.script("SELECT x FROM t");
+        let mut script = s.script(sql);
         let p = script.next().await.unwrap().unwrap();
         let mut stream = p.execute(Limits::default()).await.unwrap();
         let drained = tokio::time::timeout(Duration::from_millis(300), async {
@@ -596,11 +596,24 @@ async fn a_call_dropped_during_the_check_ends_the_session_and_closed_resolves() 
         .await;
         assert!(drained.is_err(), "the check is still waiting");
     }
+    s
+}
+
+#[tokio::test]
+async fn a_call_dropped_during_the_check_ends_the_session_and_closed_resolves() {
+    let mut s = dropped_in_the_check("BEGIN").await;
     tokio::time::timeout(Duration::from_secs(1), s.closed())
         .await
         .expect("closed() resolves");
     let (_, next) = read(&mut s, "SELECT 1").await;
     assert!(ended_with(&next, STATE_UNREAD), "{next:?}");
+}
+
+#[tokio::test]
+async fn an_autocommit_read_dropped_during_the_check_lets_the_session_go_on() {
+    let mut s = dropped_in_the_check("SELECT x FROM t").await;
+    let next = s.script("SELECT 1").next().await.unwrap().map(|_| ());
+    assert!(next.is_ok(), "{next:?}");
 }
 
 #[tokio::test]
@@ -3901,7 +3914,7 @@ async fn autocommit_write_answered(caller: Caller, answer: Vec<u8>) -> Result<()
     end
 }
 
-/// Whether the error of a write answered with `status` says it may have committed.
+/// A write that gets a gateway's 502 or 504, under `caller`, says that it may have committed.
 async fn assert_gateway_status_is_unsure(caller: Caller) {
     for status in ["502 Bad Gateway", "504 Gateway Timeout"] {
         let end = autocommit_write_answered(caller, gateway_error(status)).await;
@@ -4424,4 +4437,333 @@ async fn a_cancel_while_an_owed_statement_is_checked_stops_the_next_one() {
         matches!(end, Err(ExecuteError::Cancelled)) && sent == 1,
         "{end:?}, {sent} sent"
     );
+}
+
+/// How long a test lets a drain run before it drops the call.
+const DROPPED_AT: Duration = Duration::from_millis(100);
+
+/// Drops `call` while it still waits.
+async fn dropped_waiting<F: Future>(call: F) {
+    let early = tokio::time::timeout(DROPPED_AT, call).await;
+    assert!(early.is_err(), "the call is still waiting");
+}
+
+#[tokio::test]
+async fn a_settle_dropped_mid_drain_does_not_make_the_next_settle_ok() {
+    for (sql, held) in [
+        (FAILED_WRITE, false),
+        (FAILED_WRITE, true),
+        ("COMMIT", true),
+    ] {
+        let head = head("c9");
+        let (_server, mut s) = stalling_session(&[head.as_str(), BEGIN_NONE], held).await;
+        owe_write(&mut s, sql).await;
+        dropped_waiting(s.settle()).await;
+        let settled = s.settle().await;
+        assert!(
+            settled.is_err(),
+            "{sql}, held {held}: its end was never read"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_settle_dropped_mid_drain_does_not_make_close_ok() {
+    let head = head("c9");
+    let (_server, mut s) = stalling_session(&[head.as_str(), BEGIN_NONE], false).await;
+    owe_write(&mut s, FAILED_WRITE).await;
+    dropped_waiting(s.settle()).await;
+    let closed = s.close().await;
+    assert!(closed.is_err(), "its end was never read");
+}
+
+#[tokio::test]
+async fn a_next_statement_dropped_mid_drain_does_not_make_settle_ok() {
+    let head = head("c9");
+    let (_server, mut s) = stalling_session(&[head.as_str(), BEGIN_NONE], false).await;
+    owe_write(&mut s, FAILED_WRITE).await;
+    dropped_waiting(s.script("SELECT 1").next()).await;
+    let settled = s.settle().await;
+    assert!(settled.is_err(), "its end was never read");
+}
+
+#[tokio::test]
+async fn a_truncating_drain_dropped_does_not_make_settle_ok() {
+    let head = head("c9");
+    let lines = [head.as_str(), BEGIN, ROW, ROW];
+    let (_server, mut s) = stalling_session(&lines, false).await;
+    {
+        let mut script = s.script(RETURNING);
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(limited(1, OnTruncate::Drain)).await.unwrap();
+        dropped_waiting(stream.next_batch()).await;
+    }
+    let settled = s.settle().await;
+    assert!(settled.is_err(), "its end was never read");
+}
+
+#[tokio::test]
+async fn a_settle_dropped_in_the_check_keeps_the_statements_own_failure() {
+    let whole = chunked(&[head("c9").as_str(), BEGIN, ROW, FAILED], true);
+    let server = routed(hrana_unchecked(false, at_once(whole))).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    owe_write(&mut s, RETURNING).await;
+    dropped_waiting(s.settle()).await;
+    let settled = tokio::time::timeout(ROOMY_DRAIN * 2, s.settle()).await;
+    assert!(
+        settled.as_ref().is_ok_and(constraint),
+        "the failure was read, then lost: {settled:?}"
+    );
+}
+
+/// Well past `DROPPED_AT`, when the statement of a resumed drain ends.
+const AFTER_THE_DROP: Duration = Duration::from_millis(500);
+
+/// A call dropped while it drains what an earlier one left.
+#[derive(Debug, Clone, Copy)]
+enum Dropper {
+    Settle,
+    NextStatement,
+    Truncating,
+}
+
+#[tokio::test]
+async fn a_dropped_drain_is_resumed_and_the_statement_told_once() {
+    for by in [Dropper::Settle, Dropper::NextStatement, Dropper::Truncating] {
+        for fails in [false, true] {
+            let c9 = head("c9");
+            let end = if fails { FAILED } else { END };
+            let mut parts = at_once(chunked(&[&c9, BEGIN, ROW, ROW], false));
+            let line = format!("{:x}\r\n{end}\n\r\n0\r\n\r\n", end.len() + 1);
+            parts.push((AFTER_THE_DROP, line.into_bytes()));
+            let (server, mut s) = answering(parts, false).await;
+            match by {
+                Dropper::Settle => {
+                    owe_write(&mut s, RETURNING).await;
+                    dropped_waiting(s.settle()).await;
+                }
+                Dropper::NextStatement => {
+                    owe_write(&mut s, RETURNING).await;
+                    dropped_waiting(s.script("SELECT 1").next()).await;
+                }
+                Dropper::Truncating => {
+                    let mut script = s.script(RETURNING);
+                    let p = script.next().await.unwrap().unwrap();
+                    let mut stream = p.execute(limited(1, OnTruncate::Drain)).await.unwrap();
+                    dropped_waiting(stream.next_batch()).await;
+                }
+            }
+            let settled = s.settle().await;
+            if fails {
+                assert!(constraint(&settled), "{by:?}: {settled:?}");
+            } else {
+                assert!(settled.is_ok(), "{by:?}: {settled:?}");
+            }
+            s.settle().await.expect("told once");
+            assert_eq!(sent(&server, "cursor").len(), 1, "{by:?}: sent once");
+            goes_on(&mut s).await;
+        }
+    }
+}
+
+/// Statements whose end was read, whether they run in a transaction and fail, and why the
+/// session has ended when the check after them was dropped; `None` is a session that goes on.
+const READ_ENDS: [(&str, bool, bool, Option<&str>); 6] = [
+    (RETURNING, false, false, None),
+    (RETURNING, false, true, None),
+    (RETURNING, true, false, Some(STATE_UNREAD)),
+    (RETURNING, true, true, Some(STATE_UNREAD)),
+    ("COMMIT", true, false, None),
+    ("RELEASE s", true, false, Some(UNCONFIRMED)),
+];
+
+/// A session whose next statement ends as `fails` says, and is then held up for longer than any
+/// test waits: in its body's end when `tail`, else in its check.
+async fn held_up_after_its_end(tail: bool, held: bool, fails: bool) -> (Routed, Session) {
+    let c9 = head("c9");
+    let lines = [c9.as_str(), BEGIN, ROW, if fails { FAILED } else { END }];
+    let parts = if tail {
+        stalled(&lines)
+    } else {
+        at_once(chunked(&lines, true))
+    };
+    let server = routed(hrana_unchecked(held, parts)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    if held {
+        read(&mut s, "BEGIN").await.1.unwrap();
+    }
+    (server, s)
+}
+
+/// After a call dropped past a statement's end, for each of `READ_ENDS` and each place to wait:
+/// settle, close and a next statement each tell what was read. `drop_call` runs the statement
+/// and drops the call.
+async fn assert_read_ends_are_kept(drop_call: impl AsyncFn(&mut Session, &str)) {
+    for tail in [true, false] {
+        for (sql, held, fails, why) in READ_ENDS {
+            let case = format!("{sql}, tail {tail}, held {held}, fails {fails}");
+            // What a settle or close says of it: its own failure first, then the session's end.
+            let told = |end: &Result<(), ExecuteError>| match (fails, why) {
+                (true, _) => constraint(end),
+                (false, Some(why)) => ended_with(end, why),
+                (false, None) => end.is_ok(),
+            };
+            let next_says = |next: &Result<(), ExecuteError>| match why {
+                Some(why) => ended_with(next, why),
+                None => next.is_ok(),
+            };
+
+            let (server, mut s) = held_up_after_its_end(tail, held, fails).await;
+            drop_call(&mut s, sql).await;
+            let settled = s.settle().await;
+            assert!(told(&settled), "{case}, settle: {settled:?}");
+            s.settle().await.expect("told once");
+            let (_, next) = read(&mut s, "SELECT 1").await;
+            assert!(next_says(&next), "{case}, after settle: {next:?}");
+            assert!(eventually(&server, "close", "c9").await, "{case}: closed");
+
+            let (_server, mut s) = held_up_after_its_end(tail, held, fails).await;
+            drop_call(&mut s, sql).await;
+            let closed = s.close().await;
+            assert!(told(&closed), "{case}, close: {closed:?}");
+
+            let (_server, mut s) = held_up_after_its_end(tail, held, fails).await;
+            drop_call(&mut s, sql).await;
+            let (_, next) = read(&mut s, "SELECT 1").await;
+            assert!(next_says(&next), "{case}, next: {next:?}");
+            let settled = s.settle().await;
+            assert!(told(&settled), "{case}, settle after next: {settled:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_settle_dropped_after_the_statements_end_keeps_what_it_read() {
+    assert_read_ends_are_kept(async |s: &mut Session, sql: &str| {
+        owe_write(s, sql).await;
+        dropped_waiting(s.settle()).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_next_statement_dropped_after_the_owed_ones_end_keeps_what_it_read() {
+    assert_read_ends_are_kept(async |s: &mut Session, sql: &str| {
+        owe_write(s, sql).await;
+        dropped_waiting(s.script("SELECT 1").next()).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_live_call_dropped_after_the_statements_end_keeps_what_it_read() {
+    assert_read_ends_are_kept(async |s: &mut Session, sql: &str| {
+        let mut script = s.script(sql);
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(Limits::default()).await.unwrap();
+        dropped_waiting(async { while let Ok(Some(_)) = stream.next_batch().await {} }).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_execute_dropped_in_the_check_after_a_failure_before_its_columns_keeps_it() {
+    let whole = chunked(&[&head("c9"), FAILED], true);
+    let server = routed(hrana_unchecked(false, at_once(whole))).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    {
+        let mut script = s.script(FAILED_WRITE);
+        let p = script.next().await.unwrap().unwrap();
+        dropped_waiting(p.execute(Limits::default())).await;
+    }
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+    goes_on(&mut s).await;
+}
+
+#[tokio::test]
+async fn an_error_returned_to_its_live_caller_is_not_reported_again() {
+    // Before the columns, after them, and at the end of a truncating drain.
+    let c9 = head("c9");
+    let early = [c9.as_str(), FAILED];
+    let late = [c9.as_str(), BEGIN, ROW, ROW, FAILED];
+    let all = Limits::default;
+    let cases = [
+        (&early[..], all()),
+        (&late[..], all()),
+        (&late[..], limited(1, OnTruncate::Drain)),
+    ];
+    for (lines, limits) in cases {
+        let (_server, mut s) = answering(at_once(chunked(lines, true)), true).await;
+        let end = {
+            let mut script = s.script(RETURNING);
+            let p = script.next().await.unwrap().unwrap();
+            match p.execute(limits).await {
+                Err(e) => Err(e),
+                Ok(mut stream) => loop {
+                    match stream.next_batch().await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break Ok(()),
+                        Err(e) => break Err(e),
+                    }
+                },
+            }
+        };
+        assert!(constraint(&end), "{end:?}");
+        s.settle().await.expect("told to its caller already");
+        s.close().await.expect("told to its caller already");
+    }
+}
+
+/// A session owing a write that fails in a transaction the server then no longer has.
+async fn owed_failure_taken_back() -> Session {
+    let failing = chunked(&[&head("c2"), BEGIN, ROW, FAILED], true);
+    let replies = vec![ending_reply("c1"), failing];
+    let server = routed(hrana(replies, vec![false, true])).await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    owe_write(&mut s, RETURNING).await;
+    s
+}
+
+#[tokio::test]
+async fn settle_tells_an_owed_failure_before_the_end_of_its_transaction() {
+    let mut s = owed_failure_taken_back().await;
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(ended_with(&next, TAKEN_BACK), "{next:?}");
+}
+
+#[tokio::test]
+async fn close_tells_an_owed_failure_before_the_end_of_its_transaction() {
+    let closed = owed_failure_taken_back().await.close().await;
+    assert!(constraint(&closed), "{closed:?}");
+}
+
+#[tokio::test]
+async fn a_next_statement_tells_the_end_of_the_transaction_and_leaves_the_failure_to_settle() {
+    let mut s = owed_failure_taken_back().await;
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(ended_with(&next, TAKEN_BACK), "{next:?}");
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+}
+
+#[tokio::test]
+async fn an_earlier_failure_does_not_hide_the_unknown_fate_of_the_owed_write() {
+    let c9 = head("c9");
+    let stall = stalled(&[&c9, BEGIN_NONE]);
+    let server = routed(hrana_then(vec![failing_reply("c1")], Vec::new(), stall)).await;
+    let mut s = drained_session(&server, Duration::from_millis(200)).await;
+    // The second write's prepare drains the first, whose failure stays unreported.
+    owe_write(&mut s, "/*unknown*/ UPDATE t SET x = 1").await;
+    owe_write(&mut s, FAILED_WRITE).await;
+    let settled = s.settle().await;
+    assert!(
+        matches!(settled, Err(ExecuteError::SessionClosed)),
+        "{settled:?}"
+    );
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
 }

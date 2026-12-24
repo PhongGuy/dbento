@@ -301,6 +301,24 @@ enum Drained {
     Capped,
 }
 
+/// What settling a dropped call found.
+struct Settled {
+    /// The statement ended in its own error, kept in `Shared::unreported`.
+    failed: bool,
+    /// Whether the session goes on, and if not why it ended.
+    session: Result<(), ExecuteError>,
+}
+
+impl Settled {
+    /// The settled statement left no error of its own.
+    fn session(session: Result<(), ExecuteError>) -> Settled {
+        Settled {
+            failed: false,
+            session,
+        }
+    }
+}
+
 pub(crate) struct Shared {
     pub(crate) client: Client,
     pub(crate) scope: Scope,
@@ -318,7 +336,8 @@ pub(crate) struct Shared {
     pub(crate) state: Mutex<State>,
     /// Mirrors `State::Ended` for `closed()`; written only by `end`.
     pub(crate) ended: watch::Sender<Option<End>>,
-    /// An owed statement's own failure that no caller has reported; `settle` or `close` does.
+    /// What a dropped call left untold, a statement's own failure or the session's end; `settle`
+    /// or `close` tells it.
     pub(crate) unreported: Mutex<Option<ExecuteError>>,
 }
 
@@ -414,7 +433,7 @@ impl Shared {
         }
     }
 
-    /// Keeps a dropped statement's own failure for `settle` or `close`; the first one stands.
+    /// Keeps what a dropped call did not tell for `settle` or `close`; the first one stands.
     fn keep_unreported(&self, e: ExecuteError) {
         self.unreported
             .lock()
@@ -460,11 +479,10 @@ impl Shared {
         }
     }
 
-    /// After a statement's terminal entry, asks its stream (`baton`, from the cursor's header)
-    /// whether a transaction is open, and settles the session by the answer and `leaves`. For
-    /// `Unsure`, "none is open" may also mean the server took the transaction back; that fails the
-    /// stream's next statement, so one is run, and its failure counts as an unread state. So does
-    /// no answer within `bound` and the floor after it.
+    /// Asks a finished statement's stream whether a transaction is open, and settles the session
+    /// by the answer and `leaves`. For `Unsure`, "none is open" may also mean the server took the
+    /// transaction back; that fails the stream's next statement, so one is run, and its failure
+    /// counts as an unread state, as does no answer within `bound` and the floor after it.
     async fn check(
         self: &Arc<Self>,
         baton: Option<String>,
@@ -548,14 +566,22 @@ impl Shared {
 
     /// After a terminal entry: reads the body's end, bounded so a server that holds it open does
     /// not hold the call, then runs the check on the cursor header's baton, both within `bound`.
-    /// The statement's outcome is known by now, so neither the bound nor a cancel undoes it.
+    /// The outcome is known by now, so neither the bound nor a cancel undoes it, and a call dropped
+    /// here takes the statement's own error out of `failed` and keeps it for `settle`.
     async fn conclude(
         self: &Arc<Self>,
         mut cursor: Cursor,
+        failed: &mut Option<ExecuteError>,
         leaves: Leaves,
         bound: Bound,
     ) -> Result<(), ExecuteError> {
-        let settling = Settling::arm(self, cursor.baton());
+        let concluding = Concluding {
+            shared: self,
+            baton: cursor.baton().map(str::to_owned),
+            failed,
+            leaves,
+            armed: true,
+        };
         let started = Instant::now();
         let tail = tokio::time::timeout(TAIL_BOUND, cursor.next());
         // `None` leaves the check its floor alone, whether the time or a cancel used up the bound.
@@ -566,42 +592,34 @@ impl Shared {
         let baton = cursor.baton().map(str::to_owned);
         drop(cursor);
         let checked = self.check(baton, leaves, Bound { left, ..bound }).await;
-        settling.disarm();
+        concluding.disarm();
         checked
     }
 
     /// Reads `cursor` to its terminal entry within `bound`, discarding rows, then checks it in
     /// what is left. A body that breaks first ends the session; one past the bound is stopped by
-    /// dropping it, with a best-effort `close`, and the session is closed.
-    async fn drain(self: &Arc<Self>, mut cursor: Cursor, fate: Fate, bound: Duration) -> Drained {
-        let settling = Settling::arm(self, cursor.baton());
+    /// dropping it, with a best-effort `close`, and the session is closed. A call dropped before
+    /// the terminal entry leaves the cursor owed again.
+    async fn drain(self: &Arc<Self>, cursor: Cursor, fate: Fate, bound: Duration) -> Drained {
         let started = Instant::now();
-        // `Some` holds the statement's own failure, if it ended in one; `None` is a cut.
-        let to_end = async {
-            loop {
-                match cursor.next().await {
-                    Ok(Some(Entry::Row(_) | Entry::Begin(_))) => {}
-                    Ok(Some(Entry::End { .. })) => return Some(None),
-                    Ok(Some(Entry::Failed { code, message })) => {
-                        return Some(Some(ExecuteError::database(code, message)));
-                    }
-                    Ok(None) | Err(_) => return None,
-                }
-            }
+        let mut draining = Draining {
+            shared: self,
+            cursor: Some(cursor),
+            fate,
         };
-        let read = tokio::time::timeout(bound, to_end).await;
-        settling.disarm();
+        let read = tokio::time::timeout(bound, draining.read_to_end()).await;
+        let Some(cursor) = draining.cursor.take() else {
+            return Drained::Cut;
+        };
         match read {
-            Ok(Some(failed)) => {
+            Ok(Some(mut failed)) => {
                 let leaves = fate.leaves(failed.is_some());
                 let bound = Bound {
                     left: bound.saturating_sub(started.elapsed()),
                     cancels: false,
                 };
-                Drained::Ended {
-                    failed,
-                    checked: self.conclude(cursor, leaves, bound).await,
-                }
+                let checked = self.conclude(cursor, &mut failed, leaves, bound).await;
+                Drained::Ended { failed, checked }
             }
             Ok(None) => {
                 self.stop_cursor(cursor, cut_end(fate.rolls_back_at_cap));
@@ -614,32 +632,30 @@ impl Shared {
         }
     }
 
-    /// Drains an owed cursor so the call that met it can go on. Its statement's own failure is
-    /// kept unreported for `settle` or `close`; only what the drain did to the session is returned.
-    async fn settle_owed(
-        self: &Arc<Self>,
-        cursor: Cursor,
-        fate: Fate,
-        bound: Duration,
-    ) -> Result<(), ExecuteError> {
-        match self.drain(cursor, fate, bound).await {
-            Drained::Ended { failed, checked } => {
-                if let Some(e) = failed {
-                    self.keep_unreported(e);
-                }
-                checked
-            }
-            Drained::Cut => Err(cut_end(fate.rolls_back_at_cap).error()),
-            Drained::Capped => Err(capped(fate.rolls_back_at_cap)),
+    /// Drains an owed cursor. Its statement's own failure is kept unreported for `settle` or
+    /// `close`, and only what the drain did to the session is in `session`.
+    async fn settle_owed(self: &Arc<Self>, cursor: Cursor, fate: Fate, bound: Duration) -> Settled {
+        let (failed, session) = match self.drain(cursor, fate, bound).await {
+            Drained::Ended { failed, checked } => (failed, checked),
+            Drained::Cut => (None, Err(cut_end(fate.rolls_back_at_cap).error())),
+            Drained::Capped => (None, Err(capped(fate.rolls_back_at_cap))),
+        };
+        let kept = failed.is_some();
+        if let Some(e) = failed {
+            self.keep_unreported(e);
+        }
+        Settled {
+            failed: kept,
+            session,
         }
     }
 
     /// Settles whatever a dropped call left: an owed cursor, or a sent head.
-    async fn settle_took(self: &Arc<Self>, took: Took) -> Result<(), ExecuteError> {
+    async fn settle_took(self: &Arc<Self>, took: Took) -> Settled {
         match took {
             Took::Baton(baton) => {
                 self.put_idle(baton);
-                Ok(())
+                Settled::session(Ok(()))
             }
             Took::Owed { cursor, fate } => self.settle_owed(*cursor, fate, self.drain).await,
             Took::Sent(sent) => self.settle_sent(sent).await,
@@ -649,14 +665,14 @@ impl Shared {
     /// Waits for a sent request's head, then drains its cursor, both within one drain bound.
     /// The answer goes the way a live call's would; past the bound before the head the server
     /// runs the statement on, its fate unknown, so the socket is dropped and the session closed.
-    async fn settle_sent(self: &Arc<Self>, sent: Sent) -> Result<(), ExecuteError> {
+    async fn settle_sent(self: &Arc<Self>, sent: Sent) -> Settled {
         let started = Instant::now();
         let mut waiting = Waiting {
             shared: self,
             sent: Some(sent),
         };
         let Some(Sent { head, .. }) = waiting.sent.as_mut() else {
-            return Ok(());
+            return Settled::session(Ok(()));
         };
         let answer = tokio::time::timeout(self.drain, head).await;
         let Some(Sent {
@@ -666,25 +682,29 @@ impl Shared {
             ..
         }) = waiting.sent.take()
         else {
-            return Ok(());
+            return Settled::session(Ok(()));
         };
         match answer {
-            Err(_) => Err(self.end_with(End::Closed)),
+            Err(_) => Settled::session(Err(self.end_with(End::Closed))),
             Ok(Ok(cursor)) => {
                 let left = self.drain.saturating_sub(started.elapsed());
                 self.settle_owed(cursor, fate, left).await
             }
             Ok(Err(HeadError::Unsent(_))) => {
                 self.put_idle(baton);
-                Ok(())
+                Settled::session(Ok(()))
             }
             Ok(Err(HeadError::Http(e))) if fate.held => {
-                Err(self.end_with(lost(&e, !fate.rolls_back_at_cap)))
+                let end = lost(&e, !fate.rolls_back_at_cap);
+                Settled::session(Err(self.end_with(end)))
             }
             Ok(Err(HeadError::Http(e))) => {
                 let failed = self.failed_request(e, writes);
                 self.keep_unreported(failed);
-                Ok(())
+                Settled {
+                    failed: true,
+                    session: Ok(()),
+                }
             }
         }
     }
@@ -814,7 +834,9 @@ impl<'a> Taken<'a> {
                         writes: Writes::Unknown,
                     });
                 }
-                took @ (Took::Owed { .. } | Took::Sent(_)) => shared.settle_took(took).await?,
+                took @ (Took::Owed { .. } | Took::Sent(_)) => {
+                    shared.settle_took(took).await.session?;
+                }
             }
         }
     }
@@ -960,37 +982,71 @@ impl Drop for Taken<'_> {
     }
 }
 
-/// A cursor being read to its end and checked, out of its stream's reach. Dropped before it
-/// settles, the call was dropped mid-way and the transaction state is unknown: the session ends.
-struct Settling<'a> {
+/// A cursor being drained, out of its stream's reach. Dropped before its terminal entry is read,
+/// the call was dropped mid-way, and the cursor is owed again to the next one.
+struct Draining<'a> {
+    shared: &'a Arc<Shared>,
+    /// `None` once its terminal entry was read or it was given up: a finished cursor owed again
+    /// would read as a cut.
+    cursor: Option<Cursor>,
+    fate: Fate,
+}
+
+impl Draining<'_> {
+    /// Reads on to the terminal entry, discarding rows. `Some` holds the statement's own failure,
+    /// if it ended in one; `None` is a cut.
+    async fn read_to_end(&mut self) -> Option<Option<ExecuteError>> {
+        let cursor = self.cursor.as_mut()?;
+        loop {
+            match cursor.next().await {
+                Ok(Some(Entry::Row(_) | Entry::Begin(_))) => {}
+                Ok(Some(Entry::End { .. })) => return Some(None),
+                Ok(Some(Entry::Failed { code, message })) => {
+                    return Some(Some(ExecuteError::database(code, message)));
+                }
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for Draining<'_> {
+    fn drop(&mut self) {
+        if let Some(cursor) = self.cursor.take() {
+            self.shared.owe(Box::new(cursor), self.fate);
+        }
+    }
+}
+
+/// A statement whose end was read and whose check is not done. Dropped while armed, its call was
+/// dropped: the session settles as after an unreadable check, and what the call would have told
+/// is kept for `settle` or `close`.
+struct Concluding<'a> {
     shared: &'a Arc<Shared>,
     baton: Option<String>,
+    failed: &'a mut Option<ExecuteError>,
+    leaves: Leaves,
     armed: bool,
 }
 
-impl<'a> Settling<'a> {
-    fn arm(shared: &'a Arc<Shared>, baton: Option<&str>) -> Settling<'a> {
-        Settling {
-            shared,
-            baton: baton.map(str::to_owned),
-            armed: true,
-        }
-    }
-
+impl Concluding<'_> {
     fn disarm(mut self) {
         self.armed = false;
     }
 }
 
-impl Drop for Settling<'_> {
+impl Drop for Concluding<'_> {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
-        if let Some(baton) = self.baton.take() {
-            self.shared.close_later(baton);
+        // The first one kept stands, so the statement's own failure goes before the end.
+        if let Some(e) = self.failed.take() {
+            self.shared.keep_unreported(e);
         }
-        self.shared.end(End::Ended(STATE_UNREAD));
+        if let Err(end) = self.shared.judge(None, self.baton.take(), self.leaves) {
+            self.shared.keep_unreported(end);
+        }
     }
 }
 
@@ -1132,9 +1188,7 @@ impl LibsqlStream {
                 Ok(self.columns.clone())
             }
             Ok(Some(Entry::Failed { code, message })) => {
-                // The statement's own error stands whatever the check finds.
-                let _ = self.terminal(true).await;
-                Err(ExecuteError::database(code, message))
+                Err(self.ended_in_error(code, message).await)
             }
             // A row or an end before the columns is not the Hrana this reader expects.
             Ok(Some(Entry::Row(_) | Entry::End { .. }) | None) | Err(_) => {
@@ -1181,8 +1235,8 @@ impl LibsqlStream {
 
     /// After a terminal entry: reads the body's end, so the connection can be reused, then runs
     /// the check on the cursor header's baton, in what is left of the grace or of the statement
-    /// timeout. `failed`: the entry was the statement's own error.
-    async fn terminal(&mut self, failed: bool) -> Result<(), ExecuteError> {
+    /// timeout. `failed` is the statement's own error, kept for `settle` if this call is dropped.
+    async fn terminal(&mut self, mut failed: Option<ExecuteError>) -> Result<(), ExecuteError> {
         let Some(cursor) = self.cursor.take() else {
             return Ok(());
         };
@@ -1194,8 +1248,17 @@ impl LibsqlStream {
             },
             cancels: true,
         };
-        let leaves = self.fate.leaves(failed);
-        self.shared.conclude(cursor, leaves, bound).await
+        let leaves = self.fate.leaves(failed.is_some());
+        let shared = &self.shared;
+        shared.conclude(cursor, &mut failed, leaves, bound).await
+    }
+
+    /// `terminal` for a statement that ended in its own error, which stands whatever the check
+    /// finds.
+    async fn ended_in_error(&mut self, code: String, message: String) -> ExecuteError {
+        let error = || ExecuteError::database(code.clone(), message.clone());
+        let _ = self.terminal(Some(error())).await;
+        error()
     }
 
     /// The statement stopped before its terminal entry. A read with no baton held is abandoned
@@ -1374,7 +1437,7 @@ impl LibsqlStream {
     /// The statement reached `step_end`: the check, then its outcome, cut short if its grace
     /// discarded rows.
     async fn ended(&mut self, affected: u64) -> Result<StreamItem, ExecuteError> {
-        let checked = self.terminal(false).await;
+        let checked = self.terminal(None).await;
         let batch = self.flush();
         let counts =
             self.columns.is_empty() && (counts_rows(past_filler(&self.sql)) || affected > 0);
@@ -1782,10 +1845,9 @@ impl Driver for LibsqlDriver {
                 }
                 Ok(Some(Entry::End { affected })) => return stream.ended(affected).await,
                 Ok(Some(Entry::Failed { code, message })) => {
-                    // The statement's own error stands whatever the check finds.
-                    let _ = stream.terminal(true).await;
+                    let error = stream.ended_in_error(code, message).await;
                     let batch = stream.flush();
-                    return stream.deliver(batch, Err(ExecuteError::database(code, message)));
+                    return stream.deliver(batch, Err(error));
                 }
                 // A second `step_begin`, or an end with no terminal entry, is a cut.
                 Ok(Some(Entry::Begin(_)) | None) | Err(_) => {
@@ -1812,15 +1874,18 @@ impl Driver for LibsqlDriver {
         CancelHandle::libsql(Arc::clone(&self.shared.cancel))
     }
 
-    /// Drains a cursor a dropped stream left owed, then spends any cancel issued meanwhile. A
-    /// session the drain ended wins; otherwise an owed statement's unreported failure is returned once.
+    /// Drains a cursor a dropped stream left owed, then spends any cancel issued meanwhile. The
+    /// owed statement's own failure is returned first, and the end of its session by the next
+    /// statement; else what ended the session, then whatever a dropped call left untold, once.
     async fn settle(&mut self) -> Result<(), ExecuteError> {
         let settled = match self.shared.take_owed() {
             Some(took) => self.shared.settle_took(took).await,
-            None => Ok(()),
+            None => Settled::session(Ok(())),
         };
         self.shared.cancel.spend();
-        settled?;
+        if !settled.failed {
+            settled.session?;
+        }
         let unreported = self
             .shared
             .unreported
