@@ -5939,3 +5939,285 @@ async fn a_call_dropped_between_rows_loses_none() {
     assert!(dropped > 1, "calls were dropped between rows: {dropped}");
     assert_eq!(got, (0..ROWS).collect::<Vec<_>>());
 }
+
+// A describe or an explain the server never answers.
+
+/// Marks the statement whose describe, or whose plan, is never answered.
+const MUTE: &str = "SELECT 'mute'";
+/// Well past a 300 ms limit, and well short of the 30 s a request may take.
+const UNANSWERED_CALL: Duration = Duration::from_secs(3);
+
+/// Where a statement is prepared or explained.
+#[derive(Debug, Clone, Copy)]
+enum Place {
+    Autocommit,
+    Transaction,
+    ReadOnly,
+}
+
+/// A session, with a 300 ms statement timeout when `timed`, whose server never answers `MUTE`.
+async fn mute_session(place: Place, timed: bool) -> (Routed, Session) {
+    let held = matches!(place, Place::Transaction);
+    let (before, autocommit) = if held {
+        (vec![ending_reply("c1")], vec![false; 8])
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let inner = hrana(before, autocommit);
+    let server = routed(move |path: &str, body: &Value| {
+        let mut parts = inner(path, body);
+        let first = &body["requests"][0];
+        if first.to_string().contains(MUTE) {
+            parts.insert(0, (Duration::from_secs(60), Vec::new()));
+        }
+        parts
+    })
+    .await;
+    let ws = workspace(&server.url);
+    let o = SessionOptions {
+        statement_timeout: timed.then_some(Duration::from_millis(300)),
+        force_read_only: matches!(place, Place::ReadOnly),
+        ..SessionOptions::default()
+    };
+    let mut s = connect(&ws, ws.declared("t").unwrap(), Some(Secret::new("tok")), o)
+        .await
+        .unwrap();
+    if held {
+        read(&mut s, "BEGIN").await.1.unwrap();
+    }
+    (server, s)
+}
+
+/// Resolves once the server has seen the request it never answers.
+async fn mute_seen(server: &Routed) {
+    loop {
+        let seen = server
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, b)| b.to_string().contains(MUTE));
+        if seen {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Prepares or explains `MUTE`, with a cancel once its request is out unless `timed`; `None` is
+/// no answer within `UNANSWERED_CALL`.
+async fn unanswered(
+    server: &Routed,
+    s: &mut Session,
+    explain: bool,
+    timed: bool,
+) -> Option<Result<(), ExecuteError>> {
+    let handle = s.cancel_handle();
+    let call = async {
+        if explain {
+            explained(s, MUTE).await
+        } else {
+            s.script(MUTE).next().await.unwrap().map(|_| ())
+        }
+    };
+    let cancel = async {
+        if !timed {
+            mute_seen(server).await;
+            handle.cancel();
+        }
+    };
+    let both = async { tokio::join!(call, cancel).0 };
+    tokio::time::timeout(UNANSWERED_CALL, both).await.ok()
+}
+
+/// The stop answers in time and the statement is never sent. Outside a transaction the session
+/// goes on; inside one, whose baton the request spent, it has ended and the next call says so.
+async fn assert_unanswered_call_stops(place: Place, explain: bool, timed: bool) {
+    let (server, mut s) = mute_session(place, timed).await;
+    let before = sent(&server, "cursor").len();
+    let end = unanswered(&server, &mut s, explain, timed).await;
+    let stopped = match &end {
+        Some(Err(ExecuteError::Timeout)) => timed,
+        Some(Err(ExecuteError::Cancelled)) => !timed,
+        Some(_) | None => false,
+    };
+    assert!(
+        stopped,
+        "{place:?}, explain {explain}, timed {timed}: {end:?}"
+    );
+    assert_eq!(
+        sent(&server, "cursor").len(),
+        before,
+        "{place:?}: a stopped statement is not sent"
+    );
+    let settled = s.settle().await;
+    assert!(settled.is_ok(), "{place:?}: {settled:?}");
+    if matches!(place, Place::Transaction) {
+        let (_, next) = read(&mut s, "SELECT 1").await;
+        assert!(ended_with(&next, INTERRUPTED), "{next:?}");
+    } else {
+        goes_on(&mut s).await;
+    }
+}
+
+#[tokio::test]
+async fn a_describe_never_answered_keeps_the_statement_timeout() {
+    assert_unanswered_call_stops(Place::Autocommit, false, true).await;
+}
+
+#[tokio::test]
+async fn a_describe_never_answered_in_a_transaction_keeps_the_statement_timeout() {
+    assert_unanswered_call_stops(Place::Transaction, false, true).await;
+}
+
+#[tokio::test]
+async fn a_describe_never_answered_in_a_read_only_session_keeps_the_statement_timeout() {
+    assert_unanswered_call_stops(Place::ReadOnly, false, true).await;
+}
+
+#[tokio::test]
+async fn a_cancel_stops_a_describe_never_answered() {
+    assert_unanswered_call_stops(Place::Autocommit, false, false).await;
+}
+
+#[tokio::test]
+async fn a_cancel_stops_a_describe_never_answered_in_a_transaction() {
+    assert_unanswered_call_stops(Place::Transaction, false, false).await;
+}
+
+#[tokio::test]
+async fn a_cancel_stops_a_describe_never_answered_in_a_read_only_session() {
+    assert_unanswered_call_stops(Place::ReadOnly, false, false).await;
+}
+
+#[tokio::test]
+async fn an_explain_never_answered_keeps_the_statement_timeout() {
+    assert_unanswered_call_stops(Place::Autocommit, true, true).await;
+}
+
+#[tokio::test]
+async fn an_explain_never_answered_in_a_transaction_keeps_the_statement_timeout() {
+    assert_unanswered_call_stops(Place::Transaction, true, true).await;
+}
+
+#[tokio::test]
+async fn an_explain_never_answered_in_a_read_only_session_keeps_the_statement_timeout() {
+    assert_unanswered_call_stops(Place::ReadOnly, true, true).await;
+}
+
+#[tokio::test]
+async fn a_cancel_stops_an_explain_never_answered() {
+    for place in [Place::Autocommit, Place::Transaction, Place::ReadOnly] {
+        assert_unanswered_call_stops(place, true, false).await;
+    }
+}
+
+/// `hrana` whose describes answer after `describe` and whose cursors answer after `cursor`.
+fn slowed(
+    describe: Duration,
+    cursor: Duration,
+    cursors: Vec<Vec<u8>>,
+    autocommit: Vec<bool>,
+) -> impl Fn(&str, &Value) -> Parts + Send + Sync + 'static {
+    let inner = hrana(cursors, autocommit);
+    move |path, body| {
+        let mut parts = inner(path, body);
+        if path.ends_with("/v3/cursor") {
+            parts.insert(0, (cursor, Vec::new()));
+        } else if body["requests"][0]["type"] == "describe" {
+            parts.insert(0, (describe, Vec::new()));
+        }
+        parts
+    }
+}
+
+#[tokio::test]
+async fn a_slow_describe_leaves_execute_only_the_rest_of_the_timeout() {
+    let slow = Duration::from_millis(700);
+    let server = routed(slowed(slow, slow, Vec::new(), Vec::new())).await;
+    let mut s = timed_session(&server, Duration::from_secs(1)).await;
+    let started = Instant::now();
+    // Each wait is under a second, so only one budget for both can fire.
+    let (rows, end) = read(&mut s, PLAIN).await;
+    let took = started.elapsed();
+    assert!(
+        rows == 0 && matches!(end, Err(ExecuteError::Timeout)),
+        "{rows} rows, {end:?}"
+    );
+    assert!(took < Duration::from_millis(1350), "{took:?}");
+}
+
+#[tokio::test]
+async fn time_the_caller_takes_before_execute_does_not_count() {
+    let wait = Duration::from_millis(300);
+    let server = routed(slowed(wait, wait, Vec::new(), Vec::new())).await;
+    let mut s = timed_session(&server, Duration::from_secs(1)).await;
+    let mut script = s.script(PLAIN);
+    let p = script.next().await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let mut stream = p.execute(Limits::default()).await.unwrap();
+    let batch = stream.next_batch().await.unwrap();
+    assert_eq!(batch.map(|b| b.len()), Some(1));
+}
+
+/// The describe's answer is there when its busy thread looks again, but its time is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_describe_that_used_the_whole_timeout_leaves_nothing_to_send() {
+    let begin = ending_reply("c1");
+    let slow = Duration::from_millis(200);
+    let server = routed(slowed(slow, Duration::ZERO, vec![begin], vec![false; 4])).await;
+    let mut s = timed_session(&server, Duration::from_millis(500)).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    {
+        let mut script = s.script(PLAIN);
+        let busy = async {
+            while sent(&server, "describe").len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            std::thread::sleep(Duration::from_millis(700));
+        };
+        let (next, ()) = tokio::join!(script.next(), busy);
+        let p = next.unwrap().unwrap();
+        let end = p.execute(Limits::default()).await.map(|_| ());
+        assert!(matches!(end, Err(ExecuteError::Timeout)), "{end:?}");
+    }
+    assert_eq!(sent(&server, "cursor").len(), 1, "only the BEGIN was sent");
+    s.settle().await.unwrap();
+    goes_on(&mut s).await;
+    assert_eq!(
+        sent(&server, "describe")[2]["baton"],
+        "p1",
+        "the transaction's baton was kept"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_before_the_statement_is_prepared_does_not_stop_it() {
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let mut s = session(&server).await;
+    s.cancel_handle().cancel();
+    goes_on(&mut s).await;
+}
+
+#[tokio::test]
+async fn a_describe_that_fails_within_the_timeout_leaves_the_class_unknown() {
+    // Its connection closes with no answer, or the server refuses to describe it.
+    for sql in ["SELECT 'lost'", "SELECT /*unknown*/ 1"] {
+        let inner = hrana(Vec::new(), Vec::new());
+        let server = routed(move |path: &str, body: &Value| {
+            let first = &body["requests"][0];
+            if first["type"] == "describe" && first["sql"] == "SELECT 'lost'" {
+                return Vec::new();
+            }
+            inner(path, body)
+        })
+        .await;
+        let mut s = timed_session(&server, Duration::from_secs(5)).await;
+        let mut script = s.script(sql);
+        let p = script.next().await.unwrap().unwrap();
+        assert_eq!(p.classification().writes, Writes::Unknown, "{sql}");
+        let mut stream = p.execute(Limits::default()).await.unwrap();
+        let batch = stream.next_batch().await.unwrap();
+        assert_eq!(batch.map(|b| b.len()), Some(1), "{sql}");
+    }
+}

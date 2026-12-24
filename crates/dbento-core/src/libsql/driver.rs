@@ -48,8 +48,8 @@ pub(crate) const UNANSWERED: &str = "a statement that may write, or ran inside a
      was stopped before the server answered, so the session ended; whether a statement outside \
      a transaction committed is unknown, and an open transaction is rolled back when the server \
      expires it, within 10 s";
-pub(crate) const INTERRUPTED: &str = "a call was dropped while the server held an open \
-     transaction, so the session ended; the transaction is rolled back";
+pub(crate) const INTERRUPTED: &str = "a call was stopped or dropped while the server held \
+     an open transaction, so the session ended; the transaction is rolled back";
 
 /// How long a best-effort `close` of a held stream may take.
 const CLOSE_BOUND: Duration = Duration::from_secs(2);
@@ -320,9 +320,10 @@ pub(crate) struct Shared {
     pub(crate) scope: Scope,
     /// Requested (config or caller) or forced by a ReadOnly token scope.
     pub(crate) read_only: bool,
-    /// The statement timeout: a budget of server waits per statement. A statement that may
-    /// write, or runs inside a transaction, may overrun it by up to the stop grace. The check
-    /// after a statement's end may overrun either by up to `CHECK_FLOOR`.
+    /// The statement timeout: a budget of server waits per statement, its describe included, and
+    /// per explain. A statement that may write, or runs inside a transaction, may overrun it by up
+    /// to the stop grace. The check after a statement's end may overrun either by up to
+    /// `CHECK_FLOOR`.
     pub(crate) timeout: Option<Duration>,
     /// How long a cut-short or owed statement may take to drain, its check included; the check
     /// may overrun it by up to `CHECK_FLOOR`.
@@ -1144,8 +1145,16 @@ pub(crate) struct LibsqlScript {
     text: String,
     ranges: Vec<Range<usize>>,
     next: usize,
-    /// The prepared statement, trimmed, and its class.
-    current: Option<(String, Writes)>,
+    current: Option<Current>,
+}
+
+/// The prepared statement `execute` runs next.
+struct Current {
+    /// As written, trimmed.
+    sql: String,
+    writes: Writes,
+    /// What its describe left of the statement timeout.
+    budget: Option<Duration>,
 }
 
 impl LibsqlScript {
@@ -1597,7 +1606,8 @@ impl LibsqlDriver {
     /// EXPLAIN QUERY PLAN rows as (id, parent, notused, detail). On a held baton the same request
     /// asks whether the transaction is still open; unless it is, the plan or its own error still
     /// returns and the session has ended for the next call. A failed request ends it as a
-    /// describe's does. A cancel issued since `prepare_explain` stops it before it is sent.
+    /// describe's does. A cancel issued since `prepare_explain` stops it before it is sent. A later
+    /// cancel, or the statement timeout, stops the wait, and then a held baton's session has ended.
     pub(crate) async fn explain(
         &mut self,
         sql: &str,
@@ -1615,11 +1625,9 @@ impl LibsqlDriver {
         } else {
             vec![execute, json!({"type": "close"})]
         };
-        // A cancel mid-request drops `taken`: a held baton is spent, so the session ends.
-        let answer = shared
-            .cancel
-            .guard(shared.client.pipeline(taken.baton(), &requests))
-            .await?;
+        // A stop mid-request drops `taken`: a held baton is spent, so the session ends.
+        let call = shared.client.pipeline(taken.baton(), &requests);
+        let answer = guarded(&shared.cancel, shared.timeout, call).await?;
         let results = match answer {
             Ok(pipeline) if held => {
                 taken.release();
@@ -1698,9 +1706,11 @@ impl Driver for LibsqlDriver {
     /// to learn whether it writes. A describe the server answers with an error leaves the class
     /// unknown, except on a held baton, where the statement cannot prepare on that stream either:
     /// its error returns unsent and the transaction goes on. A describe request that fails ends
-    /// a held baton's session. A read-only session refuses, before sending the statement, a
-    /// leading ATTACH, DETACH or PRAGMA, anything the server does not describe as a read, and a
-    /// statement whose describe failed (with the describe's own error).
+    /// a held baton's session. A cancel or the statement timeout, which the describe draws from,
+    /// stops the statement itself, never leaving its class unknown, and ends a held baton's
+    /// session too. A read-only session refuses, before sending the statement, a leading ATTACH,
+    /// DETACH or PRAGMA, anything the server does not describe as a read, and a statement whose
+    /// describe failed (with the describe's own error).
     async fn prepare_next(script: &mut LibsqlScript) -> Option<Result<Prepared, ExecuteError>> {
         script.current = None;
         let range = script.ranges.get(script.next)?.clone();
@@ -1724,11 +1734,15 @@ impl Driver for LibsqlDriver {
         } else {
             vec![describe, json!({"type": "close"})]
         };
-        let answer = script
-            .shared
-            .client
-            .pipeline(taken.baton(), &requests)
-            .await;
+        let mut budget = script.shared.timeout;
+        let since = Instant::now();
+        let call = script.shared.client.pipeline(taken.baton(), &requests);
+        // A stop drops `taken`, as in `explain`.
+        let answer = match guarded(&script.shared.cancel, budget, call).await {
+            Ok(answer) => answer,
+            Err(stop) => return Some(Err(stop)),
+        };
+        draw(&mut budget, since);
         let readonly = match answer {
             // A held stream that comes back closed has lost its transaction; never autocommit.
             Ok(pipeline) if held && pipeline.baton.is_none() => {
@@ -1783,7 +1797,11 @@ impl Driver for LibsqlDriver {
             Some(false) => Writes::Yes,
             None => Writes::Unknown,
         };
-        script.current = Some((sql.clone(), classification.writes));
+        script.current = Some(Current {
+            sql: sql.clone(),
+            writes: classification.writes,
+            budget,
+        });
         Some(Ok(Prepared {
             sql,
             column_count: None,
@@ -1796,12 +1814,18 @@ impl Driver for LibsqlDriver {
     }
 
     /// Sends the statement as a cursor on the held baton, or with none, and reads up to its
-    /// columns. From here the stream owns the request.
+    /// columns, in what the describe left of the statement timeout: with nothing left it is a
+    /// timeout and nothing is sent. From here the stream owns the request.
     async fn execute(
         script: &mut LibsqlScript,
         limits: Limits,
     ) -> Result<(Vec<ColumnInfo>, LibsqlStream), ExecuteError> {
-        let Some((sql, writes)) = script.current.take() else {
+        let Some(Current {
+            sql,
+            writes,
+            mut budget,
+        }) = script.current.take()
+        else {
             return Err(ExecuteError::SessionClosed);
         };
         let shared = Arc::clone(&script.shared);
@@ -1811,6 +1835,10 @@ impl Driver for LibsqlDriver {
             taken.restore();
             return Err(e);
         }
+        if budget.is_some_and(|left| left.is_zero()) {
+            taken.restore();
+            return Err(ExecuteError::Timeout);
+        }
         taken.writes = writes;
         let held = taken.held();
         let abandon = abandons_at_once(writes, held);
@@ -1819,7 +1847,6 @@ impl Driver for LibsqlDriver {
         let may_land = !abandon && (!matches!(writes, Writes::No) || ends);
         let fate = Fate::of(&sql, held);
         taken.fate = fate;
-        let mut budget = shared.timeout;
         let since = Instant::now();
         let sent = guarded(&shared.cancel, budget, taken.cursor(&sql)).await;
         draw(&mut budget, since);
