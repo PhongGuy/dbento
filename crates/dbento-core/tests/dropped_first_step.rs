@@ -96,7 +96,8 @@ mod postgres {
     use crate::support::pg_proxy::{Cancels, proxied_fixture, uncancellable_fixture};
     use crate::support::{PgFixture, collect, named, pg_fixture, values as bind};
     use dbento_core::{
-        Engine, ExplainMode, OnTruncate, SessionOptions, TxnError, TxnState, explain_request,
+        Engine, ExplainMode, IntrospectError, OnTruncate, SessionOptions, TxnError, TxnState,
+        explain_request,
     };
 
     /// The holder's open insert of `(1, 'holder')`, which the session's insert of key 1 waits on.
@@ -1240,6 +1241,45 @@ mod postgres {
         );
         s.rollback().await.unwrap();
         reported_once("refused explain", &mut s).await;
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lookup_refused_by_the_failed_block_keeps_the_read_error_past_the_rollback() {
+        let t = dbento_core::RelationRef::new("public", "t");
+        for pinned in [false, true] {
+            let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+            run_cut(&mut s, FAILS_ONCE_CUT).await;
+            let refused = if pinned {
+                s.relation_objects(&t).await.map(|_| ())
+            } else {
+                s.schemas().await.map(|_| ())
+            };
+            assert!(
+                matches!(&refused, Err(IntrospectError::Execute(ExecuteError::Database { code, .. }))
+                    if code == "25P02"),
+                "pinned {pinned}: {refused:?}"
+            );
+            s.rollback().await.unwrap();
+            reported_once(&format!("refused lookup, pinned {pinned}"), &mut s).await;
+            closed(s).await.unwrap();
+        }
+    }
+
+    // It hides its own refusal, so the user has been told nothing.
+    #[tokio::test]
+    async fn asking_for_the_current_schema_in_a_failed_block_leaves_the_error_to_the_rollback() {
+        let (_fx, mut s) = plain_session().await;
+        run_cut(
+            &mut s,
+            &format!("SET search_path = pg_catalog; BEGIN; {FAILS_ONCE_CUT}"),
+        )
+        .await;
+        assert_eq!(s.current_database().await, None);
+        s.rollback().await.unwrap();
+        let r = settled(&mut s).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(s.current_database().await.as_deref(), Some("pg_catalog"));
         closed(s).await.unwrap();
     }
 

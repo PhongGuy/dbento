@@ -2443,7 +2443,7 @@ impl PgDriver {
     /// The current schema once a search path change moved it off the session's first one;
     /// None on failure, since the database itself never changes on Postgres.
     pub(crate) async fn moved_schema(&mut self) -> Option<String> {
-        let rows = self.catalog(CURRENT_SCHEMA_SQL, &[]).await.ok()?;
+        let rows = self.untold_catalog(CURRENT_SCHEMA_SQL, &[]).await.ok()?;
         let row = rows.first()?;
         let now = cell::<Option<String>>(row, 0).ok()??;
         let opened = cell::<Option<String>>(row, 1).ok()?;
@@ -2459,16 +2459,35 @@ impl PgDriver {
     /// Runs one fixed catalog query after settling what earlier statements owe. A read-only
     /// session wraps it in `BEGIN READ ONLY` and ends the wrapper at once; a read-write one
     /// runs it bare, so a user's open transaction is neither committed nor rolled back.
+    /// A refusal by the user's failed block counts as telling them of the failure.
     pub(crate) async fn catalog(
         &mut self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, IntrospectError> {
+        self.told(self.untold_catalog(sql, params).await)
+    }
+
+    /// Pins the kept error once a lookup's answer tells the user that the block had failed. Called
+    /// after the last await, so a lookup dropped before its answer pins nothing.
+    fn told<T>(&self, answer: Result<T, ExecuteError>) -> Result<T, IntrospectError> {
+        if let Err(e) = &answer {
+            pin_if_block_failed(&self.owed, e);
+        }
+        Ok(answer?)
+    }
+
+    /// `catalog` for a caller that keeps the error to itself.
+    async fn untold_catalog(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, ExecuteError> {
         // An earlier statement's drain error is that statement's; only a lost session counts.
         if let Err(e) = self.settle_session().await
             && e.closes_session()
         {
-            return Err(ExecuteError::SessionClosed.into());
+            return Err(ExecuteError::SessionClosed);
         }
         let result = async {
             if self.read_only {
@@ -2490,9 +2509,9 @@ impl PgDriver {
         if let Err(e) = self.settle_session().await
             && e.closes_session()
         {
-            return Err(ExecuteError::SessionClosed.into());
+            return Err(ExecuteError::SessionClosed);
         }
-        Ok(result?)
+        result
     }
 
     /// `catalog` with `search_path` pinned to `pg_catalog` for its one query, so every name the
@@ -2541,7 +2560,7 @@ impl PgDriver {
         {
             return Err(ExecuteError::SessionClosed.into());
         }
-        Ok(result?)
+        self.told(result)
     }
 
     /// Settles what earlier statements owe, spending every earlier cancel; only a lost
