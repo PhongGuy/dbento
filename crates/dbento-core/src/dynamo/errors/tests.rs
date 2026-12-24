@@ -23,12 +23,8 @@ fn insert() -> StatementRequest<'static> {
 
 /// The mapped error of one insert, which gets a single attempt.
 async fn failed(client: &DynamoClient) -> ExecuteError {
-    execute_error(
-        client
-            .execute_statement(insert())
-            .await
-            .expect_err("an error"),
-    )
+    let e = client.execute_statement(insert()).await;
+    statement_error(e.expect_err("an error"), Kind::Insert)
 }
 
 async fn failed_with(reply: Reply) -> ExecuteError {
@@ -313,6 +309,12 @@ fn select() -> StatementRequest<'static> {
     }
 }
 
+/// The mapped error of one select.
+async fn selected(client: &DynamoClient) -> ExecuteError {
+    let e = client.execute_statement(select()).await;
+    statement_error(e.expect_err("an error"), Kind::Select)
+}
+
 #[tokio::test]
 async fn a_refused_channel_is_ssh_at_connect_and_on_statements_and_only_reads_retry() {
     let server = FakeServer::start(None, false, None).await;
@@ -329,7 +331,7 @@ async fn a_refused_channel_is_ssh_at_connect_and_on_statements_and_only_reads_re
     }
     assert!(dials.dialled().len() >= 2, "the ping is a read and retried");
     let before = dials.dialled().len();
-    match execute_error(client.execute_statement(select()).await.unwrap_err()) {
+    match selected(&client).await {
         ExecuteError::Database { code, message, .. } => {
             assert_eq!(code, "ssh");
             assert!(message.contains("would not open a channel"), "{message}");
@@ -338,7 +340,7 @@ async fn a_refused_channel_is_ssh_at_connect_and_on_statements_and_only_reads_re
     }
     assert!(dials.dialled().len() >= before + 2, "a select is retried");
     let before = dials.dialled().len();
-    let e = execute_error(client.execute_statement(insert()).await.unwrap_err());
+    let e = failed(&client).await;
     assert!(
         matches!(&e, ExecuteError::Database { code, .. } if code == "ssh"),
         "{e:?}"
@@ -364,7 +366,7 @@ async fn with_the_link_down_connect_names_the_tunnel_and_a_statement_ends_the_se
         ),
         other => panic!("{other:?}"),
     }
-    let e = execute_error(client.execute_statement(select()).await.unwrap_err());
+    let e = selected(&client).await;
     assert!(
         matches!(&e, ExecuteError::SessionEnded { reason } if reason == "the SSH tunnel closed; reconnect"),
         "{e:?}"
@@ -382,7 +384,7 @@ async fn a_link_that_dies_mid_statement_ends_the_session_without_a_retry() {
     let dials = Dials::default();
     let client = tunnelled(&dials, server.port, alive(&flag));
     client.list_tables(None, Some(1)).await.unwrap();
-    let e = execute_error(client.execute_statement(select()).await.unwrap_err());
+    let e = selected(&client).await;
     assert!(matches!(&e, ExecuteError::SessionEnded { .. }), "{e:?}");
     assert_eq!(
         dials.dialled().len(),
@@ -393,18 +395,15 @@ async fn a_link_that_dies_mid_statement_ends_the_session_without_a_retry() {
 }
 
 #[tokio::test]
-async fn a_dead_pooled_channel_with_the_link_up_stays_transport() {
+async fn a_dead_pooled_channel_with_the_link_up_loses_a_writes_answer() {
     // The server drops every request after the first unanswered; the link stays up.
     let unrelated = Arc::new(AtomicBool::new(true));
     let server = FakeServer::start(None, true, Some((1, unrelated))).await;
     let dials = Dials::default();
     let client = tunnelled(&dials, server.port, up());
     client.list_tables(None, Some(1)).await.unwrap();
-    let e = execute_error(client.execute_statement(insert()).await.unwrap_err());
-    assert!(
-        matches!(&e, ExecuteError::Database { code, .. } if code == "transport"),
-        "{e:?}"
-    );
+    answer_lost(&failed(&client).await, "dispatch failure", true);
+    transport(selected(&client).await);
 }
 
 #[tokio::test]
@@ -424,11 +423,173 @@ async fn a_proxy_refusal_stays_a_proxy_error_at_connect_and_on_statements() {
         Some(ConnectError::ProxyAuth { address: a }) => assert_eq!(a, address),
         other => panic!("{other:?}"),
     }
-    match execute_error(client.execute_statement(insert()).await.unwrap_err()) {
+    match failed(&client).await {
         ExecuteError::Database { code, message, .. } => {
             assert_eq!(code, "proxy");
             assert!(message.contains(&address), "{message}");
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// `e` must say that a write's answer was lost for `reason`.
+#[track_caller]
+fn answer_lost(e: &ExecuteError, reason: &str, open: bool) {
+    assert!(
+        matches!(e, ExecuteError::AnswerLost { reason: why, session_open, .. }
+            if why.contains(reason) && *session_open == open),
+        "{e:?}"
+    );
+}
+
+/// `e` must be a plain transport failure; its message.
+#[track_caller]
+fn transport(e: ExecuteError) -> String {
+    let (code, message, _) = database(e);
+    assert_eq!(code, "transport", "{message}");
+    message
+}
+
+async fn within<F: Future>(f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(30), f)
+        .await
+        .expect("the test did not end within 30 s")
+}
+
+/// The SDK's own client, as an untunnelled connection uses it, on `endpoint`.
+fn direct(endpoint: String) -> DynamoClient {
+    let mut settings = test_settings(false, None);
+    settings.endpoint = Some(endpoint);
+    DynamoClient::new(settings, crate::aws::https_client())
+}
+
+/// A server that reads one request per connection, answers `head` and `body`, and closes.
+async fn answering(status: u16, length: usize, body: &'static str) -> u16 {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let mut asked = Vec::new();
+            // The whole request holds the statement's text, which only its body carries.
+            while !String::from_utf8_lossy(&asked).contains("\"Statement\"") {
+                if tcp.read_buf(&mut asked).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/x-amz-json-1.0\r\ncontent-length: {length}\r\n\r\n{body}"
+            );
+            let _ = tcp.write_all(head.as_bytes()).await;
+            let _ = tcp.shutdown().await;
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn a_write_that_never_found_its_server_is_not_in_doubt() {
+    within(async {
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let tls = dbento_testkit::named_tls(&["localhost"]);
+        let server = FakeServer::start(Some(&tls), true, None).await;
+        for endpoint in [
+            format!("http://127.0.0.1:{closed}"),
+            "http://dynamodb.test.invalid:8000".to_owned(),
+            // A certificate no root vouches for, so the handshake fails.
+            format!("https://localhost:{}", server.port),
+        ] {
+            transport(failed(&direct(endpoint)).await);
+        }
+        let mut settings = test_settings(false, None);
+        settings.endpoint = Some("https://localhost:8000".to_owned());
+        let dials = Dials::default();
+        let http = tunnelled_client_with(dials.to(server.port), up(), Vec::new());
+        transport(failed(&DynamoClient::new(settings, http)).await);
+        assert_eq!(dials.dialled().len(), 1);
+        let to_closed = tunnelled(&Dials::default(), closed, up());
+        transport(failed(&to_closed).await);
+        assert!(server.seen().is_empty(), "a request went out after all");
+    })
+    .await;
+}
+
+#[test]
+fn a_request_that_could_not_be_built_is_not_in_doubt() {
+    let e: CallError<aws_sdk_dynamodb::operation::execute_statement::ExecuteStatementError> =
+        SdkError::construction_failure("the request could not be built").into();
+    transport(statement_error(e, Kind::Insert));
+}
+
+#[tokio::test]
+async fn a_write_whose_connection_drops_before_its_answer_is_in_doubt() {
+    within(async {
+        let up = Arc::new(AtomicBool::new(true));
+        let server = FakeServer::start(None, true, Some((0, up))).await;
+        let client = direct(format!("http://127.0.0.1:{}", server.port));
+        for kind in [Kind::Insert, Kind::Update, Kind::Delete, Kind::Other] {
+            let request = StatementRequest { kind, ..insert() };
+            let e = client.execute_statement(request).await.unwrap_err();
+            answer_lost(&statement_error(e, kind), "dispatch failure", true);
+        }
+        assert_eq!(server.seen().len(), 4, "a write was sent twice");
+        transport(selected(&client).await);
+        let e = client.list_tables(None, Some(1)).await.unwrap_err();
+        transport(execute_error(e));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_write_whose_answer_was_cut_in_its_body_is_in_doubt_unless_refused() {
+    within(async {
+        for status in [200, 500] {
+            let port = answering(status, 100, "{\"It").await;
+            let client = direct(format!("http://127.0.0.1:{port}"));
+            answer_lost(&failed(&client).await, "response error", true);
+            let (code, message, _) = database(selected(&client).await);
+            assert_eq!(code, format!("HTTP {status}"));
+            assert!(message.contains("not DynamoDB JSON"), "{message}");
+        }
+        let port = answering(400, 100, "{\"__ty").await;
+        let e = failed(&direct(format!("http://127.0.0.1:{port}"))).await;
+        assert_eq!(database(e).0, "HTTP 400");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_write_is_in_doubt_only_when_the_tunnel_closed_after_it_was_sent() {
+    within(async {
+        let flag = Arc::new(AtomicBool::new(true));
+        let server = FakeServer::start(None, true, Some((1, Arc::clone(&flag)))).await;
+        let client = tunnelled(&Dials::default(), server.port, alive(&flag));
+        client.list_tables(None, Some(1)).await.unwrap();
+        answer_lost(&failed(&client).await, "the SSH tunnel closed", false);
+        assert_eq!(server.seen().len(), 2, "the write went out once");
+        // The link is known to be closed now, so this one is never sent.
+        let e = failed(&client).await;
+        assert!(matches!(&e, ExecuteError::SessionEnded { .. }), "{e:?}");
+        assert_eq!(server.seen().len(), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_write_refused_by_a_link_that_just_died_was_never_sent() {
+    let flag = Arc::new(AtomicBool::new(true));
+    let dying = Arc::clone(&flag);
+    let dial: crate::aws::tunnel::DialFn = Arc::new(move |host: String, port: u16| {
+        dying.store(false, Ordering::SeqCst);
+        let refused = crate::aws::tunnel::fake_server::refusal(&host, port);
+        Box::pin(async move { Err(crate::ssh::stream::DialError::Route(refused)) })
+    });
+    let mut settings = test_settings(false, None);
+    settings.endpoint = Some("http://dynamodb.test.invalid:8000".to_owned());
+    let http = tunnelled_client_with(dial, alive(&flag), Vec::new());
+    let e = failed(&DynamoClient::new(settings, http)).await;
+    assert!(matches!(&e, ExecuteError::SessionEnded { .. }), "{e:?}");
 }

@@ -1,8 +1,10 @@
 //! A connection cut while a write waits for its answer: the error keeps the reason the
 //! connection ended and says the write may or may not have been saved. A read, an idle loss and
 //! a write that cannot have been saved never say so.
-#![cfg(any(feature = "redis", feature = "surrealdb"))]
+#![cfg(any(feature = "redis", feature = "surrealdb", feature = "dynamodb"))]
 
+#[cfg(feature = "dynamodb")]
+mod dynamo;
 #[cfg(feature = "redis")]
 mod redis;
 #[cfg(feature = "surrealdb")]

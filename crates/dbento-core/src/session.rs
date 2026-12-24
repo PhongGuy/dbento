@@ -842,7 +842,8 @@ impl ExecuteError {
     }
 
     /// The error of a write whose answer was lost for `reason`; `session_open` says whether the
-    /// session can still run statements.
+    /// session can still run statements. `reason` must not itself say that the session is closed,
+    /// since the text adds that when it is.
     pub fn answer_lost(reason: impl Into<String>, session_open: bool) -> Self {
         ExecuteError::AnswerLost {
             reason: reason.into(),
