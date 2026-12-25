@@ -469,6 +469,223 @@ fn a_word_that_may_not_be_what_runs_names_nothing() {
     }
 }
 
+/// SQL Server needs no `;` between statements, and the parser takes many a second one for an
+/// alias.
+#[test]
+fn a_second_sql_server_statement_names_nothing() {
+    let mut wrong = Vec::new();
+    for second in [
+        "SHUTDOWN",
+        "SHUTDOWN WITH NOWAIT",
+        "RECONFIGURE",
+        "CHECKPOINT",
+        "COMMIT",
+        "COMMIT TRAN",
+        "ROLLBACK",
+        "SAVE TRAN s",
+        "BEGIN TRAN",
+        "KILL 53",
+        "DBCC FREEPROCCACHE",
+        "BACKUP DATABASE d TO DISK = 'f'",
+        "RESTORE DATABASE d FROM DISK = 'f'",
+        "BULK INSERT t FROM 'f'",
+        "USE d",
+        "GRANT DELETE ON t TO u",
+        "DENY SELECT ON t TO u",
+        "REVOKE SELECT ON t FROM u",
+        "WAITFOR DELAY '00:00:01'",
+        "REVERT",
+        "SETUSER",
+        "RETURN",
+        "OPEN c",
+        "CLOSE c",
+        "DEALLOCATE c",
+        "FETCH c",
+        "RECEIVE * FROM q",
+        "SEND ON CONVERSATION @h",
+        "END CONVERSATION @h",
+        "GET CONVERSATION GROUP @g FROM q",
+        "MOVE CONVERSATION @h TO @g",
+        "ENABLE TRIGGER g ON t",
+        "DISABLE TRIGGER g ON t",
+        "ADD SIGNATURE TO p BY CERTIFICATE c",
+        "SET NOCOUNT ON",
+        "DELETE t",
+        "EXEC p",
+        "CREATE TABLE z (a INT)",
+        "ALTER TABLE z ADD b INT",
+        "IF EXISTS (SELECT 1) PRINT 'x'",
+    ] {
+        for first in ["INSERT INTO t SELECT 1", "INSERT INTO t SELECT a FROM b"] {
+            let sql = format!("{first} {second}");
+            let label = label(Engine::Mssql, &sql);
+            if label != "statement" {
+                wrong.push(format!("{sql}: {label}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let after_on = "SET IDENTITY_INSERT t ON DELETE FROM t";
+    assert_eq!(label(Engine::Mssql, after_on), "statement");
+}
+
+/// The words that start a statement also stand inside one.
+#[test]
+fn a_lone_sql_server_statement_keeps_its_verb() {
+    let mut wrong = Vec::new();
+    for (sql, want) in [
+        (
+            "INSERT INTO t SELECT a FROM b ORDER BY a OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY",
+            "INSERT",
+        ),
+        ("INSERT INTO t (a) VALUES (1)", "INSERT"),
+        ("INSERT INTO t SELECT a AS [commit] FROM b", "INSERT"),
+        ("UPDATE t SET a = 1 FROM t JOIN u ON t.a = u.a", "UPDATE"),
+        ("CREATE OR ALTER VIEW v AS SELECT 1 AS a", "CREATE"),
+        ("ALTER TABLE t ADD b INT", "ALTER"),
+        ("GRANT SELECT ON t TO u WITH GRANT OPTION", "GRANT"),
+        ("DROP TABLE IF EXISTS t", "DROP"),
+        ("CREATE VIEW v AS SELECT 1 AS a", "CREATE"),
+        ("COMMIT", "COMMIT"),
+        (
+            "CREATE TABLE t (a INT REFERENCES u(a) ON DELETE CASCADE)",
+            "CREATE",
+        ),
+    ] {
+        let label = label(Engine::Mssql, sql);
+        if label != want {
+            wrong.push(format!("{sql}: {label}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The server runs the statement after FOR.
+#[test]
+fn a_mariadb_set_statement_names_nothing() {
+    for sql in [
+        "SET STATEMENT max_statement_time=1 FOR DELETE FROM t",
+        "set /* c */ statement max_statement_time=1 for delete from t",
+        "SET /*M! STATEMENT max_statement_time=1 FOR */ DELETE FROM t",
+    ] {
+        assert_eq!(label(Engine::Mysql, sql), "statement", "{sql:?}");
+    }
+    let plain = "SET GLOBAL max_connections = 5";
+    assert_eq!(label(Engine::Mysql, plain), "SET");
+}
+
+#[test]
+fn a_write_inside_another_statement_names_nothing() {
+    use Engine::*;
+    let mut wrong = Vec::new();
+    for (engine, sql) in [
+        (
+            Postgres,
+            "CREATE TABLE z AS WITH d AS (DELETE FROM t WHERE a = 1 RETURNING a) SELECT * FROM d",
+        ),
+        (
+            Postgres,
+            "INSERT INTO z WITH d AS (DELETE FROM t WHERE a = 1 RETURNING a) SELECT * FROM d",
+        ),
+        (
+            Postgres,
+            "COPY (DELETE FROM t WHERE a = 1 RETURNING a) TO STDOUT",
+        ),
+        (
+            Postgres,
+            "EXPLAIN ANALYZE INSERT INTO z WITH d AS (UPDATE t SET a = 1 RETURNING a) TABLE d",
+        ),
+        (Postgres, "PREPARE p AS DELETE FROM t WHERE a = 1"),
+        (
+            Duckdb,
+            "CREATE TABLE z AS WITH d AS (DELETE FROM t WHERE a = 1 RETURNING a) FROM d",
+        ),
+        (
+            Duckdb,
+            "INSERT INTO z WITH d AS (WITH x AS (SELECT 1) DELETE FROM t RETURNING [1]) FROM d",
+        ),
+        (Duckdb, "PREPARE p AS DELETE FROM t WHERE a = 1"),
+        (
+            Mssql,
+            "INSERT INTO h SELECT a FROM (DELETE FROM t OUTPUT deleted.a WHERE a = 1) AS d",
+        ),
+        #[cfg(feature = "surrealdb")]
+        (Surrealdb, "CREATE a SET b = (DELETE t WHERE true)"),
+        #[cfg(feature = "surrealdb")]
+        (Surrealdb, "UPDATE a:1 SET b = { DELETE t:1; 1 }"),
+        #[cfg(feature = "surrealdb")]
+        (Surrealdb, "CREATE a CONTENT { b: (CREATE c) }"),
+        #[cfg(feature = "surrealdb")]
+        (Surrealdb, "DEFINE PARAM $p VALUE (DELETE t:1)"),
+    ] {
+        let label = label(engine, sql);
+        if label != "statement" {
+            wrong.push(format!("{engine:?} {sql}: {label}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// These name an event or an action, or keep a body for later: only the outer verb runs.
+#[test]
+fn ordinary_ddl_keeps_its_verb() {
+    use Engine::*;
+    for (engine, sql, want) in [
+        (
+            Postgres,
+            "CREATE TRIGGER g BEFORE DELETE OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f()",
+            "CREATE",
+        ),
+        (
+            Postgres,
+            "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES u ON UPDATE CASCADE ON DELETE SET NULL",
+            "ALTER",
+        ),
+        (
+            Postgres,
+            "CREATE RULE r AS ON DELETE TO t DO INSTEAD DELETE FROM u",
+            "CREATE",
+        ),
+        (Postgres, "GRANT DELETE, UPDATE ON t TO u", "GRANT"),
+        (
+            Postgres,
+            "INSERT INTO t SELECT 1 ON CONFLICT (a) DO UPDATE SET a = 2",
+            "INSERT",
+        ),
+        (
+            Postgres,
+            "MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN DELETE",
+            "MERGE",
+        ),
+        (
+            Postgres,
+            "EXPLAIN ANALYZE DELETE FROM t WHERE a = 1",
+            "DELETE",
+        ),
+        (Duckdb, "INSERT INTO t (a, b) VALUES (1, 2)", "INSERT"),
+        (Duckdb, "INSERT INTO t (update, b) VALUES (1, 2)", "INSERT"),
+        (
+            Surrealdb,
+            "DEFINE EVENT e ON TABLE t WHEN true THEN (DELETE u)",
+            "DEFINE",
+        ),
+        (
+            Surrealdb,
+            "DEFINE TABLE t PERMISSIONS FOR create, update, delete NONE",
+            "DEFINE",
+        ),
+        (Surrealdb, "DEFINE FUNCTION fn::f() { DELETE t }", "DEFINE"),
+        (
+            Surrealdb,
+            "INSERT INTO t { id: 1, delete: 2 } ON DUPLICATE KEY UPDATE a = 1",
+            "INSERT",
+        ),
+        (Surrealdb, "CREATE t SET update = 1", "CREATE"),
+    ] {
+        assert_eq!(label(engine, sql), want, "{engine:?} {sql:?}");
+    }
+}
+
 #[test]
 fn two_statements_a_with_or_a_read_that_writes_name_nothing() {
     use Engine::*;

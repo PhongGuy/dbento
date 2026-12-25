@@ -175,8 +175,55 @@ pub(super) fn merge_unguarded(batch: &str) -> Option<Unguarded> {
 /// Statements that may follow another without a `;`, which the parser can take for a name.
 const HIDEABLE: &str = "INSERT UPDATE DELETE MERGE TRUNCATE DROP EXEC EXECUTE";
 
+/// The other words that start a statement. SELECT and WITH are left out: the parser never takes
+/// them for a name.
+const OTHER_STARTS: &str = "ALTER BACKUP BEGIN BREAK BULK CHECKPOINT CLOSE COMMIT CONTINUE COPY \
+    CREATE DBCC DEALLOCATE DECLARE DENY DUMP FETCH GOTO GRANT IF KILL LINENO LOAD OPEN PRINT \
+    RAISERROR READTEXT RECEIVE RECONFIGURE RENAME RESTORE RETURN REVERT REVOKE ROLLBACK SAVE \
+    SETUSER SHUTDOWN THROW UPDATETEXT USE WAITFOR WHILE WRITETEXT";
+
+/// Words that start a statement only before one of the words beside them.
+const PAIRED_STARTS: &[(&str, &str)] = &[
+    ("ADD", "SIGNATURE SENSITIVITY COUNTER"),
+    ("ENABLE DISABLE", "TRIGGER"),
+    ("END GET MOVE", "CONVERSATION"),
+    ("SEND", "ON"),
+];
+
+/// Whether token `i`, not the first, may start a statement of its own or one nested in brackets.
+fn may_start(tokens: &[Code<'_>], i: usize) -> bool {
+    let at = |n: usize, any: &str| is_word(tokens, n, any);
+    if tokens[i].2 > 0 {
+        // MERGE JOIN and MERGE UNION in an OPTION list are hints.
+        return tokens[i - 1].1 == "("
+            && at(i, "INSERT UPDATE DELETE MERGE")
+            && !at(i + 1, "JOIN UNION");
+    }
+    // ON ends a SET option, so there a statement can follow it.
+    let ended = at(0, "SET") && at(i - 1, "ON");
+    if at(i - 1, NOT_A_STATEMENT_AFTER) && !ended {
+        return false;
+    }
+    if at(i, HIDEABLE) {
+        return true;
+    }
+    // A routine's body runs to the end of the batch, and WITH opens options.
+    if defines_routine(tokens) || at(i - 1, "WITH") {
+        return false;
+    }
+    let exists = at(i + 1, "EXISTS") && tokens.get(i + 2).is_none_or(|t| t.1 != "(");
+    let clause = (at(i, "ALTER") && at(i - 1, "OR"))
+        || (at(i, "FETCH") && at(i - 1, "ROW ROWS"))
+        || (at(i, "IF") && exists);
+    (at(i, OTHER_STARTS) && !clause)
+        || (at(i, "SET") && at(0, "INSERT DELETE"))
+        || PAIRED_STARTS
+            .iter()
+            .any(|&(word, next)| at(i, word) && at(i + 1, next))
+}
+
 /// The first word of a batch that holds exactly one statement and no control flow; `None` when
-/// the parser rejects it, or when a later word may start a statement the parser overlooked.
+/// the parser rejects it, or when a later word may start a statement it overlooked or nested.
 pub(crate) fn mssql_lone_verb(batch: &str) -> Option<String> {
     let lone = on_parse_stack(|| {
         parse_sql(&MsSqlDialect {}, batch)
@@ -184,11 +231,7 @@ pub(crate) fn mssql_lone_verb(batch: &str) -> Option<String> {
     })
     .unwrap_or(false);
     let tokens = code_tokens(batch);
-    let hidden = (1..tokens.len()).any(|i| {
-        tokens[i].2 == 0
-            && is_word(&tokens, i, HIDEABLE)
-            && !is_word(&tokens, i - 1, NOT_A_STATEMENT_AFTER)
-    });
+    let hidden = (1..tokens.len()).any(|i| may_start(&tokens, i));
     match tokens.first() {
         Some((TsqlKind::Word, word, _)) if lone && !hidden => Some((*word).to_owned()),
         _ => None,

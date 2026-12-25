@@ -1,10 +1,11 @@
 //! The word that names a statement, read the way the engine that runs it reads the text.
 
-use pg_query::protobuf::Token as PgToken;
+use pg_query::{NodeEnum, NodeRef, protobuf::Token as PgToken};
 
 use crate::Engine;
 use crate::classify::{leading_keyword, mssql::mssql_lone_verb, mysql_leading_keyword};
 use crate::duck_lex::{Token as DuckToken, Tokens, strip_unicode_spaces};
+use crate::parse_stack::{NoTree, with_pg_tree};
 use crate::ranges::statement_count;
 use crate::session::{Unguarded, Writes};
 
@@ -12,8 +13,9 @@ use crate::session::{Unguarded, Writes};
 const STATEMENT: &str = "statement";
 
 /// What `sql` runs on `engine`: its verb in capitals, a MongoDB method as written, or "statement"
-/// when that is not certain. A text of several statements, one that opens with `WITH`, and one
-/// that opens as a read although `writes` or `unguarded` says it changes something are not.
+/// when that is not certain. A text of several statements, one that opens with `WITH`, one with a
+/// write nested in it, and one that opens as a read although `writes` or `unguarded` says it
+/// changes something are not.
 pub fn statement_label(
     engine: Engine,
     sql: &str,
@@ -59,11 +61,13 @@ fn label(engine: Engine, sql: &str) -> Option<String> {
         // The plain scan and the engine's own tokens must agree: where they differ, a comment
         // was written to be read in two ways.
         Engine::Postgres => keyword_label(sql, leading_keyword)
-            .filter(|l| code_label(pg_code(sql)) == Some(l.clone())),
+            .filter(|l| code_label(pg_code(sql)) == Some(l.clone()) && !pg_nests_write(sql)),
         Engine::Duckdb => {
             let text = strip_unicode_spaces(sql);
-            keyword_label(sql, leading_keyword)
-                .filter(|l| code_label(duck_code(&text)) == Some(l.clone()))
+            keyword_label(sql, leading_keyword).filter(|l| {
+                code_label(duck_code(&text)) == Some(l.clone())
+                    && !code_nests_write(duck_code(&text))
+            })
         }
         Engine::Mysql => mysql_label(sql),
         Engine::Mssql => mssql_lone_verb(sql).as_deref().and_then(upper),
@@ -105,7 +109,8 @@ fn keyword_label(sql: &str, lead: fn(&str) -> &str) -> Option<String> {
 }
 
 /// MySQL's keyword, when the text as written and both readings of its versioned comments agree.
-/// MariaDB's bare ANALYZE wraps a statement as EXPLAIN does.
+/// MariaDB's bare ANALYZE wraps a statement as EXPLAIN does, and its SET STATEMENT runs the one
+/// after FOR.
 fn mysql_label(sql: &str) -> Option<String> {
     let read = |text: &str| {
         let keyword = mysql_leading_keyword(text);
@@ -115,6 +120,11 @@ fn mysql_label(sql: &str) -> Option<String> {
                 .filter(|word| !word.eq_ignore_ascii_case("TABLE"));
             return upper(wrapped.unwrap_or(keyword));
         }
+        let wraps = keyword.eq_ignore_ascii_case("SET")
+            && mysql_leading_keyword(after(text, keyword)).eq_ignore_ascii_case("STATEMENT");
+        if wraps {
+            return None;
+        }
         keyword_label(text, mysql_leading_keyword)
     };
     let label = read(sql)?;
@@ -123,12 +133,22 @@ fn mysql_label(sql: &str) -> Option<String> {
         .then_some(label)
 }
 
-/// SurrealQL's first word, when no slash before or after it can be read in two ways.
+/// SurrealQL's first word, when no slash before or after it can be read in two ways and no write
+/// stands inside the statement.
 fn surreal_label(sql: &str) -> Option<String> {
     use crate::surreal::lex::{doubt, lex};
     let (toks, error) = lex(sql);
-    let certain = error.is_none() && doubt(sql).is_none();
+    let certain = error.is_none() && doubt(sql).is_none() && !surreal_nests_write(&toks);
     toks.first().filter(|_| certain)?.word().and_then(upper)
+}
+
+#[cfg(feature = "surrealdb")]
+use crate::surreal::classify::nests_write as surreal_nests_write;
+
+/// Without the driver nothing runs SurrealQL.
+#[cfg(not(feature = "surrealdb"))]
+fn surreal_nests_write(_toks: &[crate::surreal::lex::Tok]) -> bool {
+    false
 }
 
 /// PartiQL's first word, when nothing but blanks precedes it: how DynamoDB ends a comment is not
@@ -194,6 +214,71 @@ fn pg_code(sql: &str) -> Vec<Code<'_>> {
             }
         })
         .collect()
+}
+
+/// Whether a write stands inside the one statement of `sql`: in a CTE, a COPY or a PREPARE. The
+/// tokens answer for a text the parser rejects.
+fn pg_nests_write(sql: &str) -> bool {
+    let nested = with_pg_tree(sql, |parsed| {
+        parsed.protobuf.stmts.iter().any(|s| {
+            let Some(mut top) = s.stmt.as_ref().and_then(|n| n.node.as_ref()) else {
+                return false;
+            };
+            // The label of an EXPLAIN is the verb of what it wraps.
+            if let NodeEnum::ExplainStmt(e) = top
+                && let Some(wrapped) = e.query.as_ref().and_then(|q| q.node.as_ref())
+            {
+                top = wrapped;
+            }
+            // The tree walk does not enter a PREPARE. Its first node is the statement itself.
+            if let NodeEnum::PrepareStmt(p) = top {
+                let body = p.query.as_ref().and_then(|q| q.node.as_ref());
+                return body.is_some_and(|b| b.nodes().iter().any(|n| pg_is_write(&n.0)));
+            }
+            top.nodes().iter().skip(1).any(|n| pg_is_write(&n.0))
+        })
+    });
+    nested.unwrap_or_else(|why| match why {
+        NoTree::Unparsable => code_nests_write(pg_code(sql)),
+        NoTree::Unread => true,
+    })
+}
+
+fn pg_is_write(node: &NodeRef<'_>) -> bool {
+    matches!(
+        node,
+        NodeRef::InsertStmt(_)
+            | NodeRef::UpdateStmt(_)
+            | NodeRef::DeleteStmt(_)
+            | NodeRef::MergeStmt(_)
+    )
+}
+
+/// The writes that can stand inside another statement.
+const NESTED_WRITES: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE"];
+
+/// Whether a write stands at the start of a bracket, after the CTEs of one, or in a PREPARE. A
+/// name in a column list is followed by a comma or the closing bracket.
+fn code_nests_write<'a>(code: impl IntoIterator<Item = Code<'a>>) -> bool {
+    let mut code = code.into_iter().peekable();
+    let is = |token: Code<'_>, words: &[&str]| matches!(token, Code::Word(w) if is_any(w, words));
+    let prepared = code.peek().is_some_and(|&first| is(first, &["PREPARE"]));
+    let (mut depth, mut prev) = (0usize, Code::Other);
+    while let Some(token) = code.next() {
+        match token {
+            Code::Symbol(b'(') => depth += 1,
+            Code::Symbol(b')') => depth = depth.saturating_sub(1),
+            Code::Word(_) | Code::Symbol(_) | Code::Other => {}
+        }
+        let starts = (depth > 0 && matches!(prev, Code::Symbol(b'(' | b')')))
+            || (prepared && is(prev, &["AS"]));
+        let listed = matches!(code.peek(), Some(Code::Symbol(b',' | b')')));
+        if starts && is(token, NESTED_WRITES) && !listed {
+            return true;
+        }
+        prev = token;
+    }
+    false
 }
 
 /// The tokens DuckDB reads in `text`, whose Unicode spaces are already stripped.

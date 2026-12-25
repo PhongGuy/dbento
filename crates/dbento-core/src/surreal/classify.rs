@@ -305,6 +305,23 @@ fn is_name(toks: &[Tok], i: usize) -> bool {
     after_name_mark || duplicate_key || toks.get(i + 1).is_some_and(|next| next.is_punct(':'))
 }
 
+/// What `DEFINE` and `ALTER` store for later, with any write in its body.
+const STORED_BODIES: [&str; 12] = [
+    "access", "analyzer", "api", "event", "field", "function", "index", "module", "scope", "table",
+    "token", "user",
+];
+
+/// Whether the one statement `toks` holds runs a write inside another.
+pub(crate) fn nests_write(toks: &[Tok]) -> bool {
+    let stored = toks
+        .first()
+        .is_some_and(|t| t.is_any_word(&["define", "alter"]))
+        && toks.get(1).is_some_and(|t| t.is_any_word(&STORED_BODIES));
+    // `update = 1` sets a field of that name.
+    let assigned = |i: usize| toks.get(i + 1).is_some_and(|next| next.is_punct('='));
+    !stored && (1..toks.len()).any(|i| is_verb(&toks[i]) && !is_name(toks, i) && !assigned(i))
+}
+
 fn is_verb(tok: &Tok) -> bool {
     tok.is_any_word(&WRITE_VERBS)
 }
