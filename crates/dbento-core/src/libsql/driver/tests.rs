@@ -5673,6 +5673,7 @@ async fn a_result_dropped_before_it_told_its_drain_cap_says_what_became_of_the_w
         (RETURNING, true, rolled_back),
         (RETURNING, false, unknown),
         ("COMMIT", true, unknown),
+        ("\u{feff}COMMIT", true, unknown),
         (PLAIN, true, a_read),
     ] {
         assert_told(Left::Capped, held, sql, told).await;
@@ -6690,6 +6691,27 @@ async fn a_pragma_is_never_described_in_any_session() {
             assert!(sent(&server, "describe").is_empty(), "{sql:?}");
             let ran = sent(&server, "cursor").len();
             assert_eq!(ran, usize::from(!read_only), "{sql:?}");
+        }
+    }
+}
+
+/// SQLite skips what stands before the keyword, so the statement would change the setting.
+#[tokio::test]
+async fn a_read_only_session_refuses_a_setting_behind_what_sqlite_skips() {
+    for sql in [
+        "; \x0bPRAGMA foreign_keys = 1",
+        "\u{feff}PRAGMA foreign_keys = 1",
+    ] {
+        let server = routed(hrana(Vec::new(), Vec::new())).await;
+        let mut s = session_that(&server, true).await;
+        let (_, end) = soon(read(&mut s, sql)).await;
+        assert!(
+            matches!(&end, Err(ExecuteError::ReadOnlyViolation { message })
+                if message.starts_with("PRAGMA may write")),
+            "{sql:?}: {end:?}"
+        );
+        for kind in ["describe", "cursor"] {
+            assert!(sent(&server, kind).is_empty(), "{sql:?}: a {kind} went out");
         }
     }
 }
