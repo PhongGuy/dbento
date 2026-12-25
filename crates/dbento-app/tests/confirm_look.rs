@@ -2,8 +2,8 @@
 use crate::support;
 use crate::support::{label_of, opened, present, wait_real};
 use dbento_app::confirm::{
-    Ask, Choice, ChoiceStyle, DIALOG_TOP, chip_colours, choice_keys, choice_style, frame,
-    text_frame,
+    Ask, Choice, ChoiceStyle, DIALOG_TOP, HIDDEN_NOTE, chip_colours, choice_keys, choice_style,
+    frame, text_frame,
 };
 use dbento_app::query_tab::{confirm_explanation, unguarded_ask};
 use dbento_core::{Engine, Unguarded, WriteQuestion};
@@ -419,5 +419,54 @@ fn an_unguarded_write_on_production_is_one_question_that_says_so() {
     assert_eq!(
         plain.detail.as_deref(),
         Some(confirm_explanation(Some(Unguarded::DeleteWithoutWhere)))
+    );
+}
+
+#[gpui_kit::test]
+fn a_hidden_character_shows_escaped_and_the_statement_runs_as_written(cx: &mut TestAppContext) {
+    let o = opened(
+        cx,
+        "CREATE TABLE t(x); INSERT INTO t VALUES (1),(2);",
+        "",
+        0,
+    );
+    o.run(cx, "UPDATE t SET x = 'a\u{a0}b'");
+    wait_real(cx, "the dialog", |cx| present(cx, o.win, "confirm-dialog"));
+    assert_eq!(
+        label_of(cx, o.win, "confirm-sql").as_deref(),
+        Some("UPDATE t SET x = 'a\\u{a0}b'")
+    );
+    assert_eq!(
+        label_of(cx, o.win, "confirm-hidden").as_deref(),
+        Some(HIDDEN_NOTE)
+    );
+    support::click_id(cx, o.win, "confirm-run");
+    o.idle(cx);
+    assert_eq!(
+        o.fx.count("SELECT count(*) FROM t WHERE x = 'a' || char(160) || 'b'"),
+        2
+    );
+}
+
+#[gpui_kit::test]
+fn a_plain_statement_shows_no_note(cx: &mut TestAppContext) {
+    let o = opened(cx, "CREATE TABLE t(x);", "", 0);
+    o.run(cx, "UPDATE t SET x = 0");
+    wait_real(cx, "the dialog", |cx| present(cx, o.win, "confirm-dialog"));
+    assert!(!present(cx, o.win, "confirm-hidden"));
+}
+
+#[test]
+fn an_unlimited_merge_asks_with_its_own_title_and_detail() {
+    let sql = "MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE";
+    let kind = Some(Unguarded::MergeWithoutCondition);
+    let a = unguarded_ask(kind, None, false, Engine::Duckdb, "duck", sql);
+    assert_eq!(a.title.to_string(), "MERGE without a condition on 'duck'");
+    assert_eq!(
+        a.detail.as_deref(),
+        Some(
+            "Nothing limits which rows it changes, so it may change or delete every row of the \
+             target."
+        )
     );
 }

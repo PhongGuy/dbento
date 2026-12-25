@@ -3,7 +3,7 @@
 //! they happen whether or not the caller is polling, and the driver only talks to it by channel.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -76,6 +76,8 @@ pub(crate) enum Ctl {
         reply: ColumnsReply,
         events: mpsc::Sender<Event>,
         limits: Limits,
+        /// Set, before any answer, to how many more statements the server counted.
+        uncounted: Arc<AtomicU64>,
         resume: Option<mpsc::UnboundedReceiver<Option<u64>>>,
     },
 }
@@ -322,6 +324,7 @@ struct Out {
     reply: Option<ColumnsReply>,
     events: mpsc::Sender<Event>,
     limits: Limits,
+    uncounted: Arc<AtomicU64>,
     resume: Option<mpsc::UnboundedReceiver<Option<u64>>>,
     /// What the statement may do, which decides whether an unread failure is owed.
     writes: Writes,
@@ -474,6 +477,7 @@ impl Served {
                     reply,
                     events,
                     limits,
+                    uncounted,
                     resume,
                 } => {
                     let writes = if later {
@@ -487,6 +491,7 @@ impl Served {
                         reply: Some(reply),
                         events,
                         limits,
+                        uncounted,
                         resume,
                         writes,
                         owed: Arc::clone(&self.owed),
@@ -646,9 +651,18 @@ impl Served {
                 return After::Stop;
             }
         };
-        // Where the server counts other statements than the lexer, no index names a write.
+        // Where the server counts other statements than the lexer, no index names a write, and
+        // where it counts more, the class never saw them all.
         let counted = statements == unit.statements as u64;
-        if !counted && fence.is_none() && class.writes != Writes::No {
+        let uncounted = statements.saturating_sub(unit.statements as u64);
+        out.uncounted.store(uncounted, Ordering::SeqCst);
+        let unseen = uncounted > 0 && fence.is_none();
+        let writes = if unseen && class.writes == Writes::No {
+            Writes::Unknown
+        } else {
+            class.writes
+        };
+        if !counted && fence.is_none() && writes != Writes::No {
             self.unsettled.store(true, Ordering::Relaxed);
         }
         let settles_at = match saves {
@@ -662,7 +676,7 @@ impl Served {
             index: 0,
             expected: statements.min(unit.statements as u64),
             statements,
-            writes: class.writes,
+            writes,
             fence,
             transaction: unit.transaction,
             settles_at,
@@ -1473,6 +1487,7 @@ mod tests {
             reply: Some(reply),
             events,
             limits: Limits::default(),
+            uncounted: Arc::default(),
             resume: None,
             writes,
             owed: Arc::clone(owed),

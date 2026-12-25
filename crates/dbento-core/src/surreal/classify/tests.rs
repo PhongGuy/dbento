@@ -1,6 +1,7 @@
 use super::surreal_classification;
 use crate::session::Unguarded::{self, DeleteWithoutWhere, Drop, UpdateWithoutWhere};
 use crate::session::Writes;
+use crate::surreal::units::units;
 
 fn writes(src: &str) -> Writes {
     surreal_classification(src).writes
@@ -482,3 +483,165 @@ fn a_lex_error_is_unknown_and_hides_no_verb_of_the_second_reading() {
     assert_eq!(writes("DELETE g; RETURN 'open"), Writes::Unknown);
     assert_eq!(unguarded("DELETE g; RETURN 'open"), []);
 }
+
+/// What a `/` divides after on some supported server, though a bare lexer cannot tell.
+const DIVIDES_AFTER: [&str; 17] = [
+    "->?", "<-?", "<->?", "a->?", "|p:3|", "|p:1..3|", "..", "1..", "a:1..", "a:..", "a.@", "a.?",
+    "$a.?", "a?", "$a?", "1?", "(1)?",
+];
+
+/// Slashes the first guess gets partly wrong, so neither whole reading is the server's and each
+/// takes `hidden` for part of a string.
+fn mixed(hidden: &str) -> String {
+    format!("RETURN 1.. / ->x.?; RETURN /\"/ && a:..; {hidden}; RETURN /\"/")
+}
+
+#[test]
+fn a_write_behind_any_doubtful_slash_asks() {
+    for head in DIVIDES_AFTER {
+        for verb in [
+            "CREATE x",
+            "create x",
+            "DELETE x WHERE a",
+            "LIVE SELECT * FROM x",
+        ] {
+            let src = format!("RETURN {head} / 2; {verb}; RETURN 7 / 2");
+            assert_ne!(writes(&src), Writes::No, "{src}");
+        }
+    }
+}
+
+#[test]
+fn a_write_neither_reading_shows_still_asks() {
+    for hidden in [
+        "CREATE zz",
+        "kill 'x'",
+        "RETURN (UPSERT zz)",
+        "RETURN fn::w()",
+        "RETURN `fn`::w()",
+        "RETURN http /**/ :: post('http://h')",
+        "RETURN f'bk:/a'.put('x')",
+        "RETURN f'bk:/a'.`copy_if_not_exists`('x')",
+        "RETURN function() { return 1; }",
+    ] {
+        let src = mixed(hidden);
+        assert_eq!(writes(&src), Writes::Unknown, "{src}");
+    }
+    assert_eq!(writes(&mixed("RETURN string::len('a')")), Writes::No);
+}
+
+#[test]
+fn a_hidden_unguarded_verb_is_named_so_every_connection_asks() {
+    for (hidden, kind) in [
+        ("DELETE zz", DeleteWithoutWhere),
+        ("update zz SET a = 1", UpdateWithoutWhere),
+        ("REMOVE TABLE zz", Drop),
+    ] {
+        let src = mixed(hidden);
+        assert_eq!(unguarded(&src), [kind], "{src}");
+    }
+    assert_eq!(unguarded(&mixed("CREATE zz")), []);
+}
+
+// A verb a reading does show was judged there, with its WHERE.
+#[test]
+fn a_guarded_verb_after_a_doubt_stays_guarded() {
+    let src = "SELECT a / 2 / 3 FROM t; UPDATE t SET a = 1 WHERE c; DELETE t WHERE c";
+    assert_eq!(unguarded(src), []);
+    assert_eq!(writes(src), Writes::Yes);
+}
+
+#[test]
+fn ordinary_divisions_and_regexes_ask_nothing() {
+    for src in [
+        "SELECT price / 2, total / 3 FROM t",
+        "SELECT a.b / 2, created_at / 3 FROM t ORDER BY a / 2",
+        "SELECT math::max([a]) / 2, price / 3, string::len(b) FROM t",
+        "SELECT count() / 2 FROM t GROUP ALL",
+        "RETURN 1 / 2 / 3",
+        "RETURN $a / 2; RETURN $b[0] / 2",
+        "RETURN a.* / 2",
+        "SELECT * FROM t WHERE name = /it's; delete/",
+        "SELECT * FROM t WHERE name ~ /create/",
+        "RETURN string::matches('a', /update/)",
+        "RETURN a ?? /x/",
+    ] {
+        let class = surreal_classification(src);
+        assert_eq!(class.writes, Writes::No, "{src}");
+        assert_eq!(class.unguarded, [], "{src}");
+    }
+}
+
+#[test]
+fn a_verb_in_a_comment_after_a_doubt_asks_but_never_controls_a_transaction() {
+    let src = "SELECT price / 2 / 3 FROM t -- delete later, then commit";
+    let class = surreal_classification(src);
+    assert_eq!(class.writes, Writes::Unknown);
+    assert_eq!(class.unguarded, [DeleteWithoutWhere]);
+    assert!(!class.transaction_control);
+    // Before the doubt nothing is uncertain.
+    assert_eq!(writes("/* delete */ SELECT p / 2 / 3 FROM t"), Writes::No);
+}
+
+#[test]
+fn a_write_after_a_flattened_field_and_a_regex_asks() {
+    for op in ["OR", "AND", "IN", "IS", "CONTAINS", "*", "||"] {
+        for (a, b) in [(" ", " "), ("", " "), (" ", ""), ("", "")] {
+            let src = format!("RETURN a...{a}{op}{b}/\"/; CREATE zz; RETURN /\"/");
+            assert_ne!(writes(&src), Writes::No, "{src}");
+        }
+    }
+    let src = "SELECT * FROM seed WHERE tags... CONTAINS /\"/; DELETE seed WHERE n != /\"/";
+    assert_ne!(writes(src), Writes::No);
+    let src = "RETURN true || a... OR /\"/ = 'a'; DELETE seed; RETURN /\"/ = 'a'";
+    assert_eq!(unguarded(src), [DeleteWithoutWhere]);
+}
+
+#[test]
+fn a_slash_with_none_after_it_names_no_verb_that_is_not_there() {
+    for src in [
+        "SELECT a / 2 FROM t WHERE type = 'delete'",
+        "SELECT price / 2 FROM t -- delete later",
+    ] {
+        let class = surreal_classification(src);
+        assert_eq!(
+            (class.writes, class.unguarded),
+            (Writes::No, vec![]),
+            "{src}"
+        );
+    }
+    let class = surreal_classification("UPDATE t:1 SET a = b / 2, n = 'delete'");
+    assert_eq!((class.writes, class.unguarded), (Writes::Yes, vec![]));
+}
+
+// The server may run it, and the statements after it then land elsewhere.
+#[test]
+fn a_hidden_use_asks_but_is_not_refused() {
+    let src = "RETURN true || 1.. / 2; RETURN /\"/ = 'a'; USE DB other; RETURN /\"/ = 'a'";
+    let class = surreal_classification(src);
+    assert_eq!(class.writes, Writes::Unknown);
+    assert_eq!(class.unguarded, []);
+    assert!(!class.transaction_control);
+    assert!(units(src).iter().all(|unit| !unit.refused_use));
+}
+
+// Each was a lex error, which asks; that the `/` can only divide does not take the question away.
+#[test]
+fn a_text_that_was_a_lex_error_still_asks() {
+    for src in [
+        "RETURN ->? / 2",
+        "RETURN 1.. / 2",
+        "RETURN (1)? / 2",
+        "SELECT VALUE / 2",
+        "RETURN |p:3| / 2; RETURN 1",
+        "RETURN ->? / 'a/b'",
+        "RETURN ->? / 2; RETURN 'a/b'",
+    ] {
+        assert_eq!(writes(src), Writes::Unknown, "{src}");
+    }
+    // The divide does show the verb behind it.
+    assert_eq!(unguarded("RETURN 1.. / 2; DELETE x"), [DeleteWithoutWhere]);
+}
+
+#[cfg(feature = "surrealdb")]
+mod server;

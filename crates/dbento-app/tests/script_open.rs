@@ -4,6 +4,7 @@ use crate::support::{
     wait_picker, wait_real,
 };
 use dbento_app::app::RecentFile;
+use dbento_app::confirm::HIDDEN_NOTE;
 use dbento_app::labels::sentence;
 use dbento_app::launch::Target;
 use dbento_app::shell::not_opened;
@@ -20,6 +21,7 @@ fn a_recent_database_file_is_a_target(cx: &mut TestAppContext) {
     wait_picker(cx, l.win);
     let preview = label_of(cx, l.win, "target-preview").unwrap_or_default();
     assert!(preview.starts_with("SELECT 1;"), "{preview}");
+    assert!(!present(cx, l.win, "confirm-hidden"));
     assert_eq!(
         label_of(cx, l.win, ("target-group", 0usize)).as_deref(),
         Some("Recent files")
@@ -46,6 +48,28 @@ fn a_recent_database_file_is_a_target(cx: &mut TestAppContext) {
         (model.running(), model.results().len())
     });
     assert_eq!(running, (false, 0), "a script never runs on open");
+}
+
+#[gpui_kit::test]
+fn a_hidden_character_in_a_script_shows_escaped_and_opens_as_written(cx: &mut TestAppContext) {
+    let d = tempfile::tempdir().unwrap();
+    let text = "SELECT\u{a0}1;\n-- two\n";
+    let q = script_file(d.path(), "q.sql", text.as_bytes());
+    let db = app_sqlite(d.path());
+    let recent = [RecentFile::new(db, FileKind::Sqlite, false)];
+    let l = script_launch(cx, Some(Target::File(q)), &[], &recent, &[]);
+    wait_picker(cx, l.win);
+    let shown = "SELECT\\u{a0}1;\n-- two";
+    for id in ["target-preview", "confirm-sql"] {
+        assert_eq!(label_of(cx, l.win, id).as_deref(), Some(shown), "{id}");
+    }
+    assert_eq!(
+        label_of(cx, l.win, "confirm-hidden").as_deref(),
+        Some(HIDDEN_NOTE)
+    );
+    click_id(cx, l.win, ("target-row", 0usize));
+    let opened = active_binding(cx, &l.shell).map(|binding| binding.3);
+    assert_eq!(opened.as_deref(), Some(text));
 }
 
 #[gpui_kit::test]

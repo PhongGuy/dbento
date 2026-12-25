@@ -70,6 +70,7 @@ async fn connected(spec: RunnerSpec) -> (bool, Option<ReadOnlyEnforcement>) {
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
         | Event::SettingsLost { .. }
+        | Event::Unasked { .. }
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
@@ -115,6 +116,7 @@ async fn outcome_of(spec: RunnerSpec, sql: &str) -> (Outcome, usize) {
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
             | Event::SettingsLost { .. }
+            | Event::Unasked { .. }
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
@@ -235,4 +237,36 @@ async fn a_write_lost_behind_a_failed_statement_is_reported_as_the_session_close
             .any(|e| matches!(e, Event::Disconnected { reason } if reason == WRITE_UNCONFIRMED)),
         "{seen:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_only_the_server_counted_are_told_whatever_the_result_does() {
+    let db = surreal_db().await;
+    db.admin("DEFINE TABLE bare; CREATE many:1; CREATE many:2; CREATE many:3")
+        .await;
+    let note = "The server found 2 more statements than Dbento counted, so it did not ask about \
+                them. Check what was saved.";
+    let tail = "1.. / 2; SELECT * FROM bare; RETURN 7 / 2";
+    for (head, read_only, want) in [
+        ("RETURN true || ", "", Some(note)),
+        ("RETURN <int>'x' || ", "", Some(note)),
+        ("SELECT * FROM many WHERE true || ", "", Some(note)),
+        ("RETURN true || ", "read_only = true", None),
+    ] {
+        let (_dir, spec) = sr_spec(&db, ("root", "root"), read_only);
+        let r = spawn_on(&here(), spec);
+        let ev = r.events();
+        r.send(run_cmd(1, &format!("{head}{tail}"), Some(1)));
+        // A result cut by the row limit parks, and the tab must not wait for its end.
+        let over = |e: &Event| matches!(e, Event::ParkedAtCap { .. } | Event::RunDone { .. });
+        let (seen, _) = until_event(&ev, over).await;
+        let told = seen.iter().find_map(|e| {
+            if let Event::Unasked { note, .. } = e {
+                Some(note.as_str())
+            } else {
+                None
+            }
+        });
+        assert_eq!(told, want, "{head}: {seen:?}");
+    }
 }

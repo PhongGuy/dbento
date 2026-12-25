@@ -220,3 +220,30 @@ fn a_timed_out_write_is_marked_unconfirmed_unless_a_transaction_undoes_it() {
         );
     }
 }
+
+#[test]
+fn a_merge_that_nothing_limits_is_refused_without_yes_and_says_why() {
+    let setup = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1), (2); \
+                 CREATE TABLE u(a INTEGER); INSERT INTO u VALUES (1)";
+    let ws = duck_ws(setup);
+    let sql = "MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE";
+    let left =
+        || query_json(&ws, "SELECT count(*) FROM t", &[]).1["statements"][0]["rows"][0][0].clone();
+    let (code, doc) = query_json(&ws, sql, &[]);
+    assert_eq!(code, Some(2), "{doc}");
+    assert_eq!(doc["statements"][0]["status"], "refused");
+    assert_eq!(doc["statements"][0]["reason"], "merge_without_condition");
+    let (code, stderr) = query_text(&ws, sql, &[]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("refused: statement 1: MERGE without a condition; pass --yes to run it"),
+        "{stderr}"
+    );
+    assert_eq!(left(), "2");
+    let keyed = "MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN DELETE";
+    assert_eq!(query_text(&ws, keyed, &[]).0, Some(0));
+    assert_eq!(left(), "1");
+    let (code, stderr) = query_text(&ws, sql, &["--yes"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(left(), "0");
+}

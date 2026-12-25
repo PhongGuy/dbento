@@ -1103,6 +1103,7 @@ enum RawUnguarded {
     UpdateAllDocuments,
     DeleteAllDocuments,
     FlushKeys,
+    MergeWithoutCondition,
     /// A kind written by a newer version; skipped on read so the file still loads.
     #[serde(other)]
     Unknown,
@@ -1136,6 +1137,7 @@ impl From<&ApprovalRequest> for RawRequest {
                     Unguarded::UpdateAllDocuments => RawUnguarded::UpdateAllDocuments,
                     Unguarded::DeleteAllDocuments => RawUnguarded::DeleteAllDocuments,
                     Unguarded::FlushKeys => RawUnguarded::FlushKeys,
+                    Unguarded::MergeWithoutCondition => RawUnguarded::MergeWithoutCondition,
                 })
                 .collect(),
         }
@@ -1181,6 +1183,7 @@ fn read_request(path: &Path, id: &str) -> Option<ApprovalRequest> {
                 RawUnguarded::UpdateAllDocuments => Some(Unguarded::UpdateAllDocuments),
                 RawUnguarded::DeleteAllDocuments => Some(Unguarded::DeleteAllDocuments),
                 RawUnguarded::FlushKeys => Some(Unguarded::FlushKeys),
+                RawUnguarded::MergeWithoutCondition => Some(Unguarded::MergeWithoutCondition),
                 RawUnguarded::Unknown => None,
             })
             .collect(),

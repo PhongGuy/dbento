@@ -538,6 +538,7 @@ async fn an_ssh_failure_leaves_out_the_database_secret_hint() {
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
         | Event::SettingsLost { .. }
+        | Event::Unasked { .. }
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }

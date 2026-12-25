@@ -1849,6 +1849,8 @@ impl TabModel {
                 self.settings_changed = false;
                 self.notice = Some(runner::SETTINGS_LOST.into());
             }
+            // A run-wide notice, since the result it follows may not be the one shown.
+            Event::Unasked { run_id, note } if run_id == self.run_id => self.notice = Some(note),
             Event::Stopped { message } => {
                 // The pump stays until the next run replaces it; dropping it here would
                 // drop the task that is applying this event.
@@ -2275,6 +2277,7 @@ impl TabModel {
             | Event::ParkedAtCap { .. }
             | Event::ParkExpired { .. }
             | Event::ParkReleased { .. }
+            | Event::Unasked { .. }
             | Event::StatementDone { .. }
             | Event::RunDone { .. }
             | Event::SettingsLost { .. }

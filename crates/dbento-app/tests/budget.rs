@@ -186,6 +186,7 @@ async fn a_held_batch_past_the_budget_parks_and_stops_on_the_pull() {
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
         | Event::SettingsLost { .. }
+        | Event::Unasked { .. }
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }

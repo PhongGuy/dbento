@@ -24,7 +24,8 @@ use dbento_core::{
     Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream,
     RunTrail, Secret, SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy,
     TxnError, TxnState, Unguarded, ValueCursor, Workspace, WriteQuestion, Writes, connect,
-    proxy_secret_for, release_secret, resolve_key_passphrase, secret_hint_for, write_question,
+    proxy_secret_for, release_secret, resolve_key_passphrase, secret_hint_for, unasked_note,
+    write_question,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
@@ -269,6 +270,12 @@ pub enum Event {
     /// `Truncated` StatementDone follows.
     ParkReleased {
         run_id: u64,
+    },
+    /// Right after a statement started, or failed to: the server counted more statements in it
+    /// than Dbento did, so nobody was asked about them.
+    Unasked {
+        run_id: u64,
+        note: String,
     },
     StatementDone {
         run_id: u64,
@@ -2385,6 +2392,9 @@ async fn run_script(
                 let end = StatementEnd::Failed(e);
                 tail = Tail::of(&end, writes).unwrap_or(tail);
                 done(stmt, end, started.elapsed()).await;
+                if let Some(note) = unasked_note(engine, writes, script.uncounted(), read_only) {
+                    cx.send(Event::Unasked { run_id, note }).await;
+                }
                 let state = script.transaction_state();
                 return (cx.did_not_finish(state, After::Idle).await, tail);
             }
@@ -2397,6 +2407,10 @@ async fn run_script(
             writes,
         })
         .await;
+        // Told now, so a result that fails, pauses or is cut later cannot lose it.
+        if let Some(note) = unasked_note(engine, writes, stream.uncounted(), read_only) {
+            cx.send(Event::Unasked { run_id, note }).await;
+        }
         let plan = Plan {
             stmt,
             last,

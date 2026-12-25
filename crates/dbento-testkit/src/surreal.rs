@@ -154,6 +154,17 @@ impl SrDb {
             .unwrap_or_else(|e| panic!("admin {sql:?} failed: {e}"))
     }
 
+    /// What the server answers each statement of `sql`, as [`admin`](Self::admin) runs it: its
+    /// result, or its error's text. `Err` when the server refuses the whole text.
+    pub async fn answers(&self, sql: &str) -> Result<Vec<serde_json::Value>, String> {
+        let statements = http_statements(&self.server, &self.namespace, &self.database, sql);
+        Ok(statements
+            .await?
+            .into_iter()
+            .map(|mut statement| statement["result"].take())
+            .collect())
+    }
+
     /// The first value of the last statement of `sql`, as [`admin`](Self::admin) runs it.
     pub async fn scalar(&self, sql: &str) -> serde_json::Value {
         let last = self.admin(sql).await.pop().unwrap_or_default();
@@ -215,8 +226,26 @@ impl Drop for SrDb {
     }
 }
 
-// One `POST /sql`; `Connection: close` ends the reply at EOF, and the body is one JSON array.
+// Each statement's result; the first statement that failed fails the call.
 async fn http_sql(
+    server: &Endpoint,
+    namespace: &str,
+    database: &str,
+    sql: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    http_statements(server, namespace, database, sql)
+        .await?
+        .into_iter()
+        .map(|statement| match statement["status"].as_str() {
+            Some("OK") => Ok(statement["result"].clone()),
+            _ => Err(statement.to_string()),
+        })
+        .collect()
+}
+
+// One `POST /sql`; `Connection: close` ends the reply at EOF, and the body is one JSON array
+// with a status and a result per statement.
+async fn http_statements(
     server: &Endpoint,
     namespace: &str,
     database: &str,
@@ -247,15 +276,30 @@ async fn http_sql(
     if !head.starts_with("HTTP/1.1 200") {
         return Err(format!("{head}\n{body}"));
     }
-    let statements: Vec<serde_json::Value> =
-        serde_json::from_str(body).map_err(|e| format!("{e}: {body}"))?;
-    statements
-        .into_iter()
-        .map(|statement| match statement["status"].as_str() {
-            Some("OK") => Ok(statement["result"].clone()),
-            _ => Err(statement.to_string()),
-        })
-        .collect()
+    let chunked = head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let body = if chunked {
+        joined_chunks(body).ok_or_else(|| format!("bad chunks: {body}"))?
+    } else {
+        body.to_owned()
+    };
+    serde_json::from_str(&body).map_err(|e| format!("{e}: {body}"))
+}
+
+// A chunked body's text; SurrealDB 2 answers in chunks, each a hex length, a line end and that
+// many bytes.
+fn joined_chunks(mut body: &str) -> Option<String> {
+    let mut whole = String::new();
+    loop {
+        let (length, rest) = body.split_once("\r\n")?;
+        let length = usize::from_str_radix(length.trim(), 16).ok()?;
+        if length == 0 {
+            return Some(whole);
+        }
+        whole.push_str(rest.get(..length)?);
+        body = rest.get(length..)?.strip_prefix("\r\n")?;
+    }
 }
 
 /// A fresh namespace on the server [`sr_source`] picks, holding an empty database `app` and the
@@ -569,6 +613,13 @@ mod tests {
                 .find(|(k, _)| *k == key)
                 .map(|(_, v)| (*v).to_owned())
         }
+    }
+
+    #[test]
+    fn a_chunked_body_is_joined_and_a_torn_one_is_refused() {
+        let joined = joined_chunks("3\r\n[1,\r\nA\r\n\"a\r\nb\u{e9}\"]x\r\n0\r\n\r\n");
+        assert_eq!(joined.as_deref(), Some("[1,\"a\r\nb\u{e9}\"]x"));
+        assert_eq!(joined_chunks("5\r\n[1"), None);
     }
 
     #[test]

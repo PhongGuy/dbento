@@ -2,7 +2,7 @@
 
 use super::{first_doubt, statements};
 use crate::session::Writes;
-use crate::surreal::classify::surreal_classification;
+use crate::surreal::classify::{doubt_hides_write, surreal_classification};
 use crate::surreal::lex::{alternate, lex};
 
 /// How much of a unit's answer must be read before its writes are known to be saved or not.
@@ -21,7 +21,8 @@ pub(crate) fn saves(text: &str) -> Saves {
     let writes = |text: &str| surreal_classification(text).writes != Writes::No;
     let (toks, error) = lex(text);
     let doubtful = error.is_some()
-        || alternate(text).is_some_and(|second| first_doubt(&toks, &second).is_some());
+        || first_doubt(text, &toks, alternate(text).as_deref()).is_some()
+        || doubt_hides_write(text).is_some();
     if doubtful {
         return if writes(text) {
             Saves::AtEnd
@@ -90,6 +91,8 @@ mod tests {
         for src in [
             "CREATE a; CREATE 'b",
             "SELECT * FROM vt ORDER value / 2; CREATE o1:1; RETURN 4 / 2",
+            // Here neither reading shows the CREATE.
+            "RETURN 1.. / ->x.?; RETURN /\"/ && a:..; CREATE zz; RETURN /\"/",
         ] {
             assert_eq!(saves(src), Saves::AtEnd, "{src}");
         }
