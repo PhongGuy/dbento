@@ -4,14 +4,14 @@
 use std::collections::HashSet;
 
 use rusqlite::hooks::AuthAction;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, ffi};
 
 use crate::AiAccessError;
 use crate::workspace::HiddenColumn;
 
 /// The rule an authorizer denies by, never ignores: true for a Read of a hidden (table, column)
-/// compared ignoring ASCII case, any Read of sqlite_stat3 or sqlite_stat4, Attach, and
-/// AlterTable on a table holding a hidden column.
+/// compared ignoring ASCII case, any Read of sqlite_stat3 or sqlite_stat4, Attach in either
+/// form, and AlterTable on a table holding a hidden column.
 pub(crate) fn hides(
     hidden: &[HiddenColumn],
 ) -> impl Fn(&AuthAction<'_>) -> bool + Send + 'static + use<> {
@@ -38,17 +38,25 @@ pub(crate) fn hides(
                 column_name,
             } => {
                 let table = table_name.to_ascii_lowercase();
-                table == "sqlite_stat3"
-                    || table == "sqlite_stat4"
+                holds_samples(&table)
                     || columns.contains(&(table, column_name.to_ascii_lowercase()))
             }
             AuthAction::Attach { .. } => true,
+            // An ATTACH whose file name is an expression comes without one.
+            AuthAction::Unknown { code, .. } => code == ffi::SQLITE_ATTACH,
             AuthAction::AlterTable { table_name, .. } => {
                 tables.contains(&table_name.to_ascii_lowercase())
             }
             _ => false,
         }
     }
+}
+
+/// Whether `table` is one where ANALYZE keeps sample values of the indexed columns.
+pub(crate) fn holds_samples(table: &str) -> bool {
+    ["sqlite_stat3", "sqlite_stat4"]
+        .iter()
+        .any(|t| table.eq_ignore_ascii_case(t))
 }
 
 /// Every hidden column exists on an ordinary table in `main` (not a view, virtual or shadow

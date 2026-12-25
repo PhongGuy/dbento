@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::support::{run, text};
 use dbento_core::{
-    ASSOCIATED_EXTENSIONS, FileKind, FileOpenError, Limits, Session, SessionOptions, Workspace,
-    connect, file_session_dir, file_workspace, holds_database, probe_writable, sniff,
+    ASSOCIATED_EXTENSIONS, ExecuteError, FileKind, FileOpenError, Limits, Session, SessionOptions,
+    Workspace, connect, file_session_dir, file_workspace, holds_database, probe_writable, sniff,
 };
 
 fn sqlite_file(path: &Path, setup: &str) {
@@ -444,4 +444,59 @@ async fn a_workspace_connection_keeps_sqlites_defaults() {
         .collect();
     assert!(errors.is_empty(), "{errors:?}");
     s.close().await.unwrap();
+}
+
+/// A file from elsewhere stays distrusted: a script that comes with it may not lift that.
+#[tokio::test]
+async fn an_untrusted_file_session_keeps_trusted_schema_off() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("app.sqlite");
+    sqlite_file(&p, "CREATE TABLE t(a INTEGER)");
+    let c = canonical(&p);
+    let ws = file_workspace(&c, FileKind::Sqlite, false, vdir(d.path(), &c)).unwrap();
+    let mut s = connect(&ws, &ws.connections()[0], None, untrusted())
+        .await
+        .unwrap();
+    let off = "PRAGMA trusted_schema";
+    for sql in [
+        "PRAGMA trusted_schema = ON",
+        "PRAGMA trusted_schema = 1",
+        "PRAGMA trusted_schema = 2",
+        "PRAGMA trusted_schema = 0x1",
+        "PRAGMA trusted_schema = +1",
+        "PRAGMA trusted_schema = 'on'",
+        "PRAGMA trusted_schema(yes)",
+        "PRAGMA trusted_schema = true",
+        "pragma main.\"Trusted_Schema\" = ON",
+        "\u{feff}PRAGMA/**/trusted_schema = full",
+        "EXPLAIN PRAGMA trusted_schema = ON",
+        "SELECT 1; PRAGMA trusted_schema = ON",
+    ] {
+        let last = run(&mut s, sql, Limits::default()).await.pop().unwrap();
+        let after = run(&mut s, off, Limits::default()).await.remove(0).unwrap();
+        assert_eq!(after.rows, [vec![text("0")]], "{sql:?}");
+        assert!(
+            matches!(&last, Err(ExecuteError::Unsupported { reason })
+                if reason.contains("views and triggers")),
+            "{sql:?}: {:?}",
+            last.err()
+        );
+    }
+    for sql in ["0", "OFF", "false", "'No'"].map(|v| format!("PRAGMA trusted_schema = {v}")) {
+        let last = run(&mut s, &sql, Limits::default()).await.pop().unwrap();
+        assert!(last.is_ok(), "{sql}: {:?}", last.err());
+    }
+    s.close().await.unwrap();
+}
+
+/// The user's own connection to a file they trust keeps SQLite's setting in their hands.
+#[tokio::test]
+async fn a_workspace_connection_may_set_trusted_schema() {
+    let fx = crate::support::sqlite_fixture("CREATE TABLE t(a INTEGER)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    for (value, want) in [("OFF", "0"), ("ON", "1")] {
+        let sql = format!("PRAGMA trusted_schema = {value}; PRAGMA trusted_schema");
+        let last = run(&mut s, &sql, Limits::default()).await.pop().unwrap();
+        assert_eq!(last.unwrap().rows, [vec![text(want)]], "{value}");
+    }
 }
