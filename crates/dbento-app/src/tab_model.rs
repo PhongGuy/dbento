@@ -1456,7 +1456,11 @@ impl TabModel {
                 }
                 Aftermath::Held if undone => r.after = Aftermath::NotSaved,
                 Aftermath::Held => r.after = cut_write(),
-                _ => {}
+                Aftermath::Plain
+                | Aftermath::NotSaved
+                | Aftermath::Unsure(_)
+                | Aftermath::Dropped { .. }
+                | Aftermath::Failed(_) => {}
             }
         }
     }
@@ -1923,10 +1927,12 @@ impl TabModel {
                     }
                 }
                 StopNews::Dropped { returned, state } => {
-                    let block = match state {
-                        TxnState::Idle => DroppedIn::Alone,
-                        TxnState::Open => DroppedIn::Block,
-                        _ => DroppedIn::Unclear,
+                    let block = if state == TxnState::Idle {
+                        DroppedIn::Alone
+                    } else if state == TxnState::Open {
+                        DroppedIn::Block
+                    } else {
+                        DroppedIn::Unclear
                     };
                     self.dropped = Some((stmt, Aftermath::Dropped { returned, block }));
                 }

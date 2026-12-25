@@ -1495,17 +1495,17 @@ async fn close_session(
     let heard = run.told.clone();
     let event = late(&mut run, engine, &e, false);
     if let Event::SettleFailed { message, .. } = &event {
-        gone.also = match &e {
+        gone.also = if matches!(e, ExecuteError::WriteUnconfirmed) {
             // The report's own words tell the doubt.
-            ExecuteError::WriteUnconfirmed => None,
+            None
+        } else if let ExecuteError::AnswerLost { reason, .. } = &e {
             // Its own text doubts a later write as well, which the report's words do too.
-            ExecuteError::AnswerLost { reason, .. } => Some(reason.clone()),
-            _ => {
-                // It may repeat how the session ended before it adds the earlier failure.
-                let heard = heard.iter().find_map(|t| message.strip_prefix(t.as_str()));
-                let rest = heard.map(|rest| rest.trim_start_matches("; ").to_owned());
-                Some(rest.unwrap_or_else(|| message.clone()))
-            }
+            Some(reason.clone())
+        } else {
+            // It may repeat how the session ended before it adds the earlier failure.
+            let heard = heard.iter().find_map(|t| message.strip_prefix(t.as_str()));
+            let rest = heard.map(|rest| rest.trim_start_matches("; ").to_owned());
+            Some(rest.unwrap_or_else(|| message.clone()))
         };
     }
     if e.write_unconfirmed() {
@@ -1519,12 +1519,14 @@ async fn close_session(
 /// already shown, `unconfirmed` that a write's unknown end was, and `stopped` that the user's own
 /// stop explains a cancel.
 fn close_is_news(e: &ExecuteError, told: &[String], unconfirmed: bool, stopped: bool) -> bool {
-    match e {
-        ExecuteError::SessionClosed => false,
-        ExecuteError::WriteUnconfirmed => !unconfirmed,
-        ExecuteError::Cancelled | ExecuteError::Timeout if stopped => false,
-        e => !told.contains(&e.to_string()),
+    let cancel = matches!(e, ExecuteError::Cancelled | ExecuteError::Timeout);
+    if matches!(e, ExecuteError::SessionClosed) || (stopped && cancel) {
+        return false;
     }
+    if matches!(e, ExecuteError::WriteUnconfirmed) {
+        return !unconfirmed;
+    }
+    !told.contains(&e.to_string())
 }
 
 impl Gone {
@@ -2512,7 +2514,10 @@ async fn run_script(
         let returned = match &end {
             StatementEnd::Complete(o) => Some(Some(o.rows)),
             StatementEnd::Truncated(_) => Some(None),
-            _ => None,
+            StatementEnd::Skipped
+            | StatementEnd::Failed(_)
+            | StatementEnd::Stopped { .. }
+            | StatementEnd::Planned => None,
         };
         let (shown, ran) = (tally.shown(end), plan.ran(&tally));
         let say = async {
@@ -2834,7 +2839,12 @@ impl Tally {
                 o.rows = self.rows;
                 StatementEnd::Truncated(o)
             }
-            end => end,
+            StatementEnd::Complete(_)
+            | StatementEnd::Truncated(_)
+            | StatementEnd::Skipped
+            | StatementEnd::Failed(_)
+            | StatementEnd::Stopped { .. }
+            | StatementEnd::Planned => end,
         }
     }
 
