@@ -21,9 +21,12 @@ pub fn statement_label(
     unguarded: &[Unguarded],
 ) -> String {
     let changes = writes == Writes::Yes || !unguarded.is_empty();
-    Some(sql)
-        .filter(|_| statement_count(engine, sql) == 1)
-        .and_then(|_| label(engine, sql))
+    let named = if statement_count(engine, sql) == 1 {
+        label(engine, sql)
+    } else {
+        None
+    };
+    named
         .filter(|label| !(changes && opens_a_read(engine, label)))
         .unwrap_or_else(|| STATEMENT.to_owned())
 }

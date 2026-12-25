@@ -221,7 +221,10 @@ impl<'a> Merge<'a> {
                 self.dot = false;
                 return false;
             }
-            _ => {}
+            MergeToken::Word(_)
+            | MergeToken::Quoted(_)
+            | MergeToken::Symbol(_)
+            | MergeToken::Other => {}
         }
         let lambda = std::mem::take(&mut self.arrow) && token == MergeToken::Symbol(b'>');
         // Inside a subquery a new name hides nothing that counts.
