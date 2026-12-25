@@ -23,7 +23,8 @@ const PROCESS_WIDE: &[&str] = &[
     "data_store_directory",
 ];
 
-/// Pragmas whose value writes to the file as they run, which a read-only open refuses itself.
+/// Pragmas whose value only writes to the file, as they run, which a read-only open refuses
+/// itself. `default_cache_size` is no such one: it sets the live cache size while compiling.
 /// Left to it, an AI's `execute` can still classify one as a write and ask for approval.
 const FILE_WRITERS: &[&str] = &[
     "user_version",
@@ -31,7 +32,6 @@ const FILE_WRITERS: &[&str] = &[
     "schema_version",
     "journal_mode",
     "auto_vacuum",
-    "default_cache_size",
     "incremental_vacuum",
     "wal_checkpoint",
     "optimize",

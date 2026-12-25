@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use crate::support::{Cell, Fixture, LONG, MANY, run, sqlite_fixture, text};
 use dbento_core::{
-    AiLogin, ExecuteError, Limits, RelationRef, Session, SessionOptions, TxnState, connect,
+    AiLogin, Engine, ExecuteError, ExplainMode, Limits, RelationRef, Session, SessionOptions,
+    TxnState, connect, explain_request,
 };
 
 /// Set for the child that asks for process-wide settings; unset, its test returns at once.
@@ -176,6 +177,43 @@ async fn a_read_only_session_refuses_a_setting_and_keeps_its_value() {
     );
 }
 
+/// SQLite writes the default to the file as it runs, but sets the live size while compiling.
+#[tokio::test]
+async fn the_default_cache_size_does_not_change_the_live_one_in_a_read_only_session() {
+    let fx = sqlite_fixture(T, "");
+    let mut s = fx.session(read_only()).await;
+    let before = read(&mut s, "PRAGMA cache_size").await;
+    for sql in [
+        "PRAGMA default_cache_size = 5",
+        "EXPLAIN PRAGMA default_cache_size = 5",
+    ] {
+        let end = end(&mut s, sql).await;
+        let after = read(&mut s, "PRAGMA cache_size").await;
+        assert_eq!(after, before, "{sql}: {end:?}");
+        assert!(
+            matches!(end, Err(ExecuteError::Unsupported { .. })),
+            "{sql}: {end:?}"
+        );
+    }
+}
+
+/// A request's text is public, so `explain` can be handed what `explain_request` refuses.
+#[tokio::test]
+async fn an_explain_request_built_by_hand_sets_nothing_in_a_read_only_session() {
+    let fx = sqlite_fixture(T, "");
+    let mut s = fx.session(read_only()).await;
+    let before = read(&mut s, "PRAGMA cache_size").await;
+    let mut request =
+        explain_request(Engine::Sqlite, "SELECT 1", ExplainMode::Plan).expect("a read");
+    request.sql = "EXPLAIN PRAGMA cache_size = 7".to_owned();
+    let end = s.explain(&request).await.map(|_| ());
+    assert_eq!(read(&mut s, "PRAGMA cache_size").await, before, "{end:?}");
+    assert!(
+        matches!(end, Err(ExecuteError::Unsupported { .. })),
+        "{end:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_read_only_session_does_not_lock_a_writer_out() {
     let fx = sqlite_fixture(T, "");
@@ -277,7 +315,6 @@ async fn a_file_writer_is_left_for_the_database_to_refuse() {
     }
     for sql in [
         "PRAGMA auto_vacuum = 1",
-        "PRAGMA default_cache_size = 5",
         "PRAGMA journal_mode = WAL",
         "PRAGMA incremental_vacuum(1)",
         "PRAGMA wal_checkpoint(FULL)",
