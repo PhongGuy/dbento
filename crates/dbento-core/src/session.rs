@@ -824,9 +824,10 @@ impl ExecuteError {
 
     /// The whole text for `sql` on `engine` when this error leaves its write in doubt; None when
     /// the error proves the outcome or already tells the doubt. A database error's code is left
-    /// out, as every surface shows it on its own. `sql` must be one statement that
-    /// [could save changes](Pending::can_persist), never a script. A sequence moved by `setval`
-    /// or a remote commit by `dblink_exec` is outside what a stop surely undoes.
+    /// out; a surface that does not show it on its own adds it with [`ExecuteError::with_code`].
+    /// `sql` must be one statement that [could save changes](Pending::can_persist), never a
+    /// script. A sequence moved by `setval` or a remote commit by `dblink_exec` is outside what a
+    /// stop surely undoes.
     pub fn unsure_write(&self, engine: Engine, sql: &str) -> Option<String> {
         let stopped = matches!(self, ExecuteError::Cancelled | ExecuteError::Timeout);
         let doubted = if stopped {
@@ -854,6 +855,17 @@ impl ExecuteError {
         Some(format!(
             "{said}; the write may or may not have committed, so check before running it again"
         ))
+    }
+
+    /// `text`, this error's [`ExecuteError::unsure_write`], with the database's code after it as
+    /// the `Display` text has it.
+    pub fn with_code(&self, text: String) -> String {
+        if let ExecuteError::Database { code, .. } = self
+            && !code.is_empty()
+        {
+            return format!("{text} ({code})");
+        }
+        text
     }
 
     /// [`ExecuteError::unsure_write`] of a cancel.

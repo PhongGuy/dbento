@@ -1339,6 +1339,7 @@ fn settle_failed(
     let message = if matches!(e, ExecuteError::WriteUnconfirmed) {
         WRITE_UNCONFIRMED.to_owned()
     } else {
+        let unsure = unsure.map(|text| e.with_code(text));
         unsure.unwrap_or_else(|| e.message_for(engine))
     };
     Event::SettleFailed {
@@ -3367,6 +3368,18 @@ mod tests {
         let plain = ExecuteError::Cancelled.to_string();
         assert_eq!(message(Engine::Postgres, Some(insert)), plain);
         assert_eq!(message(Engine::Mysql, None), plain, "only a read was cut");
+    }
+
+    #[test]
+    fn a_late_error_in_doubt_keeps_its_code() {
+        let e = ExecuteError::database("P0001", "stopped half way");
+        let unsure = e.unsure_write(Engine::Postgres, "CALL p()");
+        let event = settle_failed(Some(1), Some(0), Engine::Postgres, &e, unsure);
+        let Event::SettleFailed { message, .. } = event else {
+            panic!("{event:?}");
+        };
+        assert!(message.contains("may or may not have"), "{message}");
+        assert!(message.ends_with(" (P0001)"), "{message}");
     }
 
     #[test]

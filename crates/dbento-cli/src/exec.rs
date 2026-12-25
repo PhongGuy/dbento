@@ -508,7 +508,7 @@ struct Late {
 
 impl Late {
     fn text(&self, engine: Engine) -> String {
-        let unsure = self.unsure.clone();
+        let unsure = self.unsure.clone().map(|text| self.error.with_code(text));
         unsure.unwrap_or_else(|| described(&self.error, engine))
     }
 }
@@ -908,6 +908,22 @@ mod tests {
         trail.cut(0);
         assert_eq!(settles(&trail, Engine::Mssql), Some(Some(0)));
         assert_eq!(settles(&trail, Engine::Postgres), None);
+    }
+
+    #[test]
+    fn a_late_error_in_doubt_keeps_its_code() {
+        let error = ExecuteError::database("P0001", "stopped half way");
+        let unsure = error.unsure_write(Engine::Postgres, "CALL p()");
+        let late = |unsure| Late {
+            after: Some(0),
+            error: ExecuteError::database("P0001", "stopped half way"),
+            unsure,
+        };
+        let text = late(unsure).text(Engine::Postgres);
+        assert!(text.contains("may or may not have committed"), "{text}");
+        assert!(text.ends_with(" (P0001)"), "{text}");
+        let plain = late(None).text(Engine::Postgres);
+        assert_eq!(plain, "stopped half way (P0001)");
     }
 
     #[test]
