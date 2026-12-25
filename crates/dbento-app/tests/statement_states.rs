@@ -147,7 +147,7 @@ fn a_cancel_the_user_asked_for_ends_stopped_not_failed(cx: &mut TestAppContext) 
             "{:?}",
             r.store.end()
         );
-        assert_eq!(summary(r), "0 rows (stopped)");
+        assert_eq!(summary(r), "stopped");
         assert_eq!(status_mark(r.store.end(), false), StatusMark::Neutral);
     });
     assert!(!present(cx, o.win, "result-error"), "no red Query failed");
@@ -235,10 +235,60 @@ fn a_late_failure_outranks_every_end_in_the_status_bar() {
         "INSERT INTO t VALUES (1)",
         Some(StatementEnd::Complete(Outcome::complete(0))),
     );
-    assert_eq!(statement_mark(&r, false), StatusMark::Done);
+    assert_eq!(statement_mark(&r, false, false), StatusMark::Done);
     r.after = Aftermath::Failed("boom".into());
-    assert_eq!(statement_mark(&r, false), StatusMark::Failed);
-    assert_eq!(statement_mark(&r, true), StatusMark::Failed);
+    assert_eq!(statement_mark(&r, false, false), StatusMark::Failed);
+    assert_eq!(statement_mark(&r, true, false), StatusMark::Failed);
+}
+
+/// Runs `sql` without a row cap until it waits at its first rows.
+fn paused_at_first_rows(cx: &mut TestAppContext, sql: &str) -> Opened {
+    let o = opened(cx, T, "", 0);
+    o.model(cx).update(cx, |m, _| m.set_max_rows(None));
+    o.run(cx, sql);
+    wait_real(cx, "the pause", |cx| {
+        o.model(cx).read_with(cx, |m, _| m.paused().is_some())
+    });
+    o
+}
+
+#[gpui_kit::test]
+fn a_paused_write_says_paused_until_it_ends(cx: &mut TestAppContext) {
+    let write = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
+                 INSERT INTO t SELECT x FROM r RETURNING x";
+    let o = paused_at_first_rows(cx, write);
+    let mark = |cx: &mut TestAppContext| label_of(cx, o.win, "status-mark");
+    assert_eq!(mark(cx).as_deref(), Some("paused"));
+    // A Stop is on its way, so it no longer waits for the user.
+    o.model(cx).update(cx, |m, _| {
+        assert!(!m.ending_pause());
+        m.cancel();
+        assert!(m.ending_pause());
+    });
+    wait_real(cx, "the write's end", |cx| {
+        o.model(cx).read_with(cx, |m, _| m.paused().is_none())
+    });
+    assert_ne!(mark(cx).as_deref(), Some("paused"));
+}
+
+#[gpui_kit::test]
+fn a_paused_read_keeps_its_mark(cx: &mut TestAppContext) {
+    let o = paused_at_first_rows(cx, support::MANY);
+    assert_eq!(label_of(cx, o.win, "status-mark").as_deref(), Some("done"));
+}
+
+#[test]
+fn only_a_late_failure_outranks_a_pause() {
+    let mut r = ended(0, "INSERT INTO t VALUES (1) RETURNING x", None);
+    assert_eq!(statement_mark(&r, false, true), StatusMark::Paused);
+    r.after = Aftermath::Failed("boom".into());
+    assert_eq!(statement_mark(&r, false, true), StatusMark::Failed);
+}
+
+#[test]
+fn a_stopped_statement_without_columns_has_no_rows_to_miss() {
+    let r = ended(0, "INSERT INTO t VALUES (1)", Some(stop(StopReason::User)));
+    assert_eq!(result_mark(&r, None, false), ResultMark::Stopped(None));
 }
 
 /// A tab showing one statement, a write or a read, that ended as `end`; with `columns` it had
@@ -283,11 +333,11 @@ fn stop(reason: StopReason) -> StatementEnd {
 #[gpui_kit::test]
 fn a_stopped_statement_says_what_it_kept(cx: &mut TestAppContext) {
     let unsure = (
-        "0 rows (stopped, may or may not have been saved)",
+        "stopped, may or may not have been saved",
         "stopped, may or may not have been saved",
         "Stopped. The write may or may not have been saved.",
     );
-    let read = ("0 rows (stopped)", "stopped", "Stopped");
+    let read = ("stopped", "stopped", "Stopped");
     for (writes, end, (tab, footer, body)) in [
         (Writes::Yes, stop(StopReason::User), unsure),
         (Writes::Unknown, stop(StopReason::NewRun), unsure),
@@ -354,7 +404,7 @@ fn a_stopped_sqlite_write_says_nothing_was_saved(cx: &mut TestAppContext) {
     assert_eq!(o.fx.count("SELECT count(*) FROM t"), 3);
     assert_eq!(
         label_of(cx, o.win, ("statement-result", 0usize)).as_deref(),
-        Some("0 rows (stopped, nothing saved)")
+        Some("stopped, nothing saved")
     );
     assert_eq!(
         label_of(cx, o.win, "footer-note").as_deref(),

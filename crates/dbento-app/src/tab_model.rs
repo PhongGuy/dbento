@@ -1280,7 +1280,7 @@ impl TabModel {
                 });
                 // A runner that holds a Commit for the write reads no Stop, so the cancel goes too.
                 let alone = (self.tracks_txn() && !self.txn.open()) || self.txn.ending();
-                if self.read_only == Some(true) || (self.paused_write() && alone) {
+                if self.read_only == Some(true) || (self.paused_write().is_some() && alone) {
                     self.fire_cancel();
                 } else {
                     self.stopping = true;
@@ -1314,12 +1314,17 @@ impl TabModel {
         conn.is_some_and(|c| c.engine().capabilities().manual_transactions)
     }
 
-    // Whether the stream waiting at its first-rows pause may write.
-    fn paused_write(&self) -> bool {
-        self.paused.is_some_and(|stmt| {
+    /// The statement waiting at its first-rows pause, if it may write.
+    pub fn paused_write(&self) -> Option<usize> {
+        self.paused.filter(|&stmt| {
             let paused = self.results.iter().find(|r| r.stmt == stmt);
             paused.is_some_and(|r| r.writes != Some(Writes::No))
         })
+    }
+
+    /// Whether a Stop, Commit or Roll back is on its way to the paused statement.
+    pub fn ending_pause(&self) -> bool {
+        self.stop_asked || self.txn.ending()
     }
 
     /// Cancels any statement, asks the runner to close its session and drops the runner and

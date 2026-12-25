@@ -566,8 +566,9 @@ pub enum ResultMark {
     More(u64),
     /// The statement never ran: its run stopped at its confirmation.
     Skipped,
-    /// Stopped before its end: these rows are loaded and the rest were never read.
-    Stopped(u64),
+    /// Stopped before its end: these rows are loaded and the rest were never read. None when the
+    /// statement has no columns, so no rows to miss.
+    Stopped(Option<u64>),
     /// It ended, then settling it failed: what it had reported, in words.
     FailedLate(String),
 }
@@ -584,7 +585,7 @@ pub fn result_mark(r: &StatementResult, asking: Option<usize>, more: bool) -> Re
     } else if matches!(r.store.end(), Some(StatementEnd::Skipped)) {
         ResultMark::Skipped
     } else if stopped(r) {
-        ResultMark::Stopped(r.store.rows())
+        ResultMark::Stopped((!r.store.columns().is_empty()).then(|| r.store.rows()))
     } else if more {
         ResultMark::More(r.store.rows())
     } else if let Some(StatementEnd::Complete(o)) = r.store.end()
@@ -666,6 +667,10 @@ pub fn summary(r: &StatementResult) -> String {
             rows,
             reason: StopReason::MemoryBudget,
         }) => format!("{} (memory budget)", format_rows(*rows)),
+        // Without columns there are no rows to count, so a "0 rows" would read as if some were lost.
+        Some(StatementEnd::Stopped { .. }) if r.store.columns().is_empty() => {
+            stopped_text(&r.after).to_owned()
+        }
         Some(StatementEnd::Stopped { rows, .. }) => {
             format!("{} ({})", format_rows(*rows), stopped_text(&r.after))
         }
@@ -3733,7 +3738,10 @@ impl Render for ResultsPane {
                 }
                 ResultMark::Waiting => word("waiting".into()).into_any_element(),
                 ResultMark::Skipped => word("skipped".into()).into_any_element(),
-                ResultMark::More(n) | ResultMark::Stopped(n) => count(n, true).into_any_element(),
+                ResultMark::More(n) | ResultMark::Stopped(Some(n)) => {
+                    count(n, true).into_any_element()
+                }
+                ResultMark::Stopped(None) => word("stopped".into()).into_any_element(),
                 ResultMark::FailedLate(text) => div()
                     .flex()
                     .items_center()
