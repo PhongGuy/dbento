@@ -1465,12 +1465,13 @@ mod postgres {
         closed(s).await.unwrap();
     }
 
-    /// The holder's lock on the constraint catalog, which `relation_objects` reads. A backend that
-    /// starts never reads it, unlike `pg_trigger`, so the tests' own probes can still connect.
-    const HOLD_CONSTRAINTS: &str =
-        "BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE";
+    /// Holds up a lookup of a schema's objects, which reads `pg_depend`, and one of a table's
+    /// columns, which reads `pg_attrdef`. A backend that starts may open any catalog that has a
+    /// system cache. These two have none, so the tests' own probes can still connect.
+    const HOLD_CATALOGS: &str =
+        "BEGIN; LOCK TABLE pg_catalog.pg_depend, pg_catalog.pg_attrdef IN ACCESS EXCLUSIVE MODE";
 
-    /// How far a lookup of `t`'s objects gets before its future is dropped.
+    /// How far a lookup of objects gets before its future is dropped.
     #[derive(Debug, Clone, Copy)]
     enum LookupDrop {
         /// Its query waits on the holder's lock, which goes once the lookup is dropped.
@@ -1481,13 +1482,13 @@ mod postgres {
         Opening,
     }
 
-    /// Drops a lookup of `t`'s objects at `at`.
+    /// Drops a lookup of objects at `at`.
     async fn drop_a_lookup(held: &mut Held, at: LookupDrop) {
         let t = dbento_core::RelationRef::new("public", "t");
         match at {
             LookupDrop::Querying | LookupDrop::Blocked => {
-                held.holder.batch_execute(HOLD_CONSTRAINTS).await.unwrap();
-                let lookup = held.s.relation_objects(&t);
+                held.holder.batch_execute(HOLD_CATALOGS).await.unwrap();
+                let lookup = held.s.schema_objects("public");
                 let r = tokio::time::timeout(Duration::from_millis(500), lookup).await;
                 assert!(r.is_err(), "the lookup answered: {r:?}");
                 assert!(
@@ -1693,11 +1694,11 @@ mod postgres {
         .await;
     }
 
-    /// Drops a lookup of `t`'s foreign keys while it waits on the holder, who keeps its lock.
+    /// Drops a lookup of `t`'s columns while it waits on the holder, who keeps its lock.
     async fn drop_a_bare_lookup(held: &mut Held) {
-        held.holder.batch_execute(HOLD_CONSTRAINTS).await.unwrap();
+        held.holder.batch_execute(HOLD_CATALOGS).await.unwrap();
         let t = dbento_core::RelationRef::new("public", "t");
-        let r = tokio::time::timeout(Duration::from_millis(500), held.s.foreign_keys(&t)).await;
+        let r = tokio::time::timeout(Duration::from_millis(500), held.s.columns(&t)).await;
         assert!(r.is_err(), "the lookup answered: {r:?}");
         assert!(
             waiting_on_a_lock(&held.fx, &held.pid).await,
