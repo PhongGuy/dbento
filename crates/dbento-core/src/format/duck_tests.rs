@@ -83,3 +83,34 @@ fn text_the_two_lexers_read_apart_comes_back_unchanged() {
     assert_ne!(format(Postgres, sql), sql, "the layout would change it");
     assert_eq!(format(Duckdb, sql), sql);
 }
+
+/// DuckDB ends the number before the `e`, so the dashes open a comment that the Postgres rules
+/// read as code.
+#[test]
+fn a_comment_only_duckdb_reads_comes_back_unchanged() {
+    let sql = "select 1e--a  b\nfrom t";
+    assert_ne!(format(Postgres, sql), sql, "the layout would change it");
+    assert_eq!(format(Duckdb, sql), sql);
+}
+
+#[test]
+fn a_comment_both_lexers_read_never_stops_the_layout() {
+    let table = [
+        (
+            "select a, -- one  \r\n b -- two\t \r\nfrom t -- end  \r\n",
+            "SELECT a, -- one  \r\n       b -- two\t \r\nFROM t -- end  \r\n",
+        ),
+        (
+            "select a -- one  \n  , b /* x\r\n  y */ from t;  -- two  \nselect 2",
+            "SELECT a -- one  \n       , b /* x\r\n  y */\nFROM t;\n\n-- two  \nSELECT 2",
+        ),
+        (
+            "-- lead  \r\n\r\nselect /* a /* b  */ c */ 1 from t",
+            "-- lead  \r\nSELECT /* a /* b  */ c */ 1\nFROM t",
+        ),
+    ];
+    for (sql, want) in table {
+        assert_eq!(format(Postgres, sql), want, "the layout itself");
+        assert_eq!(format(Duckdb, sql), want);
+    }
+}

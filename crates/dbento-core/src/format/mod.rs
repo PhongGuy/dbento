@@ -7,7 +7,7 @@ mod lex;
 mod props;
 
 use crate::Engine;
-use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
+use crate::duck_lex::{Lexeme, Token, Tokens, strip_unicode_spaces};
 use crate::ranges::{MssqlBatch, mssql_ranges};
 use crate::tsql::{TsqlKind, tsql_tokens};
 use lex::{Kind, Tok};
@@ -113,7 +113,7 @@ pub fn splits_token(engine: Engine, sql: &str, range: std::ops::Range<usize>) ->
 /// moves, and input that does not lex comes back unchanged. On SQL Server each GO batch is
 /// laid out alone, GO lines and the text between batches are kept, and text whose layout would
 /// change its batches, their GO counts or their tokens comes back unchanged. So does DuckDB text
-/// whose layout would change a token as DuckDB itself reads it.
+/// whose layout would change a token or a comment as DuckDB itself reads it.
 pub fn format_sql(engine: Engine, sql: &str, options: &FormatOptions) -> String {
     if engine == Engine::Duckdb {
         let out = format_text(engine, sql, options);
@@ -143,16 +143,18 @@ pub fn format_sql(engine: Engine, sql: &str, options: &FormatOptions) -> String 
     }
 }
 
-/// Whether DuckDB reads the same tokens in both texts, where only a bare word's case may differ.
-/// The layout reads DuckDB text by the Postgres rules, so what it takes for code can be part of
-/// a literal here.
+/// Whether DuckDB reads the same tokens and comments in both texts, where only a bare word's case
+/// may differ. The layout reads DuckDB text by the Postgres rules, so what it takes for code can
+/// be part of a literal or a comment here.
 fn same_duckdb_code(before: &str, after: &str) -> bool {
     let (before, after) = (strip_unicode_spaces(before), strip_unicode_spaces(after));
     let (mut old, mut new) = (Tokens::new(&before), Tokens::new(&after));
     loop {
-        let same = match (old.next(), new.next()) {
+        let same = match (old.lexeme(), new.lexeme()) {
             (None, None) => return true,
-            (Some(Token::Word(a)), Some(Token::Word(b))) => a.eq_ignore_ascii_case(b),
+            (Some(Lexeme::Token(Token::Word(a))), Some(Lexeme::Token(Token::Word(b)))) => {
+                a.eq_ignore_ascii_case(b)
+            }
             (Some(a), Some(b)) => a == b && old.written() == new.written(),
             (Some(_), None) | (None, Some(_)) => false,
         };
