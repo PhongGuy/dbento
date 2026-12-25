@@ -9,7 +9,7 @@ use dbento_core::{
     Decision, GrantState, HistoryOutcome, Limits, Secret, Session, SessionOptions, Unguarded,
     Workspace, connect,
 };
-use dbento_testkit::{MyDb, my_matrix, mysql_db};
+use dbento_testkit::{MyDb, mariadb_db, my_matrix, mysql_db};
 use serde_json::{Value, json};
 
 fn q(sql: &str) -> Value {
@@ -74,6 +74,33 @@ async fn the_tools_refuse_file_and_time_out_as_on_postgres() {
             "{label}"
         );
     }
+}
+
+/// MariaDB's wrapper hides neither the DELETE from the approval nor its missing WHERE.
+#[tokio::test]
+async fn a_delete_inside_set_statement_needs_an_approval_and_runs_once() {
+    let db = mariadb_db().await;
+    db.scalar("CREATE TABLE t (a INT)").await;
+    db.scalar("INSERT INTO t VALUES (1), (2)").await;
+    let count = "SELECT COUNT(*) FROM t";
+    let server = TestServer::mysql(&db, "").await;
+    let sql = "SET STATEMENT max_statement_time=5 FOR DELETE FROM t";
+    let e = server.err("query", q(sql)).await;
+    assert_eq!(e["code"], "read_only", "{e}");
+    let e = server.err("execute", q(sql)).await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    let filed = server.approvals().pending();
+    let unguarded: Vec<_> = filed.iter().map(|r| r.unguarded().to_vec()).collect();
+    assert_eq!(unguarded, [vec![Unguarded::DeleteWithoutWhere]]);
+    server.decided("my", sql, Decision::Approve).await;
+    assert_eq!(db.scalar(count).await.as_deref(), Some("2"));
+    let ran = server.ok("execute", q(sql)).await;
+    assert_eq!(ran["rows_affected"], 2, "{ran}");
+    assert_eq!(db.scalar(count).await.as_deref(), Some("0"));
+    let e = server.err("execute", q(sql)).await;
+    assert_eq!(e["code"], "approval_required", "the grant was used up: {e}");
+    let read = "SET STATEMENT max_statement_time=5 FOR SELECT COUNT(*) FROM t";
+    assert_eq!(server.ok("query", q(read)).await["rows"], json!([["0"]]));
 }
 
 #[tokio::test]

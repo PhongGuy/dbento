@@ -62,9 +62,10 @@ const COUNTING: &[&str] = &[
     "FETCH", "MOVE", "EXECUTE",
 ];
 
-/// `counts_rows` for MySQL, reading the keyword through `mysql_leading_keyword`.
+/// `counts_rows` for MySQL, reading the keyword through `mysql_leading_keyword`, past any
+/// SET STATEMENT.
 pub(crate) fn mysql_counts_rows(sql: &str) -> bool {
-    let keyword = mysql_leading_keyword(sql);
+    let keyword = mysql_leading_keyword(mysql_set_statement(sql).unwrap_or(sql));
     COUNTING.iter().any(|w| w.eq_ignore_ascii_case(keyword))
 }
 
@@ -111,7 +112,8 @@ pub(crate) fn mysql_may_commit(sql: &str) -> bool {
 }
 
 /// `read`'s answer on `sql`'s upper-cased code words, quotes and comments left out, or else on
-/// the reading with every versioned comment's body as code.
+/// the readings with every versioned comment's body as code; on each, also on the statement a
+/// SET STATEMENT wraps.
 fn mysql_read_words<T>(sql: &str, read: impl Fn(&[String]) -> Option<T>) -> Option<T> {
     let words = |text: &str| -> Vec<String> {
         mysql_lexemes(text, true)
@@ -120,13 +122,24 @@ fn mysql_read_words<T>(sql: &str, read: impl Fn(&[String]) -> Option<T>) -> Opti
                 Lexeme::Code(code) => Some(*code),
                 Lexeme::Quoted(_) | Lexeme::Comment(_) | Lexeme::Versioned(_) => None,
             })
+            .flat_map(|code| code.split(NULL_TOKEN))
             .flat_map(|code| code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
             .filter(|w| !w.is_empty())
             .map(str::to_ascii_uppercase)
             .collect()
     };
-    read(&words(sql)).or_else(|| {
-        mysql_readings(&mysql_lexemes(sql, true), false).and_then(|[code, _]| read(&words(&code)))
+    let read = |text: &str| {
+        read(&words(text)).or_else(|| mysql_set_statement(text).and_then(|t| read(&words(t))))
+    };
+    read(sql).or_else(|| {
+        let lexemes = mysql_lexemes(sql, true);
+        mysql_readings(&lexemes, false)
+            .and_then(|[code, _]| read(&code))
+            .or_else(|| {
+                mysql_nested_readings(sql, &lexemes)
+                    .iter()
+                    .find_map(|r| read(r))
+            })
     })
 }
 
@@ -201,7 +214,7 @@ pub fn leading_keyword(sql: &str) -> &str {
 pub(crate) fn mysql_classification(sql: &str) -> Classification {
     // Deep nesting needs more stack than the caller may have; the keyword scan needs none.
     on_parse_stack(|| mysql_parsed_classification(sql))
-        .unwrap_or_else(|| mysql_keyword_classification(sql))
+        .unwrap_or_else(|| with_set_statement(sql, mysql_keyword_classification))
 }
 
 /// `mysql_classification` on whatever stack runs it.
@@ -222,6 +235,13 @@ fn mysql_parsed_classification(sql: &str) -> Classification {
             class
         }
     };
+    for reading in mysql_nested_readings(sql, &lexemes) {
+        let other = mysql_text_classification(&reading);
+        if other.writes == Writes::Yes {
+            class.writes = Writes::Yes;
+        }
+        add_findings(&mut class, other);
+    }
     // The session's sql_mode is unknown here, so a backslash may end its string instead; that
     // reading can only add findings, since its strings are guesses the server may never see.
     let escaped =
@@ -254,8 +274,13 @@ fn add_findings(class: &mut Classification, other: Classification) {
     class.session_only &= other.session_only;
 }
 
-/// `mysql_classification` of text without versioned comments.
+/// `mysql_classification` of text without versioned comments, a SET STATEMENT seen through.
 fn mysql_text_classification(sql: &str) -> Classification {
+    with_set_statement(sql, mysql_unwrapped_classification)
+}
+
+/// `mysql_text_classification` with a SET STATEMENT read as a SET.
+fn mysql_unwrapped_classification(sql: &str) -> Classification {
     let Ok(statements) = parse_sql(&MySqlDialect {}, sql) else {
         return mysql_keyword_classification(sql);
     };
@@ -296,6 +321,191 @@ fn mysql_text_classification(sql: &str) -> Classification {
     class.session_only = !statements.is_empty()
         && statements.iter().all(mysql_session_only)
         && !names_server_change(sql);
+    class
+}
+
+/// NULL in MySQL text, a token that ends by itself: the FOR of `\NFOR` is a keyword.
+const NULL_TOKEN: &str = "\\N";
+
+/// How a text stands to MariaDB's `SET STATEMENT <list> FOR <statement>`.
+#[derive(Debug, PartialEq)]
+enum SetStatement<'a> {
+    Absent,
+    /// The list has no FOR that ends it.
+    Unended,
+    /// The innermost wrapped statement, up to the end of the text.
+    Around(&'a str),
+}
+
+/// The innermost statement of a `SET STATEMENT ... FOR` text without versioned comments.
+fn mysql_set_statement(sql: &str) -> Option<&str> {
+    match read_set_statement(sql) {
+        SetStatement::Around(inner) => Some(inner),
+        SetStatement::Absent | SetStatement::Unended => None,
+    }
+}
+
+/// Reads the wrapper by its words. FOR is reserved, so the first one outside parentheses, quotes
+/// and comments ends the list; one pass over the lexemes follows any nesting.
+fn read_set_statement(sql: &str) -> SetStatement<'_> {
+    enum Expect {
+        Set,
+        Statement,
+        For,
+    }
+    let (mut expect, mut depth, mut found) = (Expect::Set, 0usize, SetStatement::Absent);
+    for lexeme in mysql_lexemes(sql, true) {
+        let code = match lexeme {
+            Lexeme::Code(code) => code,
+            Lexeme::Quoted(_) if !matches!(expect, Expect::For) => return found,
+            Lexeme::Quoted(_) | Lexeme::Comment(_) | Lexeme::Versioned(_) => continue,
+        };
+        let base = code.as_ptr() as usize - sql.as_ptr() as usize;
+        let mut at = 0;
+        while let Some(c) = code[at..].chars().next() {
+            if code[at..].starts_with(NULL_TOKEN) {
+                at += NULL_TOKEN.len();
+                continue;
+            }
+            if !set_word_char(c) {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    ';' if depth == 0 => return found,
+                    _ => {}
+                }
+                at += c.len_utf8();
+                continue;
+            }
+            let end = code[at..]
+                .find(|c| !set_word_char(c))
+                .map_or(code.len(), |k| at + k);
+            let word = &code[at..end];
+            match expect {
+                Expect::Set if word.eq_ignore_ascii_case("SET") => expect = Expect::Statement,
+                Expect::Statement if word.eq_ignore_ascii_case("STATEMENT") => {
+                    // Without its FOR a nested wrapper is itself the innermost statement.
+                    if found == SetStatement::Absent {
+                        found = SetStatement::Unended;
+                    }
+                    (expect, depth) = (Expect::For, 0);
+                }
+                Expect::Set | Expect::Statement => return found,
+                Expect::For if depth == 0 && ends_set_list(&code[..at], word) => {
+                    found = SetStatement::Around(&sql[base + end..]);
+                    expect = Expect::Set;
+                }
+                Expect::For => {}
+            }
+            at = end;
+        }
+    }
+    found
+}
+
+/// Whether a read-only session must refuse `sql`: a SET STATEMENT may lift the session's setting
+/// for the statement inside it, so that one has to be a plain read. A backslash or a versioned
+/// comment can hide where the list ends, so a wrapper with either is refused unread.
+pub(crate) fn mysql_wraps_more_than_a_read(sql: &str) -> bool {
+    let lexemes = mysql_lexemes(sql, true);
+    if lexemes.iter().any(|l| matches!(l, Lexeme::Versioned(_))) {
+        // Which parts run is unknown, so the two words in order anywhere in code count.
+        let code = code_whichever_parts_run(sql, &lexemes).unwrap_or_else(|| vec![sql]);
+        let mut words = code
+            .into_iter()
+            .flat_map(|t| t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')))
+            .map(|w| w.trim_start_matches(|c: char| c.is_ascii_digit()));
+        return words.any(|w| w.eq_ignore_ascii_case("SET"))
+            && words.any(|w| w.eq_ignore_ascii_case("STATEMENT"));
+    }
+    match read_set_statement(sql) {
+        SetStatement::Absent => false,
+        SetStatement::Unended => true,
+        SetStatement::Around(inner) => {
+            let class = mysql_classification(inner);
+            sql.contains('\\')
+                || class.writes != Writes::No
+                || !class.unguarded.is_empty()
+                || class.transaction_control
+                || class.implicit_commit
+        }
+    }
+}
+
+/// The code of `sql` and of its versioned comments, in order, when each versioned comment ends at
+/// the same place whether the server runs or skips it. None when one may not, or when a backslash
+/// leaves a string's end to the session's sql_mode.
+fn code_whichever_parts_run<'a>(sql: &str, lexemes: &[Lexeme<'a>]) -> Option<Vec<&'a str>> {
+    if sql.contains('\\') {
+        return None;
+    }
+    let mut out = Vec::new();
+    for lexeme in lexemes {
+        match lexeme {
+            Lexeme::Code(code) => out.push(*code),
+            Lexeme::Quoted(_) | Lexeme::Comment(_) => {}
+            Lexeme::Versioned(body) => {
+                let inner = mysql_lexemes(body, true);
+                if may_end_elsewhere(body, &inner) {
+                    return None;
+                }
+                out.extend(inner.iter().filter_map(|l| match l {
+                    Lexeme::Code(code) => Some(*code),
+                    Lexeme::Quoted(_) | Lexeme::Comment(_) | Lexeme::Versioned(_) => None,
+                }));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A character of a name, a variable or a number in MySQL text; every non-ASCII one is.
+fn set_word_char(c: char) -> bool {
+    mysql_word_char(c) || !c.is_ascii()
+}
+
+/// Whether `word` is FOR, alone or glued to a decimal literal: `5.FOR` and `1e1FOR` hold the
+/// keyword, `5FOR` is a name. `before` is the code up to the word, for the `1e` of `1e+1FOR`.
+fn ends_set_list(before: &str, word: &str) -> bool {
+    let Some(cut) = word
+        .len()
+        .checked_sub(3)
+        .filter(|&k| word.is_char_boundary(k))
+    else {
+        return false;
+    };
+    let (number, keyword) = word.split_at(cut);
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    // Digits with at most one point, before, inside or after them.
+    let mantissa = |t: &str| digits(&t.replacen('.', "", 1));
+    let signed_exponent = || {
+        let front = before.strip_suffix(['+', '-'])?.strip_suffix(['e', 'E'])?;
+        let start = front.rfind(|c| !set_word_char(c)).map_or(0, |k| {
+            k + front[k..].chars().next().map_or(0, char::len_utf8)
+        });
+        Some(&front[start..])
+    };
+    keyword.eq_ignore_ascii_case("FOR")
+        && (number.is_empty()
+            || match number.split_once(['e', 'E']) {
+                Some((front, exponent)) => mantissa(front) && digits(exponent),
+                None if number.contains('.') => mantissa(number),
+                None => digits(number) && signed_exponent().is_some_and(mantissa),
+            })
+}
+
+/// `read`'s classification of `sql`, plus what it finds in the statement a SET STATEMENT wraps.
+/// The wrapper only adds: around a read it keeps the class it has alone.
+fn with_set_statement(sql: &str, read: fn(&str) -> Classification) -> Classification {
+    let mut class = read(sql);
+    if let Some(inner) = mysql_set_statement(sql) {
+        let inner = read(inner);
+        if inner.writes == Writes::Yes {
+            class.writes = Writes::Yes;
+        }
+        add_findings(&mut class, inner);
+        class.session_only = false;
+    }
     class
 }
 
@@ -799,13 +1009,42 @@ enum Lexeme<'a> {
     Versioned(&'a str),
 }
 
+/// How `mysql_lexemes_with` reads a versioned comment.
+#[derive(Clone, Copy, PartialEq)]
+enum Versioned {
+    /// One lexeme, up to the first `*/`.
+    Cut,
+    /// The body is code and its two marks are comments, as when the server runs it.
+    Runs,
+    /// A comment in which one level of comments nests, as when the server skips it.
+    Skipped,
+}
+
 /// Cuts `sql` into lexemes the way the server reads quotes and comments, a backslash escaping
 /// the next character in `'...'` and `"..."` when `backslash_escapes`; an unterminated quote or
 /// comment runs to the end.
 fn mysql_lexemes(sql: &str, backslash_escapes: bool) -> Vec<Lexeme<'_>> {
+    mysql_lexemes_with(sql, backslash_escapes, Versioned::Cut)
+}
+
+/// The end of the skipped versioned comment whose text starts at `from`: the first `*/` that
+/// closes no comment inside it.
+fn skipped_end(sql: &str, mut from: usize) -> usize {
+    let close = |from: usize| sql[from..].find("*/").map_or(sql.len(), |k| from + k + 2);
+    loop {
+        let end = close(from);
+        match sql[from..end].find("/*") {
+            Some(k) => from = close(from + k + 2),
+            None => return end,
+        }
+    }
+}
+
+/// `mysql_lexemes` with a choice of how versioned comments are read.
+fn mysql_lexemes_with(sql: &str, backslash_escapes: bool, mode: Versioned) -> Vec<Lexeme<'_>> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
-    let (mut i, mut code) = (0, 0);
+    let (mut i, mut code, mut running) = (0, 0, false);
     while i < b.len() {
         let (end, lexeme) = match b[i] {
             q @ (b'\'' | b'"' | b'`') => {
@@ -829,21 +1068,42 @@ fn mysql_lexemes(sql: &str, backslash_escapes: bool) -> Vec<Lexeme<'_>> {
                 (end, Lexeme::Comment(&sql[i..end]))
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                let (body_end, end) = sql[i + 2..]
-                    .find("*/")
-                    .map_or((b.len(), b.len()), |k| (i + 2 + k, i + 4 + k));
-                let inner = &sql[i + 2..body_end];
+                // The end is looked for only where the scan goes on from it, which keeps a text
+                // of many openers linear.
+                let close = || sql[i + 2..].find("*/").map(|k| i + 2 + k);
+                let after = |close: Option<usize>| close.map_or(b.len(), |k| k + 2);
+                let inner = &sql[i + 2..];
                 match inner.strip_prefix('!').or_else(|| inner.strip_prefix("M!")) {
+                    Some(_) if mode == Versioned::Skipped => {
+                        let end = skipped_end(sql, i + 2);
+                        (end, Lexeme::Comment(&sql[i..end]))
+                    }
                     Some(versioned) => {
                         let digits = versioned
                             .bytes()
                             .take(6)
                             .take_while(u8::is_ascii_digit)
                             .count();
-                        (end, Lexeme::Versioned(&versioned[digits..]))
+                        let start = b.len() - versioned.len() + digits;
+                        if mode == Versioned::Runs {
+                            running = true;
+                            (start, Lexeme::Comment(&sql[i..start]))
+                        } else {
+                            let close = close();
+                            let body = &sql[start..close.unwrap_or(b.len())];
+                            (after(close), Lexeme::Versioned(body))
+                        }
                     }
-                    None => (end, Lexeme::Comment(&sql[i..end])),
+                    None => {
+                        let end = after(close());
+                        (end, Lexeme::Comment(&sql[i..end]))
+                    }
                 }
+            }
+            // Outside a versioned comment `2*/* c */3` multiplies by what follows a comment.
+            b'*' if running && b.get(i + 1) == Some(&b'/') => {
+                running = false;
+                (i + 2, Lexeme::Comment(&sql[i..i + 2]))
             }
             _ => {
                 i += 1;
@@ -886,6 +1146,43 @@ fn mysql_readings(lexemes: &[Lexeme<'_>], blank: bool) -> Option<[String; 2]> {
         }
     }
     Some([expanded, removed])
+}
+
+/// Whether the versioned comment with this body, cut at the first `*/` into `inner`, may end past
+/// that mark: when it holds a comment of its own, or when a quote or a line comment is still open
+/// there. A body that ends in `/` holds one too, opened with the star of the mark.
+fn may_end_elsewhere(body: &str, inner: &[Lexeme<'_>]) -> bool {
+    let open = match inner.last() {
+        Some(Lexeme::Quoted(q)) => q.len() < 2 || !q.ends_with(&q[..1]),
+        Some(Lexeme::Comment(_)) => true,
+        Some(Lexeme::Code(_) | Lexeme::Versioned(_)) | None => false,
+    };
+    open || body.contains("/*") || body.ends_with('/')
+}
+
+/// The run and skipped readings of a text with a versioned comment that may end past its first
+/// `*/`, where `mysql_lexemes` does not look; empty for any other text.
+fn mysql_nested_readings(sql: &str, lexemes: &[Lexeme<'_>]) -> Vec<String> {
+    let elsewhere = |l: &Lexeme<'_>| match l {
+        Lexeme::Versioned(body) => may_end_elsewhere(body, &mysql_lexemes(body, true)),
+        Lexeme::Code(_) | Lexeme::Quoted(_) | Lexeme::Comment(_) => false,
+    };
+    if !lexemes.iter().any(elsewhere) {
+        return Vec::new();
+    }
+    [Versioned::Runs, Versioned::Skipped]
+        .into_iter()
+        .map(|mode| {
+            let mut text = String::new();
+            for lexeme in mysql_lexemes_with(sql, true, mode) {
+                match lexeme {
+                    Lexeme::Code(t) | Lexeme::Quoted(t) => text.push_str(t),
+                    Lexeme::Comment(_) | Lexeme::Versioned(_) => text.push(' '),
+                }
+            }
+            text
+        })
+        .collect()
 }
 
 /// `sql` with every versioned comment's body as code, and with each skipped; `None` when it has
@@ -955,7 +1252,7 @@ fn unguarded(sql: &str) -> Vec<Unguarded> {
 /// `sql` with what SQLite reads as whitespace and the parser refuses made readable: a vertical tab
 /// and a byte order mark each become a space, and a block comment that never closes is dropped.
 /// Quoted text and other comments stay as written. For reading only: it is never sent.
-fn parser_text(sql: &str) -> Cow<'_, str> {
+pub(crate) fn parser_text(sql: &str) -> Cow<'_, str> {
     if !sql.contains(['\x0b', '\u{feff}']) && !sql.contains("/*") {
         return Cow::Borrowed(sql);
     }
@@ -2612,6 +2909,418 @@ mod mysql_tests {
         };
         assert!(!super::mysql_commits_implicitly(&nested("SELECT 1;")));
         assert!(super::mysql_commits_implicitly(&nested("DROP TABLE t;")));
+    }
+}
+
+#[cfg(test)]
+mod mysql_set_statement_tests {
+    use super::{
+        mysql_classification, mysql_counts_rows, mysql_keyword_classification, mysql_may_commit,
+        mysql_set_statement, mysql_sets_next_transaction, mysql_table_locks,
+        mysql_wraps_more_than_a_read,
+    };
+    use crate::session::{Classification, Unguarded, Writes};
+    use std::time::{Duration, Instant};
+
+    const DELETE: (Writes, &[Unguarded]) = (Writes::Yes, &[Unguarded::DeleteWithoutWhere]);
+
+    fn class(sql: &str) -> (Writes, Vec<Unguarded>) {
+        let c = mysql_classification(sql);
+        (c.writes, c.unguarded)
+    }
+
+    /// Asserts that every text is read as a DELETE without WHERE.
+    fn deletes(texts: &[&str]) {
+        for sql in texts {
+            let (writes, unguarded) = class(sql);
+            assert_eq!((writes, &unguarded[..]), DELETE, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn the_wrapped_statement_is_what_counts() {
+        deletes(&[
+            "SET STATEMENT max_statement_time=5 FOR DELETE FROM t",
+            "set statement max_statement_time=5 for delete from t",
+            "SET STATEMENT max_statement_time=5, sort_buffer_size=1000000 FOR DELETE FROM t",
+            "SET STATEMENT a=5 FOR SET STATEMENT b=5 FOR DELETE FROM t",
+            "SET STATEMENT max_statement_time=5 FOR ANALYZE DELETE FROM t",
+            "SET STATEMENT max_statement_time=5 FOR ANALYZE FORMAT=JSON DELETE FROM t",
+            "SET STATEMENT max_statement_time=5 FOR DELETE FROM t RETURNING a",
+            "SET STATEMENT `max_statement_time`=5 FOR DELETE FROM t",
+            "SET STATEMENT max_statement_time:=5 FOR DELETE FROM t",
+            "SET STATEMENT sql_mode=@@sql_mode FOR DELETE FROM t",
+            "SET STATEMENT max_statement_time={x 5}FOR DELETE FROM t",
+        ]);
+        let update = class("SET STATEMENT max_statement_time=5 FOR UPDATE t SET a = 1");
+        assert_eq!(update, (Writes::Yes, vec![Unguarded::UpdateWithoutWhere]));
+        let guarded = class("SET STATEMENT max_statement_time=5 FOR DELETE FROM t WHERE a = 1");
+        assert_eq!(guarded, (Writes::Yes, vec![]));
+    }
+
+    #[test]
+    fn comments_and_odd_spacing_do_not_hide_the_wrapped_statement() {
+        deletes(&[
+            "# c\nSET/**/STATEMENT max_statement_time=5/* FOR SELECT 1 */FOR/**/DELETE FROM t",
+            "SET STATEMENT max_statement_time=5 -- FOR SELECT 1\n FOR DELETE FROM t",
+            "SET STATEMENT max_statement_time=5 #x\r FOR SELECT\n FOR DELETE FROM t",
+            "SET STATEMENT max_statement_time=5 /* a /* b */ FOR DELETE FROM t",
+            "SET STATEMENT max_statement_time=5 FOR/*+ x */DELETE FROM t",
+            "\u{b}SET\u{b}STATEMENT\u{c}max_statement_time=5\u{b}FOR\u{b}DELETE FROM t",
+        ]);
+    }
+
+    #[test]
+    fn a_for_in_the_list_is_not_the_one_that_ends_it() {
+        deletes(&[
+            "SET STATEMENT max_statement_time=(SELECT 5 FOR UPDATE) FOR DELETE FROM t",
+            "SET STATEMENT sql_mode='x FOR y' FOR DELETE FROM t",
+            "SET STATEMENT sql_mode='x'' FOR y'FOR DELETE FROM t",
+            "SET STATEMENT `a for b`=1 FOR DELETE FROM t",
+            "SET STATEMENT a.for=1, b=@for, c=@@for, d=$for, e=\u{e6}for, f=for_x FOR DELETE FROM t",
+            "SET STATEMENT a=5for, b=1+1FOR, c=0x5FOR FOR DELETE FROM t",
+        ]);
+        // The WHERE of a subquery in the list guards nothing.
+        deletes(&["SET STATEMENT a=(SELECT 1 FROM u WHERE b > 0) FOR DELETE FROM t"]);
+    }
+
+    #[test]
+    fn a_for_glued_to_a_decimal_literal_ends_the_list() {
+        for value in [
+            "5.", "5.0", ".5", "1e1", "1E+1", "1.e1", "1.5e-0", "5--1.", "''",
+        ] {
+            deletes(&[&format!(
+                "SET STATEMENT max_statement_time={value}FOR DELETE FROM t"
+            )]);
+        }
+    }
+
+    #[test]
+    fn a_backslash_in_the_list_counts_under_both_string_rules() {
+        deletes(&[
+            r"SET STATEMENT a=LENGTH('\'') FOR DELETE FROM t",
+            r"SET STATEMENT a=LENGTH('\') FOR DELETE FROM t",
+            r"SET STATEMENT a=LENGTH('\') FOR DELETE FROM t -- '",
+        ]);
+    }
+
+    #[test]
+    fn versioned_comments_around_any_part_count() {
+        deletes(&[
+            "/*!100000 SET STATEMENT max_statement_time=5 FOR */ DELETE FROM t",
+            "SET STATEMENT max_statement_time=5 /*M!100100 FOR DELETE FROM t */",
+            "SET /*! STATEMENT */ max_statement_time=5 /*!100000FOR*/ DELETE FROM t",
+            "SET STATEMENT max_statement_time=5 FOR /*!100000 DELETE */ FROM t",
+            "SET STATEMENT max_statement_time=5 /*!999999 FOR SELECT */ FOR DELETE FROM t",
+            // The server closes a plain comment inside a versioned one on its own.
+            "/*!100000 SET STATEMENT max_statement_time=5 /* c */ FOR DELETE FROM t */",
+            "SET STATEMENT max_statement_time=5 /*!100000 /* x */ FOR */DELETE FROM t",
+            "/*!100000 SET STATEMENT a=LENGTH('*/') FOR DELETE FROM t */",
+            // One `*/` closes every versioned comment that is running.
+            "/*!100000 SET STATEMENT max_statement_time=5 /*M!100000 FOR DELETE FROM t */",
+            "/*! SET STATEMENT max_statement_time=5 /*!100000 FOR */ DELETE FROM t",
+            // A skipped one counts the comments inside it.
+            "SET STATEMENT a=5 /*!999999 a /*! b */ FOR SELECT 1 */ FOR DELETE FROM t",
+        ]);
+    }
+
+    #[test]
+    fn the_wrapped_statements_other_findings_are_added() {
+        let of = |inner: &str| {
+            mysql_classification(&format!("SET STATEMENT max_statement_time=5 FOR {inner}"))
+        };
+        // Transaction control and implicit commit, for each wrapped statement.
+        for (inner, control, commit) in [
+            ("BEGIN", true, true),
+            ("START TRANSACTION", true, true),
+            ("COMMIT", true, false),
+            ("LOCK TABLES t WRITE", true, true),
+            ("SET TRANSACTION READ WRITE", true, false),
+            ("CREATE TABLE z (a INT)", false, true),
+            ("SET autocommit=1", false, true),
+            (
+                "IF 1 THEN COMMIT; CREATE TABLE z (a INT); END IF",
+                false,
+                true,
+            ),
+            ("CALL p()", false, false),
+            ("DELETE FROM t", false, false),
+        ] {
+            let c = of(inner);
+            assert_eq!(
+                (c.transaction_control, c.implicit_commit, c.session_only),
+                (control, commit, false),
+                "{inner}"
+            );
+        }
+        assert_eq!(of("CALL p()").writes, Writes::Yes);
+        assert_eq!(of("DROP TABLE t").unguarded, [Unguarded::Drop]);
+        assert_eq!(of("TRUNCATE t").unguarded, [Unguarded::Truncate]);
+    }
+
+    #[test]
+    fn a_wrapped_read_stays_unknown_and_asks_nothing() {
+        for inner in ["SELECT 1", "SELECT * FROM t FOR UPDATE", "SHOW TABLES"] {
+            let c = mysql_classification(&format!("SET STATEMENT a=5 FOR {inner}"));
+            assert_eq!(
+                (c.writes, c.unguarded.len(), c.transaction_control),
+                (Writes::Unknown, 0, false),
+                "{inner}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_for_the_class_is_the_keyword_reading() {
+        for sql in [
+            "SET STATEMENT max_statement_time=5",
+            "SET STATEMENT max_statement_time=5; SELECT 1 FOR UPDATE",
+            "SET STATEMENT a=(SELECT 1 FOR DELETE FROM t",
+            "SET STATEMENT",
+        ] {
+            let parts = |c: Classification| {
+                (
+                    c.writes,
+                    c.unguarded,
+                    c.transaction_control,
+                    c.implicit_commit,
+                    c.session_only,
+                )
+            };
+            assert_eq!(
+                parts(mysql_classification(sql)),
+                parts(mysql_keyword_classification(sql)),
+                "{sql}"
+            );
+            assert_eq!(mysql_set_statement(sql), None, "{sql}");
+        }
+        for sql in ["SET @statement = 1", "SET x = 1", "SELECT 1 FOR UPDATE", ""] {
+            assert_eq!(mysql_set_statement(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_a_wrapper_around_a_plain_read_passes_a_read_only_session() {
+        for sql in [
+            "SELECT 1",
+            "SET @statement = 1",
+            r"SELECT '\' /*!40000 , 2 */",
+            "SET STATEMENT max_statement_time=5 FOR SELECT 1",
+            "SET STATEMENT a=5 FOR SET STATEMENT b=(SELECT 5 FOR UPDATE) FOR (SELECT 1)",
+            "SET STATEMENT a=5 FOR SELECT * FROM t FOR UPDATE",
+            "SET STATEMENT a=5 FOR SHOW TABLES",
+        ] {
+            assert!(!mysql_wraps_more_than_a_read(sql), "{sql}");
+        }
+        for sql in [
+            "SET STATEMENT tx_read_only=0 FOR CREATE TABLE z (a INT)",
+            "SET STATEMENT a=5 FOR BEGIN",
+            "SET STATEMENT a=5 FOR SET STATEMENT b=5",
+            "SET STATEMENT a=5",
+            "SET STATEMENT a=5 FOR HANDLER t OPEN",
+            "SET STATEMENT a=5 FOR SELECT 1; CREATE TABLE z (a INT)",
+            r"SET STATEMENT a=5 FOR SELECT '\'",
+            "SET STATEMENT a=5 FOR SELECT 1 /*!40000 , 2 */",
+            "/*!100000SET*/ STATEMENT a=5 FOR SELECT 1",
+            "/*!999999 a /*! b */ c */ SET STATEMENT a=5 FOR SELECT 1",
+            // A plain comment does not nest, so the CREATE is code.
+            "SET STATEMENT a=5 FOR /* /* */ CREATE TABLE z (a INT) -- */ SELECT 1",
+            "SET STATEMENT a=5 FOR --\u{1} SELECT 1\n CREATE TABLE z (a INT)",
+        ] {
+            assert!(mysql_wraps_more_than_a_read(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn ten_thousand_nested_wrappers_are_read_quickly() {
+        let sql = format!("{}DELETE FROM t", "SET STATEMENT a=5 FOR ".repeat(10_000));
+        let started = Instant::now();
+        assert_eq!(
+            mysql_set_statement(&sql).map(str::trim),
+            Some("DELETE FROM t")
+        );
+        deletes(&[&sql]);
+        let nested = format!(
+            "/*!1 {}DELETE FROM t */",
+            "/*! SET STATEMENT a=5 FOR ".repeat(10_000)
+        );
+        deletes(&[&nested]);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Reads `sql` every way a statement is read, and fails after ten seconds. The thread is left
+    /// behind then, since a quadratic reading would hold the test for minutes.
+    fn read_in_time(shape: &str, sql: String) {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            mysql_classification(&sql);
+            mysql_wraps_more_than_a_read(&sql);
+            mysql_table_locks(&sql);
+            mysql_may_commit(&sql);
+            mysql_counts_rows(&sql);
+            let _ = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "{shape} took over ten seconds"
+        );
+    }
+
+    #[test]
+    fn long_hostile_texts_are_read_in_linear_time() {
+        const N: usize = 100_000;
+        let of = |part: &str| part.repeat(N);
+        for (shape, sql) in [
+            ("openers", format!("SELECT 1 {} */", of("/*!"))),
+            ("openers without an end", format!("SELECT 1 {}", of("/*!"))),
+            (
+                "openers after a nested comment",
+                format!("/*! /* */ {}", of("/*!")),
+            ),
+            ("nested comments", of("/*! /* */ ")),
+            ("comments opened by the mark", of("/*! /*/ ")),
+            ("nested comments that end", of("/*! /* */ */ ")),
+            (
+                "wrappers",
+                format!("{}DELETE FROM t", of("SET STATEMENT a=5 FOR ")),
+            ),
+            ("versioned wrappers", of("/*! SET STATEMENT a=5 FOR */ ")),
+            ("quotes in versioned comments", of("/*! ' */ ")),
+            ("quotes", format!("SET STATEMENT a={}", of("' \" ` "))),
+            (
+                "null tokens",
+                format!("SET STATEMENT a={}FOR DELETE FROM t", of("\\N")),
+            ),
+            (
+                "exponents",
+                format!("SET STATEMENT a={}FOR DELETE FROM t", of("1e+")),
+            ),
+        ] {
+            read_in_time(shape, sql);
+        }
+    }
+
+    #[test]
+    fn the_null_token_ends_before_the_word_glued_to_it() {
+        deletes(&[
+            r"SET STATEMENT max_statement_time=5<=>\NFOR DELETE FROM t",
+            r"SET STATEMENT max_statement_time=5<=>\N/**/FOR DELETE FROM t",
+            r"SET STATEMENT a=5<=>\NFOR SET STATEMENT b=5<=>\NFOR DELETE FROM t",
+        ]);
+        let truncate = r"SET STATEMENT max_statement_time=5<=>\NFOR TRUNCATE t";
+        assert_eq!(class(truncate).1, [Unguarded::Truncate]);
+        let lock = r"SET STATEMENT max_statement_time=5<=>\NFOR LOCK TABLES t WRITE";
+        assert_eq!(mysql_table_locks(lock), Some(true));
+        assert!(mysql_may_commit(r"SET STATEMENT a=5<=>\NFOR COMMIT"));
+        assert!(mysql_table_locks(r"FLUSH TABLES t WITH \NREAD LOCK").is_some());
+        // The server knows only the capital, and no other word starts inside a longer one.
+        assert_eq!(
+            mysql_set_statement(r"SET STATEMENT a=\nFOR DELETE FROM t"),
+            None
+        );
+        assert_eq!(
+            mysql_set_statement(r"SET STATEMENT a=\N_FOR DELETE FROM t"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_read_that_only_names_set_and_statement_passes_a_read_only_session() {
+        for sql in [
+            "SELECT /*!40001 1 */ AS `set`, 2 AS `statement`",
+            "SELECT /*!40001 1 */ AS a, 'SET STATEMENT' AS b",
+            "/* SET STATEMENT */ SELECT /*!40001 1 */ -- SET STATEMENT",
+            "SELECT /*!40001 'SET', */ 1 # STATEMENT",
+        ] {
+            assert!(!mysql_wraps_more_than_a_read(sql), "{sql}");
+        }
+        for sql in [
+            "/*!999999 ' */ SET STATEMENT a=5 FOR CREATE TABLE z (a INT) -- '",
+            "/*!999999 -- */ SET STATEMENT a=5 FOR CREATE TABLE z (a INT)",
+            "/*!999999 # */ SET STATEMENT a=5 FOR CREATE TABLE z (a INT)",
+            "/*!999999 ' */ /*!100000 SET */ STATEMENT a=5 FOR CREATE TABLE z (a INT) -- '",
+            "/*!999999 `*/ SET STATEMENT a=5 FOR CREATE TABLE z (a INT) -- `",
+            "/*!100000 -- ' */ '\nSET STATEMENT a=5 FOR CREATE TABLE z (a INT) -- '",
+            "/*!100000 /* ' */ SET */ STATEMENT a=5 FOR CREATE TABLE z (a INT) -- '",
+            "SET /*!100000 STATEMENT */ a='x' FOR CREATE TABLE z (a INT)",
+            "/*!1000000SET*/ STATEMENT a=5 FOR CREATE TABLE z (a INT)",
+            r"SELECT /*!40001 1 */ '\' SET STATEMENT '",
+        ] {
+            assert!(mysql_wraps_more_than_a_read(sql), "{sql}");
+        }
+    }
+
+    /// `/*/` at the end of a versioned body opens a comment that takes the mark's own star, and the
+    /// versioned comment goes on to the next mark.
+    #[test]
+    fn a_comment_that_takes_the_closing_mark_hides_nothing() {
+        deletes(&[
+            "SET STATEMENT max_statement_time=5 /*!100000 /*/ # */ FOR DELETE FROM t */\n",
+            "SET STATEMENT max_statement_time=5 /*M!100000 /*/ ' */ FOR DELETE FROM t */ -- '",
+            "/*!100000 /*/ # */ DELETE FROM t */\n",
+            "SET STATEMENT a=5 /*!999999 /*/ # */ FOR SELECT 1 */ FOR DELETE FROM t",
+            // A line comment in one that runs hides the mark up to the end of its line.
+            "/*!100000 # */ \n*/ DELETE FROM t",
+            "SET STATEMENT a=5 FOR/*!100000 -- */ \n*/ DELETE FROM t /*M!100000 */",
+            // A star before a comment closes nothing outside a versioned one.
+            "SET STATEMENT a=2*/* ' */1 /*!100000 /*/ # */ FOR DELETE FROM t */\n",
+        ]);
+        let update = class("/*!100000 /*/ # */ UPDATE t SET a = 1 */\n");
+        assert_eq!(update, (Writes::Yes, vec![Unguarded::UpdateWithoutWhere]));
+        let drop = class("SET STATEMENT a=5 /*!100000 /*/ # */ FOR DROP TABLE t */\n");
+        assert_eq!(drop.1, [Unguarded::Drop]);
+        for lock in [
+            "/*!100000 /*/ # */ LOCK TABLES t WRITE */\n",
+            "SET STATEMENT a=5 /*!100000 /*/ # */ FOR LOCK TABLES t WRITE */\n",
+        ] {
+            assert_eq!(mysql_table_locks(lock), Some(true), "{lock}");
+        }
+        for wrapper in [
+            "/*!100000 /*/ # */ SET STATEMENT a=5 FOR DROP TABLE t */\n",
+            "/*!100000 /*/ ' */ SET STATEMENT a=5 FOR DROP TABLE t */ -- '",
+            "/*M!100000 /*/ # */ SET STATEMENT a=5 FOR DROP TABLE t */\n",
+            "/*!999999 /*/ # */ x */ SET STATEMENT a=5 FOR DROP TABLE t",
+            "/*!999999/*/ ' */ x */ SET STATEMENT a=5 FOR DROP TABLE t -- '",
+        ] {
+            assert!(mysql_wraps_more_than_a_read(wrapper), "{wrapper}");
+        }
+        let read = "SELECT /*! 4 / */ 2 AS `set`, 1 AS `statement`";
+        assert!(!mysql_wraps_more_than_a_read(read), "{read}");
+        assert_eq!(class("SELECT /*!100000 4 / */ 2").1, []);
+    }
+
+    #[test]
+    fn multibyte_and_cut_text_never_panics() {
+        let sql = "/*!1 SET STATEMENT \u{e6}=1.\u{1f371}, b='\u{1f371}\\' /* \u{e6} */ FOR \u{1f371}5.FOR */ x";
+        for (from, _) in sql.char_indices() {
+            for (to, c) in sql[from..].char_indices() {
+                mysql_classification(&sql[from..from + to + c.len_utf8()]);
+            }
+        }
+    }
+
+    #[test]
+    fn locks_and_transaction_ends_are_seen_through_the_wrapper() {
+        let wrap = |inner: &str| format!("SET STATEMENT max_statement_time=5 FOR {inner}");
+        for lock in [
+            wrap("LOCK TABLES t WRITE"),
+            wrap("/*!40000 LOCK TABLES t WRITE */"),
+            "/*!100000 SET STATEMENT a=5 /* c */ FOR LOCK TABLES t WRITE */".to_owned(),
+        ] {
+            assert_eq!(mysql_table_locks(&lock), Some(true), "{lock}");
+        }
+        assert_eq!(mysql_table_locks(&wrap("UNLOCK TABLES")), Some(false));
+        assert!(mysql_sets_next_transaction(&wrap(
+            "SET TRANSACTION READ ONLY"
+        )));
+        assert!(mysql_may_commit(&wrap("COMMIT")) && mysql_may_commit(&wrap("CALL p()")));
+        assert!(!mysql_may_commit(&wrap("SELECT 'COMMIT'")));
+        assert!(mysql_counts_rows(&wrap("DELETE FROM t WHERE a = 1")));
+        assert!(!mysql_counts_rows(&wrap("CREATE TABLE z (a INT)")));
     }
 }
 
