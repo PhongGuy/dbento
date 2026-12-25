@@ -1,5 +1,5 @@
 //! The yes-or-no prompt asked before an unguarded statement runs: an `UPDATE` or `DELETE`
-//! without `WHERE`, a `DROP`, a `TRUNCATE`, a MongoDB update or delete with an empty filter, or a
+//! without `WHERE`, a `MERGE` that nothing limits, a `DROP`, a `TRUNCATE`, a MongoDB update or delete with an empty filter, or a
 //! Redis `FLUSHDB` or `FLUSHALL`, and before any statement that may write on a connection that
 //! confirms writes.
 
@@ -19,6 +19,7 @@ pub(crate) fn unguarded_words(kind: Unguarded) -> (&'static str, &'static str) {
         Unguarded::UpdateAllDocuments => "update_all_documents",
         Unguarded::DeleteAllDocuments => "delete_all_documents",
         Unguarded::FlushKeys => "flush_keys",
+        Unguarded::MergeWithoutCondition => "merge_without_condition",
         _ => "unguarded_write",
     };
     (kind.label(), reason)

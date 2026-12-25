@@ -5,6 +5,7 @@ use sqlparser::{
     dialect::MsSqlDialect,
 };
 
+use super::merge::{MergeToken, Merges};
 use super::{body_writes, mysql_unguarded, sqlparser_transaction_only};
 use crate::{
     parse_stack::{on_parse_stack, parse_sql},
@@ -37,6 +38,7 @@ fn parsed_classification(batch: &str) -> Classification {
     for statement in &statements {
         find_unguarded(statement, &mut class);
     }
+    class.unguarded.extend(merge_unguarded(batch));
     class
 }
 
@@ -44,7 +46,10 @@ fn parsed_classification(batch: &str) -> Classification {
 fn unparsed(batch: &str) -> Classification {
     Classification {
         writes: Writes::Unknown,
-        unguarded: keyword_unguarded(batch),
+        unguarded: keyword_unguarded(batch)
+            .into_iter()
+            .chain(merge_unguarded(batch))
+            .collect(),
         transaction_control: transaction_control(batch),
         categories: Vec::new(),
         implicit_commit: false,
@@ -124,6 +129,49 @@ fn is_word(tokens: &[Code<'_>], i: usize, any: &str) -> bool {
     })
 }
 
+/// Whether the batch defines a routine, whose body it never runs.
+fn defines_routine(tokens: &[Code<'_>]) -> bool {
+    let word = |i: usize, any: &str| is_word(tokens, i, any);
+    let routine = "PROC PROCEDURE FUNCTION TRIGGER";
+    (word(0, "CREATE ALTER") && word(1, routine))
+        || (word(0, "CREATE") && word(1, "OR") && word(2, "ALTER") && word(3, routine))
+}
+
+/// The finding for a `MERGE` anywhere in the batch that nothing limits, read from its tokens
+/// because the parser does not take every form of it.
+pub(super) fn merge_unguarded(batch: &str) -> Option<Unguarded> {
+    let tokens = code_tokens(batch);
+    if defines_routine(&tokens) {
+        return None;
+    }
+    let punct = |i: usize, p: &str| {
+        tokens
+            .get(i)
+            .is_some_and(|&(k, t, _)| k == TsqlKind::Punct && t == p)
+    };
+    let mut merges = Merges::default();
+    let mut found = false;
+    for (i, &(kind, text, _)) in tokens.iter().enumerate() {
+        // MERGE JOIN and MERGE UNION are hints, and MERGE RANGE (..) joins two partitions.
+        let hint = is_word(&tokens, i + 1, "JOIN UNION")
+            || (is_word(&tokens, i + 1, "RANGE") && punct(i + 2, "("));
+        if is_word(&tokens, i, "MERGE") && !(i > 0 && punct(i - 1, ".")) {
+            if !hint {
+                merges.start();
+            }
+            continue;
+        }
+        let bytes = text.as_bytes();
+        found |= merges.take(match (kind, bytes) {
+            (TsqlKind::Word, _) => MergeToken::Word(bytes),
+            (TsqlKind::Ident, [_, name @ .., _]) => MergeToken::Quoted(name),
+            (TsqlKind::Punct, &[b]) => MergeToken::Symbol(b),
+            _ => MergeToken::Other,
+        });
+    }
+    found.then_some(Unguarded::MergeWithoutCondition)
+}
+
 /// Statements that may follow another without a `;`, which the parser can take for a name.
 const HIDEABLE: &str = "INSERT UPDATE DELETE MERGE TRUNCATE DROP EXEC EXECUTE";
 
@@ -157,10 +205,7 @@ fn keyword_unguarded(batch: &str) -> Vec<Unguarded> {
             .get(i)
             .is_some_and(|&(k, t, _)| k == TsqlKind::Punct && t == p)
     };
-    let routine = "PROC PROCEDURE FUNCTION TRIGGER";
-    let defines = (word(0, "CREATE ALTER") && word(1, routine))
-        || (word(0, "CREATE") && word(1, "OR") && word(2, "ALTER") && word(3, routine));
-    if defines {
+    if defines_routine(&tokens) {
         return Vec::new();
     }
 

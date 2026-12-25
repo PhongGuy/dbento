@@ -421,3 +421,18 @@ fn an_unguarded_write_on_production_is_one_question_that_says_so() {
         Some(confirm_explanation(Some(Unguarded::DeleteWithoutWhere)))
     );
 }
+
+#[test]
+fn an_unlimited_merge_asks_with_its_own_title_and_detail() {
+    let sql = "MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE";
+    let kind = Some(Unguarded::MergeWithoutCondition);
+    let a = unguarded_ask(kind, None, false, Engine::Duckdb, "duck", sql);
+    assert_eq!(a.title.to_string(), "MERGE without a condition on 'duck'");
+    assert_eq!(
+        a.detail.as_deref(),
+        Some(
+            "Nothing limits which rows it changes, so it may change or delete every row of the \
+             target."
+        )
+    );
+}

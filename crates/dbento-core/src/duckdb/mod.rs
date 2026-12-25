@@ -5,7 +5,7 @@
 
 mod cancel;
 pub(crate) mod catalog;
-mod classify;
+pub(crate) mod classify;
 mod lex;
 mod registry;
 mod render;

@@ -388,6 +388,10 @@ pub fn confirm_explanation(kind: Option<Unguarded>) -> &'static str {
         Some(Unguarded::FlushKeys) => {
             "It deletes every key in the database, or with FLUSHALL in every database."
         }
+        Some(Unguarded::MergeWithoutCondition) => {
+            "Nothing limits which rows it changes, so it may change or delete every row of the \
+             target."
+        }
         _ => "It may change rows.",
     }
 }

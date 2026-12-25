@@ -1256,3 +1256,23 @@ fn a_connection_changed_since_filing_names_no_verb(cx: &mut TestAppContext) {
         Some("calm \u{B7} statement")
     );
 }
+
+#[gpui_kit::test]
+fn an_unlimited_merge_says_so_in_the_dialog(cx: &mut TestAppContext) {
+    let s = started(cx, ENGINES);
+    let sql = "MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE";
+    file(&s, "duck", sql, vec![Unguarded::MergeWithoutCondition], 1);
+    tick(cx);
+    assert_eq!(
+        label_of(cx, s.win, "approval-class").as_deref(),
+        Some("MERGE without a condition")
+    );
+    assert_eq!(
+        label_of(cx, s.win, "approval-connection").as_deref(),
+        Some("duck \u{B7} MERGE")
+    );
+    assert!(approve_is_danger(
+        false,
+        &[Unguarded::MergeWithoutCondition]
+    ));
+}

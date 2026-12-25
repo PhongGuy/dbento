@@ -262,7 +262,7 @@ pub enum Writes {
     Unknown,
 }
 
-/// A statement that touches every row of a table or removes an object.
+/// A statement that may touch every row of a table or removes an object.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unguarded {
@@ -280,6 +280,8 @@ pub enum Unguarded {
     DeleteAllDocuments,
     /// `FLUSHDB` or `FLUSHALL`.
     FlushKeys,
+    /// A `MERGE` with a branch that updates or deletes whatever rows the target holds.
+    MergeWithoutCondition,
 }
 
 impl Unguarded {
@@ -293,6 +295,7 @@ impl Unguarded {
             Self::UpdateAllDocuments => "updateMany with an empty filter",
             Self::DeleteAllDocuments => "deleteMany with an empty filter",
             Self::FlushKeys => "FLUSHDB or FLUSHALL",
+            Self::MergeWithoutCondition => "MERGE without a condition",
         }
     }
 }
