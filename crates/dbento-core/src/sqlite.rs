@@ -17,7 +17,7 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Batch, Connection, ErrorCode, OpenFlags, Row, Statement, params_from_iter};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::classify::{counts_rows, sqlite_classification};
+use crate::classify::{counts_rows, leading_keyword, sqlite_classification};
 use crate::first_step::{
     FirstReply, FirstStep, StepFailed, Unreported, fail_first, owe, take_unreported,
 };
@@ -38,7 +38,7 @@ use crate::{ParamName, ParamValue, ParamValues};
 
 mod pragma;
 
-use pragma::{Phase, PragmaGuard, Watch};
+use pragma::{Kind, Phase, PragmaGuard, Watch};
 
 enum Request {
     Script {
@@ -925,9 +925,9 @@ fn serve_script(
     ctl: &std_mpsc::Receiver<Ctl>,
 ) -> bool {
     let mut batch = Batch::new(conn, sql);
-    // The prepared statement, with whether it reports a row count (see `counts_rows`) and
-    // whether its failure is kept once its caller is gone (see `Control::keeps_failure`).
-    let mut current: Option<(Statement<'_>, bool, bool)> = None;
+    // The prepared statement, with whether it reports a row count (see `counts_rows`), whether
+    // its failure is kept once its caller is gone (see `Control::keeps_failure`), and its kind.
+    let mut current: Option<(Statement<'_>, bool, bool, Kind)> = None;
     // A second batch over the same text prepares ahead, never runs, to find the last
     // statement; `prepared` counts the statements `batch` has handed out.
     let mut scout = Batch::new(conn, sql);
@@ -971,7 +971,8 @@ fn serve_script(
                                     // can fail.
                                     let keeps_failure =
                                         !readonly || classification.transaction_control;
-                                    current = Some((stmt, counts_rows(body), keeps_failure));
+                                    let kind = kind(&stmt, body);
+                                    current = Some((stmt, counts_rows(body), keeps_failure, kind));
                                     Some(Ok(Prepared {
                                         sql,
                                         classification,
@@ -1017,7 +1018,7 @@ fn serve_script(
                 resume,
                 dropped,
             } => match current.take() {
-                Some((mut stmt, counts, keeps_failure)) => {
+                Some((mut stmt, counts, keeps_failure, kind)) => {
                     let control = Control {
                         cancel: Arc::clone(shared.cancel),
                         generation,
@@ -1030,7 +1031,9 @@ fn serve_script(
                         watch: shared.watch.clone(),
                         dropped,
                         keeps_failure,
+                        kind,
                     };
+                    let _step = shared.watch.enter(Phase::Step(kind));
                     if run_statement(conn, &mut stmt, limits, control, reply, &events, counts) {
                         return true;
                     }
@@ -1040,6 +1043,21 @@ fn serve_script(
         }
     }
     false
+}
+
+/// What `stmt` may read behind its back as it runs; `body` is its text past any filler. An
+/// EXPLAIN runs nothing.
+fn kind(stmt: &Statement<'_>, body: &str) -> Kind {
+    let keyword = leading_keyword(body);
+    if stmt.is_explain() != 0 {
+        Kind::Other
+    } else if keyword.eq_ignore_ascii_case("ANALYZE") {
+        Kind::Analyze
+    } else if keyword.eq_ignore_ascii_case("VACUUM") {
+        Kind::Vacuum
+    } else {
+        Kind::Other
+    }
 }
 
 /// The statement's text as the user wrote it, placeholders included, taken from `script` at
@@ -1203,13 +1221,15 @@ struct Control {
     status: TxnCell,
     /// The slot the connection's progress handler polls for this statement's stop condition.
     armed: Armed,
-    /// Where the pragma guard leaves why it refused.
+    /// Where the authorizer leaves what it denied.
     watch: Watch,
     /// Raised when the statement's stream is dropped.
     dropped: Arc<AtomicBool>,
     /// Whether the statement may write or controls the transaction: its failure is then kept
     /// for settle or close when its caller is gone, and a drop never stops it.
     keeps_failure: bool,
+    /// Which statement it is, so a refused ATTACH of VACUUM's own is not called the user's.
+    kind: Kind,
 }
 
 impl Control {
@@ -1222,8 +1242,12 @@ impl Control {
             true => ExecuteError::Timeout,
             // `open` sets the ATTACH limit to 0 on a read-only session; report that as a refusal.
             _ if self.read_only && e.to_string().contains("too many attached databases") => {
+                let refused = match self.kind {
+                    Kind::Vacuum => "VACUUM",
+                    Kind::Analyze | Kind::Other => "ATTACH",
+                };
                 ExecuteError::ReadOnlyViolation {
-                    message: "ATTACH is refused on a read-only session".to_owned(),
+                    message: format!("{refused} is refused on a read-only session"),
                 }
             }
             _ => error_behind(e, &self.watch),
@@ -1675,6 +1699,7 @@ mod cancel_tests {
             status: TxnCell::new(TxnState::Idle),
             armed: Armed::default(),
             watch: Watch::default(),
+            kind: Kind::Other,
             dropped: Arc::new(AtomicBool::new(false)),
             keeps_failure: false,
         }

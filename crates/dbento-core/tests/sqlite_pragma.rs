@@ -646,3 +646,27 @@ async fn a_pragma_that_writes_the_file_changes_nothing_until_it_runs() {
         assert_eq!(std::fs::read(fx.db_path()).unwrap(), before, "{sql}");
     }
 }
+
+/// SQLite's authorizer reaches Dbento through a wrapper that can only pass on UTF-8, so beside
+/// hidden columns such a statement is refused, in words that say why.
+#[tokio::test]
+async fn a_name_outside_utf_8_beside_hidden_columns_is_refused_in_words_that_say_so() {
+    let fx = sqlite_fixture(LATIN1, "[connections.lite.ai]\nhidden = [\"child.p\"]\n");
+    for read_only in [true, false] {
+        let mut s = ai_session(&fx, read_only).await;
+        for sql in ["SELECT * FROM cols", "DELETE FROM parent WHERE id = 99"] {
+            let e = end(&mut s, sql).await.unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "unsupported: a name in this file is not UTF-8, so Dbento cannot check this \
+                 statement",
+                "{sql}"
+            );
+            let e = end(&mut s, "SELECT p FROM child").await.unwrap_err();
+            assert!(e.to_string().contains("child.p is prohibited"), "{e}");
+            let e = end(&mut s, "ATTACH '' AS aux").await.unwrap_err();
+            assert!(!e.to_string().contains("UTF-8"), "{e}");
+        }
+        assert_eq!(read(&mut s, "SELECT id FROM parent").await, text("1"));
+    }
+}

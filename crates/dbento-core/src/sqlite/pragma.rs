@@ -1,4 +1,5 @@
-//! What a PRAGMA may set on a SQLite session, refused by SQLite's own authorizer.
+//! What a SQLite session refuses through SQLite's own authorizer: a PRAGMA by what it sets, and
+//! beside hidden columns every way to read one.
 //!
 //! SQLite applies many pragmas while it compiles them, so the refusal has to come before that,
 //! and only the authorizer sees every spelling. rusqlite's wrapper around it refuses any
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, ErrorCode};
 
-use crate::ai_access::sqlite::hides;
+use crate::ai_access::sqlite::{hides, holds_samples};
 use crate::export::ARG_PRAGMAS;
 use crate::session::ExecuteError;
 use crate::workspace::HiddenColumn;
@@ -41,6 +42,7 @@ const FILE_WRITERS: &[&str] = &[
 struct Rules {
     read_only: bool,
     untrusted_file: bool,
+    hides: bool,
 }
 
 /// The values SQLite reads as off that Dbento takes for it; any other counts as on.
@@ -77,6 +79,15 @@ fn refusal(rules: Rules, name: &str, value: Option<&str>) -> Option<String> {
                 .to_owned(),
         );
     }
+    // VACUUM runs the text of the schema table again, so whoever rewrites that text could have
+    // it copy a hidden column, or rename the column.
+    if rules.hides && name == "writable_schema" && !rules.read_only && !turns_off(value) {
+        return Some(
+            "PRAGMA writable_schema = ... could open a hidden column, so a session with hidden \
+             columns does not run it"
+                .to_owned(),
+        );
+    }
     if !rules.read_only || reads_by_argument(&name) || listed(FILE_WRITERS) {
         return None;
     }
@@ -106,6 +117,18 @@ pub(super) enum Phase {
     Compile,
     /// Compiling the statement after the current one, only to learn whether one follows.
     LookAhead,
+    /// Running a statement, which may compile more behind it.
+    Step(Kind),
+}
+
+/// What a running statement needs of the hidden columns, by its leading keyword.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// ANALYZE, which reads back the samples it wrote.
+    Analyze,
+    /// VACUUM, which attaches a nameless temporary database and copies every table through it.
+    Vacuum,
+    Other,
 }
 
 /// What the worker and the authorizer tell each other: the phase one way, and what the last
@@ -116,11 +139,55 @@ pub(super) struct Watch(Arc<Mutex<Seen>>);
 #[derive(Default)]
 struct Seen {
     phase: Phase,
-    /// Why a pragma was last refused, until the error it caused is mapped.
-    refused: Option<String>,
+    /// Whether the running VACUUM has attached its temporary database.
+    attached: bool,
+    /// Whether the last call was a Delete on a table of samples.
+    deletes_samples: bool,
+    /// What was last denied, until the error it caused is mapped.
+    denied: Option<Denial>,
     /// Whether a statement compiled since the last `clear` runs `PRAGMA optimize`, as a pragma
     /// or through its table-valued function.
     optimizes: bool,
+}
+
+/// Something Dbento denied.
+enum Denial {
+    /// For this reason, in place of SQLite's words.
+    Because(String),
+    /// In SQLite's own words.
+    Plainly,
+}
+
+impl Seen {
+    /// Whether SQLite itself needs `action`, which the hidden columns deny, for the statement
+    /// at hand. ANALYZE and VACUUM compile text of their own and the file's definitions, never
+    /// the script's. The DELETE behind `ANALYZE t` looks like a script's, so there one read of
+    /// a table or index name is let through and nothing of a sample.
+    fn needs(&mut self, action: &AuthAction<'_>, after_delete: bool) -> bool {
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "AuthAction is non_exhaustive; nothing else is excused"
+        )]
+        match (self.phase, *action) {
+            (Phase::Step(Kind::Vacuum), AuthAction::Attach { filename: "" }) => {
+                !std::mem::replace(&mut self.attached, true)
+            }
+            (Phase::Step(Kind::Vacuum), AuthAction::Read { .. }) => self.attached,
+            (Phase::Step(Kind::Analyze), AuthAction::Read { table_name, .. })
+                if holds_samples(table_name) =>
+            {
+                true
+            }
+            (
+                _,
+                AuthAction::Read {
+                    table_name,
+                    column_name: "tbl" | "idx",
+                },
+            ) => after_delete && holds_samples(table_name),
+            _ => false,
+        }
+    }
 }
 
 impl Watch {
@@ -136,7 +203,10 @@ impl Watch {
 
     /// Puts the authorizer in `phase` until the returned value is dropped.
     pub(super) fn enter(&self, phase: Phase) -> Entered<'_> {
-        self.seen().phase = phase;
+        *self.seen() = Seen {
+            phase,
+            ..Seen::default()
+        };
         Entered(self)
     }
 
@@ -146,11 +216,22 @@ impl Watch {
         self.seen().optimizes
     }
 
-    /// The refused pragma behind `e`, if one is; the slot is empty afterwards.
+    /// Why the authorizer denied what failed with `e`, unless SQLite's own words are right; the
+    /// slot is empty afterwards. A denial nobody recorded is the wrapper's, which cannot pass on
+    /// a name that is not UTF-8.
     pub(super) fn behind(&self, e: &rusqlite::Error) -> Option<ExecuteError> {
-        let reason = self.seen().refused.take()?;
-        let denied = e.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied);
-        denied.then_some(ExecuteError::Unsupported { reason })
+        let denied = self.seen().denied.take();
+        if e.sqlite_error_code() != Some(ErrorCode::AuthorizationForStatementDenied) {
+            return None;
+        }
+        let reason = match denied {
+            Some(Denial::Because(reason)) => reason,
+            Some(Denial::Plainly) => return None,
+            None => {
+                "a name in this file is not UTF-8, so Dbento cannot check this statement".to_owned()
+            }
+        };
+        Some(ExecuteError::Unsupported { reason })
     }
 }
 
@@ -184,6 +265,7 @@ impl PragmaGuard {
         let rules = Rules {
             read_only,
             untrusted_file,
+            hides: hidden.is_some(),
         };
         if let Some(hidden) = hidden {
             arm(conn, rules, watch.clone(), hides(hidden))?;
@@ -249,11 +331,15 @@ fn arm(
         let early = seen.phase == Phase::LookAhead
             && matches!(ctx.action, AuthAction::Pragma { pragma_name, pragma_value: Some(_) }
                 if !reads_by_argument(pragma_name));
-        if reason.is_none() && !early && !hidden(&ctx.action) {
+        let after_delete = std::mem::replace(
+            &mut seen.deletes_samples,
+            matches!(ctx.action, AuthAction::Delete { table_name } if holds_samples(table_name)),
+        );
+        let hides = hidden(&ctx.action) && !seen.needs(&ctx.action, after_delete);
+        if reason.is_none() && !early && !hides {
             return Authorization::Allow;
         }
-        // A hidden column's denial has its own words, so it empties the slot.
-        seen.refused = reason;
+        seen.denied = Some(reason.map_or(Denial::Plainly, Denial::Because));
         Authorization::Deny
     }))
 }
@@ -297,6 +383,7 @@ mod tests {
                 let rules = Rules {
                     read_only,
                     untrusted_file: false,
+                    hides: false,
                 };
                 refusal(rules, name, value).is_none()
             };
