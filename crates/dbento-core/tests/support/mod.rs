@@ -773,6 +773,7 @@ pub fn code_of(e: ExecuteError) -> String {
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
         | ExecuteError::StoppedAtDrainCap

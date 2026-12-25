@@ -1905,7 +1905,7 @@ impl MysqlStream {
 
     /// Appends `row` to `builder`; returns a batch that `push_typed_row` closed. A cell is bytes
     /// when its column is binary or it is not UTF-8, else text; a cell that is not `Value::NULL`
-    /// or `Value::Bytes` is `ExecuteError::Unsupported`, never NULL.
+    /// or `Value::Bytes` is `ExecuteError::Unreadable`, never NULL.
     fn push(&mut self, row: &Row) -> Result<Option<ResultBatch>, ExecuteError> {
         let mut cells = Vec::with_capacity(self.columns.len());
         for i in 0..row.len() {
@@ -1918,12 +1918,11 @@ impl MysqlStream {
                     Err(_) => CellRef::Bytes(b),
                 },
                 _ => {
-                    return Err(ExecuteError::Unsupported {
-                        reason: format!(
-                            "column {} arrived in a form the text protocol never sends",
-                            i + 1
-                        ),
-                    });
+                    let reason = format!(
+                        "column {} arrived in a form the text protocol never sends",
+                        i + 1
+                    );
+                    return Err(ExecuteError::unreadable(reason, false));
                 }
             });
         }

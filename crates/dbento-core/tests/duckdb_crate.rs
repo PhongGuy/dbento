@@ -329,3 +329,35 @@ fn duckdb_logs_the_statements_the_ranges_name() {
         }
     }
 }
+
+/// The crate looks for a VARIANT before it runs an INSERT, UPDATE or DELETE, but only after it
+/// ran a MERGE, whose change then stays.
+#[test]
+fn a_returned_variant_stops_an_insert_before_it_runs_and_a_merge_after() {
+    let c = memory();
+    c.execute_batch("CREATE TABLE t(a INTEGER)").unwrap();
+    let merge = "MERGE INTO t USING (SELECT 1 AS a) s ON t.a = s.a \
+                 WHEN NOT MATCHED THEN INSERT VALUES (s.a) RETURNING 1::VARIANT";
+    let insert = "INSERT INTO t VALUES (1) RETURNING 1::VARIANT";
+    let with = "WITH s AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM s RETURNING 1::VARIANT";
+    for (sql, kept) in [(insert, 0), (with, 0), (merge, 1)] {
+        let mut st = c.prepare(sql).unwrap();
+        let refused = st.stream_arrow([]).map(drop);
+        assert!(
+            matches!(
+                refused,
+                Err(duckdb::Error::FromSqlConversionFailure(
+                    0,
+                    duckdb::types::Type::Variant,
+                    _
+                ))
+            ),
+            "{sql}: {refused:?}"
+        );
+        drop(st);
+        let rows: i64 = c
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, kept, "{sql}");
+    }
+}

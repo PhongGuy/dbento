@@ -863,6 +863,7 @@ impl Owed {
             | ExecuteError::Timeout
             | ExecuteError::Cancelled
             | ExecuteError::Unsupported { .. }
+            | ExecuteError::Unreadable { .. }
             | ExecuteError::UnboundParameters { .. }
             | ExecuteError::TransactionControl { .. }
             | ExecuteError::WriteUnconfirmed
@@ -2013,13 +2014,12 @@ impl Open {
                 .type_info()
                 .and_then(|ty| wire_type(ty, column.user_type()));
             let Some((name, number)) = kind else {
-                return Err(ExecuteError::Unsupported {
-                    reason: format!(
-                        "column {} has SQL Server type {:?}, which Dbento cannot show yet",
-                        column.name(),
-                        column.column_type()
-                    ),
-                });
+                let reason = format!(
+                    "column {} has SQL Server type {:?}, which Dbento cannot show yet",
+                    column.name(),
+                    column.column_type()
+                );
+                return Err(ExecuteError::unreadable(reason, false));
             };
             infos.push(ColumnInfo::new(column.name(), name, None));
             numbers.push(number);

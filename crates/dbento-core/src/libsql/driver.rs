@@ -1254,6 +1254,15 @@ impl LibsqlScript {
         self.shared.ended.borrow().is_some()
     }
 
+    /// Whether the open transaction undoes the prepared statement if it is stopped or lost.
+    pub(crate) fn undoes_current(&self) -> bool {
+        let held = matches!(*self.shared.state(), State::Idle { baton: Some(_) });
+        held && self
+            .current
+            .as_ref()
+            .is_some_and(|c| !ends_transaction(&c.sql))
+    }
+
     /// Makes `sql` the statement `execute` runs next, in `budget`, and gives its description.
     fn prepared(&mut self, sql: String, writes: Writes, budget: Option<Duration>) -> Prepared {
         let mut classification = sqlite_classification(lead(&sql), writes == Writes::No);

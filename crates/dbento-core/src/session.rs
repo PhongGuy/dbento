@@ -677,6 +677,16 @@ pub enum ExecuteError {
         /// Why it is refused.
         reason: String,
     },
+    /// The statement was sent, but a value it returned cannot be read. Built with
+    /// [`ExecuteError::unreadable`].
+    #[error("cannot read the result: {reason}")]
+    #[non_exhaustive]
+    Unreadable {
+        /// Which value, and why it cannot be read.
+        reason: String,
+        /// The engine surely ran the statement and applied its changes.
+        applied: bool,
+    },
     /// A read-only session refused transaction control; each statement runs in its own
     /// read-only transaction.
     #[error("{reason}")]
@@ -767,9 +777,8 @@ fn answer_lost_text(reason: &str, session_open: bool) -> String {
 impl ExecuteError {
     /// The error's text for a session on `engine`: MySQL's drain-cap stop warns that a
     /// non-transactional write may be kept, SQL Server's and SurrealDB's that finished statements
-    /// keep their writes, MongoDB's timeout and cancel that a write has no transaction to undo
-    /// it, and DynamoDB's timeout that an unanswered write may have been applied; everything else
-    /// is the `Display` text.
+    /// keep their writes, and MongoDB's timeout and cancel that a write has no transaction to
+    /// undo it; everything else is the `Display` text. What a write adds is `unsure_write`'s.
     pub fn message_for(&self, engine: Engine) -> String {
         match (self, engine) {
             (ExecuteError::StoppedAtDrainCap, Engine::Mysql) => {
@@ -789,10 +798,6 @@ impl ExecuteError {
                  to stop it and the session ended; earlier statements of a multi-statement unit \
                  stand, and only an open transaction was rolled back"
                     .to_owned()
-            }
-            // An unanswered write may still have been applied; DynamoDB has no transaction here.
-            (ExecuteError::Timeout, Engine::Dynamodb) => {
-                "the statement timed out; if it wrote, the write may have been applied".to_owned()
             }
             (ExecuteError::Timeout, Engine::Mongodb) => {
                 "the statement timed out; a write may have kept part of its changes".to_owned()
@@ -820,21 +825,29 @@ impl ExecuteError {
         }
     }
 
-    /// What to say of the write `sql` that `engine` reports as cancelled; None only where its own
-    /// transaction surely saved nothing, which leaves out a sequence moved by `setval` or a remote
-    /// commit by `dblink_exec`. `sql` must be one statement's text, never a whole script.
-    pub fn cancelled_write(engine: Engine, sql: &str) -> Option<String> {
-        if crate::classify::cancel_saves_nothing(engine, sql) {
+    /// The whole text for `sql` on `engine` when this error leaves its write in doubt; None when
+    /// the error proves the outcome or already tells the doubt. `sql` must be one statement that
+    /// [could save changes](Pending::can_persist), never a script. A sequence moved by `setval`
+    /// or a remote commit by `dblink_exec` is outside what a stop surely undoes.
+    pub fn unsure_write(&self, engine: Engine, sql: &str) -> Option<String> {
+        let stopped = matches!(self, ExecuteError::Cancelled | ExecuteError::Timeout);
+        let unread = matches!(self, ExecuteError::Unreadable { applied: false, .. });
+        if !(stopped || unread) || (stopped && crate::classify::cancel_saves_nothing(engine, sql)) {
             return None;
         }
-        let stopped = ExecuteError::Cancelled.message_for(engine);
+        let said = self.message_for(engine);
         // libSQL's own text for a stop already says to check before running it again.
-        if engine == Engine::Libsql {
-            return Some(stopped);
+        if stopped && engine == Engine::Libsql {
+            return Some(said);
         }
         Some(format!(
-            "{stopped}; the write may or may not have committed, so check before running it again"
+            "{said}; the write may or may not have committed, so check before running it again"
         ))
+    }
+
+    /// [`ExecuteError::unsure_write`] of a cancel.
+    pub fn cancelled_write(engine: Engine, sql: &str) -> Option<String> {
+        ExecuteError::Cancelled.unsure_write(engine, sql)
     }
 
     /// True when the session can run nothing more, whatever the reason it closed.
@@ -875,6 +888,15 @@ impl ExecuteError {
         ExecuteError::AnswerLost {
             reason: reason.into(),
             session_open,
+        }
+    }
+
+    /// The error of a statement that was sent and returned a value that cannot be read, for
+    /// `reason`; `applied` says that the engine surely ran it.
+    pub fn unreadable(reason: impl Into<String>, applied: bool) -> Self {
+        ExecuteError::Unreadable {
+            reason: reason.into(),
+            applied,
         }
     }
 
@@ -2991,6 +3013,22 @@ impl<'a> Pending<'a> {
         &self.prepared.classification
     }
 
+    /// Whether stopping or losing this statement could leave changes behind: false for a read,
+    /// where the database refuses writes, and for a write that the open transaction undoes.
+    pub fn can_persist(&self) -> bool {
+        #[cfg(feature = "libsql")]
+        if let ScriptInner::Libsql(s) = &*self.script
+            && s.undoes_current()
+        {
+            return false;
+        }
+        self.unconfirmed.can_persist(
+            &self.prepared.sql,
+            &self.prepared.classification,
+            self.transaction_state(),
+        )
+    }
+
     /// How many columns the statement returns, where the engine knows before it runs.
     pub(crate) fn column_count(&self) -> Option<usize> {
         self.prepared.column_count
@@ -3152,7 +3190,7 @@ impl ResultStream<'_> {
             StreamInner::Libsql(s) => Box::pin(LibsqlDriver::next_event(s)).await,
         };
         let item = self.unconfirmed.broke_off(item, self.script.ended());
-        let item = match self.unconfirmed.seen_in_result(item) {
+        let item = match self.unconfirmed.seen(item) {
             Ok(i) => i,
             Err(e) => {
                 self.failed = true;
@@ -3699,9 +3737,69 @@ mod tests {
     }
 
     #[test]
-    fn dynamodb_says_a_timed_out_write_may_have_been_applied() {
+    fn dynamodb_leaves_the_doubt_about_a_write_out_of_a_reads_timeout() {
         let text = ExecuteError::Timeout.message_for(Engine::Dynamodb);
-        assert!(text.contains("may have been applied"), "{text}");
+        assert_eq!(text, "the statement timed out");
+    }
+
+    #[test]
+    fn a_write_is_in_doubt_after_a_stop_or_an_unreadable_value_unless_its_fate_is_known() {
+        const UNSURE: &str =
+            "; the write may or may not have committed, so check before running it again";
+        let insert = "INSERT INTO t VALUES (1)";
+        let unread = |applied| ExecuteError::unreadable("not UTF-8", applied);
+        for engine in [
+            Engine::Postgres,
+            Engine::Sqlite,
+            Engine::Duckdb,
+            Engine::Mysql,
+            Engine::Mssql,
+            Engine::Mongodb,
+            Engine::Surrealdb,
+            Engine::Redis,
+            Engine::Dynamodb,
+            Engine::S3,
+            Engine::Libsql,
+        ] {
+            let atomic = matches!(engine, Engine::Postgres | Engine::Sqlite);
+            for stop in [ExecuteError::Cancelled, ExecuteError::Timeout] {
+                let said = stop.message_for(engine);
+                // libSQL's own words already say that the write may stand and to check first.
+                let suffix = if engine == Engine::Libsql { "" } else { UNSURE };
+                let want = (!atomic).then(|| format!("{said}{suffix}"));
+                assert_eq!(stop.unsure_write(engine, insert), want, "{engine:?} {stop}");
+            }
+            assert_eq!(
+                unread(false).unsure_write(engine, insert),
+                Some(format!("cannot read the result: not UTF-8{UNSURE}")),
+                "{engine:?}"
+            );
+            for told in [
+                unread(true),
+                ExecuteError::WriteUnconfirmed,
+                ExecuteError::answer_lost("lost", false),
+                ExecuteError::SessionClosed,
+                ExecuteError::StoppedAtDrainCap,
+                ExecuteError::database("1", "refused"),
+                ExecuteError::Unsupported {
+                    reason: "no".to_owned(),
+                },
+            ] {
+                assert_eq!(told.unsure_write(engine, insert), None, "{engine:?} {told}");
+            }
+        }
+        for sql in [
+            "CALL p()",
+            "DO $$ BEGIN END $$",
+            "CREATE INDEX CONCURRENTLY i ON t (a)",
+            "VACUUM",
+        ] {
+            assert_eq!(
+                ExecuteError::Timeout.unsure_write(Engine::Postgres, sql),
+                Some(format!("the statement timed out{UNSURE}")),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

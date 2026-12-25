@@ -94,7 +94,7 @@ impl From<ValueError> for ExecuteError {
                 format!("the server sent a value Dbento cannot read: {what}")
             }
         };
-        ExecuteError::Unsupported { reason }
+        ExecuteError::unreadable(reason, false)
     }
 }
 

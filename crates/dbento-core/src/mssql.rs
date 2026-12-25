@@ -668,7 +668,7 @@ fn stream_error(e: &tiberius::error::Error, reader: bool) -> StreamError {
         | Error::BulkInput(_)) => format!("a cell could not be decoded: {other}"),
     };
     StreamError {
-        error: ExecuteError::Unsupported { reason },
+        error: ExecuteError::unreadable(reason, false),
         closes: true,
     }
 }
