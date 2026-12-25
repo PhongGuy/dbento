@@ -15,6 +15,7 @@ use insert::InsertRows;
 pub use insert::{InsertTarget, sql_literal};
 use text::{TextFormat, escape_hidden_json, holds_hidden_cell_char};
 pub use text::{cell_text, document_json, json_literal};
+pub(crate) use whole::ARG_PRAGMAS;
 #[cfg(feature = "libsql")]
 pub(crate) use whole::pragma_admitted;
 pub use whole::{

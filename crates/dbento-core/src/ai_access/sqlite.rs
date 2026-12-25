@@ -3,16 +3,18 @@
 
 use std::collections::HashSet;
 
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::hooks::AuthAction;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::AiAccessError;
 use crate::workspace::HiddenColumn;
 
-/// Installs, for the connection's life, an authorizer that returns Deny (never Ignore) for a
-/// Read of a hidden (table, column) compared ignoring ASCII case, any Read of sqlite_stat3 or
-/// sqlite_stat4, Attach, and AlterTable on a table holding a hidden column; Allow otherwise.
-pub(crate) fn install(conn: &mut Connection, hidden: &[HiddenColumn]) -> rusqlite::Result<()> {
+/// The rule an authorizer denies by, never ignores: true for a Read of a hidden (table, column)
+/// compared ignoring ASCII case, any Read of sqlite_stat3 or sqlite_stat4, Attach, and
+/// AlterTable on a table holding a hidden column.
+pub(crate) fn hides(
+    hidden: &[HiddenColumn],
+) -> impl Fn(&AuthAction<'_>) -> bool + Send + 'static + use<> {
     // Deny, not Ignore: Ignore would turn the column into NULL and serve the row anyway. A
     // rowid alias reaches the authorizer under its declared column name, so `rowid` is covered.
     let columns: HashSet<(String, String)> = hidden
@@ -25,12 +27,12 @@ pub(crate) fn install(conn: &mut Connection, hidden: &[HiddenColumn]) -> rusqlit
         })
         .collect();
     let tables: HashSet<String> = columns.iter().map(|(t, _)| t.clone()).collect();
-    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+    move |action| {
         #[allow(
             clippy::wildcard_enum_match_arm,
             reason = "AuthAction is non_exhaustive; every other action is allowed"
         )]
-        let denied = match ctx.action {
+        match *action {
             AuthAction::Read {
                 table_name,
                 column_name,
@@ -45,13 +47,8 @@ pub(crate) fn install(conn: &mut Connection, hidden: &[HiddenColumn]) -> rusqlit
                 tables.contains(&table_name.to_ascii_lowercase())
             }
             _ => false,
-        };
-        if denied {
-            Authorization::Deny
-        } else {
-            Authorization::Allow
         }
-    }))
+    }
 }
 
 /// Every hidden column exists on an ordinary table in `main` (not a view, virtual or shadow
@@ -189,10 +186,11 @@ fn written(part: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{check, install};
+    use super::{check, hides};
     use crate::AiAccessError;
     use crate::workspace::{Engine, HiddenColumn};
     use rusqlite::Connection;
+    use rusqlite::hooks::{AuthContext, Authorization};
 
     const SCHEMA: &str = "CREATE TABLE t(id INT, name TEXT, email TEXT);
         WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 300)
@@ -223,7 +221,15 @@ mod tests {
             .execute_batch(SCHEMA)
             .unwrap();
         let mut conn = Connection::open(&path).unwrap();
-        install(&mut conn, &hidden(names)).unwrap();
+        let hides = hides(&hidden(names));
+        let deny = move |ctx: AuthContext<'_>| {
+            if hides(&ctx.action) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        };
+        conn.authorizer(Some(deny)).unwrap();
         (dir, conn)
     }
 

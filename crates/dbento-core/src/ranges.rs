@@ -201,7 +201,8 @@ const TRANS: [[u8; 8]; 8] = [
     [1, 7, 5, 5, 5, 5, 5, 5],
 ];
 
-fn is_id_byte(b: u8) -> bool {
+/// Whether `b` may continue an identifier, as SQLite's tokenizer reads bytes.
+pub(crate) fn is_id_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 

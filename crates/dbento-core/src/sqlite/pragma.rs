@@ -1,0 +1,250 @@
+//! What a PRAGMA may set on a SQLite session, refused by SQLite's own authorizer.
+//!
+//! SQLite applies many pragmas while it compiles them, so the refusal has to come before that,
+//! and only the authorizer sees every spelling. rusqlite's wrapper around it refuses any
+//! statement over a name that is not UTF-8, so a session installs it only around text that
+//! names a pragma; an AI session with hidden columns needs it for life.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::{Connection, ErrorCode};
+
+use crate::ai_access::sqlite::hides;
+use crate::export::ARG_PRAGMAS;
+use crate::session::ExecuteError;
+use crate::workspace::HiddenColumn;
+
+/// Settings SQLite keeps once for the process, so one session would change every other.
+const PROCESS_WIDE: &[&str] = &[
+    "hard_heap_limit",
+    "soft_heap_limit",
+    "temp_store_directory",
+    "data_store_directory",
+];
+
+/// Pragmas whose value only writes to the file, as they run. Left to the read-only open to
+/// refuse, an AI's `execute` can still classify one as a write and ask for approval.
+/// `default_cache_size` is no such one: it sets the live cache size while compiling.
+const FILE_WRITERS: &[&str] = &[
+    "user_version",
+    "application_id",
+    "schema_version",
+    "auto_vacuum",
+    "incremental_vacuum",
+    "wal_checkpoint",
+    "optimize",
+];
+
+/// Why a session refuses `PRAGMA name = value`, or `None` when it may run. Without a value a
+/// pragma only reads. A read-only session admits by name, so a setting SQLite adds later is
+/// refused until it is listed.
+fn refusal(read_only: bool, name: &str, value: Option<&str>) -> Option<String> {
+    let value = value?;
+    let name = name.to_ascii_lowercase();
+    let listed = |names: &[&str]| names.contains(&name.as_str());
+    if listed(PROCESS_WIDE) {
+        return Some(format!(
+            "PRAGMA {name} = ... changes SQLite for the whole app, so Dbento does not run it"
+        ));
+    }
+    let reads = listed(ARG_PRAGMAS) || name == "table_list";
+    if !read_only || reads || listed(FILE_WRITERS) {
+        return None;
+    }
+    // WAL and DELETE are kept in the file, so the open refuses them; SQLite takes any other
+    // mode, abbreviations included, for the session alone.
+    let mut unless = "";
+    if name == "journal_mode" {
+        if ["wal", "delete"]
+            .iter()
+            .any(|m| value.eq_ignore_ascii_case(m))
+        {
+            return None;
+        }
+        unless = " unless the value is WAL or DELETE";
+    }
+    Some(format!(
+        "PRAGMA {name} = ... changes a session setting, which a read-only session \
+         refuses{unless}; without a value it reads the setting"
+    ))
+}
+
+/// Why the authorizer last refused a pragma, until the error it caused is mapped.
+#[derive(Clone, Default)]
+pub(super) struct Refused(Arc<Mutex<Option<String>>>);
+
+impl Refused {
+    fn set(&self, reason: Option<String>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = reason;
+    }
+
+    /// Forgets a refusal whose error nobody reported, so it cannot name a later one.
+    pub(super) fn clear(&self) {
+        self.set(None);
+    }
+
+    /// The refused pragma behind `e`, if one is; the slot is empty afterwards.
+    pub(super) fn behind(&self, e: &rusqlite::Error) -> Option<ExecuteError> {
+        let reason = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        let denied = e.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied);
+        denied.then_some(ExecuteError::Unsupported { reason })
+    }
+}
+
+/// A connection's pragma guard: on for life beside hidden columns, else only around text that
+/// names a pragma.
+pub(super) struct PragmaGuard {
+    read_only: bool,
+    for_life: bool,
+    refused: Refused,
+}
+
+impl PragmaGuard {
+    /// The guard of the just opened `conn`. With `hidden`, an authorizer holding both the pragma
+    /// rule and the hidden-column rule is installed at once and stays.
+    pub(super) fn install(
+        conn: &mut Connection,
+        read_only: bool,
+        hidden: Option<&[HiddenColumn]>,
+        refused: Refused,
+    ) -> rusqlite::Result<Self> {
+        if let Some(hidden) = hidden {
+            arm(conn, read_only, refused.clone(), hides(hidden))?;
+        }
+        Ok(PragmaGuard {
+            read_only,
+            for_life: hidden.is_some(),
+            refused,
+        })
+    }
+
+    /// Runs `job` on the connection, guarded when `text` names a pragma. A guard that cannot be
+    /// switched on or off again closes the connection: `conn` is then `None`, and so is what a
+    /// job that could not be guarded gets.
+    pub(super) fn around<T>(
+        &self,
+        conn: &mut Option<Connection>,
+        text: &str,
+        job: impl FnOnce(Option<&Connection>) -> T,
+    ) -> T {
+        let arms = !self.for_life && names_pragma(text);
+        if arms
+            && let Some(c) = conn.as_mut()
+            && arm(c, self.read_only, self.refused.clone(), |_| false).is_err()
+        {
+            *conn = None;
+        }
+        self.refused.clear();
+        let done = job(conn.as_ref());
+        if arms
+            && let Some(c) = conn.as_mut()
+            && c.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                .is_err()
+        {
+            *conn = None;
+        }
+        done
+    }
+}
+
+/// Installs an authorizer that denies the pragmas `refusal` names, leaving why in `refused`, and
+/// what `hidden` denies.
+fn arm(
+    conn: &mut Connection,
+    read_only: bool,
+    refused: Refused,
+    hidden: impl Fn(&AuthAction<'_>) -> bool + Send + 'static,
+) -> rusqlite::Result<()> {
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        let reason = if let AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } = ctx.action
+        {
+            refusal(read_only, pragma_name, pragma_value)
+        } else {
+            None
+        };
+        if reason.is_none() && !hidden(&ctx.action) {
+            return Authorization::Allow;
+        }
+        // A hidden column's denial has its own words, so it empties the slot.
+        refused.set(reason);
+        Authorization::Deny
+    }))
+}
+
+/// Whether `text` holds the letters of PRAGMA, in any case and anywhere. No statement sets a
+/// pragma without them, and a match only means that SQLite is asked.
+fn names_pragma(text: &str) -> bool {
+    text.as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"pragma"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refusal;
+    use crate::{ExecuteError, SessionOptions, Workspace, connect};
+
+    #[test]
+    fn a_value_decides_and_a_read_only_session_admits_by_name() {
+        for (name, value, writable, read_only) in [
+            ("hard_heap_limit", None, true, true),
+            ("Hard_Heap_Limit", Some(""), false, false),
+            ("temp_store_directory", Some("/tmp"), false, false),
+            ("cache_size", None, true, true),
+            ("cache_size", Some("7"), true, false),
+            ("a_later_setting", Some("1"), true, false),
+            ("Table_Info", Some("t"), true, true),
+            ("table_list", Some("t"), true, true),
+            ("user_version", Some("5"), true, true),
+        ] {
+            let admits = |read_only| refusal(read_only, name, value).is_none();
+            assert_eq!(
+                (admits(false), admits(true)),
+                (writable, read_only),
+                "{name} {value:?}"
+            );
+        }
+    }
+
+    /// Bound statements and exports compile outside a script, so they need the guard as well.
+    #[tokio::test]
+    async fn a_bound_statement_is_guarded_like_a_script() {
+        let dir = tempfile::tempdir().unwrap();
+        rusqlite::Connection::open(dir.path().join("a.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE t(a)")
+            .unwrap();
+        let toml = "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"a.db\"\n\
+                    read_only = true\n";
+        std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let conn = ws.declared("lite").unwrap();
+        let mut s = connect(&ws, conn, None, SessionOptions::default())
+            .await
+            .unwrap();
+        let before = s.query_bound("PRAGMA cache_size", &[]).await.unwrap();
+        for sql in ["PRAGMA cache_size = 7", "EXPLAIN PRAGMA cache_size = 7"] {
+            let ends = [
+                s.run_bound(sql, &[]).await.map(|_| ()),
+                s.query_bound(sql, &[]).await.map(|_| ()),
+                s.query_bound_classed(sql, &[]).await.map(|_| ()),
+            ];
+            for end in ends {
+                assert!(
+                    matches!(end, Err(ExecuteError::Unsupported { .. })),
+                    "{sql}: {end:?}"
+                );
+            }
+        }
+        let after = s.query_bound("PRAGMA cache_size", &[]).await.unwrap();
+        assert_eq!(after, before);
+    }
+}

@@ -125,3 +125,102 @@ fn every_unguarded_kind_has_one_label_for_every_shell() {
     assert_eq!(Unguarded::Drop.label(), "DROP");
     assert_eq!(Unguarded::Truncate.label(), "TRUNCATE");
 }
+
+/// Each statement's unguarded kinds, read before it runs, and the rows it then changed.
+async fn warned_then_ran(sql: &str) -> (Vec<Unguarded>, Option<u64>) {
+    let fx = sqlite_fixture("CREATE TABLE t(a); INSERT INTO t VALUES (1), (2)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let warned = {
+        let mut script = s.script(sql);
+        let pending = script.next().await.unwrap().unwrap();
+        let c = pending.classification().clone();
+        assert_eq!(c.writes, Writes::Yes, "{sql:?}");
+        pending.skip();
+        c.unguarded
+    };
+    let ran = run(&mut s, sql, Limits::default()).await.remove(0);
+    let ran = ran.unwrap_or_else(|e| panic!("SQLite runs {sql:?}: {e}"));
+    (warned, ran.outcome.rows_affected)
+}
+
+#[tokio::test]
+async fn a_leading_byte_order_mark_hides_neither_the_warning_nor_the_row_count() {
+    use Unguarded::{DeleteWithoutWhere as D, Drop, UpdateWithoutWhere as U};
+    let cases: &[(&str, &[Unguarded], Option<u64>)] = &[
+        ("\u{feff}DELETE FROM t", &[D], Some(2)),
+        ("\u{feff}\u{feff}DELETE FROM t", &[D], Some(2)),
+        ("/* c */\u{feff}DELETE FROM t", &[D], Some(2)),
+        ("; \u{feff}DELETE FROM t", &[D], Some(2)),
+        ("\u{feff}-- c\n \x0bUPDATE t SET a = 9", &[U], Some(2)),
+        ("\u{feff}DROP TABLE t", &[Drop], None),
+        ("\u{feff}DELETE FROM t WHERE a = 1", &[], Some(1)),
+        ("\u{feff}DELETE FROM t WHERE a = 9", &[], Some(0)),
+    ];
+    for (sql, unguarded, rows) in cases {
+        assert_eq!(
+            warned_then_ran(sql).await,
+            (unguarded.to_vec(), *rows),
+            "{sql:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_statement_behind_a_byte_order_mark_keeps_its_text_and_its_transaction_control() {
+    let fx = sqlite_fixture("", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    for sql in ["\u{feff}BEGIN", "\u{feff}COMMIT"] {
+        let mut script = s.script(sql);
+        let pending = script.next().await.unwrap().unwrap();
+        assert!(pending.classification().transaction_control, "{sql:?}");
+        assert_eq!(pending.sql(), sql, "the text itself keeps its mark");
+        pending.skip();
+    }
+}
+
+/// The parser takes none of these spellings, and SQLite runs them all.
+#[tokio::test]
+async fn whitespace_only_sqlite_takes_does_not_hide_an_unguarded_write() {
+    use Unguarded::{DeleteWithoutWhere as D, Drop, UpdateWithoutWhere as U};
+    let cases: &[(&str, &[Unguarded], Option<u64>)] = &[
+        ("DELETE \x0bFROM t", &[D], Some(2)),
+        ("DELETE FROM t\n\x0b\x0b;", &[D], Some(2)),
+        ("DELETE \u{feff}FROM t", &[D], Some(2)),
+        ("DELETE \u{feff}\u{feff}FROM t", &[D], Some(2)),
+        ("DELETE/**/\u{feff}FROM t", &[D], Some(2)),
+        ("DELETE FROM \"t\"\u{feff}", &[D], Some(2)),
+        ("DELETE FROM t /* open", &[D], Some(2)),
+        ("DELETE FROM t /*/", &[D], Some(2)),
+        ("\u{feff}DELETE \x0bFROM\n\u{feff}t /* open", &[D], Some(2)),
+        ("WITH x AS (SELECT 1) \u{feff}DELETE FROM t", &[D], Some(2)),
+        ("EXPLAIN \x0bDELETE FROM t", &[D], None),
+        ("UPDATE t \u{feff}SET a = 9", &[U], Some(2)),
+        ("UPDATE t SET a = 9 /* open", &[U], Some(2)),
+        ("DROP \x0bTABLE t", &[Drop], None),
+        ("DROP TABLE t /* open", &[Drop], None),
+    ];
+    for (sql, unguarded, rows) in cases {
+        assert_eq!(
+            warned_then_ran(sql).await,
+            (unguarded.to_vec(), *rows),
+            "{sql:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn odd_whitespace_warns_of_nothing_when_there_is_a_where_or_it_is_quoted() {
+    for (sql, rows) in [
+        ("DELETE \x0bFROM t WHERE a = 1", 1),
+        ("DELETE \u{feff}FROM t \u{feff}WHERE a = 1 /* open", 1),
+        ("DELETE FROM t WHERE a = '\x0b\u{feff}/*'", 0),
+        ("DELETE FROM t /* \x0b\u{feff} */ WHERE a = 1", 1),
+        ("UPDATE t SET a = 9 -- /* \x0b\n WHERE a = 1", 1),
+    ] {
+        assert_eq!(
+            warned_then_ran(sql).await,
+            (Vec::new(), Some(rows)),
+            "{sql:?}"
+        );
+    }
+}

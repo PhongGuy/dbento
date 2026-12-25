@@ -66,6 +66,49 @@ async fn the_identical_retry_keeps_one_request_and_any_change_files_another() {
 }
 
 #[tokio::test]
+async fn a_byte_order_mark_does_not_hide_the_unguarded_kind_of_a_filed_write() {
+    let server = TestServer::sqlite(SETUP, "").await;
+    let sql = "\u{feff}DELETE FROM t";
+    let e = exec(&server, sql).await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    let pending = server.approvals().pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].sql(), sql);
+    assert_eq!(pending[0].unguarded(), [Unguarded::DeleteWithoutWhere]);
+}
+
+#[tokio::test]
+async fn a_pragma_that_writes_the_file_files_a_request_and_one_that_sets_the_session_does_not() {
+    let server = TestServer::sqlite(SETUP, "").await;
+    let writers = [
+        "PRAGMA user_version = 5",
+        "PRAGMA journal_mode = WAL",
+        "PRAGMA journal_mode = delete",
+    ];
+    for sql in writers {
+        let e = exec(&server, sql).await;
+        assert_eq!(e["code"], "approval_required", "{sql}: {e}");
+        let pending = server.approvals().pending();
+        let filed = pending.iter().find(|r| r.sql() == sql);
+        assert_eq!(filed.map(|r| r.writes()), Some(Writes::Yes), "{sql}");
+    }
+    for sql in [
+        "PRAGMA cache_size = 5",
+        "PRAGMA journal_mode = OFF",
+        "PRAGMA hard_heap_limit = ''",
+    ] {
+        let e = exec(&server, sql).await;
+        assert_eq!(e["code"], "unsupported", "{sql}: {e}");
+        let e = server
+            .err("query", json!({"connection": "lite", "sql": sql}))
+            .await;
+        assert_eq!(e["code"], "unsupported", "{sql}: {e}");
+    }
+    assert_eq!(server.approvals().pending().len(), writers.len());
+    assert_eq!(server.count("PRAGMA user_version"), 0);
+}
+
+#[tokio::test]
 async fn refusals_file_nothing() {
     let server = TestServer::sqlite(SETUP, "").await;
     for (sql, code) in [
