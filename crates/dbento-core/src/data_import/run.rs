@@ -853,6 +853,7 @@ fn fail(e: ExecuteError, progress: &ImportProgress, sent: u64) -> ImportError {
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
         | ExecuteError::SessionEnded { .. }
+        | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }
         | ExecuteError::UnboundParameters { .. }) => ImportError::Session(other),
     }

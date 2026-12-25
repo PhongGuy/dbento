@@ -43,6 +43,8 @@ pub(crate) type AliveFn = Arc<dyn Fn() -> bool + Send + Sync>;
 #[error("the SSH tunnel closed ({})", ended_by(.route))]
 pub(crate) struct TunnelDown {
     pub(crate) route: Vec<String>,
+    /// Whether the request may have reached the server before the link closed.
+    pub(crate) sent: bool,
 }
 
 fn ended_by(route: &[String]) -> String {
@@ -246,7 +248,7 @@ impl fmt::Debug for TunnelConnector {
 impl HttpConnector for TunnelConnector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         // A closed link fails at once, before a pooled channel or a dial is tried.
-        if let Some(down) = self.link.down() {
+        if let Some(down) = self.link.down(false) {
             return HttpConnectorFuture::ready(Err(down));
         }
         let request = match request.try_into_http1x() {
@@ -263,7 +265,7 @@ impl HttpConnector for TunnelConnector {
                     Ok(result) => result,
                     Err(elapsed) => {
                         return Err(link
-                            .down()
+                            .down(true)
                             .unwrap_or_else(|| ConnectorError::timeout(elapsed.into())));
                     }
                 },
@@ -286,14 +288,16 @@ struct Link {
 }
 
 impl Link {
-    /// The error for a closed link, which the SDK never retries; `None` while the link is open.
-    fn down(&self) -> Option<ConnectorError> {
-        (!(self.alive)()).then(|| ConnectorError::other(Box::new(self.tunnel_down()), None))
+    /// The error for a closed link, which the SDK never retries, under a request that may have
+    /// been `sent`; `None` while the link is open.
+    fn down(&self, sent: bool) -> Option<ConnectorError> {
+        (!(self.alive)()).then(|| ConnectorError::other(Box::new(self.tunnel_down(sent)), None))
     }
 
-    fn tunnel_down(&self) -> TunnelDown {
+    fn tunnel_down(&self, sent: bool) -> TunnelDown {
         TunnelDown {
             route: self.route.clone(),
+            sent,
         }
     }
 
@@ -301,7 +305,7 @@ impl Link {
     /// reads as the tunnel closing. With the link up, hyper's error stays the source, keeping a
     /// `TunnelRefused` in the chain while the SDK retries it as an io error.
     fn classify(&self, e: hyper_util::client::legacy::Error) -> ConnectorError {
-        if let Some(down) = self.down() {
+        if let Some(down) = self.down(!e.is_connect()) {
             down
         } else if in_chain::<ConnectTimedOut>(&e).is_some() {
             ConnectorError::timeout(Box::new(e))
@@ -346,7 +350,7 @@ impl tower_service::Service<Uri> for Channels {
         let link = self.link.clone();
         Box::pin(async move {
             if !(link.alive)() {
-                return Err(BoxError::from(link.tunnel_down()));
+                return Err(BoxError::from(link.tunnel_down(false)));
             }
             let Some(host) = host else {
                 return Err(
