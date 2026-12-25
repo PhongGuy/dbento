@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::common::TestServer;
 use crate::common::{text, unfence};
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, Claim, Decision, GrantState, MemoryStore, Verdict,
+    ApprovalRequest, ApprovalStore, Claim, Decision, GrantState, MemoryStore, RunOutcome, Verdict,
 };
 use dbento_mcp::{DbentoServer, McpOptions};
 use rmcp::model::{
@@ -302,7 +302,13 @@ async fn two_identical_waiting_calls_and_one_approval_write_once() {
     let ran = [&a, &b].iter().filter(|r| r.is_error != Some(true)).count();
     assert_eq!(ran, 1, "a: {} b: {}", text(&a), text(&b));
     let other = if a.is_error == Some(true) { &a } else { &b };
-    assert_eq!(error_of(other)["code"], "no_response");
+    let e = error_of(other);
+    assert_eq!(e["code"], "no_response", "{e}");
+    let message = e["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("This call ran nothing. Another identical call used the approval"),
+        "{message}"
+    );
     assert_eq!(server.count("SELECT count(*) FROM t WHERE a = 9"), 1);
     assert_eq!(server.approvals().claim(request.id()).unwrap(), Claim::None);
 }
@@ -393,7 +399,7 @@ async fn a_deadline_while_another_call_waits_says_so_and_leaves_it_open() {
         e["message"]
             .as_str()
             .unwrap()
-            .contains("another call is still waiting on it"),
+            .contains("stays open; another identical call still waits and may run it"),
         "{e}"
     );
     let store = server.approvals();
@@ -635,6 +641,8 @@ async fn the_tool_and_the_instructions_say_execute_waits() {
             "`denied`",
             "`connection_changed`",
             "runs nothing",
+            "another identical call",
+            "without a `request_id`",
         ] {
             assert!(text.contains(word), "{word}: {text}");
         }
@@ -647,4 +655,83 @@ async fn the_tool_and_the_instructions_say_execute_waits() {
         "{about}"
     );
     assert!(about.contains("`not_a_write`"), "{about}");
+}
+
+/// A server that looks for an answer only every 500 ms, so a test can answer a request and use
+/// that answer, as an identical call would, before the waiting call looks.
+async fn slow_to_look(wait: Duration) -> TestServer {
+    TestServer::sqlite_with(SETUP, "", move |o| {
+        o.approval_wait(wait)
+            .approval_poll(Duration::from_millis(500))
+    })
+    .await
+}
+
+/// Answers the waiting call's request with `decision`, uses the answer as an identical call that
+/// recorded `outcome`, and gives the waiting call's error and the request.
+async fn used_by_a_twin(
+    server: &TestServer,
+    decision: Decision,
+    outcome: Option<RunOutcome>,
+) -> (Value, String) {
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(server).await;
+    let store = server.approvals();
+    store.decide(request.id(), decision).unwrap();
+    let (claim, _, ticket) = store.claim_run(request.id()).unwrap();
+    assert_ne!(claim, Claim::None, "the test used the answer");
+    if let Some(outcome) = outcome {
+        store.record_run(&ticket.unwrap(), outcome).unwrap();
+    }
+    let e = error_of(&finish(handle).await);
+    assert_eq!(e["request_id"], request.id(), "{e}");
+    (e, request.id().to_owned())
+}
+
+#[tokio::test]
+async fn a_waiter_is_told_what_an_identical_call_did_with_the_approval() {
+    let case = async |outcome, says: &str| {
+        let server = slow_to_look(Duration::from_secs(20)).await;
+        let (e, id) = used_by_a_twin(&server, Decision::Approve, outcome).await;
+        assert_eq!(e["code"], "no_response", "{e}");
+        let used = format!(
+            "This call ran nothing. Another identical call used the approval of request {id}{says}"
+        );
+        assert_eq!(e["message"], used.as_str());
+    };
+    tokio::join!(
+        case(
+            Some(RunOutcome::Ran),
+            " and ran the statement. Do not retry: that asks to run it again."
+        ),
+        case(Some(RunOutcome::Failed), " and its statement failed."),
+        case(
+            Some(RunOutcome::NotRun),
+            " but stopped before sending the statement."
+        ),
+        case(
+            None,
+            "; whether its statement ran is not known. Check the data before retrying."
+        ),
+    );
+}
+
+#[tokio::test]
+async fn a_waiter_whose_twin_was_told_of_the_denial_answers_denied() {
+    let server = slow_to_look(Duration::from_secs(20)).await;
+    let (e, _) = used_by_a_twin(&server, Decision::Deny, None).await;
+    assert_eq!(e["code"], "denied", "{e}");
+}
+
+#[tokio::test]
+async fn a_used_approval_does_not_count_as_no_answer() {
+    let server = slow_to_look(Duration::from_secs(5)).await;
+    used_by_a_twin(&server, Decision::Approve, Some(RunOutcome::Ran)).await;
+    let e = server.err("execute", call(DELETE)).await;
+    assert_eq!(e["code"], "no_response", "{e}");
+    let message = e["message"].as_str().unwrap();
+    assert!(
+        message.contains("so it closed"),
+        "the first miss: {message}"
+    );
 }

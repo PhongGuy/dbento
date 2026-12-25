@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use dbento_core::{ApprovalError, ApprovalStore, Engine, GrantState, Verdict, WaitGuard, Withdraw};
+use dbento_core::{
+    ApprovalError, ApprovalStore, Engine, Fate, GrantState, Verdict, WaitGuard, Withdraw,
+};
 use rmcp::RoleServer;
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use rmcp::service::RequestContext;
@@ -261,49 +263,109 @@ async fn leave(
         let id = id.to_owned();
         blocking(dir, move |store| Ok(store.live_waiters(&id))).await
     };
-    let others = match (others, exit) {
+    let (others, exit) = match (others, exit) {
         (Ok(n), exit) => (n, exit),
         (Err(_), Exit::Failed(e)) | (Err(e), _) => return Err(e),
     };
-    let withdrawn = match others {
-        (0, Exit::Cancelled) => {
-            let _ = withdraw(dir, id, filed_at).await;
-            let asked = id.to_owned();
-            let state = blocking(dir, move |store| Ok(store.grant_state(&asked))).await;
-            return Err(cancelled(id, state.unwrap_or(GrantState::Expired)));
-        }
-        (_, Exit::Cancelled) => return Err(cancelled_while_waiting(id)),
-        (0, Exit::Failed(e)) => {
-            let _ = withdraw(dir, id, filed_at).await;
+    let gave_up = match exit {
+        Exit::Failed(e) => {
+            if others == 0 {
+                let _ = withdraw(dir, id, filed_at).await;
+            }
             return Err(e);
         }
-        (_, Exit::Failed(e)) => return Err(e),
-        (0, Exit::Deadline | Exit::Closed) => withdraw(dir, id, filed_at).await?,
-        (_, Exit::Deadline) => {
-            server.count_no_response(id);
-            return Err(no_response_while_another_waits(id, server.approval_wait()));
+        Exit::Cancelled => {
+            if others == 0 {
+                let _ = withdraw(dir, id, filed_at).await;
+            }
+            true
         }
-        // The filing already closed, and the call still waiting will see that itself.
-        (_, Exit::Closed) => {
-            let nth = server.count_no_response(id);
-            return Err(no_response(id, server.approval_wait(), nth));
+        Exit::Deadline | Exit::Closed => {
+            if others == 0 && withdraw(dir, id, filed_at).await? == Withdraw::Lost {
+                match peek(dir, id, server.approval_poll()).await? {
+                    Peeked::Answered => match settle(call, late_bound).await {
+                        Ok(answer) => return respond(call, answer).await,
+                        Err(Exit::Failed(e)) => return Err(e),
+                        Err(_) => {}
+                    },
+                    Peeked::Back(at) => {
+                        withdraw(dir, id, at).await?;
+                    }
+                    Peeked::Nothing => {}
+                }
+            }
+            false
         }
     };
-    if withdrawn == Withdraw::Lost {
-        match peek(dir, id, server.approval_poll()).await? {
-            Peeked::Answered => match settle(call, late_bound).await {
-                Ok(answer) => return respond(call, answer).await,
-                Err(Exit::Failed(e)) => return Err(e),
-                Err(_) => {}
-            },
-            Peeked::Back(at) => {
-                withdraw(dir, id, at).await?;
-            }
-            Peeked::Nothing => {}
-        }
+    // Read last, so the answer tells what became of the approval and not only of this call.
+    let asked = call.asked.request.clone();
+    let (fate, others) = blocking(dir, move |store| {
+        Ok((store.fate(&asked), store.live_waiters(asked.id())))
+    })
+    .await
+    .unwrap_or((Fate::Unknown, 0));
+    Err(unused(server, id, gave_up, fate, others))
+}
+
+/// The answer of a call that used no approval of request `id`, whose `fate` it tells: `cancelled`
+/// when the client `gave_up`, else `no_response`, and `denied` when the user refused the call.
+fn unused(server: &DbentoServer, id: &str, gave_up: bool, fate: Fate, others: usize) -> ToolError {
+    let unanswered = matches!(fate, Fate::Open | Fate::Closed);
+    if !unanswered && fate != Fate::Unknown {
+        server.reset_no_response(id);
     }
-    let nth = server.count_no_response(id);
-    Err(no_response(id, server.approval_wait(), nth))
+    if fate == Fate::Denied {
+        return denied(id, None);
+    }
+    if gave_up {
+        return ToolError::new("cancelled", became(id, fate, others)).with_request_id(id);
+    }
+    let nth = if unanswered {
+        server.count_no_response(id)
+    } else {
+        0
+    };
+    let wait = server.approval_wait();
+    match fate {
+        Fate::Closed => no_response(id, wait, nth),
+        Fate::Open => ToolError::new("no_response", became(id, fate, others))
+            .with_note(&format!(
+                " The user did not answer within {} s; this is not a denial.",
+                wait.as_secs()
+            ))
+            .with_request_id(id),
+        _ => ToolError::new("no_response", became(id, fate, others)).with_request_id(id),
+    }
+}
+
+/// What became of request `id`, for a call that ran nothing itself while `others` still wait.
+fn became(id: &str, fate: Fate, others: usize) -> String {
+    let used = format!("Another identical call used the approval of request {id}");
+    let what = match fate {
+        Fate::Used(GrantState::Ran) => {
+            format!("{used} and ran the statement. Do not retry: that asks to run it again.")
+        }
+        Fate::Used(GrantState::Failed) => format!("{used} and its statement failed."),
+        Fate::Used(GrantState::NotRun) => {
+            format!("{used} but stopped before sending the statement.")
+        }
+        Fate::Used(_) => format!(
+            "{used}; whether its statement ran is not known. Check the data before retrying."
+        ),
+        Fate::Unspent => format!(
+            "Request {id} is approved and unused: an identical call runs the statement without \
+             asking the user again."
+        ),
+        Fate::Open if others > 0 => {
+            format!("Request {id} stays open; another identical call still waits and may run it.")
+        }
+        Fate::Open => format!("Request {id} is open again in the Dbento app."),
+        Fate::Closed => format!("Request {id} closed unanswered."),
+        _ => "Dbento cannot tell whether another identical call ran the statement. Check the data \
+              before retrying."
+            .to_owned(),
+    };
+    format!("This call ran nothing. {what}")
 }
 
 /// Closes the filing of `id` made at `filed_at`, if it is still unanswered.
@@ -343,44 +405,6 @@ fn no_response(id: &str, wait: Duration, nth: u32) -> ToolError {
     ToolError::new("no_response", message).with_request_id(id)
 }
 
-/// The answer when the wait ended unanswered while another call still waits on `id`.
-fn no_response_while_another_waits(id: &str, wait: Duration) -> ToolError {
-    ToolError::new(
-        "no_response",
-        format!(
-            "The user did not answer request {id} within {} s; another call is still waiting \
-             on it. This is not a denial.",
-            wait.as_secs()
-        ),
-    )
-    .with_request_id(id)
-}
-
-/// The answer when the client cancelled the last call waiting on `id`, whose grant is now in
-/// `state`: an approval that call had yet to use stays, and an identical call would run it.
-fn cancelled(id: &str, state: GrantState) -> ToolError {
-    if state != GrantState::Waiting {
-        return cancelled_while_waiting(id);
-    }
-    ToolError::new(
-        "cancelled",
-        format!(
-            "cancelled before the approval of request {id} was used; nothing ran, and the \
-             approval stays: an identical call runs the statement without asking the user again"
-        ),
-    )
-    .with_request_id(id)
-}
-
-/// The answer when the client cancelled the call while it waited.
-fn cancelled_while_waiting(id: &str) -> ToolError {
-    ToolError::new(
-        "cancelled",
-        format!("cancelled while waiting for approval of request {id}; nothing ran, and the request closes unless another call still waits on it"),
-    )
-    .with_request_id(id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,44 +431,105 @@ mod tests {
         );
     }
 
+    /// What a call that used no approval is told, for each fate of its request.
     #[test]
-    fn a_no_response_beside_another_waiter_says_so() {
-        let e = no_response_while_another_waits(ID, Duration::from_secs(40));
-        assert_eq!(e.code(), "no_response");
-        assert_eq!(
-            e.message(),
-            format!(
-                "The user did not answer request {ID} within 40 s; another call is still waiting on it. This is not a denial."
-            )
-        );
-    }
-
-    #[test]
-    fn a_cancel_says_that_an_unused_approval_stays() {
-        let e = cancelled(ID, GrantState::Waiting);
-        assert_eq!(e.code(), "cancelled");
-        assert_eq!(
-            e.message(),
-            format!(
-                "cancelled before the approval of request {ID} was used; nothing ran, and the approval stays: an identical call runs the statement without asking the user again"
-            )
-        );
-        // With no approval left to use, the request is what closes.
-        for state in [GrantState::Expired, GrantState::Started, GrantState::Ran] {
-            let e = cancelled(ID, state);
-            assert_eq!(e.message(), cancelled_while_waiting(ID).message());
+    fn a_call_that_ran_nothing_says_what_became_of_the_approval() {
+        let used = format!("Another identical call used the approval of request {ID}");
+        for (fate, others, what) in [
+            (
+                Fate::Used(GrantState::Ran),
+                0,
+                format!("{used} and ran the statement. Do not retry: that asks to run it again."),
+            ),
+            (
+                Fate::Used(GrantState::Failed),
+                0,
+                format!("{used} and its statement failed."),
+            ),
+            (
+                Fate::Used(GrantState::NotRun),
+                0,
+                format!("{used} but stopped before sending the statement."),
+            ),
+            (
+                Fate::Used(GrantState::Started),
+                0,
+                format!(
+                    "{used}; whether its statement ran is not known. Check the data before retrying."
+                ),
+            ),
+            (
+                Fate::Unspent,
+                0,
+                format!(
+                    "Request {ID} is approved and unused: an identical call runs the statement without asking the user again."
+                ),
+            ),
+            (
+                Fate::Unknown,
+                0,
+                "Dbento cannot tell whether another identical call ran the statement. Check the data before retrying.".to_owned(),
+            ),
+            (
+                Fate::Open,
+                1,
+                format!("Request {ID} stays open; another identical call still waits and may run it."),
+            ),
+            (
+                Fate::Open,
+                0,
+                format!("Request {ID} is open again in the Dbento app."),
+            ),
+            (Fate::Closed, 0, format!("Request {ID} closed unanswered.")),
+        ] {
+            let e = unused(&server(), ID, true, fate, others);
+            assert_eq!(e.code(), "cancelled", "{fate:?}");
+            assert_eq!(e.message(), format!("This call ran nothing. {what}"));
         }
     }
 
     #[test]
-    fn a_cancel_while_waiting_says_nothing_ran() {
-        let e = cancelled_while_waiting(ID);
-        assert_eq!(e.code(), "cancelled");
-        assert_eq!(
-            e.message(),
-            format!(
-                "cancelled while waiting for approval of request {ID}; nothing ran, and the request closes unless another call still waits on it"
-            )
+    fn a_call_whose_twin_was_told_of_a_denial_is_denied_too() {
+        for gave_up in [false, true] {
+            assert_eq!(
+                unused(&server(), ID, gave_up, Fate::Denied, 0).code(),
+                "denied"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_request_left_unanswered_counts_as_no_response() {
+        let server = server();
+        let miss = |fate| unused(&server, ID, false, fate, 1);
+        let open = miss(Fate::Open);
+        assert_eq!(open.code(), "no_response");
+        assert!(
+            open.message().ends_with("this is not a denial."),
+            "{}",
+            open.message()
         );
+        // An unknown fate neither counts nor forgets.
+        assert_eq!(miss(Fate::Unknown).code(), "no_response");
+        let again = miss(Fate::Closed);
+        assert!(
+            again.message().contains("did not answer again"),
+            "{}",
+            again.message()
+        );
+        miss(Fate::Used(GrantState::Ran));
+        let first = miss(Fate::Closed);
+        assert!(
+            first.message().contains("so it closed"),
+            "{}",
+            first.message()
+        );
+    }
+
+    fn server() -> DbentoServer {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("dbento.toml"), "dbento = 1\n").unwrap();
+        let store = std::sync::Arc::new(dbento_core::MemoryStore::new());
+        DbentoServer::new(crate::McpOptions::new(dir.path()), store).unwrap()
     }
 }

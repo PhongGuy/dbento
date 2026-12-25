@@ -390,8 +390,8 @@ impl ToolError {
     /// answer: every field it carried stays, and the message first says so.
     pub(crate) fn into_unspent(mut self, id: &str) -> Self {
         self.message = format!(
-            "nothing ran, and this call left approval request {id} unspent; once this is fixed, \
-             retry the identical call; {}",
+            "in this call nothing ran, and it left approval request {id} unspent; once this is \
+             fixed, retry the identical call; {}",
             self.message
         );
         self.with_request_id(id)
