@@ -9,7 +9,8 @@ use dbento_app::runner::{
     spawn_on, spawn_tuned,
 };
 use dbento_app::txn::{
-    COMMIT_UNCONFIRMED, COMMIT_UNCONFIRMED_REFUSED, TXN_UNDONE, TXN_UNSURE, refused_text,
+    COMMIT_UNCONFIRMED, COMMIT_UNCONFIRMED_REFUSED, TXN_UNDONE, TXN_UNSURE, WRITE_UNCONFIRMED,
+    refused_text,
 };
 use dbento_core::{CancelHandle, ExecuteError, TxnState};
 use std::time::Duration;
@@ -380,12 +381,12 @@ async fn roll_back_on_a_paused_write_reads_it_to_its_end_then_undoes_it() {
     let fx = fixture(T, "");
     let r = spawn_on(&here(), spec(&fx, "lite"));
     let (ev, _) = paused_run(&r, &two_writes(5000), uncapped()).await;
-    // The user stops the run first; the Stop alone reads the write to its end too.
+    // The user stops the run first; the Stop alone reads the write to its end too, without rows.
     r.send(Command::Stop { run_id: 1 });
     r.send(Command::Rollback);
     let seen = run_done(&ev, 1).await;
     assert!(
-        matches!(last_end(&seen), StatementEnd::Complete(o) if o.rows == 5000),
+        matches!(last_end(&seen), StatementEnd::Truncated(o) if o.rows < 5000 && o.truncated_by.is_none()),
         "{seen:?}"
     );
     assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));
@@ -664,6 +665,30 @@ async fn a_capped_call_that_took_the_block_says_so_when_it_settles() {
             .iter()
             .any(|e| matches!(e, Event::SettleFailed { stmt: Some(1), .. }));
         assert!(settled, "{label}: {seen:?}");
+        told_gone(&seen, TXN_UNSURE, &label);
+    }
+}
+
+/// The next statement's prepare finds the block gone before the CALL's failure is known, so the end
+/// of the transaction is told with that failure and not as one that went well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capped_call_that_fails_in_the_next_prepare_is_named_itself() {
+    for (label, _db, _dir, r) in my_runners().await {
+        late_failure(&r, 0, "COMMIT;").await;
+        let sql = "INSERT INTO t VALUES (0); CALL p(); SELECT 5";
+        r.send(manual_cmd(20, sql, false));
+        let seen = run_done(&r.events(), 20).await;
+        let named: Vec<_> = (seen.iter())
+            .filter_map(|e| {
+                if let Event::SettleFailed { stmt, message, .. } = e {
+                    Some((*stmt, message.contains("too late")))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(named, [(Some(1), true)], "{label}: {seen:?}");
+        assert!(!executed(&seen).contains(&2), "{label}: {seen:?}");
         told_gone(&seen, TXN_UNSURE, &label);
     }
 }
@@ -1321,5 +1346,152 @@ async fn sql_server_runs_a_committing_batch_to_its_end_and_stops_at_the_next() {
             .await
             .as_deref(),
         Some("0")
+    );
+}
+
+/// How often the failure text `text` reaches the tab in `seen`, whatever event carries it.
+fn told_times(seen: &[Event], text: &str) -> usize {
+    let words = seen.iter().filter_map(|e| {
+        if let Event::SettleFailed { message, .. } = e {
+            return Some(message.clone());
+        }
+        if let Event::StatementDone { end, .. } = e
+            && let StatementEnd::Failed(e) = end
+        {
+            return Some(e.to_string());
+        }
+        None
+    });
+    words.filter(|w| w.contains(text)).count()
+}
+
+/// The write's commit fails quietly under the next statement, and then the connection drops. Only
+/// closing the session still knows why the write was not saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_session_still_tells_an_earlier_statements_failure() {
+    // A later write is itself in doubt, which the loss tells beside the failure.
+    for (last, sleeping, why) in [
+        (
+            "SELECT pg_sleep(30)",
+            "%pg_sleep(30)%",
+            "the session closed",
+        ),
+        (
+            "INSERT INTO u SELECT 1 FROM pg_sleep(30)",
+            "%INSERT INTO u%",
+            WRITE_UNCONFIRMED,
+        ),
+    ] {
+        let (db, _dir, spec, relay) = relayed_pg_spec().await;
+        db.admin()
+            .await
+            .batch_execute(
+                "CREATE TABLE t(x int); CREATE TABLE u(x int); \
+                 CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'too late'; END $$; \
+                 CREATE CONSTRAINT TRIGGER refuses AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
+                 FOR EACH ROW EXECUTE FUNCTION refuse()",
+            )
+            .await
+            .unwrap();
+        let r = spawn_on(&here(), spec);
+        let sql = format!("INSERT INTO t SELECT generate_series(1, 5) RETURNING x; {last}");
+        r.send(run_cmd(1, &sql, Some(1)));
+        sleeping_in(&db, sleeping).await;
+        relay.cut();
+        let seen = run_done(&r.events(), 1).await;
+        assert_eq!(told_times(&seen, "too late"), 1, "{seen:?}");
+        assert!(
+            seen.iter().any(
+                |e| matches!(e, Event::SettleFailed { stmt: Some(0), message, .. }
+                    if message.contains("too late"))
+            ),
+            "{seen:?}"
+        );
+        let lost = disconnects(&seen);
+        assert!(
+            matches!(lost[..], [one] if one.starts_with(why) && one.contains("too late")),
+            "{seen:?}"
+        );
+        let saved = db.scalar("SELECT count(*) FROM t").await;
+        assert_eq!(saved.as_deref(), Some("0"));
+    }
+}
+
+/// Opens a block with one insert and a capped write that sleeps in its drain, sends `end` there
+/// and cuts the connection. A locking read counts as a write, and unlike an INSERT it still runs
+/// when its first rows arrive.
+async fn cut_in_the_settle(end: Command) -> (dbento_testkit::PgDb, Vec<Event>) {
+    let (db, _dir, spec, relay) = relayed_pg_spec().await;
+    db.admin()
+        .await
+        .batch_execute(
+            "CREATE TABLE t(x int); CREATE TABLE three(x int); \
+             INSERT INTO three SELECT generate_series(1, 3); \
+             CREATE FUNCTION slow(x int) RETURNS text LANGUAGE plpgsql AS \
+             $$ BEGIN IF x > 2 THEN PERFORM pg_sleep(30); END IF; \
+             RETURN repeat('x', 20000); END $$",
+        )
+        .await
+        .unwrap();
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    let sql = "INSERT INTO t VALUES (1); SELECT slow(x) FROM three FOR UPDATE";
+    let limits = AppLimits {
+        max_rows: Some(1),
+        ..AppLimits::default()
+    };
+    r.send(Command::Run {
+        run_id: 1,
+        sql: sql.into(),
+        limits,
+        confirm_writes: false,
+        params: dbento_core::ParamValues::default(),
+        manual: true,
+    });
+    let (mut seen, _) = until_event(&ev, |e| matches!(e, Event::Settling { .. })).await;
+    sleeping_in(&db, "%slow(x)%").await;
+    r.send(end);
+    relay.cut();
+    seen.extend(run_done(&ev, 1).await);
+    // Whatever the queued command still answers comes after the run's end.
+    while let Ok(Ok(e)) = tokio::time::timeout(Duration::from_millis(500), ev.recv()).await {
+        seen.push(e);
+    }
+    (db, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_queued_in_a_settle_that_loses_the_session_is_told_the_loss() {
+    let (db, seen) = cut_in_the_settle(Command::Commit).await;
+    let undone = seen.iter().find_map(|e| {
+        if let Event::TransactionLost { statements } = e {
+            Some(*statements)
+        } else {
+            None
+        }
+    });
+    let lost = dbento_app::txn::lost_text(undone.expect("the block was lost"));
+    assert_eq!(txn_failures(&seen), [(lost.as_str(), false)], "{seen:?}");
+    let told = (seen.iter()).position(|e| matches!(e, Event::TransactionFailed { .. }));
+    let (before, after) = seen.split_at(told.unwrap());
+    let idle = |events: &[Event]| {
+        (reports(events).iter())
+            .filter(|r| r.0 == TxnState::Idle)
+            .count()
+    };
+    assert_eq!((idle(before), idle(after)), (0, 1), "{seen:?}");
+    let saved = db.scalar("SELECT count(*) FROM t").await;
+    assert_eq!(saved.as_deref(), Some("0"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_queued_in_a_settle_that_loses_the_session_ends_quietly() {
+    let (_db, seen) = cut_in_the_settle(Command::Rollback).await;
+    assert_eq!(txn_failures(&seen), [], "{seen:?}");
+    assert_eq!(
+        reports(&seen).last(),
+        Some(&(TxnState::Idle, 0)),
+        "{seen:?}"
     );
 }

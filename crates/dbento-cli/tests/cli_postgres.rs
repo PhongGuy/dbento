@@ -828,3 +828,39 @@ async fn a_read_whose_connection_is_cut_is_not_called_an_unconfirmed_write() {
         assert!(!text.contains("may not have been saved"), "{text}");
     }
 }
+
+/// What a procedure committed before it raised stays, unless a transaction of the script undoes it.
+#[tokio::test]
+async fn an_error_after_a_procedure_committed_is_marked_unconfirmed() {
+    let db = pg_db().await;
+    let setup = "CREATE TABLE t(a int PRIMARY KEY); \
+                 CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN \
+                 INSERT INTO t VALUES (1); COMMIT; RAISE EXCEPTION 'stopped half way'; END $$; \
+                 CREATE PROCEDURE q() LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'stopped half way'; END $$";
+    db.admin().await.batch_execute(setup).await.unwrap();
+    let ws = workspace(&db, &[]);
+    for (sql, index, code, marked) in [
+        ("CALL p()", 0, "P0001", true),
+        ("BEGIN; CALL q()", 1, "P0001", false),
+        ("INSERT INTO t VALUES (1)", 0, "23505", false),
+        ("CALL missing()", 0, "42883", false),
+    ] {
+        let out = dbento_pg(&db, &ws, &["query", "pg", sql, "--format", "json"]);
+        assert_eq!(out.status.code(), Some(1), "{sql}");
+        let doc = json(&out);
+        let error = &doc["statements"][index]["error"];
+        assert_eq!(error["code"], code, "{sql}: {doc}");
+        assert_eq!(error["write_unconfirmed"] == true, marked, "{sql}: {doc}");
+        let message = error["message"].as_str().unwrap();
+        assert_eq!(message.contains("may or may not"), marked, "{message}");
+        assert!(
+            !message.contains(code),
+            "the code has its own key: {message}"
+        );
+    }
+    assert_eq!(
+        db.scalar("SELECT count(*) FROM t").await.as_deref(),
+        Some("1")
+    );
+}

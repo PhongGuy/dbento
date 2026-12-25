@@ -15,6 +15,7 @@ fn tuned(idle_ms: u64, park_ms: u64) -> RunnerTuning {
         idle_complete: Duration::from_millis(idle_ms),
         events_capacity: 64,
         park_at_cap: Duration::from_millis(park_ms),
+        ..RunnerTuning::default()
     }
 }
 fn run_life(run_id: u64, sql: &str, max_rows: Option<u64>, life: Option<Duration>) -> Command {

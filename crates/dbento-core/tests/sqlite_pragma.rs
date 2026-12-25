@@ -2,10 +2,10 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::support::{Cell, Fixture, LONG, MANY, run, sqlite_fixture, text};
+use crate::support::{Cell, Fixture, LONG, MANY, collect, run, sqlite_fixture, text};
 use dbento_core::{
     AiLogin, Engine, ExecuteError, ExplainMode, Limits, RelationRef, Session, SessionOptions,
-    TxnState, connect, explain_request,
+    TxnState, Writes, connect, explain_request,
 };
 
 /// Set for the child that asks for process-wide settings; unset, its test returns at once.
@@ -552,4 +552,121 @@ async fn nothing_sets_a_pragma_without_naming_it() {
         .err();
     let e = e.expect("a trigger holds no pragma").to_string();
     assert!(e.contains("syntax error"), "{e}");
+}
+
+/// SQLite applies a setting as it compiles it, so looking ahead for the last statement must
+/// not apply the next one's before its turn.
+#[tokio::test]
+async fn looking_ahead_does_not_apply_the_next_setting() {
+    let fx = sqlite_fixture(T, HIDE);
+    let ai = ai_session(&fx, false).await;
+    for mut s in [fx.session(SessionOptions::default()).await, ai] {
+        let mut script = s.script("INSERT INTO t VALUES (3, 'z'); PRAGMA query_only = 1");
+        let mut first = script.next().await.unwrap().unwrap();
+        assert!(!first.is_last().await);
+        assert!(!first.is_last().await, "asked twice, answered the same");
+        collect(first, Limits::default())
+            .await
+            .expect("the setting after it is not in force yet");
+        drop(script);
+        assert_eq!(read(&mut s, "PRAGMA query_only").await, text("0"));
+
+        let mut script = s.script("SELECT 1; PRAGMA query_only(1); SELECT 2");
+        let mut first = script.next().await.unwrap().unwrap();
+        assert!(!first.is_last().await);
+        first.skip();
+        drop(script);
+        assert_eq!(read(&mut s, "PRAGMA query_only").await, text("0"));
+    }
+    assert_eq!(fx.count("SELECT count(*) FROM t WHERE a = 3"), 2);
+}
+
+#[tokio::test]
+async fn a_setting_is_the_last_statement_when_nothing_follows_it() {
+    let fx = sqlite_fixture(T, "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    for (sql, want) in [
+        ("PRAGMA cache_size = 7", &[true][..]),
+        ("SELECT 1; PRAGMA cache_size = 7; -- end", &[false, true]),
+        ("PRAGMA cache_size = 7; SELECT 1", &[false, true]),
+        ("SELECT 1; PRAGMA table_info(t)", &[false, true]),
+        (
+            "PRAGMA cache_size = 7; PRAGMA cache_size = 8; PRAGMA cache_size",
+            &[false, false, true],
+        ),
+    ] {
+        let mut script = s.script(sql);
+        let mut last = Vec::new();
+        while let Some(next) = script.next().await {
+            let mut pending = next.unwrap();
+            last.push(pending.is_last().await);
+            collect(pending, Limits::default()).await.unwrap();
+        }
+        assert_eq!(last, want, "{sql}");
+    }
+    // Asked only at the end, the look-ahead still catches up over the settings handed out.
+    let mut script = s.script("PRAGMA cache_size = 7; PRAGMA cache_size = 8");
+    script.next().await.unwrap().unwrap().skip();
+    assert!(script.next().await.unwrap().unwrap().is_last().await);
+    drop(script);
+    assert_eq!(read(&mut s, "PRAGMA cache_size").await, text("8"));
+}
+
+/// A pragma that writes the file asks first, so answering no must leave the file as it was.
+/// `default_cache_size` is the exception: it sets the live cache size while compiling.
+#[tokio::test]
+async fn a_pragma_that_writes_the_file_changes_nothing_until_it_runs() {
+    let fx = sqlite_fixture(T, "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let before = std::fs::read(fx.db_path()).unwrap();
+    for (name, value) in [
+        ("user_version", "5"),
+        ("application_id", "5"),
+        ("schema_version", "9"),
+        ("journal_mode", "WAL"),
+        ("journal_mode", "OFF"),
+        ("optimize", "-2"),
+        ("default_cache_size", "9"),
+    ] {
+        let reads = format!("PRAGMA {name}");
+        // `PRAGMA optimize` answers no row, so only the file tells of it.
+        let was = match name {
+            "optimize" => None,
+            _ => Some(read(&mut s, &reads).await),
+        };
+        let sql = format!("PRAGMA {name} = {value}");
+        let mut script = s.script(&sql);
+        let pending = script.next().await.unwrap().unwrap();
+        assert_eq!(pending.classification().writes, Writes::Yes, "{sql}");
+        pending.skip();
+        drop(script);
+        if was.is_some() {
+            assert_eq!(Some(read(&mut s, &reads).await), was, "{sql}");
+        }
+        assert_eq!(std::fs::read(fx.db_path()).unwrap(), before, "{sql}");
+    }
+}
+
+/// SQLite's authorizer reaches Dbento through a wrapper that can only pass on UTF-8, so beside
+/// hidden columns such a statement is refused, in words that say why.
+#[tokio::test]
+async fn a_name_outside_utf_8_beside_hidden_columns_is_refused_in_words_that_say_so() {
+    let fx = sqlite_fixture(LATIN1, "[connections.lite.ai]\nhidden = [\"child.p\"]\n");
+    for read_only in [true, false] {
+        let mut s = ai_session(&fx, read_only).await;
+        for sql in ["SELECT * FROM cols", "DELETE FROM parent WHERE id = 99"] {
+            let e = end(&mut s, sql).await.unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "unsupported: a name in this file is not UTF-8, so Dbento cannot check this \
+                 statement",
+                "{sql}"
+            );
+            let e = end(&mut s, "SELECT p FROM child").await.unwrap_err();
+            assert!(e.to_string().contains("child.p is prohibited"), "{e}");
+            let e = end(&mut s, "ATTACH '' AS aux").await.unwrap_err();
+            assert!(!e.to_string().contains("UTF-8"), "{e}");
+        }
+        assert_eq!(read(&mut s, "SELECT id FROM parent").await, text("1"));
+    }
 }

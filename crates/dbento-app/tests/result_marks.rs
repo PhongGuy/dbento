@@ -128,7 +128,7 @@ fn a_result_a_new_command_stopped_never_reads_as_complete() {
         );
         assert_eq!(
             result_mark(&r, None, false),
-            ResultMark::Stopped(u64::from(rows)),
+            ResultMark::Stopped(Some(u64::from(rows))),
             "a stopped result is marked as more, not as its whole count"
         );
     }
@@ -159,7 +159,7 @@ fn a_result_a_new_command_stopped_reads_as_stopped_with_a_plus(cx: &mut TestAppC
         cx.notify();
     });
     cx.run_until_parked();
-    assert_eq!(marks(cx, &o), [ResultMark::Stopped(1_000)]);
+    assert_eq!(marks(cx, &o), [ResultMark::Stopped(Some(1_000))]);
     assert_eq!(
         label_of(cx, o.win, "footer-note").as_deref(),
         Some("stopped")

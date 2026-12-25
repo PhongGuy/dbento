@@ -2101,7 +2101,7 @@ impl Driver for PgDriver {
                                 .map(|v| v.map_or(CellRef::Null, CellRef::Text))
                         })
                         .collect::<Result<Vec<_>, _>>()
-                        .map_err(|_| not_utf8())?;
+                        .map_err(|_| ExecuteError::unreadable(NOT_UTF8, false))?;
                     stream.delivered += 1;
                     if let Some(full) = stream.builder.push_row(&cells) {
                         return Ok(StreamItem::Batch(full));
@@ -2896,7 +2896,9 @@ fn first_cell(messages: &[SimpleQueryMessage]) -> Result<String, ExecuteError> {
     });
     match cell {
         Some(Ok(Some(text))) => Ok(text),
-        Some(Err(_)) => Err(not_utf8()),
+        Some(Err(_)) => Err(ExecuteError::Unsupported {
+            reason: NOT_UTF8.to_owned(),
+        }),
         _ => Err(ExecuteError::Unsupported {
             reason: "the EXPLAIN returned no plan".to_owned(),
         }),
@@ -3076,13 +3078,9 @@ fn pg_source(c: &Column) -> Option<ColumnSource> {
     }
 }
 
-/// A cell the session cannot decode as UTF-8, which only a changed client_encoding causes.
-fn not_utf8() -> ExecuteError {
-    ExecuteError::Unsupported {
-        reason: "a value is not valid UTF-8; the session's client_encoding was changed from UTF8"
-            .to_owned(),
-    }
-}
+/// Why a cell cannot be decoded, which only a changed client_encoding causes.
+const NOT_UTF8: &str =
+    "a value is not valid UTF-8; the session's client_encoding was changed from UTF8";
 
 /// A server error keeps its SQLSTATE and message (its `Display` is only "db error");
 /// anything else means the connection is gone. 25006 is a read-only violation in every
@@ -3119,6 +3117,7 @@ fn execute_error(e: tokio_postgres::Error, cancel: &PgCancel, sql: Option<&str>)
                 detail: db.detail().map(str::to_owned),
                 hint: db.hint().map(str::to_owned),
                 position,
+                unconfirmed: false,
             }
         }
         None => ExecuteError::SessionClosed,
@@ -3143,6 +3142,7 @@ mod tests {
             detail: None,
             hint: None,
             position: None,
+            unconfirmed: false,
         }
     }
 

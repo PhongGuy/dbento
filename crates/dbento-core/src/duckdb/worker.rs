@@ -442,6 +442,10 @@ fn execute(
     let fail = |e: ::duckdb::Error| stopped_or(cancel, &e, hold.read_only);
     // `Next` already refused text it could not check, so a failure here only loses detail.
     let writes = duckdb_classification(text).map_or(Writes::Unknown, |c| c.writes);
+    let leads = |words: &[&str]| {
+        let word = leading_keyword(text);
+        words.iter().any(|w| w.eq_ignore_ascii_case(word))
+    };
     // The crate's `prepare` runs every statement but the last. The splitter hands over one at a
     // time, so this only holds the line if it ever does not.
     if rerun(text).statements > 1 {
@@ -464,13 +468,20 @@ fn execute(
     if let Err(::duckdb::Error::FromSqlConversionFailure(idx, ::duckdb::types::Type::Variant, _)) =
         &started
     {
-        return Err(ExecuteError::Unsupported {
-            reason: format!(
-                "column {} has type `VARIANT`, which Dbento cannot display yet; \
-                 select it with `CAST(… AS VARCHAR)` instead",
-                idx + 1
-            ),
-        });
+        // The crate looks before it runs an INSERT, UPDATE or DELETE, and after it ran a MERGE.
+        // One behind a WITH is told from neither, so it is left in doubt.
+        let applied = leads(&["MERGE"]);
+        let reason = format!(
+            "column {} has type `VARIANT`, which Dbento cannot display yet; \
+             select it with `CAST(… AS VARCHAR)` instead{}",
+            idx + 1,
+            kept(applied)
+        );
+        if leads(&["INSERT", "UPDATE", "DELETE"]) {
+            return Err(ExecuteError::Unsupported { reason });
+        }
+        answer.applied = applied;
+        return Err(ExecuteError::unreadable(reason, applied));
     }
     started.map_err(fail)?;
     answer.applied = true;
@@ -499,28 +510,22 @@ fn execute(
             event: Some(Event::Done(outcome(0, counts.then_some(affected), None))),
         });
     }
+    // DuckDB applied any write as it started, but only a parsed one surely changed data; a CALL or
+    // a text nobody could check may have.
+    let applied = writes == Writes::Yes && !leads(&["CALL"]);
     let mut renderers = Vec::with_capacity(schema.fields().len());
     for (i, field) in schema.fields().iter().enumerate() {
         match Renderer::for_column(&st.column_logical_type(i), field.data_type()) {
             Ok(r) => renderers.push(r),
             Err(u) => {
-                // DuckDB applied any write at execute, so the refusal says so; only a parsed
-                // write is known to have changed data, a CALL or unclassified text only may have.
-                let kept = match writes {
-                    Writes::No => "",
-                    Writes::Yes if !leading_keyword(text).eq_ignore_ascii_case("CALL") => {
-                        "; the statement's changes were applied"
-                    }
-                    Writes::Yes | Writes::Unknown => "; the statement may have changed data",
-                };
                 let name = quote_ident(Engine::Duckdb, field.name());
-                return Err(ExecuteError::Unsupported {
-                    reason: format!(
-                        "column `{name}` has type `{}`, which Dbento cannot display yet; \
-                         select `CAST({name} AS VARCHAR)` instead{kept}",
-                        u.type_text
-                    ),
-                });
+                let reason = format!(
+                    "column `{name}` has type `{}`, which Dbento cannot display yet; \
+                     select `CAST({name} AS VARCHAR)` instead{}",
+                    u.type_text,
+                    kept(applied)
+                );
+                return Err(ExecuteError::unreadable(reason, applied));
             }
         }
     }
@@ -537,23 +542,32 @@ fn execute(
         limits,
         events,
         resume.as_ref(),
-        hold.read_only,
-        cancel,
+        &fail,
+        applied,
     ))
+}
+
+/// What an unreadable result adds when its statement surely ran.
+fn kept(applied: bool) -> &'static str {
+    match applied {
+        true => "; the statement's changes were applied",
+        false => "",
+    }
 }
 
 /// Sends `stmt`'s rows from its executed result over the depth-1 channel and returns the
 /// outcome unsent, stopping at a row or byte cut or a dropped stream. Under `Park` a row cut
 /// waits on `resume` for more allowance. A write's leftover RETURNING rows are just discarded:
-/// DuckDB applies the write at execute.
+/// DuckDB applies the write at execute. `fail` words a database error, and `applied` says that
+/// the statement surely changed data.
 fn stream_rows(
     stmt: &Statement<'_>,
     renderers: &[Renderer],
     mut limits: Limits,
     events: &mpsc::Sender<Event>,
     resume: Option<&std_mpsc::Receiver<Option<u64>>>,
-    read_only: bool,
-    cancel: &DuckCancel,
+    fail: &dyn Fn(::duckdb::Error) -> ExecuteError,
+    applied: bool,
 ) -> Ending {
     let mut builder = BatchBuilder::new(renderers.len());
     let mut scratch = vec![String::new(); renderers.len()];
@@ -563,7 +577,7 @@ fn stream_rows(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(e) => {
-                failure = Some(stopped_or(cancel, &e, read_only));
+                failure = Some(fail(e));
                 break;
             }
         };
@@ -607,14 +621,13 @@ fn stream_rows(
             let cells = match cells {
                 Ok(cells) => cells,
                 Err(i) => {
-                    failure = Some(ExecuteError::database(
-                        "",
-                        format!(
-                            "column {} holds a malformed `{}` value",
-                            i + 1,
-                            renderers[i].type_text()
-                        ),
-                    ));
+                    let reason = format!(
+                        "column {} holds a malformed `{}` value{}",
+                        i + 1,
+                        renderers[i].type_text(),
+                        kept(applied)
+                    );
+                    failure = Some(ExecuteError::unreadable(reason, applied));
                     break 'chunks;
                 }
             };

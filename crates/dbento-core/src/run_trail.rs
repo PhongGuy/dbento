@@ -13,18 +13,43 @@ pub struct RunTrail {
     cut: Option<usize>,
     /// More than one statement was cut.
     several: bool,
+    /// The statements that could save changes, of those cut and the last one executed.
+    writes: Vec<Write>,
+}
+
+/// A statement of a [`RunTrail`] that could save changes.
+#[derive(Debug, Clone)]
+struct Write {
+    stmt: usize,
+    sql: String,
+    cut: bool,
 }
 
 impl RunTrail {
     /// Records that `stmt` is being executed.
     pub fn executed(&mut self, stmt: usize) {
         self.last = Some(stmt);
+        // A late error is never about an earlier statement that ran to its end.
+        self.writes.retain(|w| w.cut);
+    }
+
+    /// Records that `stmt`, just [`executed`](Self::executed) with the text `sql`, could save
+    /// changes; see [`Pending::can_persist`](crate::Pending::can_persist).
+    pub fn wrote(&mut self, stmt: usize, sql: &str) {
+        self.writes.push(Write {
+            stmt,
+            sql: sql.to_owned(),
+            cut: false,
+        });
     }
 
     /// Records that `stmt`'s result was cut short; the same statement twice counts once.
     pub fn cut(&mut self, stmt: usize) {
         self.several |= self.cut.is_some_and(|before| before != stmt);
         self.cut = Some(stmt);
+        for w in self.writes.iter_mut().filter(|w| w.stmt == stmt) {
+            w.cut = true;
+        }
     }
 
     /// The statement executed most recently.
@@ -43,6 +68,23 @@ impl RunTrail {
         } else {
             self.cut.or(self.last)
         }
+    }
+
+    /// The text of a settle or close error `e` that leaves a write in doubt, from
+    /// [`ExecuteError::unsure_write`]: the write of the statement [`blamed`](Self::blamed), or
+    /// when none can be named any write that was cut, and with `last` also the last one executed.
+    pub fn unsure(&self, engine: Engine, e: &ExecuteError, last: bool) -> Option<String> {
+        if let Some(stmt) = self.blamed(e) {
+            return self.unsure_of(stmt, engine, e);
+        }
+        let mut owed = self.writes.iter().filter(|w| w.cut || last);
+        owed.find_map(|w| e.unsure_write(engine, &w.sql))
+    }
+
+    /// As [`unsure`](Self::unsure), for an error `e` known to be `stmt`'s.
+    pub fn unsure_of(&self, stmt: usize, engine: Engine, e: &ExecuteError) -> Option<String> {
+        let write = self.writes.iter().find(|w| w.stmt == stmt)?;
+        e.unsure_write(engine, &write.sql)
     }
 
     /// Whose an error met while asking for the next statement is: `None` when it is that next
@@ -108,6 +150,43 @@ mod tests {
                 assert_eq!(trail.blamed(&e), ran.checked_sub(1), "{ran} {cuts:?} {e}");
             }
         }
+    }
+
+    #[test]
+    fn a_late_stop_tells_the_doubt_of_the_write_it_can_belong_to() {
+        let insert = "INSERT INTO t VALUES (1)";
+        let said =
+            |trail: &RunTrail, engine, last| trail.unsure(engine, &ExecuteError::Timeout, last);
+        let doubt = |engine| ExecuteError::Timeout.unsure_write(engine, insert);
+        assert!(doubt(Engine::Mysql).is_some());
+
+        // Statement 0 is a cut write and 1 a read, so a stop is the write's.
+        let mut one = RunTrail::default();
+        one.executed(0);
+        one.wrote(0, insert);
+        one.cut(0);
+        one.executed(1);
+        assert_eq!(said(&one, Engine::Mysql, false), doubt(Engine::Mysql));
+        assert_eq!(said(&one, Engine::Postgres, false), None, "surely undone");
+        assert_eq!(
+            one.unsure_of(1, Engine::Mysql, &ExecuteError::Timeout),
+            None
+        );
+        assert_eq!(one.unsure(Engine::Mysql, &failed(), true), None);
+
+        // With a second cut nobody can be named, but the write among them keeps its doubt.
+        one.cut(1);
+        assert_eq!(said(&one, Engine::Mysql, false), doubt(Engine::Mysql));
+
+        // Two cut reads, then a write that was only answered.
+        let mut reads = trail(2, &[0, 1]);
+        reads.executed(2);
+        reads.wrote(2, insert);
+        assert_eq!(said(&reads, Engine::Mysql, false), None);
+        assert_eq!(said(&reads, Engine::Mysql, true), doubt(Engine::Mysql));
+        // Once it ran to its end no late error is about it.
+        reads.executed(3);
+        assert_eq!(said(&reads, Engine::Mysql, true), None);
     }
 
     #[test]

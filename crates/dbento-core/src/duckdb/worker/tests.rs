@@ -8,7 +8,10 @@ mod slow_reader;
 
 use super::txn_probe;
 use super::{Ctl, Job, Reply, Request, serve, serve_script};
-use super::{Event, FirstAnswer, Hold, PROBE, Shared, StatementJob, execute, run_statement};
+use super::{
+    Event, FirstAnswer, Hold, PROBE, Renderer, Shared, StatementJob, execute, run_statement,
+    stream_rows,
+};
 use crate::TxnState;
 use crate::duckdb::cancel::DuckCancel;
 use crate::duckdb::registry::{self, Mode};
@@ -530,4 +533,39 @@ fn a_text_of_several_statements_is_refused_before_duckdb_prepares_it() {
         .query_row("SELECT count(*) FROM duckdb_tables()", [], |r| r.get(0))
         .unwrap();
     assert_eq!(tables, 0, "the first statement ran");
+}
+
+/// Streams an applied write's returned blob as a BIT, whose bytes then break that type's layout.
+#[test]
+fn a_malformed_value_an_applied_write_returned_is_unreadable() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a INTEGER)").unwrap();
+    let mut bits = conn.prepare("SELECT '101'::BIT").unwrap();
+    drop(bits.stream_arrow([]).unwrap());
+    let field = bits.schema().field(0).data_type().clone();
+    let renderer = Renderer::for_column(&bits.column_logical_type(0), &field)
+        .unwrap_or_else(|u| panic!("{}", u.type_text));
+    drop(bits);
+    let mut st = conn
+        .prepare("INSERT INTO t VALUES (1) RETURNING ''::BLOB")
+        .unwrap();
+    drop(st.stream_arrow([]).unwrap());
+    let (events, _keep) = mpsc::channel(16);
+    let fail = |e: ::duckdb::Error| ExecuteError::database("", e.to_string());
+    let end = stream_rows(
+        &st,
+        &[renderer],
+        Limits::default(),
+        &events,
+        None,
+        &fail,
+        true,
+    );
+    let Some(Event::Failed(e)) = end.event else {
+        panic!("the malformed value was shown");
+    };
+    let ExecuteError::Unreadable { reason, applied } = &e else {
+        panic!("{e:?}");
+    };
+    assert!(*applied && reason.contains("malformed `BIT`"), "{reason}");
 }

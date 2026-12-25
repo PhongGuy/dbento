@@ -73,7 +73,7 @@ async fn copy_with_the_client_and_encoding_changes_fail_without_running() {
 }
 
 #[tokio::test]
-async fn text_that_is_not_utf8_is_unsupported_not_a_panic() {
+async fn text_that_is_not_utf8_is_unreadable_not_a_panic() {
     let fx = pg_fixture("").await;
     let mut s = fx.session(SessionOptions::default()).await;
     let r = run(
@@ -84,7 +84,7 @@ async fn text_that_is_not_utf8_is_unsupported_not_a_panic() {
     .await;
     assert!(r[0].is_ok());
     assert!(
-        matches!(r[1], Err(ExecuteError::Unsupported { .. })),
+        matches!(r[1], Err(ExecuteError::Unreadable { applied: false, .. })),
         "{:?}",
         r[1].as_ref().err()
     );

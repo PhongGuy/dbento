@@ -34,7 +34,8 @@ pub(crate) const EXPIRED: &str =
 pub(crate) const STATE_UNREAD: &str =
     "the transaction state could not be read; any open transaction is rolled back";
 /// What the error of a write outside a transaction adds when its outcome is unknown.
-const MAY_HAVE_COMMITTED: &str = "the statement may write, and it may or may not have committed";
+const MAY_HAVE_COMMITTED: &str = "the statement may write, and it may or may not have committed, \
+     so check before running it again";
 pub(crate) const BROKE: &str =
     "the connection to the server failed inside an open transaction, which is rolled back";
 pub(crate) const DROPPED: &str = "a statement that may write, or ran inside a transaction, was \
@@ -548,21 +549,21 @@ impl Shared {
                 HttpError::Protocol(_) => true,
                 HttpError::Tls(_) => false,
             };
-        let noted = |message: String| match (unsure, message.is_empty()) {
-            (false, _) => message,
-            (true, true) => MAY_HAVE_COMMITTED.to_owned(),
-            (true, false) => format!("{message}; {MAY_HAVE_COMMITTED}"),
-        };
-        match e {
+        let error = match e {
             HttpError::Status {
                 status,
                 excerpt,
                 error,
                 ..
-            } => ExecuteError::database(format!("HTTP {status}"), noted(error.unwrap_or(excerpt))),
+            } => ExecuteError::database(format!("HTTP {status}"), error.unwrap_or(excerpt)),
             HttpError::Io { message, .. }
             | HttpError::Tls(message)
-            | HttpError::Protocol(message) => ExecuteError::database("", noted(message)),
+            | HttpError::Protocol(message) => ExecuteError::database("", message),
+        };
+        if unsure {
+            error.doubting(MAY_HAVE_COMMITTED)
+        } else {
+            error
         }
     }
 
@@ -1252,6 +1253,15 @@ impl LibsqlScript {
     /// Whether the session has ended.
     pub(crate) fn ended(&self) -> bool {
         self.shared.ended.borrow().is_some()
+    }
+
+    /// Whether the open transaction undoes the prepared statement if it is stopped or lost.
+    pub(crate) fn undoes_current(&self) -> bool {
+        let held = matches!(*self.shared.state(), State::Idle { baton: Some(_) });
+        held && self
+            .current
+            .as_ref()
+            .is_some_and(|c| !ends_transaction(&c.sql))
     }
 
     /// Makes `sql` the statement `execute` runs next, in `budget`, and gives its description.

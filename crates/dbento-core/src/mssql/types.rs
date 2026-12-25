@@ -269,11 +269,9 @@ fn scale_of(column: &str, scale: u8) -> Result<u32, ExecuteError> {
 
 /// A value whose scale no SQL Server type has; the item fails by name, never as NULL.
 fn odd_scale(column: &str, what: &str, scale: u8) -> ExecuteError {
-    ExecuteError::Unsupported {
-        reason: format!(
-            "column {column} sent a {what} of scale {scale}, which no SQL Server type has"
-        ),
-    }
+    let reason =
+        format!("column {column} sent a {what} of scale {scale}, which no SQL Server type has");
+    ExecuteError::unreadable(reason, false)
 }
 
 /// `yyyy-mm-dd` from days since 1970-01-01.

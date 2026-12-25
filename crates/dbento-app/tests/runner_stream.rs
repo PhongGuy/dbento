@@ -13,6 +13,7 @@ fn tuned(idle_ms: u64) -> RunnerTuning {
         idle_complete: Duration::from_millis(idle_ms),
         events_capacity: 64,
         park_at_cap: Duration::from_millis(idle_ms),
+        ..RunnerTuning::default()
     }
 }
 
@@ -390,6 +391,7 @@ fn done_elapsed(seen: &[Event]) -> Duration {
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
             | Event::TransactionEnded { .. }
+            | Event::AfterStop { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }

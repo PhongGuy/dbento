@@ -7,7 +7,7 @@ use dbento_core::{Engine, ExecuteError, leading_keyword};
 use crate::keymap::plus_keys;
 use crate::results_pane::{displayed, format_rows};
 use crate::runner::{StatementEnd, StopReason};
-use crate::tab_model::{Aftermath, StatementResult};
+use crate::tab_model::{Aftermath, HELD_WRITE, StatementResult};
 
 /// What fills the area under the statement tabs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +43,8 @@ pub fn result_body(results: &[StatementResult], selected: Option<usize>) -> Resu
                 && (cut_on_purpose(*reason) || r.after != Aftermath::Plain) =>
         {
             ResultBody::Stopped(match r.after {
-                Aftermath::Plain => "Stopped".to_owned(),
+                Aftermath::Plain | Aftermath::Dropped { .. } => "Stopped".to_owned(),
+                Aftermath::Held => format!("Stopped: {HELD_WRITE}."),
                 Aftermath::NotSaved => "Stopped. Nothing was saved.".to_owned(),
                 Aftermath::Unsure(_) => {
                     "Stopped. The write may or may not have been saved.".to_owned()
@@ -55,7 +56,11 @@ pub fn result_body(results: &[StatementResult], selected: Option<usize>) -> Resu
             let text = dml_text(&r.sql, o.rows_affected);
             ResultBody::Dml(match r.after {
                 Aftermath::Failed(_) => failed_late(&text, r),
-                Aftermath::Plain | Aftermath::NotSaved | Aftermath::Unsure(_) => text,
+                Aftermath::Plain
+                | Aftermath::NotSaved
+                | Aftermath::Dropped { .. }
+                | Aftermath::Held
+                | Aftermath::Unsure(_) => text,
             })
         }
         _ => ResultBody::Grid,
@@ -202,6 +207,10 @@ pub fn error_view_timed(r: &StatementResult, timeout: Option<Duration>) -> Optio
         v.detail = detail.clone();
         v.hint = hint.clone();
         v.position = *position;
+    }
+    // The doubt takes the message's place; the code and the other parts stay beside it.
+    if let Aftermath::Unsure(text) = &r.after {
+        v.message = text.clone();
     }
     // The same loss of a read is a transport failure, and the session goes on after both.
     if let ExecuteError::AnswerLost {

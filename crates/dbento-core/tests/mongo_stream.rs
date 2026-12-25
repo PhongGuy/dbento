@@ -264,6 +264,7 @@ async fn a_parked_cursor_killed_on_the_server_says_to_run_again() {
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
         | ExecuteError::StoppedAtDrainCap

@@ -17,6 +17,7 @@ fn eager() -> RunnerTuning {
         idle_complete: Duration::from_secs(60),
         events_capacity: 64,
         park_at_cap: Duration::from_secs(60),
+        ..RunnerTuning::default()
     }
 }
 fn run(run_id: u64, sql: String, budget: u64) -> Command {
@@ -192,6 +193,7 @@ async fn a_held_batch_past_the_budget_parks_and_stops_on_the_pull() {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionEnded { .. }
+        | Event::AfterStop { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }

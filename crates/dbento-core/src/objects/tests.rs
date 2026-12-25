@@ -245,6 +245,7 @@ fn a_cache_lookup_failure_reads_as_missing_and_other_errors_pass_through() {
             detail: None,
             hint: None,
             position: None,
+            unconfirmed: false,
         })
     };
     assert!(matches!(

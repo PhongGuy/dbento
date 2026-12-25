@@ -2,6 +2,7 @@
 //! write, and how the connection and the tools describe its language and level.
 #![cfg(feature = "mongodb")]
 use crate::common::TestServer;
+use dbento_core::{Decision, GrantState, HistoryOutcome};
 use dbento_testkit::{MgUser, mongo_db};
 use serde_json::{Value, json};
 
@@ -60,6 +61,25 @@ async fn javascript_is_a_syntax_error_and_a_write_waits_for_approval() {
         10_000,
         "nothing ran before approval"
     );
+}
+
+#[tokio::test]
+async fn a_partial_insert_tells_its_count_and_is_not_recorded_as_failed() {
+    let db = mongo_db().await;
+    let server = TestServer::mongo(&db, MgUser::Writer, "").await;
+    let insert = "db.w.insertMany([{_id: 1}, {_id: 2}, {_id: 1}])";
+    let id = server.decided("mg", insert, Decision::Approve).await;
+    let e = server.err("execute", q(insert)).await;
+    assert_eq!(db.count("w").await, 2);
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Started);
+    let HistoryOutcome::Failed { message } = server.recorded(insert).await else {
+        panic!("the insert is recorded as a success");
+    };
+    for text in [e["message"].as_str().unwrap(), &message] {
+        assert!(text.contains("reported 2 documents written"), "{text}");
+        assert_eq!(text.matches("check the data").count(), 1, "{text}");
+        assert!(!text.contains("may or may not"), "{text}");
+    }
 }
 
 #[tokio::test]

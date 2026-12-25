@@ -197,11 +197,17 @@ async fn a_refused_token_exits_3_and_is_never_printed() {
     assert!(!all.contains(&forged), "{all}");
 }
 
-/// A gateway answers for one statement of a transaction, so the CLI never hears the server. The
-/// server keeps the transaction and its write lock until it expires, so it is a private one.
+/// A gateway answers for one statement, so the CLI never hears the server. The server keeps an
+/// open transaction and its write lock until it expires, so it is a private one.
 #[tokio::test]
-async fn only_a_commit_a_gateway_answered_for_is_marked_unconfirmed() {
-    for (cut, index, unconfirmed) in [("INSERT", 1, false), ("COMMIT", 2, true)] {
+async fn only_what_a_gateway_may_have_let_commit_is_marked_unconfirmed() {
+    let alone = "INSERT INTO cli_held VALUES (1)";
+    let block = "BEGIN; INSERT INTO cli_held VALUES (1); COMMIT";
+    for (sql, cut, index, unconfirmed, code) in [
+        (alone, "INSERT", 0, true, "HTTP 502"),
+        (block, "INSERT", 1, false, "session_closed"),
+        (block, "COMMIT", 2, true, "session_closed"),
+    ] {
         let server = private_libsql_server().await;
         server.run(&["CREATE TABLE cli_held(a)"]).await;
         let front = LibsqlFront::start(&server, move |call| async move {
@@ -215,7 +221,6 @@ async fn only_a_commit_a_gateway_answered_for_is_marked_unconfirmed() {
         let toml = format!("dbento = 1\n{}", front.connection_toml(&server, "rw"));
         let ws = write_tree(&[("dbento.toml", toml.as_str())]);
         let token = server.mint(&json!({}));
-        let sql = "BEGIN; INSERT INTO cli_held VALUES (1); COMMIT";
         let run = tokio::process::Command::new(assert_cmd::cargo::cargo_bin("dbento"))
             .current_dir(ws.path())
             .args(["query", "rw", sql, "--format", "json"])
@@ -232,12 +237,13 @@ async fn only_a_commit_a_gateway_answered_for_is_marked_unconfirmed() {
         let statements = doc["statements"].as_array().unwrap();
         assert_eq!(statements.len(), index + 1, "{doc}");
         let error = &statements[index]["error"];
-        assert_eq!(error["code"], "session_closed", "{doc}");
+        assert_eq!(error["code"], code, "{doc}");
         let mark = error.get("write_unconfirmed");
         assert_eq!(mark, unconfirmed.then_some(&json!(true)), "{doc}");
         let message = error["message"].as_str().unwrap();
         assert_eq!(message.contains("rolled back"), !unconfirmed, "{message}");
-        assert!(message.contains("HTTP 502"), "{message}");
+        assert_eq!(message.contains("may or may not"), unconfirmed, "{message}");
+        assert!(error.to_string().contains("HTTP 502"), "{error}");
     }
 }
 

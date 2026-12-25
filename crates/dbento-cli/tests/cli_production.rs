@@ -174,3 +174,11 @@ fn run_refuses_a_production_write_from_a_file() {
     assert_eq!(doc["statements"][0]["reason"], "confirm_write");
     assert_eq!(count(&ws, "select count(*) from t where note = 'x'"), 0);
 }
+
+#[test]
+fn a_query_that_calls_pragma_optimize_is_asked_about() {
+    let ws = ws("confirm_writes = true");
+    let (code, doc) = query_json(ws.path(), "SELECT * FROM pragma_optimize(-2)", &[]);
+    assert_eq!(code, 2, "{doc}");
+    assert_eq!(doc["statements"][0]["reason"], "confirm_write");
+}

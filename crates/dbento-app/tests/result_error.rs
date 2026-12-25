@@ -318,8 +318,7 @@ fn a_timeout_names_the_configured_statement_timeout() {
             Engine::Mongodb,
             Some(std::time::Duration::from_millis(1500))
         ),
-        "The statement timed out after 1500 ms, the connection's statement_timeout; \
-         a write may have kept part of its changes."
+        "The statement timed out after 1500 ms, the connection's statement_timeout."
     );
     assert_eq!(message(Engine::Postgres, None), "the statement timed out");
 }

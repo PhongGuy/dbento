@@ -22,6 +22,7 @@ fn fields(e: &ExecuteError) -> (String, Option<String>, Option<String>, Option<u
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
         | ExecuteError::StoppedAtDrainCap

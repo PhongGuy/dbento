@@ -78,23 +78,33 @@ fn rows_affected_reads_the_reply() {
     assert_eq!(rows_affected(&doc! { "n": 4.0, "ok": 1 }), 4);
 }
 
+fn code_of(e: &ExecuteError) -> &str {
+    let ExecuteError::Database { code, .. } = e else {
+        panic!("{e:?}");
+    };
+    code
+}
+
+/// `e` opens with `start`, says that the count may be off, asks for a check and is marked.
+fn assert_partly_written(e: &ExecuteError, start: &str) {
+    let text = e.to_string();
+    assert!(text.starts_with(start), "{text}");
+    assert!(
+        text.contains("which may be inexact; check the data before running it again"),
+        "{text}"
+    );
+    assert!(e.write_unconfirmed(), "{e:?}");
+}
+
 #[test]
 fn a_write_error_in_an_ok_reply_is_a_failure() {
     assert!(reply_failure(&doc! { "n": 1, "ok": 1 }).is_none());
     let dup =
         doc! { "n": 1, "ok": 1, "writeErrors": [{ "index": 1, "code": 11000, "errmsg": "dup" }] };
     match reply_failure(&dup) {
-        Some(ExecuteError::Database {
-            code,
-            message,
-            detail,
-            ..
-        }) => {
-            assert_eq!((code.as_str(), message.as_str()), ("11000", "dup"));
-            assert_eq!(
-                detail.as_deref(),
-                Some("the server reported 1 document written, which may be inexact")
-            );
+        Some(e) => {
+            assert_eq!(code_of(&e), "11000");
+            assert_partly_written(&e, "dup; the server reported 1 document written");
         }
         other => panic!("{other:?}"),
     }
@@ -113,20 +123,19 @@ fn a_write_concern_timeout_keeps_what_was_written() {
     let concern = doc! { "code": 50, "codeName": "MaxTimeMSExpired", "errmsg": "late" };
     let lagging = doc! { "n": 2, "ok": 1, "writeConcernError": concern.clone() };
     match reply_failure(&lagging) {
-        Some(ExecuteError::Database { code, detail, .. }) => {
-            assert_eq!(code, "MaxTimeMSExpired");
-            assert_eq!(
-                detail.as_deref(),
-                Some("the server reported 2 documents written, which may be inexact")
-            );
+        Some(e) => {
+            assert_eq!(code_of(&e), "MaxTimeMSExpired");
+            assert_partly_written(&e, "late; the server reported 2 documents written");
         }
         other => panic!("{other:?}"),
     }
     match reply_failure(&doc! { "ok": 1, "writeConcernError": concern }) {
-        Some(ExecuteError::Database { detail, .. }) => {
-            assert_eq!(
-                detail.as_deref(),
-                Some("the write may have landed, but the server did not confirm its write concern")
+        Some(e) => {
+            assert!(e.write_unconfirmed(), "{e:?}");
+            assert!(
+                e.to_string()
+                    .starts_with("late; the server did not confirm the write"),
+                "{e}"
             );
         }
         other => panic!("{other:?}"),
@@ -138,12 +147,9 @@ fn a_timed_out_write_error_is_a_timeout_only_with_nothing_written() {
     let entry = doc! { "code": 50, "errmsg": "late" };
     let some = doc! { "n": 1, "ok": 1, "writeErrors": [entry.clone()] };
     match reply_failure(&some) {
-        Some(ExecuteError::Database { code, detail, .. }) => {
-            assert_eq!(code, "50");
-            assert_eq!(
-                detail.as_deref(),
-                Some("the server reported 1 document written, which may be inexact")
-            );
+        Some(e) => {
+            assert_eq!(code_of(&e), "50");
+            assert_partly_written(&e, "late; the server reported 1 document written");
         }
         other => panic!("{other:?}"),
     }
@@ -156,19 +162,19 @@ fn a_timed_out_write_error_is_a_timeout_only_with_nothing_written() {
 fn the_count_in_a_failure_is_the_one_a_success_reports() {
     let update = doc! { "n": 3, "nModified": 2, "ok": 1, "writeErrors": [{ "code": 11000, "errmsg": "dup" }] };
     match reply_failure(&update) {
-        Some(ExecuteError::Database { detail, .. }) => assert_eq!(
-            detail.as_deref(),
-            Some("the server reported 2 documents written, which may be inexact")
-        ),
+        Some(e) => assert_partly_written(&e, "dup; the server reported 2 documents written"),
         other => panic!("{other:?}"),
     }
 }
 
 #[test]
-fn a_failure_with_nothing_written_has_no_detail() {
+fn a_failure_with_nothing_written_is_told_as_it_is() {
     let first = doc! { "n": 0, "ok": 1, "writeErrors": [{ "code": 11000, "errmsg": "dup" }] };
     match reply_failure(&first) {
-        Some(ExecuteError::Database { detail, .. }) => assert_eq!(detail, None),
+        Some(e) => {
+            assert!(!e.write_unconfirmed(), "{e:?}");
+            assert_eq!(e.to_string(), "dup (11000)");
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -180,15 +186,36 @@ fn a_failed_update_many_may_have_changed_documents_whatever_it_reports() {
         "n": 0, "nModified": 0, "ok": 1,
         "writeErrors": [{ "index": 0, "code": 11000, "errmsg": "dup" }],
     };
-    let detail = |src: &str| match write_failure(&op(src), &reply) {
-        Some(ExecuteError::Database { detail, .. }) => detail,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(
-        detail("db.t.updateMany({}, {$set: {a: 1}})").as_deref(),
-        Some("the update may have changed some documents before it failed")
+    let failure = |src: &str| write_failure(&op(src), &reply).unwrap();
+    let many = failure("db.t.updateMany({}, {$set: {a: 1}})");
+    assert!(many.write_unconfirmed(), "{many:?}");
+    let text = many.to_string();
+    assert!(
+        text.starts_with("dup; the update may or may not have changed"),
+        "{text}"
     );
-    assert_eq!(detail("db.t.updateOne({}, {$set: {a: 1}})"), None);
+    let one = failure("db.t.updateOne({}, {$set: {a: 1}})");
+    assert!(!one.write_unconfirmed(), "{one:?}");
+}
+
+// The server parses the update before it reads a document; a validator or a unique index speaks
+// only once documents are being changed.
+#[test]
+fn an_update_many_refused_by_the_parser_leaves_no_doubt() {
+    let many = op("db.t.updateMany({}, {$foo: 1})");
+    let failure = |code: i32| {
+        let reply = doc! {
+            "n": 0, "nModified": 0, "ok": 1,
+            "writeErrors": [{ "index": 0, "code": code, "errmsg": "no" }],
+        };
+        write_failure(&many, &reply).unwrap()
+    };
+    let refused = failure(9);
+    assert!(!refused.write_unconfirmed(), "{refused:?}");
+    assert_eq!(refused.to_string(), "no (9)");
+    for code in [121, 11000] {
+        assert!(failure(code).write_unconfirmed(), "{code}");
+    }
 }
 
 #[test]
@@ -198,10 +225,10 @@ fn a_failed_update_many_keeps_a_count_and_a_timeout() {
         "n": 2, "nModified": 2, "ok": 1, "writeErrors": [{ "code": 11000, "errmsg": "dup" }],
     };
     match write_failure(&many, &counted) {
-        Some(ExecuteError::Database { detail, .. }) => assert_eq!(
-            detail.as_deref(),
-            Some("the server reported 2 documents written, which may be inexact")
-        ),
+        Some(e) => {
+            assert_partly_written(&e, "dup; the server reported 2 documents written");
+            assert!(!e.to_string().contains("may or may not"), "{e}");
+        }
         other => panic!("{other:?}"),
     }
     let late = doc! { "ok": 1, "writeErrors": [{ "code": 50, "errmsg": "late" }] };
@@ -270,6 +297,7 @@ fn an_unauthorized_write_in_a_read_only_session_is_a_violation() {
             | ExecuteError::Timeout
             | ExecuteError::Cancelled
             | ExecuteError::Unsupported { .. }
+            | ExecuteError::Unreadable { .. }
             | ExecuteError::UnboundParameters { .. }
             | ExecuteError::TransactionControl { .. }
             | ExecuteError::SessionClosed
@@ -298,6 +326,7 @@ fn an_unauthorized_read_or_a_session_that_may_write_stays_a_database_error() {
             | ExecuteError::Cancelled
             | ExecuteError::ReadOnlyViolation { .. }
             | ExecuteError::Unsupported { .. }
+            | ExecuteError::Unreadable { .. }
             | ExecuteError::UnboundParameters { .. }
             | ExecuteError::TransactionControl { .. }
             | ExecuteError::SessionClosed
@@ -320,6 +349,7 @@ fn a_reply_with_no_code_name_uses_the_number() {
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
@@ -337,15 +367,23 @@ fn a_reply_with_no_code_name_uses_the_number() {
 fn an_unreadable_reply_may_follow_a_write_but_not_a_read() {
     let unreadable =
         || -> mongodb::error::Error { ErrorKind::from(doc! {}.get_str("a").unwrap_err()).into() };
-    let detail = |writes| match command_error(unreadable(), writes, false) {
-        ExecuteError::Database { code, detail, .. } => {
+    let unsure = |writes| match command_error(unreadable(), writes, false) {
+        ExecuteError::Database {
+            code,
+            message,
+            unconfirmed,
+            ..
+        } => {
             assert_eq!(code, "driver");
-            detail
+            let says = message.contains("may or may not have been saved");
+            assert_eq!(says, unconfirmed, "{message}");
+            says
         }
         other @ (ExecuteError::Timeout
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
@@ -357,10 +395,8 @@ fn an_unreadable_reply_may_follow_a_write_but_not_a_read() {
         | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
     };
-    let landed = Some("the write may have landed, but its reply could not be read".to_owned());
-    assert_eq!(detail(Writes::Yes), landed);
-    assert_eq!(detail(Writes::Unknown), landed);
-    assert_eq!(detail(Writes::No), None);
+    assert!(unsure(Writes::Yes) && unsure(Writes::Unknown));
+    assert!(!unsure(Writes::No));
 }
 
 #[test]
@@ -372,6 +408,7 @@ fn any_other_driver_failure_names_the_driver() {
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed

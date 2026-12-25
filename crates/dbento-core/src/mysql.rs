@@ -32,7 +32,7 @@ use crate::Secret;
 use crate::ca::CaPem;
 use crate::classify::{
     mysql_changes_settings, mysql_classification, mysql_counts_rows, mysql_sets_next_transaction,
-    mysql_table_locks,
+    mysql_table_locks, mysql_wraps_more_than_a_read,
 };
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
@@ -1411,6 +1411,15 @@ impl Driver for MysqlDriver {
         limits: Limits,
     ) -> Result<(Vec<ColumnInfo>, MysqlStream), ExecuteError> {
         let sql = script.current.take().ok_or(ExecuteError::SessionClosed)?;
+        // Refused here and not at prepare, so a caller that only wants the class still gets it.
+        // Nothing is armed, owed or sent yet, so the session stays as it was.
+        if script.read_only && mysql_wraps_more_than_a_read(&sql) {
+            return Err(ExecuteError::ReadOnlyViolation {
+                message: "a read-only session runs SET STATEMENT only around a statement that \
+                          only reads, with no backslash or versioned comment in the text"
+                    .to_owned(),
+            });
+        }
         let cancel = Arc::clone(&script.cancel);
         let Some(g) = cancel.begin().await else {
             return Err(ExecuteError::Cancelled);
@@ -1905,7 +1914,7 @@ impl MysqlStream {
 
     /// Appends `row` to `builder`; returns a batch that `push_typed_row` closed. A cell is bytes
     /// when its column is binary or it is not UTF-8, else text; a cell that is not `Value::NULL`
-    /// or `Value::Bytes` is `ExecuteError::Unsupported`, never NULL.
+    /// or `Value::Bytes` is `ExecuteError::Unreadable`, never NULL.
     fn push(&mut self, row: &Row) -> Result<Option<ResultBatch>, ExecuteError> {
         let mut cells = Vec::with_capacity(self.columns.len());
         for i in 0..row.len() {
@@ -1918,12 +1927,11 @@ impl MysqlStream {
                     Err(_) => CellRef::Bytes(b),
                 },
                 _ => {
-                    return Err(ExecuteError::Unsupported {
-                        reason: format!(
-                            "column {} arrived in a form the text protocol never sends",
-                            i + 1
-                        ),
-                    });
+                    let reason = format!(
+                        "column {} arrived in a form the text protocol never sends",
+                        i + 1
+                    );
+                    return Err(ExecuteError::unreadable(reason, false));
                 }
             });
         }
@@ -2971,6 +2979,7 @@ fn execute_error(e: &mysql_async::Error, stop: Option<Stop>) -> ExecuteError {
             detail: None,
             hint: None,
             position: None,
+            unconfirmed: false,
         },
         mysql_async::Error::Driver(_)
         | mysql_async::Error::Io(_)

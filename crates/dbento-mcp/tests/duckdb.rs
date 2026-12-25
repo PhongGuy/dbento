@@ -4,7 +4,7 @@
 use crate::common::TestServer;
 use std::time::Duration;
 
-use dbento_core::{Decision, Unguarded, Writes};
+use dbento_core::{Decision, GrantState, HistoryOutcome, Unguarded, Writes};
 use serde_json::{Value, json};
 
 const DUCK_TOML: &str =
@@ -247,4 +247,38 @@ async fn execute_still_tells_control_and_reads_from_writes() {
         assert!(server.approvals().pending().is_empty());
     })
     .await;
+}
+
+/// DuckDB applies the write and then the value it returns cannot be shown, so the call fails
+/// though the row is saved, and no record may say otherwise.
+#[tokio::test]
+async fn an_applied_write_that_returns_an_unreadable_value_is_recorded_as_run() {
+    let server = duck_server("CREATE TABLE t(a INTEGER)").await;
+    let sql = "INSERT INTO t VALUES (1) RETURNING TIMETZ '12:00:00+02'";
+    let id = server.decided("duck", sql, Decision::Approve).await;
+    let e = server.err("execute", q(sql)).await;
+    let out = server.ok("query", q("SELECT a FROM t")).await;
+    assert_eq!(out["rows"], json!([["1"]]), "the row is saved: {e}");
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Ran, "{e}");
+    assert_eq!(e["code"], "unreadable", "{e}");
+    let answer = e["message"].as_str().unwrap();
+    assert!(answer.contains("changes were applied"), "{answer}");
+    assert!(!answer.contains("may or may not"), "{answer}");
+    let HistoryOutcome::Failed { message } = server.recorded(sql).await else {
+        panic!("recorded as a success");
+    };
+    assert!(message.contains("changes were applied"), "{message}");
+}
+
+/// A VARIANT is refused before the insert runs, so this failure is a plain one.
+#[tokio::test]
+async fn a_write_refused_for_a_variant_before_it_runs_is_recorded_as_failed() {
+    let server = duck_server("CREATE TABLE t(a INTEGER)").await;
+    let sql = "INSERT INTO t VALUES (1) RETURNING 1::VARIANT";
+    let id = server.decided("duck", sql, Decision::Approve).await;
+    let e = server.err("execute", q(sql)).await;
+    assert_eq!(e["code"], "unsupported", "{e}");
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Failed);
+    let out = server.ok("query", q("SELECT a FROM t")).await;
+    assert_eq!(out["rows"], json!([]), "nothing is saved: {e}");
 }

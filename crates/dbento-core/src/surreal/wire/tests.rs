@@ -113,6 +113,7 @@ fn an_iam_refusal_is_a_violation_only_in_a_read_only_session() {
         | ExecuteError::Timeout
         | ExecuteError::Cancelled
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
@@ -166,6 +167,7 @@ fn the_error_table_maps_each_wire_error() {
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
@@ -180,7 +182,7 @@ fn the_error_table_maps_each_wire_error() {
 }
 
 #[test]
-fn an_encode_failure_says_to_cast_and_that_the_statement_may_have_run() {
+fn an_encode_failure_says_to_cast() {
     let e = wire(-32700, "Validation", &["Parse"], "Parse error");
     match statement_error(&e, QUIET) {
         ExecuteError::Database {
@@ -190,13 +192,14 @@ fn an_encode_failure_says_to_cast_and_that_the_statement_may_have_run() {
             ..
         } => {
             assert_eq!(code, "-32700");
-            assert!(message.contains("may have run"), "{message}");
+            assert!(message.contains("no CBOR form"), "{message}");
             assert!(hint.unwrap().contains("<string>"));
         }
         other @ (ExecuteError::Timeout
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
@@ -237,6 +240,7 @@ fn a_call_level_error_carries_its_position_and_others_none() {
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed

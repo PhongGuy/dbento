@@ -39,9 +39,16 @@ pub(crate) fn render(headers: &[&str], rows: &[Vec<String>]) -> String {
     lines.join("\n")
 }
 
-/// The stderr line for a failed statement; `index` counts from 0, the message from 1.
-pub(crate) fn error_note(index: usize, error: &ExecuteError, engine: Engine) -> String {
+/// The stderr line for a failed statement; `index` counts from 0, the message from 1. `unsure` is
+/// the error's text when it leaves the statement's write in doubt.
+pub(crate) fn error_note(
+    index: usize,
+    error: &ExecuteError,
+    unsure: Option<&str>,
+    engine: Engine,
+) -> String {
     let (code, message) = error_code(error, engine);
+    let message = unsure.unwrap_or(&message);
     match error_sqlstate(error) {
         Some(s) => format!(
             "error: statement {}: {message} ({code}, SQLSTATE {s})",
@@ -197,11 +204,16 @@ impl<W: Write, E: Write> Sink for TableSink<W, E> {
         index: usize,
         _sql: Option<&str>,
         error: &ExecuteError,
+        unsure: Option<&str>,
         _elapsed: Duration,
     ) -> io::Result<()> {
         // Rows that arrived before the failure are still worth showing.
         self.flush_table()?;
-        writeln!(self.err, "{}", error_note(index, error, self.engine))
+        writeln!(
+            self.err,
+            "{}",
+            error_note(index, error, unsure, self.engine)
+        )
     }
 
     fn refused(&mut self, index: usize, _sql: &str, refusal: &Refusal) -> io::Result<()> {
@@ -209,7 +221,7 @@ impl<W: Write, E: Write> Sink for TableSink<W, E> {
     }
 
     /// A closing failure is already on stderr, where these formats report every error.
-    fn end(&mut self, _closing: Option<&ExecuteError>) -> io::Result<()> {
+    fn end(&mut self, _closing: Option<&ExecuteError>, _unsure: Option<&str>) -> io::Result<()> {
         self.out.flush()
     }
 }
@@ -250,22 +262,31 @@ mod tests {
     #[test]
     fn a_failed_statement_note_is_worded_for_the_engine() {
         assert_eq!(
-            error_note(0, &ExecuteError::StoppedAtDrainCap, Engine::Mysql),
+            error_note(0, &ExecuteError::StoppedAtDrainCap, None, Engine::Mysql),
             "error: statement 1: the statement was still running when the row limit was hit, \
              so it was stopped; a transactional write was rolled back, but a non-transactional \
              one may have kept part of its changes; use --read-only for plain reads \
              (session_closed)"
         );
         assert_eq!(
-            error_note(2, &ExecuteError::Timeout, Engine::Sqlite),
+            error_note(2, &ExecuteError::Timeout, None, Engine::Sqlite),
             "error: statement 3: the statement timed out (timeout)"
+        );
+        assert_eq!(
+            error_note(
+                0,
+                &ExecuteError::Timeout,
+                Some("timed out, in doubt"),
+                Engine::Redis
+            ),
+            "error: statement 1: timed out, in doubt (timeout)"
         );
     }
 
     #[test]
     fn an_unconfirmed_write_note_says_to_check_before_running_it_again() {
         assert_eq!(
-            error_note(0, &ExecuteError::WriteUnconfirmed, Engine::Postgres),
+            error_note(0, &ExecuteError::WriteUnconfirmed, None, Engine::Postgres),
             "error: statement 1: the connection closed before the database confirmed the last \
              write, so it may or may not have been saved; check the data before running it again \
              (session_closed)"
@@ -278,7 +299,7 @@ mod tests {
                        been saved; check the data before running it again";
         let note = |open| {
             let e = ExecuteError::answer_lost("broken pipe", open);
-            error_note(0, &e, Engine::Redis)
+            error_note(0, &e, None, Engine::Redis)
         };
         assert_eq!(
             note(false),
@@ -298,6 +319,7 @@ mod tests {
             error_note(
                 0,
                 &ExecuteError::database("42P01", "relation \"x\" does not exist"),
+                None,
                 Engine::Postgres
             ),
             "error: statement 1: relation \"x\" does not exist (42P01)"

@@ -243,42 +243,29 @@ fn ended(
     answered: Option<Result<Outcome, ToolError>>,
     closed: Result<(), ExecuteError>,
 ) -> Ended {
-    let on = |e: &ExecuteError| ToolError::from_execute_on(e, engine);
-    // Only a stop the work itself reported can mean that nothing was saved.
-    let mut nothing_saved = false;
+    let on = |e: &ExecuteError| ToolError::from_write(e, engine, sql);
     let ran = match (answered, closed) {
         (Some(Ok(o)), Ok(())) => Ok(o),
         // A write's failed commit can surface only as close drains it, and then the call failed.
         (Some(Ok(_)) | None, Err(e)) => Err(on(&e)),
         (None, Ok(())) => Err(on(&ExecuteError::WriteUnconfirmed)),
-        (Some(Err(stop)), closed) if stop.code() == "cancelled" => {
-            // Close knows better when it saw the write fail or cannot tell what became of it.
-            let better = closed
-                .err()
-                .filter(|e| e.write_unconfirmed() || on(e).run_class() == Some(RunClass::Failed));
-            Err(match better {
-                Some(e) if stop.run_class() != Some(RunClass::NotSent) => on(&e),
-                _ => {
-                    nothing_saved = stop.run_class() == Some(RunClass::NotSent)
-                        || ExecuteError::cancelled_write(engine, sql).is_none();
-                    stop
-                }
-            })
-        }
-        (Some(Err(e)), _) => Err(e),
+        (Some(Err(run)), Ok(())) => Err(run),
+        (Some(Err(run)), Err(e)) => Err(joined(run, on(&e), e.write_unconfirmed())),
     };
+    let ran = ran.map_err(ToolError::telling_doubt);
     let history = match &ran {
-        Err(e) if e.code() == "cancelled" && !nothing_saved => HistoryOutcome::Failed {
-            message: ExecuteError::cancelled_write(engine, sql)
-                .unwrap_or_else(|| e.message().to_owned()),
+        // A stop that may have saved the write is no plain cancel.
+        Err(e) if e.tells_doubt() => HistoryOutcome::Failed {
+            message: e.message().to_owned(),
         },
-        ran => history_outcome(ran.as_ref()),
+        _ => history_outcome(ran.as_ref()),
     };
     let recorded = match &ran {
         Ok(_) => Some(RunOutcome::Ran),
         Err(e) => e.run_class().map(|class| match class {
             RunClass::Failed => RunOutcome::Failed,
             RunClass::NotSent => RunOutcome::NotRun,
+            RunClass::Ran => RunOutcome::Ran,
         }),
     };
     Ended {
@@ -286,6 +273,23 @@ fn ended(
         history,
         recorded,
     }
+}
+
+/// The one answer for a run that failed and a close that failed after it. Close knows better when
+/// it cannot tell what became of the write (`unconfirmed`), or saw a write fail that the run only
+/// stopped or left unproven; the run's own message then follows, unless it was a stop or told a
+/// doubt that close settled.
+fn joined(run: ToolError, closed: ToolError, unconfirmed: bool) -> ToolError {
+    let failed = closed.run_class() == Some(RunClass::Failed);
+    let better = (unconfirmed && !run.tells_doubt())
+        || (failed && (run.stopped() || run.run_class().is_none()));
+    if run.run_class() == Some(RunClass::NotSent) || !better {
+        return run;
+    }
+    if run.stopped() || run.tells_doubt() {
+        return closed;
+    }
+    closed.with_note(&format!("; {}", run.message()))
 }
 
 /// Runs the approved statement in a read-write session, records how the run ended on the
@@ -355,24 +359,27 @@ pub(crate) async fn run_granted(
         .with_source(HistorySource::Mcp);
         record(path, entry).await;
     }
-    let ran = ran.map_err(|e| {
-        e.with_note(&spent_note(&id, recorded.is_some()))
-            .with_request_id(&id)
-    })?;
+    let ran = ran.map_err(|e| spent(e, &id, recorded))?;
     Ok(ExecuteResult {
         rows_affected: ran.rows_affected,
         duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     })
 }
 
-/// What a failed granted run adds to its answer: the grant is spent either way, and an
-/// unknown outcome also asks the AI to check what landed before retrying.
-fn spent_note(id: &str, known: bool) -> String {
+/// The answer of a failed run that used up request `id`, whose outcome was `recorded` if known.
+fn spent(e: ToolError, id: &str, recorded: Option<RunOutcome>) -> ToolError {
+    let warn = recorded.is_none() && !e.tells_doubt();
+    e.with_note(&spent_note(id, warn)).with_request_id(id)
+}
+
+/// What a failed granted run adds to its answer: the grant is spent either way, and `warn` asks
+/// the AI to check what landed, for an unknown outcome whose error does not say so itself.
+fn spent_note(id: &str, warn: bool) -> String {
     let spent = format!("; approval request {id} is spent");
-    if known {
-        spent
-    } else {
+    if warn {
         format!("{spent}; the write may or may not have committed, so check before retrying")
+    } else {
+        spent
     }
 }
 
@@ -402,7 +409,7 @@ async fn run_once(
     cancelled: impl Fn() -> bool,
 ) -> Result<Outcome, ToolError> {
     let engine = session.engine();
-    let failed = |e: ExecuteError| ToolError::from_execute_on(&e, engine);
+    let failed = |e: ExecuteError| ToolError::from_write(&e, engine, sql);
     let mut script = session.script(sql);
     let pending = match script.next().await {
         None => return Err(one_statement("execute")),
@@ -503,14 +510,11 @@ mod tests {
         Failed(&'static str, bool),
     }
 
+    const INSERT: &str = "INSERT INTO t VALUES (1)";
+
     fn check(case: Case) {
         let name = format!("{} on {:?}", case.name, case.engine);
-        let end = ended(
-            case.engine,
-            "INSERT INTO t VALUES (1)",
-            case.answered,
-            case.closed,
-        );
+        let end = ended(case.engine, INSERT, case.answered, case.closed);
         let code = end.ran.as_ref().map_or_else(ToolError::code, |_| "ok");
         assert_eq!(code, case.code, "{name}");
         assert_eq!(end.recorded, case.recorded, "{name}");
@@ -558,7 +562,7 @@ mod tests {
                 history,
                 recorded,
             };
-            let on = |e: &ExecuteError| ToolError::from_execute_on(e, engine);
+            let on = |e: &ExecuteError| ToolError::from_write(e, engine, INSERT);
             check(case(
                 "not sent",
                 Err(ToolError::not_sent()),
@@ -604,8 +608,8 @@ mod tests {
                 Err(on(&ExecuteError::Timeout)),
                 Ok(()),
                 "timeout",
-                History::Failed("timed out", false),
-                None,
+                History::Failed("timed out", engine == Engine::Mysql),
+                refused,
             ));
         }
     }
@@ -625,7 +629,7 @@ mod tests {
             (Engine::S3, false),
             (Engine::Libsql, false),
         ] {
-            let stopped = || ToolError::from_execute_on(&ExecuteError::Cancelled, engine);
+            let stopped = || ToolError::from_write(&ExecuteError::Cancelled, engine, INSERT);
             // A close that adds nothing about the write leaves the stop's own words.
             for closed in [Ok(()), Err(ExecuteError::SessionClosed)] {
                 check(Case {
@@ -639,10 +643,12 @@ mod tests {
                     } else if engine == Engine::Libsql {
                         // Its own text already says the write may stand.
                         History::Failed("may already have finished", false)
+                    } else if engine == Engine::Mssql {
+                        History::Failed("may have kept what they wrote", false)
                     } else {
                         History::Failed("cancelled", true)
                     },
-                    recorded: None,
+                    recorded: sure.then_some(RunOutcome::Failed),
                 });
             }
             check(Case {
@@ -660,7 +666,7 @@ mod tests {
     #[test]
     fn a_stopped_call_may_have_kept_what_its_procedure_committed() {
         let engine = Engine::Postgres;
-        let stopped = || ToolError::from_execute_on(&ExecuteError::Cancelled, engine);
+        let stopped = || ToolError::from_write(&ExecuteError::Cancelled, engine, "CALL p()");
         for (answered, closed) in [
             (Some(Err(stopped())), Ok(())),
             (None, Err(ExecuteError::Cancelled)),
@@ -687,7 +693,7 @@ mod tests {
         for (open, code) in [(false, "session_closed"), (true, "database")] {
             let lost = || ExecuteError::answer_lost("broken pipe", open);
             for engine in [Engine::Redis, Engine::Surrealdb, Engine::Dynamodb] {
-                let on = |e: &ExecuteError| ToolError::from_execute_on(e, engine);
+                let on = |e: &ExecuteError| ToolError::from_write(e, engine, INSERT);
                 for (name, answered, closed) in [
                     ("lost", Some(Err(on(&lost()))), Ok(())),
                     ("no answer, lost at close", None, Err(lost())),
@@ -697,7 +703,7 @@ mod tests {
                         Err(lost()),
                     ),
                 ] {
-                    let end = ended(engine, "INSERT INTO t VALUES (1)", answered, closed);
+                    let end = ended(engine, INSERT, answered, closed);
                     let Err(e) = &end.ran else {
                         panic!("{name}: reads as a success");
                     };
@@ -714,14 +720,105 @@ mod tests {
         }
     }
 
+    /// What the client reads of a granted run that failed.
+    fn answer(
+        engine: Engine,
+        sql: &str,
+        run: Option<&ExecuteError>,
+        closed: Option<ExecuteError>,
+    ) -> (String, Option<RunOutcome>) {
+        let run = run.map(|e| Err(ToolError::from_write(e, engine, sql)));
+        let end = ended(engine, sql, run, closed.map_or(Ok(()), Err));
+        let e = spent(end.ran.unwrap_err(), "abc", end.recorded);
+        (e.message().to_owned(), end.recorded)
+    }
+
+    #[test]
+    fn an_answer_of_unknown_outcome_asks_for_a_check_exactly_once() {
+        let unconfirmed: [fn() -> ExecuteError; 3] = [
+            || ExecuteError::WriteUnconfirmed,
+            || ExecuteError::answer_lost("broken pipe", false),
+            || ExecuteError::answer_lost("broken pipe", true),
+        ];
+        for engine in [
+            Engine::Postgres,
+            Engine::Sqlite,
+            Engine::Duckdb,
+            Engine::Mysql,
+            Engine::Mssql,
+            Engine::Mongodb,
+            Engine::Surrealdb,
+            Engine::Redis,
+            Engine::Dynamodb,
+            Engine::S3,
+            Engine::Libsql,
+        ] {
+            let once = |name: &str, run: Option<&ExecuteError>, closed| {
+                let (text, recorded) = answer(engine, INSERT, run, closed);
+                assert!(text.contains("request abc is spent"), "{text}");
+                let known = usize::from(recorded.is_none());
+                let checks =
+                    text.matches("check the data").count() + text.matches("check before").count();
+                assert_eq!(checks, known, "{engine:?} {name}: {text}");
+                let doubts = text.matches("may or may not").count();
+                assert!(doubts <= known, "{engine:?} {name}: {text}");
+            };
+            for lost in unconfirmed {
+                once("lost", Some(&lost()), None);
+                once("no answer", None, Some(lost()));
+                for run in [
+                    ExecuteError::Cancelled,
+                    ExecuteError::Timeout,
+                    ExecuteError::unreadable("not UTF-8", false),
+                    ExecuteError::unreadable("not UTF-8", true),
+                    ExecuteError::database("1", "refused"),
+                    lost(),
+                ] {
+                    once("lost at close", Some(&run), Some(lost()));
+                }
+                once("lost, then refused", Some(&lost()), Some(duplicate()));
+            }
+            once("no answer and a quiet close", None, None);
+            for run in [
+                ExecuteError::Cancelled,
+                ExecuteError::Timeout,
+                ExecuteError::StoppedAtDrainCap,
+                ExecuteError::unreadable("not UTF-8", false),
+                ExecuteError::unreadable("not UTF-8", true),
+                ExecuteError::database("1", "refused"),
+                ExecuteError::SessionClosed,
+            ] {
+                once("failed", Some(&run), None);
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_after_a_statement_may_have_committed_proves_no_failure() {
+        let raised = || ExecuteError::database("P0001", "stopped half way");
+        for (sql, unsure) in [("CALL p()", true), (INSERT, false), ("GRANT a TO b", false)] {
+            for (run, closed) in [(Some(raised()), None), (None, Some(raised()))] {
+                let (text, recorded) = answer(Engine::Postgres, sql, run.as_ref(), closed);
+                assert!(text.starts_with("stopped half way; "), "{text}");
+                assert_eq!(
+                    text.matches("may or may not").count(),
+                    usize::from(unsure),
+                    "{text}"
+                );
+                assert_eq!(recorded, (!unsure).then_some(RunOutcome::Failed), "{sql}");
+            }
+        }
+    }
+
     #[test]
     fn a_definite_failure_at_close_beats_the_stop() {
         check(Case {
             name: "stopped, and close was refused",
             engine: Engine::Postgres,
-            answered: Some(Err(ToolError::from_execute_on(
+            answered: Some(Err(ToolError::from_write(
                 &ExecuteError::Cancelled,
                 Engine::Postgres,
+                INSERT,
             ))),
             closed: Err(duplicate()),
             code: "database",
@@ -760,12 +857,68 @@ mod tests {
                 History::Failed("duplicate key", false),
                 (engine == Engine::Postgres).then_some(RunOutcome::Failed),
             ));
+            // The database's own word that it stopped the write, wherever it was heard.
+            let (history, recorded) = match engine {
+                Engine::Postgres => (History::Cancelled, Some(RunOutcome::Failed)),
+                _ => (History::Failed("cancelled", true), None),
+            };
             check(case(
                 Err(ExecuteError::Cancelled),
                 "cancelled",
-                History::Failed("cancelled", engine == Engine::Mysql),
-                None,
+                history,
+                recorded,
             ));
+        }
+    }
+
+    #[test]
+    fn an_unreadable_value_leaves_the_write_unknown_unless_the_engine_or_close_proves_it() {
+        const UNREAD: &str = "cannot read the result: not UTF-8";
+        let run = |applied, closed| {
+            let engine = Engine::Postgres;
+            let e = ExecuteError::unreadable("not UTF-8", applied);
+            let answered = Some(Err(ToolError::from_write(&e, engine, INSERT)));
+            let end = ended(engine, INSERT, answered, closed);
+            let HistoryOutcome::Failed { message } = end.history else {
+                panic!("{:?}", end.history);
+            };
+            let e = end.ran.unwrap_err();
+            assert!(e.message().contains(UNREAD), "{}", e.message());
+            assert!(message.contains(UNREAD), "{message}");
+            assert!(message.matches("may or may not").count() < 2, "{message}");
+            let unsure = message.contains("may or may not");
+            (e.code().to_owned(), unsure, end.recorded)
+        };
+        let unread = |unsure, recorded| ("unreadable".to_owned(), unsure, recorded);
+        let lost = || Err(ExecuteError::WriteUnconfirmed);
+        let unknown = ("session_closed".to_owned(), true, None);
+        assert_eq!(run(false, Ok(())), unread(true, None));
+        assert_eq!(run(false, lost()), unknown);
+        assert_eq!(
+            run(false, Err(duplicate())),
+            ("database".to_owned(), false, Some(RunOutcome::Failed))
+        );
+        let ran = unread(false, Some(RunOutcome::Ran));
+        assert_eq!(run(true, Ok(())), ran);
+        assert_eq!(run(true, lost()), unknown);
+        assert_eq!(run(true, Err(duplicate())), ran);
+    }
+
+    #[test]
+    fn a_refusal_before_the_statement_is_sent_is_a_failure() {
+        for engine in [Engine::Duckdb, Engine::Mysql] {
+            let e = ExecuteError::Unsupported {
+                reason: "several statements".to_owned(),
+            };
+            check(Case {
+                name: "refused",
+                engine,
+                answered: Some(Err(ToolError::from_write(&e, engine, INSERT))),
+                closed: Ok(()),
+                code: "unsupported",
+                history: History::Failed("several statements", false),
+                recorded: Some(RunOutcome::Failed),
+            });
         }
     }
 
@@ -814,8 +967,8 @@ mod tests {
 
     #[test]
     fn every_failed_granted_run_says_the_approval_is_spent() {
-        assert_eq!(spent_note("abc", true), "; approval request abc is spent");
-        let unknown = spent_note("abc", false);
+        assert_eq!(spent_note("abc", false), "; approval request abc is spent");
+        let unknown = spent_note("abc", true);
         assert!(
             unknown.starts_with("; approval request abc is spent; "),
             "{unknown}"
