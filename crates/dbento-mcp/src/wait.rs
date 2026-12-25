@@ -1,22 +1,20 @@
 //! The wait between filing an approval request and the user's answer in the app. The call
 //! only peeks, claims and withdraws, so a request is only ever decided in the app.
 
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::{
-    ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, Engine, GrantState,
-    RunTicket, Verdict, WaitGuard, Withdraw,
+    ApprovalError, ApprovalStore, Engine, Fate, GrantState, Verdict, WaitGuard, Withdraw,
 };
 use rmcp::RoleServer;
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use rmcp::service::RequestContext;
 
+use crate::claim::{Asked, Claimed, claim_now, recheck, store_failed, with_store};
 use crate::error::ToolError;
-use crate::execute::{
-    ExecuteArgs, ExecuteResult, Grant, check_token, connection_changed, denied,
-    read_only_connection, run_granted, unavailable,
-};
+use crate::execute::{ExecuteArgs, ExecuteResult, Grant, check_token, denied, run_granted};
 use crate::server::{DbentoServer, Found};
 use crate::session::first_cancel;
 
@@ -41,14 +39,16 @@ enum Peeked {
     Nothing,
 }
 
-/// What the claim hop found, checked right before it would claim.
-enum Taken {
-    Late,
-    Cancelled,
-    Claimed(Claim, Option<String>, Option<RunTicket>),
+/// One waiting call.
+struct Call<'a> {
+    server: &'a DbentoServer,
+    args: &'a ExecuteArgs,
+    context: &'a RequestContext<RoleServer>,
+    dir: &'a Path,
+    asked: &'a Asked,
 }
 
-/// Files `request` as waited on and waits up to the server's approval wait for the user's
+/// Files `asked` as waited on and waits up to the server's approval wait for the user's
 /// answer: a grant runs the call once, a denial answers `denied`, and anything else closes
 /// the request and answers `no_response`, or `cancelled` when the client gave up.
 pub(crate) async fn wait_for_answer(
@@ -56,27 +56,32 @@ pub(crate) async fn wait_for_answer(
     args: &ExecuteArgs,
     context: &RequestContext<RoleServer>,
     dir: PathBuf,
-    request: ApprovalRequest,
+    asked: Asked,
     arrival: Instant,
     arrival_wall: SystemTime,
 ) -> Result<ExecuteResult, ToolError> {
     let (wait, poll) = (server.approval_wait(), server.approval_poll());
     let deadline = arrival + wait;
-    let id = request.id().to_owned();
+    let id = asked.request.id().to_owned();
+    let call = Call {
+        server,
+        args,
+        context,
+        dir: &dir,
+        asked: &asked,
+    };
     // The marker goes down before the filing, so the app never sees a flagged request
     // without its waiter.
-    let (marked, until, flagged) = (id.clone(), arrival_wall + wait, request.clone().waiting());
+    let (marked, until) = (id.clone(), arrival_wall + wait);
+    let flagged = asked.request.clone().waiting();
     let (guard, mut filed_at) = blocking(&dir, move |store| {
         let guard = store.wait_start(&marked, until)?;
         let at = store.file_request(&flagged)?;
         Ok((guard, at))
     })
     .await?;
-    // Progress goes only to a client that sent a token, and only from this loop, so nothing
-    // is reported once the wait has ended.
-    let token = context.meta.get_progress_token();
-    let every = server.approval_progress();
-    let mut next_note = arrival + every;
+    let mut notes = Notes::new(context, arrival, wait, server.approval_progress());
+    let waiting = format!("waiting for approval of request {id} in the Dbento app");
     let exit = loop {
         let now = Instant::now();
         if now >= deadline {
@@ -86,14 +91,8 @@ pub(crate) async fn wait_for_answer(
         if first_cancel(context.ct.cancelled(), nap).await.is_none() {
             break Exit::Cancelled;
         }
-        let now = Instant::now();
-        if let Some(token) = token.as_ref().filter(|_| now >= next_note) {
-            note_progress(context, token.clone(), arrival, wait, &id).await;
-            // A late wake keeps the cadence rather than sending a burst to catch up.
-            next_note += every;
-            if next_note <= now {
-                next_note = now + every;
-            }
+        if notes.due() {
+            notes.send(&waiting).await;
         }
         let (answered, filed) = match look(&dir, &id).await {
             Ok(seen) => seen,
@@ -118,37 +117,88 @@ pub(crate) async fn wait_for_answer(
                 },
             }
         }
-        match settle(server, args, context, &dir, &request, deadline).await {
+        match settle(&call, &mut notes, deadline).await {
             Ok(answer) => {
                 // The marker goes before the statement runs, so the app stops counting down.
                 release(guard).await;
-                return respond(server, args, context, answer).await;
+                return respond(&call, answer).await;
             }
             Err(exit) => break exit,
         }
     };
     let late_bound = deadline + 4 * poll;
-    leave(
-        server, args, context, &dir, &request, guard, filed_at, exit, late_bound,
-    )
-    .await
+    leave(&call, &mut notes, guard, filed_at, exit, late_bound).await
 }
 
-/// Tells the client how long the call has waited so far, out of `wait`; a failed send is
-/// ignored, since progress is only a courtesy.
-async fn note_progress(
-    context: &RequestContext<RoleServer>,
-    token: ProgressToken,
+/// The progress notes of one wait, sent only to a client that asked for them and only before the
+/// wait is over, so none tells of more time than its total.
+struct Notes<'a> {
+    context: &'a RequestContext<RoleServer>,
+    token: Option<ProgressToken>,
     arrival: Instant,
     wait: Duration,
-    id: &str,
-) {
-    let note = ProgressNotificationParam::new(token, arrival.elapsed().as_secs_f64())
-        .with_total(wait.as_secs_f64())
-        .with_message(format!(
-            "waiting for approval of request {id} in the Dbento app"
-        ));
-    let _ = context.peer.notify_progress(note).await;
+    every: Duration,
+    next: Instant,
+}
+
+impl<'a> Notes<'a> {
+    fn new(
+        context: &'a RequestContext<RoleServer>,
+        arrival: Instant,
+        wait: Duration,
+        every: Duration,
+    ) -> Notes<'a> {
+        Notes {
+            context,
+            token: context.meta.get_progress_token(),
+            arrival,
+            wait,
+            every,
+            next: arrival + every,
+        }
+    }
+
+    /// Whether it is time for the next note.
+    fn due(&self) -> bool {
+        self.token.is_some() && Instant::now() >= self.next
+    }
+
+    /// Tells the client `text` and how long the call has waited so far; a failed send is ignored,
+    /// since progress is only a courtesy.
+    async fn send(&mut self, text: &str) {
+        let now = Instant::now();
+        // Moved on before the send, which may be dropped halfway. A late note keeps the cadence
+        // rather than sending a burst to catch up.
+        self.next += self.every;
+        if self.next <= now {
+            self.next = now + self.every;
+        }
+        let waited = now.duration_since(self.arrival);
+        let Some(token) = self.token.clone().filter(|_| waited < self.wait) else {
+            return;
+        };
+        let note = ProgressNotificationParam::new(token, waited.as_secs_f64())
+            .with_total(self.wait.as_secs_f64())
+            .with_message(text);
+        let _ = self.context.peer.notify_progress(note).await;
+    }
+
+    /// `work`'s output, with `text` sent on each note's time until then. The work is polled
+    /// first, so a stuck send delays nothing and no note follows the answer.
+    async fn during<T>(&mut self, text: &str, work: impl Future<Output = T>) -> T {
+        let endless = async {
+            while self.token.is_some() && self.next < self.arrival + self.wait {
+                tokio::time::sleep_until(self.next.into()).await;
+                self.send(text).await;
+            }
+            std::future::pending::<Infallible>().await
+        };
+        tokio::select! {
+            biased;
+            done = work => done,
+            never = endless => match never {},
+        }
+    }
 }
 
 /// Reads whether `id` has an answer and when its live filing was made; claims nothing.
@@ -173,136 +223,83 @@ async fn peek(dir: &Path, id: &str, poll: Duration) -> Result<Peeked, ToolError>
     }
 }
 
-/// Checks the connection still matches and its token can still write, then claims, unless
-/// `claim_by` passed or the call was cancelled first. A refused answer is an `Exit::Failed`; a
-/// claim that finds nothing is `Closed`.
-async fn settle(
-    server: &DbentoServer,
-    args: &ExecuteArgs,
-    context: &RequestContext<RoleServer>,
-    dir: &Path,
-    request: &ApprovalRequest,
-    claim_by: Instant,
-) -> Result<Answer, Exit> {
-    let mut found = unchanged(server, args, dir, request).await?;
-    let checked = found.conn.engine() == Engine::Libsql
-        && usable(server, context, dir, request, &found, claim_by).await?;
-    // The check may have taken most of the wait, so the run gets the connection as it is now.
-    if checked {
-        found = unchanged(server, args, dir, request).await?;
-    }
-    // The bound and the cancel are checked in the same hop as the claim, as late as they
-    // can be, so nothing is claimed after either.
-    let (id, ct) = (request.id().to_owned(), context.ct.clone());
-    let taken = blocking(dir, move |store| {
-        if Instant::now() >= claim_by {
-            return Ok(Taken::Late);
-        }
-        if ct.is_cancelled() {
-            return Ok(Taken::Cancelled);
-        }
-        let (claim, reason, ticket) = store.claim_run(&id)?;
-        Ok(Taken::Claimed(claim, reason, ticket))
+/// Claims the answer, unless `claim_by` passed or the call was cancelled first; on libSQL the
+/// token must still be able to write. A refused answer is an `Exit::Failed`; a claim that finds
+/// nothing is `Closed`.
+async fn settle(call: &Call<'_>, notes: &mut Notes<'_>, claim_by: Instant) -> Result<Answer, Exit> {
+    let id = call.asked.request.id();
+    let checked = call.asked.engine == Engine::Libsql && {
+        let (server, asked) = (call.server.clone(), call.asked.clone());
+        let found = with_store(call.dir, move |store| recheck(&server, store, &asked))
+            .await
+            .map_err(Exit::Failed)?;
+        usable(call, notes, &found, claim_by).await?
+    };
+    let (server, asked) = (call.server.clone(), call.asked.clone());
+    let ct = call.context.ct.clone();
+    let claimed = with_store(call.dir, move |store| {
+        claim_now(&server, store, &asked, Some(claim_by), || ct.is_cancelled())
     })
     .await
     .map_err(Exit::Failed)?;
-    match taken {
+    match claimed {
         // The check used up the wait, and the user did answer.
-        Taken::Late if checked => Err(Exit::Failed(check_timed_out().into_unspent(request.id()))),
-        Taken::Late => Err(Exit::Deadline),
-        Taken::Cancelled => Err(Exit::Cancelled),
-        Taken::Claimed(Claim::Granted, _, ticket) => {
-            server.reset_no_response(request.id());
-            let id = request.id().to_owned();
-            Ok(Answer::Run(Box::new(found), Grant { id, ticket }))
-        }
-        Taken::Claimed(Claim::Denied, reason, _) => {
-            server.reset_no_response(request.id());
-            Ok(Answer::Denied(denied(request.id(), reason)))
-        }
-        Taken::Claimed(Claim::None, ..) => Err(Exit::Closed),
-        // A claim this build does not know must not read as "nobody answered".
-        Taken::Claimed(..) => Err(Exit::Failed(unavailable(
-            "the approval store answered an unknown claim",
-        ))),
+        Claimed::Late if checked => Err(Exit::Failed(unspent(call, check_timed_out()).await)),
+        Claimed::Late => Err(Exit::Deadline),
+        Claimed::Cancelled => Err(Exit::Cancelled),
+        Claimed::Run(found, grant) => Ok(Answer::Run(found, grant)),
+        Claimed::Denied(reason) => Ok(Answer::Denied(denied(id, reason))),
+        Claimed::Unanswered => Err(Exit::Closed),
     }
-}
-
-/// The connection as the workspace has it now, if it can still write and is still the target
-/// `request` was filed for. An approval given for another target is refiled for this one, and
-/// nothing is claimed.
-async fn unchanged(
-    server: &DbentoServer,
-    args: &ExecuteArgs,
-    dir: &Path,
-    request: &ApprovalRequest,
-) -> Result<Found, Exit> {
-    let name = &args.connection;
-    let found = server.find(name).await.map_err(Exit::Failed)?;
-    if found.conn.read_only() {
-        return Err(Exit::Failed(read_only_connection(name)));
-    }
-    // An answer given for another target is never claimed, and a request refiled for the
-    // target the connection shows now is not waited on.
-    let target = ApprovalTarget::of(&found.conn);
-    if target != *request.target() {
-        let display = target.display().to_owned();
-        let new = ApprovalRequest::new(
-            server.root(),
-            name,
-            target,
-            &args.sql,
-            request.writes(),
-            request.unguarded().to_vec(),
-        );
-        let new_id = new.id().to_owned();
-        // A denial is never turned into a fresh request to approve: only an approval given
-        // for the old target is refiled. The verdict is read, so nothing is claimed.
-        let asked = request.clone();
-        let refused = blocking(dir, move |store| {
-            if store.verdict(&asked) == Verdict::Denied {
-                return Ok(true);
-            }
-            store.request(&new).map(|()| false)
-        })
-        .await
-        .map_err(Exit::Failed)?;
-        server.reset_no_response(request.id());
-        let answer = if refused {
-            denied_then_changed(name, request.id(), &display)
-        } else {
-            connection_changed(name, request.id(), &display, &new_id)
-        };
-        return Err(Exit::Failed(answer));
-    }
-    Ok(found)
 }
 
 /// Fails unless the token `found` has now may write, asking no later than `claim_by`; nothing is
 /// claimed. False when it did not ask: a denial is told whatever the token is.
 async fn usable(
-    server: &DbentoServer,
-    context: &RequestContext<RoleServer>,
-    dir: &Path,
-    request: &ApprovalRequest,
+    call: &Call<'_>,
+    notes: &mut Notes<'_>,
     found: &Found,
     claim_by: Instant,
 ) -> Result<bool, Exit> {
-    let asked = request.clone();
-    let verdict = blocking(dir, move |store| Ok(store.verdict(&asked)))
+    let asked = call.asked.request.clone();
+    let verdict = blocking(call.dir, move |store| Ok(store.verdict(&asked)))
         .await
         .map_err(Exit::Failed)?;
     if verdict == Verdict::Denied {
         return Ok(false);
     }
-    let check = tokio::time::timeout_at(claim_by.into(), check_token(server, found));
-    match first_cancel(context.ct.cancelled(), check).await {
+    let id = call.asked.request.id();
+    let text = format!("checking that the connection can still write, for request {id}");
+    // Boxed, since the future of a connect is large and every layer around it would copy it.
+    let check = Box::pin(check_token(call.server, found));
+    let check = tokio::time::timeout_at(claim_by.into(), check);
+    let check = notes.during(&text, check);
+    match first_cancel(call.context.ct.cancelled(), check).await {
         None => Err(Exit::Cancelled),
-        Some(answer) => answer
-            .unwrap_or_else(|_| Err(check_timed_out()))
-            .map(|()| true)
-            .map_err(|e| Exit::Failed(e.into_unspent(request.id()))),
+        Some(Ok(Ok(()))) => Ok(true),
+        Some(Ok(Err(e))) => Err(Exit::Failed(unspent(call, e).await)),
+        Some(Err(_)) => Err(Exit::Failed(unspent(call, check_timed_out()).await)),
     }
+}
+
+/// `e`, met before `call` used its approval, as its answer. An identical call can have used the
+/// approval meanwhile, and then the answer tells that instead of advising a retry.
+async fn unspent(call: &Call<'_>, e: ToolError) -> ToolError {
+    let id = call.asked.request.id();
+    let asked = call.asked.request.clone();
+    let fate = blocking(call.dir, move |store| Ok(store.fate(&asked)))
+        .await
+        .unwrap_or(Fate::Unknown);
+    if maybe_used(fate) {
+        e.after(&became(id, fate, 0)).with_request_id(id)
+    } else {
+        e.into_unspent(id)
+    }
+}
+
+/// Whether another call used the approval, or may have.
+pub(crate) fn maybe_used(fate: Fate) -> bool {
+    matches!(fate, Fate::Used(_) | Fate::Unknown)
 }
 
 /// The failure when the server did not say in time whether the token may write.
@@ -315,14 +312,11 @@ fn check_timed_out() -> ToolError {
 }
 
 /// Answers a claimed answer: runs a granted statement once, or reports the denial.
-async fn respond(
-    server: &DbentoServer,
-    args: &ExecuteArgs,
-    context: &RequestContext<RoleServer>,
-    answer: Answer,
-) -> Result<ExecuteResult, ToolError> {
+async fn respond(call: &Call<'_>, answer: Answer) -> Result<ExecuteResult, ToolError> {
     match answer {
-        Answer::Run(found, grant) => run_granted(server, &found, args, context, grant).await,
+        Answer::Run(found, grant) => {
+            run_granted(call.server, &found, call.args, call.context, grant).await
+        }
         Answer::Denied(e) => Err(e),
     }
 }
@@ -330,73 +324,124 @@ async fn respond(
 /// Closes the request on the way out unless another call still waits on it, then answers
 /// for `exit`. Only a deadline or a closed filing may still claim an answer that landed as
 /// the wait ended, and only before `late_bound`; an error or a cancel never claims.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one exit path shared by every wait"
-)]
 async fn leave(
-    server: &DbentoServer,
-    args: &ExecuteArgs,
-    context: &RequestContext<RoleServer>,
-    dir: &Path,
-    request: &ApprovalRequest,
+    call: &Call<'_>,
+    notes: &mut Notes<'_>,
     guard: WaitGuard,
     filed_at: SystemTime,
     exit: Exit,
     late_bound: Instant,
 ) -> Result<ExecuteResult, ToolError> {
-    let id = request.id();
+    let (server, dir, id) = (call.server, call.dir, call.asked.request.id());
     release(guard).await;
     // The request is left open while another call still waits on it; that call closes it.
     let others = {
         let id = id.to_owned();
         blocking(dir, move |store| Ok(store.live_waiters(&id))).await
     };
-    let others = match (others, exit) {
+    let (others, exit) = match (others, exit) {
         (Ok(n), exit) => (n, exit),
         (Err(_), Exit::Failed(e)) | (Err(e), _) => return Err(e),
     };
-    let withdrawn = match others {
-        (0, Exit::Cancelled) => {
-            let _ = withdraw(dir, id, filed_at).await;
-            let asked = id.to_owned();
-            let state = blocking(dir, move |store| Ok(store.grant_state(&asked))).await;
-            return Err(cancelled(id, state.unwrap_or(GrantState::Expired)));
-        }
-        (_, Exit::Cancelled) => return Err(cancelled_while_waiting(id)),
-        (0, Exit::Failed(e)) => {
-            let _ = withdraw(dir, id, filed_at).await;
+    let gave_up = match exit {
+        Exit::Failed(e) => {
+            if others == 0 {
+                let _ = withdraw(dir, id, filed_at).await;
+            }
             return Err(e);
         }
-        (_, Exit::Failed(e)) => return Err(e),
-        (0, Exit::Deadline | Exit::Closed) => withdraw(dir, id, filed_at).await?,
-        (_, Exit::Deadline) => {
-            server.count_no_response(id);
-            return Err(no_response_while_another_waits(id, server.approval_wait()));
+        Exit::Cancelled => {
+            if others == 0 {
+                let _ = withdraw(dir, id, filed_at).await;
+            }
+            true
         }
-        // The filing already closed, and the call still waiting will see that itself.
-        (_, Exit::Closed) => {
-            let nth = server.count_no_response(id);
-            return Err(no_response(id, server.approval_wait(), nth));
-        }
-    };
-    if withdrawn == Withdraw::Lost {
-        match peek(dir, id, server.approval_poll()).await? {
-            Peeked::Answered => {
-                match settle(server, args, context, dir, request, late_bound).await {
-                    Ok(answer) => return respond(server, args, context, answer).await,
-                    Err(Exit::Failed(e)) => return Err(e),
-                    Err(_) => {}
+        Exit::Deadline | Exit::Closed => {
+            if others == 0 && withdraw(dir, id, filed_at).await? == Withdraw::Lost {
+                match peek(dir, id, server.approval_poll()).await? {
+                    Peeked::Answered => match settle(call, notes, late_bound).await {
+                        Ok(answer) => return respond(call, answer).await,
+                        Err(Exit::Failed(e)) => return Err(e),
+                        Err(_) => {}
+                    },
+                    Peeked::Back(at) => {
+                        withdraw(dir, id, at).await?;
+                    }
+                    Peeked::Nothing => {}
                 }
             }
-            Peeked::Back(at) => {
-                withdraw(dir, id, at).await?;
-            }
-            Peeked::Nothing => {}
+            false
         }
+    };
+    // Read last, so the answer tells what became of the approval and not only of this call.
+    let asked = call.asked.request.clone();
+    let (fate, others) = blocking(dir, move |store| {
+        Ok((store.fate(&asked), store.live_waiters(asked.id())))
+    })
+    .await
+    .unwrap_or((Fate::Unknown, 0));
+    Err(unused(server, id, gave_up, fate, others))
+}
+
+/// The answer of a call that used no approval of request `id`, whose `fate` it tells: `cancelled`
+/// when the client `gave_up`, else `no_response`, and `denied` when the user refused the call.
+fn unused(server: &DbentoServer, id: &str, gave_up: bool, fate: Fate, others: usize) -> ToolError {
+    let unanswered = matches!(fate, Fate::Open | Fate::Closed);
+    if !unanswered && fate != Fate::Unknown {
+        server.reset_no_response(id);
     }
-    let nth = server.count_no_response(id);
-    Err(no_response(id, server.approval_wait(), nth))
+    if fate == Fate::Denied {
+        return denied(id, None);
+    }
+    if gave_up {
+        return ToolError::new("cancelled", became(id, fate, others)).with_request_id(id);
+    }
+    let nth = if unanswered {
+        server.count_no_response(id)
+    } else {
+        0
+    };
+    let wait = server.approval_wait();
+    match fate {
+        Fate::Closed => no_response(id, wait, nth),
+        Fate::Open => ToolError::new("no_response", became(id, fate, others))
+            .with_note(&format!(
+                " The user did not answer within {} s; this is not a denial.",
+                wait.as_secs()
+            ))
+            .with_request_id(id),
+        _ => ToolError::new("no_response", became(id, fate, others)).with_request_id(id),
+    }
+}
+
+/// What became of request `id`, for a call that ran nothing itself while `others` still wait.
+pub(crate) fn became(id: &str, fate: Fate, others: usize) -> String {
+    let used = format!("Another identical call used the approval of request {id}");
+    let what = match fate {
+        Fate::Used(GrantState::Ran) => {
+            format!("{used} and ran the statement. Do not retry: that asks to run it again.")
+        }
+        Fate::Used(GrantState::Failed) => format!("{used} and its statement failed."),
+        Fate::Used(GrantState::NotRun) => {
+            format!("{used} but stopped before sending the statement.")
+        }
+        Fate::Used(_) => format!(
+            "{used}; whether its statement ran is not known. Check the data before retrying."
+        ),
+        Fate::Unspent => format!(
+            "Request {id} is approved and unused: an identical call runs the statement without \
+             asking the user again."
+        ),
+        Fate::Open if others > 0 => {
+            format!("Request {id} stays open; another identical call still waits and may run it.")
+        }
+        Fate::Open => format!("Request {id} is open again in the Dbento app."),
+        Fate::Closed => format!("Request {id} closed unanswered."),
+        _ => "Dbento cannot tell whether another identical call ran the statement. Check the data \
+              before retrying."
+            .to_owned(),
+    };
+    format!("This call ran nothing. {what}")
 }
 
 /// Closes the filing of `id` made at `filed_at`, if it is still unanswered.
@@ -416,11 +461,7 @@ async fn blocking<T: Send + 'static>(
     dir: &Path,
     f: impl FnOnce(&ApprovalStore) -> Result<T, ApprovalError> + Send + 'static,
 ) -> Result<T, ToolError> {
-    let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || f(&ApprovalStore::open(&dir)?))
-        .await
-        .map_err(|_| unavailable("reading the approvals folder failed"))?
-        .map_err(|e| unavailable(&e.to_string()))
+    with_store(dir, move |store| f(store).map_err(|e| store_failed(&e))).await
 }
 
 /// The answer when the wait ended unanswered; `nth` counts this call's misses in a row.
@@ -438,56 +479,6 @@ fn no_response(id: &str, wait: Duration, nth: u32) -> ToolError {
             .to_owned()
     };
     ToolError::new("no_response", message).with_request_id(id)
-}
-
-/// The answer when the wait ended unanswered while another call still waits on `id`.
-fn no_response_while_another_waits(id: &str, wait: Duration) -> ToolError {
-    ToolError::new(
-        "no_response",
-        format!(
-            "The user did not answer request {id} within {} s; another call is still waiting \
-             on it. This is not a denial.",
-            wait.as_secs()
-        ),
-    )
-    .with_request_id(id)
-}
-
-/// The answer when the user denied request `old` and its connection has since changed.
-fn denied_then_changed(name: &str, old: &str, display: &str) -> ToolError {
-    ToolError::new(
-        "connection_changed",
-        format!(
-            "the user denied request {old} for connection {name:?}, and the connection has \
-             since changed (it now points at {display}); nothing ran. Do not retry it unchanged."
-        ),
-    )
-    .with_request_id(old)
-}
-
-/// The answer when the client cancelled the last call waiting on `id`, whose grant is now in
-/// `state`: an approval that call had yet to use stays, and an identical call would run it.
-fn cancelled(id: &str, state: GrantState) -> ToolError {
-    if state != GrantState::Waiting {
-        return cancelled_while_waiting(id);
-    }
-    ToolError::new(
-        "cancelled",
-        format!(
-            "cancelled before the approval of request {id} was used; nothing ran, and the \
-             approval stays: an identical call runs the statement without asking the user again"
-        ),
-    )
-    .with_request_id(id)
-}
-
-/// The answer when the client cancelled the call while it waited.
-fn cancelled_while_waiting(id: &str) -> ToolError {
-    ToolError::new(
-        "cancelled",
-        format!("cancelled while waiting for approval of request {id}; nothing ran, and the request closes unless another call still waits on it"),
-    )
-    .with_request_id(id)
 }
 
 #[cfg(test)]
@@ -516,44 +507,105 @@ mod tests {
         );
     }
 
+    /// What a call that used no approval is told, for each fate of its request.
     #[test]
-    fn a_no_response_beside_another_waiter_says_so() {
-        let e = no_response_while_another_waits(ID, Duration::from_secs(40));
-        assert_eq!(e.code(), "no_response");
-        assert_eq!(
-            e.message(),
-            format!(
-                "The user did not answer request {ID} within 40 s; another call is still waiting on it. This is not a denial."
-            )
-        );
-    }
-
-    #[test]
-    fn a_cancel_says_that_an_unused_approval_stays() {
-        let e = cancelled(ID, GrantState::Waiting);
-        assert_eq!(e.code(), "cancelled");
-        assert_eq!(
-            e.message(),
-            format!(
-                "cancelled before the approval of request {ID} was used; nothing ran, and the approval stays: an identical call runs the statement without asking the user again"
-            )
-        );
-        // With no approval left to use, the request is what closes.
-        for state in [GrantState::Expired, GrantState::Started, GrantState::Ran] {
-            let e = cancelled(ID, state);
-            assert_eq!(e.message(), cancelled_while_waiting(ID).message());
+    fn a_call_that_ran_nothing_says_what_became_of_the_approval() {
+        let used = format!("Another identical call used the approval of request {ID}");
+        for (fate, others, what) in [
+            (
+                Fate::Used(GrantState::Ran),
+                0,
+                format!("{used} and ran the statement. Do not retry: that asks to run it again."),
+            ),
+            (
+                Fate::Used(GrantState::Failed),
+                0,
+                format!("{used} and its statement failed."),
+            ),
+            (
+                Fate::Used(GrantState::NotRun),
+                0,
+                format!("{used} but stopped before sending the statement."),
+            ),
+            (
+                Fate::Used(GrantState::Started),
+                0,
+                format!(
+                    "{used}; whether its statement ran is not known. Check the data before retrying."
+                ),
+            ),
+            (
+                Fate::Unspent,
+                0,
+                format!(
+                    "Request {ID} is approved and unused: an identical call runs the statement without asking the user again."
+                ),
+            ),
+            (
+                Fate::Unknown,
+                0,
+                "Dbento cannot tell whether another identical call ran the statement. Check the data before retrying.".to_owned(),
+            ),
+            (
+                Fate::Open,
+                1,
+                format!("Request {ID} stays open; another identical call still waits and may run it."),
+            ),
+            (
+                Fate::Open,
+                0,
+                format!("Request {ID} is open again in the Dbento app."),
+            ),
+            (Fate::Closed, 0, format!("Request {ID} closed unanswered.")),
+        ] {
+            let e = unused(&server(), ID, true, fate, others);
+            assert_eq!(e.code(), "cancelled", "{fate:?}");
+            assert_eq!(e.message(), format!("This call ran nothing. {what}"));
         }
     }
 
     #[test]
-    fn a_cancel_while_waiting_says_nothing_ran() {
-        let e = cancelled_while_waiting(ID);
-        assert_eq!(e.code(), "cancelled");
-        assert_eq!(
-            e.message(),
-            format!(
-                "cancelled while waiting for approval of request {ID}; nothing ran, and the request closes unless another call still waits on it"
-            )
+    fn a_call_whose_twin_was_told_of_a_denial_is_denied_too() {
+        for gave_up in [false, true] {
+            assert_eq!(
+                unused(&server(), ID, gave_up, Fate::Denied, 0).code(),
+                "denied"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_request_left_unanswered_counts_as_no_response() {
+        let server = server();
+        let miss = |fate| unused(&server, ID, false, fate, 1);
+        let open = miss(Fate::Open);
+        assert_eq!(open.code(), "no_response");
+        assert!(
+            open.message().ends_with("this is not a denial."),
+            "{}",
+            open.message()
         );
+        // An unknown fate neither counts nor forgets.
+        assert_eq!(miss(Fate::Unknown).code(), "no_response");
+        let again = miss(Fate::Closed);
+        assert!(
+            again.message().contains("did not answer again"),
+            "{}",
+            again.message()
+        );
+        miss(Fate::Used(GrantState::Ran));
+        let first = miss(Fate::Closed);
+        assert!(
+            first.message().contains("so it closed"),
+            "{}",
+            first.message()
+        );
+    }
+
+    fn server() -> DbentoServer {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("dbento.toml"), "dbento = 1\n").unwrap();
+        let store = std::sync::Arc::new(dbento_core::MemoryStore::new());
+        DbentoServer::new(crate::McpOptions::new(dir.path()), store).unwrap()
     }
 }

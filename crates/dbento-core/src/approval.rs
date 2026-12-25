@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::ConnectionConfig;
 use crate::session::{Unguarded, Writes};
+use crate::{AiConfig, ConnectionConfig};
 
 /// The file format every store file carries; a file at any other version reads as absent.
 const VERSION: u32 = 2;
@@ -101,6 +101,28 @@ fn call_id(request: &ApprovalRequest) -> String {
     sha256_hex(json.as_bytes())
 }
 
+/// The compact JSON `{"user":..,"hidden":[[database,schema,table,column],..]}` of `ai`, with the
+/// columns sorted, since their order hides nothing more or less.
+fn ai_binding(ai: &AiConfig) -> String {
+    #[derive(Serialize)]
+    struct Binding<'a> {
+        user: Option<&'a str>,
+        hidden: Vec<(Option<&'a str>, Option<&'a str>, &'a str, &'a str)>,
+    }
+    let mut hidden: Vec<_> = ai
+        .hidden()
+        .iter()
+        .map(|h| (h.database(), h.schema(), h.table(), h.column()))
+        .collect();
+    hidden.sort_unstable();
+    #[allow(clippy::expect_used)] // a struct of strings has no unserializable value
+    serde_json::to_string(&Binding {
+        user: ai.user(),
+        hidden,
+    })
+    .expect("a struct of strings serializes")
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -118,15 +140,25 @@ pub struct ApprovalTarget {
 }
 
 impl ApprovalTarget {
-    /// The target of `conn` as it resolves now; holds no secret.
+    /// The target of `conn` as it resolves now, its `ai` table included, since that decides which
+    /// login a call runs as and what it may read; holds no secret.
     pub fn of(conn: &ConnectionConfig) -> ApprovalTarget {
+        let (mut binding, mut display) = (conn.session_binding(), conn.display_target());
+        if let Some(ai) = conn.ai() {
+            binding.push('\n');
+            binding.push_str(&ai_binding(ai));
+            if let Some(user) = ai.user() {
+                display.push_str(&format!(" (AI runs as {user})"));
+            }
+        }
         ApprovalTarget {
-            fingerprint: sha256_hex(conn.session_binding().as_bytes()),
-            display: conn.display_target(),
+            fingerprint: sha256_hex(binding.as_bytes()),
+            display,
         }
     }
 
-    /// Lowercase hex SHA-256 of the connection's session binding.
+    /// Lowercase hex SHA-256 of the connection's session binding and, when it has one, its `ai`
+    /// table.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
@@ -315,6 +347,24 @@ pub enum Verdict {
     /// The waiting call gave up and closed the request unanswered.
     Withdrawn,
     /// No answer to this request can be read: undecided, expired, or not yet written.
+    Unknown,
+}
+
+/// What became of a request, as a call that did not use its answer can tell.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// A filing of the call waits for an answer.
+    Open,
+    /// The call is approved and no call has used the approval.
+    Unspent,
+    /// A call used the approval; the state says how its run ended, or `Started` when unknown.
+    Used(GrantState),
+    /// The user refused the call.
+    Denied,
+    /// The request closed unanswered.
+    Closed,
+    /// It cannot be told, so an identical call may have run the statement.
     Unknown,
 }
 
@@ -666,22 +716,17 @@ impl ApprovalStore {
             return GrantState::Expired;
         }
         let now = SystemTime::now();
-        let live = |sub| {
-            read_raw_decision(&self.file(sub, id), id)
-                .filter(|raw| !expired(now, to_time(raw.at_ms), DECISION_TTL))
-        };
-        if live(GRANTS).is_some() {
+        if self.live(GRANTS, id, now).is_some() {
             return GrantState::Waiting;
         }
-        match live(USED).map(|raw| raw.outcome) {
-            None => GrantState::Expired,
-            Some(outcome) => match outcome.as_deref() {
-                Some("ran") => GrantState::Ran,
-                Some("failed") => GrantState::Failed,
-                Some("not_run") => GrantState::NotRun,
-                _ => GrantState::Started,
-            },
-        }
+        self.live(USED, id, now)
+            .map_or(GrantState::Expired, |marker| marker.run_state())
+    }
+
+    /// The valid `sub/<id>.json` younger than an hour at `now`.
+    fn live(&self, sub: &str, id: &str, now: SystemTime) -> Option<RawDecision> {
+        read_raw_decision(&self.file(sub, id), id)
+            .filter(|raw| !expired(now, to_time(raw.at_ms), DECISION_TTL))
     }
 
     /// Pending requests, oldest first (ties by id). Prunes expired and invalid requests,
@@ -847,6 +892,39 @@ impl ApprovalStore {
                 v
             }
             _ => Verdict::Unknown,
+        }
+    }
+
+    /// What became of `request`. Read-only and never fails: whatever cannot be read is
+    /// `Unknown`, never a claim that nothing ran.
+    pub fn fate(&self, request: &ApprovalRequest) -> Fate {
+        let id = request.id();
+        let now = SystemTime::now();
+        let live = |sub| self.live(sub, id, now);
+        // A marker older than the answer it is read for is left from an earlier approval.
+        let used_since = |at| {
+            live(USED)
+                .filter(|marker| marker.at_ms >= millis(at))
+                .map(|marker| Fate::Used(marker.run_state()))
+        };
+        // An answer still to be claimed serves the next identical call, whenever it was given;
+        // a claim takes a denial first.
+        if live(DENIED).is_some() {
+            return Fate::Denied;
+        }
+        if live(GRANTS).is_some() {
+            return Fate::Unspent;
+        }
+        let answered = read_verdict(&self.file(DECIDED, id), id).filter(|(at, _)| {
+            millis(*at) >= millis(request.at) && !expired(now, *at, DECISION_TTL)
+        });
+        match answered {
+            Some((_, Verdict::Denied)) => Fate::Denied,
+            Some((at, Verdict::Approved)) => used_since(at).unwrap_or(Fate::Unknown),
+            _ if self.filed_at_at(id, now).is_some() => Fate::Open,
+            // What closed may be a later filing, after a call used the approval of this one.
+            Some((_, Verdict::Withdrawn)) => used_since(request.at).unwrap_or(Fate::Closed),
+            _ => Fate::Unknown,
         }
     }
 
@@ -1033,6 +1111,16 @@ impl RawDecision {
             call: None,
             claim: None,
             outcome: None,
+        }
+    }
+
+    /// How the run a used marker stands for ended; Started when it did not say.
+    fn run_state(&self) -> GrantState {
+        match self.outcome.as_deref() {
+            Some("ran") => GrantState::Ran,
+            Some("failed") => GrantState::Failed,
+            Some("not_run") => GrantState::NotRun,
+            _ => GrantState::Started,
         }
     }
 }

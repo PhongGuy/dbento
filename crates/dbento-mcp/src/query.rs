@@ -5,7 +5,7 @@ use std::time::{Instant, SystemTime};
 use dbento_core::{
     CapacityUnits, CellRef, Classification, ColumnInfo, Engine, ExecuteError, HistoryEntry,
     HistoryOutcome, HistorySource, Limits, OnTruncate, Outcome, Pending, ReadOnlyEnforcement,
-    Script, TruncatedBy, statement_count,
+    Script, TruncatedBy, Writes, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -96,7 +96,16 @@ pub(crate) async fn run(
     if statement_count(found.conn.engine(), &args.sql) != 1 {
         return Err(one_statement("query"));
     }
-    run_read(server, &found, &args.sql, args.max_rows, context).await
+    let sql = &args.sql;
+    run_read(server, &found, sql, args.max_rows, Tool::Query, context).await
+}
+
+/// The tool a read runs for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tool {
+    Query,
+    /// Its statement is the client's behind an EXPLAIN, so what `execute` takes is another one.
+    Explain,
 }
 
 /// Runs `sql`, already checked to be one statement, in a forced read-only session on
@@ -106,6 +115,7 @@ pub(crate) async fn run_read(
     found: &Found,
     sql: &str,
     max_rows: Option<u64>,
+    tool: Tool,
     context: &RequestContext<RoleServer>,
 ) -> Result<QueryResult, ToolError> {
     // Resolved once per call from the policy as it is now; the guard drops with the statement.
@@ -134,7 +144,8 @@ pub(crate) async fn run_read(
     let started = Instant::now();
     let engine = opened.session.engine();
     let cancel = opened.session.cancel_handle();
-    let work = collect(&mut opened.session, sql, limits, cuts);
+    let mut writes = Writes::Unknown;
+    let work = collect(&mut opened.session, sql, limits, cuts, &mut writes);
     let collected = until_cancelled(context, &cancel, engine, work).await;
     let elapsed = started.elapsed();
     let enforcement = opened.session.read_only_enforcement();
@@ -148,6 +159,9 @@ pub(crate) async fn run_read(
         }
         (_, collected) => collected,
     };
+    // `execute` refuses what is classified as a read, so it must not be named as the way out.
+    let dead_end = tool == Tool::Query && writes == Writes::No;
+    let collected = collected.map_err(|e| if dead_end { e.not_for_execute() } else { e });
     // Once a session opened, the statement is recorded however it ended.
     if let Some(path) = server.history_file() {
         let entry = HistoryEntry::new(
@@ -216,14 +230,15 @@ pub(crate) fn refused_category(c: &Classification) -> Option<&'static str> {
         .find(|refused| c.categories.iter().any(|have| have == refused))
 }
 
-/// Executes the script's only statement, walks every batch into JSON rows (and the rows'
-/// documents, when the first row carries one) and, unless a cut stopped it, reads the rest of
-/// the script to its end.
+/// Executes the script's only statement, whose class it stores in `writes`, walks every batch into
+/// JSON rows (and the rows' documents, when the first row carries one) and, unless a cut stopped
+/// it, reads the rest of the script to its end.
 async fn collect(
     session: &mut dbento_core::Session,
     sql: &str,
     limits: Limits,
     cuts: Cuts,
+    writes: &mut Writes,
 ) -> Result<Collected, ToolError> {
     let engine = session.engine();
     let enforcement = session.read_only_enforcement();
@@ -233,6 +248,7 @@ async fn collect(
         None => return Err(one_statement("query")),
         Some(p) => p.map_err(failed)?,
     };
+    *writes = pending.classification().writes;
     if let Some(category) = refused_category(pending.classification()) {
         let command = command_word(pending.sql());
         pending.skip();

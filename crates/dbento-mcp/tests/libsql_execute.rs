@@ -7,15 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::common::{TestServer, text, unfence};
-use dbento_core::{Decision, GrantState, Unguarded, Writes};
+use crate::execute_wait::{Recorder, filed_in, piped, until};
+use crate::query::assert_dead_end;
+use dbento_core::{ApprovalStore, Decision, GrantState, RunOutcome, Unguarded, Writes};
 use dbento_mcp::McpOptions;
 use dbento_testkit::{
     LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, libsql_server, private_libsql_server,
 };
-use rmcp::RoleClient;
-use rmcp::model::ServerResult;
+use rmcp::model::{CallToolRequestParams, CallToolResult, ProgressNotificationParam, ServerResult};
 use rmcp::service::RequestHandle;
+use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::sync::watch;
 
 /// Well past what one call takes on the shared sqld.
@@ -50,6 +53,11 @@ async fn decided(mcp: &TestServer, sql: &str, decision: Decision) -> String {
 async fn rows(mcp: &TestServer, table: &str) -> String {
     let r = answered(mcp, "query", &format!("SELECT count(*) FROM {table}")).await;
     r["rows"][0][0].as_str().expect("a count").to_owned()
+}
+
+/// As `rows`, on a connection of its own, for a test that changed its server's connection.
+async fn rows_on(server: &LibsqlServer, table: &str) -> String {
+    rows(&TestServer::libsql(server, json!({}), "").await, table).await
 }
 
 /// Creates `table` holding the rows 1 and 2.
@@ -683,12 +691,31 @@ async fn a_cancel_during_the_token_check_claims_nothing() {
     runs_exactly_once(&mcp, &id, "ex_stop", sql).await;
 }
 
-/// Approves a waiting DELETE of one of `table`'s two rows, adds `setting` to the connection while
-/// its token check is held, then lets the check answer. Gives the call's error and the request.
+/// The workspace text `text` with `setting` added to its libSQL connection.
+fn with_setting(text: &str, setting: &str) -> String {
+    let engine = "engine = \"libsql\"";
+    let edited = text.replace(engine, &format!("{engine}\n{setting}"));
+    assert_ne!(edited, text, "the setting is added");
+    edited
+}
+
+fn edit_workspace(mcp: &TestServer, edit: impl FnOnce(&str) -> String) {
+    let toml = mcp.root().join("dbento.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, edit(&text)).unwrap();
+}
+
+const READ_ONLY: &str = "read_only = true";
+const TIMEOUT: &str = "statement_timeout = \"5s\"";
+/// The workspace with `lq` on another engine.
+const ON_SQLITE: &str = "dbento = 1\n[connections.lq]\nengine = \"sqlite\"\npath = \"moved.db\"\n";
+
+/// Approves a waiting DELETE of one of `table`'s two rows, edits the workspace while its token
+/// check is held, then lets the check answer. Gives the call's error and the request.
 async fn changed_during_the_check(
     server: &LibsqlServer,
     table: &str,
-    setting: &str,
+    edit: impl FnOnce(&str) -> String,
 ) -> (TestServer, Value, String) {
     seed(server, table).await;
     let (front, holding, mut held) = holding_front(server).await;
@@ -700,15 +727,10 @@ async fn changed_during_the_check(
     within("the check", held.wait_for(|n| *n > 0))
         .await
         .unwrap();
-    let toml = mcp.root().join("dbento.toml");
-    let text = std::fs::read_to_string(&toml).unwrap();
-    let engine = "engine = \"libsql\"";
-    let edited = text.replace(engine, &format!("{engine}\n{setting}"));
-    assert_ne!(edited, text, "the setting is added");
-    std::fs::write(&toml, edited).unwrap();
+    edit_workspace(&mcp, edit);
     holding.send_replace(false);
     let e = failed(call).await;
-    assert_eq!(rows(&mcp, table).await, "2", "nothing is written: {e}");
+    assert_eq!(rows_on(server, table).await, "2", "nothing is written: {e}");
     assert!(grant_file(&mcp, &id).exists(), "the grant is unspent: {e}");
     (mcp, e, id)
 }
@@ -716,7 +738,8 @@ async fn changed_during_the_check(
 #[tokio::test]
 async fn a_connection_made_read_only_during_the_token_check_runs_nothing() {
     let server = libsql_server().await;
-    let (mcp, e, _) = changed_during_the_check(&server, "ex_late_ro", "read_only = true").await;
+    let (mcp, e, _) =
+        changed_during_the_check(&server, "ex_late_ro", |text| with_setting(text, READ_ONLY)).await;
     assert_eq!(e["code"], "read_only_connection", "{e}");
     assert!(mcp.approvals().pending().is_empty(), "nothing is filed");
 }
@@ -724,11 +747,369 @@ async fn a_connection_made_read_only_during_the_token_check_runs_nothing() {
 #[tokio::test]
 async fn a_target_changed_during_the_token_check_files_a_new_request() {
     let server = libsql_server().await;
-    let setting = "statement_timeout = \"5s\"";
-    let (mcp, e, old) = changed_during_the_check(&server, "ex_late_target", setting).await;
+    let edit = |text: &str| with_setting(text, TIMEOUT);
+    let (mcp, e, old) = changed_during_the_check(&server, "ex_late_target", edit).await;
     assert_eq!(e["code"], "connection_changed", "{e}");
     let pending = mcp.approvals().pending();
     assert_eq!(pending.len(), 1, "the call is refiled");
     assert_eq!(e["request_id"], pending[0].id(), "{e}");
     assert_ne!(pending[0].id(), old, "for the new target");
+}
+
+/// The answer of a call whose connection changed with no approval to carry over: nothing is filed
+/// for the new target, since the statement was read for what the connection was before.
+fn assert_filed_nothing(mcp: &TestServer, e: &Value, target: &str) {
+    assert_eq!(e["code"], "connection_changed", "{e}");
+    assert!(e.get("request_id").is_none(), "{e}");
+    let message = e["message"].as_str().unwrap();
+    for part in [
+        "no request was filed for the connection as it is now",
+        "ran nothing",
+        "\"lq\"",
+        target,
+    ] {
+        assert!(message.contains(part), "{part} missing: {message}");
+    }
+    assert!(mcp.approvals().pending().is_empty(), "filed: {e}");
+}
+
+#[tokio::test]
+async fn an_engine_changed_during_the_token_check_files_nothing() {
+    let server = libsql_server().await;
+    let edit = |_: &str| ON_SQLITE.to_owned();
+    let (mcp, e, _) = changed_during_the_check(&server, "ex_late_engine", edit).await;
+    assert_filed_nothing(&mcp, &e, "moved.db");
+    // This call did file one, for the connection as it was.
+    let message = e["message"].as_str().unwrap();
+    assert!(!message.contains("filed no request"), "{message}");
+}
+
+/// Approves a waiting DELETE and, while its token check is held, uses the approval as an identical
+/// call that recorded `outcome`. With an `edit` the workspace changes and the check is let go, else
+/// it is held until the `wait` ends. Gives the call's error, which must not call the approval
+/// unspent.
+async fn used_during_the_check(
+    table: &str,
+    wait: Duration,
+    outcome: Option<RunOutcome>,
+    edit: Option<fn(&str) -> String>,
+) -> Value {
+    let server = libsql_server().await;
+    seed(&server, table).await;
+    let (front, holding, mut held) = holding_front(&server).await;
+    let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+    let mcp = through(&server, &front, &token, waiting(wait)).await;
+    let (call, id) = filed(&mcp, &format!("DELETE FROM {table} WHERE a = 1")).await;
+    holding.send_replace(true);
+    let store = mcp.approvals();
+    store.decide(&id, Decision::Approve).unwrap();
+    within("the check", held.wait_for(|n| *n > 0))
+        .await
+        .unwrap();
+    let (_, _, ticket) = store.claim_run(&id).unwrap();
+    let ticket = ticket.expect("the test used the approval");
+    if let Some(outcome) = outcome {
+        store.record_run(&ticket, outcome).unwrap();
+    }
+    if let Some(edit) = edit {
+        edit_workspace(&mcp, edit);
+        holding.send_replace(false);
+    }
+    let e = failed(call).await;
+    let message = e["message"].as_str().unwrap();
+    let used = format!("Another identical call used the approval of request {id}");
+    assert!(message.contains(&used), "{message}");
+    for wrong in ["unspent", "retry the identical call"] {
+        assert!(!message.contains(wrong), "{wrong}: {message}");
+    }
+    assert!(mcp.approvals().pending().is_empty(), "filed: {e}");
+    e
+}
+
+const RAN: &str = "and ran the statement. Do not retry";
+const UNSURE: &str = "whether its statement ran is not known. Check the data before retrying";
+
+#[tokio::test]
+async fn a_check_that_times_out_tells_of_an_approval_used_meanwhile() {
+    let wait = Duration::from_secs(4);
+    for (table, outcome, says) in [
+        ("ex_twin_ran", Some(RunOutcome::Ran), RAN),
+        ("ex_twin_unsure", None, UNSURE),
+    ] {
+        let e = used_during_the_check(table, wait, outcome, None).await;
+        assert_eq!(e["code"], "timeout", "{e}");
+        assert!(e["message"].as_str().unwrap().contains(says), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn a_changed_connection_tells_of_an_approval_used_meanwhile() {
+    for (table, outcome, says) in [
+        ("ex_twin_moved", Some(RunOutcome::Ran), RAN),
+        ("ex_twin_moved_unsure", None, UNSURE),
+    ] {
+        let edit: fn(&str) -> String = |text| with_setting(text, TIMEOUT);
+        let e = used_during_the_check(table, LONG_WAIT, outcome, Some(edit)).await;
+        assert_eq!(e["code"], "connection_changed", "{e}");
+        assert!(e["message"].as_str().unwrap().contains(says), "{e}");
+    }
+}
+
+/// Calls a DELETE of one of `table`'s two rows, answered with `decision` beforehand, and edits the
+/// workspace while the server is asked what the statement does. Gives the call's error and the
+/// request answered before, if any.
+async fn changed_while_classified(
+    server: &LibsqlServer,
+    table: &str,
+    decision: Option<Decision>,
+    edit: impl FnOnce(&str) -> String,
+) -> (TestServer, Value, Option<String>) {
+    seed(server, table).await;
+    let (front, holding, mut held) = holding_front(server).await;
+    let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+    let mcp = through(server, &front, &token, |o| o).await;
+    let sql = format!("DELETE FROM {table} WHERE a = 1");
+    let id = match decision {
+        Some(decision) => Some(decided(&mcp, &sql, decision).await),
+        None => None,
+    };
+    holding.send_replace(true);
+    let call = mcp.start_call("execute", lq(&sql)).await;
+    within("the classification", held.wait_for(|n| *n > 0))
+        .await
+        .unwrap();
+    edit_workspace(&mcp, edit);
+    holding.send_replace(false);
+    let e = failed(call).await;
+    assert_eq!(rows_on(server, table).await, "2", "nothing is written: {e}");
+    if let Some(id) = id.as_ref().filter(|_| decision == Some(Decision::Approve)) {
+        assert!(grant_file(&mcp, id).exists(), "the grant is unspent: {e}");
+    }
+    (mcp, e, id)
+}
+
+#[tokio::test]
+async fn an_approval_is_not_used_on_a_connection_made_read_only_meanwhile() {
+    let server = libsql_server().await;
+    let edit = |text: &str| with_setting(text, READ_ONLY);
+    let approve = Some(Decision::Approve);
+    let (mcp, e, _) = changed_while_classified(&server, "ex_mean_ro", approve, edit).await;
+    assert_eq!(e["code"], "read_only_connection", "{e}");
+    assert!(mcp.approvals().pending().is_empty(), "nothing is filed");
+}
+
+#[tokio::test]
+async fn an_approval_is_not_used_on_a_target_changed_meanwhile() {
+    let server = libsql_server().await;
+    let edit = |text: &str| with_setting(text, TIMEOUT);
+    let approve = Some(Decision::Approve);
+    let (mcp, e, old) = changed_while_classified(&server, "ex_mean_target", approve, edit).await;
+    assert_eq!(e["code"], "connection_changed", "{e}");
+    let pending = mcp.approvals().pending();
+    assert_eq!(pending.len(), 1, "the call is refiled");
+    assert_eq!(e["request_id"], pending[0].id(), "{e}");
+    assert_ne!(Some(pending[0].id()), old.as_deref(), "for the new target");
+}
+
+#[tokio::test]
+async fn an_approval_is_not_carried_to_an_engine_changed_meanwhile() {
+    let server = libsql_server().await;
+    let edit = |_: &str| ON_SQLITE.to_owned();
+    let approve = Some(Decision::Approve);
+    let (mcp, e, _) = changed_while_classified(&server, "ex_mean_engine", approve, edit).await;
+    assert_filed_nothing(&mcp, &e, "moved.db");
+}
+
+#[tokio::test]
+async fn a_call_with_no_approval_files_nothing_for_a_target_changed_meanwhile() {
+    let server = libsql_server().await;
+    let edit = |text: &str| with_setting(text, TIMEOUT);
+    let (mcp, e, _) = changed_while_classified(&server, "ex_mean_none", None, edit).await;
+    let host = server.url().trim_start_matches("http://");
+    let host = host.split(':').next().unwrap();
+    assert_filed_nothing(&mcp, &e, host);
+}
+
+#[tokio::test]
+async fn a_denial_stays_one_on_a_target_changed_meanwhile() {
+    let server = libsql_server().await;
+    let edit = |text: &str| with_setting(text, TIMEOUT);
+    let deny = Some(Decision::Deny);
+    let (mcp, e, id) = changed_while_classified(&server, "ex_mean_deny", deny, edit).await;
+    assert_eq!(e["code"], "connection_changed", "{e}");
+    let message = e["message"].as_str().unwrap();
+    assert!(message.contains("the user denied request"), "{message}");
+    assert_eq!(e["request_id"].as_str(), id.as_deref(), "{e}");
+    assert!(mcp.approvals().pending().is_empty(), "nothing is filed");
+    let answered = mcp.approvals().answered(&id.unwrap()).unwrap();
+    assert!(answered, "the denial is still there to be told");
+}
+
+/// Approves a waiting DELETE of one of `table`'s two rows and adds `setting` to its connection once
+/// the call has claimed the approval, while its session opens.
+async fn changed_after_the_claim(table: &str, setting: &'static str) -> String {
+    let server = libsql_server().await;
+    seed(&server, table).await;
+    let sent = Arc::new(AtomicBool::new(false));
+    let (seen, delete) = (Arc::clone(&sent), format!("DELETE FROM {table}"));
+    let front = LibsqlFront::start(&server, move |call| {
+        if call.runs(&delete) {
+            seen.store(true, Ordering::SeqCst);
+        }
+        call.pass()
+    })
+    .await;
+    // The session's token is looked up after the claim, which takes the grant's file away.
+    let files = Arc::new(Mutex::new(None::<[std::path::PathBuf; 2]>));
+    let (armed, writing) = (Arc::clone(&files), server.mint(&json!({})));
+    let unused = Arc::new(Mutex::new(String::new()));
+    let mcp = through(&server, &front, &unused, move |o| {
+        waiting(LONG_WAIT)(o).env_lookup(move |v| {
+            let mut files = armed.lock().unwrap();
+            if let Some([_, toml]) = files.take_if(|[grant, _]| !grant.exists()) {
+                let text = std::fs::read_to_string(&toml).unwrap();
+                std::fs::write(&toml, with_setting(&text, setting)).unwrap();
+            }
+            (v == LIBSQL_SECRET_VAR).then(|| writing.clone())
+        })
+    })
+    .await;
+    let (call, id) = filed(&mcp, &format!("DELETE FROM {table} WHERE a = 1")).await;
+    {
+        // Held over the decision, so no connect finds the grant not made yet and calls it claimed.
+        let mut files = files.lock().unwrap();
+        mcp.approvals().decide(&id, Decision::Approve).unwrap();
+        *files = Some([grant_file(&mcp, &id), mcp.root().join("dbento.toml")]);
+    }
+    let e = failed(call).await;
+    assert!(files.lock().unwrap().is_none(), "the workspace was edited");
+    assert_eq!(e["code"], "not_run", "{e}");
+    assert_eq!(e["request_id"], id.as_str(), "{e}");
+    assert_eq!(
+        mcp.approvals().grant_state(&id),
+        GrantState::NotRun,
+        "it is recorded so"
+    );
+    assert!(!sent.load(Ordering::SeqCst), "the statement was sent");
+    assert_eq!(rows_on(&server, table).await, "2", "the write ran");
+    let message = e["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("is spent"), "{message}");
+    message
+}
+
+#[tokio::test]
+async fn a_connection_made_read_only_after_the_claim_is_sent_nothing() {
+    let message = changed_after_the_claim("ex_after_ro", READ_ONLY).await;
+    assert!(message.contains("is read-only"), "{message}");
+    assert!(!message.contains("retry"), "{message}");
+}
+
+#[tokio::test]
+async fn a_target_changed_after_the_claim_is_sent_nothing() {
+    let message = changed_after_the_claim("ex_after_target", TIMEOUT).await;
+    assert!(message.contains("changed"), "{message}");
+}
+
+/// Approves a waiting call of `table` whose token check the server then holds, for a client that
+/// records progress every 100 ms. Gives the call's result once `release` let the check answer, or
+/// once `wait` is over, and the notes about the check.
+async fn notes_while_checking(
+    table: &str,
+    wait: Duration,
+    release: bool,
+) -> (CallToolResult, Vec<ProgressNotificationParam>) {
+    let server = libsql_server().await;
+    seed(&server, table).await;
+    let (front, holding, mut held) = holding_front(&server).await;
+    let (ws, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let toml = format!("dbento = 1\n{}", front.connection_toml(&server, "lq"));
+    std::fs::write(ws.path().join("dbento.toml"), toml).unwrap();
+    let token = server.mint(&json!({}));
+    let options = waiting(wait)(McpOptions::new(ws.path()))
+        .approvals_dir(state.path().join("approvals"))
+        .env_targets(Arc::new(dbento_core::MemoryEnvTargets::new()))
+        .env_lookup(move |v| (v == LIBSQL_SECRET_VAR).then(|| token.clone()))
+        .approval_progress(Duration::from_millis(100));
+    let recorder = Recorder::default();
+    let client = recorder.clone().serve(piped(options)).await.unwrap();
+    let peer = client.peer().clone();
+    let Value::Object(args) = lq(&format!("DELETE FROM {table} WHERE a = 1")) else {
+        unreachable!()
+    };
+    let call = tokio::spawn(async move {
+        peer.call_tool(CallToolRequestParams::new("execute".to_owned()).with_arguments(args))
+            .await
+    });
+    let store = ApprovalStore::open(&state.path().join("approvals")).unwrap();
+    let id = filed_in(&store).await;
+    holding.send_replace(true);
+    store.decide(&id, Decision::Approve).unwrap();
+    within("the check", held.wait_for(|n| *n > 0))
+        .await
+        .unwrap();
+    let text = format!("checking that the connection can still write, for request {id}");
+    let checking = || {
+        let notes = recorder.notes();
+        notes
+            .into_iter()
+            .filter(|n| n.message.as_deref() == Some(text.as_str()))
+            .collect::<Vec<_>>()
+    };
+    until("two notes during the check", || checking().len() >= 2).await;
+    if release {
+        holding.send_replace(false);
+    }
+    let result = within("the call", call).await.unwrap().expect("tools/call");
+    // rmcp hands each note to a task of its own, so the last ones may land after the answer.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = recorder.notes().len();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let notes = recorder.notes();
+    assert_eq!(notes.len(), settled, "progress after the answer");
+    for n in &notes {
+        assert_eq!(n.total, Some(wait.as_secs_f64()), "the total is the wait");
+        assert!(
+            n.progress <= wait.as_secs_f64(),
+            "{} of {wait:?}",
+            n.progress
+        );
+    }
+    holding.send_replace(false);
+    client.cancel().await.unwrap();
+    (result, checking())
+}
+
+#[tokio::test]
+async fn progress_goes_on_while_the_token_is_checked() {
+    let (result, notes) = notes_while_checking("ex_note", LONG_WAIT, true).await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert!(notes.len() >= 2);
+}
+
+#[tokio::test]
+async fn progress_during_the_check_never_passes_the_wait() {
+    let (result, notes) = notes_while_checking("ex_note_end", Duration::from_secs(3), false).await;
+    let e = &unfence(&text(&result)).1["error"];
+    assert_eq!(e["code"], "timeout", "{e}");
+    assert!(notes.len() >= 2);
+}
+
+/// A statement that `query` refuses and `execute` does not take for a write.
+#[tokio::test]
+async fn what_neither_tool_runs_is_not_sent_in_a_circle() {
+    let server = libsql_server().await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    for (sql, attaches) in [
+        ("ATTACH ':memory:' AS x", true),
+        ("DETACH x", true),
+        ("PRAGMA user_version", false),
+    ] {
+        let e = refused(&mcp, "query", sql).await;
+        assert_eq!(e["code"], "read_only", "{sql}: {e}");
+        assert_dead_end(&e, "query", false);
+        let e = refused(&mcp, "execute", sql).await;
+        assert_eq!(e["code"], "not_a_write", "{sql}: {e}");
+        assert_dead_end(&e, "execute", attaches);
+    }
+    assert!(mcp.approvals().pending().is_empty());
 }
