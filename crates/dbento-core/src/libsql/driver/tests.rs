@@ -5681,6 +5681,83 @@ async fn a_result_dropped_before_it_told_its_drain_cap_says_what_became_of_the_w
 }
 
 #[tokio::test]
+async fn a_read_stopped_outside_a_transaction_closes_its_stream_on_the_server() {
+    for left in [
+        Left::Cut,
+        Left::BadRow,
+        Left::Capped,
+        Left::Timeout,
+        Left::Cancel,
+    ] {
+        let (server, _s) = dropped_with(left, false, PLAIN).await;
+        assert!(eventually(&server, "close", "c9").await, "{left:?}");
+    }
+}
+
+/// Executes `PLAIN` on `driver` and drops its result with the server's answer still open.
+async fn drop_a_running_read(driver: &mut LibsqlDriver) {
+    let mut script = driver.start_script(PLAIN);
+    promptly(LibsqlDriver::prepare_next(&mut script))
+        .await
+        .unwrap()
+        .unwrap();
+    let ran = promptly(LibsqlDriver::execute(&mut script, Limits::default())).await;
+    drop(ran.expect("the columns arrive"));
+}
+
+#[tokio::test]
+async fn a_read_dropped_outside_a_transaction_closes_its_stream_on_the_server() {
+    let server = routed(hrana_then(
+        Vec::new(),
+        Vec::new(),
+        stalled(&[&head("c9"), BEGIN, ROW]),
+    ))
+    .await;
+    let mut driver = bare_driver(&server, ROOMY_DRAIN).await;
+    drop_a_running_read(&mut driver).await;
+    assert!(eventually(&server, "close", "c9").await);
+}
+
+#[tokio::test]
+async fn an_unanswered_close_of_a_dropped_read_holds_up_nothing() {
+    let inner = hrana_then(Vec::new(), Vec::new(), stalled(&[&head("c9"), BEGIN, ROW]));
+    let server = routed(move |path: &str, body: &Value| {
+        if body["requests"][0]["type"] == "close" && body["baton"] == "c9" {
+            return vec![(Duration::from_secs(60), Vec::new())];
+        }
+        inner(path, body)
+    })
+    .await;
+    let mut driver = bare_driver(&server, ROOMY_DRAIN).await;
+    drop_a_running_read(&mut driver).await;
+    assert!(eventually(&server, "close", "c9").await, "the close is out");
+
+    let next = async {
+        let mut script = driver.start_script("SELECT 1");
+        LibsqlDriver::prepare_next(&mut script).await.unwrap()?;
+        LibsqlDriver::execute(&mut script, Limits::default())
+            .await
+            .map(|_| ())
+    };
+    let next = tokio::time::timeout(Duration::from_secs(1), next).await;
+    assert!(matches!(next, Ok(Ok(()))), "it does not wait: {next:?}");
+    assert!(
+        sent(&server, "cursor")[1]["baton"].is_null(),
+        "a new stream"
+    );
+
+    let shared = Arc::downgrade(&driver.shared);
+    drop(driver);
+    let gone = tokio::time::timeout(Duration::from_secs(3), async {
+        while shared.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    gone.await
+        .expect("the close gives up and lets go of the session");
+}
+
+#[tokio::test]
 async fn an_abandoned_read_dropped_before_it_told_its_end_stays_quiet() {
     let quiet = Told::always(Says::Nothing, Says::Nothing);
     for left in [

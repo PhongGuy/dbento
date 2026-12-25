@@ -804,6 +804,19 @@ impl Shared {
         self.end(end);
     }
 
+    /// Gives up a read no transaction holds, and the session goes on: nothing waits for the
+    /// close, since the next statement opens a stream of its own. Unclosed, the server would keep
+    /// a database connection for the stream until it expires.
+    fn abandon(self: &Arc<Self>, cursor: Cursor) {
+        let baton = cursor.baton().map(str::to_owned);
+        // Dropping the cursor closes its socket, which stops the statement on the server.
+        drop(cursor);
+        self.put_idle(None);
+        if let Some(baton) = baton {
+            self.close_later(baton);
+        }
+    }
+
     /// A best-effort `close` of `baton` in the background, bounded by `CLOSE_BOUND`; with no
     /// runtime it is skipped, and the server expires the stream instead.
     fn close_later(self: &Arc<Self>, baton: String) {
@@ -1395,22 +1408,17 @@ impl LibsqlStream {
     }
 
     /// The statement stopped before its terminal entry. A read with no baton held is abandoned
-    /// and the session goes on; anything else ends it, closing the cut stream in the background.
+    /// and the session goes on; anything else ends it. The cut stream is closed in the background.
     fn stop(&mut self) {
         let Some(cursor) = self.cursor.take() else {
             return;
         };
-        let baton = cursor.baton().map(str::to_owned);
-        // Dropping the cursor closes its socket, which stops the statement on the server.
-        drop(cursor);
         if self.abandon {
-            self.shared.put_idle(None);
-            return;
+            self.shared.abandon(cursor);
+        } else {
+            let end = cut_end(self.fate.rolls_back_at_cap);
+            self.shared.stop_cursor(cursor, end);
         }
-        if let Some(baton) = baton {
-            self.shared.close_later(baton);
-        }
-        self.shared.end(cut_end(self.fate.rolls_back_at_cap));
     }
 
     /// Adds one row; returns a batch when one closes.
@@ -1627,10 +1635,7 @@ impl Drop for LibsqlStream {
         // terminal entry is owed to the next call, which drains it, and past it an error not yet
         // told is owed to `settle`.
         match (self.cursor.take(), self.failed.take()) {
-            (Some(cursor), _) if self.abandon => {
-                drop(cursor);
-                self.shared.put_idle(None);
-            }
+            (Some(cursor), _) if self.abandon => self.shared.abandon(cursor),
             (Some(cursor), _) => self.shared.owe(Box::new(cursor), self.fate),
             (None, Some(e)) if !self.abandon => self.shared.keep_untold(e),
             // A BEGIN describes as a read too, and its check may have ended the session: only that
