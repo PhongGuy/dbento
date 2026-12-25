@@ -105,7 +105,7 @@ async fn waiting(wait: Duration) -> TestServer {
 }
 
 /// Polls `check` every 10 ms for up to 10 s.
-async fn until(what: &str, mut check: impl FnMut() -> bool) {
+pub(crate) async fn until(what: &str, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !check() {
         assert!(Instant::now() < deadline, "{what} never happened");
@@ -488,7 +488,13 @@ async fn a_second_no_response_asks_the_ai_to_stop_and_an_answer_resets_the_count
 
 /// Records every progress notification the server sends.
 #[derive(Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<ProgressNotificationParam>>>);
+pub(crate) struct Recorder(Arc<Mutex<Vec<ProgressNotificationParam>>>);
+
+impl Recorder {
+    pub(crate) fn notes(&self) -> Vec<ProgressNotificationParam> {
+        self.0.lock().unwrap().clone()
+    }
+}
 
 impl ClientHandler for Recorder {
     async fn on_progress(
@@ -521,6 +527,12 @@ async fn served() -> (TempDir, TempDir, DuplexStream) {
         .approval_wait(Duration::from_secs(10))
         .approval_poll(Duration::from_millis(20))
         .approval_progress(Duration::from_millis(50));
+    let client_io = piped(options);
+    (ws, state, client_io)
+}
+
+/// Serves `options` over a pipe and gives the client's end of it.
+pub(crate) fn piped(options: McpOptions) -> DuplexStream {
     let server = DbentoServer::new(options, Arc::new(MemoryStore::new())).unwrap();
     let (server_io, client_io) = tokio::io::duplex(1 << 20);
     tokio::spawn(async move {
@@ -528,10 +540,10 @@ async fn served() -> (TempDir, TempDir, DuplexStream) {
             let _ = running.waiting().await;
         }
     });
-    (ws, state, client_io)
+    client_io
 }
 
-async fn filed_in(store: &ApprovalStore) -> String {
+pub(crate) async fn filed_in(store: &ApprovalStore) -> String {
     until("the request to be filed", || store.pending().len() == 1).await;
     store.pending()[0].id().to_owned()
 }

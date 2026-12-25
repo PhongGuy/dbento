@@ -7,15 +7,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::common::{TestServer, text, unfence};
-use dbento_core::{Decision, GrantState, Unguarded, Writes};
+use crate::execute_wait::{Recorder, filed_in, piped, until};
+use dbento_core::{ApprovalStore, Decision, GrantState, Unguarded, Writes};
 use dbento_mcp::McpOptions;
 use dbento_testkit::{
     LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, libsql_server, private_libsql_server,
 };
-use rmcp::RoleClient;
-use rmcp::model::ServerResult;
+use rmcp::model::{CallToolRequestParams, CallToolResult, ProgressNotificationParam, ServerResult};
 use rmcp::service::RequestHandle;
+use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::sync::watch;
 
 /// Well past what one call takes on the shared sqld.
@@ -921,4 +923,88 @@ async fn a_connection_made_read_only_after_the_claim_is_sent_nothing() {
 async fn a_target_changed_after_the_claim_is_sent_nothing() {
     let message = changed_after_the_claim("ex_after_target", TIMEOUT).await;
     assert!(message.contains("changed"), "{message}");
+}
+
+/// Approves a waiting call of `table` whose token check the server then holds, for a client that
+/// records progress every 100 ms. Gives the call's result once `release` let the check answer, or
+/// once `wait` is over, and the notes about the check.
+async fn notes_while_checking(
+    table: &str,
+    wait: Duration,
+    release: bool,
+) -> (CallToolResult, Vec<ProgressNotificationParam>) {
+    let server = libsql_server().await;
+    seed(&server, table).await;
+    let (front, holding, mut held) = holding_front(&server).await;
+    let (ws, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let toml = format!("dbento = 1\n{}", front.connection_toml(&server, "lq"));
+    std::fs::write(ws.path().join("dbento.toml"), toml).unwrap();
+    let token = server.mint(&json!({}));
+    let options = waiting(wait)(McpOptions::new(ws.path()))
+        .approvals_dir(state.path().join("approvals"))
+        .env_targets(Arc::new(dbento_core::MemoryEnvTargets::new()))
+        .env_lookup(move |v| (v == LIBSQL_SECRET_VAR).then(|| token.clone()))
+        .approval_progress(Duration::from_millis(100));
+    let recorder = Recorder::default();
+    let client = recorder.clone().serve(piped(options)).await.unwrap();
+    let peer = client.peer().clone();
+    let Value::Object(args) = lq(&format!("DELETE FROM {table} WHERE a = 1")) else {
+        unreachable!()
+    };
+    let call = tokio::spawn(async move {
+        peer.call_tool(CallToolRequestParams::new("execute".to_owned()).with_arguments(args))
+            .await
+    });
+    let store = ApprovalStore::open(&state.path().join("approvals")).unwrap();
+    let id = filed_in(&store).await;
+    holding.send_replace(true);
+    store.decide(&id, Decision::Approve).unwrap();
+    within("the check", held.wait_for(|n| *n > 0))
+        .await
+        .unwrap();
+    let text = format!("checking that the connection can still write, for request {id}");
+    let checking = || {
+        let notes = recorder.notes();
+        notes
+            .into_iter()
+            .filter(|n| n.message.as_deref() == Some(text.as_str()))
+            .collect::<Vec<_>>()
+    };
+    until("two notes during the check", || checking().len() >= 2).await;
+    if release {
+        holding.send_replace(false);
+    }
+    let result = within("the call", call).await.unwrap().expect("tools/call");
+    // rmcp hands each note to a task of its own, so the last ones may land after the answer.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = recorder.notes().len();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let notes = recorder.notes();
+    assert_eq!(notes.len(), settled, "progress after the answer");
+    for n in &notes {
+        assert_eq!(n.total, Some(wait.as_secs_f64()));
+        assert!(
+            n.progress <= wait.as_secs_f64(),
+            "{} of {wait:?}",
+            n.progress
+        );
+    }
+    holding.send_replace(false);
+    client.cancel().await.unwrap();
+    (result, checking())
+}
+
+#[tokio::test]
+async fn progress_goes_on_while_the_token_is_checked() {
+    let (result, notes) = notes_while_checking("ex_note", LONG_WAIT, true).await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert!(notes.len() >= 2);
+}
+
+#[tokio::test]
+async fn progress_during_the_check_never_passes_the_wait() {
+    let (result, notes) = notes_while_checking("ex_note_end", Duration::from_secs(3), false).await;
+    let e = &unfence(&text(&result)).1["error"];
+    assert_eq!(e["code"], "timeout", "{e}");
+    assert!(notes.len() >= 2);
 }

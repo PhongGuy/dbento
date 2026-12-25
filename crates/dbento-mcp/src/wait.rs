@@ -1,6 +1,7 @@
 //! The wait between filing an approval request and the user's answer in the app. The call
 //! only peeks, claims and withdraws, so a request is only ever decided in the app.
 
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -79,11 +80,8 @@ pub(crate) async fn wait_for_answer(
         Ok((guard, at))
     })
     .await?;
-    // Progress goes only to a client that sent a token, and only from this loop, so nothing
-    // is reported once the wait has ended.
-    let token = context.meta.get_progress_token();
-    let every = server.approval_progress();
-    let mut next_note = arrival + every;
+    let mut notes = Notes::new(context, arrival, wait, server.approval_progress());
+    let waiting = format!("waiting for approval of request {id} in the Dbento app");
     let exit = loop {
         let now = Instant::now();
         if now >= deadline {
@@ -93,14 +91,8 @@ pub(crate) async fn wait_for_answer(
         if first_cancel(context.ct.cancelled(), nap).await.is_none() {
             break Exit::Cancelled;
         }
-        let now = Instant::now();
-        if let Some(token) = token.as_ref().filter(|_| now >= next_note) {
-            note_progress(context, token.clone(), arrival, wait, &id).await;
-            // A late wake keeps the cadence rather than sending a burst to catch up.
-            next_note += every;
-            if next_note <= now {
-                next_note = now + every;
-            }
+        if notes.due() {
+            notes.send(&waiting).await;
         }
         let (answered, filed) = match look(&dir, &id).await {
             Ok(seen) => seen,
@@ -125,7 +117,7 @@ pub(crate) async fn wait_for_answer(
                 },
             }
         }
-        match settle(&call, deadline).await {
+        match settle(&call, &mut notes, deadline).await {
             Ok(answer) => {
                 // The marker goes before the statement runs, so the app stops counting down.
                 release(guard).await;
@@ -135,24 +127,78 @@ pub(crate) async fn wait_for_answer(
         }
     };
     let late_bound = deadline + 4 * poll;
-    leave(&call, guard, filed_at, exit, late_bound).await
+    leave(&call, &mut notes, guard, filed_at, exit, late_bound).await
 }
 
-/// Tells the client how long the call has waited so far, out of `wait`; a failed send is
-/// ignored, since progress is only a courtesy.
-async fn note_progress(
-    context: &RequestContext<RoleServer>,
-    token: ProgressToken,
+/// The progress notes of one wait, sent only to a client that asked for them and only before the
+/// wait is over, so none tells of more time than its total.
+struct Notes<'a> {
+    context: &'a RequestContext<RoleServer>,
+    token: Option<ProgressToken>,
     arrival: Instant,
     wait: Duration,
-    id: &str,
-) {
-    let note = ProgressNotificationParam::new(token, arrival.elapsed().as_secs_f64())
-        .with_total(wait.as_secs_f64())
-        .with_message(format!(
-            "waiting for approval of request {id} in the Dbento app"
-        ));
-    let _ = context.peer.notify_progress(note).await;
+    every: Duration,
+    next: Instant,
+}
+
+impl<'a> Notes<'a> {
+    fn new(
+        context: &'a RequestContext<RoleServer>,
+        arrival: Instant,
+        wait: Duration,
+        every: Duration,
+    ) -> Notes<'a> {
+        Notes {
+            context,
+            token: context.meta.get_progress_token(),
+            arrival,
+            wait,
+            every,
+            next: arrival + every,
+        }
+    }
+
+    /// Whether it is time for the next note.
+    fn due(&self) -> bool {
+        self.token.is_some() && Instant::now() >= self.next
+    }
+
+    /// Tells the client `text` and how long the call has waited so far; a failed send is ignored,
+    /// since progress is only a courtesy.
+    async fn send(&mut self, text: &str) {
+        let now = Instant::now();
+        // Moved on before the send, which may be dropped halfway. A late note keeps the cadence
+        // rather than sending a burst to catch up.
+        self.next += self.every;
+        if self.next <= now {
+            self.next = now + self.every;
+        }
+        let waited = now.duration_since(self.arrival);
+        let Some(token) = self.token.clone().filter(|_| waited < self.wait) else {
+            return;
+        };
+        let note = ProgressNotificationParam::new(token, waited.as_secs_f64())
+            .with_total(self.wait.as_secs_f64())
+            .with_message(text);
+        let _ = self.context.peer.notify_progress(note).await;
+    }
+
+    /// `work`'s output, with `text` sent on each note's time until then. The work is polled
+    /// first, so a stuck send delays nothing and no note follows the answer.
+    async fn during<T>(&mut self, text: &str, work: impl Future<Output = T>) -> T {
+        let endless = async {
+            while self.token.is_some() && self.next < self.arrival + self.wait {
+                tokio::time::sleep_until(self.next.into()).await;
+                self.send(text).await;
+            }
+            std::future::pending::<Infallible>().await
+        };
+        tokio::select! {
+            biased;
+            done = work => done,
+            never = endless => match never {},
+        }
+    }
 }
 
 /// Reads whether `id` has an answer and when its live filing was made; claims nothing.
@@ -180,14 +226,14 @@ async fn peek(dir: &Path, id: &str, poll: Duration) -> Result<Peeked, ToolError>
 /// Claims the answer, unless `claim_by` passed or the call was cancelled first; on libSQL the
 /// token must still be able to write. A refused answer is an `Exit::Failed`; a claim that finds
 /// nothing is `Closed`.
-async fn settle(call: &Call<'_>, claim_by: Instant) -> Result<Answer, Exit> {
+async fn settle(call: &Call<'_>, notes: &mut Notes<'_>, claim_by: Instant) -> Result<Answer, Exit> {
     let id = call.asked.request.id();
     let checked = call.asked.engine == Engine::Libsql && {
         let (server, asked) = (call.server.clone(), call.asked.clone());
         let found = with_store(call.dir, move |store| recheck(&server, store, &asked))
             .await
             .map_err(Exit::Failed)?;
-        usable(call, &found, claim_by).await?
+        usable(call, notes, &found, claim_by).await?
     };
     let (server, asked) = (call.server.clone(), call.asked.clone());
     let ct = call.context.ct.clone();
@@ -209,7 +255,12 @@ async fn settle(call: &Call<'_>, claim_by: Instant) -> Result<Answer, Exit> {
 
 /// Fails unless the token `found` has now may write, asking no later than `claim_by`; nothing is
 /// claimed. False when it did not ask: a denial is told whatever the token is.
-async fn usable(call: &Call<'_>, found: &Found, claim_by: Instant) -> Result<bool, Exit> {
+async fn usable(
+    call: &Call<'_>,
+    notes: &mut Notes<'_>,
+    found: &Found,
+    claim_by: Instant,
+) -> Result<bool, Exit> {
     let asked = call.asked.request.clone();
     let verdict = blocking(call.dir, move |store| Ok(store.verdict(&asked)))
         .await
@@ -217,13 +268,18 @@ async fn usable(call: &Call<'_>, found: &Found, claim_by: Instant) -> Result<boo
     if verdict == Verdict::Denied {
         return Ok(false);
     }
-    let check = tokio::time::timeout_at(claim_by.into(), check_token(call.server, found));
+    let id = call.asked.request.id();
+    let text = format!("checking that the connection can still write, for request {id}");
+    // Boxed, since the future of a connect is large and every layer around it would copy it.
+    let check = Box::pin(check_token(call.server, found));
+    let check = tokio::time::timeout_at(claim_by.into(), check);
+    let check = notes.during(&text, check);
     match first_cancel(call.context.ct.cancelled(), check).await {
         None => Err(Exit::Cancelled),
         Some(answer) => answer
             .unwrap_or_else(|_| Err(check_timed_out()))
             .map(|()| true)
-            .map_err(|e| Exit::Failed(e.into_unspent(call.asked.request.id()))),
+            .map_err(|e| Exit::Failed(e.into_unspent(id))),
     }
 }
 
@@ -251,6 +307,7 @@ async fn respond(call: &Call<'_>, answer: Answer) -> Result<ExecuteResult, ToolE
 /// the wait ended, and only before `late_bound`; an error or a cancel never claims.
 async fn leave(
     call: &Call<'_>,
+    notes: &mut Notes<'_>,
     guard: WaitGuard,
     filed_at: SystemTime,
     exit: Exit,
@@ -283,7 +340,7 @@ async fn leave(
         Exit::Deadline | Exit::Closed => {
             if others == 0 && withdraw(dir, id, filed_at).await? == Withdraw::Lost {
                 match peek(dir, id, server.approval_poll()).await? {
-                    Peeked::Answered => match settle(call, late_bound).await {
+                    Peeked::Answered => match settle(call, notes, late_bound).await {
                         Ok(answer) => return respond(call, answer).await,
                         Err(Exit::Failed(e)) => return Err(e),
                         Err(_) => {}
