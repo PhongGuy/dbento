@@ -115,10 +115,15 @@ impl LibsqlCall {
 
     /// Runs the request on the server and gives its whole raw answer, sending the client nothing.
     pub async fn fetch(&self) -> Vec<u8> {
-        // Asked to close, the server ends its answer with the connection.
+        // Asked to close, the server ends its answer with the connection but does not say so. The
+        // client must be told, or it may send its next request on a socket about to close.
         let head = self.head.replacen("\r\n", "\r\nconnection: close\r\n", 1);
         let request = format!("{head}\r\n\r\n{}", self.body);
-        exchange(&self.upstream, request.as_bytes(), STEP_LIMIT).await
+        let mut answer = exchange(&self.upstream, request.as_bytes(), STEP_LIMIT).await;
+        let status = answer.windows(2).position(|w| w == b"\r\n");
+        let at = status.expect("an answer has a status line") + 2;
+        answer.splice(at..at, *b"connection: close\r\n");
+        answer
     }
 
     /// Sends the client raw answer bytes; a client that has gone is ignored.
