@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::{Pilot, approval_target, bounds, find_node, launch_args, sqlite_workspace};
 use dbento_app::app::AppPaths;
-use dbento_app::approvals::HIDDEN_NOTE;
+use dbento_app::confirm::HIDDEN_NOTE;
 use dbento_core::{ApprovalRequest, ApprovalStore, Writes};
 use serde_json::{Value, json};
 
