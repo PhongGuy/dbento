@@ -21,7 +21,8 @@ use crate::export::pragma_admitted;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem, TruncatedBy, Writes,
+    LIBSQL_UNPARSED, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem,
+    TruncatedBy, Writes,
 };
 use crate::sqlite::{lead, past_filler};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
@@ -531,12 +532,16 @@ impl Shared {
     /// error and the session goes on. Inside one the session ends with `lost` instead.
     fn failed_request(&self, e: HttpError, writes: Writes) -> ExecuteError {
         self.put_idle(None);
+        if let HttpError::Status { status, error, .. } = &e
+            && refuses_unparsed(*status, error.as_deref())
+        {
+            let message = error.clone().unwrap_or_default();
+            return ExecuteError::database(LIBSQL_UNPARSED, message);
+        }
         // Past the dial the request may have reached the server, so a write may have committed.
         let unsure = !matches!(writes, Writes::No)
             && match &e {
-                HttpError::Status { status, error, .. } => {
-                    !refuses_unrun(*status) && !refuses_unparsed(*status, error.as_deref())
-                }
+                HttpError::Status { status, .. } => !refuses_unrun(*status),
                 HttpError::Io { refused, .. } => !refused,
                 HttpError::Protocol(_) => true,
                 HttpError::Tls(_) => false,

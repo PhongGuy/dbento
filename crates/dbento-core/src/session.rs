@@ -858,6 +858,13 @@ impl ExecuteError {
         )
     }
 
+    /// True when `engine` refused the statement before it ran anything, so nothing was saved.
+    /// Only libSQL is known by its error alone, when its server cannot parse the text.
+    pub fn refused_unrun(&self, engine: Engine) -> bool {
+        engine == Engine::Libsql
+            && matches!(self, ExecuteError::Database { code, .. } if code == LIBSQL_UNPARSED)
+    }
+
     /// The error of a write whose answer was lost for `reason`; `session_open` says whether the
     /// session can still run statements. `reason` must not itself say that the session is closed,
     /// since the text adds that when it is.
@@ -882,6 +889,9 @@ impl ExecuteError {
         }
     }
 }
+
+/// The code of a statement sqld refused because it could not parse it, before running anything.
+pub(crate) const LIBSQL_UNPARSED: &str = "SQL_PARSE_ERROR";
 
 /// What a stopped libSQL statement did to the session: true of the drop exception, of a statement
 /// stopped before it was sent or while it was prepared, of one that was rolled back, and of a
@@ -3505,6 +3515,29 @@ mod tests {
             ExecuteError::Timeout.message_for(Engine::Mysql),
             "the statement timed out"
         );
+    }
+
+    #[test]
+    fn only_a_libsql_parse_refusal_proves_that_nothing_ran() {
+        let parse = ExecuteError::database("SQL_PARSE_ERROR", "no");
+        assert!(parse.refused_unrun(Engine::Libsql));
+        for engine in [
+            Engine::Postgres,
+            Engine::Sqlite,
+            Engine::Mysql,
+            Engine::Mssql,
+            Engine::Surrealdb,
+        ] {
+            assert!(!parse.refused_unrun(engine), "{engine:?}");
+        }
+        for other in [
+            ExecuteError::database("HTTP 500", "no"),
+            ExecuteError::database("SQLITE_CONSTRAINT", "no"),
+            ExecuteError::Cancelled,
+            ExecuteError::WriteUnconfirmed,
+        ] {
+            assert!(!other.refused_unrun(Engine::Libsql), "{other}");
+        }
     }
 
     #[test]

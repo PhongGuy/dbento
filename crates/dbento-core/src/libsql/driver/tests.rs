@@ -4274,10 +4274,16 @@ async fn sqld_a_write_that_cannot_be_parsed_does_not_say_it_may_have_committed()
     let (_, end) = read(&mut s, &format!("INSERT INTO {table} VALUES (")).await;
     assert_eq!(sqld_rows(&server, table).await, 0);
     assert!(
-        matches!(&end, Err(ExecuteError::Database { code, .. }) if code == "HTTP 500"),
+        matches!(&end, Err(ExecuteError::Database { code, .. }) if code == "SQL_PARSE_ERROR"),
         "{end:?}"
     );
+    assert!(refused_unrun(&end), "{end:?}");
     assert!(!says_may_have_committed(&end), "{end:?}");
+}
+
+/// Whether the error says that the server refused the statement before it ran anything.
+fn refused_unrun(end: &Result<(), ExecuteError>) -> bool {
+    end.as_ref().is_err_and(|e| e.refused_unrun(Engine::Libsql))
 }
 
 /// sqld's own 500 answers to a text it cannot parse, as measured.
@@ -4314,7 +4320,7 @@ async fn an_autocommit_write_answered_by_any_status_a_proxy_may_give_says_it_may
         for answer in &answers {
             let end = autocommit_write_answered(caller, answer.clone()).await;
             assert!(
-                says_may_have_committed(&end),
+                says_may_have_committed(&end) && !refused_unrun(&end),
                 "{caller:?}, {}: {end:?}",
                 String::from_utf8_lossy(answer)
             );
@@ -4330,9 +4336,10 @@ async fn an_autocommit_write_sqld_cannot_parse_keeps_its_plain_message() {
             let end = autocommit_write_answered(caller, refusal).await;
             assert!(
                 matches!(&end, Err(ExecuteError::Database { code, message, .. })
-                    if code == "HTTP 500" && message == error),
+                    if code == "SQL_PARSE_ERROR" && message == error),
                 "{caller:?}: {end:?}"
             );
+            assert!(refused_unrun(&end), "{caller:?}: {end:?}");
         }
     }
 }
