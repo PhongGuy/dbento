@@ -4,15 +4,16 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, Classification, Engine, ExecuteError,
+    ApprovalRequest, ApprovalStore, ApprovalTarget, Classification, Engine, ExecuteError,
     HistoryEntry, HistoryOutcome, HistorySource, Limits, Outcome, ReadOnlyEnforcement, RunOutcome,
-    RunTicket, Session, Writes, statement_count,
+    RunTicket, Session, Writes, leading_keyword, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::claim::{Asked, Claimed, claim_now, still_claimed, store_failed, with_store};
 use crate::error::{RunClass, ToolError};
 use crate::query::{history_outcome, one_statement};
 use crate::server::{DbentoServer, Found};
@@ -71,10 +72,7 @@ pub(crate) async fn run(
         ));
     }
     if classification.writes == Writes::No {
-        return Err(ToolError::new(
-            "not_a_write",
-            "the statement only reads; run it with the `query` tool".to_owned(),
-        ));
+        return Err(not_a_write(found.conn.engine(), &args.sql));
     }
     // Refused before the store is touched: an approved run could never succeed, and an
     // existing grant stays for a token that can write.
@@ -95,39 +93,45 @@ pub(crate) async fn run(
         classification.unguarded,
     );
     let id = request.id().to_owned();
+    let asked = Asked {
+        request,
+        engine: found.conn.engine(),
+    };
     let wait = server.approval_wait();
-    // The store's file operations block, so they run off the async runtime. A call with no
-    // answer yet looks for a grant of the same call made while the connection pointed
-    // elsewhere, so the AI learns why it must ask again; only that call and one that will
-    // not wait file the request here, unflagged, since a waiting call files its own.
-    let (first, folder) = (request.clone(), dir.clone());
-    let ((claim, reason, ticket), changed) = tokio::task::spawn_blocking(move || {
-        let store = ApprovalStore::open(&folder)?;
-        let claimed = store.claim_run(first.id())?;
+    // A call with no answer yet looks for a grant of the same call made while the connection
+    // pointed elsewhere, so the AI learns why it must ask again; only that call and one that
+    // will not wait file the request here, unflagged, since a waiting call files its own.
+    let (first, claimant, ct) = (asked.clone(), server.clone(), context.ct.clone());
+    let (claimed, changed) = with_store(&dir, move |store| {
+        let claimed = claim_now(&claimant, store, &first, None, || ct.is_cancelled())?;
         let mut changed = None;
-        if claimed.0 == Claim::None {
-            changed = store.changed_grant(&first);
+        if matches!(claimed, Claimed::Unanswered) {
+            changed = store.changed_grant(&first.request);
             if changed.is_some() || wait.is_zero() {
-                store.request(&first)?;
+                store
+                    .request(&first.request)
+                    .map_err(|e| store_failed(&e))?;
             }
         }
-        Ok::<_, dbento_core::ApprovalError>((claimed, changed))
+        Ok((claimed, changed))
     })
-    .await
-    .map_err(|_| unavailable("reading the approvals folder failed"))?
-    .map_err(|e| unavailable(&e.to_string()))?;
+    .await?;
     let name = &args.connection;
-    if claim != Claim::None || changed.is_some() {
+    if changed.is_some() {
         server.reset_no_response(&id);
     }
-    match (claim, changed) {
-        (Claim::Granted, _) => {
-            let grant = Grant { id, ticket };
-            run_granted(server, &found, &args, context, grant).await
-        }
-        (Claim::Denied, _) => Err(denied(&id, reason)),
-        (Claim::None, Some(old)) => Err(connection_changed(name, &old, &display, &id)),
-        (Claim::None, None) if wait.is_zero() => Err(ToolError::new(
+    match (claimed, changed) {
+        (Claimed::Run(found, grant), _) => run_granted(server, &found, &args, context, grant).await,
+        (Claimed::Denied(reason), _) => Err(denied(&id, reason)),
+        (Claimed::Late | Claimed::Cancelled, _) => Err(ToolError::new(
+            "cancelled",
+            format!(
+                "cancelled before any approval of request {id} was used; this call ran nothing"
+            ),
+        )
+        .with_request_id(&id)),
+        (Claimed::Unanswered, Some(old)) => Err(connection_changed(name, &old, &display, &id)),
+        (Claimed::Unanswered, None) if wait.is_zero() => Err(ToolError::new(
             "approval_required",
             format!(
                 "ask the user to approve request {id} for connection {name:?} ({display}) in \
@@ -135,12 +139,26 @@ pub(crate) async fn run(
             ),
         )
         .with_request_id(&id)),
-        (Claim::None, None) => {
-            wait_for_answer(server, &args, context, dir, request, arrival, arrival_wall).await
+        (Claimed::Unanswered, None) => {
+            wait_for_answer(server, &args, context, dir, asked, arrival, arrival_wall).await
         }
-        // A claim this build does not know must not read as "ask again".
-        _ => Err(unavailable("the approval store answered an unknown claim")),
     }
+}
+
+/// The refusal of a statement read as a read. `query` refuses some of these too, so the answer
+/// says when to stop instead of sending the client from one tool to the other.
+fn not_a_write(engine: Engine, sql: &str) -> ToolError {
+    let keyword = leading_keyword(sql).to_ascii_uppercase();
+    let attaches = matches!(engine, Engine::Sqlite | Engine::Libsql)
+        && matches!(keyword.as_str(), "ATTACH" | "DETACH");
+    let message = if attaches {
+        format!("{keyword} is not available through MCP; the user can run it in the Dbento app")
+    } else {
+        "Dbento reads this as a read; run it with `query`. If `query` refuses it too, this server \
+         cannot run it."
+            .to_owned()
+    };
+    ToolError::new("not_a_write", message)
 }
 
 /// The `read_only_connection` refusal: `execute` never runs on a read-only connection.
@@ -190,7 +208,7 @@ pub(crate) fn connection_changed(name: &str, old: &str, display: &str, id: &str)
     ToolError::new(
         "connection_changed",
         format!(
-            "connection {name:?} changed (target or session settings) after request {old} was \
+            "connection {name:?} changed (target, session or AI settings) after request {old} was \
              approved, so it was not run; it now points at {display}; ask the user to approve \
              request {id} in the Dbento app, then retry the identical call"
         ),
@@ -301,9 +319,25 @@ pub(crate) async fn run_granted(
     let started = Instant::now();
     let engine = opened.session.engine();
     let cancel = opened.session.cancel_handle();
-    let work = run_once(&mut opened.session, &args.sql, || context.ct.is_cancelled());
+    // Opening the session and preparing the statement took time in which the workspace can have
+    // changed, so the connection is checked again as the last step before the send.
+    let mut changed = None;
+    let check = async {
+        changed = still_claimed(server, &args.connection, &found.conn)
+            .await
+            .err();
+        changed.is_none()
+    };
+    let work = run_once(&mut opened.session, &args.sql, check, || {
+        context.ct.is_cancelled()
+    });
     // The work borrows the session, so it is over or dropped by the time close runs.
     let answered = until_answered(context, &cancel, work).await;
+    if let Some(e) = changed {
+        let _ = opened.session.close().await;
+        record_run(server, ticket, RunOutcome::NotRun).await;
+        return Err(e.into_not_run(&id));
+    }
     let elapsed = started.elapsed();
     let Ended {
         ran,
@@ -366,11 +400,12 @@ async fn record_run(server: &DbentoServer, ticket: Option<RunTicket>, outcome: R
     }
 }
 
-/// Executes the script's only statement, dropping any rows it returns; `not_sent` when the
-/// request was already `cancelled` once the statement was prepared.
+/// Executes the script's only statement, dropping any rows it returns; `not_sent` when, once the
+/// statement was prepared, `may_run` answered false or the request was already `cancelled`.
 async fn run_once(
     session: &mut Session,
     sql: &str,
+    may_run: impl Future<Output = bool>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Outcome, ToolError> {
     let engine = session.engine();
@@ -382,7 +417,7 @@ async fn run_once(
     };
     // SQLite aims a cancel at the latest prepared statement, so one fired during the prepare has
     // missed this one. Nothing may be awaited between this check and the send.
-    if cancelled() {
+    if !may_run.await || cancelled() {
         pending.skip();
         return Err(ToolError::not_sent());
     }
@@ -913,7 +948,8 @@ mod tests {
             flag.store(true, Ordering::SeqCst);
             tokio::task::yield_now().await;
         };
-        let work = run_once(&mut opened.session, "DELETE FROM t", || {
+        let may_run = std::future::ready(true);
+        let work = run_once(&mut opened.session, "DELETE FROM t", may_run, || {
             flag.load(Ordering::SeqCst)
         });
         let answer =

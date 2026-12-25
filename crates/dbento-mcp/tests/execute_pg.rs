@@ -1,11 +1,14 @@
 //! `execute` on Postgres: classification in a read-only session, then approval.
 use std::time::Duration;
 
-use crate::common::TestServer;
 use crate::common::proxy::HoldProxy;
+use crate::common::{TestServer, text, unfence};
 use dbento_core::{Decision, GrantState, History, HistoryFilter, HistoryOutcome};
 use dbento_testkit::{PgDb, pg_db};
-use serde_json::json;
+use rmcp::RoleClient;
+use rmcp::model::ServerResult;
+use rmcp::service::RequestHandle;
+use serde_json::{Value, json};
 
 #[tokio::test]
 async fn postgres_refuses_transaction_control_and_reads_and_files_writes() {
@@ -257,4 +260,95 @@ async fn an_error_after_a_procedure_committed_leaves_the_grant_unknown() {
         assert!(!answer.contains("may or may not"), "{sql}: {answer}");
         assert!(!recorded.contains("may or may not"), "{sql}: {recorded}");
     }
+}
+
+/// Approves a waiting UPDATE, holds its prepare on a lock of the table while `setting` is added to
+/// the connection, then lets the prepare finish. Gives the call's message.
+async fn changed_while_prepared(setting: &str) -> String {
+    let db = pg_db().await;
+    let locker = db.admin().await;
+    locker
+        .batch_execute("CREATE TABLE t(a int); INSERT INTO t VALUES (1)")
+        .await
+        .unwrap();
+    let server = TestServer::postgres_with(&db, "", |o| {
+        o.approval_wait(Duration::from_secs(30))
+            .approval_poll(Duration::from_millis(20))
+    })
+    .await;
+    let sql = "UPDATE t SET a = 2 WHERE a = 1";
+    let handle = server
+        .start_call("execute", json!({"connection": "pg", "sql": sql}))
+        .await;
+    let filed = async {
+        while server.approvals().pending().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server.approvals().pending()[0].id().to_owned()
+    };
+    let id = tokio::time::timeout(Duration::from_secs(20), filed)
+        .await
+        .expect("the call files a request");
+    // The classification is over once the request is filed, so only the run's prepare meets this.
+    locker
+        .batch_execute("BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    server.approvals().decide(&id, Decision::Approve).unwrap();
+    let blocked = format!(
+        "SELECT count(*) FROM pg_stat_activity WHERE query = '{sql}' AND datname = '{}' \
+         AND wait_event_type = 'Lock'",
+        db.database()
+    );
+    assert!(until(&db, &blocked, "1").await, "the prepare never waited");
+    let toml = server.root().join("dbento.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, format!("{text}\n{setting}\n")).unwrap();
+    locker.batch_execute("COMMIT").await.unwrap();
+    let e = finish(handle).await;
+    assert_eq!(
+        db.scalar("SELECT a FROM t").await.as_deref(),
+        Some("1"),
+        "the write ran"
+    );
+    let e = e.expect_err("the write is refused");
+    assert_eq!(e["code"], "not_run", "{e}");
+    assert_eq!(e["request_id"], id.as_str(), "{e}");
+    assert_eq!(
+        server.approvals().grant_state(&id),
+        GrantState::NotRun,
+        "it is recorded so"
+    );
+    let message = e["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("is spent"), "{message}");
+    message
+}
+
+/// What a started call answered: its result, or its error.
+async fn finish(call: RequestHandle<RoleClient>) -> Result<Value, Value> {
+    let answer = tokio::time::timeout(Duration::from_secs(60), call.await_response())
+        .await
+        .expect("the call ends");
+    let Ok(ServerResult::CallToolResult(r)) = answer else {
+        panic!("not a tool result: {answer:?}");
+    };
+    let body = unfence(&text(&r)).1;
+    if r.is_error == Some(true) {
+        Err(body["error"].clone())
+    } else {
+        Ok(body)
+    }
+}
+
+#[tokio::test]
+async fn a_connection_made_read_only_while_the_statement_is_prepared_is_sent_nothing() {
+    let message = changed_while_prepared("read_only = true").await;
+    assert!(message.contains("is read-only"), "{message}");
+    assert!(!message.contains("retry"), "{message}");
+}
+
+#[tokio::test]
+async fn a_target_changed_while_the_statement_is_prepared_is_sent_nothing() {
+    let message = changed_while_prepared("statement_timeout = \"25s\"").await;
+    assert!(message.contains("changed"), "{message}");
 }
