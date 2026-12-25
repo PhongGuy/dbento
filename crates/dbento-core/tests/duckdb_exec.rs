@@ -377,6 +377,25 @@ async fn answered(sql: &str) -> (Option<u64>, Vec<String>, Vec<Vec<Cell>>) {
     (ran.outcome.rows_affected, columns, ran.rows)
 }
 
+/// An EXECUTE may hold a query, so the count of a prepared write is shown as the row it is.
+#[tokio::test]
+async fn an_execute_of_a_prepared_write_shows_its_count_as_a_row_and_saves_it() {
+    let fx = duckdb_fixture(
+        "CREATE TABLE t(a BIGINT); INSERT INTO t VALUES (1), (2), (3)",
+        "",
+    );
+    let mut s = fx.session(SessionOptions::default()).await;
+    let sql = "PREPARE p AS DELETE FROM t WHERE a < 3; EXECUTE p";
+    let ran = run(&mut s, sql, Limits::default()).await;
+    assert_eq!(ran.len(), 2);
+    let ran = ran.into_iter().last().unwrap().unwrap();
+    assert_eq!(ran.columns, [("Count".to_owned(), "BIGINT".to_owned())]);
+    assert_eq!(ran.rows, [vec![text("2")]]);
+    assert_eq!(ran.outcome.rows_affected, None);
+    s.close().await.unwrap();
+    assert_eq!(fx.scalar("SELECT count(*) FROM t").await, text("1"));
+}
+
 #[tokio::test]
 async fn a_write_says_how_many_rows_it_changed_whatever_stands_before_its_verb() {
     let mut wrong = Vec::new();

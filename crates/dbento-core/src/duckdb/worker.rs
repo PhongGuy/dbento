@@ -181,23 +181,21 @@ pub(crate) fn serve(
 }
 
 /// How one script is held to read-only: `wrapped` runs each statement in its own read-only
-/// transaction, `read_only` reports its refusals as read-only violations, and `checked` refuses
-/// a statement whose effect that transaction's rollback would leave. A file the statement writes
-/// or reads is held by none of them.
+/// transaction and refuses one whose effect that transaction's rollback would leave, and
+/// `read_only` reports refusals as read-only violations. Neither holds a file the statement
+/// writes or reads.
 #[derive(Clone, Copy)]
 struct Hold {
     wrapped: bool,
     read_only: bool,
-    checked: bool,
 }
 
 impl Hold {
-    /// The session's own hold, with `wrap` adding a read-only transaction per statement.
+    /// The session's own hold, with `wrap` adding a read-only transaction and the check per statement.
     fn of(shared: &Shared, wrap: bool) -> Hold {
         Hold {
             wrapped: shared.wrapped || wrap,
             read_only: shared.read_only || wrap,
-            checked: shared.wrapped || wrap,
         }
     }
 }
@@ -452,7 +450,7 @@ fn execute(
                 .to_owned(),
         });
     }
-    if hold.checked {
+    if hold.wrapped {
         replay::check(conn, cancel, text)?;
     }
     let mut st = conn.prepare(text).map_err(fail)?;

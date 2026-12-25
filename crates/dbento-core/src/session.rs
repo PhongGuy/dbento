@@ -85,9 +85,11 @@ pub struct SessionOptions {
     /// `None` opens a link of the session's own.
     pub ssh_links: Option<SshLinks>,
     /// The session runs only SQL that Dbento generated, so a read-only DuckDB session may share
-    /// the instance of a writable one. Each statement then runs in a read-only transaction, and
-    /// one that calls a function known to change settings, through a view too, is refused, as is
-    /// a secure view, which hides what it runs. Files are not held. Other engines ignore it.
+    /// the instance of a writable one. Each script statement then runs in a read-only
+    /// transaction, and one that calls a function known to change settings, through a view too,
+    /// is refused, as is a secure view, which hides what it runs. Catalog reads, whose SQL is
+    /// fixed, get neither the transaction nor the check. Files are not held. Other engines
+    /// ignore it.
     pub trusted_sql: bool,
     /// The session opens a database file handed in from outside any workspace, so SQLite
     /// distrusts its schema: `trusted_schema` off and defensive mode on. Other engines ignore it.
