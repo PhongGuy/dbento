@@ -29,6 +29,8 @@ pub(crate) struct ToolError {
     ceiling: Option<NonZeroU32>,
     run_class: Option<RunClass>,
     unsure: Option<Box<str>>,
+    /// The message itself says that the write may or may not have been saved.
+    tells_doubt: bool,
 }
 
 /// What a failed call proves about its write; no class means it is unknown.
@@ -58,6 +60,7 @@ impl ToolError {
             ceiling: None,
             run_class: None,
             unsure: None,
+            tells_doubt: false,
         }
     }
 
@@ -277,6 +280,7 @@ impl ToolError {
                     ceiling: None,
                     run_class: None,
                     unsure: None,
+                    tells_doubt: false,
                 };
             }
             ExecuteError::ReadOnlyViolation { .. } => {
@@ -341,14 +345,25 @@ impl ToolError {
         error
     }
 
-    /// As `from_execute_on`, for the approved write `sql`: it also knows what a stop or an
-    /// unreadable value proves about the write, and the words for the doubt it leaves otherwise.
+    /// As `from_execute_on`, for the approved write `sql`: it also knows what the error proves
+    /// about the write, and the words for the doubt it leaves otherwise.
     pub(crate) fn from_write(e: &ExecuteError, engine: Engine, sql: &str) -> Self {
         let mut error = ToolError::from_execute_on(e, engine);
-        error.unsure = e.unsure_write(engine, sql).map(String::into_boxed_str);
+        error.tells_doubt = e.write_unconfirmed();
+        error.unsure = match (e, engine) {
+            // The cap's own texts here leave a write open, one of them without the advice.
+            (ExecuteError::StoppedAtDrainCap, Engine::Libsql) => Some(error.message.clone()),
+            (ExecuteError::StoppedAtDrainCap, Engine::Mysql) => {
+                Some(format!("{}; check before running it again", error.message))
+            }
+            _ => e.unsure_write(engine, sql),
+        }
+        .map(String::into_boxed_str);
         if matches!(e, ExecuteError::Unreadable { applied: true, .. }) {
             error.run_class = Some(RunClass::Ran);
-        } else if error.stopped() && error.unsure.is_none() {
+        } else if error.unsure.is_some() {
+            error.run_class = None;
+        } else if error.stopped() {
             error.run_class = Some(RunClass::Failed);
         }
         error
@@ -394,9 +409,18 @@ impl ToolError {
         self.run_class
     }
 
-    /// The whole text when a stop or an unreadable value left the write in doubt.
-    pub(crate) fn unsure(&self) -> Option<&str> {
-        self.unsure.as_deref()
+    /// Whether the message says that the write may or may not have been saved.
+    pub(crate) fn tells_doubt(&self) -> bool {
+        self.tells_doubt
+    }
+
+    /// The same failure with the doubt it leaves about the write, if any, told in its message.
+    pub(crate) fn telling_doubt(mut self) -> Self {
+        if let Some(text) = self.unsure.take() {
+            self.message = text.into();
+            self.tells_doubt = true;
+        }
+        self
     }
 
     /// Whether the statement was stopped, by a cancel or by its timeout.
