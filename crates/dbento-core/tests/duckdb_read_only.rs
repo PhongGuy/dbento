@@ -95,6 +95,43 @@ async fn a_trusted_read_only_session_writes_nothing_beside_a_working_writer() {
     r.close().await.unwrap();
 }
 
+async fn one(s: &mut dbento_core::Session, sql: &str) -> Vec<Vec<support::Cell>> {
+    let ran = run(s, sql, Limits::default()).await.remove(0);
+    ran.unwrap_or_else(|e| panic!("{sql}: {e}")).rows
+}
+
+/// Counting a view runs the user's own body, whose settings no rollback takes back.
+#[tokio::test]
+async fn a_trusted_read_only_session_runs_no_view_that_changes_the_shared_instance() {
+    let fx = duckdb_fixture(
+        &format!(
+            "{SETUP}; CREATE VIEW plain AS FROM t; CREATE VIEW logs AS FROM enable_logging(); \
+             CREATE SECURE VIEW hidden AS FROM t"
+        ),
+        "",
+    );
+    let mut w = fx.session(SessionOptions::default()).await;
+    let mut r = fx.session(forced(true)).await;
+    let logging = "SELECT current_setting('enable_logging')::VARCHAR";
+    assert_eq!(one(&mut w, logging).await, [vec![text("0")]]);
+    for sql in [
+        "SELECT count(*) FROM main.logs",
+        "SELECT count(*) FROM enable_logging()",
+        "SELECT count(*) FROM main.hidden",
+    ] {
+        let message = match run(&mut r, sql, Limits::default()).await.remove(0) {
+            Err(ExecuteError::ReadOnlyViolation { message }) => message,
+            other => panic!("{sql}: {:?}", other.err()),
+        };
+        assert!(!message.contains("again"), "a first run: {message}");
+        assert_eq!(one(&mut w, logging).await, [vec![text("0")]], "{sql}");
+    }
+    let counted = one(&mut r, "SELECT count(*) FROM main.plain").await;
+    assert_eq!(counted, [vec![text("1")]]);
+    r.close().await.unwrap();
+    w.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn an_untrusted_read_only_open_beside_a_writer_is_refused() {
     let fx = duckdb_fixture(SETUP, "");

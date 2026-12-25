@@ -1,5 +1,5 @@
-//! What running a statement again may not do on a writable session: call a table function whose
-//! effect a rolled-back transaction leaves behind.
+//! What a statement held to read-only on a writable instance may not do: call a table function
+//! whose effect a rolled-back transaction leaves behind.
 
 use ::duckdb::{Connection, Statement};
 
@@ -73,8 +73,8 @@ fn judge(plan: &str) -> Result<(), ExecuteError> {
             .unwrap_or_default();
         if name.eq_ignore_ascii_case("SECURE_VIEW") {
             return Err(refused(
-                "DuckDB hides what a secure view runs, so the statement is not run again; \
-                 a read-only connection can export it",
+                "DuckDB hides what a secure view runs, so the statement is refused here; \
+                 a read-only connection can run it",
             ));
         }
         if let Some(name) = listed(name.as_bytes()) {
@@ -84,7 +84,7 @@ fn judge(plan: &str) -> Result<(), ExecuteError> {
     if named { Ok(()) } else { Err(unseen()) }
 }
 
-/// Refuses `text`, one statement about to run again in the open read-only transaction, when it
+/// Refuses `text`, one statement about to run in the open read-only transaction, when it
 /// would change the session. Nothing of it runs here but a PIVOT's source.
 pub(super) fn check(
     conn: &Connection,
@@ -178,12 +178,14 @@ fn as_written(error: &str, head: &str) -> String {
 
 fn changes(name: &str) -> ExecuteError {
     refused(&format!(
-        "{name}() changes the session, so the statement is not run again"
+        "{name}() changes the session, which this read-only run may not do"
     ))
 }
 
 fn unseen() -> ExecuteError {
-    refused("DuckDB does not show what the statement would do, so it is not run again")
+    refused(
+        "DuckDB does not show what the statement would do, so it is refused in this read-only run",
+    )
 }
 
 fn refused(message: &str) -> ExecuteError {

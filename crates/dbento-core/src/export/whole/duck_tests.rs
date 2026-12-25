@@ -420,8 +420,8 @@ async fn a_read_only_session_exports_a_secure_view_and_keeps_its_settings() {
     }
     assert_eq!(settings(&mut s).await, before);
     s.close().await.unwrap();
-    // One that shares a writable instance runs each statement in a read-only transaction, but
-    // it is no re-run on the user's writable session.
+    // One that shares a writable instance could change the writer's settings, so it is held as
+    // a re-run on the writable session is.
     let _writer = session(&ws, SessionOptions::default()).await;
     let sharing = SessionOptions {
         force_read_only: true,
@@ -429,8 +429,15 @@ async fn a_read_only_session_exports_a_secure_view_and_keeps_its_settings() {
         ..SessionOptions::default()
     };
     let mut s = session(&ws, sharing).await;
-    let done = export(&mut s, &dir, "FROM plain_sv").await;
-    assert_eq!(done.unwrap().rows, 2);
+    let r = export(&mut s, &dir, "FROM plain_sv").await;
+    assert!(
+        matches!(
+            r,
+            Err(ExportError::Execute(ExecuteError::ReadOnlyViolation { .. }))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(export(&mut s, &dir, "FROM t").await.unwrap().rows, 2);
 }
 
 #[tokio::test]
