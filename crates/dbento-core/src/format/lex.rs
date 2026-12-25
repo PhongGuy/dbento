@@ -113,7 +113,8 @@ fn delimiter_line(sql: &str, i: usize, end: usize) -> bool {
         && b[line_start..i].iter().all(u8::is_ascii_whitespace)
 }
 
-// DuckDB's parser is libpg_query, so its SQL tokenizes exactly as Postgres text does.
+// DuckDB text is read by the Postgres rules, but for its backtick names. Its own tokenizer
+// differs in a few more places, which `format_sql` checks for.
 fn pg_like(engine: Engine) -> bool {
     matches!(engine, Engine::Postgres | Engine::Duckdb)
 }
@@ -137,7 +138,7 @@ fn next(engine: Engine, sql: &str, i: usize) -> Option<(Kind, usize)> {
         b'\'' | b'"' if my => (Kind::String, mysql_string(b, i)?),
         b'\'' => (Kind::String, quoted(b, i, b'\'', false)?),
         b'"' => (Kind::QuotedIdent, quoted(b, i, b'"', false)?),
-        b'`' if !pg => (Kind::QuotedIdent, quoted(b, i, b'`', false)?),
+        b'`' if engine != Engine::Postgres => (Kind::QuotedIdent, quoted(b, i, b'`', false)?),
         b'[' if engine == Engine::Sqlite => {
             let end = b[i..].iter().position(|&c| c == b']')?;
             (Kind::QuotedIdent, i + end + 1)
@@ -288,7 +289,8 @@ fn word_or_prefixed(b: &[u8], i: usize, engine: Engine) -> Option<(Kind, usize)>
 // Operator bytes are the ASCII punctuation not claimed by quotes, punct, comments or `$`.
 fn is_op_byte(c: u8, engine: Engine) -> bool {
     let claimed: &[u8] = match engine {
-        Engine::Postgres | Engine::Duckdb => b"'\"(),;._$[]",
+        Engine::Postgres => b"'\"(),;._$[]",
+        Engine::Duckdb => b"'\"(),;._$`[]",
         Engine::Mysql => b"'\"(),;._$`[]#",
         Engine::Sqlite
         | Engine::Mssql
@@ -474,6 +476,7 @@ mod tests {
             (Sqlite, "select [a"),
             (Sqlite, "select `a"),
             (Sqlite, "select \"a"),
+            (Duckdb, "select `a``"),
         ] {
             assert_eq!(lex(e, sql), None, "{sql}");
         }
@@ -564,9 +567,24 @@ mod tests {
             r"e'it\'s' B'101' x'ff' U&'d\0061' n'x'",
             "/* a /* b */ c */ select 1",
             "select a::int[] from t where b ? 'k' and c[1] = 2",
-            "select \"Q\"\"x\", `b` from t -- c",
+            "select \"Q\"\"x\", b from t -- c",
         ] {
             assert_eq!(lex(Duckdb, sql), lex(Postgres, sql), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_backtick_quotes_a_name_on_duckdb_alone() {
+        use Kind::*;
+        assert_eq!(
+            toks(Duckdb, "+`a  ``b`,`c`"),
+            [
+                (Op, "+"),
+                (QuotedIdent, "`a  ``b`"),
+                (Punct, ","),
+                (QuotedIdent, "`c`")
+            ]
+        );
+        assert_eq!(toks(Postgres, "`a`"), [(Op, "`"), (Word, "a"), (Op, "`")]);
     }
 }

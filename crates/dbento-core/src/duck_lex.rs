@@ -101,6 +101,8 @@ pub(crate) enum Token<'a> {
 pub(crate) struct Tokens<'a> {
     text: &'a [u8],
     pos: usize,
+    /// Where the token taken last starts.
+    start: usize,
 }
 
 impl<'a> Iterator for Tokens<'a> {
@@ -110,6 +112,7 @@ impl<'a> Iterator for Tokens<'a> {
         loop {
             let c = self.at(self.pos)?;
             let next = self.at(self.pos + 1);
+            self.start = self.pos;
             return Some(match c {
                 b'-' if next == Some(b'-') => {
                     self.line_comment();
@@ -144,7 +147,16 @@ impl<'a> Iterator for Tokens<'a> {
 
 impl<'a> Tokens<'a> {
     pub(crate) fn new(text: &'a [u8]) -> Self {
-        Tokens { text, pos: 0 }
+        Tokens {
+            text,
+            pos: 0,
+            start: 0,
+        }
+    }
+
+    /// The token taken last as it is written, with its quotes.
+    pub(crate) fn written(&self) -> &'a [u8] {
+        &self.text[self.start..self.pos]
     }
 
     /// The text no token has been taken from yet.
