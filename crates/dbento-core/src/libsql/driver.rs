@@ -38,16 +38,15 @@ pub(crate) const BROKE: &str =
     "the connection to the server failed inside an open transaction, which is rolled back";
 pub(crate) const DROPPED: &str = "a statement that may write, or ran inside a transaction, was \
      stopped before its end, so the session ended; an open transaction is rolled back";
+/// Reads after "the session is closed: " and before what to check, so it says neither itself.
 pub(crate) const UNCONFIRMED: &str = "a statement that may write ended without the server \
-     confirming its outcome, so the session ended; whether it, or the transaction it was ending, \
-     committed is unknown: check before running it again";
+     confirming its outcome, so whether it, or the transaction it was ending, committed is unknown";
 /// Why a session ended whose transaction the server no longer has: going on would save the next
 /// write on its own, outside the transaction the caller believes in.
 pub(crate) const TAKEN_BACK: &str = "the server ended the open transaction and rolled it back, \
      so the session ended; a later statement would have been saved outside it";
-pub(crate) const UNANSWERED: &str = "a statement that may write, or ran inside a transaction, \
-     was stopped before the server answered, so the session ended; whether a statement outside \
-     a transaction committed is unknown, and an open transaction is rolled back when the server \
+pub(crate) const UNANSWERED: &str = "a statement inside a transaction was stopped before the \
+     server answered, so the session ended; the transaction is rolled back when the server \
      expires it, within 10 s";
 pub(crate) const INTERRUPTED: &str = "a call was stopped or dropped while the server held \
      an open transaction, so the session ended; the transaction is rolled back";
@@ -115,12 +114,12 @@ pub(crate) fn leaves(sql: &str, held: bool, failed: bool) -> Leaves {
         "COMMIT" | "END" => Leaves::Nothing,
         "BEGIN" | "SAVEPOINT" => Leaves::Open,
         // The outermost RELEASE commits; an inner one leaves the transaction open.
-        "RELEASE" if held => Leaves::Unsure(End::Ended(UNCONFIRMED)),
+        "RELEASE" if held => Leaves::Unsure(End::Unconfirmed(None)),
         // It may be a ROLLBACK TO, which leaves the transaction open.
         "ROLLBACK" if held => Leaves::Unsure(End::Ended(STATE_UNREAD)),
         // SQLite runs text this scan finds no keyword in, such as one behind a byte order mark.
         // It may be a COMMIT, so it is never promised a rollback.
-        "" => Leaves::Unsure(End::Ended(UNCONFIRMED)),
+        "" => Leaves::Unsure(End::Unconfirmed(None)),
         _ => before,
     }
 }
@@ -158,11 +157,11 @@ impl Fate {
 /// Why the session ended when a statement was cut before its terminal entry: `DROPPED` promises
 /// the rollback only `rolls_back_at_cap` makes sure of, anything else may have committed.
 fn cut_end(rolls_back_at_cap: bool) -> End {
-    End::Ended(if rolls_back_at_cap {
-        DROPPED
+    if rolls_back_at_cap {
+        End::Ended(DROPPED)
     } else {
-        UNCONFIRMED
-    })
+        End::Unconfirmed(None)
+    }
 }
 
 /// What a drain stopped at its cap says. Only a statement inside a transaction it does not end
@@ -277,16 +276,17 @@ fn pragma_name(rest: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_ascii_lowercase())
 }
 
-/// How a session ended: later calls answer `SessionClosed`, or `SessionEnded { reason }`.
+/// How a session ended: later calls answer `SessionClosed`, `SessionEnded { reason }`, or
+/// `AnswerLost` for a fate that is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
     Closed,
     Ended(&'static str),
     /// The server answered a request on a held baton with this HTTP status and no baton.
     Refused(u16),
-    /// A statement that may commit the open transaction got this HTTP status, which does not
-    /// show whether the server ran it.
-    Unconfirmed(u16),
+    /// Whether a statement that may write, or may commit the open transaction, did so is unknown;
+    /// it holds the HTTP status that came instead of the server's own answer, if one did.
+    Unconfirmed(Option<u16>),
 }
 
 impl End {
@@ -302,9 +302,10 @@ impl End {
                      the transaction was rolled back"
                 ),
             },
-            End::Unconfirmed(status) => ExecuteError::SessionEnded {
-                reason: format!("{UNCONFIRMED} (HTTP {status})"),
-            },
+            End::Unconfirmed(status) => {
+                let status = status.map_or_else(String::new, |s| format!(" (HTTP {s})"));
+                ExecuteError::answer_lost(format!("{UNCONFIRMED}{status}"), false)
+            }
         }
     }
 }
@@ -833,17 +834,21 @@ fn lost(e: &HttpError, may_commit: bool) -> End {
         {
             // A used baton may mean a proxy sent the request twice and the first one committed.
             if may_commit && excerpt.to_ascii_lowercase().contains("already been used") {
-                End::Unconfirmed(400)
+                End::Unconfirmed(Some(400))
             } else {
                 End::Ended(EXPIRED)
             }
         }
         HttpError::Status { status, .. } if may_commit && !refuses_unrun(*status) => {
-            End::Unconfirmed(*status)
+            End::Unconfirmed(Some(*status))
         }
         HttpError::Status { status, .. } => End::Refused(*status),
         HttpError::Io { .. } | HttpError::Tls(_) | HttpError::Protocol(_) => {
-            End::Ended(if may_commit { UNCONFIRMED } else { BROKE })
+            if may_commit {
+                End::Unconfirmed(None)
+            } else {
+                End::Ended(BROKE)
+            }
         }
     }
 }
@@ -982,7 +987,7 @@ impl<'a> Taken<'a> {
     /// and a request that never left keeps the session; anything else waits up to the stop
     /// grace for its head, cut short by a second cancel, and gives back the cursor with the
     /// grace it is still in. With no head by then, the socket is closed and the session ends:
-    /// `UNCONFIRMED` for a statement that may commit the held transaction, else `UNANSWERED`.
+    /// `UNANSWERED` for a statement its held transaction takes back, else `Unconfirmed`.
     async fn stopped(
         mut self,
         stop: ExecuteError,
@@ -1007,11 +1012,11 @@ impl<'a> Taken<'a> {
         let waited = shared.cancel.guard(bounded).await;
         let Ok(Ok(answer)) = waited else {
             self.release();
-            shared.end(End::Ended(if may_commit {
-                UNCONFIRMED
+            shared.end(if held && !may_commit {
+                End::Ended(UNANSWERED)
             } else {
-                UNANSWERED
-            }));
+                End::Unconfirmed(None)
+            });
             return Err(stop);
         };
         self.head = None;

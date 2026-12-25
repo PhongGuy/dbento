@@ -154,8 +154,18 @@ async fn read(s: &mut Session, sql: &str) -> (usize, Result<(), ExecuteError>) {
     }
 }
 
+/// Whether the session ended for `why`. An unknown fate must carry the mark of an unconfirmed
+/// write, and any other reason must not.
 fn ended_with(e: &Result<(), ExecuteError>, why: &str) -> bool {
-    matches!(e, Err(ExecuteError::SessionEnded { reason }) if reason == why)
+    let Err(e) = e else {
+        return false;
+    };
+    let says = matches!(
+        e,
+        ExecuteError::SessionEnded { reason }
+            | ExecuteError::AnswerLost { reason, session_open: false } if reason == why
+    );
+    says && e.write_unconfirmed() == why.starts_with(UNCONFIRMED)
 }
 
 #[test]
@@ -1448,7 +1458,7 @@ async fn a_write_cancelled_before_its_head_still_ends_the_session() {
         );
     }
     let (_, next) = read(&mut s, "SELECT 1").await;
-    assert!(ended_with(&next, UNANSWERED), "{next:?}");
+    assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
 }
 
 // A write stopped by Cancel or the statement timeout after its cursor request went out and
@@ -1578,7 +1588,7 @@ async fn a_write_whose_head_misses_the_grace_ends_the_session_unanswered() {
         .await
         .expect("closed() resolves");
     let (_, next) = read(&mut s, "SELECT 1").await;
-    assert!(ended_with(&next, UNANSWERED), "{next:?}");
+    assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
 }
 
 #[tokio::test]
@@ -1648,7 +1658,7 @@ async fn a_second_cancel_gives_up_the_grace_at_once() {
     assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
     assert!(took < Duration::from_millis(750), "{took:?}");
     let (_, next) = read(&mut s, "SELECT 1").await;
-    assert!(ended_with(&next, UNANSWERED), "{next:?}");
+    assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
 }
 
 #[tokio::test]
@@ -2741,7 +2751,7 @@ async fn sqld_a_write_unanswered_past_the_grace_ends_the_session() {
     let sql = "INSERT INTO grace_unanswered VALUES (1)";
     let (answer, next) = sqld_stopped(&mut s, &hold, sql, true, PAST_GRACE, "SELECT 1").await;
     assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
-    assert!(ended_with(&next, UNANSWERED), "{next:?}");
+    assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
 }
 
 #[tokio::test]
@@ -2751,7 +2761,7 @@ async fn sqld_a_slow_write_unanswered_past_the_grace_is_stopped_on_the_server() 
     let early = (Duration::from_millis(100), PAST_GRACE.1);
     let (answer, next) = sqld_stopped(&mut s, &hold, &sql, true, early, "SELECT 1").await;
     assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
-    assert!(ended_with(&next, UNANSWERED), "{next:?}");
+    assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
     let _ = s.close().await;
     // Lets a statement that sqld ran on past the socket close reach its end before the count.
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -3134,6 +3144,23 @@ async fn a_transaction_end_whose_socket_closes_unanswered_is_unconfirmed() {
     assert_ends_with(Caller::Waits, &ENDS, Vec::new(), UNCONFIRMED).await;
 }
 
+#[test]
+fn an_unknown_end_says_once_that_the_session_closed_and_to_check() {
+    for reason in [UNCONFIRMED.to_owned(), unconfirmed(502)] {
+        let text = ExecuteError::answer_lost(reason, false).to_string();
+        assert_eq!(text.matches("closed").count(), 1, "{text}");
+        assert_eq!(text.matches("check").count(), 1, "{text}");
+        assert!(!text.contains("session ended"), "{text}");
+    }
+}
+
+/// A held write whose answer never came is rolled back, so nothing says it may be saved.
+#[test]
+fn an_unanswered_statement_in_a_transaction_only_says_it_is_rolled_back() {
+    assert!(UNANSWERED.contains("rolled back"), "{UNANSWERED}");
+    assert!(!UNANSWERED.contains("unknown"), "{UNANSWERED}");
+}
+
 #[tokio::test]
 async fn a_transaction_end_cancelled_whose_socket_closes_in_the_grace_is_unconfirmed() {
     assert_ends_with(Caller::Cancels, &ENDS, Vec::new(), UNCONFIRMED).await;
@@ -3346,17 +3373,17 @@ fn a_failure_on_a_held_baton_promises_the_rollback_only_where_it_is_sure() {
     // Each failure, its end when the statement may have committed, and its end when it cannot
     // have: another statement, or a request no connection took.
     let mut rows = vec![
-        (io(true, "refused"), Ended(UNCONFIRMED), Ended(BROKE)),
-        (io(false, "no such host"), Ended(UNCONFIRMED), Ended(BROKE)),
-        (io(false, "closed"), Ended(UNCONFIRMED), Ended(BROKE)),
+        (io(true, "refused"), Unconfirmed(None), Ended(BROKE)),
+        (io(false, "no such host"), Unconfirmed(None), Ended(BROKE)),
+        (io(false, "closed"), Unconfirmed(None), Ended(BROKE)),
         (
             HttpError::Tls("bad certificate".to_owned()),
-            Ended(UNCONFIRMED),
+            Unconfirmed(None),
             Ended(BROKE),
         ),
         (
             HttpError::Protocol("the answer is too long".to_owned()),
-            Ended(UNCONFIRMED),
+            Unconfirmed(None),
             Ended(BROKE),
         ),
         (
@@ -3371,7 +3398,7 @@ fn a_failure_on_a_held_baton_promises_the_rollback_only_where_it_is_sure() {
         ),
         (
             status(400, "Received a baton that has already been used"),
-            Unconfirmed(400),
+            Unconfirmed(Some(400)),
             Ended(EXPIRED),
         ),
     ];
@@ -3381,7 +3408,7 @@ fn a_failure_on_a_held_baton_promises_the_rollback_only_where_it_is_sure() {
     for code in [
         302, 403, 404, 405, 408, 413, 418, 429, 499, 500, 502, 503, 504, 520,
     ] {
-        rows.push((status(code, "no"), Unconfirmed(code), Refused(code)));
+        rows.push((status(code, "no"), Unconfirmed(Some(code)), Refused(code)));
     }
     for (e, may_commit, cannot) in rows {
         assert_eq!(lost(&e, true), may_commit, "{e:?}, may commit");
@@ -3679,12 +3706,12 @@ async fn sqld_a_confirmed_commit_whose_check_fails_is_not_called_rolled_back() {
 
 #[test]
 fn what_a_statement_leaves_open_follows_its_end_and_its_keyword() {
-    use super::End::Ended;
+    use super::End::{Ended, Unconfirmed};
     use super::Leaves::{Nothing, Open, Unsure};
     use super::leaves;
 
     let unread = Unsure(Ended(STATE_UNREAD));
-    let unconfirmed = Unsure(Ended(UNCONFIRMED));
+    let unconfirmed = Unsure(Unconfirmed(None));
     // Each statement that succeeded, what it leaves inside a transaction and outside one.
     let rows = [
         ("COMMIT", Nothing, Nothing),
