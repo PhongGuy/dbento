@@ -17,17 +17,18 @@ use crate::fence::fence;
 pub(crate) struct ToolError {
     code: &'static str,
     message: String,
-    sqlstate: Option<String>,
+    sqlstate: Option<Box<str>>,
     // Boxed, as are the other rare fields, so the error stays under the workspace's
     // large-error threshold.
     error_number: Option<Box<str>>,
     class: Option<u8>,
     state: Option<u8>,
     request_id: Option<Box<str>>,
-    reason: Option<String>,
+    reason: Option<Box<str>>,
     hint: Option<Box<str>>,
     ceiling: Option<NonZeroU32>,
     run_class: Option<RunClass>,
+    unsure: Option<Box<str>>,
 }
 
 /// What a failed call proves about its write; no class means it is unknown.
@@ -37,6 +38,8 @@ pub(crate) enum RunClass {
     Failed,
     /// The call was cancelled before the statement was sent, so nothing ran.
     NotSent,
+    /// The statement ran and applied its changes; only its answer failed.
+    Ran,
 }
 
 impl ToolError {
@@ -54,6 +57,7 @@ impl ToolError {
             hint: None,
             ceiling: None,
             run_class: None,
+            unsure: None,
         }
     }
 
@@ -261,7 +265,8 @@ impl ToolError {
                     message: message.clone(),
                     sqlstate: sqlstate
                         .clone()
-                        .or_else(|| class.is_none().then(|| code.clone())),
+                        .or_else(|| class.is_none().then(|| code.clone()))
+                        .map(String::into_boxed_str),
                     error_number: (sqlstate.is_some() || class.is_some())
                         .then(|| code.as_str().into()),
                     class: *class,
@@ -271,6 +276,7 @@ impl ToolError {
                     hint: hint.as_deref().map(Box::from),
                     ceiling: None,
                     run_class: None,
+                    unsure: None,
                 };
             }
             ExecuteError::ReadOnlyViolation { .. } => {
@@ -283,6 +289,7 @@ impl ToolError {
             ExecuteError::Cancelled => "cancelled",
             ExecuteError::TransactionControl { .. } => "transaction_control",
             ExecuteError::Unsupported { .. } => "unsupported",
+            ExecuteError::Unreadable { .. } => "unreadable",
             ExecuteError::Syntax { .. } => "syntax",
             // MCP binds no values, so the AI must write them into the statement itself.
             ExecuteError::UnboundParameters { names } => {
@@ -306,7 +313,7 @@ impl ToolError {
             // Over HTTP the session goes on, so this reads as any other transport failure does.
             ExecuteError::AnswerLost { .. } => {
                 let mut error = ToolError::new("database", e.to_string());
-                error.sqlstate = Some("transport".to_owned());
+                error.sqlstate = Some("transport".into());
                 return error;
             }
             _ => "internal",
@@ -330,6 +337,19 @@ impl ToolError {
             ExecuteError::StoppedAtDrainCap | ExecuteError::Timeout | ExecuteError::Cancelled
         ) {
             error.message = e.message_for(engine);
+        }
+        error
+    }
+
+    /// As `from_execute_on`, for the approved write `sql`: it also knows what a stop or an
+    /// unreadable value proves about the write, and the words for the doubt it leaves otherwise.
+    pub(crate) fn from_write(e: &ExecuteError, engine: Engine, sql: &str) -> Self {
+        let mut error = ToolError::from_execute_on(e, engine);
+        error.unsure = e.unsure_write(engine, sql).map(String::into_boxed_str);
+        if matches!(e, ExecuteError::Unreadable { applied: true, .. }) {
+            error.run_class = Some(RunClass::Ran);
+        } else if error.stopped() && error.unsure.is_none() {
+            error.run_class = Some(RunClass::Failed);
         }
         error
     }
@@ -365,13 +385,23 @@ impl ToolError {
 
     /// The same denial carrying the reason the user typed, when there is one.
     pub(crate) fn with_reason(mut self, reason: Option<String>) -> Self {
-        self.reason = reason;
+        self.reason = reason.map(String::into_boxed_str);
         self
     }
 
     /// What this failure proves about the statement's write, when it proves anything.
     pub(crate) fn run_class(&self) -> Option<RunClass> {
         self.run_class
+    }
+
+    /// The whole text when a stop or an unreadable value left the write in doubt.
+    pub(crate) fn unsure(&self) -> Option<&str> {
+        self.unsure.as_deref()
+    }
+
+    /// Whether the statement was stopped, by a cancel or by its timeout.
+    pub(crate) fn stopped(&self) -> bool {
+        matches!(self.code, "cancelled" | "timeout")
     }
 
     /// This failure to open a granted call's session, as the `not_run` answer for request
@@ -618,6 +648,10 @@ mod tests {
                     reason: "copy".into(),
                 }),
                 "unsupported",
+            ),
+            (
+                ToolError::from_execute(&ExecuteError::unreadable("not UTF-8", false)),
+                "unreadable",
             ),
             (
                 ToolError::from_execute(&ExecuteError::SessionClosed),

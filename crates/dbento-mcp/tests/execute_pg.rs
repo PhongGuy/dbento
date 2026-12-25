@@ -132,8 +132,32 @@ async fn a_client_cancel_stops_an_approved_statement_in_the_database() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(recorded, "no Cancelled history entry");
-    // A cancelled write may or may not have committed, so its outcome stays unrecorded.
+    // Postgres undoes a cancelled update whole, so the record says that it failed.
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Failed);
+}
+
+/// The value cannot be decoded, but the server goes on and commits the row it belongs to.
+#[tokio::test]
+async fn a_write_that_returns_undecodable_text_leaves_its_grant_unknown() {
+    let db = pg_db().await;
+    let setup = "CREATE TABLE t(a int)";
+    db.admin().await.batch_execute(setup).await.unwrap();
+    let server = TestServer::postgres(&db, "").await;
+    let sql = "INSERT INTO t VALUES (1) \
+               RETURNING set_config('client_encoding', 'LATIN1', false), chr(230)";
+    let id = server.decided("pg", sql, Decision::Approve).await;
+    let e = server
+        .err("execute", json!({"connection": "pg", "sql": sql}))
+        .await;
+    assert!(until(&db, "SELECT count(*) FROM t", "1").await, "{e}");
     assert_eq!(server.approvals().grant_state(&id), GrantState::Started);
+    assert_eq!(e["code"], "unreadable", "{e}");
+    let answer = e["message"].as_str().unwrap();
+    assert_eq!(answer.matches("may or may not").count(), 1, "{answer}");
+    let HistoryOutcome::Failed { message } = server.recorded(sql).await else {
+        panic!("recorded as a success");
+    };
+    assert_eq!(message.matches("may or may not").count(), 1, "{message}");
 }
 
 /// The commit is in the database and its answer on the way when the client cancels, so the
