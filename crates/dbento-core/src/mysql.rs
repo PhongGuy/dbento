@@ -631,6 +631,10 @@ struct Slot {
     /// A settle severed the connection under a statement whose KILL never arrived, so the
     /// statement was stopped and its end was not seen. Never reset: the session is closed.
     end_unseen: Arc<AtomicBool>,
+    /// A statement of the user's was sent and its end has not been read.
+    unanswered: bool,
+    /// Set by `close`; see `MysqlDriver::later_lost`.
+    later_lost: Arc<AtomicBool>,
 }
 
 impl Slot {
@@ -649,6 +653,8 @@ impl Slot {
             owed_rollback: false,
             owed_json_version: None,
             end_unseen: Arc::default(),
+            unanswered: false,
+            later_lost: Arc::default(),
         }
     }
 }
@@ -847,6 +853,12 @@ impl MysqlDriver {
     /// end. Shared, so it can still be read after `close` took the driver.
     pub(crate) fn end_unseen(&self) -> Arc<AtomicBool> {
         Arc::clone(&lock(&self.shared).end_unseen)
+    }
+
+    /// Reads true once `close` returned an earlier statement's error although a later one's answer
+    /// was lost. Shared as `end_unseen` is.
+    pub(crate) fn later_lost(&self) -> Arc<AtomicBool> {
+        Arc::clone(&lock(&self.shared).later_lost)
     }
 
     pub(crate) fn settings_changed(&self) -> bool {
@@ -1454,6 +1466,7 @@ impl Driver for MysqlDriver {
             std::mem::take(&mut script.current_txn_control) && locks.is_none() && !sets_next;
         // The pending result lives in `Conn`, so the returned wrapper can go at once and
         // each later read opens a fresh one.
+        lock(&script.shared).unanswered = true;
         let sent = async { conn.query_iter(sql.as_str()).await.map(drop) };
         match unless_abandoned(&cancel, g, sent).await {
             None => {
@@ -1506,6 +1519,7 @@ impl Driver for MysqlDriver {
             held = back;
             match ended {
                 Ok(extra) => {
+                    lock(&script.shared).unanswered = false;
                     let finished = cancel.finish(g);
                     match (
                         finished,
@@ -1651,10 +1665,25 @@ impl Driver for MysqlDriver {
 
     async fn close(self) -> Result<(), ExecuteError> {
         let settled = settle(&self.shared, &self.door, &self.cancel).await;
-        let (conn, unreported) = {
+        let (conn, earlier) = {
             let mut slot = lock(&self.shared);
             slot.txn.close();
-            (slot.held.take(), slot.unreported.take())
+            let lost = match &settled {
+                Err(ExecuteError::SessionClosed) => true,
+                Err(ExecuteError::Cancelled | ExecuteError::Timeout) => {
+                    slot.end_unseen.load(Ordering::SeqCst)
+                }
+                Ok(()) | Err(_) => false,
+            };
+            // An error kept from before goes first; the flag tells of the loss behind it.
+            let earlier = if lost || settled.is_ok() {
+                slot.unreported.take()
+            } else {
+                None
+            };
+            let later = lost && slot.unanswered && earlier.is_some();
+            slot.later_lost.store(later, Ordering::SeqCst);
+            (slot.held.take(), earlier)
         };
         // `settle` leaves the connection at rest whenever it leaves one at all.
         if let Some(conn) = conn.and_then(|h| match h {
@@ -1663,8 +1692,7 @@ impl Driver for MysqlDriver {
         }) {
             let _ = conn.disconnect().await;
         }
-        settled?;
-        unreported.map_or(Ok(()), Err)
+        earlier.map_or(settled, Err)
     }
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, IntrospectError> {
@@ -1755,6 +1783,7 @@ impl MysqlStream {
             }
             // A server error ends the response, so nothing is left to drain.
             Step::Read((conn, Err(e))) | Step::Drained((conn, Err(e))) if !e.is_fatal() => {
+                lock(&self.shared).unanswered = false;
                 self.held = Some(Held::Idle(conn));
                 self.finished = true;
                 self.cancel.end();
@@ -1762,6 +1791,7 @@ impl MysqlStream {
                 self.end_at_rest().await
             }
             Step::Drained((conn, Ok(extra))) => {
+                lock(&self.shared).unanswered = false;
                 self.held = Some(Held::Idle(conn));
                 self.ending = Some(self.cancel.finish(self.g).map(|()| extra));
                 self.end_at_rest().await
@@ -2084,6 +2114,7 @@ async fn settle_lent(
             Err(e) if e.is_fatal() => return Err(ExecuteError::SessionClosed),
             Err(e) => {
                 let mut slot = lock(shared);
+                slot.unanswered = false;
                 if let Some(err) = drain_report(&e, slot.stop_reported, cancel.running_stop()) {
                     slot.unreported.get_or_insert(err);
                 }
@@ -2092,7 +2123,10 @@ async fn settle_lent(
                 lent.held = Some(Held::Draining(drain(conn)));
             }
             // At rest again; the loop's first arm ends a read-only transaction still owed.
-            Ok(_) => lent.held = Some(Held::Idle(conn)),
+            Ok(_) => {
+                lock(shared).unanswered = false;
+                lent.held = Some(Held::Idle(conn));
+            }
         }
     }
 }
@@ -2485,6 +2519,7 @@ async fn failed(
         lock(shared).txn.close();
         return err;
     }
+    lock(shared).unanswered = false;
     match end_read_only(shared, door, cancel, conn).await {
         Ok(conn) => {
             if let Some(conn) = publish_at_rest(shared, door, cancel, conn).await {
@@ -3191,6 +3226,8 @@ mod tests {
             owed_rollback: false,
             owed_json_version: None,
             end_unseen: Arc::default(),
+            unanswered: false,
+            later_lost: Arc::default(),
         }))
     }
 

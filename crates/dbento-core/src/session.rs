@@ -717,7 +717,8 @@ pub enum ExecuteError {
         reason: String,
     },
     /// The connection was lost before the database answered a statement that may have saved
-    /// changes. Built with [`ExecuteError::answer_lost`].
+    /// changes. From [`Session::close`] the reason may be an earlier statement's error, so both
+    /// are told. Built with [`ExecuteError::answer_lost`].
     #[error("{}", answer_lost_text(reason, *session_open))]
     #[non_exhaustive]
     AnswerLost {
@@ -858,9 +859,9 @@ impl ExecuteError {
         )
     }
 
-    /// The error of a write whose answer was lost for `reason`; `session_open` says whether the
-    /// session can still run statements. `reason` must not itself say that the session is closed,
-    /// since the text adds that when it is.
+    /// The error of a write whose answer was lost for `reason`, or after the earlier error that
+    /// `reason` names; `session_open` says whether the session can still run statements. `reason`
+    /// must not itself say that the session is closed, since the text adds that when it is.
     pub fn answer_lost(reason: impl Into<String>, session_open: bool) -> Self {
         ExecuteError::AnswerLost {
             reason: reason.into(),
@@ -2734,15 +2735,20 @@ impl Session {
 
     /// Commits the open transaction block; a failed block is refused without sending anything.
     pub async fn commit(&mut self) -> Result<(), TxnError> {
+        let sent = self.unconfirmed.commit_sent();
         let committed = match self.txn_driver().ok_or(TxnError::Unsupported)? {
-            TxnDriver::Postgres(d) => d.commit().await,
+            TxnDriver::Postgres(d) => d.commit(&sent).await,
             TxnDriver::Sqlite(d) => d.commit().await,
             TxnDriver::Mysql(d) => d.commit().await,
             TxnDriver::Mssql(d) => d.commit().await,
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.commit().await,
         };
-        self.unconfirmed.settled_txn(committed)
+        // The opening settle may have met the loss of an earlier, dropped commit, so that one is
+        // told before the flag goes.
+        let told = self.unconfirmed.settled_txn(committed);
+        self.unconfirmed.commit_answered();
+        told
     }
 
     /// Rolls the open transaction block back, failed or not.
@@ -2797,16 +2803,23 @@ impl Session {
     /// Postgres a read that failed the open transaction is too, if its error was already read
     /// and no rollback or later write took its place.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
-    /// [`ExecuteError::WriteUnconfirmed`]. An earlier write's own error goes before it on
-    /// Postgres and after it on libSQL, so a caller that wants both answers settles first.
+    /// [`ExecuteError::WriteUnconfirmed`]. On Postgres, MySQL and libSQL, when an earlier
+    /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. If
+    /// libSQL can name why the session ended, that error stands after the reason in
+    /// [`ExecuteError::SessionEnded`].
     pub async fn close(self) -> Result<(), ExecuteError> {
         let mut unconfirmed = self.unconfirmed;
         let closed = match self.inner {
             SessionInner::Sqlite(d) => d.close().await,
-            SessionInner::Postgres(d) => d.close().await,
-            SessionInner::Mysql(d) => {
-                let unseen = d.end_unseen();
+            SessionInner::Postgres(d) => {
+                let later_lost = d.later_lost();
                 let closed = d.close().await;
+                unconfirmed.after_earlier(closed, later_lost.load(Ordering::SeqCst))
+            }
+            SessionInner::Mysql(d) => {
+                let (unseen, later_lost) = (d.end_unseen(), d.later_lost());
+                let closed = d.close().await;
+                let closed = unconfirmed.after_earlier(closed, later_lost.load(Ordering::SeqCst));
                 unconfirmed.unheard(closed, unseen.load(Ordering::SeqCst))
             }
             SessionInner::Mssql(d) => d.close().await,
@@ -2823,7 +2836,11 @@ impl Session {
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => d.close().await,
             #[cfg(feature = "libsql")]
-            SessionInner::Libsql(d) => Box::pin(d.close()).await,
+            SessionInner::Libsql(d) => {
+                let later_lost = d.later_lost();
+                let closed = Box::pin(d.close()).await;
+                unconfirmed.after_earlier(closed, later_lost.load(Ordering::SeqCst))
+            }
         };
         unconfirmed.seen(closed)
     }
@@ -3121,7 +3138,7 @@ impl ResultStream<'_> {
             StreamInner::Libsql(s) => Box::pin(LibsqlDriver::next_event(s)).await,
         };
         let item = self.unconfirmed.broke_off(item, self.script.ended());
-        let item = match self.unconfirmed.seen(item) {
+        let item = match self.unconfirmed.seen_in_result(item) {
             Ok(i) => i,
             Err(e) => {
                 self.failed = true;

@@ -7,6 +7,10 @@ use crate::{
     sqlite::{lead, past_filler},
 };
 use dbento_workspace::Engine;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// One session's flag: a statement that could save changes was handed to the driver and the
 /// database has not confirmed its end.
@@ -16,6 +20,9 @@ pub(crate) struct Unconfirmed {
     /// The database itself refuses the session's writes.
     enforced: bool,
     open: bool,
+    /// A `Session::commit` sent its COMMIT and nobody has told how it ended. Apart from `open`, so
+    /// a refused commit leaves an earlier statement's flag alone.
+    commit_sent: Arc<AtomicBool>,
 }
 
 impl Unconfirmed {
@@ -25,7 +32,25 @@ impl Unconfirmed {
             engine,
             enforced,
             open: false,
+            commit_sent: Arc::default(),
         }
+    }
+
+    /// What a driver's `commit` sets in the poll that sends its COMMIT, so a commit dropped before
+    /// its answer still warns.
+    pub(crate) fn commit_sent(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.commit_sent)
+    }
+
+    /// `Session::commit` has answered, which told how its COMMIT ended or that none was sent.
+    pub(crate) fn commit_answered(&self) {
+        self.commit_sent.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a statement or a COMMIT was still unconfirmed, which the caller now tells.
+    fn take_open(&mut self) -> bool {
+        let commit = self.commit_sent.swap(false, Ordering::SeqCst);
+        std::mem::take(&mut self.open) || commit
     }
 
     /// Notes `sql`, about to run in transaction `state`. Called before `execute` awaits, so a
@@ -62,13 +87,26 @@ impl Unconfirmed {
             if runs_on {
                 return e;
             }
-            let open = std::mem::take(&mut self.open);
+            let open = self.take_open();
             if open && matches!(e, ExecuteError::SessionClosed) {
                 ExecuteError::WriteUnconfirmed
             } else {
                 e
             }
         })
+    }
+
+    /// `seen` for a running result, where `Unsupported` is a value that could not be read. That
+    /// tells nothing of how the statement ends, so the flag stays; everywhere else it means that
+    /// the statement never ran.
+    pub(crate) fn seen_in_result<T>(
+        &mut self,
+        r: Result<T, ExecuteError>,
+    ) -> Result<T, ExecuteError> {
+        if matches!(r, Err(ExecuteError::Unsupported { .. })) {
+            return r;
+        }
+        self.seen(r)
     }
 
     /// Passes a driver's answer on, before `seen`: a reply that broke off under an unconfirmed
@@ -81,7 +119,7 @@ impl Unconfirmed {
         r.map_err(|e| {
             // One that kept the session saved nothing, such as a COMMIT with no transaction open.
             let lost = ended && matches!(e, ExecuteError::IncompleteResult { .. });
-            if lost && std::mem::take(&mut self.open) {
+            if lost && self.take_open() {
                 ExecuteError::WriteUnconfirmed
             } else {
                 e
@@ -98,8 +136,25 @@ impl Unconfirmed {
     ) -> Result<T, ExecuteError> {
         r.map_err(|e| {
             let stopped = matches!(e, ExecuteError::Cancelled | ExecuteError::Timeout);
-            if unseen && stopped && std::mem::take(&mut self.open) {
+            if unseen && stopped && self.take_open() {
                 ExecuteError::WriteUnconfirmed
+            } else {
+                e
+            }
+        })
+    }
+
+    /// Passes a close's answer on, before `unheard` and `seen`: the driver returns an earlier
+    /// statement's error, and `later_lost` says that a later one's answer was lost behind it. If
+    /// that one could have saved changes, both are told in one error.
+    pub(crate) fn after_earlier<T>(
+        &mut self,
+        r: Result<T, ExecuteError>,
+        later_lost: bool,
+    ) -> Result<T, ExecuteError> {
+        r.map_err(|e| {
+            if later_lost && !e.closes_session() && self.take_open() {
+                ExecuteError::answer_lost(format!("an earlier statement failed: {e}"), false)
             } else {
                 e
             }
@@ -156,13 +211,23 @@ impl Unconfirmed {
                 Ok(())
             }
             Err(TxnError::Session(e)) => self.seen(Err(e)).map_err(TxnError::Session),
-            Err(e) => Err(e),
+            Err(e) => {
+                // Refused by the state a full settle left, so an earlier dropped COMMIT has ended.
+                if matches!(
+                    e,
+                    TxnError::NotOpen | TxnError::AlreadyOpen | TxnError::Failed
+                ) {
+                    self.commit_answered();
+                }
+                Err(e)
+            }
         }
     }
 
     /// The database confirmed the end of everything sent.
     fn ended(&mut self) {
         self.open = false;
+        self.commit_answered();
     }
 
     /// Whether one batch of this engine answers with several results.
@@ -723,6 +788,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_value_leaves_the_write_open_and_an_unsupported_statement_does_not() {
+        let unsupported = || -> Result<(), ExecuteError> {
+            Err(ExecuteError::Unsupported {
+                reason: "not UTF-8".to_owned(),
+            })
+        };
+        let mut flag = after(&[WRITE]);
+        let passed = flag.seen_in_result(unsupported());
+        assert!(matches!(passed, Err(ExecuteError::Unsupported { .. })));
+        let [first, second] = [flag.seen_in_result(CLOSED), flag.seen_in_result(CLOSED)];
+        assert!(
+            unconfirmed(&first) && plain(&second),
+            "{first:?}, {second:?}"
+        );
+
+        let mut flag = after(&[WRITE]);
+        assert!(flag.seen(unsupported()).is_err());
+        let r = flag.seen(CLOSED);
+        assert!(plain(&r), "{r:?}");
+    }
+
+    #[test]
     fn a_stopped_write_may_still_run_on() {
         for stop in [ExecuteError::Cancelled, ExecuteError::Timeout] {
             let label = stop.to_string();
@@ -833,6 +920,109 @@ mod tests {
             matches!(r, Err(TxnError::CommitUnknown(ExecuteError::SessionClosed))),
             "{r:?}"
         );
+    }
+
+    /// A flag whose COMMIT was sent by a commit that was then dropped.
+    fn dropped_commit(sent: &[&str]) -> Unconfirmed {
+        let flag = after(sent);
+        flag.commit_sent().store(true, Ordering::SeqCst);
+        flag
+    }
+
+    /// One way a session passes on the answer it is given.
+    type Teller = fn(&mut Unconfirmed, Result<(), ExecuteError>) -> Result<(), ExecuteError>;
+
+    #[test]
+    fn a_dropped_commit_is_unconfirmed_once_wherever_a_write_is() {
+        let stop = || Err(ExecuteError::Timeout);
+        let cut = || {
+            Err(ExecuteError::IncompleteResult {
+                rows_delivered: 0,
+                began: false,
+            })
+        };
+        let tellers: [Teller; 5] = [
+            |f, _| f.seen(CLOSED),
+            |f, _| f.settled(CLOSED),
+            |f, r| f.unheard(r, true),
+            |f, r| f.broke_off(r, true),
+            // The opening settle of a second commit.
+            |f, r| match f.settled_txn(r.map_err(TxnError::Session)) {
+                Err(TxnError::Session(e)) => Err(e),
+                other => panic!("{other:?}"),
+            },
+        ];
+        for (step, (tell, r)) in tellers
+            .into_iter()
+            .zip([CLOSED, CLOSED, stop(), cut(), CLOSED])
+            .enumerate()
+        {
+            let mut flag = dropped_commit(&[]);
+            let first = tell(&mut flag, r);
+            assert!(unconfirmed(&first), "{step}: {first:?}");
+            let second = flag.seen(CLOSED);
+            assert!(plain(&second), "{step}: {second:?}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_commit_that_ended_gives_no_warning() {
+        let ends: [fn(&mut Unconfirmed); 4] = [
+            |f| f.settled(Ok(())).unwrap(),
+            |f| drop(f.next(NEXT, false)),
+            |f| drop(f.settled_txn(Err(TxnError::NotOpen))),
+            |f| f.commit_answered(),
+        ];
+        for (step, end) in ends.into_iter().enumerate() {
+            let mut flag = dropped_commit(&[]);
+            end(&mut flag);
+            let r = flag.seen(CLOSED);
+            assert!(plain(&r), "{step}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_commit_leaves_an_earlier_write_open() {
+        for refusal in [TxnError::NotOpen, TxnError::Failed, TxnError::Unsupported] {
+            let label = refusal.to_string();
+            let mut flag = after(&[WRITE]);
+            assert!(flag.settled_txn(Err(refusal)).is_err());
+            flag.commit_answered();
+            let r = flag.seen(CLOSED);
+            assert!(unconfirmed(&r), "{label}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_error_tells_of_a_later_lost_write_once() {
+        for mut flag in [after(&[WRITE]), dropped_commit(&[])] {
+            let earlier = Err::<(), _>(ExecuteError::Cancelled);
+            let told = flag.after_earlier(earlier, true).unwrap_err();
+            assert!(told.closes_session() && told.write_unconfirmed(), "{told}");
+            let both = format!("an earlier statement failed: {}", ExecuteError::Cancelled);
+            assert!(told.to_string().contains(&both), "{told}");
+            let later = flag.seen(CLOSED);
+            assert!(plain(&later), "{later:?}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_error_stands_alone_unless_a_later_write_was_lost() {
+        let error = || ExecuteError::database("23505", "duplicate key");
+        let cases = [
+            ("nothing lost", WRITE, error(), false),
+            ("a lost read", "SELECT 1", error(), true),
+            ("a closed session", WRITE, ExecuteError::SessionClosed, true),
+        ];
+        for (label, sent, e, later_lost) in cases {
+            let told = e.to_string();
+            let mut flag = after(&[sent]);
+            let passed = flag.after_earlier::<()>(Err(e), later_lost).unwrap_err();
+            assert_eq!(passed.to_string(), told, "{label}");
+            assert_eq!(flag.open, sent == WRITE, "{label}");
+        }
+        let mut flag = after(&[WRITE]);
+        assert!(flag.after_earlier(Ok(()), true).is_ok() && flag.open);
     }
 
     #[test]
