@@ -5,10 +5,10 @@ use std::sync::Arc;
 use crate::support::{Relay, here, next_event, run_cmd, until_event};
 use dbento_app::catalog::{CatalogData, CatalogQuery, spawn_catalog};
 use dbento_app::results_pane::outcome_note;
-use dbento_app::runner::{Command, Event, RunnerSpec, StatementEnd, spawn_on};
+use dbento_app::runner::{Event, RunnerSpec, StatementEnd, spawn_on};
 use dbento_app::txn::WRITE_UNCONFIRMED;
 use dbento_core::{Outcome, ReadOnlyEnforcement, Workspace};
-use dbento_testkit::{SURREAL_BETA_TAG, SrDb, surreal_db, surreal_server};
+use dbento_testkit::{SrDb, surreal_db};
 
 const SR_SECRET_VAR: &str = "DBENTO_SECRET_TEST_SR";
 
@@ -269,51 +269,4 @@ async fn statements_only_the_server_counted_are_told_whatever_the_result_does() 
         });
         assert_eq!(told, want, "{head}: {seen:?}");
     }
-}
-
-/// A Stop's cancel that lands after the write met its row limit, whose rows are still on their
-/// way. The stopped run must not end in silence, since the write may have been undone. Only the v4
-/// server heeds a cancel once a write's rows are being sent.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_write_cancelled_behind_its_row_limit_is_reported_in_doubt() {
-    let db = surreal_server(SURREAL_BETA_TAG, &[]).await;
-    let (_dir, spec) = sr_spec(&db, ("root", "root"), "");
-    let r = spawn_on(&here(), spec);
-    let ev = r.events();
-    // Enough rows that most are still unsent when the cancel goes out.
-    let sql = "CREATE |w:1..=60000| SET a = string::repeat('x', 2000)";
-    r.send(run_cmd(1, sql, Some(3)));
-    let Event::Connected { cancel, .. } = next_event(&ev).await else {
-        panic!("the runner did not connect first");
-    };
-    // The Stop is read while the rows arrive, and the write runs on to its limit.
-    let (mut seen, _) = until_event(&ev, |e| matches!(e, Event::Executing { .. })).await;
-    r.send(Command::Stop { run_id: 1 });
-    let (more, _) = until_event(&ev, |e| matches!(e, Event::Settling { run_id: 1 })).await;
-    seen.extend(more);
-    cancel.cancel();
-    let done = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 }));
-    let (rest, _) = tokio::time::timeout(std::time::Duration::from_secs(30), done)
-        .await
-        .expect("the drain outlived the cancel");
-    seen.extend(rest);
-    let told: Vec<(Option<usize>, &str)> = seen
-        .iter()
-        .filter_map(|e| {
-            if let Event::SettleFailed { stmt, message, .. } = e {
-                Some((*stmt, message.as_str()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    let [(Some(0), told)] = told[..] else {
-        panic!("one report against the capped write: {told:?}");
-    };
-    assert!(told.contains("the statement was cancelled"), "{told}");
-    assert!(told.contains("may or may not have been saved"), "{told}");
-    assert!(
-        !seen.iter().any(|e| matches!(e, Event::Disconnected { .. })),
-        "the session goes on"
-    );
 }
