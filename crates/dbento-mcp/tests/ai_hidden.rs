@@ -1,10 +1,18 @@
 //! MCP on a connection with hidden columns: every tool runs as the AI identity, the engine
 //! refuses each read, and a failed check serves nothing.
-use crate::common::TestServer;
-use dbento_core::Decision;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::common::{TestServer, text, unfence};
+use crate::execute_wait::until;
+use dbento_core::{
+    Decision, GrantState, MemoryEnvTargets, Workspace, pin_env_target, pinned_env_uses,
+};
 use dbento_testkit::{
     MY_SECRET_VAR, MyDb, MyFlavor, PgDb, SECRET_VAR, mariadb_db, mysql_db, pg_db,
 };
+use rmcp::model::ServerResult;
 use serde_json::{Value, json};
 
 /// Table `t(id, name, email)` with one row, and login `<db>_ai` that may read `id` and `name`.
@@ -25,9 +33,7 @@ async fn hidden_pg() -> (PgDb, String) {
 /// Serves `db` as `pg` hiding `public.t.email` behind `login`; the lookup answers the main
 /// variable with `main` and DBENTO_AI_PASSWORD_PG with `ai`.
 async fn serve_pg(db: &PgDb, login: &str, main: Option<String>, ai: Option<String>) -> TestServer {
-    let extra = format!("[connections.pg.ai]\nuser = \"{login}\"\nhidden = [\"public.t.email\"]");
-    let toml = format!("dbento = 1\n{}", db.connection_toml("pg", &extra));
-    TestServer::start_with(&toml, move |o| {
+    TestServer::start_with(&ai_toml(db, login), move |o| {
         o.env_lookup(move |v| {
             if v == SECRET_VAR {
                 main.clone()
@@ -39,6 +45,12 @@ async fn serve_pg(db: &PgDb, login: &str, main: Option<String>, ai: Option<Strin
         })
     })
     .await
+}
+
+/// A workspace with `db` as `pg`, hiding `public.t.email` behind `login`.
+fn ai_toml(db: &PgDb, login: &str) -> String {
+    let extra = format!("[connections.pg.ai]\nuser = \"{login}\"\nhidden = [\"public.t.email\"]");
+    format!("dbento = 1\n{}", db.connection_toml("pg", &extra))
 }
 
 fn q(sql: &str) -> Value {
@@ -397,4 +409,161 @@ async fn sql_server_mcp_runs_as_ai_user_and_the_server_refuses_the_column() {
         .await;
     assert!(!message(&e).is_empty(), "{e}");
     assert!(!e.to_string().contains("alice@x.com"), "{e}");
+}
+
+/// A write that stores the login it ran as.
+const SIGNED: &str = "INSERT INTO log SELECT session_user::text";
+
+/// As `hidden_pg`, with a second login `<db>_ai2` granted the same, and a table `log` that both
+/// may only write to.
+async fn two_logins() -> (PgDb, [String; 2]) {
+    let (db, login) = hidden_pg().await;
+    let other = db.role("ai2", "LOGIN").await;
+    db.admin()
+        .await
+        .batch_execute(&format!(
+            "CREATE TABLE log(who text); GRANT INSERT ON log TO \"{login}\", \"{other}\";
+             GRANT USAGE ON SCHEMA public TO \"{other}\"; GRANT SELECT (id, name) ON t TO \"{other}\""
+        ))
+        .await
+        .unwrap();
+    (db, [login, other])
+}
+
+/// The logins that `SIGNED` ran as, or None when it never ran.
+async fn signed(db: &PgDb) -> Option<String> {
+    db.scalar("SELECT string_agg(who, ',') FROM log").await
+}
+
+/// The workspace text without the `ai` table, which closes it.
+fn without_ai(text: &str) -> String {
+    let at = text.find("[connections.pg.ai]").expect("an ai table");
+    text[..at].to_owned()
+}
+
+fn edit_toml(server: &TestServer, edit: impl FnOnce(&str) -> String) {
+    let toml = server.root().join("dbento.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    let edited = edit(&text);
+    assert_ne!(edited, text, "the workspace is edited");
+    std::fs::write(&toml, edited).unwrap();
+}
+
+fn grant(server: &TestServer, id: &str) -> PathBuf {
+    server
+        .approvals_dir()
+        .join("grants")
+        .join(format!("{id}.json"))
+}
+
+/// Requires `e` to say that the connection changed, with approval `id` still unspent.
+fn assert_asks_again(server: &TestServer, e: &Value, id: &str) {
+    assert_eq!(e["code"], "connection_changed", "{e}");
+    assert!(message(e).contains("AI settings"), "{e}");
+    assert_ne!(e["request_id"], id, "{e}");
+    assert_eq!(server.approvals().pending().len(), 1, "it asks again");
+    assert!(grant(server, id).exists(), "the grant is unspent: {e}");
+}
+
+/// Approves `SIGNED` for the first login, edits the workspace and calls it.
+async fn approved_then(edit: impl FnOnce(&str, &[String; 2]) -> String) {
+    let (db, logins) = two_logins().await;
+    let password = db.password().to_owned();
+    let env = move |v: &str| {
+        [SECRET_VAR, "DBENTO_AI_PASSWORD_PG"]
+            .contains(&v)
+            .then(|| password.clone())
+    };
+    let targets = Arc::new(MemoryEnvTargets::new());
+    let (lookup, record) = (env.clone(), targets.clone());
+    let server = TestServer::start_with(&ai_toml(&db, &logins[0]), move |o| {
+        o.env_lookup(lookup).env_targets(record)
+    })
+    .await;
+    let id = server.decided("pg", SIGNED, Decision::Approve).await;
+    edit_toml(&server, |text| edit(text, &logins));
+    // The user also confirms where the passwords go now, as `dbento secret pin` would, so only
+    // the approval stands between the changed login and the write.
+    let now = Workspace::open(server.root()).unwrap();
+    for u in pinned_env_uses(now.declared("pg").unwrap(), None, &env) {
+        pin_env_target(&*targets, &u.variable, &u.target).unwrap();
+    }
+    let answer = server.call("execute", q(SIGNED)).await;
+    let ran_as = signed(&db).await;
+    let approved = &logins[0];
+    assert_eq!(ran_as, None, "approved to run as {approved}, ran as this");
+    assert_asks_again(&server, &unfence(&text(&answer)).1["error"], &id);
+}
+
+#[tokio::test]
+async fn postgres_an_approval_is_not_used_once_the_ai_login_is_removed() {
+    approved_then(|text, _| without_ai(text)).await;
+}
+
+#[tokio::test]
+async fn postgres_an_approval_is_not_used_by_another_ai_login() {
+    approved_then(|text, [login, other]| {
+        text.replace(&format!("\"{login}\""), &format!("\"{other}\""))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_approval_is_not_used_once_fewer_columns_are_hidden() {
+    let hidden = "hidden = [\"t.email\", \"t.name\"]";
+    for fewer in ["hidden = [\"t.email\"]", "hidden = []"] {
+        let server = TestServer::sqlite(LITE, &format!("[connections.lite.ai]\n{hidden}")).await;
+        let sql = "INSERT INTO t(id) VALUES (2)";
+        let id = server.decided("lite", sql, Decision::Approve).await;
+        edit_toml(&server, |text| text.replace(hidden, fewer));
+        let answer = server.call("execute", lq(sql)).await;
+        let rows = server.count("SELECT count(*) FROM t");
+        assert_eq!(rows, 1, "it ran with only {fewer}");
+        assert_asks_again(&server, &unfence(&text(&answer)).1["error"], &id);
+    }
+}
+
+#[tokio::test]
+async fn postgres_an_ai_login_removed_after_the_claim_is_sent_nothing() {
+    let (db, [login, _]) = two_logins().await;
+    // The password is looked up after the claim, which takes the grant's file away.
+    let files = Arc::new(Mutex::new(None::<[PathBuf; 2]>));
+    let (armed, password) = (Arc::clone(&files), db.password().to_owned());
+    let server = TestServer::start_with(&ai_toml(&db, &login), move |o| {
+        o.approval_wait(Duration::from_secs(30))
+            .approval_poll(Duration::from_millis(20))
+            .env_lookup(move |v| {
+                let mut files = armed.lock().unwrap();
+                if let Some([_, toml]) = files.take_if(|[grant, _]| !grant.exists()) {
+                    let text = std::fs::read_to_string(&toml).unwrap();
+                    std::fs::write(&toml, without_ai(&text)).unwrap();
+                }
+                [SECRET_VAR, "DBENTO_AI_PASSWORD_PG"]
+                    .contains(&v)
+                    .then(|| password.clone())
+            })
+    })
+    .await;
+    let call = server.start_call("execute", q(SIGNED)).await;
+    let store = server.approvals();
+    until("the filing", || store.pending().len() == 1).await;
+    let id = store.pending()[0].id().to_owned();
+    {
+        // Held over the decision, so no connect finds the grant not made yet and calls it claimed.
+        let mut files = files.lock().unwrap();
+        store.decide(&id, Decision::Approve).unwrap();
+        *files = Some([grant(&server, &id), server.root().join("dbento.toml")]);
+    }
+    let answer = tokio::time::timeout(Duration::from_secs(60), call.await_response())
+        .await
+        .expect("an answer");
+    let Ok(ServerResult::CallToolResult(r)) = answer else {
+        panic!("not a tool result: {answer:?}");
+    };
+    assert!(files.lock().unwrap().is_none(), "the workspace was edited");
+    assert_eq!(signed(&db).await, None, "it ran");
+    let e = unfence(&text(&r)).1["error"].clone();
+    assert_eq!(e["code"], "not_run", "{e}");
+    assert!(message(&e).contains("is spent"), "{e}");
+    assert_eq!(store.grant_state(&id), GrantState::NotRun);
 }

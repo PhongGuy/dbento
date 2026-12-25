@@ -1342,3 +1342,73 @@ fn what_cannot_be_read_is_an_unknown_fate() {
     std::fs::remove_dir_all(store.dir()).unwrap();
     assert_eq!(store.fate(&r), Fate::Unknown, "no store");
 }
+
+/// Connection `lite` with the lines of its `ai` table, or without one.
+fn with_ai(ai: Option<&str>) -> ConnectionConfig {
+    let table = ai.map_or(String::new(), |ai| format!("[connections.lite.ai]\n{ai}"));
+    conn(
+        &format!(
+            "dbento = 1\n[connections.lite]\nengine = \"postgres\"\nhost = \"h\"\nuser = \"u\"\n\
+             database = \"d\"\n{table}"
+        ),
+        "lite",
+    )
+}
+
+#[test]
+fn a_changed_ai_table_is_another_target_for_the_same_session() {
+    let plain = with_ai(None);
+    assert_eq!(
+        ApprovalTarget::of(&plain).fingerprint(),
+        hex(plain.session_binding().as_bytes()),
+        "without an ai table the fingerprint is the binding's alone"
+    );
+    let base = with_ai(Some(
+        "user = \"ai\"\nhidden = [\"public.t.a\", \"public.t.b\"]",
+    ));
+    let target = ApprovalTarget::of(&base);
+    for (what, ai) in [
+        ("no table", None),
+        (
+            "another login",
+            Some("user = \"ai2\"\nhidden = [\"public.t.a\", \"public.t.b\"]"),
+        ),
+        (
+            "fewer hidden",
+            Some("user = \"ai\"\nhidden = [\"public.t.a\"]"),
+        ),
+        (
+            "more hidden",
+            Some("user = \"ai\"\nhidden = [\"public.t.a\", \"public.t.b\", \"public.t.c\"]"),
+        ),
+    ] {
+        let other = with_ai(ai);
+        assert_ne!(
+            ApprovalTarget::of(&other).fingerprint(),
+            target.fingerprint(),
+            "{what}"
+        );
+        assert!(base.same_session(&other), "{what}");
+    }
+    let reordered = with_ai(Some(
+        "user = \"ai\"\nhidden = [\"public.t.b\", \"public.t.a\"]",
+    ));
+    assert_eq!(ApprovalTarget::of(&reordered), target);
+    let empty = with_ai(Some(""));
+    assert!(empty.ai().is_some());
+    assert_ne!(
+        ApprovalTarget::of(&empty).fingerprint(),
+        ApprovalTarget::of(&plain).fingerprint(),
+        "an empty table"
+    );
+    assert_ne!(
+        ApprovalTarget::of(&with_ai(Some("user = \"ai\""))).fingerprint(),
+        ApprovalTarget::of(&empty).fingerprint(),
+        "the login alone"
+    );
+    assert_eq!(
+        target.display(),
+        format!("{} (AI runs as ai)", plain.display_target())
+    );
+    assert_eq!(ApprovalTarget::of(&empty).display(), plain.display_target());
+}

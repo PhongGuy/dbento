@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::ConnectionConfig;
 use crate::session::{Unguarded, Writes};
+use crate::{AiConfig, ConnectionConfig};
 
 /// The file format every store file carries; a file at any other version reads as absent.
 const VERSION: u32 = 2;
@@ -101,6 +101,28 @@ fn call_id(request: &ApprovalRequest) -> String {
     sha256_hex(json.as_bytes())
 }
 
+/// The compact JSON `{"user":..,"hidden":[[database,schema,table,column],..]}` of `ai`, with the
+/// columns sorted, since their order hides nothing more or less.
+fn ai_binding(ai: &AiConfig) -> String {
+    #[derive(Serialize)]
+    struct Binding<'a> {
+        user: Option<&'a str>,
+        hidden: Vec<(Option<&'a str>, Option<&'a str>, &'a str, &'a str)>,
+    }
+    let mut hidden: Vec<_> = ai
+        .hidden()
+        .iter()
+        .map(|h| (h.database(), h.schema(), h.table(), h.column()))
+        .collect();
+    hidden.sort_unstable();
+    #[allow(clippy::expect_used)] // a struct of strings has no unserializable value
+    serde_json::to_string(&Binding {
+        user: ai.user(),
+        hidden,
+    })
+    .expect("a struct of strings serializes")
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -118,11 +140,20 @@ pub struct ApprovalTarget {
 }
 
 impl ApprovalTarget {
-    /// The target of `conn` as it resolves now; holds no secret.
+    /// The target of `conn` as it resolves now, its `ai` table included, since that decides which
+    /// login a call runs as and what it may read; holds no secret.
     pub fn of(conn: &ConnectionConfig) -> ApprovalTarget {
+        let (mut binding, mut display) = (conn.session_binding(), conn.display_target());
+        if let Some(ai) = conn.ai() {
+            binding.push('\n');
+            binding.push_str(&ai_binding(ai));
+            if let Some(user) = ai.user() {
+                display.push_str(&format!(" (AI runs as {user})"));
+            }
+        }
         ApprovalTarget {
-            fingerprint: sha256_hex(conn.session_binding().as_bytes()),
-            display: conn.display_target(),
+            fingerprint: sha256_hex(binding.as_bytes()),
+            display,
         }
     }
 

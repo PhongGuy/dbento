@@ -60,7 +60,7 @@ user's `reason` if any, and no answer answers `no_response` and closes the reque
 With `--approval-wait 0` it answers `approval_required` with a `request_id` at once instead. \
 Cancelling a waiting call runs nothing in that call; another identical call can still use the \
 approval. It answers `connection_changed` with a new request when \
-the connection's target or session settings changed since the approval; without a `request_id` \
+the connection's target, session or AI settings changed since the approval; without a `request_id` \
 it filed none: retry the identical call. \
 `get_limits` shows the row, size, cell and timeout limits in force. `set_limits` changes them \
 for this session only if the user opted this workspace in, and only within the user's ceiling \
@@ -918,7 +918,7 @@ impl DbentoServer {
                        identical call. Cancelling the call while it waits runs nothing in \
                        that call and closes the request unless another call still waits on it; \
                        another identical call can still use the approval. It \
-                       answers `connection_changed` with a new request when the connection's target or session settings \
+                       answers `connection_changed` with a new request when the connection's target, session or AI settings \
                        changed since the approval; without a `request_id` it filed none: retry \
                        the identical call. Reads go through `query`; \
                        transaction control and read-only connections are refused. A \

@@ -142,7 +142,7 @@ pub(crate) async fn still_claimed(
     Err(ToolError::new(
         "connection_changed",
         format!(
-            "connection {name:?} changed (target or session settings) before the statement was \
+            "connection {name:?} changed (target, session or AI settings) before the statement was \
              sent; it now points at {}",
             target.display()
         ),

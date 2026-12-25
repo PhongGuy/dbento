@@ -208,7 +208,7 @@ pub(crate) fn connection_changed(name: &str, old: &str, display: &str, id: &str)
     ToolError::new(
         "connection_changed",
         format!(
-            "connection {name:?} changed (target or session settings) after request {old} was \
+            "connection {name:?} changed (target, session or AI settings) after request {old} was \
              approved, so it was not run; it now points at {display}; ask the user to approve \
              request {id} in the Dbento app, then retry the identical call"
         ),
