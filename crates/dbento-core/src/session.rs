@@ -147,7 +147,9 @@ pub enum OnTruncate {
     /// return [`ExecuteError::SessionClosed`], or [`ExecuteError::SessionEnded`] on Redis. A cut
     /// statement that may have saved changes can still finish on the server: on MySQL, Postgres and
     /// libSQL the next statement, settle or close returns [`ExecuteError::WriteUnconfirmed`]
-    /// instead, and other engines may not warn. SurrealDB closes only for a read and drains a write.
+    /// instead, and other engines may not warn. On libSQL one cut inside a transaction it does not
+    /// end is surely undone, so they return [`ExecuteError::SessionEnded`] naming the rollback.
+    /// SurrealDB closes only for a read and drains a write.
     Close,
     /// Keep the statement open at a row cut; see [`ResultStream::extend`]. A byte cut drains.
     Park,
@@ -1926,7 +1928,9 @@ impl Session {
     /// a libSQL statement inside a transaction it does not end: `StoppedAtDrainCap`.
     /// libSQL also reports a failure left in a result dropped later, a read's inside a
     /// transaction included, and why the session ended if a dropped call or result had not told
-    /// it: one per settle.
+    /// it: one per settle. After a write cut under [`OnTruncate::Close`] inside a transaction it
+    /// does not end, that is [`ExecuteError::SessionEnded`] naming the rollback, told once by
+    /// settle or close; a read cut there is told only to the next statement.
     /// Postgres first waits for the write to end, under the cap, and past it cancels the write:
     /// `StoppedAtDrainCap` once the server confirms the stop, awaited until no further row has
     /// arrived for 2 s and for 15 s at most once the cancel is done, otherwise `SessionClosed`
@@ -3387,9 +3391,10 @@ impl CancelHandle {
     }
 
     /// Repeats a cancel for a caller that cannot tell whether the first one reached the running
-    /// statement. On libSQL it does nothing to a statement that is stopping already, whose wait
-    /// for the server's answer a second [`cancel`](Self::cancel) would cut short; on every other
-    /// engine it is a plain `cancel`.
+    /// statement. On libSQL it does nothing to a statement an earlier cancel is stopping already,
+    /// whose wait for the server's answer a second [`cancel`](Self::cancel) would cut short; one
+    /// stopping for its own timeout is still cut short. On every other engine it is a plain
+    /// `cancel`.
     pub fn cancel_unless_stopping(&self) {
         match &self.inner {
             #[cfg(feature = "libsql")]

@@ -1684,8 +1684,8 @@ impl LibsqlCancel {
         self.cancels.send_modify(|c| c.issued += 1);
     }
 
-    /// `cancel`, unless one is still unspent or the running statement is stopping already: a
-    /// second one would cut its grace short.
+    /// `cancel`, unless one is still unspent or has already stopped the running statement: a
+    /// second one would cut its grace short. The grace of the statement's own timeout is still cut.
     pub(crate) fn cancel_unless_stopping(&self) {
         self.cancels.send_if_modified(|c| {
             let issues = !c.reached && c.issued == c.spent;
