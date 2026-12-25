@@ -173,6 +173,37 @@ async fn a_failed_update_many_says_it_may_have_changed_documents() {
     assert_eq!(all(&fx.db, "w").await[0], doc! { "_id": 1, "a": 5 });
 }
 
+#[tokio::test]
+async fn an_update_many_the_server_cannot_parse_leaves_no_doubt() {
+    let fx = mg("").await;
+    let seeded = doc! { "_id": 1, "a": 1 };
+    fx.db
+        .run(doc! { "insert": "w", "documents": [seeded.clone()] })
+        .await;
+    let mut s = fx.session(Writer, SessionOptions::default()).await;
+    let e = failure(&mut s, "db.w.updateMany({}, {$foo: 1})").await;
+    assert!(!e.write_unconfirmed(), "{e:?}");
+    assert!(e.to_string().ends_with(" (9)"), "{e}");
+    assert_eq!(all(&fx.db, "w").await, [seeded]);
+}
+
+// The validator accepts the first document's new value and refuses the second's.
+#[tokio::test]
+async fn an_update_many_a_validator_stops_keeps_its_doubt() {
+    let fx = mg("").await;
+    fx.db
+        .run(doc! { "create": "w", "validator": { "a": { "$lt": 10 } } })
+        .await;
+    fx.db
+        .run(doc! { "insert": "w", "documents": [{ "_id": 1, "a": 1 }, { "_id": 2, "a": 9 }] })
+        .await;
+    let mut s = fx.session(Writer, SessionOptions::default()).await;
+    let e = failure(&mut s, "db.w.updateMany({}, {$inc: {a: 1}})").await;
+    assert!(e.write_unconfirmed(), "{e:?}");
+    assert!(e.to_string().ends_with(" (121)"), "{e}");
+    assert_eq!(all(&fx.db, "w").await[0], doc! { "_id": 1, "a": 2 });
+}
+
 // The write lands, and only then does the driver fail to decode the reply holding the document.
 #[tokio::test]
 async fn an_unreadable_reply_to_a_write_says_it_may_have_landed() {
@@ -241,18 +272,12 @@ async fn a_duplicate_key_fails_and_says_what_was_written_first() {
     let mut s = fx.session(Writer, SessionOptions::default()).await;
     let many = "db.w.insertMany([{_id: 1}, {_id: 2}, {_id: 1}, {_id: 3}])";
     match run(&mut s, many, Limits::default()).await.remove(0) {
-        Err(ExecuteError::Database {
-            code,
-            message,
-            detail,
-            ..
-        }) => {
-            assert_eq!(code, "11000");
-            assert!(message.contains("E11000"), "{message}");
-            assert_eq!(
-                detail.as_deref(),
-                Some("the server reported 2 documents written, which may be inexact")
-            );
+        Err(e @ ExecuteError::Database { .. }) => {
+            assert!(e.write_unconfirmed(), "{e:?}");
+            let text = e.to_string();
+            assert!(text.contains("E11000"), "{text}");
+            assert!(text.contains("reported 2 documents written"), "{text}");
+            assert!(text.ends_with(" (11000)"), "{text}");
         }
         other => panic!("{:?}", other.map(|r| r.outcome)),
     }

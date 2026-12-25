@@ -78,23 +78,33 @@ fn rows_affected_reads_the_reply() {
     assert_eq!(rows_affected(&doc! { "n": 4.0, "ok": 1 }), 4);
 }
 
+fn code_of(e: &ExecuteError) -> &str {
+    let ExecuteError::Database { code, .. } = e else {
+        panic!("{e:?}");
+    };
+    code
+}
+
+/// `e` opens with `start`, says that the count may be off, asks for a check and is marked.
+fn assert_partly_written(e: &ExecuteError, start: &str) {
+    let text = e.to_string();
+    assert!(text.starts_with(start), "{text}");
+    assert!(
+        text.contains("which may be inexact; check the data before running it again"),
+        "{text}"
+    );
+    assert!(e.write_unconfirmed(), "{e:?}");
+}
+
 #[test]
 fn a_write_error_in_an_ok_reply_is_a_failure() {
     assert!(reply_failure(&doc! { "n": 1, "ok": 1 }).is_none());
     let dup =
         doc! { "n": 1, "ok": 1, "writeErrors": [{ "index": 1, "code": 11000, "errmsg": "dup" }] };
     match reply_failure(&dup) {
-        Some(ExecuteError::Database {
-            code,
-            message,
-            detail,
-            ..
-        }) => {
-            assert_eq!((code.as_str(), message.as_str()), ("11000", "dup"));
-            assert_eq!(
-                detail.as_deref(),
-                Some("the server reported 1 document written, which may be inexact")
-            );
+        Some(e) => {
+            assert_eq!(code_of(&e), "11000");
+            assert_partly_written(&e, "dup; the server reported 1 document written");
         }
         other => panic!("{other:?}"),
     }
@@ -113,12 +123,9 @@ fn a_write_concern_timeout_keeps_what_was_written() {
     let concern = doc! { "code": 50, "codeName": "MaxTimeMSExpired", "errmsg": "late" };
     let lagging = doc! { "n": 2, "ok": 1, "writeConcernError": concern.clone() };
     match reply_failure(&lagging) {
-        Some(ExecuteError::Database { code, detail, .. }) => {
-            assert_eq!(code, "MaxTimeMSExpired");
-            assert_eq!(
-                detail.as_deref(),
-                Some("the server reported 2 documents written, which may be inexact")
-            );
+        Some(e) => {
+            assert_eq!(code_of(&e), "MaxTimeMSExpired");
+            assert_partly_written(&e, "late; the server reported 2 documents written");
         }
         other => panic!("{other:?}"),
     }
@@ -140,12 +147,9 @@ fn a_timed_out_write_error_is_a_timeout_only_with_nothing_written() {
     let entry = doc! { "code": 50, "errmsg": "late" };
     let some = doc! { "n": 1, "ok": 1, "writeErrors": [entry.clone()] };
     match reply_failure(&some) {
-        Some(ExecuteError::Database { code, detail, .. }) => {
-            assert_eq!(code, "50");
-            assert_eq!(
-                detail.as_deref(),
-                Some("the server reported 1 document written, which may be inexact")
-            );
+        Some(e) => {
+            assert_eq!(code_of(&e), "50");
+            assert_partly_written(&e, "late; the server reported 1 document written");
         }
         other => panic!("{other:?}"),
     }
@@ -158,19 +162,19 @@ fn a_timed_out_write_error_is_a_timeout_only_with_nothing_written() {
 fn the_count_in_a_failure_is_the_one_a_success_reports() {
     let update = doc! { "n": 3, "nModified": 2, "ok": 1, "writeErrors": [{ "code": 11000, "errmsg": "dup" }] };
     match reply_failure(&update) {
-        Some(ExecuteError::Database { detail, .. }) => assert_eq!(
-            detail.as_deref(),
-            Some("the server reported 2 documents written, which may be inexact")
-        ),
+        Some(e) => assert_partly_written(&e, "dup; the server reported 2 documents written"),
         other => panic!("{other:?}"),
     }
 }
 
 #[test]
-fn a_failure_with_nothing_written_has_no_detail() {
+fn a_failure_with_nothing_written_is_told_as_it_is() {
     let first = doc! { "n": 0, "ok": 1, "writeErrors": [{ "code": 11000, "errmsg": "dup" }] };
     match reply_failure(&first) {
-        Some(ExecuteError::Database { detail, .. }) => assert_eq!(detail, None),
+        Some(e) => {
+            assert!(!e.write_unconfirmed(), "{e:?}");
+            assert_eq!(e.to_string(), "dup (11000)");
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -194,6 +198,26 @@ fn a_failed_update_many_may_have_changed_documents_whatever_it_reports() {
     assert!(!one.write_unconfirmed(), "{one:?}");
 }
 
+// The server parses the update before it reads a document; a validator or a unique index speaks
+// only once documents are being changed.
+#[test]
+fn an_update_many_refused_by_the_parser_leaves_no_doubt() {
+    let many = op("db.t.updateMany({}, {$foo: 1})");
+    let failure = |code: i32| {
+        let reply = doc! {
+            "n": 0, "nModified": 0, "ok": 1,
+            "writeErrors": [{ "index": 0, "code": code, "errmsg": "no" }],
+        };
+        write_failure(&many, &reply).unwrap()
+    };
+    let refused = failure(9);
+    assert!(!refused.write_unconfirmed(), "{refused:?}");
+    assert_eq!(refused.to_string(), "no (9)");
+    for code in [121, 11000] {
+        assert!(failure(code).write_unconfirmed(), "{code}");
+    }
+}
+
 #[test]
 fn a_failed_update_many_keeps_a_count_and_a_timeout() {
     let many = op("db.t.updateMany({}, {$set: {a: 1}})");
@@ -201,14 +225,10 @@ fn a_failed_update_many_keeps_a_count_and_a_timeout() {
         "n": 2, "nModified": 2, "ok": 1, "writeErrors": [{ "code": 11000, "errmsg": "dup" }],
     };
     match write_failure(&many, &counted) {
-        Some(ExecuteError::Database {
-            detail,
-            unconfirmed: false,
-            ..
-        }) => assert_eq!(
-            detail.as_deref(),
-            Some("the server reported 2 documents written, which may be inexact")
-        ),
+        Some(e) => {
+            assert_partly_written(&e, "dup; the server reported 2 documents written");
+            assert!(!e.to_string().contains("may or may not"), "{e}");
+        }
         other => panic!("{other:?}"),
     }
     let late = doc! { "ok": 1, "writeErrors": [{ "code": 50, "errmsg": "late" }] };

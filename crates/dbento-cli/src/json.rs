@@ -67,7 +67,7 @@ fn quote(s: &str) -> String {
 
 /// Writes the `"error"` object; an error with its own SQLSTATE (MySQL) also carries it, with
 /// the native code repeated as `error_number`, so Postgres and SQLite output stays unchanged.
-/// A write that may or may not have been saved carries `write_unconfirmed`, absent otherwise;
+/// A write that may have been saved, whole or in part, carries `write_unconfirmed`, else absent;
 /// `unsure` is the error's text when that doubt comes from a stop or an unreadable value.
 fn write_error(
     out: &mut impl Write,

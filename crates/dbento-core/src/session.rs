@@ -895,8 +895,8 @@ impl ExecuteError {
         )
     }
 
-    /// True when a write may or may not have been saved, so the data needs a check before the
-    /// statement runs again.
+    /// True when a write may or may not have been saved, or was saved only in part, so the data
+    /// needs a check before the statement runs again.
     pub fn write_unconfirmed(&self) -> bool {
         matches!(
             self,
@@ -950,7 +950,7 @@ impl ExecuteError {
         }
     }
 
-    /// This database error of a write that may have been saved all the same. `doubt` follows its
+    /// This database error of a write that may have been saved, whole or in part. `doubt` follows its
     /// message, and must say so itself and ask for a check.
     #[cfg(any(test, feature = "mongodb", feature = "libsql"))]
     pub(crate) fn doubting(mut self, doubt: &str) -> Self {

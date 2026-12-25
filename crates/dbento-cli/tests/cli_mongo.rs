@@ -112,6 +112,30 @@ async fn empty_filter_writes_are_refused_by_reason_and_javascript_is_a_syntax_er
 }
 
 #[tokio::test]
+async fn json_tells_a_partial_insert_and_marks_it() {
+    let db = mongo_db().await;
+    let ws = workspace(&db, MgUser::Writer, &[]);
+    let error = |text: &str| {
+        let args = ["query", "mg", text, "--yes", "--format", "json"];
+        let (code, out, err) = dbento_in(&db, MgUser::Writer, &ws, &args);
+        assert_eq!(code, 1, "{err}");
+        statements(&out)[0]["error"].clone()
+    };
+    let partial = error("db.w.insertMany([{_id: 1}, {_id: 2}, {_id: 1}])");
+    let message = partial["message"].as_str().unwrap();
+    assert!(
+        message.contains("reported 2 documents written"),
+        "{message}"
+    );
+    assert_eq!(partial["write_unconfirmed"], true, "{partial}");
+    assert_eq!(db.count("w").await, 2);
+
+    let refused = error("db.w.updateMany({}, {$foo: 1})");
+    assert_eq!(refused["code"], "9", "{refused}");
+    assert!(refused.get("write_unconfirmed").is_none(), "{refused}");
+}
+
+#[tokio::test]
 async fn a_saved_js_file_runs_and_a_sql_file_is_refused() {
     let db = mongo_db().await;
     let files = [

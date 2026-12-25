@@ -13,6 +13,8 @@ use crate::session::{ExecuteError, Writes};
 
 const MAX_TIME_EXPIRED: i32 = 50;
 const UNAUTHORIZED: i32 = 13;
+/// Code 9 by number, as a `writeErrors` entry gives it, and by name.
+const FAILED_TO_PARSE: [&str; 2] = ["9", "FailedToParse"];
 
 /// The command as sent: the statement timeout applied and, for `insertOne` and `insertMany`,
 /// a fresh ObjectId at the front of each document without `_id`. `use` sends nothing, so it
@@ -107,37 +109,29 @@ pub(crate) fn reply_failure(reply: &Document) -> Option<ExecuteError> {
     if write_error.is_some() && code == MAX_TIME_EXPIRED && written == 0 {
         return Some(ExecuteError::Timeout);
     }
-    let detail = match written {
-        0 => None,
-        1 => Some("the server reported 1 document written, which may be inexact".to_owned()),
-        n => Some(format!(
-            "the server reported {n} documents written, which may be inexact"
-        )),
-    };
-    let failure = ExecuteError::Database {
-        code: code_text(entry.get_str("codeName").unwrap_or_default(), code),
-        sqlstate: None,
-        class: None,
-        state: None,
-        message: entry.get_str("errmsg").unwrap_or_default().to_owned(),
-        detail,
-        hint: None,
-        position: None,
-        unconfirmed: false,
-    };
-    // A write concern fails after the write, and a reply like `create`'s has no count.
-    Some(if written == 0 && write_error.is_none() {
-        failure.doubting(
+    let failure = ExecuteError::database(
+        code_text(entry.get_str("codeName").unwrap_or_default(), code),
+        entry.get_str("errmsg").unwrap_or_default(),
+    );
+    Some(match written {
+        0 if write_error.is_some() => failure,
+        // A write concern fails after the write, and a reply like `create`'s has no count.
+        0 => failure.doubting(
             "the server did not confirm the write concern, so the write may or may not have been \
              saved; check the data before running it again",
-        )
-    } else {
-        failure
+        ),
+        n => {
+            let documents = if n == 1 { "document" } else { "documents" };
+            failure.doubting(&format!(
+                "the server reported {n} {documents} written, which may be inexact; check the \
+                 data before running it again"
+            ))
+        }
     })
 }
 
 /// `reply_failure` for a write method. A multi update can land documents and still reply with no
-/// count, so a failed `updateMany` says so instead of reading as nothing written.
+/// count, so a failed `updateMany` says so, unless the server could not parse it.
 pub(crate) fn write_failure(op: &MongoOp, reply: &Document) -> Option<ExecuteError> {
     let failure = reply_failure(reply)?;
     let many = matches!(
@@ -147,9 +141,10 @@ pub(crate) fn write_failure(op: &MongoOp, reply: &Document) -> Option<ExecuteErr
             ..
         }
     );
-    // A failure that says what was written, or is in doubt already, needs no more.
-    let bare = matches!(&failure, ExecuteError::Database { detail: None, .. });
-    Some(if many && bare && !failure.write_unconfirmed() {
+    // The server parses the whole update before it changes a document, so that refusal is certain.
+    let open = matches!(&failure, ExecuteError::Database { code, .. }
+        if !FAILED_TO_PARSE.contains(&code.as_str()));
+    Some(if many && open && !failure.write_unconfirmed() {
         failure.doubting(
             "the update may or may not have changed some documents before it failed; check the \
              data before running it again",
