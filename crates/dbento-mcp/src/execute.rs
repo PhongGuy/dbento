@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, Classification, Engine, ExecuteError,
+    ApprovalRequest, ApprovalStore, ApprovalTarget, Classification, Engine, ExecuteError,
     HistoryEntry, HistoryOutcome, HistorySource, Limits, Outcome, ReadOnlyEnforcement, RunOutcome,
     RunTicket, Session, Writes, statement_count,
 };
@@ -13,6 +13,7 @@ use rmcp::service::RequestContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::claim::{Asked, Claimed, claim_now, store_failed, with_store};
 use crate::error::{RunClass, ToolError};
 use crate::query::{history_outcome, one_statement};
 use crate::server::{DbentoServer, Found};
@@ -95,39 +96,45 @@ pub(crate) async fn run(
         classification.unguarded,
     );
     let id = request.id().to_owned();
+    let asked = Asked {
+        request,
+        engine: found.conn.engine(),
+    };
     let wait = server.approval_wait();
-    // The store's file operations block, so they run off the async runtime. A call with no
-    // answer yet looks for a grant of the same call made while the connection pointed
-    // elsewhere, so the AI learns why it must ask again; only that call and one that will
-    // not wait file the request here, unflagged, since a waiting call files its own.
-    let (first, folder) = (request.clone(), dir.clone());
-    let ((claim, reason, ticket), changed) = tokio::task::spawn_blocking(move || {
-        let store = ApprovalStore::open(&folder)?;
-        let claimed = store.claim_run(first.id())?;
+    // A call with no answer yet looks for a grant of the same call made while the connection
+    // pointed elsewhere, so the AI learns why it must ask again; only that call and one that
+    // will not wait file the request here, unflagged, since a waiting call files its own.
+    let (first, claimant, ct) = (asked.clone(), server.clone(), context.ct.clone());
+    let (claimed, changed) = with_store(&dir, move |store| {
+        let claimed = claim_now(&claimant, store, &first, None, || ct.is_cancelled())?;
         let mut changed = None;
-        if claimed.0 == Claim::None {
-            changed = store.changed_grant(&first);
+        if matches!(claimed, Claimed::Unanswered) {
+            changed = store.changed_grant(&first.request);
             if changed.is_some() || wait.is_zero() {
-                store.request(&first)?;
+                store
+                    .request(&first.request)
+                    .map_err(|e| store_failed(&e))?;
             }
         }
-        Ok::<_, dbento_core::ApprovalError>((claimed, changed))
+        Ok((claimed, changed))
     })
-    .await
-    .map_err(|_| unavailable("reading the approvals folder failed"))?
-    .map_err(|e| unavailable(&e.to_string()))?;
+    .await?;
     let name = &args.connection;
-    if claim != Claim::None || changed.is_some() {
+    if changed.is_some() {
         server.reset_no_response(&id);
     }
-    match (claim, changed) {
-        (Claim::Granted, _) => {
-            let grant = Grant { id, ticket };
-            run_granted(server, &found, &args, context, grant).await
-        }
-        (Claim::Denied, _) => Err(denied(&id, reason)),
-        (Claim::None, Some(old)) => Err(connection_changed(name, &old, &display, &id)),
-        (Claim::None, None) if wait.is_zero() => Err(ToolError::new(
+    match (claimed, changed) {
+        (Claimed::Run(found, grant), _) => run_granted(server, &found, &args, context, grant).await,
+        (Claimed::Denied(reason), _) => Err(denied(&id, reason)),
+        (Claimed::Late | Claimed::Cancelled, _) => Err(ToolError::new(
+            "cancelled",
+            format!(
+                "cancelled before any approval of request {id} was used; this call ran nothing"
+            ),
+        )
+        .with_request_id(&id)),
+        (Claimed::Unanswered, Some(old)) => Err(connection_changed(name, &old, &display, &id)),
+        (Claimed::Unanswered, None) if wait.is_zero() => Err(ToolError::new(
             "approval_required",
             format!(
                 "ask the user to approve request {id} for connection {name:?} ({display}) in \
@@ -135,11 +142,9 @@ pub(crate) async fn run(
             ),
         )
         .with_request_id(&id)),
-        (Claim::None, None) => {
-            wait_for_answer(server, &args, context, dir, request, arrival, arrival_wall).await
+        (Claimed::Unanswered, None) => {
+            wait_for_answer(server, &args, context, dir, asked, arrival, arrival_wall).await
         }
-        // A claim this build does not know must not read as "ask again".
-        _ => Err(unavailable("the approval store answered an unknown claim")),
     }
 }
 

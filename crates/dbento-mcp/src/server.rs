@@ -99,6 +99,11 @@ fn has_no_tables(found: &Found) -> Result<(), ToolError> {
     Err(ToolError::new("unsupported", message.to_owned()))
 }
 
+/// The answer when the task that read the workspace died.
+fn reading_failed() -> ToolError {
+    ToolError::new("internal", "reading the workspace failed".to_owned())
+}
+
 /// Serves one workspace to one MCP client.
 #[derive(Clone)]
 pub struct DbentoServer {
@@ -310,20 +315,25 @@ impl DbentoServer {
         match tokio::task::spawn_blocking(move || Workspace::open(&root)).await {
             Ok(Ok(workspace)) => Ok(workspace),
             Ok(Err(e)) => Err(ToolError::from_open(&e)),
-            Err(_) => Err(ToolError::new(
-                "internal",
-                "reading the workspace failed".to_owned(),
-            )),
+            Err(_) => Err(reading_failed()),
         }
     }
 
     /// The exposed connection named `name` as configured now, without connecting. A call
     /// reads the workspace once here and opens every session it needs from the result.
     pub(crate) async fn find(&self, name: &str) -> Result<Found, ToolError> {
+        let (server, name) = (self.clone(), name.to_owned());
+        tokio::task::spawn_blocking(move || server.find_now(&name))
+            .await
+            .map_err(|_| reading_failed())?
+    }
+
+    /// As `find`, on the calling thread, for a caller already off the async runtime.
+    pub(crate) fn find_now(&self, name: &str) -> Result<Found, ToolError> {
         if !self.exposed(name) {
             return Err(ToolError::no_connection(name));
         }
-        let ws = self.workspace().await?;
+        let ws = Workspace::open(&self.root).map_err(|e| ToolError::from_open(&e))?;
         let conn = ws
             .connection(name)
             .map(Cow::into_owned)
