@@ -1513,11 +1513,21 @@ impl LibsqlStream {
             }
             (OnTruncate::Close, TruncatedBy::Rows | TruncatedBy::Bytes) => {
                 if let Some(cursor) = self.cursor.take() {
-                    // One that its open transaction takes back with it is surely not saved.
-                    if self.may_land && !self.fate.rolls_back_at_cap {
-                        self.shared.cut_write.store(true, Ordering::SeqCst);
-                    }
-                    self.shared.stop_cursor(cursor, End::Closed);
+                    // The open transaction surely goes with one it takes back, so the session's
+                    // end names the rollback. A write also tells settle; a read lost nothing.
+                    let end = if self.fate.rolls_back_at_cap {
+                        let end = cut_end(true);
+                        if self.may_land {
+                            self.shared.keep_unreported(end.error());
+                        }
+                        end
+                    } else {
+                        if self.may_land {
+                            self.shared.cut_write.store(true, Ordering::SeqCst);
+                        }
+                        End::Closed
+                    };
+                    self.shared.stop_cursor(cursor, end);
                 }
                 Ok(self.truncated(by))
             }

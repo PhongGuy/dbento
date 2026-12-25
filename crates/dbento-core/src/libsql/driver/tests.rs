@@ -2317,7 +2317,7 @@ async fn closed_by_a_cut(sql: &str, limits: Limits, before: Before) -> (Routed, 
 }
 
 /// What a session ran before the statement that is cut.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Before {
     Nothing,
     OwedFailure,
@@ -2379,20 +2379,64 @@ async fn a_cut_write_told_by_the_next_statement_is_only_a_closed_session_later()
 }
 
 #[tokio::test]
-async fn a_read_or_a_write_rolled_back_by_a_cut_under_close_is_not_unconfirmed() {
-    let cases = [
-        ("SELECT x FROM t", Before::Nothing),
-        ("SELECT x FROM t", Before::OpenTransaction),
-        (RETURNING, Before::OpenTransaction),
-    ];
-    for (sql, before) in cases {
+async fn a_read_cut_under_close_leaves_nothing_to_tell_settle_or_close() {
+    for before in [Before::Nothing, Before::OpenTransaction] {
         let limits = limited(1, OnTruncate::Close);
-        let (_server, mut s) = closed_by_a_cut(sql, limits, before).await;
+        let (_server, mut s) = closed_by_a_cut(PLAIN, limits, before).await;
         let settled = promptly(s.settle()).await;
-        assert!(settled.is_ok(), "{sql}: {settled:?}");
-        let (_server, s) = closed_by_a_cut(sql, limits, before).await;
+        assert!(settled.is_ok(), "{before:?}: {settled:?}");
+        let (_server, s) = closed_by_a_cut(PLAIN, limits, before).await;
         let closed = promptly(s.close()).await;
-        assert!(closed.is_ok(), "{sql}: {closed:?}");
+        assert!(closed.is_ok(), "{before:?}: {closed:?}");
+    }
+}
+
+/// Limits that cut the rows of `closed_by_a_cut` under `Close`, by rows and by bytes.
+fn closing_limits() -> [Limits; 2] {
+    [limited(1, OnTruncate::Close), one_byte(OnTruncate::Close)]
+}
+
+#[tokio::test]
+async fn settle_says_once_that_a_write_cut_in_a_transaction_was_rolled_back() {
+    for limits in closing_limits() {
+        let (_server, mut s) = closed_by_a_cut(RETURNING, limits, Before::OpenTransaction).await;
+        let settled = promptly(s.settle()).await;
+        assert!(ended_with(&settled, DROPPED), "{settled:?}");
+        promptly(s.settle()).await.expect("told once");
+        promptly(s.close()).await.expect("told once");
+    }
+}
+
+#[tokio::test]
+async fn close_says_that_a_write_cut_in_a_transaction_was_rolled_back() {
+    for limits in closing_limits() {
+        let (_server, s) = closed_by_a_cut(RETURNING, limits, Before::OpenTransaction).await;
+        let closed = promptly(s.close()).await;
+        assert!(ended_with(&closed, DROPPED), "{closed:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_next_statement_names_the_rollback_of_a_cut_in_a_transaction() {
+    for sql in [RETURNING, PLAIN] {
+        for limits in closing_limits() {
+            let (_server, mut s) = closed_by_a_cut(sql, limits, Before::OpenTransaction).await;
+            for _ in 0..2 {
+                let (_, next) = promptly(read(&mut s, "SELECT 1")).await;
+                assert!(ended_with(&next, DROPPED), "{sql}: {next:?}");
+            }
+        }
+    }
+}
+
+/// Its keyword commits, or cannot be read, so the open transaction proves no rollback.
+#[tokio::test]
+async fn a_cut_of_what_may_commit_the_transaction_is_unconfirmed() {
+    for sql in ["COMMIT", "END", "RELEASE s", "\u{feff}COMMIT"] {
+        let limits = limited(1, OnTruncate::Close);
+        let (_server, mut s) = closed_by_a_cut(sql, limits, Before::OpenTransaction).await;
+        let settled = promptly(s.settle()).await;
+        assert!(unsaved(&settled), "{sql:?}: {settled:?}");
     }
 }
 
