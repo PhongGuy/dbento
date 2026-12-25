@@ -5,7 +5,7 @@
 //! statement over a name that is not UTF-8, so a session installs it only around text that
 //! names a pragma; an AI session with hidden columns needs it for life.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, ErrorCode};
@@ -70,27 +70,39 @@ fn refusal(read_only: bool, name: &str, value: Option<&str>) -> Option<String> {
     ))
 }
 
-/// Why the authorizer last refused a pragma, until the error it caused is mapped.
+/// What the authorizer tells the worker about the statement it was last asked about.
 #[derive(Clone, Default)]
-pub(super) struct Refused(Arc<Mutex<Option<String>>>);
+pub(super) struct Watch(Arc<Mutex<Seen>>);
 
-impl Refused {
-    fn set(&self, reason: Option<String>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = reason;
+#[derive(Default)]
+struct Seen {
+    /// Why a pragma was last refused, until the error it caused is mapped.
+    refused: Option<String>,
+    /// Whether a statement compiled since the last `clear` runs `PRAGMA optimize`, as a pragma
+    /// or through its table-valued function.
+    optimizes: bool,
+}
+
+impl Watch {
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Forgets a refusal whose error nobody reported, so it cannot name a later one.
+    /// Forgets the last statement, so a refusal whose error nobody reported cannot name a
+    /// later one.
     pub(super) fn clear(&self) {
-        self.set(None);
+        *self.seen() = Seen::default();
+    }
+
+    /// Whether the statement just compiled may run ANALYZE behind an answer of SQLite that it
+    /// only reads.
+    pub(super) fn optimizes(&self) -> bool {
+        self.seen().optimizes
     }
 
     /// The refused pragma behind `e`, if one is; the slot is empty afterwards.
     pub(super) fn behind(&self, e: &rusqlite::Error) -> Option<ExecuteError> {
-        let reason = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
+        let reason = self.seen().refused.take()?;
         let denied = e.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied);
         denied.then_some(ExecuteError::Unsupported { reason })
     }
@@ -101,7 +113,7 @@ impl Refused {
 pub(super) struct PragmaGuard {
     read_only: bool,
     for_life: bool,
-    refused: Refused,
+    watch: Watch,
 }
 
 impl PragmaGuard {
@@ -111,15 +123,15 @@ impl PragmaGuard {
         conn: &mut Connection,
         read_only: bool,
         hidden: Option<&[HiddenColumn]>,
-        refused: Refused,
+        watch: Watch,
     ) -> rusqlite::Result<Self> {
         if let Some(hidden) = hidden {
-            arm(conn, read_only, refused.clone(), hides(hidden))?;
+            arm(conn, read_only, watch.clone(), hides(hidden))?;
         }
         Ok(PragmaGuard {
             read_only,
             for_life: hidden.is_some(),
-            refused,
+            watch,
         })
     }
 
@@ -135,11 +147,11 @@ impl PragmaGuard {
         let arms = !self.for_life && names_pragma(text);
         if arms
             && let Some(c) = conn.as_mut()
-            && arm(c, self.read_only, self.refused.clone(), |_| false).is_err()
+            && arm(c, self.read_only, self.watch.clone(), |_| false).is_err()
         {
             *conn = None;
         }
-        self.refused.clear();
+        self.watch.clear();
         let done = job(conn.as_ref());
         if arms
             && let Some(c) = conn.as_mut()
@@ -152,15 +164,17 @@ impl PragmaGuard {
     }
 }
 
-/// Installs an authorizer that denies the pragmas `refusal` names, leaving why in `refused`, and
-/// what `hidden` denies.
+/// Installs an authorizer that denies the pragmas `refusal` names and what `hidden` denies, and
+/// tells `watch` what it saw.
 fn arm(
     conn: &mut Connection,
     read_only: bool,
-    refused: Refused,
+    watch: Watch,
     hidden: impl Fn(&AuthAction<'_>) -> bool + Send + 'static,
 ) -> rusqlite::Result<()> {
     conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        let mut seen = watch.seen();
+        seen.optimizes |= optimizes(&ctx.action);
         let reason = if let AuthAction::Pragma {
             pragma_name,
             pragma_value,
@@ -174,9 +188,18 @@ fn arm(
             return Authorization::Allow;
         }
         // A hidden column's denial has its own words, so it empties the slot.
-        refused.set(reason);
+        seen.refused = reason;
         Authorization::Deny
     }))
+}
+
+/// Whether `action` is one of a statement that runs `PRAGMA optimize`. The function form is a
+/// table to SQLite, so each use reads it, under its own name whatever its alias.
+fn optimizes(action: &AuthAction<'_>) -> bool {
+    matches!(*action, AuthAction::Pragma { pragma_name, .. }
+        if pragma_name.eq_ignore_ascii_case("optimize"))
+        || matches!(*action, AuthAction::Read { table_name, .. }
+            if table_name.eq_ignore_ascii_case("pragma_optimize"))
 }
 
 /// Whether `text` holds the letters of PRAGMA, in any case and anywhere. No statement sets a

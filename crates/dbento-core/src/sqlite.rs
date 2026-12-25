@@ -38,7 +38,7 @@ use crate::{ParamName, ParamValue, ParamValues};
 
 mod pragma;
 
-use pragma::{PragmaGuard, Refused};
+use pragma::{PragmaGuard, Watch};
 
 enum Request {
     Script {
@@ -216,7 +216,7 @@ pub(crate) struct SqliteDriver {
     cancel: Arc<SqliteCancel>,
     unreported: Unreported,
     status: TxnCell,
-    refused: Refused,
+    watch: Watch,
 }
 
 /// The async handle to one script on the worker.
@@ -283,8 +283,8 @@ impl Driver for SqliteDriver {
         let owed = Arc::clone(&unreported);
         let status = TxnCell::new(TxnState::Idle);
         let published = status.clone();
-        let refused = Refused::default();
-        let reasons = refused.clone();
+        let watch = Watch::default();
+        let watched = watch.clone();
         let (requests, rx) = std_mpsc::channel();
         let (opened_tx, opened_rx) = oneshot::channel();
         std::thread::Builder::new()
@@ -298,7 +298,7 @@ impl Driver for SqliteDriver {
                 let armed = Armed::default();
                 let busy = bounds.busy.unwrap_or(BUSY_WAIT);
                 let hidden = hidden.as_deref();
-                let opened = open(&path, read_only, untrusted_file, hidden, reasons.clone())
+                let opened = open(&path, read_only, untrusted_file, hidden, watched.clone())
                     .and_then(|(mut conn, guard)| {
                         install_stops(&mut conn, &armed, &cancel, busy)?;
                         Ok((conn, guard))
@@ -312,7 +312,7 @@ impl Driver for SqliteDriver {
                                 unreported: &owed,
                                 status: &published,
                                 armed: &armed,
-                                refused: &reasons,
+                                watch: &watched,
                             };
                             worker(conn, &guard, &shared, rx);
                         }
@@ -333,7 +333,7 @@ impl Driver for SqliteDriver {
             cancel,
             unreported,
             status,
-            refused,
+            watch,
         })
     }
 
@@ -701,11 +701,11 @@ impl SqliteDriver {
         }
         let (reply, answer) = oneshot::channel();
         let status = self.status.clone();
-        let refused = self.refused.clone();
+        let watch = self.watch.clone();
         let job = Box::new(move |conn: Option<&Connection>| {
             let result = match conn {
                 Some(c) => {
-                    let result = job(c).map_err(|e| error_behind(e, &refused));
+                    let result = job(c).map_err(|e| error_behind(e, &watch));
                     status.publish(conn_state(c));
                     result
                 }
@@ -767,13 +767,13 @@ impl SqliteDriver {
 /// An untrusted file also distrusts its schema: its views and triggers cannot call functions with
 /// side effects and the schema cannot be rewritten, whether or not the session may write.
 /// An AI session (`hidden` is `Some`) gets the hidden-column authorizer before any statement runs,
-/// so it already guards the schema load; `refused` is where the pragma guard leaves its reasons.
+/// so it already guards the schema load; `watch` is what that authorizer reports to.
 fn open(
     path: &Path,
     read_only: bool,
     untrusted_file: bool,
     hidden: Option<&[HiddenColumn]>,
-    refused: Refused,
+    watch: Watch,
 ) -> Result<(Connection, PragmaGuard), ConnectError> {
     if !path.exists() {
         return Err(ConnectError::NotFound {
@@ -790,7 +790,7 @@ fn open(
         message: e.to_string(),
     };
     let mut conn = Connection::open_with_flags(path, flags).map_err(open_error)?;
-    let guard = PragmaGuard::install(&mut conn, read_only, hidden, refused).map_err(open_error)?;
+    let guard = PragmaGuard::install(&mut conn, read_only, hidden, watch).map_err(open_error)?;
     if untrusted_file {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
             .map_err(open_error)?;
@@ -861,7 +861,7 @@ struct Shared<'a> {
     unreported: &'a Unreported,
     status: &'a TxnCell,
     armed: &'a Armed,
-    refused: &'a Refused,
+    watch: &'a Watch,
 }
 
 /// Serves requests until the session drops its sender. After `Close` the connection is
@@ -936,7 +936,7 @@ fn serve_script(
     let mut cursor = Some(0usize);
     for msg in ctl.iter() {
         // A refusal belongs to the call that met it, so looking ahead leaves none behind.
-        shared.refused.clear();
+        shared.watch.clear();
         match msg {
             Ctl::Next { reply } => {
                 current = None;
@@ -947,7 +947,7 @@ fn serve_script(
                         Ok(None) => None,
                         Err(e) => {
                             ended = true;
-                            Some(Err(prepare_error(e, sql, shared.refused)))
+                            Some(Err(prepare_error(e, sql, shared.watch)))
                         }
                         Ok(Some(mut stmt)) => {
                             // Read before binding, so the expanded text never holds a value.
@@ -956,7 +956,11 @@ fn serve_script(
                             // The checks read the statement itself, past any `;`, comment or byte
                             // order mark before it.
                             let body = lead(&sql);
-                            let classification = sqlite_classification(body, stmt.readonly());
+                            // SQLite calls a query over `pragma_optimize` read-only, yet it runs
+                            // ANALYZE; an EXPLAIN of one runs nothing.
+                            let optimizes = shared.watch.optimizes() && stmt.is_explain() == 0;
+                            let readonly = stmt.readonly() && !optimizes;
+                            let classification = sqlite_classification(body, readonly);
                             let column_count = Some(stmt.column_count());
                             prepared += 1;
                             match bind(&mut stmt, body, values) {
@@ -964,7 +968,7 @@ fn serve_script(
                                     // SQLite calls COMMIT, END and RELEASE read-only, yet they
                                     // can fail.
                                     let keeps_failure =
-                                        !stmt.readonly() || classification.transaction_control;
+                                        !readonly || classification.transaction_control;
                                     current = Some((stmt, counts_rows(body), keeps_failure));
                                     Some(Ok(Prepared {
                                         sql,
@@ -1016,7 +1020,7 @@ fn serve_script(
                         unreported: Arc::clone(shared.unreported),
                         status: shared.status.clone(),
                         armed: Arc::clone(shared.armed),
-                        refused: shared.refused.clone(),
+                        watch: shared.watch.clone(),
                         dropped,
                         keeps_failure,
                     };
@@ -1193,7 +1197,7 @@ struct Control {
     /// The slot the connection's progress handler polls for this statement's stop condition.
     armed: Armed,
     /// Where the pragma guard leaves why it refused.
-    refused: Refused,
+    watch: Watch,
     /// Raised when the statement's stream is dropped.
     dropped: Arc<AtomicBool>,
     /// Whether the statement may write or controls the transaction: its failure is then kept
@@ -1215,7 +1219,7 @@ impl Control {
                     message: "ATTACH is refused on a read-only session".to_owned(),
                 }
             }
-            _ => error_behind(e, &self.refused),
+            _ => error_behind(e, &self.watch),
         }
     }
 
@@ -1581,8 +1585,8 @@ fn owned(cell: CellRef<'_>) -> EditValue {
 }
 
 /// `e` as the pragma guard's refusal when one caused it, else as `map_error` gives it.
-fn error_behind(e: rusqlite::Error, refused: &Refused) -> ExecuteError {
-    refused.behind(&e).unwrap_or_else(|| map_error(e))
+fn error_behind(e: rusqlite::Error, watch: &Watch) -> ExecuteError {
+    watch.behind(&e).unwrap_or_else(|| map_error(e))
 }
 
 /// A SQLite failure carries its extended result code; anything else has an empty code.
@@ -1611,7 +1615,7 @@ fn map_error(e: rusqlite::Error) -> ExecuteError {
 /// A prepare error from `Batch` over `script`: SQLite's offset counts into the remaining
 /// batch text, a suffix of the script, so it is moved into the failing statement's trimmed
 /// range, the text the app records for it.
-fn prepare_error(e: rusqlite::Error, script: &str, refused: &Refused) -> ExecuteError {
+fn prepare_error(e: rusqlite::Error, script: &str, watch: &Watch) -> ExecuteError {
     #[allow(
         clippy::wildcard_enum_match_arm,
         reason = "Error has too many variants to list; the rest share one arm"
@@ -1624,7 +1628,7 @@ fn prepare_error(e: rusqlite::Error, script: &str, refused: &Refused) -> Execute
         }
         _ => None,
     };
-    let mut err = error_behind(e, refused);
+    let mut err = error_behind(e, watch);
     if let (Some(at), ExecuteError::Database { position, .. }) = (at, &mut err) {
         let ranges = statement_ranges(Engine::Sqlite, script);
         *position = ranges.iter().rfind(|r| r.start <= at).map(|r| {
@@ -1663,7 +1667,7 @@ mod cancel_tests {
             unreported: Unreported::default(),
             status: TxnCell::new(TxnState::Idle),
             armed: Armed::default(),
-            refused: Refused::default(),
+            watch: Watch::default(),
             dropped: Arc::new(AtomicBool::new(false)),
             keeps_failure: false,
         }
