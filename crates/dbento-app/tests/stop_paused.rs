@@ -44,7 +44,11 @@ fn ended(cx: &mut TestAppContext, m: &Entity<TabModel>) {
 fn shown_done(cx: &mut TestAppContext, m: &Entity<TabModel>) -> bool {
     m.read_with(cx, |m, _| {
         let end = m.results().last().unwrap().store.end();
-        let done = matches!(end, Some(StatementEnd::Complete(_)));
+        // The Stop drops the later rows of a write that still ran to its end.
+        let done = matches!(
+            end,
+            Some(StatementEnd::Complete(_) | StatementEnd::Truncated(_))
+        );
         let stopped = matches!(
             end,
             Some(StatementEnd::Stopped {

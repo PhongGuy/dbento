@@ -381,12 +381,12 @@ async fn roll_back_on_a_paused_write_reads_it_to_its_end_then_undoes_it() {
     let fx = fixture(T, "");
     let r = spawn_on(&here(), spec(&fx, "lite"));
     let (ev, _) = paused_run(&r, &two_writes(5000), uncapped()).await;
-    // The user stops the run first; the Stop alone reads the write to its end too.
+    // The user stops the run first; the Stop alone reads the write to its end too, without rows.
     r.send(Command::Stop { run_id: 1 });
     r.send(Command::Rollback);
     let seen = run_done(&ev, 1).await;
     assert!(
-        matches!(last_end(&seen), StatementEnd::Complete(o) if o.rows == 5000),
+        matches!(last_end(&seen), StatementEnd::Truncated(o) if o.rows < 5000 && o.truncated_by.is_none()),
         "{seen:?}"
     );
     assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));

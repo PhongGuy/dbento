@@ -17,6 +17,7 @@ fn eager() -> RunnerTuning {
         idle_complete: Duration::from_secs(60),
         events_capacity: 64,
         park_at_cap: Duration::from_secs(60),
+        ..RunnerTuning::default()
     }
 }
 fn run(run_id: u64, sql: String, budget: u64) -> Command {

@@ -17,6 +17,7 @@ fn tuned(idle_ms: u64, events_capacity: usize) -> RunnerTuning {
         idle_complete: Duration::from_millis(idle_ms),
         events_capacity,
         park_at_cap: Duration::from_secs(30),
+        ..RunnerTuning::default()
     }
 }
 /// A ledger that counts as full though it holds nothing.

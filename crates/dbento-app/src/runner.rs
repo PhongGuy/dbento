@@ -484,10 +484,16 @@ pub struct RunnerTuning {
     pub events_capacity: usize,
     /// How long a stream parked at its cap waits for a Fetch.
     pub park_at_cap: Duration,
+    /// How long the rows of a stopped write are read and dropped before its end is given up as
+    /// unknown. A silence between them counts for a tenth of it at most.
+    pub stop_reads: Duration,
 }
 
 /// How long a stream parked at its cap waits for a Fetch by default.
 pub const PARK_AT_CAP: Duration = Duration::from_secs(60);
+
+/// How long a stopped write's rows are read on for its end by default.
+pub const STOP_READS: Duration = Duration::from_secs(10);
 
 impl Default for RunnerTuning {
     fn default() -> Self {
@@ -496,6 +502,7 @@ impl Default for RunnerTuning {
             idle_complete: Duration::from_secs(15),
             events_capacity: 64,
             park_at_cap: PARK_AT_CAP,
+            stop_reads: STOP_READS,
         }
     }
 }
@@ -2091,14 +2098,7 @@ async fn run_script(
     let ask = !read_only;
     let run_id = cx.run_id;
     let engine = session.engine();
-    // A cut statement still owes its drain, so the trail remembers it before the tab hears.
-    let done = |stmt, end, elapsed| {
-        if matches!(
-            end,
-            StatementEnd::Truncated(_) | StatementEnd::Stopped { .. }
-        ) {
-            lock(&cx.trail).cut(stmt);
-        }
+    let tell = |stmt, end, elapsed| {
         if let StatementEnd::Failed(e) = &end {
             lock(&cx.told).push(e.to_string());
         }
@@ -2108,6 +2108,16 @@ async fn run_script(
             end,
             elapsed,
         })
+    };
+    // A cut statement still owes its drain, so the trail remembers it before the tab hears.
+    let done = |stmt, end, elapsed| {
+        if matches!(
+            end,
+            StatementEnd::Truncated(_) | StatementEnd::Stopped { .. }
+        ) {
+            lock(&cx.trail).cut(stmt);
+        }
+        tell(stmt, end, elapsed)
     };
     // Values that do not fit the script (one missing, one unused) end the run before any
     // statement starts, as statement 0's failure.
@@ -2383,7 +2393,13 @@ async fn run_script(
         // A statement that ran to its end reports at once; a cut one owes a settle first, so
         // the next statement's prepare or the run's end reports it.
         let ended = failed || matches!(end, StatementEnd::Complete(_));
-        done(stmt, end, plan.ran(&tally)).await;
+        // Rows the runner dropped are no cut: the engine finished the statement, so it owes nothing.
+        let shown = tally.shown(end);
+        if ended {
+            tell(stmt, shown, plan.ran(&tally)).await;
+        } else {
+            done(stmt, shown, plan.ran(&tally)).await;
+        }
         // The stream borrows the script, whose state is read next. Its lock is gone with it, so
         // a commit's release stops waiting on this read before the report goes out.
         drop(stream);
@@ -2615,6 +2631,13 @@ struct Tally {
     /// The Commit or Rollback that runs once the statement has ended. While it waits the inbox
     /// is left unread, so nothing queued behind it can replace it.
     then: Option<Command>,
+    /// A Stop leaves the write's end to learn, not its rows, so those are read and dropped.
+    discard: bool,
+    /// Whether any row was dropped.
+    dropped: bool,
+    /// How long dropped rows have been read, and when the last of them arrived.
+    dropping: Duration,
+    dropped_at: Option<Instant>,
 }
 
 impl Tally {
@@ -2627,10 +2650,41 @@ impl Tally {
             return Some(command);
         }
         self.stop_seen = true;
+        self.discard |= stop;
         if end {
             self.then = Some(command);
         }
         None
+    }
+
+    // The first batch is kept, so a short result is still shown whole.
+    fn drops(&self) -> bool {
+        self.discard && self.rows > 0
+    }
+
+    // Drops a batch; false when the write had already used up its `time`. A server may hold back
+    // its last rows until a silent commit is over, so one long wait counts little and the batch
+    // that ends it is never the one that cuts.
+    fn drop_batch(&mut self, time: Duration) -> bool {
+        self.dropped = true;
+        let over = self.dropping > time;
+        let waited = self.dropped_at.map_or(Duration::ZERO, |at| at.elapsed());
+        self.dropping += waited.min(time / 10);
+        self.dropped_at = Some(Instant::now());
+        !over
+    }
+
+    // The end of a statement whose later rows were dropped: it ran as `end` says, but the tab
+    // holds only the rows sent. No limit did that, so `truncated_by` stays as it was.
+    fn shown(&self, end: StatementEnd) -> StatementEnd {
+        match end {
+            StatementEnd::Complete(mut o) | StatementEnd::Truncated(mut o) if self.dropped => {
+                o.truncated = true;
+                o.rows = self.rows;
+                StatementEnd::Truncated(o)
+            }
+            end => end,
+        }
     }
 
     // The clock starts at the stream's first pause; later pauses keep it running.
@@ -2810,12 +2864,20 @@ async fn pump(
                 Some(Ok(None)) => return Flow::Hangup,
             }
         }
-        // A held batch goes out first; a cut drops it unsent.
+        // A held batch goes out first; a cut or a Stop drops it unsent.
+        if tally.drops() && held.take().is_some() {
+            tally.dropped = true;
+        }
         let next = match held.take() {
             Some(batch) => Ok(Some(batch)),
             None => stream.next_batch().await,
         };
         match next {
+            Ok(Some(_)) if tally.drops() => {
+                if !tally.drop_batch(cx.tuning.stop_reads) {
+                    return Flow::Cut(StopReason::User, None);
+                }
+            }
             Ok(Some(batch)) => {
                 // Only a sent batch counts, so a held one is weighed as it goes out.
                 tally.heap = tally.heap.saturating_add(batch.heap_bytes() as u64);
@@ -3204,6 +3266,7 @@ mod tests {
             idle_complete: Duration::from_millis(idle_ms),
             events_capacity: 1,
             park_at_cap: Duration::from_secs(30),
+            ..RunnerTuning::default()
         }
     }
 

@@ -4,7 +4,9 @@ use crate::support::{
 };
 use dbento_app::plan_view::PlanView;
 use dbento_app::results::ResultStore;
-use dbento_app::results_pane::{ResultMark, displayed, result_mark, summary};
+use dbento_app::results_pane::{
+    ResultMark, displayed, format_rows, more_label, result_mark, summary,
+};
 use dbento_app::runner::{Event, StatementEnd, StopReason};
 use dbento_app::status_bar::{StatusMark, statement_mark, status_mark};
 use dbento_app::tab_model::{Aftermath, CUT_WRITE, CountState, PlanResult, StatementResult};
@@ -269,6 +271,30 @@ fn a_paused_write_says_paused_until_it_ends(cx: &mut TestAppContext) {
         o.model(cx).read_with(cx, |m, _| m.paused().is_none())
     });
     assert_ne!(mark(cx).as_deref(), Some("paused"));
+}
+
+/// A stop inside a block lets the write end by itself and drops its later rows. The tab must not
+/// read as if every row were there, nor blame a limit for the missing ones.
+#[gpui_kit::test]
+fn a_stopped_write_that_ran_to_its_end_shows_a_plus(cx: &mut TestAppContext) {
+    let write = "BEGIN; WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
+                 WHERE x < 5000) INSERT INTO t SELECT x FROM r RETURNING x";
+    let o = paused_at_first_rows(cx, write);
+    o.model(cx).update(cx, |m, _| m.cancel());
+    wait_real(cx, "the write's end", |cx| {
+        o.model(cx)
+            .read_with(cx, |m, _| m.paused().is_none() && !m.running())
+    });
+    cx.run_until_parked();
+    let shown = o.model(cx).read_with(cx, |m, _| {
+        let r = m.results().last().unwrap();
+        assert!(matches!(r.store.end(), Some(StatementEnd::Truncated(_))));
+        r.store.rows()
+    });
+    let tab = label_of(cx, o.win, ("statement-result", 1usize)).unwrap();
+    let note = label_of(cx, o.win, "footer-note").unwrap();
+    assert_eq!(note, format!("truncated at {}", format_rows(shown)));
+    assert_eq!(tab, more_label(shown));
 }
 
 #[gpui_kit::test]
