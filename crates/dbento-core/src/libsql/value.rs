@@ -91,7 +91,7 @@ impl From<ValueError> for ExecuteError {
         let reason = match e {
             ValueError::Infinite => INFINITE.to_owned(),
             ValueError::Malformed(what) => {
-                format!("the server sent a value Dbento cannot read: {what}")
+                format!("the server sent a malformed or unknown value: {what}")
             }
         };
         ExecuteError::unreadable(reason, false)

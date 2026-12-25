@@ -209,22 +209,22 @@ impl StatementResult {
         match &self.after {
             Aftermath::Plain | Aftermath::NotSaved => false,
             Aftermath::Unsure(_) => true,
-            Aftermath::Failed(message) => self.says_unsure(message),
+            Aftermath::Failed(message) => Self::says_unsure(message),
         }
     }
 
-    // Whether `message` tells that doubt itself; libSQL words a stopped write its own way. It is
-    // asked while drawing, so it reads the message alone and never parses the statement.
-    fn says_unsure(&self, message: &str) -> bool {
+    // Whether `message` tells that doubt itself; libSQL and SQL Server word a stopped write their
+    // own way and end with the advice alone. It is asked while drawing, so it reads the message
+    // and never parses the statement.
+    fn says_unsure(message: &str) -> bool {
         message.contains("may or may not have")
-            || (self.engine == Some(Engine::Libsql)
-                && ExecuteError::Cancelled.message_for(Engine::Libsql) == message)
+            || message.ends_with("check before running it again")
     }
 
     // Keeps a late failure beside its rows and its own end. Its doubt is decided here, once, and
     // kept in the message.
     fn fail_late(&mut self, message: &str) {
-        let doubt = self.unsure() && !self.says_unsure(message);
+        let doubt = self.unsure() && !Self::says_unsure(message);
         self.after = Aftermath::Failed(match doubt {
             true => format!("{message}; may or may not have been saved"),
             false => message.to_owned(),

@@ -777,8 +777,8 @@ fn answer_lost_text(reason: &str, session_open: bool) -> String {
 impl ExecuteError {
     /// The error's text for a session on `engine`: MySQL's drain-cap stop warns that a
     /// non-transactional write may be kept, SQL Server's and SurrealDB's that finished statements
-    /// keep their writes, and MongoDB's timeout and cancel that a write has no transaction to
-    /// undo it; everything else is the `Display` text. What a write adds is `unsure_write`'s.
+    /// keep their writes, and MongoDB's cancel that the server may go on; everything else is the
+    /// `Display` text. What a write adds is `unsure_write`'s.
     pub fn message_for(&self, engine: Engine) -> String {
         match (self, engine) {
             (ExecuteError::StoppedAtDrainCap, Engine::Mysql) => {
@@ -799,12 +799,9 @@ impl ExecuteError {
                  stand, and only an open transaction was rolled back"
                     .to_owned()
             }
-            (ExecuteError::Timeout, Engine::Mongodb) => {
-                "the statement timed out; a write may have kept part of its changes".to_owned()
-            }
             (ExecuteError::Cancelled, Engine::Mongodb) => {
-                "the statement was cancelled here; a write may keep running on the server until \
-                 it ends or hits the time limit"
+                "the statement was cancelled here; the server may keep running it until it ends \
+                 or hits the time limit"
                     .to_owned()
             }
             // The server may still be running the command, so only closing the socket stops it.
@@ -826,19 +823,33 @@ impl ExecuteError {
     }
 
     /// The whole text for `sql` on `engine` when this error leaves its write in doubt; None when
-    /// the error proves the outcome or already tells the doubt. `sql` must be one statement that
+    /// the error proves the outcome or already tells the doubt. A database error's code is left
+    /// out, as every surface shows it on its own. `sql` must be one statement that
     /// [could save changes](Pending::can_persist), never a script. A sequence moved by `setval`
     /// or a remote commit by `dblink_exec` is outside what a stop surely undoes.
     pub fn unsure_write(&self, engine: Engine, sql: &str) -> Option<String> {
         let stopped = matches!(self, ExecuteError::Cancelled | ExecuteError::Timeout);
-        let unread = matches!(self, ExecuteError::Unreadable { applied: false, .. });
-        if !(stopped || unread) || (stopped && crate::classify::cancel_saves_nothing(engine, sql)) {
+        let doubted = if stopped {
+            !crate::classify::cancel_saves_nothing(engine, sql)
+        } else if matches!(self, ExecuteError::Database { .. }) {
+            crate::classify::error_may_follow_a_commit(engine, sql)
+        } else {
+            matches!(self, ExecuteError::Unreadable { applied: false, .. })
+        };
+        if !doubted {
             return None;
         }
-        let said = self.message_for(engine);
-        // libSQL's own text for a stop already says to check before running it again.
+        let said = if let ExecuteError::Database { message, .. } = self {
+            message.clone()
+        } else {
+            self.message_for(engine)
+        };
+        // These engines' own texts for a stop already say that the write may stand.
         if stopped && engine == Engine::Libsql {
             return Some(said);
+        }
+        if stopped && engine == Engine::Mssql {
+            return Some(format!("{said}; check before running it again"));
         }
         Some(format!(
             "{said}; the write may or may not have committed, so check before running it again"
@@ -3671,15 +3682,15 @@ mod tests {
     }
 
     #[test]
-    fn mongodb_says_a_stopped_statement_may_have_written() {
+    fn mongodb_says_the_server_may_go_on_without_calling_it_a_write() {
         assert_eq!(
             ExecuteError::Timeout.message_for(Engine::Mongodb),
-            "the statement timed out; a write may have kept part of its changes"
+            "the statement timed out"
         );
         assert_eq!(
             ExecuteError::Cancelled.message_for(Engine::Mongodb),
-            "the statement was cancelled here; a write may keep running on the server until it \
-             ends or hits the time limit"
+            "the statement was cancelled here; the server may keep running it until it ends or \
+             hits the time limit"
         );
     }
 
@@ -3698,7 +3709,6 @@ mod tests {
         for engine in [
             Engine::Duckdb,
             Engine::Mysql,
-            Engine::Mssql,
             Engine::Mongodb,
             Engine::Surrealdb,
             Engine::Redis,
@@ -3764,8 +3774,14 @@ mod tests {
             let atomic = matches!(engine, Engine::Postgres | Engine::Sqlite);
             for stop in [ExecuteError::Cancelled, ExecuteError::Timeout] {
                 let said = stop.message_for(engine);
-                // libSQL's own words already say that the write may stand and to check first.
-                let suffix = if engine == Engine::Libsql { "" } else { UNSURE };
+                // These two say themselves that the write may stand.
+                let suffix = if engine == Engine::Libsql {
+                    ""
+                } else if engine == Engine::Mssql {
+                    "; check before running it again"
+                } else {
+                    UNSURE
+                };
                 let want = (!atomic).then(|| format!("{said}{suffix}"));
                 assert_eq!(stop.unsure_write(engine, insert), want, "{engine:?} {stop}");
             }
@@ -3797,6 +3813,13 @@ mod tests {
             assert_eq!(
                 ExecuteError::Timeout.unsure_write(Engine::Postgres, sql),
                 Some(format!("the statement timed out{UNSURE}")),
+                "{sql}"
+            );
+            // What it committed before its error stays.
+            let raised = ExecuteError::database("P0001", "stopped half way");
+            assert_eq!(
+                raised.unsure_write(Engine::Postgres, sql),
+                Some(format!("stopped half way{UNSURE}")),
                 "{sql}"
             );
         }
