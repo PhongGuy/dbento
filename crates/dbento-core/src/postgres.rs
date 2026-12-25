@@ -428,6 +428,29 @@ impl PgCancel {
     /// A no-op once that runtime has shut down: the spawned task is dropped unrun.
     pub(crate) fn cancel(&self) {
         self.requested.store(true, Ordering::SeqCst);
+        self.send(None);
+    }
+
+    /// Cancels a dropped bare lookup, and tells where the cancel ended up. No statement of the
+    /// user's is meant, so none reads its 57014 as a cancel of its own.
+    fn cancel_bare(&self) -> watch::Receiver<Option<Landing>> {
+        let (tell, landing) = watch::channel(None);
+        self.send(Some(tell));
+        landing
+    }
+
+    /// Whether a cancel's `Landing` can be known: tokio-postgres's own request, which a Unix
+    /// socket under Rustls and a missing target fall back to, returns after the write.
+    fn sees_landing(&self) -> bool {
+        match (&self.connector, &self.target) {
+            (_, None) => false,
+            #[cfg(unix)]
+            (Connector::Rustls(_), Some(CancelTarget::Unix(_))) => false,
+            (Connector::Plain | Connector::Rustls(_), Some(_)) => true,
+        }
+    }
+
+    fn send(&self, tell: Option<watch::Sender<Option<Landing>>>) {
         // The cancel request opens its own connection, so it runs on the session's runtime.
         let (token, connector, target) = (
             self.token.clone(),
@@ -435,7 +458,16 @@ impl PgCancel {
             self.target.clone(),
         );
         let task = self.runtime.spawn(async move {
-            let _ = tokio::time::timeout(CANCEL_WAIT, send_cancel(token, connector, target)).await;
+            let sent = AtomicBool::new(false);
+            let send = send_cancel(token, connector, target, &sent);
+            let landing = match tokio::time::timeout(CANCEL_WAIT, send).await {
+                Ok(landing) => landing,
+                Err(_) if sent.load(Ordering::SeqCst) => Landing::Unknown,
+                Err(_) => Landing::NotSent,
+            };
+            if let Some(tell) = tell {
+                tell.send_replace(Some(landing));
+            }
         });
         self.inflight
             .lock()
@@ -460,67 +492,91 @@ impl PgCancel {
     }
 }
 
+/// Where a cancel request ended up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Landing {
+    /// It never left, so it can hit nothing.
+    NotSent,
+    /// The server has signalled the backend.
+    Landed,
+    /// It was sent and may still arrive.
+    Unknown,
+}
+
 /// Sends one cancel request and, where the stream can be wrapped, returns only once the
 /// server has hung up. A Unix socket under Rustls, or no target, falls back to tokio-postgres's
 /// own request, which returns after the write. An SSH or proxy target only ever goes through
-/// its route, and an SSH one does nothing once the link is gone. Errors are ignored: the
-/// statement runs on.
-async fn send_cancel(token: CancelToken, connector: Connector, target: Option<CancelTarget>) {
-    let _ = match (connector, target) {
+/// its route, and an SSH one does nothing once the link is gone. A failure leaves the statement
+/// running. `sent` is set once the request may have left.
+async fn send_cancel(
+    token: CancelToken,
+    connector: Connector,
+    target: Option<CancelTarget>,
+    sent: &AtomicBool,
+) -> Landing {
+    match (connector, target) {
         (connector, Some(CancelTarget::Ssh { link, host, port })) => {
-            let Some(link) = link.upgrade() else { return };
-            let Ok(s) = link.channel(&host, port).await else {
-                return;
+            let Some(link) = link.upgrade() else {
+                return Landing::NotSent;
             };
-            cancel_over(&token, connector, s, &host).await
+            let Ok(s) = link.channel(&host, port).await else {
+                return Landing::NotSent;
+            };
+            cancel_over(&token, connector, s, &host, sent).await
         }
         (connector, Some(CancelTarget::Proxy { route, host, port })) => {
             let Ok(s) = route.connect(&host, port).await else {
-                return;
+                return Landing::NotSent;
             };
-            cancel_over(&token, connector, s, &host).await
+            cancel_over(&token, connector, s, &host, sent).await
         }
-        (Connector::Plain, Some(CancelTarget::Tcp { host, port })) => {
-            match TcpStream::connect((host.as_str(), port)).await {
-                Ok(s) => token.cancel_query_raw(UntilEof::new(s), NoTls).await,
-                Err(_) => return,
-            }
+        (connector, Some(CancelTarget::Tcp { host, port })) => {
+            let Ok(s) = TcpStream::connect((host.as_str(), port)).await else {
+                return Landing::NotSent;
+            };
+            cancel_over(&token, connector, s, &host, sent).await
         }
         #[cfg(unix)]
-        (Connector::Plain, Some(CancelTarget::Unix(path))) => match UnixStream::connect(path).await
-        {
-            Ok(s) => token.cancel_query_raw(UntilEof::new(s), NoTls).await,
-            Err(_) => return,
-        },
-        (Connector::Rustls(mut tls), Some(CancelTarget::Tcp { host, port })) => {
-            let Ok(s) = TcpStream::connect((host.as_str(), port)).await else {
-                return;
+        (Connector::Plain, Some(CancelTarget::Unix(path))) => {
+            let Ok(s) = UnixStream::connect(path).await else {
+                return Landing::NotSent;
             };
-            let Ok(connect) =
-                MakeTlsConnect::<UntilEof<TcpStream>>::make_tls_connect(&mut tls, &host);
-            token.cancel_query_raw(UntilEof::new(s), connect).await
+            cancel_over(&token, Connector::Plain, s, "", sent).await
         }
-        (Connector::Plain, None) => token.cancel_query(NoTls).await,
-        (Connector::Rustls(tls), _) => token.cancel_query(tls).await,
-    };
+        (connector, _) => {
+            sent.store(true, Ordering::SeqCst);
+            let _ = match connector {
+                Connector::Plain => token.cancel_query(NoTls).await,
+                Connector::Rustls(tls) => token.cancel_query(tls).await,
+            };
+            Landing::Unknown
+        }
+    }
 }
 
-/// Sends the cancel over a stream a route opened, under TLS naming the database host.
+/// Sends the cancel over a stream that is already open, under TLS naming the database host.
 async fn cancel_over<S>(
     token: &CancelToken,
     connector: Connector,
     s: S,
     host: &str,
-) -> Result<(), tokio_postgres::Error>
+    sent: &AtomicBool,
+) -> Landing
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match connector {
+    sent.store(true, Ordering::SeqCst);
+    let sent = match connector {
         Connector::Plain => token.cancel_query_raw(UntilEof::new(s), NoTls).await,
         Connector::Rustls(mut tls) => {
             let Ok(connect) = MakeTlsConnect::<UntilEof<S>>::make_tls_connect(&mut tls, host);
             token.cancel_query_raw(UntilEof::new(s), connect).await
         }
+    };
+    if sent.is_ok() {
+        Landing::Landed
+    } else {
+        Landing::Unknown
     }
 }
 
@@ -628,9 +684,10 @@ struct Owed {
     /// The block whose close was sent and is not answered yet, so the client may still report the
     /// block as open.
     closing: Block,
-    /// An explain's or a lookup's request was sent and may still run: it is cancelled before
-    /// the close.
-    request_running: bool,
+    /// An explain's or a lookup's request was sent and may still run.
+    request: Request,
+    /// Where the cancel of a dropped bare lookup ended up, kept until the session has acted on it.
+    bare_cancel: Option<watch::Receiver<Option<Landing>>>,
     /// The unread rest of a truncated or dropped result. Kept rather than dropped, since
     /// tokio-postgres would drain a dropped stream where no cap reaches it.
     leftover: Option<Box<Unread>>,
@@ -639,6 +696,17 @@ struct Owed {
     unreported: Option<Kept>,
     /// Set once a cut under `OnTruncate::Close` has ended the session.
     cut: Cut,
+}
+
+/// A request of the session's own that may still run, and what stopping it takes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Request {
+    #[default]
+    None,
+    /// In a block of the session's own, whose close absorbs a cancel that comes late.
+    Wrapped,
+    /// A lookup outside any block, so a late cancel would hit whatever runs next.
+    Bare,
 }
 
 /// A cut under `OnTruncate::Close`, and whether the statement it ended may have written.
@@ -663,7 +731,8 @@ struct Kept {
 /// Whose error is kept, which decides what may still take its place.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Standing {
-    /// A read's, untold: a rollback discards it, a later write's fate replaces it.
+    /// A read's, untold: a rollback discards it, a later write's fate replaces it. One to a
+    /// savepoint does too: the read failed the block, which takes no savepoint after that.
     Read,
     /// A read's, after the user was told that the block failed or committed it: a rollback
     /// keeps it, a later write's fate replaces it.
@@ -735,7 +804,7 @@ impl Owed {
         }
     }
 
-    /// The server rolled the user's whole transaction back.
+    /// The server rolled the user's transaction back, whole or to a savepoint.
     fn rolled_back(&mut self) {
         self.unreported
             .take_if(|kept| kept.standing == Standing::Read);
@@ -757,6 +826,8 @@ struct Unread {
     phase: Phase,
     /// How long `phase` may still take, over every settle that reads this result.
     left: Duration,
+    /// For a `Session::commit`, the flag that its end is unknown; `finish` clears it.
+    commit: Option<Arc<AtomicBool>>,
 }
 
 /// How far the drain of an owed result has come.
@@ -825,7 +896,7 @@ enum Effect {
     MayWrite,
     /// COMMIT, END or PREPARE TRANSACTION. Otherwise as `MayWrite`.
     EndsBlock,
-    /// ROLLBACK or ABORT of the whole transaction. Otherwise as `MayWrite`.
+    /// ROLLBACK or ABORT, of the whole transaction or to a savepoint. Otherwise as `MayWrite`.
     RollsBack,
 }
 
@@ -915,14 +986,58 @@ async fn settle_quietly(
 }
 
 /// Stops the request of a dropped explain or lookup, if one may still run, and lets the cancel
-/// land. Dropped midway, the request still counts as running.
+/// land. Dropped midway, a wrapped request still counts as running; a bare one's cancel is
+/// remembered in `Owed::bare_cancel` and never sent again.
 async fn stop_request(owed: &SharedOwed, cancel: &PgCancel) {
-    let running = lock(owed).request_running;
-    if running {
+    let request = {
+        let mut o = lock(owed);
+        if o.request == Request::Bare {
+            o.request = Request::None;
+            o.bare_cancel = Some(cancel.cancel_bare());
+        }
+        o.request
+    };
+    if request == Request::Wrapped {
         cancel.cancel();
         cancel.spend().await;
-        lock(owed).request_running = false;
+        lock(owed).request = Request::None;
     }
+}
+
+/// Makes sure a dropped bare lookup's cancel can reach nothing that follows, or closes the
+/// session. Dropped midway, the next settle starts over.
+async fn fence_bare_cancel(
+    client: &Client,
+    owed: &SharedOwed,
+    abort: &AbortHandle,
+    cancel: &PgCancel,
+) -> Result<(), ExecuteError> {
+    let Some(mut told) = lock(owed).bare_cancel.clone() else {
+        return Ok(());
+    };
+    // A sender that is gone without an answer took its runtime with it.
+    let landing = told.wait_for(Option::is_some).await;
+    let landing = landing.map_or(Landing::Unknown, |l| l.unwrap_or(Landing::Unknown));
+    let harmless = match landing {
+        Landing::NotSent => true,
+        // The signal is with the backend, which drops it by the time it has answered this. It
+        // may answer with the cancel itself.
+        Landing::Landed => {
+            let fence = client.batch_execute("");
+            match tokio::time::timeout(cancel.drain_cap, fence).await {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => e.code().is_some_and(|c| c.code() == "57014"),
+                Err(_) => false,
+            }
+        }
+        Landing::Unknown => false,
+    };
+    if !harmless {
+        abort.abort();
+        return Err(ExecuteError::SessionClosed);
+    }
+    lock(owed).bare_cancel = None;
+    Ok(())
 }
 
 async fn settle_owed(
@@ -949,6 +1064,7 @@ async fn settle_owed(
     // next one; each part is cleared only once its work is done.
     let mut lent = Lent::take(owed);
     stop_request(owed, cancel).await;
+    fence_bare_cancel(client, owed, abort, cancel).await?;
     let mut drain_error = None;
     if let Some(unread) = lent.unread.as_deref_mut() {
         // An unanswered read is stopped before its reply is read when that fails no block of
@@ -1037,12 +1153,23 @@ enum End {
 /// rest, which it then reads on, since that may still commit. `Stopped` and `Lost` leave the
 /// connection aborted. Dropped midway, `u` keeps its place and can be read on.
 async fn finish(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
+    let end = read_to_end(u, cancel, abort).await;
+    // Saved or refused, the server has said which; a refusal is kept for the caller.
+    if let (End::Ended, Some(sent)) = (&end, &u.commit) {
+        sent.store(false, Ordering::SeqCst);
+    }
+    end
+}
+
+/// `finish` without what the end means for a commit.
+async fn read_to_end(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
     let Unread {
         rows,
         kind,
         error,
         phase,
         left,
+        commit: _,
     } = u;
     if let Phase::Draining = phase {
         // An error reads on to ReadyForQuery, so the connection is ready for the next request.
@@ -1341,6 +1468,8 @@ pub(crate) struct PgDriver {
     read_check: ReadCheck,
     /// Stops unread rows the session still owes when it is dropped without `close`.
     orphans: OrphanGuard,
+    /// Set by `close`; see `later_lost`.
+    later_lost: Arc<AtomicBool>,
 }
 
 /// What a session dropped without `close` still owes, which tokio-postgres would otherwise
@@ -1356,7 +1485,7 @@ impl Drop for OrphanGuard {
     fn drop(&mut self) {
         let (running, leftover) = {
             let mut o = lock(&self.owed);
-            (o.request_running, o.leftover.take())
+            (o.request != Request::None, o.leftover.take())
         };
         // A dropped lookup or explain may wait on a lock, and its backend would wait with it.
         if running {
@@ -1433,6 +1562,8 @@ pub(crate) struct PgStream {
     abort: AbortHandle,
     /// Set once the first answer arrives; until then a drop leaves the reply owed.
     answered: bool,
+    /// The row count of the CommandComplete, once it has come.
+    completed: Option<u64>,
     /// Cancelling the statement fails no block of the user's: it runs in the read-only wrapper
     /// or in autocommit.
     cancel_safe: bool,
@@ -1582,6 +1713,7 @@ impl Driver for PgDriver {
             read_only: params.read_only,
             settings_changed: Arc::default(),
             read_check: ReadCheck::default(),
+            later_lost: Arc::default(),
         })
     }
 
@@ -1751,7 +1883,7 @@ impl Driver for PgDriver {
             None => {
                 let effect = match class.block_end {
                     Some(BlockEnd::Commit) => Effect::EndsBlock,
-                    Some(BlockEnd::Rollback) => Effect::RollsBack,
+                    Some(BlockEnd::Rollback | BlockEnd::RollbackTo) => Effect::RollsBack,
                     None => Effect::MayWrite,
                 };
                 (script.client.prepare(&sent).await, effect)
@@ -1861,6 +1993,7 @@ impl Driver for PgDriver {
             cancel: Arc::clone(&script.cancel),
             abort: script.close.clone(),
             answered: false,
+            completed: None,
             cancel_safe,
             close_on_truncate: false,
             effect: script.current_effect,
@@ -1897,28 +2030,26 @@ impl Driver for PgDriver {
                     stream.close_on_truncate = limits.on_truncate == OnTruncate::Close;
                     return Ok((columns, stream));
                 }
-                // A result without rows ends here, so its wrapper ends before it is reported.
-                // The query stream drops first: tokio-postgres discards its last message.
-                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => {
+                // Read on to ReadyForQuery, which the server sends right behind this: until then
+                // the client reports the transaction state from before the statement.
+                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => stream.completed = Some(n),
+                Some(Ok(_)) => {}
+                Some(Err(e)) if !stream.stands_despite(&e) => {
                     stream.rows = None;
-                    if stream.effect == Effect::RollsBack {
+                    return Err(stream.fail(e).await);
+                }
+                // A result without rows ends here, so its wrapper ends before it is reported.
+                None | Some(Err(_)) => {
+                    stream.rows = None;
+                    if stream.completed.is_some() && stream.effect == Effect::RollsBack {
                         lock(&stream.owed).rolled_back();
                     }
                     stream.settle().await?;
                     // A tag without a count reads as 0, so only DML-shaped text keeps a 0.
-                    let counted = n > 0 || crate::classify::counts_rows(&stream.sql);
-                    stream.done = Some(outcome(0, None, counted.then_some(n), 0));
-                    return Ok((Vec::new(), stream));
-                }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => {
-                    stream.rows = None;
-                    return Err(stream.fail(e).await);
-                }
-                None => {
-                    stream.rows = None;
-                    stream.settle().await?;
-                    stream.done = Some(outcome(0, None, None, 0));
+                    let counted = stream
+                        .completed
+                        .filter(|n| *n > 0 || crate::classify::counts_rows(&stream.sql));
+                    stream.done = Some(outcome(0, None, counted, 0));
                     return Ok((Vec::new(), stream));
                 }
             }
@@ -1979,15 +2110,17 @@ impl Driver for PgDriver {
                         return Ok(StreamItem::Batch(stream.builder.finish()));
                     }
                 }
-                Some(Ok(SimpleQueryMessage::CommandComplete(_))) | None => {
+                // Not the end yet: a bound write is only committed, or refused, after this.
+                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => stream.completed = Some(n),
+                Some(Ok(_)) => {}
+                Some(Err(e)) if !stream.stands_despite(&e) => {
+                    stream.rows = None;
+                    return Err(stream.fail(e).await);
+                }
+                None | Some(Err(_)) => {
                     stream.rows = None;
                     stream.settle().await?;
                     stream.done = Some(outcome(stream.delivered, None, None, 0));
-                }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => {
-                    stream.rows = None;
-                    return Err(stream.fail(e).await);
                 }
             }
         }
@@ -2022,19 +2155,21 @@ impl Driver for PgDriver {
     async fn close(self) -> Result<(), ExecuteError> {
         let PgDriver {
             client,
-            connection,
+            mut connection,
             owed,
             cancel,
             // Held to the end, so it stops a leftover this close is dropped before finishing.
             orphans: _orphans,
+            later_lost,
             ..
         } = self;
         // Unread rows that cannot write would keep the connection busy until the whole result
         // arrived, so they are aborted. Any other statement may write, so it is drained under
         // the cap and its failed commit is reported; past the cap it is cancelled, and reported
         // stopped only once the server confirms it.
-        let mut own = None;
+        let (mut own, mut lost) = (None, false);
         // A dropped lookup may wait on a lock, and the connection only ends after its answer.
+        // Nothing of the user's follows, so it does not matter where a bare lookup's cancel lands.
         stop_request(&owed, &cancel).await;
         // Declared after `_orphans`, so it drops first: a close dropped midway puts the result
         // back before the guard looks for it and stops it under the cap.
@@ -2049,7 +2184,10 @@ impl Driver for PgDriver {
                 }
             } else {
                 let end = finish(unread, &cancel, &connection.abort_handle()).await;
-                finished(&owed, effect, &end, lent.ended().and_then(|u| u.error));
+                let error = lent.ended().and_then(|u| u.error);
+                // One that gave its own error is no second loss.
+                lost = matches!(end, End::Lost) && error.is_none();
+                finished(&owed, effect, &end, error);
                 own = match end {
                     End::Ended => None,
                     End::Stopped => Some(ExecuteError::StoppedAtDrainCap),
@@ -2059,11 +2197,20 @@ impl Driver for PgDriver {
         }
         let untold = lock(&owed).cut == Cut::Untold;
         let own = own.or_else(|| untold.then_some(ExecuteError::SessionClosed));
-        // Taken last, since the end of a dropped ROLLBACK may discard it. It goes before a cut
-        // write's closed session, so a caller that wants both answers settles first.
+        // Taken last, since the end of a dropped ROLLBACK may discard it. It goes before a later
+        // write's lost answer, which the flag tells of.
         let failure = take_unreported(&owed).or(own);
+        later_lost.store(lost || untold, Ordering::SeqCst);
         drop(client);
-        let _ = connection.await;
+        // The task ends only once every request is answered, the freeing of a dropped statement
+        // included, and a server that went silent never answers.
+        if tokio::time::timeout(cancel.drain_cap, &mut connection)
+            .await
+            .is_err()
+        {
+            connection.abort();
+            let _ = connection.await;
+        }
         failure.map_or(Ok(()), Err)
     }
 
@@ -2183,6 +2330,12 @@ impl PgDriver {
         result
     }
 
+    /// Reads true once `close` found a statement whose answer was lost, whatever earlier error it
+    /// then returned. Shared, so it can still be read after `close` took the driver.
+    pub(crate) fn later_lost(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.later_lost)
+    }
+
     /// The session's transaction state; see `txn_state`.
     pub(crate) fn transaction_state(&self) -> TxnState {
         txn_state(&self.client, &self.owed, self.read_only)
@@ -2197,13 +2350,18 @@ impl PgDriver {
             TxnState::Open | TxnState::Failed => return Err(TxnError::AlreadyOpen),
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
-        let sent = self.client.batch_execute("BEGIN").await;
+        // Dropped, it is waited out by the next settle: a lookup that still took the session for
+        // idle would send its cancel into the user's transaction.
+        let sent = self.answered("BEGIN", Effect::None).await;
         Ok(self.txn_result(sent).await?)
     }
 
     /// Commits the open block. A failed block is refused unsent, since the server would only
-    /// roll it back; a COMMIT whose session ends before the answer is `CommitUnknown`.
-    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+    /// roll it back; a COMMIT whose session ends before the answer is `CommitUnknown`. Dropped
+    /// before the answer, the COMMIT stays owed, so the next settle or close tells its fate.
+    /// Sets `sent` in the poll that sends the COMMIT, never for a refused one, and clears it once
+    /// a dropped one's answer has been read.
+    pub(crate) async fn commit(&mut self, sent: &Arc<AtomicBool>) -> Result<(), TxnError> {
         self.settle_for_txn().await?;
         match self.transaction_state() {
             TxnState::Open => {}
@@ -2215,12 +2373,61 @@ impl PgDriver {
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
         lock(&self.owed).pin();
-        let sent = self.client.batch_execute("COMMIT").await;
-        match self.txn_result(sent).await {
-            Ok(()) => Ok(()),
-            Err(lost) if lost.closes_session() => Err(TxnError::CommitUnknown(lost)),
-            Err(other) => Err(TxnError::Session(other)),
+        // No await comes before the send, so a drop finds both done or neither.
+        sent.store(true, Ordering::SeqCst);
+        let Err(e) = self.owing("COMMIT", Effect::EndsBlock, Some(sent)).await else {
+            return Ok(());
+        };
+        let answered = e.as_db_error().is_some();
+        let err = self.catalog_error(e);
+        // A refusal is known from here on, and a drop below keeps it for the caller.
+        if !err.closes_session() {
+            sent.store(false, Ordering::SeqCst);
         }
+        let held = HeldError {
+            owed: &self.owed,
+            effect: Effect::EndsBlock,
+            err: Some(err),
+        };
+        await_ready(&self.client, answered).await;
+        match held.release() {
+            lost if lost.closes_session() => Err(TxnError::CommitUnknown(lost)),
+            other => Err(TxnError::Session(other)),
+        }
+    }
+
+    /// Runs one command to its end or its first error. Dropped before that, the command is owed
+    /// with `effect`, so the next settle or close waits for its answer.
+    async fn answered(&self, sql: &str, effect: Effect) -> Result<(), tokio_postgres::Error> {
+        self.owing(sql, effect, None).await
+    }
+
+    /// `answered`, with the flag of a commit whose end is unknown until its answer is read.
+    async fn owing(
+        &self,
+        sql: &str,
+        effect: Effect,
+        commit: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), tokio_postgres::Error> {
+        // Sent and guarded in one poll, so no drop can fall between the two.
+        let mut sent = Sent {
+            owed: &self.owed,
+            rows: Some(Box::pin(self.client.simple_query_raw(sql).await?)),
+            effect,
+            left: self.cancel.drain_cap,
+            commit: commit.cloned(),
+        };
+        while let Some(rows) = sent.rows.as_mut() {
+            match rows.next().await {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    sent.rows = None;
+                    return Err(e);
+                }
+                None => sent.rows = None,
+            }
+        }
+        Ok(())
     }
 
     /// Maps a transaction command's result through `catalog_error`, once its status is read.
@@ -2286,7 +2493,7 @@ impl PgDriver {
     /// The current schema once a search path change moved it off the session's first one;
     /// None on failure, since the database itself never changes on Postgres.
     pub(crate) async fn moved_schema(&mut self) -> Option<String> {
-        let rows = self.catalog(CURRENT_SCHEMA_SQL, &[]).await.ok()?;
+        let rows = self.untold_catalog(CURRENT_SCHEMA_SQL, &[]).await.ok()?;
         let row = rows.first()?;
         let now = cell::<Option<String>>(row, 0).ok()??;
         let opened = cell::<Option<String>>(row, 1).ok()?;
@@ -2302,27 +2509,47 @@ impl PgDriver {
     /// Runs one fixed catalog query after settling what earlier statements owe. A read-only
     /// session wraps it in `BEGIN READ ONLY` and ends the wrapper at once; a read-write one
     /// runs it bare, so a user's open transaction is neither committed nor rolled back.
+    /// A refusal by the user's failed block counts as telling them of the failure.
     pub(crate) async fn catalog(
         &mut self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, IntrospectError> {
+        self.told(self.untold_catalog(sql, params).await)
+    }
+
+    /// Pins the kept error once a lookup's answer tells the user that the block had failed. Called
+    /// after the last await, so a lookup dropped before its answer pins nothing.
+    fn told<T>(&self, answer: Result<T, ExecuteError>) -> Result<T, IntrospectError> {
+        if let Err(e) = &answer {
+            pin_if_block_failed(&self.owed, e);
+        }
+        Ok(answer?)
+    }
+
+    /// `catalog` for a caller that keeps the error to itself.
+    async fn untold_catalog(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, ExecuteError> {
         // An earlier statement's drain error is that statement's; only a lost session counts.
         if let Err(e) = self.settle_session().await
             && e.closes_session()
         {
-            return Err(ExecuteError::SessionClosed.into());
+            return Err(ExecuteError::SessionClosed);
         }
         let result = async {
             if self.read_only {
                 lock(&self.owed).block = Block::ReadOnly;
                 self.client.batch_execute("BEGIN READ ONLY").await?;
-                // Only in the wrapper: a cancel of a bare query could fail the user's block, so
-                // a dropped one is waited out.
-                lock(&self.owed).request_running = true;
+                lock(&self.owed).request = Request::Wrapped;
+            } else if block_state(&self.client) == TxnState::Idle && self.cancel.sees_landing() {
+                lock(&self.owed).request = Request::Bare;
             }
+            // In the user's block a cancel would fail it, so a dropped lookup is waited out there.
             let rows = self.client.query(sql, params).await;
-            lock(&self.owed).request_running = false;
+            lock(&self.owed).request = Request::None;
             rows
         }
         .await
@@ -2332,9 +2559,9 @@ impl PgDriver {
         if let Err(e) = self.settle_session().await
             && e.closes_session()
         {
-            return Err(ExecuteError::SessionClosed.into());
+            return Err(ExecuteError::SessionClosed);
         }
-        Ok(result?)
+        result
     }
 
     /// `catalog` with `search_path` pinned to `pg_catalog` for its one query, so every name the
@@ -2370,9 +2597,9 @@ impl PgDriver {
         let result = async {
             self.client.batch_execute(open).await?;
             // Only from here on: a cancel that hit the SAVEPOINT would fail the user's block.
-            lock(&self.owed).request_running = true;
+            lock(&self.owed).request = Request::Wrapped;
             let rows = self.client.query(sql, params).await;
-            lock(&self.owed).request_running = false;
+            lock(&self.owed).request = Request::None;
             rows
         }
         .await
@@ -2383,7 +2610,7 @@ impl PgDriver {
         {
             return Err(ExecuteError::SessionClosed.into());
         }
-        Ok(result?)
+        self.told(result)
     }
 
     /// Settles what earlier statements owe, spending every earlier cancel; only a lost
@@ -2438,9 +2665,9 @@ impl PgDriver {
             // A cancel that came during the open was aimed at this explain: the request never runs.
             Ok(()) if self.cancel.requested.load(Ordering::SeqCst) => Err(ExecuteError::Cancelled),
             Ok(()) => {
-                lock(&self.owed).request_running = true;
+                lock(&self.owed).request = Request::Wrapped;
                 let sent = self.client.simple_query(sql).await;
-                lock(&self.owed).request_running = false;
+                lock(&self.owed).request = Request::None;
                 sent.map_err(|e| execute_error(e, &self.cancel, Some(sql)))
                     .and_then(|messages| first_cell(&messages))
             }
@@ -2574,7 +2801,16 @@ impl PgStream {
             error: None,
             phase: Phase::Draining,
             left: self.cancel.drain_cap,
+            commit: None,
         }));
+    }
+
+    /// Whether the statement is done although `e` ended the connection: its CommandComplete had
+    /// come. A bound one outside a transaction is only committed after that, so its fate is open.
+    fn stands_despite(&self, e: &tokio_postgres::Error) -> bool {
+        self.completed.is_some()
+            && self.piece.is_none()
+            && (e.as_db_error().is_none() || server_ended(e))
     }
 
     async fn settle(&self) -> Result<(), ExecuteError> {
@@ -2599,6 +2835,34 @@ impl PgStream {
         let _ = self.settle().await;
         await_ready(&self.client, answered).await;
         held.release()
+    }
+}
+
+/// A command of the session's own whose answer is awaited. Dropped before `rows` is cleared, it
+/// leaves the command owed.
+struct Sent<'a> {
+    owed: &'a SharedOwed,
+    rows: Option<Pin<Box<SimpleQueryStream>>>,
+    effect: Effect,
+    left: Duration,
+    commit: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for Sent<'_> {
+    fn drop(&mut self) {
+        if let Some(rows) = self.rows.take() {
+            lock(self.owed).leftover = Some(Box::new(Unread {
+                rows,
+                kind: Leftover::Unanswered {
+                    effect: self.effect,
+                    cancel: false,
+                },
+                error: None,
+                phase: Phase::Draining,
+                left: self.left,
+                commit: self.commit.take(),
+            }));
+        }
     }
 }
 

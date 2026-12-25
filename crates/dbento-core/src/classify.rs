@@ -1014,17 +1014,19 @@ pub(crate) struct PgClass {
     /// A top-level SET or RESET changes session settings (not SET TRANSACTION or SESSION
     /// CHARACTERISTICS, nor a SET clause nested in another statement).
     pub(crate) sets_session: bool,
-    /// How the text, a lone transaction command, ends the whole open block.
+    /// How the text, a lone transaction command, ends the open block or part of it.
     pub(crate) block_end: Option<BlockEnd>,
 }
 
-/// The two ways a command ends the open transaction block.
+/// How a command ends the open transaction block, or undoes its latest part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlockEnd {
     /// COMMIT, END or PREPARE TRANSACTION; on a failed block the server rolls back instead.
     Commit,
     /// ROLLBACK or ABORT of the whole transaction, not to a savepoint.
     Rollback,
+    /// ROLLBACK TO a savepoint; the block stays open.
+    RollbackTo,
 }
 
 impl PgClass {
@@ -1237,7 +1239,7 @@ fn pg_detaches_partition(cmd: &pg_query::protobuf::Node) -> bool {
     )
 }
 
-/// How a script of one statement ends the whole open block, if it does.
+/// How a script of one statement ends the open block or undoes part of it, if it does.
 fn pg_block_end(parsed: &pg_query::ParseResult) -> Option<BlockEnd> {
     use pg_query::protobuf::TransactionStmtKind as Kind;
     let [only] = parsed.protobuf.stmts.as_slice() else {
@@ -1249,6 +1251,7 @@ fn pg_block_end(parsed: &pg_query::ParseResult) -> Option<BlockEnd> {
     match Kind::try_from(t.kind) {
         Ok(Kind::TransStmtCommit | Kind::TransStmtPrepare) => Some(BlockEnd::Commit),
         Ok(Kind::TransStmtRollback) => Some(BlockEnd::Rollback),
+        Ok(Kind::TransStmtRollbackTo) => Some(BlockEnd::RollbackTo),
         _ => None,
     }
 }
@@ -1583,8 +1586,8 @@ mod pg_tests {
     }
 
     #[test]
-    fn only_a_lone_commit_or_whole_rollback_ends_the_block() {
-        use BlockEnd::{Commit, Rollback};
+    fn only_a_lone_commit_or_rollback_ends_the_block_or_a_part_of_it() {
+        use BlockEnd::{Commit, Rollback, RollbackTo};
         for (sql, want) in [
             ("BEGIN", None),
             ("START TRANSACTION", None),
@@ -1597,8 +1600,9 @@ mod pg_tests {
             ("/* a */ rollback work and chain;", Some(Rollback)),
             ("SAVEPOINT a", None),
             ("RELEASE a", None),
-            ("ROLLBACK TO a", None),
-            ("ROLLBACK TO SAVEPOINT a", None),
+            ("ROLLBACK TO a", Some(RollbackTo)),
+            ("ROLLBACK TO SAVEPOINT a", Some(RollbackTo)),
+            ("ROLLBACK TO a; SELECT 1", None),
             ("COMMIT PREPARED 'x'", None),
             ("ROLLBACK PREPARED 'x'", None),
             ("ROLLBACK; SELECT 1", None),

@@ -588,9 +588,9 @@ async fn run_script(
         // Told now, so a result that fails or is cut later cannot lose it.
         warn_unasked(engine, writes, stream.uncounted(), !ask);
         // A press between the check above and `execute` marked the previous statement;
-        // repeating the cancel reaches this one.
+        // repeating the cancel reaches this one, unless the press already did.
         if stop.interrupt.stopped() {
-            stop.cancel.cancel();
+            stop.cancel.cancel_unless_stopping();
         }
         sink.started(index, &text, stream.columns())?;
         while let Some(batch) = match stream.next_batch().await {
@@ -748,6 +748,104 @@ fn best_effort_note(engine: Engine, connection: &str) -> String {
 mod tests {
     use super::*;
     use dbento_core::result_ranges;
+
+    /// Notes how each statement ended, and cancels as the first one finishes.
+    #[cfg(feature = "libsql")]
+    struct CancelsAfterTheFirst {
+        cancel: CancelHandle,
+        ends: Vec<String>,
+    }
+
+    #[cfg(feature = "libsql")]
+    impl Sink for CancelsAfterTheFirst {
+        fn begin(&mut self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn started(&mut self, _: usize, _: &str, _: &[ColumnInfo]) -> io::Result<()> {
+            Ok(())
+        }
+        fn batch(&mut self, _: &ResultBatch) -> io::Result<()> {
+            Ok(())
+        }
+        fn finished(&mut self, _: &Outcome, _: Duration) -> io::Result<()> {
+            if self.ends.is_empty() {
+                self.cancel.cancel_unless_stopping();
+            }
+            self.ends.push("finished".to_owned());
+            Ok(())
+        }
+        fn failed(
+            &mut self,
+            _: usize,
+            _: Option<&str>,
+            error: &ExecuteError,
+            _: Duration,
+        ) -> io::Result<()> {
+            self.ends.push(error.to_string());
+            Ok(())
+        }
+        fn refused(&mut self, _: usize, _: &str, _: &Refusal) -> io::Result<()> {
+            Ok(())
+        }
+        fn end(&mut self, _: Option<&ExecuteError>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The press comes after the loop looked for one, and its cancel is spent as the second
+    /// statement is prepared, so only the repeat after `execute` can stop that statement.
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn a_press_between_two_statements_stops_the_second_on_libsql() {
+        let server = dbento_testkit::libsql_server().await;
+        let (press, pressed) = tokio::sync::watch::channel(false);
+        let front = dbento_testkit::LibsqlFront::start(&server, move |call| {
+            if call.runs("SELECT 2") {
+                press.send_replace(true);
+            }
+            call.pass()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dbento.toml");
+        let toml = format!("dbento = 1\n{}", front.connection_toml(&server, "lq"));
+        std::fs::write(file, toml).unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let token = Secret::new(server.mint(&serde_json::json!({})));
+        let conn = ws.declared("lq").unwrap();
+        let mut session = connect(&ws, conn, Some(token), SessionOptions::default())
+            .await
+            .unwrap();
+        let cancel = session.cancel_handle();
+        let mut sink = CancelsAfterTheFirst {
+            cancel: cancel.clone(),
+            ends: Vec::new(),
+        };
+        let run = Run {
+            connection: "lq",
+            sql: "SELECT 1; SELECT 2; SELECT 3",
+            limits: Limits::default(),
+            yes: false,
+            confirm_writes: false,
+            production: false,
+            params: &ParamValues::default(),
+            stop: &Stop {
+                interrupt: &Interrupt::pressed_by(pressed),
+                cancel: &cancel,
+            },
+        };
+        let mut trail = RunTrail::default();
+        let script = run_script(&mut session, &run, &mut sink, &mut trail);
+        let (exit, _) = tokio::time::timeout(Duration::from_secs(30), script)
+            .await
+            .expect("the script ends")
+            .unwrap();
+        assert_eq!(exit, Exit::Failed);
+        assert_eq!(
+            sink.ends,
+            ["finished".to_owned(), ExecuteError::Cancelled.to_string()]
+        );
+    }
 
     #[test]
     fn an_unconfirmed_write_belongs_to_the_statement_that_ran() {

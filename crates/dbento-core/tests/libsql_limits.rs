@@ -241,6 +241,27 @@ async fn a_write_cut_under_close_is_unconfirmed_at_settle_and_close() {
     }
 }
 
+#[tokio::test]
+async fn a_write_cut_inside_a_transaction_says_it_was_rolled_back_and_it_was() {
+    const BOUND: Duration = Duration::from_secs(20);
+    let fx = lq("").await;
+    fx.exec("CREATE TABLE lq_close_txn(x)").await;
+    let insert = "INSERT INTO lq_close_txn WITH RECURSIVE c(x) AS \
+                  (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 5000) SELECT x FROM c RETURNING x";
+    let mut s = fx.session("rw", rw(), SessionOptions::default()).await;
+    one(&mut s, "BEGIN", Limits::default()).await;
+    let cut = read_parked(&mut s, insert, limited(5, OnTruncate::Close));
+    let (rows, outcome) = tokio::time::timeout(BOUND, cut).await.unwrap();
+    assert_eq!((rows, outcome.truncated), (5, true));
+    let settled = tokio::time::timeout(BOUND, s.settle()).await.unwrap();
+    assert!(
+        matches!(&settled, Err(e @ ExecuteError::SessionEnded { reason })
+            if reason.contains("rolled back") && !e.write_unconfirmed()),
+        "{settled:?}"
+    );
+    assert_eq!(fx.text("SELECT count(*) FROM lq_close_txn").await, "0");
+}
+
 /// Cancels `s`'s running statement after 300 ms, while `sql` runs.
 async fn cancelled(s: &mut Session, sql: &str) -> ExecuteError {
     let cancel = s.cancel_handle();

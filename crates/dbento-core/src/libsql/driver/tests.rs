@@ -154,8 +154,18 @@ async fn read(s: &mut Session, sql: &str) -> (usize, Result<(), ExecuteError>) {
     }
 }
 
+/// Whether the session ended for `why`. An unknown fate must carry the mark of an unconfirmed
+/// write, and any other reason must not.
 fn ended_with(e: &Result<(), ExecuteError>, why: &str) -> bool {
-    matches!(e, Err(ExecuteError::SessionEnded { reason }) if reason == why)
+    let Err(e) = e else {
+        return false;
+    };
+    let says = matches!(
+        e,
+        ExecuteError::SessionEnded { reason }
+            | ExecuteError::AnswerLost { reason, session_open: false } if reason == why
+    );
+    says && e.write_unconfirmed() == why.starts_with(UNCONFIRMED)
 }
 
 #[test]
@@ -1448,7 +1458,7 @@ async fn a_write_cancelled_before_its_head_still_ends_the_session() {
         );
     }
     let (_, next) = read(&mut s, "SELECT 1").await;
-    assert!(ended_with(&next, UNANSWERED), "{next:?}");
+    assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
 }
 
 // A write stopped by Cancel or the statement timeout after its cursor request went out and
@@ -1578,7 +1588,7 @@ async fn a_write_whose_head_misses_the_grace_ends_the_session_unanswered() {
         .await
         .expect("closed() resolves");
     let (_, next) = read(&mut s, "SELECT 1").await;
-    assert!(ended_with(&next, UNANSWERED), "{next:?}");
+    assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
 }
 
 #[tokio::test]
@@ -1648,7 +1658,7 @@ async fn a_second_cancel_gives_up_the_grace_at_once() {
     assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
     assert!(took < Duration::from_millis(750), "{took:?}");
     let (_, next) = read(&mut s, "SELECT 1").await;
-    assert!(ended_with(&next, UNANSWERED), "{next:?}");
+    assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
 }
 
 #[tokio::test]
@@ -2288,12 +2298,16 @@ async fn cut_under_close(s: &mut Session, sql: &str, limits: Limits) {
 /// A session that was closed by a cut of `sql`'s rows. `before` answers what it ran first.
 async fn closed_by_a_cut(sql: &str, limits: Limits, before: Before) -> (Routed, Session) {
     let rows = chunked(&[head("c9").as_str(), BEGIN, ROW, ROW], true);
-    let (first, autocommit) = match before {
-        Before::Nothing => (None, Vec::new()),
-        Before::OwedFailure => (Some(failing_reply("c1")), Vec::new()),
-        Before::OpenTransaction => (Some(ending_reply("c1")), vec![false]),
+    let (mut replies, autocommit) = match before {
+        Before::Nothing => (Vec::new(), Vec::new()),
+        Before::OwedFailure => (vec![failing_reply("c1")], Vec::new()),
+        Before::OpenTransaction => (vec![ending_reply("c1")], vec![false]),
+        Before::OwedFailureInTransaction => (
+            vec![ending_reply("c1"), failing_reply("c2")],
+            vec![false, false],
+        ),
     };
-    let replies = first.into_iter().chain([rows]).collect();
+    replies.push(rows);
     let server = routed(hrana(replies, autocommit)).await;
     let mut s = session(&server).await;
     match before {
@@ -2301,17 +2315,22 @@ async fn closed_by_a_cut(sql: &str, limits: Limits, before: Before) -> (Routed, 
         // The next statement drains it, and its failure stays untold.
         Before::OwedFailure => promptly(owe_write(&mut s, FAILED_WRITE)).await,
         Before::OpenTransaction => promptly(read(&mut s, "BEGIN")).await.1.unwrap(),
+        Before::OwedFailureInTransaction => {
+            promptly(read(&mut s, "BEGIN")).await.1.unwrap();
+            promptly(owe_write(&mut s, FAILED_WRITE)).await;
+        }
     }
     promptly(cut_under_close(&mut s, sql, limits)).await;
     (server, s)
 }
 
 /// What a session ran before the statement that is cut.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Before {
     Nothing,
     OwedFailure,
     OpenTransaction,
+    OwedFailureInTransaction,
 }
 
 fn unsaved(e: &Result<(), ExecuteError>) -> bool {
@@ -2351,8 +2370,43 @@ async fn an_older_failure_does_not_hide_a_write_cut_under_close() {
     let settled = promptly(s.settle()).await;
     assert!(constraint(&settled), "{settled:?}");
     let (_server, s) = cut().await;
-    let closed = promptly(s.close()).await;
-    assert!(unsaved(&closed), "{closed:?}");
+    tells_both(&promptly(s.close()).await);
+}
+
+/// `closed` must tell an earlier write's constraint error and that a later write may or may not
+/// have been saved.
+fn tells_both(closed: &Result<(), ExecuteError>) {
+    let Err(
+        e @ ExecuteError::AnswerLost {
+            reason,
+            session_open: false,
+        },
+    ) = closed
+    else {
+        panic!("{closed:?}");
+    };
+    assert!(e.write_unconfirmed(), "{e}");
+    assert!(
+        reason.starts_with("an earlier statement failed: ")
+            && reason.contains("FOREIGN KEY constraint failed"),
+        "{reason}"
+    );
+}
+
+/// Whether `closed` gives `why` the session ended and, after it, an earlier write's error. As in
+/// `ended_with`, only an unknown fate carries the mark of an unconfirmed write.
+fn ended_after_a_failure(closed: &Result<(), ExecuteError>, why: &str) -> bool {
+    let Err(e) = closed else {
+        return false;
+    };
+    let earlier = format!("{why}; an earlier statement failed: ");
+    let says = matches!(
+        e,
+        ExecuteError::SessionEnded { reason }
+            | ExecuteError::AnswerLost { reason, session_open: false }
+            if reason.starts_with(&earlier) && reason.contains("FOREIGN KEY constraint failed")
+    );
+    says && e.write_unconfirmed() == why.starts_with(UNCONFIRMED)
 }
 
 #[tokio::test]
@@ -2369,20 +2423,64 @@ async fn a_cut_write_told_by_the_next_statement_is_only_a_closed_session_later()
 }
 
 #[tokio::test]
-async fn a_read_or_a_write_rolled_back_by_a_cut_under_close_is_not_unconfirmed() {
-    let cases = [
-        ("SELECT x FROM t", Before::Nothing),
-        ("SELECT x FROM t", Before::OpenTransaction),
-        (RETURNING, Before::OpenTransaction),
-    ];
-    for (sql, before) in cases {
+async fn a_read_cut_under_close_leaves_nothing_to_tell_settle_or_close() {
+    for before in [Before::Nothing, Before::OpenTransaction] {
         let limits = limited(1, OnTruncate::Close);
-        let (_server, mut s) = closed_by_a_cut(sql, limits, before).await;
+        let (_server, mut s) = closed_by_a_cut(PLAIN, limits, before).await;
         let settled = promptly(s.settle()).await;
-        assert!(settled.is_ok(), "{sql}: {settled:?}");
-        let (_server, s) = closed_by_a_cut(sql, limits, before).await;
+        assert!(settled.is_ok(), "{before:?}: {settled:?}");
+        let (_server, s) = closed_by_a_cut(PLAIN, limits, before).await;
         let closed = promptly(s.close()).await;
-        assert!(closed.is_ok(), "{sql}: {closed:?}");
+        assert!(closed.is_ok(), "{before:?}: {closed:?}");
+    }
+}
+
+/// Limits that cut the rows of `closed_by_a_cut` under `Close`, by rows and by bytes.
+fn closing_limits() -> [Limits; 2] {
+    [limited(1, OnTruncate::Close), one_byte(OnTruncate::Close)]
+}
+
+#[tokio::test]
+async fn settle_says_once_that_a_write_cut_in_a_transaction_was_rolled_back() {
+    for limits in closing_limits() {
+        let (_server, mut s) = closed_by_a_cut(RETURNING, limits, Before::OpenTransaction).await;
+        let settled = promptly(s.settle()).await;
+        assert!(ended_with(&settled, DROPPED), "{settled:?}");
+        promptly(s.settle()).await.expect("told once");
+        promptly(s.close()).await.expect("told once");
+    }
+}
+
+#[tokio::test]
+async fn close_says_that_a_write_cut_in_a_transaction_was_rolled_back() {
+    for limits in closing_limits() {
+        let (_server, s) = closed_by_a_cut(RETURNING, limits, Before::OpenTransaction).await;
+        let closed = promptly(s.close()).await;
+        assert!(ended_with(&closed, DROPPED), "{closed:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_next_statement_names_the_rollback_of_a_cut_in_a_transaction() {
+    for sql in [RETURNING, PLAIN] {
+        for limits in closing_limits() {
+            let (_server, mut s) = closed_by_a_cut(sql, limits, Before::OpenTransaction).await;
+            for _ in 0..2 {
+                let (_, next) = promptly(read(&mut s, "SELECT 1")).await;
+                assert!(ended_with(&next, DROPPED), "{sql}: {next:?}");
+            }
+        }
+    }
+}
+
+/// Its keyword commits, or cannot be read, so the open transaction proves no rollback.
+#[tokio::test]
+async fn a_cut_of_what_may_commit_the_transaction_is_unconfirmed() {
+    for sql in ["COMMIT", "END", "RELEASE s", "\u{feff}COMMIT"] {
+        let limits = limited(1, OnTruncate::Close);
+        let (_server, mut s) = closed_by_a_cut(sql, limits, Before::OpenTransaction).await;
+        let settled = promptly(s.settle()).await;
+        assert!(unsaved(&settled), "{sql:?}: {settled:?}");
     }
 }
 
@@ -2741,7 +2839,7 @@ async fn sqld_a_write_unanswered_past_the_grace_ends_the_session() {
     let sql = "INSERT INTO grace_unanswered VALUES (1)";
     let (answer, next) = sqld_stopped(&mut s, &hold, sql, true, PAST_GRACE, "SELECT 1").await;
     assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
-    assert!(ended_with(&next, UNANSWERED), "{next:?}");
+    assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
 }
 
 #[tokio::test]
@@ -2751,7 +2849,7 @@ async fn sqld_a_slow_write_unanswered_past_the_grace_is_stopped_on_the_server() 
     let early = (Duration::from_millis(100), PAST_GRACE.1);
     let (answer, next) = sqld_stopped(&mut s, &hold, &sql, true, early, "SELECT 1").await;
     assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
-    assert!(ended_with(&next, UNANSWERED), "{next:?}");
+    assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
     let _ = s.close().await;
     // Lets a statement that sqld ran on past the socket close reach its end before the count.
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -3134,6 +3232,23 @@ async fn a_transaction_end_whose_socket_closes_unanswered_is_unconfirmed() {
     assert_ends_with(Caller::Waits, &ENDS, Vec::new(), UNCONFIRMED).await;
 }
 
+#[test]
+fn an_unknown_end_says_once_that_the_session_closed_and_to_check() {
+    for reason in [UNCONFIRMED.to_owned(), unconfirmed(502)] {
+        let text = ExecuteError::answer_lost(reason, false).to_string();
+        assert_eq!(text.matches("closed").count(), 1, "{text}");
+        assert_eq!(text.matches("check").count(), 1, "{text}");
+        assert!(!text.contains("session ended"), "{text}");
+    }
+}
+
+/// A held write whose answer never came is rolled back, so nothing says it may be saved.
+#[test]
+fn an_unanswered_statement_in_a_transaction_only_says_it_is_rolled_back() {
+    assert!(UNANSWERED.contains("rolled back"), "{UNANSWERED}");
+    assert!(!UNANSWERED.contains("unknown"), "{UNANSWERED}");
+}
+
 #[tokio::test]
 async fn a_transaction_end_cancelled_whose_socket_closes_in_the_grace_is_unconfirmed() {
     assert_ends_with(Caller::Cancels, &ENDS, Vec::new(), UNCONFIRMED).await;
@@ -3346,17 +3461,17 @@ fn a_failure_on_a_held_baton_promises_the_rollback_only_where_it_is_sure() {
     // Each failure, its end when the statement may have committed, and its end when it cannot
     // have: another statement, or a request no connection took.
     let mut rows = vec![
-        (io(true, "refused"), Ended(UNCONFIRMED), Ended(BROKE)),
-        (io(false, "no such host"), Ended(UNCONFIRMED), Ended(BROKE)),
-        (io(false, "closed"), Ended(UNCONFIRMED), Ended(BROKE)),
+        (io(true, "refused"), Unconfirmed(None), Ended(BROKE)),
+        (io(false, "no such host"), Unconfirmed(None), Ended(BROKE)),
+        (io(false, "closed"), Unconfirmed(None), Ended(BROKE)),
         (
             HttpError::Tls("bad certificate".to_owned()),
-            Ended(UNCONFIRMED),
+            Unconfirmed(None),
             Ended(BROKE),
         ),
         (
             HttpError::Protocol("the answer is too long".to_owned()),
-            Ended(UNCONFIRMED),
+            Unconfirmed(None),
             Ended(BROKE),
         ),
         (
@@ -3371,7 +3486,7 @@ fn a_failure_on_a_held_baton_promises_the_rollback_only_where_it_is_sure() {
         ),
         (
             status(400, "Received a baton that has already been used"),
-            Unconfirmed(400),
+            Unconfirmed(Some(400)),
             Ended(EXPIRED),
         ),
     ];
@@ -3381,7 +3496,7 @@ fn a_failure_on_a_held_baton_promises_the_rollback_only_where_it_is_sure() {
     for code in [
         302, 403, 404, 405, 408, 413, 418, 429, 499, 500, 502, 503, 504, 520,
     ] {
-        rows.push((status(code, "no"), Unconfirmed(code), Refused(code)));
+        rows.push((status(code, "no"), Unconfirmed(Some(code)), Refused(code)));
     }
     for (e, may_commit, cannot) in rows {
         assert_eq!(lost(&e, true), may_commit, "{e:?}, may commit");
@@ -3679,12 +3794,12 @@ async fn sqld_a_confirmed_commit_whose_check_fails_is_not_called_rolled_back() {
 
 #[test]
 fn what_a_statement_leaves_open_follows_its_end_and_its_keyword() {
-    use super::End::Ended;
+    use super::End::{Ended, Unconfirmed};
     use super::Leaves::{Nothing, Open, Unsure};
     use super::leaves;
 
     let unread = Unsure(Ended(STATE_UNREAD));
-    let unconfirmed = Unsure(Ended(UNCONFIRMED));
+    let unconfirmed = Unsure(Unconfirmed(None));
     // Each statement that succeeded, what it leaves inside a transaction and outside one.
     let rows = [
         ("COMMIT", Nothing, Nothing),
@@ -4203,10 +4318,16 @@ async fn sqld_a_write_that_cannot_be_parsed_does_not_say_it_may_have_committed()
     let (_, end) = read(&mut s, &format!("INSERT INTO {table} VALUES (")).await;
     assert_eq!(sqld_rows(&server, table).await, 0);
     assert!(
-        matches!(&end, Err(ExecuteError::Database { code, .. }) if code == "HTTP 500"),
+        matches!(&end, Err(ExecuteError::Database { code, .. }) if code == "SQL_PARSE_ERROR"),
         "{end:?}"
     );
+    assert!(refused_unrun(&end), "{end:?}");
     assert!(!says_may_have_committed(&end), "{end:?}");
+}
+
+/// Whether the error says that the server refused the statement before it ran anything.
+fn refused_unrun(end: &Result<(), ExecuteError>) -> bool {
+    end.as_ref().is_err_and(|e| e.refused_unrun(Engine::Libsql))
 }
 
 /// sqld's own 500 answers to a text it cannot parse, as measured.
@@ -4243,7 +4364,7 @@ async fn an_autocommit_write_answered_by_any_status_a_proxy_may_give_says_it_may
         for answer in &answers {
             let end = autocommit_write_answered(caller, answer.clone()).await;
             assert!(
-                says_may_have_committed(&end),
+                says_may_have_committed(&end) && !refused_unrun(&end),
                 "{caller:?}, {}: {end:?}",
                 String::from_utf8_lossy(answer)
             );
@@ -4259,9 +4380,10 @@ async fn an_autocommit_write_sqld_cannot_parse_keeps_its_plain_message() {
             let end = autocommit_write_answered(caller, refusal).await;
             assert!(
                 matches!(&end, Err(ExecuteError::Database { code, message, .. })
-                    if code == "HTTP 500" && message == error),
+                    if code == "SQL_PARSE_ERROR" && message == error),
                 "{caller:?}: {end:?}"
             );
+            assert!(refused_unrun(&end), "{caller:?}: {end:?}");
         }
     }
 }
@@ -4610,6 +4732,7 @@ async fn bare_driver(server: &Routed, drain: Duration) -> LibsqlDriver {
             state: Mutex::new(State::Idle { baton: None }),
             ended: watch::Sender::new(None),
             unreported: Mutex::default(),
+            later_lost: Arc::default(),
         }),
     }
 }
@@ -4979,13 +5102,7 @@ async fn a_next_statement_tells_the_end_of_the_transaction_and_leaves_the_failur
 
 #[tokio::test]
 async fn an_earlier_failure_does_not_hide_the_unknown_fate_of_the_owed_write() {
-    let c9 = head("c9");
-    let stall = stalled(&[&c9, BEGIN_NONE]);
-    let server = routed(hrana_then(vec![failing_reply("c1")], Vec::new(), stall)).await;
-    let mut s = drained_session(&server, Duration::from_millis(200)).await;
-    // The second write's prepare drains the first, whose failure stays unreported.
-    owe_write(&mut s, "/*unknown*/ UPDATE t SET x = 1").await;
-    owe_write(&mut s, FAILED_WRITE).await;
+    let (_server, mut s) = failure_then_owed(stalled(&[&head("c9"), BEGIN_NONE])).await;
     let settled = s.settle().await;
     assert!(
         matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
@@ -4993,6 +5110,106 @@ async fn an_earlier_failure_does_not_hide_the_unknown_fate_of_the_owed_write() {
     );
     let settled = s.settle().await;
     assert!(constraint(&settled), "{settled:?}");
+}
+
+/// A session that owes a write answered by `parts` and keeps the failure of the one before it.
+async fn failure_then_owed(parts: Parts) -> (Routed, Session) {
+    let server = routed(hrana_then(vec![failing_reply("c1")], Vec::new(), parts)).await;
+    let mut s = drained_session(&server, Duration::from_millis(200)).await;
+    // The second write's prepare drains the first, whose failure stays unreported.
+    owe_write(&mut s, "/*unknown*/ UPDATE t SET x = 1").await;
+    owe_write(&mut s, FAILED_WRITE).await;
+    (server, s)
+}
+
+#[tokio::test]
+async fn closing_after_a_failed_and_a_lost_write_tells_both() {
+    let (_server, s) = failure_then_owed(stalled(&[&head("c9"), BEGIN_NONE])).await;
+    tells_both(&promptly(s.close()).await);
+
+    let cut = at_once(chunked(&[&head("c9"), BEGIN_NONE], false));
+    let (_server, s) = failure_then_owed(cut).await;
+    let closed = promptly(s.close()).await;
+    assert!(ended_after_a_failure(&closed, UNCONFIRMED), "{closed:?}");
+}
+
+#[tokio::test]
+async fn closing_after_a_failed_write_and_a_lost_commit_tells_both() {
+    let before = vec![ending_reply("c1"), failing_reply("c2")];
+    let cut = at_once(chunked(&[&head("c9"), BEGIN_NONE], false));
+    let server = routed(hrana_then(before, vec![false, false], cut)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    promptly(read(&mut s, "BEGIN")).await.1.unwrap();
+    promptly(owe_write(&mut s, FAILED_WRITE)).await;
+    promptly(owe_write(&mut s, "COMMIT")).await;
+    let closed = promptly(s.close()).await;
+    assert!(ended_after_a_failure(&closed, UNCONFIRMED), "{closed:?}");
+}
+
+#[tokio::test]
+async fn a_cut_write_rolled_back_after_a_failed_one_is_told_with_it_once_each() {
+    let cut = || {
+        let limits = limited(1, OnTruncate::Close);
+        closed_by_a_cut(RETURNING, limits, Before::OwedFailureInTransaction)
+    };
+    let (_server, s) = cut().await;
+    let closed = promptly(s.close()).await;
+    assert!(ended_after_a_failure(&closed, DROPPED), "{closed:?}");
+
+    let (_server, mut s) = cut().await;
+    let settled = promptly(s.settle()).await;
+    assert!(ended_with(&settled, DROPPED), "{settled:?}");
+    let settled = promptly(s.settle()).await;
+    assert!(constraint(&settled), "{settled:?}");
+    promptly(s.close()).await.expect("each told once");
+}
+
+#[tokio::test]
+async fn closing_after_two_failed_writes_tells_the_older_and_warns_of_neither() {
+    let failing = at_once(failing_reply("c9"));
+    let (_server, s) = failure_then_owed(failing).await;
+    let closed = promptly(s.close()).await;
+    assert!(constraint(&closed), "{closed:?}");
+}
+
+// The cap rolled the later write back, so the close names both ends and warns of nothing.
+#[tokio::test]
+async fn closing_at_the_cap_in_a_transaction_tells_an_earlier_failure_too() {
+    let before = vec![ending_reply("c1"), failing_reply("c2")];
+    let stall = stalled(&[&head("c9"), BEGIN_NONE]);
+    let server = routed(hrana_then(before, vec![false, false], stall)).await;
+    let mut s = drained_session(&server, Duration::from_millis(200)).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    owe_write(&mut s, FAILED_WRITE).await;
+    owe_write(&mut s, FAILED_WRITE).await;
+    let closed = promptly(s.close()).await;
+    let capped = ExecuteError::StoppedAtDrainCap.to_string();
+    assert!(ended_after_a_failure(&closed, &capped), "{closed:?}");
+}
+
+#[tokio::test]
+async fn an_end_of_unknown_outcome_keeps_its_mark_and_tells_an_earlier_failure() {
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let driver = bare_driver(&server, ROOMY_DRAIN).await;
+    let earlier = ExecuteError::database("SQLITE_CONSTRAINT", "FOREIGN KEY constraint failed");
+    let joined = format!("the server went away; an earlier statement failed: {earlier}");
+    driver.shared.keep_unreported(earlier);
+    let end = ExecuteError::answer_lost("the server went away", false);
+    let told = driver.with_earlier(Err(end));
+    let later_lost = driver.later_lost().load(Ordering::SeqCst);
+    assert!(!later_lost);
+
+    // What a session's close does with the answer, a write still unconfirmed.
+    let mut flag = Unconfirmed::new(Engine::Libsql, false);
+    flag.commit_sent().store(true, Ordering::SeqCst);
+    let told = flag.after_earlier(told, later_lost);
+    let told = flag.seen(told).unwrap_err();
+    assert!(told.write_unconfirmed() && told.closes_session(), "{told}");
+    assert!(
+        matches!(&told, ExecuteError::AnswerLost { reason, session_open: false }
+            if *reason == joined),
+        "{told}"
+    );
 }
 
 // A stream read again after a call on it was dropped gives what that call had read or would have
@@ -5602,10 +5819,88 @@ async fn a_result_dropped_before_it_told_its_drain_cap_says_what_became_of_the_w
         (RETURNING, true, rolled_back),
         (RETURNING, false, unknown),
         ("COMMIT", true, unknown),
+        ("\u{feff}COMMIT", true, unknown),
         (PLAIN, true, a_read),
     ] {
         assert_told(Left::Capped, held, sql, told).await;
     }
+}
+
+#[tokio::test]
+async fn a_read_stopped_outside_a_transaction_closes_its_stream_on_the_server() {
+    for left in [
+        Left::Cut,
+        Left::BadRow,
+        Left::Capped,
+        Left::Timeout,
+        Left::Cancel,
+    ] {
+        let (server, _s) = dropped_with(left, false, PLAIN).await;
+        assert!(eventually(&server, "close", "c9").await, "{left:?}");
+    }
+}
+
+/// Executes `PLAIN` on `driver` and drops its result with the server's answer still open.
+async fn drop_a_running_read(driver: &mut LibsqlDriver) {
+    let mut script = driver.start_script(PLAIN);
+    promptly(LibsqlDriver::prepare_next(&mut script))
+        .await
+        .unwrap()
+        .unwrap();
+    let ran = promptly(LibsqlDriver::execute(&mut script, Limits::default())).await;
+    drop(ran.expect("the columns arrive"));
+}
+
+#[tokio::test]
+async fn a_read_dropped_outside_a_transaction_closes_its_stream_on_the_server() {
+    let server = routed(hrana_then(
+        Vec::new(),
+        Vec::new(),
+        stalled(&[&head("c9"), BEGIN, ROW]),
+    ))
+    .await;
+    let mut driver = bare_driver(&server, ROOMY_DRAIN).await;
+    drop_a_running_read(&mut driver).await;
+    assert!(eventually(&server, "close", "c9").await);
+}
+
+#[tokio::test]
+async fn an_unanswered_close_of_a_dropped_read_holds_up_nothing() {
+    let inner = hrana_then(Vec::new(), Vec::new(), stalled(&[&head("c9"), BEGIN, ROW]));
+    let server = routed(move |path: &str, body: &Value| {
+        if body["requests"][0]["type"] == "close" && body["baton"] == "c9" {
+            return vec![(Duration::from_secs(60), Vec::new())];
+        }
+        inner(path, body)
+    })
+    .await;
+    let mut driver = bare_driver(&server, ROOMY_DRAIN).await;
+    drop_a_running_read(&mut driver).await;
+    assert!(eventually(&server, "close", "c9").await, "the close is out");
+
+    let next = async {
+        let mut script = driver.start_script("SELECT 1");
+        LibsqlDriver::prepare_next(&mut script).await.unwrap()?;
+        LibsqlDriver::execute(&mut script, Limits::default())
+            .await
+            .map(|_| ())
+    };
+    let next = tokio::time::timeout(Duration::from_secs(1), next).await;
+    assert!(matches!(next, Ok(Ok(()))), "it does not wait: {next:?}");
+    assert!(
+        sent(&server, "cursor")[1]["baton"].is_null(),
+        "a new stream"
+    );
+
+    let shared = Arc::downgrade(&driver.shared);
+    drop(driver);
+    let gone = tokio::time::timeout(Duration::from_secs(3), async {
+        while shared.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    gone.await
+        .expect("the close gives up and lets go of the session");
 }
 
 #[tokio::test]
@@ -5661,7 +5956,7 @@ async fn an_older_failure_and_a_newer_end_are_both_told_the_end_first() {
     s.settle().await.expect("each told once");
 
     let closed = failure_then_untold_cut().await.close().await;
-    assert!(ended_with(&closed, UNCONFIRMED), "{closed:?}");
+    assert!(ended_after_a_failure(&closed, UNCONFIRMED), "{closed:?}");
 }
 
 #[tokio::test]
@@ -6623,6 +6918,27 @@ async fn a_pragma_is_never_described_in_any_session() {
     }
 }
 
+/// SQLite skips what stands before the keyword, so the statement would change the setting.
+#[tokio::test]
+async fn a_read_only_session_refuses_a_setting_behind_what_sqlite_skips() {
+    for sql in [
+        "; \x0bPRAGMA foreign_keys = 1",
+        "\u{feff}PRAGMA foreign_keys = 1",
+    ] {
+        let server = routed(hrana(Vec::new(), Vec::new())).await;
+        let mut s = session_that(&server, true).await;
+        let (_, end) = soon(read(&mut s, sql)).await;
+        assert!(
+            matches!(&end, Err(ExecuteError::ReadOnlyViolation { message })
+                if message.starts_with("PRAGMA may write")),
+            "{sql:?}: {end:?}"
+        );
+        for kind in ["describe", "cursor"] {
+            assert!(sent(&server, kind).is_empty(), "{sql:?}: a {kind} went out");
+        }
+    }
+}
+
 #[tokio::test]
 async fn attach_and_detach_are_described_only_in_a_writable_session() {
     for read_only in [true, false] {
@@ -6907,4 +7223,112 @@ async fn a_mistyped_pragma_is_refused_unsent_and_the_next_statement_runs_as_if_i
             assert_eq!(*baton, want, "after {sql:?}");
         }
     }
+}
+
+// A repeated cancel, for a caller that cannot tell whether its first one reached the statement,
+// never counts as a second stop of one that is stopping already.
+
+/// A server whose cursor reply waits on the returned gate, then ends 100 ms after its columns.
+async fn ending_soon_after_its_head() -> (watch::Sender<bool>, Routed) {
+    let (open, gate) = watch::channel(false);
+    let body = chunked(&[AFFECTING], true);
+    let at = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let parts = vec![
+        (
+            Duration::ZERO,
+            chunked(&[head("c1").as_str(), BEGIN_NONE], false),
+        ),
+        (Duration::from_millis(100), body[at..].to_vec()),
+    ];
+    let server = gated(gate, hrana_then(Vec::new(), Vec::new(), parts)).await;
+    (open, server)
+}
+
+/// Cancels `FAILED_WRITE` in flight, calls `again` once its columns are there, and gives its end.
+async fn cancelled_again_after_its_head(
+    again: impl FnOnce(&crate::CancelHandle),
+) -> Result<Outcome, ExecuteError> {
+    let (open, server) = ending_soon_after_its_head().await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    let handle = s.cancel_handle();
+    let mut script = s.script(FAILED_WRITE);
+    let p = promptly(script.next()).await.unwrap().unwrap();
+    let stop = async {
+        cursors_seen(&server, 1).await;
+        handle.cancel();
+        open_after(&open, SOON).await;
+    };
+    let (stream, ()) = promptly(async { tokio::join!(p.execute(Limits::default()), stop) }).await;
+    let mut stream = stream.expect("the columns arrive in the grace");
+    again(&handle);
+    while promptly(stream.next_batch()).await?.is_some() {}
+    Ok(stream.outcome().cloned().expect("an outcome once done"))
+}
+
+#[tokio::test]
+async fn a_repeated_cancel_leaves_a_stopping_write_its_own_answer() {
+    let answer = cancelled_again_after_its_head(|h| h.cancel_unless_stopping()).await;
+    let affected = answer.as_ref().ok().and_then(|o| o.rows_affected);
+    assert_eq!(affected, Some(1), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_second_plain_cancel_still_ends_the_grace_of_a_stopping_write() {
+    let answer = cancelled_again_after_its_head(|h| h.cancel()).await;
+    assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_cancel_the_next_statement_spent_is_repeated() {
+    for reached_the_one_before in [false, true] {
+        let (open, server) = ending_soon_after_its_head().await;
+        let mut s = drained_session(&server, ROOMY_DRAIN).await;
+        let handle = s.cancel_handle();
+        let mut sent_before = 0;
+        if reached_the_one_before {
+            let stop = async { handle.cancel() };
+            let opened = open_after(&open, SOON);
+            let (answer, _) = promptly(stopped_in_flight(
+                &mut s,
+                &server,
+                FAILED_WRITE,
+                stop,
+                opened,
+            ))
+            .await;
+            answer.expect("the server's answer stands");
+            sent_before = 1;
+        } else {
+            handle.cancel();
+        }
+        let mut script = s.script(FAILED_WRITE);
+        let p = promptly(script.next()).await.unwrap().unwrap();
+        handle.cancel_unless_stopping();
+        let end = promptly(p.execute(Limits::default())).await.map(|_| ());
+        assert!(
+            matches!(end, Err(ExecuteError::Cancelled)),
+            "after one it reached: {reached_the_one_before}: {end:?}"
+        );
+        assert_eq!(
+            sent(&server, "cursor").len(),
+            sent_before,
+            "nothing is sent"
+        );
+    }
+}
+
+/// Two repeats before the statement hears the first are one stop.
+#[tokio::test]
+async fn a_repeated_cancel_adds_nothing_to_one_not_yet_heard() {
+    let cancel = LibsqlCancel::new();
+    cancel.cancel_unless_stopping();
+    cancel.cancel_unless_stopping();
+    let stopped = promptly(cancel.guard(std::future::ready(()))).await;
+    assert!(stopped.is_err(), "the first stops it");
+    cancel.cancel_unless_stopping();
+    let goes_on = promptly(cancel.guard(std::future::ready(()))).await;
+    assert!(goes_on.is_ok(), "a repeat is no second stop");
+    cancel.cancel();
+    let stopped = promptly(cancel.guard(std::future::ready(()))).await;
+    assert!(stopped.is_err(), "a plain cancel is");
 }

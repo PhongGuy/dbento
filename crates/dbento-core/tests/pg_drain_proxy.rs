@@ -4,14 +4,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dbento_core::{ExecuteError, Limits, RelationRef, Script, Session, SessionOptions};
+use dbento_core::{ExecuteError, Limits, RelationRef, Script, Session, SessionOptions, TxnError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::dropped_first_step::{
-    abandon, bounded, closed, division_by_zero, dropped_settle, duplicate_key, settled, until,
+    abandon, bounded, closed, division_by_zero, dropped_settle, duplicate_key, settled, tells_both,
+    until,
 };
 use crate::support::pg_proxy::{proxied_fixture, route_through};
 use crate::support::{PgFixture, named, pg_fixture, run, values};
@@ -28,6 +29,9 @@ enum Flow {
     UpToError {
         end: bool,
     },
+    /// Passes everything up to and including the next CommandComplete, then closes the session's
+    /// connection. Set it only while the server is silent.
+    UpToComplete,
     /// Passes whole messages up to the next error, already `seen` if there is none to wait for,
     /// and `ready` ReadyForQuery messages past it, then acts as `Hold`.
     PastError {
@@ -120,13 +124,14 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
             Flow::Open => (held.len(), over),
             Flow::Hold => (0, false),
             Flow::Cut => (0, true),
-            Flow::UpToError { end } => match end_of_error(&held) {
+            Flow::UpToError { end } => match end_of(b'E', &held) {
                 Some(pass) => {
                     flow.send_replace(Flow::Hold);
                     (pass, end)
                 }
                 None => (0, false),
             },
+            Flow::UpToComplete => end_of(b'C', &held).map_or((0, false), |pass| (pass, true)),
             Flow::PastError { seen, ready } => {
                 let (pass, next) = past_error(&held, seen, ready);
                 flow.send_replace(next);
@@ -160,12 +165,12 @@ fn message_at(bytes: &[u8], at: usize) -> Option<(u8, usize)> {
     (next <= bytes.len()).then_some((head[0], next))
 }
 
-/// Where the first ErrorResponse in `bytes`, whole messages from the first byte on, ends.
-fn end_of_error(bytes: &[u8]) -> Option<usize> {
+/// Where the first message tagged `wanted` in `bytes`, whole messages from the first byte on, ends.
+fn end_of(wanted: u8, bytes: &[u8]) -> Option<usize> {
     let mut at = 0;
     loop {
         let (tag, next) = message_at(bytes, at)?;
-        if tag == b'E' {
+        if tag == wanted {
             return Some(next);
         }
         at = next;
@@ -351,6 +356,64 @@ async fn an_error_read_before_the_connection_is_lost_stays_for_close() {
     assert!(duplicate_key(&c), "{c:?}");
 }
 
+/// An insert that divides by zero once it has slept, since void's text is empty.
+const FAILS: &str = "INSERT INTO t(k) SELECT 1 / length(pg_sleep(1)::text)";
+
+/// `dropped_insert_behind_a_proxy` for a session that still keeps the error of a write dropped
+/// before that insert.
+async fn a_failed_and_a_waiting_write() -> (PgFixture, Proxy, tokio_postgres::Client, Session) {
+    let (fx, proxy) = through_a_proxy().await;
+    let holder = fx.db.admin().await;
+    holder
+        .batch_execute("CREATE TABLE t(k int PRIMARY KEY, v text)")
+        .await
+        .unwrap();
+    holder
+        .batch_execute("BEGIN; INSERT INTO t VALUES (1, 'holder')")
+        .await
+        .unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    abandon(&mut s, FAILS).await;
+    abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+    (fx, proxy, holder, s)
+}
+
+#[tokio::test]
+async fn closing_after_a_failed_and_a_lost_write_tells_both() {
+    bounded(async {
+        let (_fx, proxy, _holder, s) = a_failed_and_a_waiting_write().await;
+        cut(&proxy, &s).await;
+        tells_both("postgres", &closed(s).await, "division by zero");
+    })
+    .await;
+}
+
+// The second write's error came before the connection was lost, so nothing is unknown.
+#[tokio::test]
+async fn closing_after_two_failed_writes_and_a_lost_connection_warns_of_neither() {
+    bounded(async {
+        let (_fx, proxy, holder, s) = a_failed_and_a_waiting_write().await;
+        proxy.flow.send_replace(Flow::UpToError { end: true });
+        holder.batch_execute("COMMIT").await.unwrap();
+        let c = closed(s).await;
+        assert!(division_by_zero(&c), "{c:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_after_a_failed_write_and_a_lost_read_tells_only_the_failure() {
+    bounded(async {
+        let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        abandon(&mut s, FAILS).await;
+        abandon(&mut s, "SELECT pg_sleep(30)").await;
+        cut(&proxy, &s).await;
+        let c = closed(s).await;
+        assert!(division_by_zero(&c), "{c:?}");
+    })
+    .await;
+}
+
 /// A session with a 300 ms drain cap whose dropped statement has sent 400 rows, all held by the
 /// proxy, and now sleeps.
 async fn dropped_behind_held_rows() -> (PgFixture, Proxy, Session) {
@@ -376,6 +439,251 @@ async fn dropped_behind_held_rows() -> (PgFixture, Proxy, Session) {
     assert!(r.is_err(), "the statement answered through the hold");
     drop(script);
     (fx, proxy, s)
+}
+
+/// `SessionOptions` with a 300 ms drain cap.
+fn short_drain() -> SessionOptions {
+    let mut opts = SessionOptions::default();
+    opts.bounds.drain = Some(Duration::from_millis(300));
+    opts
+}
+
+// Dropping a finished statement asks the server to free it, and that answer never comes.
+#[tokio::test]
+async fn closing_on_a_server_that_stopped_answering_returns() {
+    bounded(async {
+        let (fx, proxy, mut s) = beside_a_table(short_drain()).await;
+        {
+            let mut script = s.script("INSERT INTO t VALUES (1)");
+            let pending = script.next().await.unwrap().unwrap();
+            let stream = pending.execute(Limits::default()).await.unwrap();
+            proxy.flow.send_replace(Flow::Hold);
+            drop(stream);
+        }
+        closed(s).await.unwrap();
+        let saved = fx.db.scalar("SELECT count(*)::text FROM t").await;
+        assert_eq!(saved.as_deref(), Some("1"), "the answered insert was lost");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_after_a_dropped_commit_the_server_never_answered_is_an_error() {
+    bounded(async {
+        let (_fx, proxy, mut s) = beside_a_table(short_drain()).await;
+        s.begin().await.unwrap();
+        run(&mut s, "INSERT INTO t VALUES (1)", Limits::default())
+            .await
+            .remove(0)
+            .unwrap();
+        drop_a_commit(&proxy, &mut s).await;
+        let c = closed(s).await;
+        assert!(unconfirmed(&c), "{c:?}");
+    })
+    .await;
+}
+
+/// Drops the commit of `s` once it is sent, its answer held by the proxy.
+async fn drop_a_commit(proxy: &Proxy, s: &mut Session) {
+    proxy.flow.send_replace(Flow::Hold);
+    let commit = tokio::time::timeout(Duration::from_millis(300), s.commit()).await;
+    assert!(commit.is_err(), "the commit answered through the hold");
+}
+
+/// Whether `r` warns that the last write may not have been saved.
+fn unconfirmed(r: &Result<(), ExecuteError>) -> bool {
+    matches!(r, Err(ExecuteError::WriteUnconfirmed))
+}
+
+/// Cuts the session's connection and waits until the session has noticed.
+async fn cut(proxy: &Proxy, s: &Session) {
+    proxy.flow.send_replace(Flow::Cut);
+    tokio::time::timeout(Duration::from_secs(10), s.closed())
+        .await
+        .expect("the session notices the cut");
+}
+
+#[tokio::test]
+async fn a_dropped_commit_lost_with_the_connection_is_unconfirmed_once() {
+    bounded(async {
+        let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        run(&mut s, "INSERT INTO t VALUES (1)", Limits::default())
+            .await
+            .remove(0)
+            .unwrap();
+        drop_a_commit(&proxy, &mut s).await;
+        cut(&proxy, &s).await;
+        let r = settled(&mut s).await;
+        assert!(unconfirmed(&r), "{r:?}");
+        let again = settled(&mut s).await;
+        assert!(
+            matches!(again, Err(ExecuteError::SessionClosed)),
+            "{again:?}"
+        );
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_commit_before_a_lost_connection_gives_no_warning() {
+    bounded(async {
+        for failed in [true, false] {
+            let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+            if failed {
+                s.begin().await.unwrap();
+                let bad = run(&mut s, "SELECT 1 / 0", Limits::default())
+                    .await
+                    .remove(0);
+                assert!(bad.is_err());
+            }
+            let refused = s.commit().await;
+            assert!(
+                matches!(refused, Err(TxnError::Failed | TxnError::NotOpen)),
+                "{refused:?}"
+            );
+            cut(&proxy, &s).await;
+            let r = settled(&mut s).await;
+            assert!(
+                matches!(r, Err(ExecuteError::SessionClosed)),
+                "failed {failed}: {r:?}"
+            );
+        }
+    })
+    .await;
+}
+
+// The rollback is refused only once the commit has answered, so nothing is left to warn of.
+#[tokio::test]
+async fn a_dropped_commit_that_a_refused_rollback_saw_end_gives_no_warning() {
+    bounded(async {
+        let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        run(&mut s, "INSERT INTO t VALUES (1)", Limits::default())
+            .await
+            .remove(0)
+            .unwrap();
+        drop_a_commit(&proxy, &mut s).await;
+        proxy.flow.send_replace(Flow::Open);
+        let refused = s.rollback().await;
+        assert!(matches!(refused, Err(TxnError::NotOpen)), "{refused:?}");
+        cut(&proxy, &s).await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+    })
+    .await;
+}
+
+// The error arrives but the end of the commit does not, so the dropped commit holds the error.
+#[tokio::test]
+async fn a_commit_dropped_after_it_read_its_error_reports_it_once() {
+    bounded(async {
+        let (fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        let admin = fx.db.admin().await;
+        admin
+            .batch_execute("CREATE TABLE d(k int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+            .await
+            .unwrap();
+        s.begin().await.unwrap();
+        run(&mut s, "INSERT INTO d VALUES (1), (1)", Limits::default())
+            .await
+            .remove(0)
+            .unwrap();
+        proxy.flow.send_replace(Flow::UpToError { end: false });
+        let commit = tokio::time::timeout(Duration::from_millis(500), s.commit()).await;
+        assert!(commit.is_err(), "the commit answered through the hold");
+        proxy.flow.send_replace(Flow::Open);
+        let r = settled(&mut s).await;
+        assert!(duplicate_key(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+// Without values the row is saved before the statement's answer is sent. With values it is only
+// saved after that, so there the answer proves nothing once the connection is gone.
+#[tokio::test]
+async fn a_write_cut_off_right_after_its_answer_is_unconfirmed_only_with_values() {
+    bounded(async {
+        for bound in [false, true] {
+            let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+            let v = values(&[(named(":v"), Some("1"))]);
+            let mut script = if bound {
+                s.script_with("INSERT INTO t VALUES (:v)", &v).unwrap()
+            } else {
+                s.script("INSERT INTO t VALUES (1)")
+            };
+            let pending = script.next().await.unwrap().unwrap();
+            proxy.flow.send_replace(Flow::UpToComplete);
+            let r = pending.execute(Limits::default()).await.map(|_| ());
+            if bound {
+                assert!(unconfirmed(&r), "{r:?}");
+            } else {
+                assert!(r.is_ok(), "{r:?}");
+            }
+        }
+    })
+    .await;
+}
+
+/// Drops a commit under `flow`, lets a lookup read how it ended and cuts the connection. The
+/// commit fails on a deferred unique key if `refused`.
+async fn a_dropped_commit_a_lookup_saw_end(refused: bool, flow: Flow) -> Session {
+    let (fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+    let admin = fx.db.admin().await;
+    admin
+        .batch_execute("CREATE TABLE d(k int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+        .await
+        .unwrap();
+    s.begin().await.unwrap();
+    let sql = if refused {
+        "INSERT INTO d VALUES (1), (1)"
+    } else {
+        "INSERT INTO d VALUES (1)"
+    };
+    run(&mut s, sql, Limits::default()).await.remove(0).unwrap();
+    proxy.flow.send_replace(flow);
+    let commit = tokio::time::timeout(Duration::from_millis(500), s.commit()).await;
+    assert!(commit.is_err(), "the commit answered through the hold");
+    proxy.flow.send_replace(Flow::Open);
+    s.schemas().await.unwrap();
+    let saved = fx.db.scalar("SELECT count(*)::text FROM d").await;
+    let expected = if refused { "0" } else { "1" };
+    assert_eq!(
+        saved.as_deref(),
+        Some(expected),
+        "rows after a dropped commit, refused {refused}"
+    );
+    cut(&proxy, &s).await;
+    s
+}
+
+#[tokio::test]
+async fn a_dropped_commit_that_a_lookup_saw_saved_gives_no_warning() {
+    bounded(async {
+        let mut s = a_dropped_commit_a_lookup_saw_end(false, Flow::Hold).await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dropped_commit_that_a_lookup_saw_refused_is_told_once() {
+    bounded(async {
+        // Dropped before any answer, and once it had read the error but not the end.
+        for flow in [Flow::Hold, Flow::UpToError { end: false }] {
+            let mut s = a_dropped_commit_a_lookup_saw_end(true, flow).await;
+            let r = settled(&mut s).await;
+            assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+            let c = closed(s).await;
+            assert!(duplicate_key(&c), "{c:?}");
+        }
+    })
+    .await;
 }
 
 /// Waits until the cap's cancel has reached the proxy.

@@ -1,5 +1,6 @@
 //! Cancel off the happy path: a KILL that cannot connect, a cancel during a settle's drain,
 //! and a run dropped after its cancel, as MCP's until_cancelled does.
+use crate::dropped_first_step::{closed, tells_both};
 use crate::support;
 use std::time::{Duration, Instant};
 
@@ -330,6 +331,33 @@ async fn a_cut_write_whose_kill_cannot_connect_is_unconfirmed_once() {
             };
             assert!(told, "{label}: {first:?}");
         }
+    }
+}
+
+// The stop that never arrived hides behind the earlier CALL's error, and so does the CALL it left
+// running, so the close tells of both.
+#[tokio::test]
+async fn closing_on_a_cut_write_whose_kill_cannot_connect_tells_an_earlier_failure_too() {
+    for (label, fx) in my_fixtures("").await {
+        outliving_call(&fx).await;
+        fx.exec("CREATE TABLE t_failed (id INT PRIMARY KEY) ENGINE=InnoDB")
+            .await;
+        fx.exec(
+            "CREATE PROCEDURE fails() BEGIN SELECT n FROM nums ORDER BY n LIMIT 2; \
+             INSERT INTO t_failed VALUES (1), (1); END",
+        )
+        .await;
+        let fx = fx.proxied(Later::Refuse).await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let id = my_thread_id(&mut s).await;
+        let mut limits = Limits::default();
+        limits.max_rows = Some(1);
+        run(&mut s, "CALL fails()", limits).await.remove(0).unwrap();
+        cut_then_cancel(&mut s, "CALL outlive()", &label).await;
+        let c = closed(s).await;
+        let mut admin = fx.db.admin().await;
+        let _ = admin.query_drop(format!("KILL {id}")).await;
+        tells_both(&label, &c, "Duplicate entry");
     }
 }
 

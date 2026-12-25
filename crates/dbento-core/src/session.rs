@@ -147,7 +147,9 @@ pub enum OnTruncate {
     /// return [`ExecuteError::SessionClosed`], or [`ExecuteError::SessionEnded`] on Redis. A cut
     /// statement that may have saved changes can still finish on the server: on MySQL, Postgres and
     /// libSQL the next statement, settle or close returns [`ExecuteError::WriteUnconfirmed`]
-    /// instead, and other engines may not warn. SurrealDB closes only for a read and drains a write.
+    /// instead, and other engines may not warn. On libSQL one cut inside a transaction it does not
+    /// end is surely undone, so they return [`ExecuteError::SessionEnded`] naming the rollback.
+    /// SurrealDB closes only for a read and drains a write.
     Close,
     /// Keep the statement open at a row cut; see [`ResultStream::extend`]. A byte cut drains.
     Park,
@@ -720,7 +722,8 @@ pub enum ExecuteError {
         reason: String,
     },
     /// The connection was lost before the database answered a statement that may have saved
-    /// changes. Built with [`ExecuteError::answer_lost`].
+    /// changes. From [`Session::close`] the reason may be an earlier statement's error, so both
+    /// are told. Built with [`ExecuteError::answer_lost`].
     #[error("{}", answer_lost_text(reason, *session_open))]
     #[non_exhaustive]
     AnswerLost {
@@ -861,9 +864,16 @@ impl ExecuteError {
         )
     }
 
-    /// The error of a write whose answer was lost for `reason`; `session_open` says whether the
-    /// session can still run statements. `reason` must not itself say that the session is closed,
-    /// since the text adds that when it is.
+    /// True when `engine` refused the statement before it ran anything, so nothing was saved.
+    /// Only libSQL is known by its error alone, when its server cannot parse the text.
+    pub fn refused_unrun(&self, engine: Engine) -> bool {
+        engine == Engine::Libsql
+            && matches!(self, ExecuteError::Database { code, .. } if code == LIBSQL_UNPARSED)
+    }
+
+    /// The error of a write whose answer was lost for `reason`, or after the earlier error that
+    /// `reason` names; `session_open` says whether the session can still run statements. `reason`
+    /// must not itself say that the session is closed, since the text adds that when it is.
     pub fn answer_lost(reason: impl Into<String>, session_open: bool) -> Self {
         ExecuteError::AnswerLost {
             reason: reason.into(),
@@ -885,6 +895,9 @@ impl ExecuteError {
         }
     }
 }
+
+/// The code of a statement sqld refused because it could not parse it, before running anything.
+pub(crate) const LIBSQL_UNPARSED: &str = "SQL_PARSE_ERROR";
 
 /// What a stopped libSQL statement did to the session: true of the drop exception, of a statement
 /// stopped before it was sent or while it was prepared, of one that was rolled back, and of a
@@ -1919,7 +1932,9 @@ impl Session {
     /// a libSQL statement inside a transaction it does not end: `StoppedAtDrainCap`.
     /// libSQL also reports a failure left in a result dropped later, a read's inside a
     /// transaction included, and why the session ended if a dropped call or result had not told
-    /// it: one per settle.
+    /// it: one per settle. After a write cut under [`OnTruncate::Close`] inside a transaction it
+    /// does not end, that is [`ExecuteError::SessionEnded`] naming the rollback, told once by
+    /// settle or close; a read cut there is told only to the next statement.
     /// Postgres first waits for the write to end, under the cap, and past it cancels the write:
     /// `StoppedAtDrainCap` once the server confirms the stop, awaited until no further row has
     /// arrived for 2 s and for 15 s at most once the cancel is done, otherwise `SessionClosed`
@@ -2737,15 +2752,20 @@ impl Session {
 
     /// Commits the open transaction block; a failed block is refused without sending anything.
     pub async fn commit(&mut self) -> Result<(), TxnError> {
+        let sent = self.unconfirmed.commit_sent();
         let committed = match self.txn_driver().ok_or(TxnError::Unsupported)? {
-            TxnDriver::Postgres(d) => d.commit().await,
+            TxnDriver::Postgres(d) => d.commit(&sent).await,
             TxnDriver::Sqlite(d) => d.commit().await,
             TxnDriver::Mysql(d) => d.commit().await,
             TxnDriver::Mssql(d) => d.commit().await,
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.commit().await,
         };
-        self.unconfirmed.settled_txn(committed)
+        // The opening settle may have met the loss of an earlier, dropped commit, so that one is
+        // told before the flag goes.
+        let told = self.unconfirmed.settled_txn(committed);
+        self.unconfirmed.commit_answered();
+        told
     }
 
     /// Rolls the open transaction block back, failed or not.
@@ -2800,16 +2820,23 @@ impl Session {
     /// Postgres a read that failed the open transaction is too, if its error was already read
     /// and no rollback or later write took its place.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
-    /// [`ExecuteError::WriteUnconfirmed`]. An earlier write's own error goes before it on
-    /// Postgres and after it on libSQL, so a caller that wants both answers settles first.
+    /// [`ExecuteError::WriteUnconfirmed`]. On Postgres, MySQL and libSQL, when an earlier
+    /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. If
+    /// libSQL can name why the session ended, that error stands after the reason, in
+    /// [`ExecuteError::SessionEnded`] where no write's fate is unknown.
     pub async fn close(self) -> Result<(), ExecuteError> {
         let mut unconfirmed = self.unconfirmed;
         let closed = match self.inner {
             SessionInner::Sqlite(d) => d.close().await,
-            SessionInner::Postgres(d) => d.close().await,
-            SessionInner::Mysql(d) => {
-                let unseen = d.end_unseen();
+            SessionInner::Postgres(d) => {
+                let later_lost = d.later_lost();
                 let closed = d.close().await;
+                unconfirmed.after_earlier(closed, later_lost.load(Ordering::SeqCst))
+            }
+            SessionInner::Mysql(d) => {
+                let (unseen, later_lost) = (d.end_unseen(), d.later_lost());
+                let closed = d.close().await;
+                let closed = unconfirmed.after_earlier(closed, later_lost.load(Ordering::SeqCst));
                 unconfirmed.unheard(closed, unseen.load(Ordering::SeqCst))
             }
             SessionInner::Mssql(d) => d.close().await,
@@ -2826,7 +2853,11 @@ impl Session {
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => d.close().await,
             #[cfg(feature = "libsql")]
-            SessionInner::Libsql(d) => Box::pin(d.close()).await,
+            SessionInner::Libsql(d) => {
+                let later_lost = d.later_lost();
+                let closed = Box::pin(d.close()).await;
+                unconfirmed.after_earlier(closed, later_lost.load(Ordering::SeqCst))
+            }
         };
         unconfirmed.seen(closed)
     }
@@ -3145,7 +3176,7 @@ impl ResultStream<'_> {
             StreamInner::Libsql(s) => Box::pin(LibsqlDriver::next_event(s)).await,
         };
         let item = self.unconfirmed.broke_off(item, self.script.ended());
-        let item = match self.unconfirmed.seen(item) {
+        let item = match self.unconfirmed.seen_in_result(item) {
             Ok(i) => i,
             Err(e) => {
                 self.failed = true;
@@ -3399,6 +3430,34 @@ impl CancelHandle {
             CancelInner::Libsql(c) => c.cancel(),
         }
     }
+
+    /// Repeats a cancel for a caller that cannot tell whether the first one reached the running
+    /// statement. On libSQL it does nothing to a statement an earlier cancel is stopping already,
+    /// whose wait for the server's answer a second [`cancel`](Self::cancel) would cut short; one
+    /// stopping for its own timeout is still cut short. On every other engine it is a plain
+    /// `cancel`.
+    pub fn cancel_unless_stopping(&self) {
+        match &self.inner {
+            #[cfg(feature = "libsql")]
+            CancelInner::Libsql(c) => c.cancel_unless_stopping(),
+            CancelInner::Sqlite(_)
+            | CancelInner::Postgres(_)
+            | CancelInner::Mysql(_)
+            | CancelInner::Mssql(_) => self.cancel(),
+            #[cfg(feature = "duckdb")]
+            CancelInner::Duckdb(_) => self.cancel(),
+            #[cfg(feature = "surrealdb")]
+            CancelInner::Surreal(_) => self.cancel(),
+            #[cfg(feature = "mongodb")]
+            CancelInner::Mongodb(_) => self.cancel(),
+            #[cfg(feature = "redis")]
+            CancelInner::Redis(_) => self.cancel(),
+            #[cfg(feature = "dynamodb")]
+            CancelInner::Dynamodb(_) => self.cancel(),
+            #[cfg(feature = "s3")]
+            CancelInner::S3(_) => self.cancel(),
+        }
+    }
 }
 
 /// Bound statements back row edits, which MySQL, SQL Server, DuckDB and MongoDB sessions do not
@@ -3529,6 +3588,29 @@ mod tests {
             ExecuteError::Timeout.message_for(Engine::Mysql),
             "the statement timed out"
         );
+    }
+
+    #[test]
+    fn only_a_libsql_parse_refusal_proves_that_nothing_ran() {
+        let parse = ExecuteError::database("SQL_PARSE_ERROR", "no");
+        assert!(parse.refused_unrun(Engine::Libsql));
+        for engine in [
+            Engine::Postgres,
+            Engine::Sqlite,
+            Engine::Mysql,
+            Engine::Mssql,
+            Engine::Surrealdb,
+        ] {
+            assert!(!parse.refused_unrun(engine), "{engine:?}");
+        }
+        for other in [
+            ExecuteError::database("HTTP 500", "no"),
+            ExecuteError::database("SQLITE_CONSTRAINT", "no"),
+            ExecuteError::Cancelled,
+            ExecuteError::WriteUnconfirmed,
+        ] {
+            assert!(!other.refused_unrun(Engine::Libsql), "{other}");
+        }
     }
 
     #[test]
