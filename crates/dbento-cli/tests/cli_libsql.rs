@@ -2,11 +2,19 @@
 //! rows and runs, the token's scope deciding read-only, and a token that never prints.
 #![cfg(feature = "libsql")]
 use crate::common::{dbento, write_tree};
-use dbento_testkit::{LIBSQL_SECRET_VAR, LibsqlServer, libsql_server};
+use dbento_testkit::{LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, libsql_server};
 use serde_json::{Value, json};
 
 /// The variable the read-only token connection reads.
 const RO_VAR: &str = "DBENTO_SECRET_TEST_LIBSQL_RO";
+
+/// How long any one step of a test may take.
+const STEP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A state folder of its own for a `dbento` not started by `dbento()`.
+fn state_dir() -> std::path::PathBuf {
+    dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")))
+}
 
 /// `rw` on a writing token, `ro` on a read-only token, `guarded` read-only on a writing token.
 fn workspace(server: &LibsqlServer) -> tempfile::TempDir {
@@ -185,4 +193,86 @@ async fn a_refused_token_exits_3_and_is_never_printed() {
     let all = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     assert!(all.contains("invalid"), "the server's reason: {all}");
     assert!(!all.contains(&forged), "{all}");
+}
+
+/// One Ctrl-C while the server still runs a write, whose columns then arrive before its end.
+#[cfg(unix)]
+#[tokio::test]
+async fn one_ctrl_c_leaves_a_stopping_write_its_own_late_answer() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
+    use tokio::sync::watch;
+
+    let server = libsql_server().await;
+    server.run(&["CREATE TABLE cli_late(a)"]).await;
+    let (sent, mut arrived) = watch::channel(false);
+    let (open, gate) = watch::channel(false);
+    let front = LibsqlFront::start(&server, move |mut call| {
+        let (sent, mut gate) = (sent.clone(), gate.clone());
+        async move {
+            if !call.runs("INSERT INTO cli_late") {
+                return call.pass().await;
+            }
+            let answer = call.fetch().await;
+            sent.send_replace(true);
+            let _ = gate.wait_for(|open| *open).await;
+            let end = b"{\"type\":\"step_end\"";
+            let at = answer.windows(end.len()).position(|w| w == end).unwrap();
+            call.send(&answer[..at]).await;
+            // Long enough for a second cancel to be heard before the end arrives.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            call.send(&answer[at..]).await;
+        }
+    })
+    .await;
+    let toml = format!("dbento = 1\n{}", front.connection_toml(&server, "rw"));
+    let ws = write_tree(&[("dbento.toml", toml.as_str())]);
+    let sql = "INSERT INTO cli_late VALUES (1); INSERT INTO cli_late VALUES (2)";
+    let mut child = tokio::process::Command::new(assert_cmd::cargo::cargo_bin("dbento"))
+        .current_dir(ws.path())
+        .args(["query", "rw", sql, "--format", "json"])
+        .env("DBENTO_STATE_DIR", state_dir())
+        .env(LIBSQL_SECRET_VAR, server.mint(&json!({})))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(STEP, arrived.wait_for(|sent| *sent))
+        .await
+        .expect("the write reaches the server")
+        .unwrap();
+    let pid = child.id().unwrap().to_string();
+    let killed = tokio::process::Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .await
+        .unwrap();
+    assert!(killed.success(), "kill delivers SIGINT");
+    // Printed once the press has cancelled, so the answer below comes after it.
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    let stopping = async {
+        while let Some(line) = stderr.next_line().await.unwrap() {
+            if line.starts_with("stopping;") {
+                return;
+            }
+        }
+        panic!("stderr closed before the press was heard");
+    };
+    tokio::time::timeout(STEP, stopping).await.expect("a press");
+    open.send_replace(true);
+    let mut out = String::new();
+    let mut stdout = child.stdout.take().unwrap();
+    let ended = async {
+        stdout.read_to_string(&mut out).await.unwrap();
+        child.wait().await.unwrap()
+    };
+    let status = tokio::time::timeout(STEP, ended).await.expect("an exit");
+    assert_eq!(status.code(), Some(1), "the script was interrupted: {out}");
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    let statements = doc["statements"].as_array().unwrap();
+    assert_eq!(statements.len(), 1, "the next one never starts: {out}");
+    assert!(statements[0].get("error").is_none(), "{out}");
+    assert_eq!(statements[0]["rows_affected"], 1, "{out}");
 }

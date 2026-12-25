@@ -24,6 +24,10 @@ use super::{
     ATTEMPT_LABEL, NEXT_ATTEMPT, engine, remove_labelled, retry_start, sweep_orphans, wait_ready,
 };
 
+mod front;
+
+pub use front::{LibsqlCall, LibsqlFront};
+
 /// The sqld image and the tag every libsql test runs against.
 pub const SQLD_IMAGE: &str = "ghcr.io/tursodatabase/libsql-server";
 /// The tag of [`SQLD_IMAGE`].
