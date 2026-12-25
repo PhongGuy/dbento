@@ -445,20 +445,51 @@ fn only_a_slash_that_could_be_either_is_a_doubt() {
         "RETURN [/x/, /y/]",
         "RETURN { a: /x/ }",
         "RETURN 1 // 2",
+        // No later `/` could close a regex here.
+        "SELECT a / 2",
+        "RETURN 1.. / 2",
+        "/* a */ SELECT a / 2",
+        "RETURN a.OR / 2 / 3",
     ] {
         assert_eq!(doubt(src), None, "{src}");
     }
     for (src, at) in [
         ("RETURN /x/", 7),
-        ("SELECT a / 2", 9),
-        ("RETURN ->? / 2", 11),
-        ("RETURN |p:3| / 2", 13),
-        ("RETURN 1.. / 2", 11),
-        ("RETURN a.@ / 2", 11),
+        ("SELECT a / 2 / 3", 9),
+        ("RETURN ->? / 2 / 3", 11),
+        ("RETURN |p:3| / 2 / 3", 13),
+        ("RETURN 1.. / 2 / 3", 11),
+        ("RETURN a.@ / 2 / 3", 11),
+        ("RETURN a... / 2 / 3", 12),
+        ("RETURN a... OR /x/", 15),
+        ("RETURN a...OR/x/", 13),
+        ("RETURN a... * /x/", 14),
         ("RETURN 2 ** /x/", 12),
         ("RETURN <regex> /x/", 15),
-        ("RETURN \u{e9} / 2", 10),
+        ("RETURN \u{e9} / 2 / 3", 10),
+        // A quoted, escaped or commented `/` could still close it.
+        ("SELECT a / 2 -- /", 9),
+        ("SELECT a / '\\/'", 9),
     ] {
         assert_eq!(doubt(src), Some(at), "{src}");
     }
+}
+
+#[test]
+fn three_dots_are_one_mark_that_makes_no_field() {
+    assert_eq!(texts("a...or"), ["a", "...", "or"]);
+    assert_eq!(texts("a....or"), ["a", "...", ".", "or"]);
+    assert_eq!(texts("1..2"), ["1", "..", "2"]);
+    for src in ["RETURN a... OR /x/", "RETURN a... * /x/"] {
+        assert_eq!(
+            toks(src).last().map(|t| &t.kind),
+            Some(&Kind::Regex),
+            "{src}"
+        );
+    }
+    assert!(
+        toks("RETURN a... / 2 / 3")
+            .iter()
+            .all(|t| t.kind != Kind::Regex)
+    );
 }

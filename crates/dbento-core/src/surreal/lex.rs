@@ -81,6 +81,8 @@ pub(crate) enum Kind {
     PathSep,
     /// `..`, which unlike `.` does not make the next word a field.
     DotDot,
+    /// `...`, which flattens what is before it; the next word is no field.
+    Spread,
     Punct(char),
 }
 
@@ -106,6 +108,7 @@ impl Tok {
             | Kind::Script
             | Kind::PathSep
             | Kind::DotDot
+            | Kind::Spread
             | Kind::Punct(_) => None,
         }
     }
@@ -121,6 +124,7 @@ impl Tok {
             | Kind::Script
             | Kind::PathSep
             | Kind::DotDot
+            | Kind::Spread
             | Kind::Punct(_) => None,
         }
     }
@@ -198,8 +202,10 @@ impl Position {
                     false => Self::AfterValue,
                 }
             }
+            Kind::Spread if reading == Reading::Strict => Self::ExpectValue,
             Kind::Punct(_) => Self::ExpectValue,
-            Kind::Ident { .. }
+            Kind::Spread
+            | Kind::Ident { .. }
             | Kind::Str { .. }
             | Kind::Num
             | Kind::Param
@@ -261,7 +267,9 @@ impl Slash {
             | Kind::Punct(
                 '(' | '[' | '{' | ',' | ';' | ':' | '=' | '+' | '-' | '!' | '~' | '<' | '&',
             ) => Self::Regex,
-            Kind::Ident { quoted: false, .. } | Kind::DotDot | Kind::Punct(_) => Self::Doubtful,
+            Kind::Ident { quoted: false, .. } | Kind::DotDot | Kind::Spread | Kind::Punct(_) => {
+                Self::Doubtful
+            }
         }
     }
 }
@@ -281,7 +289,7 @@ enum Reading {
 struct Lexed {
     toks: Vec<Tok>,
     error: Option<LexError>,
-    /// The first doubtful `/`. All readings agree before it.
+    /// The first doubtful `/` that a later one could close. All readings agree before it.
     doubt: Option<usize>,
 }
 
@@ -306,7 +314,7 @@ pub(crate) fn alternate(text: &str) -> Option<Vec<Tok>> {
 }
 
 /// The byte of the first `/` that may be a division or a regex, if any; every reading agrees
-/// up to it.
+/// up to it. One with no other `/` after it can only divide, since no server takes an open regex.
 pub(crate) fn doubt(text: &str) -> Option<usize> {
     scan(text, Reading::Guess).doubt
 }
@@ -348,7 +356,7 @@ fn scan(src: &str, reading: Reading) -> Lexed {
         }
         let next = if c == '/' {
             let class = Slash::after(&toks);
-            if class == Slash::Doubtful {
+            if class == Slash::Doubtful && rest[1..].contains('/') {
                 doubt.get_or_insert(start);
             }
             slash(bytes, start, class, position, reading)
@@ -434,6 +442,7 @@ fn token(src: &str, start: usize, c: char, head: Head) -> Result<(Kind, usize), 
             Ok((Kind::Param, word_end(bytes, start + 1)))
         }
         '0'..='9' => Ok((Kind::Num, number_end(bytes, start))),
+        '.' if rest.starts_with("...") => Ok((Kind::Spread, start + 3)),
         '.' if rest.starts_with("..") => Ok((Kind::DotDot, start + 2)),
         ':' if rest.starts_with("::") => Ok((Kind::PathSep, start + 2)),
         _ if c.is_ascii_alphabetic() || c == '_' => {

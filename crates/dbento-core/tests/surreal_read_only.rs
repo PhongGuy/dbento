@@ -334,7 +334,7 @@ async fn a_doubtful_read_runs_and_a_hidden_write_is_undone() {
     let db = seeded().await;
     let before = tables(&db).await;
     let mut s = read_only(&db, ("ro", "root")).await;
-    let read = "SELECT VALUE x / 1 FROM vt:1 -- delete later";
+    let read = "SELECT VALUE x / 1 / 1 FROM vt:1 -- delete later";
     let bound = std::time::Duration::from_secs(20);
     let ran = tokio::time::timeout(bound, run(&mut s, read, Limits::default()))
         .await

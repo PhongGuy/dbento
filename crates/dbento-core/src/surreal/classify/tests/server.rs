@@ -7,7 +7,7 @@ use dbento_testkit::{SrDb, surreal_db};
 
 use super::super::surreal_classification;
 use crate::session::{Unguarded, Writes};
-use crate::surreal::units::units;
+use crate::surreal::units::{UnitKind, units};
 
 /// How many texts a run compares, unless `DBENTO_SURREAL_TEXTS` says otherwise.
 const TEXTS: usize = 1500;
@@ -27,6 +27,13 @@ const OPERANDS: [&str; 62] = [
     "IF true { 1 }", "IF true THEN 1 END", "!1", "-1", "function() { return 1; }",
 ];
 
+/// Operands around the flatten mark, which a word may follow without a space.
+#[rustfmt::skip]
+const FLATTENED: [&str; 12] = [
+    "a...", "$a...", "a.b...", "a.*...", "a[*]...", "[1]...", "(1)...", "a....b", "a... .b",
+    "a.. .b", "a...*", "a:1...",
+];
+
 /// Regexes whose bodies open or close what another reading takes for a string or a comment.
 const REGEXES: [&str; 8] = ["/x/", "/\"/", "/'/", "/`/", "/;/", "/a b/", "/--/", "/[(]/"];
 
@@ -37,8 +44,16 @@ const MARKS: [&str; 30] = [
     "||", "??", "?:", "?", "|", ".", "..", "..=", ":", "@", "$", "<regex>", "|$x|",
 ];
 
+/// Words and marks that stand between two values, or right after one.
+#[rustfmt::skip]
+const JOINERS: [&str; 22] = [
+    "AND", "OR", "or", "IN", "IS", "IS NOT", "NOT", "NOT IN", "CONTAINS", "CONTAINSNOT", "INSIDE",
+    "THEN", "ELSE", "AS", "FROM", "WHERE", "VALUE", "*", "**", "||", "", "...",
+];
+
 /// Each saves or changes a record of `zz` and answers with it, so its result shows that it ran.
-const WRITES: [&str; 7] = [
+/// The last moves what follows it to another database, and tells its name.
+const WRITES: [&str; 12] = [
     "CREATE zz",
     "create/**/zz",
     "UPSERT zz:up SET n = 1",
@@ -46,6 +61,11 @@ const WRITES: [&str; 7] = [
     "RETURN (CREATE zz)",
     "RETURN fn::w()",
     "UPDATE zz SET n = 2",
+    "UPDATE zz SET n = 2 WHERE n != /\"/",
+    "DELETE zz RETURN BEFORE",
+    "delete/**/zz RETURN BEFORE",
+    "DELETE zz WHERE n != /\"/ RETURN BEFORE",
+    "USE DB other; RETURN session::db()",
 ];
 
 /// A small multiplicative generator, so every run compares the same texts.
@@ -64,14 +84,19 @@ impl Rng {
         from[self.below(from.len())]
     }
 
+    fn operand(&mut self) -> &'static str {
+        match self.below(4) {
+            0 => self.pick(&FLATTENED),
+            _ => self.pick(&OPERANDS),
+        }
+    }
+
     fn statement(&mut self) -> String {
         let slash = self.pick(&[" / ", "/", " /", "/ "]);
-        let (a, b, re) = (
-            self.pick(&OPERANDS),
-            self.pick(&OPERANDS),
-            self.pick(&REGEXES),
-        );
-        match self.below(13) {
+        let (a, b, re) = (self.operand(), self.operand(), self.pick(&REGEXES));
+        let (space, gap) = (self.pick(&["", " "]), self.pick(&["", " "]));
+        let join = format!("{space}{}{gap}", self.pick(&JOINERS));
+        match self.below(20) {
             0 | 1 => format!("RETURN {a}{slash}2"),
             2 => format!("RETURN {a}{slash}{b}"),
             3 => format!("RETURN {re}"),
@@ -86,7 +111,13 @@ impl Rng {
                 let marks: String = (0..1 + self.below(2)).map(|_| self.pick(&MARKS)).collect();
                 format!("RETURN {a}{marks}{slash}2")
             }
-            _ => format!("SELECT * FROM zz ORDER value{slash}2"),
+            12 => format!("SELECT * FROM zz ORDER value{slash}2"),
+            13 | 14 => format!("RETURN {a}{join}{re}"),
+            15 => format!("RETURN true || {a}{join}{re} = 'a'"),
+            16 => format!("RETURN {a}{join}{b}{slash}2"),
+            17 => format!("SELECT VALUE 1 FROM zz WHERE {a}{join}{re}"),
+            18 => format!("SELECT {a}{join}{re} FROM zz"),
+            _ => format!("IF {a}{join}{re} {{ {re} }} ELSE {{ {a}{slash}2 }}"),
         }
     }
 
@@ -101,8 +132,10 @@ impl Rng {
 
 async fn seeded() -> SrDb {
     let db = surreal_db().await;
-    db.admin("CREATE zz:seed; DEFINE FUNCTION fn::w() { RETURN CREATE zz; }")
-        .await;
+    db.admin(
+        "CREATE zz:seed; DEFINE FUNCTION fn::w() { RETURN CREATE zz; }; DEFINE DATABASE other",
+    )
+    .await;
     db
 }
 
@@ -120,6 +153,10 @@ async fn whatever_the_server_wrote_was_worth_a_question() {
     let mut missed = Vec::new();
     for _ in 0..texts {
         let (text, write) = rng.text();
+        let named = write.to_ascii_uppercase();
+        if named.starts_with("DELETE") || named.starts_with("UPDATE") {
+            db.admin("UPSERT zz:seed SET n = 1").await;
+        }
         let ran = tokio::time::timeout(BOUND, db.answers(&text))
             .await
             .unwrap_or_else(|_| panic!("no answer within {BOUND:?}: {text}"));
@@ -129,15 +166,26 @@ async fn whatever_the_server_wrote_was_worth_a_question() {
         let counted: usize = units(&text).iter().map(|unit| unit.statements).sum();
         let uncounted = results.len() > counted;
         more += usize::from(uncounted);
-        // Only a record of `zz` prints this; no generated text holds it.
+        // Only a record of `zz` prints this, and only a run `USE` the other; no text holds them.
+        let moves = named.starts_with("USE");
+        let mark = if moves { "\"other\"" } else { "\"id\":\"zz:" };
         let ran_it = results
             .iter()
-            .any(|result| result.to_string().contains("\"id\":\"zz:"));
+            .any(|result| result.to_string().contains(mark));
         wrote += usize::from(ran_it);
-        let unnamed = write.starts_with("UPDATE")
-            && ran_it
-            && !class.unguarded.contains(&Unguarded::UpdateWithoutWhere);
-        if (class.writes == Writes::No && (ran_it || uncounted)) || unnamed {
+        // A `USE` Dbento sees is its own call or refused, so it needs no question.
+        let seen = moves
+            && units(&text)
+                .iter()
+                .any(|unit| unit.refused_use || matches!(unit.kind, UnitKind::Use(_)));
+        let kind = match named.split([' ', '/']).next() {
+            _ if named.contains("WHERE") => None,
+            Some("UPDATE") => Some(Unguarded::UpdateWithoutWhere),
+            Some("DELETE") => Some(Unguarded::DeleteWithoutWhere),
+            _ => None,
+        };
+        let unnamed = ran_it && kind.is_some_and(|kind| !class.unguarded.contains(&kind));
+        if (class.writes == Writes::No && !seen && (ran_it || uncounted)) || unnamed {
             missed.push(text);
         }
     }

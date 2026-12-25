@@ -421,6 +421,7 @@ fn a_plain_statement_is_named_on_every_engine() {
         (Sqlite, "INSERT INTO t VALUES (1);", "INSERT"),
         (Libsql, "DROP TABLE t", "DROP"),
         (Surrealdb, "-- c\ncreate t:1 SET a = 4 / 2;", "CREATE"),
+        (Surrealdb, "UPDATE t:1 SET a = b / 2", "UPDATE"),
         (Dynamodb, " delete FROM t WHERE pk = 'a';", "DELETE"),
         (Redis, "# c\n  flushall", "FLUSHALL"),
         (S3, "ls 's3://b/k'", "LS"),

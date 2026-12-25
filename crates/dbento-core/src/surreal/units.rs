@@ -153,6 +153,7 @@ fn cuts(toks: &[Tok]) -> Vec<usize> {
             | Kind::Script
             | Kind::PathSep
             | Kind::DotDot
+            | Kind::Spread
             | Kind::Punct(_) => {}
         }
     }
@@ -300,6 +301,7 @@ fn literal_name(src: &str, tok: &Tok) -> Option<String> {
         | Kind::Script
         | Kind::PathSep
         | Kind::DotDot
+        | Kind::Spread
         | Kind::Punct(_) => None,
     }
 }

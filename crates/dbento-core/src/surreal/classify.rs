@@ -69,7 +69,8 @@ pub(crate) fn surreal_classification(text: &str) -> Classification {
 }
 
 /// Whether the raw text after its first doubtful `/` holds a word that could write, whatever
-/// quote, comment or name it seems to stand in. The list has the unguarded kind of each
+/// quote, comment or name it seems to stand in, or a `USE`, which moves the writes after it. The
+/// list has the unguarded kind of each
 /// `UPDATE`, `DELETE` and `REMOVE` that no judged reading shows as a word.
 pub(crate) fn doubt_hides_write(text: &str) -> Option<Vec<Unguarded>> {
     let from = doubt(text)?;
@@ -91,6 +92,7 @@ pub(crate) fn doubt_hides_write(text: &str) -> Option<Vec<Unguarded>> {
         let verb = WRITE_VERBS
             .iter()
             .chain(&STATEMENT_VERBS)
+            .chain(&["use"])
             .any(|verb| name.eq_ignore_ascii_case(verb));
         if !verb && !raw_call_writes(text, &word) {
             continue;
@@ -200,6 +202,7 @@ fn scan(toks: &[Tok]) -> Classification {
             | Kind::Script
             | Kind::PathSep
             | Kind::DotDot
+            | Kind::Spread
             | Kind::Punct(_) => {}
         }
         if define.is_some_and(|open| depth < open || (depth == open && tok.is_punct(';'))) {
@@ -256,7 +259,8 @@ fn name_writes(toks: &[Tok], i: usize) -> Writes {
         return path_writes(&name, toks.get(i + 2));
     }
     let called = next.is_some_and(|n| n.is_punct('('));
-    if called && prev.is_some_and(|p| p.is_punct('.')) && is_file_method(&name) {
+    let after_dot = prev.is_some_and(|p| p.is_punct('.') || p.kind == Kind::Spread);
+    if called && after_dot && is_file_method(&name) {
         return Writes::Yes;
     }
     Writes::No
@@ -382,7 +386,9 @@ fn is_record(toks: &[Tok], at: usize) -> bool {
         return false;
     };
     let colon = toks.get(at + 1).is_some_and(|next| next.is_punct(':'));
-    let open_range = toks.get(at + 2).is_some_and(|key| key.kind == Kind::DotDot);
+    let open_range = toks
+        .get(at + 2)
+        .is_some_and(|key| matches!(key.kind, Kind::DotDot | Kind::Spread));
     let named = |tok: Option<&Tok>, name: &str| {
         tok.and_then(Tok::name)
             .is_some_and(|n| n.eq_ignore_ascii_case(name))
@@ -416,6 +422,7 @@ fn target_end(toks: &[Tok], mut at: usize) -> usize {
             | Kind::Script
             | Kind::PathSep
             | Kind::DotDot
+            | Kind::Spread
             | Kind::Punct(_) => {}
         }
         at += 1;
@@ -444,6 +451,7 @@ fn has_own_where(toks: &[Tok], at: usize) -> bool {
             | Kind::Script
             | Kind::PathSep
             | Kind::DotDot
+            | Kind::Spread
             | Kind::Punct(_) => {}
         }
     }
