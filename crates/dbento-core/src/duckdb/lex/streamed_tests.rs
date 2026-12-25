@@ -1,4 +1,4 @@
-use super::{moves_sequence, stop_undoes, writes_as_read};
+use super::{commits, moves_sequence, stop_undoes, writes_as_read};
 
 /// Every text that `told` answers otherwise than `want`.
 #[track_caller]
@@ -102,6 +102,34 @@ fn a_sequence_moves_where_its_function_is_called() {
             "SELECT 1 -- nextval('s')",
             "SELECT nextval, (a) FROM t",
             "SELECT n FROM hidden",
+        ],
+    );
+}
+
+#[test]
+fn a_commit_is_told_by_its_first_token() {
+    all(
+        commits,
+        true,
+        &[
+            "COMMIT",
+            "commit transaction",
+            "END",
+            "; /* c */ End;",
+            "\u{feff}COMMIT",
+        ],
+    );
+    all(
+        commits,
+        false,
+        &[
+            "ROLLBACK",
+            "ABORT",
+            "BEGIN",
+            "\"commit\"",
+            "SELECT 1 AS commit",
+            "EXPLAIN COMMIT",
+            "",
         ],
     );
 }

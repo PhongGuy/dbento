@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::cancel::DuckCancel;
 use super::classify::{duckdb_classification, duckdb_sets_session};
-use super::lex::{Answer, answer, moves_sequence, rerun, stop_undoes, writes_as_read};
+use super::lex::{Answer, answer, commits, moves_sequence, rerun, stop_undoes, writes_as_read};
 use super::registry::Lease;
 use super::render::Renderer;
 use super::replay;
@@ -391,6 +391,15 @@ fn cut_undid_transaction() -> ExecuteError {
     )
 }
 
+/// The error of a COMMIT that DuckDB answered well although it rolled back.
+fn commit_rolled_back() -> ExecuteError {
+    ExecuteError::database(
+        "TransactionContext",
+        "the transaction had already failed, so DuckDB rolled it back; none of its changes were \
+         saved",
+    )
+}
+
 /// Runs one statement under a panic guard. The columns reply lives outside the guarded
 /// closure, so a failure before it goes out answers `Execute` and one after is an event.
 /// A write's failure before it applied is kept for the session when its caller is gone.
@@ -406,9 +415,13 @@ fn run_statement(
 ) -> bool {
     let text = job.text;
     let before = shared.txn.get();
+    let commit = !hold.wrapped && !hold.read_only && commits(text);
     // Only a writable hold can lose a write; a parse that cannot tell counts as one.
-    let may_write =
-        || !hold.read_only && duckdb_classification(text).map_or(true, |c| c.writes != Writes::No);
+    let may_write = || {
+        commit
+            || !hold.read_only
+                && duckdb_classification(text).map_or(true, |c| c.writes != Writes::No)
+    };
     let unsent = |error: ExecuteError| StepFailed {
         error,
         keeps_failure: may_write(),
@@ -417,6 +430,26 @@ fn run_statement(
         error,
         keeps_failure: !answer.applied && (answer.late || may_write()),
     };
+    // DuckDB answers the COMMIT of a failed transaction as if it had saved it, so the state is
+    // asked first. Nothing runs yet, so no interrupt can reach the probe.
+    let failed_block = commit
+        && match if shared.probing {
+            before
+        } else {
+            txn_probe(conn, shared.probe)
+        } {
+            TxnState::Failed => true,
+            TxnState::Idle | TxnState::Open => false,
+            TxnState::Unknown => {
+                let error = ExecuteError::Unsupported {
+                    reason: "DuckDB did not say whether the transaction can still be saved, so \
+                             the COMMIT was not sent; roll back, or try again"
+                        .to_owned(),
+                };
+                fail_first(reply, unsent(error), &shared.unreported);
+                return false;
+            }
+        };
     // The statement is stoppable from here until `end`; a cancel that already reached it
     // answers before anything runs.
     let handle = conn.interrupt_handle();
@@ -469,6 +502,7 @@ fn run_statement(
                 close_cell(shared);
             }
             let result = match end.result {
+                Ok(_) if failed_block => Err(keep(commit_rolled_back())),
                 Ok(_) if undid => Err(keep(cut_undid_transaction())),
                 Ok(outcome) => Ok(outcome),
                 Err(error) => Err(failed(error, &answer)),

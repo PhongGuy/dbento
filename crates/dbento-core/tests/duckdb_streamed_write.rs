@@ -640,3 +640,81 @@ async fn a_nextval_that_a_view_hides_says_that_its_cut_undid_the_transaction() {
     commit(&mut s, true).await;
     left(&fx, "200000", true, sql).await;
 }
+
+fn says_rolled_back(e: &ExecuteError) -> bool {
+    matches!(e, ExecuteError::Database { code, message, .. }
+        if code == "TransactionContext" && message.contains("none of its changes were saved"))
+}
+
+/// What fails a transaction before its COMMIT.
+#[derive(Debug, Clone, Copy)]
+enum Broken {
+    Cut,
+    Stop,
+    Timeout,
+    Error,
+}
+
+async fn broken(s: &mut Session, how: Broken) {
+    let e = match how {
+        // A session without the probe reports the cut as it always did.
+        Broken::Cut => {
+            let cut = run(s, "SELECT n FROM hidden", rows(3, OnTruncate::Drain));
+            drop(bounded(cut).await);
+            return;
+        }
+        Broken::Stop => stopped(s, true).await,
+        Broken::Timeout => stopped(s, false).await,
+        Broken::Error => failure(s, "SELECT CAST('x' AS INTEGER)", Limits::default()).await,
+    };
+    assert!(
+        matches!(
+            (&e, how),
+            (ExecuteError::Cancelled, Broken::Stop)
+                | (ExecuteError::Timeout, Broken::Timeout)
+                | (ExecuteError::Database { .. }, Broken::Error)
+        ),
+        "{how:?}: {e:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_typed_commit_of_a_failed_transaction_says_that_nothing_was_saved() {
+    for unprobed in [false, true] {
+        for how in [Broken::Cut, Broken::Stop, Broken::Timeout, Broken::Error] {
+            for end in ["COMMIT", "END TRANSACTION", "; /* c */ commit;"] {
+                let what = format!("unprobed {unprobed}, {how:?}, {end}");
+                let mut options = match how {
+                    Broken::Timeout => timeout_of(400),
+                    Broken::Cut | Broken::Stop | Broken::Error => SessionOptions::default(),
+                };
+                options.bounds.no_txn_probe = unprobed;
+                let fx = duckdb_fixture(SETUP, "");
+                let mut s = session_with(&fx, true, options).await;
+                broken(&mut s, how).await;
+                let e = failure(&mut s, end, Limits::default()).await;
+                assert!(says_rolled_back(&e), "{what}: {e:?}");
+                left(&fx, "200000", false, &what).await;
+                // The COMMIT was sent, so the session is free for the next transaction.
+                assert_eq!(s.transaction_state(), TxnState::Idle, "{what}");
+                exec(&mut s, &format!("{BEGIN}; {end}")).await;
+                left(&fx, "200000", true, &what).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_commit_of_a_failed_transaction_is_told_by_settle() {
+    let fx = duckdb_fixture(SETUP, "");
+    let mut s = session(&fx, true).await;
+    broken(&mut s, Broken::Error).await;
+    {
+        let mut script = s.script("COMMIT");
+        let p = script.next().await.unwrap().unwrap();
+        // Dropped unread, whether or not the worker has answered it by then.
+        drop(tokio::time::timeout(Duration::ZERO, p.execute(Limits::default())).await);
+    }
+    let told = bounded(s.settle()).await.unwrap_err();
+    assert!(says_rolled_back(&told), "{told:?}");
+}

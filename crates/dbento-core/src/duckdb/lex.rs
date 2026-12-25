@@ -260,6 +260,13 @@ pub(crate) fn moves_sequence(sql: &str) -> bool {
     })
 }
 
+/// Whether DuckDB's first word of `sql` is COMMIT, or END, which means the same.
+pub(crate) fn commits(sql: &str) -> bool {
+    Tokens::new(&strip_unicode_spaces(sql))
+        .find(|t| *t != Token::Symbol(b';'))
+        .is_some_and(|t| t.is_word(&["COMMIT", "END"]))
+}
+
 /// What a statement that starts with `verb` answers with when it has no RETURNING.
 fn verb_answer(verb: Token<'_>) -> Answer {
     if verb.is_word(&["INSERT", "UPDATE", "DELETE", "MERGE", "COPY"]) {
