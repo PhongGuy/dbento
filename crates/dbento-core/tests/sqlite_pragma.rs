@@ -197,6 +197,50 @@ async fn the_default_cache_size_does_not_change_the_live_one_in_a_read_only_sess
     }
 }
 
+/// Only WAL and DELETE are properties of the file, which the read-only open keeps as it is; the
+/// other modes last for the session, abbreviations included.
+#[tokio::test]
+async fn a_read_only_session_keeps_its_journal_mode() {
+    for mode in ["delete", "wal"] {
+        let fx = sqlite_fixture(&format!("{T}; PRAGMA journal_mode = {mode}"), "");
+        let mut s = fx.session(read_only()).await;
+        let session_only = [
+            "OFF", "OF", "MEMORY", "mem", "TRUNCATE", "PERSIST", "''", "nope", "WA",
+        ];
+        for value in session_only {
+            for sql in [
+                format!("PRAGMA journal_mode = {value}"),
+                format!("EXPLAIN PRAGMA main.journal_mode({value})"),
+            ] {
+                let end = end(&mut s, &sql).await;
+                let after = read(&mut s, "PRAGMA journal_mode").await;
+                assert_eq!(after, text(mode), "{sql}: {end:?}");
+                assert!(
+                    matches!(&end, Err(ExecuteError::Unsupported { reason })
+                        if reason.contains("unless the value is WAL or DELETE")),
+                    "{sql}: {end:?}"
+                );
+            }
+        }
+        for value in ["WAL", "Wal", "DELETE", "'delete'"] {
+            for sql in [
+                format!("PRAGMA journal_mode = {value}"),
+                format!("EXPLAIN PRAGMA journal_mode = {value}"),
+            ] {
+                let end = end(&mut s, &sql).await;
+                assert!(
+                    !matches!(end, Err(ExecuteError::Unsupported { .. })),
+                    "{sql}: {end:?}"
+                );
+                let after = read(&mut s, "PRAGMA journal_mode").await;
+                assert_eq!(after, text(mode), "{sql}: {end:?}");
+            }
+        }
+        s.close().await.unwrap();
+        assert_eq!(fx.text("PRAGMA journal_mode"), mode);
+    }
+}
+
 /// A request's text is public, so `explain` can be handed what `explain_request` refuses.
 #[tokio::test]
 async fn an_explain_request_built_by_hand_sets_nothing_in_a_read_only_session() {

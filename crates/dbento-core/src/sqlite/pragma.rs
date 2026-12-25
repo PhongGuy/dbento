@@ -30,7 +30,6 @@ const FILE_WRITERS: &[&str] = &[
     "user_version",
     "application_id",
     "schema_version",
-    "journal_mode",
     "auto_vacuum",
     "incremental_vacuum",
     "wal_checkpoint",
@@ -41,7 +40,7 @@ const FILE_WRITERS: &[&str] = &[
 /// pragma only reads. A read-only session admits by name, so a setting SQLite adds later is
 /// refused until it is listed.
 fn refusal(read_only: bool, name: &str, value: Option<&str>) -> Option<String> {
-    value?;
+    let value = value?;
     let name = name.to_ascii_lowercase();
     let listed = |names: &[&str]| names.contains(&name.as_str());
     if listed(PROCESS_WIDE) {
@@ -50,12 +49,25 @@ fn refusal(read_only: bool, name: &str, value: Option<&str>) -> Option<String> {
         ));
     }
     let reads = listed(ARG_PRAGMAS) || name == "table_list";
-    (read_only && !reads && !listed(FILE_WRITERS)).then(|| {
-        format!(
-            "PRAGMA {name} = ... changes a session setting, which a read-only session refuses; \
-             without a value it reads the setting"
-        )
-    })
+    if !read_only || reads || listed(FILE_WRITERS) {
+        return None;
+    }
+    // WAL and DELETE are kept in the file, so the open refuses them; SQLite takes any other
+    // mode, abbreviations included, for the session alone.
+    let mut unless = "";
+    if name == "journal_mode" {
+        if ["wal", "delete"]
+            .iter()
+            .any(|m| value.eq_ignore_ascii_case(m))
+        {
+            return None;
+        }
+        unless = " unless the value is WAL or DELETE";
+    }
+    Some(format!(
+        "PRAGMA {name} = ... changes a session setting, which a read-only session \
+         refuses{unless}; without a value it reads the setting"
+    ))
 }
 
 /// Why the authorizer last refused a pragma, until the error it caused is mapped.

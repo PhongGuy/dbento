@@ -80,13 +80,23 @@ async fn a_byte_order_mark_does_not_hide_the_unguarded_kind_of_a_filed_write() {
 #[tokio::test]
 async fn a_pragma_that_writes_the_file_files_a_request_and_one_that_sets_the_session_does_not() {
     let server = TestServer::sqlite(SETUP, "").await;
-    let sql = "PRAGMA user_version = 5";
-    let e = exec(&server, sql).await;
-    assert_eq!(e["code"], "approval_required", "{e}");
-    let filed: Vec<_> = server.approvals().pending();
-    assert_eq!(filed.len(), 1);
-    assert_eq!((filed[0].sql(), filed[0].writes()), (sql, Writes::Yes));
-    for sql in ["PRAGMA cache_size = 5", "PRAGMA hard_heap_limit = ''"] {
+    let writers = [
+        "PRAGMA user_version = 5",
+        "PRAGMA journal_mode = WAL",
+        "PRAGMA journal_mode = delete",
+    ];
+    for sql in writers {
+        let e = exec(&server, sql).await;
+        assert_eq!(e["code"], "approval_required", "{sql}: {e}");
+        let pending = server.approvals().pending();
+        let filed = pending.iter().find(|r| r.sql() == sql);
+        assert_eq!(filed.map(|r| r.writes()), Some(Writes::Yes), "{sql}");
+    }
+    for sql in [
+        "PRAGMA cache_size = 5",
+        "PRAGMA journal_mode = OFF",
+        "PRAGMA hard_heap_limit = ''",
+    ] {
         let e = exec(&server, sql).await;
         assert_eq!(e["code"], "unsupported", "{sql}: {e}");
         let e = server
@@ -94,7 +104,7 @@ async fn a_pragma_that_writes_the_file_files_a_request_and_one_that_sets_the_ses
             .await;
         assert_eq!(e["code"], "unsupported", "{sql}: {e}");
     }
-    assert_eq!(server.approvals().pending().len(), 1);
+    assert_eq!(server.approvals().pending().len(), writers.len());
     assert_eq!(server.count("PRAGMA user_version"), 0);
 }
 
