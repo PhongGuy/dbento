@@ -39,8 +39,7 @@ pub(crate) enum Request {
     Script {
         sql: String,
         ctl: std_mpsc::Receiver<Ctl>,
-        /// Holds each statement to its own read-only transaction, as `Shared::wrapped` does,
-        /// and refuses one that would change the session.
+        /// Holds each statement as a `Shared::wrapped` session does, for this script only.
         wrap: bool,
     },
     /// Answered once every earlier script has let go of its statements.
@@ -82,7 +81,9 @@ pub(crate) enum Event {
 /// Per-session state the async half and the worker share.
 pub(crate) struct Shared {
     pub(crate) read_only: bool,
-    /// Read-only on a writable instance: each statement runs in a read-only transaction.
+    /// Read-only on a writable instance: each script statement runs in a read-only transaction,
+    /// and only once `replay::check` found nothing in it that a rollback would leave. Catalog
+    /// reads run their fixed SQL without either.
     pub(crate) wrapped: bool,
     pub(crate) settings_changed: AtomicBool,
     /// The transaction state as the last probe found it; Idle until one publishes.
@@ -181,7 +182,8 @@ pub(crate) fn serve(
 
 /// How one script is held to read-only: `wrapped` runs each statement in its own read-only
 /// transaction, `read_only` reports its refusals as read-only violations, and `checked` refuses
-/// a statement whose effect that transaction's rollback would leave.
+/// a statement whose effect that transaction's rollback would leave. A file the statement writes
+/// or reads is held by none of them.
 #[derive(Clone, Copy)]
 struct Hold {
     wrapped: bool,
@@ -195,7 +197,7 @@ impl Hold {
         Hold {
             wrapped: shared.wrapped || wrap,
             read_only: shared.read_only || wrap,
-            checked: wrap,
+            checked: shared.wrapped || wrap,
         }
     }
 }

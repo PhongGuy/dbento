@@ -84,8 +84,10 @@ pub struct SessionOptions {
     /// Shares one signed-in SSH link among sessions with the same tunnel and secret owner;
     /// `None` opens a link of the session's own.
     pub ssh_links: Option<SshLinks>,
-    /// The session runs only SQL that Dbento generated, so a database may enforce read-only
-    /// by transaction alone. Other engines ignore it.
+    /// The session runs only SQL that Dbento generated, so a read-only DuckDB session may share
+    /// the instance of a writable one. Each statement then runs in a read-only transaction, and
+    /// one that calls a function known to change settings, through a view too, is refused, as is
+    /// a secure view, which hides what it runs. Files are not held. Other engines ignore it.
     pub trusted_sql: bool,
     /// The session opens a database file handed in from outside any workspace, so SQLite
     /// distrusts its schema: `trusted_schema` off and defensive mode on. Other engines ignore it.
