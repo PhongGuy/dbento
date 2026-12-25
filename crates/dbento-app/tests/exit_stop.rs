@@ -239,7 +239,11 @@ fn child_extern_c_panic() {
     dbento_app::exit::stop_proxies_on_fatal_panic();
     start_proxy(&dir);
     // Another thread, so only the cannot-unwind rule can make this panic fatal.
-    let _ = std::thread::spawn(cannot_unwind).join();
+    // Rust 1.100 does not take an `extern "C"` function as a closure itself.
+    let _ = std::thread::spawn(|| {
+        cannot_unwind();
+    })
+    .join();
     panic!("the process outlived a panic that cannot unwind");
 }
 

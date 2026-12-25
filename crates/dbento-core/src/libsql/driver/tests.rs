@@ -33,8 +33,28 @@ fn ran() -> Value {
         "result": {"cols": [], "rows": [], "affected_row_count": 0}}})
 }
 
+/// What sqld describes of `sql`: INSERT, BEGIN IMMEDIATE and a marked DELETE write, `/*unclassed*/`
+/// leaves the class out, and each placeholder is a parameter, a bare `?` with no name.
+fn describes(sql: &str) -> Value {
+    let write = ["INSERT", "BEGIN IMMEDIATE", "\u{feff}DELETE"]
+        .iter()
+        .any(|w| sql.starts_with(w));
+    let params: Vec<Value> = sql
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "_?:@$".contains(c)))
+        .filter(|word| word.starts_with(['?', ':', '@', '$']))
+        .map(|word| json!({"name": (word != "?").then_some(word)}))
+        .collect();
+    let mut result = json!({"params": params, "cols": [],
+        "is_explain": sql.starts_with("EXPLAIN"), "is_readonly": !write});
+    if sql.contains("/*unclassed*/") {
+        result.as_object_mut().unwrap().remove("is_readonly");
+    }
+    result
+}
+
 /// A scripted sqld. Cursor replies and autocommit answers are used in order, then a one-row read
-/// and `true`; a describe of `INSERT ...` is a write; a pipeline without `close` gets baton `p<n>`.
+/// and `true`; a describe answers what `describes` says; a pipeline without `close` gets baton
+/// `p<n>`.
 /// An execute of `SELECT 1` runs, and any other is refused.
 fn hrana(
     cursors: Vec<Vec<u8>>,
@@ -61,9 +81,8 @@ fn hrana(
                     json!({"type": "error", "error": {"message": "cannot describe", "code": "SQLITE_UNKNOWN"}})
                 }
                 Some("describe") => {
-                    let write = r["sql"].as_str().unwrap_or("").starts_with("INSERT");
-                    json!({"type": "ok", "response": {"type": "describe", "result":
-                        {"params": [], "cols": [], "is_explain": false, "is_readonly": !write}}})
+                    let described = describes(r["sql"].as_str().unwrap_or(""));
+                    json!({"type": "ok", "response": {"type": "describe", "result": described}})
                 }
                 Some("get_autocommit") => {
                     let a = autocommit.lock().unwrap().pop_front().unwrap_or(true);
@@ -6466,5 +6485,404 @@ async fn a_describe_that_fails_within_the_timeout_leaves_the_class_unknown() {
         let mut stream = p.execute(Limits::default()).await.unwrap();
         let batch = stream.next_batch().await.unwrap();
         assert_eq!(batch.map(|b| b.len()), Some(1), "{sql}");
+    }
+}
+
+// A read-only session: what preparing says of a statement, and what running it refuses.
+
+use super::{gate, lead, past_explain};
+use crate::Unguarded;
+
+/// No fake server here takes this long, so a wait past it is a hang.
+const HANG: Duration = Duration::from_secs(10);
+
+async fn soon<F: Future>(call: F) -> F::Output {
+    tokio::time::timeout(HANG, call)
+        .await
+        .expect("an answer in time")
+}
+
+async fn session_that(server: &Routed, read_only: bool) -> Session {
+    let ws = workspace(&server.url);
+    let o = SessionOptions {
+        force_read_only: read_only,
+        ..SessionOptions::default()
+    };
+    let secret = Some(Secret::new("tok"));
+    soon(connect(&ws, ws.declared("t").unwrap(), secret, o))
+        .await
+        .unwrap()
+}
+
+/// Prepares `sql`, which must prepare, and runs it: its class, and the refusal's message.
+async fn refused_when_run(s: &mut Session, sql: &str) -> (Writes, String) {
+    let mut script = s.script(sql);
+    let p = match soon(script.next()).await.unwrap() {
+        Ok(p) => p,
+        Err(e) => panic!("{sql} did not prepare: {e:?}"),
+    };
+    let writes = p.classification().writes;
+    match soon(p.execute(Limits::default())).await.map(|_| ()) {
+        Err(ExecuteError::ReadOnlyViolation { message }) => (writes, message),
+        other => panic!("{sql} was not refused: {other:?}"),
+    }
+}
+
+const A_WRITE: &str = "the server describes this statement as a write";
+const NO_CLASS: &str = "the server did not say whether this statement writes";
+
+#[tokio::test]
+async fn a_read_only_session_classifies_a_statement_and_refuses_it_when_it_runs() {
+    let cases = [
+        ("INSERT INTO t VALUES (1)", Writes::Yes, A_WRITE),
+        ("BEGIN IMMEDIATE", Writes::Yes, A_WRITE),
+        ("SELECT /*unclassed*/ 1", Writes::Unknown, NO_CLASS),
+        ("EXPLAIN PRAGMA user_version", Writes::Unknown, NO_CLASS),
+        (
+            "PRAGMA user_version = 5",
+            Writes::Unknown,
+            "PRAGMA may write, so a read-only session refuses it; \
+             read it with SELECT * FROM pragma_user_version()",
+        ),
+        (
+            "PRAGMA table_info(t)",
+            Writes::No,
+            "PRAGMA may write, so a read-only session refuses it; \
+             read it with SELECT * FROM pragma_table_info()",
+        ),
+        (
+            "ATTACH 'x' AS y",
+            Writes::No,
+            "ATTACH changes the attached databases, which a read-only session refuses",
+        ),
+        (
+            "DETACH y",
+            Writes::No,
+            "DETACH changes the attached databases, which a read-only session refuses",
+        ),
+    ];
+    for (sql, writes, why) in cases {
+        let server = routed(hrana(Vec::new(), Vec::new())).await;
+        let mut s = session_that(&server, true).await;
+        let refused = refused_when_run(&mut s, sql).await;
+        assert_eq!(refused, (writes, why.to_owned()), "{sql}");
+        assert!(sent(&server, "cursor").is_empty(), "{sql} was sent");
+        let (rows, next) = soon(read(&mut s, "SELECT 1")).await;
+        assert_eq!((rows, next.is_ok()), (1, true), "after {sql}: {next:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_close_after_a_refused_write_is_not_an_unconfirmed_one() {
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let mut s = session_that(&server, true).await;
+    refused_when_run(&mut s, FAILED_WRITE).await;
+    let closed = soon(s.close()).await;
+    assert!(closed.is_ok(), "{closed:?}");
+}
+
+#[tokio::test]
+async fn a_pragma_is_never_described_in_any_session() {
+    let cases = [
+        ("PRAGMA user_version", Writes::No),
+        ("pragma main.table_info(t)", Writes::No),
+        ("; PRAGMA user_version", Writes::No),
+        ("/* c */ PRAGMA user_version", Writes::No),
+        ("-- c\nPRAGMA user_version", Writes::No),
+        ("\u{feff}PRAGMA user_version", Writes::No),
+        ("PRAGMA foreign_keys = ON", Writes::Unknown),
+        ("/* c */ \x0bPRAGMA user_version", Writes::No),
+        ("\u{feff}\x0bPRAGMA user_version", Writes::No),
+        ("\u{feff} PRAGMA foreign_keys = ON", Writes::Unknown),
+        ("EXPLAIN PRAGMA hard_heap_limit = 1000", Writes::Unknown),
+        ("explain query plan pragma user_version", Writes::Unknown),
+        (
+            "EXPLAIN/* c */QUERY PLAN -- d\n PRAGMA user_version",
+            Writes::Unknown,
+        ),
+    ];
+    for read_only in [true, false] {
+        for (sql, writes) in cases {
+            let server = routed(hrana(Vec::new(), Vec::new())).await;
+            let mut s = session_that(&server, read_only).await;
+            {
+                let mut script = s.script(sql);
+                let p = soon(script.next()).await.unwrap().unwrap();
+                assert_eq!((p.sql(), p.classification().writes), (sql, writes));
+            }
+            assert!(
+                sent(&server, "describe").is_empty(),
+                "read-only {read_only}: {sql:?} was described"
+            );
+            let (_, end) = soon(read(&mut s, sql)).await;
+            assert_eq!(end.is_ok(), !read_only, "{sql:?}: {end:?}");
+            assert!(sent(&server, "describe").is_empty(), "{sql:?}");
+            let ran = sent(&server, "cursor").len();
+            assert_eq!(ran, usize::from(!read_only), "{sql:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn attach_and_detach_are_described_only_in_a_writable_session() {
+    for read_only in [true, false] {
+        for sql in [
+            "ATTACH 'x' AS y",
+            "\u{feff}DETACH y",
+            "/* c */ \x0bATTACH 'x' AS y",
+        ] {
+            let server = routed(hrana(Vec::new(), Vec::new())).await;
+            let mut s = session_that(&server, read_only).await;
+            let mut script = s.script(sql);
+            let p = soon(script.next()).await.unwrap().unwrap();
+            assert_eq!(p.classification().writes, Writes::No, "{sql:?}");
+            let described = sent(&server, "describe").len();
+            assert_eq!(described, usize::from(!read_only), "{sql:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_statement_that_is_not_run_leaves_the_open_transaction_as_it_was() {
+    // A describe spends the baton p0 and comes back with p1; with none sent, p0 stays.
+    let cases = [
+        (FAILED_WRITE, true, "p1"),
+        ("SELECT /*unclassed*/ 1", true, "p1"),
+        ("PRAGMA user_version = 5", true, "p0"),
+        ("ATTACH 'x' AS y", true, "p0"),
+        ("SELECT ?", true, "p1"),
+        ("INSERT INTO t VALUES (?)", false, "p1"),
+    ];
+    for (sql, read_only, baton) in cases {
+        let begin = vec![ending_reply("c1")];
+        let server = routed(hrana(begin, vec![false; 4])).await;
+        let mut s = session_that(&server, read_only).await;
+        soon(read(&mut s, "BEGIN")).await.1.unwrap();
+        let (_, end) = soon(read(&mut s, sql)).await;
+        assert!(
+            matches!(
+                end,
+                Err(ExecuteError::ReadOnlyViolation { .. } | ExecuteError::UnboundParameters { .. })
+            ),
+            "{sql}: {end:?}"
+        );
+        assert_eq!(sent(&server, "cursor").len(), 1, "{sql} was sent");
+        let (rows, next) = soon(read(&mut s, "SELECT 1")).await;
+        assert_eq!((rows, next.is_ok()), (1, true), "after {sql}: {next:?}");
+        let describes = sent(&server, "describe");
+        assert_eq!(describes.last().unwrap()["baton"], baton, "after {sql}");
+        assert!(sent(&server, "cursor")[1]["baton"].is_string(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn an_undescribed_pragma_runs_on_the_baton_of_the_open_transaction() {
+    let server = routed(hrana(vec![ending_reply("c1")], vec![false; 4])).await;
+    let mut s = session_that(&server, false).await;
+    soon(read(&mut s, "BEGIN")).await.1.unwrap();
+    let (_, end) = soon(read(&mut s, "PRAGMA user_version = 5")).await;
+    assert!(end.is_ok(), "{end:?}");
+    assert_eq!(sent(&server, "cursor")[1]["baton"], "p0");
+}
+
+#[tokio::test]
+async fn a_placeholder_without_a_value_is_refused_by_its_name_while_prepared() {
+    for read_only in [true, false] {
+        for (sql, want) in [
+            ("SELECT :a, @b, $c", vec![":a", "@b", "$c"]),
+            ("INSERT INTO t VALUES (?, :x, ?)", vec!["?1", ":x", "?3"]),
+            ("SELECT ?1", vec!["?1"]),
+        ] {
+            let server = routed(hrana(Vec::new(), Vec::new())).await;
+            let mut s = session_that(&server, read_only).await;
+            let mut script = s.script(sql);
+            let end = soon(script.next()).await.unwrap().map(|_| ());
+            assert!(
+                matches!(&end, Err(ExecuteError::UnboundParameters { names }) if *names == want),
+                "read-only {read_only}, {sql}: {end:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_explain_with_a_placeholder_still_prepares() {
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let mut s = session_that(&server, true).await;
+    let (rows, end) = soon(read(&mut s, "EXPLAIN QUERY PLAN SELECT ?")).await;
+    assert_eq!((rows, end.is_ok()), (1, true), "{end:?}");
+}
+
+#[tokio::test]
+async fn a_skipped_write_sends_only_its_describe_and_holds_no_stream() {
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let mut s = session_that(&server, true).await;
+    let before = server.seen.lock().unwrap().len();
+    {
+        let mut script = s.script(FAILED_WRITE);
+        let p = soon(script.next()).await.unwrap().unwrap();
+        assert_eq!(p.classification().writes, Writes::Yes);
+        p.skip();
+        assert!(soon(script.next()).await.is_none());
+    }
+    soon(s.close()).await.unwrap();
+    let seen = server.seen.lock().unwrap();
+    assert_eq!(seen.len(), before + 1, "{seen:?}");
+    let requests = seen[before].1["requests"].as_array().unwrap();
+    let kinds: Vec<_> = requests.iter().map(|r| r["type"].as_str()).collect();
+    assert_eq!(kinds, [Some("describe"), Some("close")]);
+    assert!(seen[before].1["baton"].is_null());
+}
+
+#[tokio::test]
+async fn a_byte_order_mark_hides_neither_a_missing_where_nor_transaction_control() {
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let mut s = session_that(&server, true).await;
+    for (sql, unguarded, control) in [
+        (
+            "\u{feff}DELETE FROM t",
+            vec![Unguarded::DeleteWithoutWhere],
+            false,
+        ),
+        ("\u{feff}COMMIT", vec![], true),
+    ] {
+        let mut script = s.script(sql);
+        let p = soon(script.next()).await.unwrap().unwrap();
+        let class = p.classification();
+        assert_eq!(class.unguarded, unguarded, "{sql:?}");
+        assert_eq!(class.transaction_control, control, "{sql:?}");
+        assert_eq!(p.sql(), sql, "the text itself keeps its mark");
+    }
+}
+
+#[test]
+fn the_lead_of_a_statement_is_past_filler_and_byte_order_marks_in_any_order() {
+    for (sql, want) in [
+        ("SELECT 1", "SELECT 1"),
+        (" ;/* c */-- d\n;SELECT 1", "SELECT 1"),
+        ("\u{feff}SELECT 1", "SELECT 1"),
+        (
+            "\u{feff}\u{feff} ; \u{feff}/* c */\u{feff}SELECT 1",
+            "SELECT 1",
+        ),
+        ("-- c\n\u{feff}-- d\nSELECT 1", "SELECT 1"),
+        ("/* c */ \x0bATTACH 'x' AS y", "ATTACH 'x' AS y"),
+        ("\u{feff}\x0b\u{feff} \x0b/* c */\x0bSELECT 1", "SELECT 1"),
+        ("SELECT '\u{feff}'", "SELECT '\u{feff}'"),
+        ("EXPLAIN SELECT 1", "EXPLAIN SELECT 1"),
+        ("/* open", ""),
+        ("\u{feff}", ""),
+        ("", ""),
+    ] {
+        assert_eq!(lead(sql), want, "{sql:?}");
+    }
+}
+
+#[test]
+fn past_explain_reads_the_statement_an_explain_wraps() {
+    for (sql, want) in [
+        ("PRAGMA x", "PRAGMA x"),
+        ("EXPLAIN PRAGMA x", "PRAGMA x"),
+        ("explain query plan pragma x", "pragma x"),
+        (
+            "\u{feff}EXPLAIN/* c */QUERY\u{feff}PLAN-- d\nPRAGMA x",
+            "PRAGMA x",
+        ),
+        ("EXPLAIN SELECT 'PRAGMA'", "SELECT 'PRAGMA'"),
+        ("EXPLAIN \x0bPRAGMA x", "PRAGMA x"),
+        ("EXPLAIN \x0bQUERY \x0bPLAN \x0bPRAGMA x", "PRAGMA x"),
+        ("explained PRAGMA x", "explained PRAGMA x"),
+        ("EXPLAIN", ""),
+    ] {
+        assert_eq!(past_explain(sql), want, "{sql:?}");
+    }
+}
+
+#[test]
+fn the_gate_refuses_by_the_keyword_whatever_the_class_and_by_the_class_otherwise() {
+    let all = [Writes::No, Writes::Yes, Writes::Unknown];
+    for sql in [
+        "PRAGMA user_version",
+        "; pragma user_version",
+        "\u{feff}PRAGMA user_version",
+        "/* c */\u{feff}ATTACH 'x' AS y",
+        "/* c */ \x0bATTACH 'x' AS y",
+        "\u{feff}\x0bPRAGMA user_version",
+        "DETACH y",
+    ] {
+        for writes in all {
+            assert!(
+                matches!(
+                    gate(true, sql, writes),
+                    Some(ExecuteError::ReadOnlyViolation { .. })
+                ),
+                "{sql:?} {writes:?}"
+            );
+        }
+    }
+    let why = |writes| match gate(true, "SELECT 'PRAGMA'", writes) {
+        Some(ExecuteError::ReadOnlyViolation { message }) => Some(message),
+        Some(other) => panic!("{other:?}"),
+        None => None,
+    };
+    assert_eq!(why(Writes::No), None);
+    assert_eq!(why(Writes::Yes).as_deref(), Some(A_WRITE));
+    assert_eq!(why(Writes::Unknown).as_deref(), Some(NO_CLASS));
+    for sql in [
+        "PRAGMA user_version = 5",
+        "ATTACH 'x' AS y",
+        "DELETE FROM t",
+    ] {
+        for writes in all {
+            assert!(
+                gate(false, sql, writes).is_none(),
+                "a writable session runs {sql}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_mistyped_pragma_is_refused_unsent_and_the_next_statement_runs_as_if_it_was_not_there() {
+    for (held, read_only) in [(true, false), (true, true), (false, false), (false, true)] {
+        for sql in [
+            "PRAGMA table_info(",
+            "/* c */ \x0bPRAGMA user_version = ",
+            "EXPLAIN PRAGMA",
+            "\u{feff}PRAGMA table_info('t",
+            // sqld's own parser takes neither mark between two words, though SQLite does.
+            "EXPLAIN \x0bPRAGMA hard_heap_limit = 1000",
+            "EXPLAIN \x0bQUERY \x0bPLAN \x0bPRAGMA user_version",
+            "\u{feff}EXPLAIN \u{feff}PRAGMA user_version",
+        ] {
+            let (before, open) = if held {
+                (vec![ending_reply("c1")], vec![false; 4])
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let server = routed(hrana(before, open)).await;
+            let mut s = session_that(&server, read_only).await;
+            if held {
+                soon(read(&mut s, "BEGIN")).await.1.unwrap();
+            }
+            let requests = server.seen.lock().unwrap().len();
+            {
+                let mut script = s.script(sql);
+                let end = soon(script.next()).await.unwrap().map(|_| ());
+                assert!(
+                    matches!(&end, Err(ExecuteError::Database { code, message, .. })
+                        if code == "SQL_INPUT_ERROR" && !message.contains("Pos")),
+                    "held {held}, read-only {read_only}, {sql:?}: {end:?}"
+                );
+            }
+            let sent_now = server.seen.lock().unwrap().len();
+            assert_eq!(sent_now, requests, "{sql:?}: a request was sent");
+            let (rows, next) = soon(read(&mut s, "SELECT 1")).await;
+            assert_eq!((rows, next.is_ok()), (1, true), "after {sql:?}: {next:?}");
+            let describes = sent(&server, "describe");
+            let baton = &describes.last().unwrap()["baton"];
+            let want = if held { json!("p0") } else { Value::Null };
+            assert_eq!(*baton, want, "after {sql:?}");
+        }
     }
 }
