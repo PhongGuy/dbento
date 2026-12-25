@@ -12,11 +12,11 @@ use dbento_core::{Engine, statement_ranges};
 pub fn statement_at(engine: Engine, text: &str, caret: usize) -> Option<Range<usize>> {
     let ranges: Vec<_> = statement_ranges(engine, text)
         .into_iter()
-        .filter(|r| body_start(text, r) < r.end)
+        .filter(|r| body_start(engine, text, r) < r.end)
         .collect();
     let mut prev: Option<&Range<usize>> = None;
     for r in &ranges {
-        let body = body_start(text, r);
+        let body = body_start(engine, text, r);
         if caret < body {
             return Some(match prev {
                 Some(p) if !text[p.end..caret.max(p.end)].contains('\n') => p.clone(),
@@ -42,12 +42,14 @@ pub fn run_range(engine: Engine, text: &str, selection: Range<usize>) -> Option<
 
 /// Where the statement in `r` starts once whitespace, comments and empty `;` are skipped.
 /// An unterminated block comment runs to the end, as SQLite reads it.
-fn body_start(text: &str, r: &Range<usize>) -> usize {
+fn body_start(engine: Engine, text: &str, r: &Range<usize>) -> usize {
+    let line_ends = line_ends(engine);
     let mut at = r.start;
     while at < r.end {
         let rest = &text[at..r.end];
         let skip = if rest.starts_with("--") {
-            rest.find('\n').map_or(rest.len(), |n| n + 1)
+            // The line end itself is skipped as whitespace.
+            rest.find(line_ends).unwrap_or(rest.len())
         } else if let Some(inner) = rest.strip_prefix("/*") {
             inner.find("*/").map_or(rest.len(), |n| n + 4)
         } else {
@@ -59,4 +61,20 @@ fn body_start(text: &str, r: &Range<usize>) -> usize {
         at += skip;
     }
     at
+}
+
+/// The characters that end a `--` comment on `engine`. With one too few, a statement behind a
+/// comment reads as part of it and another one runs in its place.
+fn line_ends(engine: Engine) -> &'static [char] {
+    match engine {
+        Engine::Postgres | Engine::Duckdb | Engine::Mssql => &['\n', '\r'],
+        Engine::Surrealdb => &['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'],
+        Engine::Sqlite
+        | Engine::Libsql
+        | Engine::Mysql
+        | Engine::Dynamodb
+        | Engine::Mongodb
+        | Engine::Redis
+        | Engine::S3 => &['\n'],
+    }
 }
