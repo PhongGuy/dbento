@@ -952,6 +952,7 @@ impl ExecuteError {
 
     /// This database error of a write that may have been saved all the same. `doubt` follows its
     /// message, and must say so itself and ask for a check.
+    #[cfg(any(test, feature = "mongodb", feature = "libsql"))]
     pub(crate) fn doubting(mut self, doubt: &str) -> Self {
         if let ExecuteError::Database {
             message,
