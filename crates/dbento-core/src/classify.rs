@@ -407,13 +407,13 @@ fn read_set_statement(sql: &str) -> SetStatement<'_> {
 /// for the statement inside it, so that one has to be a plain read. A backslash or a versioned
 /// comment can hide where the list ends, so a wrapper with either is refused unread.
 pub(crate) fn mysql_wraps_more_than_a_read(sql: &str) -> bool {
-    let versioned = mysql_lexemes(sql, true)
-        .iter()
-        .any(|l| matches!(l, Lexeme::Versioned(_)));
-    if versioned {
-        // Which parts run is unknown, so the two words in order anywhere count as a wrapper.
-        let mut words = sql
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+    let lexemes = mysql_lexemes(sql, true);
+    if lexemes.iter().any(|l| matches!(l, Lexeme::Versioned(_))) {
+        // Which parts run is unknown, so the two words in order anywhere in code count.
+        let code = code_whichever_parts_run(sql, &lexemes).unwrap_or_else(|| vec![sql]);
+        let mut words = code
+            .into_iter()
+            .flat_map(|t| t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')))
             .map(|w| w.trim_start_matches(|c: char| c.is_ascii_digit()));
         return words.any(|w| w.eq_ignore_ascii_case("SET"))
             && words.any(|w| w.eq_ignore_ascii_case("STATEMENT"));
@@ -430,6 +430,39 @@ pub(crate) fn mysql_wraps_more_than_a_read(sql: &str) -> bool {
                 || class.implicit_commit
         }
     }
+}
+
+/// The code of `sql` and of its versioned comments, in order, when each versioned comment ends at
+/// the same place whether the server runs or skips it. None when one may not, or when a backslash
+/// leaves a string's end to the session's sql_mode.
+fn code_whichever_parts_run<'a>(sql: &str, lexemes: &[Lexeme<'a>]) -> Option<Vec<&'a str>> {
+    if sql.contains('\\') {
+        return None;
+    }
+    let mut out = Vec::new();
+    for lexeme in lexemes {
+        match lexeme {
+            Lexeme::Code(code) => out.push(*code),
+            Lexeme::Quoted(_) | Lexeme::Comment(_) => {}
+            Lexeme::Versioned(body) => {
+                let inner = mysql_lexemes(body, true);
+                // Run, a quote or a line comment still open at the end goes on past the mark.
+                let open = match inner.last() {
+                    Some(Lexeme::Quoted(q)) => q.len() < 2 || !q.ends_with(&q[..1]),
+                    Some(Lexeme::Comment(_)) => true,
+                    Some(Lexeme::Code(_) | Lexeme::Versioned(_)) | None => false,
+                };
+                if open || body.contains("/*") {
+                    return None;
+                }
+                out.extend(inner.iter().filter_map(|l| match l {
+                    Lexeme::Code(code) => Some(*code),
+                    Lexeme::Quoted(_) | Lexeme::Comment(_) | Lexeme::Versioned(_) => None,
+                }));
+            }
+        }
+    }
+    Some(out)
 }
 
 /// A character of a name, a variable or a number in MySQL text; every non-ASCII one is.
@@ -3096,6 +3129,32 @@ mod mysql_set_statement_tests {
             mysql_set_statement(r"SET STATEMENT a=\N_FOR DELETE FROM t"),
             None
         );
+    }
+
+    #[test]
+    fn a_read_that_only_names_set_and_statement_passes_a_read_only_session() {
+        for sql in [
+            "SELECT /*!40001 1 */ AS `set`, 2 AS `statement`",
+            "SELECT /*!40001 1 */ AS a, 'SET STATEMENT' AS b",
+            "/* SET STATEMENT */ SELECT /*!40001 1 */ -- SET STATEMENT",
+            "SELECT /*!40001 'SET', */ 1 # STATEMENT",
+        ] {
+            assert!(!mysql_wraps_more_than_a_read(sql), "{sql}");
+        }
+        for sql in [
+            "/*!999999 ' */ SET STATEMENT a=5 FOR CREATE TABLE z (a INT) -- '",
+            "/*!999999 -- */ SET STATEMENT a=5 FOR CREATE TABLE z (a INT)",
+            "/*!999999 # */ SET STATEMENT a=5 FOR CREATE TABLE z (a INT)",
+            "/*!999999 ' */ /*!100000 SET */ STATEMENT a=5 FOR CREATE TABLE z (a INT) -- '",
+            "/*!999999 `*/ SET STATEMENT a=5 FOR CREATE TABLE z (a INT) -- `",
+            "/*!100000 -- ' */ '\nSET STATEMENT a=5 FOR CREATE TABLE z (a INT) -- '",
+            "/*!100000 /* ' */ SET */ STATEMENT a=5 FOR CREATE TABLE z (a INT) -- '",
+            "SET /*!100000 STATEMENT */ a='x' FOR CREATE TABLE z (a INT)",
+            "/*!1000000SET*/ STATEMENT a=5 FOR CREATE TABLE z (a INT)",
+            r"SELECT /*!40001 1 */ '\' SET STATEMENT '",
+        ] {
+            assert!(mysql_wraps_more_than_a_read(sql), "{sql}");
+        }
     }
 
     #[test]

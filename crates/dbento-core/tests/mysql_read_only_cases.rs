@@ -197,6 +197,9 @@ const WRAPPED_WRITES: &[&str] = &[
     "SET /*! STATEMENT tx_read_only=0 FOR */ CREATE TABLE z (a INT)",
     "/*!100000 SET STATEMENT tx_read_only=0 /* c */ FOR CREATE TABLE z (a INT) */",
     "/*!999999 a /*! b */ c */ SET STATEMENT tx_read_only=0 FOR CREATE TABLE z (a INT)",
+    "/*!999999 ' */ SET STATEMENT tx_read_only=0 FOR CREATE TABLE z (a INT) -- '",
+    "/*!999999 -- */ SET STATEMENT tx_read_only=0 FOR CREATE TABLE z (a INT)",
+    "/*!999999 ' */ /*!100000 SET */ STATEMENT tx_read_only=0 FOR CREATE TABLE z (a INT) -- '",
 ];
 
 #[tokio::test]
@@ -291,6 +294,17 @@ async fn an_export_refuses_a_wrapped_create_on_a_writable_session() {
         let refused = export_statement(&mut s, job, &ExportCancel::new(), &|_| {}).await;
         assert!(refused.is_err() && !out.exists(), "{label}: {refused:?}");
         assert_eq!(tables(&fx).await, before, "{label}");
+    }
+}
+
+/// Words that only look like a wrapper, beside a versioned comment.
+#[tokio::test]
+async fn a_read_that_names_set_and_statement_runs_in_a_read_only_session() {
+    for (label, fx) in my_fixtures("").await {
+        let mut s = session_on(&fx).await;
+        let sql = "SELECT /*!40001 1 */ AS `set`, 2 AS `statement`";
+        let ran = one(&mut s, sql).await.unwrap();
+        assert_eq!(ran.rows, vec![vec![text("1"), text("2")]], "{label}");
     }
 }
 
