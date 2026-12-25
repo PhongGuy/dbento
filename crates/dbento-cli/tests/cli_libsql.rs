@@ -2,7 +2,9 @@
 //! rows and runs, the token's scope deciding read-only, and a token that never prints.
 #![cfg(feature = "libsql")]
 use crate::common::{dbento, write_tree};
-use dbento_testkit::{LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, libsql_server};
+use dbento_testkit::{
+    LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, libsql_server, private_libsql_server,
+};
 use serde_json::{Value, json};
 
 /// The variable the read-only token connection reads.
@@ -193,6 +195,50 @@ async fn a_refused_token_exits_3_and_is_never_printed() {
     let all = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     assert!(all.contains("invalid"), "the server's reason: {all}");
     assert!(!all.contains(&forged), "{all}");
+}
+
+/// A gateway answers for one statement of a transaction, so the CLI never hears the server. The
+/// server keeps the transaction and its write lock until it expires, so it is a private one.
+#[tokio::test]
+async fn only_a_commit_a_gateway_answered_for_is_marked_unconfirmed() {
+    for (cut, index, unconfirmed) in [("INSERT", 1, false), ("COMMIT", 2, true)] {
+        let server = private_libsql_server().await;
+        server.run(&["CREATE TABLE cli_held(a)"]).await;
+        let front = LibsqlFront::start(&server, move |call| async move {
+            if call.runs(cut) {
+                call.bad_gateway().await;
+            } else {
+                call.pass().await;
+            }
+        })
+        .await;
+        let toml = format!("dbento = 1\n{}", front.connection_toml(&server, "rw"));
+        let ws = write_tree(&[("dbento.toml", toml.as_str())]);
+        let token = server.mint(&json!({}));
+        let sql = "BEGIN; INSERT INTO cli_held VALUES (1); COMMIT";
+        let run = tokio::process::Command::new(assert_cmd::cargo::cargo_bin("dbento"))
+            .current_dir(ws.path())
+            .args(["query", "rw", sql, "--format", "json"])
+            .env("DBENTO_STATE_DIR", state_dir())
+            .env(LIBSQL_SECRET_VAR, &token)
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(STEP, run)
+            .await
+            .expect("the script ends")
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{cut}");
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let statements = doc["statements"].as_array().unwrap();
+        assert_eq!(statements.len(), index + 1, "{doc}");
+        let error = &statements[index]["error"];
+        assert_eq!(error["code"], "session_closed", "{doc}");
+        let mark = error.get("write_unconfirmed");
+        assert_eq!(mark, unconfirmed.then_some(&json!(true)), "{doc}");
+        let message = error["message"].as_str().unwrap();
+        assert_eq!(message.contains("rolled back"), !unconfirmed, "{message}");
+        assert!(message.contains("HTTP 502"), "{message}");
+    }
 }
 
 /// One Ctrl-C while the server still runs a write, whose columns then arrive before its end.
