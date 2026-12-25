@@ -20,7 +20,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
-use crate::confirm::{DIALOG_WIDTH, dialog_top, footer, frame, title_row};
+use crate::confirm::{DIALOG_WIDTH, HIDDEN_NOTE, dialog_top, footer, frame, title_row};
 use crate::scroll::ScrollArea as _;
 use crate::sidebar::tag_color;
 use crate::ui::{Notice, NoticeKind};
@@ -36,10 +36,6 @@ pub const FOLDER_TIP_DROP: f32 = 6.;
 
 /// What the dialog says when the connection now resolves to another target than the request's.
 pub const CHANGED_NOTE: &str = "This connection changed after the AI asked. Approving can only ever run against the target shown.";
-
-/// What the dialog says when the SQL carries characters it shows as escapes.
-pub const HIDDEN_NOTE: &str =
-    "This SQL contains invisible or control characters, shown here as \\u{\u{2026}}.";
 
 /// One request as the dialog shows it, with its connection's tag read from its own workspace.
 #[derive(Debug, Clone)]
