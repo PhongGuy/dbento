@@ -5045,6 +5045,46 @@ async fn closing_after_two_failed_writes_tells_the_older_and_warns_of_neither() 
     assert!(constraint(&closed), "{closed:?}");
 }
 
+// The cap rolled the later write back, so the close names both ends and warns of nothing.
+#[tokio::test]
+async fn closing_at_the_cap_in_a_transaction_tells_an_earlier_failure_too() {
+    let before = vec![ending_reply("c1"), failing_reply("c2")];
+    let stall = stalled(&[&head("c9"), BEGIN_NONE]);
+    let server = routed(hrana_then(before, vec![false, false], stall)).await;
+    let mut s = drained_session(&server, Duration::from_millis(200)).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    owe_write(&mut s, FAILED_WRITE).await;
+    owe_write(&mut s, FAILED_WRITE).await;
+    let closed = promptly(s.close()).await;
+    let capped = ExecuteError::StoppedAtDrainCap.to_string();
+    assert!(ended_after_a_failure(&closed, &capped), "{closed:?}");
+}
+
+#[tokio::test]
+async fn an_end_of_unknown_outcome_keeps_its_mark_and_tells_an_earlier_failure() {
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let driver = bare_driver(&server, ROOMY_DRAIN).await;
+    let earlier = ExecuteError::database("SQLITE_CONSTRAINT", "FOREIGN KEY constraint failed");
+    let joined = format!("the server went away; an earlier statement failed: {earlier}");
+    driver.shared.keep_unreported(earlier);
+    let end = ExecuteError::answer_lost("the server went away", false);
+    let told = driver.with_earlier(Err(end));
+    let later_lost = driver.later_lost().load(Ordering::SeqCst);
+    assert!(!later_lost);
+
+    // What a session's close does with the answer, a write still unconfirmed.
+    let mut flag = Unconfirmed::new(Engine::Libsql, false);
+    flag.commit_sent().store(true, Ordering::SeqCst);
+    let told = flag.after_earlier(told, later_lost);
+    let told = flag.seen(told).unwrap_err();
+    assert!(told.write_unconfirmed() && told.closes_session(), "{told}");
+    assert!(
+        matches!(&told, ExecuteError::AnswerLost { reason, session_open: false }
+            if *reason == joined),
+        "{told}"
+    );
+}
+
 // A stream read again after a call on it was dropped gives what that call had read or would have
 // read: the rows first, then the statement's real end.
 

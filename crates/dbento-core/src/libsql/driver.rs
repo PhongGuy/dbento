@@ -1700,12 +1700,12 @@ impl LibsqlDriver {
         Arc::clone(&self.shared.later_lost)
     }
 
-    /// `settled` with the oldest failure nobody has told, if it says how the session ended: after
-    /// the reason where there is one, else in its place, with `later_lost` set.
+    /// `settled` with the oldest failure nobody has told, if it closed the session: after what it
+    /// says of the end, else, for a plain closed session, in its place with `later_lost` set.
     fn with_earlier(&self, settled: Result<(), ExecuteError>) -> Result<(), ExecuteError> {
-        let Err(end @ (ExecuteError::SessionClosed | ExecuteError::SessionEnded { .. })) = settled
-        else {
-            return settled;
+        let end = match settled {
+            Err(end) if end.closes_session() => end,
+            other => return other,
         };
         let earlier = {
             let mut unreported = self.shared.unreported();
@@ -1715,13 +1715,26 @@ impl LibsqlDriver {
         let Some(earlier) = earlier else {
             return Err(end);
         };
-        if let ExecuteError::SessionEnded { reason } = end {
-            return Err(ExecuteError::SessionEnded {
-                reason: format!("{reason}; an earlier statement failed: {earlier}"),
-            });
+        if matches!(end, ExecuteError::SessionClosed) {
+            self.shared.later_lost.store(true, Ordering::SeqCst);
+            return Err(earlier);
         }
-        self.shared.later_lost.store(true, Ordering::SeqCst);
-        Err(earlier)
+        // An end that already warns of a write keeps its warning, so `later_lost` stays unset. A
+        // stop at the drain cap has no reason of its own, and its text says what was rolled back.
+        let warns = end.write_unconfirmed();
+        let why = if let ExecuteError::SessionEnded { reason }
+        | ExecuteError::AnswerLost { reason, .. } = end
+        {
+            reason
+        } else {
+            end.to_string()
+        };
+        let reason = format!("{why}; an earlier statement failed: {earlier}");
+        Err(if warns {
+            ExecuteError::answer_lost(reason, false)
+        } else {
+            ExecuteError::SessionEnded { reason }
+        })
     }
 
     /// Resolves once the session has ended; cancel-safe.
