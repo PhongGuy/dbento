@@ -38,7 +38,7 @@ use crate::results::{AUTO_LOAD_ROWS, OwnLimit, ResultLedger, own_pause};
 use crate::ssh::{self, not_trusted, ssh_hint, unknown_key};
 use crate::txn::{
     COMMIT_UNCONFIRMED, COMMIT_UNKNOWN, NOTHING_OPEN, Refusal, TXN_UNDONE, TXN_UNSURE, TxnTrack,
-    WRITE_UNCONFIRMED, refused_text,
+    WRITE_UNCONFIRMED, lost_text, refused_text,
 };
 
 /// The answer to `Command::SourceColumns`: per column, the relation's column it reads.
@@ -876,6 +876,7 @@ async fn run(
                 .and_then(|_| sqlite_file(&spec)),
             txn: &txn,
             trail: Mutex::default(),
+            told: Mutex::default(),
             executed: AtomicU64::new(0),
             unreported: AtomicU64::new(0),
             to_end: AtomicBool::new(false),
@@ -906,17 +907,24 @@ async fn run(
                         after,
                         After::Next(Command::Export { .. } | Command::Count { .. })
                     );
-                    let trail = lock(&cx.trail).clone();
-                    let settled = finish(
-                        &mut session,
-                        &mut lost_settings,
-                        &txn,
-                        tail,
-                        keep,
-                        Some((run_id, trail)),
-                        &events,
-                    )
-                    .await;
+                    let run = SettledRun {
+                        id: Some(run_id),
+                        trail: lock(&cx.trail).clone(),
+                        told: std::mem::take(&mut *lock(&cx.told)),
+                    };
+                    let settled =
+                        finish(&mut session, &mut lost_settings, tail, keep, run, &events).await;
+                    let settled = match settled {
+                        Settled::Kept { finished } => finished,
+                        // A waiting Commit is answered with the loss here, since on no session it
+                        // could only say that nothing is open.
+                        Settled::Gone(gone) => {
+                            let (commit, next) = cx.take_commits(after).await;
+                            after = next;
+                            gone.report(commit, &txn, &events).await;
+                            false
+                        }
+                    };
                     // Before the report below, whose Idle the tab reads as committed.
                     if (!settled || cx.unfinished.load(Ordering::Relaxed))
                         && let Some(s) = session.as_mut()
@@ -994,13 +1002,20 @@ async fn whole_export(
     let export = Box::pin(export_statement(s, job, &cancel, &progress));
     let own =
         |c: &Command| matches!(c, Command::CancelExport { export_id: id } if *id == export_id);
-    let (result, after) = watch_inbox(export, &cancel, own, inbox, events).await;
+    let (result, mut after) = watch_inbox(export, &cancel, own, inbox, events).await;
     let tail = match &result {
         Err(ExportError::SessionLost(e)) => Tail::lost(e),
         Ok(_) | Err(_) => Tail::Clean,
     };
     // An export is no run, so a late error names none and the tab records none.
-    finish(session, lost, txn, tail, false, None, events).await;
+    let run = SettledRun::default();
+    if let Settled::Gone(gone) = finish(session, lost, tail, false, run, events).await {
+        let commit = matches!(after, After::Next(Command::Commit));
+        if commit {
+            after = After::Idle;
+        }
+        gone.report(commit, txn, events).await;
+    }
     let result = result.map_err(ExportFailed::Export);
     let _ = events.send(Event::ExportDone { export_id, result }).await;
     after
@@ -1028,12 +1043,19 @@ async fn whole_count(
     };
     let count = Box::pin(count_statement(s, job, &cancel, &progress));
     let own = |c: &Command| matches!(c, Command::CancelCount { count_id: id } if *id == count_id);
-    let (result, after) = watch_inbox(count, &cancel, own, inbox, events).await;
+    let (result, mut after) = watch_inbox(count, &cancel, own, inbox, events).await;
     let tail = match &result {
         Err(CountError::SessionLost(e)) => Tail::lost(e),
         Ok(_) | Err(_) => Tail::Clean,
     };
-    finish(session, lost, txn, tail, false, None, events).await;
+    let run = SettledRun::default();
+    if let Settled::Gone(gone) = finish(session, lost, tail, false, run, events).await {
+        let commit = matches!(after, After::Next(Command::Commit));
+        if commit {
+            after = After::Idle;
+        }
+        gone.report(commit, txn, events).await;
+    }
     let result = result.map_err(CountFailed::Count);
     let _ = events.send(Event::CountDone { count_id, result }).await;
     after
@@ -1162,16 +1184,23 @@ async fn idle(
     if let Some(command) = command {
         return command;
     }
-    if let Some(s) = drop_session(session, lost) {
-        let _ = s.close().await;
+    let gone = close_session(
+        session,
+        lost,
+        Some(LOST.to_owned()),
+        SettledRun::default(),
+        false,
+        events,
+    )
+    .await;
+    // A Commit sent before the tab could hear of the loss is answered with it.
+    let next = inbox.try_recv().ok();
+    let commit = matches!(next, Some(Command::Commit));
+    gone.report(commit, txn, events).await;
+    match next.filter(|_| !commit) {
+        Some(command) => Some(command),
+        None => inbox.recv().await.ok(),
     }
-    let _ = events
-        .send(Event::Disconnected {
-            reason: LOST.to_owned(),
-        })
-        .await;
-    report_loss(txn, events).await;
-    inbox.recv().await.ok()
 }
 
 /// Opens the session if none is open, reporting `Connected` or `ConnectFailed`; an open
@@ -1250,31 +1279,24 @@ pub const SETTINGS_LOST: &str = "The connection was reopened and this session's 
 /// Ends a run's use of the session. A cut-short read-only result closes it outright, unless
 /// `keep_state` asks to keep the session, when the cut is cancelled and settled; any other
 /// run settles, reporting a drain error the `tail` does not [explain](Tail::expects_cancel) or
-/// closing the session past the drain cap. A session that closed on an unconfirmed write says
-/// so and never claims a rollback. `run` is the run's id and trail, which name the statement a
-/// late error belongs to; None for an export or a count. Returns whether nothing failed or was cut
-/// by a cancel, and the session is kept.
+/// closing the session past the drain cap. `run` is the default for an export or a count. A
+/// session it closed is not reported yet: the caller first learns whether a Commit waits.
 async fn finish(
     session: &mut Option<Session>,
     lost: &mut bool,
-    txn: &Mutex<TxnTrack>,
     tail: Tail,
     keep_state: bool,
-    run: Option<(u64, RunTrail)>,
+    mut run: SettledRun,
     events: &Sender<Event>,
-) -> bool {
+) -> Settled {
     let Some(s) = session.as_mut() else {
-        return false;
+        return Settled::Kept { finished: false };
     };
     let engine = s.engine();
-    let failed = |e: &ExecuteError| {
-        let Some((id, trail)) = &run else {
-            return settle_failed(None, None, engine, e, None);
-        };
-        // A statement that was only answered was not cut, yet its batch may go on.
-        let unsure = trail.unsure(engine, e, tail == Tail::Answered);
-        settle_failed(Some(*id), trail.blamed(e), engine, e, unsure)
-    };
+    // A statement that was only answered was not cut, yet its batch may go on.
+    let answered = tail == Tail::Answered;
+    // The cancel that ended it is the user's own, so its echo from the close is no news.
+    let stopped = s.is_read_only() || tail.expects_cancel(engine);
     // None when the session closed on a write the database never confirmed.
     let reason = match tail {
         Tail::Lost => Some(LOST.to_owned()),
@@ -1287,46 +1309,191 @@ async fn finish(
                 if s.is_read_only() {
                     s.cancel_handle().cancel();
                 }
-                if let Some((run_id, _)) = run {
+                if let Some(run_id) = run.id {
                     let _ = events.send(Event::Settling { run_id }).await;
                 }
             }
             match s.settle().await {
-                Ok(()) => return true,
+                Ok(()) => return Settled::Kept { finished: true },
                 // Nothing is reported, but a statement that was cut did not finish.
                 Err(ExecuteError::Cancelled) if tail.expects_cancel(engine) => {
-                    return !matches!(tail, Tail::Cut { .. });
+                    return Settled::Kept {
+                        finished: !matches!(tail, Tail::Cut { .. }),
+                    };
                 }
                 Err(ExecuteError::SessionClosed) => Some(LOST.to_owned()),
                 Err(e) if e.write_unconfirmed() && e.closes_session() => {
-                    let _ = events.send(failed(&e)).await;
+                    let _ = events.send(late(&mut run, engine, &e, answered)).await;
                     None
                 }
                 // The statement was reported before its drain, so its stop is reported here.
                 Err(e @ ExecuteError::StoppedAtDrainCap) => {
-                    let _ = events.send(failed(&e)).await;
+                    let _ = events.send(late(&mut run, engine, &e, answered)).await;
                     Some(e.message_for(engine))
                 }
                 // A session that ended: its own words say why.
-                Err(e) if e.closes_session() => Some(e.message_for(engine)),
+                Err(e) if e.closes_session() => {
+                    run.told.push(e.to_string());
+                    Some(e.message_for(engine))
+                }
                 Err(e) => {
-                    let _ = events.send(failed(&e)).await;
-                    return false;
+                    let _ = events.send(late(&mut run, engine, &e, answered)).await;
+                    return Settled::Kept { finished: false };
                 }
             }
         }
     };
-    // The session is already lost or read-only here, so close has no write to report.
-    if let Some(s) = drop_session(session, lost) {
-        let _ = s.close().await;
-    }
-    let Some(reason) = reason else {
-        report_unconfirmed(txn, events).await;
-        return false;
+    let gone = close_session(session, lost, reason, run, stopped, events).await;
+    Settled::Gone(gone)
+}
+
+/// What came before a settle or a close.
+#[derive(Default)]
+struct SettledRun {
+    /// None when it was no run, such as an export; its errors then name none.
+    id: Option<u64>,
+    /// Names the statement a late error belongs to.
+    trail: RunTrail,
+    /// The texts of the errors already shown.
+    told: Vec<String>,
+}
+
+/// How a run's use of the session ended.
+enum Settled {
+    /// The session stays; `finished` is false when something failed or a cancel cut it.
+    Kept { finished: bool },
+    /// The session was closed, which the tab has not heard yet.
+    Gone(Gone),
+}
+
+/// The report of `e`, met while settling or closing after `run`, which then counts as told.
+/// `last` also doubts the write of the last statement executed.
+fn late(run: &mut SettledRun, engine: Engine, e: &ExecuteError, last: bool) -> Event {
+    run.told.push(e.to_string());
+    let unsure = run.trail.unsure(engine, e, last);
+    settle_failed(run.id, run.trail.blamed(e), engine, e, unsure)
+}
+
+/// A closed session and what is left to say of it.
+struct Gone {
+    /// Why it closed; None when a write went unconfirmed.
+    reason: Option<String>,
+    /// What closing it told that nothing had shown before.
+    also: Option<String>,
+}
+
+/// Closes the session, whose end `reason` explains (None: a write went unconfirmed). An error that
+/// only the close tells, such as an earlier statement's, is recorded against its statement at once;
+/// the end itself is left to [`Gone::report`]. `stopped` says that a cancel is no news.
+async fn close_session(
+    session: &mut Option<Session>,
+    lost: &mut bool,
+    reason: Option<String>,
+    mut run: SettledRun,
+    stopped: bool,
+    events: &Sender<Event>,
+) -> Gone {
+    let mut gone = Gone { reason, also: None };
+    let Some(s) = drop_session(session, lost) else {
+        return gone;
     };
-    let _ = events.send(Event::Disconnected { reason }).await;
-    report_loss(txn, events).await;
-    false
+    let engine = s.engine();
+    let Err(e) = s.close().await else {
+        return gone;
+    };
+    if !close_is_news(&e, &run.told, gone.reason.is_none(), stopped) {
+        return gone;
+    }
+    let heard = run.told.clone();
+    let event = late(&mut run, engine, &e, false);
+    if let Event::SettleFailed { message, .. } = &event {
+        gone.also = match &e {
+            // The report's own words tell the doubt.
+            ExecuteError::WriteUnconfirmed => None,
+            // Its own text doubts a later write as well, which the report's words do too.
+            ExecuteError::AnswerLost { reason, .. } => Some(reason.clone()),
+            _ => {
+                // It may repeat how the session ended before it adds the earlier failure.
+                let heard = heard.iter().find_map(|t| message.strip_prefix(t.as_str()));
+                let rest = heard.map(|rest| rest.trim_start_matches("; ").to_owned());
+                Some(rest.unwrap_or_else(|| message.clone()))
+            }
+        };
+    }
+    if e.write_unconfirmed() {
+        gone.reason = None;
+    }
+    let _ = events.send(event).await;
+    gone
+}
+
+/// Whether `e`, a close's answer, says something the user has not read: `told` are the errors
+/// already shown, `unconfirmed` that a write's unknown end was, and `stopped` that the user's own
+/// stop explains a cancel.
+fn close_is_news(e: &ExecuteError, told: &[String], unconfirmed: bool, stopped: bool) -> bool {
+    match e {
+        ExecuteError::SessionClosed => false,
+        ExecuteError::WriteUnconfirmed => !unconfirmed,
+        ExecuteError::Cancelled | ExecuteError::Timeout if stopped => false,
+        e => !told.contains(&e.to_string()),
+    }
+}
+
+impl Gone {
+    /// Tells the tab that the session is gone and what that did to its transaction. `commit` says
+    /// that a Commit waits: it fails with the same notice, before the report that no transaction is
+    /// open, which the tab would read as its success. Arms one refused run for a lost block.
+    async fn report(self, commit: bool, txn: &Mutex<TxnTrack>, events: &Sender<Event>) {
+        let unconfirmed = self.reason.is_none();
+        // With a block open only a statement that may have committed it goes unconfirmed, so the
+        // block is never reported rolled back.
+        let (open, statements) = if unconfirmed {
+            (lock(txn).unconfirmed(), None)
+        } else {
+            let statements = lock(txn).lost();
+            (statements.is_some(), statements)
+        };
+        let why = self.reason.unwrap_or_else(|| {
+            let text = if open {
+                COMMIT_UNCONFIRMED
+            } else {
+                WRITE_UNCONFIRMED
+            };
+            text.to_owned()
+        });
+        let reason = also(why, self.also);
+        let mut notice = reason.clone();
+        let _ = events.send(Event::Disconnected { reason }).await;
+        if let Some(statements) = statements {
+            notice = lost_text(statements);
+            let _ = events.send(Event::TransactionLost { statements }).await;
+        }
+        if commit || (unconfirmed && open) {
+            let failed = Event::TransactionFailed {
+                message: notice,
+                unknown: unconfirmed,
+            };
+            let _ = events.send(failed).await;
+        }
+        if commit || open {
+            let _ = events.send(IDLE).await;
+        }
+    }
+}
+
+/// `text`, then what closing the session told as well.
+fn also(text: String, more: Option<String>) -> String {
+    match more {
+        Some(more) => format!("{} Closing it also reported: {more}", sentence(text)),
+        None => text,
+    }
+}
+
+fn sentence(mut text: String) -> String {
+    if !text.ends_with('.') {
+        text.push('.');
+    }
+    text
 }
 
 /// The report of `e`, met while settling what statement `stmt` of run `run_id` left owed; the
@@ -1360,42 +1527,12 @@ fn commit_unconfirmed(message: String) -> Event {
     }
 }
 
-/// After a session closed on an unconfirmed write. With a block open only a statement that may
-/// have committed it goes unconfirmed, so the block is never reported rolled back; the tab is
-/// told the session is idle again and one run is refused.
-async fn report_unconfirmed(txn: &Mutex<TxnTrack>, events: &Sender<Event>) {
-    let open = lock(txn).unconfirmed();
-    let reason = if open {
-        COMMIT_UNCONFIRMED
-    } else {
-        WRITE_UNCONFIRMED
-    };
-    let reason = reason.to_owned();
-    let _ = events.send(Event::Disconnected { reason }).await;
-    if open {
-        let _ = events
-            .send(commit_unconfirmed(COMMIT_UNCONFIRMED.to_owned()))
-            .await;
-        let _ = events.send(IDLE).await;
-    }
-}
-
 /// The report that no transaction is open.
 const IDLE: Event = Event::Transaction {
     state: TxnState::Idle,
     statements: 0,
     since: None,
 };
-
-/// After a session died: a block it held open is reported lost, with the statements it
-/// took along, and the tab is told the session is idle again. Arms one refused run.
-async fn report_loss(txn: &Mutex<TxnTrack>, events: &Sender<Event>) {
-    let lost = lock(txn).lost();
-    if let Some(statements) = lost {
-        let _ = events.send(Event::TransactionLost { statements }).await;
-        let _ = events.send(IDLE).await;
-    }
-}
 
 /// Commits or rolls back the session's transaction and always reports the state after.
 /// A COMMIT whose connection broke closes the session, since its fate is unknown; Rollback
@@ -1410,6 +1547,7 @@ async fn end_transaction(
 ) {
     // Reads in other tabs that still held the file when the wait for them ran out.
     let mut held = 0;
+    let mut before = SettledRun::default();
     let result = match session.as_mut() {
         None if commit => Err(TxnError::NotOpen),
         None => Ok(()),
@@ -1428,7 +1566,10 @@ async fn end_transaction(
         Ok(()) => None,
         Err(TxnError::NotOpen) if !commit => None,
         Err(TxnError::NotOpen) => Some((NOTHING_OPEN.to_owned(), false)),
-        Err(TxnError::CommitUnknown(e)) => Some((format!("{COMMIT_UNKNOWN} ({e})"), true)),
+        Err(TxnError::CommitUnknown(e)) => {
+            before.told.push(e.to_string());
+            Some((format!("{COMMIT_UNKNOWN} ({e})"), true))
+        }
         // Only a block that is truly still open gets the hint, so it never claims otherwise.
         Err(e)
             if held > 0
@@ -1457,10 +1598,8 @@ async fn end_transaction(
             .await;
         if unknown {
             // Not a lost transaction: the tab was already told its fate is unknown.
-            if let Some(s) = drop_session(session, lost) {
-                let _ = s.close().await;
-            }
-            let reason = COMMIT_UNKNOWN.to_owned();
+            let gone = close_session(session, lost, None, before, false, events).await;
+            let reason = also(COMMIT_UNKNOWN.to_owned(), gone.also);
             let _ = events.send(Event::Disconnected { reason }).await;
         }
     }
@@ -1743,6 +1882,8 @@ struct Ctx<'a> {
     txn: &'a Mutex<TxnTrack>,
     /// Which statements this run executed and cut, to name the one a late error belongs to.
     trail: Mutex<RunTrail>,
+    /// The texts of the errors this run has shown, so closing its session tells none twice.
+    told: Mutex<Vec<String>>,
     /// Statements of this run that reached `Executing`.
     executed: AtomicU64,
     /// Statements executed since the last report was weighed.
@@ -1819,6 +1960,24 @@ impl Ctx<'_> {
         }
     }
 
+    /// Takes the Commits waiting in `next` and the inbox; returns whether there was one, and what
+    /// runs next instead.
+    async fn take_commits(&self, mut next: After) -> (bool, After) {
+        let mut commit = false;
+        loop {
+            match next {
+                After::Next(Command::Commit) => commit = true,
+                // This run's own Stop reads as Idle too: it is spent, so the reading goes on.
+                After::Idle => {}
+                After::Next(_) | After::Hangup => return (commit, next),
+            }
+            let Some(queued) = self.interrupted().await else {
+                return (commit, After::Idle);
+            };
+            next = queued;
+        }
+    }
+
     /// After the last statement executed did not finish and left the transaction in `state`: says
     /// what became of an open one, refuses a waiting Commit, since the user agreed to commit that
     /// statement's work too, and only then reports, as the tab reads Idle as its Commit's success.
@@ -1827,20 +1986,8 @@ impl Ctx<'_> {
         self.unfinished.store(true, Ordering::Relaxed);
         let gone = state == TxnState::Idle && lock(self.txn).holds_block();
         if gone || self.to_end.load(Ordering::Relaxed) {
-            let mut commit = false;
-            loop {
-                match next {
-                    After::Next(Command::Commit) => commit = true,
-                    // This run's own Stop reads as Idle too: it is spent, so the reading goes on.
-                    After::Idle => {}
-                    After::Next(_) | After::Hangup => break,
-                }
-                next = After::Idle;
-                let Some(queued) = self.interrupted().await else {
-                    break;
-                };
-                next = queued;
-            }
+            let commit;
+            (commit, next) = self.take_commits(next).await;
             let said = self.block_gone.fetch_or(gone, Ordering::Relaxed);
             // A waiting Rollback wants the block gone, so its loss is no news.
             let news = gone && !matches!(next, After::Next(Command::Rollback));
@@ -1952,6 +2099,9 @@ async fn run_script(
         ) {
             lock(&cx.trail).cut(stmt);
         }
+        if let StatementEnd::Failed(e) = &end {
+            lock(&cx.told).push(e.to_string());
+        }
         cx.send(Event::StatementDone {
             run_id,
             stmt,
@@ -1990,7 +2140,8 @@ async fn run_script(
         }
         // Core drains a cut leftover in its next prepare, so the drain is announced first and,
         // once over, leaves only its error for `finish` to settle and report.
-        if matches!(tail, Tail::Cut { .. }) && !(read_only && was_last) {
+        let owed = matches!(tail, Tail::Cut { .. });
+        if owed && !(read_only && was_last) {
             cx.send(Event::Settling { run_id }).await;
             tail = Tail::Clean;
         }
@@ -2003,6 +2154,7 @@ async fn run_script(
                 let trail = lock(&cx.trail).clone();
                 let owner = trail.owns(engine, &e);
                 if let Some(earlier) = owner {
+                    lock(&cx.told).push(e.to_string());
                     let unsure = earlier.and_then(|n| trail.unsure_of(n, engine, &e));
                     cx.send(settle_failed(Some(run_id), earlier, engine, &e, unsure))
                         .await;
@@ -2028,14 +2180,22 @@ async fn run_script(
             pending.skip();
             return (after, tail);
         }
+        // In Manual mode, once the script has ended the transaction, no later statement may
+        // run outside it: the run stops here, before any prompt asks about the statement.
+        let over = manual && pending.transaction_state() == TxnState::Idle;
+        // The block ended under a cut statement, whose late failure only the run's settle tells.
+        // The report waits for it, since the tab reads Idle as a transaction that ended well.
+        if over && owed {
+            pending.skip();
+            cx.send(Event::TransactionEnded { run_id, stmt }).await;
+            return (After::Idle, tail);
+        }
         // A cut statement's own end reported nothing; the prepare has settled it, so the tab
         // learns of its block before this statement runs. With none executed there is no news.
         if cx.unreported.load(Ordering::Relaxed) > 0 {
             cx.report(pending.transaction_state()).await;
         }
-        // In Manual mode, once the script has ended the transaction, no later statement may
-        // run outside it: the run stops here, before any prompt asks about the statement.
-        if manual && pending.transaction_state() == TxnState::Idle {
+        if over {
             pending.skip();
             cx.send(Event::TransactionEnded { run_id, stmt }).await;
             return (After::Idle, tail);
@@ -2968,8 +3128,8 @@ async fn answer(
 mod tests {
     use super::{
         After, AfterPark, AppLimits, Command, Ctx, Event, NOT_COMMITTED, RunnerSpec, RunnerTuning,
-        StatementEnd, StopReason, Tail, after_park, lost_connection, settle_failed, spawn_gated,
-        spawn_tuned, sqlite_file,
+        StatementEnd, StopReason, Tail, after_park, close_is_news, lost_connection, settle_failed,
+        spawn_gated, spawn_tuned, sqlite_file,
     };
     use crate::parks;
     use crate::results::ResultLedger;
@@ -3015,6 +3175,25 @@ mod tests {
             (TxnState::Unknown, false),
         ] {
             assert_eq!(super::in_block(state), open, "{state:?}");
+        }
+    }
+
+    /// Only what the user has not read yet is worth telling when a session closes.
+    #[test]
+    fn a_close_tells_only_news() {
+        let late = ExecuteError::database("P0001", "too late");
+        let told = [late.to_string()];
+        let news = |e: &ExecuteError, told: &[String], unconfirmed, stopped| {
+            close_is_news(e, told, unconfirmed, stopped)
+        };
+        assert!(news(&late, &[], false, false));
+        assert!(!news(&late, &told, false, false), "shown before");
+        assert!(!news(&ExecuteError::SessionClosed, &[], false, false));
+        assert!(news(&ExecuteError::WriteUnconfirmed, &[], false, false));
+        assert!(!news(&ExecuteError::WriteUnconfirmed, &[], true, false));
+        for e in [ExecuteError::Cancelled, ExecuteError::Timeout] {
+            assert!(news(&e, &[], false, false));
+            assert!(!news(&e, &[], false, true), "the user's own stop");
         }
     }
 
@@ -3094,6 +3273,7 @@ mod tests {
             file: None,
             txn,
             trail: Mutex::default(),
+            told: Mutex::default(),
             executed: 1.into(),
             unreported: 1.into(),
             to_end: AtomicBool::new(true),
