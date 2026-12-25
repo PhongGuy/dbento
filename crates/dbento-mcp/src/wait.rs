@@ -244,7 +244,7 @@ async fn settle(call: &Call<'_>, notes: &mut Notes<'_>, claim_by: Instant) -> Re
     .map_err(Exit::Failed)?;
     match claimed {
         // The check used up the wait, and the user did answer.
-        Claimed::Late if checked => Err(Exit::Failed(check_timed_out().into_unspent(id))),
+        Claimed::Late if checked => Err(Exit::Failed(unspent(call, check_timed_out()).await)),
         Claimed::Late => Err(Exit::Deadline),
         Claimed::Cancelled => Err(Exit::Cancelled),
         Claimed::Run(found, grant) => Ok(Answer::Run(found, grant)),
@@ -276,11 +276,30 @@ async fn usable(
     let check = notes.during(&text, check);
     match first_cancel(call.context.ct.cancelled(), check).await {
         None => Err(Exit::Cancelled),
-        Some(answer) => answer
-            .unwrap_or_else(|_| Err(check_timed_out()))
-            .map(|()| true)
-            .map_err(|e| Exit::Failed(e.into_unspent(id))),
+        Some(Ok(Ok(()))) => Ok(true),
+        Some(Ok(Err(e))) => Err(Exit::Failed(unspent(call, e).await)),
+        Some(Err(_)) => Err(Exit::Failed(unspent(call, check_timed_out()).await)),
     }
+}
+
+/// `e`, met before `call` used its approval, as its answer. An identical call can have used the
+/// approval meanwhile, and then the answer tells that instead of advising a retry.
+async fn unspent(call: &Call<'_>, e: ToolError) -> ToolError {
+    let id = call.asked.request.id();
+    let asked = call.asked.request.clone();
+    let fate = blocking(call.dir, move |store| Ok(store.fate(&asked)))
+        .await
+        .unwrap_or(Fate::Unknown);
+    if maybe_used(fate) {
+        e.after(&became(id, fate, 0)).with_request_id(id)
+    } else {
+        e.into_unspent(id)
+    }
+}
+
+/// Whether another call used the approval, or may have.
+pub(crate) fn maybe_used(fate: Fate) -> bool {
+    matches!(fate, Fate::Used(_) | Fate::Unknown)
 }
 
 /// The failure when the server did not say in time whether the token may write.
@@ -396,7 +415,7 @@ fn unused(server: &DbentoServer, id: &str, gave_up: bool, fate: Fate, others: us
 }
 
 /// What became of request `id`, for a call that ran nothing itself while `others` still wait.
-fn became(id: &str, fate: Fate, others: usize) -> String {
+pub(crate) fn became(id: &str, fate: Fate, others: usize) -> String {
     let used = format!("Another identical call used the approval of request {id}");
     let what = match fate {
         Fate::Used(GrantState::Ran) => {

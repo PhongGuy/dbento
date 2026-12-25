@@ -311,19 +311,29 @@ pub(crate) async fn run_granted(
         record_run(server, ticket, RunOutcome::NotRun).await;
         return Err(read_only_token(&args.connection).into_not_run(&id));
     }
-    // Opening it took time in which the workspace can have changed; nothing was sent yet.
-    if let Err(e) = still_claimed(server, &args.connection, &found.conn).await {
-        let _ = opened.session.close().await;
-        record_run(server, ticket, RunOutcome::NotRun).await;
-        return Err(e.into_not_run(&id));
-    }
     let started_at = SystemTime::now();
     let started = Instant::now();
     let engine = opened.session.engine();
     let cancel = opened.session.cancel_handle();
-    let work = run_once(&mut opened.session, &args.sql, || context.ct.is_cancelled());
+    // Opening the session and preparing the statement took time in which the workspace can have
+    // changed, so the connection is checked again as the last step before the send.
+    let mut changed = None;
+    let check = async {
+        changed = still_claimed(server, &args.connection, &found.conn)
+            .await
+            .err();
+        changed.is_none()
+    };
+    let work = run_once(&mut opened.session, &args.sql, check, || {
+        context.ct.is_cancelled()
+    });
     // The work borrows the session, so it is over or dropped by the time close runs.
     let answered = until_answered(context, &cancel, work).await;
+    if let Some(e) = changed {
+        let _ = opened.session.close().await;
+        record_run(server, ticket, RunOutcome::NotRun).await;
+        return Err(e.into_not_run(&id));
+    }
     let elapsed = started.elapsed();
     let Ended {
         ran,
@@ -383,11 +393,12 @@ async fn record_run(server: &DbentoServer, ticket: Option<RunTicket>, outcome: R
     }
 }
 
-/// Executes the script's only statement, dropping any rows it returns; `not_sent` when the
-/// request was already `cancelled` once the statement was prepared.
+/// Executes the script's only statement, dropping any rows it returns; `not_sent` when, once the
+/// statement was prepared, `may_run` answered false or the request was already `cancelled`.
 async fn run_once(
     session: &mut Session,
     sql: &str,
+    may_run: impl Future<Output = bool>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Outcome, ToolError> {
     let engine = session.engine();
@@ -399,7 +410,7 @@ async fn run_once(
     };
     // SQLite aims a cancel at the latest prepared statement, so one fired during the prepare has
     // missed this one. Nothing may be awaited between this check and the send.
-    if cancelled() {
+    if !may_run.await || cancelled() {
         pending.skip();
         return Err(ToolError::not_sent());
     }
@@ -784,7 +795,8 @@ mod tests {
             flag.store(true, Ordering::SeqCst);
             tokio::task::yield_now().await;
         };
-        let work = run_once(&mut opened.session, "DELETE FROM t", || {
+        let may_run = std::future::ready(true);
+        let work = run_once(&mut opened.session, "DELETE FROM t", may_run, || {
             flag.load(Ordering::SeqCst)
         });
         let answer =

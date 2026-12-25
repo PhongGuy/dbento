@@ -374,13 +374,18 @@ impl ToolError {
         self.run_class
     }
 
-    /// This failure to open a granted call's session, as the `not_run` answer for request
-    /// `id`: every field it carried stays, and the message first says the grant is spent.
+    /// This failure of a granted call before its statement was sent, as the `not_run` answer for
+    /// request `id`: every field it carried stays, and the message first says the grant is spent.
     pub(crate) fn into_not_run(mut self, id: &str) -> Self {
+        // A connection that cannot write refuses the retry too.
+        let retry = if self.code == "read_only_connection" {
+            ""
+        } else {
+            "; retry the identical call to ask the user again"
+        };
         self.code = "not_run";
         self.message = format!(
-            "nothing reached the database and approval request {id} is spent; retry the \
-             identical call to ask the user again; {}",
+            "nothing reached the database and approval request {id} is spent{retry}; {}",
             self.message
         );
         self.with_request_id(id)
@@ -406,6 +411,12 @@ impl ToolError {
                  cannot run it. The user can run it in the Dbento app."
             );
         }
+        self
+    }
+
+    /// The same failure with `first` told before its message.
+    pub(crate) fn after(mut self, first: &str) -> Self {
+        self.message = format!("{first} {}", self.message);
         self
     }
 

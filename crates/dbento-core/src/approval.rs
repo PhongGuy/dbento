@@ -157,7 +157,8 @@ impl ApprovalTarget {
         }
     }
 
-    /// Lowercase hex SHA-256 of the connection's session binding.
+    /// Lowercase hex SHA-256 of the connection's session binding and, when it has one, its `ai`
+    /// table.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }

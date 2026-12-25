@@ -12,6 +12,7 @@ use dbento_core::{
 use crate::error::ToolError;
 use crate::execute::{Grant, connection_changed, read_only_connection, unavailable};
 use crate::server::{DbentoServer, Found};
+use crate::wait::{became, maybe_used};
 
 /// A classified call: its request and the engine that said what the statement does.
 #[derive(Clone)]
@@ -42,7 +43,7 @@ pub(crate) fn recheck(
     asked: &Asked,
 ) -> Result<Found, ToolError> {
     let found = server.find_now(asked.request.connection())?;
-    unchanged(server, store, asked, found)
+    unchanged(server, store, asked, true, found)
 }
 
 /// Uses the answer to `asked`, if there is one, unless `claim_by` passed or the call was
@@ -62,7 +63,8 @@ pub(crate) fn claim_now(
     if cancelled() {
         return Ok(Claimed::Cancelled);
     }
-    let found = unchanged(server, store, asked, found)?;
+    // Only a call that waits has a bound, and it filed its request before.
+    let found = unchanged(server, store, asked, claim_by.is_some(), found)?;
     let id = asked.request.id();
     let (claim, reason, ticket) = store.claim_run(id).map_err(|e| store_failed(&e))?;
     match claim {
@@ -81,11 +83,13 @@ pub(crate) fn claim_now(
     }
 }
 
-/// `found`, if it can still write and is still what `asked` was filed for.
+/// `found`, if it can still write and is still what `asked` was made for; `filed` says whether this
+/// call filed it.
 fn unchanged(
     server: &DbentoServer,
     store: &ApprovalStore,
     asked: &Asked,
+    filed: bool,
     found: Found,
 ) -> Result<Found, ToolError> {
     let request = &asked.request;
@@ -120,12 +124,22 @@ fn unchanged(
             server.reset_no_response(request.id());
             Err(connection_changed(name, request.id(), &display, new.id()))
         }
-        _ => Err(changed_unfiled(name, &display)),
+        // An identical call can have run the statement, so a retry is not advised. A request that
+        // was never filed has an unknown fate too, and that tells of no other call.
+        fate if maybe_used(fate) && (filed || fate != Fate::Unknown) => {
+            let became = became(request.id(), fate, 0);
+            Err(changed_unfiled(name, &display, &became))
+        }
+        _ => {
+            let retry = "This call ran nothing, and no request was filed for the connection as it \
+                         is now; retry the identical call.";
+            Err(changed_unfiled(name, &display, retry))
+        }
     }
 }
 
 /// Fails unless connection `name` can still write and is still the one the claim used, `claimed`:
-/// opening a session takes time in which the workspace can change.
+/// opening a session and preparing the statement take time in which the workspace can change.
 pub(crate) async fn still_claimed(
     server: &DbentoServer,
     name: &str,
@@ -180,14 +194,14 @@ fn denied_then_changed(name: &str, old: &str, display: &str) -> ToolError {
     .with_request_id(old)
 }
 
-/// The answer when the connection changed with no approval to ask again for.
-fn changed_unfiled(name: &str, display: &str) -> ToolError {
+/// The answer when the connection changed with no approval to ask again for; `next` says what that
+/// leaves the client.
+fn changed_unfiled(name: &str, display: &str, next: &str) -> ToolError {
     ToolError::new(
         "connection_changed",
         format!(
             "connection {name:?} changed while this call was being checked; it now points at \
-             {display}. This call ran nothing, and no request was filed for the connection as it is \
-             now; retry the identical call."
+             {display}. {next}"
         ),
     )
 }

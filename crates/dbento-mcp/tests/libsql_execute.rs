@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::common::{TestServer, text, unfence};
 use crate::execute_wait::{Recorder, filed_in, piped, until};
 use crate::query::assert_dead_end;
-use dbento_core::{ApprovalStore, Decision, GrantState, Unguarded, Writes};
+use dbento_core::{ApprovalStore, Decision, GrantState, RunOutcome, Unguarded, Writes};
 use dbento_mcp::McpOptions;
 use dbento_testkit::{
     LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, libsql_server, private_libsql_server,
@@ -784,6 +784,77 @@ async fn an_engine_changed_during_the_token_check_files_nothing() {
     assert!(!message.contains("filed no request"), "{message}");
 }
 
+/// Approves a waiting DELETE and, while its token check is held, uses the approval as an identical
+/// call that recorded `outcome`. With an `edit` the workspace changes and the check is let go, else
+/// it is held until the `wait` ends. Gives the call's error, which must not call the approval
+/// unspent.
+async fn used_during_the_check(
+    table: &str,
+    wait: Duration,
+    outcome: Option<RunOutcome>,
+    edit: Option<fn(&str) -> String>,
+) -> Value {
+    let server = libsql_server().await;
+    seed(&server, table).await;
+    let (front, holding, mut held) = holding_front(&server).await;
+    let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+    let mcp = through(&server, &front, &token, waiting(wait)).await;
+    let (call, id) = filed(&mcp, &format!("DELETE FROM {table} WHERE a = 1")).await;
+    holding.send_replace(true);
+    let store = mcp.approvals();
+    store.decide(&id, Decision::Approve).unwrap();
+    within("the check", held.wait_for(|n| *n > 0))
+        .await
+        .unwrap();
+    let (_, _, ticket) = store.claim_run(&id).unwrap();
+    let ticket = ticket.expect("the test used the approval");
+    if let Some(outcome) = outcome {
+        store.record_run(&ticket, outcome).unwrap();
+    }
+    if let Some(edit) = edit {
+        edit_workspace(&mcp, edit);
+        holding.send_replace(false);
+    }
+    let e = failed(call).await;
+    let message = e["message"].as_str().unwrap();
+    let used = format!("Another identical call used the approval of request {id}");
+    assert!(message.contains(&used), "{message}");
+    for wrong in ["unspent", "retry the identical call"] {
+        assert!(!message.contains(wrong), "{wrong}: {message}");
+    }
+    assert!(mcp.approvals().pending().is_empty(), "filed: {e}");
+    e
+}
+
+const RAN: &str = "and ran the statement. Do not retry";
+const UNSURE: &str = "whether its statement ran is not known. Check the data before retrying";
+
+#[tokio::test]
+async fn a_check_that_times_out_tells_of_an_approval_used_meanwhile() {
+    let wait = Duration::from_secs(4);
+    for (table, outcome, says) in [
+        ("ex_twin_ran", Some(RunOutcome::Ran), RAN),
+        ("ex_twin_unsure", None, UNSURE),
+    ] {
+        let e = used_during_the_check(table, wait, outcome, None).await;
+        assert_eq!(e["code"], "timeout", "{e}");
+        assert!(e["message"].as_str().unwrap().contains(says), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn a_changed_connection_tells_of_an_approval_used_meanwhile() {
+    for (table, outcome, says) in [
+        ("ex_twin_moved", Some(RunOutcome::Ran), RAN),
+        ("ex_twin_moved_unsure", None, UNSURE),
+    ] {
+        let edit: fn(&str) -> String = |text| with_setting(text, TIMEOUT);
+        let e = used_during_the_check(table, LONG_WAIT, outcome, Some(edit)).await;
+        assert_eq!(e["code"], "connection_changed", "{e}");
+        assert!(e["message"].as_str().unwrap().contains(says), "{e}");
+    }
+}
+
 /// Calls a DELETE of one of `table`'s two rows, answered with `decision` beforehand, and edits the
 /// workspace while the server is asked what the statement does. Gives the call's error and the
 /// request answered before, if any.
@@ -926,6 +997,7 @@ async fn changed_after_the_claim(table: &str, setting: &'static str) -> String {
 async fn a_connection_made_read_only_after_the_claim_is_sent_nothing() {
     let message = changed_after_the_claim("ex_after_ro", READ_ONLY).await;
     assert!(message.contains("is read-only"), "{message}");
+    assert!(!message.contains("retry"), "{message}");
 }
 
 #[tokio::test]
