@@ -122,6 +122,7 @@ fn mysql_read_words<T>(sql: &str, read: impl Fn(&[String]) -> Option<T>) -> Opti
                 Lexeme::Code(code) => Some(*code),
                 Lexeme::Quoted(_) | Lexeme::Comment(_) | Lexeme::Versioned(_) => None,
             })
+            .flat_map(|code| code.split(NULL_TOKEN))
             .flat_map(|code| code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
             .filter(|w| !w.is_empty())
             .map(str::to_ascii_uppercase)
@@ -323,6 +324,9 @@ fn mysql_unwrapped_classification(sql: &str) -> Classification {
     class
 }
 
+/// NULL in MySQL text, a token that ends by itself: the FOR of `\NFOR` is a keyword.
+const NULL_TOKEN: &str = "\\N";
+
 /// How a text stands to MariaDB's `SET STATEMENT <list> FOR <statement>`.
 #[derive(Debug, PartialEq)]
 enum SetStatement<'a> {
@@ -359,6 +363,10 @@ fn read_set_statement(sql: &str) -> SetStatement<'_> {
         let base = code.as_ptr() as usize - sql.as_ptr() as usize;
         let mut at = 0;
         while let Some(c) = code[at..].chars().next() {
+            if code[at..].starts_with(NULL_TOKEN) {
+                at += NULL_TOKEN.len();
+                continue;
+            }
             if !set_word_char(c) {
                 match c {
                     '(' => depth += 1,
@@ -3064,6 +3072,30 @@ mod mysql_set_statement_tests {
         ] {
             read_in_time(shape, sql);
         }
+    }
+
+    #[test]
+    fn the_null_token_ends_before_the_word_glued_to_it() {
+        deletes(&[
+            r"SET STATEMENT max_statement_time=5<=>\NFOR DELETE FROM t",
+            r"SET STATEMENT max_statement_time=5<=>\N/**/FOR DELETE FROM t",
+            r"SET STATEMENT a=5<=>\NFOR SET STATEMENT b=5<=>\NFOR DELETE FROM t",
+        ]);
+        let truncate = r"SET STATEMENT max_statement_time=5<=>\NFOR TRUNCATE t";
+        assert_eq!(class(truncate).1, [Unguarded::Truncate]);
+        let lock = r"SET STATEMENT max_statement_time=5<=>\NFOR LOCK TABLES t WRITE";
+        assert_eq!(mysql_table_locks(lock), Some(true));
+        assert!(mysql_may_commit(r"SET STATEMENT a=5<=>\NFOR COMMIT"));
+        assert!(mysql_table_locks(r"FLUSH TABLES t WITH \NREAD LOCK").is_some());
+        // The server knows only the capital, and no other word starts inside a longer one.
+        assert_eq!(
+            mysql_set_statement(r"SET STATEMENT a=\nFOR DELETE FROM t"),
+            None
+        );
+        assert_eq!(
+            mysql_set_statement(r"SET STATEMENT a=\N_FOR DELETE FROM t"),
+            None
+        );
     }
 
     #[test]
