@@ -395,6 +395,35 @@ fn read_set_statement(sql: &str) -> SetStatement<'_> {
     found
 }
 
+/// Whether a read-only session must refuse `sql`: a SET STATEMENT may lift the session's setting
+/// for the statement inside it, so that one has to be a plain read. A backslash or a versioned
+/// comment can hide where the list ends, so a wrapper with either is refused unread.
+pub(crate) fn mysql_wraps_more_than_a_read(sql: &str) -> bool {
+    let versioned = mysql_lexemes(sql, true)
+        .iter()
+        .any(|l| matches!(l, Lexeme::Versioned(_)));
+    if versioned {
+        // Which parts run is unknown, so the two words in order anywhere count as a wrapper.
+        let mut words = sql
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .map(|w| w.trim_start_matches(|c: char| c.is_ascii_digit()));
+        return words.any(|w| w.eq_ignore_ascii_case("SET"))
+            && words.any(|w| w.eq_ignore_ascii_case("STATEMENT"));
+    }
+    match read_set_statement(sql) {
+        SetStatement::Absent => false,
+        SetStatement::Unended => true,
+        SetStatement::Around(inner) => {
+            let class = mysql_classification(inner);
+            sql.contains('\\')
+                || class.writes != Writes::No
+                || !class.unguarded.is_empty()
+                || class.transaction_control
+                || class.implicit_commit
+        }
+    }
+}
+
 /// A character of a name, a variable or a number in MySQL text; every non-ASCII one is.
 fn set_word_char(c: char) -> bool {
     mysql_word_char(c) || !c.is_ascii()
@@ -2746,6 +2775,7 @@ mod mysql_set_statement_tests {
     use super::{
         mysql_classification, mysql_counts_rows, mysql_keyword_classification, mysql_may_commit,
         mysql_set_statement, mysql_sets_next_transaction, mysql_table_locks,
+        mysql_wraps_more_than_a_read,
     };
     use crate::session::{Classification, Unguarded, Writes};
     use std::time::{Duration, Instant};
@@ -2924,6 +2954,38 @@ mod mysql_set_statement_tests {
         }
         for sql in ["SET @statement = 1", "SET x = 1", "SELECT 1 FOR UPDATE", ""] {
             assert_eq!(mysql_set_statement(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_a_wrapper_around_a_plain_read_passes_a_read_only_session() {
+        for sql in [
+            "SELECT 1",
+            "SET @statement = 1",
+            r"SELECT '\' /*!40000 , 2 */",
+            "SET STATEMENT max_statement_time=5 FOR SELECT 1",
+            "SET STATEMENT a=5 FOR SET STATEMENT b=(SELECT 5 FOR UPDATE) FOR (SELECT 1)",
+            "SET STATEMENT a=5 FOR SELECT * FROM t FOR UPDATE",
+            "SET STATEMENT a=5 FOR SHOW TABLES",
+        ] {
+            assert!(!mysql_wraps_more_than_a_read(sql), "{sql}");
+        }
+        for sql in [
+            "SET STATEMENT tx_read_only=0 FOR CREATE TABLE z (a INT)",
+            "SET STATEMENT a=5 FOR BEGIN",
+            "SET STATEMENT a=5 FOR SET STATEMENT b=5",
+            "SET STATEMENT a=5",
+            "SET STATEMENT a=5 FOR HANDLER t OPEN",
+            "SET STATEMENT a=5 FOR SELECT 1; CREATE TABLE z (a INT)",
+            r"SET STATEMENT a=5 FOR SELECT '\'",
+            "SET STATEMENT a=5 FOR SELECT 1 /*!40000 , 2 */",
+            "/*!100000SET*/ STATEMENT a=5 FOR SELECT 1",
+            "/*!999999 a /*! b */ c */ SET STATEMENT a=5 FOR SELECT 1",
+            // A plain comment does not nest, so the CREATE is code.
+            "SET STATEMENT a=5 FOR /* /* */ CREATE TABLE z (a INT) -- */ SELECT 1",
+            "SET STATEMENT a=5 FOR --\u{1} SELECT 1\n CREATE TABLE z (a INT)",
+        ] {
+            assert!(mysql_wraps_more_than_a_read(sql), "{sql}");
         }
     }
 
