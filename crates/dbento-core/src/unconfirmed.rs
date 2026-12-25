@@ -4,7 +4,7 @@ use crate::{
     ExecuteError, TxnError, TxnState,
     classify::{leading_keyword, mssql::mssql_executes, mysql_may_commit},
     session::{Classification, Writes},
-    sqlite::past_filler,
+    sqlite::{lead, past_filler},
 };
 use dbento_workspace::Engine;
 use std::sync::{
@@ -329,9 +329,10 @@ const KEEPS_OPEN: [&str; 7] = [
     "SET",
 ];
 
-/// COMMIT, END, or the RELEASE of an outermost savepoint, which commits as well.
+/// COMMIT, END, or the RELEASE of an outermost savepoint, which commits as well, past what
+/// SQLite skips at a statement's head.
 fn leads_with_sqlite_end(sql: &str) -> bool {
-    is_any(first_word(sql), &["COMMIT", "END", "RELEASE"])
+    is_any(leading_keyword(lead(sql)), &["COMMIT", "END", "RELEASE"])
 }
 
 /// The leading keyword past any empty `;` pieces the splitter left before it.
@@ -413,6 +414,10 @@ mod tests {
             ("open end", Sqlite, Open, "END", true),
             ("open end", Duckdb, Open, "END", true),
             ("open release", Sqlite, Open, "RELEASE s", true),
+            ("marked commit", Sqlite, Open, "\u{feff}COMMIT", true),
+            ("marked end", Sqlite, Open, "/* c */ \x0b\u{feff}END", true),
+            ("marked insert", Sqlite, Open, "\u{feff}INSERT", false),
+            ("untracked marked end", Libsql, Unknown, "\u{feff}END", true),
             ("open release", Postgres, Open, "RELEASE s", false),
             ("open release", Duckdb, Open, "RELEASE s", false),
             (

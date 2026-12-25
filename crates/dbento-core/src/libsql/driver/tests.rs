@@ -6845,6 +6845,28 @@ async fn a_byte_order_mark_hides_neither_a_missing_where_nor_transaction_control
     }
 }
 
+#[tokio::test]
+async fn whitespace_only_sqlite_takes_does_not_hide_an_unguarded_write() {
+    use Unguarded::{DeleteWithoutWhere as D, Drop, UpdateWithoutWhere as U};
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let mut s = session_that(&server, true).await;
+    let cases: &[(&str, &[Unguarded])] = &[
+        ("DELETE \x0bFROM t", &[D]),
+        ("DELETE \u{feff}FROM t", &[D]),
+        ("DELETE FROM t /* open", &[D]),
+        ("\u{feff}UPDATE t \u{feff}SET a = 9", &[U]),
+        ("DROP \x0bTABLE t", &[Drop]),
+        ("DELETE \x0bFROM t WHERE a = 1", &[]),
+        ("DELETE FROM t WHERE a = '\x0b\u{feff}/*'", &[]),
+    ];
+    for (sql, unguarded) in cases {
+        let mut script = s.script(sql);
+        let p = soon(script.next()).await.unwrap().unwrap();
+        assert_eq!(p.classification().unguarded, *unguarded, "{sql:?}");
+        assert_eq!(p.sql(), *sql, "the text itself is untouched");
+    }
+}
+
 #[test]
 fn the_lead_of_a_statement_is_past_filler_and_byte_order_marks_in_any_order() {
     for (sql, want) in [

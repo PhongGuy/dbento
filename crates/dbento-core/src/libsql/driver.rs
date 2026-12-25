@@ -23,7 +23,7 @@ use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem, TruncatedBy, Writes,
 };
-use crate::sqlite::past_filler;
+use crate::sqlite::{lead, past_filler};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
 use crate::{Engine, statement_ranges};
 
@@ -172,20 +172,6 @@ fn capped(rolls_back_at_cap: bool) -> ExecuteError {
         ExecuteError::StoppedAtDrainCap
     } else {
         ExecuteError::SessionClosed
-    }
-}
-
-/// `sql` past the filler, byte order marks and vertical tabs that open it, in any order and
-/// number; SQLite takes both for whitespace, `past_filler` neither. For reading what a statement
-/// is: the text sent keeps them.
-fn lead(sql: &str) -> &str {
-    let mut rest = sql;
-    loop {
-        let next = past_filler(rest).trim_start_matches(['\u{feff}', '\x0b']);
-        if next.len() == rest.len() {
-            return rest;
-        }
-        rest = next;
     }
 }
 
