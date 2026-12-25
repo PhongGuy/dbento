@@ -2069,6 +2069,13 @@ mod postgres {
         assert!(duplicate_key(&r), "{r:?}");
     }
 
+    #[tokio::test]
+    async fn a_bound_write_with_rows_refused_at_its_commit_is_an_error() {
+        let sql = "INSERT INTO d VALUES (:v), (:v) RETURNING k";
+        let r = bound_write_refused_at_its_commit(sql).await;
+        assert!(duplicate_key(&r), "{r:?}");
+    }
+
     /// Polls `f` once and drops it, returning what it answered.
     async fn polled_once<F: Future>(f: F) -> std::task::Poll<F::Output> {
         let mut f = std::pin::pin!(f);

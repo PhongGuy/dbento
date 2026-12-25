@@ -2110,15 +2110,17 @@ impl Driver for PgDriver {
                         return Ok(StreamItem::Batch(stream.builder.finish()));
                     }
                 }
-                Some(Ok(SimpleQueryMessage::CommandComplete(_))) | None => {
+                // Not the end yet: a bound write is only committed, or refused, after this.
+                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => stream.completed = Some(n),
+                Some(Ok(_)) => {}
+                Some(Err(e)) if !stream.stands_despite(&e) => {
+                    stream.rows = None;
+                    return Err(stream.fail(e).await);
+                }
+                None | Some(Err(_)) => {
                     stream.rows = None;
                     stream.settle().await?;
                     stream.done = Some(outcome(stream.delivered, None, None, 0));
-                }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => {
-                    stream.rows = None;
-                    return Err(stream.fail(e).await);
                 }
             }
         }
