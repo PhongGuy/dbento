@@ -308,6 +308,54 @@ async fn a_read_that_names_set_and_statement_runs_in_a_read_only_session() {
     }
 }
 
+/// A SET STATEMENT inside a text the server prepares lifts the read-only setting unseen: the text
+/// can be computed, so only the account's privileges stop it.
+#[tokio::test]
+async fn a_prepared_text_that_wraps_a_write_is_a_documented_hole() {
+    for (label, fx, mut s) in mariadb_sessions().await {
+        fx.exec("CREATE TABLE h1 (a INT); CREATE TABLE h2 (a INT); CREATE TABLE h3 (a INT)")
+            .await;
+        let db = fx.db.database();
+        let mut holes = vec![
+            (
+                "h1",
+                "EXECUTE IMMEDIATE 'SET STATEMENT tx_read_only=0 FOR DROP TABLE h1'".to_owned(),
+            ),
+            (
+                "h2",
+                "PREPARE ps FROM 'SET STATEMENT tx_read_only=0 FOR DROP TABLE h2'; EXECUTE ps"
+                    .to_owned(),
+            ),
+        ];
+        // MariaDB ships this procedure from 10.6 on.
+        let shipped = "SELECT COUNT(*) FROM information_schema.routines \
+             WHERE routine_schema = 'sys' AND routine_name = 'execute_prepared_stmt'";
+        if fx.db.scalar(shipped).await.as_deref() == Some("1") {
+            holes.push((
+                "h3",
+                format!(
+                    "CALL sys.execute_prepared_stmt(\
+                     'SET STATEMENT tx_read_only=0 FOR DROP TABLE `{db}`.h3')"
+                ),
+            ));
+        }
+        for (table, sql) in &holes {
+            let ran = one(&mut s, sql).await;
+            let left = tables(&fx).await.unwrap_or_default();
+            assert!(
+                !left.split(',').any(|t| t == *table),
+                "{label}: {sql} is no longer a hole: {:?}",
+                ran.err()
+            );
+            let after = one(&mut s, "INSERT INTO t1 VALUES (5)").await;
+            assert!(
+                matches!(after, Err(ExecuteError::ReadOnlyViolation { .. })),
+                "{label}: read-only again after {sql}"
+            );
+        }
+    }
+}
+
 /// A compound statement commits the read-only transaction and then lifts the session's own
 /// setting, as `p_flip_write` does, with or without a wrapper inside it.
 #[tokio::test]
