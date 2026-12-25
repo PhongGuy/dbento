@@ -2298,12 +2298,16 @@ async fn cut_under_close(s: &mut Session, sql: &str, limits: Limits) {
 /// A session that was closed by a cut of `sql`'s rows. `before` answers what it ran first.
 async fn closed_by_a_cut(sql: &str, limits: Limits, before: Before) -> (Routed, Session) {
     let rows = chunked(&[head("c9").as_str(), BEGIN, ROW, ROW], true);
-    let (first, autocommit) = match before {
-        Before::Nothing => (None, Vec::new()),
-        Before::OwedFailure => (Some(failing_reply("c1")), Vec::new()),
-        Before::OpenTransaction => (Some(ending_reply("c1")), vec![false]),
+    let (mut replies, autocommit) = match before {
+        Before::Nothing => (Vec::new(), Vec::new()),
+        Before::OwedFailure => (vec![failing_reply("c1")], Vec::new()),
+        Before::OpenTransaction => (vec![ending_reply("c1")], vec![false]),
+        Before::OwedFailureInTransaction => (
+            vec![ending_reply("c1"), failing_reply("c2")],
+            vec![false, false],
+        ),
     };
-    let replies = first.into_iter().chain([rows]).collect();
+    replies.push(rows);
     let server = routed(hrana(replies, autocommit)).await;
     let mut s = session(&server).await;
     match before {
@@ -2311,6 +2315,10 @@ async fn closed_by_a_cut(sql: &str, limits: Limits, before: Before) -> (Routed, 
         // The next statement drains it, and its failure stays untold.
         Before::OwedFailure => promptly(owe_write(&mut s, FAILED_WRITE)).await,
         Before::OpenTransaction => promptly(read(&mut s, "BEGIN")).await.1.unwrap(),
+        Before::OwedFailureInTransaction => {
+            promptly(read(&mut s, "BEGIN")).await.1.unwrap();
+            promptly(owe_write(&mut s, FAILED_WRITE)).await;
+        }
     }
     promptly(cut_under_close(&mut s, sql, limits)).await;
     (server, s)
@@ -2322,6 +2330,7 @@ enum Before {
     Nothing,
     OwedFailure,
     OpenTransaction,
+    OwedFailureInTransaction,
 }
 
 fn unsaved(e: &Result<(), ExecuteError>) -> bool {
@@ -5122,6 +5131,37 @@ async fn closing_after_a_failed_and_a_lost_write_tells_both() {
     let (_server, s) = failure_then_owed(cut).await;
     let closed = promptly(s.close()).await;
     assert!(ended_after_a_failure(&closed, UNCONFIRMED), "{closed:?}");
+}
+
+#[tokio::test]
+async fn closing_after_a_failed_write_and_a_lost_commit_tells_both() {
+    let before = vec![ending_reply("c1"), failing_reply("c2")];
+    let cut = at_once(chunked(&[&head("c9"), BEGIN_NONE], false));
+    let server = routed(hrana_then(before, vec![false, false], cut)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    promptly(read(&mut s, "BEGIN")).await.1.unwrap();
+    promptly(owe_write(&mut s, FAILED_WRITE)).await;
+    promptly(owe_write(&mut s, "COMMIT")).await;
+    let closed = promptly(s.close()).await;
+    assert!(ended_after_a_failure(&closed, UNCONFIRMED), "{closed:?}");
+}
+
+#[tokio::test]
+async fn a_cut_write_rolled_back_after_a_failed_one_is_told_with_it_once_each() {
+    let cut = || {
+        let limits = limited(1, OnTruncate::Close);
+        closed_by_a_cut(RETURNING, limits, Before::OwedFailureInTransaction)
+    };
+    let (_server, s) = cut().await;
+    let closed = promptly(s.close()).await;
+    assert!(ended_after_a_failure(&closed, DROPPED), "{closed:?}");
+
+    let (_server, mut s) = cut().await;
+    let settled = promptly(s.settle()).await;
+    assert!(ended_with(&settled, DROPPED), "{settled:?}");
+    let settled = promptly(s.settle()).await;
+    assert!(constraint(&settled), "{settled:?}");
+    promptly(s.close()).await.expect("each told once");
 }
 
 #[tokio::test]
