@@ -71,6 +71,17 @@ fn end() -> Vec<u8> {
     frame("end", Vec::new())
 }
 
+/// The end of a unit that a cancel stopped, as a real server words it.
+fn stopped_end() -> Vec<u8> {
+    let message = "The streaming query was stopped before it completed";
+    let error = vec![
+        ("code", Param::Int(-32000)),
+        ("kind", Param::Text("Internal")),
+        ("message", Param::Text(message)),
+    ];
+    frame("end", vec![("error", Param::Object(error))])
+}
+
 async fn within<F: Future>(f: F) -> F::Output {
     tokio::time::timeout(Duration::from_secs(10), f)
         .await
@@ -84,6 +95,8 @@ enum Then {
     /// Hangs up once the client has had time to read every frame.
     HangUpLater,
     Silent,
+    /// Ends the unit as stopped once the client cancels it, and then falls silent.
+    StoppedByCancel,
 }
 
 /// A session whose server answers the first request with `frames`, and `then` ends or stalls.
@@ -93,6 +106,15 @@ async fn session(frames: Vec<Vec<u8>>, then: Then) -> Requests {
 
 /// [`session`] with `bound` as its drain bound.
 async fn session_within(frames: Vec<Vec<u8>>, then: Then, bound: Duration) -> Requests {
+    stoppable(frames, then, bound).await.0
+}
+
+/// [`session_within`] and the handle that cancels its unit.
+async fn stoppable(
+    frames: Vec<Vec<u8>>,
+    then: Then,
+    bound: Duration,
+) -> (Requests, Arc<SurrealCancel>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -107,6 +129,14 @@ async fn session_within(frames: Vec<Vec<u8>>, then: Then, bound: Duration) -> Re
             Then::HangUpLater => tokio::time::sleep(Duration::from_millis(250)).await,
             // Reads on without a word until the client closes.
             Then::Silent => while let Some(Ok(_)) = socket.next().await {},
+            Then::StoppedByCancel => {
+                while let Some(Ok(asked)) = socket.next().await {
+                    let call = asked.into_data();
+                    if String::from_utf8_lossy(&call).contains("query_cancel") {
+                        socket.send(Message::binary(stopped_end())).await.unwrap();
+                    }
+                }
+            }
         }
     });
     let tcp = TcpStream::connect(address).await.unwrap();
@@ -130,13 +160,13 @@ async fn session_within(frames: Vec<Vec<u8>>, then: Then, bound: Duration) -> Re
     tokio::spawn(serve(
         rpc,
         rules,
-        cancel,
+        Arc::clone(&cancel),
         place,
         Arc::default(),
         Debts::default(),
         rx,
     ));
-    requests
+    (requests, cancel)
 }
 
 /// Runs `sql` as the driver does, up to its first failure.
@@ -565,4 +595,64 @@ async fn a_unit_with_nothing_in_doubt_past_the_drain_bound_is_only_stopped() {
             "{sql}: {after:?}"
         );
     }
+}
+
+/// Reads results of `sql` up to the first the zero-row limit cuts, cancels the unit while the
+/// rest of it is unread, and settles twice.
+async fn cancelled_behind_its_row_limit(
+    sql: &str,
+    frames: Vec<Vec<u8>>,
+) -> [Result<(), ExecuteError>; 2] {
+    within(async {
+        let bound = Duration::from_secs(5);
+        let (requests, cancel) = stoppable(frames, Then::StoppedByCancel, bound).await;
+        let ctl = script(&requests, sql);
+        let limits = Limits {
+            max_rows: Some(0),
+            ..Limits::default()
+        };
+        loop {
+            assert!(matches!(next(&ctl).await, Some(Ok(()))), "{sql}");
+            let ran = execute(&ctl, limits).await;
+            if ran.expect("no result fails before the cancel").truncated {
+                break;
+            }
+        }
+        cancel.cancel();
+        drop(ctl);
+        [settle(&requests).await, settle(&requests).await]
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_write_cancelled_behind_its_row_limit_is_in_doubt() {
+    for (sql, frames) in [
+        ("CREATE a", vec![begin(1), value(0)]),
+        (
+            "BEGIN; CREATE a; COMMIT",
+            vec![begin(3), finished(0), value(1), finished(1)],
+        ),
+    ] {
+        let [settled, again] = cancelled_behind_its_row_limit(sql, frames).await;
+        assert!(
+            matches!(&settled, Err(ExecuteError::AnswerLost { reason, session_open: true, .. })
+                if reason.contains("cancelled")),
+            "{sql}: {settled:?}"
+        );
+        assert!(again.is_ok(), "{sql}, told twice: {again:?}");
+    }
+}
+
+/// The capped write finished before the cancel, which stopped only the one after it.
+#[tokio::test]
+async fn a_cancel_behind_a_saved_write_stays_a_plain_cancel() {
+    let sql = "LET $x = 1; CREATE a; CREATE b";
+    let frames = vec![begin(3), finished(0), value(1), finished(1)];
+    let [settled, again] = cancelled_behind_its_row_limit(sql, frames).await;
+    assert!(
+        matches!(settled, Err(ExecuteError::Cancelled)),
+        "{settled:?}"
+    );
+    assert!(again.is_ok(), "told twice: {again:?}");
 }
