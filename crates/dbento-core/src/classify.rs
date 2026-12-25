@@ -1033,10 +1033,11 @@ fn mysql_lexemes_with(sql: &str, backslash_escapes: bool, mode: Versioned) -> Ve
                 (end, Lexeme::Comment(&sql[i..end]))
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                let (body_end, end) = sql[i + 2..]
-                    .find("*/")
-                    .map_or((b.len(), b.len()), |k| (i + 2 + k, i + 4 + k));
-                let inner = &sql[i + 2..body_end];
+                // The end is looked for only where the scan goes on from it, which keeps a text
+                // of many openers linear.
+                let close = || sql[i + 2..].find("*/").map(|k| i + 2 + k);
+                let after = |close: Option<usize>| close.map_or(b.len(), |k| k + 2);
+                let inner = &sql[i + 2..];
                 match inner.strip_prefix('!').or_else(|| inner.strip_prefix("M!")) {
                     Some(_) if mode == Versioned::Skipped => {
                         let end = skipped_end(sql, i + 2);
@@ -1048,15 +1049,19 @@ fn mysql_lexemes_with(sql: &str, backslash_escapes: bool, mode: Versioned) -> Ve
                             .take(6)
                             .take_while(u8::is_ascii_digit)
                             .count();
-                        let body = &versioned[digits..];
+                        let start = b.len() - versioned.len() + digits;
                         if mode == Versioned::Runs {
-                            let start = body.as_ptr() as usize - sql.as_ptr() as usize;
                             (start, Lexeme::Comment(&sql[i..start]))
                         } else {
-                            (end, Lexeme::Versioned(body))
+                            let close = close();
+                            let body = &sql[start..close.unwrap_or(b.len())];
+                            (after(close), Lexeme::Versioned(body))
                         }
                     }
-                    None => (end, Lexeme::Comment(&sql[i..end])),
+                    None => {
+                        let end = after(close());
+                        (end, Lexeme::Comment(&sql[i..end]))
+                    }
                 }
             }
             b'*' if mode == Versioned::Runs && b.get(i + 1) == Some(&b'/') => {
@@ -3008,6 +3013,57 @@ mod mysql_set_statement_tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// Reads `sql` every way a statement is read, and fails after ten seconds. The thread is left
+    /// behind then, since a quadratic reading would hold the test for minutes.
+    fn read_in_time(shape: &str, sql: String) {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            mysql_classification(&sql);
+            mysql_wraps_more_than_a_read(&sql);
+            mysql_table_locks(&sql);
+            mysql_may_commit(&sql);
+            mysql_counts_rows(&sql);
+            let _ = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "{shape} took over ten seconds"
+        );
+    }
+
+    #[test]
+    fn long_hostile_texts_are_read_in_linear_time() {
+        const N: usize = 100_000;
+        let of = |part: &str| part.repeat(N);
+        for (shape, sql) in [
+            ("openers", format!("SELECT 1 {} */", of("/*!"))),
+            ("openers without an end", format!("SELECT 1 {}", of("/*!"))),
+            (
+                "openers after a nested comment",
+                format!("/*! /* */ {}", of("/*!")),
+            ),
+            ("nested comments", of("/*! /* */ ")),
+            ("nested comments that end", of("/*! /* */ */ ")),
+            (
+                "wrappers",
+                format!("{}DELETE FROM t", of("SET STATEMENT a=5 FOR ")),
+            ),
+            ("versioned wrappers", of("/*! SET STATEMENT a=5 FOR */ ")),
+            ("quotes in versioned comments", of("/*! ' */ ")),
+            ("quotes", format!("SET STATEMENT a={}", of("' \" ` "))),
+            (
+                "null tokens",
+                format!("SET STATEMENT a={}FOR DELETE FROM t", of("\\N")),
+            ),
+            (
+                "exponents",
+                format!("SET STATEMENT a={}FOR DELETE FROM t", of("1e+")),
+            ),
+        ] {
+            read_in_time(shape, sql);
+        }
     }
 
     #[test]
