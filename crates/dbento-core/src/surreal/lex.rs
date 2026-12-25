@@ -529,6 +529,7 @@ fn quoted_end(bytes: &[u8], open: usize) -> Option<usize> {
 }
 
 /// The byte after the blanks and comments at `start`; an unterminated comment runs to the end.
+#[cfg(feature = "surrealdb")]
 pub(crate) fn past_blanks(src: &str, start: usize) -> usize {
     let mut i = start;
     while let Some(c) = src[i..].chars().next() {
