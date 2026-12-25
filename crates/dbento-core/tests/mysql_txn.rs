@@ -76,6 +76,33 @@ async fn typed_control_is_reported_after_each_statement() {
     }
 }
 
+/// MariaDB runs the statement after FOR, so a wrapped BEGIN or COMMIT moves the state too.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_inside_set_statement_is_reported_as_if_it_stood_alone() {
+    for (label, fx) in my_fixtures("").await {
+        if fx.db.flavor() != MyFlavor::Mariadb {
+            continue;
+        }
+        fx.db.admin().await.query_drop(SETUP).await.unwrap();
+        let mut s = fx.session(SessionOptions::default()).await;
+        assert_eq!(
+            states(
+                &mut s,
+                "SET STATEMENT max_statement_time=5 FOR BEGIN; INSERT INTO t VALUES (1, 0); \
+                 SET STATEMENT max_statement_time=5 FOR COMMIT; SELECT 1"
+            )
+            .await,
+            [(true, Open), (true, Open), (true, Idle), (true, Idle)],
+            "{label}"
+        );
+        assert_eq!(
+            fx.db.scalar("SELECT COUNT(*) FROM t").await.as_deref(),
+            Some("1"),
+            "{label}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn each_prepared_statement_sees_the_state_the_last_one_left() {
     for (label, fx) in my_fixtures("").await {

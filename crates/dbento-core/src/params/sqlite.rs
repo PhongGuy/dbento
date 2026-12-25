@@ -1,7 +1,8 @@
 //! SQLite placeholder detection, lexed with sqlparser's SQLite dialect.
 //!
 //! Numbering follows SQLite: per statement, a new name or a bare `?` takes the next index
-//! after the highest so far, and `?N` takes N.
+//! after the highest so far, and `?N` takes N. The text is lexed as `parser_text` makes it
+//! readable, so only names leave this module, never positions.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,13 +12,14 @@ use sqlparser::{
 };
 
 use super::{ParamError, ParamName, Placeholder, gaps};
+use crate::classify::parser_text;
 
 /// SQLite's default SQLITE_MAX_VARIABLE_NUMBER, which the bundled build keeps.
 const MAX_VARIABLE: u32 = 32766;
 
 /// The script's placeholders, unique by name in order of first appearance; `Gap` per statement.
 pub(crate) fn placeholders(sql: &str) -> Result<Vec<Placeholder>, ParamError> {
-    let Ok(tokens) = Tokenizer::new(&SQLiteDialect {}, sql).tokenize() else {
+    let Some(tokens) = tokenized(sql) else {
         return Ok(vec![]);
     };
     let mut out: Vec<Placeholder> = Vec::new();
@@ -36,9 +38,15 @@ pub(crate) fn placeholders(sql: &str) -> Result<Vec<Placeholder>, ParamError> {
 
 /// Whether one statement's text is in the allowlist (after any WITH clause and EXPLAIN [QUERY PLAN]).
 pub(crate) fn takes_params(statement: &str) -> bool {
-    Tokenizer::new(&SQLiteDialect {}, statement)
+    tokenized(statement).is_some_and(|tokens| takes(&tokens))
+}
+
+/// `sql`'s tokens, past the byte order marks and vertical tabs that SQLite takes for whitespace
+/// and the lexer does not; `None` when the lexer refuses the text.
+fn tokenized(sql: &str) -> Option<Vec<Token>> {
+    Tokenizer::new(&SQLiteDialect {}, &parser_text(sql))
         .tokenize()
-        .is_ok_and(|tokens| takes(&tokens))
+        .ok()
 }
 
 /// A placeholder as lexed: a `?`, `?N` or a name with its sigil.

@@ -1,7 +1,7 @@
 use super::{WriteQuestion, unasked_note, write_question};
 use crate::Engine;
 use crate::classify::pg_classification;
-use crate::session::{Classification, Writes};
+use crate::session::{Classification, Unguarded, Writes};
 
 fn pg(sql: &str) -> Option<WriteQuestion> {
     write_question(
@@ -164,6 +164,16 @@ fn mysql_skips_hash_comments_to_name_the_write() {
         mysql("-- why\n# and why\nupdate t set x = 1 where id = 2"),
         Some(WriteQuestion::new("UPDATE", false))
     );
+}
+
+#[test]
+fn a_delete_inside_set_statement_is_asked_about_as_one_without_where() {
+    let class = crate::classify::mysql_classification(
+        "SET STATEMENT max_statement_time=5 FOR DELETE FROM t",
+    );
+    assert_eq!(class.unguarded, [Unguarded::DeleteWithoutWhere]);
+    let asked = mysql("SET STATEMENT max_statement_time=5 FOR DELETE FROM t WHERE a = 1");
+    assert_eq!(asked, Some(WriteQuestion::new("statement", false)));
 }
 
 #[test]

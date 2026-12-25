@@ -1,5 +1,5 @@
-use crate::support::{run, sqlite_fixture};
-use dbento_core::{Limits, SessionOptions, Unguarded, Writes};
+use crate::support::{collect, run, sqlite_fixture};
+use dbento_core::{AiLogin, Limits, Session, SessionOptions, Unguarded, Writes};
 
 #[tokio::test]
 async fn statements_are_classified_before_they_run() {
@@ -223,4 +223,97 @@ async fn odd_whitespace_warns_of_nothing_when_there_is_a_where_or_it_is_quoted()
             "{sql:?}"
         );
     }
+}
+
+/// Enough rows under an index for `pragma_optimize(-2)` to write statistics.
+const ANALYZABLE: &str = "CREATE TABLE t(a INTEGER, email TEXT); CREATE INDEX i ON t(a);
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 500)
+    INSERT INTO t SELECT x, 'e' || x FROM r;
+    CREATE VIEW v AS SELECT * FROM pragma_optimize(-2);";
+
+/// What the last statement of `sql` is classified as; the ones before it run.
+async fn last_writes(s: &mut Session, sql: &str) -> Writes {
+    let mut script = s.script(sql);
+    let mut writes = None;
+    while let Some(next) = script.next().await {
+        let mut pending = next.unwrap_or_else(|e| panic!("{sql:?}: {e}"));
+        writes = Some(pending.classification().writes);
+        if pending.is_last().await {
+            pending.skip();
+        } else {
+            collect(pending, Limits::default()).await.unwrap();
+        }
+    }
+    writes.unwrap()
+}
+
+/// SQLite calls these read-only, since the function runs its ANALYZE behind the statement.
+#[tokio::test]
+async fn a_query_that_calls_pragma_optimize_may_write() {
+    let fx = sqlite_fixture(ANALYZABLE, "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    for sql in [
+        "SELECT * FROM pragma_optimize(-2)",
+        "SELECT * FROM pragma_optimize",
+        "SELECT * FROM \"Pragma_Optimize\"(-2)",
+        "SELECT * FROM [PRAGMA_OPTIMIZE](-2) AS o",
+        "SELECT count(*) FROM pragma_optimize(-2)",
+        "SELECT 1 FROM t, main.pragma_optimize(-2)",
+        "WITH c AS (SELECT * FROM pragma_optimize(-2)) SELECT * FROM c",
+        "SELECT (SELECT count(*) FROM pragma_optimize(-2))",
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM pragma_optimize(-2))",
+        "\u{feff}/* c */ SELECT * FROM pragma_optimize(-2)",
+        "PRAGMA optimize(-2)",
+        "PRAGMA optimize",
+        "PRAGMA main.Optimize = -2",
+        "CREATE TEMP VIEW w AS SELECT * FROM pragma_optimize(-2); SELECT * FROM w",
+        "SELECT 'pragma'; SELECT * FROM v",
+    ] {
+        assert_eq!(last_writes(&mut s, sql).await, Writes::Yes, "{sql:?}");
+    }
+    for sql in [
+        "SELECT 'pragma_optimize'",
+        "SELECT 1 -- pragma_optimize(-2)",
+        "EXPLAIN SELECT * FROM pragma_optimize(-2)",
+        "EXPLAIN QUERY PLAN SELECT * FROM pragma_optimize(-2)",
+        "EXPLAIN PRAGMA optimize(-2)",
+        "SELECT name FROM pragma_table_info('t')",
+        "SELECT 1 AS pragma_optimize",
+        "PRAGMA cache_size = 7",
+    ] {
+        assert_eq!(last_writes(&mut s, sql).await, Writes::No, "{sql:?}");
+    }
+    let stats = "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'sqlite_stat%'";
+    assert_eq!(fx.count(stats), 0, "nothing was run yet");
+}
+
+/// One statement's answer must not colour the next, in either direction.
+#[tokio::test]
+async fn only_the_statement_that_calls_pragma_optimize_counts_as_a_write() {
+    let fx = sqlite_fixture(ANALYZABLE, "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let mut script = s.script("SELECT 1; SELECT * FROM pragma_optimize(-2); SELECT 2");
+    let mut seen = Vec::new();
+    while let Some(next) = script.next().await {
+        let mut pending = next.unwrap();
+        seen.push(pending.classification().writes);
+        // Looking ahead compiles the statement after this one.
+        pending.is_last().await;
+        pending.skip();
+    }
+    assert_eq!(seen, [Writes::No, Writes::Yes, Writes::No]);
+}
+
+/// Hidden columns keep the guard on, so a view of the file is seen through as well.
+#[tokio::test]
+async fn a_view_over_pragma_optimize_may_write_beside_hidden_columns() {
+    let fx = sqlite_fixture(
+        ANALYZABLE,
+        "[connections.lite.ai]\nhidden = [\"t.email\"]\n",
+    );
+    let mut o = SessionOptions::default();
+    o.ai = Some(AiLogin::new(None));
+    let mut s = fx.session(o).await;
+    assert_eq!(last_writes(&mut s, "SELECT * FROM v").await, Writes::Yes);
+    assert_eq!(last_writes(&mut s, "SELECT a FROM t").await, Writes::No);
 }
