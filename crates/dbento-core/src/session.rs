@@ -2717,15 +2717,20 @@ impl Session {
 
     /// Commits the open transaction block; a failed block is refused without sending anything.
     pub async fn commit(&mut self) -> Result<(), TxnError> {
+        let sent = self.unconfirmed.commit_sent();
         let committed = match self.txn_driver().ok_or(TxnError::Unsupported)? {
-            TxnDriver::Postgres(d) => d.commit().await,
+            TxnDriver::Postgres(d) => d.commit(&sent).await,
             TxnDriver::Sqlite(d) => d.commit().await,
             TxnDriver::Mysql(d) => d.commit().await,
             TxnDriver::Mssql(d) => d.commit().await,
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.commit().await,
         };
-        self.unconfirmed.settled_txn(committed)
+        // The opening settle may have met the loss of an earlier, dropped commit, so that one is
+        // told before the flag goes.
+        let told = self.unconfirmed.settled_txn(committed);
+        self.unconfirmed.commit_answered();
+        told
     }
 
     /// Rolls the open transaction block back, failed or not.

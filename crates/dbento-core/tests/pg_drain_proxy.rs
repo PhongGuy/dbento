@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dbento_core::{ExecuteError, Limits, RelationRef, Script, Session, SessionOptions};
+use dbento_core::{ExecuteError, Limits, RelationRef, Script, Session, SessionOptions, TxnError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -413,11 +413,101 @@ async fn closing_after_a_dropped_commit_the_server_never_answered_is_an_error() 
             .await
             .remove(0)
             .unwrap();
-        proxy.flow.send_replace(Flow::Hold);
-        let commit = tokio::time::timeout(Duration::from_millis(300), s.commit()).await;
-        assert!(commit.is_err(), "the commit answered through the hold");
+        drop_a_commit(&proxy, &mut s).await;
         let c = closed(s).await;
-        assert!(matches!(c, Err(ExecuteError::SessionClosed)), "{c:?}");
+        assert!(unconfirmed(&c), "{c:?}");
+    })
+    .await;
+}
+
+/// Drops the commit of `s` once it is sent, its answer held by the proxy.
+async fn drop_a_commit(proxy: &Proxy, s: &mut Session) {
+    proxy.flow.send_replace(Flow::Hold);
+    let commit = tokio::time::timeout(Duration::from_millis(300), s.commit()).await;
+    assert!(commit.is_err(), "the commit answered through the hold");
+}
+
+/// Whether `r` warns that the last write may not have been saved.
+fn unconfirmed(r: &Result<(), ExecuteError>) -> bool {
+    matches!(r, Err(ExecuteError::WriteUnconfirmed))
+}
+
+/// Cuts the session's connection and waits until the session has noticed.
+async fn cut(proxy: &Proxy, s: &Session) {
+    proxy.flow.send_replace(Flow::Cut);
+    tokio::time::timeout(Duration::from_secs(10), s.closed())
+        .await
+        .expect("the session notices the cut");
+}
+
+#[tokio::test]
+async fn a_dropped_commit_lost_with_the_connection_is_unconfirmed_once() {
+    bounded(async {
+        let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        run(&mut s, "INSERT INTO t VALUES (1)", Limits::default())
+            .await
+            .remove(0)
+            .unwrap();
+        drop_a_commit(&proxy, &mut s).await;
+        cut(&proxy, &s).await;
+        let r = settled(&mut s).await;
+        assert!(unconfirmed(&r), "{r:?}");
+        let again = settled(&mut s).await;
+        assert!(
+            matches!(again, Err(ExecuteError::SessionClosed)),
+            "{again:?}"
+        );
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_commit_before_a_lost_connection_gives_no_warning() {
+    bounded(async {
+        for failed in [true, false] {
+            let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+            if failed {
+                s.begin().await.unwrap();
+                let bad = run(&mut s, "SELECT 1 / 0", Limits::default())
+                    .await
+                    .remove(0);
+                assert!(bad.is_err());
+            }
+            let refused = s.commit().await;
+            assert!(
+                matches!(refused, Err(TxnError::Failed | TxnError::NotOpen)),
+                "{refused:?}"
+            );
+            cut(&proxy, &s).await;
+            let r = settled(&mut s).await;
+            assert!(
+                matches!(r, Err(ExecuteError::SessionClosed)),
+                "failed {failed}: {r:?}"
+            );
+        }
+    })
+    .await;
+}
+
+// The rollback is refused only once the commit has answered, so nothing is left to warn of.
+#[tokio::test]
+async fn a_dropped_commit_that_a_refused_rollback_saw_end_gives_no_warning() {
+    bounded(async {
+        let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        run(&mut s, "INSERT INTO t VALUES (1)", Limits::default())
+            .await
+            .remove(0)
+            .unwrap();
+        drop_a_commit(&proxy, &mut s).await;
+        proxy.flow.send_replace(Flow::Open);
+        let refused = s.rollback().await;
+        assert!(matches!(refused, Err(TxnError::NotOpen)), "{refused:?}");
+        cut(&proxy, &s).await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
     })
     .await;
 }

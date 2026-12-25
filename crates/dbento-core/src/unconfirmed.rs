@@ -7,6 +7,10 @@ use crate::{
     sqlite::past_filler,
 };
 use dbento_workspace::Engine;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// One session's flag: a statement that could save changes was handed to the driver and the
 /// database has not confirmed its end.
@@ -16,6 +20,9 @@ pub(crate) struct Unconfirmed {
     /// The database itself refuses the session's writes.
     enforced: bool,
     open: bool,
+    /// A `Session::commit` sent its COMMIT and nobody has told how it ended. Apart from `open`, so
+    /// a refused commit leaves an earlier statement's flag alone.
+    commit_sent: Arc<AtomicBool>,
 }
 
 impl Unconfirmed {
@@ -25,7 +32,25 @@ impl Unconfirmed {
             engine,
             enforced,
             open: false,
+            commit_sent: Arc::default(),
         }
+    }
+
+    /// What a driver's `commit` sets in the poll that sends its COMMIT, so a commit dropped before
+    /// its answer still warns.
+    pub(crate) fn commit_sent(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.commit_sent)
+    }
+
+    /// `Session::commit` has answered, which told how its COMMIT ended or that none was sent.
+    pub(crate) fn commit_answered(&self) {
+        self.commit_sent.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a statement or a COMMIT was still unconfirmed, which the caller now tells.
+    fn take_open(&mut self) -> bool {
+        let commit = self.commit_sent.swap(false, Ordering::SeqCst);
+        std::mem::take(&mut self.open) || commit
     }
 
     /// Notes `sql`, about to run in transaction `state`. Called before `execute` awaits, so a
@@ -62,7 +87,7 @@ impl Unconfirmed {
             if runs_on {
                 return e;
             }
-            let open = std::mem::take(&mut self.open);
+            let open = self.take_open();
             if open && matches!(e, ExecuteError::SessionClosed) {
                 ExecuteError::WriteUnconfirmed
             } else {
@@ -94,7 +119,7 @@ impl Unconfirmed {
         r.map_err(|e| {
             // One that kept the session saved nothing, such as a COMMIT with no transaction open.
             let lost = ended && matches!(e, ExecuteError::IncompleteResult { .. });
-            if lost && std::mem::take(&mut self.open) {
+            if lost && self.take_open() {
                 ExecuteError::WriteUnconfirmed
             } else {
                 e
@@ -111,7 +136,7 @@ impl Unconfirmed {
     ) -> Result<T, ExecuteError> {
         r.map_err(|e| {
             let stopped = matches!(e, ExecuteError::Cancelled | ExecuteError::Timeout);
-            if unseen && stopped && std::mem::take(&mut self.open) {
+            if unseen && stopped && self.take_open() {
                 ExecuteError::WriteUnconfirmed
             } else {
                 e
@@ -169,13 +194,23 @@ impl Unconfirmed {
                 Ok(())
             }
             Err(TxnError::Session(e)) => self.seen(Err(e)).map_err(TxnError::Session),
-            Err(e) => Err(e),
+            Err(e) => {
+                // Refused by the state a full settle left, so an earlier dropped COMMIT has ended.
+                if matches!(
+                    e,
+                    TxnError::NotOpen | TxnError::AlreadyOpen | TxnError::Failed
+                ) {
+                    self.commit_answered();
+                }
+                Err(e)
+            }
         }
     }
 
     /// The database confirmed the end of everything sent.
     fn ended(&mut self) {
         self.open = false;
+        self.commit_answered();
     }
 
     /// Whether one batch of this engine answers with several results.
@@ -793,6 +828,77 @@ mod tests {
             matches!(r, Err(TxnError::CommitUnknown(ExecuteError::SessionClosed))),
             "{r:?}"
         );
+    }
+
+    /// A flag whose COMMIT was sent by a commit that was then dropped.
+    fn dropped_commit(sent: &[&str]) -> Unconfirmed {
+        let flag = after(sent);
+        flag.commit_sent().store(true, Ordering::SeqCst);
+        flag
+    }
+
+    /// One way a session passes on the answer it is given.
+    type Teller = fn(&mut Unconfirmed, Result<(), ExecuteError>) -> Result<(), ExecuteError>;
+
+    #[test]
+    fn a_dropped_commit_is_unconfirmed_once_wherever_a_write_is() {
+        let stop = || Err(ExecuteError::Timeout);
+        let cut = || {
+            Err(ExecuteError::IncompleteResult {
+                rows_delivered: 0,
+                began: false,
+            })
+        };
+        let tellers: [Teller; 5] = [
+            |f, _| f.seen(CLOSED),
+            |f, _| f.settled(CLOSED),
+            |f, r| f.unheard(r, true),
+            |f, r| f.broke_off(r, true),
+            // The opening settle of a second commit.
+            |f, r| match f.settled_txn(r.map_err(TxnError::Session)) {
+                Err(TxnError::Session(e)) => Err(e),
+                other => panic!("{other:?}"),
+            },
+        ];
+        for (step, (tell, r)) in tellers
+            .into_iter()
+            .zip([CLOSED, CLOSED, stop(), cut(), CLOSED])
+            .enumerate()
+        {
+            let mut flag = dropped_commit(&[]);
+            let first = tell(&mut flag, r);
+            assert!(unconfirmed(&first), "{step}: {first:?}");
+            let second = flag.seen(CLOSED);
+            assert!(plain(&second), "{step}: {second:?}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_commit_that_ended_gives_no_warning() {
+        let ends: [fn(&mut Unconfirmed); 4] = [
+            |f| f.settled(Ok(())).unwrap(),
+            |f| drop(f.next(NEXT, false)),
+            |f| drop(f.settled_txn(Err(TxnError::NotOpen))),
+            |f| f.commit_answered(),
+        ];
+        for (step, end) in ends.into_iter().enumerate() {
+            let mut flag = dropped_commit(&[]);
+            end(&mut flag);
+            let r = flag.seen(CLOSED);
+            assert!(plain(&r), "{step}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_commit_leaves_an_earlier_write_open() {
+        for refusal in [TxnError::NotOpen, TxnError::Failed, TxnError::Unsupported] {
+            let label = refusal.to_string();
+            let mut flag = after(&[WRITE]);
+            assert!(flag.settled_txn(Err(refusal)).is_err());
+            flag.commit_answered();
+            let r = flag.seen(CLOSED);
+            assert!(unconfirmed(&r), "{label}: {r:?}");
+        }
     }
 
     #[test]

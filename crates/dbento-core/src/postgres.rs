@@ -2329,7 +2329,8 @@ impl PgDriver {
     /// Commits the open block. A failed block is refused unsent, since the server would only
     /// roll it back; a COMMIT whose session ends before the answer is `CommitUnknown`. Dropped
     /// before the answer, the COMMIT stays owed, so the next settle or close tells its fate.
-    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+    /// Sets `sent` in the poll that sends the COMMIT, never for a refused one.
+    pub(crate) async fn commit(&mut self, sent: &AtomicBool) -> Result<(), TxnError> {
         self.settle_for_txn().await?;
         match self.transaction_state() {
             TxnState::Open => {}
@@ -2341,6 +2342,8 @@ impl PgDriver {
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
         lock(&self.owed).pin();
+        // No await comes before the send, so a drop finds both done or neither.
+        sent.store(true, Ordering::SeqCst);
         let Err(e) = self.answered("COMMIT", Effect::EndsBlock).await else {
             return Ok(());
         };
