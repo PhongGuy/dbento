@@ -386,6 +386,17 @@ impl ToolError {
         self.with_request_id(id)
     }
 
+    /// This failure, met before the approval of request `id` was used, as the waiting call's
+    /// answer: every field it carried stays, and the message first says so.
+    pub(crate) fn into_unspent(mut self, id: &str) -> Self {
+        self.message = format!(
+            "nothing ran, and this call left approval request {id} unspent; once this is fixed, \
+             retry the identical call; {}",
+            self.message
+        );
+        self.with_request_id(id)
+    }
+
     /// The same failure with `note` appended to its message.
     pub(crate) fn with_note(mut self, note: &str) -> Self {
         self.message.push_str(note);

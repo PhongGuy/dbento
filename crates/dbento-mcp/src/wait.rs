@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::{
-    ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, RunTicket, Verdict,
-    WaitGuard, Withdraw,
+    ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, Engine, RunTicket,
+    Verdict, WaitGuard, Withdraw,
 };
 use rmcp::RoleServer;
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
@@ -14,8 +14,8 @@ use rmcp::service::RequestContext;
 
 use crate::error::ToolError;
 use crate::execute::{
-    ExecuteArgs, ExecuteResult, Grant, connection_changed, denied, read_only_connection,
-    run_granted, unavailable,
+    ExecuteArgs, ExecuteResult, Grant, check_token, connection_changed, denied,
+    read_only_connection, run_granted, unavailable,
 };
 use crate::server::{DbentoServer, Found};
 use crate::session::first_cancel;
@@ -173,9 +173,9 @@ async fn peek(dir: &Path, id: &str, poll: Duration) -> Result<Peeked, ToolError>
     }
 }
 
-/// Checks the connection still matches, then claims, unless `claim_by` passed or the call
-/// was cancelled first. A refused answer is an `Exit::Failed`; a claim that finds nothing is
-/// `Closed`.
+/// Checks the connection still matches and its token can still write, then claims, unless
+/// `claim_by` passed or the call was cancelled first. A refused answer is an `Exit::Failed`; a
+/// claim that finds nothing is `Closed`.
 async fn settle(
     server: &DbentoServer,
     args: &ExecuteArgs,
@@ -222,6 +222,8 @@ async fn settle(
         };
         return Err(Exit::Failed(answer));
     }
+    let checked = found.conn.engine() == Engine::Libsql
+        && usable(server, context, dir, request, &found, claim_by).await?;
     // The bound and the cancel are checked in the same hop as the claim, as late as they
     // can be, so nothing is claimed after either.
     let (id, ct) = (request.id().to_owned(), context.ct.clone());
@@ -238,6 +240,8 @@ async fn settle(
     .await
     .map_err(Exit::Failed)?;
     match taken {
+        // The check used up the wait, and the user did answer.
+        Taken::Late if checked => Err(Exit::Failed(check_timed_out().into_unspent(request.id()))),
         Taken::Late => Err(Exit::Deadline),
         Taken::Cancelled => Err(Exit::Cancelled),
         Taken::Claimed(Claim::Granted, _, ticket) => {
@@ -255,6 +259,42 @@ async fn settle(
             "the approval store answered an unknown claim",
         ))),
     }
+}
+
+/// Fails unless the token `found` has now may write, asking no later than `claim_by`; nothing is
+/// claimed. False when it did not ask: a denial is told whatever the token is.
+async fn usable(
+    server: &DbentoServer,
+    context: &RequestContext<RoleServer>,
+    dir: &Path,
+    request: &ApprovalRequest,
+    found: &Found,
+    claim_by: Instant,
+) -> Result<bool, Exit> {
+    let asked = request.clone();
+    let verdict = blocking(dir, move |store| Ok(store.verdict(&asked)))
+        .await
+        .map_err(Exit::Failed)?;
+    if verdict == Verdict::Denied {
+        return Ok(false);
+    }
+    let check = tokio::time::timeout_at(claim_by.into(), check_token(server, found));
+    match first_cancel(context.ct.cancelled(), check).await {
+        None => Err(Exit::Cancelled),
+        Some(answer) => answer
+            .unwrap_or_else(|_| Err(check_timed_out()))
+            .map(|()| true)
+            .map_err(|e| Exit::Failed(e.into_unspent(request.id()))),
+    }
+}
+
+/// The failure when the server did not say in time whether the token may write.
+fn check_timed_out() -> ToolError {
+    ToolError::new(
+        "timeout",
+        "the server did not confirm in time that the connection's auth token can still write"
+            .to_owned(),
+    )
 }
 
 /// Answers a claimed answer: runs a granted statement once, or reports the denial.
