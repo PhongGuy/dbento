@@ -826,6 +826,8 @@ struct Unread {
     phase: Phase,
     /// How long `phase` may still take, over every settle that reads this result.
     left: Duration,
+    /// For a `Session::commit`, the flag that its end is unknown; `finish` clears it.
+    commit: Option<Arc<AtomicBool>>,
 }
 
 /// How far the drain of an owed result has come.
@@ -1151,12 +1153,23 @@ enum End {
 /// rest, which it then reads on, since that may still commit. `Stopped` and `Lost` leave the
 /// connection aborted. Dropped midway, `u` keeps its place and can be read on.
 async fn finish(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
+    let end = read_to_end(u, cancel, abort).await;
+    // Saved or refused, the server has said which; a refusal is kept for the caller.
+    if let (End::Ended, Some(sent)) = (&end, &u.commit) {
+        sent.store(false, Ordering::SeqCst);
+    }
+    end
+}
+
+/// `finish` without what the end means for a commit.
+async fn read_to_end(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
     let Unread {
         rows,
         kind,
         error,
         phase,
         left,
+        commit: _,
     } = u;
     if let Phase::Draining = phase {
         // An error reads on to ReadyForQuery, so the connection is ready for the next request.
@@ -2344,8 +2357,9 @@ impl PgDriver {
     /// Commits the open block. A failed block is refused unsent, since the server would only
     /// roll it back; a COMMIT whose session ends before the answer is `CommitUnknown`. Dropped
     /// before the answer, the COMMIT stays owed, so the next settle or close tells its fate.
-    /// Sets `sent` in the poll that sends the COMMIT, never for a refused one.
-    pub(crate) async fn commit(&mut self, sent: &AtomicBool) -> Result<(), TxnError> {
+    /// Sets `sent` in the poll that sends the COMMIT, never for a refused one, and clears it once
+    /// a dropped one's answer has been read.
+    pub(crate) async fn commit(&mut self, sent: &Arc<AtomicBool>) -> Result<(), TxnError> {
         self.settle_for_txn().await?;
         match self.transaction_state() {
             TxnState::Open => {}
@@ -2359,14 +2373,19 @@ impl PgDriver {
         lock(&self.owed).pin();
         // No await comes before the send, so a drop finds both done or neither.
         sent.store(true, Ordering::SeqCst);
-        let Err(e) = self.answered("COMMIT", Effect::EndsBlock).await else {
+        let Err(e) = self.owing("COMMIT", Effect::EndsBlock, Some(sent)).await else {
             return Ok(());
         };
         let answered = e.as_db_error().is_some();
+        let err = self.catalog_error(e);
+        // A refusal is known from here on, and a drop below keeps it for the caller.
+        if !err.closes_session() {
+            sent.store(false, Ordering::SeqCst);
+        }
         let held = HeldError {
             owed: &self.owed,
             effect: Effect::EndsBlock,
-            err: Some(self.catalog_error(e)),
+            err: Some(err),
         };
         await_ready(&self.client, answered).await;
         match held.release() {
@@ -2378,12 +2397,23 @@ impl PgDriver {
     /// Runs one command to its end or its first error. Dropped before that, the command is owed
     /// with `effect`, so the next settle or close waits for its answer.
     async fn answered(&self, sql: &str, effect: Effect) -> Result<(), tokio_postgres::Error> {
+        self.owing(sql, effect, None).await
+    }
+
+    /// `answered`, with the flag of a commit whose end is unknown until its answer is read.
+    async fn owing(
+        &self,
+        sql: &str,
+        effect: Effect,
+        commit: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), tokio_postgres::Error> {
         // Sent and guarded in one poll, so no drop can fall between the two.
         let mut sent = Sent {
             owed: &self.owed,
             rows: Some(Box::pin(self.client.simple_query_raw(sql).await?)),
             effect,
             left: self.cancel.drain_cap,
+            commit: commit.cloned(),
         };
         while let Some(rows) = sent.rows.as_mut() {
             match rows.next().await {
@@ -2769,6 +2799,7 @@ impl PgStream {
             error: None,
             phase: Phase::Draining,
             left: self.cancel.drain_cap,
+            commit: None,
         }));
     }
 
@@ -2812,6 +2843,7 @@ struct Sent<'a> {
     rows: Option<Pin<Box<SimpleQueryStream>>>,
     effect: Effect,
     left: Duration,
+    commit: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for Sent<'_> {
@@ -2826,6 +2858,7 @@ impl Drop for Sent<'_> {
                 error: None,
                 phase: Phase::Draining,
                 left: self.left,
+                commit: self.commit.take(),
             }));
         }
     }

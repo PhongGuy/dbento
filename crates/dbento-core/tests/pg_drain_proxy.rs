@@ -628,6 +628,64 @@ async fn a_write_cut_off_right_after_its_answer_is_unconfirmed_only_with_values(
     .await;
 }
 
+/// Drops a commit under `flow`, lets a lookup read how it ended and cuts the connection. The
+/// commit fails on a deferred unique key if `refused`.
+async fn a_dropped_commit_a_lookup_saw_end(refused: bool, flow: Flow) -> Session {
+    let (fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+    let admin = fx.db.admin().await;
+    admin
+        .batch_execute("CREATE TABLE d(k int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+        .await
+        .unwrap();
+    s.begin().await.unwrap();
+    let sql = if refused {
+        "INSERT INTO d VALUES (1), (1)"
+    } else {
+        "INSERT INTO d VALUES (1)"
+    };
+    run(&mut s, sql, Limits::default()).await.remove(0).unwrap();
+    proxy.flow.send_replace(flow);
+    let commit = tokio::time::timeout(Duration::from_millis(500), s.commit()).await;
+    assert!(commit.is_err(), "the commit answered through the hold");
+    proxy.flow.send_replace(Flow::Open);
+    s.schemas().await.unwrap();
+    let saved = fx.db.scalar("SELECT count(*)::text FROM d").await;
+    let expected = if refused { "0" } else { "1" };
+    assert_eq!(
+        saved.as_deref(),
+        Some(expected),
+        "rows after a dropped commit, refused {refused}"
+    );
+    cut(&proxy, &s).await;
+    s
+}
+
+#[tokio::test]
+async fn a_dropped_commit_that_a_lookup_saw_saved_gives_no_warning() {
+    bounded(async {
+        let mut s = a_dropped_commit_a_lookup_saw_end(false, Flow::Hold).await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dropped_commit_that_a_lookup_saw_refused_is_told_once() {
+    bounded(async {
+        // Dropped before any answer, and once it had read the error but not the end.
+        for flow in [Flow::Hold, Flow::UpToError { end: false }] {
+            let mut s = a_dropped_commit_a_lookup_saw_end(true, flow).await;
+            let r = settled(&mut s).await;
+            assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+            let c = closed(s).await;
+            assert!(duplicate_key(&c), "{c:?}");
+        }
+    })
+    .await;
+}
+
 /// Waits until the cap's cancel has reached the proxy.
 async fn cancel_sent(proxy: &Proxy) {
     let sent = until(|| async { proxy.cancels.load(Ordering::SeqCst) == 1 }).await;
