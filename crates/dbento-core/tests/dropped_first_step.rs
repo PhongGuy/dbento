@@ -560,7 +560,20 @@ mod postgres {
             after.as_millis()
         );
         abandon(&mut s, &sql).await;
+        assert!(stubborn_sleeps(&fx).await, "the insert never slept");
         (fx, s)
+    }
+
+    /// Waits until `stubborn` sleeps, or its row is there because it already ended. A cancel
+    /// that comes before the sleep is not swallowed: it stops the statement for real.
+    async fn stubborn_sleeps(fx: &PgFixture) -> bool {
+        let asleep = "SELECT count(*)::text FROM pg_stat_activity \
+            WHERE datname = current_database() AND wait_event = 'PgSleep'";
+        until(|| async {
+            fx.db.scalar(asleep).await.as_deref() == Some("1")
+                || values(fx).await.as_deref() == Some("session")
+        })
+        .await
     }
 
     /// Waits until the insert that outlived its session has committed its row.
@@ -612,6 +625,7 @@ mod postgres {
         }
         assert_eq!(s.transaction_state(), TxnState::Open);
         abandon(&mut s, "COMMIT").await;
+        assert!(stubborn_sleeps(&fx).await, "the commit never slept");
         let r = settled(&mut s).await;
         assert!(matches!(r, Err(ExecuteError::WriteUnconfirmed)), "{r:?}");
         let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
@@ -1581,17 +1595,13 @@ mod postgres {
         closed(s).await.unwrap();
     }
 
-    /// The holder's lock on the constraint catalog, which `relation_objects` reads. A backend that
-    /// starts never reads it, unlike `pg_trigger`, so the tests' own probes can still connect.
-    const HOLD_CONSTRAINTS: &str =
-        "BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE";
-
-    /// The holder's lock on the catalogs of column defaults and dependencies. `columns` reads the
-    /// first; a backend that starts reads neither, even when it has to rebuild its catalog cache.
+    /// Holds up a lookup of a schema's objects, which reads `pg_depend`, and one of a table's
+    /// columns, which reads `pg_attrdef`. A backend that starts may open any catalog that has a
+    /// system cache. These two have none, so the tests' own probes can still connect.
     const HOLD_CATALOGS: &str =
         "BEGIN; LOCK TABLE pg_catalog.pg_depend, pg_catalog.pg_attrdef IN ACCESS EXCLUSIVE MODE";
 
-    /// How far a lookup of `t`'s objects gets before its future is dropped.
+    /// How far a lookup of objects gets before its future is dropped.
     #[derive(Debug, Clone, Copy)]
     enum LookupDrop {
         /// Its query waits on the holder's lock, which goes once the lookup is dropped.
@@ -1602,13 +1612,13 @@ mod postgres {
         Opening,
     }
 
-    /// Drops a lookup of `t`'s objects at `at`.
+    /// Drops a lookup of objects at `at`.
     async fn drop_a_lookup(held: &mut Held, at: LookupDrop) {
         let t = dbento_core::RelationRef::new("public", "t");
         match at {
             LookupDrop::Querying | LookupDrop::Blocked => {
-                held.holder.batch_execute(HOLD_CONSTRAINTS).await.unwrap();
-                let lookup = held.s.relation_objects(&t);
+                held.holder.batch_execute(HOLD_CATALOGS).await.unwrap();
+                let lookup = held.s.schema_objects("public");
                 let r = tokio::time::timeout(Duration::from_millis(500), lookup).await;
                 assert!(r.is_err(), "the lookup answered: {r:?}");
                 assert!(

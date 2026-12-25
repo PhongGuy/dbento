@@ -253,6 +253,7 @@ fn an_empty_database_code_shows_no_code() {
         writes: None,
         session_gen: 0,
         count: CountState::Idle,
+        after: Default::default(),
     };
     let v = error_view(&r).unwrap();
     assert_eq!((v.message.as_str(), v.code.as_deref()), ("x", None));
@@ -278,6 +279,7 @@ fn a_lost_answer_keeps_the_transport_code_only_while_the_session_is_open() {
             writes: None,
             session_gen: 0,
             count: CountState::Idle,
+            after: Default::default(),
         };
         let v = error_view(&r).unwrap();
         assert_eq!(v.code.as_deref(), code);
@@ -303,6 +305,7 @@ fn a_timeout_names_the_configured_statement_timeout() {
             writes: None,
             session_gen: 0,
             count: CountState::Idle,
+            after: Default::default(),
         }
     };
     let message = |engine, limit| error_view_timed(&timed_out(engine), limit).unwrap().message;

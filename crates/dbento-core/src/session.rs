@@ -818,6 +818,23 @@ impl ExecuteError {
         }
     }
 
+    /// What to say of the write `sql` that `engine` reports as cancelled; None only where its own
+    /// transaction surely saved nothing, which leaves out a sequence moved by `setval` or a remote
+    /// commit by `dblink_exec`. `sql` must be one statement's text, never a whole script.
+    pub fn cancelled_write(engine: Engine, sql: &str) -> Option<String> {
+        if crate::classify::cancel_saves_nothing(engine, sql) {
+            return None;
+        }
+        let stopped = ExecuteError::Cancelled.message_for(engine);
+        // libSQL's own text for a stop already says to check before running it again.
+        if engine == Engine::Libsql {
+            return Some(stopped);
+        }
+        Some(format!(
+            "{stopped}; the write may or may not have committed, so check before running it again"
+        ))
+    }
+
     /// True when the session can run nothing more, whatever the reason it closed.
     pub fn closes_session(&self) -> bool {
         matches!(
@@ -3560,6 +3577,42 @@ mod tests {
             ExecuteError::Cancelled.message_for(Engine::Mongodb),
             "the statement was cancelled here; a write may keep running on the server until it \
              ends or hits the time limit"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_write_says_it_may_be_kept_unless_it_surely_saved_nothing() {
+        const UNSURE: &str =
+            "; the write may or may not have committed, so check before running it again";
+        let insert = "INSERT INTO t VALUES (1)";
+        for engine in [Engine::Postgres, Engine::Sqlite] {
+            assert_eq!(ExecuteError::cancelled_write(engine, insert), None);
+        }
+        assert_eq!(
+            ExecuteError::cancelled_write(Engine::Postgres, "CALL p()"),
+            Some(format!("the statement was cancelled{UNSURE}"))
+        );
+        for engine in [
+            Engine::Duckdb,
+            Engine::Mysql,
+            Engine::Mssql,
+            Engine::Mongodb,
+            Engine::Surrealdb,
+            Engine::Redis,
+            Engine::Dynamodb,
+            Engine::S3,
+        ] {
+            let lead = ExecuteError::Cancelled.message_for(engine);
+            assert_eq!(
+                ExecuteError::cancelled_write(engine, insert),
+                Some(format!("{lead}{UNSURE}")),
+                "{engine:?}"
+            );
+        }
+        // libSQL's own words already say that the write may stand and to check first.
+        assert_eq!(
+            ExecuteError::cancelled_write(Engine::Libsql, insert),
+            Some(ExecuteError::Cancelled.message_for(Engine::Libsql))
         );
     }
 

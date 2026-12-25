@@ -51,7 +51,7 @@ async fn a_select_connects_lazily_and_streams() {
         }
     ));
     assert!(
-        matches!(next(&ev).await, Event::Executing { run_id: 1, stmt: 0, sql } if sql.contains("SELECT 1 AS a"))
+        matches!(next(&ev).await, Event::Executing { run_id: 1, stmt: 0, sql, .. } if sql.contains("SELECT 1 AS a"))
     );
     match next(&ev).await {
         Event::StatementStarted {
@@ -329,7 +329,9 @@ async fn cancel_stops_a_long_statement() {
         panic!("not connected")
     };
     // SQLite answers `execute` only after the first step, which here never ends.
-    assert!(matches!(next(&ev).await, Event::Executing { run_id: 1, stmt: 0, sql } if sql == LONG));
+    assert!(
+        matches!(next(&ev).await, Event::Executing { run_id: 1, stmt: 0, sql, .. } if sql == LONG)
+    );
     tokio::time::sleep(Duration::from_millis(300)).await;
     cancel.cancel();
     loop {

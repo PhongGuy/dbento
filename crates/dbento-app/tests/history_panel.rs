@@ -114,6 +114,25 @@ fn the_panel_lists_this_workspaces_runs_newest_first(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_rows_detail_shows_its_whole_text_in_a_tooltip(cx: &mut TestAppContext) {
+    let (_fx, _files, win, _) = started(cx);
+    wait_rows(
+        cx,
+        win,
+        &["DELETE FROM t WHERE x = 1", "SELECT 2 FROM pg", "SELECT 1"],
+    );
+    support::hover(cx, win, ("history-detail", 0usize));
+    // Tooltips show after a hover delay.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert!(present(cx, win, "tooltip-text"), "the detail has a tooltip");
+    assert_eq!(
+        label_of(cx, win, "tooltip-text").as_deref(),
+        Some("lite \u{b7} failed: no such table: t \u{b7} 4 ms")
+    );
+}
+
+#[gpui_kit::test]
 fn search_narrows_case_insensitively(cx: &mut TestAppContext) {
     let (_fx, _files, win, shell) = started(cx);
     let search = shell.read_with(cx, |s, cx| {
