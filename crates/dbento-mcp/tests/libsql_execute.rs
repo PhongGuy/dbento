@@ -755,13 +755,18 @@ async fn a_target_changed_during_the_token_check_files_a_new_request() {
     assert_ne!(pending[0].id(), old, "for the new target");
 }
 
-/// The answer of a call whose connection changed with no approval to carry over: nothing is filed,
-/// since the statement was read for what the connection was before.
+/// The answer of a call whose connection changed with no approval to carry over: nothing is filed
+/// for the new target, since the statement was read for what the connection was before.
 fn assert_filed_nothing(mcp: &TestServer, e: &Value, target: &str) {
     assert_eq!(e["code"], "connection_changed", "{e}");
     assert!(e.get("request_id").is_none(), "{e}");
     let message = e["message"].as_str().unwrap();
-    for part in ["filed no request", "ran nothing", "\"lq\"", target] {
+    for part in [
+        "no request was filed for the connection as it is now",
+        "ran nothing",
+        "\"lq\"",
+        target,
+    ] {
         assert!(message.contains(part), "{part} missing: {message}");
     }
     assert!(mcp.approvals().pending().is_empty(), "filed: {e}");
@@ -773,6 +778,9 @@ async fn an_engine_changed_during_the_token_check_files_nothing() {
     let edit = |_: &str| ON_SQLITE.to_owned();
     let (mcp, e, _) = changed_during_the_check(&server, "ex_late_engine", edit).await;
     assert_filed_nothing(&mcp, &e, "moved.db");
+    // This call did file one, for the connection as it was.
+    let message = e["message"].as_str().unwrap();
+    assert!(!message.contains("filed no request"), "{message}");
 }
 
 /// Calls a DELETE of one of `table`'s two rows, answered with `decision` beforehand, and edits the

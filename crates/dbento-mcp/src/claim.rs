@@ -186,7 +186,8 @@ fn changed_unfiled(name: &str, display: &str) -> ToolError {
         "connection_changed",
         format!(
             "connection {name:?} changed while this call was being checked; it now points at \
-             {display}. This call ran nothing and filed no request; retry the identical call."
+             {display}. This call ran nothing, and no request was filed for the connection as it is \
+             now; retry the identical call."
         ),
     )
 }
