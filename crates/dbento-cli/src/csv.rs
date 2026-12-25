@@ -121,9 +121,14 @@ impl<W: Write, E: Write> Sink for CsvSink<W, E> {
         index: usize,
         _sql: Option<&str>,
         error: &ExecuteError,
+        unsure: Option<&str>,
         _elapsed: Duration,
     ) -> io::Result<()> {
-        writeln!(self.err, "{}", error_note(index, error, self.engine))
+        writeln!(
+            self.err,
+            "{}",
+            error_note(index, error, unsure, self.engine)
+        )
     }
 
     fn refused(&mut self, index: usize, _sql: &str, refusal: &Refusal) -> io::Result<()> {
@@ -131,7 +136,7 @@ impl<W: Write, E: Write> Sink for CsvSink<W, E> {
     }
 
     /// A closing failure is already on stderr, where these formats report every error.
-    fn end(&mut self, _closing: Option<&ExecuteError>) -> io::Result<()> {
+    fn end(&mut self, _closing: Option<&ExecuteError>, _unsure: Option<&str>) -> io::Result<()> {
         self.out.flush()
     }
 }

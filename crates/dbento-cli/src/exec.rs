@@ -118,19 +118,22 @@ pub(crate) trait Sink {
     fn started(&mut self, index: usize, sql: &str, columns: &[ColumnInfo]) -> io::Result<()>;
     fn batch(&mut self, batch: &ResultBatch) -> io::Result<()>;
     fn finished(&mut self, outcome: &Outcome, elapsed: Duration) -> io::Result<()>;
-    /// `sql` is None only when the statement's text is unknown.
+    /// `sql` is None only when the statement's text is unknown; `unsure` is the error's text when
+    /// it leaves the statement's write in doubt.
     fn failed(
         &mut self,
         index: usize,
         sql: Option<&str>,
         error: &ExecuteError,
+        unsure: Option<&str>,
         elapsed: Duration,
     ) -> io::Result<()>;
     /// The statement was not run because nobody confirmed it.
     fn refused(&mut self, index: usize, sql: &str, refusal: &Refusal) -> io::Result<()>;
     /// `closing` is a failure the session reported only on close, such as a cut-short
     /// write's failed commit; it belongs to the run, since its statement was already reported.
-    fn end(&mut self, closing: Option<&ExecuteError>) -> io::Result<()>;
+    /// `unsure` is as in `failed`.
+    fn end(&mut self, closing: Option<&ExecuteError>, unsure: Option<&str>) -> io::Result<()>;
 }
 
 /// Runs `sql` on `conn`, statement by statement, writing the chosen format to stdout or to
@@ -446,26 +449,29 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
     };
     let engine = session.engine();
     if let Some(s) = &settled {
-        eprintln!(
-            "error: after {}: {}",
-            place(s.after),
-            described(&s.error, engine)
-        );
+        eprintln!("error: after {}: {}", place(s.after), s.text(engine));
     }
     // Close drains a cut-short write, so its failed commit is only known here.
-    let closed = session.close().await.err();
-    if let Some(e) = &closed {
-        let blamed = trail.blamed(e);
-        eprintln!("error: after {}: {}", place(blamed), described(e, engine));
+    let closed = session.close().await.err().map(|error| Late {
+        after: trail.blamed(&error),
+        unsure: trail.unsure(engine, &error, true),
+        error,
+    });
+    if let Some(c) = &closed {
+        eprintln!("error: after {}: {}", place(c.after), c.text(engine));
         // Whether the other statements' work survived depends on the script's transactions.
-        if blamed != trail.last() {
+        if c.after != trail.last() {
             eprintln!("note: other statements ran; check what was saved");
         }
     }
-    let closing = run_error(settled.as_ref().map(|s| &s.error), closed.as_ref());
+    let closing = run_error(settled.as_ref(), closed.as_ref());
     let failed = closing.is_some();
     // An output failure already broke the stream, so the sink is not ended after one.
-    let ended = result.and_then(|exit| sink.end(closing).map(|()| exit));
+    let unsure = closing.and_then(|c| c.unsure.as_deref());
+    let ended = result.and_then(|exit| {
+        sink.end(closing.map(|c| &c.error), unsure)?;
+        Ok(exit)
+    });
     let exit = ended.unwrap_or_else(|e| {
         eprintln!("error: cannot write the output: {e}");
         Exit::Failed
@@ -482,22 +488,29 @@ fn place(stmt: Option<usize>) -> String {
     }
 }
 
-/// The one error the run reports, from what settling and closing answered: an unconfirmed write
-/// if either is one, else the settle's, since that one ended the script.
-fn run_error<'e>(
-    settled: Option<&'e ExecuteError>,
-    closed: Option<&'e ExecuteError>,
-) -> Option<&'e ExecuteError> {
-    let unconfirmed = |e: &&ExecuteError| e.write_unconfirmed();
-    closed.filter(unconfirmed).or(settled).or(closed)
+/// The one error the run reports, from what settling and closing answered: one that leaves a
+/// write in doubt if either does, else the settle's, since that one ended the script.
+fn run_error<'e>(settled: Option<&'e Late>, closed: Option<&'e Late>) -> Option<&'e Late> {
+    let doubts = |l: &&Late| l.unsure.is_some() || l.error.write_unconfirmed();
+    let doubted = closed.filter(doubts).or(settled.filter(doubts));
+    doubted.or(settled).or(closed)
 }
 
-/// A failure settling what a finished statement left owed, such as its drain past the cap,
-/// met while preparing the next one. It belongs to the run, not to a statement.
-struct Settled {
-    /// The finished statement it follows, counted from 0; `None` when none was executed.
+/// A failure of what a finished statement left owed, such as its drain past the cap, met while
+/// preparing the next one or closing the session. It belongs to the run, not to a statement.
+struct Late {
+    /// The statement it follows, counted from 0; `None` when nobody can name one.
     after: Option<usize>,
     error: ExecuteError,
+    /// The error's text when it leaves a write in doubt.
+    unsure: Option<String>,
+}
+
+impl Late {
+    fn text(&self, engine: Engine) -> String {
+        let unsure = self.unsure.clone();
+        unsure.unwrap_or_else(|| described(&self.error, engine))
+    }
 }
 
 /// The Ctrl-C state and the handle that stops the session's statement.
@@ -507,13 +520,13 @@ struct Stop<'a> {
 }
 
 /// Streams every statement to `sink` and records it in `trail`, stopping at the first failure
-/// or Ctrl-C; the caller ends the sink with the [`Settled`] failure, if any.
+/// or Ctrl-C; the caller ends the sink with the [`Late`] failure, if any.
 async fn run_script(
     session: &mut Session,
     run: &Run<'_>,
     sink: &mut impl Sink,
     trail: &mut RunTrail,
-) -> io::Result<(Exit, Option<Settled>)> {
+) -> io::Result<(Exit, Option<Late>)> {
     let Run {
         connection,
         sql,
@@ -556,9 +569,14 @@ async fn run_script(
                 exit = Exit::Failed;
                 let (text, continues) = prepare_failure(sql, &ranges, index);
                 if let Some(after) = settles_earlier(trail, engine, &e, text, continues) {
-                    settled = Some(Settled { after, error: e });
+                    let unsure = after.and_then(|n| trail.unsure_of(n, engine, &e));
+                    settled = Some(Late {
+                        after,
+                        error: e,
+                        unsure,
+                    });
                 } else {
-                    sink.failed(index, text, &e, started.elapsed())?;
+                    sink.failed(index, text, &e, None, started.elapsed())?;
                 }
                 break;
             }
@@ -575,10 +593,15 @@ async fn run_script(
             break;
         }
         trail.executed(index);
+        if pending.can_persist() {
+            trail.wrote(index, &text);
+        }
         let mut stream = match pending.execute(limits).await {
             Ok(s) => s,
             Err(e) => {
-                sink.failed(index, Some(&text), &e, started.elapsed())?;
+                let unsure = trail.unsure_of(index, engine, &e);
+                let unsure = unsure.as_deref();
+                sink.failed(index, Some(&text), &e, unsure, started.elapsed())?;
                 exit = Exit::Failed;
                 break;
             }
@@ -592,7 +615,9 @@ async fn run_script(
         while let Some(batch) = match stream.next_batch().await {
             Ok(b) => b,
             Err(e) => {
-                sink.failed(index, Some(&text), &e, started.elapsed())?;
+                let unsure = trail.unsure_of(index, engine, &e);
+                let unsure = unsure.as_deref();
+                sink.failed(index, Some(&text), &e, unsure, started.elapsed())?;
                 exit = Exit::Failed;
                 break 'statements;
             }
@@ -608,6 +633,7 @@ async fn run_script(
                 index,
                 Some(&text),
                 &ExecuteError::SessionClosed,
+                None,
                 started.elapsed(),
             )?;
             exit = Exit::Failed;
@@ -768,6 +794,7 @@ mod tests {
             _: usize,
             _: Option<&str>,
             error: &ExecuteError,
+            _: Option<&str>,
             _: Duration,
         ) -> io::Result<()> {
             self.ends.push(error.to_string());
@@ -776,7 +803,7 @@ mod tests {
         fn refused(&mut self, _: usize, _: &str, _: &Refusal) -> io::Result<()> {
             Ok(())
         }
-        fn end(&mut self, _: Option<&ExecuteError>) -> io::Result<()> {
+        fn end(&mut self, _: Option<&ExecuteError>, _: Option<&str>) -> io::Result<()> {
             Ok(())
         }
     }
@@ -885,19 +912,25 @@ mod tests {
 
     #[test]
     fn the_run_error_is_the_unconfirmed_write_whichever_step_met_it() {
-        let lost = &ExecuteError::WriteUnconfirmed;
-        let unanswered = &ExecuteError::answer_lost("lost", false);
-        let stop = &ExecuteError::StoppedAtDrainCap;
-        let closed = &ExecuteError::SessionClosed;
-        let is = |got: Option<&ExecuteError>, want| got.is_some_and(|e| std::ptr::eq(e, want));
+        let late = |error: ExecuteError, unsure: Option<&str>| Late {
+            after: Some(0),
+            error,
+            unsure: unsure.map(str::to_owned),
+        };
+        let lost = &late(ExecuteError::WriteUnconfirmed, None);
+        let unanswered = &late(ExecuteError::answer_lost("lost", false), None);
+        let timed_out = &late(ExecuteError::Timeout, Some("it may have been saved"));
+        let stop = &late(ExecuteError::StoppedAtDrainCap, None);
+        let closed = &late(ExecuteError::SessionClosed, None);
+        let is = |got: Option<&Late>, want| got.is_some_and(|l| std::ptr::eq(l, want));
         assert!(is(run_error(Some(stop), Some(closed)), stop));
         assert!(is(run_error(None, Some(closed)), closed));
         assert!(is(run_error(Some(stop), None), stop));
         assert!(run_error(None, None).is_none());
-        assert!(is(run_error(Some(lost), Some(closed)), lost));
-        assert!(is(run_error(Some(stop), Some(lost)), lost));
-        assert!(is(run_error(Some(stop), Some(unanswered)), unanswered));
-        assert!(is(run_error(Some(unanswered), Some(closed)), unanswered));
+        for doubt in [lost, unanswered, timed_out] {
+            assert!(is(run_error(Some(doubt), Some(closed)), doubt));
+            assert!(is(run_error(Some(stop), Some(doubt)), doubt));
+        }
     }
 
     #[test]

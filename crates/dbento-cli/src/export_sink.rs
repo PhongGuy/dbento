@@ -238,10 +238,15 @@ impl<O: Write + Copy + Send, E: Write> Sink for ExportSink<O, E> {
         index: usize,
         _sql: Option<&str>,
         error: &ExecuteError,
+        unsure: Option<&str>,
         _elapsed: Duration,
     ) -> io::Result<()> {
         let closed = self.close();
-        writeln!(self.err, "{}", error_note(index, error, self.engine))?;
+        writeln!(
+            self.err,
+            "{}",
+            error_note(index, error, unsure, self.engine)
+        )?;
         closed
     }
 
@@ -250,7 +255,7 @@ impl<O: Write + Copy + Send, E: Write> Sink for ExportSink<O, E> {
     }
 
     /// A closing failure is already on stderr, where these formats report every error.
-    fn end(&mut self, _closing: Option<&ExecuteError>) -> io::Result<()> {
+    fn end(&mut self, _closing: Option<&ExecuteError>, _unsure: Option<&str>) -> io::Result<()> {
         self.close()
     }
 }
