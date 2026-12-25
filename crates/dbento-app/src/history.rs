@@ -112,7 +112,7 @@ pub fn history_outcome(
         },
         StatementEnd::Failed(ExecuteError::Cancelled) => cancelled(),
         StatementEnd::Failed(e) => HistoryOutcome::Failed {
-            message: engine.map_or_else(|| e.to_string(), |engine| e.message_for(engine)),
+            message: after.failure_text(e, engine),
         },
     }
 }

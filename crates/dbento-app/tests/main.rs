@@ -344,3 +344,4 @@ mod workspace_banner;
 mod workspace_reload;
 mod workspace_switch;
 mod workspace_watch;
+mod write_doubt;

@@ -1,0 +1,208 @@
+//! A write that failed and may have been saved says so in the same words in the result panel and in
+//! the history, and one that was surely undone never does.
+use crate::support::{fixture, init_tokio, spec, wait_real};
+use dbento_app::history::{HistoryLog, history_outcome};
+use dbento_app::result_body::{ErrorView, code_label, error_view_timed};
+use dbento_app::results::ResultStore;
+use dbento_app::results_pane::summary;
+use dbento_app::runner::{Event, StatementEnd};
+use dbento_app::tab_model::{Aftermath, CountState, StatementResult, TabModel};
+use dbento_core::{
+    Engine, ExecuteError, History, HistoryFilter, HistoryOutcome, TransactionMode, Writes,
+};
+use gpui_kit::{AppContext as _, TestAppContext};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The write `sql` that failed on `engine` with `e` while a stop there could leave changes behind.
+fn failed(engine: Engine, sql: &str, e: ExecuteError) -> StatementResult {
+    let end = StatementEnd::Failed(e);
+    let after = Aftermath::of(&end, Some(engine), Some(Writes::Yes), true, sql);
+    let mut store = ResultStore::new(Arc::from(Vec::new()));
+    store.finish(end);
+    StatementResult {
+        stmt: 0,
+        sql: sql.into(),
+        engine: Some(engine),
+        epoch: 0,
+        store,
+        elapsed: None,
+        source: None,
+        plan: None,
+        writes: None,
+        session_gen: 0,
+        count: CountState::Idle,
+        after,
+    }
+}
+
+fn panel(r: &StatementResult) -> ErrorView {
+    error_view_timed(r, None).expect("the statement failed")
+}
+
+fn recorded(r: &StatementResult) -> String {
+    let outcome = history_outcome(r.store.end().expect("an end"), r.engine, &r.after);
+    let HistoryOutcome::Failed { message } = outcome else {
+        panic!("{outcome:?}");
+    };
+    message
+}
+
+#[test]
+fn the_panel_the_tab_and_the_history_tell_the_same_doubt() {
+    let insert = "INSERT INTO t VALUES (1)";
+    let database = ExecuteError::database;
+    for (engine, sql, e, code) in [
+        (Engine::Duckdb, insert, ExecuteError::Timeout, None),
+        (Engine::Mysql, insert, ExecuteError::Timeout, None),
+        (Engine::Libsql, insert, ExecuteError::Timeout, None),
+        (Engine::Mssql, insert, ExecuteError::Timeout, None),
+        (Engine::Dynamodb, insert, ExecuteError::Timeout, None),
+        (Engine::Redis, "SET a 1", ExecuteError::Timeout, None),
+        (
+            Engine::Duckdb,
+            "CALL f()",
+            ExecuteError::unreadable("a VARIANT", false),
+            None,
+        ),
+        (Engine::Postgres, "CALL p()", ExecuteError::Timeout, None),
+        (
+            Engine::Postgres,
+            "CALL p()",
+            database("P0001", "stopped half way"),
+            Some("P0001"),
+        ),
+        (
+            Engine::Surrealdb,
+            "CREATE t",
+            database("reply", "the reply cannot be read"),
+            Some("reply"),
+        ),
+        (
+            Engine::Surrealdb,
+            "CREATE t",
+            database("-32700", "parse error"),
+            Some("-32700"),
+        ),
+    ] {
+        let label = format!("{engine:?} {e}");
+        let want = e.unsure_write(engine, sql).expect("a doubt");
+        let r = failed(engine, sql, e);
+        assert!(r.unsure(), "{label}");
+        let v = panel(&r);
+        assert_eq!(v.message, want, "{label}");
+        assert_eq!(v.code.as_deref(), code, "{label}");
+        let whole = code.map_or(want.clone(), |c| format!("{want} ({c})"));
+        assert_eq!(recorded(&r), whole, "{label}");
+        assert_eq!(summary(&r), whole, "{label}");
+        assert_eq!(whole.matches("check before").count(), 1, "{whole}");
+        // A configured timeout is named in the message, which must not push the doubt out.
+        let timed = error_view_timed(&r, Some(Duration::from_secs(5))).unwrap();
+        assert!(timed.message.contains("check before"), "{timed:?}");
+    }
+}
+
+#[test]
+fn a_doubted_error_keeps_its_parts_and_a_timeout_its_limit() {
+    let r = failed(
+        Engine::Postgres,
+        "CALL p()",
+        ExecuteError::database("P0001", "stopped half way"),
+    );
+    let label = code_label(Some(Engine::Postgres), &panel(&r));
+    assert_eq!(label.as_deref(), Some("SQLSTATE P0001"));
+    let r = failed(Engine::Duckdb, "DELETE FROM t", ExecuteError::Timeout);
+    assert_eq!(
+        error_view_timed(&r, Some(Duration::from_secs(5)))
+            .unwrap()
+            .message,
+        "The statement timed out after 5 s, the connection's statement_timeout; the write may or \
+         may not have committed, so check before running it again."
+    );
+}
+
+#[test]
+fn an_error_that_proves_the_outcome_adds_nothing() {
+    let insert = "INSERT INTO t VALUES (1)";
+    for (engine, e) in [
+        (Engine::Postgres, ExecuteError::Timeout),
+        (Engine::Sqlite, ExecuteError::Timeout),
+        (Engine::Duckdb, ExecuteError::unreadable("a VARIANT", true)),
+        (
+            Engine::Postgres,
+            ExecuteError::database("23505", "duplicate key"),
+        ),
+        (Engine::Surrealdb, ExecuteError::database("0", "refused")),
+    ] {
+        let plain = e.message_for(engine);
+        let r = failed(engine, insert, e);
+        assert_eq!(r.after, Aftermath::Plain);
+        assert_eq!(recorded(&r), plain);
+    }
+}
+
+/// DuckDB undoes the write with the open transaction and applies it without one.
+#[cfg(feature = "duckdb")]
+#[gpui_kit::test]
+fn a_duckdb_write_past_its_timeout_is_doubted_only_outside_a_block(cx: &mut TestAppContext) {
+    let duck = "[connections.duck]\nengine = \"duckdb\"\npath = \"data/app.duckdb\"\n\
+                statement_timeout = \"300ms\"\n";
+    let (fx, dir) = (fixture("", duck), tempfile::tempdir().unwrap());
+    let file = fx.dir.path().join("data/app.duckdb");
+    dbento_testkit::duckdb_file(&file, "CREATE TABLE t(x BIGINT);");
+    init_tokio(cx);
+    let path = dir.path().join("history.jsonl");
+    let slow =
+        "INSERT INTO t SELECT sum(a.range * b.range) FROM range(1000000) a, range(1000000) b";
+    for (mode, doubted) in [
+        (TransactionMode::Auto, true),
+        (TransactionMode::Manual, false),
+    ] {
+        let log = cx.new(|_| HistoryLog::new(path.clone()));
+        let m = cx.new(|_| TabModel::new(spec(&fx, "duck")));
+        m.update(cx, |m, cx| {
+            m.set_history(log);
+            m.set_txn_mode(mode, cx);
+            m.run(slow.into(), cx);
+        });
+        wait_real(cx, "the timeout", |cx| m.read_with(cx, |m, _| !m.running()));
+        let entries = || {
+            let history = History::open(&path);
+            history.map_or(Vec::new(), |h| h.recent(&HistoryFilter::default(), 10))
+        };
+        let sought = if doubted { 1 } else { 2 };
+        wait_real(cx, "the entry", |_| entries().len() == sought);
+        let HistoryOutcome::Failed { message } = entries()[0].outcome().clone() else {
+            panic!("{:?}", entries()[0].outcome());
+        };
+        assert_eq!(message.contains("may or may not"), doubted, "{message}");
+        m.read_with(cx, |m, _| {
+            assert_eq!(panel(&m.results()[0]).message, message, "{mode:?}");
+        });
+        let _closing = m.update(cx, |m, cx| m.close(cx));
+        cx.run_until_parked();
+    }
+}
+
+/// `Executing` tells whether a stop could leave changes behind, in and out of a block.
+#[cfg(feature = "duckdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_in_an_open_block_cannot_persist() {
+    use crate::support::{duck_spec, here, run_cmd, until_event};
+    let (_dir, spec) = duck_spec("CREATE TABLE t(x INT);");
+    let r = dbento_app::runner::spawn_on(&here(), spec);
+    let ev = r.events();
+    let sql = "INSERT INTO t VALUES (1); BEGIN; INSERT INTO t VALUES (2); SELECT 1; COMMIT";
+    r.send(run_cmd(1, sql, None));
+    let (seen, _) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
+    let told: Vec<bool> = (seen.iter())
+        .filter_map(|e| {
+            if let Event::Executing { can_persist, .. } = e {
+                Some(*can_persist)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(told, [true, false, false, false, true]);
+}

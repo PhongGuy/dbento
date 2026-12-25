@@ -210,6 +210,9 @@ pub enum Event {
         /// Whether cutting the statement leaves a doubt about what was saved, so a statement that
         /// may commit counts as a write. `No` for an explain, which is never recorded.
         writes: Writes,
+        /// Whether stopping or losing the statement here and now could leave changes behind; false
+        /// for a write that the open transaction undoes.
+        can_persist: bool,
     },
     StatementStarted {
         run_id: u64,
@@ -1763,10 +1766,11 @@ impl Ctx<'_> {
     }
 
     /// Counts statement `stmt`, whose text is `sql` and which began executing.
-    fn executing(&self, stmt: usize, sql: &str, writes: Writes) {
+    /// `can_persist` as `Event::Executing` tells it.
+    fn executing(&self, stmt: usize, sql: &str, can_persist: bool) {
         let mut trail = lock(&self.trail);
         trail.executed(stmt);
-        if writes != Writes::No {
+        if can_persist {
             trail.wrote(stmt, sql);
         }
         drop(trail);
@@ -2096,6 +2100,7 @@ async fn run_script(
         let writes = pending.classification().writes;
         let class = pending.classification();
         let told = cut_writes(engine, &text, class);
+        let can_persist = pending.can_persist();
         let undoes = class.failure_undid_block(engine, &text);
         cx.undoes.store(undoes, Ordering::Relaxed);
         // Until its columns say otherwise.
@@ -2110,9 +2115,10 @@ async fn run_script(
             stmt,
             sql: text.clone(),
             writes: told,
+            can_persist,
         })
         .await;
-        cx.executing(stmt, &text, told);
+        cx.executing(stmt, &text, can_persist);
         // Declared before the stream so it drops after it on every exit.
         let parked = cx.file.clone().filter(|_| registers).map(Parked::hold);
         let mut stream = match pending.execute(core_limits).await {
@@ -2328,6 +2334,7 @@ async fn run_explain(
         stmt: 0,
         sql: pending.sql().to_owned(),
         writes: Writes::No,
+        can_persist: false,
     })
     .await;
     let result = pending.run().await;
@@ -2968,7 +2975,7 @@ mod tests {
     use crate::results::ResultLedger;
     use crate::txn::{NOTHING_OPEN, TXN_UNDONE, TXN_UNSURE, TxnTrack, WRITE_UNCONFIRMED};
     use dbento_core::{Engine, ExecuteError, Outcome, TxnState, Writes};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -3071,6 +3078,49 @@ mod tests {
         assert_eq!(parks::holding(file), 0, "and not leaked after it");
     }
 
+    /// A run of one statement, a write that a Commit waits for.
+    fn ctx<'a>(
+        inbox: &'a async_channel::Receiver<Command>,
+        events: &'a async_channel::Sender<Event>,
+        ledger: &'a ResultLedger,
+        txn: &'a Mutex<TxnTrack>,
+    ) -> Ctx<'a> {
+        Ctx {
+            run_id: 1,
+            inbox,
+            events,
+            tuning: RunnerTuning::default(),
+            ledger,
+            file: None,
+            txn,
+            trail: Mutex::default(),
+            executed: 1.into(),
+            unreported: 1.into(),
+            to_end: AtomicBool::new(true),
+            undoes: AtomicBool::new(false),
+            unfinished: AtomicBool::new(false),
+            block_gone: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+        }
+    }
+
+    /// A late timeout is doubted from the trail, which must not take a write that the open
+    /// transaction undoes for one that may have been saved.
+    #[test]
+    fn the_trail_keeps_only_a_write_that_could_persist() {
+        let (_commands, inbox) = async_channel::unbounded();
+        let (events, _seen) = async_channel::unbounded();
+        let (ledger, txn) = (ResultLedger::new(), Mutex::new(TxnTrack::default()));
+        let insert = "INSERT INTO t VALUES (1) RETURNING x";
+        for can_persist in [true, false] {
+            let cx = ctx(&inbox, &events, &ledger, &txn);
+            cx.executing(0, insert, can_persist);
+            let trail = super::lock(&cx.trail).clone();
+            let told = trail.unsure(Engine::Duckdb, &ExecuteError::Timeout, true);
+            assert_eq!(told.is_some(), can_persist);
+        }
+    }
+
     /// What a write that failed in `state` says each time its run looks at the transaction, with
     /// a Commit arriving before the last look only.
     async fn told(open: bool, undoes: bool, state: TxnState, looks: usize) -> Vec<(String, bool)> {
@@ -3080,23 +3130,9 @@ mod tests {
         if open {
             track.began();
         }
-        let cx = Ctx {
-            run_id: 1,
-            inbox: &inbox,
-            events: &events,
-            tuning: RunnerTuning::default(),
-            ledger: &ResultLedger::new(),
-            file: None,
-            txn: &Mutex::new(track),
-            trail: Mutex::default(),
-            executed: 1.into(),
-            unreported: 1.into(),
-            to_end: AtomicBool::new(true),
-            undoes: AtomicBool::new(undoes),
-            unfinished: AtomicBool::new(false),
-            block_gone: AtomicBool::new(false),
-            refused: AtomicBool::new(false),
-        };
+        let (ledger, txn) = (ResultLedger::new(), Mutex::new(track));
+        let cx = ctx(&inbox, &events, &ledger, &txn);
+        cx.undoes.store(undoes, Ordering::Relaxed);
         for look in 1..=looks {
             if look == looks {
                 commands.try_send(Command::Commit).unwrap();

@@ -651,6 +651,7 @@ pub fn summary(r: &StatementResult) -> String {
         Some(StatementEnd::Truncated(o)) => row_count(o.rows, true),
         Some(StatementEnd::Skipped) => "skipped".into(),
         Some(StatementEnd::Planned) => "plan".into(),
+        Some(StatementEnd::Failed(e)) if unsure => r.after.failure_text(e, r.engine),
         Some(StatementEnd::Failed(e)) => e.to_string(),
         Some(StatementEnd::Stopped {
             reason: StopReason::Lost,
@@ -3922,7 +3923,7 @@ impl Render for ResultsPane {
                 Some(StatementEnd::Complete(o)) => {
                     outcome_note(&r.sql, o).map(|n| (n, dim, None, None))
                 }
-                Some(StatementEnd::Failed(e)) => Some((e.to_string(), danger, None, None)),
+                Some(StatementEnd::Failed(_)) => Some((summary(r), danger, None, None)),
                 Some(StatementEnd::Stopped { .. }) => {
                     let (color, whole) = match &r.after {
                         Aftermath::Unsure(whole) => (warning, Some(whole.clone())),

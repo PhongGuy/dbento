@@ -303,6 +303,7 @@ fn cut(cx: &mut TestAppContext, writes: Writes, columns: bool, end: StatementEnd
             stmt: 0,
             sql: sql.into(),
             writes,
+            can_persist: writes != Writes::No,
         });
         if columns {
             m.apply(Event::StatementStarted {

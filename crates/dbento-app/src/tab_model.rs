@@ -130,9 +130,9 @@ pub enum Aftermath {
     /// Nothing: its end says it all.
     #[default]
     Plain,
-    /// A stopped write that surely saved nothing.
+    /// A cancelled write that surely saved nothing.
     NotSaved,
-    /// A stopped write that may have been saved, in the words to show.
+    /// A stopped or failed write that may have been saved, in the words to show.
     Unsure(String),
     /// It ended well, then settling it failed with this message.
     Failed(String),
@@ -140,39 +140,60 @@ pub enum Aftermath {
 
 impl Aftermath {
     /// What the runner's own end `raw` of `sql`, one statement's text, leaves unsaid on `engine`.
-    /// `writes` is None for a statement that never executed.
+    /// `writes` is None for a statement that never executed; `can_persist` says whether a stop
+    /// there could leave changes behind, as `Event::Executing` told both.
     pub fn of(
         raw: &StatementEnd,
         engine: Option<Engine>,
         writes: Option<Writes>,
+        can_persist: bool,
         sql: &str,
     ) -> Aftermath {
-        if matches!(writes, None | Some(Writes::No)) {
+        let Some(writes) = writes else {
             return Aftermath::Plain;
-        }
+        };
         match raw {
-            // The engine answered the cancel, so it knows best what such a write leaves.
-            StatementEnd::Failed(ExecuteError::Cancelled) => match engine {
-                Some(engine) => ExecuteError::cancelled_write(engine, sql)
-                    .map_or(Aftermath::NotSaved, Aftermath::Unsure),
-                None => Aftermath::Unsure(CUT_WRITE.to_owned()),
-            },
+            StatementEnd::Failed(e) => {
+                let Some(engine) = engine else {
+                    let stopped = matches!(e, ExecuteError::Cancelled) && can_persist;
+                    return stopped.then(cut_write).unwrap_or_default();
+                };
+                match e.unsure_write(engine, sql) {
+                    Some(text) if can_persist => Aftermath::Unsure(text),
+                    // The engine is sure to undo what it cancels, which only a write needs told.
+                    None if matches!(e, ExecuteError::Cancelled) && writes != Writes::No => {
+                        Aftermath::NotSaved
+                    }
+                    Some(_) | None => Aftermath::Plain,
+                }
+            }
             StatementEnd::Stopped {
                 reason:
                     StopReason::User | StopReason::NewRun | StopReason::Closed | StopReason::Lost,
                 ..
-            } => Aftermath::Unsure(CUT_WRITE.to_owned()),
-            StatementEnd::Stopped {
-                reason: StopReason::MemoryBudget,
-                ..
-            }
+            } if can_persist => cut_write(),
+            StatementEnd::Stopped { .. }
             | StatementEnd::Complete(_)
             | StatementEnd::Truncated(_)
             | StatementEnd::Skipped
-            | StatementEnd::Failed(_)
             | StatementEnd::Planned => Aftermath::Plain,
         }
     }
+
+    /// What the failure `e`, whose aftermath this is, reads as on `engine` where its code is not
+    /// shown apart: the doubt it leaves, else the error's own words.
+    pub(crate) fn failure_text(&self, e: &ExecuteError, engine: Option<Engine>) -> String {
+        match self {
+            Aftermath::Unsure(text) => e.with_code(text.clone()),
+            Aftermath::Plain | Aftermath::NotSaved | Aftermath::Failed(_) => {
+                engine.map_or_else(|| e.to_string(), |engine| e.message_for(engine))
+            }
+        }
+    }
+}
+
+fn cut_write() -> Aftermath {
+    Aftermath::Unsure(CUT_WRITE.to_owned())
 }
 
 /// One statement of the current run.
@@ -686,8 +707,9 @@ pub struct TabModel {
     banner: Option<String>,
     /// The statement a Fetch or continuation is loading more of, and when it began.
     ticking: Option<(usize, Instant)>,
-    /// The statement the runner last began executing, when, and whether it may write.
-    executing: Option<(usize, Instant, Writes)>,
+    /// The statement the runner last began executing, when, whether it may write, and whether
+    /// stopping it could leave changes behind.
+    executing: Option<(usize, Instant, Writes, bool)>,
     /// The statement of this run whose write the user last confirmed; it may run unheard of.
     confirmed: Option<usize>,
     /// The result row of each change of the batch in flight, in batch order.
@@ -1768,7 +1790,7 @@ impl TabModel {
             Event::Paused { run_id, stmt } if run_id == self.run_id => {
                 self.paused = Some(stmt);
                 self.waited = Some(stmt);
-                if let Some((_, at, _)) = self.executing.filter(|&(s, ..)| s == stmt) {
+                if let Some((_, at, ..)) = self.executing.filter(|&(s, ..)| s == stmt) {
                     self.first_rows.get_or_insert((stmt, at.elapsed()));
                 }
                 if self.append.as_ref().is_some_and(|a| !a.drifted) {
@@ -1833,9 +1855,10 @@ impl TabModel {
                 stmt,
                 sql,
                 writes,
+                can_persist,
             } if run_id == self.run_id && self.append.is_none() => {
                 self.mark_started(stmt);
-                self.executing = Some((stmt, Instant::now(), writes));
+                self.executing = Some((stmt, Instant::now(), writes, can_persist));
                 // A plan result names the user's statement, not the EXPLAIN text sent.
                 let entry = self.entry(stmt);
                 if entry.plan.is_none() {
@@ -4920,7 +4943,7 @@ impl TabModel {
     /// time since it began executing while the run goes on; else None.
     pub fn elapsed_at(&self, stmt: usize, now: Instant) -> Option<Duration> {
         let Some(reported) = self.results.iter().find(|r| r.stmt == stmt)?.elapsed else {
-            let (_, at, _) = self
+            let (_, at, ..) = self
                 .executing
                 .filter(|&(s, ..)| s == stmt && self.running())?;
             return Some(now.saturating_duration_since(at));
@@ -5146,9 +5169,10 @@ impl TabModel {
         raw: &StatementEnd,
     ) -> Aftermath {
         let ran = self.executing.filter(|&(s, ..)| s == stmt);
-        let writes = ran.map(|(.., writes)| writes);
-        let confirmed = (self.confirmed == Some(stmt)).then_some(Writes::Yes);
-        Aftermath::of(raw, engine, writes.or(confirmed), sql)
+        let told = ran.map(|(.., writes, can_persist)| (writes, can_persist));
+        let confirmed = (self.confirmed == Some(stmt)).then_some((Writes::Yes, true));
+        let (writes, can_persist) = told.or(confirmed).unzip();
+        Aftermath::of(raw, engine, writes, can_persist.unwrap_or(false), sql)
     }
 
     // The notice of a run whose Stop let its statement finish: nothing else on screen says the
