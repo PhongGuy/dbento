@@ -326,7 +326,7 @@ pub fn sql_box(
 
 /// Writes the hidden characters of a dialog's `sql` as escapes, since the box and its label would
 /// show them as spaces or as nothing; true when it had any.
-fn reveal_hidden(sql: &mut Option<SharedString>) -> bool {
+pub(crate) fn reveal_hidden(sql: &mut Option<SharedString>) -> bool {
     let hidden = sql.as_ref().is_some_and(|sql| has_hidden_sql_chars(sql));
     if let Some(sql) = sql {
         *sql = display_sql(sql).into();
@@ -335,7 +335,7 @@ fn reveal_hidden(sql: &mut Option<SharedString>) -> bool {
 }
 
 /// [`HIDDEN_NOTE`] as `confirm-hidden`, above the SQL it speaks of.
-fn hidden_note(cx: &App) -> impl IntoElement + use<> {
+pub(crate) fn hidden_note(cx: &App) -> impl IntoElement + use<> {
     div()
         .id("confirm-hidden")
         .aria_label(HIDDEN_NOTE)

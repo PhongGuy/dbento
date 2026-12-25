@@ -11,7 +11,8 @@ use gpui_kit::{
 };
 
 use crate::confirm::{
-    DIALOG_WIDTH, capped, capped_top, footer, frame, sql_box, sql_preview, title_row,
+    DIALOG_WIDTH, capped, capped_top, footer, frame, hidden_note, reveal_hidden, sql_box,
+    sql_preview, title_row,
 };
 use crate::scroll::ScrollArea as _;
 use crate::ui;
@@ -30,7 +31,7 @@ pub struct PickGroup {
 pub struct TargetAsk {
     /// The dialog title.
     pub title: SharedString,
-    /// Text shown boxed under the title.
+    /// Text shown boxed under the title, its hidden characters as escapes.
     pub preview: Option<SharedString>,
     /// The groups, top to bottom.
     pub groups: Vec<PickGroup>,
@@ -51,10 +52,11 @@ pub enum Picked {
 /// `("target-group", g)` by each heading, `("target-row", n)` by each row, then `target-choose`
 /// and `target-cancel`. Yields one pick; Cancel or Escape closes it and sends nothing.
 pub fn pick_target(
-    spec: TargetAsk,
+    mut spec: TargetAsk,
     window: &mut Window,
     cx: &mut App,
 ) -> async_channel::Receiver<Picked> {
+    let hidden = reveal_hidden(&mut spec.preview);
     let (tx, rx) = async_channel::bounded(1);
     window.defer(cx, move |window, cx| {
         // Made once here: the builder runs every frame and must not rebuild the preview.
@@ -150,6 +152,7 @@ pub fn pick_target(
                                 .px_4()
                                 .pt_2()
                                 .pb_4()
+                                .children(hidden.then(|| hidden_note(cx)))
                                 .when_some(preview.clone(), |el, (state, text)| {
                                     el.child(
                                         div()
