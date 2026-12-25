@@ -446,10 +446,6 @@ fn execute(
         let word = leading_keyword(text);
         words.iter().any(|w| w.eq_ignore_ascii_case(word))
     };
-    let kept = |applied| match applied {
-        true => "; the statement's changes were applied",
-        false => "",
-    };
     // The crate's `prepare` runs every statement but the last. The splitter hands over one at a
     // time, so this only holds the line if it ever does not.
     if rerun(text).statements > 1 {
@@ -514,15 +510,15 @@ fn execute(
             event: Some(Event::Done(outcome(0, counts.then_some(affected), None))),
         });
     }
+    // DuckDB applied any write as it started, but only a parsed one surely changed data; a CALL or
+    // a text nobody could check may have.
+    let applied = writes == Writes::Yes && !leads(&["CALL"]);
     let mut renderers = Vec::with_capacity(schema.fields().len());
     for (i, field) in schema.fields().iter().enumerate() {
         match Renderer::for_column(&st.column_logical_type(i), field.data_type()) {
             Ok(r) => renderers.push(r),
             Err(u) => {
                 let name = quote_ident(Engine::Duckdb, field.name());
-                // DuckDB applied any write as it started, but only a parsed one surely changed
-                // data; a CALL or a text nobody could check may have.
-                let applied = writes == Writes::Yes && !leads(&["CALL"]);
                 let reason = format!(
                     "column `{name}` has type `{}`, which Dbento cannot display yet; \
                      select `CAST({name} AS VARCHAR)` instead{}",
@@ -546,23 +542,32 @@ fn execute(
         limits,
         events,
         resume.as_ref(),
-        hold.read_only,
-        cancel,
+        &fail,
+        applied,
     ))
+}
+
+/// What an unreadable result adds when its statement surely ran.
+fn kept(applied: bool) -> &'static str {
+    match applied {
+        true => "; the statement's changes were applied",
+        false => "",
+    }
 }
 
 /// Sends `stmt`'s rows from its executed result over the depth-1 channel and returns the
 /// outcome unsent, stopping at a row or byte cut or a dropped stream. Under `Park` a row cut
 /// waits on `resume` for more allowance. A write's leftover RETURNING rows are just discarded:
-/// DuckDB applies the write at execute.
+/// DuckDB applies the write at execute. `fail` words a database error, and `applied` says that
+/// the statement surely changed data.
 fn stream_rows(
     stmt: &Statement<'_>,
     renderers: &[Renderer],
     mut limits: Limits,
     events: &mpsc::Sender<Event>,
     resume: Option<&std_mpsc::Receiver<Option<u64>>>,
-    read_only: bool,
-    cancel: &DuckCancel,
+    fail: &dyn Fn(::duckdb::Error) -> ExecuteError,
+    applied: bool,
 ) -> Ending {
     let mut builder = BatchBuilder::new(renderers.len());
     let mut scratch = vec![String::new(); renderers.len()];
@@ -572,7 +577,7 @@ fn stream_rows(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(e) => {
-                failure = Some(stopped_or(cancel, &e, read_only));
+                failure = Some(fail(e));
                 break;
             }
         };
@@ -616,14 +621,13 @@ fn stream_rows(
             let cells = match cells {
                 Ok(cells) => cells,
                 Err(i) => {
-                    failure = Some(ExecuteError::database(
-                        "",
-                        format!(
-                            "column {} holds a malformed `{}` value",
-                            i + 1,
-                            renderers[i].type_text()
-                        ),
-                    ));
+                    let reason = format!(
+                        "column {} holds a malformed `{}` value{}",
+                        i + 1,
+                        renderers[i].type_text(),
+                        kept(applied)
+                    );
+                    failure = Some(ExecuteError::unreadable(reason, applied));
                     break 'chunks;
                 }
             };
