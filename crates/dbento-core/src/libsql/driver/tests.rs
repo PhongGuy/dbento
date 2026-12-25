@@ -4442,6 +4442,51 @@ async fn an_autocommit_write_sqld_cannot_parse_keeps_its_plain_message() {
     }
 }
 
+/// sqld's own 429 answers to a request it found no database connection for.
+const UNOPENED: [&str; 2] = [
+    "Timed out while opening database connection",
+    "Too many concurrent requests",
+];
+
+#[tokio::test]
+async fn an_autocommit_write_sqld_has_no_connection_for_is_not_in_doubt() {
+    for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+        for error in UNOPENED {
+            let refusal = json_error("429 Too Many Requests", error);
+            let end = autocommit_write_answered(caller, refusal).await;
+            assert!(
+                matches!(&end, Err(ExecuteError::Database { code, message, .. })
+                    if code == "HTTP 429" && message == error),
+                "{caller:?}: {end:?}"
+            );
+            assert!(!says_may_have_committed(&end), "{caller:?}: {end:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_read_of_unknown_class_sqld_has_no_connection_for_is_not_in_doubt() {
+    let refusal = json_error("429 Too Many Requests", UNOPENED[0]);
+    let server = routed(hrana(vec![refusal], Vec::new())).await;
+    let mut s = session(&server).await;
+    let (_, end) = read(&mut s, "SELECT /*unknown*/ 1").await;
+    assert_eq!(sent(&server, "cursor").len(), 1, "the cursor was refused");
+    assert!(end.is_err() && !says_may_have_committed(&end), "{end:?}");
+}
+
+#[tokio::test]
+async fn a_write_a_proxy_answers_with_429_says_it_may_have_committed() {
+    for answer in [
+        gateway_error("429 Too Many Requests"),
+        json_error("429 Too Many Requests", "slow down"),
+        // The text alone is not enough: sqld gives it as a 429.
+        json_error("503 Service Unavailable", UNOPENED[0]),
+    ] {
+        let end = autocommit_write_answered(Caller::Waits, answer).await;
+        assert!(says_may_have_committed(&end), "{end:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_autocommit_write_answered_by_an_empty_error_says_only_that_it_may_have_committed() {
     let end = autocommit_write_answered(Caller::Waits, reply("404 Not Found", "", "")).await;
