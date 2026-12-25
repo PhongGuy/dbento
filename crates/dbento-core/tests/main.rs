@@ -35,6 +35,7 @@ mod client_cert;
 mod column_source;
 mod connect_refused;
 mod connection_form;
+mod cut_writes;
 mod data_import_my;
 mod data_import_pg;
 mod data_import_sqlite;
