@@ -29,6 +29,9 @@ enum Flow {
     UpToError {
         end: bool,
     },
+    /// Passes everything up to and including the next CommandComplete, then closes the session's
+    /// connection. Set it only while the server is silent.
+    UpToComplete,
     /// Passes whole messages up to the next error, already `seen` if there is none to wait for,
     /// and `ready` ReadyForQuery messages past it, then acts as `Hold`.
     PastError {
@@ -121,13 +124,14 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
             Flow::Open => (held.len(), over),
             Flow::Hold => (0, false),
             Flow::Cut => (0, true),
-            Flow::UpToError { end } => match end_of_error(&held) {
+            Flow::UpToError { end } => match end_of(b'E', &held) {
                 Some(pass) => {
                     flow.send_replace(Flow::Hold);
                     (pass, end)
                 }
                 None => (0, false),
             },
+            Flow::UpToComplete => end_of(b'C', &held).map_or((0, false), |pass| (pass, true)),
             Flow::PastError { seen, ready } => {
                 let (pass, next) = past_error(&held, seen, ready);
                 flow.send_replace(next);
@@ -161,12 +165,12 @@ fn message_at(bytes: &[u8], at: usize) -> Option<(u8, usize)> {
     (next <= bytes.len()).then_some((head[0], next))
 }
 
-/// Where the first ErrorResponse in `bytes`, whole messages from the first byte on, ends.
-fn end_of_error(bytes: &[u8]) -> Option<usize> {
+/// Where the first message tagged `wanted` in `bytes`, whole messages from the first byte on, ends.
+fn end_of(wanted: u8, bytes: &[u8]) -> Option<usize> {
     let mut at = 0;
     loop {
         let (tag, next) = message_at(bytes, at)?;
-        if tag == b'E' {
+        if tag == wanted {
             return Some(next);
         }
         at = next;
@@ -594,6 +598,32 @@ async fn a_commit_dropped_after_it_read_its_error_reports_it_once() {
         assert!(duplicate_key(&r), "{r:?}");
         settled(&mut s).await.unwrap();
         closed(s).await.unwrap();
+    })
+    .await;
+}
+
+// Without values the row is saved before the statement's answer is sent. With values it is only
+// saved after that, so there the answer proves nothing once the connection is gone.
+#[tokio::test]
+async fn a_write_cut_off_right_after_its_answer_is_unconfirmed_only_with_values() {
+    bounded(async {
+        for bound in [false, true] {
+            let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+            let v = values(&[(named(":v"), Some("1"))]);
+            let mut script = if bound {
+                s.script_with("INSERT INTO t VALUES (:v)", &v).unwrap()
+            } else {
+                s.script("INSERT INTO t VALUES (1)")
+            };
+            let pending = script.next().await.unwrap().unwrap();
+            proxy.flow.send_replace(Flow::UpToComplete);
+            let r = pending.execute(Limits::default()).await.map(|_| ());
+            if bound {
+                assert!(unconfirmed(&r), "{r:?}");
+            } else {
+                assert!(r.is_ok(), "{r:?}");
+            }
+        }
     })
     .await;
 }

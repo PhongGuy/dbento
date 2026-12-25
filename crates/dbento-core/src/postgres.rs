@@ -1549,6 +1549,8 @@ pub(crate) struct PgStream {
     abort: AbortHandle,
     /// Set once the first answer arrives; until then a drop leaves the reply owed.
     answered: bool,
+    /// The row count of the CommandComplete, once it has come.
+    completed: Option<u64>,
     /// Cancelling the statement fails no block of the user's: it runs in the read-only wrapper
     /// or in autocommit.
     cancel_safe: bool,
@@ -1978,6 +1980,7 @@ impl Driver for PgDriver {
             cancel: Arc::clone(&script.cancel),
             abort: script.close.clone(),
             answered: false,
+            completed: None,
             cancel_safe,
             close_on_truncate: false,
             effect: script.current_effect,
@@ -2014,28 +2017,26 @@ impl Driver for PgDriver {
                     stream.close_on_truncate = limits.on_truncate == OnTruncate::Close;
                     return Ok((columns, stream));
                 }
-                // A result without rows ends here, so its wrapper ends before it is reported.
-                // The query stream drops first: tokio-postgres discards its last message.
-                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => {
+                // Read on to ReadyForQuery, which the server sends right behind this: until then
+                // the client reports the transaction state from before the statement.
+                Some(Ok(SimpleQueryMessage::CommandComplete(n))) => stream.completed = Some(n),
+                Some(Ok(_)) => {}
+                Some(Err(e)) if !stream.stands_despite(&e) => {
                     stream.rows = None;
-                    if stream.effect == Effect::RollsBack {
+                    return Err(stream.fail(e).await);
+                }
+                // A result without rows ends here, so its wrapper ends before it is reported.
+                None | Some(Err(_)) => {
+                    stream.rows = None;
+                    if stream.completed.is_some() && stream.effect == Effect::RollsBack {
                         lock(&stream.owed).rolled_back();
                     }
                     stream.settle().await?;
                     // A tag without a count reads as 0, so only DML-shaped text keeps a 0.
-                    let counted = n > 0 || crate::classify::counts_rows(&stream.sql);
-                    stream.done = Some(outcome(0, None, counted.then_some(n), 0));
-                    return Ok((Vec::new(), stream));
-                }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => {
-                    stream.rows = None;
-                    return Err(stream.fail(e).await);
-                }
-                None => {
-                    stream.rows = None;
-                    stream.settle().await?;
-                    stream.done = Some(outcome(0, None, None, 0));
+                    let counted = stream
+                        .completed
+                        .filter(|n| *n > 0 || crate::classify::counts_rows(&stream.sql));
+                    stream.done = Some(outcome(0, None, counted, 0));
                     return Ok((Vec::new(), stream));
                 }
             }
@@ -2769,6 +2770,14 @@ impl PgStream {
             phase: Phase::Draining,
             left: self.cancel.drain_cap,
         }));
+    }
+
+    /// Whether the statement is done although `e` ended the connection: its CommandComplete had
+    /// come. A bound one outside a transaction is only committed after that, so its fate is open.
+    fn stands_despite(&self, e: &tokio_postgres::Error) -> bool {
+        self.completed.is_some()
+            && self.piece.is_none()
+            && (e.as_db_error().is_none() || server_ended(e))
     }
 
     async fn settle(&self) -> Result<(), ExecuteError> {

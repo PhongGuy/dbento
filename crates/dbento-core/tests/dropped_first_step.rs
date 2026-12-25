@@ -113,12 +113,15 @@ mod postgres {
     use super::*;
     use std::future::Future;
 
-    use crate::support::pg_proxy::{Cancels, proxied_fixture, uncancellable_fixture};
+    use crate::support::pg_proxy::{
+        Cancels, late_ready_fixture, proxied_fixture, uncancellable_fixture,
+    };
     use crate::support::{PgFixture, collect, named, pg_fixture, values as bind};
     use dbento_core::{
         Engine, ExplainMode, IntrospectError, OnTruncate, SessionOptions, TxnError, TxnState,
         explain_request,
     };
+    use std::sync::atomic::Ordering;
 
     /// The holder's open insert of `(1, 'holder')`, which the session's insert of key 1 waits on.
     const HOLD_KEY: &str = "BEGIN; INSERT INTO t VALUES (1, 'holder')";
@@ -2012,6 +2015,58 @@ mod postgres {
             closed(held.s).await.unwrap();
         })
         .await;
+    }
+
+    // The network parts the BEGIN's answer from the state it left, and the lookup starts between.
+    #[tokio::test]
+    async fn a_bare_lookup_right_after_a_scripted_begin_does_not_fail_the_transaction() {
+        bounded(async {
+            let (fx, held_back) = late_ready_fixture().await;
+            let mut held = behind_a_holder_on(fx, SessionOptions::default(), "SELECT 1").await;
+            held.holder.batch_execute(HOLD_CATALOGS).await.unwrap();
+            run_all(&mut held.s, "BEGIN", "begin").await;
+            assert!(held_back.load(Ordering::SeqCst), "nothing was held back");
+            let t = dbento_core::RelationRef::new("public", "t");
+            let r = tokio::time::timeout(Duration::from_millis(500), held.s.columns(&t)).await;
+            assert!(r.is_err(), "the lookup answered: {r:?}");
+            let (r, ()) = tokio::join!(settled(&mut held.s), async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                held.holder.batch_execute("ROLLBACK").await.unwrap();
+            });
+            r.unwrap();
+            run_all(&mut held.s, "INSERT INTO t VALUES (1, 'mine')", "inside").await;
+            held.s.commit().await.unwrap();
+            assert_eq!(values(&held.fx).await.as_deref(), Some("mine"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    /// Runs `sql` with `:v` bound to `v`, outside a transaction, on a table whose unique key is
+    /// checked at the commit, which comes after the statement's own answer.
+    async fn bound_write_refused_at_its_commit(sql: &str) -> Result<(), ExecuteError> {
+        let fx = pg_fixture("").await;
+        let admin = fx.db.admin().await;
+        admin
+            .batch_execute("CREATE TABLE d(k text UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+            .await
+            .unwrap();
+        let mut s = fx.session(SessionOptions::default()).await;
+        let v = bind(&[(named(":v"), Some("one"))]);
+        let r = {
+            let mut script = s.script_with(sql, &v).unwrap();
+            let pending = script.next().await.unwrap().unwrap();
+            collect(pending, Limits::default()).await
+        };
+        let saved = fx.db.scalar("SELECT count(*)::text FROM d").await;
+        assert_eq!(saved.as_deref(), Some("0"), "{sql}: the write was saved");
+        r.map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn a_bound_write_refused_at_its_commit_is_an_error() {
+        let r = bound_write_refused_at_its_commit("INSERT INTO d VALUES (:v), (:v)").await;
+        assert!(duplicate_key(&r), "{r:?}");
     }
 
     /// Polls `f` once and drops it, returning what it answered.
