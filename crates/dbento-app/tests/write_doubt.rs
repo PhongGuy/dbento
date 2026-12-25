@@ -1,16 +1,12 @@
 //! A write that failed and may have been saved says so in the same words in the result panel and in
 //! the history, and one that was surely undone never does.
-use crate::support::{fixture, init_tokio, spec, wait_real};
-use dbento_app::history::{HistoryLog, history_outcome};
+use dbento_app::history::history_outcome;
 use dbento_app::result_body::{ErrorView, code_label, error_view_timed};
 use dbento_app::results::ResultStore;
 use dbento_app::results_pane::summary;
-use dbento_app::runner::{Event, StatementEnd};
-use dbento_app::tab_model::{Aftermath, CountState, StatementResult, TabModel};
-use dbento_core::{
-    Engine, ExecuteError, History, HistoryFilter, HistoryOutcome, TransactionMode, Writes,
-};
-use gpui_kit::{AppContext as _, TestAppContext};
+use dbento_app::runner::StatementEnd;
+use dbento_app::tab_model::{Aftermath, CountState, StatementResult};
+use dbento_core::{Engine, ExecuteError, HistoryOutcome, Writes};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -141,68 +137,78 @@ fn an_error_that_proves_the_outcome_adds_nothing() {
     }
 }
 
-/// DuckDB undoes the write with the open transaction and applies it without one.
 #[cfg(feature = "duckdb")]
-#[gpui_kit::test]
-fn a_duckdb_write_past_its_timeout_is_doubted_only_outside_a_block(cx: &mut TestAppContext) {
-    let duck = "[connections.duck]\nengine = \"duckdb\"\npath = \"data/app.duckdb\"\n\
-                statement_timeout = \"300ms\"\n";
-    let (fx, dir) = (fixture("", duck), tempfile::tempdir().unwrap());
-    let file = fx.dir.path().join("data/app.duckdb");
-    dbento_testkit::duckdb_file(&file, "CREATE TABLE t(x BIGINT);");
-    init_tokio(cx);
-    let path = dir.path().join("history.jsonl");
-    let slow =
-        "INSERT INTO t SELECT sum(a.range * b.range) FROM range(1000000) a, range(1000000) b";
-    for (mode, doubted) in [
-        (TransactionMode::Auto, true),
-        (TransactionMode::Manual, false),
-    ] {
-        let log = cx.new(|_| HistoryLog::new(path.clone()));
-        let m = cx.new(|_| TabModel::new(spec(&fx, "duck")));
-        m.update(cx, |m, cx| {
-            m.set_history(log);
-            m.set_txn_mode(mode, cx);
-            m.run(slow.into(), cx);
-        });
-        wait_real(cx, "the timeout", |cx| m.read_with(cx, |m, _| !m.running()));
-        let entries = || {
-            let history = History::open(&path);
-            history.map_or(Vec::new(), |h| h.recent(&HistoryFilter::default(), 10))
-        };
-        let sought = if doubted { 1 } else { 2 };
-        wait_real(cx, "the entry", |_| entries().len() == sought);
-        let HistoryOutcome::Failed { message } = entries()[0].outcome().clone() else {
-            panic!("{:?}", entries()[0].outcome());
-        };
-        assert_eq!(message.contains("may or may not"), doubted, "{message}");
-        m.read_with(cx, |m, _| {
-            assert_eq!(panel(&m.results()[0]).message, message, "{mode:?}");
-        });
-        let _closing = m.update(cx, |m, cx| m.close(cx));
-        cx.run_until_parked();
-    }
-}
+mod duck {
+    use super::panel;
+    use crate::support::{
+        duck_spec, fixture, here, init_tokio, run_cmd, spec, until_event, wait_real,
+    };
+    use dbento_app::history::HistoryLog;
+    use dbento_app::runner::Event;
+    use dbento_app::tab_model::TabModel;
+    use dbento_core::{History, HistoryFilter, HistoryOutcome, TransactionMode};
+    use gpui_kit::{AppContext as _, TestAppContext};
 
-/// `Executing` tells whether a stop could leave changes behind, in and out of a block.
-#[cfg(feature = "duckdb")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_write_in_an_open_block_cannot_persist() {
-    use crate::support::{duck_spec, here, run_cmd, until_event};
-    let (_dir, spec) = duck_spec("CREATE TABLE t(x INT);");
-    let r = dbento_app::runner::spawn_on(&here(), spec);
-    let ev = r.events();
-    let sql = "INSERT INTO t VALUES (1); BEGIN; INSERT INTO t VALUES (2); SELECT 1; COMMIT";
-    r.send(run_cmd(1, sql, None));
-    let (seen, _) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
-    let told: Vec<bool> = (seen.iter())
-        .filter_map(|e| {
-            if let Event::Executing { can_persist, .. } = e {
-                Some(*can_persist)
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert_eq!(told, [true, false, false, false, true]);
+    /// DuckDB undoes the write with the open transaction and applies it without one.
+    #[gpui_kit::test]
+    fn a_duckdb_write_past_its_timeout_is_doubted_only_outside_a_block(cx: &mut TestAppContext) {
+        let duck = "[connections.duck]\nengine = \"duckdb\"\npath = \"data/app.duckdb\"\n\
+                    statement_timeout = \"300ms\"\n";
+        let (fx, dir) = (fixture("", duck), tempfile::tempdir().unwrap());
+        let file = fx.dir.path().join("data/app.duckdb");
+        dbento_testkit::duckdb_file(&file, "CREATE TABLE t(x BIGINT);");
+        init_tokio(cx);
+        let path = dir.path().join("history.jsonl");
+        let slow =
+            "INSERT INTO t SELECT sum(a.range * b.range) FROM range(1000000) a, range(1000000) b";
+        for (mode, doubted) in [
+            (TransactionMode::Auto, true),
+            (TransactionMode::Manual, false),
+        ] {
+            let log = cx.new(|_| HistoryLog::new(path.clone()));
+            let m = cx.new(|_| TabModel::new(spec(&fx, "duck")));
+            m.update(cx, |m, cx| {
+                m.set_history(log);
+                m.set_txn_mode(mode, cx);
+                m.run(slow.into(), cx);
+            });
+            wait_real(cx, "the timeout", |cx| m.read_with(cx, |m, _| !m.running()));
+            let entries = || {
+                let history = History::open(&path);
+                history.map_or(Vec::new(), |h| h.recent(&HistoryFilter::default(), 10))
+            };
+            let sought = if doubted { 1 } else { 2 };
+            wait_real(cx, "the entry", |_| entries().len() == sought);
+            let HistoryOutcome::Failed { message } = entries()[0].outcome().clone() else {
+                panic!("{:?}", entries()[0].outcome());
+            };
+            assert_eq!(message.contains("may or may not"), doubted, "{message}");
+            m.read_with(cx, |m, _| {
+                assert_eq!(panel(&m.results()[0]).message, message, "{mode:?}");
+            });
+            let _closing = m.update(cx, |m, cx| m.close(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    /// `Executing` tells whether a stop could leave changes behind, in and out of a block.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_in_an_open_block_cannot_persist() {
+        let (_dir, spec) = duck_spec("CREATE TABLE t(x INT);");
+        let r = dbento_app::runner::spawn_on(&here(), spec);
+        let ev = r.events();
+        let sql = "INSERT INTO t VALUES (1); BEGIN; INSERT INTO t VALUES (2); SELECT 1; COMMIT";
+        r.send(run_cmd(1, sql, None));
+        let (seen, _) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
+        let told: Vec<bool> = (seen.iter())
+            .filter_map(|e| {
+                if let Event::Executing { can_persist, .. } = e {
+                    Some(*can_persist)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(told, [true, false, false, false, true]);
+    }
 }
