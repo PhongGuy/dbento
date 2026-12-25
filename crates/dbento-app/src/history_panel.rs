@@ -239,12 +239,14 @@ impl HistoryPanel {
                 let tag = conn.map_or(Tag::Unknown, |c| {
                     c.effective_color().map_or(Tag::None, Tag::Color)
                 });
-                let detail = format!(
+                let detail: SharedString = format!(
                     "{} \u{b7} {} \u{b7} {}",
                     entry.connection(),
                     outcome_label(entry.outcome()),
                     format_elapsed(entry.elapsed())
-                );
+                )
+                .into();
+                let tip = detail.clone();
                 let mcp = entry.source() == HistorySource::Mcp;
                 let (icon, tint) = outcome_mark(entry.outcome(), success, danger, dim);
                 let glyph = ui::icon(icon, px(14.), tint);
@@ -293,6 +295,10 @@ impl HistoryPanel {
                                     .id(("history-detail", ix))
                                     .aria_label(detail.clone())
                                     .test_support()
+                                    // The row clips a long outcome, so its whole text shows here.
+                                    .tooltip(move |window, cx| {
+                                        theme::tooltip(tip.clone(), window, cx)
+                                    })
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(11.))

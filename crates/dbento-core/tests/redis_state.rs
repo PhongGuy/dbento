@@ -3,31 +3,12 @@
 
 use std::time::Duration;
 
-use crate::support::{Cell, client_field, code_of, failure, rd, read};
+use crate::support::{Cell, blocked_clients, client_field, code_of, failure, rd, read};
 use dbento_core::{ExecuteError, IntrospectError, KeyBrowseError, KeyScan, SessionOptions};
 use dbento_testkit::{
     RdUser::{Reader, Writer},
     RedisDb,
 };
-
-/// Waits until the server holds `n` blocked clients.
-async fn blocked_clients(db: &RedisDb, n: u64) {
-    for _ in 0..100 {
-        let info = db.text(&["INFO", "clients"]).await.unwrap();
-        let now = info
-            .lines()
-            .find_map(|l| l.strip_prefix("blocked_clients:"))
-            .unwrap()
-            .trim()
-            .parse::<u64>()
-            .unwrap();
-        if now == n {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("blocked clients never reached {n}");
-}
 
 #[tokio::test]
 async fn a_timeout_closes_the_connection_and_ends_the_session() {

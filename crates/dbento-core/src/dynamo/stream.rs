@@ -10,7 +10,7 @@ use aws_sdk_dynamodb::types::AttributeValue;
 
 use super::client::{DynamoClient, StatementRequest};
 use super::columns::{self, ColumnModel, Item};
-use super::errors::{execute_error, stale_token};
+use super::errors::{stale_token, statement_error};
 use super::statement::Kind;
 use crate::capacity::CapacityUnits;
 use crate::session::{
@@ -149,8 +149,9 @@ impl DynamoStream {
             };
             // A continuation's ValidationException most likely means the token went stale.
             let continued = request.next_token.is_some();
+            let kind = request.kind;
             let page = self.client.execute_statement(request).await.map_err(|e| {
-                let error = execute_error(e);
+                let error = statement_error(e, kind);
                 if continued { stale_token(error) } else { error }
             })?;
             if let Some(units) = page.consumed_capacity.and_then(|c| c.capacity_units) {

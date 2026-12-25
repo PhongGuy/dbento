@@ -203,13 +203,17 @@ async fn cut_after_the_first_result(skipping: bool) -> ExecuteError {
     }
 }
 
-// The named reason outranks the general warning of an unconfirmed write.
+// The reason and the warning of an unconfirmed write come together.
 #[tokio::test]
 async fn a_socket_lost_between_the_results_of_a_batch_keeps_its_reason() {
     for skipping in [false, true] {
         let e = cut_after_the_first_result(skipping).await;
         assert!(
-            matches!(&e, ExecuteError::SessionEnded { reason } if reason.contains("lost")),
+            matches!(
+                &e,
+                ExecuteError::AnswerLost { reason, session_open: false, .. }
+                    if reason.contains("lost")
+            ),
             "skipping {skipping}: {e:?}"
         );
     }

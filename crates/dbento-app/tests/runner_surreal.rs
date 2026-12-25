@@ -2,10 +2,11 @@
 //! result says its changes were rolled back, and the catalog lists no schema objects.
 use std::sync::Arc;
 
-use crate::support::{here, next_event, run_cmd, until_event};
+use crate::support::{Relay, here, next_event, run_cmd, until_event};
 use dbento_app::catalog::{CatalogData, CatalogQuery, spawn_catalog};
 use dbento_app::results_pane::outcome_note;
 use dbento_app::runner::{Event, RunnerSpec, StatementEnd, spawn_on};
+use dbento_app::txn::WRITE_UNCONFIRMED;
 use dbento_core::{Outcome, ReadOnlyEnforcement, Workspace};
 use dbento_testkit::{SrDb, surreal_db};
 
@@ -13,14 +14,25 @@ const SR_SECRET_VAR: &str = "DBENTO_SECRET_TEST_SR";
 
 /// A runner spec on `db` as connection `sr` for `login`, its password from the variable.
 fn sr_spec(db: &SrDb, login: (&str, &str), extra: &str) -> (tempfile::TempDir, RunnerSpec) {
+    sr_spec_at(db, db.port(), login, extra)
+}
+
+/// `sr_spec` dialling `port`, where a relay to `db` may listen.
+fn sr_spec_at(
+    db: &SrDb,
+    port: u16,
+    login: (&str, &str),
+    extra: &str,
+) -> (tempfile::TempDir, RunnerSpec) {
     let dir = tempfile::tempdir().unwrap();
     let extra = format!("secret = {{ env = \"{SR_SECRET_VAR}\" }}\n{extra}");
+    let toml = db.connection_toml("sr", Some(login), &extra).replace(
+        &format!("port = {}\n", db.port()),
+        &format!("port = {port}\n"),
+    );
     std::fs::write(
         dir.path().join("dbento.toml"),
-        format!(
-            "dbento = 1\n{}",
-            db.connection_toml("sr", Some(login), &extra)
-        ),
+        format!("dbento = 1\n{toml}"),
     )
     .unwrap();
     let password = db.password().to_owned();
@@ -181,4 +193,44 @@ async fn an_engine_without_schema_objects_lists_none_instead_of_failing() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// The statement fails on its own, and the write behind it in the same unit is lost with the
+/// connection: only the settle can tell, and the tab must hear both the reason and the warning.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_lost_behind_a_failed_statement_is_reported_as_the_session_closes() {
+    let db = surreal_db().await;
+    let relay = Relay::to(db.host().to_owned(), db.port()).await;
+    let (_dir, spec) = sr_spec_at(&db, relay.port(), ("ro", "root"), "");
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    let sql = "LET $x = 1; THROW 'early'; SLEEP 3s; CREATE w:1";
+    r.send(run_cmd(1, sql, Some(10)));
+    until_event(&ev, |e| matches!(e, Event::StatementDone { .. })).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    relay.cut();
+    let (seen, _) = until_event(&ev, |e| matches!(e, Event::RunDone { .. })).await;
+    let told: Vec<&str> = seen
+        .iter()
+        .filter_map(|e| {
+            if let Event::SettleFailed { message, .. } = e {
+                Some(message.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let [told] = told[..] else {
+        panic!("one report of the lost write: {seen:?}");
+    };
+    assert!(
+        told.contains("the connection to the server was lost"),
+        "{told}"
+    );
+    assert!(told.contains("may or may not have been saved"), "{told}");
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::Disconnected { reason } if reason == WRITE_UNCONFIRMED)),
+        "{seen:?}"
+    );
 }

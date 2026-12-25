@@ -84,8 +84,8 @@ fn write_error(out: &mut impl Write, e: &ExecuteError, engine: Engine) -> io::Re
             quote(&code)
         )?;
     }
-    // The code is every closed session's, so the mark is how a script tells this one apart.
-    if matches!(e, ExecuteError::WriteUnconfirmed) {
+    // Other failures share its codes, so the mark is how a script tells this one apart.
+    if e.write_unconfirmed() {
         out.write_all(b",\"write_unconfirmed\":true")?;
     }
     out.write_all(b"}")
@@ -125,7 +125,13 @@ pub(crate) fn error_code(e: &ExecuteError, engine: Engine) -> (String, String) {
         }
         ExecuteError::SessionClosed
         | ExecuteError::WriteUnconfirmed
-        | ExecuteError::SessionEnded { .. } => ("session_closed".to_owned(), e.message_for(engine)),
+        | ExecuteError::SessionEnded { .. }
+        | ExecuteError::AnswerLost {
+            session_open: false,
+            ..
+        } => ("session_closed".to_owned(), e.message_for(engine)),
+        // Over HTTP the session goes on, so this keeps the code of any other transport failure.
+        ExecuteError::AnswerLost { .. } => ("transport".to_owned(), e.message_for(engine)),
         // The session is gone either way, so the code stays; the message says why.
         ExecuteError::StoppedAtDrainCap => ("session_closed".to_owned(), described(e, engine)),
         _ => ("error".to_owned(), e.message_for(engine)),
@@ -390,6 +396,20 @@ mod tests {
         let e = &ExecuteError::WriteUnconfirmed;
         assert_eq!(failed_json(e, true)["error"], want);
         assert_eq!(failed_json(e, false)["statements"][0]["error"], want);
+    }
+
+    #[test]
+    fn a_lost_answer_is_marked_and_coded_by_whether_the_session_is_open() {
+        for (open, code) in [(false, "session_closed"), (true, "transport")] {
+            let e = &ExecuteError::answer_lost("the network went away", open);
+            let want = serde_json::json!({
+                "code": code,
+                "message": e.to_string(),
+                "write_unconfirmed": true,
+            });
+            assert_eq!(failed_json(e, true)["error"], want);
+            assert_eq!(failed_json(e, false)["statements"][0]["error"], want);
+        }
     }
 
     #[test]

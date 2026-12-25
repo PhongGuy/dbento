@@ -238,6 +238,7 @@ async fn a_link_that_dies_mid_request_is_tunnel_down_and_later_calls_fail_at_onc
 fn tunnel_down_names_the_route() {
     let down = TunnelDown {
         route: vec!["ops@bastion:22".to_owned(), "admin@inner:2222".to_owned()],
+        sent: false,
     };
     assert_eq!(
         down.to_string(),

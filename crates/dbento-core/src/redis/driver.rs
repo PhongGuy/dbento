@@ -10,8 +10,8 @@ use std::time::Duration;
 use ::redis::aio::MultiplexedConnection;
 use ::redis::{
     AsyncConnectionConfig, Client, ClientTlsConfig, Cmd, ConnectionAddr, ErrorKind,
-    IntoConnectionInfo, Pipeline, ProtocolVersion, RedisConnectionInfo, RedisError,
-    TlsCertificates, Value,
+    IntoConnectionInfo, Pipeline, ProtocolVersion, PushInfo, PushKind, RedisConnectionInfo,
+    RedisError, TlsCertificates, Value,
 };
 use pkcs8::der::pem::{self, LineEnding};
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -27,6 +27,7 @@ use super::probe::{gate, probe};
 use super::shape::{ShapeError, reply_to_rows};
 use super::stream::RedisStream;
 use super::table::CommandTable;
+use super::unanswered::Unanswered;
 use crate::Secret;
 use crate::ca::CaPem;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
@@ -65,6 +66,7 @@ pub(crate) struct Shared {
     timeout: Option<Duration>,
     cancel: Arc<RedisCancel>,
     state: Mutex<State>,
+    unanswered: Unanswered,
     /// The connection driver this session spawned itself, when it dialled over SSH.
     _driver: Option<DriverTask>,
 }
@@ -108,6 +110,11 @@ impl Unbracketable {
 
 /// Why the key browser and the catalog refuse inside a transaction.
 pub(crate) const IN_MULTI: &str = "the session is inside MULTI; send EXEC or DISCARD first";
+
+/// Why the session ended when no call met the loss itself.
+const LOST: &str = "the connection failed";
+/// Why the session ended when its close gave up an answer still on its way.
+const GIVEN_UP: &str = "it was closed before the server answered";
 
 /// Why a bracketed pipeline did not answer.
 #[derive(Debug)]
@@ -175,6 +182,33 @@ impl Shared {
         let mut conn = self.connection()?;
         self.guarded(async move { conn.send_packed_command(cmd).await })
             .await
+    }
+
+    /// `one` for the user's command `name`, noted as unanswered from the moment it is handed over
+    /// when it `may_write`.
+    async fn statement(&self, cmd: &Cmd, name: &[u8], may_write: bool) -> Result<Value, Failure> {
+        self.unanswered.starting();
+        let mut conn = self.connection()?;
+        self.guarded(async move {
+            self.unanswered.sending(name, may_write);
+            conn.send_packed_command(cmd).await
+        })
+        .await
+    }
+
+    /// `failure` as the session reports it: the end of the connection says once that a write went
+    /// unanswered. A timeout or cancel speaks for its own statement only.
+    fn failed(&self, failure: Failure) -> ExecuteError {
+        match failure {
+            Failure::Ended(reason) if self.unanswered.take() => {
+                ExecuteError::answer_lost(reason, false)
+            }
+            other @ (Failure::Timeout | Failure::Cancelled) => {
+                self.unanswered.stopped();
+                other.into()
+            }
+            other @ Failure::Ended(_) => other.into(),
+        }
     }
 
     /// Sends `pipe` and returns one reply per command, under the same guard as `one`.
@@ -256,16 +290,19 @@ impl Shared {
                 self.end(reason.clone());
                 Err(Failure::Ended(reason))
             }
-            Ok(Ok(Ok(v))) => Ok(v),
+            Ok(Ok(Ok(v))) => {
+                self.unanswered.answered();
+                Ok(v)
+            }
         }
     }
 
-    /// Follows `SELECT`, `MULTI`, `EXEC` and `DISCARD` from their replies. A `SELECT` queued in
-    /// a transaction answers `QUEUED` and moves the DB only at `EXEC`, so after an `EXEC` that
-    /// ended a `MULTI` the server is asked where it is.
-    async fn track(&self, args: &[Vec<u8>], reply: &Value) -> Result<(), Failure> {
+    /// Follows the DB and the transaction from the replies. A queued `SELECT` moves the DB only at
+    /// `EXEC`, so the server is then asked where it is; a failure to answer ends the session but
+    /// not the `EXEC`, whose own reply already came.
+    async fn track(&self, args: &[Vec<u8>], reply: &Value, may_write: bool) {
         let Some(name) = args.first() else {
-            return Ok(());
+            return;
         };
         let ok =
             matches!(reply, Value::Okay) || matches!(reply, Value::SimpleString(s) if s == "OK");
@@ -281,15 +318,22 @@ impl Shared {
                     self.settings_changed.store(true, Ordering::Relaxed);
                 }
             }
-            b"MULTI" if ok => self.state().in_multi = true,
+            b"MULTI" if ok => {
+                self.state().in_multi = true;
+                self.unanswered.multi_opened();
+            }
+            b"MULTI" if !self.in_multi() => self.unanswered.multi_refused(),
+            // Refused inside a transaction these two abort it on Valkey but not on Redis, so a
+            // cut EXEC stays in doubt.
+            b"MULTI" | b"WATCH" => {}
             b"DISCARD" => self.state().in_multi = false,
             b"EXEC" => {
                 let ended_multi = std::mem::replace(&mut self.state().in_multi, false);
                 if !ended_multi {
-                    return Ok(());
+                    return;
                 }
-                let info = self.one(::redis::cmd("CLIENT").arg("INFO")).await?;
-                let db = text_of(&info).and_then(|line| {
+                let info = self.one(::redis::cmd("CLIENT").arg("INFO")).await;
+                let db = info.ok().as_ref().and_then(text_of).and_then(|line| {
                     line.split_whitespace()
                         .find_map(|f| f.strip_prefix("db="))
                         .and_then(|d| d.parse::<u32>().ok())
@@ -300,9 +344,12 @@ impl Shared {
                     self.settings_changed.store(true, Ordering::Relaxed);
                 }
             }
+            _ if matches!(reply, Value::SimpleString(s) if s == "QUEUED") => {
+                self.unanswered.queued(may_write);
+            }
+            _ if matches!(reply, Value::ServerError(_)) => self.unanswered.refused(),
             _ => {}
         }
-        Ok(())
     }
 
     /// The session's DB, for a call that selects others and comes back. Refused inside `MULTI`,
@@ -454,11 +501,21 @@ impl Driver for RedisSession {
     async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError> {
         let conn = params.conn;
         let target = conn.display_target();
+        // redis-rs gives one error for a command it never sent and for one it lost the answer to,
+        // so its disconnect signal tells an idle loss from a cut write.
+        let unanswered = Unanswered::default();
+        let disconnected = unanswered.disconnected();
         // The driver bounds each round trip itself: a multiplexed connection's response
         // timeout can be set later but never cleared.
         let config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(CONNECT_TIMEOUT))
-            .set_response_timeout(None);
+            .set_response_timeout(None)
+            .set_push_sender(move |push: PushInfo| {
+                if push.kind == PushKind::Disconnection {
+                    disconnected.store(true, Ordering::SeqCst);
+                }
+                Ok::<(), std::convert::Infallible>(())
+            });
         let (mut connection, driver) = match &params.dialer {
             Dialer::Direct => {
                 let client = client(conn, params.secret, params.ca, params.key_passphrase)?;
@@ -554,6 +611,7 @@ impl Driver for RedisSession {
                     db: Some(db_index(conn)?),
                     in_multi: false,
                 }),
+                unanswered,
                 _driver: driver,
             }),
             server,
@@ -631,8 +689,15 @@ impl Driver for RedisSession {
         for word in &statement.args {
             cmd.arg(word.as_slice());
         }
-        let reply = shared.one(&cmd).await?;
-        shared.track(&statement.args, &reply).await?;
+        // A server that refuses the session's writes itself leaves none in doubt.
+        let may_write = classification.writes != Writes::No
+            && shared.enforcement != Some(ReadOnlyEnforcement::Database);
+        let name = statement.args.first().map_or(&[][..], Vec::as_slice);
+        let reply = shared
+            .statement(&cmd, name, may_write)
+            .await
+            .map_err(|failure| shared.failed(failure))?;
+        shared.track(&statement.args, &reply, may_write).await;
         // The ACL fencing a command that may write is the read-only session working as meant.
         if let Value::ServerError(e) = &reply
             && e.code() == "NOPERM"
@@ -680,15 +745,30 @@ impl Driver for RedisSession {
 
     async fn settle(&mut self) -> Result<(), ExecuteError> {
         self.cancel.spend();
+        // Nothing is asked of the server here: a question would wait behind a dropped command.
+        if self.shared.unanswered.lost() {
+            self.shared.end(LOST.to_owned());
+        }
         self.shared
             .connection()
             .map(drop)
-            .map_err(ExecuteError::from)
+            .map_err(|failure| self.shared.failed(failure))
     }
 
     async fn close(self) -> Result<(), ExecuteError> {
-        self.shared.end("the session was closed".to_owned());
-        Ok(())
+        let shared = &self.shared;
+        let lost = shared.unanswered.lost();
+        if !shared.unanswered.take() {
+            shared.end("the session was closed".to_owned());
+            return Ok(());
+        }
+        // The first reason stands, so an earlier end keeps its own.
+        shared.end(if lost { LOST } else { GIVEN_UP }.to_owned());
+        let reason = shared.ended.borrow().clone();
+        Err(ExecuteError::answer_lost(
+            reason.unwrap_or_else(|| LOST.to_owned()),
+            false,
+        ))
     }
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, IntrospectError> {

@@ -3,10 +3,11 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use dbento_core::{ExecuteError, History, HistoryEntry, HistoryFilter, HistoryOutcome};
+use dbento_core::{Engine, ExecuteError, History, HistoryEntry, HistoryFilter, HistoryOutcome};
 use gpui_kit::{App, AppContext as _, Context, Task};
 
 use crate::runner::{StatementEnd, StopReason};
+use crate::tab_model::Aftermath;
 
 /// The history file as the app uses it, opened lazily on the first write or read.
 pub struct HistoryLog {
@@ -69,9 +70,25 @@ impl HistoryLog {
     }
 }
 
-/// How a statement's end reads in the history.
-pub fn history_outcome(end: &StatementEnd) -> HistoryOutcome {
-    match end {
+/// How a statement's end reads in the history: `raw` as the runner reported it on `engine`, and
+/// `after`, the [`Aftermath::of`] that end. A stopped write that may have been saved is recorded
+/// as failed with that doubt, never as cancelled.
+pub fn history_outcome(
+    raw: &StatementEnd,
+    engine: Option<Engine>,
+    after: &Aftermath,
+) -> HistoryOutcome {
+    let unsure = match after {
+        Aftermath::Unsure(text) => Some(text),
+        Aftermath::Plain | Aftermath::NotSaved | Aftermath::Failed(_) => None,
+    };
+    let cancelled = || match unsure {
+        Some(text) => HistoryOutcome::Failed {
+            message: text.clone(),
+        },
+        None => HistoryOutcome::Cancelled,
+    };
+    match raw {
         StatementEnd::Complete(o) | StatementEnd::Truncated(o) => HistoryOutcome::Ok {
             rows: o.rows,
             truncated: o.truncated,
@@ -80,19 +97,22 @@ pub fn history_outcome(end: &StatementEnd) -> HistoryOutcome {
         // Plan results are never recorded, so `Planned` does not reach here in practice.
         StatementEnd::Skipped | StatementEnd::Planned => HistoryOutcome::Skipped,
         StatementEnd::Stopped { rows, reason } => match reason {
-            StopReason::User | StopReason::NewRun | StopReason::Closed => HistoryOutcome::Cancelled,
+            StopReason::User | StopReason::NewRun | StopReason::Closed => cancelled(),
             StopReason::MemoryBudget => HistoryOutcome::Ok {
                 rows: *rows,
                 truncated: true,
                 rows_affected: None,
             },
             StopReason::Lost => HistoryOutcome::Failed {
-                message: "session stopped".into(),
+                message: match unsure {
+                    Some(text) => format!("session stopped; {text}"),
+                    None => "session stopped".into(),
+                },
             },
         },
-        StatementEnd::Failed(ExecuteError::Cancelled) => HistoryOutcome::Cancelled,
+        StatementEnd::Failed(ExecuteError::Cancelled) => cancelled(),
         StatementEnd::Failed(e) => HistoryOutcome::Failed {
-            message: e.to_string(),
+            message: engine.map_or_else(|| e.to_string(), |engine| e.message_for(engine)),
         },
     }
 }

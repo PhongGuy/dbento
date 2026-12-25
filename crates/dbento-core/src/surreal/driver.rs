@@ -12,7 +12,7 @@ use super::catalog::{Answer, Ask};
 use super::login::login;
 use super::rpc::{CALL_BOUND, Rpc};
 use super::serve::{
-    ColumnsWait, Ctl, Debts, Event, Failure, PARK_BOUND, Request, Rules, owe, serve,
+    ColumnsWait, Ctl, Debts, Event, Failure, PARK_BOUND, Request, Rules, owe, owe_unheard, serve,
 };
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::objects::{
@@ -21,7 +21,7 @@ use crate::objects::{
 };
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    Flavor, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
+    Flavor, Handed, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
 };
 use crate::value::ColumnInfo;
 
@@ -107,6 +107,33 @@ impl Drop for Columns {
         self.wait.close();
         if let Ok(Err(Failure { error, owe: true })) = self.wait.try_recv() {
             owe(&self.owed, error);
+        }
+    }
+}
+
+/// The caller's side of `Next`. Dropped unread, it keeps the end of the session it was sent.
+struct Upcoming {
+    wait: oneshot::Receiver<Option<Result<Handed, ExecuteError>>>,
+    owed: Debts,
+    read: bool,
+}
+
+impl Upcoming {
+    async fn answer(mut self) -> Option<Result<Handed, ExecuteError>> {
+        let answer = (&mut self.wait).await;
+        self.read = true;
+        answer.unwrap_or(Some(Err(ExecuteError::SessionClosed)))
+    }
+}
+
+impl Drop for Upcoming {
+    fn drop(&mut self) {
+        if self.read {
+            return;
+        }
+        self.wait.close();
+        if let Ok(Some(Err(e))) = self.wait.try_recv() {
+            owe_unheard(&self.owed, e);
         }
     }
 }
@@ -287,9 +314,12 @@ impl Driver for SurrealDriver {
         if script.ctl.send(Ctl::Next { reply }).is_err() {
             return Some(Err(ExecuteError::SessionClosed));
         }
-        let handed = wait
-            .await
-            .unwrap_or(Some(Err(ExecuteError::SessionClosed)))?;
+        let upcoming = Upcoming {
+            wait,
+            owed: Arc::clone(&script.owed),
+            read: false,
+        };
+        let handed = upcoming.answer().await?;
         Some(handed.map(|handed| {
             script.continues = handed.continues;
             handed.prepared
@@ -494,6 +524,60 @@ mod tests {
         let (reply, guard) = columns(&owed);
         assert!(reply.send(failure(true)).is_ok());
         assert!(matches!(guard.answer().await, Err(ExecuteError::Cancelled)));
+        assert!(take_owed(&owed).is_none());
+    }
+
+    type NextReply = oneshot::Sender<Option<Result<Handed, ExecuteError>>>;
+
+    fn upcoming(owed: &Debts) -> (NextReply, Upcoming) {
+        let (reply, wait) = oneshot::channel();
+        let guard = Upcoming {
+            wait,
+            owed: Arc::clone(owed),
+            read: false,
+        };
+        (reply, guard)
+    }
+
+    #[test]
+    fn a_warning_sent_to_a_next_that_was_dropped_is_owed_once() {
+        let owed = Debts::default();
+        let (reply, guard) = upcoming(&owed);
+        let lost = ExecuteError::answer_lost("lost", false);
+        assert!(reply.send(Some(Err(lost))).is_ok());
+        assert!(take_owed(&owed).is_none(), "owed while a caller waits");
+        drop(guard);
+        let told = take_owed(&owed);
+        assert!(
+            matches!(told, Some(ExecuteError::AnswerLost { .. })),
+            "{told:?}"
+        );
+        assert!(take_owed(&owed).is_none(), "taken once");
+    }
+
+    #[test]
+    fn a_plain_end_sent_to_a_next_that_was_dropped_is_not_owed() {
+        for plain in [
+            ExecuteError::SessionClosed,
+            ExecuteError::SessionEnded {
+                reason: "lost".to_owned(),
+            },
+        ] {
+            let owed = Debts::default();
+            let (reply, guard) = upcoming(&owed);
+            assert!(reply.send(Some(Err(plain))).is_ok());
+            drop(guard);
+            assert!(take_owed(&owed).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_warning_the_next_read_is_not_owed() {
+        let owed = Debts::default();
+        let (reply, guard) = upcoming(&owed);
+        let lost = ExecuteError::answer_lost("lost", false);
+        assert!(reply.send(Some(Err(lost))).is_ok());
+        assert!(matches!(guard.answer().await, Some(Err(_))));
         assert!(take_owed(&owed).is_none());
     }
 }

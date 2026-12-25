@@ -298,7 +298,17 @@ impl ToolError {
             ExecuteError::SessionClosed
             | ExecuteError::WriteUnconfirmed
             | ExecuteError::SessionEnded { .. }
+            | ExecuteError::AnswerLost {
+                session_open: false,
+                ..
+            }
             | ExecuteError::StoppedAtDrainCap => "session_closed",
+            // Over HTTP the session goes on, so this reads as any other transport failure does.
+            ExecuteError::AnswerLost { .. } => {
+                let mut error = ToolError::new("database", e.to_string());
+                error.sqlstate = Some("transport".to_owned());
+                return error;
+            }
             _ => "internal",
         };
         ToolError::new(code, e.to_string())
@@ -834,6 +844,27 @@ mod tests {
             assert_eq!(t.code(), "session_closed");
             assert_eq!(t.message(), e.to_string());
             assert_eq!(t.run_class(), None);
+        }
+    }
+
+    /// An open session keeps DynamoDB's transport code, yet proves no failure on any engine.
+    #[test]
+    fn a_lost_answer_is_coded_by_its_session_and_proves_no_failure() {
+        for (open, code, sqlstate) in [
+            (false, "session_closed", None),
+            (true, "database", Some("transport")),
+        ] {
+            let e = &ExecuteError::answer_lost("dispatch failure", open);
+            for t in [
+                ToolError::from_execute(e),
+                ToolError::from_execute_on(e, Engine::Dynamodb),
+                ToolError::from_execute_on(e, Engine::Postgres),
+            ] {
+                assert_eq!(t.code(), code);
+                assert_eq!(t.sqlstate(), sqlstate);
+                assert_eq!(t.message(), e.to_string());
+                assert_eq!(t.run_class(), None);
+            }
         }
     }
 

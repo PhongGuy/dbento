@@ -1,7 +1,7 @@
 //! DynamoDB through `dbento query`: items print with their documents, and a read-only
 //! connection refuses a write before sending it and says why in IAM terms.
 #![cfg(feature = "dynamodb")]
-use crate::common::{dbento, write_tree};
+use crate::common::{cut_at, dbento, write_tree};
 use dbento_testkit::{DY_SECRET, DY_SECRET_VAR, DynamoDb, dynamo_db};
 use serde_json::Value;
 
@@ -80,4 +80,22 @@ async fn a_read_only_connection_refuses_a_write_and_names_iam() {
     let (code, _, err) = dbento_in(&ws, &["query", "ro", "SELECT * FROM \"h\""]);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("(0 rows,"), "{err}");
+}
+
+#[tokio::test]
+async fn a_write_cut_before_its_answer_is_marked_unconfirmed() {
+    let db = dynamo_db().await;
+    let address = db.endpoint().strip_prefix("http://").unwrap();
+    let (host, port) = address.split_once(':').unwrap();
+    let here = cut_at(host, port.parse().unwrap(), "ExecuteStatement");
+    let toml = db.connection_toml("dy", "");
+    let toml = toml.replace(db.endpoint(), &format!("http://127.0.0.1:{here}"));
+    let ws = write_tree(&[("dbento.toml", &format!("dbento = 1\n{toml}"))]);
+    let insert = "INSERT INTO \"h\" VALUE {'id': 'cut'}";
+    let (code, out, err) = dbento_in(&ws, &["query", "dy", insert, "--format", "json"]);
+    assert_eq!(code, 1, "{err}");
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    let error = &doc["statements"][0]["error"];
+    assert_eq!(error["code"], "transport", "{out}");
+    assert_eq!(error["write_unconfirmed"], true, "{out}");
 }

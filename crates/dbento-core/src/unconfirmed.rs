@@ -180,6 +180,32 @@ impl Unconfirmed {
     }
 }
 
+impl Classification {
+    /// Whether `sql`, so classed on `engine`, may commit the open transaction, even if it then
+    /// fails or is cut.
+    pub fn may_commit(&self, engine: Engine, sql: &str) -> bool {
+        self.writes == Writes::Unknown || self.implicit_commit || may_commit(engine, sql, self)
+    }
+
+    /// Whether an open transaction that is gone after `sql` failed was surely rolled back.
+    pub fn failure_undid_block(&self, engine: Engine, sql: &str) -> bool {
+        match engine {
+            // A failure undoes the whole block here, a failed COMMIT included.
+            Engine::Postgres | Engine::Duckdb => true,
+            // A trigger may have committed it before the statement failed.
+            Engine::Mssql => false,
+            Engine::Sqlite
+            | Engine::Mysql
+            | Engine::Mongodb
+            | Engine::Surrealdb
+            | Engine::Redis
+            | Engine::Dynamodb
+            | Engine::S3
+            | Engine::Libsql => !self.may_commit(engine, sql),
+        }
+    }
+}
+
 /// Whether `sql`, sent in transaction `state`, could leave changes behind if the connection
 /// closed before its answer.
 fn may_persist(
@@ -205,9 +231,7 @@ fn may_persist(
         // A failed block can only roll back, except on SQL Server, where it may be half open.
         TxnState::Failed if engine != Engine::Mssql => false,
         // The open transaction undoes an ordinary write, so only what may end it counts.
-        TxnState::Failed | TxnState::Open => {
-            c.writes == Writes::Unknown || c.implicit_commit || may_commit(engine, sql, c)
-        }
+        TxnState::Failed | TxnState::Open => c.may_commit(engine, sql),
     }
 }
 
@@ -219,16 +243,13 @@ fn may_commit(engine: Engine, sql: &str, c: &Classification) -> bool {
         Engine::Postgres | Engine::Duckdb => {
             c.transaction_control && !is_any(first_word(sql), &KEEPS_OPEN)
         }
-        Engine::Sqlite => leads_with_sqlite_end(sql),
+        Engine::Sqlite | Engine::Libsql => leads_with_sqlite_end(sql),
         Engine::Mysql => mysql_may_commit(sql),
         Engine::Mssql => c.transaction_control || mssql_executes(sql),
-        // These report no open transaction, so they never get here.
-        Engine::Mongodb
-        | Engine::Surrealdb
-        | Engine::Redis
-        | Engine::Dynamodb
-        | Engine::S3
-        | Engine::Libsql => false,
+        Engine::Redis => is_any(first_word(sql), &["EXEC"]),
+        Engine::Surrealdb => is_any(first_word(sql), &["COMMIT"]),
+        // Dbento runs no transaction on these.
+        Engine::Mongodb | Engine::Dynamodb | Engine::S3 => false,
     }
 }
 
@@ -413,6 +434,55 @@ mod tests {
                 "{label}: {engine:?} {state:?} {sql:?}"
             );
         }
+    }
+
+    /// Each case: whether the statement may commit the open transaction, and whether a block that
+    /// is gone after its failure was surely undone.
+    #[test]
+    fn a_statement_may_commit_and_a_failure_undoes_by_the_engine() {
+        use Engine::{
+            Duckdb, Dynamodb, Libsql, Mongodb, Mssql, Mysql, Postgres, Redis, S3, Sqlite, Surrealdb,
+        };
+        let cases = [
+            (Postgres, WRITE, false, true),
+            (Postgres, "COMMIT", true, true),
+            (Postgres, "END", true, true),
+            (Postgres, "ROLLBACK", false, true),
+            (Duckdb, WRITE, false, true),
+            (Duckdb, "COMMIT", true, true),
+            (Sqlite, WRITE, false, true),
+            (Sqlite, "COMMIT", true, false),
+            (Sqlite, "; END", true, false),
+            (Sqlite, "RELEASE s", true, false),
+            (Sqlite, "ROLLBACK", false, true),
+            (Mysql, WRITE, false, true),
+            (Mysql, "CALL p()", true, false),
+            (Mysql, "CREATE TABLE n (a int)", true, false),
+            (Mssql, WRITE, false, false),
+            (Mssql, "COMMIT", true, false),
+            (Mssql, "EXEC p", true, false),
+            (Libsql, WRITE, false, true),
+            (Libsql, "-- done\n commit", true, false),
+            (Libsql, "END", true, false),
+            (Libsql, "RELEASE s", true, false),
+            (Redis, "exec", true, false),
+            (Redis, "MULTI", false, true),
+            (Surrealdb, "COMMIT TRANSACTION", true, false),
+            (Surrealdb, "BEGIN", false, true),
+            (Mongodb, WRITE, false, true),
+            (Dynamodb, WRITE, false, true),
+            (S3, "COMMIT", false, true),
+        ];
+        for (engine, sql, commits, undid) in cases {
+            let class = classified(engine, sql);
+            let label = format!("{engine:?} {sql:?}");
+            assert_eq!(class.may_commit(engine, sql), commits, "{label}");
+            assert_eq!(class.failure_undid_block(engine, sql), undid, "{label}");
+        }
+        let mut unread = classified(Sqlite, "SELECT 1");
+        unread.writes = Writes::Unknown;
+        assert!(unread.may_commit(Sqlite, "odd"), "an unread statement");
+        assert!(!unread.failure_undid_block(Sqlite, "odd"), "nor its end");
     }
 
     #[test]
