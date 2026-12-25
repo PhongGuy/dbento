@@ -247,3 +247,60 @@ fn a_merge_that_nothing_limits_is_refused_without_yes_and_says_why() {
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(left(), "0");
 }
+
+const MANY_ROWS: &str = "CREATE TABLE t(a BIGINT); INSERT INTO t FROM range(200000); \
+     CREATE TABLE early(a INTEGER); INSERT INTO early VALUES (1); CREATE SEQUENCE s; \
+     CREATE VIEW hidden AS SELECT nextval('s') AS n FROM range(200000)";
+/// DuckDB saves this delete only once its rows are read to the end.
+const RETURNED: &str = "WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d";
+
+/// How many rows `t` and `early` hold.
+fn held(ws: &TempDir) -> Value {
+    let sql = "SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM early)";
+    query_json(ws, sql, &[]).1["statements"][0]["rows"][0].clone()
+}
+
+#[test]
+fn a_write_in_a_with_is_kept_past_the_default_row_limit() {
+    let ws = duck_ws(MANY_ROWS);
+    let (code, stderr) = query_text(&ws, RETURNED, &["--yes"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(held(&ws), json!(["0", "1"]), "{stderr}");
+    let ws = duck_ws(MANY_ROWS);
+    let sql = format!("BEGIN; DELETE FROM early WHERE a = 1; {RETURNED}; COMMIT");
+    let (code, stderr) = query_text(&ws, &sql, &["--yes"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(held(&ws), json!(["0", "0"]), "{stderr}");
+}
+
+#[test]
+fn a_timed_out_write_in_a_with_says_that_nothing_was_saved() {
+    let ws = duck_ws(MANY_ROWS);
+    let sql = "WITH d AS (DELETE FROM t RETURNING a) \
+               SELECT 1 FROM range(10000000) x, range(1000000) y";
+    let limits = ["--yes", "--timeout", "500ms", "--max-rows", "3"];
+    let (code, doc) = query_json(&ws, sql, &limits);
+    assert_eq!(code, Some(1), "{doc}");
+    let error = &doc["statements"][0]["error"];
+    assert_eq!(error["code"], "timeout", "{error}");
+    assert!(error.get("write_unconfirmed").is_none(), "{error}");
+    let said = "nothing it changed was saved";
+    assert!(error["message"].as_str().unwrap().contains(said), "{error}");
+    let (code, stderr) = query_text(&ws, sql, &limits);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains(said), "{stderr}");
+    assert_eq!(held(&ws), json!(["200000", "1"]));
+    // A read has nothing to undo.
+    let (_, stderr) = query_text(&ws, SPIN, &["--timeout", "200ms"]);
+    assert!(!stderr.contains(said), "{stderr}");
+}
+
+#[test]
+fn a_cut_read_that_undid_the_transaction_fails_the_run() {
+    let ws = duck_ws(MANY_ROWS);
+    let sql = "BEGIN; DELETE FROM early WHERE a = 1; SELECT n FROM hidden; COMMIT";
+    let (code, stderr) = query_text(&ws, sql, &["--yes"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("nothing since BEGIN was saved"), "{stderr}");
+    assert_eq!(held(&ws), json!(["200000", "1"]));
+}

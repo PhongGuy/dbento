@@ -13,12 +13,12 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::cancel::DuckCancel;
 use super::classify::{duckdb_classification, duckdb_sets_session};
-use super::lex::{Answer, answer, rerun};
+use super::lex::{Answer, answer, moves_sequence, rerun, stop_undoes, writes_as_read};
 use super::registry::Lease;
 use super::render::Renderer;
 use super::replay;
 use crate::classify::leading_keyword;
-use crate::first_step::{FirstReply, StepFailed, Unreported, fail_first};
+use crate::first_step::{FirstReply, StepFailed, Unreported, fail_first, owe};
 use crate::introspect::quote_ident;
 use crate::parse_stack::UNCHECKED;
 use crate::ranges::statement_ranges;
@@ -75,7 +75,9 @@ pub(crate) enum Event {
     Done(Outcome),
     /// A row cut under `OnTruncate::Park`: the worker holds the statement until resumed.
     Parked(Outcome),
-    Failed(ExecuteError),
+    /// A kept failure that nobody reads is owed: by the worker when the send fails, else by the
+    /// dropped stream that still held it.
+    Failed(StepFailed),
 }
 
 /// Per-session state the async half and the worker share.
@@ -322,12 +324,12 @@ struct StatementJob<'a> {
     resume: Option<std_mpsc::Receiver<Option<u64>>>,
 }
 
-/// How one statement's row loop ended, with the `Done` or `Failed` event `run_statement` sends
-/// once the transaction state is published; `None` when the stream was dropped.
+/// How one statement's row loop ended, with what `run_statement` reports once the transaction
+/// state is published. `abandoned` says that the stream was dropped, so only a kept failure is.
 struct Ending {
     truncated: bool,
     abandoned: bool,
-    event: Option<Event>,
+    result: Result<Outcome, ExecuteError>,
 }
 
 /// The first step's answer while `execute` still owes it, and whether the statement has
@@ -335,6 +337,58 @@ struct Ending {
 struct FirstAnswer {
     reply: Option<FirstReply>,
     applied: bool,
+    /// It is `Late`, so its failure is kept whatever its classification says.
+    late: bool,
+}
+
+impl FirstAnswer {
+    fn new(reply: FirstReply) -> FirstAnswer {
+        FirstAnswer {
+            reply: Some(reply),
+            applied: false,
+            late: false,
+        }
+    }
+}
+
+/// What the text says of a statement that DuckDB saves only with its last step.
+#[derive(Clone, Copy, Default)]
+struct Late {
+    /// A write in its WITH hands its rows to the query.
+    write: bool,
+    /// A stop surely undoes that write, so it has surely not applied before the first step.
+    undone: bool,
+    /// It moves a sequence inside an open transaction, which an early end would abort.
+    sequence: bool,
+}
+
+impl Late {
+    fn of(text: &str, hold: Hold, before: TxnState) -> Late {
+        if hold.wrapped || hold.read_only {
+            return Late::default();
+        }
+        let write = writes_as_read(text);
+        Late {
+            write,
+            undone: write && stop_undoes(text),
+            sequence: before == TxnState::Open && moves_sequence(text),
+        }
+    }
+
+    /// Whether the rows are read to their end however early the caller stops listening.
+    fn finishes(self) -> bool {
+        self.write || self.sequence
+    }
+}
+
+/// The error of a cut that made DuckDB undo the open transaction: a statement that changed
+/// anything, a sequence included, aborts it when it is not read to its end.
+fn cut_undid_transaction() -> ExecuteError {
+    ExecuteError::database(
+        "TransactionContext",
+        "the result ended early, so DuckDB undid the open transaction: nothing since BEGIN was \
+         saved. Roll back, then run it again without a row limit",
+    )
 }
 
 /// Runs one statement under a panic guard. The columns reply lives outside the guarded
@@ -350,13 +404,18 @@ fn run_statement(
     reply: FirstReply,
     events: &mpsc::Sender<Event>,
 ) -> bool {
-    // Only a writable hold can lose a write; a parse that cannot tell counts as one.
     let text = job.text;
+    let before = shared.txn.get();
+    // Only a writable hold can lose a write; a parse that cannot tell counts as one.
     let may_write =
         || !hold.read_only && duckdb_classification(text).map_or(true, |c| c.writes != Writes::No);
-    let failed = |error: ExecuteError, applied: bool| StepFailed {
+    let unsent = |error: ExecuteError| StepFailed {
         error,
-        keeps_failure: !applied && may_write(),
+        keeps_failure: may_write(),
+    };
+    let failed = |error: ExecuteError, answer: &FirstAnswer| StepFailed {
+        error,
+        keeps_failure: !answer.applied && (answer.late || may_write()),
     };
     // The statement is stoppable from here until `end`; a cancel that already reached it
     // answers before anything runs.
@@ -367,7 +426,7 @@ fn run_statement(
         deadline,
         Arc::new(move || handle.interrupt()),
     ) {
-        fail_first(reply, failed(stop.into(), false), &shared.unreported);
+        fail_first(reply, unsent(stop.into()), &shared.unreported);
         return false;
     }
     let limits = job.limits;
@@ -384,10 +443,7 @@ fn run_statement(
         let _ = conn.execute_batch("ROLLBACK");
         return false;
     }
-    let mut answer = FirstAnswer {
-        reply: Some(reply),
-        applied: false,
-    };
+    let mut answer = FirstAnswer::new(reply);
     let ran = catch_unwind(AssertUnwindSafe(|| {
         execute(conn, shared, hold, cancel, job, &mut answer, events)
     }));
@@ -398,6 +454,11 @@ fn run_statement(
     }
     // Published before the end goes out, so whoever hears of it reads this statement's state.
     let lost = publish_probe(conn, shared);
+    let undid = before == TxnState::Open && shared.txn.get() == TxnState::Failed;
+    let keep = |error| StepFailed {
+        error,
+        keeps_failure: true,
+    };
     let failure = match ran {
         Ok(Ok(end)) => {
             // A cut that closes the session closes the cell before the end goes out, so no
@@ -407,8 +468,17 @@ fn run_statement(
             if closing {
                 close_cell(shared);
             }
-            if let Some(event) = end.event {
-                let _ = events.blocking_send(event);
+            let result = match end.result {
+                Ok(_) if undid => Err(keep(cut_undid_transaction())),
+                Ok(outcome) => Ok(outcome),
+                Err(error) => Err(failed(error, &answer)),
+            };
+            match result {
+                Ok(outcome) if !end.abandoned => {
+                    let _ = events.blocking_send(Event::Done(outcome));
+                }
+                Ok(_) => {}
+                Err(failed) => tell(events, end.abandoned, failed, &shared.unreported),
             }
             return closing;
         }
@@ -416,13 +486,33 @@ fn run_statement(
         Err(panic) => ExecuteError::database("panic", panic_text(panic.as_ref())),
     };
     match answer.reply.take() {
-        Some(r) => fail_first(r, failed(failure, answer.applied), &shared.unreported),
-        None => drop(events.blocking_send(Event::Failed(failure))),
+        Some(r) => fail_first(r, failed(failure, &answer), &shared.unreported),
+        None => tell(events, false, failed(failure, &answer), &shared.unreported),
     }
     lost
 }
 
-/// Executes `text`, answers `reply` with its columns, then streams its rows; the end event
+/// Sends a failure to the statement's stream, or owes a kept one to the session when the stream
+/// is `gone` by now.
+fn tell(events: &mpsc::Sender<Event>, gone: bool, failed: StepFailed, unreported: &Unreported) {
+    let unread = if gone {
+        Some(failed)
+    } else {
+        match events.blocking_send(Event::Failed(failed)) {
+            Err(mpsc::error::SendError(Event::Failed(failed))) => Some(failed),
+            Ok(()) | Err(_) => None,
+        }
+    };
+    if let Some(StepFailed {
+        error,
+        keeps_failure: true,
+    }) = unread
+    {
+        owe(unreported, error);
+    }
+}
+
+/// Executes `text`, answers `reply` with its columns, then streams its rows; how it ended
 /// comes back in the `Ending`.
 fn execute(
     conn: &Connection,
@@ -446,6 +536,8 @@ fn execute(
         let word = leading_keyword(text);
         words.iter().any(|w| w.eq_ignore_ascii_case(word))
     };
+    let late = Late::of(text, hold, shared.txn.get());
+    answer.late = late.finishes();
     // The crate's `prepare` runs every statement but the last. The splitter hands over one at a
     // time, so this only holds the line if it ever does not.
     if rerun(text).statements > 1 {
@@ -458,8 +550,8 @@ fn execute(
         replay::check(conn, cancel, text)?;
     }
     let mut st = conn.prepare(text).map_err(fail)?;
-    // Executing through `stream_arrow` fixes the schema and applies any write; a SELECT does
-    // its work in `step`, so its runtime errors arrive there. Its start clears earlier
+    // Executing through `stream_arrow` fixes the schema and applies any write but a `late` one; a
+    // SELECT does its work in `step`, so its runtime errors arrive there. Its start clears earlier
     // interrupts, so the guard hears of it at once, whether it failed or not.
     let started = st.stream_arrow([]).map(drop);
     cancel.executed();
@@ -469,28 +561,35 @@ fn execute(
         &started
     {
         // The crate looks before it runs an INSERT, UPDATE or DELETE, and after it ran a MERGE.
-        // One behind a WITH is told from neither, so it is left in doubt.
+        // One in the WITH of a query is undone, when all of them stream. Any other behind a WITH
+        // is told from neither, so it is left in doubt.
         let applied = leads(&["MERGE"]);
+        let undone = if late.undone {
+            "; nothing the statement changed was saved"
+        } else {
+            ""
+        };
         let reason = format!(
             "column {} has type `VARIANT`, which Dbento cannot display yet; \
-             select it with `CAST(… AS VARCHAR)` instead{}",
+             select it with `CAST(… AS VARCHAR)` instead{}{undone}",
             idx + 1,
             kept(applied)
         );
-        if leads(&["INSERT", "UPDATE", "DELETE"]) {
+        if late.undone || leads(&["INSERT", "UPDATE", "DELETE"]) {
             return Err(ExecuteError::Unsupported { reason });
         }
         answer.applied = applied;
         return Err(ExecuteError::unreadable(reason, applied));
     }
     started.map_err(fail)?;
-    answer.applied = true;
+    answer.applied = !late.finishes();
     if duckdb_sets_session(text) {
         shared.settings_changed.store(true, Ordering::SeqCst);
     }
     // Execution start may have cleared the cancel's every fire, so a read the cancel reached
-    // fails here rather than after its columns; a write already applied its changes.
-    if writes == Writes::No
+    // fails here rather than after its columns; a write already applied its changes, unless it
+    // surely waits for its last step.
+    if (writes == Writes::No || late.undone)
         && let Some(stop) = cancel.stopped()
     {
         return Err(stop.into());
@@ -507,17 +606,22 @@ fn execute(
         return Ok(Ending {
             truncated: false,
             abandoned: false,
-            event: Some(Event::Done(outcome(0, counts.then_some(affected), None))),
+            result: Ok(outcome(0, counts.then_some(affected), None)),
         });
     }
-    // DuckDB applied any write as it started, but only a parsed one surely changed data; a CALL or
-    // a text nobody could check may have.
-    let applied = writes == Writes::Yes && !leads(&["CALL"]);
+    // DuckDB applied any other write as it started, but only a parsed one surely changed data; a
+    // CALL or a text nobody could check may have.
+    let applied = late.write || (writes == Writes::Yes && !leads(&["CALL"]));
     let mut renderers = Vec::with_capacity(schema.fields().len());
     for (i, field) in schema.fields().iter().enumerate() {
         match Renderer::for_column(&st.column_logical_type(i), field.data_type()) {
             Ok(r) => renderers.push(r),
             Err(u) => {
+                // Read to its end first, so that it is true that the changes were applied.
+                if late.finishes() {
+                    while st.step().map_err(fail)?.is_some() {}
+                    answer.applied = true;
+                }
                 let name = quote_ident(Engine::Duckdb, field.name());
                 let reason = format!(
                     "column `{name}` has type `{}`, which Dbento cannot display yet; \
@@ -536,15 +640,28 @@ fn execute(
         .map(|(f, r)| ColumnInfo::new(f.name(), r.type_text(), None))
         .collect();
     send_columns(answer, columns);
-    Ok(stream_rows(
-        &st,
-        &renderers,
-        limits,
-        events,
-        resume.as_ref(),
-        &fail,
+    let rows = Rows {
+        stmt: &st,
+        renderers: &renderers,
+        fail: &fail,
         applied,
-    ))
+        finishes: late.finishes(),
+    };
+    let (ending, ended) = stream_rows(&rows, limits, events, resume.as_ref());
+    answer.applied |= ended;
+    Ok(ending)
+}
+
+/// An executed statement whose rows are to be sent.
+struct Rows<'a> {
+    stmt: &'a Statement<'a>,
+    renderers: &'a [Renderer],
+    /// Words a database error.
+    fail: &'a dyn Fn(::duckdb::Error) -> ExecuteError,
+    /// The statement surely changed data, at its start or with its last step.
+    applied: bool,
+    /// The rest is read whatever ends the sending, since DuckDB saves it with the last step.
+    finishes: bool,
 }
 
 /// What an unreadable result adds when its statement surely ran.
@@ -555,28 +672,38 @@ fn kept(applied: bool) -> &'static str {
     }
 }
 
-/// Sends `stmt`'s rows from its executed result over the depth-1 channel and returns the
-/// outcome unsent, stopping at a row or byte cut or a dropped stream. Under `Park` a row cut
-/// waits on `resume` for more allowance. A write's leftover RETURNING rows are just discarded:
-/// DuckDB applies the write at execute. `fail` words a database error, and `applied` says that
-/// the statement surely changed data.
+/// Sends the rows of an executed result over the depth-1 channel and returns the outcome
+/// unsent, stopping at a row or byte cut or a dropped stream. Under `Park` a row cut waits on
+/// `resume` for more allowance. The rows left then are discarded, except that a statement which
+/// `finishes` is first read to its end, and a failure there replaces the outcome. Also returns
+/// whether the last step was reached.
 fn stream_rows(
-    stmt: &Statement<'_>,
-    renderers: &[Renderer],
+    rows: &Rows<'_>,
     mut limits: Limits,
     events: &mpsc::Sender<Event>,
     resume: Option<&std_mpsc::Receiver<Option<u64>>>,
-    fail: &dyn Fn(::duckdb::Error) -> ExecuteError,
-    applied: bool,
-) -> Ending {
+) -> (Ending, bool) {
+    let Rows {
+        stmt,
+        renderers,
+        fail,
+        applied,
+        finishes,
+    } = *rows;
     let mut builder = BatchBuilder::new(renderers.len());
     let mut scratch = vec![String::new(); renderers.len()];
     let (mut seen, mut cut, mut abandoned, mut failure) = (0u64, None, false, None);
+    // Whether DuckDB has no step left, and whether that was its proper end.
+    let (mut over, mut ended) = (false, false);
     'chunks: loop {
         let chunk = match stmt.step() {
             Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
+            Ok(None) => {
+                (over, ended) = (true, true);
+                break;
+            }
             Err(e) => {
+                over = true;
                 failure = Some(fail(e));
                 break;
             }
@@ -653,15 +780,23 @@ fn stream_rows(
     {
         abandoned = true;
     }
-    let event = (!abandoned).then(|| match failure {
-        Some(e) => Event::Failed(e),
-        None => Event::Done(outcome(seen, None, cut)),
-    });
-    Ending {
+    // The rows so far are out by now, so the user sees them while the rest is read.
+    while finishes && !over {
+        match stmt.step() {
+            Ok(Some(_)) => {}
+            Ok(None) => (over, ended) = (true, true),
+            Err(e) => {
+                over = true;
+                failure = Some(fail(e));
+            }
+        }
+    }
+    let ending = Ending {
         truncated: cut.is_some(),
         abandoned,
-        event,
-    }
+        result: failure.map_or_else(|| Ok(outcome(seen, None, cut)), Err),
+    };
+    (ending, ended)
 }
 
 fn send_columns(answer: &mut FirstAnswer, columns: Vec<ColumnInfo>) {

@@ -12,6 +12,7 @@ use super::super::{Event, Hold, Shared, StatementJob, run_statement};
 use super::count;
 use crate::TxnState;
 use crate::duckdb::cancel::{DuckCancel, Stop};
+use crate::first_step::StepFailed;
 use crate::session::{ExecuteError, Limits};
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -161,7 +162,13 @@ async fn a_cancel_keeps_the_rows_of_a_returning_only_duckdb_reads() {
 async fn a_cancel_while_a_query_is_read_ends_it() {
     let left = slow_read("SELECT range FROM range(100000000)", Then::Cancel).await;
     assert!(
-        matches!(left.end, Some(Event::Failed(ExecuteError::Cancelled))),
+        matches!(
+            left.end,
+            Some(Event::Failed(StepFailed {
+                error: ExecuteError::Cancelled,
+                ..
+            }))
+        ),
         "a query ends cancelled"
     );
 }

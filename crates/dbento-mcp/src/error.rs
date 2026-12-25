@@ -365,6 +365,9 @@ impl ToolError {
             error.run_class = None;
         } else if error.stopped() {
             error.run_class = Some(RunClass::Failed);
+            if let Some(undone) = e.undone_write(engine, sql) {
+                error.message = undone;
+            }
         }
         error
     }

@@ -25,13 +25,13 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(crate) use cancel::DuckCancel;
 use cancel::WorkerGuard;
-pub(crate) use lex::{Lead, rerun};
+pub(crate) use lex::{Lead, rerun, stop_undoes};
 use registry::Mode;
 #[cfg(test)]
 pub(crate) use replay::CHANGES;
 use worker::{Ctl, Event, Job, Reply, Request, Shared};
 
-use crate::first_step::{FirstStep, Unreported, take_unreported};
+use crate::first_step::{FirstStep, StepFailed, Unreported, owe, take_unreported};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
@@ -86,6 +86,25 @@ pub(crate) struct DuckStream {
     events: mpsc::Receiver<Event>,
     resume: Option<std_mpsc::Sender<Option<u64>>>,
     parked: bool,
+    /// Where a failure that arrived but was never read goes when the stream is dropped.
+    unreported: Unreported,
+}
+
+/// Closes the channel before looking into it, so the worker keeps what it sends from then on,
+/// and a kept failure that came before is owed here.
+impl Drop for DuckStream {
+    fn drop(&mut self) {
+        self.events.close();
+        while let Ok(event) = self.events.try_recv() {
+            if let Event::Failed(StepFailed {
+                error,
+                keeps_failure: true,
+            }) = event
+            {
+                owe(&self.unreported, error);
+            }
+        }
+    }
 }
 
 impl DuckDriver {
@@ -399,13 +418,15 @@ impl Driver for DuckDriver {
         {
             return Err(ExecuteError::SessionClosed);
         }
-        // Dropped mid-wait, the guard keeps a write's failure for `settle` or `close`.
-        let columns = FirstStep::new(wait, &script.unreported).answer().await?;
+        // Made before the wait, so dropping either half keeps a write's failure for `settle` or
+        // `close`.
         let stream = DuckStream {
             events: rx,
             resume,
             parked: false,
+            unreported: Arc::clone(&script.unreported),
         };
+        let columns = FirstStep::new(wait, &script.unreported).answer().await?;
         Ok((columns, stream))
     }
 
@@ -417,7 +438,7 @@ impl Driver for DuckDriver {
                 stream.parked = true;
                 Ok(StreamItem::Done(o))
             }
-            Some(Event::Failed(e)) => Err(e),
+            Some(Event::Failed(failed)) => Err(failed.error),
             None => Err(ExecuteError::SessionClosed),
         }
     }
@@ -436,7 +457,8 @@ impl Driver for DuckDriver {
 
     /// Settles the worker, then reports once a dropped write's failure from before it
     /// applied; a write cut at the drain cap reads `StoppedAtDrainCap` and the session closes.
-    /// A dropped stream leaves nothing behind: its write was applied at execute.
+    /// A dropped stream's write was applied at execute, or, when a query reads it from its WITH,
+    /// is read to its end here first. A cut that undid the open transaction is reported too.
     async fn settle(&mut self) -> Result<(), ExecuteError> {
         let settled = self.settle_worker().await;
         take_unreported(&self.shared.unreported).map_or(settled, Err)

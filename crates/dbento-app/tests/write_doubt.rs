@@ -120,9 +120,13 @@ fn a_doubted_error_keeps_its_parts_and_a_timeout_its_limit() {
 #[test]
 fn an_error_that_proves_the_outcome_adds_nothing() {
     let insert = "INSERT INTO t VALUES (1)";
+    // Both undo what they stop, which the tab may tell while the texts stay as they are.
+    for engine in [Engine::Postgres, Engine::Sqlite] {
+        let r = failed(engine, insert, ExecuteError::Timeout);
+        assert_eq!(r.after, Aftermath::NotSaved);
+        assert_eq!(recorded(&r), ExecuteError::Timeout.message_for(engine));
+    }
     for (engine, e) in [
-        (Engine::Postgres, ExecuteError::Timeout),
-        (Engine::Sqlite, ExecuteError::Timeout),
         (Engine::Duckdb, ExecuteError::unreadable("a VARIANT", true)),
         (
             Engine::Postgres,
@@ -134,6 +138,18 @@ fn an_error_that_proves_the_outcome_adds_nothing() {
         let r = failed(engine, insert, e);
         assert_eq!(r.after, Aftermath::Plain);
         assert_eq!(recorded(&r), plain);
+    }
+}
+
+#[cfg(feature = "duckdb")]
+#[test]
+fn a_stopped_duckdb_write_in_a_with_surely_saved_nothing() {
+    let sql = "WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d";
+    for e in [ExecuteError::Cancelled, ExecuteError::Timeout] {
+        let plain = e.message_for(Engine::Duckdb);
+        let r = failed(Engine::Duckdb, sql, e);
+        assert_eq!(r.after, Aftermath::NotSaved);
+        assert_eq!(panel(&r).message, plain);
     }
 }
 

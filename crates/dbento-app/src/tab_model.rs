@@ -137,7 +137,7 @@ pub enum Aftermath {
     /// Nothing: its end says it all.
     #[default]
     Plain,
-    /// A cancelled write that surely saved nothing.
+    /// A cancelled or timed-out write that surely saved nothing.
     NotSaved,
     /// A stopped or failed write that may have been saved, in the words to show.
     Unsure(String),
@@ -176,8 +176,8 @@ impl Aftermath {
                 };
                 match e.unsure_write(engine, sql) {
                     Some(text) if can_persist => Aftermath::Unsure(text),
-                    // The engine is sure to undo what it cancels, which only a write needs told.
-                    None if matches!(e, ExecuteError::Cancelled) && writes != Writes::No => {
+                    // The engine is sure to undo what it stops, which only a write needs told.
+                    None if e.undone_write(engine, sql).is_some() && writes != Writes::No => {
                         Aftermath::NotSaved
                     }
                     Some(_) | None => Aftermath::Plain,
