@@ -6,7 +6,7 @@ use sqlite3_parser::{
     lexer::sql::Parser,
 };
 
-use std::collections::VecDeque;
+use std::{borrow::Cow, collections::VecDeque};
 
 use pg_query::{
     NodeEnum, NodeRef,
@@ -20,6 +20,7 @@ use sqlparser::{
 use crate::{
     Engine,
     parse_stack::{NoTree, UNCHECKED, on_parse_stack, parse_sql, with_pg_tree},
+    ranges::is_id_byte,
     session::{Classification, Unguarded, Writes},
 };
 
@@ -927,7 +928,8 @@ fn sets_transaction(sql: &str, set: &str) -> bool {
 /// WITH and EXPLAIN; UPSERT and trigger bodies are not flagged; a parse failure reports nothing.
 fn unguarded(sql: &str) -> Vec<Unguarded> {
     let bump = Bump::new();
-    let mut parser = Parser::new(&bump, sql.as_bytes());
+    let text = parser_text(sql);
+    let mut parser = Parser::new(&bump, text.as_bytes());
     match parser.next() {
         #[allow(
             clippy::wildcard_enum_match_arm,
@@ -950,9 +952,50 @@ fn unguarded(sql: &str) -> Vec<Unguarded> {
     }
 }
 
+/// `sql` with what SQLite reads as whitespace and the parser refuses made readable: a vertical tab
+/// and a byte order mark each become a space, and a block comment that never closes is dropped.
+/// Quoted text and other comments stay as written. For reading only: it is never sent.
+fn parser_text(sql: &str) -> Cow<'_, str> {
+    if !sql.contains(['\x0b', '\u{feff}']) && !sql.contains("/*") {
+        return Cow::Borrowed(sql);
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql;
+    while let Some(&first) = rest.as_bytes().first() {
+        if let Some(after) = rest.strip_prefix(['\x0b', '\u{feff}']) {
+            out.push(' ');
+            rest = after;
+            continue;
+        }
+        // How far the piece at `rest` runs; a mark inside one belongs to it, as in SQLite.
+        let end =
+            |close: &str, from: usize| rest[from..].find(close).map(|p| from + p + close.len());
+        let len = match first {
+            b'-' if rest.starts_with("--") => end("\n", 2),
+            b'/' if rest.starts_with("/*") => match end("*/", 2) {
+                Some(len) => Some(len),
+                None => break,
+            },
+            // A doubled quote reads as two adjacent strings, which copies the same.
+            b'\'' => end("'", 1),
+            b'"' => end("\"", 1),
+            b'`' => end("`", 1),
+            b'[' => end("]", 1),
+            b'?' => rest[1..].find(|c: char| !c.is_ascii_digit()).map(|p| p + 1),
+            c if is_id_byte(c) => rest.bytes().position(|b| !is_id_byte(b)),
+            _ => Some(1),
+        }
+        .unwrap_or(rest.len());
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    Cow::Owned(out)
+}
+
 /// Why `sql`, one SQLite statement, does not parse, or `None` when it does. The message leaves out
 /// the parser's position, which would count from where `sql` starts. The parser keeps its stack on
-/// the heap, so this needs no parse thread.
+/// the heap, so this needs no parse thread. It reads `sql` as sqld's own parser will, so not
+/// through `parser_text`.
 #[cfg(feature = "libsql")]
 pub(crate) fn sqlite_syntax_error(sql: &str) -> Option<String> {
     let bump = Bump::new();
@@ -1254,6 +1297,34 @@ mod tests {
     fn a_parse_failure_or_empty_text_reports_nothing() {
         assert!(unguarded("SELEC x").is_empty());
         assert!(unguarded("").is_empty());
+    }
+
+    #[test]
+    fn the_parser_reads_sqlite_s_odd_whitespace_as_spaces_and_the_rest_as_written() {
+        for (sql, want) in [
+            ("DELETE FROM t", "DELETE FROM t"),
+            ("DELETE\x0bFROM t", "DELETE FROM t"),
+            ("\u{feff}\u{feff}x \u{feff}y", "  x  y"),
+            ("a = ?1\u{feff}", "a = ?1 "),
+            ("a = ?\u{feff}", "a = ? "),
+            ("t /* c */ x /* open \x0b", "t /* c */ x "),
+            ("t /*/", "t "),
+            // After an identifier byte the mark is part of the name.
+            ("t\u{feff} \u{e9}\u{feff}", "t\u{feff} \u{e9}\u{feff}"),
+            (
+                "'\x0b''/*' \"\u{feff}\" `/*` [\x0b]",
+                "'\x0b''/*' \"\u{feff}\" `/*` [\x0b]",
+            ),
+            (
+                "/* \x0b */-- /* \u{feff}\n\x0b",
+                "/* \x0b */-- /* \u{feff}\n ",
+            ),
+            ("'open \x0b", "'open \x0b"),
+            ("-- open /*", "-- open /*"),
+            ("a / b - c * d /", "a / b - c * d /"),
+        ] {
+            assert_eq!(parser_text(sql), want, "{sql:?}");
+        }
     }
 
     #[test]

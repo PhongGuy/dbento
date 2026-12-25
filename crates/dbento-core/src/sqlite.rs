@@ -36,6 +36,10 @@ use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource, ResultBatch}
 use crate::workspace::{Engine, HiddenColumn};
 use crate::{ParamName, ParamValue, ParamValues};
 
+mod pragma;
+
+use pragma::{PragmaGuard, Refused};
+
 enum Request {
     Script {
         sql: String,
@@ -49,11 +53,15 @@ enum Request {
     Close {
         done: oneshot::Sender<()>,
     },
-    /// A catalog read; it gets `None` once the connection is closed and answers itself.
-    Introspect(Job),
+    /// A job over `text`, the user's part of what it compiles; it gets `None` once the
+    /// connection is closed and answers itself.
+    Job {
+        text: String,
+        job: Job,
+    },
 }
 
-/// A catalog read packaged with its own reply channel.
+/// A catalog read or bound statement packaged with its own reply channel.
 type Job = Box<dyn FnOnce(Option<&Connection>) + Send>;
 
 /// How long `settle` waits, past `DRAIN_CAP`, for a cancelled statement to stop.
@@ -208,6 +216,7 @@ pub(crate) struct SqliteDriver {
     cancel: Arc<SqliteCancel>,
     unreported: Unreported,
     status: TxnCell,
+    refused: Refused,
 }
 
 /// The async handle to one script on the worker.
@@ -274,6 +283,8 @@ impl Driver for SqliteDriver {
         let owed = Arc::clone(&unreported);
         let status = TxnCell::new(TxnState::Idle);
         let published = status.clone();
+        let refused = Refused::default();
+        let reasons = refused.clone();
         let (requests, rx) = std_mpsc::channel();
         let (opened_tx, opened_rx) = oneshot::channel();
         std::thread::Builder::new()
@@ -286,16 +297,24 @@ impl Driver for SqliteDriver {
                 });
                 let armed = Armed::default();
                 let busy = bounds.busy.unwrap_or(BUSY_WAIT);
-                let opened = open(&path, read_only, untrusted_file, hidden.as_deref()).and_then(
-                    |mut conn| {
+                let hidden = hidden.as_deref();
+                let opened = open(&path, read_only, untrusted_file, hidden, reasons.clone())
+                    .and_then(|(mut conn, guard)| {
                         install_stops(&mut conn, &armed, &cancel, busy)?;
-                        Ok(conn)
-                    },
-                );
+                        Ok((conn, guard))
+                    });
                 match opened {
-                    Ok(conn) => {
+                    Ok((conn, guard)) => {
                         if opened_tx.send(Ok(Arc::clone(&cancel))).is_ok() {
-                            worker(conn, read_only, &armed, &cancel, &owed, &published, rx);
+                            let shared = Shared {
+                                read_only,
+                                cancel: &cancel,
+                                unreported: &owed,
+                                status: &published,
+                                armed: &armed,
+                                refused: &reasons,
+                            };
+                            worker(conn, &guard, &shared, rx);
                         }
                     }
                     Err(e) => drop(opened_tx.send(Err(e))),
@@ -314,6 +333,7 @@ impl Driver for SqliteDriver {
             cancel,
             unreported,
             status,
+            refused,
         })
     }
 
@@ -563,7 +583,7 @@ impl SqliteDriver {
 
     /// The connection's `query_only` before this call; sets it to `set` when given.
     pub(crate) async fn query_only(&mut self, set: Option<bool>) -> Result<bool, ExecuteError> {
-        self.on_worker(move |c| {
+        self.on_worker("", move |c| {
             let was = c.query_row("PRAGMA query_only", [], |r| r.get::<_, bool>(0))?;
             if let Some(on) = set {
                 c.pragma_update(None, "query_only", on)?;
@@ -573,12 +593,13 @@ impl SqliteDriver {
         .await
     }
 
-    /// Runs `read` on the worker behind every earlier script, once they have settled.
+    /// Runs `read`, which compiles only Dbento's own fixed SQL, on the worker behind every
+    /// earlier script, once they have settled.
     pub(crate) async fn introspect<T: Send + 'static>(
         &mut self,
         read: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, IntrospectError> {
-        Ok(self.on_worker(read).await?)
+        Ok(self.on_worker("", read).await?)
     }
 
     /// Runs one statement with text and blob parameters and returns the rows it changed.
@@ -587,10 +608,10 @@ impl SqliteDriver {
         sql: &str,
         params: &[Param],
     ) -> Result<u64, ExecuteError> {
-        let sql = sql.to_owned();
+        let text = sql.to_owned();
         let values: Vec<Value> = params.iter().map(bound_value).collect();
         let changed = self
-            .on_worker(move |c| c.execute(&sql, params_from_iter(values)))
+            .on_worker(sql, move |c| c.execute(&text, params_from_iter(values)))
             .await?;
         Ok(changed as u64)
     }
@@ -601,9 +622,9 @@ impl SqliteDriver {
         &mut self,
         sql: &str,
     ) -> Result<Vec<(i64, i64, i64, String)>, ExecuteError> {
-        let sql = sql.to_owned();
-        self.on_worker(move |c| {
-            let mut statement = c.prepare(&sql)?;
+        let text = sql.to_owned();
+        self.on_worker(sql, move |c| {
+            let mut statement = c.prepare(&text)?;
             let rows =
                 statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             rows.collect()
@@ -645,10 +666,10 @@ impl SqliteDriver {
         params: &[Param],
         cell: fn(ValueRef<'_>, &mut String) -> T,
     ) -> Result<Vec<Vec<T>>, ExecuteError> {
-        let sql = sql.to_owned();
+        let text = sql.to_owned();
         let values: Vec<Value> = params.iter().map(bound_value).collect();
-        self.on_worker(move |c| {
-            let mut statement = c.prepare(&sql)?;
+        self.on_worker(sql, move |c| {
+            let mut statement = c.prepare(&text)?;
             let width = statement.column_count();
             let mut rows = statement.query(params_from_iter(values))?;
             let mut out = Vec::new();
@@ -664,9 +685,12 @@ impl SqliteDriver {
         .await
     }
 
-    /// Runs `job` on the worker's connection once every earlier script has settled.
+    /// Runs `job` on the worker's connection once every earlier script has settled. `text` is
+    /// the SQL from outside that `job` compiles, which decides whether the pragma guard is on;
+    /// empty when all of it is Dbento's own fixed SQL.
     async fn on_worker<T: Send + 'static>(
         &mut self,
+        text: &str,
         job: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, ExecuteError> {
         // An earlier statement's drain error is that statement's; only a lost session counts.
@@ -677,10 +701,11 @@ impl SqliteDriver {
         }
         let (reply, answer) = oneshot::channel();
         let status = self.status.clone();
+        let refused = self.refused.clone();
         let job = Box::new(move |conn: Option<&Connection>| {
             let result = match conn {
                 Some(c) => {
-                    let result = job(c).map_err(map_error);
+                    let result = job(c).map_err(|e| error_behind(e, &refused));
                     status.publish(conn_state(c));
                     result
                 }
@@ -688,7 +713,8 @@ impl SqliteDriver {
             };
             let _ = reply.send(result);
         });
-        if self.requests.send(Request::Introspect(job)).is_err() {
+        let text = text.to_owned();
+        if self.requests.send(Request::Job { text, job }).is_err() {
             return Err(ExecuteError::SessionClosed);
         }
         answer.await.unwrap_or(Err(ExecuteError::SessionClosed))
@@ -708,7 +734,7 @@ impl SqliteDriver {
             TxnState::Open | TxnState::Failed => return Err(TxnError::AlreadyOpen),
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
-        Ok(self.on_worker(|c| c.execute_batch("BEGIN")).await?)
+        Ok(self.on_worker("", |c| c.execute_batch("BEGIN")).await?)
     }
 
     /// Commits the open transaction; `NotOpen` when none is. SQLite never leaves a transaction
@@ -721,7 +747,7 @@ impl SqliteDriver {
             TxnState::Idle => return Err(TxnError::NotOpen),
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
-        Ok(self.on_worker(|c| c.execute_batch("COMMIT")).await?)
+        Ok(self.on_worker("", |c| c.execute_batch("COMMIT")).await?)
     }
 
     /// Rolls the open transaction back.
@@ -732,7 +758,7 @@ impl SqliteDriver {
             TxnState::Idle => return Err(TxnError::NotOpen),
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
-        Ok(self.on_worker(|c| c.execute_batch("ROLLBACK")).await?)
+        Ok(self.on_worker("", |c| c.execute_batch("ROLLBACK")).await?)
     }
 }
 
@@ -741,13 +767,14 @@ impl SqliteDriver {
 /// An untrusted file also distrusts its schema: its views and triggers cannot call functions with
 /// side effects and the schema cannot be rewritten, whether or not the session may write.
 /// An AI session (`hidden` is `Some`) gets the hidden-column authorizer before any statement runs,
-/// so it already guards the schema load.
+/// so it already guards the schema load; `refused` is where the pragma guard leaves its reasons.
 fn open(
     path: &Path,
     read_only: bool,
     untrusted_file: bool,
     hidden: Option<&[HiddenColumn]>,
-) -> Result<Connection, ConnectError> {
+    refused: Refused,
+) -> Result<(Connection, PragmaGuard), ConnectError> {
     if !path.exists() {
         return Err(ConnectError::NotFound {
             path: path.to_owned(),
@@ -763,9 +790,7 @@ fn open(
         message: e.to_string(),
     };
     let mut conn = Connection::open_with_flags(path, flags).map_err(open_error)?;
-    if let Some(hidden) = hidden {
-        crate::ai_access::sqlite::install(&mut conn, hidden).map_err(open_error)?;
-    }
+    let guard = PragmaGuard::install(&mut conn, read_only, hidden, refused).map_err(open_error)?;
     if untrusted_file {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
             .map_err(open_error)?;
@@ -776,7 +801,7 @@ fn open(
         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
             .map_err(open_error)?;
     }
-    Ok(conn)
+    Ok((conn, guard))
 }
 
 /// Installs the connection's progress and busy handlers over `armed`, the running statement's
@@ -829,26 +854,36 @@ fn install_stops(
     .map_err(open_error)
 }
 
+/// What the worker shares with the session's handles and the connection's hooks.
+struct Shared<'a> {
+    read_only: bool,
+    cancel: &'a Arc<SqliteCancel>,
+    unreported: &'a Unreported,
+    status: &'a TxnCell,
+    armed: &'a Armed,
+    refused: &'a Refused,
+}
+
 /// Serves requests until the session drops its sender. After `Close` the connection is
 /// gone, and every later script call is answered with `SessionClosed`.
 fn worker(
     conn: Connection,
-    read_only: bool,
-    armed: &Armed,
-    cancel: &Arc<SqliteCancel>,
-    unreported: &Unreported,
-    status: &TxnCell,
+    guard: &PragmaGuard,
+    shared: &Shared<'_>,
     requests: std_mpsc::Receiver<Request>,
 ) {
+    let status = shared.status;
     let mut conn = Some(conn);
     for request in requests {
         match request {
             Request::Script { sql, ctl, values } => {
-                if conn.as_ref().is_some_and(|c| {
-                    let script = (sql.as_str(), &values, &ctl);
-                    serve_script(c, read_only, cancel, unreported, status, armed, script)
-                }) {
+                let closes = guard.around(&mut conn, &sql, |c| {
+                    c.is_some_and(|c| serve_script(c, shared, &sql, &values, &ctl))
+                });
+                if closes {
                     conn = None;
+                }
+                if conn.is_none() {
                     status.close();
                 }
                 for msg in ctl.iter() {
@@ -867,7 +902,12 @@ fn worker(
                 status.close();
                 let _ = done.send(());
             }
-            Request::Introspect(job) => job(conn.as_ref()),
+            Request::Job { text, job } => {
+                guard.around(&mut conn, &text, job);
+                if conn.is_none() {
+                    status.close();
+                }
+            }
         }
     }
 }
@@ -877,12 +917,10 @@ fn worker(
 /// at once when a statement's `OnTruncate::Close` asks for the connection to be closed.
 fn serve_script(
     conn: &Connection,
-    read_only: bool,
-    cancel: &Arc<SqliteCancel>,
-    unreported: &Unreported,
-    status: &TxnCell,
-    armed: &Armed,
-    (sql, values, ctl): (&str, &ParamValues, &std_mpsc::Receiver<Ctl>),
+    shared: &Shared<'_>,
+    sql: &str,
+    values: &ParamValues,
+    ctl: &std_mpsc::Receiver<Ctl>,
 ) -> bool {
     let mut batch = Batch::new(conn, sql);
     // The prepared statement, with whether it reports a row count (see `counts_rows`) and
@@ -897,6 +935,8 @@ fn serve_script(
     // Where the next statement's text starts in `sql`; lost once the two stop agreeing.
     let mut cursor = Some(0usize);
     for msg in ctl.iter() {
+        // A refusal belongs to the call that met it, so looking ahead leaves none behind.
+        shared.refused.clear();
         match msg {
             Ctl::Next { reply } => {
                 current = None;
@@ -907,14 +947,15 @@ fn serve_script(
                         Ok(None) => None,
                         Err(e) => {
                             ended = true;
-                            Some(Err(prepare_error(e, sql)))
+                            Some(Err(prepare_error(e, sql, shared.refused)))
                         }
                         Ok(Some(mut stmt)) => {
                             // Read before binding, so the expanded text never holds a value.
                             let expanded = stmt.expanded_sql();
                             let sql = statement_text(&stmt, sql, &mut cursor, expanded.as_deref());
-                            // The checks read the statement itself, past any `;` or comment before it.
-                            let body = past_filler(&sql);
+                            // The checks read the statement itself, past any `;`, comment or byte
+                            // order mark before it.
+                            let body = lead(&sql);
                             let classification = sqlite_classification(body, stmt.readonly());
                             let column_count = Some(stmt.column_count());
                             prepared += 1;
@@ -967,14 +1008,15 @@ fn serve_script(
             } => match current.take() {
                 Some((mut stmt, counts, keeps_failure)) => {
                     let control = Control {
-                        cancel: Arc::clone(cancel),
+                        cancel: Arc::clone(shared.cancel),
                         generation,
                         deadline: timeout.map(|t| Instant::now() + t),
-                        read_only,
+                        read_only: shared.read_only,
                         resume,
-                        unreported: Arc::clone(unreported),
-                        status: status.clone(),
-                        armed: Arc::clone(armed),
+                        unreported: Arc::clone(shared.unreported),
+                        status: shared.status.clone(),
+                        armed: Arc::clone(shared.armed),
+                        refused: shared.refused.clone(),
                         dropped,
                         keeps_failure,
                     };
@@ -1074,6 +1116,20 @@ pub(crate) fn past_filler(sql: &str) -> &str {
     &sql[skip_filler(sql.as_bytes())..]
 }
 
+/// `sql` past the filler, byte order marks and vertical tabs that open it, in any order and
+/// number; SQLite takes both for whitespace, `past_filler` neither. For reading what a statement
+/// is: the text sent keeps them.
+pub(crate) fn lead(sql: &str) -> &str {
+    let mut rest = sql;
+    loop {
+        let next = past_filler(rest).trim_start_matches(['\u{feff}', '\x0b']);
+        if next.len() == rest.len() {
+            return rest;
+        }
+        rest = next;
+    }
+}
+
 /// Binds `values` by SQLite's own parameter names, so a name the detector read differently
 /// (`:a::b`) finds no value. A statement outside the allowlist binds nothing, and any
 /// parameter left without a value refuses the statement rather than running it as NULL.
@@ -1136,6 +1192,8 @@ struct Control {
     status: TxnCell,
     /// The slot the connection's progress handler polls for this statement's stop condition.
     armed: Armed,
+    /// Where the pragma guard leaves why it refused.
+    refused: Refused,
     /// Raised when the statement's stream is dropped.
     dropped: Arc<AtomicBool>,
     /// Whether the statement may write or controls the transaction: its failure is then kept
@@ -1157,7 +1215,7 @@ impl Control {
                     message: "ATTACH is refused on a read-only session".to_owned(),
                 }
             }
-            _ => map_error(e),
+            _ => error_behind(e, &self.refused),
         }
     }
 
@@ -1522,6 +1580,11 @@ fn owned(cell: CellRef<'_>) -> EditValue {
     }
 }
 
+/// `e` as the pragma guard's refusal when one caused it, else as `map_error` gives it.
+fn error_behind(e: rusqlite::Error, refused: &Refused) -> ExecuteError {
+    refused.behind(&e).unwrap_or_else(|| map_error(e))
+}
+
 /// A SQLite failure carries its extended result code; anything else has an empty code.
 fn map_error(e: rusqlite::Error) -> ExecuteError {
     if e.sqlite_error_code() == Some(ErrorCode::ReadOnly) {
@@ -1548,7 +1611,7 @@ fn map_error(e: rusqlite::Error) -> ExecuteError {
 /// A prepare error from `Batch` over `script`: SQLite's offset counts into the remaining
 /// batch text, a suffix of the script, so it is moved into the failing statement's trimmed
 /// range, the text the app records for it.
-fn prepare_error(e: rusqlite::Error, script: &str) -> ExecuteError {
+fn prepare_error(e: rusqlite::Error, script: &str, refused: &Refused) -> ExecuteError {
     #[allow(
         clippy::wildcard_enum_match_arm,
         reason = "Error has too many variants to list; the rest share one arm"
@@ -1561,7 +1624,7 @@ fn prepare_error(e: rusqlite::Error, script: &str) -> ExecuteError {
         }
         _ => None,
     };
-    let mut err = map_error(e);
+    let mut err = error_behind(e, refused);
     if let (Some(at), ExecuteError::Database { position, .. }) = (at, &mut err) {
         let ranges = statement_ranges(Engine::Sqlite, script);
         *position = ranges.iter().rfind(|r| r.start <= at).map(|r| {
@@ -1600,6 +1663,7 @@ mod cancel_tests {
             unreported: Unreported::default(),
             status: TxnCell::new(TxnState::Idle),
             armed: Armed::default(),
+            refused: Refused::default(),
             dropped: Arc::new(AtomicBool::new(false)),
             keeps_failure: false,
         }
