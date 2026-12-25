@@ -1257,7 +1257,7 @@ async fn finish(
     txn: &Mutex<TxnTrack>,
     tail: Tail,
     keep_state: bool,
-    run: Option<(u64, Trail)>,
+    run: Option<(u64, RunTrail)>,
     events: &Sender<Event>,
 ) -> bool {
     let Some(s) = session.as_mut() else {
@@ -1268,14 +1268,9 @@ async fn finish(
         let Some((id, trail)) = &run else {
             return settle_failed(None, None, engine, e, None);
         };
-        let stmt = trail.run.blamed(e);
-        // When several were cut none is named, but a write among them keeps its doubt. One that
-        // was only answered was not cut, yet its batch may go on.
-        let write = match stmt {
-            Some(n) => trail.write(n),
-            None => trail.unsure(engine, tail == Tail::Answered),
-        };
-        settle_failed(Some(*id), stmt, engine, e, write)
+        // A statement that was only answered was not cut, yet its batch may go on.
+        let unsure = trail.unsure(engine, e, tail == Tail::Answered);
+        settle_failed(Some(*id), trail.blamed(e), engine, e, unsure)
     };
     // None when the session closed on a write the database never confirmed.
     let reason = match tail {
@@ -1332,21 +1327,19 @@ async fn finish(
 }
 
 /// The report of `e`, met while settling what statement `stmt` of run `run_id` left owed; the
-/// tab's history then no longer shows that statement as fine. `write` is the statement's own text
-/// when it may have written, so a cancel says whether it may have been saved.
+/// tab's history then no longer shows that statement as fine. `unsure` is the error's text when
+/// it leaves the statement's write in doubt.
 fn settle_failed(
     run_id: Option<u64>,
     stmt: Option<usize>,
     engine: Engine,
     e: &ExecuteError,
-    write: Option<&str>,
+    unsure: Option<String>,
 ) -> Event {
-    let message = match (e, write) {
-        (ExecuteError::WriteUnconfirmed, _) => WRITE_UNCONFIRMED.to_owned(),
-        (ExecuteError::Cancelled, Some(sql)) => {
-            ExecuteError::cancelled_write(engine, sql).unwrap_or_else(|| e.message_for(engine))
-        }
-        _ => e.message_for(engine),
+    let message = if matches!(e, ExecuteError::WriteUnconfirmed) {
+        WRITE_UNCONFIRMED.to_owned()
+    } else {
+        unsure.unwrap_or_else(|| e.message_for(engine))
     };
     Event::SettleFailed {
         run_id,
@@ -1723,60 +1716,6 @@ impl Tail {
     }
 }
 
-/// What one run executed, to name the statement a late error belongs to and its own text.
-#[derive(Clone, Default)]
-struct Trail {
-    run: RunTrail,
-    /// The statements that may have written, of those cut and the last one executed.
-    writes: Vec<TrailWrite>,
-}
-
-/// One statement of a [`Trail`] that may have written.
-#[derive(Clone)]
-struct TrailWrite {
-    stmt: usize,
-    sql: String,
-    cut: bool,
-}
-
-impl Trail {
-    /// Records that `stmt`, whose text is `sql`, is being executed.
-    fn executed(&mut self, stmt: usize, sql: &str, writes: Writes) {
-        self.run.executed(stmt);
-        // A late error is never about an earlier statement that ran to its end.
-        self.writes.retain(|w| w.cut);
-        if writes != Writes::No {
-            self.writes.push(TrailWrite {
-                stmt,
-                sql: sql.to_owned(),
-                cut: false,
-            });
-        }
-    }
-
-    /// Records that `stmt`'s result was cut short.
-    fn cut(&mut self, stmt: usize) {
-        self.run.cut(stmt);
-        if let Some(w) = self.writes.iter_mut().find(|w| w.stmt == stmt) {
-            w.cut = true;
-        }
-    }
-
-    /// The text of `stmt` when it may have written.
-    fn write(&self, stmt: usize) -> Option<&str> {
-        let found = self.writes.iter().find(|w| w.stmt == stmt);
-        found.map(|w| w.sql.as_str())
-    }
-
-    /// The text of a write that a cancel on `engine` may have left saved, when no one statement
-    /// is blamed: any that was cut, and with `last` also the last one executed.
-    fn unsure(&self, engine: Engine, last: bool) -> Option<&str> {
-        let owed = self.writes.iter().filter(|w| w.cut || last);
-        owed.map(|w| w.sql.as_str())
-            .find(|sql| ExecuteError::cancelled_write(engine, sql).is_some())
-    }
-}
-
 /// How `Executing` tells a statement of `class`. Some engines call a COMMIT a read, yet one that
 /// is cut may still commit.
 fn cut_writes(engine: Engine, sql: &str, class: &Classification) -> Writes {
@@ -1799,7 +1738,7 @@ struct Ctx<'a> {
     /// The last transaction state reported, shared with the runner's loop.
     txn: &'a Mutex<TxnTrack>,
     /// Which statements this run executed and cut, to name the one a late error belongs to.
-    trail: Mutex<Trail>,
+    trail: Mutex<RunTrail>,
     /// Statements of this run that reached `Executing`.
     executed: AtomicU64,
     /// Statements executed since the last report was weighed.
@@ -1824,7 +1763,12 @@ impl Ctx<'_> {
 
     /// Counts statement `stmt`, whose text is `sql` and which began executing.
     fn executing(&self, stmt: usize, sql: &str, writes: Writes) {
-        lock(&self.trail).executed(stmt, sql, writes);
+        let mut trail = lock(&self.trail);
+        trail.executed(stmt);
+        if writes != Writes::No {
+            trail.wrote(stmt, sql);
+        }
+        drop(trail);
         self.executed.fetch_add(1, Ordering::Relaxed);
         self.unreported.fetch_add(1, Ordering::Relaxed);
         lock(self.txn).executing();
@@ -2052,10 +1996,10 @@ async fn run_script(
             // next one never ran then and is not blamed.
             Some(Err(e)) => {
                 let trail = lock(&cx.trail).clone();
-                let owner = trail.run.owns(engine, &e);
+                let owner = trail.owns(engine, &e);
                 if let Some(earlier) = owner {
-                    let write = earlier.and_then(|n| trail.write(n));
-                    cx.send(settle_failed(Some(run_id), earlier, engine, &e, write))
+                    let unsure = earlier.and_then(|n| trail.unsure_of(n, engine, &e));
+                    cx.send(settle_failed(Some(run_id), earlier, engine, &e, unsure))
                         .await;
                 }
                 let end = StatementEnd::Failed(e);
@@ -2935,6 +2879,7 @@ fn after_park(e: &ExecuteError) -> AfterPark {
         ExecuteError::Database { .. }
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::Syntax { .. }
         | _ => AfterPark::Failed,
@@ -3368,8 +3313,9 @@ mod tests {
 
     #[test]
     fn a_late_stop_on_sql_server_says_the_batch_may_have_kept_its_changes() {
-        let message = |engine, e, write| {
-            let event = settle_failed(Some(1), Some(0), engine, &e, write);
+        let message = |engine, e: ExecuteError, write: Option<&str>| {
+            let unsure = write.and_then(|sql| e.unsure_write(engine, sql));
+            let event = settle_failed(Some(1), Some(0), engine, &e, unsure);
             let Event::SettleFailed { message, .. } = event else {
                 panic!("{event:?}");
             };
@@ -3397,8 +3343,10 @@ mod tests {
 
     #[test]
     fn a_late_stop_of_a_write_says_when_it_may_have_been_saved() {
-        let message = |engine, write| {
-            let event = settle_failed(Some(1), Some(0), engine, &ExecuteError::Cancelled, write);
+        let message = |engine, write: Option<&str>| {
+            let e = ExecuteError::Cancelled;
+            let unsure = write.and_then(|sql| e.unsure_write(engine, sql));
+            let event = settle_failed(Some(1), Some(0), engine, &e, unsure);
             let Event::SettleFailed { message, .. } = event else {
                 panic!("{event:?}");
             };
