@@ -2,14 +2,17 @@
 use crate::support::{
     self, LONG, Opened, click_id, hover, init, label_of, opened, present, wait_real,
 };
+use dbento_app::labels::group_digits;
 use dbento_app::plan_view::PlanView;
 use dbento_app::results::ResultStore;
 use dbento_app::results_pane::{
-    ResultMark, displayed, format_rows, more_label, result_mark, summary,
+    ResultMark, displayed, dropped_note, kept_rows, result_mark, stop_stage_note, summary,
 };
-use dbento_app::runner::{Event, StatementEnd, StopReason};
+use dbento_app::runner::{Event, StatementEnd, StopNews, StopReason};
 use dbento_app::status_bar::{StatusMark, statement_mark, status_mark};
-use dbento_app::tab_model::{Aftermath, CUT_WRITE, CountState, PlanResult, StatementResult};
+use dbento_app::tab_model::{
+    Aftermath, CUT_WRITE, CountState, DroppedIn, PlanResult, StatementResult, StopStage,
+};
 use dbento_core::{ColumnInfo, Engine, ExecuteError, ExplainMode, Outcome, Writes};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, Pixels, TestAppContext, px, size};
@@ -273,10 +276,10 @@ fn a_paused_write_says_paused_until_it_ends(cx: &mut TestAppContext) {
     assert_ne!(mark(cx).as_deref(), Some("paused"));
 }
 
-/// A stop inside a block lets the write end by itself and drops its later rows. The tab must not
-/// read as if every row were there, nor blame a limit for the missing ones.
+/// A stop inside a block lets the write end by itself and drops its later rows. The user pressed
+/// Stop, so the footer says that the statement ran, and nothing offers rows that are gone.
 #[gpui_kit::test]
-fn a_stopped_write_that_ran_to_its_end_shows_a_plus(cx: &mut TestAppContext) {
+fn a_stopped_write_that_ran_to_its_end_says_so(cx: &mut TestAppContext) {
     let write = "BEGIN; WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
                  WHERE x < 5000) INSERT INTO t SELECT x FROM r RETURNING x";
     let o = paused_at_first_rows(cx, write);
@@ -286,15 +289,121 @@ fn a_stopped_write_that_ran_to_its_end_shows_a_plus(cx: &mut TestAppContext) {
             .read_with(cx, |m, _| m.paused().is_none() && !m.running())
     });
     cx.run_until_parked();
-    let shown = o.model(cx).read_with(cx, |m, _| {
-        let r = m.results().last().unwrap();
-        assert!(matches!(r.store.end(), Some(StatementEnd::Truncated(_))));
-        r.store.rows()
+    let n = o.model(cx).read_with(cx, |m, _| {
+        assert!(!m.more_rows(1), "none can be loaded");
+        group_digits(m.results().last().unwrap().store.rows())
     });
-    let tab = label_of(cx, o.win, ("statement-result", 1usize)).unwrap();
+    let rows = format!("{n} of 5,000 rows");
+    let label = |cx: &mut TestAppContext, id: &'static str| label_of(cx, o.win, id);
+    let tab = label_of(cx, o.win, ("statement-result", 1usize));
+    assert_eq!(tab.as_deref(), Some(rows.as_str()));
+    assert_eq!(label(cx, "footer-rows").as_deref(), Some(rows.as_str()));
+    let note = |ran: &str| {
+        Some(format!(
+            "{ran} Only the first {n} of its 5,000 rows were kept."
+        ))
+    };
+    let open = note("The statement ran to its end and is not yet committed.");
+    assert_eq!(label(cx, "footer-note"), open);
+    assert_eq!(label(cx, "status-truncated"), None);
+    // Once the block has ended the note may not call it uncommitted.
+    let done = o.model(cx).update(cx, |m, cx| m.end_txn(true, cx)).unwrap();
+    wait_real(cx, "the commit", |_| !done.is_empty());
+    cx.run_until_parked();
+    assert_eq!(
+        label(cx, "footer-note"),
+        note("The statement ran to its end.")
+    );
+}
+
+#[test]
+fn dropped_rows_are_told_by_what_is_known_of_the_end() {
+    let dropped = |returned, block| {
+        let mut r = ended(0, "INSERT INTO t SELECT 1 RETURNING x", None);
+        r.after = Aftermath::Dropped { returned, block };
+        r
+    };
+    let words = |r: &StatementResult| dropped_note(r).unwrap().0;
+    let alone = dropped(Some(5_000), DroppedIn::Alone);
+    assert_eq!(
+        words(&alone),
+        "The statement finished before the Stop took effect. \
+         Only the first 0 of its 5,000 rows were kept."
+    );
+    let unclear = words(&dropped(Some(5_000), DroppedIn::Unclear));
+    assert!(
+        unclear.starts_with("The statement ran to its end. "),
+        "{unclear}"
+    );
+    // A limit cut it, so nobody saw its end and nothing is claimed of it.
+    let capped = dropped(None, DroppedIn::Alone);
+    assert_eq!(
+        words(&capped),
+        "Only the first 0 rows were kept; the Stop dropped the rest."
+    );
+    assert_eq!(kept_rows(&capped).as_deref(), Some("0+ rows"));
+    assert_eq!(
+        result_mark(&alone, None, false),
+        ResultMark::Kept("0 of 5,000 rows".into())
+    );
+    assert_eq!(dropped_note(&ended(0, "SELECT 1", None)), None);
+}
+
+#[test]
+fn a_stop_that_reads_on_promises_no_more_than_it_knows() {
+    let full = |stage| stop_stage_note(stage).0;
+    assert_eq!(
+        full(StopStage::Discarding),
+        "Stopping: discarding remaining rows"
+    );
+    let overdue = |open, certain| full(StopStage::Overdue { open, certain });
+    assert_eq!(
+        overdue(true, true),
+        "Still reading this result to keep the open transaction. \
+         Stop again to end it now and lose the transaction."
+    );
+    for unsure in [
+        overdue(true, false),
+        overdue(false, true),
+        overdue(false, false),
+    ] {
+        assert!(unsure.contains("Stop again to end it now"), "{unsure}");
+        assert!(unsure.ends_with("may or may not be saved."), "{unsure}");
+    }
+}
+
+/// The footer tells the wait where the statement's end would stand.
+#[gpui_kit::test]
+fn the_footer_tells_an_overdue_stop(cx: &mut TestAppContext) {
+    let write = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
+                 INSERT INTO t SELECT x FROM r RETURNING x";
+    let o = paused_at_first_rows(cx, write);
+    o.model(cx).update(cx, |m, cx| {
+        let (run_id, stmt) = (m.run_id(), 0);
+        let news = StopNews::Overdue { open: true };
+        m.apply(Event::AfterStop { run_id, stmt, news });
+        cx.notify();
+    });
+    cx.run_until_parked();
     let note = label_of(cx, o.win, "footer-note").unwrap();
-    assert_eq!(note, format!("truncated at {}", format_rows(shown)));
-    assert_eq!(tab, more_label(shown));
+    assert!(note.starts_with("Still reading this result"), "{note}");
+    // Even its short words are over 200 px wide, so a narrower note is a clipped one.
+    for width in [1280., 900.] {
+        cx.simulate_window_resize(o.win, size(px(width), px(800.)));
+        for _ in 0..4 {
+            cx.run_until_parked();
+            bounds(cx, &o, "footer-note");
+        }
+        let (note, footer) = (
+            bounds(cx, &o, "footer-note"),
+            bounds(cx, &o, "result-footer"),
+        );
+        assert!(note.size.width > px(200.), "{width}: {note:?}");
+        assert!(
+            note.right() <= footer.right(),
+            "{width}: {note:?} in {footer:?}"
+        );
+    }
 }
 
 #[gpui_kit::test]

@@ -57,6 +57,7 @@ async fn a_sqlite_explain_plans_without_asking_or_running() {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionEnded { .. }
+        | Event::AfterStop { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -128,6 +129,7 @@ async fn a_writing_analyze_on_a_writable_postgres_session_asks_first() {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionEnded { .. }
+        | Event::AfterStop { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -195,6 +197,7 @@ async fn a_writing_analyze_on_a_writable_postgres_session_asks_first() {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionEnded { .. }
+        | Event::AfterStop { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }

@@ -1,6 +1,7 @@
 //! One query tab's database session, owned by a tokio task. The view sends `Command`s and
 //! reads `Event`s, so it never awaits the database itself.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use async_channel::{Receiver, Sender, TryRecvError};
+use async_channel::{Receiver, RecvError, Sender, TryRecvError};
 use dbento_core::export::{
     CountError, CountJob, CountSummary, ExportCancel, ExportError, ExportFormat, ExportJob,
     ExportOptions, ExportProgress, ExportSummary, count_statement, export_statement,
@@ -335,6 +336,12 @@ pub enum Event {
         run_id: u64,
         stmt: usize,
     },
+    /// What became of statement `stmt` after a Stop, while its rows were read and dropped.
+    AfterStop {
+        run_id: u64,
+        stmt: usize,
+        news: StopNews,
+    },
     /// A Commit, Rollback or Dbento's own BEGIN failed. `unknown` marks a COMMIT, typed ones
     /// included, whose connection broke before its answer, which also closes the session. The
     /// run after a typed one is refused once with it.
@@ -473,6 +480,21 @@ impl Default for AppLimits {
     }
 }
 
+/// The news of an [`Event::AfterStop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopNews {
+    /// The time for reading on is over, but ending the statement now could lose a transaction:
+    /// an `open` one, else one the engine does not tell of. A further Stop ends it.
+    Overdue { open: bool },
+    /// Sent before the statement's end: it was read to it, with its later rows dropped.
+    Dropped {
+        /// Every row it returned; None when a limit or the budget cut it before its own end.
+        returned: Option<u64>,
+        /// The transaction it left behind.
+        state: TxnState,
+    },
+}
+
 /// How eagerly a runner streams the last statement's result.
 #[derive(Debug, Clone, Copy)]
 pub struct RunnerTuning {
@@ -599,6 +621,48 @@ pub async fn guarded(body: impl Future<Output = ()>, slot: SessionSlot, events: 
     }
 }
 
+/// The runner's queue of commands. A command can be taken from behind others, which keep their
+/// order; each wait receives and is never left holding one, so dropping it loses none.
+struct Inbox {
+    queue: Receiver<Command>,
+    /// Commands already read past, ahead of the queue's.
+    passed: Mutex<VecDeque<Command>>,
+}
+
+impl From<Receiver<Command>> for Inbox {
+    fn from(queue: Receiver<Command>) -> Self {
+        Inbox {
+            queue,
+            passed: Mutex::default(),
+        }
+    }
+}
+
+impl Inbox {
+    fn try_recv(&self) -> Result<Command, TryRecvError> {
+        let passed = lock(&self.passed).pop_front();
+        passed.map_or_else(|| self.queue.try_recv(), Ok)
+    }
+
+    async fn recv(&self) -> Result<Command, RecvError> {
+        let passed = lock(&self.passed).pop_front();
+        match passed {
+            Some(command) => Ok(command),
+            None => self.queue.recv().await,
+        }
+    }
+
+    /// Takes the first queued command that `wanted` accepts.
+    fn take(&self, wanted: impl Fn(&Command) -> bool) -> Option<Command> {
+        let mut passed = lock(&self.passed);
+        while let Ok(command) = self.queue.try_recv() {
+            passed.push_back(command);
+        }
+        let at = passed.iter().position(wanted)?;
+        passed.remove(at)
+    }
+}
+
 async fn run(
     spec: RunnerSpec,
     tuning: RunnerTuning,
@@ -607,6 +671,7 @@ async fn run(
     events: Sender<Event>,
     slot: SessionSlot,
 ) {
+    let inbox = Inbox::from(inbox);
     // Held for the task's whole life; a panic drops it while unwinding, freeing `guarded`.
     let mut session = slot.lock().await;
     // Set when the runner drops a session whose USE/SET changes a reopen would lose.
@@ -992,7 +1057,7 @@ async fn whole_export(
     txn: &Mutex<TxnTrack>,
     export_id: u64,
     job: ExportJob,
-    (inbox, events): (&Receiver<Command>, &Sender<Event>),
+    (inbox, events): (&Inbox, &Sender<Event>),
 ) -> After {
     let Some(s) = session.as_mut() else {
         let result = Err(ExportFailed::SessionReopened);
@@ -1036,7 +1101,7 @@ async fn whole_count(
     txn: &Mutex<TxnTrack>,
     count_id: u64,
     job: CountJob,
-    (inbox, events): (&Receiver<Command>, &Sender<Event>),
+    (inbox, events): (&Inbox, &Sender<Event>),
 ) -> After {
     let Some(s) = session.as_mut() else {
         let result = Err(CountFailed::SessionReopened);
@@ -1075,7 +1140,7 @@ async fn watch_inbox<F: Future + Unpin>(
     mut job: F,
     cancel: &ExportCancel,
     own: impl Fn(&Command) -> bool,
-    inbox: &Receiver<Command>,
+    inbox: &Inbox,
     events: &Sender<Event>,
 ) -> (F::Output, After) {
     loop {
@@ -1171,7 +1236,7 @@ fn keeps_session(after: &After) -> bool {
 /// ends meanwhile (the server closed it, or keepalive found the network gone) is closed and
 /// reported as `Disconnected`, so the tab does not show it as connected until the next Run.
 async fn idle(
-    inbox: &Receiver<Command>,
+    inbox: &Inbox,
     session: &mut Option<Session>,
     lost: &mut bool,
     txn: &Mutex<TxnTrack>,
@@ -1878,7 +1943,7 @@ fn cut_writes(engine: Engine, sql: &str, class: &Classification) -> Writes {
 /// One run's view of the runner's channels.
 struct Ctx<'a> {
     run_id: u64,
-    inbox: &'a Receiver<Command>,
+    inbox: &'a Inbox,
     events: &'a Sender<Event>,
     tuning: RunnerTuning,
     /// What every open result holds, and the cap that ends an automatic completion.
@@ -1911,6 +1976,17 @@ impl Ctx<'_> {
     /// Sends `event`; false once the view has gone away.
     async fn send(&self, event: Event) -> bool {
         self.events.send(event).await.is_ok()
+    }
+
+    /// Tells the tab the `news` of statement `stmt` after a Stop.
+    async fn after_stop(&self, stmt: usize, news: StopNews) -> bool {
+        let run_id = self.run_id;
+        self.send(Event::AfterStop { run_id, stmt, news }).await
+    }
+
+    /// Whether `command` is this run's Stop.
+    fn stops(&self, command: &Command) -> bool {
+        matches!(command, Command::Stop { run_id } if *run_id == self.run_id)
     }
 
     /// Counts statement `stmt`, whose text is `sql` and which began executing.
@@ -2291,6 +2367,7 @@ async fn run_script(
         cx.executing(stmt, &text, can_persist);
         // Declared before the stream so it drops after it on every exit.
         let parked = cx.file.clone().filter(|_| registers).map(Parked::hold);
+        let state = pending.transaction_state();
         let mut stream = match pending.execute(core_limits).await {
             Ok(s) => s,
             Err(e) => {
@@ -2320,6 +2397,7 @@ async fn run_script(
             life: limits.stream_life,
             gated,
             to_end: writes != Writes::No || stream.columns().is_empty(),
+            state,
             started,
         };
         cx.to_end.store(plan.to_end, Ordering::Relaxed);
@@ -2342,6 +2420,17 @@ async fn run_script(
                 };
                 let tail = Tail::of(&end, writes).unwrap_or(tail);
                 done(stmt, end, plan.ran(&tally)).await;
+                // A Commit agreed to the whole statement, so one sent before its cut is refused.
+                if tally.overdue && matches!(reason, StopReason::User) {
+                    cx.unfinished.store(true, Ordering::Relaxed);
+                }
+                if command.is_some() && matches!(tally.then, Some(Command::Commit)) {
+                    cx.send(Event::TransactionFailed {
+                        message: NOT_COMMITTED.to_owned(),
+                        unknown: false,
+                    })
+                    .await;
+                }
                 let next = command.or(tally.then.take());
                 return (next.map_or(After::Idle, After::Next), tail);
             }
@@ -2394,15 +2483,31 @@ async fn run_script(
         // the next statement's prepare or the run's end reports it.
         let ended = failed || matches!(end, StatementEnd::Complete(_));
         // Rows the runner dropped are no cut: the engine finished the statement, so it owes nothing.
-        let shown = tally.shown(end);
-        if ended {
-            tell(stmt, shown, plan.ran(&tally)).await;
-        } else {
-            done(stmt, shown, plan.ran(&tally)).await;
-        }
+        let returned = match &end {
+            StatementEnd::Complete(o) => Some(Some(o.rows)),
+            StatementEnd::Truncated(_) => Some(None),
+            _ => None,
+        };
+        let (shown, ran) = (tally.shown(end), plan.ran(&tally));
+        let say = async {
+            if ended {
+                tell(stmt, shown, ran).await;
+            } else {
+                done(stmt, shown, ran).await;
+            }
+        };
         // The stream borrows the script, whose state is read next. Its lock is gone with it, so
         // a commit's release stops waiting on this read before the report goes out.
-        drop(stream);
+        if let Some(returned) = returned.filter(|_| tally.dropped) {
+            drop(stream);
+            let state = script.transaction_state();
+            let news = StopNews::Dropped { returned, state };
+            cx.after_stop(stmt, news).await;
+            say.await;
+        } else {
+            say.await;
+            drop(stream);
+        }
         drop(parked);
         let next = tally.then.take().map_or(After::Idle, After::Next);
         if failed {
@@ -2604,6 +2709,9 @@ struct Plan {
     /// The statement may write or returns no columns: its work may be done before its rows are
     /// read, so a Stop, Commit or Rollback reads on to the engine's own answer.
     to_end: bool,
+    /// The transaction before the statement ran. Unless it was surely idle, cutting the
+    /// statement could lose what an open block did before it.
+    state: TxnState,
     started: Instant,
 }
 
@@ -2631,8 +2739,11 @@ struct Tally {
     /// The Commit or Rollback that runs once the statement has ended. While it waits the inbox
     /// is left unread, so nothing queued behind it can replace it.
     then: Option<Command>,
-    /// A Stop leaves the write's end to learn, not its rows, so those are read and dropped.
-    discard: bool,
+    /// When a Stop came. It leaves the write's end to learn, not its rows, so those are read and
+    /// dropped from then on.
+    stop_at: Option<tokio::time::Instant>,
+    /// The tab was told that this takes long, so a further Stop ends the statement.
+    overdue: bool,
     /// Whether any row was dropped.
     dropped: bool,
     /// How long dropped rows have been read, and when the last of them arrived.
@@ -2646,11 +2757,13 @@ impl Tally {
     fn reads_on(&mut self, command: Command, plan: &Plan, run_id: u64) -> Option<Command> {
         let stop = matches!(command, Command::Stop { run_id: r } if r == run_id);
         let end = matches!(command, Command::Commit | Command::Rollback);
-        if !plan.to_end || !(stop || end) {
+        if !plan.to_end || !(stop || end) || (stop && self.overdue) {
             return Some(command);
         }
         self.stop_seen = true;
-        self.discard |= stop;
+        if stop {
+            self.stop_at.get_or_insert_with(tokio::time::Instant::now);
+        }
         if end {
             self.then = Some(command);
         }
@@ -2659,7 +2772,19 @@ impl Tally {
 
     // The first batch is kept, so a short result is still shown whole.
     fn drops(&self) -> bool {
-        self.discard && self.rows > 0
+        self.stop_at.is_some() && self.rows > 0
+    }
+
+    // Whether a stopped statement may be cut once its time is over: cutting it must cost no
+    // transaction, unless a Rollback is about to end that anyway.
+    fn limited(&self, plan: &Plan) -> bool {
+        plan.state == TxnState::Idle || matches!(self.then, Some(Command::Rollback))
+    }
+
+    // When the tab is to hear that a statement which may not be cut takes long.
+    fn overdue_at(&self, plan: &Plan, time: Duration) -> Option<tokio::time::Instant> {
+        let waits = !self.overdue && !self.limited(plan);
+        self.stop_at.filter(|_| waits).map(|at| at + time)
     }
 
     // Drops a batch; false when the write had already used up its `time`. A server may hold back
@@ -2781,6 +2906,13 @@ async fn pump(
                 Err(TryRecvError::Closed) => return Flow::Hangup,
             }
         }
+        // What waits behind a Commit is read only for the end the user was told they can ask for.
+        if tally.overdue && tally.then.is_some() {
+            let ends = |c: &Command| matches!(c, Command::Close) || cx.stops(c);
+            if let Some(flow) = cx.inbox.take(ends).and_then(|c| cut_by(c, cx.run_id)) {
+                return flow;
+            }
+        }
         // Only a stream still parking is turned automatic: a running Fetch all is not.
         if parks && parked.is_some_and(Parked::is_released) {
             (parks, automatic) = (false, true);
@@ -2870,11 +3002,11 @@ async fn pump(
         }
         let next = match held.take() {
             Some(batch) => Ok(Some(batch)),
-            None => stream.next_batch().await,
+            None => next_batch(stream, cx, plan, tally).await,
         };
         match next {
             Ok(Some(_)) if tally.drops() => {
-                if !tally.drop_batch(cx.tuning.stop_reads) {
+                if !tally.drop_batch(cx.tuning.stop_reads) && tally.limited(plan) {
                     return Flow::Cut(StopReason::User, None);
                 }
             }
@@ -2909,6 +3041,32 @@ async fn pump(
             Err(e) => return failed(e, cx, plan).await,
         }
     }
+}
+
+/// The stream's next batch. Meanwhile it tells the tab, once, when a stopped statement that may
+/// not be cut takes long; only a Stop sent after that ends it.
+async fn next_batch(
+    stream: &mut ResultStream<'_>,
+    cx: &Ctx<'_>,
+    plan: &Plan,
+    tally: &mut Tally,
+) -> Result<Option<ResultBatch>, ExecuteError> {
+    let Some(at) = tally.overdue_at(plan, cx.tuning.stop_reads) else {
+        return stream.next_batch().await;
+    };
+    let mut batch = std::pin::pin!(stream.next_batch());
+    // A steady stream always has a batch ready, so the clock is asked first.
+    let mark = std::pin::pin!(tokio::time::sleep_until(at));
+    if let Either::Right((ready, _)) = select(mark, batch.as_mut()).await {
+        return ready;
+    }
+    tally.overdue = true;
+    while cx.inbox.take(|c| cx.stops(c)).is_some() {}
+    let news = StopNews::Overdue {
+        open: plan.state != TxnState::Unknown,
+    };
+    cx.after_stop(plan.stmt, news).await;
+    batch.await
 }
 
 /// Whether a stream that stopped yielding batches resumes or ends.
@@ -3152,12 +3310,7 @@ enum Answer {
 /// Waits for the answer to statement `stmt` of run `run_id`; this run's Stop ends the script,
 /// a new Run, a Commit, a Rollback or a Close abandons it, a Count or Export is refused, and
 /// answers meant for anything else are ignored.
-async fn answer(
-    inbox: &Receiver<Command>,
-    events: &Sender<Event>,
-    run_id: u64,
-    stmt: usize,
-) -> Answer {
+async fn answer(inbox: &Inbox, events: &Sender<Event>, run_id: u64, stmt: usize) -> Answer {
     loop {
         match inbox.recv().await {
             Err(_) => return Answer::Hangup,
@@ -3189,9 +3342,9 @@ async fn answer(
 #[cfg(test)]
 mod tests {
     use super::{
-        After, AfterPark, AppLimits, Command, Ctx, Event, NOT_COMMITTED, RunnerSpec, RunnerTuning,
-        StatementEnd, StopReason, Tail, after_park, close_is_news, lost_connection, settle_failed,
-        spawn_gated, spawn_tuned, sqlite_file,
+        After, AfterPark, AppLimits, Command, Ctx, Event, Inbox, NOT_COMMITTED, RunnerSpec,
+        RunnerTuning, StatementEnd, StopReason, Tail, after_park, close_is_news, lost_connection,
+        settle_failed, spawn_gated, spawn_tuned, sqlite_file,
     };
     use crate::parks;
     use crate::results::ResultLedger;
@@ -3322,7 +3475,7 @@ mod tests {
 
     /// A run of one statement, a write that a Commit waits for.
     fn ctx<'a>(
-        inbox: &'a async_channel::Receiver<Command>,
+        inbox: &'a Inbox,
         events: &'a async_channel::Sender<Event>,
         ledger: &'a ResultLedger,
         txn: &'a Mutex<TxnTrack>,
@@ -3352,6 +3505,7 @@ mod tests {
     #[test]
     fn the_trail_keeps_only_a_write_that_could_persist() {
         let (_commands, inbox) = async_channel::unbounded();
+        let inbox = Inbox::from(inbox);
         let (events, _seen) = async_channel::unbounded();
         let (ledger, txn) = (ResultLedger::new(), Mutex::new(TxnTrack::default()));
         let insert = "INSERT INTO t VALUES (1) RETURNING x";
@@ -3368,6 +3522,7 @@ mod tests {
     /// a Commit arriving before the last look only.
     async fn told(open: bool, undoes: bool, state: TxnState, looks: usize) -> Vec<(String, bool)> {
         let (commands, inbox) = async_channel::unbounded();
+        let inbox = Inbox::from(inbox);
         let (events, seen) = async_channel::unbounded();
         let mut track = TxnTrack::default();
         if open {

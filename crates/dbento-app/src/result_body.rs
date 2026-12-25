@@ -43,7 +43,7 @@ pub fn result_body(results: &[StatementResult], selected: Option<usize>) -> Resu
                 && (cut_on_purpose(*reason) || r.after != Aftermath::Plain) =>
         {
             ResultBody::Stopped(match r.after {
-                Aftermath::Plain => "Stopped".to_owned(),
+                Aftermath::Plain | Aftermath::Dropped { .. } => "Stopped".to_owned(),
                 Aftermath::NotSaved => "Stopped. Nothing was saved.".to_owned(),
                 Aftermath::Unsure(_) => {
                     "Stopped. The write may or may not have been saved.".to_owned()
@@ -55,7 +55,10 @@ pub fn result_body(results: &[StatementResult], selected: Option<usize>) -> Resu
             let text = dml_text(&r.sql, o.rows_affected);
             ResultBody::Dml(match r.after {
                 Aftermath::Failed(_) => failed_late(&text, r),
-                Aftermath::Plain | Aftermath::NotSaved | Aftermath::Unsure(_) => text,
+                Aftermath::Plain
+                | Aftermath::NotSaved
+                | Aftermath::Dropped { .. }
+                | Aftermath::Unsure(_) => text,
             })
         }
         _ => ResultBody::Grid,

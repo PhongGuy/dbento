@@ -80,7 +80,10 @@ pub fn history_outcome(
 ) -> HistoryOutcome {
     let unsure = match after {
         Aftermath::Unsure(text) => Some(text),
-        Aftermath::Plain | Aftermath::NotSaved | Aftermath::Failed(_) => None,
+        Aftermath::Plain
+        | Aftermath::NotSaved
+        | Aftermath::Dropped { .. }
+        | Aftermath::Failed(_) => None,
     };
     let cancelled = || match unsure {
         Some(text) => HistoryOutcome::Failed {
@@ -89,6 +92,19 @@ pub fn history_outcome(
         None => HistoryOutcome::Cancelled,
     };
     match raw {
+        // It ran to its end; which rows the tab kept is not the statement's story.
+        StatementEnd::Complete(o) | StatementEnd::Truncated(o)
+            if let Aftermath::Dropped {
+                returned: Some(rows),
+                ..
+            } = after =>
+        {
+            HistoryOutcome::Ok {
+                rows: *rows,
+                truncated: false,
+                rows_affected: o.rows_affected,
+            }
+        }
         StatementEnd::Complete(o) | StatementEnd::Truncated(o) => HistoryOutcome::Ok {
             rows: o.rows,
             truncated: o.truncated,

@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::support::duck_spec;
 use async_channel::Receiver;
 use dbento_app::runner::{
-    Command, Event, Runner, RunnerSpec, RunnerTuning, StatementEnd, StopReason, spawn_on,
+    Command, Event, Runner, RunnerSpec, RunnerTuning, StatementEnd, StopNews, StopReason, spawn_on,
     spawn_tuned,
 };
 use dbento_core::{Engine, ExplainMode, TxnState, explain_request};
@@ -1348,4 +1348,230 @@ async fn a_late_stop_of_a_returning_write_in_a_sqlite_block_keeps_the_block() {
 async fn a_late_stop_of_a_returning_write_in_a_postgres_block_keeps_the_block() {
     let (_db, _dir, spec) = pg_spec("").await;
     a_late_stop_leaves_the_block_open(spec).await;
+}
+
+/// The news of every `AfterStop` in `seen`.
+fn stop_news(seen: &[Event]) -> Vec<StopNews> {
+    let news = |e: &Event| {
+        if let Event::AfterStop { news, .. } = e {
+            Some(*news)
+        } else {
+            None
+        }
+    };
+    seen.iter().filter_map(news).collect()
+}
+
+/// A block with one earlier insert and a write whose rows take about `rows` kB at the relay's
+/// `speed`, stopped at its pause with a reading time of 500 ms.
+struct SlowBlock {
+    db: dbento_testkit::PgDb,
+    _dir: tempfile::TempDir,
+    r: Runner,
+    ev: Receiver<Event>,
+}
+async fn slow_block(speed: usize, rows: u32) -> SlowBlock {
+    let (db, dir, spec) = slow_pg_spec(speed).await;
+    db.admin()
+        .await
+        .batch_execute("CREATE TABLE t(v text)")
+        .await
+        .unwrap();
+    let tuning = RunnerTuning {
+        first_rows: 1,
+        stop_reads: Duration::from_millis(500),
+        ..RunnerTuning::default()
+    };
+    let r = spawn_tuned(&here(), spec, tuning);
+    let ev = r.events();
+    let sql = format!(
+        "BEGIN; INSERT INTO t VALUES ('earlier'); \
+         INSERT INTO t SELECT repeat('x', 1000) FROM generate_series(1, {rows}) RETURNING v"
+    );
+    r.send(run_cmd(1, &sql, None));
+    until_event(&ev, |e| matches!(e, Event::Paused { .. })).await;
+    r.send(Command::Stop { run_id: 1 });
+    SlowBlock {
+        db,
+        _dir: dir,
+        r,
+        ev,
+    }
+}
+impl SlowBlock {
+    /// The events up to one that `stop` accepts. A lost session is given up only after the
+    /// drain's cap and the cancel's wait, so each event has a minute.
+    async fn until(&self, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
+        let mut seen = Vec::new();
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(60), self.ev.recv())
+                .await
+                .expect("an event within a minute")
+                .expect("the runner lives");
+            let done = stop(&e);
+            seen.push(e);
+            if done {
+                return seen;
+            }
+        }
+    }
+    async fn overdue(&self) -> Vec<Event> {
+        self.until(|e| matches!(e, Event::AfterStop { .. })).await
+    }
+    async fn done(&self) -> Vec<Event> {
+        self.until(|e| matches!(e, Event::RunDone { run_id: 1 }))
+            .await
+    }
+    async fn saved(&self) -> Option<String> {
+        self.db.scalar("SELECT count(*) FROM t").await
+    }
+}
+
+fn last_end(seen: &[Event]) -> &StatementEnd {
+    let ends = seen.iter().rev().find_map(|e| {
+        if let Event::StatementDone { end, .. } = e {
+            Some(end)
+        } else {
+            None
+        }
+    });
+    ends.expect("a statement ended")
+}
+
+/// Cutting the write could lose what the block did before it, so its rows are read however long
+/// that takes, and an impatient second Stop changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_keeps_an_open_block_past_its_time() {
+    let b = slow_block(2_000_000, 6_000).await;
+    b.r.send(Command::Stop { run_id: 1 });
+    let mut seen = b.overdue().await;
+    assert_eq!(stop_news(&seen), [StopNews::Overdue { open: true }]);
+    seen.extend(b.done().await);
+    let end = last_end(&seen);
+    assert!(rows_dropped(end), "{end:?}");
+    let ran = StopNews::Dropped {
+        returned: Some(6_000),
+        state: TxnState::Open,
+    };
+    assert_eq!(stop_news(&seen), [StopNews::Overdue { open: true }, ran]);
+    b.r.send(Command::Commit);
+    b.until(|e| {
+        matches!(
+            e,
+            Event::Transaction {
+                state: TxnState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(b.saved().await.as_deref(), Some("6001"));
+}
+
+/// A Stop sent before the mark but left unread behind a Commit is no answer to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_stop_behind_a_commit_does_not_cut_at_the_mark() {
+    let b = slow_block(2_000_000, 6_000).await;
+    b.r.send(Command::Commit);
+    b.r.send(Command::Stop { run_id: 1 });
+    let mut seen = b.overdue().await;
+    seen.extend(b.done().await);
+    assert!(rows_dropped(last_end(&seen)), "{:?}", last_end(&seen));
+    b.r.send(run_cmd(2, "SELECT 1", None));
+    b.until(|e| matches!(e, Event::RunDone { run_id: 2 })).await;
+    assert_eq!(b.saved().await.as_deref(), Some("6001"));
+}
+
+/// Past the mark the user has been told, so a further Stop ends the statement. The link is too
+/// slow to drain, so the session and its block are lost, and a waiting Commit is told so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_second_stop_cuts_and_tells_the_loss() {
+    let cut = |commit: bool| async move {
+        let b = slow_block(200_000, 40_000).await;
+        if commit {
+            b.r.send(Command::Commit);
+        }
+        b.overdue().await;
+        let asked = std::time::Instant::now();
+        b.r.send(Command::Stop { run_id: 1 });
+        let ended = b.until(|e| matches!(e, Event::StatementDone { .. })).await;
+        assert!(asked.elapsed() < Duration::from_secs(5), "cut at once");
+        assert!(
+            matches!(
+                last_end(&ended),
+                StatementEnd::Stopped {
+                    reason: StopReason::User,
+                    ..
+                }
+            ),
+            "{:?}",
+            last_end(&ended)
+        );
+        let seen = b.done().await;
+        let lost = |e: &Event| matches!(e, Event::TransactionLost { statements: 3 | 2 });
+        assert!(seen.iter().any(lost), "{seen:?}");
+        let refused = |e: &&Event| matches!(e, Event::TransactionFailed { .. });
+        assert_eq!(seen.iter().filter(refused).count(), usize::from(commit));
+        assert_eq!(b.saved().await.as_deref(), Some("0"));
+    };
+    tokio::join!(cut(false), cut(true));
+}
+
+/// A drain that ends in time keeps the session, yet the Commit agreed to a whole statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_stop_refuses_a_waiting_commit_though_the_block_survives() {
+    let b = slow_block(2_000_000, 8_000).await;
+    b.r.send(Command::Commit);
+    // Queued behind the Commit, it must neither be lost nor run before the refusal.
+    b.r.send(run_cmd(2, "SELECT count(*) FROM t", None));
+    b.overdue().await;
+    b.r.send(Command::Stop { run_id: 1 });
+    let seen = b.done().await;
+    let said: Vec<_> = (seen.iter())
+        .filter_map(|e| {
+            if let Event::TransactionFailed { message, .. } = e {
+                Some(message.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(said, [dbento_app::runner::NOT_COMMITTED], "{seen:?}");
+    b.until(|e| matches!(e, Event::RunDone { run_id: 2 })).await;
+    assert_eq!(b.saved().await.as_deref(), Some("0"), "still uncommitted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_past_the_mark_ends_a_write_a_commit_waits_for() {
+    let b = slow_block(200_000, 20_000).await;
+    b.r.send(Command::Commit);
+    b.overdue().await;
+    b.r.send(Command::Close);
+    let seen = b.until(|e| matches!(e, Event::StatementDone { .. })).await;
+    assert!(
+        matches!(
+            last_end(&seen),
+            StatementEnd::Stopped {
+                reason: StopReason::Closed,
+                ..
+            }
+        ),
+        "{:?}",
+        last_end(&seen)
+    );
+}
+
+/// The block is unwanted, so nothing is lost by cutting the write that keeps it waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_roll_back_keeps_the_time_limit() {
+    let b = slow_block(2_000_000, 8_000).await;
+    b.r.send(Command::Rollback);
+    let seen = b.done().await;
+    assert!(
+        matches!(last_end(&seen), StatementEnd::Stopped { .. }),
+        "{:?}",
+        last_end(&seen)
+    );
+    assert_eq!(stop_news(&seen), []);
+    assert_eq!(b.saved().await.as_deref(), Some("0"));
 }

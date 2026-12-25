@@ -638,6 +638,7 @@ async fn a_run_that_moves_the_search_path_reports_the_schema() {
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
             | Event::TransactionEnded { .. }
+            | Event::AfterStop { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }

@@ -4,7 +4,7 @@ use dbento_app::app::AppPaths;
 use dbento_app::history::{HistoryLog, history_outcome};
 use dbento_app::result_body::{ResultBody, result_body};
 use dbento_app::runner::{Event, StatementEnd, StopReason};
-use dbento_app::tab_model::{Aftermath, CUT_WRITE, TabModel};
+use dbento_app::tab_model::{Aftermath, CUT_WRITE, DroppedIn, TabModel};
 use dbento_app::txn::COMMIT_UNCONFIRMED;
 use dbento_core::{
     Engine, ExecuteError, ExplainMode, History, HistoryEntry, HistoryFilter, HistoryOutcome,
@@ -698,4 +698,27 @@ fn the_app_records_into_its_history_file(cx: &mut TestAppContext) {
     let path = AppPaths::in_dir(o.files.path()).history;
     wait_real(cx, "the entry", |_| entries(&path).len() == 1);
     assert_eq!(entries(&path)[0].sql(), "SELECT 1");
+}
+
+/// The write ran to its end, so the history counts what it returned and not what the tab kept.
+#[test]
+fn a_write_whose_rows_were_dropped_is_recorded_whole() {
+    let mut shown = Outcome::complete(2_048);
+    shown.truncated = true;
+    let end = StatementEnd::Truncated(shown);
+    let recorded = |returned| {
+        let block = DroppedIn::Alone;
+        history_outcome(
+            &end,
+            Some(Engine::Postgres),
+            &Aftermath::Dropped { returned, block },
+        )
+    };
+    let ok = |rows, truncated| HistoryOutcome::Ok {
+        rows,
+        truncated,
+        rows_affected: None,
+    };
+    assert_eq!(recorded(Some(5_000)), ok(5_000, false));
+    assert_eq!(recorded(None), ok(2_048, true));
 }

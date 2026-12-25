@@ -13,7 +13,9 @@ use gpui_kit::{
 
 use crate::link::LinkState;
 use crate::query_tab::QueryTab;
-use crate::results_pane::{MORE_ROWS, MORE_ROWS_RELEASED, format_rows, row_count, stopped};
+use crate::results_pane::{
+    MORE_ROWS, MORE_ROWS_RELEASED, format_rows, kept_rows, row_count, stopped,
+};
 use crate::runner::{StatementEnd, StopReason};
 use crate::sidebar::{color_name, tag_color};
 use crate::tab_model::{Aftermath, CapView, StatementResult, TabModel};
@@ -156,12 +158,11 @@ pub fn status_mark(end: Option<&StatementEnd>, running: bool) -> StatusMark {
 pub fn statement_mark(r: &StatementResult, running: bool, paused: bool) -> StatusMark {
     match r.after {
         Aftermath::Failed(_) => StatusMark::Failed,
-        Aftermath::Plain | Aftermath::NotSaved | Aftermath::Unsure(_) if paused => {
-            StatusMark::Paused
-        }
-        Aftermath::Plain | Aftermath::NotSaved | Aftermath::Unsure(_) => {
-            status_mark(r.store.end(), running)
-        }
+        _ if paused => StatusMark::Paused,
+        Aftermath::Plain
+        | Aftermath::NotSaved
+        | Aftermath::Dropped { .. }
+        | Aftermath::Unsure(_) => status_mark(r.store.end(), running),
     }
 }
 
@@ -300,7 +301,9 @@ pub fn status_bar(
         if !r.store.columns().is_empty() {
             let rows = match model.awaiting_rows(r.stmt) {
                 Some(_) => "Running\u{2026}".to_owned(),
-                None => row_count(r.store.rows(), model.more_rows(r.stmt) || stopped(r)),
+                None => kept_rows(r).unwrap_or_else(|| {
+                    row_count(r.store.rows(), model.more_rows(r.stmt) || stopped(r))
+                }),
             };
             last = last.child(figure("status-rows", rows));
         }
@@ -324,9 +327,11 @@ pub fn status_bar(
         .filter(|r| r.stmt == 0 && model.continuation().is_some())
         .filter(|r| !matches!(r.after, Aftermath::Failed(_)))
         .map(|_| MORE_ROWS_RELEASED.to_owned());
+    // The footer tells of dropped rows, which no limit cut.
+    let limited = subject.filter(|r| !matches!(r.after, Aftermath::Dropped { .. }));
     let cut = truncation_text(
-        subject.and_then(|r| r.store.end()),
-        subject.and_then(|r| model.cap_view(r.stmt)),
+        limited.and_then(|r| r.store.end()),
+        limited.and_then(|r| model.cap_view(r.stmt)),
     );
     if let Some(text) = paused {
         left = left.child(ui::chip("status-paused", text, cx).text_color(dim));

@@ -16,8 +16,8 @@ use dbento_core::{
     ConnectError, EditBatch, EditTarget, EditValue, Engine, ExecuteError, ExplainMode,
     ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind, Keyset,
     Outcome, ParamValues, Placeholder, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch,
-    RowKey, Sort, SortValue, Unguarded, Workspace, WriteQuestion, Writes, browse_sql, keyset_fits,
-    keyset_refusal, render_sql, render_sql_loaded, result_ranges, statement_count,
+    RowKey, Sort, SortValue, TxnState, Unguarded, Workspace, WriteQuestion, Writes, browse_sql,
+    keyset_fits, keyset_refusal, render_sql, render_sql_loaded, result_ranges, statement_count,
 };
 use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task};
 
@@ -38,7 +38,7 @@ use crate::parks;
 use crate::results::{OwnLimit, ResultLedger, ResultStore, own_pause};
 use crate::runner::{
     self, AppLimits, Command, Event, ExportFailed, KeyValueAnswer, MessageAnswer, MessageCall,
-    MessageReply, ParkEnd, Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd,
+    MessageReply, ParkEnd, Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd, StopNews,
     StopReason,
 };
 use crate::settings;
@@ -134,6 +134,13 @@ pub enum Aftermath {
     NotSaved,
     /// A stopped or failed write that may have been saved, in the words to show.
     Unsure(String),
+    /// It ran on after a Stop, which dropped its later rows.
+    Dropped {
+        /// All rows it returned; None when it did not run to its own end.
+        returned: Option<u64>,
+        /// What its end left open.
+        block: DroppedIn,
+    },
     /// It ended well, then settling it failed with this message.
     Failed(String),
 }
@@ -185,7 +192,10 @@ impl Aftermath {
     pub(crate) fn failure_text(&self, e: &ExecuteError, engine: Option<Engine>) -> String {
         match self {
             Aftermath::Unsure(text) => e.with_code(text.clone()),
-            Aftermath::Plain | Aftermath::NotSaved | Aftermath::Failed(_) => {
+            Aftermath::Plain
+            | Aftermath::NotSaved
+            | Aftermath::Dropped { .. }
+            | Aftermath::Failed(_) => {
                 engine.map_or_else(|| e.to_string(), |engine| e.message_for(engine))
             }
         }
@@ -194,6 +204,48 @@ impl Aftermath {
 
 fn cut_write() -> Aftermath {
     Aftermath::Unsure(CUT_WRITE.to_owned())
+}
+
+/// Where a statement ran whose later rows were dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DroppedIn {
+    /// No transaction is left open.
+    Alone,
+    /// A transaction that is still to be committed.
+    Block,
+    /// The engine does not tell, or that transaction has ended since.
+    Unclear,
+}
+
+/// How far a Stop of a write that reads on has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StopStage {
+    /// Its remaining rows are read and dropped.
+    Discarding,
+    /// That takes long and goes on to keep a transaction; one more Stop ends it.
+    Overdue {
+        /// The transaction is surely open, rather than one the engine does not tell of.
+        open: bool,
+        /// Ending the statement surely loses its changes.
+        certain: bool,
+    },
+}
+
+/// A Stop on its way through a paused write.
+#[derive(Debug, Clone, Copy)]
+struct StopSent {
+    at: Instant,
+    /// The runner told that the write takes long, and whether a transaction is surely open.
+    overdue: Option<bool>,
+}
+
+impl StopSent {
+    fn now() -> Self {
+        StopSent {
+            at: Instant::now(),
+            overdue: None,
+        }
+    }
 }
 
 /// One statement of the current run.
@@ -228,7 +280,7 @@ impl StatementResult {
     /// Whether what it left to say includes that its write may or may not have been saved.
     pub fn unsure(&self) -> bool {
         match &self.after {
-            Aftermath::Plain | Aftermath::NotSaved => false,
+            Aftermath::Plain | Aftermath::NotSaved | Aftermath::Dropped { .. } => false,
             Aftermath::Unsure(_) => true,
             Aftermath::Failed(message) => Self::says_unsure(message),
         }
@@ -633,6 +685,10 @@ pub struct TabModel {
     withdrawn: bool,
     /// The user pressed Stop in this run, so its end says when later statements did not run.
     stop_asked: bool,
+    /// The Stop sent to a paused write, which reads on for its end.
+    stop_sent: Option<StopSent>,
+    /// What a Stop dropped of a statement whose end is about to be told.
+    dropped: Option<(usize, Aftermath)>,
     cancels_fired: u64,
     notice: Option<String>,
     max_rows: Option<u64>,
@@ -887,6 +943,8 @@ impl TabModel {
             settling: false,
             withdrawn: false,
             stop_asked: false,
+            stop_sent: None,
+            dropped: None,
             cancels_fired: 0,
             notice: None,
             max_rows: AppLimits::default().max_rows,
@@ -1137,6 +1195,8 @@ impl TabModel {
         self.stopping = false;
         self.withdrawn = false;
         self.stop_asked = false;
+        self.stop_sent = None;
+        self.dropped = None;
         self.notice = std::mem::take(&mut self.announce_fresh).then(|| COLUMNS_RELOADED.into());
         self.stale = false;
         self.edits.clear();
@@ -1292,6 +1352,8 @@ impl TabModel {
             return;
         }
         match (&self.confirm, &self.runner) {
+            // A double click must not cost the write's transaction.
+            _ if self.stopping && self.paused_write().is_some() && !self.stops_again() => {}
             (None, Some(r))
                 if self.running
                     && (self.paused.is_some() || self.parked_at_cap().is_some())
@@ -1302,6 +1364,9 @@ impl TabModel {
                 });
                 // A runner that holds a Commit for the write reads no Stop, so the cancel goes too.
                 let alone = (self.tracks_txn() && !self.txn.open()) || self.txn.ending();
+                if self.paused_write().is_some() {
+                    self.stop_sent = Some(StopSent::now());
+                }
                 if self.read_only == Some(true) || (self.paused_write().is_some() && alone) {
                     self.fire_cancel();
                 } else {
@@ -1342,6 +1407,37 @@ impl TabModel {
             let paused = self.results.iter().find(|r| r.stmt == stmt);
             paused.is_some_and(|r| r.writes != Some(Writes::No))
         })
+    }
+
+    /// How far the Stop of statement `stmt` has come, while it reads on for its end.
+    pub fn stop_stage(&self, stmt: usize) -> Option<StopStage> {
+        let sent = self
+            .stop_sent
+            .filter(|_| self.paused_write() == Some(stmt))?;
+        let Some(open) = sent.overdue else {
+            return Some(StopStage::Discarding);
+        };
+        let persists = self.executing.is_none_or(|(.., can_persist)| can_persist);
+        let certain = open && !persists;
+        Some(StopStage::Overdue { open, certain })
+    }
+
+    // Whether one more Stop ends a write that reads on. It counts once the reading takes long,
+    // also in a silence that keeps the runner from saying so, and when a Roll back waits.
+    fn stops_again(&self) -> bool {
+        let late = |s: StopSent| s.overdue.is_some() || s.at.elapsed() >= self.tuning.stop_reads;
+        self.stop_sent.is_none_or(late) || self.txn.ending_commit() == Some(false)
+    }
+
+    // An ended transaction leaves no rows' statement uncommitted.
+    fn block_ended(&mut self) {
+        for r in &mut self.results {
+            if let Aftermath::Dropped { block, .. } = &mut r.after
+                && *block == DroppedIn::Block
+            {
+                *block = DroppedIn::Unclear;
+            }
+        }
     }
 
     /// Whether a Stop, Commit or Roll back is on its way to the paused statement.
@@ -1786,6 +1882,19 @@ impl TabModel {
                 stmt,
                 message,
             } => self.settle_failed(run_id, stmt, message),
+            Event::AfterStop { run_id, stmt, news } if run_id == self.run_id => match news {
+                StopNews::Overdue { open } => {
+                    self.stop_sent.get_or_insert_with(StopSent::now).overdue = Some(open);
+                }
+                StopNews::Dropped { returned, state } => {
+                    let block = match state {
+                        TxnState::Idle => DroppedIn::Alone,
+                        TxnState::Open => DroppedIn::Block,
+                        _ => DroppedIn::Unclear,
+                    };
+                    self.dropped = Some((stmt, Aftermath::Dropped { returned, block }));
+                }
+            },
             // A continuation fills to its cap like Fetch next, so its first-rows park is pulled.
             Event::Paused { run_id, stmt } if run_id == self.run_id => {
                 self.paused = Some(stmt);
@@ -2140,6 +2249,7 @@ impl TabModel {
             | Event::RunDone { .. }
             | Event::SettingsLost { .. }
             | Event::TransactionEnded { .. }
+            | Event::AfterStop { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
             | Event::ExportDone { .. } => {}
@@ -4445,9 +4555,10 @@ impl TabModel {
     }
 
     /// Whether `stmt` has rows past those loaded: it is paused, parked at or fetching past its
-    /// cap, or it ended truncated.
+    /// cap, or it ended truncated. Rows that a Stop dropped are gone.
     pub fn more_rows(&self, stmt: usize) -> bool {
         let truncated = (self.results.iter().find(|r| r.stmt == stmt))
+            .filter(|r| !matches!(r.after, Aftermath::Dropped { .. }))
             .is_some_and(|r| matches!(r.store.end(), Some(StatementEnd::Truncated(_))));
         self.paused == Some(stmt)
             || matches!(
@@ -5168,6 +5279,11 @@ impl TabModel {
         engine: Option<Engine>,
         raw: &StatementEnd,
     ) -> Aftermath {
+        if let Some((_, dropped)) = self.dropped.as_ref().filter(|&&(s, _)| s == stmt)
+            && matches!(raw, StatementEnd::Complete(_) | StatementEnd::Truncated(_))
+        {
+            return dropped.clone();
+        }
         let ran = self.executing.filter(|&(s, ..)| s == stmt);
         let told = ran.map(|(.., writes, can_persist)| (writes, can_persist));
         let confirmed = (self.confirmed == Some(stmt)).then_some((Writes::Yes, true));
