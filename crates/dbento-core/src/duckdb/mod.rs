@@ -296,8 +296,9 @@ impl Driver for DuckDriver {
                 message: "the connection has no database path".to_owned(),
             })?
             .to_owned();
-        // Untrusted SQL could reach files or settings, so only the instance lock holds it; SQL
-        // Dbento wrote shares a writer's instance, each statement in a read-only transaction.
+        // Untrusted SQL could reach files or settings, so only the instance lock holds it. SQL
+        // Dbento wrote shares a writer's instance: each script statement runs in a read-only
+        // transaction and is refused when it calls what changes settings, as a view may.
         let mode = if conn.read_only() || (read_only && !trusted_sql) {
             Mode::Locked
         } else {

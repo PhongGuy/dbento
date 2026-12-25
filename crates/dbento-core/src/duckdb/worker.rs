@@ -12,8 +12,8 @@ use ::duckdb::{Connection, Statement};
 use tokio::sync::{mpsc, oneshot};
 
 use super::cancel::DuckCancel;
-use super::classify::{duckdb_classification, duckdb_has_returning, duckdb_sets_session};
-use super::lex::rerun;
+use super::classify::{duckdb_classification, duckdb_sets_session};
+use super::lex::{Answer, answer, rerun};
 use super::registry::Lease;
 use super::render::Renderer;
 use super::replay;
@@ -39,8 +39,7 @@ pub(crate) enum Request {
     Script {
         sql: String,
         ctl: std_mpsc::Receiver<Ctl>,
-        /// Holds each statement to its own read-only transaction, as `Shared::wrapped` does,
-        /// and refuses one that would change the session.
+        /// Holds each statement as a `Shared::wrapped` session does, for this script only.
         wrap: bool,
     },
     /// Answered once every earlier script has let go of its statements.
@@ -82,7 +81,9 @@ pub(crate) enum Event {
 /// Per-session state the async half and the worker share.
 pub(crate) struct Shared {
     pub(crate) read_only: bool,
-    /// Read-only on a writable instance: each statement runs in a read-only transaction.
+    /// Read-only on a writable instance: each script statement runs in a read-only transaction,
+    /// and only once `replay::check` found nothing in it that a rollback would leave. Catalog
+    /// reads run their fixed SQL without either.
     pub(crate) wrapped: bool,
     pub(crate) settings_changed: AtomicBool,
     /// The transaction state as the last probe found it; Idle until one publishes.
@@ -180,22 +181,21 @@ pub(crate) fn serve(
 }
 
 /// How one script is held to read-only: `wrapped` runs each statement in its own read-only
-/// transaction, `read_only` reports its refusals as read-only violations, and `checked` refuses
-/// a statement whose effect that transaction's rollback would leave.
+/// transaction and refuses one whose effect that transaction's rollback would leave, and
+/// `read_only` reports refusals as read-only violations. Neither holds a file the statement
+/// writes or reads.
 #[derive(Clone, Copy)]
 struct Hold {
     wrapped: bool,
     read_only: bool,
-    checked: bool,
 }
 
 impl Hold {
-    /// The session's own hold, with `wrap` adding a read-only transaction per statement.
+    /// The session's own hold, with `wrap` adding a read-only transaction and the check per statement.
     fn of(shared: &Shared, wrap: bool) -> Hold {
         Hold {
             wrapped: shared.wrapped || wrap,
             read_only: shared.read_only || wrap,
-            checked: wrap,
         }
     }
 }
@@ -454,7 +454,7 @@ fn execute(
                 .to_owned(),
         });
     }
-    if hold.checked {
+    if hold.wrapped {
         replay::check(conn, cancel, text)?;
     }
     let mut st = conn.prepare(text).map_err(fail)?;
@@ -682,42 +682,23 @@ fn outcome(rows: u64, rows_affected: Option<u64>, cut: Option<TruncatedBy>) -> O
     }
 }
 
-/// Keywords whose statements return rows, so a `Count` or `Success` column there is data.
-const ROW_KEYWORDS: &[&str] = &[
-    "SELECT",
-    "FROM",
-    "WITH",
-    "VALUES",
-    "TABLE",
-    "SHOW",
-    "DESCRIBE",
-    "SUMMARIZE",
-    "PIVOT",
-    "UNPIVOT",
-    "EXPLAIN",
-    "PRAGMA",
-    "CALL",
-];
-
-/// Statements whose count of affected rows is reported.
-const COUNTING: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE", "COPY"];
-
 /// `Some(counts)` when the result is DuckDB's status shape rather than rows: a lone
-/// `Count BIGINT` or `Success BOOLEAN` from a statement that does not return rows.
+/// `Count BIGINT` or `Success BOOLEAN` from a statement that does not return rows. `counts` says
+/// that its values are the rows the statement wrote.
 fn status(text: &str, schema: &Schema) -> Option<bool> {
-    if duckdb_has_returning(text) {
-        return None;
-    }
-    let keyword = leading_keyword(text);
-    let any = |words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(keyword));
     let [field] = &schema.fields()[..] else {
         return None;
     };
-    let shaped = matches!(
-        (field.name().as_str(), field.data_type()),
-        ("Count", DataType::Int64) | ("Success", DataType::Boolean)
-    );
-    (shaped && !any(ROW_KEYWORDS)).then(|| field.name() == "Count" && any(COUNTING))
+    let count = match (field.name().as_str(), field.data_type()) {
+        ("Count", DataType::Int64) => true,
+        ("Success", DataType::Boolean) => false,
+        _ => return None,
+    };
+    match answer(text) {
+        Answer::Rows => None,
+        Answer::Count => Some(count),
+        Answer::Done => Some(false),
+    }
 }
 
 /// Runs a catalog read as a statement of its own `generation`: bounded by `timeout` and
