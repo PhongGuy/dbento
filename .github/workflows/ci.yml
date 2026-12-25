@@ -117,6 +117,32 @@ jobs:
       - name: Each feature alone
         run: make LOCKED=--locked each-feature
 
+  # Every other job takes the newest stable Rust, so only this one sees code that needs more
+  # than Cargo.toml promises.
+  oldest-rust:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the promised version
+        id: promised
+        run: sed -n 's/^rust-version = "\(.*\)"$/version=\1/p' Cargo.toml >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.promised.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # rust-cache keeps this tree's folders but strips its files, which breaks a libduckdb-sys rerun.
+      - name: Drop the cached DuckDB sources
+        run: rm -rf target/duckdb-sources
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_BUILD_DEPS
+      - name: Check
+        run: cargo check --workspace --all-targets --all-features --locked
+
   pilot:
     runs-on: ubuntu-26.04
     # A cold-cache run on a hosted runner builds DuckDB twice and needs a little over 90 minutes.
