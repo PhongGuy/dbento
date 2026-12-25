@@ -125,7 +125,7 @@ impl Interrupt {
     }
 
     /// One whose press is `press` turning true, for a test that decides when it happens.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "libsql"))]
     pub(crate) fn pressed_by(press: watch::Receiver<bool>) -> Interrupt {
         Interrupt {
             stopped: press,
