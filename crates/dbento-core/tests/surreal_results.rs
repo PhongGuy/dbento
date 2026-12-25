@@ -325,7 +325,7 @@ async fn statements_the_lexer_did_not_see_drain_and_count_in_extra_results() {
     let mut s = sr_root(&db, "", SessionOptions::default()).await;
     let ran = run(
         &mut s,
-        "RETURN ->? / 2; CREATE ex:1; RETURN 7 / 2",
+        "RETURN true || 1.. / 2; CREATE ex:1; RETURN 7 / 2",
         Limits::default(),
     )
     .await;

@@ -59,7 +59,7 @@ const INFIX_WORDS: [&str; 44] = [
 const OPENING_WORDS: [&str; 4] = ["if", "return", "select", "throw"];
 
 /// Every char that ends a line comment; VT and FF do not.
-const LINE_ENDS: [char; 5] = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
+pub(crate) const LINE_ENDS: [char; 5] = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -171,8 +171,7 @@ impl Head {
     }
 }
 
-/// Whether a value could start here, the primary reading of a `/`. It is a guess after a
-/// word, where the server's choice is grammatical, so `alternate` gives the other reading.
+/// Whether a value could start here: the guess at a `/` whose [`Slash`] is doubtful.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Position {
     ExpectValue,
@@ -180,7 +179,7 @@ enum Position {
 }
 
 impl Position {
-    fn after(self, tok: &Tok, prev: Option<&Tok>) -> Self {
+    fn after(self, tok: &Tok, prev: Option<&Tok>, reading: Reading) -> Self {
         match tok.kind {
             Kind::Ident { quoted: false, .. } => self.after_word(tok, prev),
             Kind::PathSep | Kind::DotDot => Self::ExpectValue,
@@ -192,6 +191,13 @@ impl Position {
                 Self::AfterValue
             }
             Kind::Punct(')' | ']' | '}') => Self::AfterValue,
+            // One `?` ends a path such as `->?` or `a.?`; the second of a `??` wants an operand.
+            Kind::Punct('?') if reading != Reading::Strict => {
+                match prev.is_some_and(|p| p.is_punct('?')) {
+                    true => Self::ExpectValue,
+                    false => Self::AfterValue,
+                }
+            }
             Kind::Punct(_) => Self::ExpectValue,
             Kind::Ident { .. }
             | Kind::Str { .. }
@@ -226,6 +232,59 @@ impl Position {
     }
 }
 
+/// What the token before a `/` makes of it. Only what every supported server agrees on is
+/// certain; a token not named here is doubtful.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slash {
+    Divide,
+    Regex,
+    Doubtful,
+}
+
+impl Slash {
+    fn after(toks: &[Tok]) -> Self {
+        let Some((last, rest)) = toks.split_last() else {
+            return Self::Regex;
+        };
+        match last.kind {
+            Kind::Num
+            | Kind::Str { .. }
+            | Kind::Param
+            | Kind::Regex
+            | Kind::Script
+            | Kind::Ident { quoted: true, .. }
+            | Kind::Punct(')' | ']' | '}') => Self::Divide,
+            Kind::Ident { quoted: false, .. } | Kind::Punct('*') if on_path(rest.last()) => {
+                Self::Divide
+            }
+            Kind::PathSep
+            | Kind::Punct(
+                '(' | '[' | '{' | ',' | ';' | ':' | '=' | '+' | '-' | '!' | '~' | '<' | '&',
+            ) => Self::Regex,
+            Kind::Ident { quoted: false, .. } | Kind::DotDot | Kind::Punct(_) => Self::Doubtful,
+        }
+    }
+}
+
+/// How a scan settles its doubtful slashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// By [`Position`]; one with no closing `/` divides.
+    Guess,
+    /// Each the other way round.
+    Flipped,
+    /// By [`Position`] with every `?` wanting a value, and an unclosed regex is an error.
+    Strict,
+}
+
+/// One reading of a text.
+struct Lexed {
+    toks: Vec<Tok>,
+    error: Option<LexError>,
+    /// The first doubtful `/`. All readings agree before it.
+    doubt: Option<usize>,
+}
+
 // Whether the next word is a path segment or field, which is a name whatever it spells.
 pub(crate) fn on_path(prev: Option<&Tok>) -> bool {
     prev.is_some_and(|p| p.kind == Kind::PathSep || p.is_punct('.'))
@@ -233,23 +292,38 @@ pub(crate) fn on_path(prev: Option<&Tok>) -> bool {
 
 /// Tokens in order, comments and whitespace skipped; on a bad token, those before it and the error.
 pub(crate) fn lex(src: &str) -> (Vec<Tok>, Option<LexError>) {
-    scan(src, false)
+    let lexed = scan(src, Reading::Guess);
+    (lexed.toks, lexed.error)
 }
 
 /// The tokens with every doubtful `/` read the other way, or `None` if that changes nothing.
-/// A `/` is doubtful directly after a word that is not a path segment or field. Whoever
-/// judges a text judges both readings, so a wrong guess cannot hide a statement.
+/// Whoever judges a text judges both readings and the raw text from [`doubt`] on, since one
+/// right and one wrong guess match neither reading.
 pub(crate) fn alternate(text: &str) -> Option<Vec<Tok>> {
     let (primary, _) = lex(text);
-    let (second, _) = scan(text, true);
+    let second = scan(text, Reading::Flipped).toks;
     (second != primary).then_some(second)
 }
 
-fn scan(src: &str, flip_doubtful: bool) -> (Vec<Tok>, Option<LexError>) {
+/// The byte of the first `/` that may be a division or a regex, if any; every reading agrees
+/// up to it.
+pub(crate) fn doubt(text: &str) -> Option<usize> {
+    scan(text, Reading::Guess).doubt
+}
+
+/// The strictest reading: each `?` wants a value, and a regex left open is an error. A text it
+/// cannot read is never taken for a plain read.
+pub(crate) fn strict(text: &str) -> (Vec<Tok>, Option<LexError>) {
+    let lexed = scan(text, Reading::Strict);
+    (lexed.toks, lexed.error)
+}
+
+fn scan(src: &str, reading: Reading) -> Lexed {
     let bytes = src.as_bytes();
     let mut toks: Vec<Tok> = Vec::new();
     let mut head = Head::Idle;
     let mut position = Position::ExpectValue;
+    let mut doubt = None;
     let mut i = 0;
     while let Some(c) = src[i..].chars().next() {
         let start = i;
@@ -266,13 +340,22 @@ fn scan(src: &str, flip_doubtful: bool) -> (Vec<Tok>, Option<LexError>) {
         if rest.starts_with("/*") {
             let Some(end) = block_comment_end(bytes, i) else {
                 let message = "unterminated comment";
-                return (toks, Some(LexError { message, at: start }));
+                let error = Some(LexError { message, at: start });
+                return Lexed { toks, error, doubt };
             };
             i = end;
             continue;
         }
-        let flip = flip_doubtful && after_free_word(&toks);
-        match token(src, start, c, position, head, flip) {
+        let next = if c == '/' {
+            let class = Slash::after(&toks);
+            if class == Slash::Doubtful {
+                doubt.get_or_insert(start);
+            }
+            slash(bytes, start, class, position, reading)
+        } else {
+            token(src, start, c, head)
+        };
+        match next {
             Ok((kind, end)) => {
                 i = end;
                 let tok = Tok {
@@ -280,13 +363,20 @@ fn scan(src: &str, flip_doubtful: bool) -> (Vec<Tok>, Option<LexError>) {
                     range: start..end,
                 };
                 head = head.after(&tok, toks.last());
-                position = position.after(&tok, toks.last());
+                position = position.after(&tok, toks.last(), reading);
                 toks.push(tok);
             }
-            Err(message) => return (toks, Some(LexError { message, at: start })),
+            Err(message) => {
+                let error = Some(LexError { message, at: start });
+                return Lexed { toks, error, doubt };
+            }
         }
     }
-    (toks, None)
+    Lexed {
+        toks,
+        error: None,
+        doubt,
+    }
 }
 
 /// `name` as a backticked SurrealQL identifier, which takes every name.
@@ -312,15 +402,8 @@ fn quote(text: &str, mark: char) -> String {
     out
 }
 
-// The token starting with `c` at `start`, and the byte after it.
-fn token(
-    src: &str,
-    start: usize,
-    c: char,
-    position: Position,
-    head: Head,
-    flip: bool,
-) -> Result<(Kind, usize), &'static str> {
+// The token starting with `c`, no `/`, at `start`, and the byte after it.
+fn token(src: &str, start: usize, c: char, head: Head) -> Result<(Kind, usize), &'static str> {
     let bytes = src.as_bytes();
     let rest = &src[start..];
     let string = |prefix, open| {
@@ -347,7 +430,6 @@ fn token(
             let end = body + close + '⟩'.len_utf8();
             Ok((Kind::Ident { name, quoted: true }, end))
         }
-        '/' => slash(bytes, start, position, flip),
         '$' if bytes.get(start + 1).is_some_and(|&b| is_word_byte(b)) => {
             Ok((Kind::Param, word_end(bytes, start + 1)))
         }
@@ -373,32 +455,32 @@ fn token(
     }
 }
 
-// Reads the `/` at `start`. A flip to a regex needs its closing `/`: without one this is
-// plain arithmetic and stays a divide, so only an unflipped regex can be unterminated.
+// Reads the `/` at `start`. Where a divide is possible and no `/` closes a regex, the server
+// can only have divided.
 fn slash(
     bytes: &[u8],
     start: usize,
+    class: Slash,
     position: Position,
-    flip: bool,
+    reading: Reading,
 ) -> Result<(Kind, usize), &'static str> {
     let divide = (Kind::Punct('/'), start + 1);
-    if (position == Position::ExpectValue) == flip {
+    let regex = match class {
+        Slash::Divide => false,
+        Slash::Regex => true,
+        Slash::Doubtful => (position == Position::ExpectValue) != (reading == Reading::Flipped),
+    };
+    if !regex {
         return Ok(divide);
     }
     match quoted_end(bytes, start) {
         Some(end) => Ok((Kind::Regex, end)),
-        None if flip => Ok(divide),
+        None if class == Slash::Doubtful && reading != Reading::Strict => Ok(divide),
         None => Err("unterminated regex"),
     }
 }
 
-// Whether the last token is a word the grammar may yet make a keyword.
-fn after_free_word(toks: &[Tok]) -> bool {
-    toks.split_last()
-        .is_some_and(|(last, rest)| last.word().is_some() && !on_path(rest.last()))
-}
-
-fn is_word_byte(b: u8) -> bool {
+pub(crate) fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
@@ -435,6 +517,23 @@ fn quoted_end(bytes: &[u8], open: usize) -> Option<usize> {
         i += if b == b'\\' { 2 } else { 1 };
     }
     None
+}
+
+/// The byte after the blanks and comments at `start`; an unterminated comment runs to the end.
+pub(crate) fn past_blanks(src: &str, start: usize) -> usize {
+    let mut i = start;
+    while let Some(c) = src[i..].chars().next() {
+        let rest = &src[i..];
+        i = match c {
+            _ if c.is_whitespace() => i + c.len_utf8(),
+            _ if rest.starts_with("--") || rest.starts_with("//") || c == '#' => line_end(src, i),
+            _ if rest.starts_with("/*") => {
+                block_comment_end(src.as_bytes(), i).unwrap_or(src.len())
+            }
+            _ => break,
+        };
+    }
+    i
 }
 
 fn line_end(src: &str, start: usize) -> usize {

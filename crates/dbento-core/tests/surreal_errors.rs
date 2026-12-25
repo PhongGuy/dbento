@@ -290,15 +290,16 @@ async fn a_fence_whose_cancel_is_not_answered_is_rolled_back_by_the_close() {
     assert_eq!(db.count("fnt").await, 0);
 }
 
-// The lexer reads `RETURN ->? / 2; THROW 'x'; RETURN 7 / 2` as one statement and the server as
-// three. The one result succeeds; the error of a statement it never saw is owed to the settle.
+// The lexer reads the script as one statement, `1.. /` opening a regex, and the
+// server as three. The one result succeeds; the error of a statement it never saw is owed to the
+// settle.
 #[tokio::test]
 async fn an_error_in_a_statement_the_lexer_did_not_see_is_owed_to_the_settle() {
     let db = surreal_db().await;
     let mut s = sr_root(&db, "", SessionOptions::default()).await;
     let ran = run(
         &mut s,
-        "RETURN ->? / 2; THROW 'unseen'; RETURN 7 / 2",
+        "RETURN true || 1.. / 2; THROW 'unseen'; RETURN 7 / 2",
         Limits::default(),
     )
     .await;
@@ -321,7 +322,9 @@ async fn a_drain_bound_does_not_overwrite_an_error_an_earlier_unit_owes() {
     opts.bounds.drain = Some(Duration::from_secs(1));
     let mut s = sr_root(&db, "", opts).await;
     let mut script = s.script(
-        "RETURN ->? / 2; THROW 'first'; RETURN 7 / 2; LET $a = 1; CREATE early:1; SLEEP 30s;",
+        // Every reading cuts this after the comment, and the server at the `THROW` too.
+        "RETURN true || a.? / \"/\" || 1.. / 2; THROW 'first'; RETURN \"/\" -- \"
+         ; LET $a = 1; CREATE early:1; SLEEP 30s;",
     );
     for _ in 0..3 {
         let pending = script.next().await.unwrap().unwrap();

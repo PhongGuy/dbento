@@ -646,9 +646,16 @@ impl Served {
                 return After::Stop;
             }
         };
-        // Where the server counts other statements than the lexer, no index names a write.
+        // Where the server counts other statements than the lexer, no index names a write, and
+        // where it counts more, the class never saw them all.
         let counted = statements == unit.statements as u64;
-        if !counted && fence.is_none() && class.writes != Writes::No {
+        let unseen = statements > unit.statements as u64 && fence.is_none();
+        let writes = if unseen && class.writes == Writes::No {
+            Writes::Unknown
+        } else {
+            class.writes
+        };
+        if !counted && fence.is_none() && writes != Writes::No {
             self.unsettled.store(true, Ordering::Relaxed);
         }
         let settles_at = match saves {
@@ -662,7 +669,7 @@ impl Served {
             index: 0,
             expected: statements.min(unit.statements as u64),
             statements,
-            writes: class.writes,
+            writes,
             fence,
             transaction: unit.transaction,
             settles_at,

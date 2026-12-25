@@ -299,3 +299,15 @@ async fn a_dropped_read_then_a_cut_does_not_warn() {
     let [settled, next, closed] = aftermath(ENGINE, s, NEXT).await;
     must_not_warn(&[&settled, &next, &closed]);
 }
+
+/// Three statements to the server and one to Dbento, whose class names no write. What the
+/// uncounted ones did is unknown, so a cut warns once the server has told its count.
+#[tokio::test]
+async fn a_cut_warns_when_the_server_ran_more_than_was_counted() {
+    let text = "RETURN true || 1.. / 2; SLEEP 1s; RETURN 7 / 2";
+    let (_db, _cutter, mut s) = behind().await;
+    let ran = last(&mut s, text).await.unwrap();
+    assert_eq!(ran.outcome.extra_results, 2);
+    let cut = Cut::After(Duration::from_millis(500));
+    cut_write(text, cut, Duration::ZERO, 0).await;
+}

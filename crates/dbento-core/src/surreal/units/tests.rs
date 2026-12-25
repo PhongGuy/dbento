@@ -231,7 +231,7 @@ fn an_unterminated_token_makes_the_rest_one_unit() {
     let all = units(src);
     assert_eq!((all[0].lex_error, all[1].lex_error), (false, true));
     assert_eq!(statement_count(src), 2);
-    for src in ["'open", "/* open", "`open", "⟨open", "RETURN /open"] {
+    for src in ["'open", "/* open", "`open", "⟨open", "RETURN (/open"] {
         let u = only(src);
         assert_eq!((u.range, u.lex_error), (0..src.len(), true), "{src}");
     }

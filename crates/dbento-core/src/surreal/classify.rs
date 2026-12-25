@@ -2,8 +2,9 @@
 //! the fence is what holds. The driver spec's "Write detection" has the rules, and fence
 //! probe sections F6 and F7 the evidence.
 
-use super::lex::{Kind, Tok, alternate, lex};
+use super::lex::{Kind, LINE_ENDS, Tok, alternate, doubt, is_word_byte, lex, past_blanks, strict};
 use crate::session::{Classification, Unguarded, Writes};
+use std::ops::Range;
 
 /// The verbs that write wherever an expression can stand.
 const WRITE_VERBS: [&str; 10] = [
@@ -35,8 +36,8 @@ const CLAUSE_WORDS: [&str; 12] = [
     "parallel", "explain", "with",
 ];
 
-/// What the unit `text` does, known before it runs. Both lexer readings count, so a wrong
-/// guess at a `/` cannot hide a verb.
+/// What the unit `text` does, known before it runs. Both lexer readings count, and so does the
+/// raw text after a doubtful `/`, so a wrong guess there cannot hide a verb.
 pub(crate) fn surreal_classification(text: &str) -> Classification {
     let (toks, error) = lex(text);
     let first = match error {
@@ -51,10 +52,102 @@ pub(crate) fn surreal_classification(text: &str) -> Classification {
         },
         None => scan(&toks),
     };
-    match alternate(text) {
+    let mut class = match alternate(text) {
         Some(second) => union(first, scan(&second)),
         None => first,
+    };
+    if strict(text).1.is_some() {
+        class.writes = higher(class.writes, Writes::Unknown);
     }
+    if let Some(hidden) = doubt_hides_write(text) {
+        class.writes = higher(class.writes, Writes::Unknown);
+        for kind in hidden {
+            add_kind(&mut class.unguarded, kind);
+        }
+    }
+    class
+}
+
+/// Whether the raw text after its first doubtful `/` holds a word that could write, whatever
+/// quote, comment or name it seems to stand in. The list has the unguarded kind of each
+/// `UPDATE`, `DELETE` and `REMOVE` that no judged reading shows as a word.
+pub(crate) fn doubt_hides_write(text: &str) -> Option<Vec<Unguarded>> {
+    let from = doubt(text)?;
+    // A reading that ends in an error is not scanned, so what it shows was never judged.
+    let judged = match lex(text) {
+        (toks, None) => toks,
+        (_, Some(_)) => Vec::new(),
+    };
+    let readings = [judged, alternate(text).unwrap_or_default()];
+    let shown = |at: usize| {
+        readings.iter().any(|toks| {
+            toks.binary_search_by_key(&at, |tok| tok.range.start)
+                .is_ok_and(|i| toks[i].word().is_some())
+        })
+    };
+    let mut hidden = raw_path_writes(text, from).then(Vec::new);
+    for word in raw_words(text, from) {
+        let name = &text[word.clone()];
+        let verb = WRITE_VERBS
+            .iter()
+            .chain(&STATEMENT_VERBS)
+            .any(|verb| name.eq_ignore_ascii_case(verb));
+        if !verb && !raw_call_writes(text, &word) {
+            continue;
+        }
+        let kinds = hidden.get_or_insert_default();
+        if let Some(kind) = whole_table_kind(name)
+            && !shown(word.start)
+        {
+            add_kind(kinds, kind);
+        }
+    }
+    hidden
+}
+
+// Every run of word bytes from `from` on.
+fn raw_words(text: &str, from: usize) -> impl Iterator<Item = Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    std::iter::from_fn(move || {
+        let start = at + bytes[at..].iter().position(|&b| is_word_byte(b))?;
+        let len = bytes[start..].iter().position(|&b| !is_word_byte(b));
+        at = len.map_or(bytes.len(), |len| start + len);
+        Some(start..at)
+    })
+}
+
+// Whether the raw word is a file method or `function` with its argument list after it.
+fn raw_call_writes(text: &str, word: &Range<usize>) -> bool {
+    let name = text[word.clone()].to_ascii_lowercase();
+    if name != "function" && !is_file_method(&name) {
+        return false;
+    }
+    let rest = &text[word.end..];
+    let quoted = rest.chars().next().filter(|c| matches!(c, '`' | '⟩'));
+    let end = word.end + quoted.map_or(0, char::len_utf8);
+    text[past_blanks(text, end)..].starts_with('(')
+}
+
+// Whether a `::` from `from` on has a head that is not a pure path. A head past a comment is not
+// looked for, so it counts; a mark with no name before it, as in `'::'`, has no head.
+fn raw_path_writes(text: &str, from: usize) -> bool {
+    text[from..].match_indices("::").any(|(at, _)| {
+        let before = &text[..from + at];
+        let head = before.trim_end();
+        if before[head.len()..].contains(LINE_ENDS) || head.ends_with("*/") {
+            return true;
+        }
+        let bare = head.strip_suffix(['`', '⟩']).unwrap_or(head);
+        let start = bare
+            .bytes()
+            .rposition(|b| !is_word_byte(b))
+            .map_or(0, |i| i + 1);
+        let name = bare[start..].to_ascii_lowercase();
+        let outer = bare[..start].trim_end_matches(['`', '⟨']).trim_end();
+        let named = !name.is_empty() || bare.len() < head.len();
+        named && !outer.ends_with("::") && !PURE_PATHS.contains(&name.as_str())
+    })
 }
 
 fn union(mut first: Classification, second: Classification) -> Classification {
@@ -229,6 +322,17 @@ fn past_permissions(toks: &[Tok], for_word: usize) -> usize {
     at
 }
 
+// The kind of `verb` when nothing limits what it reaches.
+fn whole_table_kind(verb: &str) -> Option<Unguarded> {
+    [
+        ("update", Unguarded::UpdateWithoutWhere),
+        ("delete", Unguarded::DeleteWithoutWhere),
+        ("remove", Unguarded::Drop),
+    ]
+    .into_iter()
+    .find_map(|(word, kind)| verb.eq_ignore_ascii_case(word).then_some(kind))
+}
+
 fn unguarded_kind(toks: &[Tok], verb: usize) -> Option<Unguarded> {
     let tok = &toks[verb];
     if tok.is_word("remove") {
@@ -237,13 +341,7 @@ fn unguarded_kind(toks: &[Tok], verb: usize) -> Option<Unguarded> {
             .is_any_word(&DROPPED_OBJECTS)
             .then_some(Unguarded::Drop);
     }
-    let kind = if tok.is_word("update") {
-        Unguarded::UpdateWithoutWhere
-    } else if tok.is_word("delete") {
-        Unguarded::DeleteWithoutWhere
-    } else {
-        return None;
-    };
+    let kind = whole_table_kind(tok.word()?)?;
     let mut target = verb + 1;
     for word in ["from", "only"] {
         if toks.get(target).is_some_and(|tok| tok.is_word(word)) {

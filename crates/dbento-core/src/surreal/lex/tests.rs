@@ -1,4 +1,4 @@
-use super::{Kind, Tok, alternate, lex, quote_ident, quote_string};
+use super::{Kind, Tok, alternate, doubt, lex, quote_ident, quote_string, strict};
 
 fn toks(src: &str) -> Vec<Tok> {
     let (toks, error) = lex(src);
@@ -384,7 +384,7 @@ fn an_unterminated_token_stops_the_lexer_where_it_opened() {
         ("RETURN ⟨open", 7),
         ("RETURN 1 /* open", 9),
         ("RETURN r'open", 7),
-        ("RETURN /open", 7),
+        ("RETURN (/open", 8),
         ("RETURN function() { return 1;", 18),
     ] {
         let (toks, error) = lex(src);
@@ -400,4 +400,65 @@ fn quoting_round_trips_through_the_lexer() {
     }
     assert_eq!(quote_string(r"it's a \"), r"'it\'s a \\'");
     assert_eq!(one(&quote_string(r"it's a \")), Kind::Str { prefix: None });
+}
+
+#[test]
+fn a_doubtful_slash_nothing_closes_divides() {
+    for src in [
+        "RETURN /open",
+        "RETURN 1.. / 2; RETURN 'a'",
+        "RETURN |p:3| / 2",
+    ] {
+        assert!(toks(src).iter().any(|t| t.is_punct('/')), "{src}");
+        assert!(strict(src).1.is_some(), "{src}");
+    }
+    let (toks, error) = lex("RETURN 1 = /open; DELETE t");
+    assert!(error.is_some() && toks.iter().all(|t| !t.is_word("delete")));
+}
+
+#[test]
+fn one_question_mark_ends_a_value_and_two_want_one() {
+    for src in [
+        "RETURN ->? / 2 / 3",
+        "RETURN a.? / 2 / 3",
+        "RETURN (1)? / 2 / 3",
+    ] {
+        assert!(toks(src).iter().all(|t| t.kind != Kind::Regex), "{src}");
+    }
+    let all = toks("RETURN a ?? /x/");
+    assert_eq!(all.last().map(|t| &t.kind), Some(&Kind::Regex));
+}
+
+#[test]
+fn only_a_slash_that_could_be_either_is_a_doubt() {
+    for src in [
+        "RETURN 1 / 2",
+        "RETURN 'a' / 2",
+        "RETURN $a / 2",
+        "RETURN `a` / 2",
+        "RETURN (1) / 2",
+        "RETURN [1] / 2",
+        "RETURN a.set / 2",
+        "RETURN a.* / 2",
+        "/x/",
+        "RETURN 1 = /x/",
+        "RETURN [/x/, /y/]",
+        "RETURN { a: /x/ }",
+        "RETURN 1 // 2",
+    ] {
+        assert_eq!(doubt(src), None, "{src}");
+    }
+    for (src, at) in [
+        ("RETURN /x/", 7),
+        ("SELECT a / 2", 9),
+        ("RETURN ->? / 2", 11),
+        ("RETURN |p:3| / 2", 13),
+        ("RETURN 1.. / 2", 11),
+        ("RETURN a.@ / 2", 11),
+        ("RETURN 2 ** /x/", 12),
+        ("RETURN <regex> /x/", 15),
+        ("RETURN \u{e9} / 2", 10),
+    ] {
+        assert_eq!(doubt(src), Some(at), "{src}");
+    }
 }
