@@ -1239,3 +1239,66 @@ async fn a_read_cut_under_close_ends_its_script_and_closes_quietly() {
     })
     .await;
 }
+
+/// Runs a write whose first returned value is not UTF-8, cut as `on_truncate` says.
+async fn unreadable_write(on_truncate: OnTruncate) -> (PgFixture, Session) {
+    let (fx, mut s) = beside_a_table(SessionOptions::default()).await;
+    let latin1 = "SELECT set_config('client_encoding', 'LATIN1', false)";
+    run(&mut s, latin1, Limits::default())
+        .await
+        .remove(0)
+        .unwrap();
+    let mut limits = Limits::default();
+    limits.on_truncate = on_truncate;
+    let write = "INSERT INTO t(k) VALUES (1) RETURNING chr(230)";
+    let r = run(&mut s, write, limits).await.remove(0);
+    assert!(
+        matches!(r, Err(ExecuteError::Unsupported { .. })),
+        "{:?}",
+        r.err()
+    );
+    (fx, s)
+}
+
+#[tokio::test]
+async fn a_write_whose_value_cannot_be_read_is_unconfirmed_once_under_close() {
+    bounded(async {
+        for asks in [Asks::Next, Asks::Settle, Asks::Close] {
+            let (_fx, mut s) = unreadable_write(OnTruncate::Close).await;
+            let first = match asks {
+                Asks::End | Asks::Next => run(&mut s, "SELECT 1", Limits::default())
+                    .await
+                    .remove(0)
+                    .map(drop),
+                Asks::Settle => s.settle().await,
+                Asks::Close => {
+                    let c = s.close().await;
+                    assert!(unconfirmed(&c), "{asks:?}: {c:?}");
+                    continue;
+                }
+            };
+            assert!(unconfirmed(&first), "{asks:?}: {first:?}");
+            let again = s.settle().await;
+            assert!(session_closed(&again), "{asks:?}: {again:?}");
+            let c = s.close().await;
+            assert!(c.is_ok(), "{asks:?}: {c:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_write_whose_value_cannot_be_read_is_confirmed_by_its_drain() {
+    bounded(async {
+        for settles in [true, false] {
+            let (fx, mut s) = unreadable_write(OnTruncate::Drain).await;
+            if settles {
+                s.settle().await.unwrap();
+            }
+            s.close().await.unwrap();
+            let rows = fx.db.scalar("SELECT count(*)::text FROM t").await;
+            assert_eq!(rows.as_deref(), Some("1"));
+        }
+    })
+    .await;
+}

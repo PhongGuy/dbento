@@ -3104,7 +3104,7 @@ impl ResultStream<'_> {
             StreamInner::Libsql(s) => Box::pin(LibsqlDriver::next_event(s)).await,
         };
         let item = self.unconfirmed.broke_off(item, self.script.ended());
-        let item = match self.unconfirmed.seen(item) {
+        let item = match self.unconfirmed.seen_in_result(item) {
             Ok(i) => i,
             Err(e) => {
                 self.failed = true;

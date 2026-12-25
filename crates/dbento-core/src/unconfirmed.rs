@@ -71,6 +71,19 @@ impl Unconfirmed {
         })
     }
 
+    /// `seen` for a running result, where `Unsupported` is a value that could not be read. That
+    /// tells nothing of how the statement ends, so the flag stays; everywhere else it means that
+    /// the statement never ran.
+    pub(crate) fn seen_in_result<T>(
+        &mut self,
+        r: Result<T, ExecuteError>,
+    ) -> Result<T, ExecuteError> {
+        if matches!(r, Err(ExecuteError::Unsupported { .. })) {
+            return r;
+        }
+        self.seen(r)
+    }
+
     /// Passes a driver's answer on, before `seen`: a reply that broke off under an unconfirmed
     /// statement becomes `WriteUnconfirmed` if the session `ended` with it.
     pub(crate) fn broke_off<T>(
@@ -645,6 +658,28 @@ mod tests {
         flag.seen(Ok(())).unwrap();
         let r = flag.seen(CLOSED);
         assert!(unconfirmed(&r), "{r:?}");
+    }
+
+    #[test]
+    fn an_unreadable_value_leaves_the_write_open_and_an_unsupported_statement_does_not() {
+        let unsupported = || -> Result<(), ExecuteError> {
+            Err(ExecuteError::Unsupported {
+                reason: "not UTF-8".to_owned(),
+            })
+        };
+        let mut flag = after(&[WRITE]);
+        let passed = flag.seen_in_result(unsupported());
+        assert!(matches!(passed, Err(ExecuteError::Unsupported { .. })));
+        let [first, second] = [flag.seen_in_result(CLOSED), flag.seen_in_result(CLOSED)];
+        assert!(
+            unconfirmed(&first) && plain(&second),
+            "{first:?}, {second:?}"
+        );
+
+        let mut flag = after(&[WRITE]);
+        assert!(flag.seen(unsupported()).is_err());
+        let r = flag.seen(CLOSED);
+        assert!(plain(&r), "{r:?}");
     }
 
     #[test]
