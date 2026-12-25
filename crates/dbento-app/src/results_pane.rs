@@ -26,10 +26,10 @@ use gpui_kit::component::table::{
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Pixels, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    TestSupportExt, WeakEntity, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable as _,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Pixels,
+    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Task, TestSupportExt, WeakEntity, Window, div, px,
 };
 use gpui_kit::{DismissEvent, FocusHandle, MouseButton, MouseDownEvent, Point, anchored, deferred};
 
@@ -71,8 +71,8 @@ use crate::smooth_scroll::{self, Animator};
 use crate::staged::{self, GridRow, pending_label};
 use crate::status_bar::{format_elapsed, statement_label};
 use crate::tab_model::{
-    AutoPause, CapView, CopyKind, CountState, Expiry, SaveState, StatementResult, TabModel,
-    raise_target,
+    Aftermath, AutoPause, CapView, CopyKind, CountState, Expiry, SaveState, StatementResult,
+    TabModel, raise_target,
 };
 use crate::{settings, theme, ui};
 
@@ -568,6 +568,8 @@ pub enum ResultMark {
     Skipped,
     /// Stopped before its end: these rows are loaded and the rest were never read.
     Stopped(u64),
+    /// It ended, then settling it failed: what it had reported, in words.
+    FailedLate(String),
 }
 
 /// The mark for `r`, given the statement waiting on its question and whether more rows
@@ -575,6 +577,8 @@ pub enum ResultMark {
 pub fn result_mark(r: &StatementResult, asking: Option<usize>, more: bool) -> ResultMark {
     if asking == Some(r.stmt) {
         ResultMark::Waiting
+    } else if matches!(r.after, Aftermath::Failed(_)) {
+        ResultMark::FailedLate(reported_text(r))
     } else if matches!(r.store.end(), Some(StatementEnd::Failed(_))) {
         ResultMark::Failed
     } else if matches!(r.store.end(), Some(StatementEnd::Skipped)) {
@@ -610,12 +614,37 @@ pub fn outcome_note(sql: &str, o: &Outcome) -> Option<String> {
     }
 }
 
+/// What `r` had reported before a late failure: its rows, or without columns what it changed.
+fn reported_text(r: &StatementResult) -> String {
+    match r.store.end() {
+        Some(StatementEnd::Complete(o)) if r.store.columns().is_empty() => {
+            dml_text(&r.sql, o.rows_affected)
+        }
+        Some(StatementEnd::Stopped { .. }) if r.store.columns().is_empty() => "stopped".into(),
+        Some(StatementEnd::Complete(_)) => row_count(r.store.rows(), false),
+        _ => row_count(r.store.rows(), true),
+    }
+}
+
+/// How a stopped statement reads, with what `after` knows of the write it cut.
+fn stopped_text(after: &Aftermath) -> &'static str {
+    match after {
+        Aftermath::Plain | Aftermath::Failed(_) => "stopped",
+        Aftermath::NotSaved => "stopped, nothing saved",
+        Aftermath::Unsure(_) => "stopped, may or may not have been saved",
+    }
+}
+
 /// One line describing how a statement ended, or "running" while it has not.
 pub fn summary(r: &StatementResult) -> String {
     let outcome = |o: &Outcome| match o.rows_affected {
         Some(n) => changed_rows(&r.sql, n),
         None => format_rows(o.rows),
     };
+    if let Aftermath::Failed(message) = &r.after {
+        return format!("{}, then failed: {message}", reported_text(r));
+    }
+    let unsure = matches!(r.after, Aftermath::Unsure(_));
     match r.store.end() {
         Some(StatementEnd::Complete(o)) => outcome(o),
         Some(StatementEnd::Truncated(o)) => row_count(o.rows, true),
@@ -625,16 +654,21 @@ pub fn summary(r: &StatementResult) -> String {
         Some(StatementEnd::Stopped {
             reason: StopReason::Lost,
             ..
-        }) => "session stopped".into(),
+        }) => match unsure {
+            true => "session stopped, may or may not have been saved".into(),
+            false => "session stopped".into(),
+        },
         Some(StatementEnd::Stopped {
             reason: StopReason::Closed,
             ..
-        }) => "closing".into(),
+        }) if !unsure => "closing".into(),
         Some(StatementEnd::Stopped {
             rows,
             reason: StopReason::MemoryBudget,
         }) => format!("{} (memory budget)", format_rows(*rows)),
-        Some(StatementEnd::Stopped { rows, .. }) => format!("{} (stopped)", format_rows(*rows)),
+        Some(StatementEnd::Stopped { rows, .. }) => {
+            format!("{} ({})", format_rows(*rows), stopped_text(&r.after))
+        }
         None => "running".into(),
     }
 }
@@ -2853,17 +2887,17 @@ impl ResultsPane {
             .flex_col()
             .items_center()
             .gap_2()
+            .px_3()
             .when(header_shown, |d| d.pt_4())
             .when(!header_shown, |d| d.justify_center())
             .text_sm()
             .text_color(theme::dim(cx))
             .child(
-                div()
+                message_text(text.clone())
                     .id("result-empty")
                     .role(Role::Status)
-                    .aria_label(text.clone())
-                    .test_support()
-                    .child(text),
+                    .aria_label(text)
+                    .test_support(),
             )
             .children(clear)
             .into_any_element()
@@ -3669,7 +3703,8 @@ impl Render for ResultsPane {
                 | ResultMark::Changed(_)
                 | ResultMark::Failed
                 | ResultMark::Skipped
-                | ResultMark::Stopped(_) => summary(r),
+                | ResultMark::Stopped(_)
+                | ResultMark::FailedLate(_) => summary(r),
             });
             let sql = statement_label(&r.sql, r.engine);
             let tip: SharedString = match sql.is_empty() {
@@ -3677,13 +3712,14 @@ impl Render for ResultsPane {
                 true => text.clone().into(),
             };
             let active = current == Some(ix);
-            let count = |n: u64, more: bool| {
+            let figure = |text: String| {
                 div()
                     .font_family(mono.clone())
                     .text_size(mono_size)
                     .text_color(dim)
-                    .child(row_count(n, more))
+                    .child(text)
             };
+            let count = |n: u64, more: bool| figure(row_count(n, more));
             let word = |w: SharedString| div().text_color(dim).child(w);
             // A plan has no rows to count, so its tab carries only a failure or a wait.
             let shows_mark =
@@ -3698,6 +3734,16 @@ impl Render for ResultsPane {
                 ResultMark::Waiting => word("waiting".into()).into_any_element(),
                 ResultMark::Skipped => word("skipped".into()).into_any_element(),
                 ResultMark::More(n) | ResultMark::Stopped(n) => count(n, true).into_any_element(),
+                ResultMark::FailedLate(text) => div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(ui::icon(ui::Icons::CircleX, px(14.), danger))
+                    .child(match r.store.columns().is_empty() {
+                        true => word(text.into()),
+                        false => figure(text),
+                    })
+                    .into_any_element(),
             };
             div()
                 .id(("statement-result", ix))
@@ -3741,7 +3787,7 @@ impl Render for ResultsPane {
         let status = match &body {
             ResultBody::Dml(text) => Some(("result-dml", text.clone())),
             ResultBody::Skipped => Some(("result-skipped", "Skipped".to_owned())),
-            ResultBody::Stopped => Some(("result-stopped", "Stopped".to_owned())),
+            ResultBody::Stopped(text) => Some(("result-stopped", text.clone())),
             ResultBody::Grid | ResultBody::Failed => None,
         };
         // The empty text never covers rows the user is inserting into an empty table.
@@ -3785,6 +3831,7 @@ impl Render for ResultsPane {
                 .hash(&mut h);
             format!("{:?}{:?}", m.auto_load_paused(ix), m.cap_view(r.stmt)).hash(&mut h);
             m.ledger().is_full().hash(&mut h);
+            r.after.hash(&mut h);
             (self.view == ResultView::Record, plan_shown.is_some()).hash(&mut h);
             h.finish()
         });
@@ -3828,6 +3875,13 @@ impl Render for ResultsPane {
             };
             // Each note is its full text, colour, remedy and the shorter words it collapses to.
             let note = match r.store.end() {
+                // Rows that did not stay outrank any offer to load more of them.
+                _ if let Aftermath::Failed(message) = &r.after => Some((
+                    format!("failed afterwards: {message}"),
+                    danger,
+                    None,
+                    Some("failed afterwards".to_owned()),
+                )),
                 _ if continuing.is_some() && named.is_none() => Some((
                     MORE_ROWS_RELEASED.to_owned(),
                     dim,
@@ -3861,7 +3915,15 @@ impl Render for ResultsPane {
                     outcome_note(&r.sql, o).map(|n| (n, dim, None, None))
                 }
                 Some(StatementEnd::Failed(e)) => Some((e.to_string(), danger, None, None)),
-                Some(StatementEnd::Stopped { .. }) => Some(("stopped".to_owned(), dim, None, None)),
+                Some(StatementEnd::Stopped { .. }) => {
+                    let (color, whole) = match &r.after {
+                        Aftermath::Unsure(whole) => (warning, Some(whole.clone())),
+                        Aftermath::Plain | Aftermath::NotSaved | Aftermath::Failed(_) => {
+                            (dim, None)
+                        }
+                    };
+                    Some((stopped_text(&r.after).to_owned(), color, whole, None))
+                }
                 _ => None,
             };
             // A pause for the reason the end already names would repeat the note, so only the
@@ -4474,6 +4536,11 @@ fn value_label(id: &'static str, text: String) -> impl IntoElement + Styled + us
         .child(text)
 }
 
+/// `text` centred, wrapping where the pane is narrower than it.
+fn message_text(text: String) -> Div {
+    div().min_w_0().max_w_full().text_center().child(text)
+}
+
 /// A centred status line filling the body, labelled by its text.
 fn status_body(id: &'static str, text: String) -> impl IntoElement {
     div()
@@ -4485,8 +4552,9 @@ fn status_body(id: &'static str, text: String) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_center()
+        .px_3()
         .text_sm()
-        .child(text)
+        .child(message_text(text).id("result-message-text").test_support())
 }
 
 /// What the plan view was built from; any change rebuilds it.

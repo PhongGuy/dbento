@@ -2,12 +2,13 @@ use crate::support;
 use crate::support::{LONG, fixture, init_tokio, opened, spec, wait_real};
 use dbento_app::app::AppPaths;
 use dbento_app::history::{HistoryLog, history_outcome};
+use dbento_app::result_body::{ResultBody, result_body};
 use dbento_app::runner::{Event, StatementEnd, StopReason};
-use dbento_app::tab_model::TabModel;
+use dbento_app::tab_model::{Aftermath, CUT_WRITE, TabModel};
 use dbento_app::txn::COMMIT_UNCONFIRMED;
 use dbento_core::{
     Engine, ExecuteError, ExplainMode, History, HistoryEntry, HistoryFilter, HistoryOutcome,
-    explain_request,
+    Outcome, Writes, explain_request,
 };
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::path::{Path, PathBuf};
@@ -22,9 +23,17 @@ fn entries(path: &Path) -> Vec<HistoryEntry> {
 }
 fn logged(cx: &mut TestAppContext, fx: &support::Fx, dir: &Path) -> (Entity<TabModel>, PathBuf) {
     init_tokio(cx);
+    logged_on(cx, spec(fx, "lite"), dir)
+}
+/// [`logged`] on any spec. The caller sets tokio up once: a second runtime would end the first.
+fn logged_on(
+    cx: &mut TestAppContext,
+    spec: dbento_app::runner::RunnerSpec,
+    dir: &Path,
+) -> (Entity<TabModel>, PathBuf) {
     let path = dir.join("history.jsonl");
     let log = cx.new(|_| HistoryLog::new(path.clone()));
-    let m = cx.new(|_| TabModel::new(spec(fx, "lite")));
+    let m = cx.new(|_| TabModel::new(spec));
     m.update(cx, |m, _| m.set_history(log));
     (m, path)
 }
@@ -64,6 +73,7 @@ fn a_skip_and_a_settle_failure_are_recorded(cx: &mut TestAppContext) {
             run_id: 0,
             stmt: 0,
             sql: "UPDATE t SET x = 0".into(),
+            writes: Writes::Yes,
         });
         m.apply(Event::StatementDone {
             run_id: 0,
@@ -253,6 +263,7 @@ fn a_commit_cut_before_its_answer_is_recorded_as_failed_and_the_insert_keeps_its
             run_id,
             stmt: 2,
             sql: "COMMIT".into(),
+            writes: Writes::Yes,
         });
         m.apply(Event::StatementDone {
             run_id,
@@ -333,6 +344,7 @@ fn a_statement_lost_with_its_runner_is_recorded_as_failed(cx: &mut TestAppContex
             run_id: 0,
             stmt: 0,
             sql: "SELECT 1".into(),
+            writes: Writes::No,
         });
         m.apply(Event::Stopped {
             message: "session stopped".into(),
@@ -348,34 +360,282 @@ fn a_statement_lost_with_its_runner_is_recorded_as_failed(cx: &mut TestAppContex
     );
 }
 
+#[gpui_kit::test]
+fn a_write_cut_by_a_new_run_is_recorded_as_unknown(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+    let (m, path) = logged(cx, &fx, dir.path());
+    let write = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
+                 INSERT INTO t SELECT x FROM r RETURNING x";
+    m.update(cx, |m, cx| {
+        m.set_max_rows(None);
+        m.run(write.into(), cx);
+    });
+    wait_real(cx, "the pause", |cx| {
+        m.read_with(cx, |m, _| m.paused().is_some())
+    });
+    m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "two entries", |_| entries(&path).len() == 2);
+    let e = entries(&path);
+    assert_eq!((e[1].sql(), e[1].outcome()), (write, &failed(CUT_WRITE)));
+    assert_eq!(e[0].sql(), "SELECT 1");
+}
+
+/// SQLite calls COMMIT a read, yet one cut in its busy wait may still commit. The history says
+/// so, and so does the pane of a tab whose results stay.
+#[gpui_kit::test]
+fn a_commit_cut_in_its_busy_wait_is_recorded_as_unknown(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    for close in [false, true] {
+        let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+        let (m, path) = logged_on(cx, spec(&fx, "lite"), dir.path());
+        let reader = rusqlite::Connection::open(support::db(&fx)).unwrap();
+        let mut held = reader.prepare("SELECT x FROM t").unwrap();
+        let mut rows = held.query([]).unwrap();
+        assert!(rows.next().unwrap().is_some(), "the read holds the file");
+        m.update(cx, |m, cx| {
+            m.run("BEGIN; INSERT INTO t VALUES (4); COMMIT".into(), cx)
+        });
+        wait_real(cx, "the commit's start", |cx| {
+            m.read_with(cx, |m, _| m.results().len() == 3)
+        });
+        let _closing = m.update(cx, |m, cx| {
+            assert!(m.results()[2].store.end().is_none(), "the commit waits");
+            if close {
+                return Some(m.close(cx));
+            }
+            m.run("SELECT 1".into(), cx);
+            None
+        });
+        let commit = |path: &Path| entries(path).into_iter().find(|e| e.sql() == "COMMIT");
+        wait_real(cx, "the commit's entry", |_| commit(&path).is_some());
+        assert_eq!(commit(&path).unwrap().outcome(), &failed(CUT_WRITE));
+        if close {
+            m.read_with(cx, |m, _| {
+                assert_eq!(m.results()[2].after, Aftermath::Unsure(CUT_WRITE.into()));
+                let ResultBody::Stopped(text) = result_body(m.results(), Some(2)) else {
+                    panic!("the pane does not read as stopped");
+                };
+                assert_eq!(text, "Stopped. The write may or may not have been saved.");
+            });
+        }
+    }
+}
+
+/// The tab leaves before it hears that the confirmed write began, so the answer to the question
+/// is all it knows.
+#[gpui_kit::test]
+fn a_confirmed_write_cut_before_it_was_heard_of_is_recorded_as_unknown(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    for (all, close) in [(false, false), (true, false), (false, true)] {
+        let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+        let (m, path) = logged_on(cx, spec(&fx, "lite"), dir.path());
+        m.update(cx, |m, cx| m.run("DELETE FROM t".into(), cx));
+        wait_real(cx, "the question", |cx| {
+            m.read_with(cx, |m, _| m.confirm().is_some())
+        });
+        let _closing = m.update(cx, |m, cx| {
+            match all {
+                true => m.answer_all(cx),
+                false => m.answer(true, cx),
+            }
+            if close {
+                return Some(m.close(cx));
+            }
+            m.run("SELECT 1".into(), cx);
+            None
+        });
+        let delete = |path: &Path| entries(path).into_iter().find(|e| e.sql() != "SELECT 1");
+        wait_real(cx, "the delete's entry", |_| delete(&path).is_some());
+        assert_eq!(delete(&path).unwrap().outcome(), &failed(CUT_WRITE));
+    }
+}
+
+#[gpui_kit::test]
+fn a_write_replaced_at_its_question_is_recorded_as_cancelled(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+    let (m, path) = logged(cx, &fx, dir.path());
+    m.update(cx, |m, cx| m.run("DELETE FROM t".into(), cx));
+    wait_real(cx, "the question", |cx| {
+        m.read_with(cx, |m, _| m.confirm().is_some())
+    });
+    m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "two entries", |_| entries(&path).len() == 2);
+    assert_eq!(entries(&path)[1].outcome(), &HistoryOutcome::Cancelled);
+}
+
+// A cancelled write can end before its columns are known, so only `Executing` tells it wrote.
+#[cfg(feature = "duckdb")]
+#[gpui_kit::test]
+fn a_duckdb_write_cancelled_before_it_started_is_recorded_as_unknown(cx: &mut TestAppContext) {
+    let duck = "[connections.duck]\nengine = \"duckdb\"\npath = \"data/app.duckdb\"\n";
+    let (fx, dir) = (fixture("", duck), tempfile::tempdir().unwrap());
+    dbento_testkit::duckdb_file(
+        &fx.dir.path().join("data/app.duckdb"),
+        "CREATE TABLE t(x INT);",
+    );
+    init_tokio(cx);
+    let (m, path) = logged_on(cx, spec(&fx, "duck"), dir.path());
+    m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+    let update = "UPDATE t SET x = 0";
+    m.update(cx, |m, cx| {
+        let run_id = m.run_id();
+        for (stmt, sql, writes) in [(1, update, Writes::Yes), (2, "SELECT 2", Writes::No)] {
+            m.apply(Event::Executing {
+                run_id,
+                stmt,
+                sql: sql.into(),
+                writes,
+            });
+            m.apply(Event::StatementDone {
+                run_id,
+                stmt,
+                end: StatementEnd::Failed(ExecuteError::Cancelled),
+                elapsed: Duration::ZERO,
+            });
+        }
+        m.flush_history(cx);
+    });
+    wait_real(cx, "three entries", |_| entries(&path).len() == 3);
+    let e = entries(&path);
+    let unsure = ExecuteError::cancelled_write(Engine::Duckdb, update).unwrap();
+    assert_eq!((e[1].sql(), e[1].outcome()), (update, &failed(&unsure)));
+    assert_eq!(
+        (e[0].sql(), e[0].outcome()),
+        ("SELECT 2", &HistoryOutcome::Cancelled)
+    );
+}
+
+/// The procedure's first row is committed when the cancel lands, so "cancelled" would be wrong.
+#[gpui_kit::test]
+fn a_cancelled_postgres_call_is_recorded_as_unknown(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (db, _ws, spec) = rt.block_on(support::pg_spec(""));
+    // One connection for every poll below, which come milliseconds apart.
+    let admin = rt.block_on(db.admin());
+    rt.block_on(async {
+        let setup = "CREATE TABLE t(x int); \
+                     CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ \
+                     BEGIN INSERT INTO t VALUES (1); COMMIT; PERFORM pg_sleep(30); END $$";
+        admin.batch_execute(setup).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (m, path) = logged_on(cx, spec, dir.path());
+    m.update(cx, |m, cx| m.run("CALL p()".into(), cx));
+    let saved = || {
+        let row = rt.block_on(admin.query_one("SELECT count(*) FROM t", &[]));
+        row.unwrap().get::<_, i64>(0)
+    };
+    wait_real(cx, "the first commit", |_| saved() == 1);
+    m.update(cx, |m, _| m.cancel());
+    wait_real(cx, "the entry", |_| entries(&path).len() == 1);
+    let unsure = ExecuteError::cancelled_write(Engine::Postgres, "CALL p()").unwrap();
+    let e = entries(&path);
+    assert_eq!((e[0].sql(), e[0].outcome()), ("CALL p()", &failed(&unsure)));
+    assert_eq!(saved(), 1, "the first commit stands");
+}
+
+const INSERT: &str = "INSERT INTO t VALUES (1)";
+const CUT: [StopReason; 3] = [StopReason::User, StopReason::NewRun, StopReason::Closed];
+
+fn stopped(reason: StopReason) -> StatementEnd {
+    StatementEnd::Stopped { rows: 5, reason }
+}
+
+#[test]
+fn a_stopped_write_leaves_its_doubt_and_a_read_none() {
+    let of = |raw: &StatementEnd, engine, writes| Aftermath::of(raw, Some(engine), writes, INSERT);
+    let cut = || Aftermath::Unsure(CUT_WRITE.into());
+    let cancelled = StatementEnd::Failed(ExecuteError::Cancelled);
+    for engine in [
+        Engine::Postgres,
+        Engine::Sqlite,
+        Engine::Duckdb,
+        Engine::Mysql,
+    ] {
+        let said = ExecuteError::cancelled_write(engine, INSERT);
+        for writes in [Writes::Yes, Writes::Unknown] {
+            let want = said.clone().map_or(Aftermath::NotSaved, Aftermath::Unsure);
+            assert_eq!(of(&cancelled, engine, Some(writes)), want, "{engine:?}");
+            for reason in CUT.into_iter().chain([StopReason::Lost]) {
+                assert_eq!(of(&stopped(reason), engine, Some(writes)), cut());
+            }
+            for plain in [
+                stopped(StopReason::MemoryBudget),
+                StatementEnd::Skipped,
+                StatementEnd::Complete(Outcome::complete(1)),
+                StatementEnd::Truncated(Outcome::complete(1)),
+                StatementEnd::Failed(ExecuteError::Timeout),
+            ] {
+                assert_eq!(of(&plain, engine, Some(writes)), Aftermath::Plain);
+            }
+        }
+        for writes in [Some(Writes::No), None] {
+            assert_eq!(of(&cancelled, engine, writes), Aftermath::Plain);
+            assert_eq!(
+                of(&stopped(StopReason::User), engine, writes),
+                Aftermath::Plain
+            );
+        }
+    }
+    let call = Aftermath::of(
+        &cancelled,
+        Some(Engine::Postgres),
+        Some(Writes::Yes),
+        "CALL p()",
+    );
+    assert!(matches!(call, Aftermath::Unsure(_)), "{call:?}");
+    let unknown = Aftermath::of(&cancelled, None, Some(Writes::Yes), INSERT);
+    assert_eq!(unknown, cut(), "an engine nobody knows proves nothing");
+}
+
 #[test]
 fn stopped_and_failed_ends_map_to_their_outcomes() {
-    let stopped = |reason| StatementEnd::Stopped { rows: 5, reason };
-    assert_eq!(
-        history_outcome(&StatementEnd::Skipped),
-        HistoryOutcome::Skipped
-    );
-    for r in [StopReason::User, StopReason::NewRun, StopReason::Closed] {
-        assert_eq!(history_outcome(&stopped(r)), HistoryOutcome::Cancelled);
+    let outcome = |raw: &StatementEnd, engine, writes| {
+        let after = Aftermath::of(raw, Some(engine), Some(writes), INSERT);
+        history_outcome(raw, Some(engine), &after)
+    };
+    let cancelled = StatementEnd::Failed(ExecuteError::Cancelled);
+    for engine in [
+        Engine::Postgres,
+        Engine::Sqlite,
+        Engine::Duckdb,
+        Engine::Mssql,
+    ] {
+        let read = |raw: &StatementEnd| outcome(raw, engine, Writes::No);
+        let write = |raw: &StatementEnd| outcome(raw, engine, Writes::Yes);
+        assert_eq!(read(&StatementEnd::Skipped), HistoryOutcome::Skipped);
+        for r in CUT {
+            assert_eq!(read(&stopped(r)), HistoryOutcome::Cancelled);
+            assert_eq!(write(&stopped(r)), failed(CUT_WRITE), "{engine:?} {r:?}");
+        }
+        assert_eq!(read(&cancelled), HistoryOutcome::Cancelled);
+        let want = ExecuteError::cancelled_write(engine, INSERT)
+            .map_or(HistoryOutcome::Cancelled, |text| failed(&text));
+        assert_eq!(write(&cancelled), want, "{engine:?}");
+        assert_eq!(read(&stopped(StopReason::Lost)), failed("session stopped"));
+        assert_eq!(
+            write(&stopped(StopReason::Lost)),
+            failed(&format!("session stopped; {CUT_WRITE}"))
+        );
+        for any in [Writes::No, Writes::Yes] {
+            assert_eq!(
+                outcome(&stopped(StopReason::MemoryBudget), engine, any),
+                HistoryOutcome::Ok {
+                    rows: 5,
+                    truncated: true,
+                    rows_affected: None
+                }
+            );
+            let timeout = StatementEnd::Failed(ExecuteError::Timeout);
+            assert_eq!(
+                outcome(&timeout, engine, any),
+                failed(&ExecuteError::Timeout.message_for(engine))
+            );
+        }
     }
-    assert_eq!(
-        history_outcome(&stopped(StopReason::MemoryBudget)),
-        HistoryOutcome::Ok {
-            rows: 5,
-            truncated: true,
-            rows_affected: None
-        }
-    );
-    assert_eq!(
-        history_outcome(&stopped(StopReason::Lost)),
-        HistoryOutcome::Failed {
-            message: "session stopped".into()
-        }
-    );
-    assert_eq!(
-        history_outcome(&StatementEnd::Failed(ExecuteError::Cancelled)),
-        HistoryOutcome::Cancelled
-    );
 }
 
 #[gpui_kit::test]

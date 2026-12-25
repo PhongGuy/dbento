@@ -121,6 +121,7 @@ fn an_iam_refusal_is_a_violation_only_in_a_read_only_session() {
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
         | ExecuteError::SessionEnded { .. }
+        | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
     }
     // Refusing a change of database is not a refused write.
@@ -173,6 +174,7 @@ fn the_error_table_maps_each_wire_error() {
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
         | ExecuteError::SessionEnded { .. }
+        | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
     }
 }
@@ -203,6 +205,7 @@ fn an_encode_failure_says_to_cast_and_that_the_statement_may_have_run() {
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
         | ExecuteError::SessionEnded { .. }
+        | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
     }
 }
@@ -242,6 +245,7 @@ fn a_call_level_error_carries_its_position_and_others_none() {
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
         | ExecuteError::SessionEnded { .. }
+        | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
     }
     let timed = wire(-32004, "Query", &["TimedOut"], "x");

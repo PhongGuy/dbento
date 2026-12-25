@@ -29,6 +29,10 @@ pub const WRITE_UNCONFIRMED: &str = "The connection closed, so the last write ma
 pub const COMMIT_UNCONFIRMED: &str = "The connection closed while committing, so the changes may or may not have been saved. Check the data before running it again.";
 /// Shown when the run after an unconfirmed commit is refused, once.
 pub const COMMIT_UNCONFIRMED_REFUSED: &str = "This run did not start, because the last transaction may or may not have been saved. Check the data, then run again.";
+/// Shown when a statement that did not finish took the whole transaction with it.
+pub const TXN_UNDONE: &str = "Transaction rolled back: the last statement did not finish, and any earlier statements in the transaction were undone with it.";
+/// Shown when the transaction is gone after a failed statement that may have committed it.
+pub const TXN_UNSURE: &str = "The transaction ended when the last statement failed, so its changes may or may not have been saved. Check the data before running them again.";
 /// Shown when Commit finds no open transaction.
 pub const NOTHING_OPEN: &str = "No transaction is open, so there is nothing to commit.";
 /// Why the mode cannot change while a transaction is open.
@@ -187,6 +191,11 @@ impl TxnTrack {
         } else {
             0
         }
+    }
+
+    /// Whether a block was open when last seen, reported or not.
+    pub fn holds_block(&self) -> bool {
+        self.last.open() || self.began
     }
 
     /// The last report sent.

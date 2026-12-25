@@ -870,6 +870,7 @@ impl Owed {
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
             | ExecuteError::SessionEnded { .. }
+            | ExecuteError::AnswerLost { .. }
             | ExecuteError::IncompleteResult { .. }) => drop(self.statement.get_or_insert(e)),
         }
     }

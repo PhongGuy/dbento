@@ -564,6 +564,11 @@ impl Relay {
         }
     }
 
+    /// The local port it listens on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Drops both ends of every live connection.
     pub fn cut(&self) {
         for pipe in self.live.lock().unwrap().drain(..) {
@@ -609,6 +614,26 @@ pub fn my_spec(db: &dbento_testkit::MyDb, extra: &str) -> (tempfile::TempDir, Ru
         connection: "my".into(),
         store: Arc::new(dbento_core::MemoryStore::new()),
         env: Arc::new(move |v| (v == dbento_testkit::MY_SECRET_VAR).then(|| password.clone())),
+        ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
+    };
+    (dir, spec)
+}
+
+/// A runner spec on the shared libSQL `server` as connection `lq`, with a read-write token.
+pub fn libsql_spec(server: &dbento_testkit::LibsqlServer) -> (tempfile::TempDir, RunnerSpec) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        format!("dbento = 1\n{}", server.connection_toml("lq", "")),
+    )
+    .unwrap();
+    let token = server.mint(&serde_json::json!({}));
+    let spec = RunnerSpec {
+        workspace: Arc::new(Workspace::open(dir.path()).unwrap()),
+        connection: "lq".into(),
+        store: Arc::new(dbento_core::MemoryStore::new()),
+        env: Arc::new(move |v| (v == dbento_testkit::LIBSQL_SECRET_VAR).then(|| token.clone())),
         ssh: dbento_app::ssh::SshContext::none(),
         untrusted_file: false,
     };

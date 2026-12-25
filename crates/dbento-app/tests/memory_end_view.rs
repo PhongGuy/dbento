@@ -1199,3 +1199,20 @@ fn a_failed_statement_keeps_its_time_while_its_note_is_whole(cx: &mut TestAppCon
     }
     panic!("the lock never became an icon");
 }
+
+#[gpui_kit::test]
+fn a_late_failure_outranks_the_memory_note(cx: &mut TestAppContext) {
+    let o = memory_ended(cx);
+    o.model(cx).update(cx, |m, cx| {
+        m.apply(Event::SettleFailed {
+            run_id: Some(m.run_id()),
+            stmt: Some(0),
+            message: "boom".into(),
+        });
+        cx.notify();
+    });
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some("failed afterwards: boom")
+    );
+}

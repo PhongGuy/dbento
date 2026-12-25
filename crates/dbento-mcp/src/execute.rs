@@ -190,10 +190,11 @@ struct Ended {
     recorded: Option<RunOutcome>,
 }
 
-/// Settles a run on `engine` from what the work answered (`None` when it never did) and what
-/// closing the session said.
+/// Settles a run of `sql` on `engine` from what the work answered (`None` when it never did)
+/// and what closing the session said.
 fn ended(
     engine: Engine,
+    sql: &str,
     answered: Option<Result<Outcome, ToolError>>,
     closed: Result<(), ExecuteError>,
 ) -> Ended {
@@ -207,15 +208,14 @@ fn ended(
         (None, Ok(())) => Err(on(&ExecuteError::WriteUnconfirmed)),
         (Some(Err(stop)), closed) if stop.code() == "cancelled" => {
             // Close knows better when it saw the write fail or cannot tell what became of it.
-            let better = closed.err().filter(|e| {
-                matches!(e, ExecuteError::WriteUnconfirmed)
-                    || on(e).run_class() == Some(RunClass::Failed)
-            });
+            let better = closed
+                .err()
+                .filter(|e| e.write_unconfirmed() || on(e).run_class() == Some(RunClass::Failed));
             Err(match better {
                 Some(e) if stop.run_class() != Some(RunClass::NotSent) => on(&e),
                 _ => {
-                    nothing_saved =
-                        stop.run_class() == Some(RunClass::NotSent) || stop_saves_nothing(engine);
+                    nothing_saved = stop.run_class() == Some(RunClass::NotSent)
+                        || ExecuteError::cancelled_write(engine, sql).is_none();
                     stop
                 }
             })
@@ -224,12 +224,8 @@ fn ended(
     };
     let history = match &ran {
         Err(e) if e.code() == "cancelled" && !nothing_saved => HistoryOutcome::Failed {
-            // libSQL's own text for a stop already says to check before running it again.
-            message: if stop_saves_nothing(engine) || engine == Engine::Libsql {
-                e.message().to_owned()
-            } else {
-                format!("{}{UNSURE}", e.message())
-            },
+            message: ExecuteError::cancelled_write(engine, sql)
+                .unwrap_or_else(|| e.message().to_owned()),
         },
         ran => history_outcome(ran.as_ref()),
     };
@@ -244,26 +240,6 @@ fn ended(
         ran,
         history,
         recorded,
-    }
-}
-
-/// What the history adds to a stop that may have come after the write was saved.
-const UNSURE: &str = "; the write may or may not have committed, so check before running it again";
-
-/// Whether a statement `engine` reports as cancelled is sure to have saved nothing.
-fn stop_saves_nothing(engine: Engine) -> bool {
-    match engine {
-        Engine::Postgres | Engine::Sqlite => true,
-        // DuckDB applies a write as it starts, so a cancel while its rows are read comes too late.
-        Engine::Duckdb
-        | Engine::Mysql
-        | Engine::Mssql
-        | Engine::Mongodb
-        | Engine::Surrealdb
-        | Engine::Redis
-        | Engine::Dynamodb
-        | Engine::S3
-        | Engine::Libsql => false,
     }
 }
 
@@ -296,7 +272,7 @@ pub(crate) async fn run_granted(
         ran,
         history,
         recorded,
-    } = ended(engine, answered, opened.session.close().await);
+    } = ended(engine, &args.sql, answered, opened.session.close().await);
     if let Some(outcome) = recorded {
         record_run(server, ticket, outcome).await;
     }
@@ -464,7 +440,12 @@ mod tests {
 
     fn check(case: Case) {
         let name = format!("{} on {:?}", case.name, case.engine);
-        let end = ended(case.engine, case.answered, case.closed);
+        let end = ended(
+            case.engine,
+            "INSERT INTO t VALUES (1)",
+            case.answered,
+            case.closed,
+        );
         let code = end.ran.as_ref().map_or_else(ToolError::code, |_| "ok");
         assert_eq!(code, case.code, "{name}");
         assert_eq!(end.recorded, case.recorded, "{name}");
@@ -608,6 +589,63 @@ mod tests {
                 history: History::Failed("check the data", true),
                 recorded: None,
             });
+        }
+    }
+
+    #[test]
+    fn a_stopped_call_may_have_kept_what_its_procedure_committed() {
+        let engine = Engine::Postgres;
+        let stopped = || ToolError::from_execute_on(&ExecuteError::Cancelled, engine);
+        for (answered, closed) in [
+            (Some(Err(stopped())), Ok(())),
+            (None, Err(ExecuteError::Cancelled)),
+        ] {
+            let end = ended(engine, "CALL p()", answered, closed);
+            assert_eq!(end.ran.unwrap_err().code(), "cancelled");
+            assert_eq!(end.recorded, None);
+            let HistoryOutcome::Failed { message } = end.history else {
+                panic!("{:?}", end.history);
+            };
+            assert!(
+                message.contains("may or may not have committed"),
+                "{message}"
+            );
+        }
+        // A stop that beat the send still ran nothing.
+        let end = ended(engine, "CALL p()", Some(Err(ToolError::not_sent())), Ok(()));
+        assert!(matches!(end.history, HistoryOutcome::Cancelled));
+        assert_eq!(end.recorded, Some(RunOutcome::NotRun));
+    }
+
+    #[test]
+    fn a_lost_answer_leaves_the_grant_unknown_and_warns_once() {
+        for (open, code) in [(false, "session_closed"), (true, "database")] {
+            let lost = || ExecuteError::answer_lost("broken pipe", open);
+            for engine in [Engine::Redis, Engine::Surrealdb, Engine::Dynamodb] {
+                let on = |e: &ExecuteError| ToolError::from_execute_on(e, engine);
+                for (name, answered, closed) in [
+                    ("lost", Some(Err(on(&lost()))), Ok(())),
+                    ("no answer, lost at close", None, Err(lost())),
+                    (
+                        "stopped, lost at close",
+                        Some(Err(on(&ExecuteError::Cancelled))),
+                        Err(lost()),
+                    ),
+                ] {
+                    let end = ended(engine, "INSERT INTO t VALUES (1)", answered, closed);
+                    let Err(e) = &end.ran else {
+                        panic!("{name}: reads as a success");
+                    };
+                    assert_eq!(e.code(), code, "{name}");
+                    assert_eq!(end.recorded, None, "{name}");
+                    let HistoryOutcome::Failed { message } = &end.history else {
+                        panic!("{name}: {:?}", end.history);
+                    };
+                    assert!(message.contains("broken pipe"), "{name}: {message}");
+                    let warnings = message.matches("may or may not").count();
+                    assert_eq!(warnings, 1, "{name}: {message}");
+                }
+            }
         }
     }
 

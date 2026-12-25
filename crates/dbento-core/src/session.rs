@@ -716,6 +716,16 @@ pub enum ExecuteError {
         /// Why it ended.
         reason: String,
     },
+    /// The connection was lost before the database answered a statement that may have saved
+    /// changes. Built with [`ExecuteError::answer_lost`].
+    #[error("{}", answer_lost_text(reason, *session_open))]
+    #[non_exhaustive]
+    AnswerLost {
+        /// Why the answer never came.
+        reason: String,
+        /// Whether the session can still run statements, as over HTTP.
+        session_open: bool,
+    },
     /// The server's answer ended before the statement did; never a success or a truncation.
     #[error("{}", incomplete_text(*began))]
     IncompleteResult {
@@ -736,6 +746,19 @@ fn incomplete_text(began: bool) -> &'static str {
         "the server ended the statement before it started (a proxy, the network or a server \
          refusal)"
     }
+}
+
+/// The text of `AnswerLost`: only a closed session is called closed.
+fn answer_lost_text(reason: &str, session_open: bool) -> String {
+    let closed = if session_open {
+        ""
+    } else {
+        "the session is closed: "
+    };
+    format!(
+        "{closed}{reason}; the database never confirmed the last write, so it may or may not \
+         have been saved; check the data before running it again"
+    )
 }
 
 impl ExecuteError {
@@ -794,6 +817,23 @@ impl ExecuteError {
         }
     }
 
+    /// What to say of the write `sql` that `engine` reports as cancelled; None only where its own
+    /// transaction surely saved nothing, which leaves out a sequence moved by `setval` or a remote
+    /// commit by `dblink_exec`. `sql` must be one statement's text, never a whole script.
+    pub fn cancelled_write(engine: Engine, sql: &str) -> Option<String> {
+        if crate::classify::cancel_saves_nothing(engine, sql) {
+            return None;
+        }
+        let stopped = ExecuteError::Cancelled.message_for(engine);
+        // libSQL's own text for a stop already says to check before running it again.
+        if engine == Engine::Libsql {
+            return Some(stopped);
+        }
+        Some(format!(
+            "{stopped}; the write may or may not have committed, so check before running it again"
+        ))
+    }
+
     /// True when the session can run nothing more, whatever the reason it closed.
     pub fn closes_session(&self) -> bool {
         matches!(
@@ -802,7 +842,30 @@ impl ExecuteError {
                 | ExecuteError::WriteUnconfirmed
                 | ExecuteError::SessionEnded { .. }
                 | ExecuteError::StoppedAtDrainCap
+                | ExecuteError::AnswerLost {
+                    session_open: false,
+                    ..
+                }
         )
+    }
+
+    /// True when a write may or may not have been saved, so the data needs a check before the
+    /// statement runs again.
+    pub fn write_unconfirmed(&self) -> bool {
+        matches!(
+            self,
+            ExecuteError::WriteUnconfirmed | ExecuteError::AnswerLost { .. }
+        )
+    }
+
+    /// The error of a write whose answer was lost for `reason`; `session_open` says whether the
+    /// session can still run statements. `reason` must not itself say that the session is closed,
+    /// since the text adds that when it is.
+    pub fn answer_lost(reason: impl Into<String>, session_open: bool) -> Self {
+        ExecuteError::AnswerLost {
+            reason: reason.into(),
+            session_open,
+        }
     }
 
     /// A database error with only a code and a message; every other field is empty.
@@ -3445,6 +3508,49 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_answer_keeps_its_reason_and_says_to_check() {
+        let warning = "the database never confirmed the last write, so it may or may not have \
+                       been saved; check the data before running it again";
+        let open = ExecuteError::answer_lost("dispatch failure", true);
+        assert_eq!(open.to_string(), format!("dispatch failure; {warning}"));
+        let closed = ExecuteError::answer_lost("the connection was lost", false);
+        assert_eq!(
+            closed.to_string(),
+            format!("the session is closed: the connection was lost; {warning}")
+        );
+        for e in [open, closed] {
+            for engine in [Engine::Redis, Engine::Surrealdb, Engine::Dynamodb] {
+                assert_eq!(e.message_for(engine), e.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_closes_the_session_only_when_it_says_so() {
+        assert!(ExecuteError::answer_lost("lost", false).closes_session());
+        assert!(!ExecuteError::answer_lost("lost", true).closes_session());
+    }
+
+    #[test]
+    fn only_a_write_nobody_confirmed_is_unconfirmed() {
+        assert!(ExecuteError::WriteUnconfirmed.write_unconfirmed());
+        for open in [true, false] {
+            assert!(ExecuteError::answer_lost("lost", open).write_unconfirmed());
+        }
+        for e in [
+            ExecuteError::SessionClosed,
+            ExecuteError::SessionEnded {
+                reason: "lost".into(),
+            },
+            ExecuteError::StoppedAtDrainCap,
+            ExecuteError::Timeout,
+            ExecuteError::database("transport", "dispatch failure"),
+        ] {
+            assert!(!e.write_unconfirmed(), "{e}");
+        }
+    }
+
+    #[test]
     fn mongodb_says_a_stopped_statement_may_have_written() {
         assert_eq!(
             ExecuteError::Timeout.message_for(Engine::Mongodb),
@@ -3454,6 +3560,42 @@ mod tests {
             ExecuteError::Cancelled.message_for(Engine::Mongodb),
             "the statement was cancelled here; a write may keep running on the server until it \
              ends or hits the time limit"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_write_says_it_may_be_kept_unless_it_surely_saved_nothing() {
+        const UNSURE: &str =
+            "; the write may or may not have committed, so check before running it again";
+        let insert = "INSERT INTO t VALUES (1)";
+        for engine in [Engine::Postgres, Engine::Sqlite] {
+            assert_eq!(ExecuteError::cancelled_write(engine, insert), None);
+        }
+        assert_eq!(
+            ExecuteError::cancelled_write(Engine::Postgres, "CALL p()"),
+            Some(format!("the statement was cancelled{UNSURE}"))
+        );
+        for engine in [
+            Engine::Duckdb,
+            Engine::Mysql,
+            Engine::Mssql,
+            Engine::Mongodb,
+            Engine::Surrealdb,
+            Engine::Redis,
+            Engine::Dynamodb,
+            Engine::S3,
+        ] {
+            let lead = ExecuteError::Cancelled.message_for(engine);
+            assert_eq!(
+                ExecuteError::cancelled_write(engine, insert),
+                Some(format!("{lead}{UNSURE}")),
+                "{engine:?}"
+            );
+        }
+        // libSQL's own words already say that the write may stand and to check first.
+        assert_eq!(
+            ExecuteError::cancelled_write(Engine::Libsql, insert),
+            Some(ExecuteError::Cancelled.message_for(Engine::Libsql))
         );
     }
 
