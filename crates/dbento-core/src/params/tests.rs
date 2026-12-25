@@ -529,3 +529,19 @@ fn sqlite_never_takes_a_quoted_name_after_a_sigil() {
     assert!(lite("SELECT :\"x\"").is_empty());
     assert!(lite("SELECT 1 WHERE 1 = :\"x\"").is_empty());
 }
+
+#[test]
+fn sqlite_reads_past_a_byte_order_mark() {
+    for sql in [
+        "\u{feff}SELECT :a",
+        "\u{feff}\u{feff}WITH c AS (SELECT :a) SELECT * FROM c",
+        "SELECT 1;\u{feff}SELECT :a",
+        ";\u{feff};\u{feff} EXPLAIN QUERY PLAN SELECT :a",
+        "SELECT 1,\u{feff}:a \u{feff}",
+        "\u{feff}SELECT '\u{feff}:b', \"\u{feff}:c\", [\u{feff}:d], :a -- \u{feff}:e",
+        "SELECT 1 AS x\u{feff}y, :a",
+    ] {
+        assert_eq!(lite(sql), [":a"], "{sql:?}");
+    }
+    assert!(lite("\u{feff}CREATE TABLE t(a DEFAULT :a)").is_empty());
+}

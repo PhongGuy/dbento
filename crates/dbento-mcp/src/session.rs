@@ -30,9 +30,11 @@ const POSTGRES: &str = "Read-only sessions on this connection are enforced by th
 const MYSQL: &str = "Read-only sessions on this connection are enforced by the database: each \
     statement runs in `START TRANSACTION READ ONLY`. The server still lets a few things through: \
     `SELECT ... INTO OUTFILE` or `DUMPFILE`, `SET GLOBAL` and `SET PERSIST`, `FLUSH`, `GET_LOCK`, \
-    and an existing stored procedure that commits and then writes. For a production database, \
-    use an account without the FILE, RELOAD, SYSTEM_VARIABLES_ADMIN or SUPER privileges and \
-    without EXECUTE on such procedures, ideally one granted only SELECT.";
+    and a `CALL` of a stored procedure that commits and then writes. On MariaDB an `EXECUTE`, a \
+    `CALL` of `sys.execute_prepared_stmt` and a compound statement can write as well. Only an \
+    account without write privileges prevents these. For a production database, use an \
+    account without the FILE, RELOAD, SYSTEM_VARIABLES_ADMIN or SUPER privileges and without \
+    EXECUTE on such procedures, ideally one granted only SELECT.";
 
 // The claims below are measured, and the forms BEST_EFFORT quotes are pinned in
 // classify/mssql/tests.rs; a claim added here needs a measurement first.
@@ -474,8 +476,10 @@ mod tests {
             "Read-only sessions on this connection are enforced by the database: each statement \
              runs in `START TRANSACTION READ ONLY`. The server still lets a few things through: \
              `SELECT ... INTO OUTFILE` or `DUMPFILE`, `SET GLOBAL` and `SET PERSIST`, `FLUSH`, \
-             `GET_LOCK`, and an existing stored procedure that commits and then writes. For a \
-             production database, use an account without the FILE, RELOAD, \
+             `GET_LOCK`, and a `CALL` of a stored procedure that commits and then writes. On \
+             MariaDB an `EXECUTE`, a `CALL` of `sys.execute_prepared_stmt` and a compound \
+             statement can write as well. Only an account without write privileges prevents \
+             these. For a production database, use an account without the FILE, RELOAD, \
              SYSTEM_VARIABLES_ADMIN or SUPER privileges and without EXECUTE on such procedures, \
              ideally one granted only SELECT."
         );
