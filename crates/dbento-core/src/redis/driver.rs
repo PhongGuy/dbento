@@ -805,9 +805,9 @@ fn shape_failure(e: ShapeError) -> ExecuteError {
             }
             failure
         }
-        other @ (ShapeError::Push | ShapeError::Unknown) => ExecuteError::Unsupported {
-            reason: other.to_string(),
-        },
+        other @ (ShapeError::Push | ShapeError::Unknown) => {
+            ExecuteError::unreadable(other.to_string(), false)
+        }
     }
 }
 

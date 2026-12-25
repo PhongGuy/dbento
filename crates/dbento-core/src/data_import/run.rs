@@ -846,6 +846,7 @@ fn fail(e: ExecuteError, progress: &ImportProgress, sent: u64) -> ImportError {
         ExecuteError::Database { message, .. } => ImportError::Database(message),
         other @ (ExecuteError::Timeout
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
         | ExecuteError::WriteUnconfirmed

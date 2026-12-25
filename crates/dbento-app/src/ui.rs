@@ -68,6 +68,7 @@ impl Icons {
     pub const Save: IconName = IconName::Save;
     pub const Rows3: IconName = IconName::Rows3;
     pub const CircleStop: IconName = IconName::CircleStop;
+    pub const CirclePause: IconName = IconName::CirclePause;
     pub const SunMoon: IconName = IconName::SunMoon;
     pub const Sun: IconName = IconName::Sun;
     pub const Moon: IconName = IconName::Moon;
@@ -135,6 +136,7 @@ impl Icons {
         Self::Save,
         Self::Rows3,
         Self::CircleStop,
+        Self::CirclePause,
         Self::SunMoon,
         Self::Sun,
         Self::Moon,
@@ -170,7 +172,7 @@ mod extra {
     use gpui_kit::assets::icon_assets;
     icon_assets!(pub ExtraIcons, [
         X, Database, Table2, Columns3, KeyRound, Lock, Clock, Layers, Server, FileBox,
-        FileCode, FastForward, Save, Rows3, CircleStop, SunMoon, FolderPlus, FolderSync,
+        FileCode, FastForward, Save, Rows3, CircleStop, CirclePause, SunMoon, FolderPlus, FolderSync,
         Pencil, Trash, WandSparkles, Funnel, Link, CopyPlus, RotateCcw, Download, Key, Hash,
         ShieldCheck, Zap, Shapes, SquareFunction, ListTree, Archive,
         Cloud,

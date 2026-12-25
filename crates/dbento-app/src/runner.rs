@@ -1,6 +1,7 @@
 //! One query tab's database session, owned by a tokio task. The view sends `Command`s and
 //! reads `Event`s, so it never awaits the database itself.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use async_channel::{Receiver, Sender, TryRecvError};
+use async_channel::{Receiver, RecvError, Sender, TryRecvError};
 use dbento_core::export::{
     CountError, CountJob, CountSummary, ExportCancel, ExportError, ExportFormat, ExportJob,
     ExportOptions, ExportProgress, ExportSummary, count_statement, export_statement,
@@ -39,7 +40,7 @@ use crate::results::{AUTO_LOAD_ROWS, OwnLimit, ResultLedger, own_pause};
 use crate::ssh::{self, not_trusted, ssh_hint, unknown_key};
 use crate::txn::{
     COMMIT_UNCONFIRMED, COMMIT_UNKNOWN, NOTHING_OPEN, Refusal, TXN_UNDONE, TXN_UNSURE, TxnTrack,
-    WRITE_UNCONFIRMED, refused_text,
+    WRITE_UNCONFIRMED, lost_text, refused_text,
 };
 
 /// The answer to `Command::SourceColumns`: per column, the relation's column it reads.
@@ -211,6 +212,9 @@ pub enum Event {
         /// Whether cutting the statement leaves a doubt about what was saved, so a statement that
         /// may commit counts as a write. `No` for an explain, which is never recorded.
         writes: Writes,
+        /// Whether stopping or losing the statement here and now could leave changes behind; false
+        /// for a write that the open transaction undoes.
+        can_persist: bool,
     },
     StatementStarted {
         run_id: u64,
@@ -338,6 +342,12 @@ pub enum Event {
     TransactionEnded {
         run_id: u64,
         stmt: usize,
+    },
+    /// What became of statement `stmt` after a Stop, while its rows were read and dropped.
+    AfterStop {
+        run_id: u64,
+        stmt: usize,
+        news: StopNews,
     },
     /// A Commit, Rollback or Dbento's own BEGIN failed. `unknown` marks a COMMIT, typed ones
     /// included, whose connection broke before its answer, which also closes the session. The
@@ -477,6 +487,24 @@ impl Default for AppLimits {
     }
 }
 
+/// The news of an [`Event::AfterStop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopNews {
+    /// The time for reading on is over, but ending the statement now could lose a transaction:
+    /// an `open` one, else one the engine does not tell of. A further Stop ends it.
+    Overdue { open: bool },
+    /// Sent before the statement's end: it was read to it, with its later rows dropped.
+    Dropped {
+        /// Every row it returned; None when a limit or the budget cut it before its own end.
+        returned: Option<u64>,
+        /// The transaction it left behind.
+        state: TxnState,
+    },
+    /// Sent once a statement that a late Stop ended is settled: its transaction is still open and
+    /// may hold all of its work.
+    Held,
+}
+
 /// How eagerly a runner streams the last statement's result.
 #[derive(Debug, Clone, Copy)]
 pub struct RunnerTuning {
@@ -488,10 +516,16 @@ pub struct RunnerTuning {
     pub events_capacity: usize,
     /// How long a stream parked at its cap waits for a Fetch.
     pub park_at_cap: Duration,
+    /// How long the rows of a stopped write are read and dropped before its end is given up as
+    /// unknown. A silence between them counts for a tenth of it at most.
+    pub stop_reads: Duration,
 }
 
 /// How long a stream parked at its cap waits for a Fetch by default.
 pub const PARK_AT_CAP: Duration = Duration::from_secs(60);
+
+/// How long a stopped write's rows are read on for its end by default.
+pub const STOP_READS: Duration = Duration::from_secs(10);
 
 impl Default for RunnerTuning {
     fn default() -> Self {
@@ -500,6 +534,7 @@ impl Default for RunnerTuning {
             idle_complete: Duration::from_secs(15),
             events_capacity: 64,
             park_at_cap: PARK_AT_CAP,
+            stop_reads: STOP_READS,
         }
     }
 }
@@ -596,6 +631,48 @@ pub async fn guarded(body: impl Future<Output = ()>, slot: SessionSlot, events: 
     }
 }
 
+/// The runner's queue of commands. A command can be taken from behind others, which keep their
+/// order; each wait receives and is never left holding one, so dropping it loses none.
+struct Inbox {
+    queue: Receiver<Command>,
+    /// Commands already read past, ahead of the queue's.
+    passed: Mutex<VecDeque<Command>>,
+}
+
+impl From<Receiver<Command>> for Inbox {
+    fn from(queue: Receiver<Command>) -> Self {
+        Inbox {
+            queue,
+            passed: Mutex::default(),
+        }
+    }
+}
+
+impl Inbox {
+    fn try_recv(&self) -> Result<Command, TryRecvError> {
+        let passed = lock(&self.passed).pop_front();
+        passed.map_or_else(|| self.queue.try_recv(), Ok)
+    }
+
+    async fn recv(&self) -> Result<Command, RecvError> {
+        let passed = lock(&self.passed).pop_front();
+        match passed {
+            Some(command) => Ok(command),
+            None => self.queue.recv().await,
+        }
+    }
+
+    /// Takes the first queued command that `wanted` accepts.
+    fn take(&self, wanted: impl Fn(&Command) -> bool) -> Option<Command> {
+        let mut passed = lock(&self.passed);
+        while let Ok(command) = self.queue.try_recv() {
+            passed.push_back(command);
+        }
+        let at = passed.iter().position(wanted)?;
+        passed.remove(at)
+    }
+}
+
 async fn run(
     spec: RunnerSpec,
     tuning: RunnerTuning,
@@ -604,6 +681,7 @@ async fn run(
     events: Sender<Event>,
     slot: SessionSlot,
 ) {
+    let inbox = Inbox::from(inbox);
     // Held for the task's whole life; a panic drops it while unwinding, freeing `guarded`.
     let mut session = slot.lock().await;
     // Set when the runner drops a session whose USE/SET changes a reopen would lose.
@@ -880,11 +958,13 @@ async fn run(
                 .and_then(|_| sqlite_file(&spec)),
             txn: &txn,
             trail: Mutex::default(),
+            told: Mutex::default(),
             executed: AtomicU64::new(0),
             unreported: AtomicU64::new(0),
             to_end: AtomicBool::new(false),
             undoes: AtomicBool::new(false),
             unfinished: AtomicBool::new(false),
+            late_cut: Mutex::default(),
             block_gone: AtomicBool::new(false),
             refused: AtomicBool::new(false),
         };
@@ -910,22 +990,34 @@ async fn run(
                         after,
                         After::Next(Command::Export { .. } | Command::Count { .. })
                     );
-                    let trail = lock(&cx.trail).clone();
-                    let settled = finish(
-                        &mut session,
-                        &mut lost_settings,
-                        &txn,
-                        tail,
-                        keep,
-                        Some((run_id, trail)),
-                        &events,
-                    )
-                    .await;
+                    let run = SettledRun {
+                        id: Some(run_id),
+                        trail: lock(&cx.trail).clone(),
+                        told: std::mem::take(&mut *lock(&cx.told)),
+                    };
+                    let settled =
+                        finish(&mut session, &mut lost_settings, tail, keep, run, &events).await;
+                    let settled = match settled {
+                        Settled::Kept { finished } => finished,
+                        // A waiting Commit is answered with the loss here, since on no session it
+                        // could only say that nothing is open.
+                        Settled::Gone(gone) => {
+                            let (commit, next) = cx.take_commits(after).await;
+                            after = next;
+                            gone.report(commit, &txn, &events).await;
+                            false
+                        }
+                    };
                     // Before the report below, whose Idle the tab reads as committed.
                     if (!settled || cx.unfinished.load(Ordering::Relaxed))
                         && let Some(s) = session.as_mut()
                     {
-                        after = cx.did_not_finish(s.transaction_state(), after).await;
+                        let state = s.transaction_state();
+                        let cut = lock(&cx.late_cut).take();
+                        if let Some(stmt) = cut.filter(|_| state == TxnState::Open) {
+                            cx.after_stop(stmt, StopNews::Held).await;
+                        }
+                        after = cx.did_not_finish(state, after).await;
                     }
                     if let Some(s) = session.as_mut() {
                         if began
@@ -981,7 +1073,7 @@ async fn whole_export(
     txn: &Mutex<TxnTrack>,
     export_id: u64,
     job: ExportJob,
-    (inbox, events): (&Receiver<Command>, &Sender<Event>),
+    (inbox, events): (&Inbox, &Sender<Event>),
 ) -> After {
     let Some(s) = session.as_mut() else {
         let result = Err(ExportFailed::SessionReopened);
@@ -998,13 +1090,20 @@ async fn whole_export(
     let export = Box::pin(export_statement(s, job, &cancel, &progress));
     let own =
         |c: &Command| matches!(c, Command::CancelExport { export_id: id } if *id == export_id);
-    let (result, after) = watch_inbox(export, &cancel, own, inbox, events).await;
+    let (result, mut after) = watch_inbox(export, &cancel, own, inbox, events).await;
     let tail = match &result {
         Err(ExportError::SessionLost(e)) => Tail::lost(e),
         Ok(_) | Err(_) => Tail::Clean,
     };
     // An export is no run, so a late error names none and the tab records none.
-    finish(session, lost, txn, tail, false, None, events).await;
+    let run = SettledRun::default();
+    if let Settled::Gone(gone) = finish(session, lost, tail, false, run, events).await {
+        let commit = matches!(after, After::Next(Command::Commit));
+        if commit {
+            after = After::Idle;
+        }
+        gone.report(commit, txn, events).await;
+    }
     let result = result.map_err(ExportFailed::Export);
     let _ = events.send(Event::ExportDone { export_id, result }).await;
     after
@@ -1018,7 +1117,7 @@ async fn whole_count(
     txn: &Mutex<TxnTrack>,
     count_id: u64,
     job: CountJob,
-    (inbox, events): (&Receiver<Command>, &Sender<Event>),
+    (inbox, events): (&Inbox, &Sender<Event>),
 ) -> After {
     let Some(s) = session.as_mut() else {
         let result = Err(CountFailed::SessionReopened);
@@ -1032,12 +1131,19 @@ async fn whole_count(
     };
     let count = Box::pin(count_statement(s, job, &cancel, &progress));
     let own = |c: &Command| matches!(c, Command::CancelCount { count_id: id } if *id == count_id);
-    let (result, after) = watch_inbox(count, &cancel, own, inbox, events).await;
+    let (result, mut after) = watch_inbox(count, &cancel, own, inbox, events).await;
     let tail = match &result {
         Err(CountError::SessionLost(e)) => Tail::lost(e),
         Ok(_) | Err(_) => Tail::Clean,
     };
-    finish(session, lost, txn, tail, false, None, events).await;
+    let run = SettledRun::default();
+    if let Settled::Gone(gone) = finish(session, lost, tail, false, run, events).await {
+        let commit = matches!(after, After::Next(Command::Commit));
+        if commit {
+            after = After::Idle;
+        }
+        gone.report(commit, txn, events).await;
+    }
     let result = result.map_err(CountFailed::Count);
     let _ = events.send(Event::CountDone { count_id, result }).await;
     after
@@ -1050,7 +1156,7 @@ async fn watch_inbox<F: Future + Unpin>(
     mut job: F,
     cancel: &ExportCancel,
     own: impl Fn(&Command) -> bool,
-    inbox: &Receiver<Command>,
+    inbox: &Inbox,
     events: &Sender<Event>,
 ) -> (F::Output, After) {
     loop {
@@ -1146,7 +1252,7 @@ fn keeps_session(after: &After) -> bool {
 /// ends meanwhile (the server closed it, or keepalive found the network gone) is closed and
 /// reported as `Disconnected`, so the tab does not show it as connected until the next Run.
 async fn idle(
-    inbox: &Receiver<Command>,
+    inbox: &Inbox,
     session: &mut Option<Session>,
     lost: &mut bool,
     txn: &Mutex<TxnTrack>,
@@ -1166,16 +1272,23 @@ async fn idle(
     if let Some(command) = command {
         return command;
     }
-    if let Some(s) = drop_session(session, lost) {
-        let _ = s.close().await;
+    let gone = close_session(
+        session,
+        lost,
+        Some(LOST.to_owned()),
+        SettledRun::default(),
+        false,
+        events,
+    )
+    .await;
+    // A Commit sent before the tab could hear of the loss is answered with it.
+    let next = inbox.try_recv().ok();
+    let commit = matches!(next, Some(Command::Commit));
+    gone.report(commit, txn, events).await;
+    match next.filter(|_| !commit) {
+        Some(command) => Some(command),
+        None => inbox.recv().await.ok(),
     }
-    let _ = events
-        .send(Event::Disconnected {
-            reason: LOST.to_owned(),
-        })
-        .await;
-    report_loss(txn, events).await;
-    inbox.recv().await.ok()
 }
 
 /// Opens the session if none is open, reporting `Connected` or `ConnectFailed`; an open
@@ -1254,36 +1367,24 @@ pub const SETTINGS_LOST: &str = "The connection was reopened and this session's 
 /// Ends a run's use of the session. A cut-short read-only result closes it outright, unless
 /// `keep_state` asks to keep the session, when the cut is cancelled and settled; any other
 /// run settles, reporting a drain error the `tail` does not [explain](Tail::expects_cancel) or
-/// closing the session past the drain cap. A session that closed on an unconfirmed write says
-/// so and never claims a rollback. `run` is the run's id and trail, which name the statement a
-/// late error belongs to; None for an export or a count. Returns whether nothing failed or was cut
-/// by a cancel, and the session is kept.
+/// closing the session past the drain cap. `run` is the default for an export or a count. A
+/// session it closed is not reported yet: the caller first learns whether a Commit waits.
 async fn finish(
     session: &mut Option<Session>,
     lost: &mut bool,
-    txn: &Mutex<TxnTrack>,
     tail: Tail,
     keep_state: bool,
-    run: Option<(u64, Trail)>,
+    mut run: SettledRun,
     events: &Sender<Event>,
-) -> bool {
+) -> Settled {
     let Some(s) = session.as_mut() else {
-        return false;
+        return Settled::Kept { finished: false };
     };
     let engine = s.engine();
-    let failed = |e: &ExecuteError| {
-        let Some((id, trail)) = &run else {
-            return settle_failed(None, None, engine, e, None);
-        };
-        let stmt = trail.run.blamed(e);
-        // When several were cut none is named, but a write among them keeps its doubt. One that
-        // was only answered was not cut, yet its batch may go on.
-        let write = match stmt {
-            Some(n) => trail.write(n),
-            None => trail.unsure(engine, tail == Tail::Answered),
-        };
-        settle_failed(Some(*id), stmt, engine, e, write)
-    };
+    // A statement that was only answered was not cut, yet its batch may go on.
+    let answered = tail == Tail::Answered;
+    // The cancel that ended it is the user's own, so its echo from the close is no news.
+    let stopped = s.is_read_only() || tail.expects_cancel(engine);
     // None when the session closed on a write the database never confirmed.
     let reason = match tail {
         Tail::Lost => Some(LOST.to_owned()),
@@ -1296,64 +1397,210 @@ async fn finish(
                 if s.is_read_only() {
                     s.cancel_handle().cancel();
                 }
-                if let Some((run_id, _)) = run {
+                if let Some(run_id) = run.id {
                     let _ = events.send(Event::Settling { run_id }).await;
                 }
             }
             match s.settle().await {
-                Ok(()) => return true,
+                Ok(()) => return Settled::Kept { finished: true },
                 // Nothing is reported, but a statement that was cut did not finish.
                 Err(ExecuteError::Cancelled) if tail.expects_cancel(engine) => {
-                    return !matches!(tail, Tail::Cut { .. });
+                    return Settled::Kept {
+                        finished: !matches!(tail, Tail::Cut { .. }),
+                    };
                 }
                 Err(ExecuteError::SessionClosed) => Some(LOST.to_owned()),
                 Err(e) if e.write_unconfirmed() && e.closes_session() => {
-                    let _ = events.send(failed(&e)).await;
+                    let _ = events.send(late(&mut run, engine, &e, answered)).await;
                     None
                 }
                 // The statement was reported before its drain, so its stop is reported here.
                 Err(e @ ExecuteError::StoppedAtDrainCap) => {
-                    let _ = events.send(failed(&e)).await;
+                    let _ = events.send(late(&mut run, engine, &e, answered)).await;
                     Some(e.message_for(engine))
                 }
                 // A session that ended: its own words say why.
-                Err(e) if e.closes_session() => Some(e.message_for(engine)),
+                Err(e) if e.closes_session() => {
+                    run.told.push(e.to_string());
+                    Some(e.message_for(engine))
+                }
                 Err(e) => {
-                    let _ = events.send(failed(&e)).await;
-                    return false;
+                    let _ = events.send(late(&mut run, engine, &e, answered)).await;
+                    return Settled::Kept { finished: false };
                 }
             }
         }
     };
-    // The session is already lost or read-only here, so close has no write to report.
-    if let Some(s) = drop_session(session, lost) {
-        let _ = s.close().await;
-    }
-    let Some(reason) = reason else {
-        report_unconfirmed(txn, events).await;
-        return false;
+    let gone = close_session(session, lost, reason, run, stopped, events).await;
+    Settled::Gone(gone)
+}
+
+/// What came before a settle or a close.
+#[derive(Default)]
+struct SettledRun {
+    /// None when it was no run, such as an export; its errors then name none.
+    id: Option<u64>,
+    /// Names the statement a late error belongs to.
+    trail: RunTrail,
+    /// The texts of the errors already shown.
+    told: Vec<String>,
+}
+
+/// How a run's use of the session ended.
+enum Settled {
+    /// The session stays; `finished` is false when something failed or a cancel cut it.
+    Kept { finished: bool },
+    /// The session was closed, which the tab has not heard yet.
+    Gone(Gone),
+}
+
+/// The report of `e`, met while settling or closing after `run`, which then counts as told.
+/// `last` also doubts the write of the last statement executed.
+fn late(run: &mut SettledRun, engine: Engine, e: &ExecuteError, last: bool) -> Event {
+    run.told.push(e.to_string());
+    let unsure = run.trail.unsure(engine, e, last);
+    settle_failed(run.id, run.trail.blamed(e), engine, e, unsure)
+}
+
+/// A closed session and what is left to say of it.
+struct Gone {
+    /// Why it closed; None when a write went unconfirmed.
+    reason: Option<String>,
+    /// What closing it told that nothing had shown before.
+    also: Option<String>,
+}
+
+/// Closes the session, whose end `reason` explains (None: a write went unconfirmed). An error that
+/// only the close tells, such as an earlier statement's, is recorded against its statement at once;
+/// the end itself is left to [`Gone::report`]. `stopped` says that a cancel is no news.
+async fn close_session(
+    session: &mut Option<Session>,
+    lost: &mut bool,
+    reason: Option<String>,
+    mut run: SettledRun,
+    stopped: bool,
+    events: &Sender<Event>,
+) -> Gone {
+    let mut gone = Gone { reason, also: None };
+    let Some(s) = drop_session(session, lost) else {
+        return gone;
     };
-    let _ = events.send(Event::Disconnected { reason }).await;
-    report_loss(txn, events).await;
-    false
+    let engine = s.engine();
+    let Err(e) = s.close().await else {
+        return gone;
+    };
+    if !close_is_news(&e, &run.told, gone.reason.is_none(), stopped) {
+        return gone;
+    }
+    let heard = run.told.clone();
+    let event = late(&mut run, engine, &e, false);
+    if let Event::SettleFailed { message, .. } = &event {
+        gone.also = if matches!(e, ExecuteError::WriteUnconfirmed) {
+            // The report's own words tell the doubt.
+            None
+        } else if let ExecuteError::AnswerLost { reason, .. } = &e {
+            // Its own text doubts a later write as well, which the report's words do too.
+            Some(reason.clone())
+        } else {
+            // It may repeat how the session ended before it adds the earlier failure.
+            let heard = heard.iter().find_map(|t| message.strip_prefix(t.as_str()));
+            let rest = heard.map(|rest| rest.trim_start_matches("; ").to_owned());
+            Some(rest.unwrap_or_else(|| message.clone()))
+        };
+    }
+    if e.write_unconfirmed() {
+        gone.reason = None;
+    }
+    let _ = events.send(event).await;
+    gone
+}
+
+/// Whether `e`, a close's answer, says something the user has not read: `told` are the errors
+/// already shown, `unconfirmed` that a write's unknown end was, and `stopped` that the user's own
+/// stop explains a cancel.
+fn close_is_news(e: &ExecuteError, told: &[String], unconfirmed: bool, stopped: bool) -> bool {
+    let cancel = matches!(e, ExecuteError::Cancelled | ExecuteError::Timeout);
+    if matches!(e, ExecuteError::SessionClosed) || (stopped && cancel) {
+        return false;
+    }
+    if matches!(e, ExecuteError::WriteUnconfirmed) {
+        return !unconfirmed;
+    }
+    !told.contains(&e.to_string())
+}
+
+impl Gone {
+    /// Tells the tab that the session is gone and what that did to its transaction. `commit` says
+    /// that a Commit waits: it fails with the same notice, before the report that no transaction is
+    /// open, which the tab would read as its success. Arms one refused run for a lost block.
+    async fn report(self, commit: bool, txn: &Mutex<TxnTrack>, events: &Sender<Event>) {
+        let unconfirmed = self.reason.is_none();
+        // With a block open only a statement that may have committed it goes unconfirmed, so the
+        // block is never reported rolled back.
+        let (open, statements) = if unconfirmed {
+            (lock(txn).unconfirmed(), None)
+        } else {
+            let statements = lock(txn).lost();
+            (statements.is_some(), statements)
+        };
+        let why = self.reason.unwrap_or_else(|| {
+            let text = if open {
+                COMMIT_UNCONFIRMED
+            } else {
+                WRITE_UNCONFIRMED
+            };
+            text.to_owned()
+        });
+        let reason = also(why, self.also);
+        let mut notice = reason.clone();
+        let _ = events.send(Event::Disconnected { reason }).await;
+        if let Some(statements) = statements {
+            notice = lost_text(statements);
+            let _ = events.send(Event::TransactionLost { statements }).await;
+        }
+        if commit || (unconfirmed && open) {
+            let failed = Event::TransactionFailed {
+                message: notice,
+                unknown: unconfirmed,
+            };
+            let _ = events.send(failed).await;
+        }
+        if commit || open {
+            let _ = events.send(IDLE).await;
+        }
+    }
+}
+
+/// `text`, then what closing the session told as well.
+fn also(text: String, more: Option<String>) -> String {
+    match more {
+        Some(more) => format!("{} Closing it also reported: {more}", sentence(text)),
+        None => text,
+    }
+}
+
+fn sentence(mut text: String) -> String {
+    if !text.ends_with('.') {
+        text.push('.');
+    }
+    text
 }
 
 /// The report of `e`, met while settling what statement `stmt` of run `run_id` left owed; the
-/// tab's history then no longer shows that statement as fine. `write` is the statement's own text
-/// when it may have written, so a cancel says whether it may have been saved.
+/// tab's history then no longer shows that statement as fine. `unsure` is the error's text when
+/// it leaves the statement's write in doubt.
 fn settle_failed(
     run_id: Option<u64>,
     stmt: Option<usize>,
     engine: Engine,
     e: &ExecuteError,
-    write: Option<&str>,
+    unsure: Option<String>,
 ) -> Event {
-    let message = match (e, write) {
-        (ExecuteError::WriteUnconfirmed, _) => WRITE_UNCONFIRMED.to_owned(),
-        (ExecuteError::Cancelled, Some(sql)) => {
-            ExecuteError::cancelled_write(engine, sql).unwrap_or_else(|| e.message_for(engine))
-        }
-        _ => e.message_for(engine),
+    let message = if matches!(e, ExecuteError::WriteUnconfirmed) {
+        WRITE_UNCONFIRMED.to_owned()
+    } else {
+        let unsure = unsure.map(|text| e.with_code(text));
+        unsure.unwrap_or_else(|| e.message_for(engine))
     };
     Event::SettleFailed {
         run_id,
@@ -1370,42 +1617,12 @@ fn commit_unconfirmed(message: String) -> Event {
     }
 }
 
-/// After a session closed on an unconfirmed write. With a block open only a statement that may
-/// have committed it goes unconfirmed, so the block is never reported rolled back; the tab is
-/// told the session is idle again and one run is refused.
-async fn report_unconfirmed(txn: &Mutex<TxnTrack>, events: &Sender<Event>) {
-    let open = lock(txn).unconfirmed();
-    let reason = if open {
-        COMMIT_UNCONFIRMED
-    } else {
-        WRITE_UNCONFIRMED
-    };
-    let reason = reason.to_owned();
-    let _ = events.send(Event::Disconnected { reason }).await;
-    if open {
-        let _ = events
-            .send(commit_unconfirmed(COMMIT_UNCONFIRMED.to_owned()))
-            .await;
-        let _ = events.send(IDLE).await;
-    }
-}
-
 /// The report that no transaction is open.
 const IDLE: Event = Event::Transaction {
     state: TxnState::Idle,
     statements: 0,
     since: None,
 };
-
-/// After a session died: a block it held open is reported lost, with the statements it
-/// took along, and the tab is told the session is idle again. Arms one refused run.
-async fn report_loss(txn: &Mutex<TxnTrack>, events: &Sender<Event>) {
-    let lost = lock(txn).lost();
-    if let Some(statements) = lost {
-        let _ = events.send(Event::TransactionLost { statements }).await;
-        let _ = events.send(IDLE).await;
-    }
-}
 
 /// Commits or rolls back the session's transaction and always reports the state after.
 /// A COMMIT whose connection broke closes the session, since its fate is unknown; Rollback
@@ -1420,6 +1637,7 @@ async fn end_transaction(
 ) {
     // Reads in other tabs that still held the file when the wait for them ran out.
     let mut held = 0;
+    let mut before = SettledRun::default();
     let result = match session.as_mut() {
         None if commit => Err(TxnError::NotOpen),
         None => Ok(()),
@@ -1438,7 +1656,10 @@ async fn end_transaction(
         Ok(()) => None,
         Err(TxnError::NotOpen) if !commit => None,
         Err(TxnError::NotOpen) => Some((NOTHING_OPEN.to_owned(), false)),
-        Err(TxnError::CommitUnknown(e)) => Some((format!("{COMMIT_UNKNOWN} ({e})"), true)),
+        Err(TxnError::CommitUnknown(e)) => {
+            before.told.push(e.to_string());
+            Some((format!("{COMMIT_UNKNOWN} ({e})"), true))
+        }
         // Only a block that is truly still open gets the hint, so it never claims otherwise.
         Err(e)
             if held > 0
@@ -1467,10 +1688,8 @@ async fn end_transaction(
             .await;
         if unknown {
             // Not a lost transaction: the tab was already told its fate is unknown.
-            if let Some(s) = drop_session(session, lost) {
-                let _ = s.close().await;
-            }
-            let reason = COMMIT_UNKNOWN.to_owned();
+            let gone = close_session(session, lost, None, before, false, events).await;
+            let reason = also(COMMIT_UNKNOWN.to_owned(), gone.also);
             let _ = events.send(Event::Disconnected { reason }).await;
         }
     }
@@ -1730,60 +1949,6 @@ impl Tail {
     }
 }
 
-/// What one run executed, to name the statement a late error belongs to and its own text.
-#[derive(Clone, Default)]
-struct Trail {
-    run: RunTrail,
-    /// The statements that may have written, of those cut and the last one executed.
-    writes: Vec<TrailWrite>,
-}
-
-/// One statement of a [`Trail`] that may have written.
-#[derive(Clone)]
-struct TrailWrite {
-    stmt: usize,
-    sql: String,
-    cut: bool,
-}
-
-impl Trail {
-    /// Records that `stmt`, whose text is `sql`, is being executed.
-    fn executed(&mut self, stmt: usize, sql: &str, writes: Writes) {
-        self.run.executed(stmt);
-        // A late error is never about an earlier statement that ran to its end.
-        self.writes.retain(|w| w.cut);
-        if writes != Writes::No {
-            self.writes.push(TrailWrite {
-                stmt,
-                sql: sql.to_owned(),
-                cut: false,
-            });
-        }
-    }
-
-    /// Records that `stmt`'s result was cut short.
-    fn cut(&mut self, stmt: usize) {
-        self.run.cut(stmt);
-        if let Some(w) = self.writes.iter_mut().find(|w| w.stmt == stmt) {
-            w.cut = true;
-        }
-    }
-
-    /// The text of `stmt` when it may have written.
-    fn write(&self, stmt: usize) -> Option<&str> {
-        let found = self.writes.iter().find(|w| w.stmt == stmt);
-        found.map(|w| w.sql.as_str())
-    }
-
-    /// The text of a write that a cancel on `engine` may have left saved, when no one statement
-    /// is blamed: any that was cut, and with `last` also the last one executed.
-    fn unsure(&self, engine: Engine, last: bool) -> Option<&str> {
-        let owed = self.writes.iter().filter(|w| w.cut || last);
-        owed.map(|w| w.sql.as_str())
-            .find(|sql| ExecuteError::cancelled_write(engine, sql).is_some())
-    }
-}
-
 /// How `Executing` tells a statement of `class`. Some engines call a COMMIT a read, yet one that
 /// is cut may still commit.
 fn cut_writes(engine: Engine, sql: &str, class: &Classification) -> Writes {
@@ -1796,7 +1961,7 @@ fn cut_writes(engine: Engine, sql: &str, class: &Classification) -> Writes {
 /// One run's view of the runner's channels.
 struct Ctx<'a> {
     run_id: u64,
-    inbox: &'a Receiver<Command>,
+    inbox: &'a Inbox,
     events: &'a Sender<Event>,
     tuning: RunnerTuning,
     /// What every open result holds, and the cap that ends an automatic completion.
@@ -1806,7 +1971,9 @@ struct Ctx<'a> {
     /// The last transaction state reported, shared with the runner's loop.
     txn: &'a Mutex<TxnTrack>,
     /// Which statements this run executed and cut, to name the one a late error belongs to.
-    trail: Mutex<Trail>,
+    trail: Mutex<RunTrail>,
+    /// The texts of the errors this run has shown, so closing its session tells none twice.
+    told: Mutex<Vec<String>>,
     /// Statements of this run that reached `Executing`.
     executed: AtomicU64,
     /// Statements executed since the last report was weighed.
@@ -1817,6 +1984,8 @@ struct Ctx<'a> {
     undoes: AtomicBool,
     /// The last statement executed failed, so the run's end looks once more for a lost block.
     unfinished: AtomicBool,
+    /// The statement that a late Stop ended, whose block may survive the settle.
+    late_cut: Mutex<Option<usize>>,
     /// This run already said that a failure took the open transaction.
     block_gone: AtomicBool,
     /// A Commit of this run was refused, so the state is reported even when unchanged.
@@ -1829,9 +1998,26 @@ impl Ctx<'_> {
         self.events.send(event).await.is_ok()
     }
 
+    /// Tells the tab the `news` of statement `stmt` after a Stop.
+    async fn after_stop(&self, stmt: usize, news: StopNews) -> bool {
+        let run_id = self.run_id;
+        self.send(Event::AfterStop { run_id, stmt, news }).await
+    }
+
+    /// Whether `command` is this run's Stop.
+    fn stops(&self, command: &Command) -> bool {
+        matches!(command, Command::Stop { run_id } if *run_id == self.run_id)
+    }
+
     /// Counts statement `stmt`, whose text is `sql` and which began executing.
-    fn executing(&self, stmt: usize, sql: &str, writes: Writes) {
-        lock(&self.trail).executed(stmt, sql, writes);
+    /// `can_persist` as `Event::Executing` tells it.
+    fn executing(&self, stmt: usize, sql: &str, can_persist: bool) {
+        let mut trail = lock(&self.trail);
+        trail.executed(stmt);
+        if can_persist {
+            trail.wrote(stmt, sql);
+        }
+        drop(trail);
         self.executed.fetch_add(1, Ordering::Relaxed);
         self.unreported.fetch_add(1, Ordering::Relaxed);
         lock(self.txn).executing();
@@ -1877,6 +2063,24 @@ impl Ctx<'_> {
         }
     }
 
+    /// Takes the Commits waiting in `next` and the inbox; returns whether there was one, and what
+    /// runs next instead.
+    async fn take_commits(&self, mut next: After) -> (bool, After) {
+        let mut commit = false;
+        loop {
+            match next {
+                After::Next(Command::Commit) => commit = true,
+                // This run's own Stop reads as Idle too: it is spent, so the reading goes on.
+                After::Idle => {}
+                After::Next(_) | After::Hangup => return (commit, next),
+            }
+            let Some(queued) = self.interrupted().await else {
+                return (commit, After::Idle);
+            };
+            next = queued;
+        }
+    }
+
     /// After the last statement executed did not finish and left the transaction in `state`: says
     /// what became of an open one, refuses a waiting Commit, since the user agreed to commit that
     /// statement's work too, and only then reports, as the tab reads Idle as its Commit's success.
@@ -1885,20 +2089,8 @@ impl Ctx<'_> {
         self.unfinished.store(true, Ordering::Relaxed);
         let gone = state == TxnState::Idle && lock(self.txn).holds_block();
         if gone || self.to_end.load(Ordering::Relaxed) {
-            let mut commit = false;
-            loop {
-                match next {
-                    After::Next(Command::Commit) => commit = true,
-                    // This run's own Stop reads as Idle too: it is spent, so the reading goes on.
-                    After::Idle => {}
-                    After::Next(_) | After::Hangup => break,
-                }
-                next = After::Idle;
-                let Some(queued) = self.interrupted().await else {
-                    break;
-                };
-                next = queued;
-            }
+            let commit;
+            (commit, next) = self.take_commits(next).await;
             let said = self.block_gone.fetch_or(gone, Ordering::Relaxed);
             // A waiting Rollback wants the block gone, so its loss is no news.
             let news = gone && !matches!(next, After::Next(Command::Rollback));
@@ -2002,6 +2194,17 @@ async fn run_script(
     let ask = !read_only;
     let run_id = cx.run_id;
     let engine = session.engine();
+    let tell = |stmt, end, elapsed| {
+        if let StatementEnd::Failed(e) = &end {
+            lock(&cx.told).push(e.to_string());
+        }
+        cx.send(Event::StatementDone {
+            run_id,
+            stmt,
+            end,
+            elapsed,
+        })
+    };
     // A cut statement still owes its drain, so the trail remembers it before the tab hears.
     let done = |stmt, end, elapsed| {
         if matches!(
@@ -2010,12 +2213,7 @@ async fn run_script(
         ) {
             lock(&cx.trail).cut(stmt);
         }
-        cx.send(Event::StatementDone {
-            run_id,
-            stmt,
-            end,
-            elapsed,
-        })
+        tell(stmt, end, elapsed)
     };
     // Values that do not fit the script (one missing, one unused) end the run before any
     // statement starts, as statement 0's failure.
@@ -2048,7 +2246,8 @@ async fn run_script(
         }
         // Core drains a cut leftover in its next prepare, so the drain is announced first and,
         // once over, leaves only its error for `finish` to settle and report.
-        if matches!(tail, Tail::Cut { .. }) && !(read_only && was_last) {
+        let owed = matches!(tail, Tail::Cut { .. });
+        if owed && !(read_only && was_last) {
             cx.send(Event::Settling { run_id }).await;
             tail = Tail::Clean;
         }
@@ -2059,10 +2258,11 @@ async fn run_script(
             // next one never ran then and is not blamed.
             Some(Err(e)) => {
                 let trail = lock(&cx.trail).clone();
-                let owner = trail.run.owns(engine, &e);
+                let owner = trail.owns(engine, &e);
                 if let Some(earlier) = owner {
-                    let write = earlier.and_then(|n| trail.write(n));
-                    cx.send(settle_failed(Some(run_id), earlier, engine, &e, write))
+                    lock(&cx.told).push(e.to_string());
+                    let unsure = earlier.and_then(|n| trail.unsure_of(n, engine, &e));
+                    cx.send(settle_failed(Some(run_id), earlier, engine, &e, unsure))
                         .await;
                 }
                 let end = StatementEnd::Failed(e);
@@ -2086,14 +2286,22 @@ async fn run_script(
             pending.skip();
             return (after, tail);
         }
+        // In Manual mode, once the script has ended the transaction, no later statement may
+        // run outside it: the run stops here, before any prompt asks about the statement.
+        let over = manual && pending.transaction_state() == TxnState::Idle;
+        // The block ended under a cut statement, whose late failure only the run's settle tells.
+        // The report waits for it, since the tab reads Idle as a transaction that ended well.
+        if over && owed {
+            pending.skip();
+            cx.send(Event::TransactionEnded { run_id, stmt }).await;
+            return (After::Idle, tail);
+        }
         // A cut statement's own end reported nothing; the prepare has settled it, so the tab
         // learns of its block before this statement runs. With none executed there is no news.
         if cx.unreported.load(Ordering::Relaxed) > 0 {
             cx.report(pending.transaction_state()).await;
         }
-        // In Manual mode, once the script has ended the transaction, no later statement may
-        // run outside it: the run stops here, before any prompt asks about the statement.
-        if manual && pending.transaction_state() == TxnState::Idle {
+        if over {
             pending.skip();
             cx.send(Event::TransactionEnded { run_id, stmt }).await;
             return (After::Idle, tail);
@@ -2158,6 +2366,7 @@ async fn run_script(
         let writes = pending.classification().writes;
         let class = pending.classification();
         let told = cut_writes(engine, &text, class);
+        let can_persist = pending.can_persist();
         let undoes = class.failure_undid_block(engine, &text);
         cx.undoes.store(undoes, Ordering::Relaxed);
         // Until its columns say otherwise.
@@ -2172,11 +2381,13 @@ async fn run_script(
             stmt,
             sql: text.clone(),
             writes: told,
+            can_persist,
         })
         .await;
-        cx.executing(stmt, &text, told);
+        cx.executing(stmt, &text, can_persist);
         // Declared before the stream so it drops after it on every exit.
         let parked = cx.file.clone().filter(|_| registers).map(Parked::hold);
+        let state = pending.transaction_state();
         let mut stream = match pending.execute(core_limits).await {
             Ok(s) => s,
             Err(e) => {
@@ -2213,6 +2424,7 @@ async fn run_script(
             life: limits.stream_life,
             gated,
             to_end: writes != Writes::No || stream.columns().is_empty(),
+            state,
             started,
         };
         cx.to_end.store(plan.to_end, Ordering::Relaxed);
@@ -2235,6 +2447,18 @@ async fn run_script(
                 };
                 let tail = Tail::of(&end, writes).unwrap_or(tail);
                 done(stmt, end, plan.ran(&tally)).await;
+                // A Commit agreed to the whole statement, so one sent before its cut is refused.
+                if tally.overdue && matches!(reason, StopReason::User) {
+                    cx.unfinished.store(true, Ordering::Relaxed);
+                    *lock(&cx.late_cut) = Some(stmt);
+                }
+                if command.is_some() && matches!(tally.then, Some(Command::Commit)) {
+                    cx.send(Event::TransactionFailed {
+                        message: NOT_COMMITTED.to_owned(),
+                        unknown: false,
+                    })
+                    .await;
+                }
                 let next = command.or(tally.then.take());
                 return (next.map_or(After::Idle, After::Next), tail);
             }
@@ -2286,10 +2510,35 @@ async fn run_script(
         // A statement that ran to its end reports at once; a cut one owes a settle first, so
         // the next statement's prepare or the run's end reports it.
         let ended = failed || matches!(end, StatementEnd::Complete(_));
-        done(stmt, end, plan.ran(&tally)).await;
+        // Rows the runner dropped are no cut: the engine finished the statement, so it owes nothing.
+        let returned = match &end {
+            StatementEnd::Complete(o) => Some(Some(o.rows)),
+            StatementEnd::Truncated(_) => Some(None),
+            StatementEnd::Skipped
+            | StatementEnd::Failed(_)
+            | StatementEnd::Stopped { .. }
+            | StatementEnd::Planned => None,
+        };
+        let (shown, ran) = (tally.shown(end), plan.ran(&tally));
+        let say = async {
+            if ended {
+                tell(stmt, shown, ran).await;
+            } else {
+                done(stmt, shown, ran).await;
+            }
+        };
         // The stream borrows the script, whose state is read next. Its lock is gone with it, so
         // a commit's release stops waiting on this read before the report goes out.
-        drop(stream);
+        if let Some(returned) = returned.filter(|_| tally.dropped) {
+            drop(stream);
+            let state = script.transaction_state();
+            let news = StopNews::Dropped { returned, state };
+            cx.after_stop(stmt, news).await;
+            say.await;
+        } else {
+            say.await;
+            drop(stream);
+        }
         drop(parked);
         let next = tally.then.take().map_or(After::Idle, After::Next);
         if failed {
@@ -2397,6 +2646,7 @@ async fn run_explain(
         stmt: 0,
         sql: pending.sql().to_owned(),
         writes: Writes::No,
+        can_persist: false,
     })
     .await;
     let result = pending.run().await;
@@ -2490,6 +2740,9 @@ struct Plan {
     /// The statement may write or returns no columns: its work may be done before its rows are
     /// read, so a Stop, Commit or Rollback reads on to the engine's own answer.
     to_end: bool,
+    /// The transaction before the statement ran. Unless it was surely idle, cutting the
+    /// statement could lose what an open block did before it.
+    state: TxnState,
     started: Instant,
 }
 
@@ -2517,6 +2770,16 @@ struct Tally {
     /// The Commit or Rollback that runs once the statement has ended. While it waits the inbox
     /// is left unread, so nothing queued behind it can replace it.
     then: Option<Command>,
+    /// When a Stop came. It leaves the write's end to learn, not its rows, so those are read and
+    /// dropped from then on.
+    stop_at: Option<tokio::time::Instant>,
+    /// The tab was told that this takes long, so a further Stop ends the statement.
+    overdue: bool,
+    /// Whether any row was dropped.
+    dropped: bool,
+    /// How long dropped rows have been read, and when the last of them arrived.
+    dropping: Duration,
+    dropped_at: Option<Instant>,
 }
 
 impl Tally {
@@ -2525,14 +2788,64 @@ impl Tally {
     fn reads_on(&mut self, command: Command, plan: &Plan, run_id: u64) -> Option<Command> {
         let stop = matches!(command, Command::Stop { run_id: r } if r == run_id);
         let end = matches!(command, Command::Commit | Command::Rollback);
-        if !plan.to_end || !(stop || end) {
+        if !plan.to_end || !(stop || end) || (stop && self.overdue) {
             return Some(command);
         }
         self.stop_seen = true;
+        if stop {
+            self.stop_at.get_or_insert_with(tokio::time::Instant::now);
+        }
         if end {
             self.then = Some(command);
         }
         None
+    }
+
+    // The first batch is kept, so a short result is still shown whole.
+    fn drops(&self) -> bool {
+        self.stop_at.is_some() && self.rows > 0
+    }
+
+    // Whether a stopped statement may be cut once its time is over: cutting it must cost no
+    // transaction, unless a Rollback is about to end that anyway.
+    fn limited(&self, plan: &Plan) -> bool {
+        plan.state == TxnState::Idle || matches!(self.then, Some(Command::Rollback))
+    }
+
+    // When the tab is to hear that a statement which may not be cut takes long.
+    fn overdue_at(&self, plan: &Plan, time: Duration) -> Option<tokio::time::Instant> {
+        let waits = !self.overdue && !self.limited(plan);
+        self.stop_at.filter(|_| waits).map(|at| at + time)
+    }
+
+    // Drops a batch; false when the write had already used up its `time`. A server may hold back
+    // its last rows until a silent commit is over, so one long wait counts little and the batch
+    // that ends it is never the one that cuts.
+    fn drop_batch(&mut self, time: Duration) -> bool {
+        self.dropped = true;
+        let over = self.dropping > time;
+        let waited = self.dropped_at.map_or(Duration::ZERO, |at| at.elapsed());
+        self.dropping += waited.min(time / 10);
+        self.dropped_at = Some(Instant::now());
+        !over
+    }
+
+    // The end of a statement whose later rows were dropped: it ran as `end` says, but the tab
+    // holds only the rows sent. No limit did that, so `truncated_by` stays as it was.
+    fn shown(&self, end: StatementEnd) -> StatementEnd {
+        match end {
+            StatementEnd::Complete(mut o) | StatementEnd::Truncated(mut o) if self.dropped => {
+                o.truncated = true;
+                o.rows = self.rows;
+                StatementEnd::Truncated(o)
+            }
+            StatementEnd::Complete(_)
+            | StatementEnd::Truncated(_)
+            | StatementEnd::Skipped
+            | StatementEnd::Failed(_)
+            | StatementEnd::Stopped { .. }
+            | StatementEnd::Planned => end,
+        }
     }
 
     // The clock starts at the stream's first pause; later pauses keep it running.
@@ -2629,6 +2942,13 @@ async fn pump(
                 Err(TryRecvError::Closed) => return Flow::Hangup,
             }
         }
+        // What waits behind a Commit is read only for the end the user was told they can ask for.
+        if tally.overdue && tally.then.is_some() {
+            let ends = |c: &Command| matches!(c, Command::Close) || cx.stops(c);
+            if let Some(flow) = cx.inbox.take(ends).and_then(|c| cut_by(c, cx.run_id)) {
+                return flow;
+            }
+        }
         // Only a stream still parking is turned automatic: a running Fetch all is not.
         if parks && parked.is_some_and(Parked::is_released) {
             (parks, automatic) = (false, true);
@@ -2712,12 +3032,20 @@ async fn pump(
                 Some(Ok(None)) => return Flow::Hangup,
             }
         }
-        // A held batch goes out first; a cut drops it unsent.
+        // A held batch goes out first; a cut or a Stop drops it unsent.
+        if tally.drops() && held.take().is_some() {
+            tally.dropped = true;
+        }
         let next = match held.take() {
             Some(batch) => Ok(Some(batch)),
-            None => stream.next_batch().await,
+            None => next_batch(stream, cx, plan, tally).await,
         };
         match next {
+            Ok(Some(_)) if tally.drops() => {
+                if !tally.drop_batch(cx.tuning.stop_reads) && tally.limited(plan) {
+                    return Flow::Cut(StopReason::User, None);
+                }
+            }
             Ok(Some(batch)) => {
                 // Only a sent batch counts, so a held one is weighed as it goes out.
                 tally.heap = tally.heap.saturating_add(batch.heap_bytes() as u64);
@@ -2749,6 +3077,32 @@ async fn pump(
             Err(e) => return failed(e, cx, plan).await,
         }
     }
+}
+
+/// The stream's next batch. Meanwhile it tells the tab, once, when a stopped statement that may
+/// not be cut takes long; only a Stop sent after that ends it.
+async fn next_batch(
+    stream: &mut ResultStream<'_>,
+    cx: &Ctx<'_>,
+    plan: &Plan,
+    tally: &mut Tally,
+) -> Result<Option<ResultBatch>, ExecuteError> {
+    let Some(at) = tally.overdue_at(plan, cx.tuning.stop_reads) else {
+        return stream.next_batch().await;
+    };
+    let mut batch = std::pin::pin!(stream.next_batch());
+    // A steady stream always has a batch ready, so the clock is asked first.
+    let mark = std::pin::pin!(tokio::time::sleep_until(at));
+    if let Either::Right((ready, _)) = select(mark, batch.as_mut()).await {
+        return ready;
+    }
+    tally.overdue = true;
+    while cx.inbox.take(|c| cx.stops(c)).is_some() {}
+    let news = StopNews::Overdue {
+        open: plan.state != TxnState::Unknown,
+    };
+    cx.after_stop(plan.stmt, news).await;
+    batch.await
 }
 
 /// Whether a stream that stopped yielding batches resumes or ends.
@@ -2949,6 +3303,7 @@ fn after_park(e: &ExecuteError) -> AfterPark {
         ExecuteError::Database { .. }
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::Syntax { .. }
         | _ => AfterPark::Failed,
@@ -2991,12 +3346,7 @@ enum Answer {
 /// Waits for the answer to statement `stmt` of run `run_id`; this run's Stop ends the script,
 /// a new Run, a Commit, a Rollback or a Close abandons it, a Count or Export is refused, and
 /// answers meant for anything else are ignored.
-async fn answer(
-    inbox: &Receiver<Command>,
-    events: &Sender<Event>,
-    run_id: u64,
-    stmt: usize,
-) -> Answer {
+async fn answer(inbox: &Inbox, events: &Sender<Event>, run_id: u64, stmt: usize) -> Answer {
     loop {
         match inbox.recv().await {
             Err(_) => return Answer::Hangup,
@@ -3028,15 +3378,15 @@ async fn answer(
 #[cfg(test)]
 mod tests {
     use super::{
-        After, AfterPark, AppLimits, Command, Ctx, Event, NOT_COMMITTED, RunnerSpec, RunnerTuning,
-        StatementEnd, StopReason, Tail, after_park, lost_connection, settle_failed, spawn_gated,
-        spawn_tuned, sqlite_file,
+        After, AfterPark, AppLimits, Command, Ctx, Event, Inbox, NOT_COMMITTED, RunnerSpec,
+        RunnerTuning, StatementEnd, StopReason, Tail, after_park, close_is_news, lost_connection,
+        settle_failed, spawn_gated, spawn_tuned, sqlite_file,
     };
     use crate::parks;
     use crate::results::ResultLedger;
     use crate::txn::{NOTHING_OPEN, TXN_UNDONE, TXN_UNSURE, TxnTrack, WRITE_UNCONFIRMED};
     use dbento_core::{Engine, ExecuteError, Outcome, TxnState, Writes};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -3079,6 +3429,25 @@ mod tests {
         }
     }
 
+    /// Only what the user has not read yet is worth telling when a session closes.
+    #[test]
+    fn a_close_tells_only_news() {
+        let late = ExecuteError::database("P0001", "too late");
+        let told = [late.to_string()];
+        let news = |e: &ExecuteError, told: &[String], unconfirmed, stopped| {
+            close_is_news(e, told, unconfirmed, stopped)
+        };
+        assert!(news(&late, &[], false, false));
+        assert!(!news(&late, &told, false, false), "shown before");
+        assert!(!news(&ExecuteError::SessionClosed, &[], false, false));
+        assert!(news(&ExecuteError::WriteUnconfirmed, &[], false, false));
+        assert!(!news(&ExecuteError::WriteUnconfirmed, &[], true, false));
+        for e in [ExecuteError::Cancelled, ExecuteError::Timeout] {
+            assert!(news(&e, &[], false, false));
+            assert!(!news(&e, &[], false, true), "the user's own stop");
+        }
+    }
+
     /// One event slot, so the runner blocks on every send the test has not read yet.
     fn one_slot(idle_ms: u64) -> RunnerTuning {
         RunnerTuning {
@@ -3086,6 +3455,7 @@ mod tests {
             idle_complete: Duration::from_millis(idle_ms),
             events_capacity: 1,
             park_at_cap: Duration::from_secs(30),
+            ..RunnerTuning::default()
         }
     }
 
@@ -3139,32 +3509,65 @@ mod tests {
         assert_eq!(parks::holding(file), 0, "and not leaked after it");
     }
 
+    /// A run of one statement, a write that a Commit waits for.
+    fn ctx<'a>(
+        inbox: &'a Inbox,
+        events: &'a async_channel::Sender<Event>,
+        ledger: &'a ResultLedger,
+        txn: &'a Mutex<TxnTrack>,
+    ) -> Ctx<'a> {
+        Ctx {
+            run_id: 1,
+            inbox,
+            events,
+            tuning: RunnerTuning::default(),
+            ledger,
+            file: None,
+            txn,
+            trail: Mutex::default(),
+            told: Mutex::default(),
+            executed: 1.into(),
+            unreported: 1.into(),
+            to_end: AtomicBool::new(true),
+            undoes: AtomicBool::new(false),
+            unfinished: AtomicBool::new(false),
+            late_cut: Mutex::default(),
+            block_gone: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+        }
+    }
+
+    /// A late timeout is doubted from the trail, which must not take a write that the open
+    /// transaction undoes for one that may have been saved.
+    #[test]
+    fn the_trail_keeps_only_a_write_that_could_persist() {
+        let (_commands, inbox) = async_channel::unbounded();
+        let inbox = Inbox::from(inbox);
+        let (events, _seen) = async_channel::unbounded();
+        let (ledger, txn) = (ResultLedger::new(), Mutex::new(TxnTrack::default()));
+        let insert = "INSERT INTO t VALUES (1) RETURNING x";
+        for can_persist in [true, false] {
+            let cx = ctx(&inbox, &events, &ledger, &txn);
+            cx.executing(0, insert, can_persist);
+            let trail = super::lock(&cx.trail).clone();
+            let told = trail.unsure(Engine::Duckdb, &ExecuteError::Timeout, true);
+            assert_eq!(told.is_some(), can_persist);
+        }
+    }
+
     /// What a write that failed in `state` says each time its run looks at the transaction, with
     /// a Commit arriving before the last look only.
     async fn told(open: bool, undoes: bool, state: TxnState, looks: usize) -> Vec<(String, bool)> {
         let (commands, inbox) = async_channel::unbounded();
+        let inbox = Inbox::from(inbox);
         let (events, seen) = async_channel::unbounded();
         let mut track = TxnTrack::default();
         if open {
             track.began();
         }
-        let cx = Ctx {
-            run_id: 1,
-            inbox: &inbox,
-            events: &events,
-            tuning: RunnerTuning::default(),
-            ledger: &ResultLedger::new(),
-            file: None,
-            txn: &Mutex::new(track),
-            trail: Mutex::default(),
-            executed: 1.into(),
-            unreported: 1.into(),
-            to_end: AtomicBool::new(true),
-            undoes: AtomicBool::new(undoes),
-            unfinished: AtomicBool::new(false),
-            block_gone: AtomicBool::new(false),
-            refused: AtomicBool::new(false),
-        };
+        let (ledger, txn) = (ResultLedger::new(), Mutex::new(track));
+        let cx = ctx(&inbox, &events, &ledger, &txn);
+        cx.undoes.store(undoes, Ordering::Relaxed);
         for look in 1..=looks {
             if look == looks {
                 commands.try_send(Command::Commit).unwrap();
@@ -3382,8 +3785,9 @@ mod tests {
 
     #[test]
     fn a_late_stop_on_sql_server_says_the_batch_may_have_kept_its_changes() {
-        let message = |engine, e, write| {
-            let event = settle_failed(Some(1), Some(0), engine, &e, write);
+        let message = |engine, e: ExecuteError, write: Option<&str>| {
+            let unsure = write.and_then(|sql| e.unsure_write(engine, sql));
+            let event = settle_failed(Some(1), Some(0), engine, &e, unsure);
             let Event::SettleFailed { message, .. } = event else {
                 panic!("{event:?}");
             };
@@ -3411,8 +3815,10 @@ mod tests {
 
     #[test]
     fn a_late_stop_of_a_write_says_when_it_may_have_been_saved() {
-        let message = |engine, write| {
-            let event = settle_failed(Some(1), Some(0), engine, &ExecuteError::Cancelled, write);
+        let message = |engine, write: Option<&str>| {
+            let e = ExecuteError::Cancelled;
+            let unsure = write.and_then(|sql| e.unsure_write(engine, sql));
+            let event = settle_failed(Some(1), Some(0), engine, &e, unsure);
             let Event::SettleFailed { message, .. } = event else {
                 panic!("{event:?}");
             };
@@ -3433,6 +3839,18 @@ mod tests {
         let plain = ExecuteError::Cancelled.to_string();
         assert_eq!(message(Engine::Postgres, Some(insert)), plain);
         assert_eq!(message(Engine::Mysql, None), plain, "only a read was cut");
+    }
+
+    #[test]
+    fn a_late_error_in_doubt_keeps_its_code() {
+        let e = ExecuteError::database("P0001", "stopped half way");
+        let unsure = e.unsure_write(Engine::Postgres, "CALL p()");
+        let event = settle_failed(Some(1), Some(0), Engine::Postgres, &e, unsure);
+        let Event::SettleFailed { message, .. } = event else {
+            panic!("{event:?}");
+        };
+        assert!(message.contains("may or may not have"), "{message}");
+        assert!(message.ends_with(" (P0001)"), "{message}");
     }
 
     #[test]

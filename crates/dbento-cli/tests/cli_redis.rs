@@ -119,3 +119,31 @@ async fn a_write_cut_before_its_answer_is_marked_unconfirmed() {
     assert_eq!(error["code"], "session_closed", "{out}");
     assert_eq!(error["write_unconfirmed"], true, "{out}");
 }
+
+#[tokio::test]
+async fn a_timed_out_write_is_marked_unconfirmed_and_a_read_is_not() {
+    let db = redis_db().await;
+    let ws = workspace(&db, &[]);
+    for (command, marked) in [
+        ("BLPOP clirt:never 0", true),
+        ("XREAD BLOCK 0 STREAMS clirt:nostream $", false),
+    ] {
+        let args = [
+            "query",
+            "wr",
+            command,
+            "--timeout",
+            "500ms",
+            "--format",
+            "json",
+        ];
+        let (code, out, err) = dbento_in(&db, &ws, &args);
+        assert_eq!(code, 1, "{command}: {err}");
+        let error = &statements(&out)[0]["error"];
+        assert_eq!(error["code"], "timeout", "{command}: {out}");
+        let mark = marked.then_some(&json!(true));
+        assert_eq!(error.get("write_unconfirmed"), mark, "{command}: {out}");
+        let message = error["message"].as_str().unwrap();
+        assert_eq!(message.contains("may or may not"), marked, "{message}");
+    }
+}

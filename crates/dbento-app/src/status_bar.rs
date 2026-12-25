@@ -13,7 +13,9 @@ use gpui_kit::{
 
 use crate::link::LinkState;
 use crate::query_tab::QueryTab;
-use crate::results_pane::{MORE_ROWS, MORE_ROWS_RELEASED, format_rows, row_count, stopped};
+use crate::results_pane::{
+    MORE_ROWS, MORE_ROWS_RELEASED, format_rows, kept_rows, row_count, stopped,
+};
 use crate::runner::{StatementEnd, StopReason};
 use crate::sidebar::{color_name, tag_color};
 use crate::tab_model::{Aftermath, CapView, StatementResult, TabModel};
@@ -120,6 +122,8 @@ pub enum StatusMark {
     Failed,
     /// The run is still going.
     Running,
+    /// A write waits at its first rows: it has not ended, so it can still fail or be cancelled.
+    Paused,
     /// The statement was skipped, or stopped by the user, a new run or a close: neither a
     /// failure nor a success.
     Neutral,
@@ -149,13 +153,17 @@ pub fn status_mark(end: Option<&StatementEnd>, running: bool) -> StatusMark {
     }
 }
 
-/// The mark for `r`, whose late failure outranks the end it first reported.
-pub fn statement_mark(r: &StatementResult, running: bool) -> StatusMark {
+/// The mark for `r`, whose late failure outranks the end it first reported. `paused` says that
+/// `r` is a write [waiting at its first rows](TabModel::paused_write).
+pub fn statement_mark(r: &StatementResult, running: bool, paused: bool) -> StatusMark {
     match r.after {
         Aftermath::Failed(_) => StatusMark::Failed,
-        Aftermath::Plain | Aftermath::NotSaved | Aftermath::Unsure(_) => {
-            status_mark(r.store.end(), running)
-        }
+        _ if paused => StatusMark::Paused,
+        Aftermath::Plain
+        | Aftermath::NotSaved
+        | Aftermath::Dropped { .. }
+        | Aftermath::Held
+        | Aftermath::Unsure(_) => status_mark(r.store.end(), running),
     }
 }
 
@@ -256,9 +264,14 @@ pub fn status_bar(
         .or(results.len().checked_sub(1))
         .map(|ix| &results[ix]);
     if let Some(r) = subject {
-        let (icon, color, word) = match statement_mark(r, model.running()) {
+        // Once the user ends the wait the write runs on, though its pause still stands.
+        let paused = model.paused_write() == Some(r.stmt);
+        let waits = paused && !model.ending_pause();
+        let running = model.running() || (paused && !waits);
+        let (icon, color, word) = match statement_mark(r, running, waits) {
             StatusMark::Failed => (ui::Icons::CircleX, danger, "failed"),
             StatusMark::Running => (ui::Icons::Clock, dim, "running"),
+            StatusMark::Paused => (ui::Icons::CirclePause, warning, "paused"),
             StatusMark::Neutral => (ui::Icons::CircleStop, dim, "not finished"),
             StatusMark::Done => (ui::Icons::CircleCheck, success, "done"),
         };
@@ -289,7 +302,9 @@ pub fn status_bar(
         if !r.store.columns().is_empty() {
             let rows = match model.awaiting_rows(r.stmt) {
                 Some(_) => "Running\u{2026}".to_owned(),
-                None => row_count(r.store.rows(), model.more_rows(r.stmt) || stopped(r)),
+                None => kept_rows(r).unwrap_or_else(|| {
+                    row_count(r.store.rows(), model.more_rows(r.stmt) || stopped(r))
+                }),
             };
             last = last.child(figure("status-rows", rows));
         }
@@ -313,9 +328,11 @@ pub fn status_bar(
         .filter(|r| r.stmt == 0 && model.continuation().is_some())
         .filter(|r| !matches!(r.after, Aftermath::Failed(_)))
         .map(|_| MORE_ROWS_RELEASED.to_owned());
+    // The footer tells of dropped rows, which no limit cut.
+    let limited = subject.filter(|r| !matches!(r.after, Aftermath::Dropped { .. }));
     let cut = truncation_text(
-        subject.and_then(|r| r.store.end()),
-        subject.and_then(|r| model.cap_view(r.stmt)),
+        limited.and_then(|r| r.store.end()),
+        limited.and_then(|r| model.cap_view(r.stmt)),
     );
     if let Some(text) = paused {
         left = left.child(ui::chip("status-paused", text, cx).text_color(dim));

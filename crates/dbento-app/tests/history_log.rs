@@ -3,8 +3,8 @@ use crate::support::{LONG, fixture, init_tokio, opened, spec, wait_real};
 use dbento_app::app::AppPaths;
 use dbento_app::history::{HistoryLog, history_outcome};
 use dbento_app::result_body::{ResultBody, result_body};
-use dbento_app::runner::{Event, StatementEnd, StopReason};
-use dbento_app::tab_model::{Aftermath, CUT_WRITE, TabModel};
+use dbento_app::runner::{Event, StatementEnd, StopNews, StopReason};
+use dbento_app::tab_model::{Aftermath, CUT_WRITE, DroppedIn, HELD_WRITE, TabModel};
 use dbento_app::txn::COMMIT_UNCONFIRMED;
 use dbento_core::{
     Engine, ExecuteError, ExplainMode, History, HistoryEntry, HistoryFilter, HistoryOutcome,
@@ -74,6 +74,7 @@ fn a_skip_and_a_settle_failure_are_recorded(cx: &mut TestAppContext) {
             stmt: 0,
             sql: "UPDATE t SET x = 0".into(),
             writes: Writes::Yes,
+            can_persist: true,
         });
         m.apply(Event::StatementDone {
             run_id: 0,
@@ -264,6 +265,7 @@ fn a_commit_cut_before_its_answer_is_recorded_as_failed_and_the_insert_keeps_its
             stmt: 2,
             sql: "COMMIT".into(),
             writes: Writes::Yes,
+            can_persist: true,
         });
         m.apply(Event::StatementDone {
             run_id,
@@ -345,6 +347,7 @@ fn a_statement_lost_with_its_runner_is_recorded_as_failed(cx: &mut TestAppContex
             stmt: 0,
             sql: "SELECT 1".into(),
             writes: Writes::No,
+            can_persist: false,
         });
         m.apply(Event::Stopped {
             message: "session stopped".into(),
@@ -486,6 +489,7 @@ fn a_duckdb_write_cancelled_before_it_started_is_recorded_as_unknown(cx: &mut Te
                 stmt,
                 sql: sql.into(),
                 writes,
+                can_persist: writes != Writes::No,
             });
             m.apply(Event::StatementDone {
                 run_id,
@@ -538,6 +542,19 @@ fn a_cancelled_postgres_call_is_recorded_as_unknown(cx: &mut TestAppContext) {
 }
 
 const INSERT: &str = "INSERT INTO t VALUES (1)";
+const ENGINES: [Engine; 11] = [
+    Engine::Postgres,
+    Engine::Sqlite,
+    Engine::Duckdb,
+    Engine::Mysql,
+    Engine::Mssql,
+    Engine::Libsql,
+    Engine::Surrealdb,
+    Engine::Mongodb,
+    Engine::Redis,
+    Engine::Dynamodb,
+    Engine::S3,
+];
 const CUT: [StopReason; 3] = [StopReason::User, StopReason::NewRun, StopReason::Closed];
 
 fn stopped(reason: StopReason) -> StatementEnd {
@@ -546,19 +563,21 @@ fn stopped(reason: StopReason) -> StatementEnd {
 
 #[test]
 fn a_stopped_write_leaves_its_doubt_and_a_read_none() {
-    let of = |raw: &StatementEnd, engine, writes| Aftermath::of(raw, Some(engine), writes, INSERT);
+    let of = |raw: &StatementEnd, engine, writes: Option<Writes>| {
+        let can_persist = writes.is_some_and(|w| w != Writes::No);
+        Aftermath::of(raw, Some(engine), writes, can_persist, INSERT)
+    };
     let cut = || Aftermath::Unsure(CUT_WRITE.into());
     let cancelled = StatementEnd::Failed(ExecuteError::Cancelled);
-    for engine in [
-        Engine::Postgres,
-        Engine::Sqlite,
-        Engine::Duckdb,
-        Engine::Mysql,
-    ] {
+    for engine in ENGINES {
         let said = ExecuteError::cancelled_write(engine, INSERT);
+        let late = ExecuteError::Timeout.unsure_write(engine, INSERT);
         for writes in [Writes::Yes, Writes::Unknown] {
             let want = said.clone().map_or(Aftermath::NotSaved, Aftermath::Unsure);
             assert_eq!(of(&cancelled, engine, Some(writes)), want, "{engine:?}");
+            let timeout = StatementEnd::Failed(ExecuteError::Timeout);
+            let want = late.clone().map_or(Aftermath::Plain, Aftermath::Unsure);
+            assert_eq!(of(&timeout, engine, Some(writes)), want, "{engine:?}");
             for reason in CUT.into_iter().chain([StopReason::Lost]) {
                 assert_eq!(of(&stopped(reason), engine, Some(writes)), cut());
             }
@@ -567,34 +586,67 @@ fn a_stopped_write_leaves_its_doubt_and_a_read_none() {
                 StatementEnd::Skipped,
                 StatementEnd::Complete(Outcome::complete(1)),
                 StatementEnd::Truncated(Outcome::complete(1)),
-                StatementEnd::Failed(ExecuteError::Timeout),
+                StatementEnd::Failed(ExecuteError::database("1", "no such table")),
+                // Its own text already tells the doubt.
+                StatementEnd::Failed(ExecuteError::WriteUnconfirmed),
             ] {
                 assert_eq!(of(&plain, engine, Some(writes)), Aftermath::Plain);
             }
         }
         for writes in [Some(Writes::No), None] {
-            assert_eq!(of(&cancelled, engine, writes), Aftermath::Plain);
-            assert_eq!(
-                of(&stopped(StopReason::User), engine, writes),
-                Aftermath::Plain
-            );
+            for raw in [
+                &cancelled,
+                &StatementEnd::Failed(ExecuteError::Timeout),
+                &stopped(StopReason::User),
+            ] {
+                assert_eq!(of(raw, engine, writes), Aftermath::Plain, "{engine:?}");
+            }
         }
     }
-    let call = Aftermath::of(
-        &cancelled,
-        Some(Engine::Postgres),
-        Some(Writes::Yes),
-        "CALL p()",
-    );
-    assert!(matches!(call, Aftermath::Unsure(_)), "{call:?}");
-    let unknown = Aftermath::of(&cancelled, None, Some(Writes::Yes), INSERT);
+    let unknown = Aftermath::of(&cancelled, None, Some(Writes::Yes), true, INSERT);
     assert_eq!(unknown, cut(), "an engine nobody knows proves nothing");
+}
+
+/// The open transaction undoes the write, so no end of it may claim that it can be saved. Only an
+/// engine that surely undoes a cancelled statement lets the tab say that nothing was.
+#[test]
+fn a_write_that_the_open_transaction_undoes_leaves_no_doubt() {
+    let of = |raw: &StatementEnd, engine, sql: &str| {
+        Aftermath::of(raw, Some(engine), Some(Writes::Yes), false, sql)
+    };
+    let failed = StatementEnd::Failed;
+    for engine in ENGINES {
+        let want = match engine {
+            Engine::Postgres | Engine::Sqlite => Aftermath::NotSaved,
+            Engine::Duckdb
+            | Engine::Mysql
+            | Engine::Mssql
+            | Engine::Libsql
+            | Engine::Surrealdb
+            | Engine::Mongodb
+            | Engine::Redis
+            | Engine::Dynamodb
+            | Engine::S3 => Aftermath::Plain,
+        };
+        assert_eq!(of(&failed(ExecuteError::Cancelled), engine, INSERT), want);
+        for raw in [
+            failed(ExecuteError::Timeout),
+            failed(ExecuteError::unreadable("a VARIANT", false)),
+            stopped(StopReason::User),
+            stopped(StopReason::Lost),
+        ] {
+            assert_eq!(of(&raw, engine, INSERT), Aftermath::Plain, "{engine:?}");
+        }
+    }
+    let raised = failed(ExecuteError::database("P0001", "stopped half way"));
+    assert_eq!(of(&raised, Engine::Postgres, "CALL p()"), Aftermath::Plain);
 }
 
 #[test]
 fn stopped_and_failed_ends_map_to_their_outcomes() {
     let outcome = |raw: &StatementEnd, engine, writes| {
-        let after = Aftermath::of(raw, Some(engine), Some(writes), INSERT);
+        let can_persist = writes != Writes::No;
+        let after = Aftermath::of(raw, Some(engine), Some(writes), can_persist, INSERT);
         history_outcome(raw, Some(engine), &after)
     };
     let cancelled = StatementEnd::Failed(ExecuteError::Cancelled);
@@ -629,12 +681,12 @@ fn stopped_and_failed_ends_map_to_their_outcomes() {
                     rows_affected: None
                 }
             );
-            let timeout = StatementEnd::Failed(ExecuteError::Timeout);
-            assert_eq!(
-                outcome(&timeout, engine, any),
-                failed(&ExecuteError::Timeout.message_for(engine))
-            );
         }
+        let timeout = StatementEnd::Failed(ExecuteError::Timeout);
+        let plain = ExecuteError::Timeout.message_for(engine);
+        assert_eq!(read(&timeout), failed(&plain));
+        let unsure = ExecuteError::Timeout.unsure_write(engine, INSERT);
+        assert_eq!(write(&timeout), failed(&unsure.unwrap_or(plain)));
     }
 }
 
@@ -646,4 +698,61 @@ fn the_app_records_into_its_history_file(cx: &mut TestAppContext) {
     let path = AppPaths::in_dir(o.files.path()).history;
     wait_real(cx, "the entry", |_| entries(&path).len() == 1);
     assert_eq!(entries(&path)[0].sql(), "SELECT 1");
+}
+
+/// The write ran to its end, so the history counts what it returned and not what the tab kept.
+#[test]
+fn a_write_whose_rows_were_dropped_is_recorded_whole() {
+    let mut shown = Outcome::complete(2_048);
+    shown.truncated = true;
+    let end = StatementEnd::Truncated(shown);
+    let recorded = |returned| {
+        let block = DroppedIn::Alone;
+        history_outcome(
+            &end,
+            Some(Engine::Postgres),
+            &Aftermath::Dropped { returned, block },
+        )
+    };
+    let ok = |rows, truncated| HistoryOutcome::Ok {
+        rows,
+        truncated,
+        rows_affected: None,
+    };
+    assert_eq!(recorded(Some(5_000)), ok(5_000, false));
+    assert_eq!(recorded(None), ok(2_048, true));
+}
+
+/// The write was recorded as cancelled when it was cut; only its settle shows that the open
+/// transaction may hold it, so that is one more entry.
+#[gpui_kit::test]
+fn a_write_held_by_its_open_transaction_is_recorded_so(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+    let (m, path) = logged(cx, &fx, dir.path());
+    m.update(cx, |m, cx| {
+        let (run_id, stmt) = (m.run_id(), 0);
+        m.apply(Event::Executing {
+            run_id,
+            stmt,
+            sql: "INSERT INTO t VALUES (4) RETURNING x".into(),
+            writes: Writes::Yes,
+            can_persist: false,
+        });
+        let (reason, news) = (StopReason::User, StopNews::Held);
+        m.apply(Event::StatementDone {
+            run_id,
+            stmt,
+            end: StatementEnd::Stopped { rows: 1, reason },
+            elapsed: Duration::ZERO,
+        });
+        m.apply(Event::AfterStop { run_id, stmt, news });
+        cx.notify();
+    });
+    m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "three entries", |_| entries(&path).len() == 3);
+    let message = format!("after the statement: {HELD_WRITE}");
+    assert_eq!(
+        entries(&path)[1].outcome(),
+        &HistoryOutcome::Failed { message }
+    );
 }

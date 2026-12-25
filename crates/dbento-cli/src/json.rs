@@ -67,14 +67,21 @@ fn quote(s: &str) -> String {
 
 /// Writes the `"error"` object; an error with its own SQLSTATE (MySQL) also carries it, with
 /// the native code repeated as `error_number`, so Postgres and SQLite output stays unchanged.
-/// A write that may or may not have been saved carries `write_unconfirmed`, absent otherwise.
-fn write_error(out: &mut impl Write, e: &ExecuteError, engine: Engine) -> io::Result<()> {
+/// A write that may have been saved, whole or in part, carries `write_unconfirmed`, else absent;
+/// `unsure` is the error's text when that doubt comes from a stop or an unreadable value.
+fn write_error(
+    out: &mut impl Write,
+    e: &ExecuteError,
+    unsure: Option<&str>,
+    engine: Engine,
+) -> io::Result<()> {
     let (code, message) = error_code(e, engine);
+    let message = unsure.unwrap_or(&message);
     write!(
         out,
         "{{\"code\":{},\"message\":{}",
         quote(&code),
-        quote(&message)
+        quote(message)
     )?;
     if let Some(sqlstate) = error_sqlstate(e) {
         write!(
@@ -85,7 +92,7 @@ fn write_error(out: &mut impl Write, e: &ExecuteError, engine: Engine) -> io::Re
         )?;
     }
     // Other failures share its codes, so the mark is how a script tells this one apart.
-    if e.write_unconfirmed() {
+    if e.write_unconfirmed() || unsure.is_some() {
         out.write_all(b",\"write_unconfirmed\":true")?;
     }
     out.write_all(b"}")
@@ -117,7 +124,9 @@ pub(crate) fn error_code(e: &ExecuteError, engine: Engine) -> (String, String) {
         ExecuteError::Cancelled => ("cancelled".to_owned(), e.message_for(engine)),
         ExecuteError::ReadOnlyViolation { message } => ("read_only".to_owned(), message.clone()),
         ExecuteError::Unsupported { reason } => ("unsupported".to_owned(), reason.clone()),
-        // The CLI's JSON contract predates the split; transaction control stays "unsupported".
+        // The CLI's JSON contract predates both splits, so an unreadable value and transaction
+        // control stay "unsupported".
+        ExecuteError::Unreadable { .. } => ("unsupported".to_owned(), e.message_for(engine)),
         ExecuteError::TransactionControl { reason } => ("unsupported".to_owned(), reason.clone()),
         ExecuteError::Syntax { .. } => ("syntax".to_owned(), e.message_for(engine)),
         ExecuteError::UnboundParameters { .. } => {
@@ -240,6 +249,7 @@ impl<W: Write> Sink for JsonSink<W> {
         index: usize,
         sql: Option<&str>,
         error: &ExecuteError,
+        unsure: Option<&str>,
         elapsed: Duration,
     ) -> io::Result<()> {
         // A failure mid-stream keeps the rows already written and closes them off first.
@@ -251,7 +261,7 @@ impl<W: Write> Sink for JsonSink<W> {
             write!(self.out, "{{\"index\":{index},\"sql\":{sql}")?;
         }
         self.out.write_all(b",\"status\":\"error\",\"error\":")?;
-        write_error(&mut self.out, error, self.engine)?;
+        write_error(&mut self.out, error, unsure, self.engine)?;
         self.out.write_all(b"}")?;
         self.out.flush()
     }
@@ -271,7 +281,7 @@ impl<W: Write> Sink for JsonSink<W> {
         self.out.flush()
     }
 
-    fn end(&mut self, closing: Option<&ExecuteError>) -> io::Result<()> {
+    fn end(&mut self, closing: Option<&ExecuteError>, unsure: Option<&str>) -> io::Result<()> {
         if self.wrote_statement {
             self.out.write_all(b"\n")?;
         }
@@ -279,7 +289,7 @@ impl<W: Write> Sink for JsonSink<W> {
         // The statements were streamed before the close, so its failure is a run-level field.
         if let Some(e) = closing {
             self.out.write_all(b",\"error\":")?;
-            write_error(&mut self.out, e, self.engine)?;
+            write_error(&mut self.out, e, unsure, self.engine)?;
         }
         self.out.write_all(b"}\n")?;
         self.out.flush()
@@ -345,7 +355,8 @@ mod tests {
         let mut out = Vec::new();
         let mut sink = JsonSink::new(&mut out, Engine::Postgres);
         sink.begin("pg").unwrap();
-        sink.end(Some(&ExecuteError::StoppedAtDrainCap)).unwrap();
+        sink.end(Some(&ExecuteError::StoppedAtDrainCap), None)
+            .unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(doc["error"]["code"], "session_closed");
         assert_eq!(
@@ -360,7 +371,8 @@ mod tests {
         let mut out = Vec::new();
         let mut sink = JsonSink::new(&mut out, Engine::Mysql);
         sink.begin("my").unwrap();
-        sink.end(Some(&ExecuteError::StoppedAtDrainCap)).unwrap();
+        sink.end(Some(&ExecuteError::StoppedAtDrainCap), None)
+            .unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(doc["error"]["code"], "session_closed");
         assert_eq!(
@@ -373,15 +385,26 @@ mod tests {
 
     /// The JSON document of a run whose only error is `e`, met at the close or by a statement.
     fn failed_json(e: &ExecuteError, at_close: bool) -> serde_json::Value {
+        unsure_json(e, None, at_close)
+    }
+
+    /// `failed_json` of an error whose text is `unsure` because it leaves a write in doubt.
+    fn unsure_json(e: &ExecuteError, unsure: Option<&str>, at_close: bool) -> serde_json::Value {
         let mut out = Vec::new();
         let mut sink = JsonSink::new(&mut out, Engine::Postgres);
         sink.begin("pg").unwrap();
         if at_close {
-            sink.end(Some(e)).unwrap();
+            sink.end(Some(e), unsure).unwrap();
         } else {
-            sink.failed(0, Some("insert into t values (1)"), e, Duration::ZERO)
-                .unwrap();
-            sink.end(None).unwrap();
+            sink.failed(
+                0,
+                Some("insert into t values (1)"),
+                e,
+                unsure,
+                Duration::ZERO,
+            )
+            .unwrap();
+            sink.end(None, None).unwrap();
         }
         serde_json::from_slice(&out).unwrap()
     }
@@ -396,6 +419,28 @@ mod tests {
         let e = &ExecuteError::WriteUnconfirmed;
         assert_eq!(failed_json(e, true)["error"], want);
         assert_eq!(failed_json(e, false)["statements"][0]["error"], want);
+    }
+
+    #[test]
+    fn an_error_that_leaves_a_write_in_doubt_is_marked_and_says_so() {
+        for (e, code) in [
+            (ExecuteError::Timeout, "timeout"),
+            (ExecuteError::Cancelled, "cancelled"),
+            (ExecuteError::unreadable("not UTF-8", false), "unsupported"),
+        ] {
+            let unsure = "it may or may not have been saved";
+            let want = serde_json::json!({
+                "code": code,
+                "message": unsure,
+                "write_unconfirmed": true,
+            });
+            let doc = unsure_json(&e, Some(unsure), true);
+            assert_eq!(doc["error"], want);
+            let doc = unsure_json(&e, Some(unsure), false);
+            assert_eq!(doc["statements"][0]["error"], want);
+            let plain = serde_json::json!({"code": code, "message": e.to_string()});
+            assert_eq!(failed_json(&e, true)["error"], plain);
+        }
     }
 
     #[test]
@@ -436,9 +481,15 @@ mod tests {
         let mut sink = JsonSink::new(&mut out, Engine::Postgres);
         sink.begin("pg").unwrap();
         let e = ExecuteError::database("42P01", "relation \"x\" does not exist");
-        sink.failed(0, Some("select * from x"), &e, Duration::from_millis(3))
-            .unwrap();
-        sink.end(None).unwrap();
+        sink.failed(
+            0,
+            Some("select * from x"),
+            &e,
+            None,
+            Duration::from_millis(3),
+        )
+        .unwrap();
+        sink.end(None, None).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             concat!(
@@ -456,7 +507,7 @@ mod tests {
         sink.begin("dy").unwrap();
         sink.started(0, "SELECT * FROM \"t\"", &[]).unwrap();
         sink.finished(outcome, Duration::from_millis(3)).unwrap();
-        sink.end(None).unwrap();
+        sink.end(None, None).unwrap();
         serde_json::from_slice(&out).unwrap()
     }
 

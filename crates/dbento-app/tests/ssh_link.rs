@@ -545,6 +545,7 @@ async fn an_ssh_failure_leaves_out_the_database_secret_hint() {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionEnded { .. }
+        | Event::AfterStop { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }

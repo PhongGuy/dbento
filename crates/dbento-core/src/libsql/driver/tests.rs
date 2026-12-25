@@ -4221,8 +4221,13 @@ async fn sqld_a_savepoint_or_transaction_that_ends_as_it_should_lets_the_session
 
 // A write outside a transaction that gets an error status instead of the server's answer.
 
+/// Whether the error says so, which its mark must say as well.
 fn says_may_have_committed(end: &Result<(), ExecuteError>) -> bool {
-    matches!(end, Err(e) if e.to_string().contains("may or may not have committed"))
+    end.as_ref().is_err_and(|e| {
+        let says = e.to_string().contains("may or may not have committed");
+        assert_eq!(e.write_unconfirmed(), says, "{e:?}");
+        says
+    })
 }
 
 /// An autocommit write whose cursor request gets `answer`, under `caller`: its error, or its
@@ -4393,7 +4398,8 @@ async fn an_autocommit_write_answered_by_an_empty_error_says_only_that_it_may_ha
     let end = autocommit_write_answered(Caller::Waits, reply("404 Not Found", "", "")).await;
     assert!(
         matches!(&end, Err(ExecuteError::Database { message, .. })
-            if message == "the statement may write, and it may or may not have committed"),
+            if message == "the statement may write, and it may or may not have committed, \
+                           so check before running it again"),
         "{end:?}"
     );
 }

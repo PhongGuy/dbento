@@ -93,6 +93,7 @@ async fn database_refuses_writes_and_unprobeables_and_lets_the_server_fence_the_
         | ExecuteError::Timeout
         | ExecuteError::Cancelled
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::Unreadable { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
         | ExecuteError::StoppedAtDrainCap

@@ -62,6 +62,18 @@ impl Unconfirmed {
         persists
     }
 
+    /// Whether a stop or a loss of `sql`, run in transaction `state`, could leave changes behind.
+    /// Wider than `sending`: a MySQL table without transactions keeps a write that the open
+    /// transaction cannot undo.
+    pub(crate) fn can_persist(&self, sql: &str, c: &Classification, state: TxnState) -> bool {
+        let kept = !self.enforced
+            && self.engine == Engine::Mysql
+            && state == TxnState::Open
+            && c.writes != Writes::No
+            && !c.session_only;
+        kept || may_persist(self.engine, self.enforced, sql, c, state)
+    }
+
     /// `seen` for the `execute` of a statement that `sending` called `persists`.
     pub(crate) fn ran<T>(
         &mut self,
@@ -80,10 +92,12 @@ impl Unconfirmed {
     /// statement into `WriteUnconfirmed`. An `Ok` changes nothing; see `done` and `next`.
     pub(crate) fn seen<T>(&mut self, r: Result<T, ExecuteError>) -> Result<T, ExecuteError> {
         r.map_err(|e| {
-            // A stopped statement may run on, and so may the rest of a batch past an error, so
-            // only their end or a closed session settles them.
-            let runs_on = matches!(e, ExecuteError::Timeout | ExecuteError::Cancelled)
-                || (self.answers_in_parts() && !e.closes_session());
+            // A stopped statement may run on, and so may one whose value could not be read or the
+            // rest of a batch past an error; only their end or a closed session settles them.
+            let runs_on = matches!(
+                e,
+                ExecuteError::Timeout | ExecuteError::Cancelled | ExecuteError::Unreadable { .. }
+            ) || (self.answers_in_parts() && !e.closes_session());
             if runs_on {
                 return e;
             }
@@ -94,19 +108,6 @@ impl Unconfirmed {
                 e
             }
         })
-    }
-
-    /// `seen` for a running result, where `Unsupported` is a value that could not be read. That
-    /// tells nothing of how the statement ends, so the flag stays; everywhere else it means that
-    /// the statement never ran.
-    pub(crate) fn seen_in_result<T>(
-        &mut self,
-        r: Result<T, ExecuteError>,
-    ) -> Result<T, ExecuteError> {
-        if matches!(r, Err(ExecuteError::Unsupported { .. })) {
-            return r;
-        }
-        self.seen(r)
     }
 
     /// Passes a driver's answer on, before `seen`: a reply that broke off under an unconfirmed
@@ -501,6 +502,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stop_can_leave_a_mysql_write_behind_in_an_open_transaction() {
+        use Engine::{Duckdb, Mssql, Mysql, Postgres, Sqlite};
+        use TxnState::{Idle, Open};
+        let can = |engine, enforced, sql, state| {
+            let flag = Unconfirmed::new(engine, enforced);
+            flag.can_persist(sql, &classified(engine, sql), state)
+        };
+        for engine in [Postgres, Sqlite, Duckdb, Mssql, Mysql] {
+            let kept = engine == Mysql;
+            assert_eq!(can(engine, false, WRITE, Open), kept, "{engine:?}");
+            assert!(can(engine, false, WRITE, Idle), "{engine:?}");
+            assert!(can(engine, false, "COMMIT", Open), "{engine:?}");
+            for state in [Idle, Open] {
+                assert!(!can(engine, false, "SELECT 1", state), "{engine:?}");
+                assert!(!can(engine, true, WRITE, state), "{engine:?}");
+            }
+        }
+        assert!(!can(Mysql, false, "SET autocommit = 0", Open));
+    }
+
     /// Each case: whether the statement may commit the open transaction, and whether a block that
     /// is gone after its failure was surely undone.
     #[test]
@@ -791,13 +813,13 @@ mod tests {
     fn an_unreadable_value_leaves_the_write_open_and_an_unsupported_statement_does_not() {
         let unsupported = || -> Result<(), ExecuteError> {
             Err(ExecuteError::Unsupported {
-                reason: "not UTF-8".to_owned(),
+                reason: "COPY".to_owned(),
             })
         };
         let mut flag = after(&[WRITE]);
-        let passed = flag.seen_in_result(unsupported());
-        assert!(matches!(passed, Err(ExecuteError::Unsupported { .. })));
-        let [first, second] = [flag.seen_in_result(CLOSED), flag.seen_in_result(CLOSED)];
+        let passed = flag.seen::<()>(Err(ExecuteError::unreadable("not UTF-8", false)));
+        assert!(matches!(passed, Err(ExecuteError::Unreadable { .. })));
+        let [first, second] = [flag.seen(CLOSED), flag.seen(CLOSED)];
         assert!(
             unconfirmed(&first) && plain(&second),
             "{first:?}, {second:?}"

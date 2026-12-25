@@ -135,8 +135,32 @@ async fn a_client_cancel_stops_an_approved_statement_in_the_database() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(recorded, "no Cancelled history entry");
-    // A cancelled write may or may not have committed, so its outcome stays unrecorded.
+    // Postgres undoes a cancelled update whole, so the record says that it failed.
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Failed);
+}
+
+/// The value cannot be decoded, but the server goes on and commits the row it belongs to.
+#[tokio::test]
+async fn a_write_that_returns_undecodable_text_leaves_its_grant_unknown() {
+    let db = pg_db().await;
+    let setup = "CREATE TABLE t(a int)";
+    db.admin().await.batch_execute(setup).await.unwrap();
+    let server = TestServer::postgres(&db, "").await;
+    let sql = "INSERT INTO t VALUES (1) \
+               RETURNING set_config('client_encoding', 'LATIN1', false), chr(230)";
+    let id = server.decided("pg", sql, Decision::Approve).await;
+    let e = server
+        .err("execute", json!({"connection": "pg", "sql": sql}))
+        .await;
+    assert!(until(&db, "SELECT count(*) FROM t", "1").await, "{e}");
     assert_eq!(server.approvals().grant_state(&id), GrantState::Started);
+    assert_eq!(e["code"], "unreadable", "{e}");
+    let answer = e["message"].as_str().unwrap();
+    assert_eq!(answer.matches("may or may not").count(), 1, "{answer}");
+    let HistoryOutcome::Failed { message } = server.recorded(sql).await else {
+        panic!("recorded as a success");
+    };
+    assert_eq!(message.matches("may or may not").count(), 1, "{message}");
 }
 
 /// The commit is in the database and its answer on the way when the client cancels, so the
@@ -189,6 +213,53 @@ async fn a_cancel_after_the_commit_records_the_write_as_ran() {
         .err("execute", json!({"connection": "pg", "sql": sql}))
         .await;
     assert_eq!(e["code"], "approval_required", "the grant was used up: {e}");
+}
+
+/// The procedure keeps the row it committed before it raised, so the error does not undo the call.
+#[tokio::test]
+async fn an_error_after_a_procedure_committed_leaves_the_grant_unknown() {
+    let db = pg_db().await;
+    let setup = "CREATE TABLE t(a int PRIMARY KEY); \
+                 CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN \
+                 INSERT INTO t VALUES (1); COMMIT; RAISE EXCEPTION 'stopped half way'; END $$";
+    db.admin().await.batch_execute(setup).await.unwrap();
+    let server = TestServer::postgres(&db, "").await;
+    let failed = async |sql: &str| {
+        let id = server.decided("pg", sql, Decision::Approve).await;
+        let e = server
+            .err("execute", json!({"connection": "pg", "sql": sql}))
+            .await;
+        assert_eq!(e["code"], "database", "{e}");
+        let HistoryOutcome::Failed { message } = server.recorded(sql).await else {
+            panic!("{sql} is recorded as a success");
+        };
+        let answer = e["message"].as_str().unwrap().to_owned();
+        (server.approvals().grant_state(&id), answer, message)
+    };
+
+    let (state, answer, recorded) = failed("CALL p()").await;
+    assert_eq!(
+        db.scalar("SELECT count(*) FROM t").await.as_deref(),
+        Some("1")
+    );
+    assert_eq!(state, GrantState::Started);
+    for text in [answer, recorded] {
+        assert!(text.contains("stopped half way"), "{text}");
+        assert_eq!(text.matches("may or may not").count(), 1, "{text}");
+        assert_eq!(text.matches("so check before").count(), 1, "{text}");
+    }
+
+    // These run in one transaction, which their error undoes.
+    for sql in [
+        "INSERT INTO t VALUES (2), (1)",
+        "GRANT SELECT ON t TO nobody_here",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT missing'",
+    ] {
+        let (state, answer, recorded) = failed(sql).await;
+        assert_eq!(state, GrantState::Failed, "{sql}: {answer}");
+        assert!(!answer.contains("may or may not"), "{sql}: {answer}");
+        assert!(!recorded.contains("may or may not"), "{sql}: {recorded}");
+    }
 }
 
 /// Approves a waiting UPDATE, holds its prepare on a lock of the table while `setting` is added to

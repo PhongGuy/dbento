@@ -13,6 +13,8 @@ use crate::session::{ExecuteError, Writes};
 
 const MAX_TIME_EXPIRED: i32 = 50;
 const UNAUTHORIZED: i32 = 13;
+/// Code 9 by number, as a `writeErrors` entry gives it, and by name.
+const FAILED_TO_PARSE: [&str; 2] = ["9", "FailedToParse"];
 
 /// The command as sent: the statement timeout applied and, for `insertOne` and `insertMany`,
 /// a fresh ObjectId at the front of each document without `_id`. `use` sends nothing, so it
@@ -107,32 +109,29 @@ pub(crate) fn reply_failure(reply: &Document) -> Option<ExecuteError> {
     if write_error.is_some() && code == MAX_TIME_EXPIRED && written == 0 {
         return Some(ExecuteError::Timeout);
     }
-    let detail = match written {
+    let failure = ExecuteError::database(
+        code_text(entry.get_str("codeName").unwrap_or_default(), code),
+        entry.get_str("errmsg").unwrap_or_default(),
+    );
+    Some(match written {
+        0 if write_error.is_some() => failure,
         // A write concern fails after the write, and a reply like `create`'s has no count.
-        0 if write_error.is_none() => Some(
-            "the write may have landed, but the server did not confirm its write concern"
-                .to_owned(),
+        0 => failure.doubting(
+            "the server did not confirm the write concern, so the write may or may not have been \
+             saved; check the data before running it again",
         ),
-        0 => None,
-        1 => Some("the server reported 1 document written, which may be inexact".to_owned()),
-        n => Some(format!(
-            "the server reported {n} documents written, which may be inexact"
-        )),
-    };
-    Some(ExecuteError::Database {
-        code: code_text(entry.get_str("codeName").unwrap_or_default(), code),
-        sqlstate: None,
-        class: None,
-        state: None,
-        message: entry.get_str("errmsg").unwrap_or_default().to_owned(),
-        detail,
-        hint: None,
-        position: None,
+        n => {
+            let documents = if n == 1 { "document" } else { "documents" };
+            failure.doubting(&format!(
+                "the server reported {n} {documents} written, which may be inexact; check the \
+                 data before running it again"
+            ))
+        }
     })
 }
 
 /// `reply_failure` for a write method. A multi update can land documents and still reply with no
-/// count, so a failed `updateMany` says so instead of reading as nothing written.
+/// count, so a failed `updateMany` says so, unless the server could not parse it.
 pub(crate) fn write_failure(op: &MongoOp, reply: &Document) -> Option<ExecuteError> {
     let failure = reply_failure(reply)?;
     let many = matches!(
@@ -142,10 +141,13 @@ pub(crate) fn write_failure(op: &MongoOp, reply: &Document) -> Option<ExecuteErr
             ..
         }
     );
-    Some(if many {
-        with_detail(
-            failure,
-            "the update may have changed some documents before it failed",
+    // The server parses the whole update before it changes a document, so that refusal is certain.
+    let open = matches!(&failure, ExecuteError::Database { code, .. }
+        if !FAILED_TO_PARSE.contains(&code.as_str()));
+    Some(if many && open && !failure.write_unconfirmed() {
+        failure.doubting(
+            "the update may or may not have changed some documents before it failed; check the \
+             data before running it again",
         )
     } else {
         failure
@@ -189,9 +191,9 @@ pub(crate) fn command_error(e: Error, writes: Writes, read_only: bool) -> Execut
         | ErrorKind::Shutdown => ExecuteError::SessionClosed,
         // The server has acted by the time its reply fails to decode.
         ErrorKind::InvalidResponse { .. } | ErrorKind::Bson(_) if writes != Writes::No => {
-            with_detail(
-                ExecuteError::database("driver", e.kind.to_string()),
-                "the write may have landed, but its reply could not be read",
+            ExecuteError::database("driver", e.kind.to_string()).doubting(
+                "the reply could not be read, so the write may or may not have been saved; check \
+                 the data before running it again",
             )
         }
         other => ExecuteError::database("driver", other.to_string()),

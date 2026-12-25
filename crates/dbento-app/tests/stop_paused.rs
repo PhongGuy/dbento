@@ -1,8 +1,8 @@
 //! Cancel on a paused write in the tab: it ends with what the database did, and inside a block
 //! it leaves the block's earlier work alone.
 use crate::support::{self, Fx, fixture, init_tokio, spec, wait_real};
-use dbento_app::runner::{Event, StatementEnd, StopReason};
-use dbento_app::tab_model::{Aftermath, CUT_WRITE, TabModel};
+use dbento_app::runner::{Event, RunnerTuning, StatementEnd, StopNews, StopReason};
+use dbento_app::tab_model::{Aftermath, CUT_WRITE, DroppedIn, StopStage, TabModel};
 use dbento_app::txn::{TXN_UNDONE, TxnOutcome};
 use dbento_core::{
     CellRef, Engine, ExecuteError, ExplainMode, Outcome, TransactionMode, TxnState, explain_request,
@@ -22,8 +22,35 @@ fn write(rows: i64) -> String {
 
 /// A tab without a row cap whose run of `sql` has paused.
 fn paused(cx: &mut TestAppContext, fx: &Fx, sql: String) -> Entity<TabModel> {
+    paused_with(cx, fx, sql, RunnerTuning::default())
+}
+
+/// A tab whose own clock runs out at once, before its runner can tell it so.
+fn impatient() -> RunnerTuning {
+    RunnerTuning {
+        stop_reads: Duration::ZERO,
+        ..RunnerTuning::default()
+    }
+}
+
+/// The runner's word that the stopped `stmt` takes long, after which a further Stop counts.
+fn overdue(m: &mut TabModel, stmt: usize, open: bool) {
+    let news = StopNews::Overdue { open };
+    m.apply(Event::AfterStop {
+        run_id: m.run_id(),
+        stmt,
+        news,
+    });
+}
+
+fn paused_with(
+    cx: &mut TestAppContext,
+    fx: &Fx,
+    sql: String,
+    tuning: RunnerTuning,
+) -> Entity<TabModel> {
     init_tokio(cx);
-    let m = cx.new(|_| TabModel::new(spec(fx, "lite")));
+    let m = cx.new(|_| TabModel::with_tuning(spec(fx, "lite"), tuning));
     m.update(cx, |m, cx| {
         m.set_max_rows(None);
         m.run(sql, cx);
@@ -44,7 +71,9 @@ fn ended(cx: &mut TestAppContext, m: &Entity<TabModel>) {
 fn shown_done(cx: &mut TestAppContext, m: &Entity<TabModel>) -> bool {
     m.read_with(cx, |m, _| {
         let end = m.results().last().unwrap().store.end();
-        let done = matches!(end, Some(StatementEnd::Complete(_)));
+        // The Stop drops the later rows of a write that still ran to its end.
+        let done = matches!(end, Some(StatementEnd::Complete(_)))
+            || matches!(end, Some(StatementEnd::Truncated(o)) if o.truncated_by.is_none());
         let stopped = matches!(
             end,
             Some(StatementEnd::Stopped {
@@ -88,13 +117,41 @@ fn cancel_on_a_paused_write_in_a_block_keeps_the_block(cx: &mut TestAppContext) 
     assert_eq!(fx.count("SELECT count(*) FROM t"), 5_001);
 }
 
+/// A double click must not cost the block's earlier work.
 #[gpui_kit::test]
-fn a_second_cancel_on_a_paused_write_in_a_block_fires(cx: &mut TestAppContext) {
+fn an_early_second_cancel_on_a_paused_write_in_a_block_is_ignored(cx: &mut TestAppContext) {
     let fx = fixture(T, "");
     let sql = format!("BEGIN; INSERT INTO t VALUES (0); {}", write(200_000));
     let m = paused(cx, &fx, sql);
     m.update(cx, |m, _| {
         m.cancel();
+        assert_eq!(m.stop_stage(2), Some(StopStage::Discarding));
+        m.cancel();
+    });
+    m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 0));
+    ended(cx, &m);
+    assert!(shown_done(cx, &m), "the write ran to its end");
+    m.read_with(cx, |m, _| {
+        assert!(m.txn().open(), "the block is kept");
+        assert_eq!(m.stop_stage(2), None);
+        let kept = Aftermath::Dropped {
+            returned: Some(200_000),
+            block: DroppedIn::Block,
+        };
+        assert_eq!(m.results().last().unwrap().after, kept);
+    });
+}
+
+#[gpui_kit::test]
+fn a_second_cancel_on_a_paused_write_in_a_block_fires(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let sql = format!("BEGIN; INSERT INTO t VALUES (0); {}", write(200_000));
+    let m = paused_with(cx, &fx, sql, impatient());
+    m.update(cx, |m, _| {
+        m.cancel();
+        m.cancel();
+        assert_eq!(m.cancels_fired(), 0, "the user was not told yet");
+        overdue(m, 2, true);
         m.cancel();
     });
     m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 1));
@@ -104,6 +161,20 @@ fn a_second_cancel_on_a_paused_write_in_a_block_fires(cx: &mut TestAppContext) {
         assert_eq!(m.notice(), Some(TXN_UNDONE));
         assert!(!m.txn().open(), "SQLite undid the block");
     });
+}
+
+/// The runner reads no Stop behind a Commit, so its rows are kept and none may be called dropped.
+#[gpui_kit::test]
+fn a_stop_behind_a_commit_never_says_that_rows_are_discarded(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = paused(cx, &fx, format!("BEGIN; {}", write(5_000)));
+    let done = m.update(cx, |m, cx| {
+        let done = m.end_txn(true, cx).unwrap();
+        m.cancel();
+        assert_eq!(m.stop_stage(1), Some(StopStage::Waiting));
+        done
+    });
+    wait_real(cx, "the commit's answer", |_| !done.is_empty());
 }
 
 #[gpui_kit::test]
@@ -151,6 +222,7 @@ fn the_first_stop_finishes_a_paused_libsql_write_and_the_second_cancels(cx: &mut
             m.cancel();
             assert_eq!(m.cancels_fired(), 0, "the block may hold earlier work");
             if stops == 2 {
+                overdue(m, 2, false);
                 m.cancel();
                 assert_eq!(m.cancels_fired(), 1, "the user insists");
             }

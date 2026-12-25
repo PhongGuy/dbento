@@ -1536,6 +1536,47 @@ fn pg_detaches_partition(cmd: &pg_query::protobuf::Node) -> bool {
     )
 }
 
+/// Whether an error that `engine` answered `sql` with leaves open what it saved, outside a
+/// transaction. Only Postgres commits as it goes and is still sure to undo every other statement;
+/// a text whose tree cannot be read counts as one that may. `sql` must be one statement's text.
+pub(crate) fn error_may_follow_a_commit(engine: Engine, sql: &str) -> bool {
+    engine == Engine::Postgres && with_pg_tree(sql, pg_commits_as_it_goes).unwrap_or(true)
+}
+
+/// Whether a script holds a kind that commits on its own before it ends. Unlike `pg_is_atomic`
+/// it lists the kinds that do, so a refused GRANT or CREATE FUNCTION reads as undone.
+fn pg_commits_as_it_goes(parsed: &pg_query::ParseResult) -> bool {
+    let mut kinds = parsed.protobuf.stmts.iter();
+    kinds.any(|s| match s.stmt.as_ref().and_then(|n| n.node.as_ref()) {
+        Some(
+            NodeEnum::CallStmt(_)
+            | NodeEnum::DoStmt(_)
+            | NodeEnum::VacuumStmt(_)
+            | NodeEnum::ClusterStmt(_)
+            | NodeEnum::ReindexStmt(_)
+            | NodeEnum::DropdbStmt(_),
+        ) => true,
+        Some(NodeEnum::IndexStmt(s)) => s.concurrent,
+        Some(NodeEnum::DropStmt(s)) => s.concurrent,
+        Some(NodeEnum::AlterTableStmt(s)) => s.cmds.iter().any(pg_detaches_concurrently),
+        // The move to another tablespace commits before it removes the old files.
+        Some(NodeEnum::AlterDatabaseStmt(s)) => s
+            .options
+            .iter()
+            .any(|o| matches!(&o.node, Some(NodeEnum::DefElem(d)) if d.defname == "tablespace")),
+        _ => false,
+    })
+}
+
+/// Whether an ALTER TABLE command is a DETACH PARTITION CONCURRENTLY.
+fn pg_detaches_concurrently(cmd: &pg_query::protobuf::Node) -> bool {
+    let Some(NodeEnum::AlterTableCmd(c)) = &cmd.node else {
+        return false;
+    };
+    let def = c.def.as_ref().and_then(|d| d.node.as_ref());
+    matches!(def, Some(NodeEnum::PartitionCmd(p)) if p.concurrent)
+}
+
 /// How a script of one statement ends the open block or undoes part of it, if it does.
 fn pg_block_end(parsed: &pg_query::ParseResult) -> Option<BlockEnd> {
     use pg_query::protobuf::TransactionStmtKind as Kind;
@@ -2007,7 +2048,7 @@ mod pg_tests {
 
 #[cfg(test)]
 mod cancel_tests {
-    use super::cancel_saves_nothing;
+    use super::{cancel_saves_nothing, error_may_follow_a_commit};
     use crate::{Engine, parse_stack::fail_next_reads};
 
     fn check(engine: Engine, atomic: bool, statements: &[&str]) {
@@ -2072,6 +2113,51 @@ mod cancel_tests {
                 "",
             ],
         );
+    }
+
+    #[test]
+    fn a_postgres_error_leaves_open_what_only_a_kind_that_commits_as_it_goes_saved() {
+        for sql in [
+            "CALL p()",
+            "/* c */ call p(1);",
+            "DO $$ BEGIN COMMIT; END $$",
+            "VACUUM t",
+            "ANALYZE a, b",
+            "CLUSTER",
+            "REINDEX TABLE CONCURRENTLY t",
+            "REINDEX SCHEMA s",
+            "DROP DATABASE d",
+            "ALTER DATABASE d SET TABLESPACE s",
+            "CREATE INDEX CONCURRENTLY i ON t(a)",
+            "DROP INDEX CONCURRENTLY i",
+            "ALTER TABLE t DETACH PARTITION p CONCURRENTLY",
+        ] {
+            assert!(error_may_follow_a_commit(Engine::Postgres, sql), "{sql}");
+            for engine in [Engine::Sqlite, Engine::Duckdb, Engine::Mysql] {
+                assert!(!error_may_follow_a_commit(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d",
+            "GRANT SELECT ON t TO u",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$",
+            "CREATE INDEX i ON t(a)",
+            "DROP INDEX i",
+            "ALTER DATABASE d CONNECTION LIMIT 5",
+            "ALTER TABLE t DETACH PARTITION p",
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY v",
+            "COPY t FROM '/tmp/x'",
+            "COMMIT",
+        ] {
+            assert!(!error_may_follow_a_commit(Engine::Postgres, sql), "{sql}");
+        }
+        fail_next_reads(1);
+        assert!(error_may_follow_a_commit(
+            Engine::Postgres,
+            "INSERT INTO t VALUES (1)"
+        ));
     }
 
     #[test]

@@ -71,8 +71,8 @@ use crate::smooth_scroll::{self, Animator};
 use crate::staged::{self, GridRow, pending_label};
 use crate::status_bar::{format_elapsed, statement_label};
 use crate::tab_model::{
-    Aftermath, AutoPause, CapView, CopyKind, CountState, Expiry, SaveState, StatementResult,
-    TabModel, raise_target,
+    Aftermath, AutoPause, CapView, CopyKind, CountState, DroppedIn, Expiry, HELD_WRITE, SaveState,
+    StatementResult, StopStage, TabModel, raise_target,
 };
 use crate::{settings, theme, ui};
 
@@ -566,8 +566,11 @@ pub enum ResultMark {
     More(u64),
     /// The statement never ran: its run stopped at its confirmation.
     Skipped,
-    /// Stopped before its end: these rows are loaded and the rest were never read.
-    Stopped(u64),
+    /// Stopped before its end: these rows are loaded and the rest were never read. None when the
+    /// statement has no columns, so no rows to miss.
+    Stopped(Option<u64>),
+    /// A Stop dropped its later rows: [`kept_rows`].
+    Kept(String),
     /// It ended, then settling it failed: what it had reported, in words.
     FailedLate(String),
 }
@@ -584,7 +587,9 @@ pub fn result_mark(r: &StatementResult, asking: Option<usize>, more: bool) -> Re
     } else if matches!(r.store.end(), Some(StatementEnd::Skipped)) {
         ResultMark::Skipped
     } else if stopped(r) {
-        ResultMark::Stopped(r.store.rows())
+        ResultMark::Stopped((!r.store.columns().is_empty()).then(|| r.store.rows()))
+    } else if let Some(kept) = kept_rows(r) {
+        ResultMark::Kept(kept)
     } else if more {
         ResultMark::More(r.store.rows())
     } else if let Some(StatementEnd::Complete(o)) = r.store.end()
@@ -626,10 +631,94 @@ fn reported_text(r: &StatementResult) -> String {
     }
 }
 
+/// The rows of a result whose later ones a Stop dropped: "2,048 of 5,000 rows", or "2,048+ rows"
+/// when nobody counted them. None for any other result.
+pub fn kept_rows(r: &StatementResult) -> Option<String> {
+    let Aftermath::Dropped { returned, .. } = r.after else {
+        return None;
+    };
+    let kept = r.store.rows();
+    Some(match returned {
+        Some(all) => format!("{} of {}", group_digits(kept), format_rows(all)),
+        None => row_count(kept, true),
+    })
+}
+
+/// What the footer says of a result whose later rows a Stop dropped, and the shorter words it
+/// collapses to. It tells that the statement ran, never that its changes were saved.
+pub fn dropped_note(r: &StatementResult) -> Option<(String, String)> {
+    let Aftermath::Dropped { returned, block } = r.after else {
+        return None;
+    };
+    let kept = r.store.rows();
+    let Some(all) = returned else {
+        return Some((
+            format!(
+                "Only the first {} were kept; the Stop dropped the rest.",
+                format_rows(kept)
+            ),
+            "later rows dropped".to_owned(),
+        ));
+    };
+    let (ran, short) = match block {
+        DroppedIn::Alone => (
+            "The statement finished before the Stop took effect.",
+            "finished before the Stop",
+        ),
+        DroppedIn::Block => (
+            "The statement ran to its end and is not yet committed.",
+            "ran, not yet committed",
+        ),
+        DroppedIn::Unclear => ("The statement ran to its end.", "ran to its end"),
+    };
+    Some((
+        format!(
+            "{ran} Only the first {} of its {} were kept.",
+            group_digits(kept),
+            format_rows(all)
+        ),
+        short.to_owned(),
+    ))
+}
+
+/// What the footer says while a stopped write reads on, and the shorter words it collapses to.
+pub fn stop_stage_note(stage: StopStage) -> (String, String) {
+    let (text, short) = match stage {
+        StopStage::Waiting => (
+            "Stopping: waiting for the statement to end",
+            "Stopping: waiting for its end",
+        ),
+        StopStage::Discarding => (
+            "Stopping: discarding remaining rows",
+            "Stopping: discarding rows",
+        ),
+        StopStage::Overdue {
+            open: true,
+            certain: true,
+        } => (
+            "Still reading this result to keep the open transaction. \
+             Stop again to end it now; this may lose the transaction.",
+            "Still reading. Stop again may lose the transaction",
+        ),
+        StopStage::Overdue { open: true, .. } => (
+            "Still reading this result to keep the open transaction. \
+             Stop again to end it now; its changes may or may not be saved.",
+            "Still reading. Stop again to end it now",
+        ),
+        StopStage::Overdue { open: false, .. } => (
+            "Still reading this result to keep a transaction that may be open. \
+             Stop again to end it now; its changes may or may not be saved.",
+            "Still reading. Stop again to end it now",
+        ),
+    };
+    (text.to_owned(), short.to_owned())
+}
+
 /// How a stopped statement reads, with what `after` knows of the write it cut.
 fn stopped_text(after: &Aftermath) -> &'static str {
     match after {
-        Aftermath::Plain | Aftermath::Failed(_) => "stopped",
+        Aftermath::Plain | Aftermath::Dropped { .. } | Aftermath::Failed(_) => "stopped",
+        Aftermath::Held => "stopped, may be in the open transaction",
         Aftermath::NotSaved => "stopped, nothing saved",
         Aftermath::Unsure(_) => "stopped, may or may not have been saved",
     }
@@ -647,9 +736,10 @@ pub fn summary(r: &StatementResult) -> String {
     let unsure = matches!(r.after, Aftermath::Unsure(_));
     match r.store.end() {
         Some(StatementEnd::Complete(o)) => outcome(o),
-        Some(StatementEnd::Truncated(o)) => row_count(o.rows, true),
+        Some(StatementEnd::Truncated(o)) => kept_rows(r).unwrap_or_else(|| row_count(o.rows, true)),
         Some(StatementEnd::Skipped) => "skipped".into(),
         Some(StatementEnd::Planned) => "plan".into(),
+        Some(StatementEnd::Failed(e)) if unsure => r.after.failure_text(e, r.engine),
         Some(StatementEnd::Failed(e)) => e.to_string(),
         Some(StatementEnd::Stopped {
             reason: StopReason::Lost,
@@ -666,6 +756,10 @@ pub fn summary(r: &StatementResult) -> String {
             rows,
             reason: StopReason::MemoryBudget,
         }) => format!("{} (memory budget)", format_rows(*rows)),
+        // Without columns there are no rows to count, so a "0 rows" would read as if some were lost.
+        Some(StatementEnd::Stopped { rows: 0, .. }) if r.store.columns().is_empty() => {
+            stopped_text(&r.after).to_owned()
+        }
         Some(StatementEnd::Stopped { rows, .. }) => {
             format!("{} ({})", format_rows(*rows), stopped_text(&r.after))
         }
@@ -3297,7 +3391,7 @@ impl ResultsPane {
                 (Duration::ZERO, String::new())
             }
         };
-        let words = count_footer(&CountFacts {
+        let mut words = count_footer(&CountFacts {
             loaded: r.store.rows(),
             more: m.more_rows(r.stmt) || stopped(r),
             count: &r.count,
@@ -3306,6 +3400,9 @@ impl ResultsPane {
             scalar: m.browses(),
             staged: m.browses() && !m.edits().is_empty(),
         });
+        if let Some(kept) = kept_rows(r) {
+            words.rows = kept;
+        }
         let dim = theme::dim(cx);
         let (compact, last) = (level >= 2, level >= FOOTER_LEVELS);
         let piece = if let Some(text) = words.progress {
@@ -3704,6 +3801,7 @@ impl Render for ResultsPane {
                 | ResultMark::Failed
                 | ResultMark::Skipped
                 | ResultMark::Stopped(_)
+                | ResultMark::Kept(_)
                 | ResultMark::FailedLate(_) => summary(r),
             });
             let sql = statement_label(&r.sql, r.engine);
@@ -3733,7 +3831,11 @@ impl Render for ResultsPane {
                 }
                 ResultMark::Waiting => word("waiting".into()).into_any_element(),
                 ResultMark::Skipped => word("skipped".into()).into_any_element(),
-                ResultMark::More(n) | ResultMark::Stopped(n) => count(n, true).into_any_element(),
+                ResultMark::More(n) | ResultMark::Stopped(Some(n)) => {
+                    count(n, true).into_any_element()
+                }
+                ResultMark::Stopped(None) => word("stopped".into()).into_any_element(),
+                ResultMark::Kept(text) => figure(text).into_any_element(),
                 ResultMark::FailedLate(text) => div()
                     .flex()
                     .items_center()
@@ -3832,6 +3934,7 @@ impl Render for ResultsPane {
             format!("{:?}{:?}", m.auto_load_paused(ix), m.cap_view(r.stmt)).hash(&mut h);
             m.ledger().is_full().hash(&mut h);
             r.after.hash(&mut h);
+            m.stop_stage(r.stmt).hash(&mut h);
             (self.view == ResultView::Record, plan_shown.is_some()).hash(&mut h);
             h.finish()
         });
@@ -3873,6 +3976,7 @@ impl Render for ResultsPane {
                 true => memory_tip(stop, room),
                 false => expiry_tip(by),
             };
+            let stage = m.stop_stage(r.stmt);
             // Each note is its full text, colour, remedy and the shorter words it collapses to.
             let note = match r.store.end() {
                 // Rows that did not stay outrank any offer to load more of them.
@@ -3882,6 +3986,23 @@ impl Render for ResultsPane {
                     None,
                     Some("failed afterwards".to_owned()),
                 )),
+                _ if let Some(stage) = stage => {
+                    let (text, short) = stop_stage_note(stage);
+                    let color = match stage {
+                        StopStage::Waiting | StopStage::Discarding => dim,
+                        StopStage::Overdue { .. } => warning,
+                    };
+                    Some((text, color, None, Some(short)))
+                }
+                _ if r.after == Aftermath::Held => Some((
+                    format!("stopped: {HELD_WRITE}"),
+                    warning,
+                    None,
+                    Some(stopped_text(&r.after).to_owned()),
+                )),
+                _ if let Some((text, short)) = dropped_note(r) => {
+                    Some((text, warning, None, Some(short)))
+                }
                 _ if continuing.is_some() && named.is_none() => Some((
                     MORE_ROWS_RELEASED.to_owned(),
                     dim,
@@ -3914,13 +4035,15 @@ impl Render for ResultsPane {
                 Some(StatementEnd::Complete(o)) => {
                     outcome_note(&r.sql, o).map(|n| (n, dim, None, None))
                 }
-                Some(StatementEnd::Failed(e)) => Some((e.to_string(), danger, None, None)),
+                Some(StatementEnd::Failed(_)) => Some((summary(r), danger, None, None)),
                 Some(StatementEnd::Stopped { .. }) => {
                     let (color, whole) = match &r.after {
                         Aftermath::Unsure(whole) => (warning, Some(whole.clone())),
-                        Aftermath::Plain | Aftermath::NotSaved | Aftermath::Failed(_) => {
-                            (dim, None)
-                        }
+                        Aftermath::Plain
+                        | Aftermath::NotSaved
+                        | Aftermath::Dropped { .. }
+                        | Aftermath::Held
+                        | Aftermath::Failed(_) => (dim, None),
                     };
                     Some((stopped_text(&r.after).to_owned(), color, whole, None))
                 }
@@ -4009,7 +4132,7 @@ impl Render for ResultsPane {
             let rows = running.clone().unwrap_or(counted_rows);
             let model = self.model.clone();
             // A first-rows pause fills on to the cap, so Fetch next names the rows left to it.
-            let fill = (m.paused() == Some(r.stmt)).then(|| {
+            let fill = (m.paused() == Some(r.stmt) && stage.is_none()).then(|| {
                 let (label, short) = match m.run_limits().max_rows {
                     Some(limit) => {
                         let left = limit.saturating_sub(r.store.rows());

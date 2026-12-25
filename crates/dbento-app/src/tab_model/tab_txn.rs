@@ -190,13 +190,18 @@ impl TabModel {
             statements,
             since,
         };
+        let undone = self.txn.ending_commit() == Some(false);
         self.txn.observe(report, (self.clock)());
+        if !self.txn.open() {
+            self.block_ended(undone);
+        }
     }
 
     /// The session died with `statements` in its open block: a waiting end fails and the tab
     /// says what was lost.
     pub(super) fn txn_lost(&mut self, statements: u64) {
         self.txn.lost(statements);
+        self.block_ended(true);
         self.notice = Some(lost_text(statements));
     }
 
@@ -229,6 +234,7 @@ impl TabModel {
             self.txn.lost(self.txn.report().statements);
             self.txn.observe(TxnReport::IDLE, (self.clock)());
         }
+        self.block_ended(false);
         self.txn_ticker = None;
     }
 

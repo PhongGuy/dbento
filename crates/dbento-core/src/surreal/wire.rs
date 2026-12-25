@@ -146,12 +146,11 @@ pub(crate) fn statement_error(e: &WireError, reading: Reading) -> ExecuteError {
             sqlstate: None,
             class: None,
             state: None,
-            message: "a value in this result has no CBOR form, usually a regex; the statement \
-                      may have run"
-                .to_owned(),
+            message: "a value in this result has no CBOR form, usually a regex".to_owned(),
             detail: Some(e.kind.clone()),
             hint: Some(STRING_CAST.to_owned()),
             position: None,
+            unconfirmed: false,
         };
     }
     ExecuteError::Database {
@@ -163,6 +162,7 @@ pub(crate) fn statement_error(e: &WireError, reading: Reading) -> ExecuteError {
         detail: Some(e.kind.clone()),
         hint: None,
         position: None,
+        unconfirmed: false,
     }
 }
 

@@ -81,7 +81,7 @@ fn what_a_cell_cannot_hold_is_an_error_never_null() {
         );
     }
     let err = ExecuteError::from(ValueError::Infinite);
-    let ExecuteError::Unsupported { reason } = &err else {
+    let ExecuteError::Unreadable { reason, .. } = &err else {
         panic!("{err:?}")
     };
     assert_eq!(reason, INFINITE);

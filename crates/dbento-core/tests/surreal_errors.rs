@@ -53,7 +53,7 @@ async fn a_regex_value_reports_the_cast_and_that_the_statement_may_have_run() {
         panic!("{:?}", ran[1].as_ref().err());
     };
     assert_eq!(code, "-32700");
-    assert!(message.contains("may have run"), "{message}");
+    assert!(message.contains("no CBOR form"), "{message}");
     assert!(hint.as_deref().unwrap().contains("<string>"));
 }
 

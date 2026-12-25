@@ -127,7 +127,7 @@ async fn an_undecodable_column_fails_before_any_row_and_names_the_cast() {
     .await
     .remove(0)
     {
-        Err(ExecuteError::Unsupported { reason }) => assert_eq!(
+        Err(ExecuteError::Unreadable { reason, .. }) => assert_eq!(
             reason,
             "column `l` has type `TIME WITH TIME ZONE`, which Dbento cannot display yet; select `CAST(l AS VARCHAR)` instead"
         ),
@@ -147,18 +147,34 @@ async fn an_undecodable_column_fails_before_any_row_and_names_the_cast() {
 async fn a_write_refused_for_display_runs_to_its_end_and_says_so() {
     let fx = duckdb_fixture("CREATE TABLE t(a BIGINT)", "");
     let mut s = fx.session(SessionOptions::default()).await;
-    let sql = "INSERT INTO t SELECT range FROM range(10000) RETURNING a, TIMETZ '12:00:00+02' AS l";
-    match run(&mut s, sql, Limits::default()).await.remove(0) {
+    let merge = "MERGE INTO t USING (SELECT 1 AS a) s ON false \
+                 WHEN NOT MATCHED THEN INSERT VALUES (s.a) RETURNING 1::VARIANT";
+    for sql in [
+        "INSERT INTO t SELECT range FROM range(10000) RETURNING a, TIMETZ '12:00:00+02' AS l",
+        merge,
+    ] {
+        match run(&mut s, sql, Limits::default()).await.remove(0) {
+            Err(ExecuteError::Unreadable {
+                reason, applied, ..
+            }) => {
+                assert!(applied, "{reason}");
+                assert!(
+                    reason.contains("the statement's changes were applied"),
+                    "{reason}"
+                );
+            }
+            other => panic!("{:?}", other.err()),
+        }
+    }
+    let refused = "INSERT INTO t VALUES (1) RETURNING 1::VARIANT";
+    match run(&mut s, refused, Limits::default()).await.remove(0) {
         Err(ExecuteError::Unsupported { reason }) => {
-            assert!(
-                reason.contains("the statement's changes were applied"),
-                "{reason}"
-            )
+            assert!(!reason.contains("were applied"), "{reason}");
         }
         other => panic!("{:?}", other.err()),
     }
     s.close().await.unwrap();
-    assert_eq!(fx.scalar("SELECT count(*) FROM t").await, text("10000"));
+    assert_eq!(fx.scalar("SELECT count(*) FROM t").await, text("10001"));
 }
 
 #[tokio::test]
@@ -181,21 +197,20 @@ async fn a_returning_column_named_count_is_data() {
 
 #[tokio::test]
 async fn a_refusal_claims_applied_changes_only_for_a_parsed_write() {
-    let fx = duckdb_fixture("", "");
+    let fx = duckdb_fixture("CREATE TABLE t(a INTEGER)", "");
     let mut s = fx.session(SessionOptions::default()).await;
-    let may = "; the statement may have changed data";
-    for (sql, kept) in [
-        ("CALL query('SELECT TIMETZ ''12:00:00+02'' AS l')", may),
-        ("(FROM range(1) SELECT TIMETZ '12:00:00+02' AS l)", may),
-        ("SELECT TIMETZ '12:00:00+02' AS l", ""),
+    for sql in [
+        "CALL query('SELECT TIMETZ ''12:00:00+02'' AS l')",
+        "(FROM range(1) SELECT TIMETZ '12:00:00+02' AS l)",
+        "SELECT TIMETZ '12:00:00+02' AS l",
+        "SELECT 1::VARIANT",
+        "WITH s AS (SELECT 1) INSERT INTO t SELECT * FROM s RETURNING 1::VARIANT",
     ] {
         match run(&mut s, sql, Limits::default()).await.remove(0) {
-            Err(ExecuteError::Unsupported { reason }) => {
-                assert!(
-                    reason.ends_with(&format!("instead{kept}")),
-                    "{sql}: {reason}"
-                );
-                assert!(!reason.contains("were applied"), "{sql}: {reason}");
+            Err(ExecuteError::Unreadable {
+                reason, applied, ..
+            }) => {
+                assert!(!applied && reason.ends_with("instead"), "{sql}: {reason}");
             }
             other => panic!("{sql}: {:?}", other.err()),
         }
@@ -215,7 +230,7 @@ async fn the_cast_hint_quotes_the_column_name() {
     .await
     .remove(0)
     {
-        Err(ExecuteError::Unsupported { reason }) => {
+        Err(ExecuteError::Unreadable { reason, .. }) => {
             assert!(
                 reason.contains("select `CAST(\"My Col\" AS VARCHAR)`"),
                 "{reason}"
@@ -260,7 +275,7 @@ async fn a_variant_column_is_refused_by_its_position() {
         "SELECT 1 AS a, {'v': 1::VARIANT} AS s",
     ] {
         match run(&mut s, sql, Limits::default()).await.remove(0) {
-            Err(ExecuteError::Unsupported { reason }) => assert_eq!(
+            Err(ExecuteError::Unreadable { reason, .. }) => assert_eq!(
                 reason,
                 "column 2 has type `VARIANT`, which Dbento cannot display yet; select it with `CAST(… AS VARCHAR)` instead",
                 "{sql}"

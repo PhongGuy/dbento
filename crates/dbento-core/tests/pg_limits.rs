@@ -1304,7 +1304,7 @@ async fn unreadable_write(on_truncate: OnTruncate) -> (PgFixture, Session) {
     let write = "INSERT INTO t(k) VALUES (1) RETURNING chr(230)";
     let r = run(&mut s, write, limits).await.remove(0);
     assert!(
-        matches!(r, Err(ExecuteError::Unsupported { .. })),
+        matches!(r, Err(ExecuteError::Unreadable { applied: false, .. })),
         "{:?}",
         r.err()
     );

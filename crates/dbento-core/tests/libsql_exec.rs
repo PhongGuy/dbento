@@ -360,7 +360,7 @@ async fn an_infinite_float_fails_at_its_row_after_the_rows_before_it() {
             }
         };
         assert_eq!(rows, ["1.5"]);
-        let ExecuteError::Unsupported { reason } = &failed else {
+        let ExecuteError::Unreadable { reason, .. } = &failed else {
             panic!("{failed:?}")
         };
         assert!(reason.contains("CAST(col AS TEXT)"), "{reason}");
@@ -427,5 +427,27 @@ async fn invalid_utf8_text_is_an_incomplete_result_after_the_rows_before_it() {
         one(&mut s, "SELECT 2", Limits::default()).await.rows,
         [vec![text("2")]],
         "an abandoned read"
+    );
+}
+
+#[tokio::test]
+async fn a_write_can_persist_unless_the_open_transaction_undoes_it() {
+    let fx = lq("").await;
+    let mut s = fx.session("rw", rw(), SessionOptions::default()).await;
+    let table = "CREATE TABLE IF NOT EXISTS held(a)";
+    one(&mut s, table, Limits::default()).await;
+    let sql = "INSERT INTO held VALUES (1); BEGIN; INSERT INTO held VALUES (2); SELECT 1; COMMIT";
+    let mut script = s.script(sql);
+    let mut told = Vec::new();
+    while let Some(pending) = script.next().await {
+        let pending = pending.unwrap();
+        told.push(pending.can_persist());
+        let mut stream = pending.execute(Limits::default()).await.unwrap();
+        while stream.next_batch().await.unwrap().is_some() {}
+    }
+    // The BEGIN itself saves nothing; the COMMIT saves the block.
+    assert_eq!(
+        [told[0], told[2], told[3], told[4]],
+        [true, false, false, true]
     );
 }

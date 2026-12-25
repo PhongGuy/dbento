@@ -47,6 +47,7 @@ fn end_of(seen: &[Event], id: u64) -> Option<&StatementEnd> {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionEnded { .. }
+        | Event::AfterStop { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -343,6 +344,7 @@ async fn the_time_parked_at_the_cap_is_not_statement_time() {
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
             | Event::TransactionEnded { .. }
+            | Event::AfterStop { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }

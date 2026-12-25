@@ -198,6 +198,30 @@ fn a_delete_of_all_rows_is_refused_without_yes_however_it_is_written() {
 }
 
 #[test]
+fn a_timed_out_write_is_marked_unconfirmed_unless_a_transaction_undoes_it() {
+    let ws = duck_ws("CREATE TABLE t(a BIGINT)");
+    let write = format!("INSERT INTO t {SPIN}");
+    for (label, sql, marked) in [
+        ("a write", write.clone(), true),
+        ("a read", SPIN.to_owned(), false),
+        ("a write in a transaction", format!("BEGIN; {write}"), false),
+    ] {
+        let (code, doc) = query_json(&ws, &sql, &["--timeout", "500ms"]);
+        assert_eq!(code, Some(1), "{label}: {doc}");
+        let error = &doc["statements"].as_array().unwrap().last().unwrap()["error"];
+        assert_eq!(error["code"], "timeout", "{label}: {doc}");
+        let mark = marked.then_some(&json!(true));
+        assert_eq!(error.get("write_unconfirmed"), mark, "{label}: {doc}");
+        let message = error["message"].as_str().unwrap();
+        assert_eq!(
+            message.contains("may or may not"),
+            marked,
+            "{label}: {message}"
+        );
+    }
+}
+
+#[test]
 fn a_merge_that_nothing_limits_is_refused_without_yes_and_says_why() {
     let setup = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1), (2); \
                  CREATE TABLE u(a INTEGER); INSERT INTO u VALUES (1)";
