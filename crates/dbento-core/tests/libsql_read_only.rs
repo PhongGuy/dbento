@@ -105,10 +105,15 @@ async fn a_read_write_session_runs_what_describe_cannot_classify() {
     let mut script = s.script("SELEC 1");
     let p = script.next().await.unwrap().unwrap();
     assert_eq!(p.classification().writes, Writes::Unknown);
-    match crate::support::collect(p, Limits::default()).await {
+    let ran = crate::support::collect(p, Limits::default()).await;
+    let refused = ran
+        .as_ref()
+        .is_err_and(|e| e.refused_unrun(dbento_core::Engine::Libsql));
+    assert!(refused, "nothing ran");
+    match ran {
         // sqld's own parser refuses it on the cursor as an HTTP 500, not a step error.
         Err(ExecuteError::Database { code, message, .. }) => {
-            assert_eq!(code, "HTTP 500", "{message}");
+            assert_eq!(code, "SQL_PARSE_ERROR", "{message}");
             assert!(
                 message.contains("SQL string could not be parsed"),
                 "sqld's parser: {message}"

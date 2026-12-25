@@ -92,8 +92,10 @@ impl Interrupt {
                         match press(before) {
                             Press::Cancel => {
                                 tx.send_replace(true);
+                                // The statement loop may see the mark and cancel first; the
+                                // two are still one stop.
                                 if let Some(cancel) = lock(&armed).as_ref() {
-                                    cancel.cancel();
+                                    cancel.cancel_unless_stopping();
                                 }
                                 eprintln!("stopping; press Ctrl-C again to exit now");
                             }
@@ -120,6 +122,15 @@ impl Interrupt {
     /// run stopped, which the statement loop checks before it starts anything.
     pub(crate) fn arm(&self, cancel: CancelHandle) {
         *lock(&self.target) = Some(cancel);
+    }
+
+    /// One whose press is `press` turning true, for a test that decides when it happens.
+    #[cfg(all(test, feature = "libsql"))]
+    pub(crate) fn pressed_by(press: watch::Receiver<bool>) -> Interrupt {
+        Interrupt {
+            stopped: press,
+            target: Arc::default(),
+        }
     }
 
     /// True once the first press happened.

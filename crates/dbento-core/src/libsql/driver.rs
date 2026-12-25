@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,8 @@ use crate::export::pragma_admitted;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem, TruncatedBy, Writes,
+    LIBSQL_UNPARSED, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem,
+    TruncatedBy, Writes,
 };
 use crate::sqlite::{lead, past_filler};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
@@ -38,16 +39,15 @@ pub(crate) const BROKE: &str =
     "the connection to the server failed inside an open transaction, which is rolled back";
 pub(crate) const DROPPED: &str = "a statement that may write, or ran inside a transaction, was \
      stopped before its end, so the session ended; an open transaction is rolled back";
+/// Reads after "the session is closed: " and before what to check, so it says neither itself.
 pub(crate) const UNCONFIRMED: &str = "a statement that may write ended without the server \
-     confirming its outcome, so the session ended; whether it, or the transaction it was ending, \
-     committed is unknown: check before running it again";
+     confirming its outcome, so whether it, or the transaction it was ending, committed is unknown";
 /// Why a session ended whose transaction the server no longer has: going on would save the next
 /// write on its own, outside the transaction the caller believes in.
 pub(crate) const TAKEN_BACK: &str = "the server ended the open transaction and rolled it back, \
      so the session ended; a later statement would have been saved outside it";
-pub(crate) const UNANSWERED: &str = "a statement that may write, or ran inside a transaction, \
-     was stopped before the server answered, so the session ended; whether a statement outside \
-     a transaction committed is unknown, and an open transaction is rolled back when the server \
+pub(crate) const UNANSWERED: &str = "a statement inside a transaction was stopped before the \
+     server answered, so the session ended; the transaction is rolled back when the server \
      expires it, within 10 s";
 pub(crate) const INTERRUPTED: &str = "a call was stopped or dropped while the server held \
      an open transaction, so the session ended; the transaction is rolled back";
@@ -115,12 +115,12 @@ pub(crate) fn leaves(sql: &str, held: bool, failed: bool) -> Leaves {
         "COMMIT" | "END" => Leaves::Nothing,
         "BEGIN" | "SAVEPOINT" => Leaves::Open,
         // The outermost RELEASE commits; an inner one leaves the transaction open.
-        "RELEASE" if held => Leaves::Unsure(End::Ended(UNCONFIRMED)),
+        "RELEASE" if held => Leaves::Unsure(End::Unconfirmed(None)),
         // It may be a ROLLBACK TO, which leaves the transaction open.
         "ROLLBACK" if held => Leaves::Unsure(End::Ended(STATE_UNREAD)),
         // SQLite runs text this scan finds no keyword in, such as one behind a byte order mark.
         // It may be a COMMIT, so it is never promised a rollback.
-        "" => Leaves::Unsure(End::Ended(UNCONFIRMED)),
+        "" => Leaves::Unsure(End::Unconfirmed(None)),
         _ => before,
     }
 }
@@ -158,11 +158,11 @@ impl Fate {
 /// Why the session ended when a statement was cut before its terminal entry: `DROPPED` promises
 /// the rollback only `rolls_back_at_cap` makes sure of, anything else may have committed.
 fn cut_end(rolls_back_at_cap: bool) -> End {
-    End::Ended(if rolls_back_at_cap {
-        DROPPED
+    if rolls_back_at_cap {
+        End::Ended(DROPPED)
     } else {
-        UNCONFIRMED
-    })
+        End::Unconfirmed(None)
+    }
 }
 
 /// What a drain stopped at its cap says. Only a statement inside a transaction it does not end
@@ -277,16 +277,17 @@ fn pragma_name(rest: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_ascii_lowercase())
 }
 
-/// How a session ended: later calls answer `SessionClosed`, or `SessionEnded { reason }`.
+/// How a session ended: later calls answer `SessionClosed`, `SessionEnded { reason }`, or
+/// `AnswerLost` for a fate that is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
     Closed,
     Ended(&'static str),
     /// The server answered a request on a held baton with this HTTP status and no baton.
     Refused(u16),
-    /// A statement that may commit the open transaction got this HTTP status, which does not
-    /// show whether the server ran it.
-    Unconfirmed(u16),
+    /// Whether a statement that may write, or may commit the open transaction, did so is unknown;
+    /// it holds the HTTP status that came instead of the server's own answer, if one did.
+    Unconfirmed(Option<u16>),
 }
 
 impl End {
@@ -302,9 +303,10 @@ impl End {
                      the transaction was rolled back"
                 ),
             },
-            End::Unconfirmed(status) => ExecuteError::SessionEnded {
-                reason: format!("{UNCONFIRMED} (HTTP {status})"),
-            },
+            End::Unconfirmed(status) => {
+                let status = status.map_or_else(String::new, |s| format!(" (HTTP {s})"));
+                ExecuteError::answer_lost(format!("{UNCONFIRMED}{status}"), false)
+            }
         }
     }
 }
@@ -532,12 +534,16 @@ impl Shared {
     /// error and the session goes on. Inside one the session ends with `lost` instead.
     fn failed_request(&self, e: HttpError, writes: Writes) -> ExecuteError {
         self.put_idle(None);
+        if let HttpError::Status { status, error, .. } = &e
+            && refuses_unparsed(*status, error.as_deref())
+        {
+            let message = error.clone().unwrap_or_default();
+            return ExecuteError::database(LIBSQL_UNPARSED, message);
+        }
         // Past the dial the request may have reached the server, so a write may have committed.
         let unsure = !matches!(writes, Writes::No)
             && match &e {
-                HttpError::Status { status, error, .. } => {
-                    !refuses_unrun(*status) && !refuses_unparsed(*status, error.as_deref())
-                }
+                HttpError::Status { status, .. } => !refuses_unrun(*status),
                 HttpError::Io { refused, .. } => !refused,
                 HttpError::Protocol(_) => true,
                 HttpError::Tls(_) => false,
@@ -805,6 +811,19 @@ impl Shared {
         self.end(end);
     }
 
+    /// Gives up a read no transaction holds, and the session goes on: nothing waits for the
+    /// close, since the next statement opens a stream of its own. Unclosed, the server would keep
+    /// a database connection for the stream until it expires.
+    fn abandon(self: &Arc<Self>, cursor: Cursor) {
+        let baton = cursor.baton().map(str::to_owned);
+        // Dropping the cursor closes its socket, which stops the statement on the server.
+        drop(cursor);
+        self.put_idle(None);
+        if let Some(baton) = baton {
+            self.close_later(baton);
+        }
+    }
+
     /// A best-effort `close` of `baton` in the background, bounded by `CLOSE_BOUND`; with no
     /// runtime it is skipped, and the server expires the stream instead.
     fn close_later(self: &Arc<Self>, baton: String) {
@@ -835,17 +854,21 @@ fn lost(e: &HttpError, may_commit: bool) -> End {
         {
             // A used baton may mean a proxy sent the request twice and the first one committed.
             if may_commit && excerpt.to_ascii_lowercase().contains("already been used") {
-                End::Unconfirmed(400)
+                End::Unconfirmed(Some(400))
             } else {
                 End::Ended(EXPIRED)
             }
         }
         HttpError::Status { status, .. } if may_commit && !refuses_unrun(*status) => {
-            End::Unconfirmed(*status)
+            End::Unconfirmed(Some(*status))
         }
         HttpError::Status { status, .. } => End::Refused(*status),
         HttpError::Io { .. } | HttpError::Tls(_) | HttpError::Protocol(_) => {
-            End::Ended(if may_commit { UNCONFIRMED } else { BROKE })
+            if may_commit {
+                End::Unconfirmed(None)
+            } else {
+                End::Ended(BROKE)
+            }
         }
     }
 }
@@ -984,7 +1007,7 @@ impl<'a> Taken<'a> {
     /// and a request that never left keeps the session; anything else waits up to the stop
     /// grace for its head, cut short by a second cancel, and gives back the cursor with the
     /// grace it is still in. With no head by then, the socket is closed and the session ends:
-    /// `UNCONFIRMED` for a statement that may commit the held transaction, else `UNANSWERED`.
+    /// `UNANSWERED` for a statement its held transaction takes back, else `Unconfirmed`.
     async fn stopped(
         mut self,
         stop: ExecuteError,
@@ -1009,11 +1032,11 @@ impl<'a> Taken<'a> {
         let waited = shared.cancel.guard(bounded).await;
         let Ok(Ok(answer)) = waited else {
             self.release();
-            shared.end(End::Ended(if may_commit {
-                UNCONFIRMED
+            shared.end(if held && !may_commit {
+                End::Ended(UNANSWERED)
             } else {
-                UNANSWERED
-            }));
+                End::Unconfirmed(None)
+            });
             return Err(stop);
         };
         self.head = None;
@@ -1392,22 +1415,17 @@ impl LibsqlStream {
     }
 
     /// The statement stopped before its terminal entry. A read with no baton held is abandoned
-    /// and the session goes on; anything else ends it, closing the cut stream in the background.
+    /// and the session goes on; anything else ends it. The cut stream is closed in the background.
     fn stop(&mut self) {
         let Some(cursor) = self.cursor.take() else {
             return;
         };
-        let baton = cursor.baton().map(str::to_owned);
-        // Dropping the cursor closes its socket, which stops the statement on the server.
-        drop(cursor);
         if self.abandon {
-            self.shared.put_idle(None);
-            return;
+            self.shared.abandon(cursor);
+        } else {
+            let end = cut_end(self.fate.rolls_back_at_cap);
+            self.shared.stop_cursor(cursor, end);
         }
-        if let Some(baton) = baton {
-            self.shared.close_later(baton);
-        }
-        self.shared.end(cut_end(self.fate.rolls_back_at_cap));
     }
 
     /// Adds one row; returns a batch when one closes.
@@ -1510,11 +1528,21 @@ impl LibsqlStream {
             }
             (OnTruncate::Close, TruncatedBy::Rows | TruncatedBy::Bytes) => {
                 if let Some(cursor) = self.cursor.take() {
-                    // One that its open transaction takes back with it is surely not saved.
-                    if self.may_land && !self.fate.rolls_back_at_cap {
-                        self.shared.cut_write.store(true, Ordering::SeqCst);
-                    }
-                    self.shared.stop_cursor(cursor, End::Closed);
+                    // The open transaction surely goes with one it takes back, so the session's
+                    // end names the rollback. A write also tells settle; a read lost nothing.
+                    let end = if self.fate.rolls_back_at_cap {
+                        let end = cut_end(true);
+                        if self.may_land {
+                            self.shared.keep_unreported(end.error());
+                        }
+                        end
+                    } else {
+                        if self.may_land {
+                            self.shared.cut_write.store(true, Ordering::SeqCst);
+                        }
+                        End::Closed
+                    };
+                    self.shared.stop_cursor(cursor, end);
                 }
                 Ok(self.truncated(by))
             }
@@ -1614,10 +1642,7 @@ impl Drop for LibsqlStream {
         // terminal entry is owed to the next call, which drains it, and past it an error not yet
         // told is owed to `settle`.
         match (self.cursor.take(), self.failed.take()) {
-            (Some(cursor), _) if self.abandon => {
-                drop(cursor);
-                self.shared.put_idle(None);
-            }
+            (Some(cursor), _) if self.abandon => self.shared.abandon(cursor),
             (Some(cursor), _) => self.shared.owe(Box::new(cursor), self.fate),
             (None, Some(e)) if !self.abandon => self.shared.keep_untold(e),
             // A BEGIN describes as a read too, and its check may have ended the session: only that
@@ -1633,45 +1658,73 @@ impl Drop for LibsqlStream {
     }
 }
 
-/// Cancels by generation: `cancel` bumps it, `settle` spends it.
+/// The cancels so far. One value, so that whether a statement is stopping and whether a cancel
+/// is still unspent are always read and changed together.
+#[derive(Debug, Clone, Copy, Default)]
+struct Cancels {
+    issued: u64,
+    spent: u64,
+    /// The last cancel spent stopped a statement, and no other statement was prepared since.
+    reached: bool,
+}
+
+/// Cancels by count: `cancel` issues one, and `guard` or `spend` spends all issued so far.
 #[derive(Debug)]
 pub(crate) struct LibsqlCancel {
-    generation: watch::Sender<u64>,
-    spent: AtomicU64,
+    cancels: watch::Sender<Cancels>,
 }
 
 impl LibsqlCancel {
     pub(crate) fn new() -> Self {
         LibsqlCancel {
-            generation: watch::Sender::new(0),
-            spent: AtomicU64::new(0),
+            cancels: watch::Sender::new(Cancels::default()),
         }
     }
 
     pub(crate) fn cancel(&self) {
         // `send_modify` counts the cancel even with no statement listening.
-        self.generation.send_modify(|g| *g += 1);
+        self.cancels.send_modify(|c| c.issued += 1);
     }
 
+    /// `cancel`, unless one is still unspent or has already stopped the running statement: a
+    /// second one would cut its grace short. The grace of the statement's own timeout is still cut.
+    pub(crate) fn cancel_unless_stopping(&self) {
+        self.cancels.send_if_modified(|c| {
+            let issues = !c.reached && c.issued == c.spent;
+            if issues {
+                c.issued += 1;
+            }
+            issues
+        });
+    }
+
+    /// Discards the cancels so far, which no later statement is to hear.
     pub(crate) fn spend(&self) {
-        let generation = *self.generation.borrow();
-        self.spent.store(generation, Ordering::Relaxed);
+        self.mark_spent(false);
+    }
+
+    /// Spends the cancels so far, wakes nobody, and notes whether they `reached` a statement.
+    fn mark_spent(&self, reached: bool) {
+        self.cancels.send_if_modified(|c| {
+            c.spent = c.issued;
+            c.reached = reached;
+            false
+        });
     }
 
     /// `Err(Cancelled)` at once for an unspent cancel, or when one arrives while `f` runs, which
     /// drops `f`.
     pub(crate) async fn guard<F: Future>(&self, f: F) -> Result<F::Output, ExecuteError> {
-        let mut generation = self.generation.subscribe();
-        // Discards `wait_for`'s reply here: it holds the channel's lock, which `spend` needs.
+        let mut cancels = self.cancels.subscribe();
+        // Discards `wait_for`'s reply here: it holds the channel's lock, which `mark_spent` needs.
         let cancelled = async {
-            let unspent = |g: &u64| *g != self.spent.load(Ordering::Relaxed);
-            let _ = generation.wait_for(unspent).await;
+            let _ = cancels.wait_for(|c| c.issued != c.spent).await;
         };
         // Biased so an unspent cancel wins before `f` is first polled, and nothing is sent.
         tokio::select! {
             biased;
             () = cancelled => {
-                self.spend();
+                self.mark_spent(true);
                 Err(ExecuteError::Cancelled)
             }
             out = f => Ok(out),
