@@ -491,6 +491,7 @@ async fn a_second_no_response_asks_the_ai_to_stop_and_an_answer_resets_the_count
 pub(crate) struct Recorder(Arc<Mutex<Vec<ProgressNotificationParam>>>);
 
 impl Recorder {
+    #[cfg(feature = "libsql")]
     pub(crate) fn notes(&self) -> Vec<ProgressNotificationParam> {
         self.0.lock().unwrap().clone()
     }
