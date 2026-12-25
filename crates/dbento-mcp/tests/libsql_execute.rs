@@ -676,6 +676,59 @@ async fn a_cancel_during_the_token_check_claims_nothing() {
     tokio::time::timeout(Duration::from_secs(5), left)
         .await
         .expect("the cancel ends the check");
+    // The state the cancel's text goes by; a client never hears the answer to what it cancelled.
+    let state = mcp.approvals().grant_state(&id);
+    assert_eq!(state, GrantState::Waiting, "the approval stays");
     holding.send_replace(false);
     runs_exactly_once(&mcp, &id, "ex_stop", sql).await;
+}
+
+/// Approves a waiting DELETE of one of `table`'s two rows, adds `setting` to the connection while
+/// its token check is held, then lets the check answer. Gives the call's error and the request.
+async fn changed_during_the_check(
+    server: &LibsqlServer,
+    table: &str,
+    setting: &str,
+) -> (TestServer, Value, String) {
+    seed(server, table).await;
+    let (front, holding, mut held) = holding_front(server).await;
+    let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+    let mcp = through(server, &front, &token, waiting(LONG_WAIT)).await;
+    let (call, id) = filed(&mcp, &format!("DELETE FROM {table} WHERE a = 1")).await;
+    holding.send_replace(true);
+    mcp.approvals().decide(&id, Decision::Approve).unwrap();
+    within("the check", held.wait_for(|n| *n > 0))
+        .await
+        .unwrap();
+    let toml = mcp.root().join("dbento.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    let engine = "engine = \"libsql\"";
+    let edited = text.replace(engine, &format!("{engine}\n{setting}"));
+    assert_ne!(edited, text, "the setting is added");
+    std::fs::write(&toml, edited).unwrap();
+    holding.send_replace(false);
+    let e = failed(call).await;
+    assert_eq!(rows(&mcp, table).await, "2", "nothing is written: {e}");
+    assert!(grant_file(&mcp, &id).exists(), "the grant is unspent: {e}");
+    (mcp, e, id)
+}
+
+#[tokio::test]
+async fn a_connection_made_read_only_during_the_token_check_runs_nothing() {
+    let server = libsql_server().await;
+    let (mcp, e, _) = changed_during_the_check(&server, "ex_late_ro", "read_only = true").await;
+    assert_eq!(e["code"], "read_only_connection", "{e}");
+    assert!(mcp.approvals().pending().is_empty(), "nothing is filed");
+}
+
+#[tokio::test]
+async fn a_target_changed_during_the_token_check_files_a_new_request() {
+    let server = libsql_server().await;
+    let setting = "statement_timeout = \"5s\"";
+    let (mcp, e, old) = changed_during_the_check(&server, "ex_late_target", setting).await;
+    assert_eq!(e["code"], "connection_changed", "{e}");
+    let pending = mcp.approvals().pending();
+    assert_eq!(pending.len(), 1, "the call is refiled");
+    assert_eq!(e["request_id"], pending[0].id(), "{e}");
+    assert_ne!(pending[0].id(), old, "for the new target");
 }
