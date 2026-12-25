@@ -58,8 +58,10 @@ default, at most 600) for the answer: approved runs it once, denied answers `den
 user's `reason` if any, and no answer answers `no_response` and closes the request. \
 `no_response` is not a denial: tell the user, then retry the identical call for a new request. \
 With `--approval-wait 0` it answers `approval_required` with a `request_id` at once instead. \
-Cancelling a waiting call runs nothing. It answers `connection_changed` with a new request when \
-the connection's target or session settings changed since the approval. \
+Cancelling a waiting call runs nothing in that call; another identical call can still use the \
+approval. It answers `connection_changed` with a new request when \
+the connection's target, session or AI settings changed since the approval; without a `request_id` \
+it filed none, and its message says whether to retry. \
 `get_limits` shows the row, size, cell and timeout limits in force. `set_limits` changes them \
 for this session only if the user opted this workspace in, and only within the user's ceiling \
 for each limit; a locked limit cannot change, and the timeout and production connections can \
@@ -97,6 +99,11 @@ fn has_no_tables(found: &Found) -> Result<(), ToolError> {
         return Ok(());
     };
     Err(ToolError::new("unsupported", message.to_owned()))
+}
+
+/// The answer when the task that read the workspace died.
+fn reading_failed() -> ToolError {
+    ToolError::new("internal", "reading the workspace failed".to_owned())
 }
 
 /// Serves one workspace to one MCP client.
@@ -310,20 +317,25 @@ impl DbentoServer {
         match tokio::task::spawn_blocking(move || Workspace::open(&root)).await {
             Ok(Ok(workspace)) => Ok(workspace),
             Ok(Err(e)) => Err(ToolError::from_open(&e)),
-            Err(_) => Err(ToolError::new(
-                "internal",
-                "reading the workspace failed".to_owned(),
-            )),
+            Err(_) => Err(reading_failed()),
         }
     }
 
     /// The exposed connection named `name` as configured now, without connecting. A call
     /// reads the workspace once here and opens every session it needs from the result.
     pub(crate) async fn find(&self, name: &str) -> Result<Found, ToolError> {
+        let (server, name) = (self.clone(), name.to_owned());
+        tokio::task::spawn_blocking(move || server.find_now(&name))
+            .await
+            .map_err(|_| reading_failed())?
+    }
+
+    /// As `find`, on the calling thread, for a caller already off the async runtime.
+    pub(crate) fn find_now(&self, name: &str) -> Result<Found, ToolError> {
         if !self.exposed(name) {
             return Err(ToolError::no_connection(name));
         }
-        let ws = self.workspace().await?;
+        let ws = Workspace::open(&self.root).map_err(|e| ToolError::from_open(&e))?;
         let conn = ws
             .connection(name)
             .map(Cow::into_owned)
@@ -903,10 +915,12 @@ impl DbentoServer {
                        user, then retry the identical call for a new request. A server started \
                        with `--approval-wait 0` answers `approval_required` with a \
                        `request_id` at once; ask the user to approve it, then retry the \
-                       identical call. Cancelling the call while it waits runs nothing and \
-                       closes the request unless another call still waits on it. It \
-                       answers `connection_changed` with a new request when the connection's target or session settings \
-                       changed since the approval. Reads go through `query`; \
+                       identical call. Cancelling the call while it waits runs nothing in \
+                       that call and closes the request unless another call still waits on it; \
+                       another identical call can still use the approval. It \
+                       answers `connection_changed` with a new request when the connection's target, session or AI settings \
+                       changed since the approval; without a `request_id` it filed none, and its \
+                       message says whether to retry. Reads go through `query`; \
                        transaction control and read-only connections are refused. A \
                        cancelled call gets no answer, and its write may have taken effect: check \
                        the data before asking to run it again. S3 sends no \
