@@ -153,6 +153,32 @@ fn what_only_one_engine_writes_is_read_too() {
         ),
         (
             pg,
+            "MERGE INTO t USING u ON t.a COLLATE \"C\" = u.a WHEN MATCHED THEN DELETE",
+            false,
+        ),
+        (
+            pg,
+            "MERGE INTO t USING u ON (t.a).b = u.a WHEN MATCHED THEN DELETE",
+            false,
+        ),
+        (
+            pg,
+            "MERGE INTO t USING u ON u.a COLLATE \"C\" = 'x' WHEN MATCHED THEN DELETE",
+            true,
+        ),
+        (
+            pg,
+            "MERGE INTO t USING u ON (u.a).t = 1 WHEN MATCHED THEN DELETE",
+            true,
+        ),
+        // An index picks an element of the source's array.
+        (
+            pg,
+            "MERGE INTO t USING u ON (u.a)[t.a] = 1 WHEN MATCHED THEN DELETE",
+            true,
+        ),
+        (
+            pg,
             "MERGE INTO t USING u ON other.t.a = 1 WHEN MATCHED THEN DELETE",
             true,
         ),

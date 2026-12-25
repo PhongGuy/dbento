@@ -57,6 +57,9 @@ fn pg_names_target(on: &Node, target: &RangeVar) -> bool {
             Some(NodeEnum::NullTest(e)) => left.extend(e.arg.as_deref()),
             Some(NodeEnum::BooleanTest(e)) => left.extend(e.arg.as_deref()),
             Some(NodeEnum::TypeCast(e)) => left.extend(e.arg.as_deref()),
+            Some(NodeEnum::CollateClause(e)) => left.extend(e.arg.as_deref()),
+            // Only what the field or element is taken from, never the index.
+            Some(NodeEnum::AIndirection(e)) => left.extend(e.arg.as_deref()),
             Some(NodeEnum::FuncCall(e)) => left.extend(&e.args),
             Some(NodeEnum::CoalesceExpr(e)) => left.extend(&e.args),
             Some(NodeEnum::RowExpr(e)) => left.extend(&e.args),
