@@ -446,13 +446,7 @@ fn code_whichever_parts_run<'a>(sql: &str, lexemes: &[Lexeme<'a>]) -> Option<Vec
             Lexeme::Quoted(_) | Lexeme::Comment(_) => {}
             Lexeme::Versioned(body) => {
                 let inner = mysql_lexemes(body, true);
-                // Run, a quote or a line comment still open at the end goes on past the mark.
-                let open = match inner.last() {
-                    Some(Lexeme::Quoted(q)) => q.len() < 2 || !q.ends_with(&q[..1]),
-                    Some(Lexeme::Comment(_)) => true,
-                    Some(Lexeme::Code(_) | Lexeme::Versioned(_)) | None => false,
-                };
-                if open || body.contains("/*") {
+                if may_end_elsewhere(body, &inner) {
                     return None;
                 }
                 out.extend(inner.iter().filter_map(|l| match l {
@@ -1050,7 +1044,7 @@ fn skipped_end(sql: &str, mut from: usize) -> usize {
 fn mysql_lexemes_with(sql: &str, backslash_escapes: bool, mode: Versioned) -> Vec<Lexeme<'_>> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
-    let (mut i, mut code) = (0, 0);
+    let (mut i, mut code, mut running) = (0, 0, false);
     while i < b.len() {
         let (end, lexeme) = match b[i] {
             q @ (b'\'' | b'"' | b'`') => {
@@ -1092,6 +1086,7 @@ fn mysql_lexemes_with(sql: &str, backslash_escapes: bool, mode: Versioned) -> Ve
                             .count();
                         let start = b.len() - versioned.len() + digits;
                         if mode == Versioned::Runs {
+                            running = true;
                             (start, Lexeme::Comment(&sql[i..start]))
                         } else {
                             let close = close();
@@ -1105,7 +1100,9 @@ fn mysql_lexemes_with(sql: &str, backslash_escapes: bool, mode: Versioned) -> Ve
                     }
                 }
             }
-            b'*' if mode == Versioned::Runs && b.get(i + 1) == Some(&b'/') => {
+            // Outside a versioned comment `2*/* c */3` multiplies by what follows a comment.
+            b'*' if running && b.get(i + 1) == Some(&b'/') => {
+                running = false;
                 (i + 2, Lexeme::Comment(&sql[i..i + 2]))
             }
             _ => {
@@ -1151,13 +1148,26 @@ fn mysql_readings(lexemes: &[Lexeme<'_>], blank: bool) -> Option<[String; 2]> {
     Some([expanded, removed])
 }
 
-/// The run and skipped readings of a text whose versioned comments hold comments, which end where
-/// `mysql_lexemes` does not look: empty when no versioned comment holds one.
+/// Whether the versioned comment with this body, cut at the first `*/` into `inner`, may end past
+/// that mark: when it holds a comment of its own, or when a quote or a line comment is still open
+/// there. A body that ends in `/` holds one too, opened with the star of the mark.
+fn may_end_elsewhere(body: &str, inner: &[Lexeme<'_>]) -> bool {
+    let open = match inner.last() {
+        Some(Lexeme::Quoted(q)) => q.len() < 2 || !q.ends_with(&q[..1]),
+        Some(Lexeme::Comment(_)) => true,
+        Some(Lexeme::Code(_) | Lexeme::Versioned(_)) | None => false,
+    };
+    open || body.contains("/*") || body.ends_with('/')
+}
+
+/// The run and skipped readings of a text with a versioned comment that may end past its first
+/// `*/`, where `mysql_lexemes` does not look; empty for any other text.
 fn mysql_nested_readings(sql: &str, lexemes: &[Lexeme<'_>]) -> Vec<String> {
-    if !lexemes
-        .iter()
-        .any(|l| matches!(l, Lexeme::Versioned(body) if body.contains("/*")))
-    {
+    let elsewhere = |l: &Lexeme<'_>| match l {
+        Lexeme::Versioned(body) => may_end_elsewhere(body, &mysql_lexemes(body, true)),
+        Lexeme::Code(_) | Lexeme::Quoted(_) | Lexeme::Comment(_) => false,
+    };
+    if !lexemes.iter().any(elsewhere) {
         return Vec::new();
     }
     [Versioned::Runs, Versioned::Skipped]
@@ -3086,6 +3096,7 @@ mod mysql_set_statement_tests {
                 format!("/*! /* */ {}", of("/*!")),
             ),
             ("nested comments", of("/*! /* */ ")),
+            ("comments opened by the mark", of("/*! /*/ ")),
             ("nested comments that end", of("/*! /* */ */ ")),
             (
                 "wrappers",
@@ -3155,6 +3166,45 @@ mod mysql_set_statement_tests {
         ] {
             assert!(mysql_wraps_more_than_a_read(sql), "{sql}");
         }
+    }
+
+    /// `/*/` at the end of a versioned body opens a comment that takes the mark's own star, and the
+    /// versioned comment goes on to the next mark.
+    #[test]
+    fn a_comment_that_takes_the_closing_mark_hides_nothing() {
+        deletes(&[
+            "SET STATEMENT max_statement_time=5 /*!100000 /*/ # */ FOR DELETE FROM t */\n",
+            "SET STATEMENT max_statement_time=5 /*M!100000 /*/ ' */ FOR DELETE FROM t */ -- '",
+            "/*!100000 /*/ # */ DELETE FROM t */\n",
+            "SET STATEMENT a=5 /*!999999 /*/ # */ FOR SELECT 1 */ FOR DELETE FROM t",
+            // A line comment in one that runs hides the mark up to the end of its line.
+            "/*!100000 # */ \n*/ DELETE FROM t",
+            "SET STATEMENT a=5 FOR/*!100000 -- */ \n*/ DELETE FROM t /*M!100000 */",
+            // A star before a comment closes nothing outside a versioned one.
+            "SET STATEMENT a=2*/* ' */1 /*!100000 /*/ # */ FOR DELETE FROM t */\n",
+        ]);
+        let update = class("/*!100000 /*/ # */ UPDATE t SET a = 1 */\n");
+        assert_eq!(update, (Writes::Yes, vec![Unguarded::UpdateWithoutWhere]));
+        let drop = class("SET STATEMENT a=5 /*!100000 /*/ # */ FOR DROP TABLE t */\n");
+        assert_eq!(drop.1, [Unguarded::Drop]);
+        for lock in [
+            "/*!100000 /*/ # */ LOCK TABLES t WRITE */\n",
+            "SET STATEMENT a=5 /*!100000 /*/ # */ FOR LOCK TABLES t WRITE */\n",
+        ] {
+            assert_eq!(mysql_table_locks(lock), Some(true), "{lock}");
+        }
+        for wrapper in [
+            "/*!100000 /*/ # */ SET STATEMENT a=5 FOR DROP TABLE t */\n",
+            "/*!100000 /*/ ' */ SET STATEMENT a=5 FOR DROP TABLE t */ -- '",
+            "/*M!100000 /*/ # */ SET STATEMENT a=5 FOR DROP TABLE t */\n",
+            "/*!999999 /*/ # */ x */ SET STATEMENT a=5 FOR DROP TABLE t",
+            "/*!999999/*/ ' */ x */ SET STATEMENT a=5 FOR DROP TABLE t -- '",
+        ] {
+            assert!(mysql_wraps_more_than_a_read(wrapper), "{wrapper}");
+        }
+        let read = "SELECT /*! 4 / */ 2 AS `set`, 1 AS `statement`";
+        assert!(!mysql_wraps_more_than_a_read(read), "{read}");
+        assert_eq!(class("SELECT /*!100000 4 / */ 2").1, []);
     }
 
     #[test]

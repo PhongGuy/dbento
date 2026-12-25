@@ -199,6 +199,11 @@ const WRAPPED_WRITES: &[&str] = &[
     "/*!999999 a /*! b */ c */ SET STATEMENT tx_read_only=0 FOR CREATE TABLE z (a INT)",
     "/*!999999 ' */ SET STATEMENT tx_read_only=0 FOR CREATE TABLE z (a INT) -- '",
     "/*!999999 -- */ SET STATEMENT tx_read_only=0 FOR CREATE TABLE z (a INT)",
+    // The closing mark's star opens a comment inside the versioned one.
+    "/*!100000 /*/ # */ SET STATEMENT tx_read_only=0 FOR DROP TABLE audit */\n",
+    "/*!100000 /*/ ' */ SET STATEMENT tx_read_only=0 FOR DROP TABLE audit */ -- '",
+    "SET /*M!100100 /*/ # */ STATEMENT tx_read_only=0 FOR DROP TABLE audit */\n",
+    "/*!999999 /*/ # */ x */ SET STATEMENT tx_read_only=0 FOR DROP TABLE audit",
     "/*!999999 ' */ /*!100000 SET */ STATEMENT tx_read_only=0 FOR CREATE TABLE z (a INT) -- '",
 ];
 
@@ -305,6 +310,10 @@ async fn a_read_that_names_set_and_statement_runs_in_a_read_only_session() {
         let sql = "SELECT /*!40001 1 */ AS `set`, 2 AS `statement`";
         let ran = one(&mut s, sql).await.unwrap();
         assert_eq!(ran.rows, vec![vec![text("1"), text("2")]], "{label}");
+        // A slash that the closing mark does not touch opens no comment.
+        let sql = "SELECT 1 AS `set`, CAST(/*!40001 4 / */ 2 AS CHAR) AS `statement`";
+        let ran = one(&mut s, sql).await.unwrap();
+        assert_eq!(ran.rows, vec![vec![text("1"), text("2.0000")]], "{label}");
     }
 }
 
