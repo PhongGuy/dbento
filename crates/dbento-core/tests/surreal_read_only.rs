@@ -326,3 +326,35 @@ async fn a_cut_over_the_buffer_stops_the_read_and_the_next_call_works() {
     assert!(ran[0].as_ref().unwrap().outcome.rolled_back);
     assert_eq!(db.count("fnt").await, 0);
 }
+
+/// The class of a doubtful text is a guess, so a read-only session runs it, and the fence undoes
+/// the write no reading showed.
+#[tokio::test]
+async fn a_doubtful_read_runs_and_a_hidden_write_is_undone() {
+    let db = seeded().await;
+    let before = tables(&db).await;
+    let mut s = read_only(&db, ("ro", "root")).await;
+    let read = "SELECT VALUE x / 1 / 1 FROM vt:1 -- delete later";
+    let bound = std::time::Duration::from_secs(20);
+    let ran = tokio::time::timeout(bound, run(&mut s, read, Limits::default()))
+        .await
+        .expect("the read within its bound");
+    assert_eq!(ran[0].as_ref().unwrap().rows, [vec![text("1")]]);
+    let hidden = "RETURN true || 1.. / 2; RETURN /\"/ = 'a'; CREATE leak:1; RETURN /\"/ = 'a'";
+    let mut script = s.script(hidden);
+    let pending = tokio::time::timeout(bound, script.next())
+        .await
+        .expect("a statement within its bound")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.classification().writes, Writes::Unknown);
+    pending.skip();
+    drop(script);
+    let ran = tokio::time::timeout(bound, run(&mut s, hidden, Limits::default()))
+        .await
+        .expect("the script within its bound");
+    let outcome = &ran[0].as_ref().unwrap().outcome;
+    assert_eq!(outcome.extra_results, 3, "the CREATE ran");
+    assert!(outcome.rolled_back);
+    assert_eq!(tables(&db).await, before);
+}

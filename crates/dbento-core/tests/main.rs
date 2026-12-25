@@ -97,6 +97,7 @@ mod libsql_exec;
 mod libsql_limits;
 mod libsql_read_only;
 mod lost_write;
+mod merge_ask;
 mod mongo_catalog;
 mod mongo_connect;
 mod mongo_crate;

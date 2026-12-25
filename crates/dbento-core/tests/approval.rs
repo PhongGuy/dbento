@@ -976,6 +976,33 @@ fn flush_keys_round_trips_through_a_request_file() {
 }
 
 #[test]
+fn a_merge_without_a_condition_round_trips_through_a_request_file() {
+    let (d, store) = store();
+    let r = ApprovalRequest::new(
+        Path::new(W),
+        "duck",
+        lite(),
+        "MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE",
+        Writes::Yes,
+        vec![Unguarded::MergeWithoutCondition],
+    );
+    store.request(&r).unwrap();
+    assert_eq!(
+        store.pending()[0].unguarded(),
+        [Unguarded::MergeWithoutCondition]
+    );
+    let file = d
+        .path()
+        .join("approvals/inbox")
+        .join(format!("{}.json", r.id()));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains(r#""unguarded":["merge_without_condition"]"#),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_v1_request_is_pruned_and_cannot_be_decided() {
     let (d, store) = store();
     let v1 = json!({"v": 1, "workspace": "/w", "connection": "lite", "sql": "DELETE FROM t"});

@@ -4,6 +4,7 @@
 //! The tokens come from `duck_lex`; this half judges what running them, or running them again,
 //! would do.
 
+use crate::classify::merge::{MergeToken, Merges};
 use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
 use crate::session::{Unguarded, Writes};
 
@@ -232,18 +233,28 @@ struct Explained {
 
 /// One pass over the tokens, with the open brackets on an explicit stack.
 #[derive(Default)]
-struct Scan {
+struct Scan<'a> {
     base: Frame,
     nested: Vec<Frame>,
     before: Before,
     explained: Explained,
+    merges: Merges<'a>,
     writes: bool,
     unguarded: Vec<Unguarded>,
     transaction_control: bool,
 }
 
-impl Scan {
-    fn take(&mut self, token: Token<'_>, rest: &mut Tokens<'_>) {
+impl<'a> Scan<'a> {
+    fn take(&mut self, token: Token<'a>, rest: &mut Tokens<'_>) {
+        // Told at the branch's own verb, while the bracket the MERGE stands in is still the top.
+        if self.merges.take(match token {
+            Token::Word(word) => MergeToken::Word(word),
+            Token::Quoted(name) => MergeToken::Quoted(name),
+            Token::Symbol(b) => MergeToken::Symbol(b),
+            Token::Literal => MergeToken::Other,
+        }) {
+            self.found(Unguarded::MergeWithoutCondition);
+        }
         if token == Token::Symbol(b';') {
             self.end_statement();
             return;
@@ -321,7 +332,10 @@ impl Scan {
         } else if token.is_word(&["DROP"]) {
             self.wrote();
             self.found(Unguarded::Drop);
-        } else if token.is_word(&["INSERT", "MERGE", "COPY"]) {
+        } else if token.is_word(&["MERGE"]) {
+            self.merges.start();
+            self.wrote();
+        } else if token.is_word(&["INSERT", "COPY"]) {
             self.wrote();
         } else if outer && !frame.prepared {
             self.transaction_control |=

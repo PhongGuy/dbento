@@ -7,7 +7,7 @@ pub(crate) mod saves;
 
 use std::ops::Range;
 
-use super::lex::{Kind, LexError, Tok, alternate, lex, on_path};
+use super::lex::{Kind, LexError, Tok, alternate, lex, on_path, strict};
 
 /// A top-level `USE` wholly made of literal names; `None` keeps that part of the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,9 +60,7 @@ impl Statement {
 pub(crate) fn units(src: &str) -> Vec<Unit> {
     let (toks, error) = lex(src);
     let second = alternate(src);
-    let doubt = second
-        .as_deref()
-        .and_then(|second| first_doubt(&toks, second));
+    let doubt = first_doubt(src, &toks, second.as_deref());
     let statements = statements(src, &toks, error);
     let mut out = Vec::new();
     let mut first = 0;
@@ -111,8 +109,18 @@ pub(crate) fn statement_count(src: &str) -> usize {
     usize::max(primary, second)
 }
 
-// The first byte where the two lexer readings cut the text differently.
-fn first_doubt(toks: &[Tok], second: &[Tok]) -> Option<usize> {
+// The first byte where another lexer reading, `second` or the strict one, cuts the text
+// differently from `toks`.
+fn first_doubt(src: &str, toks: &[Tok], second: Option<&[Tok]>) -> Option<usize> {
+    let (strict, _) = strict(src);
+    second
+        .into_iter()
+        .chain([strict.as_slice()])
+        .filter_map(|other| first_other_cut(toks, other))
+        .min()
+}
+
+fn first_other_cut(toks: &[Tok], second: &[Tok]) -> Option<usize> {
     let at = |toks: &[Tok]| -> Vec<usize> {
         cuts(toks)
             .into_iter()
@@ -145,6 +153,7 @@ fn cuts(toks: &[Tok]) -> Vec<usize> {
             | Kind::Script
             | Kind::PathSep
             | Kind::DotDot
+            | Kind::Spread
             | Kind::Punct(_) => {}
         }
     }
@@ -292,6 +301,7 @@ fn literal_name(src: &str, tok: &Tok) -> Option<String> {
         | Kind::Script
         | Kind::PathSep
         | Kind::DotDot
+        | Kind::Spread
         | Kind::Punct(_) => None,
     }
 }
