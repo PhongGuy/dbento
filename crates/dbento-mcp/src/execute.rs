@@ -79,13 +79,7 @@ pub(crate) async fn run(
     // Refused before the store is touched: an approved run could never succeed, and an
     // existing grant stays for a token that can write.
     if read_only_token {
-        return Err(ToolError::new(
-            "read_only_connection",
-            format!(
-                "the auth token of connection {:?} is read-only; `execute` can never run with it",
-                args.connection
-            ),
-        ));
+        return Err(self::read_only_token(&args.connection));
     }
     let Some(dir) = server.approvals().map(PathBuf::from) else {
         return Err(unavailable("this server has no approvals folder"));
@@ -155,6 +149,39 @@ pub(crate) fn read_only_connection(name: &str) -> ToolError {
         "read_only_connection",
         format!("connection {name:?} is read-only; `execute` can never run on it"),
     )
+}
+
+/// The refusal of a connection whose own token is read-only, whatever the user approves.
+fn read_only_token(name: &str) -> ToolError {
+    ToolError::new(
+        "read_only_connection",
+        format!(
+            "the auth token of connection {name:?} is read-only; `execute` can never run with it"
+        ),
+    )
+}
+
+/// Whether the token `session` signed in with refuses every write. Only libSQL's level tells what
+/// the token itself allows, also in a session asked to be read-only.
+fn token_refuses_writes(session: &Session) -> bool {
+    session.engine() == Engine::Libsql
+        && session.read_only_enforcement() == Some(ReadOnlyEnforcement::Database)
+}
+
+/// Asks the server, in a forced read-only session, whether the token `found` has now may write.
+/// Does nothing on engines other than libSQL.
+pub(crate) async fn check_token(server: &DbentoServer, found: &Found) -> Result<(), ToolError> {
+    if found.conn.engine() != Engine::Libsql {
+        return Ok(());
+    }
+    let opened = server.open(found).await?;
+    let refuses = token_refuses_writes(&opened.session);
+    // Nothing ran on it, so close has nothing to report.
+    let _ = opened.session.close().await;
+    if refuses {
+        return Err(read_only_token(found.conn.name()));
+    }
+    Ok(())
 }
 
 /// The `connection_changed` answer: request `old` was approved for another target, so the
@@ -260,6 +287,12 @@ pub(crate) async fn run_granted(
             return Err(e.into_not_run(&id));
         }
     };
+    // The token is read at each connect, so this session's may differ from the one last checked.
+    if token_refuses_writes(&opened.session) {
+        let _ = opened.session.close().await;
+        record_run(server, ticket, RunOutcome::NotRun).await;
+        return Err(read_only_token(&args.connection).into_not_run(&id));
+    }
     let started_at = SystemTime::now();
     let started = Instant::now();
     let engine = opened.session.engine();
@@ -371,10 +404,7 @@ async fn classify(
 ) -> Result<Classified, ToolError> {
     let mut opened = server.open(found).await?;
     let engine = opened.session.engine();
-    // The session is always asked to be read-only, and only libSQL's level tells what the token
-    // itself allows.
-    let read_only_token = engine == Engine::Libsql
-        && opened.session.read_only_enforcement() == Some(ReadOnlyEnforcement::Database);
+    let read_only_token = token_refuses_writes(&opened.session);
     let cancel = opened.session.cancel_handle();
     let work = async {
         let mut script = opened.session.script(&args.sql);
