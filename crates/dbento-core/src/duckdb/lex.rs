@@ -2,7 +2,7 @@
 //! first one is.
 //!
 //! The tokens come from `duck_lex`; this half judges what running them, or running them again,
-//! would do.
+//! would do, and what they answer with.
 
 use crate::classify::merge::{MergeToken, Merges};
 use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
@@ -178,6 +178,50 @@ pub(crate) fn reading(sql: &str) -> Reading {
     }
 }
 
+/// What a statement answers with once it ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// How many rows it wrote.
+    Count,
+    /// Nothing but that it ran.
+    Done,
+    /// Rows, whatever their columns are named; also when that is all that can be told.
+    Rows,
+}
+
+/// What the first statement of `sql` answers with, told from its main verb: past a WITH and its
+/// CTEs, while a PREPARE and an EXPLAIN answer for themselves. A write with a RETURNING clause of
+/// its own answers with rows; one inside a CTE or another bracket changes nothing.
+pub(crate) fn answer(sql: &str) -> Answer {
+    let text = strip_unicode_spaces(sql);
+    let mut scan = Scan::default();
+    let mut tokens = Tokens::new(&text);
+    while let Some(token) = tokens.next() {
+        if token == Token::Symbol(b';') && scan.main.is_some() {
+            break;
+        }
+        scan.take(token, &mut tokens);
+    }
+    match scan.main {
+        Some(Answer::Count) if scan.returning => Answer::Rows,
+        Some(answer) => answer,
+        None => Answer::Rows,
+    }
+}
+
+/// What a statement that starts with `verb` answers with when it has no RETURNING.
+fn verb_answer(verb: Token<'_>) -> Answer {
+    if verb.is_word(&["INSERT", "UPDATE", "DELETE", "MERGE", "COPY"]) {
+        Answer::Count
+    } else if first_word(Some(verb)) == Lead::Reads
+        || verb.is_word(&["EXPLAIN", "PRAGMA", "CALL", "EXECUTE"])
+    {
+        Answer::Rows
+    } else {
+        Answer::Done
+    }
+}
+
 /// Where a bracket's content, or the text outside all of them, stands.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum At {
@@ -242,6 +286,10 @@ struct Scan<'a> {
     writes: bool,
     unguarded: Vec<Unguarded>,
     transaction_control: bool,
+    /// The answer of the first verb outside all brackets, a WITH left out.
+    main: Option<Answer>,
+    /// A RETURNING clause stood outside all brackets.
+    returning: bool,
 }
 
 impl<'a> Scan<'a> {
@@ -273,7 +321,10 @@ impl<'a> Scan<'a> {
             At::Bracket => self.top().at = At::Within,
             At::Prepare if is(&["AS"]) => self.top().at = At::Start,
             At::Within if before != Before::As && is(&["WHERE"]) => self.top().open = None,
-            At::Within if before != Before::As && is(&["RETURNING"]) => self.close_verb(),
+            At::Within if before != Before::As && is(&["RETURNING"]) => {
+                self.returning |= self.nested.is_empty();
+                self.close_verb();
+            }
             At::Prepare | At::With | At::Within => {}
         }
         self.before = match token {
@@ -306,6 +357,9 @@ impl<'a> Scan<'a> {
     /// Reads the token a statement starts with; an EXPLAIN takes its options from `rest`.
     fn start(&mut self, token: Token<'_>, rest: &mut Tokens<'_>) {
         let outer = self.nested.is_empty();
+        if outer && !token.is_word(&["WITH"]) {
+            self.main.get_or_insert_with(|| verb_answer(token));
+        }
         let frame = self.top();
         frame.at = At::Within;
         if token.is_word(&["EXPLAIN"]) {
@@ -514,6 +568,8 @@ fn any_is(words: &[&str], text: &[u8]) -> bool {
         .any(|w| w.as_bytes().eq_ignore_ascii_case(text))
 }
 
+#[cfg(test)]
+mod answer_tests;
 #[cfg(test)]
 mod reading_tests;
 

@@ -12,8 +12,8 @@ use ::duckdb::{Connection, Statement};
 use tokio::sync::{mpsc, oneshot};
 
 use super::cancel::DuckCancel;
-use super::classify::{duckdb_classification, duckdb_has_returning, duckdb_sets_session};
-use super::lex::rerun;
+use super::classify::{duckdb_classification, duckdb_sets_session};
+use super::lex::{Answer, answer, rerun};
 use super::registry::Lease;
 use super::render::Renderer;
 use super::replay;
@@ -669,42 +669,23 @@ fn outcome(rows: u64, rows_affected: Option<u64>, cut: Option<TruncatedBy>) -> O
     }
 }
 
-/// Keywords whose statements return rows, so a `Count` or `Success` column there is data.
-const ROW_KEYWORDS: &[&str] = &[
-    "SELECT",
-    "FROM",
-    "WITH",
-    "VALUES",
-    "TABLE",
-    "SHOW",
-    "DESCRIBE",
-    "SUMMARIZE",
-    "PIVOT",
-    "UNPIVOT",
-    "EXPLAIN",
-    "PRAGMA",
-    "CALL",
-];
-
-/// Statements whose count of affected rows is reported.
-const COUNTING: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE", "COPY"];
-
 /// `Some(counts)` when the result is DuckDB's status shape rather than rows: a lone
-/// `Count BIGINT` or `Success BOOLEAN` from a statement that does not return rows.
+/// `Count BIGINT` or `Success BOOLEAN` from a statement that does not return rows. `counts` says
+/// that its values are the rows the statement wrote.
 fn status(text: &str, schema: &Schema) -> Option<bool> {
-    if duckdb_has_returning(text) {
-        return None;
-    }
-    let keyword = leading_keyword(text);
-    let any = |words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(keyword));
     let [field] = &schema.fields()[..] else {
         return None;
     };
-    let shaped = matches!(
-        (field.name().as_str(), field.data_type()),
-        ("Count", DataType::Int64) | ("Success", DataType::Boolean)
-    );
-    (shaped && !any(ROW_KEYWORDS)).then(|| field.name() == "Count" && any(COUNTING))
+    let count = match (field.name().as_str(), field.data_type()) {
+        ("Count", DataType::Int64) => true,
+        ("Success", DataType::Boolean) => false,
+        _ => return None,
+    };
+    match answer(text) {
+        Answer::Rows => None,
+        Answer::Count => Some(count),
+        Answer::Done => Some(false),
+    }
 }
 
 /// Runs a catalog read as a statement of its own `generation`: bounded by `timeout` and

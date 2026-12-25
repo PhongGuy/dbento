@@ -210,6 +210,65 @@ fn a_write_is_whole_at_execute_before_any_step() {
     assert_eq!(seen, 2_000_000);
 }
 
+/// A write's rows wait in memory, so a stop that comes while a slow reader takes them loses
+/// neither the rows nor the open transaction.
+#[test]
+fn an_interrupt_after_a_write_ran_leaves_its_returned_rows_and_the_transaction() {
+    const ROWS: usize = 200_000;
+    for (verb, left) in [
+        (
+            "INSERT INTO t SELECT range + 200000 FROM range(200000) RETURNING a",
+            400_000,
+        ),
+        ("UPDATE t SET a = a + 1 RETURNING a", 200_000),
+        ("DELETE FROM t RETURNING a", 0),
+        (
+            "MERGE INTO t USING (SELECT range AS b FROM range(200000)) ON a = b \
+             WHEN MATCHED THEN UPDATE SET a = b + 200000 RETURNING a",
+            200_000,
+        ),
+    ] {
+        for steps_before in [0, 1] {
+            let (_dir, c) = fresh();
+            c.execute_batch(
+                "CREATE TABLE t(a BIGINT); INSERT INTO t FROM range(200000); BEGIN TRANSACTION",
+            )
+            .unwrap();
+            let mut st = c.prepare(verb).unwrap();
+            drop(st.stream_arrow([]).unwrap());
+            let mut rows = 0;
+            for _ in 0..steps_before {
+                rows += st.step().unwrap().map_or(0, |chunk| chunk.len());
+            }
+            assert!(rows < ROWS, "{verb}: nothing is left to read");
+            c.interrupt_handle().interrupt();
+            while let Some(chunk) = st
+                .step()
+                .unwrap_or_else(|e| panic!("{verb} after {steps_before} steps: {e}"))
+            {
+                rows += chunk.len();
+            }
+            drop(st);
+            assert_eq!(rows, ROWS, "{verb} after {steps_before} steps");
+            c.execute_batch("COMMIT").unwrap();
+            let other = c.try_clone().unwrap();
+            let kept: i64 = other
+                .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kept, left, "{verb} after {steps_before} steps");
+            let changed: i64 = other
+                .query_row("SELECT count(*) FROM t WHERE a > 199999", [], |r| r.get(0))
+                .unwrap();
+            let want = match left {
+                0 => 0,
+                _ if verb.starts_with("UPDATE") => 1,
+                _ => 200_000,
+            };
+            assert_eq!(changed, want, "{verb} after {steps_before} steps");
+        }
+    }
+}
+
 #[test]
 fn an_interrupt_between_steps_fails_the_next_step() {
     let c = memory();

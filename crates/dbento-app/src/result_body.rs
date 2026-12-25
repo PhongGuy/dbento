@@ -95,7 +95,8 @@ pub fn changed_rows(sql: &str, n: u64) -> String {
 }
 
 fn dml_verb(sql: &str) -> Option<&'static str> {
-    let keyword = leading_keyword(sql);
+    // DuckDB runs a text that opens with a byte order mark, which is no whitespace to Rust.
+    let keyword = leading_keyword(sql.trim_start_matches('\u{feff}'));
     [
         ("UPDATE", "updated"),
         ("INSERT", "inserted"),

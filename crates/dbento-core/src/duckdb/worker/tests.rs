@@ -4,6 +4,8 @@ use std::time::Duration;
 use ::duckdb::Connection;
 use tokio::sync::{mpsc, oneshot};
 
+mod slow_reader;
+
 use super::txn_probe;
 use super::{Ctl, Job, Reply, Request, serve, serve_script};
 use super::{Event, FirstAnswer, Hold, PROBE, Shared, StatementJob, execute, run_statement};

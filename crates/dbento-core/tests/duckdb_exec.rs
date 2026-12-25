@@ -358,3 +358,77 @@ async fn a_text_only_duckdb_reads_runs_each_statement_on_its_own() {
     assert_eq!(r.unwrap().rows, [vec![text("2")]]);
     s.close().await.unwrap();
 }
+
+/// The rows affected and the rows of the one statement `sql`, on a fresh `t` of three rows.
+async fn answered(sql: &str) -> (Option<u64>, Vec<String>, Vec<Vec<Cell>>) {
+    let fx = duckdb_fixture(
+        "CREATE TABLE t(a BIGINT); INSERT INTO t VALUES (1), (2), (3); CREATE TABLE u(a BIGINT)",
+        "",
+    );
+    let mut s = fx.session(SessionOptions::default()).await;
+    let prepare = "PREPARE p AS SELECT 5::BIGINT AS \"Count\"";
+    let ready = run(&mut s, prepare, Limits::default()).await.remove(0);
+    assert!(ready.is_ok(), "{:?}", ready.err());
+    let mut ran = run(&mut s, sql, Limits::default()).await;
+    assert_eq!(ran.len(), 1, "{sql:?}");
+    let ran = ran.remove(0).unwrap_or_else(|e| panic!("{sql:?}: {e}"));
+    s.close().await.unwrap();
+    let columns = ran.columns.into_iter().map(|(name, _)| name).collect();
+    (ran.outcome.rows_affected, columns, ran.rows)
+}
+
+#[tokio::test]
+async fn a_write_says_how_many_rows_it_changed_whatever_stands_before_its_verb() {
+    let mut wrong = Vec::new();
+    for (sql, want) in [
+        ("DELETE FROM t", 3),
+        ("\u{feff}DELETE FROM t", 3),
+        ("/* a /* b */ c */ DELETE FROM t", 3),
+        ("-- c\rDELETE FROM t WHERE a = 1", 1),
+        ("WITH d AS (SELECT 1 AS a) DELETE FROM t", 3),
+        ("WITH d AS (SELECT 1 AS a) INSERT INTO t FROM d", 1),
+        ("WITH d AS (SELECT 1 AS a) UPDATE t SET a = 9", 3),
+        (
+            "WITH d AS (DELETE FROM t RETURNING a) INSERT INTO u FROM d",
+            3,
+        ),
+        (
+            "WITH d AS (SELECT 1 AS a) MERGE INTO t USING d ON t.a = d.a WHEN MATCHED THEN DELETE",
+            1,
+        ),
+    ] {
+        let got = answered(sql).await;
+        if got != (Some(want), Vec::new(), Vec::new()) {
+            wrong.push(format!("{sql:?}: {got:?}, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn a_lone_count_column_is_data_unless_a_write_says_how_many_rows_it_changed() {
+    let mut wrong = Vec::new();
+    for (sql, rows) in [
+        ("(SELECT 5::BIGINT AS \"Count\")", 1),
+        ("\u{feff}SELECT 5::BIGINT AS \"Count\"", 1),
+        ("WITH d AS (SELECT 5::BIGINT AS \"Count\") FROM d", 1),
+        ("EXECUTE p", 1),
+        ("DELETE FROM t RETURNING 5::BIGINT AS \"Count\"", 3),
+    ] {
+        let got = answered(sql).await;
+        let want = (None, vec!["Count".to_owned()], vec![vec![text("5")]; rows]);
+        if got != want {
+            wrong.push(format!("{sql:?}: {got:?}"));
+        }
+    }
+    let got = answered("DELETE FROM t RETURNING 5000000000Count").await;
+    let rows = vec![vec![text("5000000000")]; 3];
+    if got != (None, vec!["Count".to_owned()], rows) {
+        wrong.push(format!("RETURNING 5000000000Count: {got:?}"));
+    }
+    let (affected, columns, rows) = answered("DELETE FROM t RETURNING $\u{e9}$x$\u{e9}$, 1a").await;
+    if (affected, columns.len()) != (None, 2) || rows != vec![vec![text("x"), text("1")]; 3] {
+        wrong.push(format!("RETURNING with a tag: {affected:?} {rows:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
