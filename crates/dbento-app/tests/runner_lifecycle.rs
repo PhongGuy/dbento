@@ -216,20 +216,28 @@ async fn a_late_error_names_the_one_cut_statement_not_the_last_one() {
     let r = spawn_tuned(&here(), spec, tuning());
     let ev = r.events();
     let cut = "SELECT generate_series(1, 5000)";
-    for (id, sql, stmt) in [
-        (1, format!("BEGIN; {DIV}; COMMIT; SELECT 1"), Some(1)),
+    for (id, sql, blamed) in [
+        (1, format!("BEGIN; {DIV}; COMMIT; SELECT 1"), &[Some(1)][..]),
+        // The script undoes the failed read itself, so its error is no news.
         (
             2,
             format!("BEGIN; SAVEPOINT a; {DIV}; ROLLBACK TO a; INSERT INTO t VALUES (3); COMMIT"),
-            Some(2),
+            &[],
         ),
-        (3, format!("BEGIN; {cut}; {DIV}; COMMIT; SELECT 1"), None),
+        (3, format!("BEGIN; {cut}; {DIV}; COMMIT; SELECT 1"), &[None]),
+        (
+            4,
+            format!("BEGIN; SAVEPOINT a; {DIV}; COMMIT; SELECT 1"),
+            &[Some(2)],
+        ),
     ] {
         r.send(run_cmd(id, &sql, Some(10)));
         let seen = run_done(&ev, id).await;
         let failures = settle_failures(&seen, id);
+        let stmts: Vec<_> = failures.iter().map(|(stmt, _)| *stmt).collect();
+        assert_eq!(stmts, blamed, "{sql}: {seen:?}");
         assert!(
-            matches!(&failures[..], [(s, m)] if *s == stmt && m.contains("division by zero")),
+            failures.iter().all(|(_, m)| m.contains("division by zero")),
             "{sql}: {seen:?}"
         );
     }

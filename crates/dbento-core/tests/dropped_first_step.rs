@@ -62,6 +62,26 @@ pub(crate) fn division_by_zero(r: &Result<(), ExecuteError>) -> bool {
     matches!(r, Err(ExecuteError::Database { code, .. }) if code == "22012")
 }
 
+/// `r` must tell both lost writes: the error `earlier` of the first, and that a later one may or
+/// may not have been saved.
+pub(crate) fn tells_both(label: &str, r: &Result<(), ExecuteError>, earlier: &str) {
+    let Err(
+        e @ ExecuteError::AnswerLost {
+            reason,
+            session_open: false,
+            ..
+        },
+    ) = r
+    else {
+        panic!("{label}: {r:?}");
+    };
+    assert!(e.write_unconfirmed(), "{label}: {e}");
+    assert!(
+        reason.starts_with("an earlier statement failed: ") && reason.contains(earlier),
+        "{label}: {reason}"
+    );
+}
+
 /// Polls `probe` every 100 ms until it holds, for up to 10 s.
 pub(crate) async fn until<F, Fut>(mut probe: F) -> bool
 where
@@ -93,10 +113,15 @@ mod postgres {
     use super::*;
     use std::future::Future;
 
+    use crate::support::pg_proxy::{
+        Cancels, late_ready_fixture, proxied_fixture, uncancellable_fixture,
+    };
     use crate::support::{PgFixture, collect, named, pg_fixture, values as bind};
     use dbento_core::{
-        Engine, ExplainMode, OnTruncate, SessionOptions, TxnError, TxnState, explain_request,
+        Engine, ExplainMode, IntrospectError, OnTruncate, SessionOptions, TxnError, TxnState,
+        explain_request,
     };
+    use std::sync::atomic::Ordering;
 
     /// The holder's open insert of `(1, 'holder')`, which the session's insert of key 1 waits on.
     const HOLD_KEY: &str = "BEGIN; INSERT INTO t VALUES (1, 'holder')";
@@ -144,7 +169,11 @@ mod postgres {
     /// Creates `t(k, v)`, runs `lock` on a holder connection and opens a session with `opts`.
     /// Nothing is abandoned and the holder stays open.
     async fn behind_a_holder(opts: SessionOptions, lock: &str) -> Held {
-        let fx = pg_fixture("").await;
+        behind_a_holder_on(pg_fixture("").await, opts, lock).await
+    }
+
+    /// `behind_a_holder` with the session on `fx`.
+    async fn behind_a_holder_on(fx: PgFixture, opts: SessionOptions, lock: &str) -> Held {
         let holder = fx.db.admin().await;
         holder
             .batch_execute("CREATE TABLE t(k int PRIMARY KEY, v text)")
@@ -754,6 +783,53 @@ mod postgres {
         assert_eq!(values(&fx).await, None, "the failed commit kept a row");
     }
 
+    /// A session whose open transaction inserted the keys of `keys`, checked only at COMMIT, and
+    /// whose commit is sent and dropped before its answer.
+    async fn dropped_session_commit(keys: &str) -> (PgFixture, Session) {
+        let (fx, mut s) = plain_session().await;
+        fx.db
+            .admin()
+            .await
+            .batch_execute("CREATE TABLE d(k int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+            .await
+            .unwrap();
+        s.begin().await.unwrap();
+        run_all(&mut s, &format!("INSERT INTO d VALUES {keys}"), "insert").await;
+        let sent = polled_once(s.commit()).await;
+        assert!(sent.is_pending(), "the commit answered on its first poll");
+        (fx, s)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_session_commit_that_fails_reports_its_error_once() {
+        bounded(async {
+            let (_fx, mut s) = dropped_session_commit("(1), (1)").await;
+            let r = settled(&mut s).await;
+            assert!(duplicate_key(&r), "{r:?}");
+            settled(&mut s).await.unwrap();
+            assert_eq!(s.transaction_state(), TxnState::Idle);
+            closed(s).await.unwrap();
+
+            let (_fx, s) = dropped_session_commit("(1), (1)").await;
+            let c = closed(s).await;
+            assert!(duplicate_key(&c), "{c:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_session_commit_that_succeeds_stays_quiet_and_keeps_its_row() {
+        bounded(async {
+            let (fx, mut s) = dropped_session_commit("(1)").await;
+            settled(&mut s).await.unwrap();
+            assert_eq!(s.transaction_state(), TxnState::Idle);
+            closed(s).await.unwrap();
+            let saved = fx.db.scalar("SELECT count(*)::text FROM d").await;
+            assert_eq!(saved.as_deref(), Some("1"));
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_dropped_write_inside_a_transaction_leaves_it_failed_and_reports_once() {
         let Held {
@@ -1206,7 +1282,46 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn a_commit_past_a_savepoint_keeps_the_read_error_past_a_later_rollback() {
+    async fn a_lookup_refused_by_the_failed_block_keeps_the_read_error_past_the_rollback() {
+        let t = dbento_core::RelationRef::new("public", "t");
+        for pinned in [false, true] {
+            let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+            run_cut(&mut s, FAILS_ONCE_CUT).await;
+            let refused = if pinned {
+                s.relation_objects(&t).await.map(|_| ())
+            } else {
+                s.schemas().await.map(|_| ())
+            };
+            assert!(
+                matches!(&refused, Err(IntrospectError::Execute(ExecuteError::Database { code, .. }))
+                    if code == "25P02"),
+                "pinned {pinned}: {refused:?}"
+            );
+            s.rollback().await.unwrap();
+            reported_once(&format!("refused lookup, pinned {pinned}"), &mut s).await;
+            closed(s).await.unwrap();
+        }
+    }
+
+    // It hides its own refusal, so the user has been told nothing.
+    #[tokio::test]
+    async fn asking_for_the_current_schema_in_a_failed_block_leaves_the_error_to_the_rollback() {
+        let (_fx, mut s) = plain_session().await;
+        run_cut(
+            &mut s,
+            &format!("SET search_path = pg_catalog; BEGIN; {FAILS_ONCE_CUT}"),
+        )
+        .await;
+        assert_eq!(s.current_database().await, None);
+        s.rollback().await.unwrap();
+        let r = settled(&mut s).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(s.current_database().await.as_deref(), Some("pg_catalog"));
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_commit_past_a_savepoint_that_undid_the_read_has_nothing_to_report() {
         let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
         run_cut(
             &mut s,
@@ -1214,9 +1329,8 @@ mod postgres {
         )
         .await;
         s.commit().await.unwrap();
-        s.begin().await.unwrap();
-        s.rollback().await.unwrap();
-        reported_once("commit past a savepoint", &mut s).await;
+        let r = settled(&mut s).await;
+        assert!(r.is_ok(), "{r:?}");
         closed(s).await.unwrap();
     }
 
@@ -1252,15 +1366,34 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn a_rollback_to_a_savepoint_still_reports_the_read_error() {
+    async fn a_rollback_to_a_savepoint_discards_a_read_error() {
         let (_fx, mut s) = plain_session().await;
         run_cut(
             &mut s,
             &format!("BEGIN; SAVEPOINT a; {FAILS_ONCE_CUT}; ROLLBACK TO a"),
         )
         .await;
-        reported_once("rollback to", &mut s).await;
+        let r = settled(&mut s).await;
+        assert!(r.is_ok(), "{r:?}");
         assert_eq!(s.transaction_state(), TxnState::Open);
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_statement_refused_before_a_rollback_to_a_savepoint_keeps_the_read_error() {
+        let (_fx, mut s) = in_a_transaction(SessionOptions::default()).await;
+        let sql = format!("SAVEPOINT a; {FAILS_ONCE_CUT}; SELECT 1");
+        let refused = run(&mut s, &sql, one_row())
+            .await
+            .pop()
+            .unwrap()
+            .map(|_| ());
+        assert!(
+            matches!(&refused, Err(ExecuteError::Database { code, .. }) if code == "25P02"),
+            "{refused:?}"
+        );
+        run_cut(&mut s, "ROLLBACK TO a").await;
+        reported_once("refused before rollback to", &mut s).await;
         closed(s).await.unwrap();
     }
 
@@ -1760,6 +1893,189 @@ mod postgres {
         .await;
     }
 
+    #[tokio::test]
+    async fn a_dropped_bare_lookup_does_not_hold_up_the_next_write() {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            drop_a_bare_lookup(&mut held).await;
+            run_all(&mut held.s, "INSERT INTO t VALUES (1, 'after')", "outside").await;
+            assert_eq!(values(&held.fx).await.as_deref(), Some("after"));
+            assert_eq!(held.s.transaction_state(), TxnState::Idle);
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    // Under the drain cap, so it is the cancel and not the cap that ends the wait.
+    #[tokio::test]
+    async fn closing_a_writable_session_does_not_wait_for_a_dropped_bare_lookup() {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            drop_a_bare_lookup(&mut held).await;
+            let r = tokio::time::timeout(Duration::from_secs(5), held.s.close()).await;
+            assert!(matches!(r, Ok(Ok(()))), "{r:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_settle_dropped_while_it_cancels_a_bare_lookup_leaves_the_session_usable() {
+        bounded(async {
+            let fx = proxied_fixture().await;
+            let mut held = behind_a_holder_on(fx, SessionOptions::default(), "SELECT 1").await;
+            drop_a_bare_lookup(&mut held).await;
+            dropped_settle(&mut held.s, Duration::from_millis(20)).await;
+            settled(&mut held.s).await.unwrap();
+            let sql = "BEGIN; INSERT INTO t VALUES (1, 'after'); SELECT pg_sleep(0.5); COMMIT";
+            run_all(&mut held.s, sql, "later").await;
+            assert_eq!(values(&held.fx).await.as_deref(), Some("after"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    // Where the cancel went is unknown, so it could still land on whatever ran next.
+    #[tokio::test]
+    async fn a_bare_lookups_cancel_that_is_never_answered_ends_the_session() {
+        bounded(async {
+            let fx = uncancellable_fixture(Cancels::Swallowed).await;
+            let mut held = behind_a_holder_on(fx, SessionOptions::default(), "SELECT 1").await;
+            drop_a_bare_lookup(&mut held).await;
+            // Dropped midway first, so the outcome has to outlive the settle that asked for it.
+            dropped_settle(&mut held.s, Duration::from_millis(100)).await;
+            let r = tokio::time::timeout(Duration::from_secs(5), held.s.settle()).await;
+            assert!(matches!(r, Ok(Err(ExecuteError::SessionClosed))), "{r:?}");
+            let again = settled(&mut held.s).await;
+            assert!(
+                matches!(again, Err(ExecuteError::SessionClosed)),
+                "{again:?}"
+            );
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_bare_lookups_cancel_that_was_never_sent_keeps_the_session() {
+        bounded(async {
+            let fx = uncancellable_fixture(Cancels::Refused).await;
+            let mut held = behind_a_holder_on(fx, SessionOptions::default(), "SELECT 1").await;
+            run_all(&mut held.s, "CREATE TEMP TABLE mine(k int)", "before").await;
+            drop_a_bare_lookup(&mut held).await;
+            let r = tokio::time::timeout(Duration::from_secs(5), held.s.settle()).await;
+            assert!(matches!(r, Ok(Ok(()))), "{r:?}");
+            held.holder.batch_execute("ROLLBACK").await.unwrap();
+            run_all(&mut held.s, "INSERT INTO mine VALUES (1)", "after").await;
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_bare_lookups_late_cancel_never_reaches_the_users_transaction() {
+        bounded(async {
+            let fx = proxied_fixture().await;
+            let mut held = behind_a_holder_on(fx, SessionOptions::default(), "SELECT 1").await;
+            for round in 0..10 {
+                drop_a_bare_lookup(&mut held).await;
+                held.holder.batch_execute("ROLLBACK").await.unwrap();
+                let sql = format!(
+                    "BEGIN; INSERT INTO t VALUES ({round}, 'x'); SELECT pg_sleep(0.5); COMMIT"
+                );
+                run_all(&mut held.s, &sql, &format!("round {round}")).await;
+            }
+            let saved = held.fx.db.scalar("SELECT count(*)::text FROM t").await;
+            assert_eq!(saved.as_deref(), Some("10"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    // The dropped BEGIN opens the user's block after the client last heard that none was open.
+    #[tokio::test]
+    async fn a_bare_lookup_behind_a_dropped_begin_does_not_fail_the_transaction() {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            held.holder.batch_execute(HOLD_CATALOGS).await.unwrap();
+            let t = dbento_core::RelationRef::new("public", "t");
+            let begun = polled_once(held.s.begin()).await;
+            assert!(begun.is_pending(), "the BEGIN answered on its first poll");
+            // Nothing is awaited in between, so the lookup is sent before the BEGIN is answered.
+            let r = tokio::time::timeout(Duration::from_millis(500), held.s.columns(&t)).await;
+            assert!(r.is_err(), "the lookup answered: {r:?}");
+            let (r, ()) = tokio::join!(settled(&mut held.s), async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                held.holder.batch_execute("ROLLBACK").await.unwrap();
+            });
+            r.unwrap();
+            run_all(&mut held.s, "INSERT INTO t VALUES (1, 'mine')", "inside").await;
+            assert_eq!(held.s.transaction_state(), TxnState::Open);
+            held.s.commit().await.unwrap();
+            assert_eq!(values(&held.fx).await.as_deref(), Some("mine"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    // The network parts the BEGIN's answer from the state it left, and the lookup starts between.
+    #[tokio::test]
+    async fn a_bare_lookup_right_after_a_scripted_begin_does_not_fail_the_transaction() {
+        bounded(async {
+            let (fx, held_back) = late_ready_fixture().await;
+            let mut held = behind_a_holder_on(fx, SessionOptions::default(), "SELECT 1").await;
+            held.holder.batch_execute(HOLD_CATALOGS).await.unwrap();
+            run_all(&mut held.s, "BEGIN", "begin").await;
+            assert!(held_back.load(Ordering::SeqCst), "nothing was held back");
+            let t = dbento_core::RelationRef::new("public", "t");
+            let r = tokio::time::timeout(Duration::from_millis(500), held.s.columns(&t)).await;
+            assert!(r.is_err(), "the lookup answered: {r:?}");
+            let (r, ()) = tokio::join!(settled(&mut held.s), async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                held.holder.batch_execute("ROLLBACK").await.unwrap();
+            });
+            r.unwrap();
+            run_all(&mut held.s, "INSERT INTO t VALUES (1, 'mine')", "inside").await;
+            held.s.commit().await.unwrap();
+            assert_eq!(values(&held.fx).await.as_deref(), Some("mine"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    /// Runs `sql` with `:v` bound to `v`, outside a transaction, on a table whose unique key is
+    /// checked at the commit, which comes after the statement's own answer.
+    async fn bound_write_refused_at_its_commit(sql: &str) -> Result<(), ExecuteError> {
+        let fx = pg_fixture("").await;
+        let admin = fx.db.admin().await;
+        admin
+            .batch_execute("CREATE TABLE d(k text UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+            .await
+            .unwrap();
+        let mut s = fx.session(SessionOptions::default()).await;
+        let v = bind(&[(named(":v"), Some("one"))]);
+        let r = {
+            let mut script = s.script_with(sql, &v).unwrap();
+            let pending = script.next().await.unwrap().unwrap();
+            collect(pending, Limits::default()).await
+        };
+        let saved = fx.db.scalar("SELECT count(*)::text FROM d").await;
+        assert_eq!(saved.as_deref(), Some("0"), "{sql}: the write was saved");
+        r.map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn a_bound_write_refused_at_its_commit_is_an_error() {
+        let r = bound_write_refused_at_its_commit("INSERT INTO d VALUES (:v), (:v)").await;
+        assert!(duplicate_key(&r), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_bound_write_with_rows_refused_at_its_commit_is_an_error() {
+        let sql = "INSERT INTO d VALUES (:v), (:v) RETURNING k";
+        let r = bound_write_refused_at_its_commit(sql).await;
+        assert!(duplicate_key(&r), "{r:?}");
+    }
+
     /// Polls `f` once and drops it, returning what it answered.
     async fn polled_once<F: Future>(f: F) -> std::task::Poll<F::Output> {
         let mut f = std::pin::pin!(f);
@@ -1881,12 +2197,11 @@ mod postgres {
     #[tokio::test]
     async fn dropping_the_session_after_a_dropped_lookup_stops_it() {
         bounded(async {
-            for bare in [false, true] {
-                let opts = if bare {
-                    read_only()
-                } else {
-                    SessionOptions::default()
-                };
+            for (bare, opts) in [
+                (false, SessionOptions::default()),
+                (true, read_only()),
+                (true, SessionOptions::default()),
+            ] {
                 let mut held = behind_a_holder(opts, "SELECT 1").await;
                 if bare {
                     drop_a_bare_lookup(&mut held).await;
@@ -1913,7 +2228,7 @@ mod postgres {
 
 mod mysql {
     use super::*;
-    use crate::support::{MyFixture, my_fixtures, my_thread_id};
+    use crate::support::{MyFixture, collect, my_fixtures, my_thread_id};
     use dbento_core::SessionOptions;
     use mysql_async::prelude::Queryable;
 
@@ -1988,6 +2303,79 @@ mod mysql {
                 Some("session"),
                 "{label}"
             );
+        }
+    }
+
+    /// A second connection that holds key 1 of `t` uncommitted, and a session, with its thread id,
+    /// whose CALL was cut after its first row and then fails on a duplicate key.
+    async fn after_a_failed_call(
+        label: &str,
+        fx: &MyFixture,
+    ) -> (mysql_async::Conn, String, Session) {
+        let mut holder = fx.db.admin().await;
+        for sql in [
+            "CREATE TABLE t(k int PRIMARY KEY, v varchar(10)) ENGINE = InnoDB",
+            "INSERT INTO t VALUES (0, 'old')",
+            "CREATE PROCEDURE fails() BEGIN SELECT 1 AS a UNION ALL SELECT 2; \
+             INSERT INTO t VALUES (0, 'again'); END",
+            "START TRANSACTION",
+            "INSERT INTO t VALUES (1, 'holder')",
+        ] {
+            holder.query_drop(sql).await.unwrap();
+        }
+        let mut s = fx.session(SessionOptions::default()).await;
+        let id = my_thread_id(&mut s).await;
+        let mut one_row = Limits::default();
+        one_row.max_rows = Some(1);
+        {
+            // The script is not asked for more, so nothing has read the failure yet.
+            let mut script = s.script("CALL fails()");
+            let cut = collect(script.next().await.unwrap().unwrap(), one_row).await;
+            assert!(cut.unwrap().outcome.truncated, "{label}");
+        }
+        (holder, id, s)
+    }
+
+    fn duplicate_entry(r: &Result<(), ExecuteError>) -> bool {
+        matches!(r, Err(ExecuteError::Database { code, .. }) if code == "1062")
+    }
+
+    // Dropping the insert severs its connection, so its answer never comes.
+    #[tokio::test]
+    async fn closing_after_a_failed_and_a_lost_write_tells_both() {
+        for (label, fx) in my_fixtures("").await {
+            let (_holder, _, mut s) = after_a_failed_call(&label, &fx).await;
+            abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+            tells_both(&label, &closed(s).await, "Duplicate entry");
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_failed_write_and_a_lost_read_tells_only_the_failure() {
+        for (label, fx) in my_fixtures("").await {
+            let (_holder, _, mut s) = after_a_failed_call(&label, &fx).await;
+            abandon(&mut s, "SELECT SLEEP(5)").await;
+            let c = closed(s).await;
+            assert!(duplicate_entry(&c), "{label}: {c:?}");
+        }
+    }
+
+    // The lookup read the failed write's answer, so the connection it then loses took no write.
+    #[tokio::test]
+    async fn closing_after_a_failed_write_and_a_lost_lookup_tells_only_the_failure() {
+        for (label, fx) in my_fixtures("").await {
+            let (mut holder, id, mut s) = after_a_failed_call(&label, &fx).await;
+            s.schemas().await.unwrap();
+            holder
+                .query_drop(format!("KILL CONNECTION {id}"))
+                .await
+                .unwrap();
+            assert!(
+                s.schemas().await.is_err(),
+                "{label}: the lookup answered on a killed connection"
+            );
+            let c = closed(s).await;
+            assert!(duplicate_entry(&c), "{label}: {c:?}");
         }
     }
 

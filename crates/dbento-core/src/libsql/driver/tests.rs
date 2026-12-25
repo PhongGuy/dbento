@@ -2361,8 +2361,43 @@ async fn an_older_failure_does_not_hide_a_write_cut_under_close() {
     let settled = promptly(s.settle()).await;
     assert!(constraint(&settled), "{settled:?}");
     let (_server, s) = cut().await;
-    let closed = promptly(s.close()).await;
-    assert!(unsaved(&closed), "{closed:?}");
+    tells_both(&promptly(s.close()).await);
+}
+
+/// `closed` must tell an earlier write's constraint error and that a later write may or may not
+/// have been saved.
+fn tells_both(closed: &Result<(), ExecuteError>) {
+    let Err(
+        e @ ExecuteError::AnswerLost {
+            reason,
+            session_open: false,
+        },
+    ) = closed
+    else {
+        panic!("{closed:?}");
+    };
+    assert!(e.write_unconfirmed(), "{e}");
+    assert!(
+        reason.starts_with("an earlier statement failed: ")
+            && reason.contains("FOREIGN KEY constraint failed"),
+        "{reason}"
+    );
+}
+
+/// Whether `closed` gives `why` the session ended and, after it, an earlier write's error. As in
+/// `ended_with`, only an unknown fate carries the mark of an unconfirmed write.
+fn ended_after_a_failure(closed: &Result<(), ExecuteError>, why: &str) -> bool {
+    let Err(e) = closed else {
+        return false;
+    };
+    let earlier = format!("{why}; an earlier statement failed: ");
+    let says = matches!(
+        e,
+        ExecuteError::SessionEnded { reason }
+            | ExecuteError::AnswerLost { reason, session_open: false }
+            if reason.starts_with(&earlier) && reason.contains("FOREIGN KEY constraint failed")
+    );
+    says && e.write_unconfirmed() == why.starts_with(UNCONFIRMED)
 }
 
 #[tokio::test]
@@ -4688,6 +4723,7 @@ async fn bare_driver(server: &Routed, drain: Duration) -> LibsqlDriver {
             state: Mutex::new(State::Idle { baton: None }),
             ended: watch::Sender::new(None),
             unreported: Mutex::default(),
+            later_lost: Arc::default(),
         }),
     }
 }
@@ -5057,13 +5093,7 @@ async fn a_next_statement_tells_the_end_of_the_transaction_and_leaves_the_failur
 
 #[tokio::test]
 async fn an_earlier_failure_does_not_hide_the_unknown_fate_of_the_owed_write() {
-    let c9 = head("c9");
-    let stall = stalled(&[&c9, BEGIN_NONE]);
-    let server = routed(hrana_then(vec![failing_reply("c1")], Vec::new(), stall)).await;
-    let mut s = drained_session(&server, Duration::from_millis(200)).await;
-    // The second write's prepare drains the first, whose failure stays unreported.
-    owe_write(&mut s, "/*unknown*/ UPDATE t SET x = 1").await;
-    owe_write(&mut s, FAILED_WRITE).await;
+    let (_server, mut s) = failure_then_owed(stalled(&[&head("c9"), BEGIN_NONE])).await;
     let settled = s.settle().await;
     assert!(
         matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
@@ -5071,6 +5101,75 @@ async fn an_earlier_failure_does_not_hide_the_unknown_fate_of_the_owed_write() {
     );
     let settled = s.settle().await;
     assert!(constraint(&settled), "{settled:?}");
+}
+
+/// A session that owes a write answered by `parts` and keeps the failure of the one before it.
+async fn failure_then_owed(parts: Parts) -> (Routed, Session) {
+    let server = routed(hrana_then(vec![failing_reply("c1")], Vec::new(), parts)).await;
+    let mut s = drained_session(&server, Duration::from_millis(200)).await;
+    // The second write's prepare drains the first, whose failure stays unreported.
+    owe_write(&mut s, "/*unknown*/ UPDATE t SET x = 1").await;
+    owe_write(&mut s, FAILED_WRITE).await;
+    (server, s)
+}
+
+#[tokio::test]
+async fn closing_after_a_failed_and_a_lost_write_tells_both() {
+    let (_server, s) = failure_then_owed(stalled(&[&head("c9"), BEGIN_NONE])).await;
+    tells_both(&promptly(s.close()).await);
+
+    let cut = at_once(chunked(&[&head("c9"), BEGIN_NONE], false));
+    let (_server, s) = failure_then_owed(cut).await;
+    let closed = promptly(s.close()).await;
+    assert!(ended_after_a_failure(&closed, UNCONFIRMED), "{closed:?}");
+}
+
+#[tokio::test]
+async fn closing_after_two_failed_writes_tells_the_older_and_warns_of_neither() {
+    let failing = at_once(failing_reply("c9"));
+    let (_server, s) = failure_then_owed(failing).await;
+    let closed = promptly(s.close()).await;
+    assert!(constraint(&closed), "{closed:?}");
+}
+
+// The cap rolled the later write back, so the close names both ends and warns of nothing.
+#[tokio::test]
+async fn closing_at_the_cap_in_a_transaction_tells_an_earlier_failure_too() {
+    let before = vec![ending_reply("c1"), failing_reply("c2")];
+    let stall = stalled(&[&head("c9"), BEGIN_NONE]);
+    let server = routed(hrana_then(before, vec![false, false], stall)).await;
+    let mut s = drained_session(&server, Duration::from_millis(200)).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    owe_write(&mut s, FAILED_WRITE).await;
+    owe_write(&mut s, FAILED_WRITE).await;
+    let closed = promptly(s.close()).await;
+    let capped = ExecuteError::StoppedAtDrainCap.to_string();
+    assert!(ended_after_a_failure(&closed, &capped), "{closed:?}");
+}
+
+#[tokio::test]
+async fn an_end_of_unknown_outcome_keeps_its_mark_and_tells_an_earlier_failure() {
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let driver = bare_driver(&server, ROOMY_DRAIN).await;
+    let earlier = ExecuteError::database("SQLITE_CONSTRAINT", "FOREIGN KEY constraint failed");
+    let joined = format!("the server went away; an earlier statement failed: {earlier}");
+    driver.shared.keep_unreported(earlier);
+    let end = ExecuteError::answer_lost("the server went away", false);
+    let told = driver.with_earlier(Err(end));
+    let later_lost = driver.later_lost().load(Ordering::SeqCst);
+    assert!(!later_lost);
+
+    // What a session's close does with the answer, a write still unconfirmed.
+    let mut flag = Unconfirmed::new(Engine::Libsql, false);
+    flag.commit_sent().store(true, Ordering::SeqCst);
+    let told = flag.after_earlier(told, later_lost);
+    let told = flag.seen(told).unwrap_err();
+    assert!(told.write_unconfirmed() && told.closes_session(), "{told}");
+    assert!(
+        matches!(&told, ExecuteError::AnswerLost { reason, session_open: false }
+            if *reason == joined),
+        "{told}"
+    );
 }
 
 // A stream read again after a call on it was dropped gives what that call had read or would have
@@ -5817,7 +5916,7 @@ async fn an_older_failure_and_a_newer_end_are_both_told_the_end_first() {
     s.settle().await.expect("each told once");
 
     let closed = failure_then_untold_cut().await.close().await;
-    assert!(ended_with(&closed, UNCONFIRMED), "{closed:?}");
+    assert!(ended_after_a_failure(&closed, UNCONFIRMED), "{closed:?}");
 }
 
 #[tokio::test]

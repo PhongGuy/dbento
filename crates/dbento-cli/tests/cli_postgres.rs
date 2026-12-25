@@ -107,19 +107,15 @@ fn cut_at_one_row(db: &PgDb, sql: &str) -> (Option<i32>, String) {
 }
 
 #[tokio::test]
-async fn a_late_error_before_a_savepoint_rollback_names_the_cut_statement() {
+async fn a_late_error_undone_by_a_savepoint_rollback_leaves_the_script_clean() {
     let db = pg_db().await;
     table_t(&db).await;
     let sql = format!(
         "BEGIN; SAVEPOINT a; {FAILS_LATE}; ROLLBACK TO a; INSERT INTO t VALUES (3, 'x'); COMMIT"
     );
     let (code, err) = cut_at_one_row(&db, &sql);
-    assert_eq!(code, Some(1), "{err}");
-    assert!(
-        err.contains("error: after statement 3: division by zero (22012)\n"),
-        "{err}"
-    );
-    assert!(err.contains(OTHERS_RAN), "{err}");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("error:"), "{err}");
     let saved = db.scalar("SELECT count(*) FROM t WHERE id = 3").await;
     assert_eq!(saved.as_deref(), Some("1"));
 }
