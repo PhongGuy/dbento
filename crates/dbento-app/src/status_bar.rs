@@ -16,7 +16,7 @@ use crate::query_tab::QueryTab;
 use crate::results_pane::{MORE_ROWS, MORE_ROWS_RELEASED, format_rows, row_count, stopped};
 use crate::runner::{StatementEnd, StopReason};
 use crate::sidebar::{color_name, tag_color};
-use crate::tab_model::{CapView, StatementResult, TabModel};
+use crate::tab_model::{Aftermath, CapView, StatementResult, TabModel};
 use crate::{theme, ui};
 
 /// The status bar's height at the window's foot.
@@ -120,7 +120,8 @@ pub enum StatusMark {
     Failed,
     /// The run is still going.
     Running,
-    /// The statement was skipped or stopped by the user: neither a failure nor a success.
+    /// The statement was skipped, or stopped by the user, a new run or a close: neither a
+    /// failure nor a success.
     Neutral,
     /// It finished.
     Done,
@@ -129,16 +130,32 @@ pub enum StatusMark {
 /// The mark for a statement that ended as `end`, while the run is `running` or not.
 pub fn status_mark(end: Option<&StatementEnd>, running: bool) -> StatusMark {
     match end {
-        Some(StatementEnd::Failed(_)) => StatusMark::Failed,
+        Some(
+            StatementEnd::Failed(_)
+            | StatementEnd::Stopped {
+                reason: StopReason::Lost,
+                ..
+            },
+        ) => StatusMark::Failed,
         _ if running => StatusMark::Running,
         Some(
             StatementEnd::Skipped
             | StatementEnd::Stopped {
-                reason: StopReason::User,
+                reason: StopReason::User | StopReason::NewRun | StopReason::Closed,
                 ..
             },
         ) => StatusMark::Neutral,
         _ => StatusMark::Done,
+    }
+}
+
+/// The mark for `r`, whose late failure outranks the end it first reported.
+pub fn statement_mark(r: &StatementResult, running: bool) -> StatusMark {
+    match r.after {
+        Aftermath::Failed(_) => StatusMark::Failed,
+        Aftermath::Plain | Aftermath::NotSaved | Aftermath::Unsure(_) => {
+            status_mark(r.store.end(), running)
+        }
     }
 }
 
@@ -239,12 +256,18 @@ pub fn status_bar(
         .or(results.len().checked_sub(1))
         .map(|ix| &results[ix]);
     if let Some(r) = subject {
-        let mark = match status_mark(r.store.end(), model.running()) {
-            StatusMark::Failed => ui::icon(ui::Icons::CircleX, px(12.), danger),
-            StatusMark::Running => ui::icon(ui::Icons::Clock, px(12.), dim),
-            StatusMark::Neutral => ui::icon(ui::Icons::CircleStop, px(12.), dim),
-            StatusMark::Done => ui::icon(ui::Icons::CircleCheck, px(12.), success),
+        let (icon, color, word) = match statement_mark(r, model.running()) {
+            StatusMark::Failed => (ui::Icons::CircleX, danger, "failed"),
+            StatusMark::Running => (ui::Icons::Clock, dim, "running"),
+            StatusMark::Neutral => (ui::Icons::CircleStop, dim, "not finished"),
+            StatusMark::Done => (ui::Icons::CircleCheck, success, "done"),
         };
+        let mark = div()
+            .id("status-mark")
+            .aria_label(word)
+            .test_support()
+            .flex_none()
+            .child(ui::icon(icon, px(12.), color));
         let mut last = ui::chip_base(cx)
             .gap_2()
             .flex_shrink(1.)
@@ -284,9 +307,11 @@ pub fn status_bar(
                 .child(text),
         );
     }
-    // A browse that can continue lost nothing, so it reads as more rows, like its footer.
+    // A browse that can continue lost nothing, so it reads as more rows, like its footer; a late
+    // failure outranks that in both.
     let paused = subject
         .filter(|r| r.stmt == 0 && model.continuation().is_some())
+        .filter(|r| !matches!(r.after, Aftermath::Failed(_)))
         .map(|_| MORE_ROWS_RELEASED.to_owned());
     let cut = truncation_text(
         subject.and_then(|r| r.store.end()),

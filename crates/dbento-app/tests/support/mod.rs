@@ -620,6 +620,26 @@ pub fn my_spec(db: &dbento_testkit::MyDb, extra: &str) -> (tempfile::TempDir, Ru
     (dir, spec)
 }
 
+/// A runner spec on the shared libSQL `server` as connection `lq`, with a read-write token.
+pub fn libsql_spec(server: &dbento_testkit::LibsqlServer) -> (tempfile::TempDir, RunnerSpec) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        format!("dbento = 1\n{}", server.connection_toml("lq", "")),
+    )
+    .unwrap();
+    let token = server.mint(&serde_json::json!({}));
+    let spec = RunnerSpec {
+        workspace: Arc::new(Workspace::open(dir.path()).unwrap()),
+        connection: "lq".into(),
+        store: Arc::new(dbento_core::MemoryStore::new()),
+        env: Arc::new(move |v| (v == dbento_testkit::LIBSQL_SECRET_VAR).then(|| token.clone())),
+        ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
+    };
+    (dir, spec)
+}
+
 /// A runner spec on `db` as connection `ms` with `extra` TOML lines; the env closure answers
 /// the fixture's secret variable, as the app's environment would.
 pub fn ms_spec(db: &dbento_testkit::MsDb, extra: &str) -> (tempfile::TempDir, RunnerSpec) {

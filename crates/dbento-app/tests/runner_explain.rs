@@ -28,7 +28,7 @@ async fn a_sqlite_explain_plans_without_asking_or_running() {
     ));
     assert!(matches!(next_event(&ev).await, Event::Connected { .. }));
     assert!(matches!(next_event(&ev).await,
-        Event::Executing { run_id: 1, stmt: 0, sql } if sql == "EXPLAIN QUERY PLAN DELETE FROM t WHERE x > 0"));
+        Event::Executing { run_id: 1, stmt: 0, sql, .. } if sql == "EXPLAIN QUERY PLAN DELETE FROM t WHERE x > 0"));
     match next_event(&ev).await {
         Event::Planned {
             run_id: 1,

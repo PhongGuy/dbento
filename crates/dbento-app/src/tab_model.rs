@@ -120,6 +120,61 @@ pub const COLUMNS_RELOADED: &str =
 pub const COLUMNS_BLOCKED: &str = "The table's columns changed since it loaded. Saving is off \
     so no staged edit lands on the wrong column; run the table again to load it fresh.";
 
+/// What to say of a write that was cut before the database answered for it.
+pub const CUT_WRITE: &str = "the write may or may not have been saved: it was cut short, so \
+    check before running it again";
+
+/// What a statement's end leaves to say beyond the end itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum Aftermath {
+    /// Nothing: its end says it all.
+    #[default]
+    Plain,
+    /// A stopped write that surely saved nothing.
+    NotSaved,
+    /// A stopped write that may have been saved, in the words to show.
+    Unsure(String),
+    /// It ended well, then settling it failed with this message.
+    Failed(String),
+}
+
+impl Aftermath {
+    /// What the runner's own end `raw` of `sql`, one statement's text, leaves unsaid on `engine`.
+    /// `writes` is None for a statement that never executed.
+    pub fn of(
+        raw: &StatementEnd,
+        engine: Option<Engine>,
+        writes: Option<Writes>,
+        sql: &str,
+    ) -> Aftermath {
+        if matches!(writes, None | Some(Writes::No)) {
+            return Aftermath::Plain;
+        }
+        match raw {
+            // The engine answered the cancel, so it knows best what such a write leaves.
+            StatementEnd::Failed(ExecuteError::Cancelled) => match engine {
+                Some(engine) => ExecuteError::cancelled_write(engine, sql)
+                    .map_or(Aftermath::NotSaved, Aftermath::Unsure),
+                None => Aftermath::Unsure(CUT_WRITE.to_owned()),
+            },
+            StatementEnd::Stopped {
+                reason:
+                    StopReason::User | StopReason::NewRun | StopReason::Closed | StopReason::Lost,
+                ..
+            } => Aftermath::Unsure(CUT_WRITE.to_owned()),
+            StatementEnd::Stopped {
+                reason: StopReason::MemoryBudget,
+                ..
+            }
+            | StatementEnd::Complete(_)
+            | StatementEnd::Truncated(_)
+            | StatementEnd::Skipped
+            | StatementEnd::Failed(_)
+            | StatementEnd::Planned => Aftermath::Plain,
+        }
+    }
+}
+
 /// One statement of the current run.
 pub struct StatementResult {
     /// The statement's index in the script.
@@ -144,6 +199,37 @@ pub struct StatementResult {
     pub session_gen: u64,
     /// Where its result count stands.
     pub count: CountState,
+    /// What its end leaves to say: a late failure, or what a stopped write kept.
+    pub after: Aftermath,
+}
+
+impl StatementResult {
+    /// Whether what it left to say includes that its write may or may not have been saved.
+    pub fn unsure(&self) -> bool {
+        match &self.after {
+            Aftermath::Plain | Aftermath::NotSaved => false,
+            Aftermath::Unsure(_) => true,
+            Aftermath::Failed(message) => self.says_unsure(message),
+        }
+    }
+
+    // Whether `message` tells that doubt itself; libSQL words a stopped write its own way. It is
+    // asked while drawing, so it reads the message alone and never parses the statement.
+    fn says_unsure(&self, message: &str) -> bool {
+        message.contains("may or may not have")
+            || (self.engine == Some(Engine::Libsql)
+                && ExecuteError::Cancelled.message_for(Engine::Libsql) == message)
+    }
+
+    // Keeps a late failure beside its rows and its own end. Its doubt is decided here, once, and
+    // kept in the message.
+    fn fail_late(&mut self, message: &str) {
+        let doubt = self.unsure() && !self.says_unsure(message);
+        self.after = Aftermath::Failed(match doubt {
+            true => format!("{message}; may or may not have been saved"),
+            false => message.to_owned(),
+        });
+    }
 }
 
 /// What a whole-result export of one shown result re-runs, and on which session.
@@ -519,11 +605,13 @@ pub struct TabModel {
     first_rows: Option<(usize, Duration)>,
     /// The statement that has parked at its row cap in this run, and where it stands.
     cap: Option<Cap>,
-    /// A read-write Stop of the parked result is draining; a further Cancel fires the handle.
+    /// A Stop without a cancel is ending the parked result; a further Cancel fires the handle.
     stopping: bool,
     settling: bool,
     /// The run was stopped at a confirmation and executes nothing more, so Cancel has no target.
     withdrawn: bool,
+    /// The user pressed Stop in this run, so its end says when later statements did not run.
+    stop_asked: bool,
     cancels_fired: u64,
     notice: Option<String>,
     max_rows: Option<u64>,
@@ -598,8 +686,10 @@ pub struct TabModel {
     banner: Option<String>,
     /// The statement a Fetch or continuation is loading more of, and when it began.
     ticking: Option<(usize, Instant)>,
-    /// The statement the runner last began executing, and when.
-    executing: Option<(usize, Instant)>,
+    /// The statement the runner last began executing, when, and whether it may write.
+    executing: Option<(usize, Instant, Writes)>,
+    /// The statement of this run whose write the user last confirmed; it may run unheard of.
+    confirmed: Option<usize>,
     /// The result row of each change of the batch in flight, in batch order.
     save_rows: Vec<GridRow>,
     /// The run id when the prompt was answered; a newer run skips the commit's re-run.
@@ -774,6 +864,7 @@ impl TabModel {
             stopping: false,
             settling: false,
             withdrawn: false,
+            stop_asked: false,
             cancels_fired: 0,
             notice: None,
             max_rows: AppLimits::default().max_rows,
@@ -817,6 +908,7 @@ impl TabModel {
             banner: None,
             ticking: None,
             executing: None,
+            confirmed: None,
             save_rows: Vec::new(),
             finish_run: 0,
             discard: None,
@@ -1005,6 +1097,7 @@ impl TabModel {
         self.auto_blocked = false;
         self.ticking = None;
         self.executing = None;
+        self.confirmed = None;
         self.results.clear();
         self.count_before = None;
         // Only the commit's own re-run checks its candidates; any other run drops them.
@@ -1021,6 +1114,7 @@ impl TabModel {
         self.cap = None;
         self.stopping = false;
         self.withdrawn = false;
+        self.stop_asked = false;
         self.notice = std::mem::take(&mut self.announce_fresh).then(|| COLUMNS_RELOADED.into());
         self.stale = false;
         self.edits.clear();
@@ -1066,6 +1160,7 @@ impl TabModel {
         let (run_id, stmt) = (p.run_id, p.stmt);
         if run {
             r.send(Command::Confirm { run_id, stmt });
+            self.confirmed = Some(stmt);
         } else {
             r.send(Command::Stop { run_id });
             self.withdrawn = true;
@@ -1086,6 +1181,7 @@ impl TabModel {
             run_id: p.run_id,
             stmt: p.stmt,
         });
+        self.confirmed = Some(p.stmt);
         cx.notify();
     }
 
@@ -1133,9 +1229,11 @@ impl TabModel {
 
     /// Stops the running statement. At a confirmation the question is withdrawn and the run
     /// gets a `Stop`, which skips that statement and ends the script; no cancel fires, so none
-    /// stays armed. A parked stream gets a `Stop` too. A read-only one also gets the cancel at
-    /// once, freeing a read-ahead blocked on slow rows; a read-write one drains so a write in
-    /// the result commits, and only a second Cancel fires the handle (settle spends it).
+    /// stays armed. A parked stream gets a `Stop` too, and the cancel at once when it is
+    /// read-only, freeing a read-ahead blocked on slow rows, or a write that stands alone. A
+    /// write in an open transaction, or on an engine that never tells of one, reads to its end,
+    /// since a cancel could undo the block's earlier work; there, and on a read-write read, only
+    /// a second Cancel fires the handle.
     /// A run still connecting gets a `Stop`, so it starts no statement.
     /// A table still being described stops loading instead: its catalog read is interrupted
     /// and its answer dropped. With nothing executing, draining or loading, it does nothing.
@@ -1157,6 +1255,7 @@ impl TabModel {
             self.target_sort = None;
             return;
         }
+        self.stop_asked |= self.running;
         self.stop_run();
     }
 
@@ -1179,7 +1278,9 @@ impl TabModel {
                 r.send(Command::Stop {
                     run_id: self.run_id,
                 });
-                if self.read_only == Some(true) {
+                // A runner that holds a Commit for the write reads no Stop, so the cancel goes too.
+                let alone = (self.tracks_txn() && !self.txn.open()) || self.txn.ending();
+                if self.read_only == Some(true) || (self.paused_write() && alone) {
                     self.fire_cancel();
                 } else {
                     self.stopping = true;
@@ -1205,6 +1306,20 @@ impl TabModel {
             }
             _ => {}
         }
+    }
+
+    // Whether the connection's engine tells when a transaction is open.
+    fn tracks_txn(&self) -> bool {
+        let conn = self.spec.workspace.connection(&self.spec.connection);
+        conn.is_some_and(|c| c.engine().capabilities().manual_transactions)
+    }
+
+    // Whether the stream waiting at its first-rows pause may write.
+    fn paused_write(&self) -> bool {
+        self.paused.is_some_and(|stmt| {
+            let paused = self.results.iter().find(|r| r.stmt == stmt);
+            paused.is_some_and(|r| r.writes != Some(Writes::No))
+        })
     }
 
     /// Cancels any statement, asks the runner to close its session and drops the runner and
@@ -1648,7 +1763,7 @@ impl TabModel {
             Event::Paused { run_id, stmt } if run_id == self.run_id => {
                 self.paused = Some(stmt);
                 self.waited = Some(stmt);
-                if let Some((_, at)) = self.executing.filter(|&(s, _)| s == stmt) {
+                if let Some((_, at, _)) = self.executing.filter(|&(s, ..)| s == stmt) {
                     self.first_rows.get_or_insert((stmt, at.elapsed()));
                 }
                 if self.append.as_ref().is_some_and(|a| !a.drifted) {
@@ -1708,11 +1823,14 @@ impl TabModel {
                 }
             }
             // A continuation keeps result 0's text and store; its SQL is only how it resumes.
-            Event::Executing { run_id, stmt, sql }
-                if run_id == self.run_id && self.append.is_none() =>
-            {
+            Event::Executing {
+                run_id,
+                stmt,
+                sql,
+                writes,
+            } if run_id == self.run_id && self.append.is_none() => {
                 self.mark_started(stmt);
-                self.executing = Some((stmt, Instant::now()));
+                self.executing = Some((stmt, Instant::now(), writes));
                 // A plan result names the user's statement, not the EXPLAIN text sent.
                 let entry = self.entry(stmt);
                 if entry.plan.is_none() {
@@ -1731,6 +1849,9 @@ impl TabModel {
                     if let Some(r) = &self.runner {
                         r.send(Command::Stop { run_id });
                     }
+                } else if let Some(r) = self.results.first_mut() {
+                    // Only a continuation that really began outdates an earlier late failure.
+                    r.after = Aftermath::Plain;
                 }
             }
             Event::StatementStarted {
@@ -1867,6 +1988,19 @@ impl TabModel {
                     cap.fetching = false;
                 }
                 self.stopping = false;
+                // Judged by the runner's own end: `as_user_stop` hides the engine's answer.
+                let mut after = None;
+                if self.append.is_none() {
+                    let entry = self.entry(stmt);
+                    if entry.plan.is_none() {
+                        let (sql, engine) = (entry.sql.clone(), entry.engine);
+                        let left = self.aftermath_of(stmt, &sql, engine, &end);
+                        let outcome = history_outcome(&end, engine, &left);
+                        let record = self.history_entry(stmt, &sql, elapsed, outcome);
+                        self.record(record);
+                        after = Some(left);
+                    }
+                }
                 let end = self.as_user_stop(stmt, end);
                 // Judged on the raw end, before a continuation's is rewritten to Truncated. A
                 // memory-budget stop latches too, harmlessly: that result is final either way.
@@ -1877,16 +2011,7 @@ impl TabModel {
                 }
                 let end = match self.append.is_some() {
                     true => self.appended_end(stmt, end),
-                    false => {
-                        let entry = self.entry(stmt);
-                        if entry.plan.is_none() {
-                            let sql = entry.sql.clone();
-                            let outcome = history_outcome(&end);
-                            let record = self.history_entry(stmt, &sql, elapsed, outcome);
-                            self.record(record);
-                        }
-                        end
-                    }
+                    false => end,
                 };
                 let complete = matches!(end, StatementEnd::Complete(_));
                 self.ticking = None;
@@ -1894,6 +2019,10 @@ impl TabModel {
                 let entry = self.entry(stmt);
                 entry.store.finish(end);
                 entry.elapsed = Some(elapsed);
+                // A continuation adds nothing to say of the browse it continues.
+                if let Some(after) = after {
+                    entry.after = after;
+                }
                 if stmt == 0 {
                     self.check_kept(complete);
                 }
@@ -1919,6 +2048,9 @@ impl TabModel {
                 self.running = false;
                 self.kept_check.clear();
                 self.confirm = None;
+                if let Some(said) = self.skipped_rest() {
+                    self.notice = Some(said);
+                }
             }
             // Only the answer the tab still waits for counts; a cleared wait drops it.
             Event::Target {
@@ -2178,6 +2310,7 @@ impl TabModel {
                 writes: None,
                 session_gen: 0,
                 count: CountState::Idle,
+                after: Aftermath::Plain,
             });
         }
         let store = &mut self.results[0].store;
@@ -2500,6 +2633,7 @@ impl TabModel {
                 writes: None,
                 session_gen: 0,
                 count: CountState::Idle,
+                after: Aftermath::Plain,
             });
             self.message_run = self.run_id;
         }
@@ -4781,9 +4915,9 @@ impl TabModel {
     /// time since it began executing while the run goes on; else None.
     pub fn elapsed_at(&self, stmt: usize, now: Instant) -> Option<Duration> {
         let Some(reported) = self.results.iter().find(|r| r.stmt == stmt)?.elapsed else {
-            let (_, at) = self
+            let (_, at, _) = self
                 .executing
-                .filter(|&(s, _)| s == stmt && self.running())?;
+                .filter(|&(s, ..)| s == stmt && self.running())?;
             return Some(now.saturating_duration_since(at));
         };
         let since = (self.ticking)
@@ -4804,7 +4938,7 @@ impl TabModel {
     /// Whether a Fetch, a continuation or a statement that has not reported yet is loading,
     /// so a shown time is still counting.
     pub fn ticking(&self) -> bool {
-        let unreported = self.executing.is_some_and(|(stmt, _)| {
+        let unreported = self.executing.is_some_and(|(stmt, ..)| {
             self.running()
                 && self
                     .results
@@ -4997,6 +5131,45 @@ impl TabModel {
         }
     }
 
+    // What the runner's own end `raw` of `stmt` leaves to say. `Executing` tells whether a
+    // statement wrote; before it is heard, a confirmed write counts as one that may have run.
+    fn aftermath_of(
+        &self,
+        stmt: usize,
+        sql: &str,
+        engine: Option<Engine>,
+        raw: &StatementEnd,
+    ) -> Aftermath {
+        let ran = self.executing.filter(|&(s, ..)| s == stmt);
+        let writes = ran.map(|(.., writes)| writes);
+        let confirmed = (self.confirmed == Some(stmt)).then_some(Writes::Yes);
+        Aftermath::of(raw, engine, writes.or(confirmed), sql)
+    }
+
+    // The notice of a run whose Stop let its statement finish: nothing else on screen says the
+    // later ones never ran. SurrealDB and SQL Server are sent several at once, which may have run.
+    fn skipped_rest(&self) -> Option<String> {
+        let quiet = self.notice.is_some() || self.append.is_some() || self.explain.is_some();
+        if !self.stop_asked || quiet {
+            return None;
+        }
+        let (engine, text) = self.run_text.as_ref()?;
+        let last = self.results.last()?;
+        let finished = matches!(
+            last.store.end(),
+            Some(StatementEnd::Complete(_) | StatementEnd::Truncated(_))
+        );
+        let rest = finished
+            && !matches!(engine, Engine::Surrealdb | Engine::Mssql)
+            && result_ranges(*engine, text).len() > last.stmt + 1;
+        rest.then(|| {
+            format!(
+                "stopped after statement {}; later statements did not run",
+                last.stmt + 1
+            )
+        })
+    }
+
     fn mark_started(&mut self, stmt: usize) {
         self.started.entry(stmt).or_insert_with(SystemTime::now);
     }
@@ -5029,6 +5202,12 @@ impl TabModel {
             Some(id) if id != self.run_id => format!("previous run: {message}"),
             Some(_) => {
                 self.record_settle_failure(stmt, &message);
+                let blamed = self.results.iter_mut().find(|r| Some(r.stmt) == stmt);
+                if let Some(r) = blamed
+                    && !r.store.end().is_some_and(failed_or_skipped)
+                {
+                    r.fail_late(&message);
+                }
                 // Naming the only statement would tell the user nothing.
                 match stmt {
                     _ if !self.ran_script() => message,
@@ -5088,7 +5267,9 @@ impl TabModel {
                 let elapsed = (r.elapsed)
                     .or_else(|| self.first_rows_time(r.stmt))
                     .unwrap_or(wall);
-                self.history_entry(r.stmt, &r.sql, elapsed, history_outcome(&end))
+                let after = self.aftermath_of(r.stmt, &r.sql, r.engine, &end);
+                let outcome = history_outcome(&end, r.engine, &after);
+                self.history_entry(r.stmt, &r.sql, elapsed, outcome)
             })
             .collect();
         cut.into_iter().for_each(|e| self.record(e));
@@ -5097,13 +5278,20 @@ impl TabModel {
     // Records and ends the current run's unfinished statements as cut by `reason`.
     fn finish_unfinished(&mut self, reason: StopReason) {
         self.record_unfinished(reason);
-        let ends: Vec<(usize, StatementEnd)> = (self.results.iter().enumerate())
+        let ends: Vec<(usize, StatementEnd, Aftermath)> = (self.results.iter().enumerate())
             .filter(|(_, r)| r.store.end().is_none())
-            .map(|(ix, r)| (ix, self.unfinished_end(r, reason)))
+            .map(|(ix, r)| {
+                let end = self.unfinished_end(r, reason);
+                let after = self.aftermath_of(r.stmt, &r.sql, r.engine, &end);
+                (ix, end, after)
+            })
             .collect();
         let cut = !ends.is_empty();
-        for (ix, end) in ends {
+        for (ix, end, after) in ends {
             self.results[ix].store.finish(end);
+            if self.append.is_none() {
+                self.results[ix].after = after;
+            }
         }
         if cut && let Some(append) = &self.append {
             self.cap = Some(Self::restored_cap(append));
@@ -5189,6 +5377,7 @@ impl TabModel {
                     } else {
                         CountState::Idle
                     },
+                    after: Aftermath::Plain,
                 });
                 self.results.len() - 1
             }

@@ -19,6 +19,7 @@ fn result(sql: &str) -> StatementResult {
         writes: None,
         session_gen: 0,
         count: CountState::Idle,
+        after: Default::default(),
     }
 }
 #[test]

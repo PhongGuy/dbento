@@ -8,13 +8,17 @@ use sqlite3_parser::{
 
 use std::collections::VecDeque;
 
-use pg_query::{NodeEnum, NodeRef, protobuf::VariableSetKind};
+use pg_query::{
+    NodeEnum, NodeRef,
+    protobuf::{AlterTableType, VariableSetKind},
+};
 use sqlparser::{
     ast::{ContextModifier, Expr, Set, SetExpr, Statement},
     dialect::MySqlDialect,
 };
 
 use crate::{
+    Engine,
     parse_stack::{NoTree, UNCHECKED, on_parse_stack, parse_sql, with_pg_tree},
     session::{Classification, Unguarded, Writes},
 };
@@ -1113,6 +1117,67 @@ fn pg_tree_classification(parsed: &pg_query::ParseResult) -> PgClass {
     }
 }
 
+/// Whether the own transaction of `sql`, reported as cancelled by `engine`, is sure to have saved
+/// nothing; what `setval` or `dblink_exec` did is outside it. `sql` must be one statement's text.
+/// Each engine lists the kinds known to be atomic, so a forgotten one reads as unsure.
+pub(crate) fn cancel_saves_nothing(engine: Engine, sql: &str) -> bool {
+    match engine {
+        Engine::Postgres => with_pg_tree(sql, pg_is_atomic).unwrap_or(false),
+        Engine::Sqlite => keyword_in(sql, SQLITE_ATOMIC),
+        // DuckDB applies a write as it starts, so a cancel while its rows are read comes too late.
+        Engine::Duckdb
+        | Engine::Mysql
+        | Engine::Mssql
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3
+        | Engine::Libsql => false,
+    }
+}
+
+/// VACUUM stays out: a stopped VACUUM INTO can leave a partial file behind.
+const SQLITE_ATOMIC: &[&str] = &[
+    "SELECT", "VALUES", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER",
+    "REINDEX", "ANALYZE",
+];
+
+/// Whether a script is one statement of a kind that runs in a single transaction. CALL, DO and
+/// the CONCURRENTLY forms commit as they go, so a cancel leaves their earlier steps in place.
+fn pg_is_atomic(parsed: &pg_query::ParseResult) -> bool {
+    let [only] = parsed.protobuf.stmts.as_slice() else {
+        return false;
+    };
+    match only.stmt.as_ref().and_then(|n| n.node.as_ref()) {
+        Some(
+            NodeEnum::SelectStmt(_)
+            | NodeEnum::InsertStmt(_)
+            | NodeEnum::UpdateStmt(_)
+            | NodeEnum::DeleteStmt(_)
+            | NodeEnum::MergeStmt(_)
+            | NodeEnum::CreateTableAsStmt(_)
+            | NodeEnum::CreateStmt(_)
+            | NodeEnum::TruncateStmt(_),
+        ) => true,
+        Some(NodeEnum::IndexStmt(s)) => !s.concurrent,
+        Some(NodeEnum::DropStmt(s)) => !s.concurrent,
+        Some(NodeEnum::AlterTableStmt(s)) => !s.cmds.iter().any(pg_detaches_partition),
+        _ => false,
+    }
+}
+
+/// Whether an ALTER TABLE command is a DETACH PARTITION, which may be CONCURRENTLY or FINALIZE.
+fn pg_detaches_partition(cmd: &pg_query::protobuf::Node) -> bool {
+    matches!(
+        &cmd.node,
+        Some(NodeEnum::AlterTableCmd(c)) if matches!(
+            AlterTableType::try_from(c.subtype),
+            Ok(AlterTableType::AtDetachPartition | AlterTableType::AtDetachPartitionFinalize)
+        )
+    )
+}
+
 /// How a script of one statement ends the whole open block, if it does.
 fn pg_block_end(parsed: &pg_query::ParseResult) -> Option<BlockEnd> {
     use pg_query::protobuf::TransactionStmtKind as Kind;
@@ -1549,6 +1614,135 @@ mod pg_tests {
             class("CREATE RULE r AS ON DELETE TO t DO INSTEAD NOTHING"),
             (Writes::Yes, vec![])
         );
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::cancel_saves_nothing;
+    use crate::{Engine, parse_stack::fail_next_reads};
+
+    fn check(engine: Engine, atomic: bool, statements: &[&str]) {
+        for sql in statements {
+            assert_eq!(
+                cancel_saves_nothing(engine, sql),
+                atomic,
+                "{engine:?}: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cancelled_postgres_statement_that_runs_in_one_transaction_saved_nothing() {
+        check(
+            Engine::Postgres,
+            true,
+            &[
+                "SELECT f()",
+                "SELECT * INTO u FROM t",
+                "INSERT INTO t VALUES (1) RETURNING a;",
+                "UPDATE t SET a = 1",
+                "/* c */ DELETE FROM t",
+                "WITH d AS (DELETE FROM t RETURNING a) INSERT INTO u SELECT a FROM d",
+                "WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d",
+                "MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN DELETE",
+                "CREATE TABLE u AS SELECT * FROM t",
+                "CREATE TABLE t(a int)",
+                "TRUNCATE t",
+                "CREATE INDEX i ON t(a)",
+                "DROP TABLE t",
+                "DROP INDEX i",
+                "ALTER TABLE t ADD COLUMN b int, DROP COLUMN a",
+                "ALTER TABLE t ATTACH PARTITION p DEFAULT",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_cancelled_postgres_statement_that_may_commit_as_it_goes_is_unsure() {
+        check(
+            Engine::Postgres,
+            false,
+            &[
+                "CALL p()",
+                "DO $$ BEGIN COMMIT; END $$",
+                "VACUUM t",
+                "REINDEX TABLE CONCURRENTLY t",
+                "CLUSTER t",
+                "COPY t FROM '/tmp/x'",
+                "COMMIT",
+                "CREATE INDEX CONCURRENTLY i ON t(a)",
+                "DROP INDEX CONCURRENTLY i",
+                "ALTER TABLE t DETACH PARTITION p",
+                "ALTER TABLE t DETACH PARTITION p CONCURRENTLY",
+                "ALTER TABLE t DETACH PARTITION p FINALIZE",
+                "GRANT SELECT ON t TO u",
+                "EXPLAIN ANALYZE CALL p()",
+                "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+                "INSERT INTO t VALUES (1); CALL p()",
+                "not a statement",
+                "",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_cancelled_postgres_statement_whose_tree_was_not_read_is_unsure() {
+        fail_next_reads(1);
+        check(Engine::Postgres, false, &["INSERT INTO t VALUES (1)"]);
+        check(Engine::Postgres, true, &["INSERT INTO t VALUES (1)"]);
+    }
+
+    #[test]
+    fn a_cancelled_sqlite_statement_is_sure_only_for_the_kinds_known_to_roll_back() {
+        check(
+            Engine::Sqlite,
+            true,
+            &[
+                "SELECT 1",
+                "VALUES (1)",
+                "WITH d AS (SELECT 1) INSERT INTO t SELECT * FROM d",
+                "-- c\ninsert into t values (1)",
+                "REPLACE INTO t VALUES (1)",
+                "UPDATE t SET a = 1",
+                "DELETE FROM t",
+                "CREATE TABLE t(a)",
+                "DROP TABLE t",
+                "ALTER TABLE t ADD COLUMN b",
+                "REINDEX t",
+                "ANALYZE",
+            ],
+        );
+        check(
+            Engine::Sqlite,
+            false,
+            &[
+                "VACUUM",
+                "VACUUM INTO 'copy.db'",
+                "COMMIT",
+                "PRAGMA journal_mode = WAL",
+                "ATTACH 'x.db' AS x",
+                "nonsense",
+                "",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_cancel_on_any_other_engine_is_always_unsure() {
+        for engine in [
+            Engine::Duckdb,
+            Engine::Mysql,
+            Engine::Mssql,
+            Engine::Mongodb,
+            Engine::Surrealdb,
+            Engine::Redis,
+            Engine::Dynamodb,
+            Engine::S3,
+            Engine::Libsql,
+        ] {
+            check(engine, false, &["SELECT 1", "INSERT INTO t VALUES (1)", ""]);
+        }
     }
 }
 
