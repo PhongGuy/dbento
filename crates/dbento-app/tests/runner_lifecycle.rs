@@ -632,6 +632,7 @@ async fn a_run_that_moves_the_search_path_reports_the_schema() {
             | Event::RunDone { .. }
             | Event::Stopped { .. }
             | Event::SettingsLost { .. }
+            | Event::Unasked { .. }
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }

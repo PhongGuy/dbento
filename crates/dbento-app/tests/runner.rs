@@ -81,6 +81,7 @@ async fn a_select_connects_lazily_and_streams() {
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
         | Event::SettingsLost { .. }
+        | Event::Unasked { .. }
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
@@ -120,6 +121,7 @@ async fn a_select_connects_lazily_and_streams() {
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
         | Event::SettingsLost { .. }
+        | Event::Unasked { .. }
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
@@ -172,6 +174,7 @@ async fn the_row_cap_truncates() {
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
             | Event::SettingsLost { .. }
+            | Event::Unasked { .. }
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
@@ -215,6 +218,7 @@ async fn a_failure_ends_the_script() {
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
             | Event::SettingsLost { .. }
+            | Event::Unasked { .. }
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
@@ -263,6 +267,7 @@ async fn connect_failure_is_reported_and_retried() {
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
             | Event::SettingsLost { .. }
+            | Event::Unasked { .. }
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
@@ -356,6 +361,7 @@ async fn cancel_stops_a_long_statement() {
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
             | Event::SettingsLost { .. }
+            | Event::Unasked { .. }
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
@@ -456,6 +462,7 @@ async fn unguarded_update_waits_and_skip_runs_nothing() {
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
         | Event::SettingsLost { .. }
+        | Event::Unasked { .. }
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
@@ -515,6 +522,7 @@ async fn unguarded_update_waits_and_skip_runs_nothing() {
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
         | Event::SettingsLost { .. }
+        | Event::Unasked { .. }
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
@@ -569,6 +577,7 @@ async fn read_only_refuses_without_asking() {
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
             | Event::SettingsLost { .. }
+            | Event::Unasked { .. }
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
@@ -664,6 +673,7 @@ async fn a_new_run_abandons_a_waiting_statement() {
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
         | Event::SettingsLost { .. }
+        | Event::Unasked { .. }
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
@@ -709,6 +719,7 @@ async fn a_missing_keychain_secret_adds_the_hint() {
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
         | Event::SettingsLost { .. }
+        | Event::Unasked { .. }
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
@@ -761,6 +772,7 @@ async fn a_legacy_password_gets_the_apps_confirm_hint() {
         | Event::Stopped { .. }
         | Event::SettingsChanged { .. }
         | Event::SettingsLost { .. }
+        | Event::Unasked { .. }
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
@@ -898,6 +910,7 @@ async fn a_new_run_mid_script_runs_no_further_statement() {
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
             | Event::SettingsLost { .. }
+            | Event::Unasked { .. }
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
@@ -936,6 +949,7 @@ async fn a_new_run_mid_script_runs_no_further_statement() {
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
             | Event::SettingsLost { .. }
+            | Event::Unasked { .. }
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
@@ -1029,6 +1043,7 @@ fn ends(events: Vec<Event>) -> Vec<StatementEnd> {
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
             | Event::SettingsLost { .. }
+            | Event::Unasked { .. }
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
@@ -1094,6 +1109,7 @@ async fn mysql_runs_asks_cancels_and_describes_a_keyless_table() {
             | Event::Stopped { .. }
             | Event::SettingsChanged { .. }
             | Event::SettingsLost { .. }
+            | Event::Unasked { .. }
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }

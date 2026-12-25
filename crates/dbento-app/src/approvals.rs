@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Unguarded, Verdict, Workspace,
-    Writes, display_sql, has_hidden_sql_chars, leading_keyword,
+    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, Unguarded, Verdict,
+    Workspace, Writes, display_sql, has_hidden_sql_chars, statement_label,
 };
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -20,7 +20,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
-use crate::confirm::{DIALOG_WIDTH, dialog_top, footer, frame, title_row};
+use crate::confirm::{DIALOG_WIDTH, HIDDEN_NOTE, dialog_top, footer, frame, title_row};
 use crate::scroll::ScrollArea as _;
 use crate::sidebar::tag_color;
 use crate::ui::{Notice, NoticeKind};
@@ -37,15 +37,13 @@ pub const FOLDER_TIP_DROP: f32 = 6.;
 /// What the dialog says when the connection now resolves to another target than the request's.
 pub const CHANGED_NOTE: &str = "This connection changed after the AI asked. Approving can only ever run against the target shown.";
 
-/// What the dialog says when the SQL carries characters it shows as escapes.
-pub const HIDDEN_NOTE: &str =
-    "This SQL contains invisible or control characters, shown here as \\u{\u{2026}}.";
-
 /// One request as the dialog shows it, with its connection's tag read from its own workspace.
 #[derive(Debug, Clone)]
 pub struct Shown {
     /// The request as filed.
     pub request: ApprovalRequest,
+    /// The connection's engine, which reads the SQL; None when unknown or changed.
+    pub engine: Option<Engine>,
     /// The connection's effective tag; None when unknown or changed.
     pub color: Option<Color>,
     /// Whether the connection is tagged production; true when unknown or changed.
@@ -74,12 +72,13 @@ pub fn next_pending(dir: &Path) -> Option<Shown> {
     let changed = current
         .as_ref()
         .is_some_and(|c| ApprovalTarget::of(c).fingerprint() != request.target().fingerprint());
-    let (color, production) = match current {
-        Some(c) if !changed => (c.effective_color(), c.is_production()),
-        _ => (None, true),
+    let (engine, color, production) = match current {
+        Some(c) if !changed => (Some(c.engine()), c.effective_color(), c.is_production()),
+        _ => (None, None, true),
     };
     Some(Shown {
         request,
+        engine,
         color,
         production,
         unknown,
@@ -195,91 +194,14 @@ pub fn cli_hint(cli: &CliPath) -> Option<&'static str> {
     matches!(cli, CliPath::AppImage).then_some(APPIMAGE_HINT)
 }
 
-/// The connection and what the statement does: for mongosh text opening with `db.` or `db[`,
-/// its method, "shop · deleteMany"; otherwise the SQL's leading keyword in capitals,
-/// "shop · UPDATE". The connection alone when neither is found.
-pub fn headline(connection: &str, sql: &str) -> String {
-    let what = match shell_target(sql) {
-        Some(rest) => shell_method(rest).unwrap_or_default().to_owned(),
-        None => leading_keyword(sql).to_ascii_uppercase(),
-    };
-    match what.as_str() {
-        "" => connection.to_owned(),
-        what => format!("{connection} · {what}"),
-    }
-}
-
-// The text after a leading `db`, when the statement (past whitespace and comments) opens with
-// `db.` or `db[`; None for anything else, SQL included.
-fn shell_target(text: &str) -> Option<&str> {
-    let mut rest = text;
-    loop {
-        rest = rest.trim_start();
-        if let Some(after) = rest.strip_prefix("//") {
-            rest = after.split_once('\n').map_or("", |(_, tail)| tail);
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after.split_once("*/").map_or("", |(_, tail)| tail);
-        } else {
-            break;
-        }
-    }
-    let rest = rest.strip_prefix("db")?;
-    rest.starts_with(['.', '[']).then_some(rest)
-}
-
-// The first identifier called at bracket depth 0, skipping the getSiblingDB and getCollection
-// hops; quoted strings and comments are stepped over so a bracket inside one never counts.
-fn shell_method(text: &str) -> Option<&str> {
-    let mut depth = 0usize;
-    let mut ident: Option<(usize, usize)> = None;
-    let mut chars = text.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if c.is_alphanumeric() || c == '_' || c == '$' {
-            ident = Some((ident.map_or(i, |(start, _)| start), i + c.len_utf8()));
-            continue;
-        }
-        let called = ident.take().map(|(start, end)| &text[start..end]);
-        // A comment between chain segments is stepped over whole, so a call inside it never
-        // names the method.
-        let comment_end = match &text.as_bytes()[i..] {
-            [b'/', b'/', ..] => Some(text[i..].find('\n').map_or(text.len(), |n| i + n)),
-            [b'/', b'*', ..] => Some(text[i + 2..].find("*/").map_or(text.len(), |n| i + n + 4)),
-            _ => None,
-        };
-        if let Some(end) = comment_end {
-            while chars.clone().next().is_some_and(|(j, _)| j < end) {
-                chars.next();
-            }
-            continue;
-        }
-        match c {
-            '\'' | '"' => {
-                while let Some((_, s)) = chars.next() {
-                    match s {
-                        '\\' => {
-                            chars.next();
-                        }
-                        s if s == c => break,
-                        _ => {}
-                    }
-                }
-            }
-            '(' => {
-                if depth == 0
-                    && let Some(name) = called
-                    && name != "getSiblingDB"
-                    && name != "getCollection"
-                {
-                    return Some(name);
-                }
-                depth += 1;
-            }
-            '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    None
+/// The connection and what the request runs, "shop · UPDATE" or "shop · deleteMany", read as
+/// `engine` reads it; "shop · statement" when that is not certain, and without an engine.
+pub fn headline(connection: &str, engine: Option<Engine>, request: &ApprovalRequest) -> String {
+    let what = engine.map_or_else(
+        || "statement".to_owned(),
+        |engine| statement_label(engine, request.sql(), request.writes(), request.unguarded()),
+    );
+    format!("{connection} · {what}")
 }
 
 /// None for a parsed write or read with nothing unguarded; otherwise "may write (not parsed)"
@@ -462,8 +384,8 @@ pub fn ask_approval(
     // Display only: the request keeps the raw SQL its id is bound to and that runs.
     let sql: SharedString = display_sql(r.sql()).into();
     let hidden = has_hidden_sql_chars(r.sql());
-    // A shell method name is lifted from the raw text, so it can carry hidden characters too.
-    let connection: SharedString = display_sql(&headline(r.connection(), r.sql())).into();
+    // The connection's name comes from the request, so it can carry hidden characters too.
+    let connection: SharedString = display_sql(&headline(r.connection(), shown.engine, &r)).into();
     let lines: SharedString = line_caption(&sql).into();
     let class: Option<SharedString> = class_label(r.writes(), r.unguarded()).map(Into::into);
     // The folder name reads at a glance; the full path stays in the tooltip.

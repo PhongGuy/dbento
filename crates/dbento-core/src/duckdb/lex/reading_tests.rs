@@ -2,7 +2,9 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use super::{Reading, reading};
-use crate::session::Unguarded::{DeleteWithoutWhere, Drop, Truncate, UpdateWithoutWhere};
+use crate::session::Unguarded::{
+    DeleteWithoutWhere, Drop, MergeWithoutCondition, Truncate, UpdateWithoutWhere,
+};
 use crate::session::{Unguarded, Writes};
 
 /// Asserts the writes and unguarded kinds of every text, and that none controls a transaction.
@@ -41,7 +43,7 @@ fn the_first_token_decides_what_a_statement_does() {
         (
             "MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE",
             YES,
-            &[],
+            &[MergeWithoutCondition],
         ),
         ("SELECT 1; DELETE FROM t", YES, DELETE),
         ("FROM t", NO, &[]),
@@ -154,7 +156,7 @@ fn a_cte_body_and_the_statement_after_with_run() {
         (
             "WITH x AS (SELECT 1) MERGE INTO t USING x ON true WHEN MATCHED THEN DELETE",
             YES,
-            &[],
+            &[MergeWithoutCondition],
         ),
         (
             "WITH x AS (WITH y AS (SELECT 1) DELETE FROM t RETURNING a) FROM x",

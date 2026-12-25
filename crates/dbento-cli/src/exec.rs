@@ -9,9 +9,9 @@ use dbento_core::export::{ExportFormatKind, InsertTarget};
 use dbento_core::{
     CancelHandle, Classification, ColumnInfo, ConnectError, ConnectionConfig, Engine, ExecuteError,
     Limits, Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, ResultBatch, RunTrail, Secret,
-    Session, SessionOptions, Workspace, connect, default_schema, proxy_password_env_var,
+    Session, SessionOptions, Workspace, Writes, connect, default_schema, proxy_password_env_var,
     proxy_secret_for, read_only_residual, release_secret, resolve_key_passphrase, result_ranges,
-    single_source, ssh_secrets_for, statement_count, write_question,
+    single_source, ssh_secrets_for, statement_count, unasked_note, write_question,
 };
 
 use crate::Exit;
@@ -574,15 +574,19 @@ async fn run_script(
             exit = Exit::Refused;
             break;
         }
+        let writes = pending.classification().writes;
         trail.executed(index);
         let mut stream = match pending.execute(limits).await {
             Ok(s) => s,
             Err(e) => {
                 sink.failed(index, Some(&text), &e, started.elapsed())?;
+                warn_unasked(engine, writes, script.uncounted(), !ask);
                 exit = Exit::Failed;
                 break;
             }
         };
+        // Told now, so a result that fails or is cut later cannot lose it.
+        warn_unasked(engine, writes, stream.uncounted(), !ask);
         // A press between the check above and `execute` marked the previous statement;
         // repeating the cancel reaches this one, unless the press already did.
         if stop.interrupt.stopped() {
@@ -662,6 +666,13 @@ fn question(
         .then(|| write_question(engine, sql, classification))
         .flatten()
         .map(|q| Refusal::write(q, run.connection, run.production))
+}
+
+/// Warns of `more` statements the server counted that nobody was asked about.
+fn warn_unasked(engine: Engine, writes: Writes, more: u64, read_only: bool) {
+    if let Some(note) = unasked_note(engine, writes, more, read_only) {
+        eprintln!("warning: {note}");
+    }
 }
 
 /// The text of result `index` when preparing it failed, and whether that result continues the

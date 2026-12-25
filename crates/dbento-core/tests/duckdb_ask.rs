@@ -19,7 +19,6 @@ fn excepted(sql: &str) -> bool {
     sql.contains("WHERE true RETURNING 1a")
         || sql == "EXPLAIN\u{a0}ANALYZE DELETE FROM t WHERE true"
         || sql.ends_with("EXECUTE p")
-        || sql.contains("MERGE INTO")
         || sql.starts_with("CREATE OR REPLACE TABLE t")
         || sql.starts_with("ALTER TABLE")
 }

@@ -7,7 +7,7 @@ exclude = ["vendor/tiberius", "vendor/mongodb", "vendor/tokio-postgres", "vendor
 [workspace.package]
 version = "0.7.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "MIT OR Apache-2.0"
 
 # The Rust rules as lints, so CI enforces them; every crate opts in with `[lints] workspace = true`.
@@ -164,6 +164,8 @@ debug-assertions = true
 [profile.release]
 strip = true
 lto = "thin"
+# Panic messages keep the file and line, without the folders of the machine that built it.
+trim-paths = "object"
 
 # The vendored tiberius with its DBENTO-PATCHES applied.
 [patch.crates-io]

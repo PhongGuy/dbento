@@ -24,6 +24,7 @@ use crate::{
     session::{Classification, Unguarded, Writes},
 };
 
+pub(crate) mod merge;
 pub(crate) mod mssql;
 mod reach;
 
@@ -887,6 +888,12 @@ fn mysql_readings(lexemes: &[Lexeme<'_>], blank: bool) -> Option<[String; 2]> {
     Some([expanded, removed])
 }
 
+/// `sql` with every versioned comment's body as code, and with each skipped; `None` when it has
+/// no versioned comment.
+pub(crate) fn mysql_versioned_readings(sql: &str) -> Option<[String; 2]> {
+    mysql_readings(&mysql_lexemes(sql, true), false)
+}
+
 /// The text of lexemes without versioned comments, its `'...'` and `"..."` strings as `''`.
 fn blanked(lexemes: &[Lexeme<'_>]) -> String {
     lexemes
@@ -1084,6 +1091,7 @@ fn pg_tree_classification(parsed: &pg_query::ParseResult) -> PgClass {
             .iter()
             .all(|s| pg_session_only(s.stmt.as_ref().and_then(|n| n.node.as_ref())));
     let (mut unguarded, mut refusal, mut transaction_control) = (vec![], None, false);
+    let mut merges = false;
     // pg_query's walk stops at PREPARE, so its body is queued by hand: a later EXECUTE
     // runs it without another prompt.
     let mut queue: VecDeque<NodeRef> = parsed.protobuf.nodes().into_iter().map(|n| n.0).collect();
@@ -1098,7 +1106,11 @@ fn pg_tree_classification(parsed: &pg_query::ParseResult) -> PgClass {
                     queue.extend(body.nodes().into_iter().map(|n| n.0));
                 }
             }
-            NodeRef::InsertStmt(_) | NodeRef::MergeStmt(_) => writes = true,
+            NodeRef::InsertStmt(_) => writes = true,
+            NodeRef::MergeStmt(m) => {
+                writes = true;
+                merges |= merge::pg_merge_unguarded(m);
+            }
             NodeRef::UpdateStmt(s) => {
                 writes = true;
                 if s.where_clause.is_none() {
@@ -1146,6 +1158,10 @@ fn pg_tree_classification(parsed: &pg_query::ParseResult) -> PgClass {
             }
             _ => {}
         }
+    }
+    // Last, so that a question which names the first kind keeps the one it had.
+    if merges {
+        unguarded.push(Unguarded::MergeWithoutCondition);
     }
     PgClass {
         classification: Classification {

@@ -414,3 +414,28 @@ fn a_real_stop_that_lets_a_write_finish_says_the_rest_did_not_run(cx: &mut TestA
         );
     });
 }
+
+#[gpui_kit::test]
+fn a_run_tells_of_statements_only_the_server_counted(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    init_tokio(cx);
+    let m = cx.new(|_| TabModel::new(spec(&fx, "lite")));
+    m.update(cx, |m, cx| {
+        m.run("SELECT 1".into(), cx);
+        let run_id = m.run_id();
+        let unasked = |run_id, note: &str| Event::Unasked {
+            run_id,
+            note: note.into(),
+        };
+        m.apply(unasked(run_id, "2 more"));
+        // A late one from another run is not this run's news.
+        m.apply(unasked(run_id + 1, "stale"));
+        m.apply(Event::StatementDone {
+            run_id,
+            stmt: 0,
+            end: StatementEnd::Failed(ExecuteError::SessionClosed),
+            elapsed: Duration::ZERO,
+        });
+        assert_eq!(m.notice(), Some("2 more"));
+    });
+}

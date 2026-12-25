@@ -2,7 +2,7 @@
 //! scripts, and through it to the socket task.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -47,6 +47,15 @@ pub(crate) struct SurrealScript {
     owed: Debts,
     /// The result last handed over belongs to the unit already running.
     continues: bool,
+    /// How many more statements the server counted than the lexer in the unit just executed; 0
+    /// again for the unit's later results.
+    uncounted: Arc<AtomicU64>,
+}
+
+impl SurrealScript {
+    pub(crate) fn uncounted(&self) -> u64 {
+        self.uncounted.load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(test)]
@@ -57,6 +66,7 @@ impl SurrealScript {
             ctl,
             owed: Debts::default(),
             continues: false,
+            uncounted: Arc::default(),
         }
     }
 }
@@ -301,6 +311,7 @@ impl Driver for SurrealDriver {
             ctl,
             owed: Arc::clone(&self.owed),
             continues: false,
+            uncounted: Arc::default(),
         }
     }
 
@@ -347,10 +358,12 @@ impl Driver for SurrealDriver {
             }
             OnTruncate::Drain | OnTruncate::Close => (None, None),
         };
+        script.uncounted.store(0, Ordering::SeqCst);
         let sent = script.ctl.send(Ctl::Execute {
             reply,
             events,
             limits,
+            uncounted: Arc::clone(&script.uncounted),
             resume: resume_rx,
         });
         if sent.is_err() {

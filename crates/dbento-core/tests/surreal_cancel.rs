@@ -237,7 +237,12 @@ async fn a_deadline_met_while_a_cut_result_drains_is_owed_to_the_settle() {
     let mut s = sr_root(&db, "", timed(Duration::from_millis(1500))).await;
     let mut limits = Limits::default();
     limits.max_rows = Some(0);
-    let ran = run(&mut s, "RETURN ->? / 2; SLEEP 30s; RETURN 7 / 2", limits).await;
+    let ran = run(
+        &mut s,
+        "RETURN true || 1.. / 2; SLEEP 30s; RETURN 7 / 2",
+        limits,
+    )
+    .await;
     assert_eq!(ran.len(), 1);
     assert!(ran[0].as_ref().unwrap().outcome.truncated);
     let settled = s.settle().await;
@@ -269,13 +274,13 @@ async fn an_abandoned_read_or_a_cancelled_transaction_owes_nothing() {
     assert_eq!(db.count("undone").await, 0);
 }
 
-// The lexer reads `RETURN ->? / 2; SLEEP 30s; RETURN 7 / 2` as one statement and the server as
-// three. A stop of the `SLEEP` the caller never saw as a statement is heard once, not again at
-// the settle.
+// The lexer reads the script as one statement, `1.. /` opening a regex, and the
+// server as three. A stop of the `SLEEP` the caller never saw as a statement is heard once, not
+// again at the settle.
 #[tokio::test]
 async fn a_stop_in_a_statement_the_lexer_did_not_see_is_not_owed_again() {
     let db = surreal_db().await;
-    let sql = "RETURN ->? / 2; SLEEP 30s; RETURN 7 / 2";
+    let sql = "RETURN true || 1.. / 2; SLEEP 30s; RETURN 7 / 2";
     let mut s = sr_root(&db, "", SessionOptions::default()).await;
     cancel_after(&s, Duration::from_millis(500));
     let ran = run(&mut s, sql, Limits::default()).await;

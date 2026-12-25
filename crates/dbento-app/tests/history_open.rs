@@ -83,3 +83,21 @@ fn the_pick_dialog_rows_keep_the_dot_slot_and_lock_read_only(cx: &mut TestAppCon
     assert!(!present(cx, s.win, ("pick-connection-lock", 1usize)));
     assert!(present(cx, s.win, ("pick-connection-slot", 1usize)));
 }
+
+#[gpui_kit::test]
+fn the_picker_shows_a_hidden_character_and_opens_the_text_as_written(cx: &mut TestAppContext) {
+    let s = started(cx, TWO);
+    let sql = "SELECT\u{a0}1";
+    with_shell(cx, &s, |sh, w, cx| sh.open_history("gone", sql, w, cx));
+    assert!(present(cx, s.win, "pick-connection-dialog"));
+    assert_eq!(
+        label_of(cx, s.win, "confirm-sql").as_deref(),
+        Some("SELECT\\u{a0}1")
+    );
+    assert_eq!(
+        label_of(cx, s.win, "confirm-hidden").as_deref(),
+        Some(dbento_app::confirm::HIDDEN_NOTE)
+    );
+    click_id(cx, s.win, ("pick-connection", 0usize));
+    assert_eq!(tab_sql(cx, &s, 0), sql);
+}

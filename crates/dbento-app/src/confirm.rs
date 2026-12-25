@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use dbento_core::EnvUse;
+use dbento_core::{EnvUse, display_sql, has_hidden_sql_chars};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::Dialog;
@@ -38,6 +38,10 @@ pub const DIALOG_WIDTH: Pixels = px(480.);
 /// and right padding, and the editor's own 12 px inset, plus the 4 px the box pulls it left.
 const PREVIEW_TEXT_WIDTH: Pixels = px(480. - 32. - 2. - 8. - 12. - 12. + 4.);
 
+/// What a dialog says when the SQL it shows carries characters written as escapes.
+pub const HIDDEN_NOTE: &str =
+    "This SQL contains invisible or control characters, shown here as \\u{\u{2026}}.";
+
 /// One answer button; `danger` paints it destructive.
 #[derive(Clone)]
 pub struct Choice {
@@ -58,7 +62,8 @@ pub struct Ask {
     pub title: SharedString,
     /// Optional explanation shown under the title.
     pub detail: Option<SharedString>,
-    /// SQL shown boxed in mono under the explanation.
+    /// SQL shown boxed in mono under the explanation, its hidden characters as escapes. What
+    /// runs never comes from here.
     pub sql: Option<SharedString>,
     /// The grammar id the boxed text is highlighted with ("sql", "javascript").
     pub language: &'static str,
@@ -319,6 +324,27 @@ pub fn sql_box(
         )
 }
 
+/// Writes the hidden characters of a dialog's `sql` as escapes, since the box and its label would
+/// show them as spaces or as nothing; true when it had any.
+pub(crate) fn reveal_hidden(sql: &mut Option<SharedString>) -> bool {
+    let hidden = sql.as_ref().is_some_and(|sql| has_hidden_sql_chars(sql));
+    if let Some(sql) = sql {
+        *sql = display_sql(sql).into();
+    }
+    hidden
+}
+
+/// [`HIDDEN_NOTE`] as `confirm-hidden`, above the SQL it speaks of.
+pub(crate) fn hidden_note(cx: &App) -> impl IntoElement + use<> {
+    div()
+        .id("confirm-hidden")
+        .aria_label(HIDDEN_NOTE)
+        .test_support()
+        .text_sm()
+        .text_color(cx.theme().warning)
+        .child(HIDDEN_NOTE)
+}
+
 /// An open [`ask_closable`] question: its answer, and a way to take it off screen unanswered.
 pub struct Asked {
     /// Yields the chosen index once; errs when the dialog goes away unanswered.
@@ -344,7 +370,8 @@ pub fn ask(spec: Ask, window: &mut Window, cx: &mut App) -> async_channel::Recei
 }
 
 /// [`ask`], also returning a way to close the dialog unanswered.
-pub fn ask_closable(spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
+pub fn ask_closable(mut spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
+    let hidden = reveal_hidden(&mut spec.sql);
     // A one-slot channel and try_send: whichever answer lands first wins, later ones drop.
     let (tx, rx) = async_channel::bounded(1);
     let focused = Rc::new(Cell::new(false));
@@ -462,6 +489,7 @@ pub fn ask_closable(spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
                                             .child(detail),
                                     )
                                 })
+                                .children(hidden.then(|| hidden_note(cx)))
                                 .when_some(
                                     spec.sql.clone().zip(preview.clone()),
                                     |el, (sql, state)| el.child(sql_box(sql, &state, cx)),
@@ -493,7 +521,8 @@ pub struct PickAsk {
     pub title: SharedString,
     /// A dim line under the title.
     pub detail: SharedString,
-    /// The SQL the pick will open, boxed in mono; None shows no box.
+    /// The SQL the pick will open, boxed in mono with its hidden characters as escapes; None
+    /// shows no box.
     pub sql: Option<SharedString>,
     /// The connections offered, in order.
     pub rows: Vec<ConnectionPick>,
@@ -502,7 +531,12 @@ pub struct PickAsk {
 /// The connection picker: `pick-connection-dialog` labelled by its title, `pick-warning` in
 /// the warning tone, `pick-detail`, rows `("pick-connection", n)` each labelled by its name, and `pick-cancel`. The receiver
 /// yields the picked row's index once; Cancel or Escape closes it with nothing sent.
-pub fn pick(spec: PickAsk, window: &mut Window, cx: &mut App) -> async_channel::Receiver<usize> {
+pub fn pick(
+    mut spec: PickAsk,
+    window: &mut Window,
+    cx: &mut App,
+) -> async_channel::Receiver<usize> {
+    let hidden = reveal_hidden(&mut spec.sql);
     let (tx, rx) = async_channel::bounded(1);
     window.defer(cx, move |window, cx| {
         // Made once here: the builder runs every frame and must not rebuild the preview.
@@ -563,6 +597,7 @@ pub fn pick(spec: PickAsk, window: &mut Window, cx: &mut App) -> async_channel::
                                         .text_color(dim)
                                         .child(spec.detail.clone()),
                                 )
+                                .children(hidden.then(|| hidden_note(cx)))
                                 .when_some(preview.clone(), |el, (state, sql)| {
                                     el.child(sql_box(sql, &state, cx))
                                 })
