@@ -1914,9 +1914,13 @@ impl TabModel {
                     });
                     sent.overdue = Some(open);
                 }
+                // A write that the block would not undo, or one that failed late, has more to say
+                // than that a Roll back removes it.
                 StopNews::Held => {
-                    self.record_settle_failure(Some(stmt), HELD_WRITE);
-                    self.entry(stmt).after = Aftermath::Held;
+                    if self.entry(stmt).after == Aftermath::Plain {
+                        self.record_settle_failure(Some(stmt), HELD_WRITE);
+                        self.entry(stmt).after = Aftermath::Held;
+                    }
                 }
                 StopNews::Dropped { returned, state } => {
                     let block = match state {

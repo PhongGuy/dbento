@@ -428,6 +428,58 @@ fn a_late_stop_says_that_the_open_transaction_may_hold_the_write(cx: &mut TestAp
     assert_eq!(ended(cx), Aftermath::Unsure(CUT_WRITE.into()));
 }
 
+/// A write that its transaction does not undo, or one that failed late, has more to say than that
+/// the block may hold it, and a Roll back must not turn that into "nothing saved".
+#[gpui_kit::test]
+fn a_late_stop_keeps_what_the_statement_had_left_to_say(cx: &mut TestAppContext) {
+    let write = "BEGIN; WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
+                 WHERE x < 5000) INSERT INTO t SELECT x FROM r RETURNING x";
+    let told = [
+        (true, None, Aftermath::Unsure(CUT_WRITE.into())),
+        (false, Some("boom"), Aftermath::Failed("boom".into())),
+    ];
+    for (can_persist, late, want) in told {
+        let o = paused_at_first_rows(cx, write);
+        o.model(cx).update(cx, |m, cx| {
+            let (run_id, stmt) = (m.run_id(), 1);
+            m.apply(Event::Executing {
+                run_id,
+                stmt,
+                sql: "CALL p()".into(),
+                writes: Writes::Yes,
+                can_persist,
+            });
+            let (reason, news) = (StopReason::User, StopNews::Held);
+            m.apply(Event::StatementDone {
+                run_id,
+                stmt,
+                end: StatementEnd::Stopped {
+                    rows: 2_048,
+                    reason,
+                },
+                elapsed: Duration::ZERO,
+            });
+            if let Some(message) = late {
+                m.apply(Event::SettleFailed {
+                    run_id: Some(run_id),
+                    stmt: Some(stmt),
+                    message: message.into(),
+                });
+            }
+            m.apply(Event::AfterStop { run_id, stmt, news });
+            m.apply(Event::RunDone { run_id });
+            assert_eq!(m.results().last().unwrap().after, want);
+            assert!(m.end_txn(false, cx).is_some(), "the Roll back is sent");
+            m.apply(Event::Transaction {
+                state: TxnState::Idle,
+                statements: 0,
+                since: None,
+            });
+            assert_eq!(m.results().last().unwrap().after, want);
+        });
+    }
+}
+
 /// The footer tells the wait where the statement's end would stand.
 #[gpui_kit::test]
 fn the_footer_tells_an_overdue_stop(cx: &mut TestAppContext) {
