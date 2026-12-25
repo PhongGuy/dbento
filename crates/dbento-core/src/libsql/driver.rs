@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -1656,45 +1656,73 @@ impl Drop for LibsqlStream {
     }
 }
 
-/// Cancels by generation: `cancel` bumps it, `settle` spends it.
+/// The cancels so far. One value, so that whether a statement is stopping and whether a cancel
+/// is still unspent are always read and changed together.
+#[derive(Debug, Clone, Copy, Default)]
+struct Cancels {
+    issued: u64,
+    spent: u64,
+    /// The last cancel spent stopped a statement, and no other statement was prepared since.
+    reached: bool,
+}
+
+/// Cancels by count: `cancel` issues one, and `guard` or `spend` spends all issued so far.
 #[derive(Debug)]
 pub(crate) struct LibsqlCancel {
-    generation: watch::Sender<u64>,
-    spent: AtomicU64,
+    cancels: watch::Sender<Cancels>,
 }
 
 impl LibsqlCancel {
     pub(crate) fn new() -> Self {
         LibsqlCancel {
-            generation: watch::Sender::new(0),
-            spent: AtomicU64::new(0),
+            cancels: watch::Sender::new(Cancels::default()),
         }
     }
 
     pub(crate) fn cancel(&self) {
         // `send_modify` counts the cancel even with no statement listening.
-        self.generation.send_modify(|g| *g += 1);
+        self.cancels.send_modify(|c| c.issued += 1);
     }
 
+    /// `cancel`, unless one is still unspent or the running statement is stopping already: a
+    /// second one would cut its grace short.
+    pub(crate) fn cancel_unless_stopping(&self) {
+        self.cancels.send_if_modified(|c| {
+            let issues = !c.reached && c.issued == c.spent;
+            if issues {
+                c.issued += 1;
+            }
+            issues
+        });
+    }
+
+    /// Discards the cancels so far, which no later statement is to hear.
     pub(crate) fn spend(&self) {
-        let generation = *self.generation.borrow();
-        self.spent.store(generation, Ordering::Relaxed);
+        self.mark_spent(false);
+    }
+
+    /// Spends the cancels so far, wakes nobody, and notes whether they `reached` a statement.
+    fn mark_spent(&self, reached: bool) {
+        self.cancels.send_if_modified(|c| {
+            c.spent = c.issued;
+            c.reached = reached;
+            false
+        });
     }
 
     /// `Err(Cancelled)` at once for an unspent cancel, or when one arrives while `f` runs, which
     /// drops `f`.
     pub(crate) async fn guard<F: Future>(&self, f: F) -> Result<F::Output, ExecuteError> {
-        let mut generation = self.generation.subscribe();
-        // Discards `wait_for`'s reply here: it holds the channel's lock, which `spend` needs.
+        let mut cancels = self.cancels.subscribe();
+        // Discards `wait_for`'s reply here: it holds the channel's lock, which `mark_spent` needs.
         let cancelled = async {
-            let unspent = |g: &u64| *g != self.spent.load(Ordering::Relaxed);
-            let _ = generation.wait_for(unspent).await;
+            let _ = cancels.wait_for(|c| c.issued != c.spent).await;
         };
         // Biased so an unspent cancel wins before `f` is first polled, and nothing is sent.
         tokio::select! {
             biased;
             () = cancelled => {
-                self.spend();
+                self.mark_spent(true);
                 Err(ExecuteError::Cancelled)
             }
             out = f => Ok(out),

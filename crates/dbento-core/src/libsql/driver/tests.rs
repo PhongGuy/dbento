@@ -7085,3 +7085,111 @@ async fn a_mistyped_pragma_is_refused_unsent_and_the_next_statement_runs_as_if_i
         }
     }
 }
+
+// A repeated cancel, for a caller that cannot tell whether its first one reached the statement,
+// never counts as a second stop of one that is stopping already.
+
+/// A server whose cursor reply waits on the returned gate, then ends 100 ms after its columns.
+async fn ending_soon_after_its_head() -> (watch::Sender<bool>, Routed) {
+    let (open, gate) = watch::channel(false);
+    let body = chunked(&[AFFECTING], true);
+    let at = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let parts = vec![
+        (
+            Duration::ZERO,
+            chunked(&[head("c1").as_str(), BEGIN_NONE], false),
+        ),
+        (Duration::from_millis(100), body[at..].to_vec()),
+    ];
+    let server = gated(gate, hrana_then(Vec::new(), Vec::new(), parts)).await;
+    (open, server)
+}
+
+/// Cancels `FAILED_WRITE` in flight, calls `again` once its columns are there, and gives its end.
+async fn cancelled_again_after_its_head(
+    again: impl FnOnce(&crate::CancelHandle),
+) -> Result<Outcome, ExecuteError> {
+    let (open, server) = ending_soon_after_its_head().await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    let handle = s.cancel_handle();
+    let mut script = s.script(FAILED_WRITE);
+    let p = promptly(script.next()).await.unwrap().unwrap();
+    let stop = async {
+        cursors_seen(&server, 1).await;
+        handle.cancel();
+        open_after(&open, SOON).await;
+    };
+    let (stream, ()) = promptly(async { tokio::join!(p.execute(Limits::default()), stop) }).await;
+    let mut stream = stream.expect("the columns arrive in the grace");
+    again(&handle);
+    while promptly(stream.next_batch()).await?.is_some() {}
+    Ok(stream.outcome().cloned().expect("an outcome once done"))
+}
+
+#[tokio::test]
+async fn a_repeated_cancel_leaves_a_stopping_write_its_own_answer() {
+    let answer = cancelled_again_after_its_head(|h| h.cancel_unless_stopping()).await;
+    let affected = answer.as_ref().ok().and_then(|o| o.rows_affected);
+    assert_eq!(affected, Some(1), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_second_plain_cancel_still_ends_the_grace_of_a_stopping_write() {
+    let answer = cancelled_again_after_its_head(|h| h.cancel()).await;
+    assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_cancel_the_next_statement_spent_is_repeated() {
+    for reached_the_one_before in [false, true] {
+        let (open, server) = ending_soon_after_its_head().await;
+        let mut s = drained_session(&server, ROOMY_DRAIN).await;
+        let handle = s.cancel_handle();
+        let mut sent_before = 0;
+        if reached_the_one_before {
+            let stop = async { handle.cancel() };
+            let opened = open_after(&open, SOON);
+            let (answer, _) = promptly(stopped_in_flight(
+                &mut s,
+                &server,
+                FAILED_WRITE,
+                stop,
+                opened,
+            ))
+            .await;
+            answer.expect("the server's answer stands");
+            sent_before = 1;
+        } else {
+            handle.cancel();
+        }
+        let mut script = s.script(FAILED_WRITE);
+        let p = promptly(script.next()).await.unwrap().unwrap();
+        handle.cancel_unless_stopping();
+        let end = promptly(p.execute(Limits::default())).await.map(|_| ());
+        assert!(
+            matches!(end, Err(ExecuteError::Cancelled)),
+            "after one it reached: {reached_the_one_before}: {end:?}"
+        );
+        assert_eq!(
+            sent(&server, "cursor").len(),
+            sent_before,
+            "nothing is sent"
+        );
+    }
+}
+
+/// Two repeats before the statement hears the first are one stop.
+#[tokio::test]
+async fn a_repeated_cancel_adds_nothing_to_one_not_yet_heard() {
+    let cancel = LibsqlCancel::new();
+    cancel.cancel_unless_stopping();
+    cancel.cancel_unless_stopping();
+    let stopped = promptly(cancel.guard(std::future::ready(()))).await;
+    assert!(stopped.is_err(), "the first stops it");
+    cancel.cancel_unless_stopping();
+    let goes_on = promptly(cancel.guard(std::future::ready(()))).await;
+    assert!(goes_on.is_ok(), "a repeat is no second stop");
+    cancel.cancel();
+    let stopped = promptly(cancel.guard(std::future::ready(()))).await;
+    assert!(stopped.is_err(), "a plain cancel is");
+}

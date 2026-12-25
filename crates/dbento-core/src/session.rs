@@ -3385,6 +3385,33 @@ impl CancelHandle {
             CancelInner::Libsql(c) => c.cancel(),
         }
     }
+
+    /// Repeats a cancel for a caller that cannot tell whether the first one reached the running
+    /// statement. On libSQL it does nothing to a statement that is stopping already, whose wait
+    /// for the server's answer a second [`cancel`](Self::cancel) would cut short; on every other
+    /// engine it is a plain `cancel`.
+    pub fn cancel_unless_stopping(&self) {
+        match &self.inner {
+            #[cfg(feature = "libsql")]
+            CancelInner::Libsql(c) => c.cancel_unless_stopping(),
+            CancelInner::Sqlite(_)
+            | CancelInner::Postgres(_)
+            | CancelInner::Mysql(_)
+            | CancelInner::Mssql(_) => self.cancel(),
+            #[cfg(feature = "duckdb")]
+            CancelInner::Duckdb(_) => self.cancel(),
+            #[cfg(feature = "surrealdb")]
+            CancelInner::Surreal(_) => self.cancel(),
+            #[cfg(feature = "mongodb")]
+            CancelInner::Mongodb(_) => self.cancel(),
+            #[cfg(feature = "redis")]
+            CancelInner::Redis(_) => self.cancel(),
+            #[cfg(feature = "dynamodb")]
+            CancelInner::Dynamodb(_) => self.cancel(),
+            #[cfg(feature = "s3")]
+            CancelInner::S3(_) => self.cancel(),
+        }
+    }
 }
 
 /// Bound statements back row edits, which MySQL, SQL Server, DuckDB and MongoDB sessions do not
