@@ -1191,6 +1191,55 @@ async fn a_head_that_never_comes_closes_the_session_at_the_drain_cap() {
     assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
 }
 
+/// A 200 ms drain cap, a transaction open, and `sql` dropped in flight with no head ever coming.
+/// The gate must outlive the session, or the server answers.
+async fn held_and_unanswered(sql: &str) -> (watch::Sender<bool>, Routed, Session) {
+    let (open, server) = gated_hrana(vec![ending_reply("c1")], vec![false]).await;
+    open.send_replace(true);
+    let mut s = drained_session(&server, Duration::from_millis(200)).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    open.send_replace(false);
+    drop_in_flight(&mut s, &server, sql).await;
+    (open, server, s)
+}
+
+async fn in_time<F: Future>(f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(5), f)
+        .await
+        .expect("the call did not end within 5 s")
+}
+
+#[tokio::test]
+async fn a_held_write_whose_head_never_comes_is_no_unconfirmed_write() {
+    let (_open, _server, mut s) = held_and_unanswered(FAILED_WRITE).await;
+    let settled = in_time(s.settle()).await;
+    assert!(ended_with(&settled, UNANSWERED), "settle: {settled:?}");
+    let again = in_time(s.settle()).await;
+    assert!(again.is_ok(), "told twice: {again:?}");
+
+    let (_open, _server, s) = held_and_unanswered(FAILED_WRITE).await;
+    let closed = in_time(s.close()).await;
+    assert!(ended_with(&closed, UNANSWERED), "close: {closed:?}");
+
+    let (_open, server, mut s) = held_and_unanswered(FAILED_WRITE).await;
+    let before = sent(&server, "cursor").len();
+    let (_, next) = in_time(read(&mut s, "SELECT 1")).await;
+    assert!(ended_with(&next, UNANSWERED), "next: {next:?}");
+    assert_eq!(sent(&server, "cursor").len(), before, "it was sent");
+}
+
+#[tokio::test]
+async fn a_commit_whose_head_never_comes_stays_unconfirmed() {
+    for sql in ["COMMIT", "END", "RELEASE sp"] {
+        let (_open, _server, mut s) = held_and_unanswered(sql).await;
+        let settled = in_time(s.settle()).await;
+        assert!(
+            matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
+            "{sql}: {settled:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_late_head_and_a_stalled_body_share_one_drain_cap() {
     let mut late = vec![(

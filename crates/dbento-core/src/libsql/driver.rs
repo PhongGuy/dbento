@@ -755,8 +755,9 @@ impl Shared {
     }
 
     /// Waits for a sent request's head, then drains its cursor, both within one drain bound.
-    /// The answer goes the way a live call's would; past the bound before the head the server
-    /// runs the statement on, its fate unknown, so the socket is dropped and the session closed.
+    /// The answer goes the way a live call's would. Past the bound before the head the socket is
+    /// dropped and the session ends: `UNANSWERED` for a statement its held transaction takes
+    /// back, else closed, since the server runs the statement on and its fate is unknown.
     async fn settle_sent(self: &Arc<Self>, sent: Sent) -> Settled {
         let started = Instant::now();
         let mut waiting = Waiting {
@@ -777,7 +778,14 @@ impl Shared {
             return Settled::session(Ok(()));
         };
         match answer {
-            Err(_) => Settled::session(Err(self.end_with(End::Closed))),
+            Err(_) => {
+                let end = if fate.rolls_back_at_cap {
+                    End::Ended(UNANSWERED)
+                } else {
+                    End::Closed
+                };
+                Settled::session(Err(self.end_with(end)))
+            }
             Ok(Ok(cursor)) => {
                 let left = self.drain.saturating_sub(started.elapsed());
                 self.settle_owed(cursor, fate, left).await
