@@ -765,7 +765,8 @@ impl SqliteDriver {
 /// Opens an existing file only; SQLite would otherwise create an empty database.
 /// A read-only session also refuses ATTACH, so no second database can be opened writable.
 /// An untrusted file also distrusts its schema: its views and triggers cannot call functions with
-/// side effects and the schema cannot be rewritten, whether or not the session may write.
+/// side effects and the schema cannot be rewritten, whether or not the session may write, and the
+/// pragma guard keeps a script from trusting it again.
 /// An AI session (`hidden` is `Some`) gets the hidden-column authorizer before any statement runs,
 /// so it already guards the schema load; `watch` is what that authorizer reports to.
 fn open(
@@ -790,7 +791,8 @@ fn open(
         message: e.to_string(),
     };
     let mut conn = Connection::open_with_flags(path, flags).map_err(open_error)?;
-    let guard = PragmaGuard::install(&mut conn, read_only, hidden, watch).map_err(open_error)?;
+    let guard = PragmaGuard::install(&mut conn, read_only, untrusted_file, hidden, watch)
+        .map_err(open_error)?;
     if untrusted_file {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
             .map_err(open_error)?;

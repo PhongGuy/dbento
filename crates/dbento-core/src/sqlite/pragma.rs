@@ -36,10 +36,24 @@ const FILE_WRITERS: &[&str] = &[
     "optimize",
 ];
 
+/// What the session is, as far as a pragma's refusal goes.
+#[derive(Clone, Copy)]
+struct Rules {
+    read_only: bool,
+    untrusted_file: bool,
+}
+
+/// The values SQLite reads as off that Dbento takes for it; any other counts as on.
+fn turns_off(value: &str) -> bool {
+    ["0", "off", "false", "no"]
+        .iter()
+        .any(|off| value.eq_ignore_ascii_case(off))
+}
+
 /// Why a session refuses `PRAGMA name = value`, or `None` when it may run. Without a value a
 /// pragma only reads. A read-only session admits by name, so a setting SQLite adds later is
 /// refused until it is listed.
-fn refusal(read_only: bool, name: &str, value: Option<&str>) -> Option<String> {
+fn refusal(rules: Rules, name: &str, value: Option<&str>) -> Option<String> {
     let value = value?;
     let name = name.to_ascii_lowercase();
     let listed = |names: &[&str]| names.contains(&name.as_str());
@@ -48,8 +62,15 @@ fn refusal(read_only: bool, name: &str, value: Option<&str>) -> Option<String> {
             "PRAGMA {name} = ... changes SQLite for the whole app, so Dbento does not run it"
         ));
     }
+    if rules.untrusted_file && name == "trusted_schema" && !turns_off(value) {
+        return Some(
+            "PRAGMA trusted_schema = ... would let the views and triggers of this file call \
+             functions with side effects, and Dbento does not trust the file"
+                .to_owned(),
+        );
+    }
     let reads = listed(ARG_PRAGMAS) || name == "table_list";
-    if !read_only || reads || listed(FILE_WRITERS) {
+    if !rules.read_only || reads || listed(FILE_WRITERS) {
         return None;
     }
     // WAL and DELETE are kept in the file, so the open refuses them; SQLite takes any other
@@ -111,7 +132,7 @@ impl Watch {
 /// A connection's pragma guard: on for life beside hidden columns, else only around text that
 /// names a pragma.
 pub(super) struct PragmaGuard {
-    read_only: bool,
+    rules: Rules,
     for_life: bool,
     watch: Watch,
 }
@@ -122,14 +143,19 @@ impl PragmaGuard {
     pub(super) fn install(
         conn: &mut Connection,
         read_only: bool,
+        untrusted_file: bool,
         hidden: Option<&[HiddenColumn]>,
         watch: Watch,
     ) -> rusqlite::Result<Self> {
+        let rules = Rules {
+            read_only,
+            untrusted_file,
+        };
         if let Some(hidden) = hidden {
-            arm(conn, read_only, watch.clone(), hides(hidden))?;
+            arm(conn, rules, watch.clone(), hides(hidden))?;
         }
         Ok(PragmaGuard {
-            read_only,
+            rules,
             for_life: hidden.is_some(),
             watch,
         })
@@ -147,7 +173,7 @@ impl PragmaGuard {
         let arms = !self.for_life && names_pragma(text);
         if arms
             && let Some(c) = conn.as_mut()
-            && arm(c, self.read_only, self.watch.clone(), |_| false).is_err()
+            && arm(c, self.rules, self.watch.clone(), |_| false).is_err()
         {
             *conn = None;
         }
@@ -168,7 +194,7 @@ impl PragmaGuard {
 /// tells `watch` what it saw.
 fn arm(
     conn: &mut Connection,
-    read_only: bool,
+    rules: Rules,
     watch: Watch,
     hidden: impl Fn(&AuthAction<'_>) -> bool + Send + 'static,
 ) -> rusqlite::Result<()> {
@@ -180,7 +206,7 @@ fn arm(
             pragma_value,
         } = ctx.action
         {
-            refusal(read_only, pragma_name, pragma_value)
+            refusal(rules, pragma_name, pragma_value)
         } else {
             None
         };
@@ -212,7 +238,7 @@ fn names_pragma(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::refusal;
+    use super::{Rules, refusal};
     use crate::{ExecuteError, SessionOptions, Workspace, connect};
 
     #[test]
@@ -228,7 +254,13 @@ mod tests {
             ("table_list", Some("t"), true, true),
             ("user_version", Some("5"), true, true),
         ] {
-            let admits = |read_only| refusal(read_only, name, value).is_none();
+            let admits = |read_only| {
+                let rules = Rules {
+                    read_only,
+                    untrusted_file: false,
+                };
+                refusal(rules, name, value).is_none()
+            };
             assert_eq!(
                 (admits(false), admits(true)),
                 (writable, read_only),
