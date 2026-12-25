@@ -8,7 +8,9 @@ use std::time::Duration;
 use crate::common::TestServer;
 use dbento_core::{Decision, GrantState, Unguarded, Writes};
 use dbento_mcp::McpOptions;
-use dbento_testkit::{LIBSQL_SECRET_VAR, LibsqlServer, libsql_server, private_libsql_server};
+use dbento_testkit::{
+    LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, libsql_server, private_libsql_server,
+};
 use serde_json::{Value, json};
 
 /// Well past what one call takes on the shared sqld.
@@ -61,9 +63,26 @@ async fn with_token(
     token: &Arc<Mutex<String>>,
     configure: impl FnOnce(McpOptions) -> McpOptions,
 ) -> TestServer {
-    let toml = format!("dbento = 1\n{}", server.connection_toml("lq", ""));
+    serve(&server.connection_toml("lq", ""), token, configure).await
+}
+
+/// As `with_token`, reaching `server` through `front`.
+async fn through(
+    server: &LibsqlServer,
+    front: &LibsqlFront,
+    token: &Arc<Mutex<String>>,
+    configure: impl FnOnce(McpOptions) -> McpOptions,
+) -> TestServer {
+    serve(&front.connection_toml(server, "lq"), token, configure).await
+}
+
+async fn serve(
+    connection: &str,
+    token: &Arc<Mutex<String>>,
+    configure: impl FnOnce(McpOptions) -> McpOptions,
+) -> TestServer {
     let token = Arc::clone(token);
-    TestServer::start_with(&toml, move |o| {
+    TestServer::start_with(&format!("dbento = 1\n{connection}"), move |o| {
         configure(
             o.env_lookup(move |v| (v == LIBSQL_SECRET_VAR).then(|| token.lock().unwrap().clone())),
         )
@@ -384,4 +403,51 @@ async fn an_explained_pragma_never_reaches_the_server() {
     assert_eq!(e["code"], "approval_required", "{e}");
     let r = answered(&mcp, "query", "SELECT 1").await;
     assert_eq!(r["rows"], json!([["1"]]), "{r}");
+}
+
+/// sqld cannot parse these, and says so only when asked to run them.
+#[tokio::test]
+async fn a_statement_the_server_refused_to_run_is_recorded_as_failed() {
+    let server = libsql_server().await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    for sql in ["VACUUM", "ANALYZE", "PRAGMA journal_mode = WAL"] {
+        let id = decided(&mcp, sql, Decision::Approve).await;
+        let e = refused(&mcp, "execute", sql).await;
+        assert_eq!(e["code"], "database", "{sql}: {e}");
+        assert_eq!(e["sqlstate"], "SQL_PARSE_ERROR", "{sql}: {e}");
+        let message = e["message"].as_str().unwrap();
+        assert!(message.contains("is spent"), "{sql}: {message}");
+        assert!(!message.contains("may or may not"), "{sql}: {message}");
+        assert_eq!(
+            mcp.approvals().grant_state(&id),
+            GrantState::Failed,
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_gateway_error_still_leaves_the_write_unknown() {
+    let server = libsql_server().await;
+    seed(&server, "ex_gate").await;
+    let front = LibsqlFront::start(&server, |call| async move {
+        if call.runs("INSERT INTO ex_gate") {
+            call.bad_gateway().await;
+        } else {
+            call.pass().await;
+        }
+    })
+    .await;
+    let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+    let mcp = through(&server, &front, &token, |o| o).await;
+    let sql = "INSERT INTO ex_gate VALUES (3)";
+    let id = decided(&mcp, sql, Decision::Approve).await;
+    let e = refused(&mcp, "execute", sql).await;
+    assert_eq!(e["code"], "database", "{e}");
+    let message = e["message"].as_str().unwrap();
+    assert!(
+        message.contains("the write may or may not have committed"),
+        "{message}"
+    );
+    assert_eq!(mcp.approvals().grant_state(&id), GrantState::Started);
 }

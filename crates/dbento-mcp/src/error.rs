@@ -318,10 +318,11 @@ impl ToolError {
     pub(crate) fn from_execute_on(e: &ExecuteError, engine: Engine) -> Self {
         let mut error = ToolError::from_execute(e);
         // Only these engines roll the whole statement back on an error; elsewhere, and on any
-        // engine added later, a database error can follow a write that landed.
-        if matches!(e, ExecuteError::Database { .. })
-            && matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Duckdb)
-        {
+        // engine added later, a database error can follow a write that landed, unless it says
+        // that the statement never ran.
+        let rolled_back = matches!(e, ExecuteError::Database { .. })
+            && matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Duckdb);
+        if rolled_back || e.refused_unrun(engine) {
             error.run_class = Some(RunClass::Failed);
         }
         if matches!(
@@ -819,6 +820,14 @@ mod tests {
                 None,
                 "{engine:?}"
             );
+        }
+        let unrun = ExecuteError::database("SQL_PARSE_ERROR", "unsupported statement");
+        for (engine, class) in [
+            (Engine::Libsql, Some(RunClass::Failed)),
+            (Engine::Mysql, None),
+        ] {
+            let e = ToolError::from_execute_on(&unrun, engine);
+            assert_eq!(e.run_class(), class, "{engine:?}");
         }
         assert_eq!(ToolError::from_execute(&db).run_class(), None);
         let closed = ToolError::from_execute_on(&ExecuteError::SessionClosed, Engine::Postgres);
