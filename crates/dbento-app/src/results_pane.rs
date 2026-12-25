@@ -669,7 +669,7 @@ pub fn summary(r: &StatementResult) -> String {
             reason: StopReason::MemoryBudget,
         }) => format!("{} (memory budget)", format_rows(*rows)),
         // Without columns there are no rows to count, so a "0 rows" would read as if some were lost.
-        Some(StatementEnd::Stopped { .. }) if r.store.columns().is_empty() => {
+        Some(StatementEnd::Stopped { rows: 0, .. }) if r.store.columns().is_empty() => {
             stopped_text(&r.after).to_owned()
         }
         Some(StatementEnd::Stopped { rows, .. }) => {
