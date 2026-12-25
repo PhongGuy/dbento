@@ -149,12 +149,14 @@ pub(crate) async fn run_read(
     let collected = until_cancelled(context, &cancel, engine, work).await;
     let elapsed = started.elapsed();
     let enforcement = opened.session.read_only_enforcement();
-    // A cut stops the batch, so what it did is known only as the session closes. Where the
-    // database cannot refuse writes, any error then means the batch did not finish cleanly, so
-    // what it wrote is unknown and success would claim otherwise.
+    let cut = collected.as_ref().is_ok_and(|(_, _, _, o)| o.truncated);
+    // A cut stops the batch, so what it did is known only as the session closes. A refused or
+    // escaped write outranks even the statement's own failure.
     let collected = match (opened.session.close().await, collected) {
-        (Err(e @ ExecuteError::ReadOnlyViolation { .. }), _) => Err(ToolError::from_execute(&e)),
-        (Err(e), Ok(_)) if enforcement == Some(ReadOnlyEnforcement::BestEffort) => {
+        (Err(e @ (ExecuteError::ReadOnlyViolation { .. } | ExecuteError::ReadOnlyEscaped)), _) => {
+            Err(ToolError::from_execute(&e))
+        }
+        (Err(e), Ok(_)) if close_fails(&e, engine, enforcement, cut) => {
             Err(ToolError::from_execute_on(&e, engine))
         }
         (_, collected) => collected,
@@ -208,6 +210,26 @@ pub(crate) async fn run_read(
         consumed_capacity: capacity_json(outcome.consumed_capacity),
         duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Whether `e`, met as the session closed, fails a call that already has its result. `cut` is
+/// whether the result stopped at the row or size limit, which severs a MySQL connection by design.
+fn close_fails(
+    e: &ExecuteError,
+    engine: Engine,
+    level: Option<ReadOnlyEnforcement>,
+    cut: bool,
+) -> bool {
+    if matches!(
+        e,
+        ExecuteError::ReadOnlyViolation { .. } | ExecuteError::ReadOnlyEscaped
+    ) {
+        return true;
+    }
+    let by_design = cut && engine == Engine::Mysql && matches!(e, ExecuteError::SessionClosed);
+    // Where the database cannot refuse writes, any other error means the batch did not finish
+    // cleanly, so what it wrote is unknown and success would claim otherwise.
+    level == Some(ReadOnlyEnforcement::BestEffort) && !by_design
 }
 
 // Server categories `query` refuses even in a read-only session: they scan the whole keyspace,
@@ -316,9 +338,9 @@ type Collected = (
 );
 
 /// Reads the script's later results to their end, keeping no rows, and counts those with
-/// columns. An error fails the call on a best-effort session or as a read-only violation, where
-/// what the batch wrote is unknown or refused; otherwise the database refused every write, so
-/// counting stops and the first result stands.
+/// columns. An error fails the call on a best-effort session, or as a read-only violation or
+/// escape, where what the batch wrote is unknown or refused; otherwise the database refused every
+/// write, so counting stops and the first result stands.
 async fn discard(
     script: &mut Script<'_>,
     enforcement: Option<ReadOnlyEnforcement>,
@@ -333,7 +355,10 @@ async fn discard(
             Ok(counted) => extra = extra.saturating_add(counted),
             Err(e)
                 if enforcement == Some(ReadOnlyEnforcement::BestEffort)
-                    || matches!(e, ExecuteError::ReadOnlyViolation { .. }) =>
+                    || matches!(
+                        e,
+                        ExecuteError::ReadOnlyViolation { .. } | ExecuteError::ReadOnlyEscaped
+                    ) =>
             {
                 return Err(e);
             }
@@ -538,5 +563,58 @@ mod tests {
             Some(2.5)
         );
         assert_eq!(capacity_json(None), None);
+    }
+
+    #[test]
+    fn a_late_error_fails_a_good_result_only_where_it_leaves_doubt() {
+        let refused = ExecuteError::ReadOnlyViolation {
+            message: "no".into(),
+        };
+        let database = Some(ReadOnlyEnforcement::Database);
+        let best = Some(ReadOnlyEnforcement::BestEffort);
+        for engine in [Engine::Mysql, Engine::Mssql] {
+            for level in [database, best] {
+                for cut in [false, true] {
+                    assert!(close_fails(&refused, engine, level, cut));
+                    assert!(close_fails(
+                        &ExecuteError::ReadOnlyEscaped,
+                        engine,
+                        level,
+                        cut
+                    ));
+                }
+            }
+            assert!(!close_fails(
+                &ExecuteError::SessionClosed,
+                engine,
+                database,
+                false
+            ));
+            assert!(close_fails(
+                &ExecuteError::SessionClosed,
+                engine,
+                best,
+                false
+            ));
+        }
+        // A cut severs the MySQL connection by design, so only its plain end is no news.
+        assert!(!close_fails(
+            &ExecuteError::SessionClosed,
+            Engine::Mysql,
+            best,
+            true
+        ));
+        assert!(close_fails(
+            &ExecuteError::WriteUnconfirmed,
+            Engine::Mysql,
+            best,
+            true
+        ));
+        assert!(close_fails(
+            &ExecuteError::SessionClosed,
+            Engine::Mssql,
+            best,
+            true
+        ));
     }
 }

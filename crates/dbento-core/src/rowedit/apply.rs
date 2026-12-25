@@ -111,6 +111,7 @@ impl Applied {
             | ExecuteError::SessionClosed
             | ExecuteError::WriteUnconfirmed
             | ExecuteError::StoppedAtDrainCap
+            | ExecuteError::ReadOnlyEscaped
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
             | ExecuteError::SessionEnded { .. }
@@ -467,6 +468,7 @@ fn failure_message(e: ExecuteError) -> String {
         | ExecuteError::SessionClosed
         | ExecuteError::WriteUnconfirmed
         | ExecuteError::StoppedAtDrainCap
+        | ExecuteError::ReadOnlyEscaped
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
         | ExecuteError::SessionEnded { .. }

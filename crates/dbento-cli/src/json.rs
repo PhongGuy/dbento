@@ -123,6 +123,7 @@ pub(crate) fn error_code(e: &ExecuteError, engine: Engine) -> (String, String) {
         ExecuteError::Timeout => ("timeout".to_owned(), e.message_for(engine)),
         ExecuteError::Cancelled => ("cancelled".to_owned(), e.message_for(engine)),
         ExecuteError::ReadOnlyViolation { message } => ("read_only".to_owned(), message.clone()),
+        ExecuteError::ReadOnlyEscaped => ("read_only_escaped".to_owned(), e.message_for(engine)),
         ExecuteError::Unsupported { reason } => ("unsupported".to_owned(), reason.clone()),
         // The CLI's JSON contract predates both splits, so an unreadable value and transaction
         // control stay "unsupported".
@@ -460,6 +461,18 @@ mod tests {
             assert_eq!(failed_json(e, true)["error"], want);
             assert_eq!(failed_json(e, false)["statements"][0]["error"], want);
         }
+    }
+
+    #[test]
+    fn an_escape_has_its_own_code_and_is_marked_unconfirmed() {
+        let e = &ExecuteError::ReadOnlyEscaped;
+        let want = serde_json::json!({
+            "code": "read_only_escaped",
+            "message": e.to_string(),
+            "write_unconfirmed": true,
+        });
+        assert_eq!(failed_json(e, true)["error"], want);
+        assert_eq!(failed_json(e, false)["statements"][0]["error"], want);
     }
 
     #[test]

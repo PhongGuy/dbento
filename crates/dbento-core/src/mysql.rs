@@ -752,6 +752,17 @@ fn closing(shared: &Shared, e: ExecuteError) -> ExecuteError {
     e
 }
 
+/// What the settle before one of Dbento's own requests means for that request. An earlier
+/// statement's drain error stays that statement's; only a lost session counts, and an escape from
+/// the read-only transaction keeps its own words.
+fn settled_for_own(settled: Result<(), ExecuteError>) -> Result<(), ExecuteError> {
+    match settled {
+        Err(ExecuteError::ReadOnlyEscaped) => Err(ExecuteError::ReadOnlyEscaped),
+        Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed),
+        Ok(()) | Err(_) => Ok(()),
+    }
+}
+
 /// Never locked across an await.
 type Shared = Arc<Mutex<Slot>>;
 
@@ -1009,12 +1020,7 @@ impl MysqlDriver {
     /// Settles what earlier statements owe, spending every earlier cancel; as for `ask`, only
     /// a lost session fails it.
     pub(crate) async fn prepare_explain(&mut self) -> Result<(), ExecuteError> {
-        if let Err(e) = settle(&self.shared, &self.door, &self.cancel).await
-            && e.closes_session()
-        {
-            return Err(ExecuteError::SessionClosed);
-        }
-        Ok(())
+        settled_for_own(settle(&self.shared, &self.door, &self.cancel).await)
     }
 
     /// Runs one EXPLAIN on a connection `prepare_explain` settled and returns the first cell of
@@ -1092,12 +1098,7 @@ impl MysqlDriver {
 
     /// Runs one statement as `catalog` does, binding `params` when there are any.
     async fn ask(&mut self, sql: String, params: Vec<Value>) -> Result<Answer, ExecuteError> {
-        // An earlier statement's drain error stays that statement's; only a lost session counts.
-        if let Err(e) = settle(&self.shared, &self.door, &self.cancel).await
-            && e.closes_session()
-        {
-            return Err(ExecuteError::SessionClosed);
-        }
+        settled_for_own(settle(&self.shared, &self.door, &self.cancel).await)?;
         self.ask_settled(sql, params).await
     }
 
@@ -3111,6 +3112,19 @@ mod tests {
         );
         let e = drain_report(&server_error(1317), false, Some(Stop::Cancelled));
         assert!(matches!(e, Some(ExecuteError::Cancelled)), "{e:?}");
+    }
+
+    #[test]
+    fn dbentos_own_request_is_told_of_an_escape_and_else_only_of_a_lost_session() {
+        let told = settled_for_own(Err(ExecuteError::ReadOnlyEscaped));
+        assert!(
+            matches!(told, Err(ExecuteError::ReadOnlyEscaped)),
+            "{told:?}"
+        );
+        let lost = settled_for_own(Err(ExecuteError::StoppedAtDrainCap));
+        assert!(matches!(lost, Err(ExecuteError::SessionClosed)), "{lost:?}");
+        assert!(settled_for_own(Err(ExecuteError::Timeout)).is_ok());
+        assert!(settled_for_own(Ok(())).is_ok());
     }
 
     #[test]
