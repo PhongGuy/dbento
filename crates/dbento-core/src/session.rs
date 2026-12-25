@@ -652,6 +652,8 @@ pub enum ExecuteError {
         /// text for a statement run with parameters), the trimmed `statement_ranges` range
         /// text on SQLite.
         position: Option<usize>,
+        /// The statement may have saved changes in spite of the error, as `message` then says.
+        unconfirmed: bool,
     },
     /// The statement ran past the statement timeout.
     #[error("the statement timed out")]
@@ -832,8 +834,10 @@ impl ExecuteError {
         let stopped = matches!(self, ExecuteError::Cancelled | ExecuteError::Timeout);
         let doubted = if stopped {
             !crate::classify::cancel_saves_nothing(engine, sql)
-        } else if matches!(self, ExecuteError::Database { .. }) {
-            crate::classify::error_may_follow_a_commit(engine, sql)
+        } else if let ExecuteError::Database { code, .. } = self {
+            !self.write_unconfirmed()
+                && (crate::classify::error_may_follow_a_commit(engine, sql)
+                    || (engine == Engine::Surrealdb && SURREAL_UNREAD.contains(&code.as_str())))
         } else {
             matches!(self, ExecuteError::Unreadable { applied: false, .. })
         };
@@ -893,7 +897,12 @@ impl ExecuteError {
     pub fn write_unconfirmed(&self) -> bool {
         matches!(
             self,
-            ExecuteError::WriteUnconfirmed | ExecuteError::AnswerLost { .. }
+            ExecuteError::WriteUnconfirmed
+                | ExecuteError::AnswerLost { .. }
+                | ExecuteError::Database {
+                    unconfirmed: true,
+                    ..
+                }
         )
     }
 
@@ -934,9 +943,32 @@ impl ExecuteError {
             detail: None,
             hint: None,
             position: None,
+            unconfirmed: false,
         }
     }
+
+    /// This database error of a write that may have been saved all the same. `doubt` follows its
+    /// message, and must say so itself and ask for a check.
+    pub(crate) fn doubting(mut self, doubt: &str) -> Self {
+        if let ExecuteError::Database {
+            message,
+            unconfirmed,
+            ..
+        } = &mut self
+        {
+            if !message.is_empty() {
+                message.push_str("; ");
+            }
+            message.push_str(doubt);
+            *unconfirmed = true;
+        }
+        self
+    }
 }
+
+/// The codes of a SurrealDB reply that Dbento could not read and of one the server could not
+/// send: the statement was sent, and what became of it is unknown.
+const SURREAL_UNREAD: [&str; 2] = ["reply", "-32700"];
 
 /// The code of a statement sqld refused because it could not parse it, before running anything.
 pub(crate) const LIBSQL_UNPARSED: &str = "SQL_PARSE_ERROR";
@@ -3691,6 +3723,13 @@ mod tests {
         ] {
             assert!(!e.write_unconfirmed(), "{e}");
         }
+        // The error tells the doubt itself, so nothing is added for the write.
+        for (message, want) in [("", "it may stand"), ("no", "no; it may stand")] {
+            let e = ExecuteError::database("1", message).doubting("it may stand");
+            assert!(e.write_unconfirmed() && !e.closes_session(), "{e}");
+            assert_eq!(e.to_string(), format!("{want} (1)"));
+            assert_eq!(e.unsure_write(Engine::Postgres, "CALL p()"), None);
+        }
     }
 
     #[test]
@@ -3834,6 +3873,19 @@ mod tests {
                 Some(format!("stopped half way{UNSURE}")),
                 "{sql}"
             );
+        }
+    }
+
+    #[test]
+    fn a_reply_surrealdb_cannot_send_or_dbento_cannot_read_leaves_a_write_in_doubt() {
+        let insert = "CREATE t:1";
+        for code in ["reply", "-32700"] {
+            let e = ExecuteError::database(code, "no value");
+            let said = e.unsure_write(Engine::Surrealdb, insert);
+            let want = "no value; the write may or may not have committed, so check before \
+                        running it again";
+            assert_eq!(said.as_deref(), Some(want), "{code}");
+            assert_eq!(e.unsure_write(Engine::Redis, insert), None, "{code}");
         }
     }
 

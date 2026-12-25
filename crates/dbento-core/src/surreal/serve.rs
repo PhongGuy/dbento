@@ -1424,17 +1424,18 @@ enum Cut {
     Over(After),
 }
 
-// The statement ran, but a value in its reply cannot be read.
+// The statement was sent, but a value in its reply cannot be read. `unsure_write` knows its code.
 fn unreadable(message: &str) -> ExecuteError {
     ExecuteError::Database {
         code: "reply".to_owned(),
         sqlstate: None,
         class: None,
         state: None,
-        message: format!("Dbento cannot read this reply: {message}; the statement ran"),
+        message: format!("Dbento cannot read this reply: {message}"),
         detail: None,
         hint: Some(STRING_CAST.to_owned()),
         position: None,
+        unconfirmed: false,
     }
 }
 

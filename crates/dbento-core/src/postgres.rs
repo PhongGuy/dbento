@@ -3117,6 +3117,7 @@ fn execute_error(e: tokio_postgres::Error, cancel: &PgCancel, sql: Option<&str>)
                 detail: db.detail().map(str::to_owned),
                 hint: db.hint().map(str::to_owned),
                 position,
+                unconfirmed: false,
             }
         }
         None => ExecuteError::SessionClosed,
@@ -3141,6 +3142,7 @@ mod tests {
             detail: None,
             hint: None,
             position: None,
+            unconfirmed: false,
         }
     }
 

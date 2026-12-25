@@ -162,12 +162,11 @@ async fn a_failed_update_many_says_it_may_have_changed_documents() {
     let mut s = fx.session(Writer, SessionOptions::default()).await;
     let update = "db.w.updateMany({}, {$set: {a: 5}})";
     match run(&mut s, update, Limits::default()).await.remove(0) {
-        Err(ExecuteError::Database { code, detail, .. }) => {
-            assert_eq!(code, "11000");
-            assert_eq!(
-                detail.as_deref(),
-                Some("the update may have changed some documents before it failed")
-            );
+        Err(e @ ExecuteError::Database { .. }) => {
+            assert!(e.write_unconfirmed(), "{e:?}");
+            let text = e.to_string();
+            assert!(text.contains("may or may not have changed some"), "{text}");
+            assert!(text.ends_with(" (11000)"), "{text}");
         }
         other => panic!("{:?}", other.map(|r| r.outcome)),
     }
@@ -194,12 +193,11 @@ async fn an_unreadable_reply_to_a_write_says_it_may_have_landed() {
     let mut s = fx.session(Writer, SessionOptions::default()).await;
     let update = "db.bad.findOneAndUpdate({_id: 1}, {$set: {b: 1}})";
     match run(&mut s, update, Limits::default()).await.remove(0) {
-        Err(ExecuteError::Database { code, detail, .. }) => {
-            assert_eq!(code, "driver");
-            assert_eq!(
-                detail.as_deref(),
-                Some("the write may have landed, but its reply could not be read")
-            );
+        Err(e @ ExecuteError::Database { .. }) => {
+            assert!(e.write_unconfirmed(), "{e:?}");
+            let text = e.to_string();
+            assert!(text.contains("the reply could not be read"), "{text}");
+            assert!(text.ends_with(" (driver)"), "{text}");
         }
         other => panic!("{:?}", other.map(|r| r.outcome)),
     }

@@ -123,10 +123,12 @@ fn a_write_concern_timeout_keeps_what_was_written() {
         other => panic!("{other:?}"),
     }
     match reply_failure(&doc! { "ok": 1, "writeConcernError": concern }) {
-        Some(ExecuteError::Database { detail, .. }) => {
-            assert_eq!(
-                detail.as_deref(),
-                Some("the write may have landed, but the server did not confirm its write concern")
+        Some(e) => {
+            assert!(e.write_unconfirmed(), "{e:?}");
+            assert!(
+                e.to_string()
+                    .starts_with("late; the server did not confirm the write"),
+                "{e}"
             );
         }
         other => panic!("{other:?}"),
@@ -180,15 +182,16 @@ fn a_failed_update_many_may_have_changed_documents_whatever_it_reports() {
         "n": 0, "nModified": 0, "ok": 1,
         "writeErrors": [{ "index": 0, "code": 11000, "errmsg": "dup" }],
     };
-    let detail = |src: &str| match write_failure(&op(src), &reply) {
-        Some(ExecuteError::Database { detail, .. }) => detail,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(
-        detail("db.t.updateMany({}, {$set: {a: 1}})").as_deref(),
-        Some("the update may have changed some documents before it failed")
+    let failure = |src: &str| write_failure(&op(src), &reply).unwrap();
+    let many = failure("db.t.updateMany({}, {$set: {a: 1}})");
+    assert!(many.write_unconfirmed(), "{many:?}");
+    let text = many.to_string();
+    assert!(
+        text.starts_with("dup; the update may or may not have changed"),
+        "{text}"
     );
-    assert_eq!(detail("db.t.updateOne({}, {$set: {a: 1}})"), None);
+    let one = failure("db.t.updateOne({}, {$set: {a: 1}})");
+    assert!(!one.write_unconfirmed(), "{one:?}");
 }
 
 #[test]
@@ -198,7 +201,11 @@ fn a_failed_update_many_keeps_a_count_and_a_timeout() {
         "n": 2, "nModified": 2, "ok": 1, "writeErrors": [{ "code": 11000, "errmsg": "dup" }],
     };
     match write_failure(&many, &counted) {
-        Some(ExecuteError::Database { detail, .. }) => assert_eq!(
+        Some(ExecuteError::Database {
+            detail,
+            unconfirmed: false,
+            ..
+        }) => assert_eq!(
             detail.as_deref(),
             Some("the server reported 2 documents written, which may be inexact")
         ),
@@ -340,10 +347,17 @@ fn a_reply_with_no_code_name_uses_the_number() {
 fn an_unreadable_reply_may_follow_a_write_but_not_a_read() {
     let unreadable =
         || -> mongodb::error::Error { ErrorKind::from(doc! {}.get_str("a").unwrap_err()).into() };
-    let detail = |writes| match command_error(unreadable(), writes, false) {
-        ExecuteError::Database { code, detail, .. } => {
+    let unsure = |writes| match command_error(unreadable(), writes, false) {
+        ExecuteError::Database {
+            code,
+            message,
+            unconfirmed,
+            ..
+        } => {
             assert_eq!(code, "driver");
-            detail
+            let says = message.contains("may or may not have been saved");
+            assert_eq!(says, unconfirmed, "{message}");
+            says
         }
         other @ (ExecuteError::Timeout
         | ExecuteError::Cancelled
@@ -361,10 +375,8 @@ fn an_unreadable_reply_may_follow_a_write_but_not_a_read() {
         | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
     };
-    let landed = Some("the write may have landed, but its reply could not be read".to_owned());
-    assert_eq!(detail(Writes::Yes), landed);
-    assert_eq!(detail(Writes::Unknown), landed);
-    assert_eq!(detail(Writes::No), None);
+    assert!(unsure(Writes::Yes) && unsure(Writes::Unknown));
+    assert!(!unsure(Writes::No));
 }
 
 #[test]

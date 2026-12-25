@@ -450,10 +450,8 @@ async fn a_gateway_error_still_leaves_the_write_unknown() {
     let e = refused(&mcp, "execute", sql).await;
     assert_eq!(e["code"], "database", "{e}");
     let message = e["message"].as_str().unwrap();
-    assert!(
-        message.contains("the write may or may not have committed"),
-        "{message}"
-    );
+    assert_eq!(message.matches("may or may not").count(), 1, "{message}");
+    assert_eq!(message.matches("check before").count(), 1, "{message}");
     assert_eq!(mcp.approvals().grant_state(&id), GrantState::Started);
 }
 

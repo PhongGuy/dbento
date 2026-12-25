@@ -2970,6 +2970,7 @@ fn execute_error(e: &mysql_async::Error, stop: Option<Stop>) -> ExecuteError {
             detail: None,
             hint: None,
             position: None,
+            unconfirmed: false,
         },
         mysql_async::Error::Driver(_)
         | mysql_async::Error::Io(_)

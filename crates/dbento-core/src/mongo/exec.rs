@@ -108,18 +108,13 @@ pub(crate) fn reply_failure(reply: &Document) -> Option<ExecuteError> {
         return Some(ExecuteError::Timeout);
     }
     let detail = match written {
-        // A write concern fails after the write, and a reply like `create`'s has no count.
-        0 if write_error.is_none() => Some(
-            "the write may have landed, but the server did not confirm its write concern"
-                .to_owned(),
-        ),
         0 => None,
         1 => Some("the server reported 1 document written, which may be inexact".to_owned()),
         n => Some(format!(
             "the server reported {n} documents written, which may be inexact"
         )),
     };
-    Some(ExecuteError::Database {
+    let failure = ExecuteError::Database {
         code: code_text(entry.get_str("codeName").unwrap_or_default(), code),
         sqlstate: None,
         class: None,
@@ -128,6 +123,16 @@ pub(crate) fn reply_failure(reply: &Document) -> Option<ExecuteError> {
         detail,
         hint: None,
         position: None,
+        unconfirmed: false,
+    };
+    // A write concern fails after the write, and a reply like `create`'s has no count.
+    Some(if written == 0 && write_error.is_none() {
+        failure.doubting(
+            "the server did not confirm the write concern, so the write may or may not have been \
+             saved; check the data before running it again",
+        )
+    } else {
+        failure
     })
 }
 
@@ -142,10 +147,12 @@ pub(crate) fn write_failure(op: &MongoOp, reply: &Document) -> Option<ExecuteErr
             ..
         }
     );
-    Some(if many {
-        with_detail(
-            failure,
-            "the update may have changed some documents before it failed",
+    // A failure that says what was written, or is in doubt already, needs no more.
+    let bare = matches!(&failure, ExecuteError::Database { detail: None, .. });
+    Some(if many && bare && !failure.write_unconfirmed() {
+        failure.doubting(
+            "the update may or may not have changed some documents before it failed; check the \
+             data before running it again",
         )
     } else {
         failure
@@ -189,9 +196,9 @@ pub(crate) fn command_error(e: Error, writes: Writes, read_only: bool) -> Execut
         | ErrorKind::Shutdown => ExecuteError::SessionClosed,
         // The server has acted by the time its reply fails to decode.
         ErrorKind::InvalidResponse { .. } | ErrorKind::Bson(_) if writes != Writes::No => {
-            with_detail(
-                ExecuteError::database("driver", e.kind.to_string()),
-                "the write may have landed, but its reply could not be read",
+            ExecuteError::database("driver", e.kind.to_string()).doubting(
+                "the reply could not be read, so the write may or may not have been saved; check \
+                 the data before running it again",
             )
         }
         other => ExecuteError::database("driver", other.to_string()),
