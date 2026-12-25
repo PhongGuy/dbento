@@ -25,6 +25,7 @@ mod export_engines;
 mod history;
 mod introspect;
 mod libsql;
+mod libsql_execute;
 mod list_connections;
 mod mongo;
 mod mssql;

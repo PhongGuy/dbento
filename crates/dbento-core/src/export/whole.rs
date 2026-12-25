@@ -674,7 +674,7 @@ pub(crate) const BARE_PRAGMAS: &[&str] = &[
 /// Whether `sql` is exactly one allowlisted pragma read: `PRAGMA [schema.]name`, or an
 /// argument pragma with one identifier, number or quoted literal in parentheses, then an
 /// optional `;`. Comments, `=` and anything after the statement fail closed.
-fn pragma_admitted(sql: &str) -> bool {
+pub(crate) fn pragma_admitted(sql: &str) -> bool {
     let text = sql.trim();
     let text = text.strip_suffix(';').unwrap_or(text).trim_end();
     let mut p = PragmaText { rest: text };

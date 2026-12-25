@@ -939,6 +939,20 @@ fn unguarded(sql: &str) -> Vec<Unguarded> {
     }
 }
 
+/// Why `sql`, one SQLite statement, does not parse, or `None` when it does. The message leaves out
+/// the parser's position, which would count from where `sql` starts. The parser keeps its stack on
+/// the heap, so this needs no parse thread.
+#[cfg(feature = "libsql")]
+pub(crate) fn sqlite_syntax_error(sql: &str) -> Option<String> {
+    let bump = Bump::new();
+    let error = Parser::new(&bump, sql.as_bytes()).next().err()?;
+    let text = error.to_string();
+    let why = text
+        .rsplit_once(" at ")
+        .map_or(text.as_str(), |(why, _)| why);
+    Some(why.to_owned())
+}
+
 /// Postgres classification plus the reason a statement is refused outright, if any.
 pub(crate) struct PgClass {
     pub(crate) classification: Classification,
