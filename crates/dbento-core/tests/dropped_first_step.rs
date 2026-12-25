@@ -62,6 +62,26 @@ pub(crate) fn division_by_zero(r: &Result<(), ExecuteError>) -> bool {
     matches!(r, Err(ExecuteError::Database { code, .. }) if code == "22012")
 }
 
+/// `r` must tell both lost writes: the error `earlier` of the first, and that a later one may or
+/// may not have been saved.
+pub(crate) fn tells_both(label: &str, r: &Result<(), ExecuteError>, earlier: &str) {
+    let Err(
+        e @ ExecuteError::AnswerLost {
+            reason,
+            session_open: false,
+            ..
+        },
+    ) = r
+    else {
+        panic!("{label}: {r:?}");
+    };
+    assert!(e.write_unconfirmed(), "{label}: {e}");
+    assert!(
+        reason.starts_with("an earlier statement failed: ") && reason.contains(earlier),
+        "{label}: {reason}"
+    );
+}
+
 /// Polls `probe` every 100 ms until it holds, for up to 10 s.
 pub(crate) async fn until<F, Fut>(mut probe: F) -> bool
 where
@@ -2136,7 +2156,7 @@ mod postgres {
 
 mod mysql {
     use super::*;
-    use crate::support::{MyFixture, my_fixtures, my_thread_id};
+    use crate::support::{MyFixture, collect, my_fixtures, my_thread_id};
     use dbento_core::SessionOptions;
     use mysql_async::prelude::Queryable;
 
@@ -2211,6 +2231,79 @@ mod mysql {
                 Some("session"),
                 "{label}"
             );
+        }
+    }
+
+    /// A second connection that holds key 1 of `t` uncommitted, and a session, with its thread id,
+    /// whose CALL was cut after its first row and then fails on a duplicate key.
+    async fn after_a_failed_call(
+        label: &str,
+        fx: &MyFixture,
+    ) -> (mysql_async::Conn, String, Session) {
+        let mut holder = fx.db.admin().await;
+        for sql in [
+            "CREATE TABLE t(k int PRIMARY KEY, v varchar(10)) ENGINE = InnoDB",
+            "INSERT INTO t VALUES (0, 'old')",
+            "CREATE PROCEDURE fails() BEGIN SELECT 1 AS a UNION ALL SELECT 2; \
+             INSERT INTO t VALUES (0, 'again'); END",
+            "START TRANSACTION",
+            "INSERT INTO t VALUES (1, 'holder')",
+        ] {
+            holder.query_drop(sql).await.unwrap();
+        }
+        let mut s = fx.session(SessionOptions::default()).await;
+        let id = my_thread_id(&mut s).await;
+        let mut one_row = Limits::default();
+        one_row.max_rows = Some(1);
+        {
+            // The script is not asked for more, so nothing has read the failure yet.
+            let mut script = s.script("CALL fails()");
+            let cut = collect(script.next().await.unwrap().unwrap(), one_row).await;
+            assert!(cut.unwrap().outcome.truncated, "{label}");
+        }
+        (holder, id, s)
+    }
+
+    fn duplicate_entry(r: &Result<(), ExecuteError>) -> bool {
+        matches!(r, Err(ExecuteError::Database { code, .. }) if code == "1062")
+    }
+
+    // Dropping the insert severs its connection, so its answer never comes.
+    #[tokio::test]
+    async fn closing_after_a_failed_and_a_lost_write_tells_both() {
+        for (label, fx) in my_fixtures("").await {
+            let (_holder, _, mut s) = after_a_failed_call(&label, &fx).await;
+            abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+            tells_both(&label, &closed(s).await, "Duplicate entry");
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_failed_write_and_a_lost_read_tells_only_the_failure() {
+        for (label, fx) in my_fixtures("").await {
+            let (_holder, _, mut s) = after_a_failed_call(&label, &fx).await;
+            abandon(&mut s, "SELECT SLEEP(5)").await;
+            let c = closed(s).await;
+            assert!(duplicate_entry(&c), "{label}: {c:?}");
+        }
+    }
+
+    // The lookup read the failed write's answer, so the connection it then loses took no write.
+    #[tokio::test]
+    async fn closing_after_a_failed_write_and_a_lost_lookup_tells_only_the_failure() {
+        for (label, fx) in my_fixtures("").await {
+            let (mut holder, id, mut s) = after_a_failed_call(&label, &fx).await;
+            s.schemas().await.unwrap();
+            holder
+                .query_drop(format!("KILL CONNECTION {id}"))
+                .await
+                .unwrap();
+            assert!(
+                s.schemas().await.is_err(),
+                "{label}: the lookup answered on a killed connection"
+            );
+            let c = closed(s).await;
+            assert!(duplicate_entry(&c), "{label}: {c:?}");
         }
     }
 

@@ -400,8 +400,13 @@ mod tests {
 
     #[test]
     fn a_lost_answer_is_marked_and_coded_by_whether_the_session_is_open() {
-        for (open, code) in [(false, "session_closed"), (true, "transport")] {
-            let e = &ExecuteError::answer_lost("the network went away", open);
+        let two = "an earlier statement failed: duplicate key";
+        for (reason, open, code) in [
+            ("the network went away", false, "session_closed"),
+            ("the network went away", true, "transport"),
+            (two, false, "session_closed"),
+        ] {
+            let e = &ExecuteError::answer_lost(reason, open);
             let want = serde_json::json!({
                 "code": code,
                 "message": e.to_string(),

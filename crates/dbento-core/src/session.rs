@@ -717,7 +717,8 @@ pub enum ExecuteError {
         reason: String,
     },
     /// The connection was lost before the database answered a statement that may have saved
-    /// changes. Built with [`ExecuteError::answer_lost`].
+    /// changes. From [`Session::close`] the reason may be an earlier statement's error, so both
+    /// are told. Built with [`ExecuteError::answer_lost`].
     #[error("{}", answer_lost_text(reason, *session_open))]
     #[non_exhaustive]
     AnswerLost {
@@ -841,9 +842,9 @@ impl ExecuteError {
         )
     }
 
-    /// The error of a write whose answer was lost for `reason`; `session_open` says whether the
-    /// session can still run statements. `reason` must not itself say that the session is closed,
-    /// since the text adds that when it is.
+    /// The error of a write whose answer was lost for `reason`, or after the earlier error that
+    /// `reason` names; `session_open` says whether the session can still run statements. `reason`
+    /// must not itself say that the session is closed, since the text adds that when it is.
     pub fn answer_lost(reason: impl Into<String>, session_open: bool) -> Self {
         ExecuteError::AnswerLost {
             reason: reason.into(),
@@ -2785,16 +2786,23 @@ impl Session {
     /// Postgres a read that failed the open transaction is too, if its error was already read
     /// and no rollback or later write took its place.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
-    /// [`ExecuteError::WriteUnconfirmed`]. An earlier write's own error goes before it on
-    /// Postgres and after it on libSQL, so a caller that wants both answers settles first.
+    /// [`ExecuteError::WriteUnconfirmed`]. On Postgres, MySQL and libSQL, when an earlier
+    /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. If
+    /// libSQL can name why the session ended, that error stands after the reason in
+    /// [`ExecuteError::SessionEnded`].
     pub async fn close(self) -> Result<(), ExecuteError> {
         let mut unconfirmed = self.unconfirmed;
         let closed = match self.inner {
             SessionInner::Sqlite(d) => d.close().await,
-            SessionInner::Postgres(d) => d.close().await,
-            SessionInner::Mysql(d) => {
-                let unseen = d.end_unseen();
+            SessionInner::Postgres(d) => {
+                let later_lost = d.later_lost();
                 let closed = d.close().await;
+                unconfirmed.after_earlier(closed, later_lost.load(Ordering::SeqCst))
+            }
+            SessionInner::Mysql(d) => {
+                let (unseen, later_lost) = (d.end_unseen(), d.later_lost());
+                let closed = d.close().await;
+                let closed = unconfirmed.after_earlier(closed, later_lost.load(Ordering::SeqCst));
                 unconfirmed.unheard(closed, unseen.load(Ordering::SeqCst))
             }
             SessionInner::Mssql(d) => d.close().await,
@@ -2811,7 +2819,11 @@ impl Session {
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => d.close().await,
             #[cfg(feature = "libsql")]
-            SessionInner::Libsql(d) => Box::pin(d.close()).await,
+            SessionInner::Libsql(d) => {
+                let later_lost = d.later_lost();
+                let closed = Box::pin(d.close()).await;
+                unconfirmed.after_earlier(closed, later_lost.load(Ordering::SeqCst))
+            }
         };
         unconfirmed.seen(closed)
     }

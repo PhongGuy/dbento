@@ -411,8 +411,10 @@ pub(crate) struct Shared {
     /// Mirrors `State::Ended` for `closed()`; written only by `end`.
     pub(crate) ended: watch::Sender<Option<End>>,
     /// What dropped calls and results left untold: the session's end in front, then statements' own
-    /// failures, oldest first. Each `settle` tells one, and `close` only the first.
+    /// failures, oldest first. Each `settle` tells one, and `close` the end with the oldest failure.
     pub(crate) unreported: Mutex<VecDeque<ExecuteError>>,
+    /// Set by `close`; see `LibsqlDriver::later_lost`.
+    pub(crate) later_lost: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -1692,6 +1694,36 @@ impl LibsqlCancel {
 }
 
 impl LibsqlDriver {
+    /// Reads true once `close` found a later statement's answer lost and returned an older
+    /// failure. Shared, so it can still be read after `close` took the driver.
+    pub(crate) fn later_lost(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.later_lost)
+    }
+
+    /// `settled` with the oldest failure nobody has told, if it says how the session ended: after
+    /// the reason where there is one, else in its place, with `later_lost` set.
+    fn with_earlier(&self, settled: Result<(), ExecuteError>) -> Result<(), ExecuteError> {
+        let Err(end @ (ExecuteError::SessionClosed | ExecuteError::SessionEnded { .. })) = settled
+        else {
+            return settled;
+        };
+        let earlier = {
+            let mut unreported = self.shared.unreported();
+            let oldest = unreported.iter().position(|e| !e.closes_session());
+            oldest.and_then(|at| unreported.remove(at))
+        };
+        let Some(earlier) = earlier else {
+            return Err(end);
+        };
+        if let ExecuteError::SessionEnded { reason } = end {
+            return Err(ExecuteError::SessionEnded {
+                reason: format!("{reason}; an earlier statement failed: {earlier}"),
+            });
+        }
+        self.shared.later_lost.store(true, Ordering::SeqCst);
+        Err(earlier)
+    }
+
     /// Resolves once the session has ended; cancel-safe.
     pub(crate) async fn closed(&self) {
         let mut ended = self.shared.ended.subscribe();
@@ -1798,6 +1830,7 @@ impl Driver for LibsqlDriver {
                 state: Mutex::new(State::Idle { baton: None }),
                 ended: watch::Sender::new(None),
                 unreported: Mutex::default(),
+                later_lost: Arc::default(),
             }),
         })
     }
@@ -2076,9 +2109,11 @@ impl Driver for LibsqlDriver {
         self.shared.unreported().pop_front().map_or(Ok(()), Err)
     }
 
-    /// Settles first, then closes; a failed settle is returned once the session is closed.
+    /// Settles first, then closes; a failed settle is returned once the session is closed. One that
+    /// says how the session ended is told with the oldest failure still untold.
     async fn close(mut self) -> Result<(), ExecuteError> {
         let settled = self.settle().await;
+        let settled = self.with_earlier(settled);
         // A held baton names an open transaction: closing its stream rolls it back at once.
         let baton = match &mut *self.shared.state() {
             State::Idle { baton } => baton.take(),

@@ -2,7 +2,7 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use crate::dropped_first_step::{abandon, division_by_zero};
+use crate::dropped_first_step::{abandon, division_by_zero, tells_both};
 use crate::support::{PgFixture, collect, pg_fixture, run, text};
 use dbento_core::{
     Engine, ExecuteError, ExplainMode, Limits, OnTruncate, Session, SessionOptions, TxnError,
@@ -1178,13 +1178,12 @@ async fn after_a_failed_and_a_cut_write() -> (PgFixture, Session) {
 }
 
 #[tokio::test]
-async fn a_close_after_a_cut_write_reports_an_earlier_writes_error_first() {
+async fn a_close_after_a_failed_and_a_cut_write_tells_both() {
     bounded(async {
         let (_fx, s) = after_a_failed_and_a_cut_write().await;
-        let c = s.close().await;
-        assert!(division_by_zero(&c), "{c:?}");
+        tells_both("close", &s.close().await, "division by zero");
 
-        // Settling first tells both.
+        // A settle before it tells the later one, so the close has only the earlier left.
         let (_fx, mut s) = after_a_failed_and_a_cut_write().await;
         let first = s.settle().await;
         assert!(unconfirmed(&first), "{first:?}");

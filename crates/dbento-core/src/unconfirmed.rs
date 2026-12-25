@@ -144,6 +144,23 @@ impl Unconfirmed {
         })
     }
 
+    /// Passes a close's answer on, before `unheard` and `seen`: the driver returns an earlier
+    /// statement's error, and `later_lost` says that a later one's answer was lost behind it. If
+    /// that one could have saved changes, both are told in one error.
+    pub(crate) fn after_earlier<T>(
+        &mut self,
+        r: Result<T, ExecuteError>,
+        later_lost: bool,
+    ) -> Result<T, ExecuteError> {
+        r.map_err(|e| {
+            if later_lost && !e.closes_session() && self.take_open() {
+                ExecuteError::answer_lost(format!("an earlier statement failed: {e}"), false)
+            } else {
+                e
+            }
+        })
+    }
+
     /// A result was read to its end. Where one batch gives several results, that proves nothing
     /// about the statements after it.
     pub(crate) fn done(&mut self) {
@@ -899,6 +916,38 @@ mod tests {
             let r = flag.seen(CLOSED);
             assert!(unconfirmed(&r), "{label}: {r:?}");
         }
+    }
+
+    #[test]
+    fn an_earlier_error_tells_of_a_later_lost_write_once() {
+        for mut flag in [after(&[WRITE]), dropped_commit(&[])] {
+            let earlier = Err::<(), _>(ExecuteError::Cancelled);
+            let told = flag.after_earlier(earlier, true).unwrap_err();
+            assert!(told.closes_session() && told.write_unconfirmed(), "{told}");
+            let both = format!("an earlier statement failed: {}", ExecuteError::Cancelled);
+            assert!(told.to_string().contains(&both), "{told}");
+            let later = flag.seen(CLOSED);
+            assert!(plain(&later), "{later:?}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_error_stands_alone_unless_a_later_write_was_lost() {
+        let error = || ExecuteError::database("23505", "duplicate key");
+        let cases = [
+            ("nothing lost", WRITE, error(), false),
+            ("a lost read", "SELECT 1", error(), true),
+            ("a closed session", WRITE, ExecuteError::SessionClosed, true),
+        ];
+        for (label, sent, e, later_lost) in cases {
+            let told = e.to_string();
+            let mut flag = after(&[sent]);
+            let passed = flag.after_earlier::<()>(Err(e), later_lost).unwrap_err();
+            assert_eq!(passed.to_string(), told, "{label}");
+            assert_eq!(flag.open, sent == WRITE, "{label}");
+        }
+        let mut flag = after(&[WRITE]);
+        assert!(flag.after_earlier(Ok(()), true).is_ok() && flag.open);
     }
 
     #[test]

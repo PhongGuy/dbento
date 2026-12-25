@@ -11,7 +11,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::dropped_first_step::{
-    abandon, bounded, closed, division_by_zero, dropped_settle, duplicate_key, settled, until,
+    abandon, bounded, closed, division_by_zero, dropped_settle, duplicate_key, settled, tells_both,
+    until,
 };
 use crate::support::pg_proxy::{proxied_fixture, route_through};
 use crate::support::{PgFixture, named, pg_fixture, run, values};
@@ -349,6 +350,64 @@ async fn an_error_read_before_the_connection_is_lost_stays_for_close() {
     assert!(matches!(r, Err(ExecuteError::WriteUnconfirmed)), "{r:?}");
     let c = closed(s).await;
     assert!(duplicate_key(&c), "{c:?}");
+}
+
+/// An insert that divides by zero once it has slept, since void's text is empty.
+const FAILS: &str = "INSERT INTO t(k) SELECT 1 / length(pg_sleep(1)::text)";
+
+/// `dropped_insert_behind_a_proxy` for a session that still keeps the error of a write dropped
+/// before that insert.
+async fn a_failed_and_a_waiting_write() -> (PgFixture, Proxy, tokio_postgres::Client, Session) {
+    let (fx, proxy) = through_a_proxy().await;
+    let holder = fx.db.admin().await;
+    holder
+        .batch_execute("CREATE TABLE t(k int PRIMARY KEY, v text)")
+        .await
+        .unwrap();
+    holder
+        .batch_execute("BEGIN; INSERT INTO t VALUES (1, 'holder')")
+        .await
+        .unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    abandon(&mut s, FAILS).await;
+    abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+    (fx, proxy, holder, s)
+}
+
+#[tokio::test]
+async fn closing_after_a_failed_and_a_lost_write_tells_both() {
+    bounded(async {
+        let (_fx, proxy, _holder, s) = a_failed_and_a_waiting_write().await;
+        cut(&proxy, &s).await;
+        tells_both("postgres", &closed(s).await, "division by zero");
+    })
+    .await;
+}
+
+// The second write's error came before the connection was lost, so nothing is unknown.
+#[tokio::test]
+async fn closing_after_two_failed_writes_and_a_lost_connection_warns_of_neither() {
+    bounded(async {
+        let (_fx, proxy, holder, s) = a_failed_and_a_waiting_write().await;
+        proxy.flow.send_replace(Flow::UpToError { end: true });
+        holder.batch_execute("COMMIT").await.unwrap();
+        let c = closed(s).await;
+        assert!(division_by_zero(&c), "{c:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_after_a_failed_write_and_a_lost_read_tells_only_the_failure() {
+    bounded(async {
+        let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        abandon(&mut s, FAILS).await;
+        abandon(&mut s, "SELECT pg_sleep(30)").await;
+        cut(&proxy, &s).await;
+        let c = closed(s).await;
+        assert!(division_by_zero(&c), "{c:?}");
+    })
+    .await;
 }
 
 /// A session with a 300 ms drain cap whose dropped statement has sent 400 rows, all held by the

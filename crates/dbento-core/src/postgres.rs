@@ -1455,6 +1455,8 @@ pub(crate) struct PgDriver {
     read_check: ReadCheck,
     /// Stops unread rows the session still owes when it is dropped without `close`.
     orphans: OrphanGuard,
+    /// Set by `close`; see `later_lost`.
+    later_lost: Arc<AtomicBool>,
 }
 
 /// What a session dropped without `close` still owes, which tokio-postgres would otherwise
@@ -1696,6 +1698,7 @@ impl Driver for PgDriver {
             read_only: params.read_only,
             settings_changed: Arc::default(),
             read_check: ReadCheck::default(),
+            later_lost: Arc::default(),
         })
     }
 
@@ -2141,13 +2144,14 @@ impl Driver for PgDriver {
             cancel,
             // Held to the end, so it stops a leftover this close is dropped before finishing.
             orphans: _orphans,
+            later_lost,
             ..
         } = self;
         // Unread rows that cannot write would keep the connection busy until the whole result
         // arrived, so they are aborted. Any other statement may write, so it is drained under
         // the cap and its failed commit is reported; past the cap it is cancelled, and reported
         // stopped only once the server confirms it.
-        let mut own = None;
+        let (mut own, mut lost) = (None, false);
         // A dropped lookup may wait on a lock, and the connection only ends after its answer.
         // Nothing of the user's follows, so it does not matter where a bare lookup's cancel lands.
         stop_request(&owed, &cancel).await;
@@ -2164,7 +2168,10 @@ impl Driver for PgDriver {
                 }
             } else {
                 let end = finish(unread, &cancel, &connection.abort_handle()).await;
-                finished(&owed, effect, &end, lent.ended().and_then(|u| u.error));
+                let error = lent.ended().and_then(|u| u.error);
+                // One that gave its own error is no second loss.
+                lost = matches!(end, End::Lost) && error.is_none();
+                finished(&owed, effect, &end, error);
                 own = match end {
                     End::Ended => None,
                     End::Stopped => Some(ExecuteError::StoppedAtDrainCap),
@@ -2174,9 +2181,10 @@ impl Driver for PgDriver {
         }
         let untold = lock(&owed).cut == Cut::Untold;
         let own = own.or_else(|| untold.then_some(ExecuteError::SessionClosed));
-        // Taken last, since the end of a dropped ROLLBACK may discard it. It goes before a cut
-        // write's closed session, so a caller that wants both answers settles first.
+        // Taken last, since the end of a dropped ROLLBACK may discard it. It goes before a later
+        // write's lost answer, which the flag tells of.
         let failure = take_unreported(&owed).or(own);
+        later_lost.store(lost || untold, Ordering::SeqCst);
         drop(client);
         // The task ends only once every request is answered, the freeing of a dropped statement
         // included, and a server that went silent never answers.
@@ -2304,6 +2312,12 @@ impl PgDriver {
             return Err(ExecuteError::SessionClosed);
         }
         result
+    }
+
+    /// Reads true once `close` found a statement whose answer was lost, whatever earlier error it
+    /// then returned. Shared, so it can still be read after `close` took the driver.
+    pub(crate) fn later_lost(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.later_lost)
     }
 
     /// The session's transaction state; see `txn_state`.
