@@ -370,7 +370,7 @@ The release also holds files that only the updater downloads. It checks them aga
 
 ## Build from source
 
-You need Rust 1.100 or newer, a C and C++ compiler and libclang, and on Linux the system libraries listed in [CONTRIBUTING.md](CONTRIBUTING.md#requirements). From a checkout, `make` builds `dbento` and `dbento-app` and puts them in `~/.local/bin`, and on Linux adds a desktop entry and the icon under `~/.local/share`. If `~/.local/bin` is not on your `PATH`, it prints the line to add to your shell's startup file. A copy that an older `make` left in `~/.cargo/bin` is moved over once. It never overwrites a symlink, and `make uninstall` removes only the files `make` put there. On Windows, or without `make`:
+You need Rust 1.101 or newer, a C and C++ compiler and libclang, and on Linux the system libraries listed in [CONTRIBUTING.md](CONTRIBUTING.md#requirements). From a checkout, `make` builds `dbento` and `dbento-app` and puts them in `~/.local/bin`, and on Linux adds a desktop entry and the icon under `~/.local/share`. If `~/.local/bin` is not on your `PATH`, it prints the line to add to your shell's startup file. A copy that an older `make` left in `~/.cargo/bin` is moved over once. It never overwrites a symlink, and `make uninstall` removes only the files `make` put there. On Windows, or without `make`:
 
     cargo install --locked --path crates/dbento-cli
     cargo install --locked --path crates/dbento-app

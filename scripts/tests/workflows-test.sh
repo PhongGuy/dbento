@@ -48,7 +48,8 @@ pinned_uses_only() {
 }
 
 # dtolnay/rust-toolchain regenerates its stable branch, orphaning older commits, so a pin must
-# name a master commit (marked "# master") and pass the toolchain explicitly.
+# name a master commit (marked "# master") and pass the toolchain explicitly: stable, or the
+# version oldest-rust reads from Cargo.toml.
 test_rust_toolchain_pinned_to_master() {
   local file uses
   for file in "$CI" "$RELEASE"; do
@@ -57,8 +58,8 @@ test_rust_toolchain_pinned_to_master() {
     if grep -vE '@[0-9a-f]{40} # master$' <<<"$uses" >/dev/null; then
       fail "$(basename "$file") pins dtolnay/rust-toolchain off master: $uses"
     fi
-    [[ $(grep -cE 'uses: dtolnay/rust-toolchain@' "$file") == $(grep -A2 'uses: dtolnay/rust-toolchain@' "$file" | grep -cE '^[[:space:]]+toolchain: stable$') ]] \
-      || fail "$(basename "$file") runs dtolnay/rust-toolchain without toolchain: stable"
+    [[ $(grep -cE 'uses: dtolnay/rust-toolchain@' "$file") == $(grep -A2 'uses: dtolnay/rust-toolchain@' "$file" | grep -cE '^[[:space:]]+toolchain: (stable|\$\{\{ steps\.promised\.outputs\.version \}\})$') ]] \
+      || fail "$(basename "$file") runs dtolnay/rust-toolchain without toolchain: stable or the promised version"
   done
 }
 
@@ -96,7 +97,7 @@ test_ci_installs_the_cross_and_notices_tools() {
 }
 
 test_ci_gate_timeout_and_pins() {
-  [[ $(job_timeouts "$CI") == "each-feature=60 gate=120 macos-clippy=60 pilot=120 windows-installer=30 windows=80 " ]] || fail "ci timeouts: $(job_timeouts "$CI")"
+  [[ $(job_timeouts "$CI") == "each-feature=60 gate=120 macos-clippy=60 oldest-rust=60 pilot=120 windows-installer=30 windows=80 " ]] || fail "ci timeouts: $(job_timeouts "$CI")"
   pinned_uses_only "$CI"
 }
 
@@ -137,6 +138,30 @@ test_ci_checks_each_feature_alone() {
   grep -qE -- 'RUSTFLAGS=-Dwarnings \$\(CARGO\) hack check --each-feature --no-dev-deps \$\(FEATURE_CRATES\)$' "$ROOT/Makefile" \
     || fail "Makefile each-feature does not run cargo hack on the three crates"
   if grep -qE -- '--feature-powerset' "$ROOT/Makefile"; then fail "Makefile checks the feature powerset"; fi
+}
+
+# The oldest Rust that Cargo.toml promises builds everything. The job reads the version from
+# there, and the texts that name it for people say the same one.
+test_ci_builds_with_the_promised_rust() {
+  local job promised file
+  promised=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml")
+  [[ $promised =~ ^1\.[0-9]+$ ]] || { fail "rust-version in Cargo.toml: '$promised'"; return 0; }
+  job=$(job_body "$CI" oldest-rust)
+  [[ -n $job ]] || { fail "ci has no oldest-rust job"; return 0; }
+  grep -qxF "        run: sed -n 's/^rust-version = \"\\(.*\\)\"\$/version=\\1/p' Cargo.toml >> \"\$GITHUB_OUTPUT\"" <<<"$job" \
+    || fail "oldest-rust does not read rust-version from Cargo.toml"
+  grep -qxF '          toolchain: ${{ steps.promised.outputs.version }}' <<<"$job" || fail "oldest-rust toolchain"
+  grep -qxF '        run: cargo check --workspace --all-targets --all-features --locked' <<<"$job" || fail "oldest-rust run line"
+  for file in README.md CONTRIBUTING.md; do
+    grep -qF "Rust $promised or newer" "$ROOT/$file" || fail "$file does not name Rust $promised"
+  done
+  grep -qxF "rust-version = \"$promised\"" "$ROOT/tools/dbento-pilot/Cargo.toml" || fail "tools/dbento-pilot rust-version"
+}
+
+# Shipped binaries do not hold the folders of the machine that built them.
+test_release_profile_trims_build_paths() {
+  sed -n '/^\[profile\.release\]$/,/^$/p' "$ROOT/Cargo.toml" | grep -qxF 'trim-paths = "object"' \
+    || fail "the release profile keeps build paths"
 }
 
 # The Windows run has no condition and no dispatch input, so it can be a required check. It
