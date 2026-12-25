@@ -13,7 +13,7 @@ use rmcp::service::RequestContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::claim::{Asked, Claimed, claim_now, store_failed, with_store};
+use crate::claim::{Asked, Claimed, claim_now, still_claimed, store_failed, with_store};
 use crate::error::{RunClass, ToolError};
 use crate::query::{history_outcome, one_statement};
 use crate::server::{DbentoServer, Found};
@@ -297,6 +297,12 @@ pub(crate) async fn run_granted(
         let _ = opened.session.close().await;
         record_run(server, ticket, RunOutcome::NotRun).await;
         return Err(read_only_token(&args.connection).into_not_run(&id));
+    }
+    // Opening it took time in which the workspace can have changed; nothing was sent yet.
+    if let Err(e) = still_claimed(server, &args.connection, &found.conn).await {
+        let _ = opened.session.close().await;
+        record_run(server, ticket, RunOutcome::NotRun).await;
+        return Err(e.into_not_run(&id));
     }
     let started_at = SystemTime::now();
     let started = Instant::now();

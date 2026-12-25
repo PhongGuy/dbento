@@ -5,7 +5,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use dbento_core::{
-    ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, Engine, Fate,
+    ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, ConnectionConfig, Engine,
+    Fate,
 };
 
 use crate::error::ToolError;
@@ -121,6 +122,31 @@ fn unchanged(
         }
         _ => Err(changed_unfiled(name, &display)),
     }
+}
+
+/// Fails unless connection `name` can still write and is still the one the claim used, `claimed`:
+/// opening a session takes time in which the workspace can change.
+pub(crate) async fn still_claimed(
+    server: &DbentoServer,
+    name: &str,
+    claimed: &ConnectionConfig,
+) -> Result<(), ToolError> {
+    let now = server.find(name).await?.conn;
+    if now.read_only() {
+        return Err(read_only_connection(name));
+    }
+    let target = ApprovalTarget::of(&now);
+    if now.engine() == claimed.engine() && target == ApprovalTarget::of(claimed) {
+        return Ok(());
+    }
+    Err(ToolError::new(
+        "connection_changed",
+        format!(
+            "connection {name:?} changed (target or session settings) before the statement was \
+             sent; it now points at {}",
+            target.display()
+        ),
+    ))
 }
 
 /// Runs `f` on the approval store off the async runtime.

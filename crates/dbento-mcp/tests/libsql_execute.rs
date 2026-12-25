@@ -862,3 +862,63 @@ async fn a_denial_stays_one_on_a_target_changed_meanwhile() {
     let answered = mcp.approvals().answered(&id.unwrap()).unwrap();
     assert!(answered, "the denial is still there to be told");
 }
+
+/// Approves a waiting DELETE of one of `table`'s two rows and adds `setting` to its connection once
+/// the call has claimed the approval, while its session opens.
+async fn changed_after_the_claim(table: &str, setting: &'static str) -> String {
+    let server = libsql_server().await;
+    seed(&server, table).await;
+    let sent = Arc::new(AtomicBool::new(false));
+    let (seen, delete) = (Arc::clone(&sent), format!("DELETE FROM {table}"));
+    let front = LibsqlFront::start(&server, move |call| {
+        if call.runs(&delete) {
+            seen.store(true, Ordering::SeqCst);
+        }
+        call.pass()
+    })
+    .await;
+    // The session's token is looked up after the claim, which takes the grant's file away.
+    let files = Arc::new(Mutex::new(None::<[std::path::PathBuf; 2]>));
+    let (armed, writing) = (Arc::clone(&files), server.mint(&json!({})));
+    let unused = Arc::new(Mutex::new(String::new()));
+    let mcp = through(&server, &front, &unused, move |o| {
+        waiting(LONG_WAIT)(o).env_lookup(move |v| {
+            let mut files = armed.lock().unwrap();
+            if let Some([_, toml]) = files.take_if(|[grant, _]| !grant.exists()) {
+                let text = std::fs::read_to_string(&toml).unwrap();
+                std::fs::write(&toml, with_setting(&text, setting)).unwrap();
+            }
+            (v == LIBSQL_SECRET_VAR).then(|| writing.clone())
+        })
+    })
+    .await;
+    let (call, id) = filed(&mcp, &format!("DELETE FROM {table} WHERE a = 1")).await;
+    {
+        // Held over the decision, so no connect finds the grant not made yet and calls it claimed.
+        let mut files = files.lock().unwrap();
+        mcp.approvals().decide(&id, Decision::Approve).unwrap();
+        *files = Some([grant_file(&mcp, &id), mcp.root().join("dbento.toml")]);
+    }
+    let e = failed(call).await;
+    assert!(files.lock().unwrap().is_none(), "the workspace was edited");
+    assert_eq!(e["code"], "not_run", "{e}");
+    assert_eq!(e["request_id"], id.as_str(), "{e}");
+    assert_eq!(mcp.approvals().grant_state(&id), GrantState::NotRun);
+    assert!(!sent.load(Ordering::SeqCst), "the statement was sent");
+    assert_eq!(rows_on(&server, table).await, "2");
+    let message = e["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("is spent"), "{message}");
+    message
+}
+
+#[tokio::test]
+async fn a_connection_made_read_only_after_the_claim_is_sent_nothing() {
+    let message = changed_after_the_claim("ex_after_ro", READ_ONLY).await;
+    assert!(message.contains("is read-only"), "{message}");
+}
+
+#[tokio::test]
+async fn a_target_changed_after_the_claim_is_sent_nothing() {
+    let message = changed_after_the_claim("ex_after_target", TIMEOUT).await;
+    assert!(message.contains("changed"), "{message}");
+}
