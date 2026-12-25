@@ -84,12 +84,13 @@ const NOT_A_STATEMENT_AFTER: &str = "ON THEN AFTER FOR OF GRANT DENY REVOKE";
 const DROPPABLE: &str = "TABLE VIEW PROCEDURE PROC FUNCTION TRIGGER DATABASE SCHEMA INDEX \
     SYNONYM SEQUENCE TYPE USER LOGIN ROLE";
 
-/// The no-WHERE, DROP and TRUNCATE findings of a batch the parser rejects, read from its tokens
-/// at paren depth 0; a batch that defines a routine reports nothing, since it never runs the body.
-fn keyword_unguarded(batch: &str) -> Vec<Unguarded> {
-    // Each significant token with the paren depth it sits at; comments and spaces drop out.
+/// A token of a batch with the paren depth it sits at.
+type Code<'a> = (TsqlKind, &'a str, usize);
+
+/// The significant tokens of `batch`; comments and spaces drop out.
+fn code_tokens(batch: &str) -> Vec<Code<'_>> {
     let mut depth = 0usize;
-    let tokens: Vec<(TsqlKind, &str, usize)> = tsql_tokens(batch)
+    tsql_tokens(batch)
         .into_iter()
         .filter(|t| {
             !matches!(
@@ -113,13 +114,44 @@ fn keyword_unguarded(batch: &str) -> Vec<Unguarded> {
             };
             (t.kind, text, at)
         })
-        .collect();
-    // Whether token `i` is a word from the space-separated list `any`, in any case.
-    let word = |i: usize, any: &str| {
-        tokens.get(i).is_some_and(|&(kind, text, _)| {
-            kind == TsqlKind::Word && any.split_whitespace().any(|w| w.eq_ignore_ascii_case(text))
-        })
-    };
+        .collect()
+}
+
+/// Whether token `i` is a word from the space-separated list `any`, in any case.
+fn is_word(tokens: &[Code<'_>], i: usize, any: &str) -> bool {
+    tokens.get(i).is_some_and(|&(kind, text, _)| {
+        kind == TsqlKind::Word && any.split_whitespace().any(|w| w.eq_ignore_ascii_case(text))
+    })
+}
+
+/// Statements that may follow another without a `;`, which the parser can take for a name.
+const HIDEABLE: &str = "INSERT UPDATE DELETE MERGE TRUNCATE DROP EXEC EXECUTE";
+
+/// The first word of a batch that holds exactly one statement and no control flow; `None` when
+/// the parser rejects it, or when a later word may start a statement the parser overlooked.
+pub(crate) fn mssql_lone_verb(batch: &str) -> Option<String> {
+    let lone = on_parse_stack(|| {
+        parse_sql(&MsSqlDialect {}, batch)
+            .is_ok_and(|all| matches!(all.as_slice(), [only] if body(only).is_none()))
+    })
+    .unwrap_or(false);
+    let tokens = code_tokens(batch);
+    let hidden = (1..tokens.len()).any(|i| {
+        tokens[i].2 == 0
+            && is_word(&tokens, i, HIDEABLE)
+            && !is_word(&tokens, i - 1, NOT_A_STATEMENT_AFTER)
+    });
+    match tokens.first() {
+        Some((TsqlKind::Word, word, _)) if lone && !hidden => Some((*word).to_owned()),
+        _ => None,
+    }
+}
+
+/// The no-WHERE, DROP and TRUNCATE findings of a batch the parser rejects, read from its tokens
+/// at paren depth 0; a batch that defines a routine reports nothing, since it never runs the body.
+fn keyword_unguarded(batch: &str) -> Vec<Unguarded> {
+    let tokens = code_tokens(batch);
+    let word = |i: usize, any: &str| is_word(&tokens, i, any);
     let punct = |i: usize, p: &str| {
         tokens
             .get(i)

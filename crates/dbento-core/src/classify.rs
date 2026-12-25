@@ -886,6 +886,12 @@ fn mysql_readings(lexemes: &[Lexeme<'_>], blank: bool) -> Option<[String; 2]> {
     Some([expanded, removed])
 }
 
+/// `sql` with every versioned comment's body as code, and with each skipped; `None` when it has
+/// no versioned comment.
+pub(crate) fn mysql_versioned_readings(sql: &str) -> Option<[String; 2]> {
+    mysql_readings(&mysql_lexemes(sql, true), false)
+}
+
 /// The text of lexemes without versioned comments, its `'...'` and `"..."` strings as `''`.
 fn blanked(lexemes: &[Lexeme<'_>]) -> String {
     lexemes

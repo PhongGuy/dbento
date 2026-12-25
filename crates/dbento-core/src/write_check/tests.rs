@@ -381,12 +381,122 @@ fn a_duckdb_statement_is_named_only_by_a_word_duckdb_reads_first() {
     ] {
         assert_eq!(duck_label(sql), label, "{sql:?}");
     }
-    // Other engines keep the keyword as their own comments leave it.
+    // Postgres ends a `--` comment at a carriage return too, so the word past it runs nothing.
     assert_eq!(
         pg("-- c\rDELETE FROM t WHERE true\nSELECT 1")
             .map(|q| q.label)
             .as_deref(),
-        Some("SELECT")
+        Some("statement")
+    );
+}
+
+/// The label for `sql` on `engine` when it writes.
+fn label(engine: Engine, sql: &str) -> String {
+    write_question(engine, sql, &literal(Writes::Yes))
+        .unwrap()
+        .label
+}
+
+#[test]
+fn a_plain_statement_is_named_on_every_engine() {
+    use Engine::*;
+    for (engine, sql, want) in [
+        (
+            Postgres,
+            "-- why\n/* c */ delete from t where a = 1;",
+            "DELETE",
+        ),
+        (Duckdb, "UPDATE t SET a = 1", "UPDATE"),
+        (Mysql, "# c\nREPLACE INTO t VALUES (1)", "REPLACE"),
+        (
+            Mssql,
+            "/* a /* b */ c */ delete from t where a = 1;",
+            "DELETE",
+        ),
+        (
+            Mssql,
+            "MERGE t USING s ON t.id = s.id WHEN MATCHED THEN DELETE;",
+            "MERGE",
+        ),
+        (Sqlite, "INSERT INTO t VALUES (1);", "INSERT"),
+        (Libsql, "DROP TABLE t", "DROP"),
+        (Surrealdb, "-- c\ncreate t:1 SET a = 4 / 2;", "CREATE"),
+        (Dynamodb, " delete FROM t WHERE pk = 'a';", "DELETE"),
+        (Redis, "# c\n  flushall", "FLUSHALL"),
+        (S3, "ls 's3://b/k'", "LS"),
+    ] {
+        assert_eq!(label(engine, sql), want, "{engine:?} {sql:?}");
+    }
+    #[cfg(feature = "mongodb")]
+    assert_eq!(label(Mongodb, "// c\ndb.t.deleteMany({})"), "deleteMany");
+}
+
+/// Each text runs something other than the word a plain reading finds first.
+#[test]
+fn a_word_that_may_not_be_what_runs_names_nothing() {
+    use Engine::*;
+    for (engine, sql) in [
+        (Postgres, "/* /* */ SELECT */ DELETE FROM t WHERE a = 1"),
+        (Postgres, "/* /* */ INSERT */ DELETE FROM t WHERE a = 1"),
+        (Postgres, "-- x\rDELETE FROM t WHERE a = 1"),
+        (Postgres, "-- x\rDELETE FROM t WHERE a = 1\nINSERT"),
+        (Postgres, "EXPLAIN ANALYZE /* /* */ INSERT */ DELETE FROM t"),
+        (Duckdb, "/* /* */ INSERT */ DELETE FROM t WHERE a = 1"),
+        (Mysql, "/*!50000 DELETE*/ FROM t WHERE a = 1"),
+        (
+            Mysql,
+            "/*M! DELETE FROM t WHERE a = 1 -- */ INSERT INTO t VALUES (1)",
+        ),
+        (
+            Mysql,
+            "EXPLAIN ANALYZE /*M! DELETE */ INSERT INTO t VALUES (1)",
+        ),
+        (Mssql, "SELECT 1 DELETE FROM t"),
+        (Mssql, "INSERT INTO t VALUES (1) DELETE FROM t WHERE a = 1"),
+        (Mssql, "INSERT INTO t SELECT 1 DELETE FROM t WHERE a = 1"),
+        (Mssql, "IF 1 = 1 DELETE FROM t WHERE a = 1"),
+        (Mssql, "BEGIN DELETE FROM t WHERE a = 1 END"),
+        (Mssql, "frobnicate everything"),
+        (Surrealdb, "UPDATE t:1 SET a = <-?/ 2; DELETE t:1 /"),
+        (Surrealdb, "RETURN (DELETE t:1)"),
+        (Dynamodb, "/* INSERT */ DELETE FROM t WHERE pk = 'a'"),
+        (Dynamodb, "-- INSERT\rx\nDELETE FROM t WHERE pk = 'a'"),
+        (Redis, "\"\\xe2\\x80\\xae\" k"),
+        (Redis, "d\u{e9}l k"),
+    ] {
+        assert_eq!(label(engine, sql), "statement", "{engine:?} {sql:?}");
+    }
+}
+
+#[test]
+fn two_statements_a_with_or_a_read_that_writes_name_nothing() {
+    use Engine::*;
+    for (engine, sql) in [
+        (Postgres, "INSERT INTO t VALUES (1); DELETE FROM t"),
+        (Duckdb, "INSERT INTO t VALUES (1); DELETE FROM t"),
+        (Mysql, "INSERT INTO t VALUES (1); DELETE FROM t"),
+        (Sqlite, "INSERT INTO t VALUES (1); DELETE FROM t"),
+        (Surrealdb, "CREATE t; DELETE t"),
+        (Dynamodb, "INSERT INTO t VALUE {'a': 1}; DELETE FROM t"),
+        (Redis, "SET a 1\nFLUSHALL"),
+        (S3, "ls\nrm 's3://b/k'"),
+        (Mssql, "WITH x AS (SELECT 1 AS a) DELETE FROM t"),
+        (Sqlite, "WITH x AS (SELECT 1) DELETE FROM t"),
+        (Postgres, "SELECT * INTO u FROM t"),
+        (Postgres, "TABLE t"),
+        (Postgres, "VALUES (1)"),
+        (Mysql, "SHOW TABLES"),
+        (Duckdb, "FROM t"),
+        (Postgres, "EXPLAIN SELECT 1"),
+        (Postgres, "EXPLAIN (VERBOSE) DECLARE_ME"),
+        (Postgres, ""),
+    ] {
+        assert_eq!(label(engine, sql), "statement", "{engine:?} {sql:?}");
+    }
+    #[cfg(feature = "mongodb")]
+    assert_eq!(
+        label(Mongodb, "db.t.insertOne({a: 1}); db.t.drop()"),
+        "statement"
     );
 }
 
@@ -394,11 +504,13 @@ fn a_duckdb_statement_is_named_only_by_a_word_duckdb_reads_first() {
 fn a_comment_that_never_ends_after_explain_still_asks() {
     for sql in ["EXPLAIN /*", "EXPLAIN ANALYZE --", "EXPLAIN ANALYZE -- a"] {
         let question = write_question(Engine::Postgres, sql, &literal(Writes::Unknown));
-        assert_eq!(
-            question,
-            Some(WriteQuestion::new("EXPLAIN", true)),
-            "{sql:?}"
-        );
+        // Postgres refuses the open comment, so nothing is certain; the rest is a plain EXPLAIN.
+        let label = if sql == "EXPLAIN /*" {
+            "statement"
+        } else {
+            "EXPLAIN"
+        };
+        assert_eq!(question, Some(WriteQuestion::new(label, true)), "{sql:?}");
     }
 }
 

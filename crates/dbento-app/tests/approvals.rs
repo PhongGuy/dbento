@@ -11,7 +11,8 @@ use dbento_app::approvals::{
 use dbento_app::confirm::DIALOG_TOP;
 use dbento_app::ui::NoticeKind;
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Unguarded, Verdict, Withdraw, Writes,
+    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Engine, Unguarded, Verdict, Withdraw,
+    Writes,
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -263,14 +264,31 @@ fn class_labels_name_only_what_needs_a_second_look() {
     );
 }
 
+/// The headline for `sql`, a write on `engine`.
+fn headline_of(connection: &str, engine: Option<Engine>, sql: &str) -> String {
+    let ws = std::path::Path::new("/nowhere");
+    let target = crate::support::approval_target(ws, connection);
+    let r = ApprovalRequest::new(ws, connection, target, sql, Writes::Yes, vec![]);
+    headline(connection, engine, &r)
+}
+
 #[test]
 fn headlines_lead_with_the_connection_and_the_statement() {
-    assert_eq!(headline("shop", "UPDATE t SET x = 1"), "shop \u{B7} UPDATE");
+    let pg = Some(Engine::Postgres);
     assert_eq!(
-        headline("shop", "-- why\n  delete from t"),
+        headline_of("shop", pg, "UPDATE t SET x = 1"),
+        "shop \u{B7} UPDATE"
+    );
+    assert_eq!(
+        headline_of("shop", pg, "-- why\n  delete from t"),
         "shop \u{B7} DELETE"
     );
-    assert_eq!(headline("shop", "  "), "shop");
+    assert_eq!(headline_of("shop", pg, "  "), "shop \u{B7} statement");
+    assert_eq!(
+        headline_of("shop", None, "UPDATE t SET x = 1"),
+        "shop \u{B7} statement",
+        "nobody knows how an unknown engine reads it"
+    );
 }
 
 #[test]
@@ -708,49 +726,42 @@ fn an_open_dialog_closes_when_another_window_answers_it(cx: &mut TestAppContext)
 
 #[test]
 fn a_mongodb_headline_names_the_method() {
+    let named = |sql| headline_of("shop", Some(Engine::Mongodb), sql);
+    assert_eq!(named("db.orders.deleteMany({})"), "shop \u{B7} deleteMany");
     assert_eq!(
-        headline("shop", "db.orders.deleteMany({})"),
-        "shop \u{B7} deleteMany"
-    );
-    assert_eq!(
-        headline(
-            "shop",
-            "  // purge\ndb[\"order lines\"].updateMany({}, {$set: {a: 1}})"
-        ),
+        named("  // purge\ndb[\"order lines\"].updateMany({}, {$set: {a: 1}})"),
         "shop \u{B7} updateMany"
     );
     assert_eq!(
-        headline("shop", "db.getSiblingDB(\"x(\").getCollection('o)').drop()"),
+        named("db.getSiblingDB(\"x(\").getCollection('o)').drop()"),
         "shop \u{B7} drop"
     );
     assert_eq!(
-        headline("shop", "db.runCommand({drop: \"o\"})"),
+        named("db.runCommand({drop: \"o\"})"),
         "shop \u{B7} runCommand"
     );
-    assert_eq!(headline("shop", "db.orders"), "shop");
-    assert_eq!(headline("shop", "UPDATE t SET x = 1"), "shop \u{B7} UPDATE");
+    assert_eq!(named("db.orders"), "shop \u{B7} statement");
 }
 
 #[test]
 fn comments_inside_a_mongosh_chain_never_name_the_method() {
+    let named = |sql| headline_of("shop", Some(Engine::Mongodb), sql);
     assert_eq!(
-        headline("shop", "db.orders/*find(*/.deleteMany({})"),
+        named("db.orders/*find(*/.deleteMany({})"),
         "shop \u{B7} deleteMany"
     );
     assert_eq!(
-        headline("shop", "db.orders // find(\n  .deleteMany({})"),
+        named("db.orders // find(\n  .deleteMany({})"),
         "shop \u{B7} deleteMany"
     );
 }
 
 #[test]
 fn a_redis_headline_names_the_command() {
-    assert_eq!(headline("cache", "flushall"), "cache \u{B7} FLUSHALL");
-    assert_eq!(headline("cache", "  DEL user:1 user:2"), "cache \u{B7} DEL");
-    assert_eq!(
-        headline("cache", "config set maxmemory 1mb"),
-        "cache \u{B7} CONFIG"
-    );
+    let named = |sql| headline_of("cache", Some(Engine::Redis), sql);
+    assert_eq!(named("flushall"), "cache \u{B7} FLUSHALL");
+    assert_eq!(named("  DEL user:1 user:2"), "cache \u{B7} DEL");
+    assert_eq!(named("config set maxmemory 1mb"), "cache \u{B7} CONFIG");
 }
 
 /// The dialog's view of one request for `conn` in the workspace at `ws`.
@@ -973,13 +984,18 @@ fn a_one_line_statement_is_counted_as_one_line(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_hidden_character_in_a_shell_method_shows_escaped_in_the_headline(cx: &mut TestAppContext) {
-    let s = started(cx, TOML);
-    file(&s, "calm", "db.orders.delete\u{1160}Many({})", vec![], 1);
+fn a_hidden_character_in_a_shell_method_names_no_method(cx: &mut TestAppContext) {
+    let s = started(cx, ENGINES);
+    let sql = "db.orders.delete\u{1160}Many({})";
+    file(&s, "docs", sql, vec![], 1);
     tick(cx);
     assert_eq!(
         label_of(cx, s.win, "approval-connection").as_deref(),
-        Some("calm \u{B7} delete\\u{1160}Many")
+        Some("docs \u{B7} statement")
+    );
+    assert_eq!(
+        label_of(cx, s.win, "approval-sql").as_deref(),
+        Some("db.orders.delete\\u{1160}Many({})")
     );
 }
 
@@ -1174,5 +1190,69 @@ fn at_zero_the_answers_wait_and_a_later_deadline_frees_them(cx: &mut TestAppCont
     assert!(
         store(&s).answered(r.id()).unwrap(),
         "the answers work again"
+    );
+}
+
+/// A workspace whose engines read comments or statements each in their own way.
+const ENGINES: &str = r#"dbento = 1
+[connections.duck]
+engine = "duckdb"
+path = "d.duckdb"
+[connections.pg]
+engine = "postgres"
+host = "h"
+database = "d"
+user = "u"
+[connections.docs]
+engine = "mongodb"
+uri = "mongodb://h/shop"
+[connections.calm]
+engine = "sqlite"
+path = "c.db"
+"#;
+
+/// The dialog's headline for `sql` filed on `conn`.
+fn shown_headline(cx: &mut TestAppContext, conn: &str, sql: &str) -> String {
+    let s = started(cx, ENGINES);
+    file(&s, conn, sql, vec![], 1);
+    tick(cx);
+    assert!(!present(cx, s.win, "approval-unknown"), "{conn} resolves");
+    label_of(cx, s.win, "approval-connection").expect("the dialog is open")
+}
+
+#[gpui_kit::test]
+fn a_nested_comment_never_names_a_word_the_engine_skips(cx: &mut TestAppContext) {
+    let sql = "/* /* */ SELECT */ DELETE FROM t RETURNING [1]";
+    assert_eq!(shown_headline(cx, "duck", sql), "duck \u{B7} statement");
+}
+
+#[gpui_kit::test]
+fn a_comment_ended_by_a_carriage_return_names_nothing(cx: &mut TestAppContext) {
+    let sql = "-- x\rDELETE FROM t WHERE a = 1\nINSERT";
+    assert_eq!(shown_headline(cx, "pg", sql), "pg \u{B7} statement");
+}
+
+#[gpui_kit::test]
+fn two_shell_statements_name_neither(cx: &mut TestAppContext) {
+    let sql = "db.t.insertOne({a: 1}); db.t.drop()";
+    assert_eq!(shown_headline(cx, "docs", sql), "docs \u{B7} statement");
+}
+
+#[gpui_kit::test]
+fn a_plain_shell_method_is_named(cx: &mut TestAppContext) {
+    let sql = "db.t.deleteMany({})";
+    assert_eq!(shown_headline(cx, "docs", sql), "docs \u{B7} deleteMany");
+}
+
+#[gpui_kit::test]
+fn a_connection_changed_since_filing_names_no_verb(cx: &mut TestAppContext) {
+    let s = started(cx, ENGINES);
+    file(&s, "calm", "DELETE FROM t WHERE a = 1", vec![], 1);
+    let changed = ENGINES.replace("c.db", "other.db");
+    std::fs::write(s.dir.path().join("dbento.toml"), changed).unwrap();
+    tick(cx);
+    assert_eq!(
+        label_of(cx, s.win, "approval-connection").as_deref(),
+        Some("calm \u{B7} statement")
     );
 }
