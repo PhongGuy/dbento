@@ -27,6 +27,15 @@ fn dml_text_names_the_verb() {
     assert_eq!(dml_text("VACUUM", None), "Statement completed");
 }
 
+#[test]
+fn dml_text_names_the_verb_behind_a_byte_order_mark() {
+    assert_eq!(dml_text("\u{feff}DELETE FROM t", Some(2)), "2 rows deleted");
+    assert_eq!(
+        dml_text("\u{feff} DELETE FROM t", Some(0)),
+        "0 rows deleted"
+    );
+}
+
 #[gpui_kit::test]
 fn before_a_run_the_body_says_how_to_run(cx: &mut TestAppContext) {
     let o = opened(cx, T, "", 0);

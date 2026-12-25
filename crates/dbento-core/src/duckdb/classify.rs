@@ -143,16 +143,6 @@ fn dml_without_where(tokens: &[pg_query::protobuf::ScanToken], with: bool) -> Op
     (!code.any(|(t, d)| d == 0 && t == Token::Where)).then_some(found)
 }
 
-/// Whether the text has a RETURNING clause, read from lexer tokens so strings and comments
-/// never count; such a statement returns rows whatever its columns are named.
-pub(crate) fn duckdb_has_returning(sql: &str) -> bool {
-    pg_query::scan(sql).is_ok_and(|s| {
-        s.tokens
-            .iter()
-            .any(|t| Token::try_from(t.token) == Ok(Token::Returning))
-    })
-}
-
 /// SET, RESET or USE as the leading keyword, or as DuckDB's first word.
 pub(crate) fn duckdb_sets_session(sql: &str) -> bool {
     let keyword = leading_keyword(sql);
