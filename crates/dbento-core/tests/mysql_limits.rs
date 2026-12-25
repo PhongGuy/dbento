@@ -712,24 +712,39 @@ async fn a_call_cut_under_close_is_unconfirmed_once_and_may_still_commit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cut_under_close_that_can_save_nothing_answers_session_closed() {
     for (server, fx) in fixtures().await {
-        holding_call(&fx).await;
-        let mut read_only = SessionOptions::default();
-        read_only.force_read_only = true;
         for asks in [Asks::Next, Asks::Settle, Asks::Close] {
-            for (sql, opts) in [
-                (HUGE, SessionOptions::default()),
-                ("CALL hold(1)", read_only.clone()),
-            ] {
-                let label = format!("{server} {asks:?} {sql}");
-                within(&label, async {
-                    let first = first_answer_after_a_close_cut(&fx, opts, sql, asks, &label).await;
-                    assert!(
-                        matches!(first, Some(ExecuteError::SessionClosed)),
-                        "{label}: {first:?}"
-                    );
-                })
-                .await;
-            }
+            let label = format!("{server} {asks:?}");
+            within(&label, async {
+                let opts = SessionOptions::default();
+                let first = first_answer_after_a_close_cut(&fx, opts, HUGE, asks, &label).await;
+                assert!(
+                    matches!(first, Some(ExecuteError::SessionClosed)),
+                    "{label}: {first:?}"
+                );
+            })
+            .await;
+        }
+    }
+}
+
+// A best-effort session cannot rule out that the CALL saved something, so it says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_call_cut_under_close_is_told_as_the_level_allows() {
+    for (server, fx) in fixtures().await {
+        holding_call(&fx).await;
+        for asks in [Asks::Next, Asks::Settle, Asks::Close] {
+            let label = format!("{server} {asks:?}");
+            within(&label, async {
+                let mut opts = SessionOptions::default();
+                opts.force_read_only = true;
+                let first =
+                    first_answer_after_a_close_cut(&fx, opts, "CALL hold(1)", asks, &label).await;
+                assert!(
+                    matches!(first, Some(ExecuteError::WriteUnconfirmed)),
+                    "{label}: {first:?}"
+                );
+            })
+            .await;
         }
     }
 }

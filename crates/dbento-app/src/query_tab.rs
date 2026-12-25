@@ -178,8 +178,12 @@ pub const READ_ONLY_PG_TOOLTIP: &str = "Read-only: each statement runs in its ow
 /// The read-only badge's tooltip on a SQLite connection.
 pub const READ_ONLY_SQLITE_TOOLTIP: &str =
     "Read-only: SQLite refuses every write on this connection.";
-/// The read-only badge's tooltip on a MySQL or MariaDB connection.
-pub const READ_ONLY_MYSQL_TOOLTIP: &str = "Read-only: each statement runs in a read-only transaction, but GET_LOCK and writes to non-transactional tables are not blocked. Use an account with only SELECT.";
+/// The MySQL or MariaDB badge before the session has reported its level.
+pub const READ_ONLY_MYSQL_TOOLTIP: &str = "Read-only: the level follows the server and shows once connected. For production, use an account with only SELECT.";
+/// The MySQL or MariaDB badge when the server holds each statement in an XA transaction.
+pub const READ_ONLY_MYSQL_DATABASE_TOOLTIP: &str = "Read-only: each statement runs in an XA transaction it cannot end, so the server refuses writes to tables. INTO OUTFILE, SET GLOBAL and GET_LOCK are not blocked. For production, use an account with only SELECT.";
+/// The MySQL or MariaDB badge when the server offers no such transaction, as on Galera.
+pub const READ_ONLY_MYSQL_BEST_EFFORT_TOOLTIP: &str = "Read-only is best effort: this server offers no XA transactions to hold a statement in, so each runs in a read-only transaction that some statements can get past. For production, use an account with only SELECT.";
 /// The read-only badge's tooltip on a DuckDB connection.
 pub const READ_ONLY_DUCKDB_TOOLTIP: &str = "Read-only: DuckDB opens the file read-only with file access off, so writes, COPY TO, ATTACH and read_csv or parquet of local files are refused.";
 /// The read-only badge's tooltip on a SQL Server connection with a read_only_user.
@@ -283,8 +287,8 @@ pub fn read_only_tooltip_of(c: &ConnectionConfig) -> &'static str {
 }
 
 /// The badge text for `c` with the session's `level`: on SurrealDB and Redis the level's head, a
-/// space and the residual; on DynamoDB its fixed head and the residual at every level; on MongoDB
-/// the level's text alone; on every other engine
+/// space and the residual; on DynamoDB its fixed head and the residual at every level; on
+/// MongoDB, libSQL and MySQL the level's text alone; on every other engine
 /// `read_only_tooltip_of(c)`.
 pub fn read_only_badge_text(c: &ConnectionConfig, level: Option<ReadOnlyEnforcement>) -> String {
     match c.engine() {
@@ -306,6 +310,15 @@ pub fn read_only_badge_text(c: &ConnectionConfig, level: Option<ReadOnlyEnforcem
             }
             .to_owned();
         }
+        // MySQL's level follows what the server offers, which the session finds out at connect.
+        Engine::Mysql => {
+            return match level {
+                Some(ReadOnlyEnforcement::Database) => READ_ONLY_MYSQL_DATABASE_TOOLTIP,
+                Some(ReadOnlyEnforcement::BestEffort) => READ_ONLY_MYSQL_BEST_EFFORT_TOOLTIP,
+                _ => READ_ONLY_MYSQL_TOOLTIP,
+            }
+            .to_owned();
+        }
         Engine::Dynamodb => {
             let residual = read_only_residual(Engine::Dynamodb).unwrap_or_default();
             return format!("{READ_ONLY_DYNAMODB_TOOLTIP} {residual}");
@@ -316,7 +329,7 @@ pub fn read_only_badge_text(c: &ConnectionConfig, level: Option<ReadOnlyEnforcem
                 .to_owned();
         }
         Engine::Surrealdb | Engine::Redis => {}
-        Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Mssql | Engine::Duckdb => {
+        Engine::Postgres | Engine::Sqlite | Engine::Mssql | Engine::Duckdb => {
             return read_only_tooltip_of(c).to_owned();
         }
     }

@@ -39,8 +39,8 @@ use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls
 use crate::rowedit::{EditValue, Param};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    Flavor, Limits, OnTruncate, Outcome, Prepared, ServerInfo, StreamItem, TlsSetting, TruncatedBy,
-    refused,
+    Flavor, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
+    TlsSetting, TruncatedBy, refused,
 };
 use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource, ResultBatch};
@@ -1356,6 +1356,11 @@ impl Driver for MysqlDriver {
 
     fn start_script(&mut self, sql: &str) -> MysqlScript {
         self.start(sql, self.read_only)
+    }
+
+    /// Always best effort: a statement can end the read-only transaction it runs in.
+    fn read_only_level(&self, requested: bool) -> Option<ReadOnlyEnforcement> {
+        requested.then_some(ReadOnlyEnforcement::BestEffort)
     }
 
     async fn prepare_next(script: &mut MysqlScript) -> Option<Result<Prepared, ExecuteError>> {

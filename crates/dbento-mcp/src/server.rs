@@ -141,7 +141,8 @@ struct ConnectionInfo {
     language: &'static str,
     read_only: bool,
     /// Who enforces a read-only session: `"database"`, `"best_effort"` or `"unknown"`, the last
-    /// for SurrealDB, MongoDB and Redis, whose level is known only after connecting.
+    /// for SurrealDB, MongoDB, Redis, libSQL and MySQL, whose level is known only after
+    /// connecting.
     read_only_enforcement: &'static str,
     /// What a read-only session here does and does not stop, in plain words.
     session: &'static str,

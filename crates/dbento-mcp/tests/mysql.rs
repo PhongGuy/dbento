@@ -1,4 +1,4 @@
-//! The MCP tools on MySQL and MariaDB: read-only by the database, transaction control refused,
+//! The MCP tools on MySQL and MariaDB: read-only sessions, transaction control refused,
 //! writes filed with their unguarded kinds, and the timeout and a client cancel stop the
 //! statement on the server.
 use std::time::Duration;
