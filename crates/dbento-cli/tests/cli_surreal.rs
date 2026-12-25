@@ -127,3 +127,33 @@ async fn a_newer_server_prints_its_warning() {
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("warning: SurrealDB 4.0.0-beta.1"), "{err}");
 }
+
+#[tokio::test]
+async fn statements_only_the_server_counted_are_warned_of_where_they_could_save() {
+    let db = surreal_db().await;
+    let ws = workspace(&db, &[]);
+    let sql = "RETURN true || 1.. / 2; RETURN 5; RETURN 7 / 2";
+    let warning = "warning: The server ran 2 more statements than Dbento counted, so it did not \
+                   ask about them. Check what was saved.";
+    let (code, _, err) = dbento_in(&db, &ws, &["query", "sr", sql, "--timeout", "20s"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.lines().any(|line| line == warning), "{err}");
+    let (code, _, err) = dbento_in(
+        &db,
+        &ws,
+        &["query", "sr", sql, "--timeout", "20s", "--read-only"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("than Dbento counted"), "{err}");
+}
+
+#[tokio::test]
+async fn a_write_no_reading_shows_is_refused_without_a_yes() {
+    let db = surreal_db().await;
+    let ws = workspace(&db, &[]);
+    db.admin("CREATE kept:1").await;
+    let sql = "RETURN true || 1.. / 2; RETURN /\"/ = 'a'; DELETE kept; RETURN /\"/ = 'a'";
+    let (code, _, err) = dbento_in(&db, &ws, &["query", "sr", sql, "--timeout", "20s"]);
+    assert_ne!(code, 0, "{err}");
+    assert_eq!(db.count("kept").await, 1, "{err}");
+}

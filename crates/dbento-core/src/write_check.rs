@@ -3,7 +3,7 @@
 use crate::Engine;
 use crate::classify::{leading_keyword, mysql_leading_keyword};
 use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
-use crate::session::{Classification, Writes};
+use crate::session::{Classification, Outcome, Writes};
 
 /// What to ask before a statement that may write runs on a connection that confirms writes.
 #[non_exhaustive]
@@ -58,6 +58,29 @@ pub fn write_question(
         Engine::Mongodb => mongo_label(sql).to_owned(),
     };
     Some(WriteQuestion::new(label, unreadable))
+}
+
+/// What to warn after a statement classified as `writes` when the server ran more statements than
+/// Dbento counted, so nobody was asked about the rest. SurrealDB only, and never on a read-only
+/// session, which undoes them.
+pub fn unasked_note(
+    engine: Engine,
+    writes: Writes,
+    outcome: &Outcome,
+    read_only: bool,
+) -> Option<String> {
+    let more = outcome.extra_results;
+    if engine != Engine::Surrealdb || read_only || writes != Writes::No || more == 0 {
+        return None;
+    }
+    let (noun, them) = match more {
+        1 => ("statement", "it"),
+        _ => ("statements", "them"),
+    };
+    Some(format!(
+        "The server ran {more} more {noun} than Dbento counted, so it did not ask about {them}. \
+         Check what was saved."
+    ))
 }
 
 /// Whether DuckDB reads the leading keyword of `sql` as the first word too. Its comments and

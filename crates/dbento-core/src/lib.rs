@@ -163,7 +163,7 @@ mod classify;
 mod parse_stack;
 pub use classify::leading_keyword;
 mod write_check;
-pub use write_check::{WriteQuestion, write_question};
+pub use write_check::{WriteQuestion, unasked_note, write_question};
 mod explain;
 pub use explain::{
     Actual, ExplainError, ExplainMode, ExplainOutput, ExplainRequest, Plan, PlanNode,

@@ -5,9 +5,11 @@ use dbento_app::runner::{Event, StatementEnd, StopReason};
 use dbento_app::tab_model::{Aftermath, CUT_WRITE, TabModel};
 use dbento_app::txn::{TXN_UNDONE, TxnOutcome};
 use dbento_core::{
-    CellRef, Engine, ExecuteError, ExplainMode, Outcome, TransactionMode, TxnState, explain_request,
+    CellRef, Engine, ExecuteError, ExplainMode, Outcome, TransactionMode, TxnState, Writes,
+    explain_request,
 };
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const T: &str = "CREATE TABLE t(x);";
@@ -413,4 +415,42 @@ fn a_real_stop_that_lets_a_write_finish_says_the_rest_did_not_run(cx: &mut TestA
             Some(format!("stopped after statement {ran}; later statements did not run").as_str())
         );
     });
+}
+
+#[gpui_kit::test]
+fn a_run_tells_of_statements_only_the_server_counted(cx: &mut TestAppContext) {
+    let sr = "[connections.sr]\nengine = \"surrealdb\"\nhost = \"127.0.0.1\"\nport = 9\n\
+              namespace = \"app\"\ndatabase = \"main\"\n";
+    let fx = fixture(T, sr);
+    init_tokio(cx);
+    let warning = "The server ran 2 more statements than Dbento counted, so it did not ask about \
+                   them. Check what was saved.";
+    for (writes, extra, want) in [
+        (Writes::No, 2, Some(warning)),
+        (Writes::No, 0, None),
+        (Writes::Unknown, 2, None),
+    ] {
+        let m = cx.new(|_| TabModel::new(spec(&fx, "sr")));
+        let notice = m.update(cx, |m, cx| {
+            m.run("RETURN 1".into(), cx);
+            let run_id = m.run_id();
+            m.apply(Event::StatementStarted {
+                run_id,
+                stmt: 0,
+                sql: "RETURN 1".into(),
+                columns: Arc::new([]),
+                writes,
+            });
+            let mut outcome = Outcome::complete(1);
+            outcome.extra_results = extra;
+            m.apply(Event::StatementDone {
+                run_id,
+                stmt: 0,
+                end: StatementEnd::Complete(outcome),
+                elapsed: Duration::ZERO,
+            });
+            m.notice().map(str::to_owned)
+        });
+        assert_eq!(notice.as_deref(), want, "{writes:?}, {extra}");
+    }
 }

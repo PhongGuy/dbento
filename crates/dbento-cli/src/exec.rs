@@ -11,7 +11,7 @@ use dbento_core::{
     Limits, Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, ResultBatch, RunTrail, Secret,
     Session, SessionOptions, Workspace, connect, default_schema, proxy_password_env_var,
     proxy_secret_for, read_only_residual, release_secret, resolve_key_passphrase, result_ranges,
-    single_source, ssh_secrets_for, statement_count, write_question,
+    single_source, ssh_secrets_for, statement_count, unasked_note, write_question,
 };
 
 use crate::Exit;
@@ -574,6 +574,7 @@ async fn run_script(
             exit = Exit::Refused;
             break;
         }
+        let writes = pending.classification().writes;
         trail.executed(index);
         let mut stream = match pending.execute(limits).await {
             Ok(s) => s,
@@ -617,6 +618,9 @@ async fn run_script(
             trail.cut(index);
         }
         sink.finished(&outcome, started.elapsed())?;
+        if let Some(note) = unasked_note(engine, writes, &outcome, !ask) {
+            eprintln!("warning: {note}");
+        }
         index += 1;
     }
     if stop.interrupt.stopped() {
