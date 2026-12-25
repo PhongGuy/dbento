@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbento_core::{
     ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, ConnectionConfig,
-    Decision, GrantState, MAX_DENY_REASON_CHARS, RunOutcome, Unguarded, Verdict, Workspace, Writes,
-    approval_id,
+    Decision, Fate, GrantState, MAX_DENY_REASON_CHARS, RunOutcome, Unguarded, Verdict, Workspace,
+    Writes, approval_id,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -1249,4 +1249,193 @@ fn of_two_live_changed_grants_the_newest_is_named() {
         store.changed_grant(&delete_at("c.db")).as_deref(),
         Some(b.id())
     );
+}
+
+/// Files `r` as of now and answers it with `decision`.
+fn answered_now(store: &ApprovalStore, r: &ApprovalRequest, decision: Decision) {
+    store.request(r).unwrap();
+    store.decide(r.id(), decision).unwrap();
+}
+
+#[test]
+fn the_fate_of_a_request_follows_it_from_filing_to_the_end_of_its_run() {
+    let (_d, store) = store();
+    let r = insert();
+    assert_eq!(store.fate(&r), Fate::Unknown, "never filed");
+    store.request(&r).unwrap();
+    assert_eq!(store.fate(&r), Fate::Open);
+    store.decide(r.id(), Decision::Approve).unwrap();
+    assert_eq!(store.fate(&r), Fate::Unspent);
+    for (outcome, state) in [
+        (None, GrantState::Started),
+        (Some(RunOutcome::Ran), GrantState::Ran),
+        (Some(RunOutcome::Failed), GrantState::Failed),
+        (Some(RunOutcome::NotRun), GrantState::NotRun),
+    ] {
+        let r = insert();
+        answered_now(&store, &r, Decision::Approve);
+        let ticket = claimed(&store, &r);
+        if let Some(outcome) = outcome {
+            store.record_run(&ticket, outcome).unwrap();
+        }
+        assert_eq!(store.fate(&r), Fate::Used(state));
+        // A later filing of the same call does not hide what this approval did.
+        store.request(&insert()).unwrap();
+        assert_eq!(store.fate(&r), Fate::Used(state), "refiled");
+    }
+}
+
+#[test]
+fn a_denied_request_stays_denied_once_a_call_was_told() {
+    let (_d, store) = store();
+    let r = insert();
+    answered_now(&store, &r, Decision::Deny);
+    assert_eq!(store.fate(&r), Fate::Denied);
+    assert_eq!(store.claim(r.id()).unwrap(), Claim::Denied);
+    assert_eq!(store.fate(&r), Fate::Denied, "told to another call");
+}
+
+/// A denial made before the request was built still answers the next identical call.
+#[test]
+fn an_unclaimed_answer_counts_for_a_request_built_after_it() {
+    for (decision, fate) in [
+        (Decision::Deny, Fate::Denied),
+        (Decision::Approve, Fate::Unspent),
+    ] {
+        let (_d, store) = store();
+        answered_now(&store, &insert(), decision);
+        let later = insert().with_time(SystemTime::now() + Duration::from_secs(5));
+        assert_eq!(store.verdict(&later), Verdict::Unknown);
+        assert_eq!(store.fate(&later), fate);
+    }
+}
+
+#[test]
+fn a_withdrawn_request_is_closed_until_the_same_call_files_again() {
+    let (_d, store) = store();
+    let r = insert();
+    let at = store.file_request(&r).unwrap();
+    store.withdraw(r.id(), at).unwrap();
+    assert_eq!(store.fate(&r), Fate::Closed);
+    store.request(&insert()).unwrap();
+    assert_eq!(store.fate(&r), Fate::Open);
+}
+
+/// Closing a later filing of the same call must not hide that the first approval was used.
+#[test]
+fn a_used_approval_stays_told_after_a_later_filing_closed() {
+    let (_d, store) = store();
+    let r = insert();
+    answered_now(&store, &r, Decision::Approve);
+    let ticket = claimed(&store, &r);
+    store.record_run(&ticket, RunOutcome::Ran).unwrap();
+    let again = insert().with_time(SystemTime::now() + Duration::from_millis(20));
+    let at = store.file_request(&again).unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+    store.withdraw(r.id(), at).unwrap();
+    assert_eq!(store.fate(&r), Fate::Used(GrantState::Ran));
+    assert_eq!(store.fate(&again), Fate::Closed, "asked after that run");
+}
+
+/// `decide` stores its verdict before it removes the marker of an earlier run, so that marker
+/// must not read as this approval's.
+#[test]
+fn a_marker_older_than_the_approval_is_not_its_run() {
+    let (_d, store) = store();
+    let r = insert();
+    answered_now(&store, &r, Decision::Approve);
+    let used = json!({"v": FORMAT, "id": r.id(), "outcome": "ran",
+                      "at_ms": ms(SystemTime::now() - Duration::from_secs(60))});
+    let file = |sub: &str| store.dir().join(sub).join(format!("{}.json", r.id()));
+    std::fs::write(file("used"), used.to_string()).unwrap();
+    std::fs::remove_file(file("grants")).unwrap();
+    assert_eq!(store.grant_state(r.id()), GrantState::Ran, "an old run");
+    assert_eq!(store.fate(&r), Fate::Unknown);
+}
+
+#[test]
+fn what_cannot_be_read_is_an_unknown_fate() {
+    let (_d, store) = store();
+    let r = insert();
+    let file = |sub: &str| store.dir().join(sub).join(format!("{}.json", r.id()));
+    answered_now(&store, &r, Decision::Approve);
+    let _ticket = claimed(&store, &r);
+    std::fs::write(file("used"), "{").unwrap();
+    assert_eq!(store.fate(&r), Fate::Unknown, "a broken marker");
+    std::fs::remove_file(file("used")).unwrap();
+    assert_eq!(store.fate(&r), Fate::Unknown, "no marker");
+    std::fs::write(file("decided"), "{").unwrap();
+    assert_eq!(store.fate(&r), Fate::Unknown, "a broken verdict");
+    std::fs::remove_dir_all(store.dir()).unwrap();
+    assert_eq!(store.fate(&r), Fate::Unknown, "no store");
+}
+
+/// Connection `lite` with the lines of its `ai` table, or without one.
+fn with_ai(ai: Option<&str>) -> ConnectionConfig {
+    let table = ai.map_or(String::new(), |ai| format!("[connections.lite.ai]\n{ai}"));
+    conn(
+        &format!(
+            "dbento = 1\n[connections.lite]\nengine = \"postgres\"\nhost = \"h\"\nuser = \"u\"\n\
+             database = \"d\"\n{table}"
+        ),
+        "lite",
+    )
+}
+
+#[test]
+fn a_changed_ai_table_is_another_target_for_the_same_session() {
+    let plain = with_ai(None);
+    assert_eq!(
+        ApprovalTarget::of(&plain).fingerprint(),
+        hex(plain.session_binding().as_bytes()),
+        "without an ai table the fingerprint is the binding's alone"
+    );
+    let base = with_ai(Some(
+        "user = \"ai\"\nhidden = [\"public.t.a\", \"public.t.b\"]",
+    ));
+    let target = ApprovalTarget::of(&base);
+    for (what, ai) in [
+        ("no table", None),
+        (
+            "another login",
+            Some("user = \"ai2\"\nhidden = [\"public.t.a\", \"public.t.b\"]"),
+        ),
+        (
+            "fewer hidden",
+            Some("user = \"ai\"\nhidden = [\"public.t.a\"]"),
+        ),
+        (
+            "more hidden",
+            Some("user = \"ai\"\nhidden = [\"public.t.a\", \"public.t.b\", \"public.t.c\"]"),
+        ),
+    ] {
+        let other = with_ai(ai);
+        assert_ne!(
+            ApprovalTarget::of(&other).fingerprint(),
+            target.fingerprint(),
+            "{what}"
+        );
+        assert!(base.same_session(&other), "{what}");
+    }
+    let reordered = with_ai(Some(
+        "user = \"ai\"\nhidden = [\"public.t.b\", \"public.t.a\"]",
+    ));
+    assert_eq!(ApprovalTarget::of(&reordered), target);
+    let empty = with_ai(Some(""));
+    assert!(empty.ai().is_some());
+    assert_ne!(
+        ApprovalTarget::of(&empty).fingerprint(),
+        ApprovalTarget::of(&plain).fingerprint(),
+        "an empty table"
+    );
+    assert_ne!(
+        ApprovalTarget::of(&with_ai(Some("user = \"ai\""))).fingerprint(),
+        ApprovalTarget::of(&empty).fingerprint(),
+        "the login alone"
+    );
+    assert_eq!(
+        target.display(),
+        format!("{} (AI runs as ai)", plain.display_target())
+    );
+    assert_eq!(ApprovalTarget::of(&empty).display(), plain.display_target());
 }

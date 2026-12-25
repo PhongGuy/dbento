@@ -61,7 +61,7 @@ async fn a_grant_never_runs_against_a_target_changed_after_approval() {
         old.as_str(),
         new.as_str(),
         "data/other.db",
-        "target or session settings",
+        "target, session or AI settings",
     ] {
         assert!(message.contains(part), "{part} missing: {message}");
     }

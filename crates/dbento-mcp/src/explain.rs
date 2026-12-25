@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ToolError;
-use crate::query::{QueryResult, one_statement, run_read};
+use crate::query::{QueryResult, Tool, one_statement, run_read};
 use crate::server::DbentoServer;
 
 /// `explain` input.
@@ -50,7 +50,7 @@ pub(crate) async fn run(
         // A nested EXPLAIN, or any later refusal, lists what this connection can plan.
         _ => not_explainable(found.conn.engine()),
     })?;
-    let plan = run_read(server, &found, &sql, None, context).await?;
+    let plan = run_read(server, &found, &sql, None, Tool::Explain, context).await?;
     Ok(ExplainResult { sql, plan })
 }
 

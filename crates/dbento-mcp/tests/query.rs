@@ -13,6 +13,18 @@ fn q(sql: &str) -> Value {
     json!({"connection": "lite", "sql": sql})
 }
 
+/// `e`, the refusal of `tool`, says that this server cannot run the statement instead of sending
+/// it to the other tool as if that one could; `attaches` for the answer that names ATTACH.
+pub(crate) fn assert_dead_end(e: &Value, tool: &str, attaches: bool) {
+    let message = e["message"].as_str().unwrap();
+    let says = match (tool, attaches) {
+        ("execute", true) => "TACH is not available through MCP",
+        _ => "this server cannot run it",
+    };
+    assert!(message.contains(says), "{tool}: {message}");
+    assert!(!message.contains("go through the `execute`"), "{message}");
+}
+
 fn bounds(r: &Value) -> (Value, Value, Value) {
     (
         r["row_count"].clone(),
@@ -291,4 +303,34 @@ async fn the_descriptions_explain_the_row_bound_types_and_sessions() {
     let explain = about("explain");
     assert!(!explain.contains("echoes"), "{explain}");
     assert!(explain.contains("EXPLAIN QUERY PLAN"), "{explain}");
+}
+
+#[tokio::test]
+async fn attach_is_not_sent_in_a_circle_on_sqlite() {
+    let server = TestServer::sqlite(T, "").await;
+    let attach = "ATTACH ':memory:' AS x";
+    let e = server.err("query", q(attach)).await;
+    assert_eq!(e["code"], "read_only", "{e}");
+    assert_dead_end(&e, "query", false);
+    let e = server.err("execute", q(attach)).await;
+    assert_eq!(e["code"], "not_a_write", "{e}");
+    assert_dead_end(&e, "execute", true);
+}
+
+#[tokio::test]
+async fn a_read_that_postgres_refuses_is_not_sent_in_a_circle() {
+    let db = pg_db().await;
+    db.admin()
+        .await
+        .batch_execute("CREATE SEQUENCE s")
+        .await
+        .unwrap();
+    let server = TestServer::postgres(&db, "").await;
+    let next = json!({"connection": "pg", "sql": "SELECT nextval('s')"});
+    let e = server.err("query", next.clone()).await;
+    assert_eq!(e["code"], "read_only", "{e}");
+    assert_dead_end(&e, "query", false);
+    let e = server.err("execute", next).await;
+    assert_eq!(e["code"], "not_a_write", "{e}");
+    assert_dead_end(&e, "execute", false);
 }
