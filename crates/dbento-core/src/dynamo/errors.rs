@@ -59,6 +59,8 @@ enum Failure {
     Service {
         code: String,
         message: String,
+        /// A 4xx: the request was turned down, so nothing ran.
+        refused: bool,
     },
     Http(u16),
     Other(String),
@@ -95,6 +97,9 @@ where
         return Failure::Service {
             code: code.to_owned(),
             message: error.message().unwrap_or_default().to_owned(),
+            refused: error
+                .raw_response()
+                .is_some_and(|r| r.status().is_client_error()),
         };
     }
     let cause = DisplayErrorContext(&error).to_string();
@@ -126,7 +131,7 @@ where
 }
 
 /// The failure of a statement. One that may write and may have been sent says that it may have
-/// been saved; over HTTP the session goes on, unless its tunnel is gone.
+/// been saved, unless a 4xx refused it; over HTTP the session goes on, unless its tunnel is gone.
 pub(crate) fn statement_error<E>(error: CallError<E>, kind: Kind) -> ExecuteError
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
@@ -138,6 +143,13 @@ where
         }
         if let Failure::Unreachable { cause, sent: true } | Failure::Cut { cause, .. } = &failure {
             return ExecuteError::answer_lost(cause.as_str(), true);
+        }
+        // DynamoDB may have applied a write it answers with a 5xx, and a body that is not its
+        // own proves nothing whatever the status.
+        let unproved = matches!(&failure, Failure::Service { refused: false, .. })
+            || matches!(&failure, Failure::Http(status) if !(400..=499).contains(status));
+        if unproved {
+            return ExecuteError::answer_lost(plain(failure).to_string(), true);
         }
     }
     plain(failure)
@@ -170,7 +182,7 @@ fn plain(failure: Failure) -> ExecuteError {
                 None => error,
             }
         }
-        Failure::Service { code, message } => {
+        Failure::Service { code, message, .. } => {
             let throttled = THROTTLING.contains(&code.as_str());
             let error = ExecuteError::database(code, message);
             if throttled {
@@ -233,14 +245,14 @@ where
             });
         }
         Failure::Service { code, .. } if code == "AccessDeniedException" => return None,
-        Failure::Service { code, message } if AUTH.contains(&code.as_str()) => {
+        Failure::Service { code, message, .. } if AUTH.contains(&code.as_str()) => {
             format!("{target}: {code}: {message}; {auth_hint}")
         }
         Failure::Credentials { message, hint } => match hint {
             Some(hint) => format!("{target}: {message}; {hint}"),
             None => format!("{target}: {message}"),
         },
-        Failure::Service { code, message } => format!("{target}: {code}: {message}"),
+        Failure::Service { code, message, .. } => format!("{target}: {code}: {message}"),
         Failure::Timeout(cause) | Failure::Unreachable { cause, .. } => {
             format!("{target}: cannot reach the endpoint: {cause}")
         }
