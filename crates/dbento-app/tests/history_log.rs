@@ -3,8 +3,8 @@ use crate::support::{LONG, fixture, init_tokio, opened, spec, wait_real};
 use dbento_app::app::AppPaths;
 use dbento_app::history::{HistoryLog, history_outcome};
 use dbento_app::result_body::{ResultBody, result_body};
-use dbento_app::runner::{Event, StatementEnd, StopReason};
-use dbento_app::tab_model::{Aftermath, CUT_WRITE, DroppedIn, TabModel};
+use dbento_app::runner::{Event, StatementEnd, StopNews, StopReason};
+use dbento_app::tab_model::{Aftermath, CUT_WRITE, DroppedIn, HELD_WRITE, TabModel};
 use dbento_app::txn::COMMIT_UNCONFIRMED;
 use dbento_core::{
     Engine, ExecuteError, ExplainMode, History, HistoryEntry, HistoryFilter, HistoryOutcome,
@@ -721,4 +721,38 @@ fn a_write_whose_rows_were_dropped_is_recorded_whole() {
     };
     assert_eq!(recorded(Some(5_000)), ok(5_000, false));
     assert_eq!(recorded(None), ok(2_048, true));
+}
+
+/// The write was recorded as cancelled when it was cut; only its settle shows that the open
+/// transaction may hold it, so that is one more entry.
+#[gpui_kit::test]
+fn a_write_held_by_its_open_transaction_is_recorded_so(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+    let (m, path) = logged(cx, &fx, dir.path());
+    m.update(cx, |m, cx| {
+        let (run_id, stmt) = (m.run_id(), 0);
+        m.apply(Event::Executing {
+            run_id,
+            stmt,
+            sql: "INSERT INTO t VALUES (4) RETURNING x".into(),
+            writes: Writes::Yes,
+            can_persist: false,
+        });
+        let (reason, news) = (StopReason::User, StopNews::Held);
+        m.apply(Event::StatementDone {
+            run_id,
+            stmt,
+            end: StatementEnd::Stopped { rows: 1, reason },
+            elapsed: Duration::ZERO,
+        });
+        m.apply(Event::AfterStop { run_id, stmt, news });
+        cx.notify();
+    });
+    m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "three entries", |_| entries(&path).len() == 3);
+    let message = format!("after the statement: {HELD_WRITE}");
+    assert_eq!(
+        entries(&path)[1].outcome(),
+        &HistoryOutcome::Failed { message }
+    );
 }

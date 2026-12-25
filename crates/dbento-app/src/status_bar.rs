@@ -162,6 +162,7 @@ pub fn statement_mark(r: &StatementResult, running: bool, paused: bool) -> Statu
         Aftermath::Plain
         | Aftermath::NotSaved
         | Aftermath::Dropped { .. }
+        | Aftermath::Held
         | Aftermath::Unsure(_) => status_mark(r.store.end(), running),
     }
 }

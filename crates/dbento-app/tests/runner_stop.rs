@@ -1423,7 +1423,10 @@ impl SlowBlock {
             .await
     }
     async fn saved(&self) -> Option<String> {
-        self.db.scalar("SELECT count(*) FROM t").await
+        let count = self.db.scalar("SELECT count(*) FROM t");
+        tokio::time::timeout(Duration::from_secs(30), count)
+            .await
+            .expect("the count within 30 s")
     }
 }
 
@@ -1510,11 +1513,15 @@ async fn a_late_second_stop_cuts_and_tells_the_loss() {
         let seen = b.done().await;
         let lost = |e: &Event| matches!(e, Event::TransactionLost { statements: 3 | 2 });
         assert!(seen.iter().any(lost), "{seen:?}");
+        assert_eq!(stop_news(&seen), [], "no block is left to hold it");
         let refused = |e: &&Event| matches!(e, Event::TransactionFailed { .. });
         assert_eq!(seen.iter().filter(refused).count(), usize::from(commit));
         assert_eq!(b.saved().await.as_deref(), Some("0"));
+        b
     };
-    tokio::join!(cut(false), cut(true));
+    // Dropping a container blocks this thread and swallows a wake meant for the other half, so
+    // both live until both are done.
+    let _both = tokio::join!(cut(false), cut(true));
 }
 
 /// A drain that ends in time keeps the session, yet the Commit agreed to a whole statement.
@@ -1539,6 +1546,28 @@ async fn a_late_stop_refuses_a_waiting_commit_though_the_block_survives() {
     assert_eq!(said, [dbento_app::runner::NOT_COMMITTED], "{seen:?}");
     b.until(|e| matches!(e, Event::RunDone { run_id: 2 })).await;
     assert_eq!(b.saved().await.as_deref(), Some("0"), "still uncommitted");
+}
+
+/// The settle reads the write's last rows, so the open block holds all of it. The tab hears so,
+/// and only the user's own Commit saves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_stop_that_leaves_the_block_open_says_that_it_may_hold_the_write() {
+    let b = slow_block(2_000_000, 8_000).await;
+    b.overdue().await;
+    b.r.send(Command::Stop { run_id: 1 });
+    let seen = b.done().await;
+    assert!(matches!(last_end(&seen), StatementEnd::Stopped { .. }));
+    assert_eq!(stop_news(&seen), [StopNews::Held], "{seen:?}");
+    assert_eq!(b.saved().await.as_deref(), Some("0"), "nothing commits it");
+    b.r.send(Command::Commit);
+    let idle =
+        |e: &Event| matches!(e, Event::Transaction { state, .. } if *state == TxnState::Idle);
+    b.until(idle).await;
+    assert_eq!(
+        b.saved().await.as_deref(),
+        Some("8001"),
+        "it held the write"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

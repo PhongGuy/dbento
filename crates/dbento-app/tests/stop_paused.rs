@@ -1,7 +1,7 @@
 //! Cancel on a paused write in the tab: it ends with what the database did, and inside a block
 //! it leaves the block's earlier work alone.
 use crate::support::{self, Fx, fixture, init_tokio, spec, wait_real};
-use dbento_app::runner::{Event, RunnerTuning, StatementEnd, StopReason};
+use dbento_app::runner::{Event, RunnerTuning, StatementEnd, StopNews, StopReason};
 use dbento_app::tab_model::{Aftermath, CUT_WRITE, DroppedIn, StopStage, TabModel};
 use dbento_app::txn::{TXN_UNDONE, TxnOutcome};
 use dbento_core::{
@@ -25,12 +25,22 @@ fn paused(cx: &mut TestAppContext, fx: &Fx, sql: String) -> Entity<TabModel> {
     paused_with(cx, fx, sql, RunnerTuning::default())
 }
 
-/// A second Stop counts at once, as it does once the reading time is over.
+/// A tab whose own clock runs out at once, before its runner can tell it so.
 fn impatient() -> RunnerTuning {
     RunnerTuning {
         stop_reads: Duration::ZERO,
         ..RunnerTuning::default()
     }
+}
+
+/// The runner's word that the stopped `stmt` takes long, after which a further Stop counts.
+fn overdue(m: &mut TabModel, stmt: usize, open: bool) {
+    let news = StopNews::Overdue { open };
+    m.apply(Event::AfterStop {
+        run_id: m.run_id(),
+        stmt,
+        news,
+    });
 }
 
 fn paused_with(
@@ -140,6 +150,9 @@ fn a_second_cancel_on_a_paused_write_in_a_block_fires(cx: &mut TestAppContext) {
     m.update(cx, |m, _| {
         m.cancel();
         m.cancel();
+        assert_eq!(m.cancels_fired(), 0, "the user was not told yet");
+        overdue(m, 2, true);
+        m.cancel();
     });
     m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 1));
     ended(cx, &m);
@@ -148,6 +161,20 @@ fn a_second_cancel_on_a_paused_write_in_a_block_fires(cx: &mut TestAppContext) {
         assert_eq!(m.notice(), Some(TXN_UNDONE));
         assert!(!m.txn().open(), "SQLite undid the block");
     });
+}
+
+/// The runner reads no Stop behind a Commit, so its rows are kept and none may be called dropped.
+#[gpui_kit::test]
+fn a_stop_behind_a_commit_never_says_that_rows_are_discarded(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = paused(cx, &fx, format!("BEGIN; {}", write(5_000)));
+    let done = m.update(cx, |m, cx| {
+        let done = m.end_txn(true, cx).unwrap();
+        m.cancel();
+        assert_eq!(m.stop_stage(1), Some(StopStage::Waiting));
+        done
+    });
+    wait_real(cx, "the commit's answer", |_| !done.is_empty());
 }
 
 #[gpui_kit::test]
@@ -178,11 +205,7 @@ fn the_first_stop_finishes_a_paused_libsql_write_and_the_second_cancels(cx: &mut
     for (table, stops) in [("stop_once", 1), ("stop_twice", 2)] {
         let create = format!("CREATE TABLE {table}(x)");
         rt.block_on(server.run(&[&create]));
-        let tuning = match stops {
-            1 => RunnerTuning::default(),
-            _ => impatient(),
-        };
-        let m = cx.new(|_| TabModel::with_tuning(spec.clone(), tuning));
+        let m = cx.new(|_| TabModel::new(spec.clone()));
         let into = |sql: String| sql.replace("INTO t ", &format!("INTO {table} "));
         let sql = into(format!(
             "BEGIN; INSERT INTO t VALUES (0); {}",
@@ -199,6 +222,7 @@ fn the_first_stop_finishes_a_paused_libsql_write_and_the_second_cancels(cx: &mut
             m.cancel();
             assert_eq!(m.cancels_fired(), 0, "the block may hold earlier work");
             if stops == 2 {
+                overdue(m, 2, false);
                 m.cancel();
                 assert_eq!(m.cancels_fired(), 1, "the user insists");
             }

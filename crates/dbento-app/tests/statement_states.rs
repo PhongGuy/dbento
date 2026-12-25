@@ -11,9 +11,9 @@ use dbento_app::results_pane::{
 use dbento_app::runner::{Event, StatementEnd, StopNews, StopReason};
 use dbento_app::status_bar::{StatusMark, statement_mark, status_mark};
 use dbento_app::tab_model::{
-    Aftermath, CUT_WRITE, CountState, DroppedIn, PlanResult, StatementResult, StopStage,
+    Aftermath, CUT_WRITE, CountState, DroppedIn, HELD_WRITE, PlanResult, StatementResult, StopStage,
 };
-use dbento_core::{ColumnInfo, Engine, ExecuteError, ExplainMode, Outcome, Writes};
+use dbento_core::{ColumnInfo, Engine, ExecuteError, ExplainMode, Outcome, TxnState, Writes};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, Pixels, TestAppContext, px, size};
 use std::sync::Arc;
@@ -356,11 +356,15 @@ fn a_stop_that_reads_on_promises_no_more_than_it_knows() {
         full(StopStage::Discarding),
         "Stopping: discarding remaining rows"
     );
+    assert_eq!(
+        full(StopStage::Waiting),
+        "Stopping: waiting for the statement to end"
+    );
     let overdue = |open, certain| full(StopStage::Overdue { open, certain });
     assert_eq!(
         overdue(true, true),
         "Still reading this result to keep the open transaction. \
-         Stop again to end it now and lose the transaction."
+         Stop again to end it now; this may lose the transaction."
     );
     for unsure in [
         overdue(true, false),
@@ -370,6 +374,58 @@ fn a_stop_that_reads_on_promises_no_more_than_it_knows() {
         assert!(unsure.contains("Stop again to end it now"), "{unsure}");
         assert!(unsure.ends_with("may or may not be saved."), "{unsure}");
     }
+}
+
+/// The open transaction may hold a write that a late Stop ended. The pane says so until the
+/// transaction ends, and Commit stays the user's to press.
+#[gpui_kit::test]
+fn a_late_stop_says_that_the_open_transaction_may_hold_the_write(cx: &mut TestAppContext) {
+    let write = "BEGIN; WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
+                 WHERE x < 5000) INSERT INTO t SELECT x FROM r RETURNING x";
+    let o = paused_at_first_rows(cx, write);
+    let held = |cx: &mut TestAppContext| {
+        o.model(cx).update(cx, |m, cx| {
+            let (run_id, stmt) = (m.run_id(), 1);
+            let (reason, news) = (StopReason::User, StopNews::Held);
+            m.apply(Event::StatementDone {
+                run_id,
+                stmt,
+                end: StatementEnd::Stopped {
+                    rows: 2_048,
+                    reason,
+                },
+                elapsed: Duration::ZERO,
+            });
+            m.apply(Event::AfterStop { run_id, stmt, news });
+            m.apply(Event::RunDone { run_id });
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    held(cx);
+    let note = label_of(cx, o.win, "footer-note").unwrap();
+    assert_eq!(note, format!("stopped: {HELD_WRITE}"));
+    let tab = label_of(cx, o.win, ("statement-result", 1usize)).unwrap();
+    assert!(
+        tab.ends_with("(stopped, may be in the open transaction)"),
+        "{tab}"
+    );
+    o.model(cx).read_with(cx, |m, _| {
+        assert!(m.can_commit(), "offered, not run");
+        assert!(m.txn().open());
+    });
+    // The transaction's end leaves the doubt, not the advice to roll back.
+    let ended = |cx: &mut TestAppContext| {
+        o.model(cx).update(cx, |m, _| {
+            m.apply(Event::Transaction {
+                state: TxnState::Idle,
+                statements: 0,
+                since: None,
+            });
+            m.results().last().unwrap().after.clone()
+        })
+    };
+    assert_eq!(ended(cx), Aftermath::Unsure(CUT_WRITE.into()));
 }
 
 /// The footer tells the wait where the statement's end would stand.

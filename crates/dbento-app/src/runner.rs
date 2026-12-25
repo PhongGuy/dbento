@@ -493,6 +493,9 @@ pub enum StopNews {
         /// The transaction it left behind.
         state: TxnState,
     },
+    /// Sent once a statement that a late Stop ended is settled: its transaction is still open and
+    /// may hold all of its work.
+    Held,
 }
 
 /// How eagerly a runner streams the last statement's result.
@@ -954,6 +957,7 @@ async fn run(
             to_end: AtomicBool::new(false),
             undoes: AtomicBool::new(false),
             unfinished: AtomicBool::new(false),
+            late_cut: Mutex::default(),
             block_gone: AtomicBool::new(false),
             refused: AtomicBool::new(false),
         };
@@ -1001,7 +1005,12 @@ async fn run(
                     if (!settled || cx.unfinished.load(Ordering::Relaxed))
                         && let Some(s) = session.as_mut()
                     {
-                        after = cx.did_not_finish(s.transaction_state(), after).await;
+                        let state = s.transaction_state();
+                        let cut = lock(&cx.late_cut).take();
+                        if let Some(stmt) = cut.filter(|_| state == TxnState::Open) {
+                            cx.after_stop(stmt, StopNews::Held).await;
+                        }
+                        after = cx.did_not_finish(state, after).await;
                     }
                     if let Some(s) = session.as_mut() {
                         if began
@@ -1966,6 +1975,8 @@ struct Ctx<'a> {
     undoes: AtomicBool,
     /// The last statement executed failed, so the run's end looks once more for a lost block.
     unfinished: AtomicBool,
+    /// The statement that a late Stop ended, whose block may survive the settle.
+    late_cut: Mutex<Option<usize>>,
     /// This run already said that a failure took the open transaction.
     block_gone: AtomicBool,
     /// A Commit of this run was refused, so the state is reported even when unchanged.
@@ -2423,6 +2434,7 @@ async fn run_script(
                 // A Commit agreed to the whole statement, so one sent before its cut is refused.
                 if tally.overdue && matches!(reason, StopReason::User) {
                     cx.unfinished.store(true, Ordering::Relaxed);
+                    *lock(&cx.late_cut) = Some(stmt);
                 }
                 if command.is_some() && matches!(tally.then, Some(Command::Commit)) {
                     cx.send(Event::TransactionFailed {
@@ -3495,6 +3507,7 @@ mod tests {
             to_end: AtomicBool::new(true),
             undoes: AtomicBool::new(false),
             unfinished: AtomicBool::new(false),
+            late_cut: Mutex::default(),
             block_gone: AtomicBool::new(false),
             refused: AtomicBool::new(false),
         }

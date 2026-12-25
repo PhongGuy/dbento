@@ -7,7 +7,7 @@ use dbento_core::{Engine, ExecuteError, leading_keyword};
 use crate::keymap::plus_keys;
 use crate::results_pane::{displayed, format_rows};
 use crate::runner::{StatementEnd, StopReason};
-use crate::tab_model::{Aftermath, StatementResult};
+use crate::tab_model::{Aftermath, HELD_WRITE, StatementResult};
 
 /// What fills the area under the statement tabs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +44,7 @@ pub fn result_body(results: &[StatementResult], selected: Option<usize>) -> Resu
         {
             ResultBody::Stopped(match r.after {
                 Aftermath::Plain | Aftermath::Dropped { .. } => "Stopped".to_owned(),
+                Aftermath::Held => format!("Stopped: {HELD_WRITE}."),
                 Aftermath::NotSaved => "Stopped. Nothing was saved.".to_owned(),
                 Aftermath::Unsure(_) => {
                     "Stopped. The write may or may not have been saved.".to_owned()
@@ -58,6 +59,7 @@ pub fn result_body(results: &[StatementResult], selected: Option<usize>) -> Resu
                 Aftermath::Plain
                 | Aftermath::NotSaved
                 | Aftermath::Dropped { .. }
+                | Aftermath::Held
                 | Aftermath::Unsure(_) => text,
             })
         }

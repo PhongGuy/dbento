@@ -120,9 +120,16 @@ pub const COLUMNS_RELOADED: &str =
 pub const COLUMNS_BLOCKED: &str = "The table's columns changed since it loaded. Saving is off \
     so no staged edit lands on the wrong column; run the table again to load it fresh.";
 
+/// How long after the runner's own word on an overdue Stop the tab does without it.
+const STOP_GRACE: Duration = Duration::from_secs(1);
+
 /// What to say of a write that was cut before the database answered for it.
 pub const CUT_WRITE: &str = "the write may or may not have been saved: it was cut short, so \
     check before running it again";
+
+/// What to say of a statement ended by a late Stop that left its transaction open.
+pub const HELD_WRITE: &str = "the transaction is still open and may hold this statement; roll \
+    back to be sure it is gone";
 
 /// What a statement's end leaves to say beyond the end itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -141,6 +148,8 @@ pub enum Aftermath {
         /// What its end left open.
         block: DroppedIn,
     },
+    /// A late Stop ended it, but its open transaction may hold it: [`HELD_WRITE`].
+    Held,
     /// It ended well, then settling it failed with this message.
     Failed(String),
 }
@@ -195,6 +204,7 @@ impl Aftermath {
             Aftermath::Plain
             | Aftermath::NotSaved
             | Aftermath::Dropped { .. }
+            | Aftermath::Held
             | Aftermath::Failed(_) => {
                 engine.map_or_else(|| e.to_string(), |engine| e.message_for(engine))
             }
@@ -220,13 +230,15 @@ pub enum DroppedIn {
 /// How far a Stop of a write that reads on has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StopStage {
+    /// A Commit or Rollback already waits for its end, whose rows are still kept.
+    Waiting,
     /// Its remaining rows are read and dropped.
     Discarding,
     /// That takes long and goes on to keep a transaction; one more Stop ends it.
     Overdue {
         /// The transaction is surely open, rather than one the engine does not tell of.
         open: bool,
-        /// Ending the statement surely loses its changes.
+        /// The statement's changes stand and fall with that transaction.
         certain: bool,
     },
 }
@@ -235,17 +247,10 @@ pub enum StopStage {
 #[derive(Debug, Clone, Copy)]
 struct StopSent {
     at: Instant,
+    /// It came behind a Commit or Rollback, where the runner does not read it.
+    behind: bool,
     /// The runner told that the write takes long, and whether a transaction is surely open.
     overdue: Option<bool>,
-}
-
-impl StopSent {
-    fn now() -> Self {
-        StopSent {
-            at: Instant::now(),
-            overdue: None,
-        }
-    }
 }
 
 /// One statement of the current run.
@@ -280,7 +285,10 @@ impl StatementResult {
     /// Whether what it left to say includes that its write may or may not have been saved.
     pub fn unsure(&self) -> bool {
         match &self.after {
-            Aftermath::Plain | Aftermath::NotSaved | Aftermath::Dropped { .. } => false,
+            Aftermath::Plain
+            | Aftermath::NotSaved
+            | Aftermath::Dropped { .. }
+            | Aftermath::Held => false,
             Aftermath::Unsure(_) => true,
             Aftermath::Failed(message) => Self::says_unsure(message),
         }
@@ -1365,7 +1373,11 @@ impl TabModel {
                 // A runner that holds a Commit for the write reads no Stop, so the cancel goes too.
                 let alone = (self.tracks_txn() && !self.txn.open()) || self.txn.ending();
                 if self.paused_write().is_some() {
-                    self.stop_sent = Some(StopSent::now());
+                    self.stop_sent = Some(StopSent {
+                        at: Instant::now(),
+                        behind: self.txn.ending(),
+                        overdue: None,
+                    });
                 }
                 if self.read_only == Some(true) || (self.paused_write().is_some() && alone) {
                     self.fire_cancel();
@@ -1415,27 +1427,36 @@ impl TabModel {
             .stop_sent
             .filter(|_| self.paused_write() == Some(stmt))?;
         let Some(open) = sent.overdue else {
-            return Some(StopStage::Discarding);
+            return Some(match sent.behind {
+                true => StopStage::Waiting,
+                false => StopStage::Discarding,
+            });
         };
         let persists = self.executing.is_none_or(|(.., can_persist)| can_persist);
         let certain = open && !persists;
         Some(StopStage::Overdue { open, certain })
     }
 
-    // Whether one more Stop ends a write that reads on. It counts once the reading takes long,
-    // also in a silence that keeps the runner from saying so, and when a Roll back waits.
+    // Whether one more Stop ends a write that reads on: once the runner said that it takes long,
+    // or when a Roll back waits. A silent stream keeps the runner from reading the first Stop, and
+    // so from saying anything; there it counts once that word is overdue by `STOP_GRACE`.
     fn stops_again(&self) -> bool {
-        let late = |s: StopSent| s.overdue.is_some() || s.at.elapsed() >= self.tuning.stop_reads;
+        let silent = self.tuning.stop_reads + STOP_GRACE;
+        let late = |s: StopSent| s.overdue.is_some() || s.at.elapsed() >= silent;
         self.stop_sent.is_none_or(late) || self.txn.ending_commit() == Some(false)
     }
 
-    // An ended transaction leaves no rows' statement uncommitted.
-    fn block_ended(&mut self) {
+    // The open transaction has ended, `undone` when that surely took its changes with it. No
+    // statement is uncommitted in it any more, and one that it may have held is done or doubtful.
+    fn block_ended(&mut self, undone: bool) {
         for r in &mut self.results {
-            if let Aftermath::Dropped { block, .. } = &mut r.after
-                && *block == DroppedIn::Block
-            {
-                *block = DroppedIn::Unclear;
+            match &mut r.after {
+                Aftermath::Dropped { block, .. } if *block == DroppedIn::Block => {
+                    *block = DroppedIn::Unclear;
+                }
+                Aftermath::Held if undone => r.after = Aftermath::NotSaved,
+                Aftermath::Held => r.after = cut_write(),
+                _ => {}
             }
         }
     }
@@ -1884,7 +1905,16 @@ impl TabModel {
             } => self.settle_failed(run_id, stmt, message),
             Event::AfterStop { run_id, stmt, news } if run_id == self.run_id => match news {
                 StopNews::Overdue { open } => {
-                    self.stop_sent.get_or_insert_with(StopSent::now).overdue = Some(open);
+                    let sent = self.stop_sent.get_or_insert_with(|| StopSent {
+                        at: Instant::now(),
+                        behind: false,
+                        overdue: None,
+                    });
+                    sent.overdue = Some(open);
+                }
+                StopNews::Held => {
+                    self.record_settle_failure(Some(stmt), HELD_WRITE);
+                    self.entry(stmt).after = Aftermath::Held;
                 }
                 StopNews::Dropped { returned, state } => {
                     let block = match state {

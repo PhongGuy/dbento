@@ -71,7 +71,7 @@ use crate::smooth_scroll::{self, Animator};
 use crate::staged::{self, GridRow, pending_label};
 use crate::status_bar::{format_elapsed, statement_label};
 use crate::tab_model::{
-    Aftermath, AutoPause, CapView, CopyKind, CountState, DroppedIn, Expiry, SaveState,
+    Aftermath, AutoPause, CapView, CopyKind, CountState, DroppedIn, Expiry, HELD_WRITE, SaveState,
     StatementResult, StopStage, TabModel, raise_target,
 };
 use crate::{settings, theme, ui};
@@ -684,6 +684,10 @@ pub fn dropped_note(r: &StatementResult) -> Option<(String, String)> {
 /// What the footer says while a stopped write reads on, and the shorter words it collapses to.
 pub fn stop_stage_note(stage: StopStage) -> (String, String) {
     let (text, short) = match stage {
+        StopStage::Waiting => (
+            "Stopping: waiting for the statement to end",
+            "Stopping: waiting for its end",
+        ),
         StopStage::Discarding => (
             "Stopping: discarding remaining rows",
             "Stopping: discarding rows",
@@ -693,8 +697,8 @@ pub fn stop_stage_note(stage: StopStage) -> (String, String) {
             certain: true,
         } => (
             "Still reading this result to keep the open transaction. \
-             Stop again to end it now and lose the transaction.",
-            "Still reading. Stop again loses the transaction",
+             Stop again to end it now; this may lose the transaction.",
+            "Still reading. Stop again may lose the transaction",
         ),
         StopStage::Overdue { open: true, .. } => (
             "Still reading this result to keep the open transaction. \
@@ -714,6 +718,7 @@ pub fn stop_stage_note(stage: StopStage) -> (String, String) {
 fn stopped_text(after: &Aftermath) -> &'static str {
     match after {
         Aftermath::Plain | Aftermath::Dropped { .. } | Aftermath::Failed(_) => "stopped",
+        Aftermath::Held => "stopped, may be in the open transaction",
         Aftermath::NotSaved => "stopped, nothing saved",
         Aftermath::Unsure(_) => "stopped, may or may not have been saved",
     }
@@ -3984,11 +3989,17 @@ impl Render for ResultsPane {
                 _ if let Some(stage) = stage => {
                     let (text, short) = stop_stage_note(stage);
                     let color = match stage {
-                        StopStage::Discarding => dim,
+                        StopStage::Waiting | StopStage::Discarding => dim,
                         StopStage::Overdue { .. } => warning,
                     };
                     Some((text, color, None, Some(short)))
                 }
+                _ if r.after == Aftermath::Held => Some((
+                    format!("stopped: {HELD_WRITE}"),
+                    warning,
+                    None,
+                    Some(stopped_text(&r.after).to_owned()),
+                )),
                 _ if let Some((text, short)) = dropped_note(r) => {
                     Some((text, warning, None, Some(short)))
                 }
@@ -4031,6 +4042,7 @@ impl Render for ResultsPane {
                         Aftermath::Plain
                         | Aftermath::NotSaved
                         | Aftermath::Dropped { .. }
+                        | Aftermath::Held
                         | Aftermath::Failed(_) => (dim, None),
                     };
                     Some((stopped_text(&r.after).to_owned(), color, whole, None))

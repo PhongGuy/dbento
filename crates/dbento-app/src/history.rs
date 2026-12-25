@@ -83,6 +83,7 @@ pub fn history_outcome(
         Aftermath::Plain
         | Aftermath::NotSaved
         | Aftermath::Dropped { .. }
+        | Aftermath::Held
         | Aftermath::Failed(_) => None,
     };
     let cancelled = || match unsure {
