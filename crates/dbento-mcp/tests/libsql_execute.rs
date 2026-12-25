@@ -985,9 +985,13 @@ async fn changed_after_the_claim(table: &str, setting: &'static str) -> String {
     assert!(files.lock().unwrap().is_none(), "the workspace was edited");
     assert_eq!(e["code"], "not_run", "{e}");
     assert_eq!(e["request_id"], id.as_str(), "{e}");
-    assert_eq!(mcp.approvals().grant_state(&id), GrantState::NotRun);
+    assert_eq!(
+        mcp.approvals().grant_state(&id),
+        GrantState::NotRun,
+        "it is recorded so"
+    );
     assert!(!sent.load(Ordering::SeqCst), "the statement was sent");
-    assert_eq!(rows_on(&server, table).await, "2");
+    assert_eq!(rows_on(&server, table).await, "2", "the write ran");
     let message = e["message"].as_str().unwrap().to_owned();
     assert!(message.contains("is spent"), "{message}");
     message
@@ -1063,7 +1067,7 @@ async fn notes_while_checking(
     let notes = recorder.notes();
     assert_eq!(notes.len(), settled, "progress after the answer");
     for n in &notes {
-        assert_eq!(n.total, Some(wait.as_secs_f64()));
+        assert_eq!(n.total, Some(wait.as_secs_f64()), "the total is the wait");
         assert!(
             n.progress <= wait.as_secs_f64(),
             "{} of {wait:?}",

@@ -235,11 +235,19 @@ async fn changed_while_prepared(setting: &str) -> String {
     std::fs::write(&toml, format!("{text}\n{setting}\n")).unwrap();
     locker.batch_execute("COMMIT").await.unwrap();
     let e = finish(handle).await;
-    assert_eq!(db.scalar("SELECT a FROM t").await.as_deref(), Some("1"));
+    assert_eq!(
+        db.scalar("SELECT a FROM t").await.as_deref(),
+        Some("1"),
+        "the write ran"
+    );
     let e = e.expect_err("the write is refused");
     assert_eq!(e["code"], "not_run", "{e}");
     assert_eq!(e["request_id"], id.as_str(), "{e}");
-    assert_eq!(server.approvals().grant_state(&id), GrantState::NotRun);
+    assert_eq!(
+        server.approvals().grant_state(&id),
+        GrantState::NotRun,
+        "it is recorded so"
+    );
     let message = e["message"].as_str().unwrap().to_owned();
     assert!(message.contains("is spent"), "{message}");
     message

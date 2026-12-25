@@ -475,7 +475,7 @@ async fn approved_then(edit: impl FnOnce(&str, &[String; 2]) -> String) {
             .then(|| password.clone())
     };
     let targets = Arc::new(MemoryEnvTargets::new());
-    let (lookup, record) = (env.clone(), targets.clone());
+    let (lookup, record) = (env.clone(), Arc::clone(&targets));
     let server = TestServer::start_with(&ai_toml(&db, &logins[0]), move |o| {
         o.env_lookup(lookup).env_targets(record)
     })
