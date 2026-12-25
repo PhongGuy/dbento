@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::common::{TestServer, text, unfence};
 use crate::execute_wait::{Recorder, filed_in, piped, until};
+use crate::query::assert_dead_end;
 use dbento_core::{ApprovalStore, Decision, GrantState, Unguarded, Writes};
 use dbento_mcp::McpOptions;
 use dbento_testkit::{
@@ -1015,4 +1016,24 @@ async fn progress_during_the_check_never_passes_the_wait() {
     let e = &unfence(&text(&result)).1["error"];
     assert_eq!(e["code"], "timeout", "{e}");
     assert!(notes.len() >= 2);
+}
+
+/// A statement that `query` refuses and `execute` does not take for a write.
+#[tokio::test]
+async fn what_neither_tool_runs_is_not_sent_in_a_circle() {
+    let server = libsql_server().await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    for (sql, attaches) in [
+        ("ATTACH ':memory:' AS x", true),
+        ("DETACH x", true),
+        ("PRAGMA user_version", false),
+    ] {
+        let e = refused(&mcp, "query", sql).await;
+        assert_eq!(e["code"], "read_only", "{sql}: {e}");
+        assert_dead_end(&e, "query", false);
+        let e = refused(&mcp, "execute", sql).await;
+        assert_eq!(e["code"], "not_a_write", "{sql}: {e}");
+        assert_dead_end(&e, "execute", attaches);
+    }
+    assert!(mcp.approvals().pending().is_empty());
 }

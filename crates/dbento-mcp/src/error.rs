@@ -30,6 +30,9 @@ pub(crate) struct ToolError {
     run_class: Option<RunClass>,
 }
 
+/// How a read-only refusal ends.
+const USE_EXECUTE: &str = "; writes and DDL go through the `execute` tool";
+
 /// What a failed call proves about its write; no class means it is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunClass {
@@ -274,10 +277,7 @@ impl ToolError {
                 };
             }
             ExecuteError::ReadOnlyViolation { .. } => {
-                return ToolError::new(
-                    "read_only",
-                    format!("{e}; writes and DDL go through the `execute` tool"),
-                );
+                return ToolError::new("read_only", format!("{e}{USE_EXECUTE}"));
             }
             ExecuteError::Timeout => "timeout",
             ExecuteError::Cancelled => "cancelled",
@@ -395,6 +395,18 @@ impl ToolError {
             self.message
         );
         self.with_request_id(id)
+    }
+
+    /// This failure of a statement that `execute` refuses as a read: a read-only refusal then
+    /// says that no tool runs it instead of pointing at `execute`.
+    pub(crate) fn not_for_execute(mut self) -> Self {
+        if let Some(refusal) = self.message.strip_suffix(USE_EXECUTE) {
+            self.message = format!(
+                "{refusal}; `execute` takes only writes, so it refuses this too: this server \
+                 cannot run it. The user can run it in the Dbento app."
+            );
+        }
+        self
     }
 
     /// The same failure with `note` appended to its message.

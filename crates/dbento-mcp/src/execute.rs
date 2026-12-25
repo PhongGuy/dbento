@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime};
 use dbento_core::{
     ApprovalRequest, ApprovalStore, ApprovalTarget, Classification, Engine, ExecuteError,
     HistoryEntry, HistoryOutcome, HistorySource, Limits, Outcome, ReadOnlyEnforcement, RunOutcome,
-    RunTicket, Session, Writes, statement_count,
+    RunTicket, Session, Writes, leading_keyword, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -72,10 +72,7 @@ pub(crate) async fn run(
         ));
     }
     if classification.writes == Writes::No {
-        return Err(ToolError::new(
-            "not_a_write",
-            "the statement only reads; run it with the `query` tool".to_owned(),
-        ));
+        return Err(not_a_write(found.conn.engine(), &args.sql));
     }
     // Refused before the store is touched: an approved run could never succeed, and an
     // existing grant stays for a token that can write.
@@ -146,6 +143,22 @@ pub(crate) async fn run(
             wait_for_answer(server, &args, context, dir, asked, arrival, arrival_wall).await
         }
     }
+}
+
+/// The refusal of a statement read as a read. `query` refuses some of these too, so the answer
+/// says when to stop instead of sending the client from one tool to the other.
+fn not_a_write(engine: Engine, sql: &str) -> ToolError {
+    let keyword = leading_keyword(sql).to_ascii_uppercase();
+    let attaches = matches!(engine, Engine::Sqlite | Engine::Libsql)
+        && matches!(keyword.as_str(), "ATTACH" | "DETACH");
+    let message = if attaches {
+        format!("{keyword} is not available through MCP; the user can run it in the Dbento app")
+    } else {
+        "Dbento reads this as a read; run it with `query`. If `query` refuses it too, this server \
+         cannot run it."
+            .to_owned()
+    };
+    ToolError::new("not_a_write", message)
 }
 
 /// The `read_only_connection` refusal: `execute` never runs on a read-only connection.
