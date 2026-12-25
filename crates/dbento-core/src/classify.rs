@@ -1196,7 +1196,7 @@ fn unguarded(sql: &str) -> Vec<Unguarded> {
 /// `sql` with what SQLite reads as whitespace and the parser refuses made readable: a vertical tab
 /// and a byte order mark each become a space, and a block comment that never closes is dropped.
 /// Quoted text and other comments stay as written. For reading only: it is never sent.
-fn parser_text(sql: &str) -> Cow<'_, str> {
+pub(crate) fn parser_text(sql: &str) -> Cow<'_, str> {
     if !sql.contains(['\x0b', '\u{feff}']) && !sql.contains("/*") {
         return Cow::Borrowed(sql);
     }

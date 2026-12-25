@@ -365,3 +365,23 @@ async fn literals_that_look_like_placeholders_stay_as_written() {
     let sql = format!("{first} SELECT :a");
     assert_eq!(texts(&sql, &v).await, vec![first, "SELECT :a"]);
 }
+
+/// Editors on Windows may open a file with a byte order mark, which SQLite reads as a space.
+#[tokio::test]
+async fn a_parameter_binds_beside_a_byte_order_mark() {
+    let fx = sqlite_fixture("", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let v = values(&[(named(":a"), Some("7"))]);
+    for (sql, want) in [
+        ("\u{feff}SELECT :a", "7"),
+        ("SELECT 1;\u{feff}SELECT :a", "7"),
+        ("\u{feff};\u{feff}SELECT :a", "7"),
+        ("SELECT '\u{feff}:b' || :a", "\u{feff}:b7"),
+        ("SELECT x\u{feff}y FROM (SELECT :a AS x\u{feff}y)", "7"),
+    ] {
+        let last = run_with(&mut s, sql, &v, limits()).await.pop().unwrap();
+        let ran = last.unwrap_or_else(|e| panic!("{sql:?}: {e}"));
+        assert_eq!(ran.rows, vec![vec![text(want)]], "{sql:?}");
+        assert!(sql.ends_with(&ran.sql), "the text stays as written");
+    }
+}
