@@ -17,7 +17,7 @@ use dbento_core::{
     ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind, Keyset,
     Outcome, ParamValues, Placeholder, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch,
     RowKey, Sort, SortValue, Unguarded, Workspace, WriteQuestion, Writes, browse_sql, keyset_fits,
-    keyset_refusal, render_sql, render_sql_loaded, result_ranges, statement_count, unasked_note,
+    keyset_refusal, render_sql, render_sql_loaded, result_ranges, statement_count,
 };
 use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task};
 
@@ -1705,6 +1705,8 @@ impl TabModel {
                 self.settings_changed = false;
                 self.notice = Some(runner::SETTINGS_LOST.into());
             }
+            // A run-wide notice, since the result it follows may not be the one shown.
+            Event::Unasked { run_id, note } if run_id == self.run_id => self.notice = Some(note),
             Event::Stopped { message } => {
                 // The pump stays until the next run replaces it; dropping it here would
                 // drop the task that is applying this event.
@@ -2016,24 +2018,12 @@ impl TabModel {
                 let complete = matches!(end, StatementEnd::Complete(_));
                 self.ticking = None;
                 let elapsed = self.browse_elapsed(elapsed);
-                let read_only = self.read_only == Some(true);
                 let entry = self.entry(stmt);
-                // A run-wide notice, since the result it follows may not be the one shown.
-                let unasked = if let StatementEnd::Complete(o) = &end
-                    && let (Some(engine), Some(writes)) = (entry.engine, entry.writes)
-                {
-                    unasked_note(engine, writes, o, read_only)
-                } else {
-                    None
-                };
                 entry.store.finish(end);
                 entry.elapsed = Some(elapsed);
                 // A continuation adds nothing to say of the browse it continues.
                 if let Some(after) = after {
                     entry.after = after;
-                }
-                if unasked.is_some() {
-                    self.notice = unasked;
                 }
                 if stmt == 0 {
                     self.check_kept(complete);
@@ -2120,6 +2110,7 @@ impl TabModel {
             | Event::ParkedAtCap { .. }
             | Event::ParkExpired { .. }
             | Event::ParkReleased { .. }
+            | Event::Unasked { .. }
             | Event::StatementDone { .. }
             | Event::RunDone { .. }
             | Event::SettingsLost { .. }

@@ -133,11 +133,28 @@ async fn statements_only_the_server_counted_are_warned_of_where_they_could_save(
     let db = surreal_db().await;
     let ws = workspace(&db, &[]);
     let sql = "RETURN true || 1.. / 2; RETURN 5; RETURN 7 / 2";
-    let warning = "warning: The server ran 2 more statements than Dbento counted, so it did not \
+    let warning = "warning: The server found 2 more statements than Dbento counted, so it did not \
                    ask about them. Check what was saved.";
     let (code, _, err) = dbento_in(&db, &ws, &["query", "sr", sql, "--timeout", "20s"]);
     assert_eq!(code, 0, "{err}");
     assert!(err.lines().any(|line| line == warning), "{err}");
+    // The one counted result fails, or is cut, and a statement that sends no row still counts.
+    db.admin("DEFINE TABLE bare; CREATE many:1; CREATE many:2")
+        .await;
+    for (head, limit, ends) in [
+        ("RETURN <int>'x' || ", "9", 1),
+        ("SELECT * FROM many WHERE true || ", "1", 0),
+    ] {
+        let sql = format!("{head}1.. / 2; SELECT * FROM bare; RETURN 7 / 2");
+        let args = ["query", "sr", &sql, "--timeout", "20s", "--max-rows", limit];
+        let (code, _, err) = dbento_in(&db, &ws, &args);
+        assert_eq!(code, ends, "{err}");
+        assert_eq!(
+            err.lines().filter(|line| *line == warning).count(),
+            1,
+            "{err}"
+        );
+    }
     let (code, _, err) = dbento_in(
         &db,
         &ws,

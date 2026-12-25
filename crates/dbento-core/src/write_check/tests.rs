@@ -1,7 +1,7 @@
 use super::{WriteQuestion, unasked_note, write_question};
 use crate::Engine;
 use crate::classify::pg_classification;
-use crate::session::{Classification, Outcome, Writes};
+use crate::session::{Classification, Writes};
 
 fn pg(sql: &str) -> Option<WriteQuestion> {
     write_question(
@@ -517,31 +517,27 @@ fn a_comment_that_never_ends_after_explain_still_asks() {
 
 #[test]
 fn uncounted_statements_nobody_was_asked_about_are_told() {
-    let ran = |extra| Outcome {
-        extra_results: extra,
-        ..Outcome::complete(1)
-    };
     let sr = Engine::Surrealdb;
     assert_eq!(
-        unasked_note(sr, Writes::No, &ran(2), false).as_deref(),
+        unasked_note(sr, Writes::No, 2, false).as_deref(),
         Some(
-            "The server ran 2 more statements than Dbento counted, so it did not ask about them. \
+            "The server found 2 more statements than Dbento counted, so it did not ask about them. \
              Check what was saved."
         )
     );
     assert_eq!(
-        unasked_note(sr, Writes::No, &ran(1), false).as_deref(),
+        unasked_note(sr, Writes::No, 1, false).as_deref(),
         Some(
-            "The server ran 1 more statement than Dbento counted, so it did not ask about it. \
+            "The server found 1 more statement than Dbento counted, so it did not ask about it. \
              Check what was saved."
         )
     );
-    assert_eq!(unasked_note(sr, Writes::No, &ran(0), false), None);
-    assert_eq!(unasked_note(sr, Writes::No, &ran(2), true), None);
-    assert_eq!(unasked_note(sr, Writes::Unknown, &ran(2), false), None);
-    assert_eq!(unasked_note(sr, Writes::Yes, &ran(2), false), None);
+    assert_eq!(unasked_note(sr, Writes::No, 0, false), None);
+    assert_eq!(unasked_note(sr, Writes::No, 2, true), None);
+    assert_eq!(unasked_note(sr, Writes::Unknown, 2, false), None);
+    assert_eq!(unasked_note(sr, Writes::Yes, 2, false), None);
     // Elsewhere more results are the statement's own.
     for engine in [Engine::Mssql, Engine::Mysql, Engine::Postgres] {
-        assert_eq!(unasked_note(engine, Writes::No, &ran(2), false), None);
+        assert_eq!(unasked_note(engine, Writes::No, 2, false), None);
     }
 }

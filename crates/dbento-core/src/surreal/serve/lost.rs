@@ -168,6 +168,7 @@ async fn execute(
     let (reply, wait) = oneshot::channel();
     let (events, mut rx) = mpsc::channel(1);
     let asked = ctl.send(Ctl::Execute {
+        uncounted: Arc::default(),
         reply,
         events,
         limits,

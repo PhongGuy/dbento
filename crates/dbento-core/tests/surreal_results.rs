@@ -337,3 +337,37 @@ async fn statements_the_lexer_did_not_see_drain_and_count_in_extra_results() {
     assert_eq!(ran[0].as_ref().unwrap().outcome.extra_results, 2);
     assert_eq!(db.count("ex").await, 1);
 }
+
+// The server reads three statements where Dbento reads one, and the second sends no row. Its
+// count is known whether the one result ends, fails or is cut.
+#[tokio::test]
+async fn the_server_s_own_count_is_told_whatever_the_result_does() {
+    let db = surreal_db().await;
+    db.admin("DEFINE TABLE bare; CREATE many:1; CREATE many:2; CREATE many:3")
+        .await;
+    let mut s = sr_root(&db, "", SessionOptions::default()).await;
+    let tail = "1.. / 2; SELECT * FROM bare; RETURN 7 / 2";
+    let mut one = Limits::default();
+    one.max_rows = Some(1);
+    for (head, fails) in [
+        ("RETURN true || ", false),
+        ("SELECT * FROM many WHERE true || ", false),
+        ("RETURN <int>'x' || ", true),
+    ] {
+        let sql = format!("{head}{tail}");
+        let mut script = s.script(&sql);
+        let pending = script.next().await.unwrap().unwrap();
+        assert_eq!(pending.classification().writes, Writes::No, "{sql}");
+        let ran = pending.execute(one).await.map(|stream| stream.uncounted());
+        assert_eq!(ran.is_err(), fails, "{sql}: {ran:?}");
+        assert_eq!(ran.unwrap_or_else(|_| script.uncounted()), 2, "{sql}");
+        drop(script);
+        let _ = s.settle().await;
+    }
+    // A unit counted right has none, and neither has a later result of it.
+    let mut script = s.script("LET $a = 1; RETURN $a");
+    while let Some(pending) = script.next().await {
+        let stream = pending.unwrap().execute(one).await.unwrap();
+        assert_eq!(stream.uncounted(), 0);
+    }
+}

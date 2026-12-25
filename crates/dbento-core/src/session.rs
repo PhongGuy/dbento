@@ -2888,6 +2888,15 @@ impl ScriptInner {
         }
     }
 
+    /// See [`ResultStream::uncounted`].
+    fn uncounted(&self) -> u64 {
+        #[cfg(feature = "surrealdb")]
+        if let ScriptInner::Surreal(s) = self {
+            return s.uncounted();
+        }
+        0
+    }
+
     /// Whether the session ended under this script. Only libSQL, whose cut replies need it, tells.
     fn ended(&self) -> bool {
         #[cfg(feature = "libsql")]
@@ -2903,6 +2912,11 @@ impl Script<'_> {
     /// [`Session::transaction_state`].
     pub fn transaction_state(&self) -> TxnState {
         self.inner.transaction_state()
+    }
+
+    /// See [`ResultStream::uncounted`]; for a statement whose execute failed.
+    pub fn uncounted(&self) -> u64 {
+        self.inner.uncounted()
     }
 
     /// Prepares the next statement; `None` once the script is done. A statement that fails
@@ -3094,6 +3108,13 @@ impl ResultStream<'_> {
     /// The result columns; empty for a statement without rows.
     pub fn columns(&self) -> &[ColumnInfo] {
         &self.columns
+    }
+
+    /// How many more statements the server counted in this text than Dbento did, known before
+    /// they have run. Told with the first result of a text only, and always 0 on every engine
+    /// but SurrealDB.
+    pub fn uncounted(&self) -> u64 {
+        self.script.uncounted()
     }
 
     /// The next batch of rows, or `None` once the statement is done.

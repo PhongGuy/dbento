@@ -1,7 +1,7 @@
 //! The question to ask before a statement that may write runs on a connection that confirms writes.
 
 use crate::Engine;
-use crate::session::{Classification, Outcome, Writes};
+use crate::session::{Classification, Writes};
 
 mod label;
 pub use label::statement_label;
@@ -50,16 +50,12 @@ pub fn write_question(
     Some(WriteQuestion::new(label, unreadable))
 }
 
-/// What to warn after a statement classified as `writes` when the server ran more statements than
-/// Dbento counted, so nobody was asked about the rest. SurrealDB only, and never on a read-only
-/// session, which undoes them.
-pub fn unasked_note(
-    engine: Engine,
-    writes: Writes,
-    outcome: &Outcome,
-    read_only: bool,
-) -> Option<String> {
-    let more = outcome.extra_results;
+/// What to warn of a statement classified as `writes` in which the server counted `more` statements
+/// than Dbento, so nobody was asked about them; see [`ResultStream::uncounted`]. SurrealDB only,
+/// and never on a read-only session, which undoes them.
+///
+/// [`ResultStream::uncounted`]: crate::ResultStream::uncounted
+pub fn unasked_note(engine: Engine, writes: Writes, more: u64, read_only: bool) -> Option<String> {
     if engine != Engine::Surrealdb || read_only || writes != Writes::No || more == 0 {
         return None;
     }
@@ -68,7 +64,7 @@ pub fn unasked_note(
         _ => ("statements", "them"),
     };
     Some(format!(
-        "The server ran {more} more {noun} than Dbento counted, so it did not ask about {them}. \
+        "The server found {more} more {noun} than Dbento counted, so it did not ask about {them}. \
          Check what was saved."
     ))
 }
