@@ -1246,6 +1246,11 @@ fn pg_commits_as_it_goes(parsed: &pg_query::ParseResult) -> bool {
         Some(NodeEnum::IndexStmt(s)) => s.concurrent,
         Some(NodeEnum::DropStmt(s)) => s.concurrent,
         Some(NodeEnum::AlterTableStmt(s)) => s.cmds.iter().any(pg_detaches_concurrently),
+        // The move to another tablespace commits before it removes the old files.
+        Some(NodeEnum::AlterDatabaseStmt(s)) => s
+            .options
+            .iter()
+            .any(|o| matches!(&o.node, Some(NodeEnum::DefElem(d)) if d.defname == "tablespace")),
         _ => false,
     })
 }
@@ -1809,6 +1814,7 @@ mod cancel_tests {
             "REINDEX TABLE CONCURRENTLY t",
             "REINDEX SCHEMA s",
             "DROP DATABASE d",
+            "ALTER DATABASE d SET TABLESPACE s",
             "CREATE INDEX CONCURRENTLY i ON t(a)",
             "DROP INDEX CONCURRENTLY i",
             "ALTER TABLE t DETACH PARTITION p CONCURRENTLY",
@@ -1826,6 +1832,7 @@ mod cancel_tests {
             "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$",
             "CREATE INDEX i ON t(a)",
             "DROP INDEX i",
+            "ALTER DATABASE d CONNECTION LIMIT 5",
             "ALTER TABLE t DETACH PARTITION p",
             "REFRESH MATERIALIZED VIEW CONCURRENTLY v",
             "COPY t FROM '/tmp/x'",
