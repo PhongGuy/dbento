@@ -580,13 +580,19 @@ async fn a_transaction_whose_end_misses_the_drain_bound_is_in_doubt() {
     assert!(matches!(after, [Ok(()), Ok(())]), "told twice: {after:?}");
 }
 
-/// The write's own result proved the save, and a transaction that only reads saves nothing.
+/// A write whose own result came is proved, read or not, and a transaction that only reads saves
+/// nothing.
 #[tokio::test]
 async fn a_unit_with_nothing_in_doubt_past_the_drain_bound_is_only_stopped() {
     let read = vec![begin(3), finished(0), finished(1), finished(2)];
     for (sql, count, frames) in [
         ("CREATE a", 1, vec![begin(1), finished(0)]),
         ("BEGIN; SELECT * FROM a; COMMIT", 3, read),
+        (
+            "LET $x = 1; CREATE a; SLEEP 30s",
+            1,
+            vec![begin(3), finished(0), finished(1)],
+        ),
     ] {
         let (ran, after) = end_never_comes(sql, count, frames).await;
         assert!(ran.iter().all(Result::is_ok), "{sql}: {ran:?}");
@@ -595,6 +601,47 @@ async fn a_unit_with_nothing_in_doubt_past_the_drain_bound_is_only_stopped() {
             "{sql}: {after:?}"
         );
     }
+}
+
+/// The rest of a write's rows never come, so nothing says whether it was saved.
+#[tokio::test]
+async fn a_write_cut_at_its_row_limit_past_the_drain_bound_is_in_doubt() {
+    within(async {
+        let bound = Duration::from_millis(200);
+        let frames = vec![begin(1), value(0)];
+        let requests = session_within(frames, Then::Silent, bound).await;
+        let ctl = script(&requests, "CREATE a");
+        assert!(matches!(next(&ctl).await, Some(Ok(()))));
+        let limits = Limits {
+            max_rows: Some(0),
+            ..Limits::default()
+        };
+        let ran = execute(&ctl, limits).await;
+        assert!(ran.as_ref().is_ok_and(|o| o.truncated), "{ran:?}");
+        drop(ctl);
+        let settled = settle(&requests).await;
+        assert!(warns(&settled, "drain bound"), "{settled:?}");
+        assert!(settle(&requests).await.is_ok(), "told twice");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dropped_write_unanswered_past_the_drain_bound_is_in_doubt() {
+    within(async {
+        let bound = Duration::from_millis(200);
+        let requests = session_within(vec![begin(1)], Then::Silent, bound).await;
+        let ctl = script(&requests, "CREATE a");
+        assert!(matches!(next(&ctl).await, Some(Ok(()))));
+        let execute = execute(&ctl, Limits::default());
+        let gave_up = tokio::time::timeout(Duration::from_millis(100), execute).await;
+        assert!(gave_up.is_err(), "answered before the drop: {gave_up:?}");
+        drop(ctl);
+        let settled = settle(&requests).await;
+        assert!(warns(&settled, "drain bound"), "{settled:?}");
+        assert!(settle(&requests).await.is_ok(), "told twice");
+    })
+    .await;
 }
 
 /// Reads results of `sql` up to the first the zero-row limit cuts, cancels the unit while the
@@ -629,6 +676,8 @@ async fn cancelled_behind_its_row_limit(
 async fn a_write_cancelled_behind_its_row_limit_is_in_doubt() {
     for (sql, frames) in [
         ("CREATE a", vec![begin(1), value(0)]),
+        // A v3.3.5 server sends these rows only after the COMMIT; a v4 beta sent some before it
+        // had answered the BEGIN.
         (
             "BEGIN; CREATE a; COMMIT",
             vec![begin(3), finished(0), value(1), finished(1)],
