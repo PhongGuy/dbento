@@ -38,7 +38,7 @@ use crate::{ParamName, ParamValue, ParamValues};
 
 mod pragma;
 
-use pragma::{PragmaGuard, Watch};
+use pragma::{Phase, PragmaGuard, Watch};
 
 enum Request {
     Script {
@@ -995,7 +995,12 @@ fn serve_script(
                     if scout_done || scouted > prepared {
                         break scout_done && scouted == prepared;
                     }
-                    match scout.next() {
+                    // Only the statement that was not handed out yet is ahead of its turn; the
+                    // ones before it have applied their settings already.
+                    let ahead = (scouted == prepared).then(|| shared.watch.enter(Phase::LookAhead));
+                    let next = scout.next();
+                    drop(ahead);
+                    match next {
                         Ok(Some(_)) => scouted += 1,
                         Ok(None) => scout_done = true,
                         Err(_) => break false,

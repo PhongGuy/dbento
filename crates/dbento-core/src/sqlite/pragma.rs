@@ -50,6 +50,14 @@ fn turns_off(value: &str) -> bool {
         .any(|off| value.eq_ignore_ascii_case(off))
 }
 
+/// Whether the pragma's value only says what to read, so it sets nothing.
+fn reads_by_argument(name: &str) -> bool {
+    ARG_PRAGMAS
+        .iter()
+        .chain(&["table_list"])
+        .any(|reads| name.eq_ignore_ascii_case(reads))
+}
+
 /// Why a session refuses `PRAGMA name = value`, or `None` when it may run. Without a value a
 /// pragma only reads. A read-only session admits by name, so a setting SQLite adds later is
 /// refused until it is listed.
@@ -69,8 +77,7 @@ fn refusal(rules: Rules, name: &str, value: Option<&str>) -> Option<String> {
                 .to_owned(),
         );
     }
-    let reads = listed(ARG_PRAGMAS) || name == "table_list";
-    if !rules.read_only || reads || listed(FILE_WRITERS) {
+    if !rules.read_only || reads_by_argument(&name) || listed(FILE_WRITERS) {
         return None;
     }
     // WAL and DELETE are kept in the file, so the open refuses them; SQLite takes any other
@@ -91,12 +98,24 @@ fn refusal(rules: Rules, name: &str, value: Option<&str>) -> Option<String> {
     ))
 }
 
-/// What the authorizer tells the worker about the statement it was last asked about.
+/// What the worker is at while the authorizer is asked.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Phase {
+    /// Compiling a statement on its turn, or nothing.
+    #[default]
+    Compile,
+    /// Compiling the statement after the current one, only to learn whether one follows.
+    LookAhead,
+}
+
+/// What the worker and the authorizer tell each other: the phase one way, and what the last
+/// statement asked for the other.
 #[derive(Clone, Default)]
 pub(super) struct Watch(Arc<Mutex<Seen>>);
 
 #[derive(Default)]
 struct Seen {
+    phase: Phase,
     /// Why a pragma was last refused, until the error it caused is mapped.
     refused: Option<String>,
     /// Whether a statement compiled since the last `clear` runs `PRAGMA optimize`, as a pragma
@@ -115,6 +134,12 @@ impl Watch {
         *self.seen() = Seen::default();
     }
 
+    /// Puts the authorizer in `phase` until the returned value is dropped.
+    pub(super) fn enter(&self, phase: Phase) -> Entered<'_> {
+        self.seen().phase = phase;
+        Entered(self)
+    }
+
     /// Whether the statement just compiled may run ANALYZE behind an answer of SQLite that it
     /// only reads.
     pub(super) fn optimizes(&self) -> bool {
@@ -126,6 +151,15 @@ impl Watch {
         let reason = self.seen().refused.take()?;
         let denied = e.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied);
         denied.then_some(ExecuteError::Unsupported { reason })
+    }
+}
+
+/// A phase the worker is in; dropping it, on whatever path, is back to `Phase::Compile`.
+pub(super) struct Entered<'a>(&'a Watch);
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.0.seen().phase = Phase::Compile;
     }
 }
 
@@ -210,7 +244,12 @@ fn arm(
         } else {
             None
         };
-        if reason.is_none() && !hidden(&ctx.action) {
+        // SQLite applies most settings while compiling, so one met by looking ahead is denied,
+        // which still tells that a statement follows.
+        let early = seen.phase == Phase::LookAhead
+            && matches!(ctx.action, AuthAction::Pragma { pragma_name, pragma_value: Some(_) }
+                if !reads_by_argument(pragma_name));
+        if reason.is_none() && !early && !hidden(&ctx.action) {
             return Authorization::Allow;
         }
         // A hidden column's denial has its own words, so it empties the slot.
