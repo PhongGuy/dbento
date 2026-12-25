@@ -796,7 +796,8 @@ impl Served {
     }
 
     // Reads frames until statement `upto` finishes, or the unit ends when `None`, within the
-    // drain bound. Past the bound the socket closes, which stops the statement.
+    // drain bound. Past the bound the socket closes, which stops the statement; a transaction whose
+    // end was still unread then may have committed.
     async fn read_past(&mut self, run: &mut Run, upto: Option<u64>) {
         let drained = tokio::time::timeout(self.rules.drain_bound, async {
             let mut extras = Vec::new();
@@ -864,7 +865,17 @@ impl Served {
             Ok(extras) => run.extra += u32::try_from(extras).unwrap_or(u32::MAX),
             Err(_) => {
                 self.close_quietly("the statement was stopped at the drain bound");
-                owe(&self.owed, ExecuteError::StoppedAtDrainCap);
+                // A write settled by its own result keeps the plain stop, as does one not reached.
+                let doubt =
+                    run.settles_at.is_none() && self.unsettled.swap(false, Ordering::Relaxed);
+                let e = if doubt {
+                    let why = "the server did not say within the drain bound how the statements \
+                               ended";
+                    ExecuteError::answer_lost(why, false)
+                } else {
+                    ExecuteError::StoppedAtDrainCap
+                };
+                owe(&self.owed, e);
                 run.ended = true;
             }
         }

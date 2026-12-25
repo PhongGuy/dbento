@@ -88,6 +88,11 @@ enum Then {
 
 /// A session whose server answers the first request with `frames`, and `then` ends or stalls.
 async fn session(frames: Vec<Vec<u8>>, then: Then) -> Requests {
+    session_within(frames, then, Duration::from_secs(5)).await
+}
+
+/// [`session`] with `bound` as its drain bound.
+async fn session_within(frames: Vec<Vec<u8>>, then: Then, bound: Duration) -> Requests {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -108,7 +113,6 @@ async fn session(frames: Vec<Vec<u8>>, then: Then) -> Requests {
     let stream = MaybeTlsStream::Plain(DbStream::Tcp(tcp));
     let (socket, _) = client_async("ws://localhost/rpc", stream).await.unwrap();
     let rpc = Rpc::start(socket, Duration::from_millis(300));
-    let bound = Duration::from_secs(5);
     let rules = Rules {
         drain_bound: bound,
         timeout: None,
@@ -512,4 +516,53 @@ async fn a_unit_read_to_its_end_leaves_nothing_to_warn_about() {
     assert!(ran[..3].iter().all(Result::is_ok), "{ran:?}");
     assert!(ran.get(3).is_none_or(quiet_end), "{ran:?}");
     assert!(matches!(after, [Ok(()), Ok(())]), "{after:?}");
+}
+
+/// Reads every result of `sql`, `count` of them, from a server that sends `frames` and never the
+/// unit's end, then settles twice.
+async fn end_never_comes(
+    sql: &str,
+    count: usize,
+    frames: Vec<Vec<u8>>,
+) -> (Ran, [Result<(), ExecuteError>; 2]) {
+    within(async {
+        let bound = Duration::from_millis(200);
+        let requests = session_within(frames, Then::Silent, bound).await;
+        let ctl = script(&requests, sql);
+        let mut ran = Vec::new();
+        for _ in 0..count {
+            assert!(matches!(next(&ctl).await, Some(Ok(()))), "{sql}: {ran:?}");
+            ran.push(execute(&ctl, Limits::default()).await);
+        }
+        drop(ctl);
+        let settled = [settle(&requests).await, settle(&requests).await];
+        (ran, settled)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_transaction_whose_end_misses_the_drain_bound_is_in_doubt() {
+    let frames = vec![begin(3), finished(0), finished(1), finished(2)];
+    let (ran, after) = end_never_comes("BEGIN; CREATE a; COMMIT", 3, frames).await;
+    assert!(ran[..2].iter().all(Result::is_ok), "{ran:?}");
+    assert!(warns(&ran[2], "drain bound"), "{ran:?}");
+    assert!(matches!(after, [Ok(()), Ok(())]), "told twice: {after:?}");
+}
+
+/// The write's own result proved the save, and a transaction that only reads saves nothing.
+#[tokio::test]
+async fn a_unit_with_nothing_in_doubt_past_the_drain_bound_is_only_stopped() {
+    let read = vec![begin(3), finished(0), finished(1), finished(2)];
+    for (sql, count, frames) in [
+        ("CREATE a", 1, vec![begin(1), finished(0)]),
+        ("BEGIN; SELECT * FROM a; COMMIT", 3, read),
+    ] {
+        let (ran, after) = end_never_comes(sql, count, frames).await;
+        assert!(ran.iter().all(Result::is_ok), "{sql}: {ran:?}");
+        assert!(
+            matches!(after, [Err(ExecuteError::StoppedAtDrainCap), Ok(())]),
+            "{sql}: {after:?}"
+        );
+    }
 }
