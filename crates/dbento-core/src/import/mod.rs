@@ -5,7 +5,7 @@ mod color;
 mod model;
 mod mysql;
 mod names;
-mod pg;
+pub(crate) mod pg;
 mod plan;
 mod sqlite;
 mod store;
