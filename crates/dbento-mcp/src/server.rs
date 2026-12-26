@@ -31,7 +31,7 @@ use crate::query::{QueryArgs, QueryResult};
 use crate::saved::{ReadArgs, SavedList, SavedText};
 use crate::session::{Opened, effective_timeout, listed_level, until_cancelled};
 use crate::tuning::{LimitsArgs, LimitsView, SetLimitsArgs, Tuned, resolve_timeout};
-use crate::{McpError, McpOptions};
+use crate::{ApprovedStep, McpError, McpOptions};
 
 /// What the client is told at the handshake, before it calls any tool.
 const INSTRUCTIONS: &str = "Dbento serves the databases of one workspace. \
@@ -102,7 +102,7 @@ fn has_no_tables(found: &Found) -> Result<(), ToolError> {
 }
 
 /// The answer when the task that read the workspace died.
-fn reading_failed() -> ToolError {
+pub(crate) fn reading_failed() -> ToolError {
     ToolError::new("internal", "reading the workspace failed".to_owned())
 }
 
@@ -505,6 +505,13 @@ impl DbentoServer {
     /// How often a waiting `execute` looks for the answer.
     pub(crate) fn approval_poll(&self) -> Duration {
         self.options.approval_poll
+    }
+
+    /// Tells the hook, if there is one, that an approved run got to `step`.
+    pub(crate) fn at_step(&self, step: ApprovedStep) {
+        if let Some(hook) = &self.options.approved_step {
+            hook(step);
+        }
     }
 
     /// How often an `execute` that waits or runs its statement reports progress.

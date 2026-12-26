@@ -6,12 +6,12 @@ use std::time::Instant;
 
 use dbento_core::{
     ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, ConnectionConfig, Engine,
-    Fate, TargetMatch,
+    Fate, SessionReached, TargetMatch,
 };
 
 use crate::error::ToolError;
 use crate::execute::{Grant, connection_changed, read_only_connection, unavailable};
-use crate::server::{DbentoServer, Found};
+use crate::server::{DbentoServer, Found, reading_failed};
 use crate::wait::{became, maybe_used};
 
 /// A classified call: its request and the engine that said what the statement does.
@@ -70,8 +70,12 @@ pub(crate) fn claim_now(
     match claim {
         Claim::Granted => {
             server.reset_no_response(id);
-            let id = id.to_owned();
-            Ok(Claimed::Run(Box::new(found), Grant { id, ticket }))
+            let grant = Grant {
+                id: id.to_owned(),
+                ticket,
+                approved: Box::new(asked.request.clone()),
+            };
+            Ok(Claimed::Run(Box::new(found), grant))
         }
         Claim::Denied => {
             server.reset_no_response(id);
@@ -113,15 +117,7 @@ fn unchanged(
         // statement differently, so there the classification must not be shown to the user.
         // A file that is not there cannot be asked about.
         Fate::Unspent if same_engine && target.is_known() => {
-            let new = ApprovalRequest::new(
-                request.workspace(),
-                name,
-                target,
-                request.sql(),
-                request.writes(),
-                request.unguarded().to_vec(),
-            );
-            store.request(&new).map_err(|e| store_failed(&e))?;
+            let new = refile(store, request, target)?;
             server.reset_no_response(request.id());
             Err(connection_changed(name, request.id(), &display, new.id()))
         }
@@ -139,29 +135,108 @@ fn unchanged(
     }
 }
 
-/// Fails unless connection `name` can still write and is still the one the claim used, `claimed`:
-/// opening a session and preparing the statement take time in which the workspace can change.
+/// The target to file a request for: `conn` as this call's own session reached it. Fails when the
+/// session could not tell. Blocks.
+pub(crate) fn filed_target(
+    store: &ApprovalStore,
+    conn: &ConnectionConfig,
+    reached: &SessionReached,
+) -> Result<ApprovalTarget, ToolError> {
+    let target = store
+        .target_of(conn, reached)
+        .map_err(|e| store_failed(&e))?;
+    if target.is_known() {
+        Ok(target)
+    } else {
+        Err(unreached(conn.name()))
+    }
+}
+
+/// Files the call of `old` again, for `target`.
+fn refile(
+    store: &ApprovalStore,
+    old: &ApprovalRequest,
+    target: ApprovalTarget,
+) -> Result<ApprovalRequest, ToolError> {
+    let new = ApprovalRequest::new(
+        old.workspace(),
+        old.connection(),
+        target,
+        old.sql(),
+        old.writes(),
+        old.unguarded().to_vec(),
+    );
+    store.request(&new).map_err(|e| store_failed(&e))?;
+    Ok(new)
+}
+
+/// Fails unless the run's own session, which found `reached` on `conn`, is on the target that
+/// `approved` was approved for. The approval is spent by now, so another target that can be told
+/// is asked about at once.
+pub(crate) async fn reached_approved(
+    server: &DbentoServer,
+    conn: &ConnectionConfig,
+    approved: &ApprovalRequest,
+    reached: SessionReached,
+) -> Result<(), ToolError> {
+    let Some(dir) = server.approvals() else {
+        return Err(unavailable("this server has no approvals folder").into_not_run(approved.id()));
+    };
+    let (conn, old) = (conn.clone(), approved.clone());
+    let elsewhere = with_store(dir, move |store| {
+        let target = store
+            .target_of(&conn, &reached)
+            .map_err(|e| store_failed(&e))?;
+        // Only proof of the approved target lets the statement go on.
+        if matches!(old.target().compare(&target), TargetMatch::Same) {
+            return Ok(None);
+        }
+        let display = target.display().to_owned();
+        let new = if target.is_known() {
+            Some(refile(store, &old, target)?)
+        } else {
+            None
+        };
+        let new = new.as_ref().map(ApprovalRequest::id);
+        Ok(Some(ran_elsewhere(&old, &display, new)))
+    })
+    .await
+    .map_err(|e| e.into_not_run(approved.id()))?;
+    elsewhere.map_or(Ok(()), Err)
+}
+
+/// Fails unless the connection of `approved` can still write, on `engine`, and is still the target
+/// that was approved: opening a session and preparing the statement take time in which the
+/// workspace, or the file it names, can change.
 pub(crate) async fn still_claimed(
     server: &DbentoServer,
-    name: &str,
-    claimed: &ConnectionConfig,
+    approved: &ApprovalRequest,
+    engine: Engine,
 ) -> Result<(), ToolError> {
-    let now = server.find(name).await?.conn;
-    if now.read_only() {
-        return Err(read_only_connection(name));
-    }
-    let target = ApprovalTarget::of(&now);
-    if now.engine() == claimed.engine() && target == ApprovalTarget::of(claimed) {
-        return Ok(());
-    }
-    Err(ToolError::new(
-        "connection_changed",
-        format!(
-            "connection {name:?} changed (target, session or AI settings) before the statement was \
-             sent; it now points at {}",
-            target.display()
-        ),
-    ))
+    let (server, approved) = (server.clone(), approved.clone());
+    // Reading the workspace and the file's identity both block.
+    tokio::task::spawn_blocking(move || {
+        let name = approved.connection();
+        let now = server.find_now(name)?.conn;
+        if now.read_only() {
+            return Err(read_only_connection(name));
+        }
+        let target = ApprovalTarget::of(&now);
+        if now.engine() == engine && matches!(approved.target().compare(&target), TargetMatch::Same)
+        {
+            return Ok(());
+        }
+        Err(ToolError::new(
+            "connection_changed",
+            format!(
+                "connection {name:?} changed (target, session or AI settings, or what it points \
+                 at) before the statement was sent; it now points at {}",
+                target.display()
+            ),
+        ))
+    })
+    .await
+    .map_err(|_| reading_failed())?
 }
 
 /// Runs `f` on the approval store off the async runtime.
@@ -191,6 +266,31 @@ pub(crate) fn unreached(name: &str) -> ToolError {
              cannot be read, so no approval was asked for and nothing ran; retry the identical call"
         ),
     )
+}
+
+/// The answer when the session of the run approved as `old` reached another target, `display`,
+/// which was filed as request `new` when it could be told.
+fn ran_elsewhere(old: &ApprovalRequest, display: &str, new: Option<&str>) -> ToolError {
+    let next = match new {
+        Some(id) => format!(
+            "ask the user to approve request {id} in the Dbento app, then retry the identical call"
+        ),
+        None => "retry the identical call".to_owned(),
+    };
+    let e = ToolError::new(
+        "connection_changed",
+        format!(
+            "what connection {:?} points at changed after request {} was approved, so the \
+             statement was not sent and nothing ran; that approval is spent. It now points at \
+             {display}; {next}",
+            old.connection(),
+            old.id()
+        ),
+    );
+    match new {
+        Some(id) => e.with_request_id(id),
+        None => e,
+    }
 }
 
 /// The answer when the user denied request `old` and its connection has since changed.
@@ -257,5 +357,63 @@ mod tests {
         assert!(matches!(claim(None, true), Claimed::Cancelled));
         let now = Some(Instant::now());
         assert!(matches!(claim(now, false), Claimed::Late));
+    }
+
+    #[test]
+    fn a_file_no_session_could_tell_is_not_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("app.db"), "").unwrap();
+        let ws = dbento_core::Workspace::open(dir.path()).unwrap();
+        let store = ApprovalStore::open(&dir.path().join("approvals")).unwrap();
+        let conn = ws.declared("lite").unwrap();
+        let e = filed_target(&store, conn, &SessionReached::default()).unwrap_err();
+        assert_eq!(e.code(), "connection_changed");
+        assert_eq!(
+            e.message(),
+            "the database file of connection \"lite\" changed while it was opened, or its \
+             identity cannot be read, so no approval was asked for and nothing ran; retry the \
+             identical call"
+        );
+    }
+
+    /// The approval is spent by then, but a target nobody can name is never put to the user.
+    #[tokio::test]
+    async fn a_run_whose_session_could_not_tell_its_file_is_refused_and_files_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("app.db"), "").unwrap();
+        let approvals = dir.path().join("approvals");
+        let options = McpOptions::new(dir.path())
+            .approvals_dir(&approvals)
+            .env_targets(Arc::new(MemoryEnvTargets::new()));
+        let server = DbentoServer::new(options, Arc::new(MemoryStore::new())).unwrap();
+        let conn = server.find_now("lite").unwrap().conn;
+        let approved = ApprovalRequest::new(
+            server.root(),
+            "lite",
+            ApprovalTarget::of(&conn),
+            "DELETE FROM t",
+            Writes::Yes,
+            vec![],
+        );
+        let e = reached_approved(&server, &conn, &approved, SessionReached::default())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "connection_changed");
+        let message = e.message();
+        assert!(message.contains(approved.id()), "{message}");
+        assert!(message.contains("that approval is spent"), "{message}");
+        assert!(message.ends_with("; retry the identical call"), "{message}");
+        let store = ApprovalStore::open(&approvals).unwrap();
+        assert!(store.pending().is_empty());
     }
 }
