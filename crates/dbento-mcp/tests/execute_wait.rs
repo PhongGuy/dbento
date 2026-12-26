@@ -18,7 +18,7 @@ use rmcp::service::{NotificationContext, PeerRequestOptions, RequestHandle, Runn
 use rmcp::{ClientHandler, RoleClient, ServiceExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 
 const SETUP: &str = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1), (2);";
 const DELETE: &str = "DELETE FROM t WHERE a = 1";
@@ -507,9 +507,10 @@ impl ClientHandler for Recorder {
     }
 }
 
-/// A server on a fresh `lite` workspace waiting 10 s, polling every 20 ms with progress every
-/// 50 ms; returns the workspace, the state folder and the client's end of the pipe.
-async fn served() -> (TempDir, TempDir, DuplexStream) {
+/// A server on a fresh `lite` workspace waiting up to `wait`, polling every 20 ms with progress
+/// every 50 ms, over a pipe that holds `room` bytes each way; returns the workspace, the state
+/// folder and the client's end of the pipe.
+async fn served(wait: Duration, room: usize) -> (TempDir, TempDir, DuplexStream) {
     let ws = TempDir::new().unwrap();
     std::fs::create_dir(ws.path().join("data")).unwrap();
     rusqlite::Connection::open(ws.path().join("data/app.db"))
@@ -525,17 +526,25 @@ async fn served() -> (TempDir, TempDir, DuplexStream) {
     let options = McpOptions::new(ws.path())
         .approvals_dir(state.path().join("approvals"))
         .env_targets(Arc::new(dbento_core::MemoryEnvTargets::new()))
-        .approval_wait(Duration::from_secs(10))
+        .approval_wait(wait)
         .approval_poll(Duration::from_millis(20))
         .approval_progress(Duration::from_millis(50));
-    let client_io = piped(options);
+    let client_io = piped_through(options, room);
     (ws, state, client_io)
 }
 
 /// Serves `options` over a pipe and gives the client's end of it.
+#[cfg(feature = "libsql")]
 pub(crate) fn piped(options: McpOptions) -> DuplexStream {
+    piped_through(options, ROOMY)
+}
+
+/// More bytes than any test leaves unread.
+const ROOMY: usize = 1 << 20;
+
+fn piped_through(options: McpOptions, room: usize) -> DuplexStream {
     let server = DbentoServer::new(options, Arc::new(MemoryStore::new())).unwrap();
-    let (server_io, client_io) = tokio::io::duplex(1 << 20);
+    let (server_io, client_io) = tokio::io::duplex(room);
     tokio::spawn(async move {
         if let Ok(running) = server.serve(server_io).await {
             let _ = running.waiting().await;
@@ -551,7 +560,7 @@ pub(crate) async fn filed_in(store: &ApprovalStore) -> String {
 
 #[tokio::test]
 async fn progress_reports_the_wait_to_a_client_that_asked_and_stops_at_the_answer() {
-    let (_ws, state, io) = served().await;
+    let (_ws, state, io) = served(Duration::from_secs(10), ROOMY).await;
     let recorder = Recorder::default();
     let client = recorder.clone().serve(io).await.expect("client connects");
     let peer = client.peer().clone();
@@ -598,9 +607,156 @@ async fn progress_reports_the_wait_to_a_client_that_asked_and_stops_at_the_answe
     client.cancel().await.unwrap();
 }
 
+/// The write lock of the `lite` database in `ws`, which an insert waits for until it is dropped.
+fn write_lock(ws: &TempDir) -> rusqlite::Connection {
+    let locker = rusqlite::Connection::open(ws.path().join("data/app.db")).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    locker
+}
+
+/// A client that asked for progress and stopped reading once its `execute` of an insert was on
+/// the way, over a pipe too small for even one note.
+struct Deaf {
+    ws: TempDir,
+    store: ApprovalStore,
+    request: ApprovalRequest,
+    lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
+    write: WriteHalf<DuplexStream>,
+    _state: TempDir,
+}
+
+impl Deaf {
+    async fn start(wait: Duration) -> Deaf {
+        let (ws, state, io) = served(wait, 64).await;
+        let (read, write) = tokio::io::split(io);
+        let store = ApprovalStore::open(&state.path().join("approvals")).unwrap();
+        let mut lines = BufReader::new(read).lines();
+        let mut write = write;
+        let hello = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}});
+        tell(&mut write, &hello).await;
+        let greeted = next_line(&mut lines).await;
+        assert_eq!(greeted["id"], 1, "the handshake is answered: {greeted}");
+        tell(
+            &mut write,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await;
+        let execute = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute","arguments":{"connection":"lite","sql":"INSERT INTO t VALUES (9)"},"_meta":{"progressToken":7}}});
+        tell(&mut write, &execute).await;
+        let mut request = None;
+        until("the request to be filed", || {
+            request = store.pending().pop();
+            request.is_some()
+        })
+        .await;
+        Deaf {
+            ws,
+            store,
+            request: request.unwrap(),
+            lines,
+            write,
+            _state: state,
+        }
+    }
+
+    /// Reads on, to the answer of the `execute`, and gives it with the notes that came first.
+    async fn listen(&mut self) -> (Value, Vec<Value>) {
+        let mut notes = Vec::new();
+        loop {
+            let v = next_line(&mut self.lines).await;
+            if v["method"] == "notifications/progress" {
+                notes.push(v["params"].clone());
+            } else if v["id"] == 2 {
+                return (v["result"].clone(), notes);
+            }
+        }
+    }
+
+    fn rows(&self) -> i64 {
+        rusqlite::Connection::open(self.ws.path().join("data/app.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM t WHERE a = 9", [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+async fn tell(write: &mut WriteHalf<DuplexStream>, message: &Value) {
+    let line = format!("{message}\n");
+    tokio::time::timeout(Duration::from_secs(10), write.write_all(line.as_bytes()))
+        .await
+        .expect("the server reads on")
+        .unwrap();
+}
+
+async fn next_line(lines: &mut tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>) -> Value {
+    let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("a line within 10 s")
+        .unwrap()
+        .expect("the pipe stays open");
+    serde_json::from_str(&line).unwrap()
+}
+
+/// Long enough for several notes to come due, so the first is stuck in the pipe.
+async fn let_a_note_get_stuck() {
+    tokio::time::sleep(Duration::from_millis(400)).await;
+}
+
+#[tokio::test]
+async fn a_client_that_reads_nothing_does_not_hold_up_the_deadline() {
+    let mut deaf = Deaf::start(Duration::from_secs(2)).await;
+    until("the request to close", || {
+        deaf.store.verdict(&deaf.request) == Verdict::Withdrawn
+    })
+    .await;
+    let (answer, notes) = deaf.listen().await;
+    assert_eq!(notes.len(), 1, "one note was on its way: {notes:?}");
+    let text = answer["content"][0]["text"].as_str().unwrap();
+    assert_eq!(unfence(text).1["error"]["code"], "no_response", "{text}");
+    assert_eq!(deaf.rows(), 0);
+}
+
+#[tokio::test]
+async fn a_client_that_reads_nothing_does_not_hold_up_its_cancel() {
+    let mut deaf = Deaf::start(Duration::from_secs(60)).await;
+    let_a_note_get_stuck().await;
+    tell(
+        &mut deaf.write,
+        &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
+    )
+    .await;
+    until("the request to close", || {
+        deaf.store.verdict(&deaf.request) == Verdict::Withdrawn
+    })
+    .await;
+    assert_eq!(deaf.rows(), 0);
+}
+
+#[tokio::test]
+async fn a_client_that_reads_nothing_does_not_hold_up_an_approved_run() {
+    let mut deaf = Deaf::start(Duration::from_secs(60)).await;
+    let_a_note_get_stuck().await;
+    let id = deaf.request.id().to_owned();
+    let locker = write_lock(&deaf.ws);
+    deaf.store.decide(&id, Decision::Approve).unwrap();
+    until("the claim", || {
+        deaf.store.grant_state(&id) == GrantState::Started
+    })
+    .await;
+    drop(locker);
+    until("the record", || {
+        deaf.store.grant_state(&id) == GrantState::Ran
+    })
+    .await;
+    assert_eq!(deaf.rows(), 1);
+    let (answer, notes) = deaf.listen().await;
+    assert_ne!(answer["isError"], true, "{answer}");
+    assert_eq!(notes.len(), 1, "one note was on its way: {notes:?}");
+}
+
 #[tokio::test]
 async fn no_progress_is_sent_without_a_token() {
-    let (_ws, state, io) = served().await;
+    let (_ws, state, io) = served(Duration::from_secs(10), ROOMY).await;
     let (read, mut write) = tokio::io::split(io);
     let mut lines = BufReader::new(read).lines();
     let messages = [

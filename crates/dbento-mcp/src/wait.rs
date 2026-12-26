@@ -3,6 +3,7 @@
 
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::{
@@ -82,56 +83,53 @@ pub(crate) async fn wait_for_answer(
     .await?;
     let mut notes = Notes::new(context, arrival, wait, server.approval_progress());
     let waiting = format!("waiting for approval of request {id} in the Dbento app");
-    let exit = loop {
-        let now = Instant::now();
-        if now >= deadline {
-            break Exit::Deadline;
-        }
-        let nap = tokio::time::sleep(poll.min(deadline - now));
-        if first_cancel(context.ct.cancelled(), nap).await.is_none() {
-            break Exit::Cancelled;
-        }
-        if notes.due() {
-            notes.send(&waiting).await;
-        }
-        let (answered, filed) = match look(&dir, &id).await {
-            Ok(seen) => seen,
-            Err(e) => break Exit::Failed(e),
-        };
-        if !answered {
-            match filed {
-                Some(at) => {
-                    filed_at = at;
-                    continue;
-                }
-                // The filing is gone with no answer: only now peek, since a decide renames
-                // the request away a moment before its answer lands.
-                None => match peek(&dir, &id, poll).await {
-                    Ok(Peeked::Back(at)) => {
-                        filed_at = at;
-                        continue;
-                    }
-                    Ok(Peeked::Nothing) => break Exit::Closed,
-                    Ok(Peeked::Answered) => {}
-                    Err(e) => break Exit::Failed(e),
-                },
+    let watch = async {
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Exit::Deadline);
             }
-        }
-        match settle(&call, &mut notes, deadline).await {
-            Ok(answer) => {
-                // The marker goes before the statement runs, so the app stops counting down.
-                release(guard).await;
-                return respond(&call, answer).await;
+            let nap = tokio::time::sleep(poll.min(deadline - now));
+            if first_cancel(context.ct.cancelled(), nap).await.is_none() {
+                return Err(Exit::Cancelled);
             }
-            Err(exit) => break exit,
+            let (answered, filed) = look(&dir, &id).await.map_err(Exit::Failed)?;
+            if answered {
+                return Ok(());
+            }
+            if let Some(at) = filed {
+                filed_at = at;
+                continue;
+            }
+            // The filing is gone with no answer: only now peek, since a decide renames the
+            // request away a moment before its answer lands.
+            match peek(&dir, &id, poll).await.map_err(Exit::Failed)? {
+                Peeked::Back(at) => filed_at = at,
+                Peeked::Nothing => return Err(Exit::Closed),
+                Peeked::Answered => return Ok(()),
+            }
         }
     };
-    let late_bound = deadline + 4 * poll;
-    leave(&call, &mut notes, guard, filed_at, exit, late_bound).await
+    let seen = notes.during(&waiting, watch).await;
+    let settled = match seen {
+        Ok(()) => settle(&call, &mut notes, deadline).await,
+        Err(exit) => Err(exit),
+    };
+    match settled {
+        Ok(answer) => {
+            // The marker goes before the statement runs, so the app stops counting down.
+            release(guard).await;
+            respond(&call, answer).await
+        }
+        Err(exit) => {
+            let late_bound = deadline + 4 * poll;
+            leave(&call, &mut notes, guard, filed_at, exit, late_bound).await
+        }
+    }
 }
 
-/// The progress notes of one wait, sent only to a client that asked for them and only before the
-/// wait is over, so none tells of more time than its total.
+/// The progress notes of one call, sent only to a client that asked for them. Each tells the
+/// seconds since the call arrived, and none tells of more time than the wait, its total.
 struct Notes<'a> {
     context: &'a RequestContext<RoleServer>,
     token: Option<ProgressToken>,
@@ -139,6 +137,9 @@ struct Notes<'a> {
     wait: Duration,
     every: Duration,
     next: Instant,
+    /// The note on its way. It outlives the part of the call it told of, so a client that stopped
+    /// reading has one note stuck and no more.
+    sending: Option<Pin<Box<dyn Future<Output = ()> + Send + 'a>>>,
 }
 
 impl<'a> Notes<'a> {
@@ -155,49 +156,61 @@ impl<'a> Notes<'a> {
             wait,
             every,
             next: arrival + every,
+            sending: None,
         }
     }
 
-    /// Whether it is time for the next note.
-    fn due(&self) -> bool {
-        self.token.is_some() && Instant::now() >= self.next
+    /// `work`'s output, with `text` sent on each note's time until then. The work is polled
+    /// first, so a stuck send delays nothing and no note is started after the work is over.
+    async fn during<T>(&mut self, text: &str, work: impl Future<Output = T>) -> T {
+        tokio::select! {
+            biased;
+            done = work => done,
+            never = self.keep_telling(text) => match never {},
+        }
     }
 
-    /// Tells the client `text` and how long the call has waited so far; a failed send is ignored,
-    /// since progress is only a courtesy.
-    async fn send(&mut self, text: &str) {
+    /// Sends `text` on each note's time, one note after the other, until the wait or the client's
+    /// interest ends; then only waits to be dropped.
+    async fn keep_telling(&mut self, text: &str) -> Infallible {
+        while let Some(token) = self.token.clone() {
+            if let Some(sending) = &mut self.sending {
+                sending.await;
+                self.sending = None;
+            }
+            if self.next >= self.arrival + self.wait {
+                break;
+            }
+            tokio::time::sleep_until(self.next.into()).await;
+            if self.context.ct.is_cancelled() {
+                break;
+            }
+            self.start(token, text);
+        }
+        std::future::pending().await
+    }
+
+    /// Makes the next note, for `keep_telling` to send. A note that comes too late for the wait is
+    /// left out.
+    fn start(&mut self, token: ProgressToken, text: &str) {
         let now = Instant::now();
-        // Moved on before the send, which may be dropped halfway. A late note keeps the cadence
-        // rather than sending a burst to catch up.
+        // A late note keeps the cadence rather than sending a burst to catch up.
         self.next += self.every;
         if self.next <= now {
             self.next = now + self.every;
         }
-        let waited = now.duration_since(self.arrival);
-        let Some(token) = self.token.clone().filter(|_| waited < self.wait) else {
+        let since = now.duration_since(self.arrival);
+        if since >= self.wait {
             return;
-        };
-        let note = ProgressNotificationParam::new(token, waited.as_secs_f64())
+        }
+        let note = ProgressNotificationParam::new(token, since.as_secs_f64())
             .with_total(self.wait.as_secs_f64())
             .with_message(text);
-        let _ = self.context.peer.notify_progress(note).await;
-    }
-
-    /// `work`'s output, with `text` sent on each note's time until then. The work is polled
-    /// first, so a stuck send delays nothing and no note follows the answer.
-    async fn during<T>(&mut self, text: &str, work: impl Future<Output = T>) -> T {
-        let endless = async {
-            while self.token.is_some() && self.next < self.arrival + self.wait {
-                tokio::time::sleep_until(self.next.into()).await;
-                self.send(text).await;
-            }
-            std::future::pending::<Infallible>().await
-        };
-        tokio::select! {
-            biased;
-            done = work => done,
-            never = endless => match never {},
-        }
+        let peer = &self.context.peer;
+        self.sending = Some(Box::pin(async move {
+            // Progress is only a courtesy, so a failed send is ignored.
+            let _ = peer.notify_progress(note).await;
+        }));
     }
 }
 
