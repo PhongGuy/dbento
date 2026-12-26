@@ -2054,7 +2054,9 @@ impl Session {
     /// Postgres first waits for the write to end, under the cap, and past it cancels the write:
     /// `StoppedAtDrainCap` once the server confirms the stop, awaited until no further row has
     /// arrived for 2 s and for 15 s at most once the cancel is done, otherwise `SessionClosed`
-    /// with the session closed, its fate unknown; a dropped read's failure is reported, once,
+    /// with the session closed, its fate unknown. A command of the session's own, such as the end
+    /// of a read-only wrapper, that stays unanswered for as long as the cap closes the session too
+    /// and casts no doubt on an earlier write. A dropped read's failure is reported, once,
     /// only when it failed the caller's open transaction, and the transaction state may not
     /// reflect a dropped statement until a settle. A rollback of the transaction discards such a
     /// read's failure, unless a refused statement or a commit already met the failed block, and

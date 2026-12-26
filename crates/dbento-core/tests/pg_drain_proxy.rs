@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dbento_core::{
-    ExecuteError, Limits, RelationRef, Script, Session, SessionOptions, TxnError, TxnState,
+    Engine, ExecuteError, ExplainMode, IntrospectError, Limits, RelationRef, Script, Session,
+    SessionOptions, TxnError, TxnState, explain_request,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -1181,6 +1182,176 @@ async fn a_lookup_dropped_while_its_own_close_is_in_flight_lets_the_next_one_run
             .remove(0);
         assert!(next.is_ok(), "{:?}", next.err());
         closed(s).await.unwrap();
+    })
+    .await;
+}
+
+/// How long a call may take that a drain cap of at most 2 s limits.
+async fn within<T>(what: &str, call: impl Future<Output = T>) -> T {
+    let r = tokio::time::timeout(Duration::from_secs(8), call).await;
+    r.unwrap_or_else(|_| panic!("{what} waited without a limit"))
+}
+
+/// `SessionOptions` with a 2 s drain cap, long enough to drop a call before it.
+fn two_second_drain() -> SessionOptions {
+    let mut opts = SessionOptions::default();
+    opts.bounds.drain = Some(Duration::from_secs(2));
+    opts
+}
+
+/// Lets `ready` answers through and holds every later one.
+fn hold_after(proxy: &Proxy, ready: usize) {
+    proxy
+        .flow
+        .send_replace(Flow::PastError { seen: true, ready });
+}
+
+/// The answers to a lookup's open, prepare and query. The next one is to its close.
+const LOOKUP_ANSWERS: usize = 3;
+
+#[tokio::test]
+async fn a_lookup_whose_own_close_is_never_answered_ends_the_session() {
+    bounded(async {
+        let mut read_only = short_drain();
+        read_only.force_read_only = true;
+        let t = RelationRef::new("public", "t");
+        for (label, opts, in_block) in [
+            ("its own block", short_drain(), false),
+            ("a savepoint", short_drain(), true),
+            ("the read-only wrapper", read_only, false),
+        ] {
+            let (_fx, proxy, mut s) = beside_a_table(opts).await;
+            if in_block {
+                s.begin().await.unwrap();
+            }
+            hold_after(&proxy, LOOKUP_ANSWERS);
+            let r = within(label, s.relation_objects(&t)).await;
+            assert!(
+                matches!(
+                    r,
+                    Err(IntrospectError::Execute(ExecuteError::SessionClosed))
+                ),
+                "{label}: {r:?}"
+            );
+            let r = settled(&mut s).await;
+            assert!(plainly_closed(&r), "{label}: {r:?}");
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "{label}");
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// Drops a lookup that has sent its close, whose answer the proxy holds from then on.
+async fn drop_a_lookup_at_its_close(fx: &PgFixture, proxy: &Proxy, s: &mut Session) {
+    let t = RelationRef::new("public", "t");
+    let closing = "SELECT count(*)::text FROM pg_stat_activity \
+         WHERE datname = current_database() AND state = 'idle' AND query = 'ROLLBACK'";
+    hold_after(proxy, LOOKUP_ANSWERS);
+    tokio::select! {
+        r = s.relation_objects(&t) => panic!("the lookup answered through the hold: {r:?}"),
+        sent = until(|| async { fx.db.scalar(closing).await.as_deref() == Some("1") }) => {
+            assert!(sent, "the lookup never sent its close");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_lookups_close_that_is_never_answered_ends_the_session() {
+    bounded(async {
+        for next in [true, false] {
+            let (fx, proxy, mut s) = beside_a_table(two_second_drain()).await;
+            drop_a_lookup_at_its_close(&fx, &proxy, &mut s).await;
+            let r = if next {
+                let mut script = s.script("SELECT 1");
+                within("the next statement", script.next())
+                    .await
+                    .unwrap()
+                    .map(|_| ())
+            } else {
+                within("the settle", s.settle()).await
+            };
+            assert!(plainly_closed(&r), "next {next}: {r:?}");
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_explain_whose_own_close_is_never_answered_ends_the_session() {
+    bounded(async {
+        let plan = explain_request(Engine::Postgres, "SELECT 1", ExplainMode::Plan).unwrap();
+        for in_block in [false, true] {
+            let (_fx, proxy, mut s) = beside_a_table(short_drain()).await;
+            if in_block {
+                s.begin().await.unwrap();
+            }
+            // Its open and the EXPLAIN itself answer.
+            hold_after(&proxy, 2);
+            let r = within("the explain", s.explain(&plan)).await.map(|_| ());
+            assert!(plainly_closed(&r), "in_block {in_block}: {r:?}");
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+// A failed block refuses the explain's savepoint, and the explain then closes it by itself.
+#[tokio::test]
+async fn an_explain_whose_refused_savepoint_is_never_closed_ends_the_session() {
+    bounded(async {
+        let plan = explain_request(Engine::Postgres, "SELECT 1", ExplainMode::Plan).unwrap();
+        let (_fx, proxy, mut s) = beside_a_table(short_drain()).await;
+        s.begin().await.unwrap();
+        let failed = run(&mut s, BAD_READ, Limits::default()).await.remove(0);
+        assert!(failed.is_err(), "the read did not fail the block");
+        assert_eq!(s.transaction_state(), TxnState::Failed);
+        proxy.flow.send_replace(Flow::PastError {
+            seen: false,
+            ready: 1,
+        });
+        let r = within("the explain", s.explain(&plan)).await.map(|_| ());
+        assert!(plainly_closed(&r), "{r:?}");
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+// The write's end was read before the close was sent, so its fate is known either way.
+#[tokio::test]
+async fn a_dropped_write_that_ended_before_a_close_was_held_leaves_no_doubt() {
+    bounded(async {
+        let t = RelationRef::new("public", "t");
+        for (end, saved) in [("ROLLBACK", true), ("COMMIT", false)] {
+            for by_close in [true, false] {
+                let label = format!("{end} {by_close}");
+                let (fx, proxy, holder, mut s) = dropped_insert_with(two_second_drain()).await;
+                // The insert and the freeing of its statement answer before the lookup does.
+                hold_after(&proxy, 2 + LOOKUP_ANSWERS);
+                holder.batch_execute(end).await.unwrap();
+                let r = within(&label, s.relation_objects(&t)).await;
+                assert!(
+                    matches!(
+                        r,
+                        Err(IntrospectError::Execute(ExecuteError::SessionClosed))
+                    ),
+                    "{label}: {r:?}"
+                );
+                let v = fx.db.scalar("SELECT v FROM t").await;
+                let kept = if saved { "session" } else { "holder" };
+                assert_eq!(v.as_deref(), Some(kept), "{label}");
+                if !by_close {
+                    let r = settled(&mut s).await;
+                    assert!(plainly_closed(&r), "{label}: {r:?}");
+                }
+                let c = closed(s).await;
+                assert!(
+                    if saved { c.is_ok() } else { duplicate_key(&c) },
+                    "{label}: {c:?}"
+                );
+            }
+        }
     })
     .await;
 }

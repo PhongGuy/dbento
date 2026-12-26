@@ -1042,6 +1042,17 @@ async fn stop_request(owed: &SharedOwed, cancel: &PgCancel) {
     }
 }
 
+/// Runs a command of the session's own, sent on the first poll, for at most the drain cap. `None`
+/// past it: the command may still run, so the caller must end the session.
+async fn own_command(
+    client: &Client,
+    cancel: &PgCancel,
+    sql: &str,
+) -> Option<Result<(), tokio_postgres::Error>> {
+    let answer = tokio::time::timeout(cancel.drain_cap, client.batch_execute(sql)).await;
+    answer.ok()
+}
+
 /// Makes sure a dropped bare lookup's cancel can reach nothing that follows, or closes the
 /// session. Dropped midway, the next settle starts over.
 async fn fence_bare_cancel(
@@ -1060,14 +1071,11 @@ async fn fence_bare_cancel(
         Landing::NotSent => true,
         // The signal is with the backend, which drops it by the time it has answered this. It
         // may answer with the cancel itself.
-        Landing::Landed => {
-            let fence = client.batch_execute("");
-            match tokio::time::timeout(cancel.drain_cap, fence).await {
-                Ok(Ok(())) => true,
-                Ok(Err(e)) => e.code().is_some_and(|c| c.code() == "57014"),
-                Err(_) => false,
-            }
-        }
+        Landing::Landed => match own_command(client, cancel, "").await {
+            Some(Ok(())) => true,
+            Some(Err(e)) => e.code().is_some_and(|c| c.code() == "57014"),
+            None => false,
+        },
         Landing::Unknown => false,
     };
     if !harmless {
@@ -1095,7 +1103,7 @@ async fn settle_owed(
     // sent again: a second ROLLBACK TO would fail the user's block.
     let closing = lock(owed).closing;
     if closing != Block::None {
-        if client.batch_execute("").await.is_err() {
+        if !matches!(own_command(client, cancel, "").await, Some(Ok(()))) {
             abort.abort();
             return Err(ExecuteError::SessionClosed);
         }
@@ -1144,24 +1152,27 @@ async fn settle_owed(
         // A cancel sent during the drain, the cap's own included, must land before the close.
         cancel.spend().await;
     }
-    // Taken in the same poll that sends the close, since `batch_execute` sends on first poll.
+    // Taken in the same poll that sends the close, since `own_command` sends on first poll.
     let block = {
         let mut o = lock(owed);
         o.closing = std::mem::take(&mut o.block);
         o.closing
     };
-    if let Some(close) = block.close()
-        && let Err(e) = client.batch_execute(close).await
-    {
-        // The user's block had failed and refused the savepoint, so nothing of ours is open.
-        let never_opened =
-            block == Block::Savepoint && e.code().is_some_and(|c| c.code() == "3B001");
-        if !never_opened {
+    if let Some(close) = block.close() {
+        match own_command(client, cancel, close).await {
+            Some(Ok(())) => {}
+            // The user's block had failed and refused the savepoint, so nothing of ours is open.
+            Some(Err(e))
+                if block == Block::Savepoint && e.code().is_some_and(|c| c.code() == "3B001") =>
+            {
+                await_ready(client, true).await;
+            }
             // The transaction state is unknown, so the session must not run anything else.
-            abort.abort();
-            return Err(ExecuteError::SessionClosed);
+            Some(Err(_)) | None => {
+                abort.abort();
+                return Err(ExecuteError::SessionClosed);
+            }
         }
-        await_ready(client, true).await;
     }
     lock(owed).closing = Block::None;
     drain_error.map_or(Ok(()), Err)
@@ -2789,10 +2800,12 @@ impl PgDriver {
                     // harmlessly; it stays owed until that close is sent.
                     self.cancel.spend().await;
                     lock(&self.owed).block = Block::None;
-                    let _ = self
-                        .client
-                        .batch_execute(Block::Savepoint.close().unwrap_or_default())
-                        .await;
+                    let close = Block::Savepoint.close().unwrap_or_default();
+                    let closed = own_command(&self.client, &self.cancel, close).await;
+                    if closed.is_none() {
+                        self.connection.abort();
+                        return Err(ExecuteError::SessionClosed);
+                    }
                 }
                 Err(err)
             }
