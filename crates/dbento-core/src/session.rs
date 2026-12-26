@@ -1007,6 +1007,17 @@ impl ExecuteError {
         }
     }
 
+    /// The error of a COMMIT that `engine` answered well although it rolled back.
+    pub(crate) fn commit_rolled_back(code: &str, engine: &str) -> Self {
+        Self::database(
+            code,
+            format!(
+                "the transaction had already failed, so {engine} rolled it back; none of its \
+                 changes were saved"
+            ),
+        )
+    }
+
     /// This database error of a write that may have been saved, whole or in part. `doubt` follows its
     /// message, and must say so itself and ask for a check.
     pub(crate) fn doubting(mut self, doubt: &str) -> Self {
@@ -1397,9 +1408,10 @@ pub async fn connect(
         Engine::Postgres => {
             let d = PgDriver::connect(params).await?;
             let level = d.read_only_level(read_only);
+            let unconfirmed = flag(level).sharing(d.write_open());
             Ok(Session {
                 inner: SessionInner::Postgres(d),
-                unconfirmed: flag(level),
+                unconfirmed,
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -2078,7 +2090,9 @@ impl Session {
     /// Postgres first waits for the write to end, under the cap, and past it cancels the write:
     /// `StoppedAtDrainCap` once the server confirms the stop, awaited until no further row has
     /// arrived for 2 s and for 15 s at most once the cancel is done, otherwise `SessionClosed`
-    /// with the session closed, its fate unknown; a dropped read's failure is reported, once,
+    /// with the session closed, its fate unknown. A command of the session's own, such as the end
+    /// of a read-only wrapper, that stays unanswered for as long as the cap closes the session too
+    /// and casts no doubt on an earlier write. A dropped read's failure is reported, once,
     /// only when it failed the caller's open transaction, and the transaction state may not
     /// reflect a dropped statement until a settle. A rollback of the transaction discards such a
     /// read's failure, unless a refused statement or a commit already met the failed block, and
@@ -2966,7 +2980,9 @@ impl Session {
     /// session is closed.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
     /// [`ExecuteError::WriteUnconfirmed`]. On Postgres, MySQL and libSQL, when an earlier
-    /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. If
+    /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. A
+    /// stop that Postgres confirmed after such an error is told with it in one
+    /// [`ExecuteError::SessionEnded`]. If
     /// libSQL can name why the session ended, that error stands after the reason, in
     /// [`ExecuteError::SessionEnded`] where no write's fate is unknown.
     pub async fn close(self) -> Result<(), ExecuteError> {

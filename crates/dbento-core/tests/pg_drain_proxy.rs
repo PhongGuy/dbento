@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dbento_core::{ExecuteError, Limits, RelationRef, Script, Session, SessionOptions, TxnError};
+use dbento_core::{
+    Engine, ExecuteError, ExplainMode, IntrospectError, Limits, RelationRef, Script, Session,
+    SessionOptions, TxnError, TxnState, explain_request,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -14,6 +17,7 @@ use crate::dropped_first_step::{
     abandon, bounded, closed, division_by_zero, dropped_settle, duplicate_key, settled, tells_both,
     until,
 };
+use crate::pg_failed_commit::{ROLLED_BACK, rolled_back};
 use crate::support::pg_proxy::{proxied_fixture, route_through};
 use crate::support::{PgFixture, named, pg_fixture, run, values};
 
@@ -29,9 +33,10 @@ enum Flow {
     UpToError {
         end: bool,
     },
-    /// Passes everything up to and including the next CommandComplete, then closes the session's
-    /// connection. Set it only while the server is silent.
-    UpToComplete,
+    /// `UpToError` for the next CommandComplete.
+    UpToComplete {
+        end: bool,
+    },
     /// Passes whole messages up to the next error, already `seen` if there is none to wait for,
     /// and `ready` ReadyForQuery messages past it, then acts as `Hold`.
     PastError {
@@ -124,14 +129,20 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
             Flow::Open => (held.len(), over),
             Flow::Hold => (0, false),
             Flow::Cut => (0, true),
-            Flow::UpToError { end } => match end_of(b'E', &held) {
+            Flow::UpToError { end } | Flow::UpToComplete { end } => match end_of(
+                if matches!(now, Flow::UpToError { .. }) {
+                    b'E'
+                } else {
+                    b'C'
+                },
+                &held,
+            ) {
                 Some(pass) => {
                     flow.send_replace(Flow::Hold);
                     (pass, end)
                 }
                 None => (0, false),
             },
-            Flow::UpToComplete => end_of(b'C', &held).map_or((0, false), |pass| (pass, true)),
             Flow::PastError { seen, ready } => {
                 let (pass, next) = past_error(&held, seen, ready);
                 flow.send_replace(next);
@@ -256,6 +267,13 @@ async fn a_settle_dropped_while_it_cancels_a_dropped_read_leaves_the_session_usa
 
 /// A session through a proxy whose dropped insert waits on the holder's open insert of its key.
 async fn dropped_insert_behind_a_proxy() -> (PgFixture, Proxy, tokio_postgres::Client, Session) {
+    dropped_insert_with(SessionOptions::default()).await
+}
+
+/// `dropped_insert_behind_a_proxy` for a session with `opts`.
+async fn dropped_insert_with(
+    opts: SessionOptions,
+) -> (PgFixture, Proxy, tokio_postgres::Client, Session) {
     let (fx, proxy) = through_a_proxy().await;
     let holder = fx.db.admin().await;
     holder
@@ -266,9 +284,147 @@ async fn dropped_insert_behind_a_proxy() -> (PgFixture, Proxy, tokio_postgres::C
         .batch_execute("BEGIN; INSERT INTO t VALUES (1, 'holder')")
         .await
         .unwrap();
-    let mut s = fx.session(SessionOptions::default()).await;
+    let mut s = fx.session(opts).await;
     abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
     (fx, proxy, holder, s)
+}
+
+/// Looks a schema list up on `s` and cuts the connection while the lookup waits for the dropped
+/// insert.
+async fn cut_under_a_lookup(proxy: &Proxy, s: &mut Session) {
+    let (looked, ()) = tokio::join!(s.schemas(), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        proxy.flow.send_replace(Flow::Cut);
+    });
+    assert!(looked.is_err(), "the lookup answered through the cut");
+}
+
+#[tokio::test]
+async fn a_write_lost_under_a_lookup_is_told_by_the_close() {
+    bounded(async {
+        let (_fx, proxy, _holder, mut s) = dropped_insert_behind_a_proxy().await;
+        cut_under_a_lookup(&proxy, &mut s).await;
+        let c = closed(s).await;
+        assert!(unconfirmed(&c), "{c:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_write_lost_under_a_lookup_is_told_once_by_the_settle() {
+    bounded(async {
+        let (_fx, proxy, _holder, mut s) = dropped_insert_behind_a_proxy().await;
+        cut_under_a_lookup(&proxy, &mut s).await;
+        let r = settled(&mut s).await;
+        assert!(unconfirmed(&r), "{r:?}");
+        let again = settled(&mut s).await;
+        assert!(
+            matches!(again, Err(ExecuteError::SessionClosed)),
+            "{again:?}"
+        );
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_write_stopped_at_the_cap_under_a_lookup_is_told_once() {
+    bounded(async {
+        for by_close in [true, false] {
+            let (_fx, _proxy, _holder, mut s) = dropped_insert_with(short_drain()).await;
+            assert!(s.schemas().await.is_err(), "the lookup outlived the stop");
+            if !by_close {
+                let r = settled(&mut s).await;
+                assert!(matches!(r, Err(ExecuteError::StoppedAtDrainCap)), "{r:?}");
+                let again = settled(&mut s).await;
+                assert!(
+                    matches!(again, Err(ExecuteError::SessionClosed)),
+                    "{again:?}"
+                );
+            }
+            let c = closed(s).await;
+            let told = matches!(c, Err(ExecuteError::StoppedAtDrainCap));
+            assert!(told == by_close && (told || c.is_ok()), "{by_close}: {c:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dropped_write_that_a_lookup_saw_saved_gives_no_warning() {
+    bounded(async {
+        for by_close in [true, false] {
+            let (fx, proxy, holder, mut s) = dropped_insert_behind_a_proxy().await;
+            holder.batch_execute("ROLLBACK").await.unwrap();
+            s.schemas().await.unwrap();
+            let saved = fx.db.scalar("SELECT v FROM t").await;
+            assert_eq!(saved.as_deref(), Some("session"));
+            cut(&proxy, &s).await;
+            if !by_close {
+                let r = settled(&mut s).await;
+                assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+            }
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// Whether `r` says that the session closed and warns of nothing.
+fn plainly_closed(r: &Result<(), ExecuteError>) -> bool {
+    matches!(r, Err(ExecuteError::SessionClosed))
+}
+
+#[tokio::test]
+async fn a_dropped_write_cut_off_right_after_its_end_gives_no_warning() {
+    bounded(async {
+        for by_close in [true, false] {
+            let (_fx, proxy, holder, mut s) = dropped_insert_behind_a_proxy().await;
+            proxy.flow.send_replace(Flow::UpToComplete { end: true });
+            holder.batch_execute("ROLLBACK").await.unwrap();
+            if !by_close {
+                let r = settled(&mut s).await;
+                assert!(plainly_closed(&r), "{r:?}");
+            }
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+// The execute itself had read that the insert was done. With values that proves nothing.
+#[tokio::test]
+async fn a_write_dropped_after_its_end_was_read_is_unconfirmed_only_with_values() {
+    bounded(async {
+        for bound in [false, true] {
+            let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+            {
+                let v = values(&[(named(":v"), Some("1"))]);
+                let mut script = if bound {
+                    s.script_with("INSERT INTO t VALUES (:v)", &v).unwrap()
+                } else {
+                    s.script("INSERT INTO t VALUES (1)")
+                };
+                let pending = script.next().await.unwrap().unwrap();
+                proxy.flow.send_replace(Flow::UpToComplete { end: false });
+                let execute = pending.execute(Limits::default());
+                let r = tokio::time::timeout(Duration::from_millis(500), execute).await;
+                assert!(r.is_err(), "the insert answered through the hold");
+            }
+            cut(&proxy, &s).await;
+            let r = settled(&mut s).await;
+            assert!(
+                if bound {
+                    unconfirmed(&r)
+                } else {
+                    plainly_closed(&r)
+                },
+                "bound {bound}: {r:?}"
+            );
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -325,19 +481,11 @@ async fn a_rollback_lost_with_the_connection_leaves_the_read_error_for_close() {
     let (fx, proxy) = through_a_proxy().await;
     let mut s = fx.session(SessionOptions::default()).await;
     s.begin().await.unwrap();
-    let mut one_row = Limits::default();
-    one_row.max_rows = Some(1);
-    let cut = "SELECT repeat('x', 20000), 1 / (4 - g) FROM generate_series(1, 4) g";
-    run(&mut s, cut, one_row).await.remove(0).unwrap();
-    {
-        let mut script = s.script("ROLLBACK");
-        let pending = script.next().await.unwrap().unwrap();
-        // Held from here on, so the ROLLBACK's answer never arrives.
-        proxy.flow.send_replace(Flow::Hold);
-        let execute = pending.execute(Limits::default());
-        let r = tokio::time::timeout(Duration::from_millis(300), execute).await;
-        assert!(r.is_err(), "the ROLLBACK answered through the hold");
-    }
+    run(&mut s, FAILS_ONCE_CUT, one_row())
+        .await
+        .remove(0)
+        .unwrap();
+    drop_a_statement(&proxy, &mut s, "ROLLBACK").await;
     proxy.flow.send_replace(Flow::Cut);
     let r = settled(&mut s).await;
     assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
@@ -350,10 +498,108 @@ async fn an_error_read_before_the_connection_is_lost_stays_for_close() {
     let (_fx, proxy, holder, mut s) = dropped_insert_behind_a_proxy().await;
     proxy.flow.send_replace(Flow::UpToError { end: true });
     holder.batch_execute("COMMIT").await.unwrap();
+    // The refusal was read, so nothing about the insert is unknown.
     let r = settled(&mut s).await;
-    assert!(matches!(r, Err(ExecuteError::WriteUnconfirmed)), "{r:?}");
+    assert!(plainly_closed(&r), "{r:?}");
     let c = closed(s).await;
     assert!(duplicate_key(&c), "{c:?}");
+}
+
+#[tokio::test]
+async fn a_commit_refused_before_the_connection_is_lost_is_told_once() {
+    bounded(async {
+        let (fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        let admin = fx.db.admin().await;
+        admin
+            .batch_execute("CREATE TABLE d(k int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+            .await
+            .unwrap();
+        s.begin().await.unwrap();
+        run(&mut s, "INSERT INTO d VALUES (1), (1)", Limits::default())
+            .await
+            .remove(0)
+            .unwrap();
+        drop_a_commit(&proxy, &mut s).await;
+        proxy.flow.send_replace(Flow::UpToError { end: true });
+        let r = settled(&mut s).await;
+        assert!(plainly_closed(&r), "{r:?}");
+        let c = closed(s).await;
+        assert!(duplicate_key(&c), "{c:?}");
+    })
+    .await;
+}
+
+/// A read that fails on its fourth row, long after `one_row` has cut it.
+const FAILS_ONCE_CUT: &str = "SELECT repeat('x', 20000), 1 / (4 - g) FROM generate_series(1, 4) g";
+
+fn one_row() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_rows = Some(1);
+    limits
+}
+
+/// Drops the execute of `sql` once it is sent, its answer held by the proxy.
+async fn drop_a_statement(proxy: &Proxy, s: &mut Session, sql: &str) {
+    let mut script = s.script(sql);
+    let pending = script.next().await.unwrap().unwrap();
+    proxy.flow.send_replace(Flow::Hold);
+    let execute = pending.execute(Limits::default());
+    let r = tokio::time::timeout(Duration::from_millis(300), execute).await;
+    assert!(r.is_err(), "{sql} answered through the hold");
+}
+
+#[tokio::test]
+async fn a_dropped_commit_of_a_failed_transaction_tells_both_errors_once() {
+    bounded(async {
+        for by_close in [false, true] {
+            let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+            s.begin().await.unwrap();
+            run(&mut s, FAILS_ONCE_CUT, one_row())
+                .await
+                .remove(0)
+                .unwrap();
+            drop_a_statement(&proxy, &mut s, "COMMIT").await;
+            proxy.flow.send_replace(Flow::Open);
+            let r = if by_close {
+                closed(s).await
+            } else {
+                let r = settled(&mut s).await;
+                settled(&mut s).await.unwrap();
+                assert_eq!(s.transaction_state(), TxnState::Idle);
+                closed(s).await.unwrap();
+                r
+            };
+            let Err(ExecuteError::Database { code, message, .. }) = &r else {
+                panic!("by close {by_close}: {r:?}");
+            };
+            assert_eq!(code, "25P02");
+            assert!(
+                message.starts_with("an earlier statement failed: division by zero")
+                    && message.ends_with(ROLLED_BACK),
+                "{message}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dropped_commit_of_a_transaction_known_to_have_failed_is_an_error_once() {
+    bounded(async {
+        let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        let bad = run(&mut s, "SELECT 1 / 0", Limits::default())
+            .await
+            .remove(0);
+        assert!(bad.is_err());
+        drop_a_statement(&proxy, &mut s, "COMMIT").await;
+        proxy.flow.send_replace(Flow::Open);
+        let r = settled(&mut s).await;
+        assert!(rolled_back(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    })
+    .await;
 }
 
 /// An insert that divides by zero once it has slept, since void's text is empty.
@@ -362,6 +608,13 @@ const FAILS: &str = "INSERT INTO t(k) SELECT 1 / length(pg_sleep(1)::text)";
 /// `dropped_insert_behind_a_proxy` for a session that still keeps the error of a write dropped
 /// before that insert.
 async fn a_failed_and_a_waiting_write() -> (PgFixture, Proxy, tokio_postgres::Client, Session) {
+    a_failed_and_a_waiting_write_with(SessionOptions::default()).await
+}
+
+/// `a_failed_and_a_waiting_write` for a session with `opts`.
+async fn a_failed_and_a_waiting_write_with(
+    opts: SessionOptions,
+) -> (PgFixture, Proxy, tokio_postgres::Client, Session) {
     let (fx, proxy) = through_a_proxy().await;
     let holder = fx.db.admin().await;
     holder
@@ -372,7 +625,7 @@ async fn a_failed_and_a_waiting_write() -> (PgFixture, Proxy, tokio_postgres::Cl
         .batch_execute("BEGIN; INSERT INTO t VALUES (1, 'holder')")
         .await
         .unwrap();
-    let mut s = fx.session(SessionOptions::default()).await;
+    let mut s = fx.session(opts).await;
     abandon(&mut s, FAILS).await;
     abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
     (fx, proxy, holder, s)
@@ -384,6 +637,29 @@ async fn closing_after_a_failed_and_a_lost_write_tells_both() {
         let (_fx, proxy, _holder, s) = a_failed_and_a_waiting_write().await;
         cut(&proxy, &s).await;
         tells_both("postgres", &closed(s).await, "division by zero");
+    })
+    .await;
+}
+
+// The server confirmed the stop, so both fates are known.
+#[tokio::test]
+async fn closing_after_a_failed_and_a_stopped_write_tells_both_without_a_doubt() {
+    bounded(async {
+        // Long enough for the first write to fail on its own.
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_secs(2));
+        let (_fx, _proxy, _holder, s) = a_failed_and_a_waiting_write_with(opts).await;
+        let c = closed(s).await;
+        let Err(e @ ExecuteError::SessionEnded { reason }) = &c else {
+            panic!("{c:?}");
+        };
+        let stop = ExecuteError::StoppedAtDrainCap.to_string();
+        assert!(
+            reason.starts_with("an earlier statement failed: division by zero")
+                && reason.ends_with(&stop),
+            "{reason}"
+        );
+        assert!(!e.write_unconfirmed(), "{e}");
     })
     .await;
 }
@@ -616,7 +892,7 @@ async fn a_write_cut_off_right_after_its_answer_is_unconfirmed_only_with_values(
                 s.script("INSERT INTO t VALUES (1)")
             };
             let pending = script.next().await.unwrap().unwrap();
-            proxy.flow.send_replace(Flow::UpToComplete);
+            proxy.flow.send_replace(Flow::UpToComplete { end: true });
             let r = pending.execute(Limits::default()).await.map(|_| ());
             if bound {
                 assert!(unconfirmed(&r), "{r:?}");
@@ -906,6 +1182,176 @@ async fn a_lookup_dropped_while_its_own_close_is_in_flight_lets_the_next_one_run
             .remove(0);
         assert!(next.is_ok(), "{:?}", next.err());
         closed(s).await.unwrap();
+    })
+    .await;
+}
+
+/// How long a call may take that a drain cap of at most 2 s limits.
+async fn within<T>(what: &str, call: impl Future<Output = T>) -> T {
+    let r = tokio::time::timeout(Duration::from_secs(8), call).await;
+    r.unwrap_or_else(|_| panic!("{what} waited without a limit"))
+}
+
+/// `SessionOptions` with a 2 s drain cap, long enough to drop a call before it.
+fn two_second_drain() -> SessionOptions {
+    let mut opts = SessionOptions::default();
+    opts.bounds.drain = Some(Duration::from_secs(2));
+    opts
+}
+
+/// Lets `ready` answers through and holds every later one.
+fn hold_after(proxy: &Proxy, ready: usize) {
+    proxy
+        .flow
+        .send_replace(Flow::PastError { seen: true, ready });
+}
+
+/// The answers to a lookup's open, prepare and query. The next one is to its close.
+const LOOKUP_ANSWERS: usize = 3;
+
+#[tokio::test]
+async fn a_lookup_whose_own_close_is_never_answered_ends_the_session() {
+    bounded(async {
+        let mut read_only = short_drain();
+        read_only.force_read_only = true;
+        let t = RelationRef::new("public", "t");
+        for (label, opts, in_block) in [
+            ("its own block", short_drain(), false),
+            ("a savepoint", short_drain(), true),
+            ("the read-only wrapper", read_only, false),
+        ] {
+            let (_fx, proxy, mut s) = beside_a_table(opts).await;
+            if in_block {
+                s.begin().await.unwrap();
+            }
+            hold_after(&proxy, LOOKUP_ANSWERS);
+            let r = within(label, s.relation_objects(&t)).await;
+            assert!(
+                matches!(
+                    r,
+                    Err(IntrospectError::Execute(ExecuteError::SessionClosed))
+                ),
+                "{label}: {r:?}"
+            );
+            let r = settled(&mut s).await;
+            assert!(plainly_closed(&r), "{label}: {r:?}");
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "{label}");
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// Drops a lookup that has sent its close, whose answer the proxy holds from then on.
+async fn drop_a_lookup_at_its_close(fx: &PgFixture, proxy: &Proxy, s: &mut Session) {
+    let t = RelationRef::new("public", "t");
+    let closing = "SELECT count(*)::text FROM pg_stat_activity \
+         WHERE datname = current_database() AND state = 'idle' AND query = 'ROLLBACK'";
+    hold_after(proxy, LOOKUP_ANSWERS);
+    tokio::select! {
+        r = s.relation_objects(&t) => panic!("the lookup answered through the hold: {r:?}"),
+        sent = until(|| async { fx.db.scalar(closing).await.as_deref() == Some("1") }) => {
+            assert!(sent, "the lookup never sent its close");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_lookups_close_that_is_never_answered_ends_the_session() {
+    bounded(async {
+        for next in [true, false] {
+            let (fx, proxy, mut s) = beside_a_table(two_second_drain()).await;
+            drop_a_lookup_at_its_close(&fx, &proxy, &mut s).await;
+            let r = if next {
+                let mut script = s.script("SELECT 1");
+                within("the next statement", script.next())
+                    .await
+                    .unwrap()
+                    .map(|_| ())
+            } else {
+                within("the settle", s.settle()).await
+            };
+            assert!(plainly_closed(&r), "next {next}: {r:?}");
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_explain_whose_own_close_is_never_answered_ends_the_session() {
+    bounded(async {
+        let plan = explain_request(Engine::Postgres, "SELECT 1", ExplainMode::Plan).unwrap();
+        for in_block in [false, true] {
+            let (_fx, proxy, mut s) = beside_a_table(short_drain()).await;
+            if in_block {
+                s.begin().await.unwrap();
+            }
+            // Its open and the EXPLAIN itself answer.
+            hold_after(&proxy, 2);
+            let r = within("the explain", s.explain(&plan)).await.map(|_| ());
+            assert!(plainly_closed(&r), "in_block {in_block}: {r:?}");
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+// A failed block refuses the explain's savepoint, and the explain then closes it by itself.
+#[tokio::test]
+async fn an_explain_whose_refused_savepoint_is_never_closed_ends_the_session() {
+    bounded(async {
+        let plan = explain_request(Engine::Postgres, "SELECT 1", ExplainMode::Plan).unwrap();
+        let (_fx, proxy, mut s) = beside_a_table(short_drain()).await;
+        s.begin().await.unwrap();
+        let failed = run(&mut s, BAD_READ, Limits::default()).await.remove(0);
+        assert!(failed.is_err(), "the read did not fail the block");
+        assert_eq!(s.transaction_state(), TxnState::Failed);
+        proxy.flow.send_replace(Flow::PastError {
+            seen: false,
+            ready: 1,
+        });
+        let r = within("the explain", s.explain(&plan)).await.map(|_| ());
+        assert!(plainly_closed(&r), "{r:?}");
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+// The write's end was read before the close was sent, so its fate is known either way.
+#[tokio::test]
+async fn a_dropped_write_that_ended_before_a_close_was_held_leaves_no_doubt() {
+    bounded(async {
+        let t = RelationRef::new("public", "t");
+        for (end, saved) in [("ROLLBACK", true), ("COMMIT", false)] {
+            for by_close in [true, false] {
+                let label = format!("{end} {by_close}");
+                let (fx, proxy, holder, mut s) = dropped_insert_with(two_second_drain()).await;
+                // The insert and the freeing of its statement answer before the lookup does.
+                hold_after(&proxy, 2 + LOOKUP_ANSWERS);
+                holder.batch_execute(end).await.unwrap();
+                let r = within(&label, s.relation_objects(&t)).await;
+                assert!(
+                    matches!(
+                        r,
+                        Err(IntrospectError::Execute(ExecuteError::SessionClosed))
+                    ),
+                    "{label}: {r:?}"
+                );
+                let v = fx.db.scalar("SELECT v FROM t").await;
+                let kept = if saved { "session" } else { "holder" };
+                assert_eq!(v.as_deref(), Some(kept), "{label}");
+                if !by_close {
+                    let r = settled(&mut s).await;
+                    assert!(plainly_closed(&r), "{label}: {r:?}");
+                }
+                let c = closed(s).await;
+                assert!(
+                    if saved { c.is_ok() } else { duplicate_key(&c) },
+                    "{label}: {c:?}"
+                );
+            }
+        }
     })
     .await;
 }

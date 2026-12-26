@@ -19,7 +19,9 @@ pub(crate) struct Unconfirmed {
     engine: Engine,
     /// The database itself refuses the session's writes.
     enforced: bool,
-    open: bool,
+    /// Shared with the Postgres driver, which clears it once a dropped statement's fate is read
+    /// where no caller of the session sees it.
+    open: Arc<AtomicBool>,
     /// A `Session::commit` sent its COMMIT and nobody has told how it ended. Apart from `open`, so
     /// a refused commit leaves an earlier statement's flag alone.
     commit_sent: Arc<AtomicBool>,
@@ -31,9 +33,14 @@ impl Unconfirmed {
         Unconfirmed {
             engine,
             enforced,
-            open: false,
+            open: Arc::default(),
             commit_sent: Arc::default(),
         }
+    }
+
+    /// This flag with `open` as its unconfirmed statement, which the driver clears as well.
+    pub(crate) fn sharing(self, open: Arc<AtomicBool>) -> Self {
+        Unconfirmed { open, ..self }
     }
 
     /// What a driver's `commit` sets in the poll that sends its COMMIT, so a commit dropped before
@@ -50,7 +57,7 @@ impl Unconfirmed {
     /// Whether a statement or a COMMIT was still unconfirmed, which the caller now tells.
     fn take_open(&mut self) -> bool {
         let commit = self.commit_sent.swap(false, Ordering::SeqCst);
-        std::mem::take(&mut self.open) || commit
+        self.open.swap(false, Ordering::SeqCst) || commit
     }
 
     /// Notes `sql`, about to run in transaction `state`. Called before `execute` awaits, so a
@@ -58,7 +65,7 @@ impl Unconfirmed {
     /// Returns whether `sql` could persist.
     pub(crate) fn sending(&mut self, sql: &str, c: &Classification, state: TxnState) -> bool {
         let persists = may_persist(self.engine, self.enforced, sql, c, state);
-        self.open |= persists;
+        self.open.fetch_or(persists, Ordering::SeqCst);
         persists
     }
 
@@ -227,7 +234,7 @@ impl Unconfirmed {
 
     /// The database confirmed the end of everything sent.
     fn ended(&mut self) {
-        self.open = false;
+        self.open.store(false, Ordering::SeqCst);
         self.commit_answered();
     }
 
@@ -637,9 +644,21 @@ mod tests {
 
     /// A flag on `engine` with a write still open.
     fn open(engine: Engine) -> Unconfirmed {
-        let mut flag = Unconfirmed::new(engine, false);
-        flag.open = true;
-        flag
+        Unconfirmed::new(engine, false).sharing(Arc::new(AtomicBool::new(true)))
+    }
+
+    fn is_open(flag: &Unconfirmed) -> bool {
+        flag.open.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_driver_that_read_the_end_of_a_write_clears_its_warning() {
+        let shared = Arc::<AtomicBool>::default();
+        let mut flag = Unconfirmed::new(Engine::Postgres, false).sharing(Arc::clone(&shared));
+        flag.sending(WRITE, &classified(Engine::Postgres, WRITE), TxnState::Idle);
+        assert!(shared.swap(false, Ordering::SeqCst), "the write is open");
+        let r = flag.seen(CLOSED);
+        assert!(plain(&r), "{r:?}");
     }
 
     /// Whether an open write on `engine` still warns after `step`.
@@ -912,10 +931,10 @@ mod tests {
             let mut flag = after(&[sent]);
             let passed = flag.unheard::<()>(Err(e), unseen).unwrap_err();
             assert_eq!(passed.to_string(), told, "{label}");
-            assert_eq!(flag.open, sent == WRITE, "{label}");
+            assert_eq!(is_open(&flag), sent == WRITE, "{label}");
         }
         let mut flag = after(&[WRITE]);
-        assert!(flag.unheard(Ok(()), true).is_ok() && flag.open);
+        assert!(flag.unheard(Ok(()), true).is_ok() && is_open(&flag));
     }
 
     #[test]
@@ -1041,10 +1060,10 @@ mod tests {
             let mut flag = after(&[sent]);
             let passed = flag.after_earlier::<()>(Err(e), later_lost).unwrap_err();
             assert_eq!(passed.to_string(), told, "{label}");
-            assert_eq!(flag.open, sent == WRITE, "{label}");
+            assert_eq!(is_open(&flag), sent == WRITE, "{label}");
         }
         let mut flag = after(&[WRITE]);
-        assert!(flag.after_earlier(Ok(()), true).is_ok() && flag.open);
+        assert!(flag.after_earlier(Ok(()), true).is_ok() && is_open(&flag));
     }
 
     #[test]

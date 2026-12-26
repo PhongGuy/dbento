@@ -189,6 +189,8 @@ impl Driver for S3Session {
 
     async fn prepare_next(script: &mut S3Script) -> Option<Result<Prepared, ExecuteError>> {
         let next = script.statements.pop_front()?;
+        // Cancels issued before this statement are spent; a later one stops it before it is sent.
+        script.shared.cancel.spend();
         let parsed = if script.shared.closed.load(Ordering::Relaxed) {
             Err(ExecuteError::SessionClosed)
         } else {
