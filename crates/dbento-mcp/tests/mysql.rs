@@ -1,4 +1,4 @@
-//! The MCP tools on MySQL and MariaDB: read-only by the database, transaction control refused,
+//! The MCP tools on MySQL and MariaDB: read-only sessions, transaction control refused,
 //! writes filed with their unguarded kinds, and the timeout and a client cancel stop the
 //! statement on the server.
 use std::time::Duration;
@@ -9,11 +9,21 @@ use dbento_core::{
     Decision, GrantState, HistoryOutcome, Limits, Secret, Session, SessionOptions, Unguarded,
     Workspace, connect,
 };
-use dbento_testkit::{MyDb, mariadb_db, my_matrix, mysql_db};
+use dbento_testkit::{
+    KNOWN_LOCK, MyDb, MyProxy, NUMS_SQL, mariadb_db, my_matrix, mysql_db, prepare_ways, untouched,
+    ways_through,
+};
 use serde_json::{Value, json};
 
 fn q(sql: &str) -> Value {
     json!({"connection": "my", "sql": sql})
+}
+
+/// Runs one server's round of a test, which hangs no longer than this.
+async fn within<F: Future>(label: &str, f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(180), f)
+        .await
+        .unwrap_or_else(|_| panic!("{label}: hung"))
 }
 
 async fn until(db: &MyDb, sql: &str, want: &str) -> bool {
@@ -346,6 +356,100 @@ async fn a_cancelled_write_with_no_answer_is_recorded_as_unsure() {
     };
     assert!(message.contains("may or may not have"), "{message}");
     assert_eq!(server.approvals().grant_state(&id), GrantState::Started);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_known_way_through_changes_a_table_by_query() {
+    for (label, db) in my_matrix().await {
+        within(&label, async {
+            prepare_ways(&db).await;
+            let server = TestServer::mysql(&db, "").await;
+            for sql in ways_through(&db) {
+                let r = server.call("query", q(&sql)).await;
+                assert!(untouched(&db).await, "{label}: {sql}: {r:?}");
+            }
+            let r = server.ok("query", q("SELECT a FROM t ORDER BY a")).await;
+            assert_eq!(r["row_count"], 2, "{label}: {r}");
+            assert_eq!(r["read_only_enforcement"], "database", "{label}: {r}");
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_the_lock_answers_best_effort_and_still_serves_a_cut_read() {
+    for (label, db) in my_matrix().await {
+        within(&label, async {
+            db.scalar(NUMS_SQL).await;
+            db.scalar("CREATE PROCEDURE p_slow() DO SLEEP(10)").await;
+            let proxy = MyProxy::start(&db).await;
+            proxy.refuse_locks(true);
+            let server = TestServer::mysql_through(&db, proxy.port()).await;
+            let r = server.ok("query", q("SELECT 1 AS one")).await;
+            assert_eq!(r["read_only_enforcement"], "best_effort", "{label}: {r}");
+            // The cut severs the connection by design, which is no failure of the call.
+            let huge = json!({
+                "connection": "my",
+                "sql": "SELECT a.n FROM nums a, nums b, nums c",
+                "max_rows": 1,
+            });
+            let r = server.ok("query", huge).await;
+            assert_eq!(
+                (&r["row_count"], &r["truncated"]),
+                (&json!(1), &json!(true)),
+                "{label}: {r}"
+            );
+            let e = server
+                .err("query", q("INSERT INTO nums VALUES (5000)"))
+                .await;
+            assert_eq!(e["code"], "read_only", "{label}: {e}");
+            // A CALL whose connection is lost may have saved something here.
+            let cut = async {
+                let asleep = "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                          WHERE DB = DATABASE() AND STATE = 'User sleep'";
+                assert!(
+                    until(&db, asleep, "1").await,
+                    "{label}: the CALL never slept"
+                );
+                proxy.cut();
+            };
+            let (e, ()) = tokio::join!(server.err("query", q("CALL p_slow()")), cut);
+            assert_eq!(e["code"], "session_closed", "{label}: {e}");
+            let message = e["message"].as_str().unwrap();
+            assert!(
+                message.contains("may or may not have been saved"),
+                "{label}: {e}"
+            );
+        })
+        .await;
+    }
+}
+
+// The proxy tells the statement its lock's id, which it could not learn itself. Its result is
+// good, and the escape still fails the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_escape_fails_a_query_that_returned_rows() {
+    within("mariadb", async {
+        let db = mariadb_db().await;
+        prepare_ways(&db).await;
+        let proxy = MyProxy::start(&db).await;
+        let server = TestServer::mysql_through(&db, proxy.port()).await;
+        let sql = format!(
+            "DELIMITER $$\nIF 1 THEN EXECUTE IMMEDIATE 'XA END ''{KNOWN_LOCK}'''; \
+         EXECUTE IMMEDIATE 'XA ROLLBACK ''{KNOWN_LOCK}'''; \
+         SET SESSION tx_read_only = 0; DELETE FROM t; SELECT 1 AS fine; END IF$$"
+        );
+        let e = server.err("query", q(&sql)).await;
+        assert_eq!(e["code"], "read_only_escaped", "{e}");
+        let message = e["message"].as_str().unwrap();
+        assert!(message.contains("Check the data"), "{e}");
+        assert!(!message.contains("`execute`"), "{e}");
+        assert!(
+            !untouched(&db).await,
+            "it did not get out, so this test proves nothing"
+        );
+    })
+    .await;
 }
 
 /// A table without transactions keeps the rows before the error, so no record may call the

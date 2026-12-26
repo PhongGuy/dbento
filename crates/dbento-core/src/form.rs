@@ -79,9 +79,10 @@ fn databases_field() -> FormField {
     f
 }
 
-const MYSQL_READ_ONLY_HELP: &str = "Read-only blocks writes in each statement's transaction, \
-     but not GET_LOCK or writes to non-transactional tables. For production, use an account \
-     with only SELECT.";
+const MYSQL_READ_ONLY_HELP: &str = "Read-only is enforced by the database where the server \
+     offers XA transactions, and is best effort elsewhere, such as on a Galera cluster. INTO \
+     OUTFILE, SET GLOBAL and GET_LOCK are not blocked. For production, use an account with only \
+     SELECT.";
 
 const DUCKDB_READ_ONLY_HELP: &str = "Read-only opens the file read-only with file access off, \
      so read_csv and parquet of local files do not work. While the app holds a writable DuckDB \

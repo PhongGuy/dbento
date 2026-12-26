@@ -779,6 +779,11 @@ fn best_effort_note(engine: Engine, connection: &str) -> String {
             "Dbento sends S3 only reads, but IAM decides what the credentials may do; for \
              production grant only s3:ListAllMyBuckets, s3:ListBucket and s3:GetObject"
         }
+        Engine::Mysql => {
+            "MySQL and MariaDB hold a session to reads only where the server offers XA \
+             transactions, which Galera does not; for production use an account granted only \
+             SELECT"
+        }
         Engine::Libsql => {
             "libSQL refuses writes in the database only for a read-only token; create one with \
              `turso db tokens create --read-only` for production"
@@ -1072,6 +1077,25 @@ mod tests {
             mssql.contains("best effort") && mssql.contains("read_only_user"),
             "{mssql}"
         );
+    }
+
+    #[test]
+    fn the_mysql_best_effort_note_names_the_lock_and_the_select_only_account() {
+        let note = best_effort_note(Engine::Mysql, "shop");
+        for word in [
+            "'shop'",
+            "best effort",
+            "XA transactions",
+            "Galera",
+            "only SELECT",
+        ] {
+            assert!(note.contains(word), "{word}: {note}");
+        }
+        assert!(
+            !note.contains("read_only_user") && !note.contains("SQL Server"),
+            "{note}"
+        );
+        assert!(read_only_notes(Engine::Mysql, "shop", ReadOnlyEnforcement::Database).is_empty());
     }
 
     #[test]

@@ -531,9 +531,14 @@ pub async fn tcp_proxy(host: String, port: u16, later: Later) -> u16 {
 
 impl MyFixture {
     /// Routes connection `my` through `tcp_proxy`; `db.admin()` stays direct.
-    pub async fn proxied(mut self, later: Later) -> MyFixture {
-        let (host, port) = (self.db.host().to_owned(), self.db.port());
-        let local = tcp_proxy(host.clone(), port, later).await;
+    pub async fn proxied(self, later: Later) -> MyFixture {
+        let local = tcp_proxy(self.db.host().to_owned(), self.db.port(), later).await;
+        self.through(local)
+    }
+
+    /// Routes connection `my` through local port `local`; `db.admin()` stays direct.
+    pub fn through(mut self, local: u16) -> MyFixture {
+        let (host, port) = (self.db.host(), self.db.port());
         let direct = format!("host = \"{host}\"\nport = {port}\n");
         let toml = self.db.connection_toml("my", "");
         assert!(toml.contains(&direct), "{toml}");

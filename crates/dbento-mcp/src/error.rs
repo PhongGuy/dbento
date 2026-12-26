@@ -289,6 +289,7 @@ impl ToolError {
             ExecuteError::ReadOnlyViolation { .. } => {
                 return ToolError::new("read_only", format!("{e}{USE_EXECUTE}"));
             }
+            ExecuteError::ReadOnlyEscaped => "read_only_escaped",
             ExecuteError::Timeout => "timeout",
             ExecuteError::Cancelled => "cancelled",
             ExecuteError::TransactionControl { .. } => "transaction_control",
@@ -1187,5 +1188,17 @@ mod tests {
         assert!(!m.contains("/home/someone") && !m.contains("ca.pem"), "{m}");
         assert!(m.contains("db.example.com") && m.contains("tls_ca"), "{m}");
         assert!(m.contains("has no certificates"), "{m}");
+    }
+
+    #[test]
+    fn an_escape_has_its_own_code_and_never_points_at_execute() {
+        for e in [
+            ToolError::from_execute(&ExecuteError::ReadOnlyEscaped),
+            ToolError::from_execute_on(&ExecuteError::ReadOnlyEscaped, Engine::Mysql),
+        ] {
+            assert_eq!(e.code(), "read_only_escaped");
+            assert_eq!(e.message(), ExecuteError::ReadOnlyEscaped.to_string());
+            assert!(!e.message().contains("execute"), "{}", e.message());
+        }
     }
 }

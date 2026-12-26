@@ -1390,6 +1390,15 @@ async fn finish(
         Tail::Lost => Some(LOST.to_owned()),
         Tail::Unconfirmed => None,
         Tail::StoppedAtCap => Some(ExecuteError::StoppedAtDrainCap.message_for(engine)),
+        Tail::Escaped => {
+            let e = ExecuteError::ReadOnlyEscaped;
+            // A read parked at its cap ended without telling its error. An export or a count,
+            // which is no run, shows the error as its own end.
+            if run.id.is_some() && !run.told.contains(&e.to_string()) {
+                let _ = events.send(late(&mut run, engine, &e, answered)).await;
+            }
+            Some(e.message_for(engine))
+        }
         Tail::Cut { .. } if s.is_read_only() && !keep_state => Some(CUT_READ_ONLY.to_owned()),
         Tail::Clean | Tail::Answered | Tail::Cut { .. } => {
             if matches!(tail, Tail::Cut { .. }) {
@@ -1410,14 +1419,15 @@ async fn finish(
                     };
                 }
                 Err(ExecuteError::SessionClosed) => Some(LOST.to_owned()),
+                // The statement was reported before its drain, so its stop or escape is reported
+                // here, in its own words.
+                Err(e @ (ExecuteError::StoppedAtDrainCap | ExecuteError::ReadOnlyEscaped)) => {
+                    let _ = events.send(late(&mut run, engine, &e, answered)).await;
+                    Some(e.message_for(engine))
+                }
                 Err(e) if e.write_unconfirmed() && e.closes_session() => {
                     let _ = events.send(late(&mut run, engine, &e, answered)).await;
                     None
-                }
-                // The statement was reported before its drain, so its stop is reported here.
-                Err(e @ ExecuteError::StoppedAtDrainCap) => {
-                    let _ = events.send(late(&mut run, engine, &e, answered)).await;
-                    Some(e.message_for(engine))
                 }
                 // A session that ended: its own words say why.
                 Err(e) if e.closes_session() => {
@@ -1495,21 +1505,7 @@ async fn close_session(
     let heard = run.told.clone();
     let event = late(&mut run, engine, &e, false);
     if let Event::SettleFailed { message, .. } = &event {
-        gone.also = if matches!(e, ExecuteError::WriteUnconfirmed) {
-            // The report's own words tell the doubt.
-            None
-        } else if let ExecuteError::AnswerLost { reason, .. } = &e {
-            // Its own text doubts a later write as well, which the report's words do too.
-            Some(reason.clone())
-        } else {
-            // It may repeat how the session ended before it adds the earlier failure.
-            let heard = heard.iter().find_map(|t| message.strip_prefix(t.as_str()));
-            let rest = heard.map(|rest| rest.trim_start_matches("; ").to_owned());
-            Some(rest.unwrap_or_else(|| message.clone()))
-        };
-    }
-    if e.write_unconfirmed() {
-        gone.reason = None;
+        gone.learn(&e, message, &heard);
     }
     let _ = events.send(event).await;
     gone
@@ -1530,6 +1526,31 @@ fn close_is_news(e: &ExecuteError, told: &[String], unconfirmed: bool, stopped: 
 }
 
 impl Gone {
+    /// Takes in `e`, the news a close told as `message`, after the errors in `heard`.
+    fn learn(&mut self, e: &ExecuteError, message: &str, heard: &[String]) {
+        // An escape says itself why the session closed and what to check, so it is the reason,
+        // unless an earlier write nobody confirmed must stay told.
+        if matches!(e, ExecuteError::ReadOnlyEscaped) && self.reason.is_some() {
+            self.reason = Some(message.to_owned());
+            return;
+        }
+        self.also = if matches!(e, ExecuteError::WriteUnconfirmed) {
+            // The report's own words tell the doubt.
+            None
+        } else if let ExecuteError::AnswerLost { reason, .. } = e {
+            // Its own text doubts a later write as well, which the report's words do too.
+            Some(reason.clone())
+        } else {
+            // It may repeat how the session ended before it adds the earlier failure.
+            let heard = heard.iter().find_map(|t| message.strip_prefix(t.as_str()));
+            let rest = heard.map(|rest| rest.trim_start_matches("; ").to_owned());
+            Some(rest.unwrap_or_else(|| message.to_owned()))
+        };
+        if e.write_unconfirmed() {
+            self.reason = None;
+        }
+    }
+
     /// Tells the tab that the session is gone and what that did to its transaction. `commit` says
     /// that a Commit waits: it fails with the same notice, before the report that no transaction is
     /// open, which the tab would read as its success. Arms one refused run for a lost block.
@@ -1902,6 +1923,8 @@ enum Tail {
     Unconfirmed,
     /// The connection was dropped to stop a write that outlasted the drain cap.
     StoppedAtCap,
+    /// The statement ended the read-only transaction it ran in, so the session was closed.
+    Escaped,
 }
 
 impl Tail {
@@ -1935,13 +1958,17 @@ impl Tail {
             // SurrealDB sends several statements as one unit, so the cancel may have stopped a
             // later one while the capped write was saved.
             Tail::Cut { quiet } => quiet || engine == Engine::Surrealdb,
-            Tail::Clean | Tail::Lost | Tail::Unconfirmed | Tail::StoppedAtCap => false,
+            Tail::Clean | Tail::Lost | Tail::Unconfirmed | Tail::StoppedAtCap | Tail::Escaped => {
+                false
+            }
         }
     }
 
     /// The tail of a session that `e` ended.
     fn lost(e: &ExecuteError) -> Tail {
-        if e.write_unconfirmed() {
+        if matches!(e, ExecuteError::ReadOnlyEscaped) {
+            Tail::Escaped
+        } else if e.write_unconfirmed() {
             Tail::Unconfirmed
         } else {
             Tail::Lost
@@ -3294,7 +3321,8 @@ fn after_park(e: &ExecuteError) -> AfterPark {
             session_open: false,
             ..
         }
-        | ExecuteError::StoppedAtDrainCap => AfterPark::Lost,
+        | ExecuteError::StoppedAtDrainCap
+        | ExecuteError::ReadOnlyEscaped => AfterPark::Lost,
         ExecuteError::Database { code, sqlstate, .. }
             if lost_connection(code, sqlstate.as_deref()) =>
         {
@@ -3378,9 +3406,10 @@ async fn answer(inbox: &Inbox, events: &Sender<Event>, run_id: u64, stmt: usize)
 #[cfg(test)]
 mod tests {
     use super::{
-        After, AfterPark, AppLimits, Command, Ctx, Event, Inbox, NOT_COMMITTED, RunTrail,
-        RunnerSpec, RunnerTuning, SettledRun, StatementEnd, StopReason, Tail, after_park,
-        close_is_news, late, lost_connection, settle_failed, spawn_gated, spawn_tuned, sqlite_file,
+        After, AfterPark, AppLimits, CUT_READ_ONLY, Command, Ctx, Event, Gone, Inbox,
+        NOT_COMMITTED, RunTrail, RunnerSpec, RunnerTuning, SettledRun, StatementEnd, StopReason,
+        Tail, after_park, close_is_news, late, lost_connection, settle_failed, spawn_gated,
+        spawn_tuned, sqlite_file,
     };
     use crate::parks;
     use crate::results::ResultLedger;
@@ -3908,6 +3937,84 @@ mod tests {
             failed(ExecuteError::answer_lost("lost", true)),
             Some(Tail::Clean)
         );
+    }
+
+    #[test]
+    fn an_escape_is_told_in_its_own_words() {
+        let end = StatementEnd::Failed(ExecuteError::ReadOnlyEscaped);
+        assert_eq!(Tail::of(&end, Writes::Unknown), Some(Tail::Escaped));
+        assert_eq!(Tail::lost(&ExecuteError::ReadOnlyEscaped), Tail::Escaped);
+        assert!(!Tail::Escaped.expects_cancel(Engine::Mysql));
+        assert_eq!(after_park(&ExecuteError::ReadOnlyEscaped), AfterPark::Lost);
+        let e = ExecuteError::ReadOnlyEscaped;
+        let event = settle_failed(Some(1), Some(0), Engine::Mysql, &e, None);
+        let Event::SettleFailed { message, .. } = event else {
+            panic!("{event:?}");
+        };
+        assert_eq!(message, e.to_string());
+    }
+
+    /// A read parked at its cap shows its rows, not the error that ended it, and a read-only tab
+    /// shows no `Disconnected`, so only the late failure can tell it that its read escaped.
+    #[tokio::test]
+    async fn an_escape_no_statement_told_is_reported_as_the_run_ends() {
+        let escape = ExecuteError::ReadOnlyEscaped.to_string();
+        // An export or a count is no run, and shows the error as its own end.
+        for (id, told, want) in [
+            (Some(7), Vec::new(), true),
+            (Some(7), vec![escape.clone()], false),
+            (None, Vec::new(), false),
+        ] {
+            let (_dir, spec) = lite();
+            let options = |_: &dbento_core::ConnectionConfig| {
+                let mut o = dbento_core::SessionOptions::default();
+                o.force_read_only = true;
+                o
+            };
+            let Ok(opened) = super::open_or_fix(&spec, options).await else {
+                panic!("the SQLite file opens");
+            };
+            let mut session = Some(opened);
+            let mut trail = dbento_core::RunTrail::default();
+            trail.executed(0);
+            let run = super::SettledRun { id, trail, told };
+            let (events, seen) = async_channel::unbounded();
+            super::finish(&mut session, &mut false, Tail::Escaped, false, run, &events).await;
+            assert!(session.is_none());
+            let mut late = Vec::new();
+            while let Ok(event) = seen.try_recv() {
+                let Event::SettleFailed {
+                    run_id,
+                    stmt,
+                    message,
+                } = event
+                else {
+                    panic!("{event:?}");
+                };
+                late.push((run_id, stmt, message));
+            }
+            let expected = want.then(|| (Some(7), Some(0), escape.clone()));
+            assert_eq!(late, Vec::from_iter(expected), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn an_escape_the_close_tells_replaces_the_reason_and_is_told_once() {
+        let e = ExecuteError::ReadOnlyEscaped;
+        let text = e.to_string();
+        let mut gone = Gone {
+            reason: Some(CUT_READ_ONLY.to_owned()),
+            also: None,
+        };
+        gone.learn(&e, &text, &[]);
+        assert_eq!((gone.reason, gone.also), (Some(text.clone()), None));
+        // An earlier write nobody confirmed stays told, so the escape comes after it.
+        let mut gone = Gone {
+            reason: None,
+            also: None,
+        };
+        gone.learn(&e, &text, &[]);
+        assert_eq!((gone.reason, gone.also), (None, Some(text)));
     }
 
     #[test]

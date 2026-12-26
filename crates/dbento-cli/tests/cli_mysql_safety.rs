@@ -1,6 +1,10 @@
 //! The no-WHERE confirmation on MySQL and MariaDB, through `dbento query` as for every engine.
+use std::time::Duration;
+
 use crate::common::{dbento, write_tree};
-use dbento_testkit::{MY_SECRET_VAR, MyDb, my_matrix};
+use dbento_testkit::{
+    MY_SECRET_VAR, MyDb, MyProxy, my_matrix, prepare_ways, untouched, ways_through,
+};
 
 fn workspace(db: &MyDb) -> tempfile::TempDir {
     let toml = format!("dbento = 1\n{}", db.connection_toml("my", ""));
@@ -17,6 +21,7 @@ fn cli(
     let mut cmd = dbento();
     cmd.current_dir(ws.path())
         .env(MY_SECRET_VAR, db.password())
+        .timeout(Duration::from_secs(60))
         .args(args);
     if let Some(answer) = answer {
         cmd.env("DBENTO_TEST_ASSUME_TTY", "1").write_stdin(answer);
@@ -27,6 +32,13 @@ fn cli(
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// Runs one server's round of a test, which hangs no longer than this.
+async fn within<F: Future>(label: &str, f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(180), f)
+        .await
+        .unwrap_or_else(|_| panic!("{label}: hung"))
 }
 
 fn reasons(stdout: &str) -> Vec<String> {
@@ -135,6 +147,51 @@ async fn a_delete_hidden_by_no_backslash_escapes_is_still_asked_for() {
             Some("2"),
             "{label}"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_known_way_through_changes_a_table_with_read_only() {
+    for (label, db) in my_matrix().await {
+        within(&label, async {
+            prepare_ways(&db).await;
+            let ws = workspace(&db);
+            for sql in ways_through(&db) {
+                // --yes answers any question, so the statement reaches the server.
+                let args = ["query", "my", sql.as_str(), "--read-only", "--yes"];
+                let (code, out, err) = cli(&db, &ws, &args, None);
+                assert!(untouched(&db).await, "{label}: {sql}: {code} {out} {err}");
+            }
+            let args = ["query", "my", "SELECT a FROM t", "--read-only"];
+            let (code, _, err) = cli(&db, &ws, &args, None);
+            assert_eq!(code, 0, "{label}: {err}");
+            assert!(!err.contains("best effort"), "{label}: {err}");
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_the_lock_is_called_best_effort_in_its_own_words() {
+    for (label, db) in my_matrix().await {
+        within(&label, async {
+            let proxy = MyProxy::start(&db).await;
+            proxy.refuse_locks(true);
+            let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
+            let toml = db.connection_toml("my", "");
+            assert!(toml.contains(&direct), "{toml}");
+            let there = format!("host = \"127.0.0.1\"\nport = {}\n", proxy.port());
+            let toml = format!("dbento = 1\n{}", toml.replace(&direct, &there));
+            let ws = write_tree(&[("dbento.toml", toml.as_str())]);
+            let args = ["query", "my", "SELECT 1", "--read-only"];
+            let (code, _, err) = cli(&db, &ws, &args, None);
+            assert_eq!(code, 0, "{label}: {err}");
+            assert!(
+                err.contains("best effort") && err.contains("only SELECT"),
+                "{label}: {err}"
+            );
+        })
+        .await;
     }
 }
 

@@ -251,3 +251,86 @@ async fn a_cancel_before_prepare_is_spent_and_the_analyze_runs() {
         s.close().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_plan_never_keeps_what_a_function_wrote() {
+    for refuse in [false, true] {
+        for (label, fx) in my_fixtures("").await {
+            let label = format!("{label}, lock refused: {refuse}");
+            fx.exec(
+                "CREATE TABLE log (a INT) ENGINE = InnoDB; \
+                 CREATE FUNCTION f_log() RETURNS INT DETERMINISTIC MODIFIES SQL DATA \
+                 BEGIN INSERT INTO log VALUES (1); RETURN 1; END",
+            )
+            .await;
+            let var = match fx.db.flavor() {
+                MyFlavor::Mysql => "transaction_read_only",
+                MyFlavor::Mariadb => "tx_read_only",
+            };
+            let proxy = dbento_testkit::MyProxy::start(&fx.db).await;
+            proxy.refuse_locks(refuse);
+            let fx = fx.through(proxy.port());
+            let mut opts = SessionOptions::default();
+            opts.force_read_only = true;
+            let mut s = fx.session(opts).await;
+            let lift = format!("SET SESSION {var} = 0");
+            let limit = std::time::Duration::from_secs(60);
+            let lifting = crate::support::run(&mut s, &lift, dbento_core::Limits::default());
+            let lifted = tokio::time::timeout(limit, lifting)
+                .await
+                .expect("the lift hung");
+            assert!(lifted.iter().all(Result::is_ok), "{label}: the lift failed");
+            let sql = req("SELECT * FROM (SELECT f_log() AS x) d", ExplainMode::Plan);
+            let r = tokio::time::timeout(limit, s.explain(&sql))
+                .await
+                .expect("the plan hung");
+            assert!(
+                matches!(r, Err(ExecuteError::ReadOnlyViolation { .. })),
+                "{label}: {r:?}"
+            );
+            let wrote = fx.db.scalar("SELECT COUNT(*) FROM log").await;
+            assert_eq!(wrote.as_deref(), Some("0"), "{label}");
+            // The session goes on.
+            let out = s.explain(&req("SELECT 1", ExplainMode::Plan)).await;
+            assert!(out.is_ok(), "{label}: {out:?}");
+            s.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_plan_gives_the_session_its_json_version_back() {
+    use crate::support::{run, text};
+    for (label, fx) in my_fixtures("read_only = true").await {
+        if fx.db.flavor() != MyFlavor::Mysql {
+            continue;
+        }
+        fx.exec(SETUP).await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let limits = dbento_core::Limits::default;
+        let set = "SET SESSION explain_json_format_version = 2";
+        run(&mut s, set, limits()).await.remove(0).unwrap();
+        let out = s.explain(&req(JOIN, ExplainMode::Plan)).await.unwrap();
+        assert!(out.plan.is_ok(), "{label}: {}", out.raw);
+        let read = "SELECT CAST(@@session.explain_json_format_version AS CHAR)";
+        let ran = run(&mut s, read, limits()).await.remove(0).unwrap();
+        assert_eq!(ran.rows, vec![vec![text("2")]], "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_read_only_explain_leaves_a_session_that_goes_on() {
+    use std::time::Duration;
+    for (label, fx) in my_fixtures("read_only = true").await {
+        let mut s = fx.session(SessionOptions::default()).await;
+        let slow = req("SELECT SLEEP(30)", ExplainMode::Analyze);
+        let cut = tokio::time::timeout(Duration::from_secs(1), s.explain(&slow)).await;
+        assert!(cut.is_err(), "{label}: {cut:?}");
+        let quick = req("SELECT 1", ExplainMode::Plan);
+        let out = tokio::time::timeout(Duration::from_secs(20), s.explain(&quick))
+            .await
+            .unwrap_or_else(|_| panic!("{label}: the dropped ANALYZE ran on"));
+        assert!(out.is_ok(), "{label}: {out:?}");
+        s.close().await.unwrap();
+    }
+}

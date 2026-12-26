@@ -237,7 +237,7 @@ user = "app"
     let server = TestServer::start(toml).await;
     let list = server.ok("list_connections", json!({})).await;
     let found = by_name(&list);
-    assert_eq!(found[0]["read_only_enforcement"], "database");
+    assert_eq!(found[0]["read_only_enforcement"], "unknown");
     let text = found[0]["session"].as_str().unwrap();
     assert!(text.contains("`SELECT ... INTO OUTFILE`"), "{text}");
 }

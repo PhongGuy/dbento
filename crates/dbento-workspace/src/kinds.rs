@@ -91,14 +91,16 @@ impl QueryLanguage {
 /// How far a read-only session's refusal of writes can be trusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadOnlyEnforcement {
-    /// The database refuses every write: Postgres, MySQL, SQLite, DuckDB, SQL Server with
-    /// read_only_user, MongoDB with a user whose privileges only read, and SurrealDB's fence for
-    /// a VIEWER login.
+    /// The database refuses every write: Postgres, SQLite, DuckDB, SQL Server with
+    /// read_only_user, MongoDB with a user whose privileges only read, SurrealDB's fence for
+    /// a VIEWER login, and MySQL or MariaDB where the server holds each statement in an XA
+    /// transaction the statement cannot end.
     Database,
     /// SQL Server without read_only_user: Dbento's fence and refusals, with known holes; MongoDB
     /// with any other user, where Dbento refuses every statement it cannot prove reads; and
     /// SurrealDB's fence for root OWNER, EDITOR or anonymous, where stored code can reach what
-    /// the fence cannot undo; and DynamoDB, where only IAM, out of Dbento's sight, refuses writes.
+    /// the fence cannot undo; DynamoDB, where only IAM, out of Dbento's sight, refuses writes;
+    /// and any other MySQL or MariaDB session, whose read-only transaction a statement can end.
     BestEffort,
 }
 

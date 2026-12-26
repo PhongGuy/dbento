@@ -39,6 +39,8 @@ const BLOCKED: &[&str] = &[
     "OPTIMIZE TABLE t1",
     "LOAD DATA INFILE '/etc/hostname' INTO TABLE t1",
     "PREPARE ps FROM 'INSERT INTO t1 VALUES (9)'; EXECUTE ps",
+    "FLUSH TABLES",
+    "CALL p_flip_write()",
 ];
 const BLOCKED_MYSQL: &[&str] = &["WITH d AS (SELECT 1) DELETE FROM t1"];
 const BLOCKED_MARIADB: &[&str] = &["CREATE SEQUENCE sq", "SELECT NEXTVAL(sq0)"];
@@ -82,7 +84,7 @@ async fn rows(fx: &MyFixture) -> (String, String) {
 }
 
 #[tokio::test]
-async fn every_blocked_case_is_refused_with_error_1792() {
+async fn every_blocked_case_is_refused() {
     for (label, fx) in my_fixtures("").await {
         let mut s = session_on(&fx).await;
         let own = if fx.db.flavor() == MyFlavor::Mysql {
@@ -123,9 +125,7 @@ async fn the_documented_holes_still_pass() {
             format!("SELECT 1 INTO OUTFILE '{dir}/{db}.out'"),
             format!("SELECT 'x' INTO DUMPFILE '{dir}/{db}.dump'"),
             format!("SET GLOBAL max_connections = {max}"),
-            "FLUSH TABLES".to_owned(),
             format!("SELECT GET_LOCK('{db}', 0)"),
-            "CALL p_flip_write()".to_owned(),
         ];
         if mysql {
             holes.push(format!("SET PERSIST max_connections = {max}"));
@@ -145,14 +145,14 @@ async fn the_documented_holes_still_pass() {
                 .unwrap();
         }
         s.settle().await.unwrap();
-        // GET_LOCK outlived its statement's ROLLBACK, and the flip's write landed.
+        // GET_LOCK outlived its statement's transaction; no table changed.
         let held = format!("SELECT IS_USED_LOCK('{db}') IS NOT NULL");
         assert_eq!(fx.db.scalar(&held).await.as_deref(), Some("1"), "{label}");
         let freed = one(&mut s, &format!("SELECT RELEASE_LOCK('{db}')"))
             .await
             .unwrap();
         assert_eq!(freed.rows, vec![vec![text("1")]], "{label}");
-        assert_eq!(rows(&fx).await, ("1".to_owned(), "1".to_owned()), "{label}");
+        assert_eq!(rows(&fx).await, ("0".to_owned(), "0".to_owned()), "{label}");
         let after = one(&mut s, "INSERT INTO t1 VALUES (5)").await;
         assert!(
             matches!(after, Err(ExecuteError::ReadOnlyViolation { .. })),
@@ -317,15 +317,15 @@ async fn a_read_that_names_set_and_statement_runs_in_a_read_only_session() {
     }
 }
 
-/// A SET STATEMENT inside a text the server prepares lifts the read-only setting unseen: the text
-/// can be computed, so only the account's privileges stop it.
+/// A SET STATEMENT inside a text the server prepares lifts the read-only setting unseen, but the
+/// transaction around it stays read-only.
 #[tokio::test]
-async fn a_prepared_text_that_wraps_a_write_is_a_documented_hole() {
+async fn a_prepared_text_that_wraps_a_write_changes_nothing() {
     for (label, fx, mut s) in mariadb_sessions().await {
         fx.exec("CREATE TABLE h1 (a INT); CREATE TABLE h2 (a INT); CREATE TABLE h3 (a INT)")
             .await;
         let db = fx.db.database();
-        let mut holes = vec![
+        let mut wrapped = vec![
             (
                 "h1",
                 "EXECUTE IMMEDIATE 'SET STATEMENT tx_read_only=0 FOR DROP TABLE h1'".to_owned(),
@@ -340,7 +340,7 @@ async fn a_prepared_text_that_wraps_a_write_is_a_documented_hole() {
         let shipped = "SELECT COUNT(*) FROM information_schema.routines \
              WHERE routine_schema = 'sys' AND routine_name = 'execute_prepared_stmt'";
         if fx.db.scalar(shipped).await.as_deref() == Some("1") {
-            holes.push((
+            wrapped.push((
                 "h3",
                 format!(
                     "CALL sys.execute_prepared_stmt(\
@@ -348,14 +348,15 @@ async fn a_prepared_text_that_wraps_a_write_is_a_documented_hole() {
                 ),
             ));
         }
-        for (table, sql) in &holes {
+        for (table, sql) in &wrapped {
             let ran = one(&mut s, sql).await;
-            let left = tables(&fx).await.unwrap_or_default();
             assert!(
-                !left.split(',').any(|t| t == *table),
-                "{label}: {sql} is no longer a hole: {:?}",
+                matches!(ran, Err(ExecuteError::ReadOnlyViolation { .. })),
+                "{label}: {sql}: {:?}",
                 ran.err()
             );
+            let left = tables(&fx).await.unwrap_or_default();
+            assert!(left.split(',').any(|t| t == *table), "{label}: {sql}");
             let after = one(&mut s, "INSERT INTO t1 VALUES (5)").await;
             assert!(
                 matches!(after, Err(ExecuteError::ReadOnlyViolation { .. })),
@@ -365,23 +366,25 @@ async fn a_prepared_text_that_wraps_a_write_is_a_documented_hole() {
     }
 }
 
-/// A compound statement commits the read-only transaction and then lifts the session's own
-/// setting, as `p_flip_write` does, with or without a wrapper inside it.
+/// A compound statement cannot commit the transaction around it, nor create a table with the
+/// setting lifted.
 #[tokio::test]
-async fn a_compound_statement_that_commits_and_then_writes_is_a_documented_hole() {
+async fn a_compound_statement_that_commits_or_wraps_a_write_changes_nothing() {
     for (label, fx, mut s) in mariadb_sessions().await {
+        let before = tables(&fx).await;
         for sql in [
             "DELIMITER //\nIF 1 THEN COMMIT; SET SESSION tx_read_only = 0; INSERT INTO t1 VALUES (4); END IF//",
             "DELIMITER //\nIF 1 THEN SET STATEMENT tx_read_only=0 FOR CREATE TABLE z (a INT); END IF//",
         ] {
             let ran = one(&mut s, sql).await;
             assert!(
-                ran.is_ok(),
-                "{label}: {sql} is no longer a hole: {:?}",
+                matches!(ran, Err(ExecuteError::ReadOnlyViolation { .. })),
+                "{label}: {sql}: {:?}",
                 ran.err()
             );
         }
-        assert_eq!(rows(&fx).await, ("1".to_owned(), "1".to_owned()), "{label}");
+        assert_eq!(rows(&fx).await, ("0".to_owned(), "0".to_owned()), "{label}");
+        assert_eq!(tables(&fx).await, before, "{label}");
         let after = one(&mut s, "INSERT INTO t1 VALUES (5)").await;
         assert!(
             matches!(after, Err(ExecuteError::ReadOnlyViolation { .. })),

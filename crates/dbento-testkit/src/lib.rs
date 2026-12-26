@@ -42,6 +42,8 @@ mod mongo_net;
 #[cfg(any(feature = "dynamodb", feature = "s3"))]
 mod moto;
 mod mssql;
+mod my_proxy;
+mod my_ways;
 mod mysql;
 pub mod potluck;
 #[cfg(feature = "redis")]
@@ -72,6 +74,8 @@ pub use mongo_net::*;
 #[cfg(any(feature = "dynamodb", feature = "s3"))]
 pub use moto::{DySource, MOTO_TAG, dy_source};
 pub use mssql::*;
+pub use my_proxy::*;
+pub use my_ways::*;
 pub use mysql::*;
 #[cfg(feature = "s3")]
 pub use s3::*;

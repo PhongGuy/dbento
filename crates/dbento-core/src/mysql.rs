@@ -39,8 +39,8 @@ use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls
 use crate::rowedit::{EditValue, Param};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    Flavor, Limits, OnTruncate, Outcome, Prepared, ServerInfo, StreamItem, TlsSetting, TruncatedBy,
-    refused,
+    Flavor, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
+    TlsSetting, TruncatedBy, refused,
 };
 use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource, ResultBatch};
@@ -73,12 +73,23 @@ pub(crate) struct MysqlDriver {
     timeout: Option<Duration>,
     /// Every statement runs in its own read-only transaction.
     read_only: bool,
+    /// What the connect probe found; `Transaction` on a writable session, which is not probed.
+    fence: Fence,
     /// `@@lower_case_table_names` was 1 or 2 at connect, so the server folds names.
     fold_names: bool,
     /// `DATABASE()` at connect: the configured database, or None without one.
     opened_on: Option<String>,
     /// The warning count the last bound statement's OK packet reported.
     last_warnings: u16,
+}
+
+/// What holds a read-only session's statements. Fixed at connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    /// `START TRANSACTION READ ONLY`, which a statement can end. Also every writable session.
+    Transaction,
+    /// An XA transaction whose id only Dbento knows.
+    Lock,
 }
 
 /// One script: the trimmed statement texts not yet prepared and the one prepared last.
@@ -100,9 +111,14 @@ pub(crate) struct MysqlScript {
     prepare_spent: Duration,
     /// Each statement runs in its own read-only transaction.
     read_only: bool,
+    /// What that transaction is; an export on a writable session never takes the lock.
+    fence: Fence,
     /// The session itself is read-only, so each statement also re-sets MariaDB's
     /// max_statement_time; a writable session's export keeps the user's own value.
     resets_timeout: bool,
+    /// A statement the server cannot prepare is refused unsent: an export or a count on a
+    /// writable session has only the prepare to tell what the text does.
+    refuses_unprepared: bool,
     server: ServerInfo,
 }
 
@@ -132,7 +148,7 @@ pub(crate) struct MysqlStream {
     unread: bool,
     /// When the drain of the result sets after the first meets the cap, from its first poll.
     drain_by: Option<tokio::time::Instant>,
-    /// How the statement ended, kept while its ROLLBACK and probe run, so a caller dropped
+    /// How the statement ended, kept while its ending and probe run, so a caller dropped
     /// mid-await still gets it once they finish.
     ending: Option<Result<u32, ExecuteError>>,
 }
@@ -587,10 +603,45 @@ enum Held {
 enum Chore {
     /// Ends a read-only statement's transaction.
     Rollback,
+    /// Ends the lock around a read-only statement; `taken` as in `Owed::Lock`.
+    Unlock { taken: bool },
     /// `DO 0`, whose OK packet carries the transaction state.
     Probe,
     /// Sets a pinned EXPLAIN's `explain_json_format_version` back.
     Restore,
+}
+
+/// What the read-only transaction around the last statement still needs.
+enum Owed {
+    /// A `ROLLBACK` of `START TRANSACTION READ ONLY`.
+    Rollback,
+    /// The end of the lock `id`; `taken` once the server said OK to its start.
+    Lock { id: LockId, taken: bool },
+}
+
+/// How a lock ended, by the answer to its `XA ROLLBACK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockEnd {
+    /// The statement stayed inside its lock.
+    Clean,
+    /// The lock was taken and is gone, so the statement left it and may have written.
+    Escaped,
+    /// The lock was never taken; another transaction may still be open.
+    NotHeld,
+    /// Nothing says how it ended, so the connection cannot be used again.
+    Lost,
+}
+
+/// Judges the answer to `XA ROLLBACK`: OK, a server error's number, or `None` for a cap or a
+/// lost connection.
+fn lock_end(answer: Result<(), Option<u16>>, taken: bool) -> LockEnd {
+    match answer {
+        Ok(()) => LockEnd::Clean,
+        // 1397: no transaction has this id. 1400: another transaction is open instead.
+        Err(Some(1397 | 1400)) if taken => LockEnd::Escaped,
+        Err(Some(1397 | 1400)) => LockEnd::NotHeld,
+        Err(_) => LockEnd::Lost,
+    }
 }
 
 /// What a finished read or drain produced.
@@ -623,8 +674,8 @@ struct Slot {
     /// The pending result's stream already returned its stop, so the drain's error is not
     /// reported again.
     stop_reported: bool,
-    /// A read-only statement's transaction is open; settle ends it once nothing is unread.
-    owed_rollback: bool,
+    /// What ends a read-only statement's transaction; settle sends it once nothing is unread.
+    owed: Option<Owed>,
     /// The value a pinned EXPLAIN still owes the session's `explain_json_format_version`;
     /// settle sets it back once nothing is unread.
     owed_json_version: Option<u32>,
@@ -650,7 +701,7 @@ impl Slot {
             settle_budget: None,
             cap_left: None,
             stop_reported: false,
-            owed_rollback: false,
+            owed: None,
             owed_json_version: None,
             end_unseen: Arc::default(),
             unanswered: false,
@@ -752,6 +803,17 @@ fn closing(shared: &Shared, e: ExecuteError) -> ExecuteError {
     e
 }
 
+/// What the settle before one of Dbento's own requests means for that request. An earlier
+/// statement's drain error stays that statement's; only a lost session counts, and an escape from
+/// the read-only transaction keeps its own words.
+fn settled_for_own(settled: Result<(), ExecuteError>) -> Result<(), ExecuteError> {
+    match settled {
+        Err(ExecuteError::ReadOnlyEscaped) => Err(ExecuteError::ReadOnlyEscaped),
+        Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed),
+        Ok(()) | Err(_) => Ok(()),
+    }
+}
+
 /// Never locked across an await.
 type Shared = Arc<Mutex<Slot>>;
 
@@ -835,7 +897,7 @@ impl Drop for MysqlStream {
         if let Some(held) = self.held.take() {
             slot.held = Some(held);
         }
-        // Dropped while its ROLLBACK or probe ran, the stream never told how the statement
+        // Dropped while its ending or probe ran, the stream never told how the statement
         // failed. A stop it did tell is not here: `next_event` answers one only before an ending.
         if let Some(Err(e)) = self.ending.take() {
             slot.unreported.get_or_insert(e);
@@ -881,10 +943,14 @@ impl MysqlDriver {
     }
 
     /// Starts a script whose every statement runs in its own read-only transaction behind the
-    /// session's read-only variable, as a read-only session's do, on a writable session.
+    /// session's read-only variable, on a writable session. It takes no lock, under which MySQL
+    /// cannot read the user's own temporary tables, so a statement the server cannot prepare is
+    /// refused before it is sent.
     pub(crate) fn start_read_only_script(&mut self, sql: &str) -> MysqlScript {
         let mut script = self.start(sql, true);
         script.resets_timeout = self.read_only;
+        script.refuses_unprepared = true;
+        script.fence = Fence::Transaction;
         script
     }
 
@@ -923,7 +989,9 @@ impl MysqlDriver {
             timeout: self.timeout,
             prepare_spent: Duration::ZERO,
             read_only,
+            fence: self.fence,
             resets_timeout: read_only,
+            refuses_unprepared: false,
             server: self.server,
         }
     }
@@ -1009,20 +1077,17 @@ impl MysqlDriver {
     /// Settles what earlier statements owe, spending every earlier cancel; as for `ask`, only
     /// a lost session fails it.
     pub(crate) async fn prepare_explain(&mut self) -> Result<(), ExecuteError> {
-        if let Err(e) = settle(&self.shared, &self.door, &self.cancel).await
-            && e.closes_session()
-        {
-            return Err(ExecuteError::SessionClosed);
-        }
-        Ok(())
+        settled_for_own(settle(&self.shared, &self.door, &self.cancel).await)
     }
 
     /// Runs one EXPLAIN on a connection `prepare_explain` settled and returns the first cell of
     /// the single row it prints: the JSON document or the ANALYZE tree. No row, or a NULL, is
-    /// `Unsupported`. Nothing in it settles, so a cancel since the prepare stops its next step.
-    /// With `pin_v1` it runs under `explain_json_format_version` 1, and the session's own value
-    /// is set back afterwards, also on error, cancel or drop; a failed restore is reported
-    /// unless the EXPLAIN itself failed.
+    /// `Unsupported`. On a read-only session it runs inside the same fence as a statement. With
+    /// `pin_v1` it runs under `explain_json_format_version` 1, and the session's own value is set
+    /// back once the fence ended, also on error, cancel or drop. Nothing settles before the
+    /// EXPLAIN is sent, so a cancel since the prepare stops its next step. `ReadOnlyEscaped`
+    /// outranks the plan and the EXPLAIN's own error, which outranks any other error of the
+    /// settle after it.
     pub(crate) async fn explain(
         &mut self,
         sql: &str,
@@ -1033,29 +1098,61 @@ impl MysqlDriver {
         } else {
             None
         };
-        if owed.is_none() {
+        if owed.is_none() && !self.read_only {
             return first_cell(self.ask_settled(sql.to_owned(), Vec::new()).await?);
         }
-        let explained = self.ask_settled(sql.to_owned(), Vec::new()).await;
-        // Isolate the restore's own outcome from any earlier drain error still waiting.
+        let explained = self.explain_fenced(sql).await;
+        // Isolate this settle's own outcome from any earlier drain error still waiting.
         let earlier = lock(&self.shared).unreported.take();
         let settled = settle(&self.shared, &self.door, &self.cancel).await;
-        let restore = {
+        let cleanup = {
             let mut slot = lock(&self.shared);
-            let restore = std::mem::replace(&mut slot.unreported, earlier);
+            let cleanup = std::mem::replace(&mut slot.unreported, earlier);
             if explained.is_err()
-                && let Some(e) = restore
+                && let Some(e) = cleanup
             {
                 slot.unreported.get_or_insert(e);
                 None
             } else {
-                restore
+                cleanup
             }
         };
-        let answer = explained?;
-        settled?;
-        restore.map_or(Ok(()), Err)?;
+        let answer = match (explained, settled) {
+            (Ok(answer), Ok(())) => answer,
+            (Ok(_), Err(ended)) => return Err(ended),
+            (Err(own), Ok(())) => return Err(own),
+            (Err(own), Err(ended)) => return Err(stop_or(Err(own), ended)),
+        };
+        cleanup.map_or(Ok(()), Err)?;
         first_cell(answer)
+    }
+
+    /// Sends an EXPLAIN, on a read-only session inside a fence of its own that the next settle
+    /// ends. A fence the server refuses keeps the EXPLAIN from being sent.
+    async fn explain_fenced(&mut self, sql: &str) -> Result<Answer, ExecuteError> {
+        if self.read_only {
+            let id = match self.fence {
+                Fence::Lock => Some(LockId::new()?),
+                Fence::Transaction => None,
+            };
+            let locking = id.is_some();
+            let sets = statement_sets(self.server, true, self.timeout, false, id.as_ref());
+            // Owed before it is sent, so any failure or drop after this point still ends it.
+            lock(&self.shared).owed = Some(match id {
+                Some(id) => Owed::Lock { id, taken: false },
+                None => Owed::Rollback,
+            });
+            if let Some(sets) = sets {
+                self.ask_settled(sets, Vec::new())
+                    .await
+                    .map_err(|e| if locking { not_locked(e) } else { e })?;
+            }
+            // From here on, a lock that is gone means the EXPLAIN left it.
+            if let Some(Owed::Lock { taken, .. }) = &mut lock(&self.shared).owed {
+                *taken = true;
+            }
+        }
+        self.ask_settled(sql.to_owned(), Vec::new()).await
     }
 
     /// Switches the session to JSON v1 when it is on another version and returns the value now
@@ -1092,12 +1189,7 @@ impl MysqlDriver {
 
     /// Runs one statement as `catalog` does, binding `params` when there are any.
     async fn ask(&mut self, sql: String, params: Vec<Value>) -> Result<Answer, ExecuteError> {
-        // An earlier statement's drain error stays that statement's; only a lost session counts.
-        if let Err(e) = settle(&self.shared, &self.door, &self.cancel).await
-            && e.closes_session()
-        {
-            return Err(ExecuteError::SessionClosed);
-        }
+        settled_for_own(settle(&self.shared, &self.door, &self.cancel).await)?;
         self.ask_settled(sql, params).await
     }
 
@@ -1170,7 +1262,7 @@ impl MysqlDriver {
             // A server error such as a table dropped meanwhile keeps the session; a fatal one
             // drops the guard, severing the connection and leaving the slot empty.
             Err(e) if !e.is_fatal() => {
-                let err = execute_error(&e, cancel.stopped(g));
+                let err = statement_error(&lock(&self.shared), &e, cancel.stopped(g));
                 cancel.end();
                 if let Some(held) = publish_at_rest(&self.shared, &self.door, cancel, held).await {
                     lock(&self.shared).held = Some(Held::Idle(held));
@@ -1316,17 +1408,25 @@ impl Driver for MysqlDriver {
                     .await
                     .map_err(|e| connect_error(conn, &e))?;
             }
-            Ok::<_, ConnectError>((c, server, lower_case != 0, opened_on))
+            let fence = if params.read_only {
+                Box::pin(probe_fence(&mut c))
+                    .await
+                    .map_err(|e| connect_error(conn, &e))?
+            } else {
+                Fence::Transaction
+            };
+            Ok::<_, ConnectError>((c, server, fence, lower_case != 0, opened_on))
         };
-        let (c, server, fold_names, opened_on) = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
-            .await
-            .map_err(|_| ConnectError::Open {
-                message: format!(
-                    "{}: the server did not answer within {} s",
-                    conn.display_target(),
-                    CONNECT_TIMEOUT.as_secs()
-                ),
-            })??;
+        let (c, server, fence, fold_names, opened_on) =
+            tokio::time::timeout(CONNECT_TIMEOUT, handshake)
+                .await
+                .map_err(|_| ConnectError::Open {
+                    message: format!(
+                        "{}: the server did not answer within {} s",
+                        conn.display_target(),
+                        CONNECT_TIMEOUT.as_secs()
+                    ),
+                })??;
         let door = Arc::new(KillDoor {
             dial,
             thread: c.id(),
@@ -1347,6 +1447,7 @@ impl Driver for MysqlDriver {
             next_txn_pending: Arc::default(),
             timeout: params.timeout,
             read_only: params.read_only,
+            fence,
             fold_names,
             opened_on,
             last_warnings: 0,
@@ -1355,6 +1456,15 @@ impl Driver for MysqlDriver {
 
     fn start_script(&mut self, sql: &str) -> MysqlScript {
         self.start(sql, self.read_only)
+    }
+
+    /// `Database` when the connect probe found the lock, which holds every statement and Explain;
+    /// else best effort. It never moves later.
+    fn read_only_level(&self, requested: bool) -> Option<ReadOnlyEnforcement> {
+        requested.then_some(match self.fence {
+            Fence::Lock => ReadOnlyEnforcement::Database,
+            Fence::Transaction => ReadOnlyEnforcement::BestEffort,
+        })
     }
 
     async fn prepare_next(script: &mut MysqlScript) -> Option<Result<Prepared, ExecuteError>> {
@@ -1420,6 +1530,11 @@ impl Driver for MysqlDriver {
                     .to_owned(),
             });
         }
+        // Made while nothing is armed or sent: without an id the statement does not run.
+        let id = match script.fence {
+            Fence::Lock => Some(LockId::new()?),
+            Fence::Transaction => None,
+        };
         let cancel = Arc::clone(&script.cancel);
         let Some(g) = cancel.begin().await else {
             return Err(ExecuteError::Cancelled);
@@ -1443,14 +1558,23 @@ impl Driver for MysqlDriver {
             && limits.max_rows.is_some()
             && !script.net_write_raised.load(Ordering::SeqCst);
         let timeout = script.timeout.filter(|_| script.resets_timeout);
-        let sets = statement_sets(script.server, script.read_only, timeout, raise);
+        let sets = statement_sets(script.server, script.read_only, timeout, raise, id.as_ref());
         if let Some(sets) = sets {
             // Owed before it is sent, so any failure after this point still ends it.
+            let locking = id.is_some();
             if script.read_only {
-                lock(&script.shared).owed_rollback = true;
+                lock(&script.shared).owed = Some(match id {
+                    Some(id) => Owed::Lock { id, taken: false },
+                    None => Owed::Rollback,
+                });
             }
             if let Err(e) = conn.query_drop(sets).await {
-                return Err(failed(&script.shared, &script.door, &cancel, g, held, &e).await);
+                let e = failed(&script.shared, &script.door, &cancel, g, held, &e).await;
+                return Err(if locking { not_locked(e) } else { e });
+            }
+            // From here on, a lock that is gone means the statement left it.
+            if let Some(Owed::Lock { taken, .. }) = &mut lock(&script.shared).owed {
+                *taken = true;
             }
             script.net_write_raised.fetch_or(raise, Ordering::SeqCst);
         }
@@ -1757,7 +1881,7 @@ impl MysqlStream {
                     },
                 }
             }
-            // A ROLLBACK or probe a caller dropped mid-await finishes under its own cap, then
+            // An ending or probe a caller dropped mid-await finishes under its own cap, then
             // the stream ends as it had reached.
             Some(Held::Housekeeping(chore, running)) => {
                 let chore = *chore;
@@ -1796,7 +1920,8 @@ impl MysqlStream {
                 self.held = Some(Held::Idle(conn));
                 self.finished = true;
                 self.cancel.end();
-                self.ending = Some(Err(execute_error(&e, self.cancel.stopped(self.g))));
+                let stop = self.cancel.stopped(self.g);
+                self.ending = Some(Err(statement_error(&lock(&self.shared), &e, stop)));
                 self.end_at_rest().await
             }
             Step::Drained((conn, Ok(extra))) => {
@@ -1813,8 +1938,8 @@ impl MysqlStream {
     }
 
     /// Ends the read-only transaction and publishes the state at rest, then ends the stream as
-    /// `ending` says. A ROLLBACK that fails closes the transaction state; the statement's own
-    /// error outranks the ROLLBACK's.
+    /// `ending` says. An ending that fails closes the transaction state; the statement's own
+    /// error outranks the ending's, except an escape.
     async fn end_at_rest(&mut self) -> Result<Option<Result<Row, ResultBatch>>, ExecuteError> {
         if let Err(e) = self.end_read_only().await {
             return Err(self.rollback_failed(e));
@@ -1831,13 +1956,15 @@ impl MysqlStream {
         ended: Option<mysql_async::Result<u32>>,
     ) -> Result<Option<Result<Row, ResultBatch>>, ExecuteError> {
         match chore {
-            Chore::Rollback => match rollback_ended(&self.shared, &self.door, conn, ended).await {
-                Ok(conn) => {
-                    self.held = Some(Held::Idle(conn));
-                    self.publish_at_rest().await;
+            Chore::Rollback | Chore::Unlock { .. } => {
+                match transaction_ended(&self.shared, &self.door, chore, conn, ended).await {
+                    Ok(conn) => {
+                        self.held = Some(Held::Idle(conn));
+                        self.publish_at_rest().await;
+                    }
+                    Err(e) => return Err(self.rollback_failed(e)),
                 }
-                Err(e) => return Err(self.rollback_failed(e)),
-            },
+            }
             Chore::Probe | Chore::Restore => {
                 self.held = probe_ended(&self.shared, &self.door, conn, ended)
                     .await
@@ -1847,13 +1974,11 @@ impl MysqlStream {
         self.reached()
     }
 
-    /// The error a failed ROLLBACK leaves the stream with: the statement's own, else `e`.
+    /// The error a failed ending of the read-only transaction leaves the stream with, as
+    /// `stop_or` ranks it against the statement's own.
     fn rollback_failed(&mut self, e: ExecuteError) -> ExecuteError {
         lock(&self.shared).txn.close();
-        match self.ending.take() {
-            Some(Err(own)) => own,
-            Some(Ok(_)) | None => e,
-        }
+        stop_or(self.ending.take().unwrap_or(Ok(0)).map(drop), e)
     }
 
     /// Ends the stream as `ending` says; with no ending kept, the session is closed rather
@@ -1892,22 +2017,24 @@ impl MysqlStream {
             .map(Held::Idle);
     }
 
-    /// Ends the read-only transaction now the result is complete. The ROLLBACK is stored as
+    /// Ends the read-only transaction now the result is complete. The ending is stored as
     /// housekeeping while it runs, so a caller dropped mid-await leaves it behind.
     async fn end_read_only(&mut self) -> Result<(), ExecuteError> {
-        if !std::mem::take(&mut lock(&self.shared).owed_rollback) {
+        let Some(owed) = lock(&self.shared).owed.take() else {
             return Ok(());
-        }
+        };
         if let Some(Held::Idle(conn)) = self.held.take_if(|h| matches!(h, Held::Idle(_))) {
             let kills = self.cancel.kills_sent();
-            self.held = Some(Held::Housekeeping(Chore::Rollback, rollback(kills, conn)));
+            let (chore, ending) = owed.end(kills, conn);
+            self.held = Some(Held::Housekeeping(chore, ending));
         }
-        let Some(Held::Housekeeping(_, rolling)) = self.held.as_mut() else {
+        let Some(Held::Housekeeping(chore, ending)) = self.held.as_mut() else {
             return Err(ExecuteError::SessionClosed);
         };
-        let (conn, ended) = rolling.await;
+        let chore = *chore;
+        let (conn, ended) = ending.await;
         self.held = None;
-        let conn = rollback_ended(&self.shared, &self.door, conn, ended).await?;
+        let conn = transaction_ended(&self.shared, &self.door, chore, conn, ended).await?;
         self.held = Some(Held::Idle(conn));
         Ok(())
     }
@@ -1985,7 +2112,8 @@ impl Drop for Lent<'_> {
 
 /// Finishes a row read a dropped stream left in flight, then reads any unread rest of the
 /// pending result, all under DRAIN_CAP. A server error is kept for the caller; a fatal one
-/// closes the session. Past the cap the statement is killed and its own end decides: the
+/// closes the session, and so does a lock that did not end clean, as `ReadOnlyEscaped` when the
+/// statement left it. Past the cap the statement is killed and its own end decides: the
 /// session is kept when it finished or failed, and closed otherwise. Every request calls
 /// this first, since mysql_async would otherwise drain a pending result with no cap.
 async fn settle(
@@ -2032,29 +2160,32 @@ async fn settle_lent(
                 // The read-only transaction ends, then a pinned EXPLAIN's version is restored,
                 // once nothing is unread, each as housekeeping the cap bounds, so a settle cut
                 // short leaves it in flight for the next one.
-                let owed = {
+                let (owed, version) = {
                     let mut slot = lock(shared);
-                    if std::mem::take(&mut slot.owed_rollback) {
-                        Some(None)
-                    } else {
-                        slot.owed_json_version.take().map(Some)
+                    match slot.owed.take() {
+                        Some(owed) => (Some(owed), None),
+                        None => (None, slot.owed_json_version.take()),
                     }
                 };
-                let Some(version) = owed else {
+                if owed.is_none() && version.is_none() {
                     return probe_lent(lent, door, cancel).await;
-                };
-                // Nothing runs now, so a deadline passing cannot KILL the ROLLBACK or the SET.
+                }
+                // Nothing runs now, so a deadline passing cannot KILL the ending or the SET.
                 cancel.end();
                 if let Some(Held::Idle(conn)) = lent.held.take() {
                     let kills = cancel.kills_sent();
                     if let Some(by) = lent.outlast(&kills) {
                         deadline = deadline.max(by);
                     }
-                    lent.held = Some(match version {
-                        None => Held::Housekeeping(Chore::Rollback, rollback(kills, conn)),
-                        Some(v) => {
+                    lent.held = Some(match (owed, version) {
+                        (Some(owed), _) => {
+                            let (chore, ending) = owed.end(kills, conn);
+                            Held::Housekeeping(chore, ending)
+                        }
+                        (None, Some(v)) => {
                             Held::Housekeeping(Chore::Restore, restore_json_version(kills, conn, v))
                         }
+                        (None, None) => Held::Idle(conn),
                     });
                 }
                 continue;
@@ -2101,21 +2232,31 @@ async fn settle_lent(
             },
             // A cap that cuts Dbento's own statement stopped nothing of the user's, so it
             // kills and severs, and the session is simply closed.
-            Some(Held::Housekeeping(_, chore)) => match capped(cancel, deadline, chore).await {
-                Ok(Ok((conn, Some(ended)))) => (conn, ended),
-                Ok(Ok((conn, None))) => {
-                    lent.held = None;
-                    kill_then_sever(door, Held::Idle(conn)).await;
-                    return Err(ExecuteError::SessionClosed);
-                }
-                Ok(Err(_)) => {
-                    if let Some(held) = lent.held.take() {
-                        kill_then_sever(door, held).await;
+            Some(Held::Housekeeping(chore, running)) => {
+                match capped(cancel, deadline, running).await {
+                    Ok(Ok((conn, Some(ended)))) => match *chore {
+                        // Judged before the errors below, which would keep the connection.
+                        Chore::Unlock { taken } => {
+                            lent.held = None;
+                            lent.held = Some(Held::Idle(unlocked(conn, ended, taken)?));
+                            continue;
+                        }
+                        Chore::Rollback | Chore::Probe | Chore::Restore => (conn, ended),
+                    },
+                    Ok(Ok((conn, None))) => {
+                        lent.held = None;
+                        kill_then_sever(door, Held::Idle(conn)).await;
+                        return Err(ExecuteError::SessionClosed);
                     }
-                    return Err(ExecuteError::SessionClosed);
+                    Ok(Err(_)) => {
+                        if let Some(held) = lent.held.take() {
+                            kill_then_sever(door, held).await;
+                        }
+                        return Err(ExecuteError::SessionClosed);
+                    }
+                    Err(Abandoned) => return Err(settle_abandoned(lent, cancel)),
                 }
-                Err(Abandoned) => return Err(settle_abandoned(lent, cancel)),
-            },
+            }
         };
         lent.held = None;
         match ended {
@@ -2123,7 +2264,7 @@ async fn settle_lent(
             Err(e) => {
                 let mut slot = lock(shared);
                 slot.unanswered = false;
-                if let Some(err) = drain_report(&e, slot.stop_reported, cancel.running_stop()) {
+                if let Some(err) = drain_report(&slot, &e, cancel.running_stop()) {
                     slot.unreported.get_or_insert(err);
                 }
                 drop(slot);
@@ -2191,12 +2332,8 @@ async fn probe_lent(
 
 /// The error a settle's drain keeps for the caller; `None` when it is the interruption of a
 /// stop the stream already reported.
-fn drain_report(
-    e: &mysql_async::Error,
-    stop_reported: bool,
-    stop: Option<Stop>,
-) -> Option<ExecuteError> {
-    (!(stop_reported && interrupted(e))).then(|| execute_error(e, stop))
+fn drain_report(slot: &Slot, e: &mysql_async::Error, stop: Option<Stop>) -> Option<ExecuteError> {
+    (!(slot.stop_reported && interrupted(e))).then(|| statement_error(slot, e, stop))
 }
 
 /// Statement `g`'s KILL could not reach the server.
@@ -2354,6 +2491,80 @@ fn rollback(kills: Vec<KillDone>, held: Guarded) -> ChoreFut {
     capped_drop(kills, held, "ROLLBACK")
 }
 
+impl Owed {
+    /// The statements that end what is owed, sent once `kills` finished, and which chore they are.
+    fn end(self, kills: Vec<KillDone>, held: Guarded) -> (Chore, ChoreFut) {
+        match self {
+            Owed::Rollback => (Chore::Rollback, rollback(kills, held)),
+            Owed::Lock { id, taken } => (Chore::Unlock { taken }, unlock(kills, held, id, taken)),
+        }
+    }
+}
+
+/// Ends the lock `id` once `kills` finished, under one DRAIN_CAP, shaped as `capped_drop` is.
+/// `unlocked` judges the answer.
+fn unlock(kills: Vec<KillDone>, mut held: Guarded, id: LockId, taken: bool) -> ChoreFut {
+    Box::pin(async move {
+        finished(kills).await;
+        let ended = match held.conn() {
+            Ok(conn) => tokio::time::timeout(DRAIN_CAP, end_lock(conn, &id, taken))
+                .await
+                .ok(),
+            Err(e) => Some(Err(e)),
+        };
+        (held, ended)
+    })
+}
+
+/// Sends the lock's ending and returns the answer to its `XA ROLLBACK`. A lock never held is
+/// cleaned up with a `ROLLBACK`: OK when that succeeds, else a fatal error.
+async fn end_lock(conn: &mut Conn, id: &LockId, taken: bool) -> mysql_async::Result<u32> {
+    // A server error here decides nothing: a deadlock's victim gets one and still ends clean.
+    match conn.query_drop(id.end()).await {
+        Err(e) if e.is_fatal() => return Err(e),
+        Ok(()) | Err(_) => {}
+    }
+    let Err(e) = conn.query_drop(id.rollback()).await else {
+        return Ok(0);
+    };
+    if lock_end(Err(server_code(&e)), taken) != LockEnd::NotHeld {
+        return Err(e);
+    }
+    // Any failure is made fatal, so its number is not judged as an answer to `XA ROLLBACK`.
+    match conn.query_drop("ROLLBACK").await {
+        Ok(()) => Ok(0),
+        Err(_) => Err(mysql_async::DriverError::ConnectionClosed.into()),
+    }
+}
+
+/// The number of a server's error; `None` for a lost connection.
+fn server_code(e: &mysql_async::Error) -> Option<u16> {
+    match e {
+        mysql_async::Error::Server(s) => Some(s.code),
+        mysql_async::Error::Driver(_)
+        | mysql_async::Error::Io(_)
+        | mysql_async::Error::Other(_)
+        | mysql_async::Error::Url(_) => None,
+    }
+}
+
+/// The connection of a lock that ended clean, by the answer `unlock` gave. Any other end drops
+/// the guard, which severs it: `ReadOnlyEscaped` when the statement left its lock, else
+/// `SessionClosed`. The server's text is not passed on, since it can quote the id.
+fn unlocked(
+    conn: Guarded,
+    ended: mysql_async::Result<u32>,
+    taken: bool,
+) -> Result<Guarded, ExecuteError> {
+    let answer = ended.map(drop).map_err(|e| server_code(&e));
+    match lock_end(answer, taken) {
+        LockEnd::Clean => Ok(conn),
+        LockEnd::Escaped => Err(ExecuteError::ReadOnlyEscaped),
+        // `unlock` has already cleaned up a lock that was not held, so none is left to.
+        LockEnd::NotHeld | LockEnd::Lost => Err(ExecuteError::SessionClosed),
+    }
+}
+
 /// Asks the server for the transaction state with a statement that changes nothing; its OK
 /// packet carries the status flags. Sent once `kills` finished, as `capped_drop` does.
 fn probe(kills: Vec<KillDone>, held: Guarded) -> ChoreFut {
@@ -2424,7 +2635,7 @@ fn first_cell(answer: Answer) -> Result<String, ExecuteError> {
 /// its own generation: a pending DDL can hold the prepare, so cancel and the timeout stop it.
 /// A server error is the statement's unless `prepare_refused` lets it run; a fatal one closes
 /// the session. Returns the prepared statement's column count, `None` when it was let through
-/// unprepared.
+/// unprepared; a script that `refuses_unprepared` lets only a parsed write through.
 async fn prepare_check(script: &MysqlScript, sql: &str) -> Result<Option<usize>, ExecuteError> {
     let cancel = &script.cancel;
     let Some(g) = cancel.begin().await else {
@@ -2450,13 +2661,25 @@ async fn prepare_check(script: &MysqlScript, sql: &str) -> Result<Option<usize>,
             cancel.end();
             return Err(ExecuteError::SessionClosed);
         }
-        Err(mysql_async::Error::Server(s)) if !prepare_refused(s.code, sql) => (None, None),
+        Err(mysql_async::Error::Server(s)) if !prepare_refused(s.code, sql) => {
+            let refused = script.refuses_unprepared && s.code == 1295;
+            (None, refused.then(unprepared))
+        }
         Err(e) => (None, Some(execute_error(&e, cancel.stopped(g)))),
     };
     lock(&script.shared).held = Some(Held::Idle(held));
     // A stop that raced a prepare which then finished is still its error.
     let finished = cancel.finish(g);
     err.map_or(finished, Err).map(|()| columns)
+}
+
+/// The refusal of a statement whose effect only running it would show.
+fn unprepared() -> ExecuteError {
+    ExecuteError::Unsupported {
+        reason: "the server cannot tell what this statement returns before it runs, so it is not \
+                 exported or counted"
+            .to_owned(),
+    }
 }
 
 /// Whether a prepare error refuses `sql`: every one does, except 1792 (a parsed write, which
@@ -2522,7 +2745,8 @@ async fn failed(
     e: &mysql_async::Error,
 ) -> ExecuteError {
     cancel.end();
-    let err = execute_error(e, cancel.stopped(g));
+    let stop = cancel.stopped(g);
+    let err = statement_error(&lock(shared), e, stop);
     if e.is_fatal() {
         lock(shared).txn.close();
         return err;
@@ -2534,25 +2758,45 @@ async fn failed(
                 lock(shared).held = Some(Held::Idle(conn));
             }
         }
-        // The connection is gone, so the statement's own error is reported on a closed session.
-        Err(_) => lock(shared).txn.close(),
+        // The connection is gone, so the statement's own error is reported on a closed session,
+        // unless it left its lock.
+        Err(ended) => {
+            lock(shared).txn.close();
+            return stop_or(Err(err), ended);
+        }
     }
     err
 }
 
-/// Ends the read-only transaction `conn` holds, if one is owed, as `rollback` does. A
-/// non-fatal ROLLBACK error is kept as unreported; a fatal one, or the cap, closes the session.
+/// Ends the read-only transaction `conn` holds, if one is owed, as `transaction_ended` says.
 async fn end_read_only(
     shared: &Shared,
     door: &Arc<KillDoor>,
     cancel: &MysqlCancel,
     conn: Guarded,
 ) -> Result<Guarded, ExecuteError> {
-    if !std::mem::take(&mut lock(shared).owed_rollback) {
+    let Some(owed) = lock(shared).owed.take() else {
         return Ok(conn);
+    };
+    let (chore, ending) = owed.end(cancel.kills_sent(), conn);
+    let (conn, ended) = ending.await;
+    transaction_ended(shared, door, chore, conn, ended).await
+}
+
+/// What the ending `chore` of a read-only transaction leaves: the connection at rest, or the
+/// error that closed the session. A lock is judged by `unlocked`, anything else by
+/// `rollback_ended`; a lock the cap cut is killed and severed as a ROLLBACK is.
+async fn transaction_ended(
+    shared: &Shared,
+    door: &Arc<KillDoor>,
+    chore: Chore,
+    conn: Guarded,
+    ended: Option<mysql_async::Result<u32>>,
+) -> Result<Guarded, ExecuteError> {
+    match (chore, ended) {
+        (Chore::Unlock { taken }, Some(ended)) => unlocked(conn, ended, taken),
+        (_, ended) => rollback_ended(shared, door, conn, ended).await,
     }
-    let (conn, ended) = rollback(cancel.kills_sent(), conn).await;
-    rollback_ended(shared, door, conn, ended).await
 }
 
 /// What an owed ROLLBACK's result leaves: the connection at rest, with a non-fatal error
@@ -2580,9 +2824,14 @@ async fn rollback_ended(
     }
 }
 
-/// A statement's own stop outranks the error that ending its read-only transaction met.
+/// A statement's own stop or error outranks the error that ending its read-only transaction met,
+/// except an escape, which may have written whatever the statement answered.
 fn stop_or(finished: Result<(), ExecuteError>, ended: ExecuteError) -> ExecuteError {
-    finished.err().unwrap_or(ended)
+    match (finished, ended) {
+        (_, ExecuteError::ReadOnlyEscaped) => ExecuteError::ReadOnlyEscaped,
+        (Err(own), _) => own,
+        (Ok(()), ended) => ended,
+    }
 }
 
 fn outcome(
@@ -2722,6 +2971,70 @@ fn connect_sets(server: ServerInfo, read_only: bool, timeout: Option<Duration>) 
     (!sets.is_empty()).then(|| sets.join("; "))
 }
 
+/// One statement's lock id: 32 lower-case hex digits from 16 random bytes. Secret, so `Debug`
+/// does not show it.
+struct LockId(String);
+
+impl LockId {
+    /// A fresh id; `Unsupported` when the system gives no random bytes.
+    fn new() -> Result<LockId, ExecuteError> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|e| ExecuteError::Unsupported {
+            reason: format!("the system gave no random bytes for a read-only lock: {e}"),
+        })?;
+        Ok(LockId(bytes.iter().map(|b| format!("{b:02x}")).collect()))
+    }
+
+    fn start(&self) -> String {
+        format!("XA START '{}'", self.0)
+    }
+
+    fn end(&self) -> String {
+        format!("XA END '{}'", self.0)
+    }
+
+    fn rollback(&self) -> String {
+        format!("XA ROLLBACK '{}'", self.0)
+    }
+}
+
+impl std::fmt::Debug for LockId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockId").finish_non_exhaustive()
+    }
+}
+
+/// The fence the probe's answers prove, each the server's error number or OK, in the order sent:
+/// XA START, COMMIT, XA END, XA ROLLBACK.
+fn fence_of(answers: [Result<(), u16>; 4]) -> Fence {
+    // 1399 is the server refusing to commit inside a lock; the lock must then also end cleanly.
+    match answers {
+        [Ok(()), Err(1399), Ok(()), Ok(())] => Fence::Lock,
+        _ => Fence::Transaction,
+    }
+}
+
+/// Asks a connection whose session is already read-only whether it offers the lock, and leaves no
+/// transaction open. A fatal error, or a clean-up the server refuses, is the error.
+async fn probe_fence(conn: &mut Conn) -> mysql_async::Result<Fence> {
+    let id = LockId::new().map_err(|e| mysql_async::Error::Other(Box::new(e)))?;
+    let probe = [id.start(), "COMMIT".to_owned(), id.end(), id.rollback()];
+    let mut answers = [Ok(()); 4];
+    for (answer, sql) in answers.iter_mut().zip(probe) {
+        // Only the number is kept: the server's message can quote the text, and so the id.
+        *answer = match conn.query_drop(sql).await {
+            Ok(()) => Ok(()),
+            Err(mysql_async::Error::Server(e)) => Err(e.code),
+            Err(e) => return Err(e),
+        };
+    }
+    let fence = fence_of(answers);
+    if fence == Fence::Transaction {
+        conn.query_drop("ROLLBACK").await?;
+    }
+    Ok(fence)
+}
+
 /// The session variable that holds read-only: MariaDB before 11.1 knows only `tx_read_only`.
 fn read_only_var(server: ServerInfo) -> &'static str {
     if server.flavor == Flavor::Mariadb && server.version < (11, 1, 0) {
@@ -2732,16 +3045,22 @@ fn read_only_var(server: ServerInfo) -> &'static str {
 }
 
 /// The round trip sent before each statement. Read-only re-sets the session first, since a
-/// user SET may have lifted it, then opens the statement's read-only transaction.
+/// user SET may have lifted it, then opens the statement's read-only transaction: `lock` when
+/// there is one. Turning autocommit on first ends what a catalog read left open with it off, since
+/// a lock starts only outside a transaction.
 fn statement_sets(
     server: ServerInfo,
     read_only: bool,
     timeout: Option<Duration>,
     raise_net_write: bool,
+    lock: Option<&LockId>,
 ) -> Option<String> {
     let mut sets = Vec::new();
     if read_only {
         sets.push(format!("SESSION {} = 1", read_only_var(server)));
+        if lock.is_some() {
+            sets.push("SESSION autocommit = 1".to_owned());
+        }
         if let (Flavor::Mariadb, Some(t)) = (server.flavor, timeout) {
             sets.push(format!("SESSION max_statement_time = {}", t.as_secs_f64()));
         }
@@ -2751,7 +3070,8 @@ fn statement_sets(
     }
     let set = (!sets.is_empty()).then(|| format!("SET {}", sets.join(", ")));
     if read_only {
-        set.map(|s| format!("{s}; START TRANSACTION READ ONLY"))
+        let open = lock.map_or_else(|| "START TRANSACTION READ ONLY".to_owned(), LockId::start);
+        set.map(|s| format!("{s}; {open}"))
     } else {
         set
     }
@@ -2988,6 +3308,39 @@ fn execute_error(e: &mysql_async::Error, stop: Option<Stop>) -> ExecuteError {
     }
 }
 
+/// `execute_error`, except that a server refusing the statement for the lock around it is a
+/// `ReadOnlyViolation` in plain words, without the server's text. Called while the lock is owed.
+fn statement_error(slot: &Slot, e: &mysql_async::Error, stop: Option<Stop>) -> ExecuteError {
+    let locked = matches!(slot.owed, Some(Owed::Lock { taken: true, .. }));
+    if locked && server_code(e) == Some(1399) {
+        return ExecuteError::ReadOnlyViolation {
+            message: "this statement is refused here, because the server cannot run it inside the \
+                      transaction that keeps the session read-only"
+                .to_owned(),
+        };
+    }
+    execute_error(e, stop)
+}
+
+/// The error of a lock the server would not give, so the statement was not sent. A stop or a lost
+/// session stays what it is; a server error becomes `Unsupported` with its number and never its
+/// text, which can quote the id.
+fn not_locked(e: ExecuteError) -> ExecuteError {
+    let number = if let ExecuteError::Database { code, .. } = &e {
+        code.as_str()
+    } else if let ExecuteError::ReadOnlyViolation { .. } = &e {
+        "1792"
+    } else {
+        return e;
+    };
+    ExecuteError::Unsupported {
+        reason: format!(
+            "the server did not start the read-only lock (error {number}), so the statement was \
+             not run; reconnect to continue"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3101,16 +3454,33 @@ mod tests {
 
     #[test]
     fn a_reported_stop_hides_only_the_interruption_it_caused() {
+        let shared = at_rest();
+        lock(&shared).stop_reported = true;
+        let told = |code| drain_report(&lock(&shared), &server_error(code), Some(Stop::Cancelled));
         for code in [1317, 1028, 1969] {
-            assert!(drain_report(&server_error(code), true, Some(Stop::Cancelled)).is_none());
+            assert!(told(code).is_none());
         }
-        let e = drain_report(&server_error(1213), true, Some(Stop::Cancelled));
+        let e = told(1213);
         assert!(
             matches!(e, Some(ExecuteError::Database { ref code, .. }) if code == "1213"),
             "{e:?}"
         );
-        let e = drain_report(&server_error(1317), false, Some(Stop::Cancelled));
+        lock(&shared).stop_reported = false;
+        let e = told(1317);
         assert!(matches!(e, Some(ExecuteError::Cancelled)), "{e:?}");
+    }
+
+    #[test]
+    fn dbentos_own_request_is_told_of_an_escape_and_else_only_of_a_lost_session() {
+        let told = settled_for_own(Err(ExecuteError::ReadOnlyEscaped));
+        assert!(
+            matches!(told, Err(ExecuteError::ReadOnlyEscaped)),
+            "{told:?}"
+        );
+        let lost = settled_for_own(Err(ExecuteError::StoppedAtDrainCap));
+        assert!(matches!(lost, Err(ExecuteError::SessionClosed)), "{lost:?}");
+        assert!(settled_for_own(Err(ExecuteError::Timeout)).is_ok());
+        assert!(settled_for_own(Ok(())).is_ok());
     }
 
     #[test]
@@ -3159,25 +3529,88 @@ mod tests {
         let maria = server(Flavor::Mariadb, (11, 4, 13));
         let t = Some(Duration::from_secs(2));
         assert_eq!(
-            statement_sets(my, true, t, false).as_deref(),
+            statement_sets(my, true, t, false, None).as_deref(),
             Some("SET SESSION transaction_read_only = 1; START TRANSACTION READ ONLY")
         );
         assert_eq!(
-            statement_sets(maria, true, t, true).as_deref(),
+            statement_sets(maria, true, t, true, None).as_deref(),
             Some(
                 "SET SESSION transaction_read_only = 1, SESSION max_statement_time = 2, \
                  SESSION net_write_timeout = 3600; START TRANSACTION READ ONLY"
             )
         );
         assert_eq!(
-            statement_sets(server(Flavor::Mariadb, (10, 11, 19)), true, None, false).as_deref(),
+            statement_sets(
+                server(Flavor::Mariadb, (10, 11, 19)),
+                true,
+                None,
+                false,
+                None
+            )
+            .as_deref(),
             Some("SET SESSION tx_read_only = 1; START TRANSACTION READ ONLY")
         );
         assert_eq!(
-            statement_sets(my, false, t, true).as_deref(),
+            statement_sets(my, false, t, true, None).as_deref(),
             Some("SET SESSION net_write_timeout = 3600")
         );
-        assert_eq!(statement_sets(maria, false, t, false), None);
+        assert_eq!(statement_sets(maria, false, t, false, None), None);
+    }
+
+    #[test]
+    fn a_locked_statement_resets_the_session_then_takes_its_lock() {
+        let k = LockId("k".to_owned());
+        let t = Some(Duration::from_secs(2));
+        let maria = server(Flavor::Mariadb, (10, 11, 19));
+        assert_eq!(
+            statement_sets(maria, true, t, true, Some(&k)).as_deref(),
+            Some(
+                "SET SESSION tx_read_only = 1, SESSION autocommit = 1, \
+                 SESSION max_statement_time = 2, SESSION net_write_timeout = 3600; XA START 'k'"
+            )
+        );
+        let my = server(Flavor::Mysql, (8, 4, 13));
+        assert_eq!(
+            statement_sets(my, true, None, false, Some(&k)).as_deref(),
+            Some("SET SESSION transaction_read_only = 1, SESSION autocommit = 1; XA START 'k'")
+        );
+    }
+
+    #[test]
+    fn a_lock_that_was_not_taken_says_to_reconnect_and_quotes_nothing() {
+        let e = not_locked(execute_error(&server_error(1235), None));
+        let ExecuteError::Unsupported { reason } = &e else {
+            panic!("{e:?}");
+        };
+        assert!(
+            reason.contains("1235") && reason.contains("reconnect"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("interrupted"),
+            "the server's text: {reason}"
+        );
+        for stop in [Stop::Cancelled, Stop::Timeout] {
+            let e = not_locked(execute_error(&server_error(1317), Some(stop)));
+            assert_eq!(said(Some(&e)), said(Some(&stop.error())));
+        }
+        assert_eq!(
+            said(Some(&not_locked(ExecuteError::SessionClosed))),
+            "closed"
+        );
+    }
+
+    #[test]
+    fn only_a_taken_lock_makes_1399_a_read_only_violation() {
+        let shared = at_rest();
+        let told = || statement_error(&lock(&shared), &server_error(1399), None);
+        assert_eq!(said(Some(&told())), "1399");
+        lock(&shared).owed = Some(Owed::Rollback);
+        assert_eq!(said(Some(&told())), "1399");
+        owe_lock(&shared, false);
+        assert_eq!(said(Some(&told())), "1399");
+        owe_lock(&shared, true);
+        assert!(matches!(told(), ExecuteError::ReadOnlyViolation { .. }));
     }
 
     #[test]
@@ -3232,7 +3665,7 @@ mod tests {
             settle_budget: None,
             cap_left: None,
             stop_reported: false,
-            owed_rollback: false,
+            owed: None,
             owed_json_version: None,
             end_unseen: Arc::default(),
             unanswered: false,
@@ -3627,9 +4060,25 @@ mod tests {
         [&len[..3], &[seq], payload].concat()
     }
 
+    /// Leaves a query unanswered, in place of an error number.
+    const MUTE: u16 = 0;
+
+    /// Error numbers by the start of the query they answer.
+    type Refusals = &'static [(&'static str, u16)];
+
     /// A connection to a tiny server that answers OK to every query, except 1146 to `FAIL` and
     /// `LEAVE`, and the queries it received, in order. After `LEAVE` it hangs up on the next one.
     async fn recorded() -> (Guarded, Arc<Mutex<Vec<String>>>) {
+        fake_server(&[("FAIL", 1146), ("LEAVE", 1146)], false).await
+    }
+
+    /// A connection to a tiny server that answers OK, except where `refusals` says, and the
+    /// queries it received, in order; refused ones only when `keep_refused`. After `LEAVE` it
+    /// hangs up on the next one.
+    async fn fake_server(
+        refusals: Refusals,
+        keep_refused: bool,
+    ) -> (Guarded, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         async fn read(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
             let mut head = [0; 4];
@@ -3669,12 +4118,21 @@ mod tests {
                     return;
                 }
                 leaving = sql == "LEAVE";
-                let answer = if leaving || sql == "FAIL" {
-                    packet(1, b"\xff\x7a\x04#42S02no such table")
-                } else {
-                    lock(&seen).push(sql);
-                    packet(1, b"\0\0\0\x02\0\0\0")
+                let refused = refusals.iter().find(|(start, _)| sql.starts_with(start));
+                if refused.is_some_and(|(_, code)| *code == MUTE) {
+                    continue;
+                }
+                let answer = match refused {
+                    Some((_, code)) => {
+                        let number = code.to_le_bytes();
+                        let error = [b"\xff".as_slice(), &number, b"#42S02no such table"];
+                        packet(1, &error.concat())
+                    }
+                    None => packet(1, b"\0\0\0\x02\0\0\0"),
                 };
+                if keep_refused || refused.is_none() {
+                    lock(&seen).push(sql);
+                }
                 socket.write_all(&answer).await.unwrap();
             }
         });
@@ -3803,7 +4261,7 @@ mod tests {
             {
                 let mut slot = lock(&shared);
                 slot.read_only = own != "DO 0";
-                slot.owed_rollback = own == "ROLLBACK";
+                slot.owed = (own == "ROLLBACK").then_some(Owed::Rollback);
                 slot.owed_json_version = own.starts_with("SET").then_some(2);
             }
             let door = closed_door();
@@ -3822,7 +4280,7 @@ mod tests {
             let (cancel, mut rx) = held_kills();
             let shared = at_rest();
             lock(&shared).read_only = own == "ROLLBACK";
-            lock(&shared).owed_rollback = own == "ROLLBACK";
+            lock(&shared).owed = (own == "ROLLBACK").then_some(Owed::Rollback);
             let drain = ends_as_a_kill_leaves(conn, &cancel, Err(server_error(1146)));
             let mut stream = draining_stream(&shared, &cancel, drain);
             let read = next_error(&mut stream);
@@ -3843,7 +4301,7 @@ mod tests {
             let (cancel, mut rx) = held_kills();
             let shared = at_rest();
             lock(&shared).read_only = own == "ROLLBACK";
-            lock(&shared).owed_rollback = own == "ROLLBACK";
+            lock(&shared).owed = (own == "ROLLBACK").then_some(Owed::Rollback);
             cancel.stop(1, Stop::Cancelled);
             let (door, error) = (closed_door(), server_error(1146));
             let ending = failed(&shared, &door, &cancel, 1, conn, &error);
@@ -3875,7 +4333,7 @@ mod tests {
                 let mut slot = lock(&shared);
                 slot.settle_budget = Some(SPENT);
                 slot.read_only = own == "ROLLBACK";
-                slot.owed_rollback = own == "ROLLBACK";
+                slot.owed = (own == "ROLLBACK").then_some(Owed::Rollback);
             }
             let door = closed_door();
             if cut {
@@ -3903,7 +4361,7 @@ mod tests {
             let (conn, queries) = recorded_after_an_error().await;
             let (cancel, mut rx) = held_kills();
             let shared = at_rest();
-            lock(&shared).owed_rollback = true;
+            lock(&shared).owed = Some(Owed::Rollback);
             let drain = ends_as_a_kill_leaves(conn, &cancel, ended);
             let mut stream = draining_stream(&shared, &cancel, drain);
             let cut = tokio::time::timeout(HOLD, next_error(&mut stream)).await;
@@ -3930,7 +4388,7 @@ mod tests {
             let (conn, queries) = recorded_after_an_error().await;
             let (cancel, mut rx) = held_kills();
             let shared = at_rest();
-            lock(&shared).owed_rollback = true;
+            lock(&shared).owed = Some(Owed::Rollback);
             lock(&shared).unreported = earlier.then_some(ExecuteError::Timeout);
             let drain = ends_as_a_kill_leaves(conn, &cancel, Err(server_error(1146)));
             let mut stream = draining_stream(&shared, &cancel, drain);
@@ -3972,5 +4430,533 @@ mod tests {
         assert!(settled.is_ok(), "{settled:?}");
         let left = lock(&shared).unreported.take();
         assert!(left.is_none(), "{left:?}");
+    }
+
+    const CLEAN: Refusals = &[];
+    /// As after a deadlock: the first answer is an error, the second decides.
+    const DOOMED: Refusals = &[("XA END", 1399)];
+    const NOTHING_OPEN: Refusals = &[("XA END", 1399), ("XA ROLLBACK", 1397)];
+    const OTHER_WORK: Refusals = &[("XA END", 1399), ("XA ROLLBACK", 1400)];
+    /// The clean-up of a lock never taken is refused too.
+    const UNCLEANED: Refusals = &[("XA END", 1399), ("XA ROLLBACK", 1400), ("ROLLBACK", 1399)];
+    /// XA END was interrupted, so the lock is still active.
+    const ACTIVE: Refusals = &[("XA END", 1317), ("XA ROLLBACK", 1399)];
+    const ENDING: [&str; 2] = ["XA END 'k'", "XA ROLLBACK 'k'"];
+
+    fn owe_lock(shared: &Shared, taken: bool) {
+        let mut slot = lock(shared);
+        slot.read_only = true;
+        let id = LockId("k".to_owned());
+        slot.owed = Some(Owed::Lock { id, taken });
+    }
+
+    fn said(e: Option<&ExecuteError>) -> String {
+        match e {
+            None => "ok".to_owned(),
+            Some(ExecuteError::Database { code, .. }) => code.clone(),
+            Some(ExecuteError::ReadOnlyEscaped) => "escaped".to_owned(),
+            Some(ExecuteError::SessionClosed) => "closed".to_owned(),
+            Some(other) => format!("{other:?}"),
+        }
+    }
+
+    fn kept(shared: &Shared) -> bool {
+        matches!(lock(shared).held, Some(Held::Idle(_)))
+    }
+
+    #[test]
+    fn the_rollbacks_answer_decides_how_a_lock_ended() {
+        for taken in [false, true] {
+            assert_eq!(lock_end(Ok(()), taken), LockEnd::Clean);
+            for answer in [Some(1399), Some(1317), Some(1064), None] {
+                assert_eq!(lock_end(Err(answer), taken), LockEnd::Lost, "{answer:?}");
+            }
+        }
+        for code in [1397, 1400] {
+            assert_eq!(lock_end(Err(Some(code)), true), LockEnd::Escaped);
+            assert_eq!(lock_end(Err(Some(code)), false), LockEnd::NotHeld);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_path_ends_a_lock_by_the_rollbacks_answer() {
+        for (refusals, quiet, failing, keeps) in [
+            (CLEAN, "ok", "1146", true),
+            (DOOMED, "ok", "1146", true),
+            (NOTHING_OPEN, "escaped", "escaped", false),
+            (OTHER_WORK, "escaped", "escaped", false),
+            (ACTIVE, "closed", "1146", false),
+        ] {
+            for path in ["settle", "stream", "read", "failed"] {
+                let label = format!("{path} {refusals:?}");
+                let (conn, queries) = fake_server(refusals, true).await;
+                let (cancel, _kills) = held_kills();
+                let shared = at_rest();
+                lock(&shared).held = None;
+                owe_lock(&shared, true);
+                let (door, error) = (closed_door(), server_error(1146));
+                let told = match path {
+                    "settle" => {
+                        lock(&shared).held = Some(Held::Idle(conn));
+                        settle(&shared, &door, &cancel).await.err()
+                    }
+                    "stream" => {
+                        let drain = Drain::uncounted(Box::pin(async move { (conn, Err(error)) }));
+                        let mut stream = draining_stream(&shared, &cancel, drain);
+                        next_error(&mut stream).await
+                    }
+                    // A result read to its end, with no stop, whose ending alone can fail.
+                    "read" => {
+                        let drain = Drain::uncounted(Box::pin(async move { (conn, Ok(0)) }));
+                        let mut stream = draining_stream(&shared, &cancel, drain);
+                        next_error(&mut stream).await
+                    }
+                    _ => Some(failed(&shared, &door, &cancel, 1, conn, &error).await),
+                };
+                let want = match path {
+                    "settle" | "read" => quiet,
+                    _ => failing,
+                };
+                assert_eq!(said(told.as_ref()), want, "{label}");
+                assert_eq!(kept(&shared), keeps, "{label}");
+                assert_eq!(*lock(&queries), ENDING, "{label}");
+                // Told once; what comes next finds a closed session.
+                let next = settle(&shared, &door, &cancel).await.err();
+                let after = if keeps { "ok" } else { "closed" };
+                assert_eq!(said(next.as_ref()), after, "{label}");
+            }
+        }
+    }
+
+    // The ending waits for a KILL in flight. A caller cut there asks again or lets the next
+    // settle finish the ending, and neither the error nor the stop hides an escape.
+    #[tokio::test]
+    async fn an_ending_cut_mid_await_still_tells_the_escape() {
+        for dropped in [false, true] {
+            for ended in [Err(server_error(1146)), Ok(0)] {
+                let label = format!("dropped {dropped}, {ended:?}");
+                let (conn, queries) = fake_server(NOTHING_OPEN, true).await;
+                let (cancel, mut rx) = held_kills();
+                let shared = at_rest();
+                owe_lock(&shared, true);
+                lock(&shared).unreported = Some(ExecuteError::Timeout);
+                let drain = ends_as_a_kill_leaves(conn, &cancel, ended);
+                let mut stream = draining_stream(&shared, &cancel, drain);
+                let cut = tokio::time::timeout(HOLD, next_error(&mut stream)).await;
+                assert!(cut.is_err(), "{label}: {cut:?}");
+                let door = closed_door();
+                let told = if dropped {
+                    drop(stream);
+                    let settling = settle(&shared, &door, &cancel);
+                    waits_for_the_kill(&label, &mut rx, &queries, settling)
+                        .await
+                        .err()
+                } else {
+                    let read = next_error(&mut stream);
+                    waits_for_the_kill(&label, &mut rx, &queries, read).await
+                };
+                assert_eq!(said(told.as_ref()), "escaped", "{label}");
+                assert_eq!(*lock(&queries), ENDING, "{label}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lock_never_taken_is_cleaned_up_and_the_statements_error_stands() {
+        for (refusals, sent, keeps) in [
+            (CLEAN, 2, true),
+            (NOTHING_OPEN, 3, true),
+            (OTHER_WORK, 3, true),
+            (UNCLEANED, 3, false),
+            (ACTIVE, 2, false),
+        ] {
+            let (conn, queries) = fake_server(refusals, true).await;
+            let (cancel, _kills) = held_kills();
+            let shared = at_rest();
+            lock(&shared).held = None;
+            owe_lock(&shared, false);
+            let (door, error) = (closed_door(), server_error(1235));
+            let told = failed(&shared, &door, &cancel, 1, conn, &error).await;
+            assert_eq!(said(Some(&told)), "1235", "{refusals:?}");
+            assert_eq!(kept(&shared), keeps, "{refusals:?}");
+            let all = [ENDING[0], ENDING[1], "ROLLBACK"];
+            assert_eq!(*lock(&queries), all[..sent], "{refusals:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ending_past_the_cap_severs_and_answers_session_closed() {
+        let door = closed_door();
+        let stalled: ChoreFut = Box::pin(std::future::pending());
+        let cut: ChoreFut = Box::pin(async { (Guarded(None), None) });
+        for (label, fut) in [("settle cap", stalled), ("inner cap", cut)] {
+            let cancel = MysqlCancel::new(Arc::clone(&door));
+            let shared = slot(Held::Housekeeping(Chore::Unlock { taken: true }, fut));
+            lock(&shared).settle_budget = Some(Duration::ZERO);
+            let settled = settle(&shared, &door, &cancel).await;
+            assert_eq!(said(settled.err().as_ref()), "closed", "{label}");
+            assert!(lock(&shared).held.is_none(), "{label}");
+        }
+    }
+
+    // The server never answers the ending, so only its own cap ends it. Paused time skips the wait.
+    #[tokio::test]
+    async fn a_streams_or_failed_ending_past_its_cap_severs() {
+        for (path, want) in [("stream", "1146"), ("read", "closed"), ("failed", "1146")] {
+            let (conn, _) = fake_server(&[("XA END", MUTE)], true).await;
+            let (cancel, _kills) = held_kills();
+            let shared = at_rest();
+            lock(&shared).held = None;
+            owe_lock(&shared, true);
+            let (door, error) = (closed_door(), server_error(1146));
+            tokio::time::pause();
+            let told = if path == "failed" {
+                Some(failed(&shared, &door, &cancel, 1, conn, &error).await)
+            } else {
+                let ended = if path == "read" { Ok(0) } else { Err(error) };
+                let drain = Drain::uncounted(Box::pin(async move { (conn, ended) }));
+                let mut stream = draining_stream(&shared, &cancel, drain);
+                next_error(&mut stream).await
+            };
+            tokio::time::resume();
+            assert_eq!(said(told.as_ref()), want, "{path}");
+            assert!(lock(&shared).held.is_none(), "{path}");
+        }
+    }
+
+    /// The verbs of `queries`, without the lock's random id.
+    fn verbs(queries: &Mutex<Vec<String>>) -> Vec<String> {
+        lock(queries)
+            .iter()
+            .map(|q| match q.split_once('\'') {
+                Some((verb, _)) => verb.trim_end().to_owned(),
+                None => q.clone(),
+            })
+            .collect()
+    }
+
+    const TAKE: &str = "SET SESSION transaction_read_only = 1, SESSION autocommit = 1; XA START";
+
+    /// Runs `DO 1`, whose result has no columns, on a read-only driver under the lock.
+    async fn execute_do(driver: &mut MysqlDriver) -> Option<ExecuteError> {
+        let mut script = driver.start("DO 1", true);
+        script.current = Some("DO 1".to_owned());
+        MysqlDriver::execute(&mut script, Limits::default())
+            .await
+            .err()
+    }
+
+    #[tokio::test]
+    async fn a_result_without_columns_ends_its_lock_by_the_rollbacks_answer() {
+        for (refusals, want, keeps) in [
+            (CLEAN, "ok", true),
+            (DOOMED, "ok", true),
+            (NOTHING_OPEN, "escaped", false),
+            (OTHER_WORK, "escaped", false),
+            (ACTIVE, "closed", false),
+        ] {
+            let (conn, queries) = fake_server(refusals, true).await;
+            let mut driver = owing_driver(conn);
+            lock(&driver.shared).owed = None;
+            let told = execute_do(&mut driver).await;
+            assert_eq!(said(told.as_ref()), want, "{refusals:?}");
+            assert_eq!(kept(&driver.shared), keeps, "{refusals:?}");
+            assert!(lock(&driver.shared).owed.is_none(), "{refusals:?}");
+            let sent = [TAKE, "DO 1", "XA END", "XA ROLLBACK"];
+            assert_eq!(verbs(&queries), sent, "{refusals:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_statement_whose_lock_was_refused_is_never_sent() {
+        let refused: Refusals = &[("SET", 1235), ("XA END", 1399), ("XA ROLLBACK", 1397)];
+        let (conn, queries) = fake_server(refused, true).await;
+        let mut driver = owing_driver(conn);
+        lock(&driver.shared).owed = None;
+        let told = execute_do(&mut driver).await;
+        assert!(
+            matches!(&told, Some(ExecuteError::Unsupported { reason }) if reason.contains("1235")),
+            "{told:?}"
+        );
+        assert!(kept(&driver.shared));
+        assert_eq!(verbs(&queries), [TAKE, "XA END", "XA ROLLBACK", "ROLLBACK"]);
+    }
+
+    // Each path judges the statement's 1399 before it takes what the lock owes.
+    #[tokio::test]
+    async fn every_path_calls_a_1399_under_its_lock_a_read_only_violation() {
+        for path in ["settle", "stream", "failed"] {
+            let (conn, _) = fake_server(CLEAN, true).await;
+            let (cancel, _kills) = held_kills();
+            let shared = at_rest();
+            lock(&shared).held = None;
+            owe_lock(&shared, true);
+            let (door, error) = (closed_door(), server_error(1399));
+            let told = if path == "failed" {
+                Some(failed(&shared, &door, &cancel, 1, conn, &error).await)
+            } else {
+                let drain = Drain::uncounted(Box::pin(async move { (conn, Err(error)) }));
+                if path == "stream" {
+                    next_error(&mut draining_stream(&shared, &cancel, drain)).await
+                } else {
+                    lock(&shared).held = Some(Held::Draining(drain));
+                    settle(&shared, &door, &cancel).await.unwrap();
+                    lock(&shared).unreported.take()
+                }
+            };
+            assert!(
+                matches!(told, Some(ExecuteError::ReadOnlyViolation { .. })),
+                "{path}: {told:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_escape_outranks_the_statements_stop() {
+        for stop in [ExecuteError::Timeout, ExecuteError::Cancelled] {
+            let e = stop_or(Err(stop), ExecuteError::ReadOnlyEscaped);
+            assert_eq!(said(Some(&e)), "escaped");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lock_ends_before_an_explains_version_is_restored() {
+        let (conn, queries) = fake_server(CLEAN, true).await;
+        let (cancel, _kills) = held_kills();
+        let shared = slot(Held::Idle(conn));
+        owe_lock(&shared, true);
+        lock(&shared).owed_json_version = Some(2);
+        let settled = settle(&shared, &closed_door(), &cancel).await;
+        assert!(settled.is_ok(), "{settled:?}");
+        let restore = "SET SESSION explain_json_format_version = 2";
+        assert_eq!(*lock(&queries), [ENDING[0], ENDING[1], restore]);
+    }
+
+    /// A read-only driver on `conn` whose last statement still owes the end of its lock.
+    fn owing_driver(conn: Guarded) -> MysqlDriver {
+        let shared = slot(Held::Idle(conn));
+        owe_lock(&shared, true);
+        let door = closed_door();
+        MysqlDriver {
+            shared,
+            server: server(Flavor::Mariadb, (11, 4, 13)),
+            cancel: Arc::new(MysqlCancel::new(Arc::clone(&door))),
+            door,
+            settings_changed: Arc::default(),
+            net_write_raised: Arc::default(),
+            tables_locked: Arc::default(),
+            next_txn_pending: Arc::default(),
+            timeout: None,
+            read_only: true,
+            fold_names: false,
+            opened_on: None,
+            last_warnings: 0,
+            fence: Fence::Lock,
+        }
+    }
+
+    #[tokio::test]
+    async fn dbentos_own_next_request_tells_the_escape() {
+        for request in ["settle", "close", "catalog", "explain"] {
+            let (conn, _) = fake_server(NOTHING_OPEN, true).await;
+            let mut driver = owing_driver(conn);
+            lock(&driver.shared).unreported = Some(ExecuteError::Timeout);
+            let told = match request {
+                "settle" => Driver::settle(&mut driver).await.err(),
+                "close" => Driver::close(driver).await.err(),
+                "explain" => driver.prepare_explain().await.err(),
+                _ => match driver.catalog("SELECT 1").await {
+                    Err(IntrospectError::Execute(e)) => Some(e),
+                    Err(other) => panic!("{other:?}"),
+                    Ok(_) => None,
+                },
+            };
+            assert_eq!(said(told.as_ref()), "escaped", "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_explain_runs_inside_the_fence() {
+        let set = "SET SESSION transaction_read_only = 1";
+        for (fence, open, close) in [
+            (
+                Fence::Lock,
+                format!("{set}, SESSION autocommit = 1; XA START"),
+                &["XA END", "XA ROLLBACK"][..],
+            ),
+            (
+                Fence::Transaction,
+                format!("{set}; START TRANSACTION READ ONLY"),
+                &["ROLLBACK"][..],
+            ),
+        ] {
+            let (conn, queries) = fake_server(CLEAN, true).await;
+            let mut driver = owing_driver(conn);
+            lock(&driver.shared).owed = None;
+            driver.fence = fence;
+            // The fake server prints no plan, which is the EXPLAIN's own error.
+            let told = driver.explain("EXPLAIN SELECT 1", false).await.err();
+            assert!(
+                matches!(&told, Some(ExecuteError::Unsupported { reason }) if reason.contains("no plan")),
+                "{fence:?}: {told:?}"
+            );
+            let sent = lock(&queries).clone();
+            let want: Vec<&str> = [open.as_str(), "EXPLAIN SELECT 1"]
+                .into_iter()
+                .chain(close.iter().copied())
+                .collect();
+            assert_eq!(sent.len(), want.len(), "{fence:?}: {sent:?}");
+            for (sent, want) in sent.iter().zip(want) {
+                assert!(sent.starts_with(want), "{fence:?}: {sent} is not {want}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_escape_outranks_the_explains_own_error() {
+        const REFUSED_TOO: Refusals = &[("EXPLAIN", 1064), ("XA END", 1399), ("XA ROLLBACK", 1397)];
+        for refusals in [NOTHING_OPEN, REFUSED_TOO] {
+            let (conn, _) = fake_server(refusals, true).await;
+            let mut driver = owing_driver(conn);
+            lock(&driver.shared).owed = None;
+            let told = driver.explain("EXPLAIN SELECT 1", false).await.err();
+            assert_eq!(said(told.as_ref()), "escaped", "{refusals:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explain_without_its_lock_is_not_sent() {
+        let (conn, queries) = fake_server(&[("SET SESSION", 1235)], true).await;
+        let mut driver = owing_driver(conn);
+        lock(&driver.shared).owed = None;
+        let told = driver.explain("EXPLAIN SELECT 1", false).await.err();
+        assert!(
+            matches!(&told, Some(ExecuteError::Unsupported { reason }) if reason.contains("reconnect")),
+            "{told:?}"
+        );
+        assert!(!lock(&queries).iter().any(|q| q.starts_with("EXPLAIN")));
+    }
+
+    #[tokio::test]
+    async fn an_explain_the_lock_keeps_out_is_a_read_only_violation() {
+        let (conn, _) = fake_server(&[("EXPLAIN", 1399)], true).await;
+        let mut driver = owing_driver(conn);
+        lock(&driver.shared).owed = None;
+        let told = driver.explain("EXPLAIN SELECT 1", false).await.err();
+        assert!(
+            matches!(told, Some(ExecuteError::ReadOnlyViolation { .. })),
+            "{told:?}"
+        );
+        assert!(kept(&driver.shared), "the lock ended clean");
+    }
+
+    #[test]
+    fn a_lock_id_is_fresh_hex_and_never_shown() {
+        let (a, b) = (LockId::new().unwrap(), LockId::new().unwrap());
+        assert_ne!(a.0, b.0);
+        assert_eq!(a.0.len(), 32, "{}", a.0);
+        let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+        assert!(a.0.chars().all(hex), "{}", a.0);
+        assert!(!format!("{a:?}").contains(&a.0), "Debug shows the id");
+        let k = LockId("k".to_owned());
+        let texts = [k.start(), k.end(), k.rollback()];
+        assert_eq!(texts, ["XA START 'k'", "XA END 'k'", "XA ROLLBACK 'k'"]);
+    }
+
+    #[test]
+    fn only_a_server_that_holds_a_commit_back_offers_the_lock() {
+        assert_eq!(fence_of([Ok(()), Err(1399), Ok(()), Ok(())]), Fence::Lock);
+        for answers in [
+            // Galera, a server that lets the COMMIT through, and endings that are not clean.
+            [Err(1235), Ok(()), Err(1399), Err(1397)],
+            [Ok(()), Ok(()), Err(1399), Err(1397)],
+            [Ok(()), Err(1064), Ok(()), Ok(())],
+            [Ok(()), Err(1399), Err(1399), Ok(())],
+            [Ok(()), Err(1399), Ok(()), Err(1399)],
+        ] {
+            assert_eq!(fence_of(answers), Fence::Transaction, "{answers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_finds_no_lock_leaves_no_transaction_or_fails() {
+        let cases: [(Refusals, Option<Fence>); 4] = [
+            (&[("COMMIT", 1399)], Some(Fence::Lock)),
+            (&[("XA", 1235)], Some(Fence::Transaction)),
+            (&[], Some(Fence::Transaction)),
+            (&[("XA", 1235), ("ROLLBACK", 1399)], None),
+        ];
+        for (refusals, want) in cases {
+            let (mut conn, queries) = fake_server(refusals, true).await;
+            let got = probe_fence(conn.conn().unwrap()).await.ok();
+            assert_eq!(got, want, "{refusals:?}");
+            let sent = lock(&queries).clone();
+            let verbs: Vec<&str> = sent
+                .iter()
+                .map(|q| q.split(" '").next().unwrap_or_default())
+                .collect();
+            let probe = ["XA START", "COMMIT", "XA END", "XA ROLLBACK"];
+            assert_eq!(verbs[..4], probe, "{refusals:?}");
+            let cleaned: &[&str] = if want == Some(Fence::Lock) {
+                &[]
+            } else {
+                &["ROLLBACK"]
+            };
+            assert_eq!(&verbs[4..], cleaned, "{refusals:?}");
+        }
+        let (mut conn, _) = fake_server(&[("LEAVE", 1146)], true).await;
+        let conn = conn.conn().unwrap();
+        assert!(conn.query_drop("LEAVE").await.is_err());
+        assert!(probe_fence(conn).await.is_err(), "the server hung up");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_probe_tells_a_server_with_the_lock_from_one_without() {
+        for (label, db) in dbento_testkit::my_matrix().await {
+            let proxy = dbento_testkit::MyProxy::start(&db).await;
+            for (refuse, want) in [(false, Fence::Lock), (true, Fence::Transaction)] {
+                proxy.refuse_locks(refuse);
+                let round = async {
+                    let opts = OptsBuilder::default()
+                        .ip_or_hostname("127.0.0.1")
+                        .tcp_port(proxy.port())
+                        .user(Some(db.user()))
+                        .pass(Some(db.password()))
+                        .db_name(Some(db.database()))
+                        .prefer_socket(false);
+                    let mut conn = Conn::new(opts).await.unwrap();
+                    conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+                        .await
+                        .unwrap();
+                    assert_eq!(probe_fence(&mut conn).await.unwrap(), want, "{label}");
+                    // Setting the next transaction's mode fails inside a transaction, so none is open.
+                    conn.query_drop("SET TRANSACTION READ ONLY").await.unwrap();
+                };
+                tokio::time::timeout(Duration::from_secs(60), round)
+                    .await
+                    .unwrap_or_else(|_| panic!("{label}, refused {refuse}: hung"));
+            }
+        }
+    }
+
+    // Opens the driver itself, since a session does not tell which fence it holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_read_only_connect_takes_the_lock() {
+        for (label, db) in dbento_testkit::my_matrix().await {
+            let dir = tempfile::tempdir().unwrap();
+            let toml = format!("dbento = 1\n{}", db.connection_toml("my", ""));
+            std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+            let ws = crate::Workspace::open(dir.path()).unwrap();
+            let secret = Secret::new(db.password());
+            for (read_only, want) in [(true, Fence::Lock), (false, Fence::Transaction)] {
+                let conn = ws.declared("my").unwrap();
+                let params = ConnectParams {
+                    read_only,
+                    ..ConnectParams::for_tests(conn, Some(&secret), dir.path())
+                };
+                let driver = MysqlDriver::connect(params).await.unwrap();
+                assert_eq!(driver.fence, want, "{label}, read-only {read_only}");
+            }
+        }
     }
 }
