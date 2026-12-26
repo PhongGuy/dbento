@@ -455,8 +455,8 @@ impl ToolError {
         self.with_request_id(id)
     }
 
-    /// This failure of a statement that `execute` refuses as a read: a read-only refusal then
-    /// says that no tool runs it instead of pointing at `execute`.
+    /// This failure of a statement that `execute` refuses too, as a read or as one that ends with
+    /// the call: a read-only refusal then says that no tool runs it instead of pointing there.
     pub(crate) fn not_for_execute(mut self) -> Self {
         if let Some(refusal) = self.message.strip_suffix(USE_EXECUTE) {
             self.message = format!(
