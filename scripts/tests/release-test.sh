@@ -6,6 +6,7 @@ RELEASE_SH=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/release.sh
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+VERSION=$(workspace_version)
 FAILS=0
 fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
 
@@ -83,16 +84,25 @@ test_guard_prints_the_version_and_matrix() {
   if bash "$RELEASE_SH" guard branch main false linux >/dev/null 2>&1; then fail "a branch release passed the guard"; fi
 }
 
-test_a_failed_pkgid_stops_the_guard() {
-  # A cargo that cannot read the workspace must not yield an empty version.
-  local fake=$WORK/pkgid-fail-bin out
+# The runner's own Rust can be too old to read Cargo.toml, so the guard must never call it.
+test_the_guard_needs_no_cargo() {
+  local fake=$WORK/no-cargo out
   mkdir -p "$fake"
-  printf '#!/usr/bin/env bash\nexit 101\n' >"$fake/cargo"
+  printf '#!/bin/sh\nexit 101\n' >"$fake/cargo"
   chmod +x "$fake/cargo"
-  if out=$(PATH=$fake:$PATH workspace_version 2>/dev/null); then fail "workspace_version succeeded after a failed pkgid: '$out'"; fi
-  if out=$(PATH=$fake:$PATH bash "$RELEASE_SH" guard branch main true linux 2>/dev/null); then
-    fail "guard succeeded after a failed pkgid: $out"
-  fi
+  out=$(PATH=$fake:$PATH bash "$RELEASE_SH" guard branch main true windows 2>&1) || { fail "guard needs cargo: $out"; return 0; }
+  [[ $(sed -n 1p <<<"$out") =~ ^version=[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "guard version line without cargo: $out"
+}
+
+test_workspace_version_reads_only_the_workspace_package() {
+  local m=$WORK/version.toml out
+  printf '[package]\nversion = "9.9.9"\n\n[workspace.package]\nedition = "2024"\nversion = "1.2.3"\n\n[profile.x]\nversion = "8.8.8"\n' >"$m"
+  [[ $(workspace_version "$m") == 1.2.3 ]] || fail "version: $(workspace_version "$m")"
+  # A Windows checkout can have CRLF line ends.
+  sed 's/$/\r/' "$m" >"$m.crlf"
+  [[ $(workspace_version "$m.crlf") == 1.2.3 ]] || fail "version with CRLF: $(workspace_version "$m.crlf")"
+  printf '[workspace.package]\nedition = "2024"\n' >"$m"
+  if out=$(workspace_version "$m" 2>/dev/null); then fail "a manifest without a version gave '$out'"; fi
 }
 
 test_unknown_subcommands_print_usage() {
@@ -390,12 +400,12 @@ test_package_and_build_refuse_linux() {
 }
 
 # A fake macOS host: uname says Darwin, and cargo, codesign, hdiutil and gtar log to LOG.
-# cargo's build exits 1 when FAIL_BUILD is set; pkgid answers 1.2.3.
+# cargo's build exits 1 when FAIL_BUILD is set.
 fake_macos_host() {
   local fake=$1 log=$2 t
   mkdir -p "$fake"
   printf '#!/usr/bin/env bash\necho Darwin\n' >"$fake/uname"
-  printf '#!/usr/bin/env bash\nif [[ $1 == pkgid ]]; then echo "x#dbento-cli@1.2.3"; exit 0; fi\necho "cargo $*" >>"%s"\n[[ $1 == build && -n ${FAIL_BUILD:-} ]] && exit 1\nexit 0\n' "$log" >"$fake/cargo"
+  printf '#!/usr/bin/env bash\necho "cargo $*" >>"%s"\n[[ $1 == build && -n ${FAIL_BUILD:-} ]] && exit 1\nexit 0\n' "$log" >"$fake/cargo"
   for t in codesign hdiutil gtar; do
     printf '#!/usr/bin/env bash\necho "%s $*" >>"%s"\n' "$t" "$log" >"$fake/$t"
   done
@@ -449,7 +459,7 @@ test_package_needs_the_build_output_and_never_builds() {
   PATH=$fake:$PATH OUT_DIR=$out CARGO_TARGET_DIR=$WORK/pkg-target UPDATE_DIR=$WORK/pkg-update bash "$RELEASE_SH" package >/dev/null 2>&1 \
     || fail "package failed after a build: $(tr '\n' '|' <"$WORK/pkg.log")"
   rm -rf -- "$out"
-  grep -qF -- "-czf $WORK/pkg-update/Dbento_1.2.3_" "$WORK/pkg.log" || fail "package wrote no .app.tar.gz into UPDATE_DIR: $(tr '\n' '|' <"$WORK/pkg.log")"
+  grep -qF -- "-czf $WORK/pkg-update/Dbento_${VERSION}_" "$WORK/pkg.log" || fail "package wrote no .app.tar.gz into UPDATE_DIR: $(tr '\n' '|' <"$WORK/pkg.log")"
   grep -q '^cargo xtask packager-config ' "$WORK/pkg.log" || fail "package did not package: $(tr '\n' '|' <"$WORK/pkg.log")"
   if grep -qE '^cargo (build|fetch)|^cargo xtask notices' "$WORK/pkg.log"; then fail "package built: $(tr '\n' '|' <"$WORK/pkg.log")"; fi
 }
@@ -470,8 +480,8 @@ test_update_cli_copies_the_release_binary_under_its_target_name() {
   chmod 0755 "$WORK/ucli-target/release/dbento"
   PATH=$fake:$PATH CARGO_TARGET_DIR=$WORK/ucli-target UPDATE_DIR=$WORK/ucli-out bash "$RELEASE_SH" update-cli \
     || fail "update-cli failed"
-  [[ $(ls "$WORK/ucli-out") == "dbento-1.2.3-$host" ]] || fail "update-cli wrote: $(ls "$WORK/ucli-out")"
-  [[ -x $WORK/ucli-out/dbento-1.2.3-$host && $(cat "$WORK/ucli-out/dbento-1.2.3-$host") == elf ]] \
+  [[ $(ls "$WORK/ucli-out") == "dbento-$VERSION-$host" ]] || fail "update-cli wrote: $(ls "$WORK/ucli-out")"
+  [[ -x $WORK/ucli-out/dbento-$VERSION-$host && $(cat "$WORK/ucli-out/dbento-$VERSION-$host") == elf ]] \
     || fail "the raw CLI is not the executable release binary"
 
   # Windows keeps the .exe on both sides.
@@ -479,7 +489,7 @@ test_update_cli_copies_the_release_binary_under_its_target_name() {
   printf 'MZ' >"$WORK/ucli-target/release/dbento.exe"
   PATH=$fake:$PATH CARGO_TARGET_DIR=$WORK/ucli-target UPDATE_DIR=$WORK/ucli-win bash "$RELEASE_SH" update-cli \
     || fail "update-cli failed on Windows"
-  [[ $(cat "$WORK/ucli-win/dbento-1.2.3-$host.exe" 2>/dev/null) == MZ ]] || fail "Windows raw CLI: $(ls "$WORK/ucli-win" 2>&1)"
+  [[ $(cat "$WORK/ucli-win/dbento-$VERSION-$host.exe" 2>/dev/null) == MZ ]] || fail "Windows raw CLI: $(ls "$WORK/ucli-win" 2>&1)"
 }
 
 test_update_cli_needs_the_release_binary() {
@@ -500,14 +510,14 @@ test_windows_package_keeps_the_plain_names() {
   out=$root/target/release-test-win-$$
   fake_macos_host "$fake" "$WORK/winpkg.log"
   printf '#!/usr/bin/env bash\necho MINGW64_NT-10.0\n' >"$fake/uname"
-  printf '#!/usr/bin/env bash\nif [[ $1 == pkgid ]]; then echo "x#dbento-cli@1.2.3"; exit 0; fi\nif [[ $1 == packager ]]; then touch "%s/dbento-app_1.2.3_x64-setup.exe"; fi\nexit 0\n' "$out" >"$fake/cargo"
+  printf '#!/usr/bin/env bash\nif [[ $1 == packager ]]; then touch "%s/dbento-app_%s_x64-setup.exe"; fi\nexit 0\n' "$out" "$VERSION" >"$fake/cargo"
   mkdir -p "$out" "$WORK/winpkg-target/release"
   touch "$out/THIRD-PARTY-NOTICES.html" "$WORK/winpkg-target/release/dbento.exe"
   PATH=$fake:$PATH OUT_DIR=$out CARGO_TARGET_DIR=$WORK/winpkg-target bash "$RELEASE_SH" package >/dev/null 2>&1 \
     || fail "Windows package failed"
   local got; got=$(cd "$out" && ls | LC_ALL=C sort | tr '\n' ' ')
   rm -rf -- "$out"
-  [[ $got == "THIRD-PARTY-NOTICES.html dbento-1.2.3-"*".zip dbento-app_1.2.3_x64-setup.exe " && $got != *unsigned* ]] \
+  [[ $got == "THIRD-PARTY-NOTICES.html dbento-$VERSION-"*".zip dbento-app_${VERSION}_x64-setup.exe " && $got != *unsigned* ]] \
     || fail "Windows package names: $got"
 }
 
