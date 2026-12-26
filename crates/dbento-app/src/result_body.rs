@@ -208,9 +208,19 @@ pub fn error_view_timed(r: &StatementResult, timeout: Option<Duration>) -> Optio
         v.hint = hint.clone();
         v.position = *position;
     }
-    // The doubt takes the message's place; the code and the other parts stay beside it.
-    if let Aftermath::Unsure(text) = &r.after {
-        v.message = text.clone();
+    // What became of the write takes the message's place; the code and the other parts stay
+    // beside it.
+    match (&r.after, r.engine) {
+        (Aftermath::Unsure(text), _) => v.message = text.clone(),
+        (Aftermath::NotSaved, Some(engine)) => v.message = e.undone_text(engine),
+        (
+            Aftermath::Plain
+            | Aftermath::NotSaved
+            | Aftermath::Dropped { .. }
+            | Aftermath::Held
+            | Aftermath::Failed(_),
+            _,
+        ) => {}
     }
     // The same loss of a read is a transport failure, and the session goes on after both.
     if let ExecuteError::AnswerLost {

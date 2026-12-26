@@ -282,3 +282,41 @@ async fn a_write_refused_for_a_variant_before_it_runs_is_recorded_as_failed() {
     let out = server.ok("query", q("SELECT a FROM t")).await;
     assert_eq!(out["rows"], json!([]), "nothing is saved: {e}");
 }
+
+/// DuckDB saves this delete only once its rows are read to the end.
+const RETURNED: &str = "WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d";
+const MANY_ROWS: &str = "CREATE TABLE t(a BIGINT); INSERT INTO t FROM range(200000)";
+
+#[tokio::test]
+async fn an_approved_write_past_the_row_limit_is_kept_and_recorded_as_run() {
+    within(RETURNED, async {
+        let server = duck_server(MANY_ROWS).await;
+        let id = server.decided("duck", RETURNED, Decision::Approve).await;
+        server.ok("execute", q(RETURNED)).await;
+        assert_eq!(rows_left(&server).await, "0");
+        assert_eq!(server.approvals().grant_state(&id), GrantState::Ran);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_approved_write_that_its_timeout_undoes_is_recorded_as_failed() {
+    let toml = format!("{DUCK_TOML}statement_timeout = \"400ms\"\n");
+    // 10^13 rows after the delete, so nothing reads it to its end in time.
+    let sql = "WITH d AS (DELETE FROM t RETURNING a) \
+               SELECT 1 FROM range(10000000) x, range(1000000) y";
+    within(sql, async {
+        let server = TestServer::start(&toml).await;
+        std::fs::create_dir(server.root().join("data")).unwrap();
+        dbento_testkit::duckdb_file(&server.root().join("data/app.duckdb"), MANY_ROWS);
+        let id = server.decided("duck", sql, Decision::Approve).await;
+        let e = server.err("execute", q(sql)).await;
+        assert_eq!(e["code"], "timeout", "{e}");
+        let answer = e["message"].as_str().unwrap();
+        assert!(answer.contains("nothing it changed was saved"), "{answer}");
+        assert!(!answer.contains("may or may not"), "{answer}");
+        assert_eq!(server.approvals().grant_state(&id), GrantState::Failed);
+        assert_eq!(rows_left(&server).await, "200000");
+    })
+    .await;
+}

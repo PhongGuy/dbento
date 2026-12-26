@@ -9,7 +9,7 @@ mod slow_reader;
 use super::txn_probe;
 use super::{Ctl, Job, Reply, Request, serve, serve_script};
 use super::{
-    Event, FirstAnswer, Hold, PROBE, Renderer, Shared, StatementJob, execute, run_statement,
+    Event, FirstAnswer, Hold, PROBE, Renderer, Rows, Shared, StatementJob, execute, run_statement,
     stream_rows,
 };
 use crate::TxnState;
@@ -37,10 +37,7 @@ fn execute_after_a_swallowed_cancel(sql: &str, wrap: bool) -> Option<Result<usiz
         limits: Limits::default(),
         resume: None,
     };
-    let mut answer = FirstAnswer {
-        reply: Some(tx),
-        applied: false,
-    };
+    let mut answer = FirstAnswer::new(tx);
     let ran = execute(
         &conn,
         &shared,
@@ -513,10 +510,7 @@ fn a_text_of_several_statements_is_refused_before_duckdb_prepares_it() {
         limits: Limits::default(),
         resume: None,
     };
-    let mut answer = FirstAnswer {
-        reply: Some(tx),
-        applied: false,
-    };
+    let mut answer = FirstAnswer::new(tx);
     let ran = execute(
         &conn,
         &shared,
@@ -536,8 +530,17 @@ fn a_text_of_several_statements_is_refused_before_duckdb_prepares_it() {
 }
 
 /// Streams an applied write's returned blob as a BIT, whose bytes then break that type's layout.
+/// One that a query reads from its WITH is kept only because the rest is read all the same.
 #[test]
 fn a_malformed_value_an_applied_write_returned_is_unreadable() {
+    malformed("INSERT INTO t VALUES (1) RETURNING ''::BLOB", false);
+    malformed(
+        "WITH d AS (INSERT INTO t VALUES (1) RETURNING a) SELECT ''::BLOB FROM d",
+        true,
+    );
+}
+
+fn malformed(sql: &str, finishes: bool) {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("CREATE TABLE t(a INTEGER)").unwrap();
     let mut bits = conn.prepare("SELECT '101'::BIT").unwrap();
@@ -546,26 +549,28 @@ fn a_malformed_value_an_applied_write_returned_is_unreadable() {
     let renderer = Renderer::for_column(&bits.column_logical_type(0), &field)
         .unwrap_or_else(|u| panic!("{}", u.type_text));
     drop(bits);
-    let mut st = conn
-        .prepare("INSERT INTO t VALUES (1) RETURNING ''::BLOB")
-        .unwrap();
+    let mut st = conn.prepare(sql).unwrap();
     drop(st.stream_arrow([]).unwrap());
     let (events, _keep) = mpsc::channel(16);
     let fail = |e: ::duckdb::Error| ExecuteError::database("", e.to_string());
-    let end = stream_rows(
-        &st,
-        &[renderer],
-        Limits::default(),
-        &events,
-        None,
-        &fail,
-        true,
-    );
-    let Some(Event::Failed(e)) = end.event else {
+    let rows = Rows {
+        stmt: &st,
+        renderers: &[renderer],
+        fail: &fail,
+        applied: true,
+        finishes,
+    };
+    let (end, _) = stream_rows(&rows, Limits::default(), &events, None);
+    let Err(e) = end.result else {
         panic!("the malformed value was shown");
     };
     let ExecuteError::Unreadable { reason, applied } = &e else {
         panic!("{e:?}");
     };
     assert!(*applied && reason.contains("malformed `BIT`"), "{reason}");
+    drop(st);
+    let kept: i64 = conn
+        .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1, "{sql}");
 }

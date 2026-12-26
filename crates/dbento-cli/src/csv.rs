@@ -7,7 +7,7 @@ use dbento_core::{ColumnInfo, Engine, ExecuteError, Outcome, ResultBatch};
 
 use crate::cell::cell_text;
 use crate::confirm::Refusal;
-use crate::exec::Sink;
+use crate::exec::{Sink, WriteFate};
 use crate::table::{capacity_phrase, error_note, more_results};
 
 /// Streams each result as CSV on `out`; failures and truncation notes go to `err`.
@@ -121,14 +121,10 @@ impl<W: Write, E: Write> Sink for CsvSink<W, E> {
         index: usize,
         _sql: Option<&str>,
         error: &ExecuteError,
-        unsure: Option<&str>,
+        fate: Option<&WriteFate>,
         _elapsed: Duration,
     ) -> io::Result<()> {
-        writeln!(
-            self.err,
-            "{}",
-            error_note(index, error, unsure, self.engine)
-        )
+        writeln!(self.err, "{}", error_note(index, error, fate, self.engine))
     }
 
     fn refused(&mut self, index: usize, _sql: &str, refusal: &Refusal) -> io::Result<()> {

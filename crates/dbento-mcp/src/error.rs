@@ -330,8 +330,9 @@ impl ToolError {
         let mut error = ToolError::from_execute(e);
         // Only these engines roll the whole statement back on an error; elsewhere, and on any
         // engine added later, a database error can follow a write that landed, unless it says
-        // that the statement never ran.
+        // that the statement never ran. An error that tells a doubt itself proves nothing.
         let rolled_back = matches!(e, ExecuteError::Database { .. })
+            && !e.write_unconfirmed()
             && matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Duckdb);
         if rolled_back || e.refused_unrun(engine) {
             error.run_class = Some(RunClass::Failed);
@@ -365,6 +366,9 @@ impl ToolError {
             error.run_class = None;
         } else if error.stopped() {
             error.run_class = Some(RunClass::Failed);
+            if let Some(undone) = e.undone_write(engine, sql) {
+                error.message = undone;
+            }
         }
         error
     }

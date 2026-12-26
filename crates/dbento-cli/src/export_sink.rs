@@ -13,7 +13,7 @@ use dbento_core::export::{
 use dbento_core::{ColumnInfo, Engine, ExecuteError, Outcome, RelationRef, ResultBatch};
 
 use crate::confirm::Refusal;
-use crate::exec::Sink;
+use crate::exec::{Sink, WriteFate};
 use crate::table::{capacity_phrase, error_note, more_results};
 
 /// `[SCHEMA.]NAME` split at the first dot outside double quotes; quotes removed and `""`
@@ -238,15 +238,11 @@ impl<O: Write + Copy + Send, E: Write> Sink for ExportSink<O, E> {
         index: usize,
         _sql: Option<&str>,
         error: &ExecuteError,
-        unsure: Option<&str>,
+        fate: Option<&WriteFate>,
         _elapsed: Duration,
     ) -> io::Result<()> {
         let closed = self.close();
-        writeln!(
-            self.err,
-            "{}",
-            error_note(index, error, unsure, self.engine)
-        )?;
+        writeln!(self.err, "{}", error_note(index, error, fate, self.engine))?;
         closed
     }
 
