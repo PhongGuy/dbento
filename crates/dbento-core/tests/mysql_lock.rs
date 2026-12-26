@@ -87,11 +87,16 @@ async fn no_known_way_through_changes_a_table() {
         for sql in ways_through(&fx.db) {
             let r = one(&mut s, &sql).await;
             let same = within("untouched", untouched(&fx.db)).await;
-            assert!(same, "{label}: {sql}: {:?}", r.err());
-            assert!(
-                !r.is_err_and(|e| e.closes_session()),
-                "{label}: {sql}: closed"
-            );
+            let e = r.err();
+            assert!(same, "{label}: {sql}: {e:?}");
+            // Any other error would mean the way failed on its own, which proves nothing. The
+            // procedure that swallows every error runs to its end.
+            let held = if sql == "CALL p_stubborn()" {
+                e.is_none()
+            } else {
+                matches!(e, Some(ExecuteError::ReadOnlyViolation { .. }))
+            };
+            assert!(held, "{label}: {sql}: {e:?}");
         }
         let id = thread_id(&mut s).await;
         at_rest(&fx, &mut s, &id, &label).await;
@@ -161,7 +166,11 @@ async fn without_the_lock_a_session_still_refuses_plain_writes() {
         let mut s = open(&fx, forced()).await;
         // The fence is fixed at connect, so a lock offered later changes nothing.
         proxy.refuse_locks(false);
-        assert!(one(&mut s, "CHECK TABLE t").await.is_ok(), "{label}");
+        // Flushing every table would hold back the other tests on this server.
+        for sql in ["CHECK TABLE t", "FLUSH TABLES t"] {
+            let e = one(&mut s, sql).await.err();
+            assert!(e.is_none(), "{label}: {sql}: {e:?}");
+        }
         assert!(one(&mut s, "SELECT a FROM t").await.is_ok(), "{label}");
         let r = one(&mut s, "DELETE FROM t").await;
         assert!(
@@ -440,5 +449,35 @@ async fn a_locked_session_exports_the_unpreparable_unless_it_may_write() {
             }
         }
         at_rest(&fx, &mut s, &id, &label).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_call_is_in_doubt_only_where_the_server_offers_no_lock() {
+    for (label, fx) in my_fixtures("").await {
+        within(&label, fx.exec("CREATE PROCEDURE p_slow() DO SLEEP(10)")).await;
+        let proxy = within("proxy", MyProxy::start(&fx.db)).await;
+        let fx = fx.through(proxy.port());
+        for (refuse, sql, doubt) in [
+            (true, "CALL p_slow()", true),
+            (true, "SELECT SLEEP(10)", false),
+            (false, "CALL p_slow()", false),
+        ] {
+            proxy.refuse_locks(refuse);
+            let mut s = open(&fx, forced()).await;
+            let id = thread_id(&mut s).await;
+            let cut = async {
+                asleep(&fx, &id).await;
+                proxy.cut();
+            };
+            let (r, ()) = tokio::join!(one(&mut s, sql), cut);
+            let e = r.err();
+            let told = match &e {
+                Some(ExecuteError::WriteUnconfirmed) => true,
+                Some(ExecuteError::SessionClosed) => false,
+                other => panic!("{label}: {sql}: {other:?}"),
+            };
+            assert_eq!(told, doubt, "{label}: {sql}, lock refused: {refuse}");
+        }
     }
 }

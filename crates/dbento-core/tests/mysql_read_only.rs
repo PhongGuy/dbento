@@ -30,13 +30,12 @@ fn refused(r: Result<Ran, ExecuteError>) -> bool {
     matches!(r, Err(ExecuteError::ReadOnlyViolation { ref message }) if message.contains("READ ONLY"))
 }
 
-/// A DDL statement commits first, which the lock around it refuses before the read-only
-/// transaction could, so either may answer.
-fn refused_ddl(r: Result<Ran, ExecuteError>) -> bool {
+/// A DDL statement commits first, and both servers refuse that inside the lock.
+fn refused_ddl(e: Option<&ExecuteError>) -> bool {
     matches!(
-        r,
-        Err(ExecuteError::ReadOnlyViolation { ref message })
-            if message.contains("READ ONLY") || message.starts_with("this statement is refused here")
+        e,
+        Some(ExecuteError::ReadOnlyViolation { message })
+            if message.starts_with("this statement is refused here")
     )
 }
 
@@ -49,7 +48,8 @@ async fn writes_and_ddl_are_refused_by_the_server_and_reads_run() {
             assert!(refused(one(&mut s, sql).await), "{label}: {sql}");
         }
         for sql in ["CREATE TABLE u (a INT)", "DROP TABLE t"] {
-            assert!(refused_ddl(one(&mut s, sql).await), "{label}: {sql}");
+            let e = one(&mut s, sql).await.err();
+            assert!(refused_ddl(e.as_ref()), "{label}: {sql}: {e:?}");
         }
         assert_eq!(
             one(&mut s, "SELECT a FROM t").await.unwrap().rows,

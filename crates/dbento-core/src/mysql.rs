@@ -4814,11 +4814,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_escape_outranks_the_explains_own_error() {
-        let (conn, _) = fake_server(NOTHING_OPEN, true).await;
-        let mut driver = owing_driver(conn);
-        lock(&driver.shared).owed = None;
-        let told = driver.explain("EXPLAIN SELECT 1", false).await.err();
-        assert_eq!(said(told.as_ref()), "escaped");
+        const REFUSED_TOO: Refusals = &[("EXPLAIN", 1064), ("XA END", 1399), ("XA ROLLBACK", 1397)];
+        for refusals in [NOTHING_OPEN, REFUSED_TOO] {
+            let (conn, _) = fake_server(refusals, true).await;
+            let mut driver = owing_driver(conn);
+            lock(&driver.shared).owed = None;
+            let told = driver.explain("EXPLAIN SELECT 1", false).await.err();
+            assert_eq!(said(told.as_ref()), "escaped", "{refusals:?}");
+        }
     }
 
     #[tokio::test]
