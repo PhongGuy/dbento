@@ -161,6 +161,7 @@ mod pg_drain_proxy;
 mod pg_escapes;
 mod pg_exec;
 mod pg_explain;
+mod pg_failed_commit;
 mod pg_introspect;
 mod pg_limits;
 mod pg_params;

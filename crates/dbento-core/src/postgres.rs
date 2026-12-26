@@ -745,9 +745,17 @@ impl Owed {
     /// Keeps `e` for the next settle or close. A write's error takes the place of a read's; any
     /// other error yields to one kept already. Ignores what a statement of this effect need not
     /// tell; see `Effect::keeps`.
-    fn keep(&mut self, effect: Effect, e: ExecuteError) {
+    fn keep(&mut self, effect: Effect, mut e: ExecuteError) {
         if !effect.keeps(&e) {
             return;
+        }
+        // Why the transaction failed and that its COMMIT saved nothing are told as one: only one
+        // error can wait.
+        if effect == Effect::EndsFailedBlock
+            && let ExecuteError::Database { message, .. } = &mut e
+            && let Some(kept) = self.unreported.take()
+        {
+            *message = format!("an earlier statement failed: {}; {message}", kept.error);
         }
         // Being refused by a failed block is no fate of its own: it only tells of that block.
         if self.unreported.is_some() && block_failed(&e) {
@@ -896,6 +904,9 @@ enum Effect {
     MayWrite,
     /// COMMIT, END or PREPARE TRANSACTION. Otherwise as `MayWrite`.
     EndsBlock,
+    /// The same of a transaction that had already failed: the server rolls it back and calls
+    /// that a success.
+    EndsFailedBlock,
     /// ROLLBACK or ABORT, of the whole transaction or to a savepoint. Otherwise as `MayWrite`.
     RollsBack,
 }
@@ -905,13 +916,18 @@ impl Effect {
     fn abortable(self) -> bool {
         match self {
             Effect::None | Effect::InBlock => true,
-            Effect::MayWrite | Effect::EndsBlock | Effect::RollsBack => false,
+            Effect::MayWrite | Effect::EndsBlock | Effect::EndsFailedBlock | Effect::RollsBack => {
+                false
+            }
         }
     }
 
     /// Its fate matters more than an earlier read's error. A ROLLBACK's does not: it saves nothing.
     fn outranks_reads(self) -> bool {
-        matches!(self, Effect::MayWrite | Effect::EndsBlock)
+        matches!(
+            self,
+            Effect::MayWrite | Effect::EndsBlock | Effect::EndsFailedBlock
+        )
     }
 
     /// Whether `e` is kept for the caller, even once the statement was dropped. The user's own
@@ -920,7 +936,9 @@ impl Effect {
         match self {
             Effect::None => false,
             Effect::InBlock => !matches!(e, ExecuteError::Cancelled),
-            Effect::MayWrite | Effect::EndsBlock | Effect::RollsBack => true,
+            Effect::MayWrite | Effect::EndsBlock | Effect::EndsFailedBlock | Effect::RollsBack => {
+                true
+            }
         }
     }
 }
@@ -1133,10 +1151,19 @@ fn finished(owed: &SharedOwed, effect: Effect, end: &End, error: Option<ExecuteE
     let mut owed = lock(owed);
     match (end, error) {
         (End::Ended | End::Lost, Some(e)) => owed.keep(effect, e),
+        (End::Ended, None) if effect == Effect::EndsFailedBlock => {
+            owed.keep(effect, commit_rolled_back());
+        }
         (End::Ended, None) if effect == Effect::RollsBack => owed.rolled_back(),
         (End::Stopped | End::Lost, _) if effect.outranks_reads() => owed.drop_read(),
         (End::Ended | End::Stopped | End::Lost, _) => {}
     }
+}
+
+/// The error of a COMMIT, END or PREPARE TRANSACTION that the server answered well although the
+/// transaction had failed; 25P02 is the server's own code for a failed transaction.
+fn commit_rolled_back() -> ExecuteError {
+    ExecuteError::commit_rolled_back("25P02", "Postgres")
 }
 
 /// How an owed result ended.
@@ -1939,6 +1966,13 @@ impl Driver for PgDriver {
         // Read before the send, while the state is still the one the statement starts in.
         let cancel_safe = lock(&script.owed).block == Block::ReadOnly
             || block_state(&script.client) == TxnState::Idle;
+        // Only here is the state surely the one the statement meets: the prepare's answer came
+        // behind every earlier one.
+        if script.current_effect == Effect::EndsBlock
+            && block_state(&script.client) == TxnState::Failed
+        {
+            script.current_effect = Effect::EndsFailedBlock;
+        }
         // A bound statement runs over the extended protocol with text values and text results;
         // its rows arrive as the same stream a simple query yields, so the drain is unchanged.
         let sent = match bound.as_deref() {
@@ -1961,9 +1995,11 @@ impl Driver for PgDriver {
                     .await
             }
             None => {
-                // Pinned in the poll that sends the COMMIT: on a failed block the server rolls
-                // back and calls that a success.
-                if script.current_effect == Effect::EndsBlock {
+                // Pinned in the poll that sends the COMMIT, which tells the user of the block.
+                if matches!(
+                    script.current_effect,
+                    Effect::EndsBlock | Effect::EndsFailedBlock
+                ) {
                     lock(&script.owed).pin();
                 }
                 script.client.simple_query_raw(&sql).await
@@ -2043,6 +2079,15 @@ impl Driver for PgDriver {
                     stream.rows = None;
                     if stream.completed.is_some() && stream.effect == Effect::RollsBack {
                         lock(&stream.owed).rolled_back();
+                    }
+                    if stream.completed.is_some() && stream.effect == Effect::EndsFailedBlock {
+                        let held = HeldError {
+                            owed: &stream.owed,
+                            effect: stream.effect,
+                            err: Some(commit_rolled_back()),
+                        };
+                        let _ = stream.settle().await;
+                        return Err(held.release());
                     }
                     stream.settle().await?;
                     // A tag without a count reads as 0, so only DML-shaped text keeps a 0.
@@ -3148,7 +3193,7 @@ mod tests {
 
     #[test]
     fn a_kept_error_is_replaced_or_discarded_by_what_follows_it() {
-        use Effect::{EndsBlock, InBlock, MayWrite, None as Reads, RollsBack};
+        use Effect::{EndsBlock, EndsFailedBlock, InBlock, MayWrite, None as Reads, RollsBack};
         enum Op {
             Keep(Effect, &'static str),
             Pin,
@@ -3203,6 +3248,18 @@ mod tests {
                 Some(READ),
             ),
             (vec![Keep(MayWrite, REFUSED)], Some(REFUSED)),
+            (
+                vec![Keep(InBlock, READ), Ends(EndsFailedBlock, End::Ended)],
+                Some(REFUSED),
+            ),
+            (
+                vec![Keep(MayWrite, WRITE), Ends(EndsFailedBlock, End::Ended)],
+                Some(REFUSED),
+            ),
+            (
+                vec![Ends(EndsFailedBlock, End::Ended), RolledBack],
+                Some(REFUSED),
+            ),
             (
                 vec![Keep(MayWrite, WRITE), Keep(EndsBlock, LATER)],
                 Some(WRITE),

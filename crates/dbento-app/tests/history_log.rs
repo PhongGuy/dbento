@@ -541,6 +541,28 @@ fn a_cancelled_postgres_call_is_recorded_as_unknown(cx: &mut TestAppContext) {
     assert_eq!(saved(), 1, "the first commit stands");
 }
 
+#[gpui_kit::test]
+fn a_postgres_commit_of_a_failed_transaction_is_recorded_once_as_failed(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (_db, _ws, spec) = rt.block_on(support::pg_spec(""));
+    let dir = tempfile::tempdir().unwrap();
+    let (m, path) = logged_on(cx, spec, dir.path());
+    // The failure stops its run, so the COMMIT comes in a run of its own, as a user types it.
+    for (sql, count) in [("BEGIN; SELECT 1 / 0", 2), ("COMMIT", 3)] {
+        m.update(cx, |m, cx| m.run(sql.into(), cx));
+        wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+        wait_real(cx, "its entries", |_| entries(&path).len() == count);
+    }
+    cx.run_until_parked();
+    let e = entries(&path);
+    assert_eq!(e.len(), 3, "the COMMIT is recorded once");
+    let told = "the transaction had already failed, so Postgres rolled it back; none of its \
+                changes were saved (25P02)";
+    assert_eq!((e[0].sql(), e[0].outcome()), ("COMMIT", &failed(told)));
+}
+
 const INSERT: &str = "INSERT INTO t VALUES (1)";
 const ENGINES: [Engine; 11] = [
     Engine::Postgres,

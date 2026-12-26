@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dbento_core::{ExecuteError, Limits, RelationRef, Script, Session, SessionOptions, TxnError};
+use dbento_core::{
+    ExecuteError, Limits, RelationRef, Script, Session, SessionOptions, TxnError, TxnState,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -14,6 +16,7 @@ use crate::dropped_first_step::{
     abandon, bounded, closed, division_by_zero, dropped_settle, duplicate_key, settled, tells_both,
     until,
 };
+use crate::pg_failed_commit::{ROLLED_BACK, rolled_back};
 use crate::support::pg_proxy::{proxied_fixture, route_through};
 use crate::support::{PgFixture, named, pg_fixture, run, values};
 
@@ -325,19 +328,11 @@ async fn a_rollback_lost_with_the_connection_leaves_the_read_error_for_close() {
     let (fx, proxy) = through_a_proxy().await;
     let mut s = fx.session(SessionOptions::default()).await;
     s.begin().await.unwrap();
-    let mut one_row = Limits::default();
-    one_row.max_rows = Some(1);
-    let cut = "SELECT repeat('x', 20000), 1 / (4 - g) FROM generate_series(1, 4) g";
-    run(&mut s, cut, one_row).await.remove(0).unwrap();
-    {
-        let mut script = s.script("ROLLBACK");
-        let pending = script.next().await.unwrap().unwrap();
-        // Held from here on, so the ROLLBACK's answer never arrives.
-        proxy.flow.send_replace(Flow::Hold);
-        let execute = pending.execute(Limits::default());
-        let r = tokio::time::timeout(Duration::from_millis(300), execute).await;
-        assert!(r.is_err(), "the ROLLBACK answered through the hold");
-    }
+    run(&mut s, FAILS_ONCE_CUT, one_row())
+        .await
+        .remove(0)
+        .unwrap();
+    drop_a_statement(&proxy, &mut s, "ROLLBACK").await;
     proxy.flow.send_replace(Flow::Cut);
     let r = settled(&mut s).await;
     assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
@@ -354,6 +349,79 @@ async fn an_error_read_before_the_connection_is_lost_stays_for_close() {
     assert!(matches!(r, Err(ExecuteError::WriteUnconfirmed)), "{r:?}");
     let c = closed(s).await;
     assert!(duplicate_key(&c), "{c:?}");
+}
+
+/// A read that fails on its fourth row, long after `one_row` has cut it.
+const FAILS_ONCE_CUT: &str = "SELECT repeat('x', 20000), 1 / (4 - g) FROM generate_series(1, 4) g";
+
+fn one_row() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_rows = Some(1);
+    limits
+}
+
+/// Drops the execute of `sql` once it is sent, its answer held by the proxy.
+async fn drop_a_statement(proxy: &Proxy, s: &mut Session, sql: &str) {
+    let mut script = s.script(sql);
+    let pending = script.next().await.unwrap().unwrap();
+    proxy.flow.send_replace(Flow::Hold);
+    let execute = pending.execute(Limits::default());
+    let r = tokio::time::timeout(Duration::from_millis(300), execute).await;
+    assert!(r.is_err(), "{sql} answered through the hold");
+}
+
+#[tokio::test]
+async fn a_dropped_commit_of_a_failed_transaction_tells_both_errors_once() {
+    bounded(async {
+        for by_close in [false, true] {
+            let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+            s.begin().await.unwrap();
+            run(&mut s, FAILS_ONCE_CUT, one_row())
+                .await
+                .remove(0)
+                .unwrap();
+            drop_a_statement(&proxy, &mut s, "COMMIT").await;
+            proxy.flow.send_replace(Flow::Open);
+            let r = if by_close {
+                closed(s).await
+            } else {
+                let r = settled(&mut s).await;
+                settled(&mut s).await.unwrap();
+                assert_eq!(s.transaction_state(), TxnState::Idle);
+                closed(s).await.unwrap();
+                r
+            };
+            let Err(ExecuteError::Database { code, message, .. }) = &r else {
+                panic!("by close {by_close}: {r:?}");
+            };
+            assert_eq!(code, "25P02");
+            assert!(
+                message.starts_with("an earlier statement failed: division by zero")
+                    && message.ends_with(ROLLED_BACK),
+                "{message}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dropped_commit_of_a_transaction_known_to_have_failed_is_an_error_once() {
+    bounded(async {
+        let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        let bad = run(&mut s, "SELECT 1 / 0", Limits::default())
+            .await
+            .remove(0);
+        assert!(bad.is_err());
+        drop_a_statement(&proxy, &mut s, "COMMIT").await;
+        proxy.flow.send_replace(Flow::Open);
+        let r = settled(&mut s).await;
+        assert!(rolled_back(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    })
+    .await;
 }
 
 /// An insert that divides by zero once it has slept, since void's text is empty.

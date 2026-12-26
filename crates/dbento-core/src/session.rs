@@ -974,6 +974,17 @@ impl ExecuteError {
         }
     }
 
+    /// The error of a COMMIT that `engine` answered well although it rolled back.
+    pub(crate) fn commit_rolled_back(code: &str, engine: &str) -> Self {
+        Self::database(
+            code,
+            format!(
+                "the transaction had already failed, so {engine} rolled it back; none of its \
+                 changes were saved"
+            ),
+        )
+    }
+
     /// This database error of a write that may have been saved, whole or in part. `doubt` follows its
     /// message, and must say so itself and ask for a check.
     pub(crate) fn doubting(mut self, doubt: &str) -> Self {

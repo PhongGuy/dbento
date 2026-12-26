@@ -113,6 +113,7 @@ mod postgres {
     use super::*;
     use std::future::Future;
 
+    use crate::pg_failed_commit::rolled_back;
     use crate::support::pg_proxy::{
         Cancels, late_ready_fixture, proxied_fixture, uncancellable_fixture,
     };
@@ -1350,17 +1351,26 @@ mod postgres {
         closed(s).await.unwrap();
     }
 
+    /// Runs `BEGIN`, a cut read that fails and `end`, whose answer says that the transaction was
+    /// rolled back.
+    async fn end_after_a_failed_read(s: &mut Session, end: &str) {
+        run_cut(s, &format!("BEGIN; {FAILS_ONCE_CUT}")).await;
+        let r = run(s, end, one_row()).await.remove(0).map(|_| ());
+        assert!(rolled_back(&r), "{end}: {r:?}");
+    }
+
     #[tokio::test]
     async fn a_typed_commit_of_a_failed_transaction_still_reports_the_read_error() {
-        for end in [
-            "COMMIT",
-            "END",
-            "PREPARE TRANSACTION 'never_prepared'",
-            "COMMIT AND CHAIN; ROLLBACK",
-            "COMMIT; BEGIN; ROLLBACK",
+        for (end, then) in [
+            ("COMMIT", ""),
+            ("END", ""),
+            ("PREPARE TRANSACTION 'never_prepared'", ""),
+            ("COMMIT AND CHAIN", "ROLLBACK"),
+            ("COMMIT", "BEGIN; ROLLBACK"),
         ] {
             let (_fx, mut s) = plain_session().await;
-            run_cut(&mut s, &format!("BEGIN; {FAILS_ONCE_CUT}; {end}")).await;
+            end_after_a_failed_read(&mut s, end).await;
+            run_cut(&mut s, then).await;
             reported_once(end, &mut s).await;
             assert_eq!(s.transaction_state(), TxnState::Idle, "{end}");
             closed(s).await.unwrap();
@@ -1481,11 +1491,11 @@ mod postgres {
         closed(s).await.unwrap();
     }
 
-    /// A session that owes the report of a read's failure from a committed transaction, and
+    /// A session that owes the report of a read's failure, whose COMMIT was answered, and
     /// whose dropped insert now waits on the holder's open insert of its key.
     async fn read_error_then_waiting_insert(opts: SessionOptions) -> Held {
         let mut held = behind_a_holder(opts, HOLD_KEY).await;
-        run_cut(&mut held.s, &format!("BEGIN; {FAILS_ONCE_CUT}; COMMIT")).await;
+        end_after_a_failed_read(&mut held.s, "COMMIT").await;
         abandon(&mut held.s, "INSERT INTO t VALUES (1, 'session')").await;
         assert!(
             waiting_on_a_lock(&held.fx, &held.pid).await,
