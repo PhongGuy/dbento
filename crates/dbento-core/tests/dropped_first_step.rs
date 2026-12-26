@@ -2552,7 +2552,16 @@ mod surrealdb {
         let dropped = Instant::now();
         let r = settled(&mut s).await;
         let took = dropped.elapsed();
-        assert!(matches!(r, Err(ExecuteError::StoppedAtDrainCap)), "{r:?}");
+        assert!(
+            matches!(
+                r,
+                Err(ExecuteError::AnswerLost {
+                    session_open: false,
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
         assert!(took < Duration::from_secs(2), "settle took {took:?}");
         let next: Vec<_> = run(&mut s, "RETURN 1", Limits::default())
             .await

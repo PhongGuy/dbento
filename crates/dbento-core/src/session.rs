@@ -2031,8 +2031,9 @@ impl Session {
     /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB, SQL
     /// Server, Postgres and libSQL (before or after its response head) report its failure here
     /// once; MySQL has closed the connection, and libSQL past the cap closes the session, so
-    /// this returns [`ExecuteError::SessionClosed`], its fate unknown, except after the head of
-    /// a libSQL statement inside a transaction it does not end: `StoppedAtDrainCap`.
+    /// this returns [`ExecuteError::SessionClosed`], its fate unknown, except for a libSQL
+    /// statement inside a transaction it does not end: before its head
+    /// [`ExecuteError::SessionEnded`] naming the rollback, after it `StoppedAtDrainCap`.
     /// libSQL also reports a failure left in a result dropped later, a read's inside a
     /// transaction included, and why the session ended if a dropped call or result had not told
     /// it: one per settle. After a write cut under [`OnTruncate::Close`] inside a transaction it
@@ -2047,7 +2048,11 @@ impl Session {
     /// read's failure, unless a refused statement or a commit already met the failed block, and
     /// a later write's failure or unknown fate is reported in its place.
     /// SurrealDB reports its failure, or the stop that ended it, here once: it stops a dropped
-    /// read, and lets a dropped write run on under the cap.
+    /// read, and lets a dropped write run on under the cap. Past it the session closes, with
+    /// [`ExecuteError::AnswerLost`] for a write the server had not yet answered, else
+    /// `StoppedAtDrainCap`.
+    /// DynamoDB gives `AnswerLost` once for a write dropped before its answer, and the session
+    /// stays open.
     /// MongoDB runs a dropped, cancelled or timed-out write on in a task and reports its failure
     /// here once; past the cap it closes the session and returns
     /// [`ExecuteError::SessionClosed`], its fate unknown.
@@ -2921,7 +2926,8 @@ impl Session {
     /// fate unknown.
     /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it; on
     /// Postgres a read that failed the open transaction is too, if its error was already read
-    /// and no rollback or later write took its place.
+    /// and no rollback or later write took its place. DynamoDB's `AnswerLost` then says that the
+    /// session is closed.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
     /// [`ExecuteError::WriteUnconfirmed`]. On Postgres, MySQL and libSQL, when an earlier
     /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. If
