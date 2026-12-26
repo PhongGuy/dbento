@@ -727,7 +727,7 @@ async fn a_cut_under_close_that_can_save_nothing_answers_session_closed() {
     }
 }
 
-// A best-effort session cannot rule out that the CALL saved something, so it says so.
+// The server holds this session read-only, so the cut CALL can have saved nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_call_cut_under_close_is_told_as_the_level_allows() {
     for (server, fx) in fixtures().await {
@@ -740,7 +740,7 @@ async fn a_read_only_call_cut_under_close_is_told_as_the_level_allows() {
                 let first =
                     first_answer_after_a_close_cut(&fx, opts, "CALL hold(1)", asks, &label).await;
                 assert!(
-                    matches!(first, Some(ExecuteError::WriteUnconfirmed)),
+                    matches!(first, Some(ExecuteError::SessionClosed)),
                     "{label}: {first:?}"
                 );
             })

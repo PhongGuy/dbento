@@ -274,8 +274,9 @@ pub(crate) async fn run(
     let (exported, stop) = until_done(work, &cancel, context, timeout).await;
     let elapsed = started.elapsed();
     let enforcement = opened.session.read_only_enforcement();
-    // Core runs only on a database-enforced or gated session and settles it before the file
-    // commits, so nothing the close reports can change what was exported.
+    // Core exports only where the engine holds the statement to reads, a best-effort MySQL
+    // session included, and settles before the file commits, so nothing the close reports can
+    // change what was exported.
     let _ = opened.session.close().await;
     let exported = exported
         .map(|s| {

@@ -340,23 +340,28 @@ async fn the_prepare_and_its_execute_share_one_timeout() {
     }
 }
 
-#[tokio::test]
-async fn a_read_only_session_states_a_level_and_a_writable_one_none() {
-    use dbento_core::ReadOnlyEnforcement;
+#[tokio::test(flavor = "multi_thread")]
+async fn the_level_follows_what_the_server_offered_at_connect() {
+    use dbento_core::ReadOnlyEnforcement::{BestEffort, Database};
     for (label, fx) in my_fixtures("").await {
         assert_eq!(
             fx.conn().read_only_enforcement(),
-            ReadOnlyEnforcement::BestEffort,
-            "{label}: known without connecting"
-        );
-        let s = fx.session(forced()).await;
-        assert!(s.is_read_only(), "{label}");
-        assert_eq!(
-            s.read_only_enforcement(),
-            Some(ReadOnlyEnforcement::BestEffort),
-            "{label}"
+            BestEffort,
+            "{label}: not connected"
         );
         let writable = fx.session(SessionOptions::default()).await;
         assert_eq!(writable.read_only_enforcement(), None, "{label}");
+        let proxy = dbento_testkit::MyProxy::start(&fx.db).await;
+        let fx = fx.through(proxy.port());
+        for (refuse, want) in [(false, Database), (true, BestEffort)] {
+            proxy.refuse_locks(refuse);
+            let mut s = fx.session(forced()).await;
+            assert!(s.is_read_only(), "{label}");
+            assert_eq!(s.read_only_enforcement(), Some(want), "{label}");
+            // What the server does later never moves the level.
+            proxy.refuse_locks(!refuse);
+            let _ = one(&mut s, "SELECT 1").await;
+            assert_eq!(s.read_only_enforcement(), Some(want), "{label}");
+        }
     }
 }

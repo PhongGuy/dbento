@@ -1082,10 +1082,12 @@ impl MysqlDriver {
 
     /// Runs one EXPLAIN on a connection `prepare_explain` settled and returns the first cell of
     /// the single row it prints: the JSON document or the ANALYZE tree. No row, or a NULL, is
-    /// `Unsupported`. Nothing in it settles, so a cancel since the prepare stops its next step.
-    /// With `pin_v1` it runs under `explain_json_format_version` 1, and the session's own value
-    /// is set back afterwards, also on error, cancel or drop; a failed restore is reported
-    /// unless the EXPLAIN itself failed.
+    /// `Unsupported`. On a read-only session it runs inside the same fence as a statement. With
+    /// `pin_v1` it runs under `explain_json_format_version` 1, and the session's own value is set
+    /// back once the fence ended, also on error, cancel or drop. Nothing settles before the
+    /// EXPLAIN is sent, so a cancel since the prepare stops its next step. `ReadOnlyEscaped`
+    /// outranks the plan and the EXPLAIN's own error, which outranks any other error of the
+    /// settle after it.
     pub(crate) async fn explain(
         &mut self,
         sql: &str,
@@ -1096,29 +1098,61 @@ impl MysqlDriver {
         } else {
             None
         };
-        if owed.is_none() {
+        if owed.is_none() && !self.read_only {
             return first_cell(self.ask_settled(sql.to_owned(), Vec::new()).await?);
         }
-        let explained = self.ask_settled(sql.to_owned(), Vec::new()).await;
-        // Isolate the restore's own outcome from any earlier drain error still waiting.
+        let explained = self.explain_fenced(sql).await;
+        // Isolate this settle's own outcome from any earlier drain error still waiting.
         let earlier = lock(&self.shared).unreported.take();
         let settled = settle(&self.shared, &self.door, &self.cancel).await;
-        let restore = {
+        let cleanup = {
             let mut slot = lock(&self.shared);
-            let restore = std::mem::replace(&mut slot.unreported, earlier);
+            let cleanup = std::mem::replace(&mut slot.unreported, earlier);
             if explained.is_err()
-                && let Some(e) = restore
+                && let Some(e) = cleanup
             {
                 slot.unreported.get_or_insert(e);
                 None
             } else {
-                restore
+                cleanup
             }
         };
-        let answer = explained?;
-        settled?;
-        restore.map_or(Ok(()), Err)?;
+        let answer = match (explained, settled) {
+            (Ok(answer), Ok(())) => answer,
+            (Ok(_), Err(ended)) => return Err(ended),
+            (Err(own), Ok(())) => return Err(own),
+            (Err(own), Err(ended)) => return Err(stop_or(Err(own), ended)),
+        };
+        cleanup.map_or(Ok(()), Err)?;
         first_cell(answer)
+    }
+
+    /// Sends an EXPLAIN, on a read-only session inside a fence of its own that the next settle
+    /// ends. A fence the server refuses keeps the EXPLAIN from being sent.
+    async fn explain_fenced(&mut self, sql: &str) -> Result<Answer, ExecuteError> {
+        if self.read_only {
+            let id = match self.fence {
+                Fence::Lock => Some(LockId::new()?),
+                Fence::Transaction => None,
+            };
+            let locking = id.is_some();
+            let sets = statement_sets(self.server, true, self.timeout, false, id.as_ref());
+            // Owed before it is sent, so any failure or drop after this point still ends it.
+            lock(&self.shared).owed = Some(match id {
+                Some(id) => Owed::Lock { id, taken: false },
+                None => Owed::Rollback,
+            });
+            if let Some(sets) = sets {
+                self.ask_settled(sets, Vec::new())
+                    .await
+                    .map_err(|e| if locking { not_locked(e) } else { e })?;
+            }
+            // From here on, a lock that is gone means the EXPLAIN left it.
+            if let Some(Owed::Lock { taken, .. }) = &mut lock(&self.shared).owed {
+                *taken = true;
+            }
+        }
+        self.ask_settled(sql.to_owned(), Vec::new()).await
     }
 
     /// Switches the session to JSON v1 when it is on another version and returns the value now
@@ -1228,7 +1262,7 @@ impl MysqlDriver {
             // A server error such as a table dropped meanwhile keeps the session; a fatal one
             // drops the guard, severing the connection and leaving the slot empty.
             Err(e) if !e.is_fatal() => {
-                let err = execute_error(&e, cancel.stopped(g));
+                let err = statement_error(&lock(&self.shared), &e, cancel.stopped(g));
                 cancel.end();
                 if let Some(held) = publish_at_rest(&self.shared, &self.door, cancel, held).await {
                     lock(&self.shared).held = Some(Held::Idle(held));
@@ -1424,9 +1458,13 @@ impl Driver for MysqlDriver {
         self.start(sql, self.read_only)
     }
 
-    /// Always best effort: Explain runs outside the lock, and a server may offer none.
+    /// `Database` when the connect probe found the lock, which holds every statement and Explain;
+    /// else best effort. It never moves later.
     fn read_only_level(&self, requested: bool) -> Option<ReadOnlyEnforcement> {
-        requested.then_some(ReadOnlyEnforcement::BestEffort)
+        requested.then_some(match self.fence {
+            Fence::Lock => ReadOnlyEnforcement::Database,
+            Fence::Transaction => ReadOnlyEnforcement::BestEffort,
+        })
     }
 
     async fn prepare_next(script: &mut MysqlScript) -> Option<Result<Prepared, ExecuteError>> {
@@ -4735,6 +4773,78 @@ mod tests {
             };
             assert_eq!(said(told.as_ref()), "escaped", "{request}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_explain_runs_inside_the_fence() {
+        let set = "SET SESSION transaction_read_only = 1";
+        for (fence, open, close) in [
+            (
+                Fence::Lock,
+                format!("{set}, SESSION autocommit = 1; XA START"),
+                &["XA END", "XA ROLLBACK"][..],
+            ),
+            (
+                Fence::Transaction,
+                format!("{set}; START TRANSACTION READ ONLY"),
+                &["ROLLBACK"][..],
+            ),
+        ] {
+            let (conn, queries) = fake_server(CLEAN, true).await;
+            let mut driver = owing_driver(conn);
+            lock(&driver.shared).owed = None;
+            driver.fence = fence;
+            // The fake server prints no plan, which is the EXPLAIN's own error.
+            let told = driver.explain("EXPLAIN SELECT 1", false).await.err();
+            assert!(
+                matches!(&told, Some(ExecuteError::Unsupported { reason }) if reason.contains("no plan")),
+                "{fence:?}: {told:?}"
+            );
+            let sent = lock(&queries).clone();
+            let want: Vec<&str> = [open.as_str(), "EXPLAIN SELECT 1"]
+                .into_iter()
+                .chain(close.iter().copied())
+                .collect();
+            assert_eq!(sent.len(), want.len(), "{fence:?}: {sent:?}");
+            for (sent, want) in sent.iter().zip(want) {
+                assert!(sent.starts_with(want), "{fence:?}: {sent} is not {want}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_escape_outranks_the_explains_own_error() {
+        let (conn, _) = fake_server(NOTHING_OPEN, true).await;
+        let mut driver = owing_driver(conn);
+        lock(&driver.shared).owed = None;
+        let told = driver.explain("EXPLAIN SELECT 1", false).await.err();
+        assert_eq!(said(told.as_ref()), "escaped");
+    }
+
+    #[tokio::test]
+    async fn an_explain_without_its_lock_is_not_sent() {
+        let (conn, queries) = fake_server(&[("SET SESSION", 1235)], true).await;
+        let mut driver = owing_driver(conn);
+        lock(&driver.shared).owed = None;
+        let told = driver.explain("EXPLAIN SELECT 1", false).await.err();
+        assert!(
+            matches!(&told, Some(ExecuteError::Unsupported { reason }) if reason.contains("reconnect")),
+            "{told:?}"
+        );
+        assert!(!lock(&queries).iter().any(|q| q.starts_with("EXPLAIN")));
+    }
+
+    #[tokio::test]
+    async fn an_explain_the_lock_keeps_out_is_a_read_only_violation() {
+        let (conn, _) = fake_server(&[("EXPLAIN", 1399)], true).await;
+        let mut driver = owing_driver(conn);
+        lock(&driver.shared).owed = None;
+        let told = driver.explain("EXPLAIN SELECT 1", false).await.err();
+        assert!(
+            matches!(told, Some(ExecuteError::ReadOnlyViolation { .. })),
+            "{told:?}"
+        );
+        assert!(kept(&driver.shared), "the lock ended clean");
     }
 
     #[test]

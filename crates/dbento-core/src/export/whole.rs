@@ -51,8 +51,8 @@ pub fn whole_result_export(
                 Writes::Unknown => Availability::NotEnforced,
             };
         }
-        // MySQL's driver wraps the re-run the same way at every level, a writable session
-        // included, so a best-effort session gets no less than a writable one.
+        // MySQL's driver fences the re-run at every level: a read-only session in its own fence,
+        // a writable one in a read-only transaction, so best effort gets no less than writable.
         Engine::Mysql => true,
         Engine::Postgres | Engine::Sqlite | Engine::Duckdb => {
             matches!(enforcement, None | Some(ReadOnlyEnforcement::Database))
