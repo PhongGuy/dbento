@@ -113,6 +113,11 @@ impl LibsqlCall {
         line.contains("/v3/cursor ") && self.body.contains(sql)
     }
 
+    /// Whether it only asks what a statement whose text contains `sql` is, without running it.
+    pub fn describes(&self, sql: &str) -> bool {
+        self.body.contains("\"describe\"") && self.body.contains(sql)
+    }
+
     /// Runs the request on the server and gives its whole raw answer, sending the client nothing.
     pub async fn fetch(&self) -> Vec<u8> {
         // Asked to close, the server ends its answer with the connection but does not say so. The

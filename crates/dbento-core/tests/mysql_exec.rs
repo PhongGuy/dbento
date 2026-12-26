@@ -94,3 +94,106 @@ async fn a_missing_edit_target_leaves_the_mysql_session_usable() {
         );
     }
 }
+
+/// A table without transactions keeps the rows before the error, so the error must say so,
+/// whether the statement met it itself or its trigger did.
+#[tokio::test]
+async fn a_failed_write_that_kept_a_row_says_it_may_have() {
+    for (label, fx) in my_fixtures("").await {
+        for setup in [
+            "CREATE TABLE m (id INT PRIMARY KEY) ENGINE=MyISAM",
+            "CREATE TABLE f (id INT PRIMARY KEY) ENGINE=MyISAM",
+            "CREATE TABLE audit (id INT)",
+            "CREATE TRIGGER f_ai AFTER INSERT ON f FOR EACH ROW INSERT INTO audit VALUES (NEW.id)",
+            "DROP TABLE audit",
+        ] {
+            fx.db.scalar(setup).await;
+        }
+        let mut s = fx.session(SessionOptions::default()).await;
+        for (sql, number, count) in [
+            (
+                "INSERT INTO m VALUES (1), (1), (2)",
+                "1062",
+                "SELECT COUNT(*) FROM m",
+            ),
+            (
+                "INSERT INTO f VALUES (1), (2)",
+                "1146",
+                "SELECT COUNT(*) FROM f",
+            ),
+        ] {
+            let ran = run(&mut s, sql, Limits::default()).await.remove(0);
+            let Err(e) = ran else {
+                panic!("{label}: {sql} ran");
+            };
+            let ExecuteError::Database { code, message, .. } = &e else {
+                panic!("{label}: {sql}: {e:?}");
+            };
+            assert_eq!(code, number, "{label}: {sql}");
+            assert_eq!(
+                fx.db.scalar(count).await.as_deref(),
+                Some("1"),
+                "{label}: {sql}"
+            );
+            let want = format!(
+                "{message}; the server may have kept part of it, for example in a table without \
+                 transactions, so check before running it again"
+            );
+            assert_eq!(
+                e.unsure_write(Engine::Mysql, sql),
+                Some(want),
+                "{label}: {sql}"
+            );
+        }
+        let typo = run(&mut s, "INSERT INTO m VALUS (3)", Limits::default()).await;
+        let e = typo.into_iter().next().unwrap().err().unwrap();
+        assert!(
+            matches!(&e, ExecuteError::Database { code, .. } if code == "1064"),
+            "{label}: {e:?}"
+        );
+        assert_eq!(
+            e.unsure_write(Engine::Mysql, "INSERT INTO m VALUS (3)"),
+            None,
+            "{label}"
+        );
+    }
+}
+
+/// A procedure keeps its row and then prepares a text that does not parse. The server finds the
+/// CALL where one plain reading of the text does not, so the syntax error must still be doubted.
+#[tokio::test]
+async fn a_syntax_error_from_a_hidden_call_that_kept_a_row_is_doubted() {
+    for (label, fx) in my_fixtures("").await {
+        for setup in [
+            "CREATE TABLE m (a INT) ENGINE=MyISAM",
+            "CREATE PROCEDURE p() BEGIN INSERT INTO m VALUES (1); PREPARE s FROM 'SELEC'; END",
+        ] {
+            fx.db.scalar(setup).await;
+        }
+        let mut cases = vec![("", "/*!999999 SELECT */ /*!50003 CALL p() */")];
+        if fx.db.flavor() == MyFlavor::Mariadb {
+            cases.push((
+                "NO_BACKSLASH_ESCAPES",
+                "SET STATEMENT default_master_connection='\\' FOR CALL p() -- '",
+            ));
+        }
+        for (rows, (mode, sql)) in (1..).zip(cases) {
+            let mut s = fx.session(SessionOptions::default()).await;
+            let set = format!("SET sql_mode = '{mode}'");
+            run(&mut s, &set, Limits::default())
+                .await
+                .remove(0)
+                .unwrap();
+            let ran = run(&mut s, sql, Limits::default()).await.remove(0);
+            let e = ran.err().unwrap_or_else(|| panic!("{label}: {sql} ran"));
+            assert!(
+                matches!(&e, ExecuteError::Database { code, .. } if code == "1064"),
+                "{label}: {sql}: {e:?}"
+            );
+            let kept = fx.db.scalar("SELECT COUNT(*) FROM m").await;
+            assert_eq!(kept, Some(rows.to_string()), "{label}: {sql}");
+            let said = e.unsure_write(Engine::Mysql, sql).unwrap_or_default();
+            assert!(said.contains("may have kept part"), "{label}: {sql}: {e}");
+        }
+    }
+}

@@ -108,7 +108,7 @@ async fn a_read_write_session_runs_what_describe_cannot_classify() {
     let ran = crate::support::collect(p, Limits::default()).await;
     let refused = ran
         .as_ref()
-        .is_err_and(|e| e.refused_unrun(dbento_core::Engine::Libsql));
+        .is_err_and(|e| e.refused_unrun(dbento_core::Engine::Libsql, "SELEC 1"));
     assert!(refused, "nothing ran");
     match ran {
         // sqld's own parser refuses it on the cursor as an HTTP 500, not a step error.

@@ -848,7 +848,8 @@ impl ExecuteError {
             !crate::classify::cancel_saves_nothing(engine, sql)
         } else if let ExecuteError::Database { code, .. } = self {
             !self.write_unconfirmed()
-                && (crate::classify::error_may_follow_a_commit(engine, sql)
+                && ((engine == Engine::Mysql && !self.refused_unrun(engine, sql))
+                    || crate::classify::error_may_follow_a_commit(engine, sql)
                     || (engine == Engine::Surrealdb && SURREAL_UNREAD.contains(&code.as_str())))
         } else {
             matches!(self, ExecuteError::Unreadable { applied: false, .. })
@@ -861,6 +862,13 @@ impl ExecuteError {
         } else {
             self.message_for(engine)
         };
+        // A table without transactions keeps the rows written before the error, a trigger's included.
+        if engine == Engine::Mysql && matches!(self, ExecuteError::Database { .. }) {
+            return Some(format!(
+                "{said}; the server may have kept part of it, for example in a table without \
+                 transactions, so check before running it again"
+            ));
+        }
         // These engines' own texts for a stop already say that the write may stand.
         if stopped && engine == Engine::Libsql {
             return Some(said);
@@ -933,11 +941,28 @@ impl ExecuteError {
         )
     }
 
-    /// True when `engine` refused the statement before it ran anything, so nothing was saved.
-    /// Only libSQL is known by its error alone, when its server cannot parse the text.
-    pub fn refused_unrun(&self, engine: Engine) -> bool {
-        engine == Engine::Libsql
-            && matches!(self, ExecuteError::Database { code, .. } if code == LIBSQL_UNPARSED)
+    /// True when `engine` refused the statement `sql` before it ran anything, so nothing was
+    /// saved. Only two errors tell it: libSQL's when its server cannot parse the text, and MySQL's
+    /// syntax error, unless `sql` runs other statements that can raise it later.
+    pub fn refused_unrun(&self, engine: Engine, sql: &str) -> bool {
+        let ExecuteError::Database { code, .. } = self else {
+            return false;
+        };
+        match engine {
+            Engine::Libsql => code == LIBSQL_UNPARSED,
+            Engine::Mysql => {
+                code == MYSQL_UNPARSED && crate::classify::mysql_syntax_error_ran_nothing(sql)
+            }
+            Engine::Postgres
+            | Engine::Sqlite
+            | Engine::Duckdb
+            | Engine::Mssql
+            | Engine::Mongodb
+            | Engine::Surrealdb
+            | Engine::Redis
+            | Engine::Dynamodb
+            | Engine::S3 => false,
+        }
     }
 
     /// The error of a write whose answer was lost for `reason`, or after the earlier error that
@@ -999,6 +1024,9 @@ const SURREAL_UNREAD: [&str; 2] = ["reply", "-32700"];
 
 /// The code of a statement sqld refused because it could not parse it, before running anything.
 pub(crate) const LIBSQL_UNPARSED: &str = "SQL_PARSE_ERROR";
+
+/// The number MySQL and MariaDB answer a text with that they cannot parse.
+const MYSQL_UNPARSED: &str = "1064";
 
 /// What a stopped libSQL statement did to the session: true of the drop exception, of a statement
 /// stopped before it was sent or while it was prepared, of one that was rolled back, and of a
@@ -3718,7 +3746,8 @@ mod tests {
     #[test]
     fn only_a_libsql_parse_refusal_proves_that_nothing_ran() {
         let parse = ExecuteError::database("SQL_PARSE_ERROR", "no");
-        assert!(parse.refused_unrun(Engine::Libsql));
+        let insert = "INSERT INTO t VALUES (1)";
+        assert!(parse.refused_unrun(Engine::Libsql, insert));
         for engine in [
             Engine::Postgres,
             Engine::Sqlite,
@@ -3726,7 +3755,7 @@ mod tests {
             Engine::Mssql,
             Engine::Surrealdb,
         ] {
-            assert!(!parse.refused_unrun(engine), "{engine:?}");
+            assert!(!parse.refused_unrun(engine, insert), "{engine:?}");
         }
         for other in [
             ExecuteError::database("HTTP 500", "no"),
@@ -3734,8 +3763,76 @@ mod tests {
             ExecuteError::Cancelled,
             ExecuteError::WriteUnconfirmed,
         ] {
-            assert!(!other.refused_unrun(Engine::Libsql), "{other}");
+            assert!(!other.refused_unrun(Engine::Libsql, insert), "{other}");
         }
+    }
+
+    #[test]
+    fn a_mysql_error_leaves_a_write_in_doubt_unless_the_text_never_parsed() {
+        let insert = "INSERT INTO t VALUES (1), (1)";
+        let doubt = |code: &str, sql: &str| {
+            let e = ExecuteError::database(code, "no");
+            let said = e.unsure_write(Engine::Mysql, sql);
+            assert_eq!(said.is_none(), e.refused_unrun(Engine::Mysql, sql), "{sql}");
+            said
+        };
+        let kept = "no; the server may have kept part of it, for example in a table without \
+                    transactions, so check before running it again";
+        // A trigger raises 1146 and 1054 after the row it fired for was kept.
+        for code in ["1062", "1146", "1054", "1213"] {
+            assert_eq!(doubt(code, insert).as_deref(), Some(kept), "{code}");
+        }
+        for sql in [
+            insert,
+            "INSERT INTO t VALUES (1); -- end; of it\n # and; this\n /* ; */ ",
+            "INSERT INTO t VALUES (';', \"a;b\", `c;d`) garbage",
+            "INSERT INTO t VALUES ('it\\'s fine') garbage",
+            "/*!80000 INSERT */ INTO t VALUES (1)",
+            "/*!80000 INSERT */ INTO t VALUES (1) garbage;\n",
+            "SET STATEMENT max_statement_time=5 FOR DELETE FROM t WHER a",
+            "UPDATE t SET iff = 1 WHER a",
+            "IFF x",
+            "SELEC 1",
+        ] {
+            assert_eq!(doubt("1064", sql), None, "{sql}");
+        }
+        for sql in [
+            "CALL p()",
+            "/* c */ call p()",
+            "/*!50003 CALL p() */",
+            "/*M!100100 CALL p() */",
+            "SET STATEMENT max_statement_time=5 FOR CALL p()",
+            "EXECUTE s",
+            "EXECUTE IMMEDIATE 'x'",
+            "BEGIN NOT ATOMIC INSERT INTO t VALUES (1); END",
+            "BEGIN NOT ATOMIC EXECUTE IMMEDIATE 'x'",
+            "IF 1 THEN EXECUTE IMMEDIATE 'x'",
+            "IF(1) THEN EXECUTE IMMEDIATE 'x'",
+            "CASE 1 WHEN 1 THEN EXECUTE IMMEDIATE 'x'",
+            "LOOP EXECUTE IMMEDIATE 'x'",
+            "WHILE 1 DO EXECUTE IMMEDIATE 'x'",
+            "REPEAT EXECUTE IMMEDIATE 'x'",
+            "FOR i IN 1..2 DO EXECUTE IMMEDIATE 'x'",
+            "a: LOOP EXECUTE IMMEDIATE 'x'",
+            "`a b`: BEGIN NOT ATOMIC EXECUTE IMMEDIATE 'x'",
+            "a /* c */ : WHILE 1 DO EXECUTE IMMEDIATE 'x'",
+            "INSERT INTO t VALUES (1); SELEC 1",
+            "INSERT INTO t VALUES (1); 'x'",
+            "INSERT INTO t VALUES (1); /*!80000 SELEC */",
+            // With NO_BACKSLASH_ESCAPES the string ends before the semicolon.
+            "INSERT INTO t VALUES ('\\'); SELEC 1 -- '",
+            "SET STATEMENT default_master_connection='\\' FOR CALL p() -- '",
+            // The server skips the first comment and runs the second.
+            "/*!999999 SELECT */ /*!50003 CALL p() */",
+            "/*!999999 SELECT */ /*!50003call p() */",
+            "/*!999999 SELECT ' */ /*M!100100 BEGIN NOT ATOMIC DELETE FROM t; PREPARE s FROM 'x'; END */ -- '",
+            "/*!999999 SELECT ' */ /*!50003 DELETE FROM t; SELEC 1 */ -- '",
+        ] {
+            assert_eq!(doubt("1064", sql).as_deref(), Some(kept), "{sql}");
+        }
+        // The error tells its own doubt, so nothing is added.
+        let told = ExecuteError::database("1062", "no").doubting("it may stand");
+        assert_eq!(told.unsure_write(Engine::Mysql, insert), None);
     }
 
     #[test]
@@ -3903,13 +4000,15 @@ mod tests {
                 ExecuteError::answer_lost("lost", false),
                 ExecuteError::SessionClosed,
                 ExecuteError::StoppedAtDrainCap,
-                ExecuteError::database("1", "refused"),
                 ExecuteError::Unsupported {
                     reason: "no".to_owned(),
                 },
             ] {
                 assert_eq!(told.unsure_write(engine, insert), None, "{engine:?} {told}");
             }
+            // MySQL alone may have kept what an error then ended.
+            let refused = ExecuteError::database("1", "refused").unsure_write(engine, insert);
+            assert_eq!(refused.is_some(), engine == Engine::Mysql, "{engine:?}");
         }
         for sql in [
             "CALL p()",

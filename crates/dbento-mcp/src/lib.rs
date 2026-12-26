@@ -151,7 +151,7 @@ impl McpOptions {
         self
     }
 
-    /// How often a waiting `execute` reports progress; default 10 seconds.
+    /// How often an `execute` that waits or runs its statement reports progress; default 10 seconds.
     #[doc(hidden)]
     pub fn approval_progress(mut self, every: Duration) -> Self {
         self.approval_progress = every;

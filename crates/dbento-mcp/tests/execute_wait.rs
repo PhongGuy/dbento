@@ -18,7 +18,7 @@ use rmcp::service::{NotificationContext, PeerRequestOptions, RequestHandle, Runn
 use rmcp::{ClientHandler, RoleClient, ServiceExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 
 const SETUP: &str = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1), (2);";
 const DELETE: &str = "DELETE FROM t WHERE a = 1";
@@ -507,9 +507,10 @@ impl ClientHandler for Recorder {
     }
 }
 
-/// A server on a fresh `lite` workspace waiting 10 s, polling every 20 ms with progress every
-/// 50 ms; returns the workspace, the state folder and the client's end of the pipe.
-async fn served() -> (TempDir, TempDir, DuplexStream) {
+/// A server on a fresh `lite` workspace waiting up to `wait`, polling every 20 ms with progress
+/// every 50 ms, over a pipe that holds `room` bytes each way; returns the workspace, the state
+/// folder and the client's end of the pipe.
+async fn served(wait: Duration, room: usize) -> (TempDir, TempDir, DuplexStream) {
     let ws = TempDir::new().unwrap();
     std::fs::create_dir(ws.path().join("data")).unwrap();
     rusqlite::Connection::open(ws.path().join("data/app.db"))
@@ -525,17 +526,25 @@ async fn served() -> (TempDir, TempDir, DuplexStream) {
     let options = McpOptions::new(ws.path())
         .approvals_dir(state.path().join("approvals"))
         .env_targets(Arc::new(dbento_core::MemoryEnvTargets::new()))
-        .approval_wait(Duration::from_secs(10))
+        .approval_wait(wait)
         .approval_poll(Duration::from_millis(20))
         .approval_progress(Duration::from_millis(50));
-    let client_io = piped(options);
+    let client_io = piped_through(options, room);
     (ws, state, client_io)
 }
 
 /// Serves `options` over a pipe and gives the client's end of it.
+#[cfg(feature = "libsql")]
 pub(crate) fn piped(options: McpOptions) -> DuplexStream {
+    piped_through(options, ROOMY)
+}
+
+/// More bytes than any test leaves unread.
+const ROOMY: usize = 1 << 20;
+
+fn piped_through(options: McpOptions, room: usize) -> DuplexStream {
     let server = DbentoServer::new(options, Arc::new(MemoryStore::new())).unwrap();
-    let (server_io, client_io) = tokio::io::duplex(1 << 20);
+    let (server_io, client_io) = tokio::io::duplex(room);
     tokio::spawn(async move {
         if let Ok(running) = server.serve(server_io).await {
             let _ = running.waiting().await;
@@ -551,7 +560,7 @@ pub(crate) async fn filed_in(store: &ApprovalStore) -> String {
 
 #[tokio::test]
 async fn progress_reports_the_wait_to_a_client_that_asked_and_stops_at_the_answer() {
-    let (_ws, state, io) = served().await;
+    let (_ws, state, io) = served(Duration::from_secs(10), ROOMY).await;
     let recorder = Recorder::default();
     let client = recorder.clone().serve(io).await.expect("client connects");
     let peer = client.peer().clone();
@@ -592,15 +601,261 @@ async fn progress_reports_the_wait_to_a_client_that_asked_and_stops_at_the_answe
             n.progress_token, notes[0].progress_token,
             "one call, one token"
         );
+        // The insert can last long enough for a note of its own, which counts towards no end.
+        if n.message.as_deref() == Some(running(&id).as_str()) {
+            assert_eq!(n.total, None);
+            continue;
+        }
         assert_eq!(n.total, Some(10.0), "total is the wait in seconds");
         assert_eq!(n.message.as_deref(), Some(message.as_str()));
     }
     client.cancel().await.unwrap();
 }
 
+/// What a note says while the statement approved as request `id` runs.
+pub(crate) fn running(id: &str) -> String {
+    format!("running the statement approved as request {id}")
+}
+
+/// The write lock of the `lite` database in `ws`, which an insert waits for until it is dropped.
+fn write_lock(ws: &TempDir) -> rusqlite::Connection {
+    let locker = rusqlite::Connection::open(ws.path().join("data/app.db")).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    locker
+}
+
+/// Runs an approved insert that stays blocked until two notes told of it, on a server that waits
+/// up to `wait` for the approval. Gives every note, by rising value, and the request's id.
+async fn notes_of_a_slow_write(wait: Duration) -> (Vec<ProgressNotificationParam>, String) {
+    let (ws, state, io) = served(wait, ROOMY).await;
+    let recorder = Recorder::default();
+    let client = recorder.clone().serve(io).await.expect("client connects");
+    let start = || {
+        let peer = client.peer().clone();
+        let Value::Object(args) = call("INSERT INTO t VALUES (9)") else {
+            unreachable!()
+        };
+        let params = CallToolRequestParams::new("execute".to_owned()).with_arguments(args);
+        tokio::spawn(async move { peer.call_tool(params).await })
+    };
+    let store = ApprovalStore::open(&state.path().join("approvals")).unwrap();
+    let mut pending = start();
+    let id = filed_in(&store).await;
+    let noted = || recorder.0.lock().unwrap().clone();
+    if wait.is_zero() {
+        // This call has answered `approval_required`, and the next finds the approval there.
+        let asked = tokio::time::timeout(Duration::from_secs(10), &mut pending).await;
+        let asked = asked.expect("the call ends").unwrap().expect("tools/call");
+        assert_eq!(
+            error_of(&asked)["code"],
+            "approval_required",
+            "it asks first"
+        );
+    } else {
+        until("a note of the wait", || !noted().is_empty()).await;
+    }
+    let locker = write_lock(&ws);
+    store.decide(&id, Decision::Approve).unwrap();
+    if wait.is_zero() {
+        pending = start();
+    }
+    let about = running(&id);
+    until("two notes of the run", || {
+        let notes = noted();
+        let of_run = |n: &&ProgressNotificationParam| n.message.as_deref() == Some(about.as_str());
+        notes.iter().filter(of_run).count() >= 2
+    })
+    .await;
+    drop(locker);
+    let result = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("the call ends")
+        .unwrap()
+        .expect("tools/call");
+    assert_eq!(body_of(&result)["rows_affected"], 1, "the insert ran");
+    // rmcp runs each notification handler in its own task, so the last may land after the answer.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = noted().len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut notes = noted();
+    assert_eq!(notes.len(), settled, "progress after the answer");
+    notes.sort_by(|a, b| a.progress.total_cmp(&b.progress));
+    client.cancel().await.unwrap();
+    (notes, id)
+}
+
+/// Checks that `notes` rise, and that those of the run of request `id` come last with no total.
+fn assert_rising_into_the_run(notes: &[ProgressNotificationParam], id: &str) {
+    for pair in notes.windows(2) {
+        assert!(pair[1].progress > pair[0].progress, "{notes:?}");
+    }
+    let about = running(id);
+    let of_run = |n: &ProgressNotificationParam| n.message.as_deref() == Some(about.as_str());
+    let first = notes.iter().position(of_run).expect("a note of the run");
+    for n in &notes[first..] {
+        assert!(of_run(n), "the wait is told of after the run: {notes:?}");
+        assert_eq!(n.total, None, "nobody knows how long a run takes");
+    }
+}
+
+#[tokio::test]
+async fn progress_goes_on_while_the_approved_statement_runs() {
+    let (notes, id) = notes_of_a_slow_write(Duration::from_secs(10)).await;
+    assert_eq!(notes[0].total, Some(10.0), "the wait is told of first");
+    assert_rising_into_the_run(&notes, &id);
+}
+
+#[tokio::test]
+async fn progress_tells_of_a_run_whose_approval_was_already_there() {
+    let (notes, id) = notes_of_a_slow_write(Duration::ZERO).await;
+    assert_rising_into_the_run(&notes, &id);
+}
+
+/// A client that asked for progress and stopped reading once its `execute` of an insert was on
+/// the way, over a pipe too small for even one note.
+struct Deaf {
+    ws: TempDir,
+    store: ApprovalStore,
+    request: ApprovalRequest,
+    lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
+    write: WriteHalf<DuplexStream>,
+    _state: TempDir,
+}
+
+impl Deaf {
+    async fn start(wait: Duration) -> Deaf {
+        let (ws, state, io) = served(wait, 64).await;
+        let (read, write) = tokio::io::split(io);
+        let store = ApprovalStore::open(&state.path().join("approvals")).unwrap();
+        let mut lines = BufReader::new(read).lines();
+        let mut write = write;
+        let hello = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}});
+        tell(&mut write, &hello).await;
+        let greeted = next_line(&mut lines).await;
+        assert_eq!(greeted["id"], 1, "the handshake is answered: {greeted}");
+        tell(
+            &mut write,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await;
+        let execute = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute","arguments":{"connection":"lite","sql":"INSERT INTO t VALUES (9)"},"_meta":{"progressToken":7}}});
+        tell(&mut write, &execute).await;
+        let mut request = None;
+        until("the request to be filed", || {
+            request = store.pending().pop();
+            request.is_some()
+        })
+        .await;
+        Deaf {
+            ws,
+            store,
+            request: request.unwrap(),
+            lines,
+            write,
+            _state: state,
+        }
+    }
+
+    /// Reads on, to the answer of the `execute`, and gives it with the notes that came first.
+    async fn listen(&mut self) -> (Value, Vec<Value>) {
+        let mut notes = Vec::new();
+        loop {
+            let v = next_line(&mut self.lines).await;
+            if v["method"] == "notifications/progress" {
+                notes.push(v["params"].clone());
+            } else if v["id"] == 2 {
+                return (v["result"].clone(), notes);
+            }
+        }
+    }
+
+    fn rows(&self) -> i64 {
+        rusqlite::Connection::open(self.ws.path().join("data/app.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM t WHERE a = 9", [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+async fn tell(write: &mut WriteHalf<DuplexStream>, message: &Value) {
+    let line = format!("{message}\n");
+    tokio::time::timeout(Duration::from_secs(10), write.write_all(line.as_bytes()))
+        .await
+        .expect("the server reads on")
+        .unwrap();
+}
+
+async fn next_line(lines: &mut tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>) -> Value {
+    let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("a line within 10 s")
+        .unwrap()
+        .expect("the pipe stays open");
+    serde_json::from_str(&line).unwrap()
+}
+
+/// Long enough for several notes to come due, so the first is stuck in the pipe.
+async fn let_a_note_get_stuck() {
+    tokio::time::sleep(Duration::from_millis(400)).await;
+}
+
+#[tokio::test]
+async fn a_client_that_reads_nothing_does_not_hold_up_the_deadline() {
+    let mut deaf = Deaf::start(Duration::from_secs(2)).await;
+    until("the request to close", || {
+        deaf.store.verdict(&deaf.request) == Verdict::Withdrawn
+    })
+    .await;
+    let (answer, notes) = deaf.listen().await;
+    assert_eq!(notes.len(), 1, "one note was on its way: {notes:?}");
+    let text = answer["content"][0]["text"].as_str().unwrap();
+    assert_eq!(unfence(text).1["error"]["code"], "no_response", "{text}");
+    assert_eq!(deaf.rows(), 0);
+}
+
+#[tokio::test]
+async fn a_client_that_reads_nothing_does_not_hold_up_its_cancel() {
+    let mut deaf = Deaf::start(Duration::from_secs(60)).await;
+    let_a_note_get_stuck().await;
+    tell(
+        &mut deaf.write,
+        &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
+    )
+    .await;
+    until("the request to close", || {
+        deaf.store.verdict(&deaf.request) == Verdict::Withdrawn
+    })
+    .await;
+    assert_eq!(deaf.rows(), 0);
+}
+
+#[tokio::test]
+async fn a_client_that_reads_nothing_does_not_hold_up_an_approved_run() {
+    let mut deaf = Deaf::start(Duration::from_secs(60)).await;
+    let_a_note_get_stuck().await;
+    let id = deaf.request.id().to_owned();
+    let locker = write_lock(&deaf.ws);
+    deaf.store.decide(&id, Decision::Approve).unwrap();
+    until("the claim", || {
+        deaf.store.grant_state(&id) == GrantState::Started
+    })
+    .await;
+    // Notes of the run come due as well, and must not join the one that is stuck.
+    let_a_note_get_stuck().await;
+    drop(locker);
+    until("the record", || {
+        deaf.store.grant_state(&id) == GrantState::Ran
+    })
+    .await;
+    assert_eq!(deaf.rows(), 1);
+    let (answer, notes) = deaf.listen().await;
+    assert_ne!(answer["isError"], true, "{answer}");
+    assert_eq!(notes.len(), 1, "one note was on its way: {notes:?}");
+}
+
 #[tokio::test]
 async fn no_progress_is_sent_without_a_token() {
-    let (_ws, state, io) = served().await;
+    let (_ws, state, io) = served(Duration::from_secs(10), ROOMY).await;
     let (read, mut write) = tokio::io::split(io);
     let mut lines = BufReader::new(read).lines();
     let messages = [
