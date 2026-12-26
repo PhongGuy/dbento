@@ -5,7 +5,7 @@ use std::time::{Instant, SystemTime};
 use dbento_core::{
     CapacityUnits, CellRef, Classification, ColumnInfo, Engine, ExecuteError, HistoryEntry,
     HistoryOutcome, HistorySource, Limits, OnTruncate, Outcome, Pending, ReadOnlyEnforcement,
-    Script, TruncatedBy, Writes, statement_count,
+    Script, TruncatedBy, Writes, ends_with_session, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -161,8 +161,10 @@ pub(crate) async fn run_read(
         }
         (_, collected) => collected,
     };
-    // `execute` refuses what is classified as a read, so it must not be named as the way out.
-    let dead_end = tool == Tool::Query && writes == Writes::No;
+    // `execute` refuses what is classified as a read and what ends with the call, so it must not
+    // be named as the way out.
+    let dead_end =
+        tool == Tool::Query && (writes == Writes::No || ends_with_session(engine, sql).is_some());
     let collected = collected.map_err(|e| if dead_end { e.not_for_execute() } else { e });
     // Once a session opened, the statement is recorded however it ended.
     if let Some(path) = server.history_file() {

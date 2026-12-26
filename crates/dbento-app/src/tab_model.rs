@@ -137,7 +137,7 @@ pub enum Aftermath {
     /// Nothing: its end says it all.
     #[default]
     Plain,
-    /// A cancelled write that surely saved nothing.
+    /// A cancelled or timed-out write that surely saved nothing.
     NotSaved,
     /// A stopped or failed write that may have been saved, in the words to show.
     Unsure(String),
@@ -176,8 +176,8 @@ impl Aftermath {
                 };
                 match e.unsure_write(engine, sql) {
                     Some(text) if can_persist => Aftermath::Unsure(text),
-                    // The engine is sure to undo what it cancels, which only a write needs told.
-                    None if matches!(e, ExecuteError::Cancelled) && writes != Writes::No => {
+                    // The engine is sure to undo what it stops, which only a write needs told.
+                    None if e.undone_write(engine, sql).is_some() && writes != Writes::No => {
                         Aftermath::NotSaved
                     }
                     Some(_) | None => Aftermath::Plain,
@@ -197,17 +197,19 @@ impl Aftermath {
     }
 
     /// What the failure `e`, whose aftermath this is, reads as on `engine` where its code is not
-    /// shown apart: the doubt it leaves, else the error's own words.
+    /// shown apart: the doubt it leaves, that it saved nothing, else the error's own words.
     pub(crate) fn failure_text(&self, e: &ExecuteError, engine: Option<Engine>) -> String {
-        match self {
-            Aftermath::Unsure(text) => e.with_code(text.clone()),
-            Aftermath::Plain
-            | Aftermath::NotSaved
-            | Aftermath::Dropped { .. }
-            | Aftermath::Held
-            | Aftermath::Failed(_) => {
-                engine.map_or_else(|| e.to_string(), |engine| e.message_for(engine))
-            }
+        match (self, engine) {
+            (Aftermath::Unsure(text), _) => e.with_code(text.clone()),
+            (Aftermath::NotSaved, Some(engine)) => e.undone_text(engine),
+            (
+                Aftermath::Plain
+                | Aftermath::NotSaved
+                | Aftermath::Dropped { .. }
+                | Aftermath::Held
+                | Aftermath::Failed(_),
+                _,
+            ) => engine.map_or_else(|| e.to_string(), |engine| e.message_for(engine)),
         }
     }
 }

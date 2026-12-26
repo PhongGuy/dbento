@@ -78,10 +78,65 @@ async fn every_throttling_code_carries_the_capacity_hint() {
     }
 }
 
-#[tokio::test]
+const WRITES: [Kind; 4] = [Kind::Insert, Kind::Update, Kind::Delete, Kind::Other];
+
+/// The mapped error of one statement of `kind` that always gets `reply`; a SELECT is tried
+/// three times.
+async fn answered(kind: Kind, reply: &Reply) -> ExecuteError {
+    let client = Replay::new(vec![reply.clone(); 3]).client(false);
+    let request = StatementRequest { kind, ..insert() };
+    let e = client.execute_statement(request).await;
+    statement_error(e.expect_err("an error"), kind)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_answered_by_a_server_error_or_no_dynamodb_answer_is_in_doubt() {
+    let html = "<!doctype html><title>oops</title>";
+    let cases = [
+        (
+            Reply::error(500, aws_error("InternalServerError", "try later")),
+            "InternalServerError",
+        ),
+        (
+            Reply::error(503, aws_error("ServiceUnavailable", "busy")),
+            "ServiceUnavailable",
+        ),
+        (Reply::error(502, html), "HTTP 502"),
+        (Reply::error(500, html), "HTTP 500"),
+        (Reply::ok(html), "HTTP 200"),
+    ];
+    for (reply, named) in &cases {
+        for kind in WRITES {
+            answer_lost(&answered(kind, reply).await, named, true);
+        }
+        let read = answered(Kind::Select, reply).await;
+        assert!(!read.write_unconfirmed(), "{named}: {read:?}");
+        assert_eq!(&database(read).0, named);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_statement_the_server_refused_is_not_in_doubt() {
+    let cases = [
+        (
+            Reply::error(400, aws_error("ValidationException", "bad")),
+            "ValidationException",
+        ),
+        (Reply::error(403, "<html>denied</html>"), "HTTP 403"),
+    ];
+    for (reply, named) in &cases {
+        for kind in WRITES.into_iter().chain([Kind::Select]) {
+            let e = answered(kind, reply).await;
+            assert!(!e.write_unconfirmed(), "{named}: {e:?}");
+            assert_eq!(&database(e).0, named);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_body_that_is_not_json_keeps_the_http_status() {
-    let e = failed_with(Reply::error(500, "<!doctype html><title>500</title>")).await;
-    let (code, message, _) = database(e);
+    let html = Reply::error(500, "<!doctype html><title>500</title>");
+    let (code, message, _) = database(answered(Kind::Select, &html).await);
     assert_eq!(code, "HTTP 500");
     assert!(
         message.contains("500") && message.contains("not DynamoDB JSON"),

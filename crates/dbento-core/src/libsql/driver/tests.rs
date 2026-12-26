@@ -1191,6 +1191,55 @@ async fn a_head_that_never_comes_closes_the_session_at_the_drain_cap() {
     assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
 }
 
+/// A 200 ms drain cap, a transaction open, and `sql` dropped in flight with no head ever coming.
+/// The gate must outlive the session, or the server answers.
+async fn held_and_unanswered(sql: &str) -> (watch::Sender<bool>, Routed, Session) {
+    let (open, server) = gated_hrana(vec![ending_reply("c1")], vec![false]).await;
+    open.send_replace(true);
+    let mut s = drained_session(&server, Duration::from_millis(200)).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    open.send_replace(false);
+    drop_in_flight(&mut s, &server, sql).await;
+    (open, server, s)
+}
+
+async fn in_time<F: Future>(f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(5), f)
+        .await
+        .expect("the call did not end within 5 s")
+}
+
+#[tokio::test]
+async fn a_held_write_whose_head_never_comes_is_no_unconfirmed_write() {
+    let (_open, _server, mut s) = held_and_unanswered(FAILED_WRITE).await;
+    let settled = in_time(s.settle()).await;
+    assert!(ended_with(&settled, UNANSWERED), "settle: {settled:?}");
+    let again = in_time(s.settle()).await;
+    assert!(again.is_ok(), "told twice: {again:?}");
+
+    let (_open, _server, s) = held_and_unanswered(FAILED_WRITE).await;
+    let closed = in_time(s.close()).await;
+    assert!(ended_with(&closed, UNANSWERED), "close: {closed:?}");
+
+    let (_open, server, mut s) = held_and_unanswered(FAILED_WRITE).await;
+    let before = sent(&server, "cursor").len();
+    let (_, next) = in_time(read(&mut s, "SELECT 1")).await;
+    assert!(ended_with(&next, UNANSWERED), "next: {next:?}");
+    assert_eq!(sent(&server, "cursor").len(), before, "it was sent");
+}
+
+#[tokio::test]
+async fn a_commit_whose_head_never_comes_stays_unconfirmed() {
+    for sql in ["COMMIT", "END", "RELEASE sp"] {
+        let (_open, _server, mut s) = held_and_unanswered(sql).await;
+        let settled = in_time(s.settle()).await;
+        assert!(
+            matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
+            "{sql}: {settled:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_late_head_and_a_stalled_body_share_one_drain_cap() {
     let mut late = vec![(
@@ -4332,7 +4381,8 @@ async fn sqld_a_write_that_cannot_be_parsed_does_not_say_it_may_have_committed()
 
 /// Whether the error says that the server refused the statement before it ran anything.
 fn refused_unrun(end: &Result<(), ExecuteError>) -> bool {
-    end.as_ref().is_err_and(|e| e.refused_unrun(Engine::Libsql))
+    end.as_ref()
+        .is_err_and(|e| e.refused_unrun(Engine::Libsql, "INSERT"))
 }
 
 /// sqld's own 500 answers to a text it cannot parse, as measured.
@@ -4390,6 +4440,51 @@ async fn an_autocommit_write_sqld_cannot_parse_keeps_its_plain_message() {
             );
             assert!(refused_unrun(&end), "{caller:?}: {end:?}");
         }
+    }
+}
+
+/// sqld's own 429 answers to a request it found no database connection for.
+const UNOPENED: [&str; 2] = [
+    "Timed out while opening database connection",
+    "Too many concurrent requests",
+];
+
+#[tokio::test]
+async fn an_autocommit_write_sqld_has_no_connection_for_is_not_in_doubt() {
+    for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+        for error in UNOPENED {
+            let refusal = json_error("429 Too Many Requests", error);
+            let end = autocommit_write_answered(caller, refusal).await;
+            assert!(
+                matches!(&end, Err(ExecuteError::Database { code, message, .. })
+                    if code == "HTTP 429" && message == error),
+                "{caller:?}: {end:?}"
+            );
+            assert!(!says_may_have_committed(&end), "{caller:?}: {end:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_read_of_unknown_class_sqld_has_no_connection_for_is_not_in_doubt() {
+    let refusal = json_error("429 Too Many Requests", UNOPENED[0]);
+    let server = routed(hrana(vec![refusal], Vec::new())).await;
+    let mut s = session(&server).await;
+    let (_, end) = read(&mut s, "SELECT /*unknown*/ 1").await;
+    assert_eq!(sent(&server, "cursor").len(), 1, "the cursor was refused");
+    assert!(end.is_err() && !says_may_have_committed(&end), "{end:?}");
+}
+
+#[tokio::test]
+async fn a_write_a_proxy_answers_with_429_says_it_may_have_committed() {
+    for answer in [
+        gateway_error("429 Too Many Requests"),
+        json_error("429 Too Many Requests", "slow down"),
+        // The text alone is not enough: sqld gives it as a 429.
+        json_error("503 Service Unavailable", UNOPENED[0]),
+    ] {
+        let end = autocommit_write_answered(Caller::Waits, answer).await;
+        assert!(says_may_have_committed(&end), "{end:?}");
     }
 }
 

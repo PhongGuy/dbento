@@ -1337,6 +1337,77 @@ fn a_used_approval_stays_told_after_a_later_filing_closed() {
     assert_eq!(store.fate(&again), Fate::Closed, "asked after that run");
 }
 
+/// The approval of `first` was used but its marker is gone, then the same call was filed again.
+/// Returns that later request and when it was filed.
+fn used_unmarked_then_refiled(
+    store: &ApprovalStore,
+    first: &ApprovalRequest,
+) -> (ApprovalRequest, SystemTime) {
+    answered_now(store, first, Decision::Approve);
+    let _ticket = claimed(store, first);
+    let marker = store
+        .dir()
+        .join("used")
+        .join(format!("{}.json", first.id()));
+    std::fs::remove_file(marker).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let later = insert();
+    let at = store.file_request(&later).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    (later, at)
+}
+
+/// The marker of a used approval can fail to be written, and closing a later filing must not
+/// turn that into a claim that nobody answered the first one.
+#[test]
+fn a_used_approval_without_its_marker_is_unknown_after_a_later_filing_closed() {
+    let (_d, store) = store();
+    let first = insert();
+    let (later, at) = used_unmarked_then_refiled(&store, &first);
+    store.withdraw(later.id(), at).unwrap();
+    assert_eq!(store.fate(&first), Fate::Unknown);
+    assert_eq!(store.fate(&later), Fate::Closed, "asked after that run");
+    // One more closed filing still knows of the approval.
+    let third = insert();
+    let at = store.file_request(&third).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    store.withdraw(third.id(), at).unwrap();
+    assert_eq!(store.fate(&first), Fate::Unknown, "withdrawn twice");
+}
+
+#[test]
+fn a_denial_in_between_does_not_hide_a_used_approval() {
+    let (_d, store) = store();
+    let first = insert();
+    let (denied, _) = used_unmarked_then_refiled(&store, &first);
+    store.decide(denied.id(), Decision::Deny).unwrap();
+    assert_eq!(store.claim(denied.id()).unwrap(), Claim::Denied);
+    std::thread::sleep(Duration::from_millis(20));
+    let later = insert();
+    let at = store.file_request(&later).unwrap();
+    store.withdraw(later.id(), at).unwrap();
+    assert_eq!(store.fate(&first), Fate::Unknown);
+    assert_eq!(store.fate(&later), Fate::Closed, "asked after that run");
+}
+
+/// A withdrawal names an earlier approval only when there was one, and a file from before that
+/// field still loads.
+#[test]
+fn a_verdict_file_without_an_earlier_approval_reads_as_before() {
+    let (_d, store) = store();
+    let r = insert();
+    let at = store.file_request(&r).unwrap();
+    store.withdraw(r.id(), at).unwrap();
+    let path = store.dir().join("decided").join(format!("{}.json", r.id()));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("approved_ms"), "{text}");
+    let old = json!({"v": FORMAT, "id": r.id(), "at_ms": ms(SystemTime::now()),
+                     "verdict": "withdrawn"});
+    std::fs::write(&path, old.to_string()).unwrap();
+    assert_eq!(store.verdict(&r), Verdict::Withdrawn);
+    assert_eq!(store.fate(&r), Fate::Closed);
+}
+
 /// `decide` stores its verdict before it removes the marker of an earlier run, so that marker
 /// must not read as this approval's.
 #[test]

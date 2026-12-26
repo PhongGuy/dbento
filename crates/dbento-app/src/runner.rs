@@ -3407,8 +3407,9 @@ async fn answer(inbox: &Inbox, events: &Sender<Event>, run_id: u64, stmt: usize)
 mod tests {
     use super::{
         After, AfterPark, AppLimits, CUT_READ_ONLY, Command, Ctx, Event, Gone, Inbox,
-        NOT_COMMITTED, RunnerSpec, RunnerTuning, StatementEnd, StopReason, Tail, after_park,
-        close_is_news, lost_connection, settle_failed, spawn_gated, spawn_tuned, sqlite_file,
+        NOT_COMMITTED, RunTrail, RunnerSpec, RunnerTuning, SettledRun, StatementEnd, StopReason,
+        Tail, after_park, close_is_news, late, lost_connection, settle_failed, spawn_gated,
+        spawn_tuned, sqlite_file,
     };
     use crate::parks;
     use crate::results::ResultLedger;
@@ -3867,6 +3868,35 @@ mod tests {
         let plain = ExecuteError::Cancelled.to_string();
         assert_eq!(message(Engine::Postgres, Some(insert)), plain);
         assert_eq!(message(Engine::Mysql, None), plain, "only a read was cut");
+    }
+
+    /// The core doubts a capped write that a cancel met, in place of the plain cancel, which a
+    /// SurrealDB settle passes over.
+    #[test]
+    fn a_doubt_about_a_cut_surrealdb_write_is_reported_against_it() {
+        let mut trail = RunTrail::default();
+        trail.executed(0);
+        trail.wrote(0, "CREATE a");
+        trail.cut(0);
+        let mut run = SettledRun {
+            id: Some(1),
+            trail,
+            told: Vec::new(),
+        };
+        let e = ExecuteError::answer_lost("the statement was cancelled", true);
+        let event = late(&mut run, Engine::Surrealdb, &e, false);
+        let Event::SettleFailed {
+            run_id: Some(1),
+            stmt: Some(0),
+            message,
+        } = event
+        else {
+            panic!("{event:?}");
+        };
+        assert!(
+            message.contains("may or may not have been saved"),
+            "{message}"
+        );
     }
 
     #[test]

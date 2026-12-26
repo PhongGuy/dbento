@@ -112,27 +112,50 @@ fn format_name(format: Format) -> String {
 /// Rows a table collects when `--max-rows` is absent, since it buffers a whole result to align it.
 const TABLE_DEFAULT_ROWS: u64 = 1000;
 
+/// What a statement's error says of its write, as the whole text to show.
+#[derive(Debug)]
+pub(crate) enum WriteFate {
+    /// It may or may not have been saved.
+    Unsure(String),
+    /// A stop surely undid it.
+    Undone(String),
+}
+
+impl WriteFate {
+    /// What the error `e` of statement `stmt` says; None when its own text says it all.
+    fn of(trail: &RunTrail, stmt: usize, engine: Engine, e: &ExecuteError) -> Option<WriteFate> {
+        let unsure = trail.unsure_of(stmt, engine, e).map(WriteFate::Unsure);
+        unsure.or_else(|| trail.undone_of(stmt, engine, e).map(WriteFate::Undone))
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            WriteFate::Unsure(text) | WriteFate::Undone(text) => text,
+        }
+    }
+}
+
 /// Receives the events of one run in order; an `Err` ends the run.
 pub(crate) trait Sink {
     fn begin(&mut self, connection: &str) -> io::Result<()>;
     fn started(&mut self, index: usize, sql: &str, columns: &[ColumnInfo]) -> io::Result<()>;
     fn batch(&mut self, batch: &ResultBatch) -> io::Result<()>;
     fn finished(&mut self, outcome: &Outcome, elapsed: Duration) -> io::Result<()>;
-    /// `sql` is None only when the statement's text is unknown; `unsure` is the error's text when
-    /// it leaves the statement's write in doubt.
+    /// `sql` is None only when the statement's text is unknown; `fate` is the error's text when
+    /// it says what became of the statement's write.
     fn failed(
         &mut self,
         index: usize,
         sql: Option<&str>,
         error: &ExecuteError,
-        unsure: Option<&str>,
+        fate: Option<&WriteFate>,
         elapsed: Duration,
     ) -> io::Result<()>;
     /// The statement was not run because nobody confirmed it.
     fn refused(&mut self, index: usize, sql: &str, refusal: &Refusal) -> io::Result<()>;
     /// `closing` is a failure the session reported only on close, such as a cut-short
     /// write's failed commit; it belongs to the run, since its statement was already reported.
-    /// `unsure` is as in `failed`.
+    /// `unsure` is its text when it leaves a write in doubt.
     fn end(&mut self, closing: Option<&ExecuteError>, unsure: Option<&str>) -> io::Result<()>;
 }
 
@@ -600,9 +623,8 @@ async fn run_script(
         let mut stream = match pending.execute(limits).await {
             Ok(s) => s,
             Err(e) => {
-                let unsure = trail.unsure_of(index, engine, &e);
-                let unsure = unsure.as_deref();
-                sink.failed(index, Some(&text), &e, unsure, started.elapsed())?;
+                let fate = WriteFate::of(trail, index, engine, &e);
+                sink.failed(index, Some(&text), &e, fate.as_ref(), started.elapsed())?;
                 warn_unasked(engine, writes, script.uncounted(), !ask);
                 exit = Exit::Failed;
                 break;
@@ -619,9 +641,8 @@ async fn run_script(
         while let Some(batch) = match stream.next_batch().await {
             Ok(b) => b,
             Err(e) => {
-                let unsure = trail.unsure_of(index, engine, &e);
-                let unsure = unsure.as_deref();
-                sink.failed(index, Some(&text), &e, unsure, started.elapsed())?;
+                let fate = WriteFate::of(trail, index, engine, &e);
+                sink.failed(index, Some(&text), &e, fate.as_ref(), started.elapsed())?;
                 exit = Exit::Failed;
                 break 'statements;
             }
@@ -810,7 +831,7 @@ mod tests {
             _: usize,
             _: Option<&str>,
             error: &ExecuteError,
-            _: Option<&str>,
+            _: Option<&WriteFate>,
             _: Duration,
         ) -> io::Result<()> {
             self.ends.push(error.to_string());

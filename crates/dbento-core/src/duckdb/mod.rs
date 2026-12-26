@@ -21,11 +21,12 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
 
 use ::duckdb::Connection;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 
 pub(crate) use cancel::DuckCancel;
 use cancel::WorkerGuard;
-pub(crate) use lex::{Lead, rerun};
+pub(crate) use lex::{Lead, rerun, stop_undoes};
 use registry::Mode;
 #[cfg(test)]
 pub(crate) use replay::CHANGES;
@@ -86,6 +87,25 @@ pub(crate) struct DuckStream {
     events: mpsc::Receiver<Event>,
     resume: Option<std_mpsc::Sender<Option<u64>>>,
     parked: bool,
+    /// Where a failure that arrived but was never read goes when the stream is dropped.
+    unreported: Unreported,
+}
+
+/// Closes the channel before looking into it, so the worker keeps what it sends from then on,
+/// and a failure that came before is owed here. An empty channel is not the end: a send that began
+/// before the close can still arrive, at once, and only `Disconnected` rules that out.
+impl Drop for DuckStream {
+    fn drop(&mut self) {
+        self.events.close();
+        loop {
+            match self.events.try_recv() {
+                Ok(Event::Failed(failure)) => failure.owe(&self.unreported),
+                Ok(Event::Batch(_) | Event::Done(_) | Event::Parked(_)) => {}
+                Err(TryRecvError::Empty) => std::thread::yield_now(),
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
 }
 
 impl DuckDriver {
@@ -296,8 +316,9 @@ impl Driver for DuckDriver {
                 message: "the connection has no database path".to_owned(),
             })?
             .to_owned();
-        // Untrusted SQL could reach files or settings, so only the instance lock holds it; SQL
-        // Dbento wrote shares a writer's instance, each statement in a read-only transaction.
+        // Untrusted SQL could reach files or settings, so only the instance lock holds it. SQL
+        // Dbento wrote shares a writer's instance: each script statement runs in a read-only
+        // transaction and is refused when it calls what changes settings, as a view may.
         let mode = if conn.read_only() || (read_only && !trusted_sql) {
             Mode::Locked
         } else {
@@ -398,13 +419,15 @@ impl Driver for DuckDriver {
         {
             return Err(ExecuteError::SessionClosed);
         }
-        // Dropped mid-wait, the guard keeps a write's failure for `settle` or `close`.
-        let columns = FirstStep::new(wait, &script.unreported).answer().await?;
+        // Made before the wait, so dropping either half keeps a write's failure for `settle` or
+        // `close`.
         let stream = DuckStream {
             events: rx,
             resume,
             parked: false,
+            unreported: Arc::clone(&script.unreported),
         };
+        let columns = FirstStep::new(wait, &script.unreported).answer().await?;
         Ok((columns, stream))
     }
 
@@ -416,7 +439,7 @@ impl Driver for DuckDriver {
                 stream.parked = true;
                 Ok(StreamItem::Done(o))
             }
-            Some(Event::Failed(e)) => Err(e),
+            Some(Event::Failed(failure)) => Err(failure.step.error),
             None => Err(ExecuteError::SessionClosed),
         }
     }
@@ -435,7 +458,8 @@ impl Driver for DuckDriver {
 
     /// Settles the worker, then reports once a dropped write's failure from before it
     /// applied; a write cut at the drain cap reads `StoppedAtDrainCap` and the session closes.
-    /// A dropped stream leaves nothing behind: its write was applied at execute.
+    /// A dropped stream's write was applied at execute, or, when a query reads it from its WITH,
+    /// is read to its end here first. A cut that undid the open transaction is reported too.
     async fn settle(&mut self) -> Result<(), ExecuteError> {
         let settled = self.settle_worker().await;
         take_unreported(&self.shared.unreported).map_or(settled, Err)

@@ -330,11 +330,12 @@ impl ToolError {
     pub(crate) fn from_execute_on(e: &ExecuteError, engine: Engine) -> Self {
         let mut error = ToolError::from_execute(e);
         // Only these engines roll the whole statement back on an error; elsewhere, and on any
-        // engine added later, a database error can follow a write that landed, unless it says
-        // that the statement never ran.
+        // engine added later, a database error can follow a write that landed. An error that tells
+        // a doubt itself proves nothing.
         let rolled_back = matches!(e, ExecuteError::Database { .. })
+            && !e.write_unconfirmed()
             && matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Duckdb);
-        if rolled_back || e.refused_unrun(engine) {
+        if rolled_back {
             error.run_class = Some(RunClass::Failed);
         }
         if matches!(
@@ -364,8 +365,11 @@ impl ToolError {
             error.run_class = Some(RunClass::Ran);
         } else if error.unsure.is_some() {
             error.run_class = None;
-        } else if error.stopped() {
+        } else if error.stopped() || e.refused_unrun(engine, sql) {
             error.run_class = Some(RunClass::Failed);
+            if let Some(undone) = e.undone_write(engine, sql) {
+                error.message = undone;
+            }
         }
         error
     }
@@ -432,15 +436,15 @@ impl ToolError {
     /// This failure of a granted call before its statement was sent, as the `not_run` answer for
     /// request `id`: every field it carried stays, and the message first says the grant is spent.
     pub(crate) fn into_not_run(mut self, id: &str) -> Self {
-        // A connection that cannot write refuses the retry too.
-        let retry = if self.code == "read_only_connection" {
-            ""
-        } else {
-            "; retry the identical call to ask the user again"
+        // The identical call would only be refused again, before anyone is asked.
+        let retry = match self.code {
+            "no_connection" | "read_only_connection" | "database" | "syntax" | "unsupported" => "",
+            _ => "; retry the identical call to ask the user again",
         };
         self.code = "not_run";
         self.message = format!(
-            "nothing reached the database and approval request {id} is spent{retry}; {}",
+            "the statement was not sent, so nothing ran, and approval request {id} is \
+             spent{retry}; {}",
             self.message
         );
         self.with_request_id(id)
@@ -457,8 +461,8 @@ impl ToolError {
         self.with_request_id(id)
     }
 
-    /// This failure of a statement that `execute` refuses as a read: a read-only refusal then
-    /// says that no tool runs it instead of pointing at `execute`.
+    /// This failure of a statement that `execute` refuses too, as a read or as one that ends with
+    /// the call: a read-only refusal then says that no tool runs it instead of pointing there.
     pub(crate) fn not_for_execute(mut self) -> Self {
         if let Some(refusal) = self.message.strip_suffix(USE_EXECUTE) {
             self.message = format!(
@@ -915,12 +919,17 @@ mod tests {
             );
         }
         let unrun = ExecuteError::database("SQL_PARSE_ERROR", "unsupported statement");
-        for (engine, class) in [
-            (Engine::Libsql, Some(RunClass::Failed)),
-            (Engine::Mysql, None),
+        let syntax = ExecuteError::database("1064", "near VALUS");
+        let insert = "INSERT INTO t VALUS (1)";
+        for (e, engine, sql, class) in [
+            (&unrun, Engine::Libsql, insert, Some(RunClass::Failed)),
+            (&unrun, Engine::Mysql, insert, None),
+            (&syntax, Engine::Mysql, insert, Some(RunClass::Failed)),
+            (&syntax, Engine::Mysql, "CALL p()", None),
+            (&db, Engine::Mysql, insert, None),
         ] {
-            let e = ToolError::from_execute_on(&unrun, engine);
-            assert_eq!(e.run_class(), class, "{engine:?}");
+            let e = ToolError::from_write(e, engine, sql);
+            assert_eq!(e.run_class(), class, "{engine:?} {sql}");
         }
         assert_eq!(ToolError::from_execute(&db).run_class(), None);
         let closed = ToolError::from_execute_on(&ExecuteError::SessionClosed, Engine::Postgres);
@@ -982,6 +991,33 @@ mod tests {
         let message = v["error"]["message"].as_str().unwrap_or_default();
         assert!(message.contains("request abc is spent"), "{v}");
         assert!(message.ends_with("; refused"), "{v}");
+    }
+
+    #[test]
+    fn a_call_that_was_not_sent_advises_a_retry_only_where_one_can_help() {
+        let retry = "; retry the identical call to ask the user again";
+        for (code, advised) in [
+            ("connect", true),
+            ("secret", true),
+            ("timeout", true),
+            ("no_connection", false),
+            ("read_only_connection", false),
+            ("database", false),
+            ("syntax", false),
+            ("unsupported", false),
+        ] {
+            let e = ToolError::new(code, "why".to_owned()).into_not_run("abc");
+            let advice = if advised { retry } else { "" };
+            assert_eq!(e.code(), "not_run", "{code}");
+            assert_eq!(
+                e.message(),
+                format!(
+                    "the statement was not sent, so nothing ran, and approval request abc is \
+                     spent{advice}; why"
+                ),
+                "{code}"
+            );
+        }
     }
 
     #[test]

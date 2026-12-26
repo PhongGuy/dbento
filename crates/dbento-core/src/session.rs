@@ -84,8 +84,12 @@ pub struct SessionOptions {
     /// Shares one signed-in SSH link among sessions with the same tunnel and secret owner;
     /// `None` opens a link of the session's own.
     pub ssh_links: Option<SshLinks>,
-    /// The session runs only SQL that Dbento generated, so a database may enforce read-only
-    /// by transaction alone. Other engines ignore it.
+    /// The session runs only SQL that Dbento generated, so a read-only DuckDB session may share
+    /// the instance of a writable one. Each script statement then runs in a read-only
+    /// transaction, and one that calls a function known to change settings, through a view too,
+    /// is refused, as is a secure view, which hides what it runs. Catalog reads, whose SQL is
+    /// fixed, get neither the transaction nor the check. Files are not held. Other engines
+    /// ignore it.
     pub trusted_sql: bool,
     /// The session opens a database file handed in from outside any workspace, so SQLite
     /// distrusts its schema: `trusted_schema` off and defensive mode on. Other engines ignore it.
@@ -140,7 +144,8 @@ pub struct TestBounds {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OnTruncate {
-    /// Discard the remaining rows and keep the session.
+    /// Discard the remaining rows and keep the session. DuckDB reads the queries named under
+    /// [`Close`](Self::Close) to their end first.
     #[default]
     Drain,
     /// Close the session at once, stopping the statement where the engine can; later statements
@@ -149,9 +154,13 @@ pub enum OnTruncate {
     /// libSQL the next statement, settle or close returns [`ExecuteError::WriteUnconfirmed`]
     /// instead, and other engines may not warn. On libSQL one cut inside a transaction it does not
     /// end is surely undone, so they return [`ExecuteError::SessionEnded`] naming the rollback.
-    /// SurrealDB closes only for a read and drains a write.
+    /// DuckDB first reads a query over a write in its WITH to its end, which saves it, and in an
+    /// open transaction also one that calls `nextval` or `setval`: a moved sequence is a change,
+    /// and ending it early would undo the transaction. On an endless source both run until a stop,
+    /// the timeout or the drain cap. SurrealDB closes only for a read and drains a write.
     Close,
     /// Keep the statement open at a row cut; see [`ResultStream::extend`]. A byte cut drains.
+    /// On DuckDB giving up a query that `Close` reads to its end there drains it as well.
     Park,
 }
 
@@ -845,7 +854,8 @@ impl ExecuteError {
             !crate::classify::cancel_saves_nothing(engine, sql)
         } else if let ExecuteError::Database { code, .. } = self {
             !self.write_unconfirmed()
-                && (crate::classify::error_may_follow_a_commit(engine, sql)
+                && ((engine == Engine::Mysql && !self.refused_unrun(engine, sql))
+                    || crate::classify::error_may_follow_a_commit(engine, sql)
                     || (engine == Engine::Surrealdb && SURREAL_UNREAD.contains(&code.as_str())))
         } else {
             matches!(self, ExecuteError::Unreadable { applied: false, .. })
@@ -858,6 +868,13 @@ impl ExecuteError {
         } else {
             self.message_for(engine)
         };
+        // A table without transactions keeps the rows written before the error, a trigger's included.
+        if engine == Engine::Mysql && matches!(self, ExecuteError::Database { .. }) {
+            return Some(format!(
+                "{said}; the server may have kept part of it, for example in a table without \
+                 transactions, so check before running it again"
+            ));
+        }
         // These engines' own texts for a stop already say that the write may stand.
         if stopped && engine == Engine::Libsql {
             return Some(said);
@@ -868,6 +885,21 @@ impl ExecuteError {
         Some(format!(
             "{said}; the write may or may not have committed, so check before running it again"
         ))
+    }
+
+    /// The whole text for the write `sql` on `engine` when this error is a stop that surely undid
+    /// it; None for any other error, and wherever [`unsure_write`](Self::unsure_write) tells a
+    /// doubt. The same rules hold for `sql`.
+    pub fn undone_write(&self, engine: Engine, sql: &str) -> Option<String> {
+        let stopped = matches!(self, ExecuteError::Cancelled | ExecuteError::Timeout);
+        (stopped && crate::classify::cancel_saves_nothing(engine, sql))
+            .then(|| self.undone_text(engine))
+    }
+
+    /// The text of [`undone_write`](Self::undone_write), for a stop already known to have undone
+    /// its write.
+    pub fn undone_text(&self, engine: Engine) -> String {
+        format!("{}; nothing it changed was saved", self.message_for(engine))
     }
 
     /// `text`, this error's [`ExecuteError::unsure_write`], with the database's code after it as
@@ -917,11 +949,28 @@ impl ExecuteError {
         )
     }
 
-    /// True when `engine` refused the statement before it ran anything, so nothing was saved.
-    /// Only libSQL is known by its error alone, when its server cannot parse the text.
-    pub fn refused_unrun(&self, engine: Engine) -> bool {
-        engine == Engine::Libsql
-            && matches!(self, ExecuteError::Database { code, .. } if code == LIBSQL_UNPARSED)
+    /// True when `engine` refused the statement `sql` before it ran anything, so nothing was
+    /// saved. Only two errors tell it: libSQL's when its server cannot parse the text, and MySQL's
+    /// syntax error, unless `sql` runs other statements that can raise it later.
+    pub fn refused_unrun(&self, engine: Engine, sql: &str) -> bool {
+        let ExecuteError::Database { code, .. } = self else {
+            return false;
+        };
+        match engine {
+            Engine::Libsql => code == LIBSQL_UNPARSED,
+            Engine::Mysql => {
+                code == MYSQL_UNPARSED && crate::classify::mysql_syntax_error_ran_nothing(sql)
+            }
+            Engine::Postgres
+            | Engine::Sqlite
+            | Engine::Duckdb
+            | Engine::Mssql
+            | Engine::Mongodb
+            | Engine::Surrealdb
+            | Engine::Redis
+            | Engine::Dynamodb
+            | Engine::S3 => false,
+        }
     }
 
     /// The error of a write whose answer was lost for `reason`, or after the earlier error that
@@ -960,7 +1009,6 @@ impl ExecuteError {
 
     /// This database error of a write that may have been saved, whole or in part. `doubt` follows its
     /// message, and must say so itself and ask for a check.
-    #[cfg(any(test, feature = "mongodb", feature = "libsql"))]
     pub(crate) fn doubting(mut self, doubt: &str) -> Self {
         if let ExecuteError::Database {
             message,
@@ -984,6 +1032,9 @@ const SURREAL_UNREAD: [&str; 2] = ["reply", "-32700"];
 
 /// The code of a statement sqld refused because it could not parse it, before running anything.
 pub(crate) const LIBSQL_UNPARSED: &str = "SQL_PARSE_ERROR";
+
+/// The number MySQL and MariaDB answer a text with that they cannot parse.
+const MYSQL_UNPARSED: &str = "1064";
 
 /// What a stopped libSQL statement did to the session: true of the drop exception, of a statement
 /// stopped before it was sent or while it was prepared, of one that was rolled back, and of a
@@ -2011,11 +2062,14 @@ impl Session {
     /// may itself take up to 10 s: `StoppedAtDrainCap` once the server reports it interrupted,
     /// its own error or `Ok` with the session kept when it ends otherwise, and `SessionClosed`
     /// with the session closed when its end is not seen.
+    /// DuckDB also reports here, once, the failure of a query over a write in its WITH that was
+    /// read on after its result was dropped, and a dropped result that undid the transaction.
     /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB, SQL
     /// Server, Postgres and libSQL (before or after its response head) report its failure here
     /// once; MySQL has closed the connection, and libSQL past the cap closes the session, so
-    /// this returns [`ExecuteError::SessionClosed`], its fate unknown, except after the head of
-    /// a libSQL statement inside a transaction it does not end: `StoppedAtDrainCap`.
+    /// this returns [`ExecuteError::SessionClosed`], its fate unknown, except for a libSQL
+    /// statement inside a transaction it does not end: before its head
+    /// [`ExecuteError::SessionEnded`] naming the rollback, after it `StoppedAtDrainCap`.
     /// libSQL also reports a failure left in a result dropped later, a read's inside a
     /// transaction included, and why the session ended if a dropped call or result had not told
     /// it: one per settle. After a write cut under [`OnTruncate::Close`] inside a transaction it
@@ -2030,7 +2084,11 @@ impl Session {
     /// read's failure, unless a refused statement or a commit already met the failed block, and
     /// a later write's failure or unknown fate is reported in its place.
     /// SurrealDB reports its failure, or the stop that ended it, here once: it stops a dropped
-    /// read, and lets a dropped write run on under the cap.
+    /// read, and lets a dropped write run on under the cap. Past it the session closes, with
+    /// [`ExecuteError::AnswerLost`] for a write the server had not yet answered, else
+    /// `StoppedAtDrainCap`.
+    /// DynamoDB gives `AnswerLost` once for a write dropped before its answer, and the session
+    /// stays open.
     /// MongoDB runs a dropped, cancelled or timed-out write on in a task and reports its failure
     /// here once; past the cap it closes the session and returns
     /// [`ExecuteError::SessionClosed`], its fate unknown.
@@ -2904,7 +2962,8 @@ impl Session {
     /// fate unknown.
     /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it; on
     /// Postgres a read that failed the open transaction is too, if its error was already read
-    /// and no rollback or later write took its place.
+    /// and no rollback or later write took its place. DynamoDB's `AnswerLost` then says that the
+    /// session is closed.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
     /// [`ExecuteError::WriteUnconfirmed`]. On Postgres, MySQL and libSQL, when an earlier
     /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. If
@@ -3695,7 +3754,8 @@ mod tests {
     #[test]
     fn only_a_libsql_parse_refusal_proves_that_nothing_ran() {
         let parse = ExecuteError::database("SQL_PARSE_ERROR", "no");
-        assert!(parse.refused_unrun(Engine::Libsql));
+        let insert = "INSERT INTO t VALUES (1)";
+        assert!(parse.refused_unrun(Engine::Libsql, insert));
         for engine in [
             Engine::Postgres,
             Engine::Sqlite,
@@ -3703,7 +3763,7 @@ mod tests {
             Engine::Mssql,
             Engine::Surrealdb,
         ] {
-            assert!(!parse.refused_unrun(engine), "{engine:?}");
+            assert!(!parse.refused_unrun(engine, insert), "{engine:?}");
         }
         for other in [
             ExecuteError::database("HTTP 500", "no"),
@@ -3711,8 +3771,76 @@ mod tests {
             ExecuteError::Cancelled,
             ExecuteError::WriteUnconfirmed,
         ] {
-            assert!(!other.refused_unrun(Engine::Libsql), "{other}");
+            assert!(!other.refused_unrun(Engine::Libsql, insert), "{other}");
         }
+    }
+
+    #[test]
+    fn a_mysql_error_leaves_a_write_in_doubt_unless_the_text_never_parsed() {
+        let insert = "INSERT INTO t VALUES (1), (1)";
+        let doubt = |code: &str, sql: &str| {
+            let e = ExecuteError::database(code, "no");
+            let said = e.unsure_write(Engine::Mysql, sql);
+            assert_eq!(said.is_none(), e.refused_unrun(Engine::Mysql, sql), "{sql}");
+            said
+        };
+        let kept = "no; the server may have kept part of it, for example in a table without \
+                    transactions, so check before running it again";
+        // A trigger raises 1146 and 1054 after the row it fired for was kept.
+        for code in ["1062", "1146", "1054", "1213"] {
+            assert_eq!(doubt(code, insert).as_deref(), Some(kept), "{code}");
+        }
+        for sql in [
+            insert,
+            "INSERT INTO t VALUES (1); -- end; of it\n # and; this\n /* ; */ ",
+            "INSERT INTO t VALUES (';', \"a;b\", `c;d`) garbage",
+            "INSERT INTO t VALUES ('it\\'s fine') garbage",
+            "/*!80000 INSERT */ INTO t VALUES (1)",
+            "/*!80000 INSERT */ INTO t VALUES (1) garbage;\n",
+            "SET STATEMENT max_statement_time=5 FOR DELETE FROM t WHER a",
+            "UPDATE t SET iff = 1 WHER a",
+            "IFF x",
+            "SELEC 1",
+        ] {
+            assert_eq!(doubt("1064", sql), None, "{sql}");
+        }
+        for sql in [
+            "CALL p()",
+            "/* c */ call p()",
+            "/*!50003 CALL p() */",
+            "/*M!100100 CALL p() */",
+            "SET STATEMENT max_statement_time=5 FOR CALL p()",
+            "EXECUTE s",
+            "EXECUTE IMMEDIATE 'x'",
+            "BEGIN NOT ATOMIC INSERT INTO t VALUES (1); END",
+            "BEGIN NOT ATOMIC EXECUTE IMMEDIATE 'x'",
+            "IF 1 THEN EXECUTE IMMEDIATE 'x'",
+            "IF(1) THEN EXECUTE IMMEDIATE 'x'",
+            "CASE 1 WHEN 1 THEN EXECUTE IMMEDIATE 'x'",
+            "LOOP EXECUTE IMMEDIATE 'x'",
+            "WHILE 1 DO EXECUTE IMMEDIATE 'x'",
+            "REPEAT EXECUTE IMMEDIATE 'x'",
+            "FOR i IN 1..2 DO EXECUTE IMMEDIATE 'x'",
+            "a: LOOP EXECUTE IMMEDIATE 'x'",
+            "`a b`: BEGIN NOT ATOMIC EXECUTE IMMEDIATE 'x'",
+            "a /* c */ : WHILE 1 DO EXECUTE IMMEDIATE 'x'",
+            "INSERT INTO t VALUES (1); SELEC 1",
+            "INSERT INTO t VALUES (1); 'x'",
+            "INSERT INTO t VALUES (1); /*!80000 SELEC */",
+            // With NO_BACKSLASH_ESCAPES the string ends before the semicolon.
+            "INSERT INTO t VALUES ('\\'); SELEC 1 -- '",
+            "SET STATEMENT default_master_connection='\\' FOR CALL p() -- '",
+            // The server skips the first comment and runs the second.
+            "/*!999999 SELECT */ /*!50003 CALL p() */",
+            "/*!999999 SELECT */ /*!50003call p() */",
+            "/*!999999 SELECT ' */ /*M!100100 BEGIN NOT ATOMIC DELETE FROM t; PREPARE s FROM 'x'; END */ -- '",
+            "/*!999999 SELECT ' */ /*!50003 DELETE FROM t; SELEC 1 */ -- '",
+        ] {
+            assert_eq!(doubt("1064", sql).as_deref(), Some(kept), "{sql}");
+        }
+        // The error tells its own doubt, so nothing is added.
+        let told = ExecuteError::database("1062", "no").doubting("it may stand");
+        assert_eq!(told.unsure_write(Engine::Mysql, insert), None);
     }
 
     #[test]
@@ -3892,13 +4020,15 @@ mod tests {
                 ExecuteError::answer_lost("lost", false),
                 ExecuteError::SessionClosed,
                 ExecuteError::StoppedAtDrainCap,
-                ExecuteError::database("1", "refused"),
                 ExecuteError::Unsupported {
                     reason: "no".to_owned(),
                 },
             ] {
                 assert_eq!(told.unsure_write(engine, insert), None, "{engine:?} {told}");
             }
+            // MySQL alone may have kept what an error then ended.
+            let refused = ExecuteError::database("1", "refused").unsure_write(engine, insert);
+            assert_eq!(refused.is_some(), engine == Engine::Mysql, "{engine:?}");
         }
         for sql in [
             "CALL p()",

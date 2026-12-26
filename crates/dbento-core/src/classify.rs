@@ -24,11 +24,15 @@ use crate::{
     session::{Classification, Unguarded, Writes},
 };
 
+mod ends;
 pub(crate) mod merge;
 pub(crate) mod mssql;
 mod reach;
+mod unparsed;
 
+pub use ends::ends_with_session;
 pub(crate) use reach::{PgReach, pg_reach};
+pub(crate) use unparsed::mysql_syntax_error_ran_nothing;
 
 /// Writes from SQLite's own `sqlite3_stmt_readonly`; unguarded statements from sqlite3-parser.
 pub(crate) fn sqlite_classification(sql: &str, readonly: bool) -> Classification {
@@ -1482,9 +1486,12 @@ pub(crate) fn cancel_saves_nothing(engine: Engine, sql: &str) -> bool {
     match engine {
         Engine::Postgres => with_pg_tree(sql, pg_is_atomic).unwrap_or(false),
         Engine::Sqlite => keyword_in(sql, SQLITE_ATOMIC),
-        // DuckDB applies a write as it starts, so a cancel while its rows are read comes too late.
-        Engine::Duckdb
-        | Engine::Mysql
+        #[cfg(feature = "duckdb")]
+        Engine::Duckdb => crate::duckdb::stop_undoes(sql),
+        #[cfg(not(feature = "duckdb"))]
+        Engine::Duckdb => false,
+        // These can apply a write before the stop reaches them.
+        Engine::Mysql
         | Engine::Mssql
         | Engine::Mongodb
         | Engine::Surrealdb
@@ -2198,6 +2205,30 @@ mod cancel_tests {
                 "ATTACH 'x.db' AS x",
                 "nonsense",
                 "",
+            ],
+        );
+    }
+
+    /// DuckDB applies a write as it starts, except one that a query reads from its WITH.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn a_cancelled_duckdb_query_over_writes_that_all_return_rows_saved_nothing() {
+        check(
+            Engine::Duckdb,
+            true,
+            &[
+                "WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d",
+                "WITH d AS (DELETE FROM t RETURNING 1a) SELECT * FROM d",
+            ],
+        );
+        check(
+            Engine::Duckdb,
+            false,
+            &[
+                "WITH d AS (DELETE FROM t) SELECT 1",
+                "WITH d AS (DELETE FROM t RETURNING a) PIVOT d ON a USING count(*)",
+                "EXPLAIN ANALYZE WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d",
+                "DELETE FROM t RETURNING a",
             ],
         );
     }

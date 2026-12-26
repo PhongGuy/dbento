@@ -508,7 +508,7 @@ impl DbentoServer {
         self.options.approval_poll
     }
 
-    /// How often a waiting `execute` reports progress.
+    /// How often an `execute` that waits or runs its statement reports progress.
     pub(crate) fn approval_progress(&self) -> Duration {
         self.options.approval_progress
     }

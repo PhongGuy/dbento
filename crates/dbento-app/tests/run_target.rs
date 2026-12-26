@@ -1,5 +1,5 @@
 use dbento_app::run_target::{run_range, statement_at};
-use dbento_core::Engine::{Duckdb, Postgres, Sqlite};
+use dbento_core::Engine::{Duckdb, Dynamodb, Libsql, Mssql, Mysql, Postgres, Sqlite, Surrealdb};
 
 #[test]
 fn the_caret_picks_the_statement_on_its_line() {
@@ -69,6 +69,75 @@ fn a_caret_in_text_only_duckdb_reads_runs_its_own_statement() {
     assert_eq!(run_range(Duckdb, sql, 3..3), Some(0..10));
     assert_eq!(run_range(Duckdb, sql, 15..15), Some(10..28));
     assert_eq!(run_range(Duckdb, sql, 33..33), Some(28..37));
+}
+
+/// What a caret in `word` runs, as text.
+fn runs(engine: dbento_core::Engine, sql: &str, word: &str) -> String {
+    let caret = sql.find(word).unwrap() + 1;
+    let range = statement_at(engine, sql, caret).unwrap();
+    sql[range].trim().to_owned()
+}
+
+#[test]
+fn a_comment_ends_at_a_lone_carriage_return_where_the_engine_ends_it() {
+    for engine in [Postgres, Duckdb] {
+        let sql = "SELECT 1; -- c\rDELETE FROM t";
+        assert_eq!(runs(engine, sql, "SELECT"), "SELECT 1;", "{engine:?}");
+        assert_eq!(
+            runs(engine, sql, "DELETE"),
+            "-- c\rDELETE FROM t",
+            "{engine:?}"
+        );
+        let swapped = "DELETE FROM t; -- c\rSELECT 1";
+        assert_eq!(runs(engine, swapped, "DELETE"), "DELETE FROM t;");
+        assert_eq!(runs(engine, swapped, "SELECT"), "-- c\rSELECT 1");
+    }
+    let batches = "SELECT 1\nGO\n-- c\rDELETE FROM t";
+    assert_eq!(runs(Mssql, batches, "SELECT"), "SELECT 1");
+    assert_eq!(runs(Mssql, batches, "DELETE"), "-- c\rDELETE FROM t");
+    let swapped = "DELETE FROM t\nGO\n-- c\rSELECT 1";
+    assert_eq!(runs(Mssql, swapped, "DELETE"), "DELETE FROM t");
+    assert_eq!(runs(Mssql, swapped, "SELECT"), "-- c\rSELECT 1");
+}
+
+// A SurrealDB unit starts at its first token, so no comment ever leads one.
+#[test]
+fn a_surrealdb_comment_ends_at_every_line_end_it_knows() {
+    for end in ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+        let sql = format!("RETURN 1; -- c{end}DELETE t");
+        assert_eq!(runs(Surrealdb, &sql, "RETURN"), "RETURN 1;", "{end:?}");
+        assert_eq!(runs(Surrealdb, &sql, "DELETE"), "DELETE t", "{end:?}");
+        let swapped = format!("DELETE t; -- c{end}RETURN 1");
+        assert_eq!(runs(Surrealdb, &swapped, "DELETE"), "DELETE t;", "{end:?}");
+        assert_eq!(runs(Surrealdb, &swapped, "RETURN"), "RETURN 1", "{end:?}");
+    }
+}
+
+#[test]
+fn a_comment_runs_past_a_lone_carriage_return_elsewhere() {
+    for (engine, first) in [
+        (Sqlite, "SELECT 1;"),
+        (Libsql, "SELECT 1;"),
+        (Mysql, "SELECT 1"),
+        (Dynamodb, "SELECT 1"),
+    ] {
+        let sql = "SELECT 1; -- c\rDELETE FROM t";
+        assert_eq!(runs(engine, sql, "DELETE"), first, "{engine:?}");
+    }
+}
+
+#[test]
+fn a_carriage_return_before_a_newline_changes_nothing() {
+    for engine in [Postgres, Duckdb, Sqlite, Libsql, Mysql, Dynamodb, Surrealdb] {
+        let sql = "SELECT 1; -- c\r\nDELETE FROM t";
+        assert!(runs(engine, sql, "SELECT").starts_with("SELECT 1"));
+        assert!(runs(engine, sql, "c\r").starts_with("SELECT 1"));
+        assert!(runs(engine, sql, "DELETE").ends_with("DELETE FROM t"));
+    }
+    let batches = "SELECT 1\r\nGO\r\n-- c\r\nDELETE FROM t";
+    assert_eq!(runs(Mssql, batches, "SELECT"), "SELECT 1");
+    assert_eq!(runs(Mssql, batches, "c\r"), "-- c\r\nDELETE FROM t");
+    assert_eq!(runs(Mssql, batches, "DELETE"), "-- c\r\nDELETE FROM t");
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -9,7 +9,7 @@ use dbento_core::{ColumnInfo, Engine, ExecuteError, Outcome, ResultBatch};
 
 use crate::cell::cell_text;
 use crate::confirm::Refusal;
-use crate::exec::Sink;
+use crate::exec::{Sink, WriteFate};
 
 /// Writes `{"dbento":1,...}` to `out` as events arrive, flushing after every batch and statement.
 pub(crate) struct JsonSink<W: Write> {
@@ -68,15 +68,15 @@ fn quote(s: &str) -> String {
 /// Writes the `"error"` object; an error with its own SQLSTATE (MySQL) also carries it, with
 /// the native code repeated as `error_number`, so Postgres and SQLite output stays unchanged.
 /// A write that may have been saved, whole or in part, carries `write_unconfirmed`, else absent;
-/// `unsure` is the error's text when that doubt comes from a stop or an unreadable value.
+/// `fate` is the error's text when it says what a stop or an unreadable value left of the write.
 fn write_error(
     out: &mut impl Write,
     e: &ExecuteError,
-    unsure: Option<&str>,
+    fate: Option<&WriteFate>,
     engine: Engine,
 ) -> io::Result<()> {
     let (code, message) = error_code(e, engine);
-    let message = unsure.unwrap_or(&message);
+    let message = fate.map_or(message.as_str(), WriteFate::text);
     write!(
         out,
         "{{\"code\":{},\"message\":{}",
@@ -92,7 +92,7 @@ fn write_error(
         )?;
     }
     // Other failures share its codes, so the mark is how a script tells this one apart.
-    if e.write_unconfirmed() || unsure.is_some() {
+    if e.write_unconfirmed() || matches!(fate, Some(WriteFate::Unsure(_))) {
         out.write_all(b",\"write_unconfirmed\":true")?;
     }
     out.write_all(b"}")
@@ -250,7 +250,7 @@ impl<W: Write> Sink for JsonSink<W> {
         index: usize,
         sql: Option<&str>,
         error: &ExecuteError,
-        unsure: Option<&str>,
+        fate: Option<&WriteFate>,
         elapsed: Duration,
     ) -> io::Result<()> {
         // A failure mid-stream keeps the rows already written and closes them off first.
@@ -262,7 +262,7 @@ impl<W: Write> Sink for JsonSink<W> {
             write!(self.out, "{{\"index\":{index},\"sql\":{sql}")?;
         }
         self.out.write_all(b",\"status\":\"error\",\"error\":")?;
-        write_error(&mut self.out, error, unsure, self.engine)?;
+        write_error(&mut self.out, error, fate, self.engine)?;
         self.out.write_all(b"}")?;
         self.out.flush()
     }
@@ -290,7 +290,8 @@ impl<W: Write> Sink for JsonSink<W> {
         // The statements were streamed before the close, so its failure is a run-level field.
         if let Some(e) = closing {
             self.out.write_all(b",\"error\":")?;
-            write_error(&mut self.out, e, unsure, self.engine)?;
+            let fate = unsure.map(|text| WriteFate::Unsure(text.to_owned()));
+            write_error(&mut self.out, e, fate.as_ref(), self.engine)?;
         }
         self.out.write_all(b"}\n")?;
         self.out.flush()
@@ -401,7 +402,9 @@ mod tests {
                 0,
                 Some("insert into t values (1)"),
                 e,
-                unsure,
+                unsure
+                    .map(|text| WriteFate::Unsure(text.to_owned()))
+                    .as_ref(),
                 Duration::ZERO,
             )
             .unwrap();

@@ -194,3 +194,36 @@ async fn a_server_without_the_lock_is_called_best_effort_in_its_own_words() {
         .await;
     }
 }
+
+/// A duplicate key ends the insert after a table without transactions kept its first row, which a
+/// script must be told apart from a text that never ran.
+#[tokio::test]
+async fn a_failed_mysql_write_that_may_have_kept_rows_is_marked_in_the_json() {
+    for (label, db) in my_matrix().await {
+        db.scalar("CREATE TABLE m (id INT PRIMARY KEY) ENGINE=MyISAM")
+            .await;
+        let ws = workspace(&db);
+        let error = |sql: &str| {
+            let (code, out, err) = cli(&db, &ws, &["query", "my", sql, "--format", "json"], None);
+            assert_eq!(code, 1, "{label}: {sql}: {err}");
+            let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+            doc["statements"][0]["error"].clone()
+        };
+        let kept = error("INSERT INTO m VALUES (1), (1)");
+        assert_eq!(
+            db.scalar("SELECT COUNT(*) FROM m").await.as_deref(),
+            Some("1"),
+            "{label}"
+        );
+        assert_eq!(kept["code"], "1062", "{label}: {kept}");
+        assert_eq!(kept["write_unconfirmed"], true, "{label}: {kept}");
+        let message = kept["message"].as_str().unwrap();
+        assert!(
+            message.contains("the server may have kept part of it"),
+            "{label}: {message}"
+        );
+        let typo = error("INSERT INTO m VALUS (2)");
+        assert_eq!(typo["code"], "1064", "{label}: {typo}");
+        assert!(typo.get("write_unconfirmed").is_none(), "{label}: {typo}");
+    }
+}

@@ -2,7 +2,7 @@
 //! first one is.
 //!
 //! The tokens come from `duck_lex`; this half judges what running them, or running them again,
-//! would do.
+//! would do, and what they answer with.
 
 use crate::classify::merge::{MergeToken, Merges};
 use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
@@ -178,6 +178,108 @@ pub(crate) fn reading(sql: &str) -> Reading {
     }
 }
 
+/// What a statement answers with once it ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// How many rows it wrote.
+    Count,
+    /// Nothing but that it ran.
+    Done,
+    /// Rows, whatever their columns are named; also when that is all that can be told.
+    Rows,
+}
+
+/// What the first statement of `sql` answers with, told from its main verb: past a WITH and its
+/// CTEs, while a PREPARE and an EXPLAIN answer for themselves. A write with a RETURNING clause of
+/// its own answers with rows; one inside a CTE or another bracket changes nothing.
+pub(crate) fn answer(sql: &str) -> Answer {
+    let text = strip_unicode_spaces(sql);
+    let scan = first_statement(&text);
+    match scan.main {
+        Some(Answer::Count) if scan.returning => Answer::Rows,
+        Some(answer) => answer,
+        None => Answer::Rows,
+    }
+}
+
+/// The scan of the first statement of a stripped `text`.
+fn first_statement(text: &[u8]) -> Scan<'_> {
+    let mut scan = Scan::default();
+    let mut tokens = Tokens::new(text);
+    while let Some(token) = tokens.next() {
+        if token == Token::Symbol(b';') && scan.main.is_some() {
+            break;
+        }
+        scan.take(token, &mut tokens);
+    }
+    scan.end_statement();
+    scan
+}
+
+/// Whether `sql` is a query over a write in its WITH that DuckDB may save only once the rows are
+/// read to their end. One such write is enough: whether the others make DuckDB finish the
+/// statement first depends on the order it binds them in, and reading a finished result on is
+/// harmless. An EXPLAIN, EXECUTE or CALL is finished before its first row.
+pub(crate) fn writes_as_read(sql: &str) -> bool {
+    let text = strip_unicode_spaces(sql);
+    let scan = first_statement(&text);
+    scan.query && scan.cte.any && (scan.cte.returning || (scan.cte.copy && returns_files(&text)))
+}
+
+/// Whether a stop of `sql`, a query over writes in its WITH, surely undoes them all. A PIVOT may
+/// run them before its first row, a COPY leaves its file, and a write without a RETURNING can
+/// make DuckDB finish the statement first.
+pub(crate) fn stop_undoes(sql: &str) -> bool {
+    let text = strip_unicode_spaces(sql);
+    let scan = first_statement(&text);
+    scan.query
+        && scan.cte.any
+        && !(scan.cte.silent || scan.cte.copy)
+        && !has_pivot(Tokens::new(&text))
+}
+
+/// Whether an option that makes a COPY answer with rows is named anywhere.
+fn returns_files(text: &[u8]) -> bool {
+    let option = b"RETURN_";
+    Tokens::new(text).any(|t| match t {
+        Token::Word(w) | Token::Quoted(w) => w
+            .get(..option.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(option)),
+        Token::Literal | Token::Symbol(_) => false,
+    })
+}
+
+/// Whether `sql` calls `nextval` or `setval` in its own text; a view or a macro can hide one.
+pub(crate) fn moves_sequence(sql: &str) -> bool {
+    let text = strip_unicode_spaces(sql);
+    let mut called = false;
+    Tokens::new(&text).any(|t| {
+        let moves = called && t == Token::Symbol(b'(');
+        called = t.is_name(&["NEXTVAL", "SETVAL"]);
+        moves
+    })
+}
+
+/// Whether DuckDB's first word of `sql` is COMMIT, or END, which means the same.
+pub(crate) fn commits(sql: &str) -> bool {
+    Tokens::new(&strip_unicode_spaces(sql))
+        .find(|t| *t != Token::Symbol(b';'))
+        .is_some_and(|t| t.is_word(&["COMMIT", "END"]))
+}
+
+/// What a statement that starts with `verb` answers with when it has no RETURNING.
+fn verb_answer(verb: Token<'_>) -> Answer {
+    if verb.is_word(&["INSERT", "UPDATE", "DELETE", "MERGE", "COPY"]) {
+        Answer::Count
+    } else if first_word(Some(verb)) == Lead::Reads
+        || verb.is_word(&["EXPLAIN", "PRAGMA", "CALL", "EXECUTE"])
+    {
+        Answer::Rows
+    } else {
+        Answer::Done
+    }
+}
+
 /// Where a bracket's content, or the text outside all of them, stands.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum At {
@@ -208,6 +310,19 @@ struct Frame {
     prepared: bool,
     /// The UPDATE or DELETE whose WHERE has not been seen.
     open: Option<Unguarded>,
+    /// A CTE's write that has shown no RETURNING of its own.
+    silent: bool,
+}
+
+/// The writes that run in the CTEs of a statement.
+#[derive(Default)]
+struct CteWrites {
+    any: bool,
+    copy: bool,
+    /// One has a RETURNING of its own.
+    returning: bool,
+    /// One has none.
+    silent: bool,
 }
 
 /// What the token before says about the one after it.
@@ -242,6 +357,13 @@ struct Scan<'a> {
     writes: bool,
     unguarded: Vec<Unguarded>,
     transaction_control: bool,
+    /// The answer of the first verb outside all brackets, a WITH left out.
+    main: Option<Answer>,
+    /// A RETURNING clause stood outside all brackets.
+    returning: bool,
+    /// That first verb is a query's.
+    query: bool,
+    cte: CteWrites,
 }
 
 impl<'a> Scan<'a> {
@@ -273,7 +395,11 @@ impl<'a> Scan<'a> {
             At::Bracket => self.top().at = At::Within,
             At::Prepare if is(&["AS"]) => self.top().at = At::Start,
             At::Within if before != Before::As && is(&["WHERE"]) => self.top().open = None,
-            At::Within if before != Before::As && is(&["RETURNING"]) => self.close_verb(),
+            At::Within if before != Before::As && is(&["RETURNING"]) => {
+                self.returning |= self.nested.is_empty();
+                self.cte.returning |= std::mem::take(&mut self.top().silent);
+                self.close_verb();
+            }
             At::Prepare | At::With | At::Within => {}
         }
         self.before = match token {
@@ -306,6 +432,10 @@ impl<'a> Scan<'a> {
     /// Reads the token a statement starts with; an EXPLAIN takes its options from `rest`.
     fn start(&mut self, token: Token<'_>, rest: &mut Tokens<'_>) {
         let outer = self.nested.is_empty();
+        if outer && !token.is_word(&["WITH"]) && self.main.is_none() {
+            self.main = Some(verb_answer(token));
+            self.query = first_word(Some(token)) == Lead::Reads;
+        }
         let frame = self.top();
         frame.at = At::Within;
         if token.is_word(&["EXPLAIN"]) {
@@ -335,8 +465,11 @@ impl<'a> Scan<'a> {
         } else if token.is_word(&["MERGE"]) {
             self.merges.start();
             self.wrote();
-        } else if token.is_word(&["INSERT", "COPY"]) {
+        } else if token.is_word(&["INSERT"]) {
             self.wrote();
+        } else if token.is_word(&["COPY"]) {
+            self.wrote();
+            self.cte.copy |= !outer;
         } else if outer && !frame.prepared {
             self.transaction_control |=
                 token.is_word(&["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT"]);
@@ -352,6 +485,7 @@ impl<'a> Scan<'a> {
             idle: above.idle && !body,
             prepared: false,
             open: None,
+            silent: false,
         });
     }
 
@@ -373,9 +507,14 @@ impl<'a> Scan<'a> {
         if let Some(kind) = self.top().open.take() {
             self.found(kind);
         }
+        self.cte.silent |= std::mem::take(&mut self.top().silent);
     }
 
     fn wrote(&mut self) {
+        if !self.nested.is_empty() {
+            self.cte.any = true;
+            self.top().silent = true;
+        }
         if self.top().explained {
             self.explained.writes = true;
         } else {
@@ -515,7 +654,11 @@ fn any_is(words: &[&str], text: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+mod answer_tests;
+#[cfg(test)]
 mod reading_tests;
+#[cfg(test)]
+mod streamed_tests;
 
 #[cfg(test)]
 mod tests {

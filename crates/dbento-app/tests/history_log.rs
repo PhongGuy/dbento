@@ -576,7 +576,7 @@ fn a_stopped_write_leaves_its_doubt_and_a_read_none() {
             let want = said.clone().map_or(Aftermath::NotSaved, Aftermath::Unsure);
             assert_eq!(of(&cancelled, engine, Some(writes)), want, "{engine:?}");
             let timeout = StatementEnd::Failed(ExecuteError::Timeout);
-            let want = late.clone().map_or(Aftermath::Plain, Aftermath::Unsure);
+            let want = late.clone().map_or(Aftermath::NotSaved, Aftermath::Unsure);
             assert_eq!(of(&timeout, engine, Some(writes)), want, "{engine:?}");
             for reason in CUT.into_iter().chain([StopReason::Lost]) {
                 assert_eq!(of(&stopped(reason), engine, Some(writes)), cut());
@@ -586,12 +586,18 @@ fn a_stopped_write_leaves_its_doubt_and_a_read_none() {
                 StatementEnd::Skipped,
                 StatementEnd::Complete(Outcome::complete(1)),
                 StatementEnd::Truncated(Outcome::complete(1)),
-                StatementEnd::Failed(ExecuteError::database("1", "no such table")),
                 // Its own text already tells the doubt.
                 StatementEnd::Failed(ExecuteError::WriteUnconfirmed),
             ] {
                 assert_eq!(of(&plain, engine, Some(writes)), Aftermath::Plain);
             }
+            // Only a MySQL table without transactions keeps what came before a plain error.
+            let refused = ExecuteError::database("1", "no such table");
+            let kept = refused.unsure_write(engine, INSERT);
+            assert_eq!(kept.is_some(), engine == Engine::Mysql, "{engine:?}");
+            let want = kept.map_or(Aftermath::Plain, Aftermath::Unsure);
+            let refused = StatementEnd::Failed(refused);
+            assert_eq!(of(&refused, engine, Some(writes)), want, "{engine:?}");
         }
         for writes in [Some(Writes::No), None] {
             for raw in [
@@ -628,9 +634,10 @@ fn a_write_that_the_open_transaction_undoes_leaves_no_doubt() {
             | Engine::Dynamodb
             | Engine::S3 => Aftermath::Plain,
         };
-        assert_eq!(of(&failed(ExecuteError::Cancelled), engine, INSERT), want);
+        for stop in [ExecuteError::Cancelled, ExecuteError::Timeout] {
+            assert_eq!(of(&failed(stop), engine, INSERT), want);
+        }
         for raw in [
-            failed(ExecuteError::Timeout),
             failed(ExecuteError::unreadable("a VARIANT", false)),
             stopped(StopReason::User),
             stopped(StopReason::Lost),
@@ -686,7 +693,9 @@ fn stopped_and_failed_ends_map_to_their_outcomes() {
         let plain = ExecuteError::Timeout.message_for(engine);
         assert_eq!(read(&timeout), failed(&plain));
         let unsure = ExecuteError::Timeout.unsure_write(engine, INSERT);
-        assert_eq!(write(&timeout), failed(&unsure.unwrap_or(plain)));
+        // A write the engine surely undid says so, as the tab's failure panel does.
+        let undone = || format!("{plain}; nothing it changed was saved");
+        assert_eq!(write(&timeout), failed(&unsure.unwrap_or_else(undone)));
     }
 }
 

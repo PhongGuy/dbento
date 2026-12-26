@@ -249,6 +249,59 @@ async fn execute_still_tells_control_and_reads_from_writes() {
     .await;
 }
 
+/// What these do ends with the call's own instance, so an approval would be spent on nothing.
+#[tokio::test]
+async fn a_statement_that_ends_with_the_call_is_refused_before_anyone_is_asked() {
+    let server = duck_server("CREATE TABLE t(a INTEGER)").await;
+    let other = server.root().join("other.duckdb");
+    let attach = format!("ATTACH '{}' AS o", other.display());
+    for (sql, keyword) in [
+        (attach.as_str(), "ATTACH"),
+        ("DETACH o", "DETACH"),
+        ("USE memory", "USE"),
+        ("LOAD json", "LOAD"),
+        ("SET threads = 1", "SET"),
+        ("SET GLOBAL threads = 1", "SET"),
+        ("SET VARIABLE v = 1", "SET"),
+        ("RESET threads", "RESET"),
+        ("/* a /* b */ c */ SET threads = 1", "SET"),
+        ("\u{a0}SET threads = 1", "SET"),
+        ("; SET threads = 1", "SET"),
+    ] {
+        let e = server.err("execute", q(sql)).await;
+        assert_eq!(e["code"], "not_a_write", "{sql:?}: {e}");
+        let want = format!(
+            "{keyword} is not available through MCP; the user can run it in the Dbento app"
+        );
+        assert_eq!(e["message"], want, "{sql:?}");
+    }
+    assert!(server.approvals().pending().is_empty());
+    assert!(!other.exists(), "nothing was created");
+    for sql in ["CHECKPOINT", "INSTALL json", "PRAGMA force_checkpoint"] {
+        let e = server.err("execute", q(sql)).await;
+        assert_eq!(e["code"], "approval_required", "{sql:?}: {e}");
+    }
+}
+
+#[tokio::test]
+async fn a_duckdb_setting_is_not_sent_in_a_circle() {
+    let server = duck_server("CREATE TABLE t(a INTEGER)").await;
+    for sql in ["SET GLOBAL threads = 1", "RESET GLOBAL threads"] {
+        let e = server.err("query", q(sql)).await;
+        assert_eq!(e["code"], "read_only", "{sql}: {e}");
+        crate::query::assert_dead_end(&e, "query", false);
+    }
+    // A write that lasts still points there.
+    let e = server.err("query", q("INSERT INTO t VALUES (1)")).await;
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("go through the `execute`"),
+        "{e}"
+    );
+}
+
 /// DuckDB applies the write and then the value it returns cannot be shown, so the call fails
 /// though the row is saved, and no record may say otherwise.
 #[tokio::test]
@@ -281,4 +334,42 @@ async fn a_write_refused_for_a_variant_before_it_runs_is_recorded_as_failed() {
     assert_eq!(server.approvals().grant_state(&id), GrantState::Failed);
     let out = server.ok("query", q("SELECT a FROM t")).await;
     assert_eq!(out["rows"], json!([]), "nothing is saved: {e}");
+}
+
+/// DuckDB saves this delete only once its rows are read to the end.
+const RETURNED: &str = "WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d";
+const MANY_ROWS: &str = "CREATE TABLE t(a BIGINT); INSERT INTO t FROM range(200000)";
+
+#[tokio::test]
+async fn an_approved_write_past_the_row_limit_is_kept_and_recorded_as_run() {
+    within(RETURNED, async {
+        let server = duck_server(MANY_ROWS).await;
+        let id = server.decided("duck", RETURNED, Decision::Approve).await;
+        server.ok("execute", q(RETURNED)).await;
+        assert_eq!(rows_left(&server).await, "0");
+        assert_eq!(server.approvals().grant_state(&id), GrantState::Ran);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_approved_write_that_its_timeout_undoes_is_recorded_as_failed() {
+    let toml = format!("{DUCK_TOML}statement_timeout = \"400ms\"\n");
+    // 10^13 rows after the delete, so nothing reads it to its end in time.
+    let sql = "WITH d AS (DELETE FROM t RETURNING a) \
+               SELECT 1 FROM range(10000000) x, range(1000000) y";
+    within(sql, async {
+        let server = TestServer::start(&toml).await;
+        std::fs::create_dir(server.root().join("data")).unwrap();
+        dbento_testkit::duckdb_file(&server.root().join("data/app.duckdb"), MANY_ROWS);
+        let id = server.decided("duck", sql, Decision::Approve).await;
+        let e = server.err("execute", q(sql)).await;
+        assert_eq!(e["code"], "timeout", "{e}");
+        let answer = e["message"].as_str().unwrap();
+        assert!(answer.contains("nothing it changed was saved"), "{answer}");
+        assert!(!answer.contains("may or may not"), "{answer}");
+        assert_eq!(server.approvals().grant_state(&id), GrantState::Failed);
+        assert_eq!(rows_left(&server).await, "200000");
+    })
+    .await;
 }
