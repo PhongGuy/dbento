@@ -93,6 +93,7 @@ pub(super) fn read(url: &Url<'_>) -> Result<UrlConnection, ConnectionUrlError> {
         Some(list) if mssql => (list, true),
         _ => (fields.parts.hosts.to_owned(), false),
     };
+    let list = if mssql { comma_port(list) } else { list };
     let mut hosts = Hosts::read(&list, postgres)?;
     let mut named_database = None;
     let mut port = None;
@@ -190,9 +191,24 @@ pub(super) fn read(url: &Url<'_>) -> Result<UrlConnection, ConnectionUrlError> {
     })
 }
 
-/// `host[:port]` out of `host\INSTANCE[:port]`, or None without an instance.
+/// Turns Microsoft's `host,1433` into `host:1433`. Any other text after a comma is a further host.
+fn comma_port(list: String) -> String {
+    match list.split_once(',') {
+        Some((host, port))
+            if !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && (host.ends_with(']') || !host.contains(':')) =>
+        {
+            format!("{host}:{port}")
+        }
+        _ => list,
+    }
+}
+
+/// `host[:port]` out of `host\INSTANCE[:port]`, where a `,` may start the port as well, or None
+/// without an instance.
 fn without_instance(hosts: &str) -> Option<String> {
     let (host, instance) = hosts.split_once('\\')?;
-    let port = instance.find(':').map_or("", |at| &instance[at..]);
+    let port = instance.find([':', ',']).map_or("", |at| &instance[at..]);
     Some(format!("{host}{port}"))
 }

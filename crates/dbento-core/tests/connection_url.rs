@@ -467,6 +467,8 @@ fn what_must_stay_out_of_a_visible_field() {
         "psql 'postgres://u:p@h/db'",
         "https://db.turso.io?authToken=x",
         "a\nredis://:p@h",
+        "jdbc:postgresql:shop?password=x",
+        " export DB='JDBC:oracle:thin:u/x@h'\n",
     ] {
         assert!(is_connection_url(text), "{text}");
     }
@@ -478,6 +480,8 @@ fn what_must_stay_out_of_a_visible_field() {
         "postgres:5432",
         "/var/run",
         "my-sqlite:x",
+        "my-jdbc:x",
+        "jdbc",
     ] {
         assert!(!is_connection_url(text), "{text}");
     }

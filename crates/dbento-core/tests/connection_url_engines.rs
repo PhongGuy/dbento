@@ -39,6 +39,16 @@ fn sql_server() {
             "mssql @h:/d pw=- missing(user) ignored(integratedSecurity+1)",
         ),
         ("jdbc:sqlserver://;user=sa", "BadHost"),
+        // Microsoft writes a port after a comma, where the other engines list hosts.
+        ("mssql://sa:pw1@h,1444/shop", "mssql sa@h:1444/shop pw=pw1"),
+        ("jdbc:sqlserver://h,1433;user=sa", "mssql sa@h:1433/ pw=-"),
+        (
+            "jdbc:sqlserver://h\\INST,1444;user=sa",
+            "mssql sa@h:1444/ pw=- ignored(instanceName)",
+        ),
+        ("mssql://sa@[::1],1444/d", "mssql sa@::1:1444/d pw=-"),
+        ("mssql://sa@h,70000/d", "BadPort"),
+        ("mssql://sa@h,h2/d", "mssql sa@h:/d pw=- hosts+1"),
     ]);
     for host in ["localhost", "db.co"] {
         for (option, want) in [

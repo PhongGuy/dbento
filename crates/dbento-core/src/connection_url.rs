@@ -208,11 +208,12 @@ const SCHEMES: &[(&str, Engine)] = &[
 ];
 
 /// Whether pasted `text` must be kept out of a visible field: a known `scheme://` anywhere in
-/// it, `sqlite:`, `duckdb:` or `file:` at its start, or any `scheme://` with a userinfo or an
-/// `authToken`.
+/// it, `jdbc:`, `sqlite:`, `duckdb:` or `file:` at its start, or any `scheme://` with a userinfo
+/// or an `authToken`.
 pub fn is_connection_url(text: &str) -> bool {
-    let start = unwrap(text).map_or("", |url| strip_jdbc(url).unwrap_or(url));
-    if start.split_once(':').is_some_and(|(s, _)| names_file(s)) {
+    let start = unwrap(text).unwrap_or_default();
+    // A JDBC URL may lack `//` and still carry a password, as in `jdbc:postgresql:shop?...`.
+    if strip_jdbc(start).is_some() || start.split_once(':').is_some_and(|(s, _)| names_file(s)) {
         return true;
     }
     text.match_indices("://").any(|(at, _)| {
