@@ -120,12 +120,6 @@ fn a_doubted_error_keeps_its_parts_and_a_timeout_its_limit() {
 #[test]
 fn an_error_that_proves_the_outcome_adds_nothing() {
     let insert = "INSERT INTO t VALUES (1)";
-    // Both undo what they stop, which the tab may tell while the texts stay as they are.
-    for engine in [Engine::Postgres, Engine::Sqlite] {
-        let r = failed(engine, insert, ExecuteError::Timeout);
-        assert_eq!(r.after, Aftermath::NotSaved);
-        assert_eq!(recorded(&r), ExecuteError::Timeout.message_for(engine));
-    }
     for (engine, e) in [
         (Engine::Duckdb, ExecuteError::unreadable("a VARIANT", true)),
         (
@@ -141,15 +135,48 @@ fn an_error_that_proves_the_outcome_adds_nothing() {
     }
 }
 
-#[cfg(feature = "duckdb")]
+/// The panel, the tab and a timeout's entry in the history say the same; a
+/// cancelled entry has no words of its own.
 #[test]
-fn a_stopped_duckdb_write_in_a_with_surely_saved_nothing() {
-    let sql = "WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d";
-    for e in [ExecuteError::Cancelled, ExecuteError::Timeout] {
-        let plain = e.message_for(Engine::Duckdb);
-        let r = failed(Engine::Duckdb, sql, e);
-        assert_eq!(r.after, Aftermath::NotSaved);
-        assert_eq!(panel(&r).message, plain);
+fn a_stopped_write_that_was_surely_undone_says_that_nothing_was_saved() {
+    let insert = "INSERT INTO t VALUES (1)";
+    let mut writes = vec![(Engine::Postgres, insert), (Engine::Sqlite, insert)];
+    if cfg!(feature = "duckdb") {
+        let with = "WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d";
+        writes.push((Engine::Duckdb, with));
+    }
+    for (engine, sql) in writes {
+        for (e, want) in [
+            (
+                ExecuteError::Cancelled,
+                "the statement was cancelled; nothing it changed was saved",
+            ),
+            (
+                ExecuteError::Timeout,
+                "the statement timed out; nothing it changed was saved",
+            ),
+        ] {
+            assert_eq!(e.undone_write(engine, sql).as_deref(), Some(want));
+            let timeout = matches!(e, ExecuteError::Timeout);
+            let r = failed(engine, sql, e);
+            assert_eq!(r.after, Aftermath::NotSaved, "{engine:?}");
+            assert!(!r.unsure(), "{engine:?}");
+            assert_eq!(panel(&r).message, want, "{engine:?}");
+            assert_eq!(summary(&r), want, "{engine:?}");
+            if timeout {
+                assert_eq!(recorded(&r), want, "{engine:?}");
+                let timed = error_view_timed(&r, Some(Duration::from_secs(5))).unwrap();
+                assert_eq!(
+                    timed.message,
+                    "The statement timed out after 5 s, the connection's statement_timeout; \
+                     nothing it changed was saved."
+                );
+            } else {
+                let end = r.store.end().expect("an end");
+                let entry = history_outcome(end, r.engine, &r.after);
+                assert_eq!(entry, HistoryOutcome::Cancelled);
+            }
+        }
     }
 }
 

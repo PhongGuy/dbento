@@ -687,7 +687,9 @@ fn stopped_and_failed_ends_map_to_their_outcomes() {
         let plain = ExecuteError::Timeout.message_for(engine);
         assert_eq!(read(&timeout), failed(&plain));
         let unsure = ExecuteError::Timeout.unsure_write(engine, INSERT);
-        assert_eq!(write(&timeout), failed(&unsure.unwrap_or(plain)));
+        // A write the engine surely undid says so, as the tab's failure panel does.
+        let undone = || format!("{plain}; nothing it changed was saved");
+        assert_eq!(write(&timeout), failed(&unsure.unwrap_or_else(undone)));
     }
 }
 

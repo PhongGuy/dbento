@@ -880,7 +880,13 @@ impl ExecuteError {
     pub fn undone_write(&self, engine: Engine, sql: &str) -> Option<String> {
         let stopped = matches!(self, ExecuteError::Cancelled | ExecuteError::Timeout);
         (stopped && crate::classify::cancel_saves_nothing(engine, sql))
-            .then(|| format!("{}; nothing it changed was saved", self.message_for(engine)))
+            .then(|| self.undone_text(engine))
+    }
+
+    /// The text of [`undone_write`](Self::undone_write), for a stop already known to have undone
+    /// its write.
+    pub fn undone_text(&self, engine: Engine) -> String {
+        format!("{}; nothing it changed was saved", self.message_for(engine))
     }
 
     /// `text`, this error's [`ExecuteError::unsure_write`], with the database's code after it as

@@ -193,3 +193,38 @@ async fn a_commit_on_a_paused_read_that_hides_a_sequence_never_reports_success()
         assert_eq!(done, kept, "at the cap {at_cap}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_of_a_given_up_result_says_that_it_undid_the_transaction() {
+    let sql = "SELECT nextval('s') FROM range(1000000000000000)";
+    for how in [GiveUp::NewRun, GiveUp::Stop] {
+        let (_dir, spec) = duck_spec(SETUP);
+        let ws = Arc::clone(&spec.workspace);
+        let r = spawn_on(&here(), spec);
+        let (ev, seen) = run_until_quiet(&r, sql, false).await;
+        let cancel = seen.iter().find_map(|e| {
+            if let Event::Connected { cancel, .. } = e {
+                Some(cancel.clone())
+            } else {
+                None
+            }
+        });
+        let last = match how {
+            GiveUp::NewRun => {
+                r.send(run_cmd(2, "SELECT 1", None));
+                2
+            }
+            GiveUp::Stop => {
+                r.send(Command::Stop { run_id: 1 });
+                1
+            }
+        };
+        until_event(&ev, |e| matches!(e, Event::Settling { run_id: 1 })).await;
+        cancel.expect("it connected").cancel();
+        let seen = done(&ev, last).await;
+        let told = tells(&seen, "nothing since BEGIN was saved");
+        assert_eq!(told, 1, "{how:?}: {seen:?}");
+        assert!(!commits(&r, &ev).await, "{how:?}");
+        assert_eq!(left(&ws).await, ["200000", "0"], "{how:?}");
+    }
+}

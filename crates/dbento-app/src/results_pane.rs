@@ -739,7 +739,9 @@ pub fn summary(r: &StatementResult) -> String {
         Some(StatementEnd::Truncated(o)) => kept_rows(r).unwrap_or_else(|| row_count(o.rows, true)),
         Some(StatementEnd::Skipped) => "skipped".into(),
         Some(StatementEnd::Planned) => "plan".into(),
-        Some(StatementEnd::Failed(e)) if unsure => r.after.failure_text(e, r.engine),
+        Some(StatementEnd::Failed(e)) if unsure || r.after == Aftermath::NotSaved => {
+            r.after.failure_text(e, r.engine)
+        }
         Some(StatementEnd::Failed(e)) => e.to_string(),
         Some(StatementEnd::Stopped {
             reason: StopReason::Lost,

@@ -197,17 +197,19 @@ impl Aftermath {
     }
 
     /// What the failure `e`, whose aftermath this is, reads as on `engine` where its code is not
-    /// shown apart: the doubt it leaves, else the error's own words.
+    /// shown apart: the doubt it leaves, that it saved nothing, else the error's own words.
     pub(crate) fn failure_text(&self, e: &ExecuteError, engine: Option<Engine>) -> String {
-        match self {
-            Aftermath::Unsure(text) => e.with_code(text.clone()),
-            Aftermath::Plain
-            | Aftermath::NotSaved
-            | Aftermath::Dropped { .. }
-            | Aftermath::Held
-            | Aftermath::Failed(_) => {
-                engine.map_or_else(|| e.to_string(), |engine| e.message_for(engine))
-            }
+        match (self, engine) {
+            (Aftermath::Unsure(text), _) => e.with_code(text.clone()),
+            (Aftermath::NotSaved, Some(engine)) => e.undone_text(engine),
+            (
+                Aftermath::Plain
+                | Aftermath::NotSaved
+                | Aftermath::Dropped { .. }
+                | Aftermath::Held
+                | Aftermath::Failed(_),
+                _,
+            ) => engine.map_or_else(|| e.to_string(), |engine| e.message_for(engine)),
         }
     }
 }
