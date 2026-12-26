@@ -868,6 +868,7 @@ impl Owed {
             | ExecuteError::TransactionControl { .. }
             | ExecuteError::WriteUnconfirmed
             | ExecuteError::StoppedAtDrainCap
+            | ExecuteError::ReadOnlyEscaped
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
             | ExecuteError::SessionEnded { .. }

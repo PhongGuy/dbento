@@ -325,3 +325,59 @@ async fn next_transaction_characteristics_are_refused_and_kept() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_the_server_cannot_prepare_is_neither_exported_nor_counted() {
+    use super::{CountError, CountJob, count_statement};
+    use dbento_testkit::MyFlavor;
+    const WHY: &str = "before it runs";
+    for (label, db) in dbento_testkit::my_matrix().await {
+        setup(&db, "CREATE TABLE t (a INT); INSERT INTO t VALUES (1), (2)").await;
+        let (dir, mut s) = open(&db).await;
+        let texts: &[&str] = match db.flavor() {
+            MyFlavor::Mysql => &["SHOW WARNINGS", "HELP 'SELECT'"],
+            MyFlavor::Mariadb => &["EXECUTE IMMEDIATE 'SELECT a FROM t'"],
+        };
+        for sql in texts {
+            let r = export(&mut s, &dir, sql).await;
+            assert!(
+                matches!(
+                    &r,
+                    Err(ExportError::Execute(ExecuteError::Unsupported { reason }))
+                        if reason.contains(WHY)
+                ),
+                "{label}: {sql}: {r:?}"
+            );
+            let job = CountJob::new(*sql);
+            let r = count_statement(&mut s, job, &ExportCancel::new(), &quiet).await;
+            assert!(
+                matches!(
+                    &r,
+                    Err(CountError::Execute(ExecuteError::Unsupported { reason }))
+                        if reason.contains(WHY)
+                ),
+                "{label}: {sql}: {r:?}"
+            );
+            // The session itself still runs it, and still writes.
+            exec(&mut s, sql).await.unwrap();
+        }
+        exec(&mut s, "INSERT INTO t VALUES (3)").await.unwrap();
+        assert_eq!(count(&db, "t").await, "3", "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_the_server_refuses_as_a_write_keeps_its_read_only_answer() {
+    for (label, db) in dbento_testkit::my_matrix().await {
+        setup(&db, "CREATE TABLE t (a INT) ENGINE = InnoDB").await;
+        let (dir, mut s) = open(&db).await;
+        let r = export(&mut s, &dir, "SELECT a FROM t FOR UPDATE").await;
+        assert!(
+            matches!(
+                r,
+                Err(ExportError::Execute(ExecuteError::ReadOnlyViolation { .. }))
+            ),
+            "{label}: {r:?}"
+        );
+    }
+}

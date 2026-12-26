@@ -96,11 +96,11 @@ pub enum TxnError {
 }
 
 /// What a settle before a transaction command means for that command. An earlier statement's
-/// drain error is that statement's; only a lost session counts, and a capped drain keeps its
-/// own reason.
+/// drain error is that statement's; only a lost session counts, and a capped drain or an escape
+/// from the read-only transaction keeps its own reason.
 pub(crate) fn settled_for_txn(settled: Result<(), ExecuteError>) -> Result<(), TxnError> {
     match settled {
-        Err(ExecuteError::StoppedAtDrainCap) => Err(ExecuteError::StoppedAtDrainCap.into()),
+        Err(e @ (ExecuteError::StoppedAtDrainCap | ExecuteError::ReadOnlyEscaped)) => Err(e.into()),
         Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed.into()),
         Ok(()) | Err(_) => Ok(()),
     }
@@ -109,6 +109,16 @@ pub(crate) fn settled_for_txn(settled: Result<(), ExecuteError>) -> Result<(), T
 #[cfg(test)]
 mod tests {
     use super::{TxnCell, TxnState};
+
+    #[test]
+    fn a_settle_that_met_an_escape_tells_it_to_the_transaction_command() {
+        use crate::{ExecuteError, TxnError};
+        let told = super::settled_for_txn(Err(ExecuteError::ReadOnlyEscaped));
+        assert!(
+            matches!(told, Err(TxnError::Session(ExecuteError::ReadOnlyEscaped))),
+            "{told:?}"
+        );
+    }
 
     #[test]
     fn ready_status_bytes_map_to_states() {

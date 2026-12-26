@@ -3075,9 +3075,12 @@ impl ConnectionConfig {
     /// How a read-only session on this connection is enforced, known without connecting.
     pub fn read_only_enforcement(&self) -> ReadOnlyEnforcement {
         // DynamoDB and S3 have no read-only session; only IAM, which Dbento cannot see,
-        // enforces it. A libsql token's scope is likewise unknown until the server refuses.
-        if matches!(self.engine, Engine::Dynamodb | Engine::S3 | Engine::Libsql)
-            || (self.engine == Engine::Mssql && self.read_only_user.is_none())
+        // enforces it. A libsql token's scope and what a MySQL server can hold a statement to
+        // are likewise unknown until a session connects.
+        if matches!(
+            self.engine,
+            Engine::Dynamodb | Engine::S3 | Engine::Libsql | Engine::Mysql
+        ) || (self.engine == Engine::Mssql && self.read_only_user.is_none())
         {
             ReadOnlyEnforcement::BestEffort
         } else {

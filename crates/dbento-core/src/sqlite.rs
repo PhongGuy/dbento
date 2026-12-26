@@ -26,6 +26,7 @@ use crate::introspect::{
     SchemaInfo, capped, quote_ident,
 };
 use crate::ranges::statement_ranges;
+use crate::reached::{FileId, opened};
 use crate::rowedit::{EditValue, Param, SortValue, number_ok};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
@@ -217,6 +218,8 @@ pub(crate) struct SqliteDriver {
     unreported: Unreported,
     status: TxnCell,
     watch: Watch,
+    /// The identity of the file the connection opened; `None` when it is not known.
+    file: Option<FileId>,
 }
 
 /// The async handle to one script on the worker.
@@ -239,6 +242,11 @@ impl SqliteScript {
 }
 
 impl SqliteDriver {
+    /// The identity of the file this session opened, or `None` when it is not known.
+    pub(crate) fn file(&self) -> Option<&FileId> {
+        self.file.as_ref()
+    }
+
     /// A script whose statements bind their parameters from `values` on the worker.
     pub(crate) fn start_script_with(&mut self, sql: &str, values: ParamValues) -> SqliteScript {
         let (ctl, ctl_rx) = std_mpsc::channel();
@@ -298,14 +306,16 @@ impl Driver for SqliteDriver {
                 let armed = Armed::default();
                 let busy = bounds.busy.unwrap_or(BUSY_WAIT);
                 let hidden = hidden.as_deref();
-                let opened = open(&path, read_only, untrusted_file, hidden, watched.clone())
-                    .and_then(|(mut conn, guard)| {
-                        install_stops(&mut conn, &armed, &cancel, busy)?;
-                        Ok((conn, guard))
-                    });
-                match opened {
-                    Ok((conn, guard)) => {
-                        if opened_tx.send(Ok(Arc::clone(&cancel))).is_ok() {
+                let ready = opened(&path, || {
+                    open(&path, read_only, untrusted_file, hidden, watched.clone())
+                })
+                .and_then(|((mut conn, guard), file)| {
+                    install_stops(&mut conn, &armed, &cancel, busy)?;
+                    Ok((conn, guard, file))
+                });
+                match ready {
+                    Ok((conn, guard, file)) => {
+                        if opened_tx.send(Ok((Arc::clone(&cancel), file))).is_ok() {
                             let shared = Shared {
                                 read_only,
                                 cancel: &cancel,
@@ -323,7 +333,7 @@ impl Driver for SqliteDriver {
             .map_err(|e| ConnectError::Open {
                 message: e.to_string(),
             })?;
-        let cancel = opened_rx.await.map_err(|_| ConnectError::Open {
+        let (cancel, file) = opened_rx.await.map_err(|_| ConnectError::Open {
             message: "the SQLite worker stopped while opening".to_owned(),
         })??;
         Ok(SqliteDriver {
@@ -334,6 +344,7 @@ impl Driver for SqliteDriver {
             unreported,
             status,
             watch,
+            file,
         })
     }
 

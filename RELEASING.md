@@ -90,7 +90,7 @@ The platform tokens are `linux`, `windows`, `macos-arm64` and `macos-intel`. The
 ## Tagging
 
 1. Set `[workspace.package] version` in `Cargo.toml` and commit.
-2. Once that commit is on `master`, wait for its CI run to pass. The Windows job runs on every push and pull request, and it is the only place that compiles and tests the updater's Windows code (the NSIS hand-off and the CLI's self-replace), so a green run on that commit is the whole check.
+2. Once that commit is on `master`, wait for its CI run to pass. The version bump starts one; if the commit you tag changed no manifest, start it with `gh workflow run ci.yml --ref master`. The Windows job is the only place that compiles and tests the updater's Windows code (the NSIS hand-off and the CLI's self-replace), so a green run on that commit is the whole check.
 
    ```sh
    gh run list --workflow ci.yml --branch master --limit 1

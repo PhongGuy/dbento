@@ -119,6 +119,7 @@ fn an_iam_refusal_is_a_violation_only_in_a_read_only_session() {
         | ExecuteError::SessionClosed
         | ExecuteError::WriteUnconfirmed
         | ExecuteError::StoppedAtDrainCap
+        | ExecuteError::ReadOnlyEscaped
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
         | ExecuteError::SessionEnded { .. }
@@ -173,6 +174,7 @@ fn the_error_table_maps_each_wire_error() {
         | ExecuteError::SessionClosed
         | ExecuteError::WriteUnconfirmed
         | ExecuteError::StoppedAtDrainCap
+        | ExecuteError::ReadOnlyEscaped
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
         | ExecuteError::SessionEnded { .. }
@@ -205,6 +207,7 @@ fn an_encode_failure_says_to_cast() {
         | ExecuteError::SessionClosed
         | ExecuteError::WriteUnconfirmed
         | ExecuteError::StoppedAtDrainCap
+        | ExecuteError::ReadOnlyEscaped
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
         | ExecuteError::SessionEnded { .. }
@@ -246,6 +249,7 @@ fn a_call_level_error_carries_its_position_and_others_none() {
         | ExecuteError::SessionClosed
         | ExecuteError::WriteUnconfirmed
         | ExecuteError::StoppedAtDrainCap
+        | ExecuteError::ReadOnlyEscaped
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
         | ExecuteError::SessionEnded { .. }

@@ -46,7 +46,13 @@ dbento-testkit = { path = "../dbento-testkit" }
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time", "io-util", "net", "test-util"] }
+wiremock.workspace = true
 
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+[[test]]
+name = "aws_target"
+path = "tests/aws_target.rs"
+required-features = ["dynamodb"]

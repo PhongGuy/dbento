@@ -31,7 +31,7 @@ use crate::query::{QueryArgs, QueryResult};
 use crate::saved::{ReadArgs, SavedList, SavedText};
 use crate::session::{Opened, effective_timeout, listed_level, until_cancelled};
 use crate::tuning::{LimitsArgs, LimitsView, SetLimitsArgs, Tuned, resolve_timeout};
-use crate::{McpError, McpOptions};
+use crate::{ApprovedStep, McpError, McpOptions};
 
 /// What the client is told at the handshake, before it calls any tool.
 const INSTRUCTIONS: &str = "Dbento serves the databases of one workspace. \
@@ -60,8 +60,8 @@ user's `reason` if any, and no answer answers `no_response` and closes the reque
 With `--approval-wait 0` it answers `approval_required` with a `request_id` at once instead. \
 Cancelling a waiting call runs nothing in that call; another identical call can still use the \
 approval. It answers `connection_changed` with a new request when \
-the connection's target, session or AI settings changed since the approval; without a `request_id` \
-it filed none, and its message says whether to retry. \
+the connection's target, session or AI settings, or what it points at, changed since the \
+approval; without a `request_id` it filed none, and its message says whether to retry. \
 `get_limits` shows the row, size, cell and timeout limits in force. `set_limits` changes them \
 for this session only if the user opted this workspace in, and only within the user's ceiling \
 for each limit; a locked limit cannot change, and the timeout and production connections can \
@@ -102,7 +102,7 @@ fn has_no_tables(found: &Found) -> Result<(), ToolError> {
 }
 
 /// The answer when the task that read the workspace died.
-fn reading_failed() -> ToolError {
+pub(crate) fn reading_failed() -> ToolError {
     ToolError::new("internal", "reading the workspace failed".to_owned())
 }
 
@@ -141,7 +141,8 @@ struct ConnectionInfo {
     language: &'static str,
     read_only: bool,
     /// Who enforces a read-only session: `"database"`, `"best_effort"` or `"unknown"`, the last
-    /// for SurrealDB, MongoDB and Redis, whose level is known only after connecting.
+    /// for SurrealDB, MongoDB, Redis, libSQL and MySQL, whose level is known only after
+    /// connecting.
     read_only_enforcement: &'static str,
     /// What a read-only session here does and does not stop, in plain words.
     session: &'static str,
@@ -505,6 +506,13 @@ impl DbentoServer {
     /// How often a waiting `execute` looks for the answer.
     pub(crate) fn approval_poll(&self) -> Duration {
         self.options.approval_poll
+    }
+
+    /// Tells the hook, if there is one, that an approved run got to `step`.
+    pub(crate) fn at_step(&self, step: ApprovedStep) {
+        if let Some(hook) = &self.options.approved_step {
+            hook(step);
+        }
     }
 
     /// How often an `execute` that waits or runs its statement reports progress.
@@ -918,8 +926,9 @@ impl DbentoServer {
                        identical call. Cancelling the call while it waits runs nothing in \
                        that call and closes the request unless another call still waits on it; \
                        another identical call can still use the approval. It \
-                       answers `connection_changed` with a new request when the connection's target, session or AI settings \
-                       changed since the approval; without a `request_id` it filed none, and its \
+                       answers `connection_changed` with a new request when the connection's \
+                       target, session or AI settings, or what it points at, changed since the \
+                       approval; without a `request_id` it filed none, and its \
                        message says whether to retry. Reads go through `query`; \
                        transaction control and read-only connections are refused. A \
                        cancelled call gets no answer, and its write may have taken effect: check \

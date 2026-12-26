@@ -652,7 +652,7 @@ fn a_request_closed_for_no_response_reads_no_response(cx: &mut TestAppContext) {
     .unwrap();
     assert_eq!(
         label_of(cx, win.into(), ("approvals-decided", 0usize)).as_deref(),
-        Some("calm \u{B7} x.db \u{B7} INSERT INTO t VALUES (1) \u{B7} no response")
+        Some("calm \u{B7} u@nowhere:5432/x \u{B7} INSERT INTO t VALUES (1) \u{B7} no response")
     );
 }
 

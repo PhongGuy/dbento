@@ -297,11 +297,12 @@ impl StatementResult {
     }
 
     // Whether `message` tells that doubt itself; libSQL and SQL Server word a stopped write their
-    // own way and end with the advice alone. It is asked while drawing, so it reads the message
-    // and never parses the statement.
+    // own way and end with the advice alone, and an escape has its own words. It is asked while
+    // drawing, so it reads the message and never parses the statement.
     fn says_unsure(message: &str) -> bool {
         message.contains("may or may not have")
             || message.ends_with("check before running it again")
+            || message.contains("so it may have changed data")
     }
 
     // Keeps a late failure beside its rows and its own end. Its doubt is decided here, once, and

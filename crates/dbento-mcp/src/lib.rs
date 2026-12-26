@@ -35,6 +35,20 @@ pub const DEFAULT_APPROVAL_WAIT_SECS: u64 = 40;
 /// Looks up an environment variable by name; tests answer it without touching the process.
 type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// How far the run of an approved write has come; tests change the world between two steps.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovedStep {
+    /// The approval is used and no session is open yet.
+    Claimed,
+    /// The session is open and reached what was approved; the last check is still to come.
+    Opened,
+}
+
+/// Told about each step of an approved run, on the async runtime.
+type StepHook = Arc<dyn Fn(ApprovedStep) + Send + Sync>;
+
 /// The workspace to serve and the bounds every tool call runs under.
 #[derive(Clone)]
 pub struct McpOptions {
@@ -51,6 +65,7 @@ pub struct McpOptions {
     approval_wait: Duration,
     approval_poll: Duration,
     approval_progress: Duration,
+    approved_step: Option<StepHook>,
     export_dir: Option<PathBuf>,
 }
 
@@ -72,6 +87,7 @@ impl McpOptions {
             approval_wait: Duration::from_secs(DEFAULT_APPROVAL_WAIT_SECS),
             approval_poll: Duration::from_millis(500),
             approval_progress: Duration::from_secs(10),
+            approved_step: None,
             export_dir: None,
         }
     }
@@ -155,6 +171,13 @@ impl McpOptions {
     #[doc(hidden)]
     pub fn approval_progress(mut self, every: Duration) -> Self {
         self.approval_progress = every;
+        self
+    }
+
+    /// Call `f` at each step of an approved run; unset, nothing is called.
+    #[doc(hidden)]
+    pub fn approved_step(mut self, f: impl Fn(ApprovedStep) + Send + Sync + 'static) -> Self {
+        self.approved_step = Some(Arc::new(f));
         self
     }
 

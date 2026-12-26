@@ -33,6 +33,7 @@ use crate::objects::{
 };
 use crate::postgres::{PgCancel, PgDriver};
 use crate::proxy_route::ProxyRoute;
+use crate::reached::SessionReached;
 use crate::redis::browse::{KeyBrowseError, KeyPage, KeyRead, KeyScan, KeyValuePage};
 use crate::redis::catalog::CommandDoc;
 #[cfg(feature = "redis")]
@@ -725,6 +726,12 @@ pub enum ExecuteError {
          so it was stopped and any writes it made were rolled back"
     )]
     StoppedAtDrainCap,
+    /// The statement ended the read-only transaction Dbento ran it in; the session is closed.
+    #[error(
+        "The statement ended the read-only transaction Dbento ran it in, so it may have changed \
+         data. The session was closed. Check the data."
+    )]
+    ReadOnlyEscaped,
     /// Dbento's own parser refused the statement.
     #[error("syntax error at byte {offset}: {message}")]
     Syntax {
@@ -920,6 +927,7 @@ impl ExecuteError {
                 | ExecuteError::WriteUnconfirmed
                 | ExecuteError::SessionEnded { .. }
                 | ExecuteError::StoppedAtDrainCap
+                | ExecuteError::ReadOnlyEscaped
                 | ExecuteError::AnswerLost {
                     session_open: false,
                     ..
@@ -933,6 +941,7 @@ impl ExecuteError {
         matches!(
             self,
             ExecuteError::WriteUnconfirmed
+                | ExecuteError::ReadOnlyEscaped
                 | ExecuteError::AnswerLost { .. }
                 | ExecuteError::Database {
                     unconfirmed: true,
@@ -1107,7 +1116,7 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) ai_session: bool,
 }
 
-#[cfg(all(test, feature = "dynamodb"))]
+#[cfg(test)]
 impl<'a> ConnectParams<'a> {
     /// Direct, writable, no timeout, no SSH secrets, default test bounds.
     pub(crate) fn for_tests(
@@ -1700,6 +1709,35 @@ impl Session {
             SessionInner::S3(_) => Engine::S3,
             #[cfg(feature = "libsql")]
             SessionInner::Libsql(_) => Engine::Libsql,
+        }
+    }
+
+    /// What this session reached when it connected, beyond what its configuration says.
+    pub fn reached(&self) -> SessionReached {
+        if let SessionInner::Sqlite(d) = &self.inner {
+            return SessionReached {
+                file: d.file().cloned(),
+                ..SessionReached::default()
+            };
+        }
+        #[cfg(feature = "duckdb")]
+        if let SessionInner::Duckdb(d) = &self.inner {
+            return SessionReached {
+                file: d.file().cloned(),
+                ..SessionReached::default()
+            };
+        }
+        #[cfg(feature = "dynamodb")]
+        let aws = if let SessionInner::Dynamodb(d) = &self.inner {
+            d.reached()
+        } else {
+            None
+        };
+        SessionReached {
+            #[cfg(feature = "dynamodb")]
+            aws,
+            route: self.ssh.as_ref().and_then(|l| l.reached()).cloned(),
+            ..SessionReached::default()
         }
     }
 
@@ -3873,6 +3911,18 @@ mod tests {
     fn a_lost_answer_closes_the_session_only_when_it_says_so() {
         assert!(ExecuteError::answer_lost("lost", false).closes_session());
         assert!(!ExecuteError::answer_lost("lost", true).closes_session());
+    }
+
+    #[test]
+    fn an_escape_closes_the_session_and_leaves_its_write_in_doubt() {
+        let e = ExecuteError::ReadOnlyEscaped;
+        assert!(e.closes_session() && e.write_unconfirmed());
+        let text = "The statement ended the read-only transaction Dbento ran it in, so it may \
+                    have changed data. The session was closed. Check the data.";
+        assert_eq!(e.to_string(), text);
+        assert_eq!(e.message_for(Engine::Mysql), text);
+        // It tells the doubt itself, so nothing is added for the write.
+        assert_eq!(e.unsure_write(Engine::Mysql, "CALL p()"), None);
     }
 
     #[test]

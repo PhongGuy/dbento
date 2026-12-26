@@ -21,6 +21,7 @@ use crate::aws::identity::{AwsFiles, auth_hint, identify};
 use crate::aws::tunnel::tunnelled_client;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::objects::RelationObjects;
+use crate::reached::AwsWho;
 use crate::session::{
     CancelHandle, Classification, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError,
     Flavor, Limits, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, Writes,
@@ -61,6 +62,8 @@ impl KeyCache {
 pub(crate) struct DynamoSession {
     client: Arc<DynamoClient>,
     region: String,
+    /// Who signed when it connected; `None` when opened from bare settings.
+    who: Option<AwsWho>,
     consistent_read: bool,
     read_only: bool,
     shared: Arc<Shared>,
@@ -113,6 +116,7 @@ impl DynamoSession {
         Ok(DynamoSession {
             client: Arc::new(client),
             region,
+            who: None,
             consistent_read,
             read_only,
             shared: Arc::new(Shared::new(timeout)),
@@ -128,6 +132,11 @@ impl DynamoSession {
         script.read_only = true;
         script.client = Arc::new(self.client.read_only_view());
         script
+    }
+
+    /// The region this session signs for and who signs, when its identity was resolved.
+    pub(crate) fn reached(&self) -> Option<(String, AwsWho)> {
+        Some((self.region.clone(), self.who.clone()?))
     }
 
     /// DynamoDB has no server version to ask for, so this reports the API version.
@@ -194,10 +203,14 @@ impl DynamoSession {
             CREDENTIAL_BOUND,
         )
         .await?;
+        let who = identity.who.clone();
         let settings =
             ClientSettings::from_identity(conn, identity, params.timeout, params.read_only)?;
         let target = conn.display_target();
-        DynamoSession::open(settings, target, conn.consistent_read(), api_http).await
+        let mut session =
+            DynamoSession::open(settings, target, conn.consistent_read(), api_http).await?;
+        session.who = Some(who);
+        Ok(session)
     }
 }
 
