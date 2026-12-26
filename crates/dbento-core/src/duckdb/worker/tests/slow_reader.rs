@@ -8,7 +8,7 @@ use ::duckdb::Connection;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
-use super::super::{Event, Hold, Shared, StatementJob, run_statement};
+use super::super::{Event, Failure, Hold, Shared, StatementJob, run_statement};
 use super::count;
 use crate::TxnState;
 use crate::duckdb::cancel::{DuckCancel, Stop};
@@ -164,8 +164,11 @@ async fn a_cancel_while_a_query_is_read_ends_it() {
     assert!(
         matches!(
             left.end,
-            Some(Event::Failed(StepFailed {
-                error: ExecuteError::Cancelled,
+            Some(Event::Failed(Failure {
+                step: StepFailed {
+                    error: ExecuteError::Cancelled,
+                    ..
+                },
                 ..
             }))
         ),

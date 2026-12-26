@@ -77,7 +77,7 @@ pub(crate) enum Event {
     Parked(Outcome),
     /// A kept failure that nobody reads is owed: by the worker when the send fails, else by the
     /// dropped stream that still held it.
-    Failed(StepFailed),
+    Failed(Failure),
 }
 
 /// Per-session state the async half and the worker share.
@@ -324,6 +324,28 @@ struct StatementJob<'a> {
     resume: Option<std_mpsc::Receiver<Option<u64>>>,
 }
 
+/// A statement's failure, and whether the open transaction was lost with it.
+pub(super) struct Failure {
+    pub(super) step: StepFailed,
+    pub(super) undid: bool,
+}
+
+impl Failure {
+    /// Owes the failure nobody read to the session. The stop of a result that was given up is no
+    /// news by itself, so one that undid the transaction is owed as that.
+    pub(super) fn owe(self, unreported: &Unreported) {
+        let stopped = matches!(
+            self.step.error,
+            ExecuteError::Cancelled | ExecuteError::Timeout
+        );
+        if self.undid && stopped {
+            owe(unreported, stop_undid_transaction());
+        } else if self.step.keeps_failure {
+            owe(unreported, self.step.error);
+        }
+    }
+}
+
 /// How one statement's row loop ended, with what `run_statement` reports once the transaction
 /// state is published. `abandoned` says that the stream was dropped, so only a kept failure is.
 struct Ending {
@@ -388,6 +410,15 @@ fn cut_undid_transaction() -> ExecuteError {
         "TransactionContext",
         "the result ended early, so DuckDB undid the open transaction: nothing since BEGIN was \
          saved. Roll back, then run it again without a row limit",
+    )
+}
+
+/// The error of a stop, while a result nobody wanted was read on, that undid the transaction.
+fn stop_undid_transaction() -> ExecuteError {
+    ExecuteError::database(
+        "TransactionContext",
+        "the statement was stopped before its end, so DuckDB undid the open transaction: nothing \
+         since BEGIN was saved. Roll back before you go on",
     )
 }
 
@@ -512,37 +543,42 @@ fn run_statement(
                     let _ = events.blocking_send(Event::Done(outcome));
                 }
                 Ok(_) => {}
-                Err(failed) => tell(events, end.abandoned, failed, &shared.unreported),
+                Err(step) => {
+                    let failure = Failure { step, undid };
+                    tell(events, end.abandoned, failure, &shared.unreported);
+                }
             }
             return closing;
         }
         Ok(Err(e)) => e,
         Err(panic) => ExecuteError::database("panic", panic_text(panic.as_ref())),
     };
+    let failure = Failure {
+        step: failed(failure, &answer),
+        undid,
+    };
     match answer.reply.take() {
-        Some(r) => fail_first(r, failed(failure, &answer), &shared.unreported),
-        None => tell(events, false, failed(failure, &answer), &shared.unreported),
+        Some(r) if r.is_closed() => failure.owe(&shared.unreported),
+        Some(r) => fail_first(r, failure.step, &shared.unreported),
+        None => tell(events, false, failure, &shared.unreported),
     }
     lost
 }
 
-/// Sends a failure to the statement's stream, or owes a kept one to the session when the stream
-/// is `gone` by now.
-fn tell(events: &mpsc::Sender<Event>, gone: bool, failed: StepFailed, unreported: &Unreported) {
-    let unread = if gone {
-        Some(failed)
-    } else {
-        match events.blocking_send(Event::Failed(failed)) {
-            Err(mpsc::error::SendError(Event::Failed(failed))) => Some(failed),
-            Ok(()) | Err(_) => None,
-        }
-    };
-    if let Some(StepFailed {
-        error,
-        keeps_failure: true,
-    }) = unread
+/// Sends a failure to the statement's stream, or owes it to the session when the stream is `gone`
+/// by now.
+pub(super) fn tell(
+    events: &mpsc::Sender<Event>,
+    gone: bool,
+    failure: Failure,
+    unreported: &Unreported,
+) {
+    if gone {
+        failure.owe(unreported);
+    } else if let Err(mpsc::error::SendError(Event::Failed(failure))) =
+        events.blocking_send(Event::Failed(failure))
     {
-        owe(unreported, error);
+        failure.owe(unreported);
     }
 }
 

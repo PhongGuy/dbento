@@ -21,6 +21,7 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
 
 use ::duckdb::Connection;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 
 pub(crate) use cancel::DuckCancel;
@@ -31,7 +32,7 @@ use registry::Mode;
 pub(crate) use replay::CHANGES;
 use worker::{Ctl, Event, Job, Reply, Request, Shared};
 
-use crate::first_step::{FirstStep, StepFailed, Unreported, owe, take_unreported};
+use crate::first_step::{FirstStep, Unreported, take_unreported};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
@@ -91,17 +92,17 @@ pub(crate) struct DuckStream {
 }
 
 /// Closes the channel before looking into it, so the worker keeps what it sends from then on,
-/// and a kept failure that came before is owed here.
+/// and a failure that came before is owed here. An empty channel is not the end: a send that began
+/// before the close can still arrive, at once, and only `Disconnected` rules that out.
 impl Drop for DuckStream {
     fn drop(&mut self) {
         self.events.close();
-        while let Ok(event) = self.events.try_recv() {
-            if let Event::Failed(StepFailed {
-                error,
-                keeps_failure: true,
-            }) = event
-            {
-                owe(&self.unreported, error);
+        loop {
+            match self.events.try_recv() {
+                Ok(Event::Failed(failure)) => failure.owe(&self.unreported),
+                Ok(Event::Batch(_) | Event::Done(_) | Event::Parked(_)) => {}
+                Err(TryRecvError::Empty) => std::thread::yield_now(),
+                Err(TryRecvError::Disconnected) => break,
             }
         }
     }
@@ -438,7 +439,7 @@ impl Driver for DuckDriver {
                 stream.parked = true;
                 Ok(StreamItem::Done(o))
             }
-            Some(Event::Failed(failed)) => Err(failed.error),
+            Some(Event::Failed(failure)) => Err(failure.step.error),
             None => Err(ExecuteError::SessionClosed),
         }
     }

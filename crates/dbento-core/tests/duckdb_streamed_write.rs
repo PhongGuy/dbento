@@ -541,6 +541,34 @@ async fn a_stop_of_a_dropped_write_is_told_by_settle() {
     left(&fx, "200000", false, "stopped").await;
 }
 
+/// The user gave the rows up and then stopped the rest of the reading: that lost the transaction.
+#[tokio::test]
+async fn a_stop_or_a_timeout_of_a_dropped_result_says_that_it_undid_the_transaction() {
+    let nextval = "SELECT nextval('s') FROM range(1000000000000000)";
+    for sql in [nextval, ENDLESS] {
+        for cancels in [true, false] {
+            let what = format!("cancels {cancels}: {sql}");
+            let options = if cancels {
+                SessionOptions::default()
+            } else {
+                timeout_of(400)
+            };
+            let fx = duckdb_fixture(SETUP, "");
+            let mut s = session_with(&fx, true, options).await;
+            drop_after_a_batch(&mut s, sql).await;
+            if cancels {
+                s.cancel_handle().cancel();
+            }
+            let told = bounded(s.settle()).await.unwrap_err();
+            assert!(says_undone(&told), "{what}: {told:?}");
+            assert!(told.to_string().contains("stopped"), "{what}: {told}");
+            bounded(s.settle()).await.expect("it is told once");
+            assert_eq!(s.transaction_state(), TxnState::Failed, "{what}");
+            left(&fx, "200000", false, &what).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_dropped_write_past_the_drain_cap_is_undone_and_told() {
     for settles in [true, false] {
