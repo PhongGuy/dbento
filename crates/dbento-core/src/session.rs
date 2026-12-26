@@ -33,6 +33,7 @@ use crate::objects::{
 };
 use crate::postgres::{PgCancel, PgDriver};
 use crate::proxy_route::ProxyRoute;
+use crate::reached::SessionReached;
 use crate::redis::browse::{KeyBrowseError, KeyPage, KeyRead, KeyScan, KeyValuePage};
 use crate::redis::catalog::CommandDoc;
 #[cfg(feature = "redis")]
@@ -1689,6 +1690,22 @@ impl Session {
             #[cfg(feature = "libsql")]
             SessionInner::Libsql(_) => Engine::Libsql,
         }
+    }
+
+    /// What this session reached when it connected, beyond what its configuration says.
+    pub fn reached(&self) -> SessionReached {
+        if let SessionInner::Sqlite(d) = &self.inner {
+            return SessionReached {
+                file: d.file().cloned(),
+            };
+        }
+        #[cfg(feature = "duckdb")]
+        if let SessionInner::Duckdb(d) = &self.inner {
+            return SessionReached {
+                file: d.file().cloned(),
+            };
+        }
+        SessionReached::default()
     }
 
     /// The loopback SOCKS5 port a tunnelled MongoDB session dials through; `None` otherwise.

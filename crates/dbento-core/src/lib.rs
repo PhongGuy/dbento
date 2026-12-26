@@ -59,6 +59,7 @@ pub use approval::{
     Decision, Fate, GrantState, MAX_APPROVAL_WAIT, MAX_DENY_REASON_CHARS, RunOutcome, RunTicket,
     TargetMatch, Verdict, WaitGuard, Withdraw, approval_id,
 };
+pub use reached::SessionReached;
 
 mod history;
 pub use history::{

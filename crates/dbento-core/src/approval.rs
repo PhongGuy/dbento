@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::reached::file_id;
+use crate::reached::{FileId, SessionReached, file_id};
 use crate::session::{Unguarded, Writes};
 use crate::{AiConfig, ConnectionConfig};
 
@@ -142,6 +142,16 @@ enum Reached {
     Missing,
 }
 
+impl Reached {
+    /// The state of a file engine whose database file is `file`.
+    fn file(file: Option<&FileId>) -> Reached {
+        match file {
+            Some(file) => Reached::Seen(sha256_hex(format!("file\n{}", file.as_str()).as_bytes())),
+            None => Reached::Missing,
+        }
+    }
+}
+
 /// What a connection resolves to when a call is filed: its configuration, the database file
 /// behind it, and the target as the user reads it. Holds no secret.
 #[non_exhaustive]
@@ -157,6 +167,15 @@ impl ApprovalTarget {
     /// The target of `conn` as it resolves now, its `ai` table included, since that decides which
     /// login a call runs as and what it may read. Blocks on a stat for SQLite and DuckDB.
     pub fn of(conn: &ConnectionConfig) -> ApprovalTarget {
+        let reached = match conn.file_path() {
+            None => Reached::Nothing,
+            Some(path) => Reached::file(file_id(path).as_ref()),
+        };
+        ApprovalTarget::reaching(conn, reached)
+    }
+
+    /// The target of `conn` when it reaches `reached`.
+    fn reaching(conn: &ConnectionConfig, reached: Reached) -> ApprovalTarget {
         let (mut binding, mut display) = (conn.session_binding(), conn.display_target());
         if let Some(ai) = conn.ai() {
             binding.push('\n');
@@ -165,13 +184,6 @@ impl ApprovalTarget {
                 display.push_str(&format!(" (AI runs as {user})"));
             }
         }
-        let reached = match conn.file_path().map(file_id) {
-            None => Reached::Nothing,
-            Some(None) => Reached::Missing,
-            Some(Some(file)) => {
-                Reached::Seen(sha256_hex(format!("file\n{}", file.as_str()).as_bytes()))
-            }
-        };
         ApprovalTarget::compose(sha256_hex(binding.as_bytes()), reached, display)
     }
 
@@ -531,6 +543,20 @@ impl ApprovalStore {
     /// The approvals folder.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The target of `conn` as the session behind `reached` found it: the database file it has
+    /// open, whatever is at the path now. Any other engine has its `ApprovalTarget::of`. Blocks.
+    pub fn target_of(
+        &self,
+        conn: &ConnectionConfig,
+        reached: &SessionReached,
+    ) -> Result<ApprovalTarget, ApprovalError> {
+        if conn.file_path().is_none() {
+            return Ok(ApprovalTarget::of(conn));
+        }
+        let file = Reached::file(reached.file.as_ref());
+        Ok(ApprovalTarget::reaching(conn, file))
     }
 
     /// Writes `inbox/<id>.json` atomically. A live request for the id is kept as is; an

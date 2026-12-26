@@ -1,6 +1,10 @@
 //! What a connection really reaches, beyond what its configuration says.
 
+use std::fmt;
 use std::path::Path;
+
+#[cfg(test)]
+mod tests;
 
 /// The identity of one file on this machine. It outlives a save in place and a rename, and a file
 /// put where another one was has a different one.
@@ -56,4 +60,32 @@ pub(crate) fn file_id(path: &Path) -> Option<FileId> {
         } => format!("high:{volume_serial_number}:{file_id}"),
     };
     Some(FileId(id))
+}
+
+/// Runs `open` on the file at `path` and returns the identity of the file it opened, or `None` when
+/// that identity changed around the open or cannot be read. Blocks.
+pub(crate) fn opened<T, E>(
+    path: &Path,
+    open: impl FnOnce() -> Result<T, E>,
+) -> Result<(T, Option<FileId>), E> {
+    // The engine opens by path, so only the same identity on both sides of its open is proof of
+    // which file it holds.
+    let before = file_id(path);
+    let value = open()?;
+    let after = file_id(path);
+    Ok((value, before.filter(|b| after.as_ref() == Some(b))))
+}
+
+/// What one session really reached, as its driver found it when it connected. Opaque: it can only
+/// be turned into an approval target, and its `Debug` shows nothing.
+#[derive(Clone, Default)]
+pub struct SessionReached {
+    /// The database file the session has open; `None` on other engines, and when it is not known.
+    pub(crate) file: Option<FileId>,
+}
+
+impl fmt::Debug for SessionReached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionReached").finish_non_exhaustive()
+    }
 }
