@@ -4,7 +4,7 @@
 
 use super::UrlNote;
 use crate::{Engine, TlsMode};
-use Meaning::{Ask, Met, Trust, Unused};
+use Meaning::{Ask, Checks, Met, Trust, Unused};
 use Request::{Off, Optional, Stricter, Verify};
 
 /// A request for TLS; of several in one URL the greatest wins.
@@ -24,6 +24,8 @@ pub(super) enum Meaning {
     Ask(Request, &'static str),
     /// Gives up the certificate check, and asks for no TLS by itself.
     Trust(&'static str),
+    /// Wants the certificate checked, which any TLS here does, and asks for no TLS by itself.
+    Checks,
     /// Changes nothing and needs no word.
     Met,
     /// Changes nothing, which the user is told.
@@ -35,7 +37,7 @@ impl Meaning {
     pub(super) fn is_unused(self, secured: bool) -> bool {
         match self {
             Unused => true,
-            Trust(_) => !secured,
+            Trust(_) | Checks => !secured,
             Ask(..) | Met => false,
         }
     }
@@ -51,8 +53,7 @@ pub(super) struct Rule {
 
 impl Rule {
     pub(super) fn read(&self, value: &str) -> Option<Meaning> {
-        let mut value = value.to_lowercase().replace('_', "-");
-        value.retain(|c| !c.is_whitespace());
+        let value = plain(value);
         let mut rows = self.values.iter();
         rows.find(|(values, _)| values.contains(&value.as_str()))
             .map(|(_, meaning)| *meaning)
@@ -60,8 +61,20 @@ impl Rule {
     }
 }
 
+/// `value` as the tables spell it.
+fn plain(value: &str) -> String {
+    let mut value = value.to_lowercase().replace('_', "-");
+    value.retain(|c| !c.is_whitespace());
+    value
+}
+
 const YES: &[&str] = &["", "1", "yes", "true"];
 const NO: &[&str] = &["0", "no", "false"];
+
+/// Whether an option's value turns it off.
+pub(super) fn is_no(value: &str) -> bool {
+    NO.contains(&plain(value).as_str())
+}
 
 const ON: Meaning = Ask(Verify, "");
 const OFF: Meaning = Ask(Off, "");
@@ -196,14 +209,53 @@ const TRUST_SERVER_CERTIFICATE: Rule = Rule {
     other: Some(Unused),
 };
 
+const MSSQL: &[Rule] = &[
+    Rule {
+        option: "encrypt",
+        values: &[
+            (YES, ON),
+            (&["strict", "mandatory"], ON),
+            (NO, OFF),
+            (&["disable", "optional"], OFF),
+        ],
+        other: unknown!("an encrypt"),
+    },
+    TRUST_SERVER_CERTIFICATE,
+];
+
+/// The scheme already asks, so a `false` beside it changes nothing.
+const REDIS: &[Rule] = &[
+    Rule {
+        option: "tls",
+        values: &[(YES, ON), (NO, Met)],
+        other: unknown!("a tls"),
+    },
+    Rule {
+        option: "ssl",
+        values: &[(YES, ON), (NO, Met)],
+        other: unknown!("an ssl"),
+    },
+    Rule {
+        option: "ssl_cert_reqs",
+        values: &[(&["none"], Trust("ssl_cert_reqs=none"))],
+        other: Some(Checks),
+    },
+];
+
+/// What the scheme itself asks for: a Redis URL always says whether to use TLS.
+fn scheme_asks(engine: Engine, scheme: &str) -> Option<Meaning> {
+    let secure = matches!(scheme, "rediss" | "valkeys");
+    (engine == Engine::Redis).then_some(if secure { ON } else { OFF })
+}
+
 /// The rule for an option of `engine`, its name in any case.
 pub(super) fn rule(engine: Engine, option: &str) -> Option<&'static Rule> {
     let rules = match engine {
         Engine::Postgres => POSTGRES,
         Engine::Mysql => MYSQL,
-        Engine::Mssql
-        | Engine::Redis
-        | Engine::Mongodb
+        Engine::Mssql => MSSQL,
+        Engine::Redis => REDIS,
+        Engine::Mongodb
         | Engine::Libsql
         | Engine::Sqlite
         | Engine::Duckdb
@@ -222,12 +274,15 @@ pub(super) struct Verdict {
     pub(super) secured: bool,
 }
 
-/// Weighs every option of one URL. An absent `tls` is off on a `local` server, so a request
-/// for TLS is always written out.
-pub(super) fn settle(meanings: &[Meaning], local: bool) -> Verdict {
+/// Weighs the scheme and every option of one URL. An absent `tls` is off on a `local` server,
+/// so a request for TLS is always written out.
+pub(super) fn settle(engine: Engine, scheme: &str, options: &[Meaning], local: bool) -> Verdict {
     let mut top: Option<(Request, &'static str)> = None;
-    for meaning in meanings {
-        if let Ask(request, asked) = *meaning
+    for meaning in scheme_asks(engine, scheme)
+        .into_iter()
+        .chain(options.iter().copied())
+    {
+        if let Ask(request, asked) = meaning
             && top.is_none_or(|(best, _)| request > best)
         {
             top = Some((request, asked));
@@ -239,12 +294,16 @@ pub(super) fn settle(meanings: &[Meaning], local: bool) -> Verdict {
         Some((Stricter, asked)) => (Some(TlsMode::Verify), Some(UrlNote::TlsStricter { asked })),
         Some((Optional, asked)) if local => (None, Some(UrlNote::TlsOptional { asked })),
         Some((Optional, asked)) => (None, Some(UrlNote::TlsStricter { asked })),
+        // SQL Server still encrypts the login, on any host.
+        Some((Off, _)) if engine == Engine::Mssql => {
+            (Some(TlsMode::Off), Some(UrlNote::LoginOnlyTls))
+        }
         Some((Off, _)) => (Some(TlsMode::Off), (!local).then_some(UrlNote::TlsOff)),
     };
     let secured = top.is_some_and(|(request, _)| request >= Stricter);
     let mut notes: Vec<UrlNote> = note.into_iter().collect();
     if secured {
-        for meaning in meanings {
+        for meaning in options {
             if let Trust(asked) = *meaning {
                 notes.push(UrlNote::TlsStricter { asked });
             }

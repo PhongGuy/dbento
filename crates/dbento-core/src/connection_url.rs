@@ -2,6 +2,7 @@
 //!
 //! Notes and errors hold only fixed words and counts, so text from the URL cannot reach them.
 
+mod other;
 mod split;
 mod sql;
 mod tls;
@@ -237,25 +238,28 @@ pub fn parse_connection_url(text: &str) -> Result<UrlConnection, ConnectionUrlEr
     let bare = strip_jdbc(text);
     let (scheme, rest) = bare
         .unwrap_or(text)
-        .split_once("://")
+        .split_once(':')
         .ok_or(ConnectionUrlError::NotAUrl)?;
-    let (_, engine) = known_scheme(scheme).ok_or(ConnectionUrlError::UnknownScheme)?;
+    let known = known_scheme(scheme);
+    if let Some((scheme, Engine::Sqlite | Engine::Duckdb)) = known {
+        return other::file(scheme, rest);
+    }
+    let rest = rest.strip_prefix("//").ok_or(ConnectionUrlError::NotAUrl)?;
+    let (scheme, engine) = known.ok_or(ConnectionUrlError::UnknownScheme)?;
     let url = Url {
         engine,
+        scheme,
         rest,
         jdbc: bare.is_some(),
     };
     match engine {
-        Engine::Postgres | Engine::Mysql => sql::read(&url),
-        Engine::Mssql
-        | Engine::Redis
-        | Engine::Mongodb
-        | Engine::Libsql
-        | Engine::Sqlite
-        | Engine::Duckdb
-        | Engine::Surrealdb
-        | Engine::Dynamodb
-        | Engine::S3 => Err(ConnectionUrlError::UnknownScheme),
+        Engine::Postgres | Engine::Mysql | Engine::Mssql => sql::read(&url),
+        Engine::Redis => other::redis(&url),
+        Engine::Mongodb => other::mongodb(&url),
+        Engine::Libsql => other::libsql(&url),
+        Engine::Sqlite | Engine::Duckdb | Engine::Surrealdb | Engine::Dynamodb | Engine::S3 => {
+            Err(ConnectionUrlError::UnknownScheme)
+        }
     }
 }
 
@@ -317,6 +321,8 @@ fn names_file(scheme: &str) -> bool {
 /// A URL with its scheme read and taken off.
 struct Url<'a> {
     engine: Engine,
+    /// In the spelling of [`SCHEMES`].
+    scheme: &'static str,
     rest: &'a str,
     jdbc: bool,
 }
@@ -344,7 +350,7 @@ impl<'a> Fields<'a> {
                 || find(names.ignored, name).is_some()
                 || tls::rule(url.engine, name).is_some()
         };
-        let parts = split::split(url.rest, false, known)?;
+        let parts = split::split(url.rest, url.engine == Engine::Mssql, known)?;
         let mut fields = Fields {
             plus_is_space: url.jdbc && !parts.semicolons,
             parts,
@@ -352,9 +358,10 @@ impl<'a> Fields<'a> {
             tls: Vec::new(),
         };
         for option in &fields.parts.options {
-            let meaning = match tls::rule(url.engine, option.name) {
+            let rule = tls::rule(url.engine, option.name).filter(|_| !fields.is_bare(option));
+            let meaning = match rule {
                 Some(rule) => {
-                    let value = decode(&fields.value(option), "option value")?;
+                    let value = fields.plain(&fields.value(option), "option value")?;
                     rule.read(&value).map(|meaning| (rule.option, meaning))
                 }
                 None => None,
@@ -364,12 +371,34 @@ impl<'a> Fields<'a> {
         Ok(fields)
     }
 
+    /// Whether a `;` part has no `=`, so that it is no option but may be a piece of a password.
+    fn is_bare(&self, option: &Opt<'_>) -> bool {
+        // Only `name=` puts a character between the end of the name and the start of the value.
+        self.parts.semicolons && option.name.as_bytes().as_ptr_range().end == option.value.as_ptr()
+    }
+
     /// An option's value before percent-decoding.
     fn value(&self, option: &Opt<'a>) -> Cow<'a, str> {
-        if self.plus_is_space {
+        let braced = option
+            .value
+            .strip_prefix('{')
+            .and_then(|value| value.strip_suffix('}'))
+            .filter(|_| self.parts.semicolons);
+        if let Some(value) = braced {
+            Cow::Owned(value.replace("}}", "}"))
+        } else if self.plus_is_space {
             Cow::Owned(option.value.replace('+', " "))
         } else {
             Cow::Borrowed(option.value)
+        }
+    }
+
+    /// A [`Fields::value`] decoded; the values of `;` options are never encoded.
+    fn plain(&self, value: &str, part: &'static str) -> Result<String, ConnectionUrlError> {
+        if self.parts.semicolons {
+            Ok(value.to_owned())
+        } else {
+            decode(value, part)
         }
     }
 
@@ -381,38 +410,63 @@ impl<'a> Fields<'a> {
 
     /// The first option with one of `names` that is not empty, before percent-decoding.
     fn option(&self, names: &[&str]) -> Option<Cow<'a, str>> {
-        let mut options = self.parts.options.iter();
+        let options = self.parts.options.iter();
         options
-            .find(|o| !o.value.is_empty() && names.iter().any(|n| n.eq_ignore_ascii_case(o.name)))
+            .filter(|o| names.iter().any(|n| n.eq_ignore_ascii_case(o.name)))
             .map(|o| self.value(o))
+            .find(|value| !value.is_empty())
     }
 
     /// Like [`Fields::option`], decoded.
     fn text(&self, names: &[&str]) -> Result<Option<String>, ConnectionUrlError> {
         self.option(names)
-            .map(|value| decode(&value, "option value"))
+            .map(|value| self.plain(&value, "option value"))
             .transpose()
+    }
+
+    /// The database that the path names, or an empty text.
+    fn path_database(&self) -> Result<String, ConnectionUrlError> {
+        decode(
+            self.parts.path.strip_prefix('/').unwrap_or_default(),
+            "database",
+        )
+    }
+
+    /// `written` in the userinfo, else the first of `names` in the options. The flag says that
+    /// it held a stray `%` and was kept whole.
+    fn login(
+        &self,
+        written: Option<&str>,
+        names: &[&str],
+        part: &'static str,
+    ) -> Result<Option<(String, bool)>, ConnectionUrlError> {
+        if let Some(text) = written.filter(|text| !text.is_empty()) {
+            return decode_or_keep(text, part).map(Some);
+        }
+        match self.option(names) {
+            Some(text) if self.parts.semicolons => Ok(Some((text.into_owned(), false))),
+            Some(text) => decode_or_keep(&text, part).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// The user of the userinfo, else of the options.
     fn user(&self, names: &[&str]) -> Result<Option<String>, ConnectionUrlError> {
-        let written = self.parts.user.filter(|user| !user.is_empty());
-        let user = written.map(Cow::Borrowed).or_else(|| self.option(names));
-        user.map(|user| Ok(decode_or_keep(&user, "user")?.0))
-            .transpose()
+        let user = self.login(self.parts.user, names, "user")?;
+        Ok(user.map(|(user, _)| user))
     }
 
-    /// The password of the userinfo, else of the options, with a note when it needs one.
+    /// The password `written` in the userinfo, else of the options, with a note when it needs
+    /// one.
     fn password(
         &self,
+        written: Option<&str>,
         names: &[&str],
         notes: &mut Vec<UrlNote>,
     ) -> Result<Option<Secret>, ConnectionUrlError> {
-        let written = self.parts.password.filter(|password| !password.is_empty());
-        let Some(text) = written.map(Cow::Borrowed).or_else(|| self.option(names)) else {
+        let Some((password, as_written)) = self.login(written, names, "password")? else {
             return Ok(None);
         };
-        let (password, as_written) = decode_or_keep(&text, "password")?;
         let wrapped = |open, close| password.starts_with(open) && password.ends_with(close);
         if wrapped('[', ']') || wrapped('<', '>') {
             notes.push(UrlNote::PasswordPlaceholder);
@@ -424,24 +478,23 @@ impl<'a> Fields<'a> {
         Ok(Some(Secret::new(password)))
     }
 
-    /// What all options together ask of TLS, for a server that is `local` or not.
-    fn tls(&self, local: bool) -> tls::Verdict {
-        let meanings: Vec<_> = self.tls.iter().flatten().map(|(_, m)| *m).collect();
-        tls::settle(&meanings, local)
+    /// What `url` as a whole asks of TLS, for a server that is `local` or not.
+    fn tls(&self, url: &Url<'_>, local: bool) -> tls::Verdict {
+        let options: Vec<_> = self.tls.iter().flatten().map(|(_, m)| *m).collect();
+        tls::settle(url.engine, url.scheme, &options, local)
     }
 
     /// The options that changed nothing. `dropped` are used names that were not used after all,
     /// and `secured` is whether the URL asks for TLS.
     fn unused(&self, dropped: &[&str], secured: bool) -> Unused {
-        let mut unused = Unused {
-            named: Vec::new(),
-            unnamed: usize::from(self.parts.fragment),
-        };
+        let mut unused = Unused::new(self.parts.fragment);
         for (option, tls) in self.parts.options.iter().zip(&self.tls) {
             if option.name.is_empty() && option.value.is_empty() {
                 continue;
             }
-            if let Some((name, meaning)) = tls {
+            if self.is_bare(option) {
+                unused.unnamed += 1;
+            } else if let Some((name, meaning)) = tls {
                 if meaning.is_unused(secured) {
                     unused.name(name);
                 }
@@ -466,6 +519,21 @@ struct Unused {
 }
 
 impl Unused {
+    /// A fragment counts as one unknown option.
+    fn new(fragment: bool) -> Unused {
+        Unused {
+            named: Vec::new(),
+            unnamed: usize::from(fragment),
+        }
+    }
+
+    /// Names a part that stands before the options.
+    fn name_first(&mut self, name: &'static str) {
+        if !self.named.contains(&name) {
+            self.named.insert(0, name);
+        }
+    }
+
     fn name(&mut self, name: &'static str) {
         if !self.named.contains(&name) {
             self.named.push(name);
@@ -502,6 +570,10 @@ impl Hosts {
             others += 1;
         }
         Ok(Hosts { host, port, others })
+    }
+
+    fn note(&self) -> Option<UrlNote> {
+        (self.others > 0).then_some(UrlNote::OtherHosts { count: self.others })
     }
 }
 
@@ -565,6 +637,10 @@ fn is_encoded(text: &str) -> bool {
         let hex = after.bytes().take(2).filter(u8::is_ascii_hexdigit);
         hex.count() == 2
     })
+}
+
+fn missing_note(fields: Vec<&'static str>) -> Option<UrlNote> {
+    (!fields.is_empty()).then_some(UrlNote::Missing { fields })
 }
 
 /// The first candidate with an ASCII letter or digit, made a valid connection name.

@@ -1,8 +1,8 @@
-//! Postgres and MySQL URLs.
+//! Postgres, MySQL and SQL Server URLs.
 
 use super::{
-    ConnectionUrlError, Fields, Hosts, Names, Url, UrlConnection, UrlNote, decode, first_label,
-    is_local, read_port, suggest_name,
+    ConnectionUrlError, Fields, Hosts, Names, Url, UrlConnection, first_label, is_local,
+    missing_note, read_port, suggest_name,
 };
 use crate::{ConnectionSpec, Engine, TlsMode};
 
@@ -55,16 +55,47 @@ const MYSQL: Names = Names {
     ],
 };
 
+const MSSQL: Names = Names {
+    used: &[
+        "user",
+        "userName",
+        "password",
+        "database",
+        "databaseName",
+        "port",
+        "portNumber",
+    ],
+    ignored: &[
+        "instanceName",
+        "integratedSecurity",
+        "authentication",
+        "hostNameInCertificate",
+        "applicationName",
+        "loginTimeout",
+        "applicationIntent",
+    ],
+};
+
 pub(super) fn read(url: &Url<'_>) -> Result<UrlConnection, ConnectionUrlError> {
     let postgres = url.engine == Engine::Postgres;
-    let fields = Fields::new(url, if postgres { &POSTGRES } else { &MYSQL })?;
-    if !postgres && fields.has(&["socket", "localSocket", "pipe"]) {
+    let mssql = url.engine == Engine::Mssql;
+    let names = match (postgres, mssql) {
+        (true, _) => &POSTGRES,
+        (_, true) => &MSSQL,
+        _ => &MYSQL,
+    };
+    let fields = Fields::new(url, names)?;
+    if fields.has(&["socket", "localSocket", "pipe"]) && !postgres && !mssql {
         return Err(ConnectionUrlError::Socket);
     }
 
-    let mut hosts = Hosts::read(fields.parts.hosts, postgres)?;
-    let path = fields.parts.path.strip_prefix('/').unwrap_or_default();
-    let mut database = None;
+    let (list, mut instance) = match without_instance(fields.parts.hosts) {
+        Some(list) if mssql => (list, true),
+        _ => (fields.parts.hosts.to_owned(), false),
+    };
+    let mut hosts = Hosts::read(&list, postgres)?;
+    let mut named_database = None;
+    let mut port = None;
     if postgres {
         // As in libpq, the options beat the authority and the path.
         if let Some(list) = fields.option(&["host"]) {
@@ -74,19 +105,32 @@ pub(super) fn read(url: &Url<'_>) -> Result<UrlConnection, ConnectionUrlError> {
                 ..named
             };
         }
-        if let Some(ports) = fields.text(&["port"])? {
-            hosts.port = read_port(ports.split(',').next().unwrap_or_default())?;
-        }
-        database = fields.text(&["dbname"])?;
+        port = fields.text(&["port"])?;
+        named_database = fields.text(&["dbname"])?;
+    } else if mssql {
+        port = fields.text(&["port", "portNumber"])?;
+        named_database = fields.text(&["database", "databaseName"])?;
+        // Next to a database option, the path is the instance's name, as in Go's driver.
+        instance |= named_database.is_some() && fields.parts.path.len() > 1;
+    }
+    if let Some(ports) = port {
+        hosts.port = read_port(ports.split(',').next().unwrap_or_default())?;
     }
     if hosts.host.is_empty() {
+        if mssql {
+            return Err(ConnectionUrlError::BadHost);
+        }
         hosts.host = "localhost".to_owned();
     }
-    let database = match database {
+    let database = match named_database {
         Some(database) => database,
-        None => decode(path, "database")?,
+        None => fields.path_database()?,
     };
-    let user = fields.user(&["user"])?;
+    let user = fields.user(if mssql {
+        &["user", "userName"]
+    } else {
+        &["user"]
+    })?;
 
     let mut missing = Vec::new();
     if user.is_none() {
@@ -102,7 +146,7 @@ pub(super) fn read(url: &Url<'_>) -> Result<UrlConnection, ConnectionUrlError> {
     }
 
     let local = is_local(Some(&hosts.host));
-    let tls = fields.tls(local);
+    let tls = fields.tls(url, local);
     let mut spec = ConnectionSpec::new(url.engine);
     spec.tls = tls.mode;
     let mut dropped: &[&str] = &[];
@@ -119,21 +163,19 @@ pub(super) fn read(url: &Url<'_>) -> Result<UrlConnection, ConnectionUrlError> {
             }
             _ => dropped = &["sslcert", "sslkey"],
         }
-    } else {
+    } else if !mssql {
         spec.tls_ca = fields.text(&["ssl-ca"])?;
     }
 
     let mut notes = tls.notes;
-    if hosts.others > 0 {
-        notes.push(UrlNote::OtherHosts {
-            count: hosts.others,
-        });
+    notes.extend(hosts.note());
+    let password = fields.password(fields.parts.password, &["password"], &mut notes)?;
+    notes.extend(missing_note(missing));
+    let mut unused = fields.unused(dropped, tls.secured);
+    if instance {
+        unused.name_first("instanceName");
     }
-    let password = fields.password(&["password"], &mut notes)?;
-    if !missing.is_empty() {
-        notes.push(UrlNote::Missing { fields: missing });
-    }
-    notes.extend(fields.unused(dropped, tls.secured).note());
+    notes.extend(unused.note());
 
     let suggested_name = suggest_name(&[database.as_deref(), first_label(&hosts.host)]);
     spec.host = Some(hosts.host);
@@ -146,4 +188,11 @@ pub(super) fn read(url: &Url<'_>) -> Result<UrlConnection, ConnectionUrlError> {
         suggested_name,
         notes,
     })
+}
+
+/// `host[:port]` out of `host\INSTANCE[:port]`, or None without an instance.
+fn without_instance(hosts: &str) -> Option<String> {
+    let (host, instance) = hosts.split_once('\\')?;
+    let port = instance.find(':').map_or("", |at| &instance[at..]);
+    Some(format!("{host}{port}"))
 }
