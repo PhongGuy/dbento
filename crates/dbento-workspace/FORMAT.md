@@ -53,7 +53,7 @@ A connection name matches `[A-Za-z0-9_-]+`.
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `engine` | string, required | The engine (next section). |
-| `read_only` | bool | Every statement runs read-only, enforced by the database. Defaults to `false`. |
+| `read_only` | bool | Every statement runs read-only, enforced by the database where it can be and best effort elsewhere. Defaults to `false`. |
 | `color` | string | One of `red`, `orange`, `yellow`, `green`, `teal`, `blue`, `purple`, `gray`. Red marks production. |
 | `confirm_writes` | bool | Ask before any statement that may write runs, in the app and the CLI. Defaults to `true` on a production connection (effective colour red) and `false` elsewhere. |
 | `folder` | string | The folder path the connection sits in. |
