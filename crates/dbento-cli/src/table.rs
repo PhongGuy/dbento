@@ -9,7 +9,7 @@ use dbento_core::{CapacityUnits, ColumnInfo, Engine, ExecuteError, Outcome, Resu
 
 use crate::cell::cell_text;
 use crate::confirm::Refusal;
-use crate::exec::Sink;
+use crate::exec::{Sink, WriteFate};
 use crate::json::{error_code, error_sqlstate};
 
 /// Renders `headers` and `rows` as left-aligned columns joined by ` | `, with a `-+-` rule
@@ -39,16 +39,16 @@ pub(crate) fn render(headers: &[&str], rows: &[Vec<String>]) -> String {
     lines.join("\n")
 }
 
-/// The stderr line for a failed statement; `index` counts from 0, the message from 1. `unsure` is
-/// the error's text when it leaves the statement's write in doubt.
+/// The stderr line for a failed statement; `index` counts from 0, the message from 1. `fate` is
+/// the error's text when it says what became of the statement's write.
 pub(crate) fn error_note(
     index: usize,
     error: &ExecuteError,
-    unsure: Option<&str>,
+    fate: Option<&WriteFate>,
     engine: Engine,
 ) -> String {
     let (code, message) = error_code(error, engine);
-    let message = unsure.unwrap_or(&message);
+    let message = fate.map_or(message.as_str(), WriteFate::text);
     match error_sqlstate(error) {
         Some(s) => format!(
             "error: statement {}: {message} ({code}, SQLSTATE {s})",
@@ -204,16 +204,12 @@ impl<W: Write, E: Write> Sink for TableSink<W, E> {
         index: usize,
         _sql: Option<&str>,
         error: &ExecuteError,
-        unsure: Option<&str>,
+        fate: Option<&WriteFate>,
         _elapsed: Duration,
     ) -> io::Result<()> {
         // Rows that arrived before the failure are still worth showing.
         self.flush_table()?;
-        writeln!(
-            self.err,
-            "{}",
-            error_note(index, error, unsure, self.engine)
-        )
+        writeln!(self.err, "{}", error_note(index, error, fate, self.engine))
     }
 
     fn refused(&mut self, index: usize, _sql: &str, refusal: &Refusal) -> io::Result<()> {
@@ -276,7 +272,9 @@ mod tests {
             error_note(
                 0,
                 &ExecuteError::Timeout,
-                Some("timed out, in doubt"),
+                Some(&crate::exec::WriteFate::Unsure(
+                    "timed out, in doubt".to_owned()
+                )),
                 Engine::Redis
             ),
             "error: statement 1: timed out, in doubt (timeout)"

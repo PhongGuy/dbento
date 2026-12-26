@@ -87,6 +87,13 @@ impl RunTrail {
         e.unsure_write(engine, &write.sql)
     }
 
+    /// The text of `stmt`'s own error `e` when it surely undid the statement's write, from
+    /// [`ExecuteError::undone_write`].
+    pub fn undone_of(&self, stmt: usize, engine: Engine, e: &ExecuteError) -> Option<String> {
+        let write = self.writes.iter().find(|w| w.stmt == stmt)?;
+        e.undone_write(engine, &write.sql)
+    }
+
     /// Whose an error met while asking for the next statement is: `None` when it is that next
     /// statement's own, else `Some` with the last statement executed, so `Some(None)` means
     /// that nothing was executed, never that several statements were cut.

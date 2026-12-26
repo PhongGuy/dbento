@@ -329,8 +329,10 @@ impl ToolError {
     pub(crate) fn from_execute_on(e: &ExecuteError, engine: Engine) -> Self {
         let mut error = ToolError::from_execute(e);
         // Only these engines roll the whole statement back on an error; elsewhere, and on any
-        // engine added later, a database error can follow a write that landed.
+        // engine added later, a database error can follow a write that landed. An error that tells
+        // a doubt itself proves nothing.
         let rolled_back = matches!(e, ExecuteError::Database { .. })
+            && !e.write_unconfirmed()
             && matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Duckdb);
         if rolled_back {
             error.run_class = Some(RunClass::Failed);
@@ -364,6 +366,9 @@ impl ToolError {
             error.run_class = None;
         } else if error.stopped() || e.refused_unrun(engine, sql) {
             error.run_class = Some(RunClass::Failed);
+            if let Some(undone) = e.undone_write(engine, sql) {
+                error.message = undone;
+            }
         }
         error
     }

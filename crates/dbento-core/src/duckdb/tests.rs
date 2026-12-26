@@ -1,9 +1,13 @@
-use std::sync::{Arc, mpsc as std_mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Barrier, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
 
-use super::{DuckDriver, Request, Shared};
+use tokio::sync::mpsc;
+
+use super::worker::{Event, Failure, tell};
+use super::{DuckDriver, DuckStream, Request, Shared};
 use crate::TxnState;
 use crate::duckdb::cancel::DuckCancel;
+use crate::first_step::{StepFailed, Unreported, take_unreported};
 use crate::session::ExecuteError;
 use crate::txn::TxnError;
 
@@ -56,4 +60,53 @@ async fn a_rollback_whose_worker_is_lost_is_a_session_error() {
         ),
         "a lost rollback leaves nothing committed"
     );
+}
+
+/// The worker sends a kept failure while its stream is being dropped. Wherever the two meet, the
+/// failure must be owed; the drop is moved along the send by a few spins more each round.
+#[test]
+fn a_failure_sent_while_its_stream_is_dropped_is_never_lost() {
+    const ROUNDS: u32 = 300_000;
+    let start = Instant::now();
+    let (jobs, sends) = std_mpsc::channel::<(mpsc::Sender<Event>, Unreported)>();
+    let (sent, done) = std_mpsc::channel();
+    let ready = Arc::new(Barrier::new(2));
+    let together = Arc::clone(&ready);
+    let worker = std::thread::spawn(move || {
+        for (events, unreported) in sends {
+            let failure = Failure {
+                step: StepFailed {
+                    error: ExecuteError::Timeout,
+                    keeps_failure: true,
+                },
+                undid: false,
+            };
+            together.wait();
+            tell(&events, false, failure, &unreported);
+            sent.send(()).unwrap();
+        }
+    });
+    let (mut rounds, mut lost) = (0u32, 0u32);
+    while rounds < ROUNDS && start.elapsed() < Duration::from_secs(30) {
+        let (tx, events) = mpsc::channel(1);
+        let unreported = Unreported::default();
+        let stream = DuckStream {
+            events,
+            resume: None,
+            parked: false,
+            unreported: Arc::clone(&unreported),
+        };
+        jobs.send((tx, Arc::clone(&unreported))).unwrap();
+        ready.wait();
+        for _ in 0..rounds % 400 {
+            std::hint::spin_loop();
+        }
+        drop(stream);
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+        lost += u32::from(take_unreported(&unreported).is_none());
+        rounds += 1;
+    }
+    drop(jobs);
+    worker.join().unwrap();
+    assert_eq!(lost, 0, "of {rounds} failures");
 }

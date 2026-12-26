@@ -144,7 +144,8 @@ pub struct TestBounds {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OnTruncate {
-    /// Discard the remaining rows and keep the session.
+    /// Discard the remaining rows and keep the session. DuckDB reads the queries named under
+    /// [`Close`](Self::Close) to their end first.
     #[default]
     Drain,
     /// Close the session at once, stopping the statement where the engine can; later statements
@@ -153,9 +154,13 @@ pub enum OnTruncate {
     /// libSQL the next statement, settle or close returns [`ExecuteError::WriteUnconfirmed`]
     /// instead, and other engines may not warn. On libSQL one cut inside a transaction it does not
     /// end is surely undone, so they return [`ExecuteError::SessionEnded`] naming the rollback.
-    /// SurrealDB closes only for a read and drains a write.
+    /// DuckDB first reads a query over a write in its WITH to its end, which saves it, and in an
+    /// open transaction also one that calls `nextval` or `setval`: a moved sequence is a change,
+    /// and ending it early would undo the transaction. On an endless source both run until a stop,
+    /// the timeout or the drain cap. SurrealDB closes only for a read and drains a write.
     Close,
     /// Keep the statement open at a row cut; see [`ResultStream::extend`]. A byte cut drains.
+    /// On DuckDB giving up a query that `Close` reads to its end there drains it as well.
     Park,
 }
 
@@ -876,6 +881,21 @@ impl ExecuteError {
         ))
     }
 
+    /// The whole text for the write `sql` on `engine` when this error is a stop that surely undid
+    /// it; None for any other error, and wherever [`unsure_write`](Self::unsure_write) tells a
+    /// doubt. The same rules hold for `sql`.
+    pub fn undone_write(&self, engine: Engine, sql: &str) -> Option<String> {
+        let stopped = matches!(self, ExecuteError::Cancelled | ExecuteError::Timeout);
+        (stopped && crate::classify::cancel_saves_nothing(engine, sql))
+            .then(|| self.undone_text(engine))
+    }
+
+    /// The text of [`undone_write`](Self::undone_write), for a stop already known to have undone
+    /// its write.
+    pub fn undone_text(&self, engine: Engine) -> String {
+        format!("{}; nothing it changed was saved", self.message_for(engine))
+    }
+
     /// `text`, this error's [`ExecuteError::unsure_write`], with the database's code after it as
     /// the `Display` text has it.
     pub fn with_code(&self, text: String) -> String {
@@ -981,7 +1001,6 @@ impl ExecuteError {
 
     /// This database error of a write that may have been saved, whole or in part. `doubt` follows its
     /// message, and must say so itself and ask for a check.
-    #[cfg(any(test, feature = "mongodb", feature = "libsql"))]
     pub(crate) fn doubting(mut self, doubt: &str) -> Self {
         if let ExecuteError::Database {
             message,
@@ -2035,6 +2054,8 @@ impl Session {
     /// may itself take up to 10 s: `StoppedAtDrainCap` once the server reports it interrupted,
     /// its own error or `Ok` with the session kept when it ends otherwise, and `SessionClosed`
     /// with the session closed when its end is not seen.
+    /// DuckDB also reports here, once, the failure of a query over a write in its WITH that was
+    /// read on after its result was dropped, and a dropped result that undid the transaction.
     /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB, SQL
     /// Server, Postgres and libSQL (before or after its response head) report its failure here
     /// once; MySQL has closed the connection, and libSQL past the cap closes the session, so

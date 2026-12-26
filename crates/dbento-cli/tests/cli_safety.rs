@@ -190,3 +190,24 @@ fn a_bad_timeout_explains_the_syntax() {
         "{stderr}"
     );
 }
+
+/// SQLite cannot undo what it stops once the rollback journal is off.
+#[test]
+fn a_timed_out_write_without_a_rollback_journal_says_that_part_may_have_been_saved() {
+    let ws = sqlite_ws(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER); INSERT INTO t VALUES (1, 0), (2, 0)",
+    );
+    let sql = "PRAGMA journal_mode = OFF; UPDATE t SET b = CASE WHEN a = 1 THEN 1 ELSE \
+               (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) \
+               SELECT count(*) FROM r WHERE x < t.a) END WHERE a > 0";
+    let (code, doc) = query_json(ws.path(), sql, &["--yes", "--timeout", "500ms"]);
+    assert_eq!(code, 1, "{doc}");
+    let error = &doc["statements"][1]["error"];
+    assert_eq!(error["write_unconfirmed"], true, "{doc}");
+    let said = error["message"].as_str().unwrap();
+    assert!(
+        said.contains("timed out") && said.contains("may have been saved"),
+        "{said}"
+    );
+    assert!(!said.contains("nothing it changed"), "{said}");
+}
