@@ -4918,6 +4918,7 @@ impl TabModel {
         self.pulling = false;
         self.stopping = false;
         self.withdrawn = false;
+        self.stop_asked = false;
         self.notice = None;
         self.results[0].store.reopen();
         if let Some(r) = &self.runner {
