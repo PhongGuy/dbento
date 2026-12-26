@@ -163,6 +163,7 @@ mod pg_exec;
 mod pg_explain;
 mod pg_failed_commit;
 mod pg_introspect;
+mod pg_late_error;
 mod pg_limits;
 mod pg_params;
 mod pg_params_run;

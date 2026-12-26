@@ -109,6 +109,8 @@ async fn first_cell(s: &mut Session, sql: &str) -> crate::support::Cell {
         .remove(0)
 }
 
+pub(crate) use postgres::polled_once;
+
 mod postgres {
     use super::*;
     use std::future::Future;
@@ -651,6 +653,33 @@ mod postgres {
         assert_eq!(first_cell(&mut s, "SELECT v FROM t").await, text("session"));
         closed(s).await.unwrap();
         assert_eq!(values(&fx).await.as_deref(), Some("session"));
+    }
+
+    // The commit outlasts the cap's cancel, then cancels its own statement, so an error like the
+    // cap's own follows the end of a saved write.
+    #[tokio::test]
+    async fn a_dropped_write_saved_past_the_cap_is_not_called_stopped() {
+        bounded(async {
+            let fx = pg_fixture("").await;
+            let admin = fx.db.admin().await;
+            admin.batch_execute(STUBBORN).await.unwrap();
+            let cancels = "CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                PERFORM stubborn(statement_timestamp() + interval '2 s', false); \
+                RETURN CASE WHEN pg_cancel_backend(pg_backend_pid()) THEN NULL::t END; END $$; \
+                CREATE CONSTRAINT TRIGGER lingers AFTER INSERT ON t DEFERRABLE INITIALLY \
+                DEFERRED FOR EACH ROW EXECUTE FUNCTION linger()";
+            admin.batch_execute(cancels).await.unwrap();
+            let mut opts = SessionOptions::default();
+            opts.bounds.drain = Some(Duration::from_millis(300));
+            let mut s = fx.session(opts).await;
+            run_all(&mut s, "SET log_min_duration_statement = 0", "log").await;
+            abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+            assert!(stubborn_sleeps(&fx).await, "the commit never slept");
+            settled(&mut s).await.unwrap();
+            assert_eq!(first_cell(&mut s, "SELECT v FROM t").await, text("session"));
+            closed(s).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -2089,7 +2118,7 @@ mod postgres {
     }
 
     /// Polls `f` once and drops it, returning what it answered.
-    async fn polled_once<F: Future>(f: F) -> std::task::Poll<F::Output> {
+    pub(crate) async fn polled_once<F: Future>(f: F) -> std::task::Poll<F::Output> {
         let mut f = std::pin::pin!(f);
         std::future::poll_fn(|cx| std::task::Poll::Ready(f.as_mut().poll(cx))).await
     }

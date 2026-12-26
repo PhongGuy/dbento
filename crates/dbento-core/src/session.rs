@@ -1372,9 +1372,10 @@ pub async fn connect(
         Engine::Postgres => {
             let d = PgDriver::connect(params).await?;
             let level = d.read_only_level(read_only);
+            let unconfirmed = flag(level).sharing(d.write_open());
             Ok(Session {
                 inner: SessionInner::Postgres(d),
-                unconfirmed: flag(level),
+                unconfirmed,
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -2941,7 +2942,9 @@ impl Session {
     /// session is closed.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
     /// [`ExecuteError::WriteUnconfirmed`]. On Postgres, MySQL and libSQL, when an earlier
-    /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. If
+    /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. A
+    /// stop that Postgres confirmed after such an error is told with it in one
+    /// [`ExecuteError::SessionEnded`]. If
     /// libSQL can name why the session ended, that error stands after the reason, in
     /// [`ExecuteError::SessionEnded`] where no write's fate is unknown.
     pub async fn close(self) -> Result<(), ExecuteError> {

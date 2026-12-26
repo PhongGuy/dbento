@@ -694,8 +694,11 @@ struct Owed {
     /// An error that no caller has reported, written by `keep`; `close` or `Session::settle`
     /// reports it.
     unreported: Option<Kept>,
-    /// Set once a cut under `OnTruncate::Close` has ended the session.
+    /// Set once a cut under `OnTruncate::Close`, or the drain of a possible write, has ended the
+    /// session.
     cut: Cut,
+    /// The session's flag that a sent statement's fate is unknown; see `Unread::doubt`.
+    open: Arc<AtomicBool>,
 }
 
 /// A request of the session's own that may still run, and what stopping it takes.
@@ -709,7 +712,8 @@ enum Request {
     Bare,
 }
 
-/// A cut under `OnTruncate::Close`, and whether the statement it ended may have written.
+/// What ended the session under a statement: a cut under `OnTruncate::Close` or a drain, and
+/// whether the statement may have written.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Cut {
     #[default]
@@ -718,6 +722,9 @@ enum Cut {
     Read,
     /// It ended a possible write, and no answer has said so yet.
     Untold,
+    /// The drain cap stopped a possible write, as the server confirmed, and no answer has said so
+    /// yet.
+    Stopped,
     /// It ended a possible write, and a settle, a next statement or a transaction command said so.
     Told,
 }
@@ -799,15 +806,24 @@ impl Owed {
         self.block == Block::Begin || self.closing == Block::Begin
     }
 
-    /// Whether a cut ended the session under a possible write.
+    /// Whether the session ended under a possible write.
     fn lost_a_write(&self) -> bool {
-        matches!(self.cut, Cut::Untold | Cut::Told)
+        matches!(self.cut, Cut::Untold | Cut::Stopped | Cut::Told)
+    }
+
+    /// How the possible write that ended the session is told, while no answer has done so.
+    fn untold(&self) -> Option<ExecuteError> {
+        match self.cut {
+            Cut::Untold => Some(ExecuteError::SessionClosed),
+            Cut::Stopped => Some(ExecuteError::StoppedAtDrainCap),
+            Cut::None | Cut::Read | Cut::Told => None,
+        }
     }
 
     /// The caller is about to hear that the session closed, so `close` need not repeat it. Only
     /// for an answer that passes through `Unconfirmed`, which turns it into the warning.
     fn told(&mut self) {
-        if self.cut == Cut::Untold {
+        if self.lost_a_write() {
             self.cut = Cut::Told;
         }
     }
@@ -834,8 +850,12 @@ struct Unread {
     phase: Phase,
     /// How long `phase` may still take, over every settle that reads this result.
     left: Duration,
-    /// For a `Session::commit`, the flag that its end is unknown; `finish` clears it.
-    commit: Option<Arc<AtomicBool>>,
+    /// The "done" of this statement comes after its commit; see `follows_commit`.
+    settles: bool,
+    /// That "done" has been read.
+    completed: AtomicBool,
+    /// The flag that its fate is unknown; `finish` clears it once the fate is read.
+    doubt: Option<Arc<AtomicBool>>,
 }
 
 /// How far the drain of an owed result has come.
@@ -1065,8 +1085,11 @@ async fn settle_owed(
     cancel: &PgCancel,
 ) -> Result<(), ExecuteError> {
     // Answered from here, since the client reads as closed only once the aborted task has ended.
-    if lock(owed).lost_a_write() {
-        return Err(ExecuteError::SessionClosed);
+    {
+        let o = lock(owed);
+        if o.lost_a_write() {
+            return Err(o.untold().unwrap_or(ExecuteError::SessionClosed));
+        }
     }
     // A settle dropped after it sent a close left the answer unread. It is waited out and never
     // sent again: a second ROLLBACK TO would fail the user's block.
@@ -1116,7 +1139,7 @@ async fn settle_owed(
         match end {
             End::Ended => {}
             End::Stopped => return Err(ExecuteError::StoppedAtDrainCap),
-            End::Lost => return Err(ExecuteError::SessionClosed),
+            End::Lost | End::LostAfterCommit => return Err(ExecuteError::SessionClosed),
         }
         // A cancel sent during the drain, the cap's own included, must land before the close.
         cancel.spend().await;
@@ -1145,18 +1168,25 @@ async fn settle_owed(
 }
 
 /// Notes what a dropped statement's end means for the kept error: its own error is kept, a
-/// ROLLBACK that succeeded discards a read's, and so does a write that was stopped or lost, whose
-/// fate the caller answers.
+/// ROLLBACK that succeeded discards a read's, and so does a write that was stopped or lost. That
+/// one's fate stays untold until a caller that can warn of it answers.
 fn finished(owed: &SharedOwed, effect: Effect, end: &End, error: Option<ExecuteError>) {
     let mut owed = lock(owed);
     match (end, error) {
-        (End::Ended | End::Lost, Some(e)) => owed.keep(effect, e),
-        (End::Ended, None) if effect == Effect::EndsFailedBlock => {
+        (End::Ended | End::Lost | End::LostAfterCommit, Some(e)) => owed.keep(effect, e),
+        (End::Ended | End::LostAfterCommit, None) if effect == Effect::EndsFailedBlock => {
             owed.keep(effect, commit_rolled_back());
         }
         (End::Ended, None) if effect == Effect::RollsBack => owed.rolled_back(),
-        (End::Stopped | End::Lost, _) if effect.outranks_reads() => owed.drop_read(),
-        (End::Ended | End::Stopped | End::Lost, _) => {}
+        (End::Stopped, _) if effect.outranks_reads() => {
+            owed.drop_read();
+            owed.cut = Cut::Stopped;
+        }
+        (End::Lost, None) if effect.outranks_reads() => {
+            owed.drop_read();
+            owed.cut = Cut::Untold;
+        }
+        (End::Ended | End::Stopped | End::Lost | End::LostAfterCommit, _) => {}
     }
 }
 
@@ -1172,23 +1202,36 @@ enum End {
     Ended,
     /// The server confirmed the cap's cancel (57014).
     Stopped,
-    /// The connection is gone or no end was seen: the fate is unknown.
+    /// The connection is gone or no end was seen: the fate is unknown, unless `Unread::error` is
+    /// set.
     Lost,
+    /// The connection is gone, but the statement had said that it was done and committed.
+    LostAfterCommit,
+}
+
+/// Whether `e` came after the "done" of a statement that `settles`, so it changes nothing about
+/// what was saved: a server that logs durations acts on a late cancel only then.
+fn follows_commit(settles: bool, completed: bool, e: &tokio_postgres::Error) -> bool {
+    settles && completed && e.as_db_error().is_some() && !server_ended(e)
 }
 
 /// Reads `u` to its end under the drain cap; past it, aborts what cannot write and cancels the
 /// rest, which it then reads on, since that may still commit. `Stopped` and `Lost` leave the
 /// connection aborted. Dropped midway, `u` keeps its place and can be read on.
 async fn finish(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
-    let end = read_to_end(u, cancel, abort).await;
-    // Saved or refused, the server has said which; a refusal is kept for the caller.
-    if let (End::Ended, Some(sent)) = (&end, &u.commit) {
-        sent.store(false, Ordering::SeqCst);
+    let mut end = read_to_end(u, cancel, abort).await;
+    if matches!(end, End::Lost) && u.settles && *u.completed.get_mut() {
+        end = End::LostAfterCommit;
+    }
+    // Saved, stopped or refused, the server has said which; a refusal is kept for the caller.
+    let known = !matches!(end, End::Lost) || u.error.is_some();
+    if let (true, Some(doubt)) = (known, &u.doubt) {
+        doubt.store(false, Ordering::SeqCst);
     }
     end
 }
 
-/// `finish` without what the end means for a commit.
+/// `finish` without what the end means for the statement's fate.
 async fn read_to_end(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
     let Unread {
         rows,
@@ -1196,14 +1239,26 @@ async fn read_to_end(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> 
         error,
         phase,
         left,
-        commit: _,
+        settles,
+        completed,
+        doubt: _,
     } = u;
+    let (settles, completed) = (*settles, &*completed);
+    let rows = &mut rows.by_ref().inspect(|item| {
+        if matches!(item, Ok(SimpleQueryMessage::CommandComplete(_))) {
+            completed.store(true, Ordering::SeqCst);
+        }
+    });
+    let too_late = |e: &_| follows_commit(settles, completed.load(Ordering::SeqCst), e);
     if let Phase::Draining = phase {
         // An error reads on to ReadyForQuery, so the connection is ready for the next request.
         let clock = Clock::start(left);
         let read = read_out(rows, clock.until, |e| {
             if server_ended(&e) {
                 return ControlFlow::Break(());
+            }
+            if too_late(&e) {
+                return ControlFlow::Continue(());
             }
             error.get_or_insert_with(|| execute_error(e, cancel, None));
             ControlFlow::Continue(())
@@ -1226,6 +1281,9 @@ async fn read_to_end(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> 
     let mut stopped = false;
     let mut clock = Clock::start(left);
     let read = read_stopped(rows, &mut clock, cancel.spend(), |e| {
+        if too_late(&e) {
+            return ControlFlow::Continue(());
+        }
         stopped = e.code().is_some_and(|c| c.code() == "57014");
         if stopped || server_ended(&e) {
             return ControlFlow::Break(());
@@ -1594,6 +1652,8 @@ pub(crate) struct PgStream {
     /// Cancelling the statement fails no block of the user's: it runs in the read-only wrapper
     /// or in autocommit.
     cancel_safe: bool,
+    /// Its "done" comes after its commit; see `follows_commit`.
+    settles: bool,
     close_on_truncate: bool,
     effect: Effect,
     /// The statement was not proven a read by its text; see `PgScript::current_may_write`.
@@ -1964,8 +2024,8 @@ impl Driver for PgDriver {
             script.settings_changed.store(true, Ordering::SeqCst);
         }
         // Read before the send, while the state is still the one the statement starts in.
-        let cancel_safe = lock(&script.owed).block == Block::ReadOnly
-            || block_state(&script.client) == TxnState::Idle;
+        let wrapped = lock(&script.owed).block == Block::ReadOnly;
+        let idle = block_state(&script.client) == TxnState::Idle;
         // Only here is the state surely the one the statement meets: the prepare's answer came
         // behind every earlier one.
         if script.current_effect == Effect::EndsBlock
@@ -1973,6 +2033,15 @@ impl Driver for PgDriver {
         {
             script.current_effect = Effect::EndsFailedBlock;
         }
+        // With values the commit comes after the "done". The prepare refuses a text of several
+        // statements, whose first "done" would come before the commit as well.
+        let settles = bound.is_none()
+            && !wrapped
+            && (idle
+                || matches!(
+                    script.current_effect,
+                    Effect::EndsBlock | Effect::EndsFailedBlock
+                ));
         // A bound statement runs over the extended protocol with text values and text results;
         // its rows arrive as the same stream a simple query yields, so the drain is unchanged.
         let sent = match bound.as_deref() {
@@ -2030,7 +2099,8 @@ impl Driver for PgDriver {
             abort: script.close.clone(),
             answered: false,
             completed: None,
-            cancel_safe,
+            cancel_safe: wrapped || idle,
+            settles,
             close_on_truncate: false,
             effect: script.current_effect,
             may_write: script.current_may_write,
@@ -2070,6 +2140,8 @@ impl Driver for PgDriver {
                 // the client reports the transaction state from before the statement.
                 Some(Ok(SimpleQueryMessage::CommandComplete(n))) => stream.completed = Some(n),
                 Some(Ok(_)) => {}
+                // Read on, so that the status byte is the one this error leaves.
+                Some(Err(e)) if stream.follows_commit(&e) => {}
                 Some(Err(e)) if !stream.stands_despite(&e) => {
                     stream.rows = None;
                     return Err(stream.fail(e).await);
@@ -2158,6 +2230,7 @@ impl Driver for PgDriver {
                 // Not the end yet: a bound write is only committed, or refused, after this.
                 Some(Ok(SimpleQueryMessage::CommandComplete(n))) => stream.completed = Some(n),
                 Some(Ok(_)) => {}
+                Some(Err(e)) if stream.follows_commit(&e) => {}
                 Some(Err(e)) if !stream.stands_despite(&e) => {
                     stream.rows = None;
                     return Err(stream.fail(e).await);
@@ -2234,17 +2307,24 @@ impl Driver for PgDriver {
                 lost = matches!(end, End::Lost) && error.is_none();
                 finished(&owed, effect, &end, error);
                 own = match end {
-                    End::Ended => None,
+                    End::Ended | End::LostAfterCommit => None,
                     End::Stopped => Some(ExecuteError::StoppedAtDrainCap),
                     End::Lost => Some(ExecuteError::SessionClosed),
                 };
             }
         }
         let untold = lock(&owed).cut == Cut::Untold;
-        let own = own.or_else(|| untold.then_some(ExecuteError::SessionClosed));
+        let own = own.or_else(|| lock(&owed).untold());
         // Taken last, since the end of a dropped ROLLBACK may discard it. It goes before a later
-        // write's lost answer, which the flag tells of.
-        let failure = take_unreported(&owed).or(own);
+        // write's lost answer, which the flag tells of. A stop has no flag, so it is told with it.
+        let failure = match (take_unreported(&owed), own) {
+            (Some(e), Some(stop @ ExecuteError::StoppedAtDrainCap)) => {
+                Some(ExecuteError::SessionEnded {
+                    reason: format!("an earlier statement failed: {e}; {stop}"),
+                })
+            }
+            (kept, own) => kept.or(own),
+        };
         later_lost.store(lost || untold, Ordering::SeqCst);
         drop(client);
         // The task ends only once every request is answered, the freeing of a dropped statement
@@ -2381,6 +2461,12 @@ impl PgDriver {
         Arc::clone(&self.later_lost)
     }
 
+    /// The flag that a sent statement's fate is unknown, which the session sets and the driver
+    /// clears once it has read a dropped statement's end.
+    pub(crate) fn write_open(&self) -> Arc<AtomicBool> {
+        Arc::clone(&lock(&self.owed).open)
+    }
+
     /// The session's transaction state; see `txn_state`.
     pub(crate) fn transaction_state(&self) -> TxnState {
         txn_state(&self.client, &self.owed, self.read_only)
@@ -2460,11 +2546,14 @@ impl PgDriver {
             rows: Some(Box::pin(self.client.simple_query_raw(sql).await?)),
             effect,
             left: self.cancel.drain_cap,
+            completed: false,
             commit: commit.cloned(),
         };
         while let Some(rows) = sent.rows.as_mut() {
             match rows.next().await {
+                Some(Ok(SimpleQueryMessage::CommandComplete(_))) => sent.completed = true,
                 Some(Ok(_)) => {}
+                Some(Err(e)) if follows_commit(sent.settles(), sent.completed, &e) => {}
                 Some(Err(e)) => {
                     sent.rows = None;
                     return Err(e);
@@ -2840,14 +2929,22 @@ impl PgStream {
                 cancel: self.effect.abortable() && self.cancel_safe,
             }
         };
-        lock(&self.owed).leftover = Some(Box::new(Unread {
+        let mut owed = lock(&self.owed);
+        let doubt = Some(Arc::clone(&owed.open));
+        owed.leftover = Some(Box::new(Unread {
             rows,
             kind,
             error: None,
             phase: Phase::Draining,
             left: self.cancel.drain_cap,
-            commit: None,
+            settles: self.settles,
+            completed: AtomicBool::new(self.completed.is_some()),
+            doubt,
         }));
+    }
+
+    fn follows_commit(&self, e: &tokio_postgres::Error) -> bool {
+        follows_commit(self.settles, self.completed.is_some(), e)
     }
 
     /// Whether the statement is done although `e` ended the connection: its CommandComplete had
@@ -2890,12 +2987,22 @@ struct Sent<'a> {
     rows: Option<Pin<Box<SimpleQueryStream>>>,
     effect: Effect,
     left: Duration,
+    /// Its CommandComplete has been read.
+    completed: bool,
     commit: Option<Arc<AtomicBool>>,
+}
+
+impl Sent<'_> {
+    /// Only a COMMIT's "done" says that something was saved.
+    fn settles(&self) -> bool {
+        self.effect == Effect::EndsBlock
+    }
 }
 
 impl Drop for Sent<'_> {
     fn drop(&mut self) {
         if let Some(rows) = self.rows.take() {
+            let settles = self.settles();
             lock(self.owed).leftover = Some(Box::new(Unread {
                 rows,
                 kind: Leftover::Unanswered {
@@ -2905,7 +3012,9 @@ impl Drop for Sent<'_> {
                 error: None,
                 phase: Phase::Draining,
                 left: self.left,
-                commit: self.commit.take(),
+                settles,
+                completed: AtomicBool::new(self.completed),
+                doubt: self.commit.take(),
             }));
         }
     }
