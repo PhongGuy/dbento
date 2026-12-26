@@ -1390,7 +1390,15 @@ async fn finish(
         Tail::Lost => Some(LOST.to_owned()),
         Tail::Unconfirmed => None,
         Tail::StoppedAtCap => Some(ExecuteError::StoppedAtDrainCap.message_for(engine)),
-        Tail::Escaped => Some(ExecuteError::ReadOnlyEscaped.message_for(engine)),
+        Tail::Escaped => {
+            let e = ExecuteError::ReadOnlyEscaped;
+            // A read parked at its cap ended without telling its error. An export or a count,
+            // which is no run, shows the error as its own end.
+            if run.id.is_some() && !run.told.contains(&e.to_string()) {
+                let _ = events.send(late(&mut run, engine, &e, answered)).await;
+            }
+            Some(e.message_for(engine))
+        }
         Tail::Cut { .. } if s.is_read_only() && !keep_state => Some(CUT_READ_ONLY.to_owned()),
         Tail::Clean | Tail::Answered | Tail::Cut { .. } => {
             if matches!(tail, Tail::Cut { .. }) {
@@ -3914,6 +3922,50 @@ mod tests {
             panic!("{event:?}");
         };
         assert_eq!(message, e.to_string());
+    }
+
+    /// A read parked at its cap shows its rows, not the error that ended it, and a read-only tab
+    /// shows no `Disconnected`, so only the late failure can tell it that its read escaped.
+    #[tokio::test]
+    async fn an_escape_no_statement_told_is_reported_as_the_run_ends() {
+        let escape = ExecuteError::ReadOnlyEscaped.to_string();
+        // An export or a count is no run, and shows the error as its own end.
+        for (id, told, want) in [
+            (Some(7), Vec::new(), true),
+            (Some(7), vec![escape.clone()], false),
+            (None, Vec::new(), false),
+        ] {
+            let (_dir, spec) = lite();
+            let options = |_: &dbento_core::ConnectionConfig| {
+                let mut o = dbento_core::SessionOptions::default();
+                o.force_read_only = true;
+                o
+            };
+            let Ok(opened) = super::open_or_fix(&spec, options).await else {
+                panic!("the SQLite file opens");
+            };
+            let mut session = Some(opened);
+            let mut trail = dbento_core::RunTrail::default();
+            trail.executed(0);
+            let run = super::SettledRun { id, trail, told };
+            let (events, seen) = async_channel::unbounded();
+            super::finish(&mut session, &mut false, Tail::Escaped, false, run, &events).await;
+            assert!(session.is_none());
+            let mut late = Vec::new();
+            while let Ok(event) = seen.try_recv() {
+                let Event::SettleFailed {
+                    run_id,
+                    stmt,
+                    message,
+                } = event
+                else {
+                    panic!("{event:?}");
+                };
+                late.push((run_id, stmt, message));
+            }
+            let expected = want.then(|| (Some(7), Some(0), escape.clone()));
+            assert_eq!(late, Vec::from_iter(expected), "{id:?}");
+        }
     }
 
     #[test]

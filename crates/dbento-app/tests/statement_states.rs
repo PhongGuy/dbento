@@ -730,6 +730,19 @@ fn a_late_libsql_stop_keeps_its_doubt_in_the_body() {
     );
 }
 
+/// An escape from the read-only transaction words the doubt its own way too.
+#[test]
+fn a_late_escape_keeps_its_doubt_in_the_body() {
+    let mut r = ended(0, "SELECT f()", Some(stop(StopReason::User)));
+    r.after = Aftermath::Failed(ExecuteError::ReadOnlyEscaped.to_string());
+    assert_eq!(
+        dbento_app::result_body::result_body(&[r], None),
+        dbento_app::result_body::ResultBody::Stopped(
+            "Stopped, then failed. The write may or may not have been saved.".into()
+        )
+    );
+}
+
 #[gpui_kit::test]
 fn a_late_failure_without_rows_does_not_say_no_rows(cx: &mut TestAppContext) {
     let done = StatementEnd::Complete(Outcome::complete(0));
