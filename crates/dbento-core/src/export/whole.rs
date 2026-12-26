@@ -284,7 +284,7 @@ pub async fn export_statement(
     )
     .await;
     // The session is made whole before the file can appear.
-    let lost = restore(session, mode).await;
+    let lost = told_first(&pumped, restore(session, mode).await);
     let Pumped { sink, rows, end } = match (pumped, lost) {
         (Ok(pumped), None) => pumped,
         (Ok(pumped), Some(e)) => {
@@ -338,6 +338,26 @@ async fn restore(session: &mut Session, mode: ReadOnlyMode) -> Option<ExecuteErr
         (Err(e), _) if e.closes_session() => Some(e),
         (_, Err(e)) => Some(e),
         (Ok(()) | Err(_), Ok(())) => None,
+    }
+}
+
+/// The error to tell of a session lost as `lost`. A statement that left its read-only transaction
+/// closed the session itself, so the settle finds only a closed one and the escape is told instead.
+fn told_first(
+    pumped: &Result<Pumped, ExportError>,
+    lost: Option<ExecuteError>,
+) -> Option<ExecuteError> {
+    let met = match pumped {
+        Ok(Pumped {
+            end: End::Failed(e),
+            ..
+        })
+        | Err(ExportError::SessionLost(e) | ExportError::Execute(e)) => Some(e),
+        Ok(_) | Err(_) => None,
+    };
+    match met {
+        Some(ExecuteError::ReadOnlyEscaped) => Some(ExecuteError::ReadOnlyEscaped),
+        _ => lost,
     }
 }
 

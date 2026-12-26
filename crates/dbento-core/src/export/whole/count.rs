@@ -3,7 +3,7 @@
 
 use super::{
     Availability, Disarm, End, ExportCancel, ExportProgress, Pumped, Scalar, Sink, Want, failed,
-    pump, restore, whole_result_export,
+    pump, restore, told_first, whole_result_export,
 };
 use crate::export::{ExportError, ExportRefusal};
 use crate::rowedit::{Browse, BrowseError, EditTarget, browse_count_sql};
@@ -174,7 +174,7 @@ pub async fn count_statement(
     )
     .await;
     // A lost session beats every other outcome: the caller has to reopen it.
-    if let Some(e) = restore(session, mode).await {
+    if let Some(e) = told_first(&pumped, restore(session, mode).await) {
         return Err(CountError::SessionLost(e));
     }
     let Pumped { sink, rows, end } = pumped.map_err(|e| counted(e, 0))?;

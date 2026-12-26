@@ -2,9 +2,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    ARG_PRAGMAS, Availability, BARE_PRAGMAS, CountError, CountJob, ExportCancel, ExportJob,
-    ExportProgress, count_statement, export_statement, names_pragma, pragma_admitted, result_count,
-    whole_result_export,
+    ARG_PRAGMAS, Availability, BARE_PRAGMAS, CountError, CountJob, End, ExportCancel, ExportJob,
+    ExportProgress, Pumped, Sink, count_statement, export_statement, names_pragma, pragma_admitted,
+    result_count, told_first, whole_result_export,
 };
 use crate::export::{ExportCut, ExportError, ExportFormat, ExportOptions, ExportRefusal};
 use crate::session::ReadOnlyMode;
@@ -500,4 +500,36 @@ async fn a_scalar_count_reads_one_whole_number_and_nothing_else() {
         let r = count_statement(&mut s, CountJob::scalar(sql), &ExportCancel::new(), &quiet).await;
         assert!(matches!(r, Err(CountError::NotACount)), "{sql}: {r:?}");
     }
+}
+
+#[test]
+fn an_escape_met_while_reading_outranks_the_closed_session_it_left() {
+    let failed = |e| {
+        Ok(Pumped {
+            sink: Sink::Count,
+            rows: 1,
+            end: End::Failed(e),
+        })
+    };
+    let closed = || Some(ExecuteError::SessionClosed);
+    for met in [
+        failed(ExecuteError::ReadOnlyEscaped),
+        Err(ExportError::SessionLost(ExecuteError::ReadOnlyEscaped)),
+        Err(ExportError::Execute(ExecuteError::ReadOnlyEscaped)),
+    ] {
+        for lost in [closed(), None] {
+            let told = told_first(&met, lost);
+            assert!(
+                matches!(told, Some(ExecuteError::ReadOnlyEscaped)),
+                "{told:?}"
+            );
+        }
+    }
+    let other = failed(ExecuteError::Timeout);
+    let told = told_first(&other, closed());
+    assert!(
+        matches!(told, Some(ExecuteError::SessionClosed)),
+        "{told:?}"
+    );
+    assert!(told_first(&other, None).is_none());
 }

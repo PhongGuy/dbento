@@ -274,9 +274,20 @@ async fn a_read_only_plan_never_keeps_what_a_function_wrote() {
             opts.force_read_only = true;
             let mut s = fx.session(opts).await;
             let lift = format!("SET SESSION {var} = 0");
-            let _ = crate::support::run(&mut s, &lift, dbento_core::Limits::default()).await;
-            let sql = "SELECT * FROM (SELECT f_log() AS x) d";
-            let _ = s.explain(&req(sql, ExplainMode::Plan)).await;
+            let limit = std::time::Duration::from_secs(60);
+            let lifting = crate::support::run(&mut s, &lift, dbento_core::Limits::default());
+            let lifted = tokio::time::timeout(limit, lifting)
+                .await
+                .expect("the lift hung");
+            assert!(lifted.iter().all(Result::is_ok), "{label}: the lift failed");
+            let sql = req("SELECT * FROM (SELECT f_log() AS x) d", ExplainMode::Plan);
+            let r = tokio::time::timeout(limit, s.explain(&sql))
+                .await
+                .expect("the plan hung");
+            assert!(
+                matches!(r, Err(ExecuteError::ReadOnlyViolation { .. })),
+                "{label}: {r:?}"
+            );
             let wrote = fx.db.scalar("SELECT COUNT(*) FROM log").await;
             assert_eq!(wrote.as_deref(), Some("0"), "{label}");
             // The session goes on.
