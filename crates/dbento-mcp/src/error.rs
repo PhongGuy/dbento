@@ -430,15 +430,15 @@ impl ToolError {
     /// This failure of a granted call before its statement was sent, as the `not_run` answer for
     /// request `id`: every field it carried stays, and the message first says the grant is spent.
     pub(crate) fn into_not_run(mut self, id: &str) -> Self {
-        // A connection that cannot write refuses the retry too.
-        let retry = if self.code == "read_only_connection" {
-            ""
-        } else {
-            "; retry the identical call to ask the user again"
+        // The identical call would only be refused again, before anyone is asked.
+        let retry = match self.code {
+            "no_connection" | "read_only_connection" | "database" | "syntax" | "unsupported" => "",
+            _ => "; retry the identical call to ask the user again",
         };
         self.code = "not_run";
         self.message = format!(
-            "nothing reached the database and approval request {id} is spent{retry}; {}",
+            "the statement was not sent, so nothing ran, and approval request {id} is \
+             spent{retry}; {}",
             self.message
         );
         self.with_request_id(id)
@@ -985,6 +985,33 @@ mod tests {
         let message = v["error"]["message"].as_str().unwrap_or_default();
         assert!(message.contains("request abc is spent"), "{v}");
         assert!(message.ends_with("; refused"), "{v}");
+    }
+
+    #[test]
+    fn a_call_that_was_not_sent_advises_a_retry_only_where_one_can_help() {
+        let retry = "; retry the identical call to ask the user again";
+        for (code, advised) in [
+            ("connect", true),
+            ("secret", true),
+            ("timeout", true),
+            ("no_connection", false),
+            ("read_only_connection", false),
+            ("database", false),
+            ("syntax", false),
+            ("unsupported", false),
+        ] {
+            let e = ToolError::new(code, "why".to_owned()).into_not_run("abc");
+            let advice = if advised { retry } else { "" };
+            assert_eq!(e.code(), "not_run", "{code}");
+            assert_eq!(
+                e.message(),
+                format!(
+                    "the statement was not sent, so nothing ran, and approval request abc is \
+                     spent{advice}; why"
+                ),
+                "{code}"
+            );
+        }
     }
 
     #[test]

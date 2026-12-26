@@ -262,9 +262,9 @@ async fn an_error_after_a_procedure_committed_leaves_the_grant_unknown() {
     }
 }
 
-/// Approves a waiting UPDATE, holds its prepare on a lock of the table while `setting` is added to
-/// the connection, then lets the prepare finish. Gives the call's message.
-async fn changed_while_prepared(setting: &str) -> String {
+/// Approves a waiting UPDATE, holds its prepare on a lock of the table while `edit` rewrites
+/// dbento.toml, then lets the prepare finish. Gives the call's message.
+async fn changed_while_prepared(edit: impl FnOnce(String) -> String) -> String {
     let db = pg_db().await;
     let locker = db.admin().await;
     locker
@@ -303,7 +303,7 @@ async fn changed_while_prepared(setting: &str) -> String {
     assert!(until(&db, &blocked, "1").await, "the prepare never waited");
     let toml = server.root().join("dbento.toml");
     let text = std::fs::read_to_string(&toml).unwrap();
-    std::fs::write(&toml, format!("{text}\n{setting}\n")).unwrap();
+    std::fs::write(&toml, edit(text)).unwrap();
     locker.batch_execute("COMMIT").await.unwrap();
     let e = finish(handle).await;
     assert_eq!(
@@ -342,13 +342,25 @@ async fn finish(call: RequestHandle<RoleClient>) -> Result<Value, Value> {
 
 #[tokio::test]
 async fn a_connection_made_read_only_while_the_statement_is_prepared_is_sent_nothing() {
-    let message = changed_while_prepared("read_only = true").await;
+    let message = changed_while_prepared(|t| format!("{t}\nread_only = true\n")).await;
     assert!(message.contains("is read-only"), "{message}");
     assert!(!message.contains("retry"), "{message}");
 }
 
 #[tokio::test]
 async fn a_target_changed_while_the_statement_is_prepared_is_sent_nothing() {
-    let message = changed_while_prepared("statement_timeout = \"25s\"").await;
+    let message = changed_while_prepared(|t| format!("{t}\nstatement_timeout = \"25s\"\n")).await;
     assert!(message.contains("changed"), "{message}");
+}
+
+#[tokio::test]
+async fn a_connection_removed_while_the_statement_is_prepared_advises_no_retry() {
+    let message = changed_while_prepared(|_| "dbento = 1\n".to_owned()).await;
+    assert!(
+        message.starts_with("the statement was not sent, so nothing ran, and approval request "),
+        "{message}"
+    );
+    assert!(message.contains("no connection named"), "{message}");
+    assert!(message.contains("call list_connections"), "{message}");
+    assert!(!message.contains("retry"), "{message}");
 }
