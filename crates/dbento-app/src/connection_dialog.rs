@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use dbento_core::{
     AuthLevel, Color, ConnectionSpec, Databases, Engine, FieldKind, Folder, FolderPath, FormField,
-    ProxyKind, Secret, SecretSource, TlsMode, UrlNote, inherited_color, parse_connection_url,
-    proxy_engine, secret_env_var, valid_database_name,
+    ProxyKind, Secret, SecretSource, TlsMode, UrlNote, inherited_color, is_connection_url,
+    parse_connection_url, proxy_engine, secret_env_var, valid_database_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -19,10 +19,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window, div, px,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Pixels,
+    Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    TestSupportExt as _, Window, div, px,
 };
 
 use crate::confirm::{self, ChoiceStyle, with_keys};
@@ -1874,10 +1874,10 @@ impl ConnectionForm {
         label: &'static str,
         id: &'static str,
         field: Field,
-        cx: &App,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let input = Self::styled(Input::new(self.input(field)), field != Field::Name, cx);
-        let input = self.marked(input, field, cx);
+        let input = Self::takes_url(self.marked(input, field, cx), field, cx);
         let input = if matches!(
             field,
             Field::Password
@@ -1891,6 +1891,81 @@ impl ConnectionForm {
             input
         };
         Self::row(label, div().id(id).test_support().child(input), cx)
+    }
+
+    // A URL pasted into a field that names the server fills the form instead. A refused one
+    // stays out of the field too, since it may hold a password that would then be in sight.
+    fn takes_url(input: Input, field: Field, cx: &Context<Self>) -> Input {
+        if !matches!(field, Field::Host | Field::Uri | Field::Url) {
+            return input;
+        }
+        let form = cx.weak_entity();
+        input.on_paste(move |item, window, cx| {
+            let text = item.text().unwrap_or_default();
+            if !is_connection_url(&text) {
+                return false;
+            }
+            let _ = form.update(cx, |form, cx| form.fill_from_url(&text, window, cx));
+            true
+        })
+    }
+
+    // The Paste URL button and, under its help, what the last paste did. The button comes
+    // first, so it stays under the pointer when those lines come and go.
+    fn url_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let paste = ui::secondary(Button::new("conn-paste-url"))
+            .small()
+            .label("Paste URL")
+            .on_click(cx.listener(|this, _, window, cx| {
+                let copied = cx.read_from_clipboard().and_then(|item| item.text());
+                this.fill_from_url(&copied.unwrap_or_default(), window, cx);
+            }));
+        let mut rows = vec![
+            Self::row("URL", h_flex().child(paste), cx),
+            Self::help_line(
+                "conn-paste-url-help".into(),
+                "Fills the form from a copied connection URL.",
+                cx,
+            ),
+        ];
+        if self.filled_from_url() {
+            let undo = ui::secondary(Button::new("conn-url-undo"))
+                .small()
+                .label("Undo")
+                .on_click(cx.listener(|this, _, window, cx| this.undo_url_fill(window, cx)));
+            let says = Self::dim_line("conn-url-filled".into(), "Filled from the URL.".into(), cx);
+            let line = h_flex()
+                .gap_2()
+                .pl(px(LABEL_WIDTH + 12.))
+                .child(says.flex_1().min_w_0())
+                .child(undo);
+            rows.push(line.into_any_element());
+        }
+        if !self.url_notes.is_empty() {
+            let lines = self.url_notes.iter().enumerate().map(|(ix, says)| {
+                Self::dim_line(("conn-url-note", ix).into(), says.clone().into(), cx)
+            });
+            let block = v_flex()
+                .id("conn-url-notes")
+                .aria_label(SharedString::from(self.url_notes.join(" ")))
+                .test_support()
+                .gap_1()
+                .pl(px(LABEL_WIDTH + 12.))
+                .children(lines);
+            rows.push(block.into_any_element());
+        }
+        if let Some(says) = self.url_error.clone() {
+            let line = div()
+                .id("conn-url-error")
+                .aria_label(SharedString::from(says.clone()))
+                .test_support()
+                .pl(px(LABEL_WIDTH + 12.))
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(says);
+            rows.push(line.into_any_element());
+        }
+        rows
     }
 
     // A path field with a picker button after it, the button's id being the field's plus `-pick`.
@@ -1935,13 +2010,14 @@ impl ConnectionForm {
         label: &'static str,
         (id, field): (&'static str, Field),
         (port_id, port_field): (&'static str, Field),
-        cx: &App,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let host = self.marked(
             Self::styled(Input::new(self.input(field)), true, cx),
             field,
             cx,
         );
+        let host = Self::takes_url(host, field, cx);
         let port = Self::styled(Input::new(self.input(port_field)), true, cx).w(px(PORT_WIDTH));
         let port = self.marked(port, port_field, cx);
         let line = h_flex()
@@ -2060,15 +2136,19 @@ impl ConnectionForm {
 
     // A dim line under a row, aligned with the controls, as the notes are.
     fn help_line(id: SharedString, says: &'static str, cx: &App) -> AnyElement {
+        Self::dim_line(id.into(), says.into(), cx)
+            .pl(px(LABEL_WIDTH + 12.))
+            .into_any_element()
+    }
+
+    fn dim_line(id: ElementId, says: SharedString, cx: &App) -> impl IntoElement + Styled + use<> {
         div()
             .id(id)
-            .aria_label(says)
+            .aria_label(says.clone())
             .test_support()
-            .pl(px(LABEL_WIDTH + 12.))
             .text_xs()
             .text_color(theme::dim(cx))
             .child(says)
-            .into_any_element()
     }
 
     // A parent lists its databases through Database, so in All or Choose its help says so
@@ -2839,11 +2919,12 @@ impl Render for ConnectionForm {
             window,
             cx,
         );
-        let mut first = vec![self.text_row("Name", "conn-name", Field::Name, cx)];
+        let mut first = self.url_rows(cx);
+        first.push(self.text_row("Name", "conn-name", Field::Name, cx));
         first.extend(self.error_line(Some(ErrorAt::Field(Field::Name)), cx));
         first.push(Self::row("Engine", engine, cx));
         let mut sections: Vec<(&'static str, Vec<AnyElement>)> = vec![("Connection", first)];
-        // Rows join the section of the same title, so Name and Engine lead Connection and the
+        // Rows join the section of the same title, so URL, Name and Engine lead Connection and the
         // common rows end Options, which SQLite's descriptor lacks.
         let form = dbento_core::connection_form(self.engine);
         for s in &form.sections {

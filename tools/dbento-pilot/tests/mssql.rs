@@ -86,8 +86,12 @@ async fn fill(pilot: &Pilot, id: &str, text: &str) {
         .await;
 }
 async fn launch(ws: &Path, password: &str) -> Pilot {
+    launch_at(ws, password, 800).await
+}
+async fn launch_at(ws: &Path, password: &str, height: u32) -> Pilot {
     let pilot = Pilot::start().await;
     let mut args = launch_args("headless", ws);
+    args["height"] = json!(height);
     args["env"] = json!({ dbento_testkit::MS_SECRET_VAR: password });
     pilot.ok("launch", args).await;
     pilot
@@ -121,8 +125,9 @@ async fn a_sql_server_connection_made_in_the_dialog_tests_saves_opens_and_browse
     let ws = tempfile::tempdir().unwrap();
     std::fs::write(ws.path().join("dbento.toml"), "dbento = 1\n").unwrap();
 
-    // Made through the dialog: the password comes from the variable, TLS is off.
-    let pilot = launch(ws.path(), db.password()).await;
+    // Made through the dialog: the password comes from the variable, TLS is off. The window is
+    // tall enough that the TLS row is in view without scrolling.
+    let pilot = launch_at(ws.path(), db.password(), 1100).await;
     click(&pilot, "connection-new", json!({})).await;
     until(&pilot, "the dialog", |t| {
         find_node(t, "conn-name").is_some()

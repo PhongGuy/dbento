@@ -56,6 +56,7 @@ mod connection_steady;
 mod connection_test_mysql;
 mod connection_test_pg;
 mod connection_url_fill;
+mod connection_url_paste;
 mod copy;
 mod count_footer;
 mod count_toolbar;

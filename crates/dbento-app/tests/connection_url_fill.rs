@@ -300,7 +300,9 @@ fn save_puts_the_password_in_the_keychain_and_not_in_the_file(cx: &mut TestAppCo
         text.contains("[connections.d]")
     });
     let key = SecretKey::password(dir.clone(), "d", &support::pin_of(&dir, "d"));
-    let store = o.shell.read_with(cx, |s, _| s.services().store.clone());
+    let store = o
+        .shell
+        .read_with(cx, |s, _| std::sync::Arc::clone(&s.services().store));
     support::wait_real(cx, "the stored secret", |_| {
         store.get(&key).unwrap().is_some()
     });
