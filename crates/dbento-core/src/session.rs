@@ -3767,6 +3767,7 @@ mod tests {
             "INSERT INTO t VALUES (';', \"a;b\", `c;d`) garbage",
             "INSERT INTO t VALUES ('it\\'s fine') garbage",
             "/*!80000 INSERT */ INTO t VALUES (1)",
+            "/*!80000 INSERT */ INTO t VALUES (1) garbage;\n",
             "SET STATEMENT max_statement_time=5 FOR DELETE FROM t WHER a",
             "UPDATE t SET iff = 1 WHER a",
             "IFF x",
@@ -3799,6 +3800,12 @@ mod tests {
             "INSERT INTO t VALUES (1); /*!80000 SELEC */",
             // With NO_BACKSLASH_ESCAPES the string ends before the semicolon.
             "INSERT INTO t VALUES ('\\'); SELEC 1 -- '",
+            "SET STATEMENT default_master_connection='\\' FOR CALL p() -- '",
+            // The server skips the first comment and runs the second.
+            "/*!999999 SELECT */ /*!50003 CALL p() */",
+            "/*!999999 SELECT */ /*!50003call p() */",
+            "/*!999999 SELECT ' */ /*M!100100 BEGIN NOT ATOMIC DELETE FROM t; PREPARE s FROM 'x'; END */ -- '",
+            "/*!999999 SELECT ' */ /*!50003 DELETE FROM t; SELEC 1 */ -- '",
         ] {
             assert_eq!(doubt("1064", sql).as_deref(), Some(kept), "{sql}");
         }
