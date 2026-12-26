@@ -102,6 +102,38 @@ impl SshRoute {
     }
 }
 
+/// Who signs an AWS connection's calls. It has no `Debug`, since it names an account or a key.
+#[cfg(feature = "dynamodb")]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum AwsWho {
+    /// The access key id: long-lived keys, or session keys that tell nothing better.
+    Key(String),
+    /// The account id behind session keys, which stays the same when they are refreshed.
+    Account(String),
+    /// Session keys that expire and name no account, so a switch of account cannot be noticed.
+    Rotating,
+}
+
+#[cfg(feature = "dynamodb")]
+impl AwsWho {
+    /// Who signs with `credentials`. Of the session token only its presence counts, and the secret
+    /// key is never read.
+    pub(crate) fn of(credentials: &aws_credential_types::Credentials) -> AwsWho {
+        let key = || AwsWho::Key(credentials.access_key_id().to_owned());
+        if credentials.session_token().is_none() {
+            return key();
+        }
+        // A refresh swaps the key, so the account comes first. Without one, a key that never
+        // expires is still a stable name, and one that does is not.
+        let account = credentials.account_id().map(|a| a.as_str());
+        match account.filter(|a| !a.trim().is_empty()) {
+            Some(account) => AwsWho::Account(account.to_owned()),
+            None if credentials.expiry().is_none() => key(),
+            None => AwsWho::Rotating,
+        }
+    }
+}
+
 /// What one session really reached, as its driver found it when it connected. Opaque: it can only
 /// be turned into an approval target, and its `Debug` shows nothing.
 #[derive(Clone, Default)]
@@ -110,6 +142,19 @@ pub struct SessionReached {
     pub(crate) file: Option<FileId>,
     /// The way its tunnel took; `None` without one, and when it is not known.
     pub(crate) route: Option<SshRoute>,
+    /// The region a DynamoDB session signs for, and who signs; `None` on other engines.
+    #[cfg(feature = "dynamodb")]
+    pub(crate) aws: Option<(String, AwsWho)>,
+}
+
+impl SessionReached {
+    /// The region the session signs for, when it is a DynamoDB one that could tell.
+    pub(crate) fn region(&self) -> Option<&str> {
+        #[cfg(feature = "dynamodb")]
+        return self.aws.as_ref().map(|(region, _)| region.as_str());
+        #[cfg(not(feature = "dynamodb"))]
+        None
+    }
 }
 
 impl fmt::Debug for SessionReached {

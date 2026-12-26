@@ -1707,7 +1707,15 @@ impl Session {
                 ..SessionReached::default()
             };
         }
+        #[cfg(feature = "dynamodb")]
+        let aws = if let SessionInner::Dynamodb(d) = &self.inner {
+            d.reached()
+        } else {
+            None
+        };
         SessionReached {
+            #[cfg(feature = "dynamodb")]
+            aws,
             route: self.ssh.as_ref().and_then(|l| l.reached()).cloned(),
             ..SessionReached::default()
         }

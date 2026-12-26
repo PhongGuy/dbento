@@ -35,7 +35,7 @@ pub const APPROVAL_POLL: Duration = Duration::from_secs(1);
 pub const FOLDER_TIP_DROP: f32 = 6.;
 
 /// What the dialog says when the connection now resolves to another target than the request's.
-pub const CHANGED_NOTE: &str = "This connection changed after the AI asked. Approving can only ever run against the target shown.";
+pub const CHANGED_NOTE: &str = "This connection, or what it points at, changed after the AI asked. Approving can only ever run against the target the AI asked for.";
 
 /// One request as the dialog shows it, with its connection's tag read from its own workspace.
 #[derive(Debug, Clone)]

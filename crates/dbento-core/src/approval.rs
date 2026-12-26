@@ -16,9 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "dynamodb")]
+use crate::reached::AwsWho;
 use crate::reached::{FileId, SessionReached, SshRoute, file_id};
 use crate::session::{Unguarded, Writes};
-use crate::{AiConfig, ConnectionConfig};
+use crate::{AiConfig, ConnectionConfig, Engine};
 
 mod key;
 
@@ -140,7 +142,7 @@ enum Reached {
     Nothing,
     /// A hash of what the connection reaches.
     Seen(String),
-    /// A tunnel, whose way only a session can tell.
+    /// A tunnel or a DynamoDB connection, whose way or signer only a session can tell.
     Unseen,
     /// A database file that is not there or cannot be identified.
     Missing,
@@ -156,8 +158,8 @@ impl Reached {
     }
 }
 
-/// What a connection resolves to when a call is filed: its configuration, the database file or SSH
-/// route behind it, and the target as the user reads it. Holds no secret.
+/// What a connection resolves to when a call is filed: its configuration, the database file, SSH
+/// route or AWS account behind it, and the target as the user reads it. Holds no secret.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalTarget {
@@ -169,25 +171,32 @@ pub struct ApprovalTarget {
 
 impl ApprovalTarget {
     /// The target of `conn` as it resolves now, its `ai` table included, since that decides which
-    /// login a call runs as and what it may read. A tunnel's is not known, since only a session can
-    /// tell its way. Blocks on a stat for SQLite and DuckDB.
+    /// login a call runs as and what it may read. A tunnel's and DynamoDB's are not known, since
+    /// only a session can tell the way or who signs. Blocks on a stat for SQLite and DuckDB.
     pub fn of(conn: &ConnectionConfig) -> ApprovalTarget {
         let reached = match conn.file_path() {
             Some(path) => Reached::file(file_id(path).as_ref()),
-            None if conn.ssh().is_some() => Reached::Unseen,
+            None if conn.ssh().is_some() || conn.engine() == Engine::Dynamodb => Reached::Unseen,
             None => Reached::Nothing,
         };
-        ApprovalTarget::reaching(conn, reached, None)
+        ApprovalTarget::reaching(conn, reached, &SessionReached::default())
     }
 
-    /// The target of `conn` when it reaches `reached`, by `route` if that is known.
+    /// The target of `conn` when it reaches `reached`, shown with the region and route in `facts`.
     fn reaching(
         conn: &ConnectionConfig,
         reached: Reached,
-        route: Option<&SshRoute>,
+        facts: &SessionReached,
     ) -> ApprovalTarget {
         let (mut binding, mut display) = (conn.session_binding(), conn.display_target());
-        if let Some(route) = route {
+        // Without a region of its own the target starts with a note in parentheses in its place.
+        if conn.region().is_none()
+            && let Some(region) = facts.region()
+            && let Some((_, rest)) = display.split_once(')')
+        {
+            display = format!("{region}{rest}");
+        }
+        if let Some(route) = &facts.route {
             display.push_str(&format!(" through {}", route.shown()));
         }
         if let Some(ai) = conn.ai() {
@@ -240,7 +249,8 @@ impl ApprovalTarget {
     }
 
     /// Lowercase hex SHA-256 of the connection's session binding, its `ai` table when it has one,
-    /// and what stands behind it: its database file's identity, or its SSH route under a local key.
+    /// and what stands behind it: its database file's identity, or its SSH route, AWS region and
+    /// signer under a local key.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
@@ -561,8 +571,10 @@ impl ApprovalStore {
     }
 
     /// The target of `conn` as the session behind `reached` found it: the database file it has
-    /// open, whatever is at the path now, or the way its tunnel took. Any other connection has its
-    /// `ApprovalTarget::of`. Only a tunnel reads the folder's key, so only a tunnel can fail. Blocks.
+    /// open, whatever is at the path now, or the way its tunnel took and the AWS region and signer
+    /// of DynamoDB. A session that lacks one of these leaves the target unknown, and any other
+    /// connection has its `ApprovalTarget::of`. Only a tunnel or DynamoDB reads the folder's key,
+    /// so only they can fail. Blocks.
     pub fn target_of(
         &self,
         conn: &ConnectionConfig,
@@ -570,20 +582,31 @@ impl ApprovalStore {
     ) -> Result<ApprovalTarget, ApprovalError> {
         #[derive(Serialize)]
         struct Facts<'a> {
-            ssh: &'a SshRoute,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ssh: Option<&'a SshRoute>,
+            #[cfg(feature = "dynamodb")]
+            #[serde(skip_serializing_if = "Option::is_none")]
+            aws: Option<&'a (String, AwsWho)>,
         }
         if conn.file_path().is_some() {
             let file = Reached::file(reached.file.as_ref());
-            return Ok(ApprovalTarget::reaching(conn, file, None));
+            return Ok(ApprovalTarget::reaching(conn, file, reached));
         }
-        let Some(route) = reached.route.as_ref().filter(|_| conn.ssh().is_some()) else {
+        let (tunnel, dynamo) = (conn.ssh().is_some(), conn.engine() == Engine::Dynamodb);
+        // Half of the facts proves nothing, so both must be there where both are needed.
+        let untold = (tunnel && reached.route.is_none()) || (dynamo && reached.region().is_none());
+        if untold || !(tunnel || dynamo) {
             return Ok(ApprovalTarget::of(conn));
-        };
+        }
         #[allow(clippy::expect_used)] // a struct of strings has no unserializable value
-        let facts =
-            serde_json::to_string(&Facts { ssh: route }).expect("a struct of strings serializes");
+        let facts = serde_json::to_string(&Facts {
+            ssh: reached.route.as_ref(),
+            #[cfg(feature = "dynamodb")]
+            aws: reached.aws.as_ref(),
+        })
+        .expect("a struct of strings serializes");
         let seen = Reached::Seen(key::keyed(&self.dir, &facts)?);
-        Ok(ApprovalTarget::reaching(conn, seen, Some(route)))
+        Ok(ApprovalTarget::reaching(conn, seen, reached))
     }
 
     /// Writes `inbox/<id>.json` atomically. A live request for the id is kept as is; an

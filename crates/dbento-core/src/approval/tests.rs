@@ -187,3 +187,137 @@ fn an_unreadable_key_is_an_error_for_a_tunnel_and_nothing_to_the_others() {
     let file = conn("engine = \"sqlite\"\npath = \"gone.db\"");
     assert!(!store.target_of(&file, &none).unwrap().is_known());
 }
+
+#[cfg(feature = "dynamodb")]
+mod dynamo {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use aws_credential_types::Credentials;
+
+    use super::*;
+    use crate::reached::AwsWho;
+
+    fn signed(region: &str, who: AwsWho) -> SessionReached {
+        SessionReached {
+            aws: Some((region.to_owned(), who)),
+            ..SessionReached::default()
+        }
+    }
+
+    fn who(key: &str, token: Option<&str>, expires: bool, account: Option<&str>) -> AwsWho {
+        let mut b = Credentials::builder()
+            .access_key_id(key)
+            .secret_access_key("not-a-secret")
+            .provider_name("test");
+        b.set_session_token(token.map(str::to_owned));
+        b.set_expiry(expires.then(|| UNIX_EPOCH + Duration::from_secs(4_000_000_000)));
+        b.set_account_id(account.map(Into::into));
+        AwsWho::of(&b.build())
+    }
+
+    #[test]
+    fn who_signs_is_read_from_the_first_fact_that_tells() {
+        let key = |k: &str| AwsWho::Key(k.to_owned());
+        let account = || AwsWho::Account("111122223333".to_owned());
+        let id = Some("111122223333");
+        for (got, want) in [
+            (who("AKIA", None, false, None), key("AKIA")),
+            (who("AKIA", None, false, id), key("AKIA")),
+            (who("ASIA", Some("t"), true, id), account()),
+            (who("ASIA", Some("t"), false, id), account()),
+            (who("ASIA", Some("t"), false, None), key("ASIA")),
+            (who("ASIA", Some("t"), true, None), AwsWho::Rotating),
+        ] {
+            assert!(got == want);
+        }
+    }
+
+    /// A blank `aws_account_id` line must not make two accounts look like one.
+    #[test]
+    fn a_blank_account_id_tells_nothing() {
+        assert!(who("ASIA", Some("t"), false, Some("")) == AwsWho::Key("ASIA".to_owned()));
+        assert!(who("ASIA", Some("t"), true, Some("")) == AwsWho::Rotating);
+    }
+
+    #[test]
+    fn debug_output_names_no_account_and_no_key() {
+        let (_d, store) = store();
+        let c = conn("engine = \"dynamodb\"\nregion = \"eu-west-1\"");
+        for who in [
+            AwsWho::Account("111122223333".to_owned()),
+            AwsWho::Key("AKIDONE".to_owned()),
+        ] {
+            let reached = signed("eu-west-1", who);
+            let target = store.target_of(&c, &reached).unwrap();
+            let shown = format!("{reached:?} {target:?}");
+            assert!(
+                !shown.contains("111122223333") && !shown.contains("AKIDONE"),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dynamo_target_is_its_region_and_who_signs() {
+        let (_d, store) = store();
+        let c = conn("engine = \"dynamodb\"\nprofile = \"work\"");
+        let of = |r: SessionReached| store.target_of(&c, &r).unwrap();
+        let account = |a: &str| AwsWho::Account(a.to_owned());
+        assert!(!ApprovalTarget::of(&c).is_known());
+        let approved = of(signed("eu-west-1", account("111122223333")));
+        assert_eq!(approved.display(), "eu-west-1 via profile work");
+        assert_eq!(
+            approved.compare(&ApprovalTarget::of(&c)),
+            TargetMatch::NeedsSession
+        );
+        for (other, want) in [
+            (
+                signed("eu-west-1", account("111122223333")),
+                TargetMatch::Same,
+            ),
+            (
+                signed("eu-west-1", account("444455556666")),
+                TargetMatch::Different,
+            ),
+            (
+                signed("us-east-1", account("111122223333")),
+                TargetMatch::Different,
+            ),
+            (
+                signed("eu-west-1", AwsWho::Key("111122223333".to_owned())),
+                TargetMatch::Different,
+            ),
+            (
+                signed("eu-west-1", AwsWho::Rotating),
+                TargetMatch::Different,
+            ),
+        ] {
+            assert_eq!(approved.compare(&of(other)), want);
+        }
+        assert!(!of(SessionReached::default()).is_known());
+    }
+
+    #[test]
+    fn a_tunnelled_dynamo_target_needs_and_counts_both_facts() {
+        let (_d, store) = store();
+        let c = conn(
+            "engine = \"dynamodb\"\nregion = \"eu-west-1\"\nendpoint = \"http://127.0.0.1:8000\"\n\
+             [connections.c.ssh]\nhost = \"bastion\"",
+        );
+        let of = |r: SessionReached| store.target_of(&c, &r).unwrap();
+        let both = |server: &str, key: &str| SessionReached {
+            aws: signed("eu-west-1", AwsWho::Key(key.to_owned())).aws,
+            ..through(&[], server, None)
+        };
+        let approved = of(both("ops@bastion:22", "AKIA"));
+        assert_eq!(
+            approved.display(),
+            "eu-west-1 at http://127.0.0.1:8000 through ops@bastion:22"
+        );
+        for other in [both("ops@other:22", "AKIA"), both("ops@bastion:22", "AKIB")] {
+            assert_eq!(approved.compare(&of(other)), TargetMatch::Different);
+        }
+        assert!(!of(through(&[], "ops@bastion:22", None)).is_known());
+        assert!(!of(signed("eu-west-1", AwsWho::Rotating)).is_known());
+    }
+}

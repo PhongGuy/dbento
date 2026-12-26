@@ -16,6 +16,8 @@ use aws_smithy_runtime_api::client::http::SharedHttpClient;
 use super::chain::{StepKind, default_steps, profile_step, provider_config, walk};
 use super::creds::{AwsCredentials, var};
 use super::seeded::Seeded;
+#[cfg(feature = "dynamodb")]
+use crate::reached::AwsWho;
 use crate::secrets::Secret;
 use crate::session::ConnectError;
 use crate::workspace::ConnectionConfig;
@@ -65,6 +67,9 @@ pub(crate) struct AwsIdentity {
     pub(crate) region: String,
     pub(crate) credentials: SharedCredentialsProvider,
     pub(crate) source: String,
+    /// Who the first credentials sign as; only DynamoDB asks, since S3 sends no writes.
+    #[cfg(feature = "dynamodb")]
+    pub(crate) who: AwsWho,
 }
 
 /// Resolve the region, then the credentials: written keys as they are, or the named profile or
@@ -89,6 +94,8 @@ pub(crate) async fn resolve_identity(
             );
             return Ok(AwsIdentity {
                 region,
+                #[cfg(feature = "dynamodb")]
+                who: AwsWho::of(&credentials),
                 credentials: SharedCredentialsProvider::new(credentials),
                 source: STATIC_SOURCE.to_owned(),
             });
@@ -105,11 +112,16 @@ pub(crate) async fn resolve_identity(
         StepKind::Plain => None,
     };
     let source = won.step.label.clone();
+    // The seeded provider signs with these very credentials first, so they say who signs.
+    #[cfg(feature = "dynamodb")]
+    let who = AwsWho::of(&won.credentials);
     let seeded = Seeded::new(won.credentials, won.step.provider, won.step.label, profile);
     Ok(AwsIdentity {
         region,
         credentials: SharedCredentialsProvider::new(seeded),
         source,
+        #[cfg(feature = "dynamodb")]
+        who,
     })
 }
 
