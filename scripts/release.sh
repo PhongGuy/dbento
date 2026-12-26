@@ -6,11 +6,13 @@
 source "$(dirname "${BASH_SOURCE[0]}")/package-linux.sh"
 set -euo pipefail
 
-# The workspace version, read the way package-linux.sh's main reads it.
+# The version in MANIFEST's [workspace.package]. Read as text, since the guard runs on a runner
+# whose own cargo may be too old to parse the manifest.
 workspace_version() {
-  local v
-  v=$(cargo pkgid -p dbento-cli) || return 1
-  echo "${v##*[#@]}"
+  local manifest=${1:-$(dirname "${BASH_SOURCE[0]}")/../Cargo.toml} v
+  v=$(tr -d '\r' <"$manifest" | sed -n '/^\[workspace\.package\]$/,/^\[/s/^version = "\(.*\)"$/\1/p') || return 1
+  if [[ -z $v ]]; then echo "release: no workspace version in $manifest" >&2; return 1; fi
+  echo "$v"
 }
 
 # Refuse a release from the wrong ref: a tag must be exactly vVERSION, and a
