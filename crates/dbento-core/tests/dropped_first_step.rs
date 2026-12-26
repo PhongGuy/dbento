@@ -2832,12 +2832,14 @@ mod mongodb {
         let fx = two_docs(true).await;
         let mut s = fx.session(Writer, SessionOptions::default()).await;
         abandon(&mut s, &slow_update(2000)).await;
-        s.cancel_handle().cancel();
+        let cancel = s.cancel_handle();
         let started = Instant::now();
-        let r = run(&mut s, "db.w.countDocuments({})", Limits::default())
-            .await
-            .remove(0)
-            .map(|_| ());
+        let r = {
+            let mut script = s.script("db.w.countDocuments({})");
+            let pending = script.next().await.unwrap().unwrap();
+            cancel.cancel();
+            pending.execute(Limits::default()).await.map(|_| ())
+        };
         let took = started.elapsed();
         assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
         assert!(took < Duration::from_secs(1), "the statement took {took:?}");

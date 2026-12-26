@@ -230,6 +230,8 @@ impl Driver for DynamoSession {
 
     async fn prepare_next(script: &mut DynamoScript) -> Option<Result<Prepared, ExecuteError>> {
         let next = script.statements.pop_front()?;
+        // Cancels issued before this statement are spent; a later one stops it before it is sent.
+        script.shared.cancel.spend();
         let parsed = if script.shared.closed.load(Ordering::Relaxed) {
             // The session tells a caller of a write in doubt here, so no later call may repeat it.
             let dropped = script.shared.take_unanswered(false);

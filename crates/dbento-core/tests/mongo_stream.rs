@@ -336,11 +336,17 @@ async fn an_unspent_cancel_stops_the_next_statement_before_it_is_sent() {
     let fx = mg("").await;
     let mut s = fx.session(Writer, SessionOptions::default()).await;
     s.settle().await.unwrap();
-    s.cancel_handle().cancel();
-    assert!(matches!(
-        failure(&mut s, "db.w.insertOne({a: 1})").await,
-        ExecuteError::Cancelled
-    ));
+    let cancel = s.cancel_handle();
+    {
+        let mut script = s.script("db.w.insertOne({a: 1})");
+        let pending = script.next().await.unwrap().unwrap();
+        cancel.cancel();
+        let stopped = pending.execute(Limits::default()).await.err();
+        assert!(
+            matches!(stopped, Some(ExecuteError::Cancelled)),
+            "{stopped:?}"
+        );
+    }
     assert_eq!(fx.db.count("w").await, 0);
     s.cancel_handle().cancel();
     s.settle().await.unwrap();

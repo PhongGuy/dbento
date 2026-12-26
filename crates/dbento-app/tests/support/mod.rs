@@ -710,6 +710,45 @@ pub fn redis_spec(
     (dir, spec)
 }
 
+/// A runner spec on `db` as connection `mg` with `extra` keys, logged in as the writer.
+#[cfg(feature = "mongodb")]
+pub fn mongo_spec(db: &dbento_testkit::MgDb, extra: &str) -> (tempfile::TempDir, RunnerSpec) {
+    let user = dbento_testkit::MgUser::Writer;
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!("dbento = 1\n{}", db.connection_toml("mg", user, extra));
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let password = db.password(user).map(str::to_owned);
+    let var = dbento_testkit::MG_SECRET_VAR;
+    let spec = RunnerSpec {
+        workspace: Arc::new(Workspace::open(dir.path()).unwrap()),
+        connection: "mg".into(),
+        store: Arc::new(dbento_core::MemoryStore::new()),
+        env: Arc::new(move |v| (v == var).then(|| password.clone()).flatten()),
+        ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
+    };
+    (dir, spec)
+}
+
+/// A runner spec on `db`'s region on Moto as connection `dy` with `extra` keys.
+#[cfg(feature = "dynamodb")]
+pub fn dynamo_spec(db: &dbento_testkit::DynamoDb, extra: &str) -> (tempfile::TempDir, RunnerSpec) {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!("dbento = 1\n{}", db.connection_toml("dy", extra));
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let spec = RunnerSpec {
+        workspace: Arc::new(Workspace::open(dir.path()).unwrap()),
+        connection: "dy".into(),
+        store: Arc::new(dbento_core::MemoryStore::new()),
+        env: Arc::new(|v| {
+            (v == dbento_testkit::DY_SECRET_VAR).then(|| dbento_testkit::DY_SECRET.to_owned())
+        }),
+        ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
+    };
+    (dir, spec)
+}
+
 /// Runs each line of `text` as the admin, split on spaces; a server error fails the test.
 #[cfg(feature = "redis")]
 pub async fn redis_seed(db: &dbento_testkit::RedisDb, text: &str) {
