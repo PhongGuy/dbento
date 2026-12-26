@@ -298,7 +298,7 @@ fn ran_elsewhere(old: &ApprovalRequest, display: &str, new: Option<&str>) -> Too
     let e = ToolError::new(
         "connection_changed",
         format!(
-            "what connection {:?} points at changed after request {} was approved, so the \
+            "what connection {:?} points at changed after request {} was filed, so the \
              statement was not sent and nothing ran; that approval is spent. It now points at \
              {display}; {next}",
             old.connection(),

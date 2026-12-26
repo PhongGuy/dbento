@@ -570,11 +570,9 @@ impl ApprovalStore {
         &self.dir
     }
 
-    /// The target of `conn` as the session behind `reached` found it: the database file it has
-    /// open, whatever is at the path now, or the way its tunnel took and the AWS region and signer
-    /// of DynamoDB. A session that lacks one of these leaves the target unknown, and any other
-    /// connection has its `ApprovalTarget::of`. Only a tunnel or DynamoDB reads the folder's key,
-    /// so only they can fail. Blocks.
+    /// The target of `conn` as the session behind `reached` found it, not known when that session
+    /// could not tell. Fails only when the folder's key, which a tunnel or DynamoDB needs, cannot
+    /// be read or made. Blocks.
     pub fn target_of(
         &self,
         conn: &ConnectionConfig,
