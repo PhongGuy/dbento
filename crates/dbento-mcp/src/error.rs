@@ -919,13 +919,18 @@ mod tests {
             );
         }
         let unrun = ExecuteError::database("SQL_PARSE_ERROR", "unsupported statement");
-        let syntax = ExecuteError::database("1064", "near VALUS");
+        let unproved = ExecuteError::database("1064", "near VALUS");
+        let mut syntax = ExecuteError::database("1064", "near VALUS");
+        if let ExecuteError::Database { ran_nothing, .. } = &mut syntax {
+            *ran_nothing = true;
+        }
         let insert = "INSERT INTO t VALUS (1)";
         for (e, engine, sql, class) in [
             (&unrun, Engine::Libsql, insert, Some(RunClass::Failed)),
             (&unrun, Engine::Mysql, insert, None),
             (&syntax, Engine::Mysql, insert, Some(RunClass::Failed)),
-            (&syntax, Engine::Mysql, "CALL p()", None),
+            (&unproved, Engine::Mysql, insert, None),
+            (&unproved, Engine::Mysql, "CALL p()", None),
             (&db, Engine::Mysql, insert, None),
         ] {
             let e = ToolError::from_write(e, engine, sql);

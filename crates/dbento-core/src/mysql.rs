@@ -22,7 +22,7 @@ use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable;
 use mysql_async::{
     ClientIdentity, Column, Conn, DriverError, IoError, Opts, OptsBuilder, Params, QueryResult,
-    Row, SslOpts, TextProtocol, Value,
+    Row, ServerError, SslOpts, TextProtocol, Value,
 };
 use pkcs8::der::pem::{self, LineEnding};
 use rustls::pki_types::PrivateKeyDer;
@@ -31,10 +31,14 @@ use self::dial::{Dialed, MyDial};
 use crate::Secret;
 use crate::ca::CaPem;
 use crate::classify::{
-    mysql_changes_settings, mysql_classification, mysql_counts_rows, mysql_sets_next_transaction,
-    mysql_table_locks, mysql_wraps_more_than_a_read,
+    MissingTarget, mysql_broke_before_the_tail, mysql_changes_settings, mysql_classification,
+    mysql_counts_rows, mysql_missing_target, mysql_sets_next_transaction,
+    mysql_syntax_error_ran_nothing, mysql_table_locks, mysql_unparsable_text,
+    mysql_wraps_more_than_a_read,
 };
-use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
+use crate::introspect::{
+    ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo, quote_literal,
+};
 use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
 use crate::rowedit::{EditValue, Param};
 use crate::session::{
@@ -52,6 +56,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE: Duration = Duration::from_secs(30);
 /// Bounds the side connection's connect, `KILL QUERY` and disconnect together.
 const KILL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounds every round trip of the question whether a failed statement ran, together.
+const QUESTION_LIMIT: Duration = Duration::from_secs(2);
 
 /// One MySQL session: the shared connection slot and what the handshake reported.
 pub(crate) struct MysqlDriver {
@@ -1606,9 +1613,8 @@ impl Driver for MysqlDriver {
                 drop(held);
                 return Err(abandoned_error(&script.shared, &cancel, g));
             }
-            Some(Err(e)) => {
-                return Err(failed(&script.shared, &script.door, &cancel, g, held, &e).await);
-            }
+            // Boxed, so the question does not grow the future every engine awaits.
+            Some(Err(e)) => return Err(Box::pin(first_failed(script, g, held, &sql, &e)).await),
             Some(Ok(())) => {
                 if locks == Some(false) {
                     script.tables_locked.store(false, Ordering::SeqCst);
@@ -2768,6 +2774,171 @@ async fn failed(
     err
 }
 
+/// What the server is asked about a failed statement. Neither question runs user code.
+enum Question<'a> {
+    /// Whether the table the statement writes is missing.
+    Table(MissingTarget<'a>),
+    /// Whether the statement's text, with a tail that never parses, breaks before that tail.
+    Text(String),
+}
+
+impl<'a> Question<'a> {
+    /// The question that can prove that `sql`, which failed with `first`, never ran. `None` when
+    /// no question can.
+    fn about(sql: &'a str, first: &ServerError) -> Option<Self> {
+        match first.code {
+            1146 => mysql_missing_target(sql).map(Question::Table),
+            1064 if mysql_syntax_error_ran_nothing(sql) => {
+                mysql_unparsable_text(sql).map(Question::Text)
+            }
+            _ => None,
+        }
+    }
+
+    /// Asks on `conn`, and tells whether the answer proves that the statement which failed with
+    /// `first` never ran.
+    async fn proves(
+        &self,
+        conn: &mut Conn,
+        flavor: Flavor,
+        first: &ServerError,
+    ) -> mysql_async::Result<bool> {
+        match self {
+            Question::Table(target) => {
+                // MariaDB's SHOW on a view can run a function of the view, so a name that exists
+                // there is never shown.
+                if flavor == Flavor::Mariadb
+                    && !conn.query::<Row, _>(lists_table(target)).await?.is_empty()
+                {
+                    return Ok(false);
+                }
+                let show = format!("SHOW CREATE TABLE {}", target.written);
+                match conn.query_drop(show).await {
+                    Ok(()) => Ok(false),
+                    Err(mysql_async::Error::Server(again)) => Ok(again == *first),
+                    Err(e) => Err(e),
+                }
+            }
+            Question::Text(text) => match conn.prep(text.as_str()).await {
+                Ok(stmt) => conn.close(stmt).await.map(|()| false),
+                Err(mysql_async::Error::Server(again)) => Ok(again.code == first.code
+                    && again.state == first.state
+                    && mysql_broke_before_the_tail(&first.message, &again.message)),
+                // The client refused the text unsent, so the connection is as it was.
+                Err(mysql_async::Error::Driver(DriverError::MixedParams)) => Ok(false),
+                Err(e) => Err(e),
+            },
+        }
+    }
+}
+
+/// The query that finds `target` among the tables and views without opening it.
+fn lists_table(target: &MissingTarget<'_>) -> String {
+    let literal = |name: &str| quote_literal(Engine::Mysql, name);
+    let schema = target
+        .schema
+        .as_deref()
+        .map_or_else(|| "DATABASE()".to_owned(), literal);
+    format!(
+        "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {}",
+        literal(&target.table)
+    )
+}
+
+/// The slot for unread errors while it holds a statement's error. Dropped, it leaves the error
+/// there, so a caller that stopped waiting still gets it from the next settle or close.
+struct Parked<'a> {
+    shared: &'a Shared,
+    earlier: Option<ExecuteError>,
+}
+
+impl<'a> Parked<'a> {
+    /// Puts `e` in the slot, told as one with an earlier error that waits there.
+    fn new(shared: &'a Shared, e: ExecuteError) -> Self {
+        let mut slot = lock(shared);
+        let earlier = slot.unreported.take();
+        slot.unreported = Some(match &earlier {
+            Some(earlier) => e.behind(earlier),
+            None => e,
+        });
+        drop(slot);
+        Parked { shared, earlier }
+    }
+
+    /// Leaves the slot as it was. The caller then tells the error itself, with no await between.
+    fn take_back(self) {
+        lock(self.shared).unreported = self.earlier;
+    }
+}
+
+/// As `failed`, for the first answer `e` to statement `g`, whose text is `sql`. On a session that
+/// may write it first asks the server whether the statement ran at all.
+async fn first_failed(
+    script: &MysqlScript,
+    g: u64,
+    held: Guarded,
+    sql: &str,
+    e: &mysql_async::Error,
+) -> ExecuteError {
+    let (shared, door, cancel) = (&script.shared, &script.door, &script.cancel);
+    // Over before its stop is read, so none can come later.
+    cancel.end();
+    let asks = !script.read_only && cancel.stopped(g).is_none();
+    let asked = if let mysql_async::Error::Server(first) = e
+        && asks
+    {
+        Question::about(sql, first).map(|question| (question, first))
+    } else {
+        None
+    };
+    let Some((question, first)) = asked else {
+        return failed(shared, door, cancel, g, held, e).await;
+    };
+    lock(shared).unanswered = false;
+    let parked = Parked::new(shared, execute_error(e, None));
+    let (held, unrun) = put_question(script, held, &question, first).await;
+    let mut told = if let Some(held) = held {
+        failed(shared, door, cancel, g, held, e).await
+    } else {
+        lock(shared).txn.close();
+        execute_error(e, None)
+    };
+    parked.take_back();
+    if let ExecuteError::Database { ran_nothing, .. } = &mut told {
+        *ran_nothing = unrun;
+    }
+    told
+}
+
+/// Puts `question` as a statement of its own generation, so a cancel or the limit stops it, and
+/// tells whether it proved that nothing ran. Without an answer the connection is gone.
+async fn put_question(
+    script: &MysqlScript,
+    mut held: Guarded,
+    question: &Question<'_>,
+    first: &ServerError,
+) -> (Option<Guarded>, bool) {
+    let cancel = &script.cancel;
+    let Some(g) = cancel.begin().await else {
+        return (Some(held), false);
+    };
+    cancel.arm(g, QUESTION_LIMIT);
+    let asking = async {
+        question
+            .proves(held.conn()?, script.server.flavor, first)
+            .await
+    };
+    // A KILL that lands between two round trips stops nothing, so the wait has an end of its own.
+    let wait = QUESTION_LIMIT + KILL_TIMEOUT + KILL_QUIET;
+    let answer = tokio::time::timeout(wait, unless_abandoned(cancel, g, asking)).await;
+    let in_time = cancel.finish(g).is_ok();
+    match answer {
+        Ok(Some(Ok(unrun))) => (Some(held), unrun && in_time),
+        Ok(Some(Err(e))) if !e.is_fatal() => (Some(held), false),
+        Ok(Some(Err(_)) | None) | Err(_) => (None, false),
+    }
+}
+
 /// Ends the read-only transaction `conn` holds, if one is owed, as `transaction_ended` says.
 async fn end_read_only(
     shared: &Shared,
@@ -3300,6 +3471,7 @@ fn execute_error(e: &mysql_async::Error, stop: Option<Stop>) -> ExecuteError {
             hint: None,
             position: None,
             unconfirmed: false,
+            ran_nothing: false,
         },
         mysql_async::Error::Driver(_)
         | mysql_async::Error::Io(_)
@@ -4753,6 +4925,161 @@ mod tests {
             last_warnings: 0,
             fence: Fence::Lock,
         }
+    }
+
+    /// A driver of `flavor` on `conn` whose session may write and owes nothing.
+    fn writing_driver(conn: Guarded, flavor: Flavor) -> MysqlDriver {
+        let mut driver = owing_driver(conn);
+        lock(&driver.shared).owed = None;
+        driver.read_only = false;
+        driver.fence = Fence::Transaction;
+        driver.server = server(flavor, (11, 4, 13));
+        driver
+    }
+
+    async fn execute_text(driver: &mut MysqlDriver, sql: &str) -> Option<ExecuteError> {
+        let mut script = driver.start(sql, driver.read_only);
+        script.current = Some(sql.to_owned());
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            MysqlDriver::execute(&mut script, Limits::default()),
+        )
+        .await
+        .expect("the statement answers")
+        .err()
+    }
+
+    /// The number of a database error and whether it proves that nothing ran.
+    fn proof(e: Option<&ExecuteError>) -> Option<(&str, bool)> {
+        let Some(ExecuteError::Database {
+            code, ran_nothing, ..
+        }) = e
+        else {
+            return None;
+        };
+        Some((code, *ran_nothing))
+    }
+
+    /// What was asked about the failed statement.
+    fn asked(queries: &Mutex<Vec<String>>) -> Vec<String> {
+        let about = |q: &&String| q.starts_with("SHOW CREATE") || q.contains("information_schema");
+        lock(queries).iter().filter(about).cloned().collect()
+    }
+
+    const MISSING: &str = "INSERT INTO nope VALUES (1)";
+
+    #[tokio::test]
+    async fn a_missing_table_is_asked_about_once_and_an_equal_answer_proves_it() {
+        const GONE: Refusals = &[("INSERT", 1146), ("SHOW CREATE", 1146)];
+        const OTHER: Refusals = &[("INSERT", 1146), ("SHOW CREATE", 1049)];
+        const THERE: Refusals = &[("INSERT", 1146)];
+        const DUPLICATE: Refusals = &[("INSERT", 1062)];
+        for (flavor, looks) in [(Flavor::Mysql, 0), (Flavor::Mariadb, 1)] {
+            for (refusals, want, shows) in [
+                (GONE, ("1146", true), 1),
+                (OTHER, ("1146", false), 1),
+                (THERE, ("1146", false), 1),
+                (DUPLICATE, ("1062", false), 0),
+            ] {
+                let (conn, queries) = fake_server(refusals, true).await;
+                let mut driver = writing_driver(conn, flavor);
+                let told = execute_text(&mut driver, MISSING).await;
+                assert_eq!(proof(told.as_ref()), Some(want), "{flavor:?} {refusals:?}");
+                assert!(kept(&driver.shared), "{flavor:?} {refusals:?}: closed");
+                let asked = asked(&queries);
+                assert_eq!(
+                    asked.len(),
+                    if shows == 0 { 0 } else { shows + looks },
+                    "{asked:?}"
+                );
+                if shows > 0 {
+                    assert_eq!(asked.last().unwrap(), "SHOW CREATE TABLE nope");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_session_asks_nothing() {
+        let refused: Refusals = &[("INSERT", 1146), ("SHOW CREATE", 1146)];
+        let (conn, queries) = fake_server(refused, true).await;
+        let mut driver = owing_driver(conn);
+        lock(&driver.shared).owed = None;
+        let told = execute_text(&mut driver, MISSING).await;
+        assert_eq!(proof(told.as_ref()), Some(("1146", false)));
+        assert_eq!(asked(&queries), Vec::<String>::new());
+    }
+
+    // The server hangs up on a prepare, so the question meets a dead connection.
+    #[tokio::test]
+    async fn a_connection_lost_during_the_question_tells_the_first_error_with_its_doubt() {
+        let (conn, _) = fake_server(&[("UPDAT", 1064)], true).await;
+        let mut driver = writing_driver(conn, Flavor::Mysql);
+        let told = execute_text(&mut driver, "UPDAT t SET a = 1").await;
+        assert_eq!(proof(told.as_ref()), Some(("1064", false)));
+        assert!(!kept(&driver.shared), "the session is closed");
+        assert!(lock(&driver.shared).unreported.is_none(), "told twice");
+    }
+
+    // The client library refuses to prepare `?` beside `:name`, before it sends anything.
+    #[tokio::test]
+    async fn a_text_the_client_cannot_prepare_keeps_the_doubt_and_the_session() {
+        let (conn, _) = fake_server(&[("UPDAT", 1064)], true).await;
+        let mut driver = writing_driver(conn, Flavor::Mysql);
+        let told = execute_text(&mut driver, "UPDAT t SET a = ?, b = :x").await;
+        assert_eq!(proof(told.as_ref()), Some(("1064", false)));
+        assert!(kept(&driver.shared), "the session was closed");
+    }
+
+    #[tokio::test]
+    async fn a_question_without_an_answer_ends_at_its_limit() {
+        let mute: Refusals = &[("INSERT", 1146), ("SHOW CREATE", MUTE)];
+        let (conn, _) = fake_server(mute, true).await;
+        let mut driver = writing_driver(conn, Flavor::Mysql);
+        let started = std::time::Instant::now();
+        let told = execute_text(&mut driver, MISSING).await;
+        assert_eq!(proof(told.as_ref()), Some(("1146", false)));
+        let took = started.elapsed();
+        assert!(
+            took >= QUESTION_LIMIT && took < 3 * QUESTION_LIMIT,
+            "{took:?}"
+        );
+        assert!(lock(&driver.shared).unreported.is_none(), "told twice");
+    }
+
+    #[tokio::test]
+    async fn a_question_nobody_waits_for_leaves_the_first_error_owed() {
+        for earlier in [None, Some(ExecuteError::database("1644", "too late"))] {
+            let joined = earlier.is_some();
+            let mute: Refusals = &[("INSERT", 1146), ("SHOW CREATE", MUTE)];
+            let (conn, _) = fake_server(mute, true).await;
+            let mut driver = writing_driver(conn, Flavor::Mysql);
+            lock(&driver.shared).unreported = earlier;
+            let shared = Arc::clone(&driver.shared);
+            let cut = tokio::time::timeout(
+                Duration::from_millis(500),
+                execute_text(&mut driver, MISSING),
+            )
+            .await;
+            assert!(cut.is_err(), "answered early: {cut:?}");
+            let owed = lock(&shared).unreported.take();
+            assert_eq!(proof(owed.as_ref()), Some(("1146", false)));
+            let text = owed.unwrap().to_string();
+            let both = text.contains("an earlier statement failed: too late");
+            assert_eq!(both, joined, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_puts_an_earlier_unread_error_back() {
+        let gone: Refusals = &[("INSERT", 1146), ("SHOW CREATE", 1146)];
+        let (conn, _) = fake_server(gone, true).await;
+        let mut driver = writing_driver(conn, Flavor::Mysql);
+        lock(&driver.shared).unreported = Some(ExecuteError::database("1644", "too late"));
+        let told = execute_text(&mut driver, MISSING).await;
+        assert_eq!(proof(told.as_ref()), Some(("1146", true)));
+        let owed = lock(&driver.shared).unreported.take();
+        assert_eq!(proof(owed.as_ref()), Some(("1644", false)));
     }
 
     #[tokio::test]

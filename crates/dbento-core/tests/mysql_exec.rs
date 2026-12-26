@@ -197,3 +197,159 @@ async fn a_syntax_error_from_a_hidden_call_that_kept_a_row_is_doubted() {
         }
     }
 }
+
+/// Fails a test that hangs.
+async fn within<F: Future>(label: &str, f: F) -> F::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(60), f)
+        .await
+        .unwrap_or_else(|_| panic!("{label}: hung"))
+}
+
+/// The error of the last statement of `script`, and the doubt it leaves.
+async fn doubt_of(s: &mut dbento_core::Session, script: &str) -> (String, Option<String>) {
+    let ran = within(script, run(s, script, Limits::default()))
+        .await
+        .pop();
+    let Some(Err(e)) = ran else {
+        panic!("{script} ran");
+    };
+    let ExecuteError::Database { code, .. } = &e else {
+        panic!("{script}: {e:?}");
+    };
+    (code.clone(), e.unsure_write(Engine::Mysql, script))
+}
+
+#[tokio::test]
+async fn a_missing_table_and_a_typo_leave_no_doubt() {
+    for (label, fx) in my_fixtures("").await {
+        within(&label, fx.exec("CREATE TABLE my (a INT) ENGINE=MyISAM")).await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let qualified = format!("INSERT INTO `{}`.nope VALUES (1)", fx.db.database());
+        for (sql, number) in [
+            ("INSERT INTO nope VALUES (1)", "1146"),
+            ("REPLACE INTO `no``pe` VALUES (1)", "1146"),
+            ("UPDATE nope SET a = 1", "1146"),
+            ("DELETE FROM nope WHERE a = 1", "1146"),
+            (qualified.as_str(), "1146"),
+            ("UPDAT my SET a = 1", "1064"),
+            ("INSERT INTO my VALUS (3)", "1064"),
+            ("UPDAT my SET a = 1 -- why", "1064"),
+            // The delimiter leaves the statement its own semicolon.
+            ("DELIMITER $$\nUPDAT my SET a = 1;$$", "1064"),
+        ] {
+            assert_eq!(
+                doubt_of(&mut s, sql).await,
+                (number.to_owned(), None),
+                "{label}: {sql}"
+            );
+        }
+        let after = within(&label, run(&mut s, "SELECT 1", Limits::default()))
+            .await
+            .remove(0);
+        assert_eq!(
+            after.unwrap().rows,
+            vec![vec![text("1")]],
+            "{label}: still usable"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_text_that_may_have_run_in_part_keeps_its_doubt() {
+    for (label, fx) in my_fixtures("").await {
+        for setup in [
+            "CREATE TABLE my (a INT) ENGINE=MyISAM",
+            "CREATE TABLE t (a INT) ENGINE=InnoDB",
+            "CREATE TABLE ft (id INT PRIMARY KEY, body TEXT, FULLTEXT(body)) ENGINE=InnoDB",
+            "INSERT INTO ft VALUES (1, 'hello')",
+            "CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW BEGIN INSERT INTO my VALUES (1); \
+             SET @n = (SELECT COUNT(*) FROM ft WHERE MATCH(body) AGAINST('+-(' IN BOOLEAN MODE)); \
+             END",
+        ] {
+            within(setup, fx.exec(setup)).await;
+        }
+        let mut s = fx.session(SessionOptions::default()).await;
+        for (sql, rows) in [
+            // The trigger kept its row, then its own search failed to parse.
+            ("INSERT INTO t VALUES (7)", "1"),
+            // The first of two statements in one text.
+            ("DELIMITER $$\nINSERT INTO my VALUES (1); garbage$$", "2"),
+            // An error at the very end of the text is not told apart.
+            ("INSERT INTO my VALUES (1", "2"),
+        ] {
+            let (number, doubt) = doubt_of(&mut s, sql).await;
+            assert_eq!(number, "1064", "{label}: {sql}");
+            assert!(
+                doubt.is_some_and(|d| d.contains("may have kept part")),
+                "{label}: {sql}"
+            );
+            let kept = fx.db.scalar("SELECT COUNT(*) FROM my").await;
+            assert_eq!(kept.as_deref(), Some(rows), "{label}: {sql}");
+        }
+        // Both servers take an empty second statement without an error, so no doubt arises.
+        let twice = "DELIMITER $$\nINSERT INTO my VALUES (1);;$$";
+        within(&label, run(&mut s, twice, Limits::default()))
+            .await
+            .remove(0)
+            .unwrap();
+        let kept = fx.db.scalar("SELECT COUNT(*) FROM my").await;
+        assert_eq!(kept.as_deref(), Some("3"), "{label}");
+    }
+}
+
+/// MySQL answers the forged number differently, so only MariaDB can be fooled this way.
+#[tokio::test]
+async fn a_view_that_forges_a_missing_table_keeps_the_doubt() {
+    let fx = crate::support::my_fixture(dbento_testkit::mariadb_db().await, "");
+    let forged = format!("Table ''{}.w'' doesn''t exist", fx.db.database());
+    for setup in [
+        "CREATE TABLE my (a INT) ENGINE=MyISAM".to_owned(),
+        "CREATE TABLE t (a INT) ENGINE=InnoDB".to_owned(),
+        format!(
+            "CREATE FUNCTION g(n INT) RETURNS INT DETERMINISTIC MODIFIES SQL DATA BEGIN \
+             IF @bad THEN INSERT INTO my VALUES (1); SIGNAL SQLSTATE '42S02' \
+             SET MYSQL_ERRNO = 1146, MESSAGE_TEXT = '{forged}'; END IF; RETURN n; END"
+        ),
+        "CREATE VIEW w AS SELECT a FROM t WHERE a > g(0) WITH CHECK OPTION".to_owned(),
+    ] {
+        within(&setup, fx.exec(&setup)).await;
+    }
+    let mut s = fx.session(SessionOptions::default()).await;
+    within("SET", run(&mut s, "SET @bad = 1", Limits::default()))
+        .await
+        .remove(0)
+        .unwrap();
+    let (number, doubt) = doubt_of(&mut s, "INSERT INTO w (a) VALUES (1)").await;
+    assert_eq!(number, "1146");
+    assert!(doubt.is_some(), "the view's function kept a row");
+    assert_eq!(
+        fx.db.scalar("SELECT COUNT(*) FROM my").await.as_deref(),
+        Some("1")
+    );
+}
+
+/// On MariaDB a SHOW of this view runs its function, so the driver must not send one. The trigger
+/// notes how often the function had run when the statement failed.
+#[tokio::test]
+async fn the_question_about_a_mariadb_view_never_runs_its_function() {
+    let fx = crate::support::my_fixture(dbento_testkit::mariadb_db().await, "");
+    for setup in [
+        "CREATE TABLE t (a INT) ENGINE=InnoDB",
+        "CREATE FUNCTION g(n INT) RETURNS INT DETERMINISTIC NO SQL BEGIN \
+         SET @runs = COALESCE(@runs, 0) + 1; RETURN n; END",
+        "CREATE VIEW w AS SELECT a, SUBSTRING('abc', g(1)) AS x FROM t",
+        "CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW BEGIN \
+         SET @seen = COALESCE(@runs, 0); INSERT INTO absent VALUES (1); END",
+    ] {
+        within(setup, fx.exec(setup)).await;
+    }
+    let mut s = fx.session(SessionOptions::default()).await;
+    let (number, doubt) = doubt_of(&mut s, "INSERT INTO w (a) VALUES (1)").await;
+    assert_eq!(number, "1146");
+    assert!(doubt.is_some(), "the trigger had begun");
+    let count = "SELECT COALESCE(@runs, 0) - @seen";
+    let after = within(count, run(&mut s, count, Limits::default()))
+        .await
+        .remove(0);
+    assert_eq!(after.unwrap().rows, vec![vec![text("0")]]);
+}

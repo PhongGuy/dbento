@@ -1485,6 +1485,7 @@ fn unreadable(message: &str) -> ExecuteError {
         hint: Some(STRING_CAST.to_owned()),
         position: None,
         unconfirmed: false,
+        ran_nothing: false,
     }
 }
 

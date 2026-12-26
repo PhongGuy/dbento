@@ -32,10 +32,9 @@ mod unparsed;
 
 pub use ends::ends_with_session;
 pub(crate) use reach::{PgReach, pg_reach};
-pub(crate) use unparsed::mysql_syntax_error_ran_nothing;
-#[expect(unused_imports, reason = "the MySQL driver asks with them next")]
 pub(crate) use unparsed::{
-    MissingTarget, mysql_broke_before_the_tail, mysql_missing_target, mysql_unparsable_text,
+    MissingTarget, mysql_broke_before_the_tail, mysql_missing_target,
+    mysql_syntax_error_ran_nothing, mysql_unparsable_text,
 };
 
 /// Writes from SQLite's own `sqlite3_stmt_readonly`; unguarded statements from sqlite3-parser.

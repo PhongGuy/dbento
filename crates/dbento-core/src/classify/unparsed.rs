@@ -98,10 +98,6 @@ pub(crate) struct MissingTarget<'a> {
 
 /// The table `sql` writes, or `None` when the text leaves any doubt about which one that is, how
 /// many statements there are, or where its quotes and comments end.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the MySQL driver asks with it next")
-)]
 pub(crate) fn mysql_missing_target(sql: &str) -> Option<MissingTarget<'_>> {
     // The sql_mode decides whether a backslash escapes, so the text must pass both ways.
     let settled = |escapes| {
@@ -216,10 +212,6 @@ fn ends_in_code(sql: &str, backslash_escapes: bool) -> bool {
 
 /// `sql` without trailing white space and `;`, plus a tail that can never parse. `None` when the
 /// tail could be read as part of a quote or comment, or the text holds a NUL.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the MySQL driver asks with it next")
-)]
 pub(crate) fn mysql_unparsable_text(sql: &str) -> Option<String> {
     let body = sql.trim_end_matches(|c: char| c.is_ascii_whitespace() || c == ';');
     // A quote or comment left open inside a versioned comment swallows the end of that comment
@@ -239,10 +231,6 @@ pub(crate) fn mysql_unparsable_text(sql: &str) -> Option<String> {
 
 /// Whether two 1064 messages, of a text and of `mysql_unparsable_text` of it, show that the
 /// text broke before the tail.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the MySQL driver asks with it next")
-)]
 pub(crate) fn mysql_broke_before_the_tail(first: &str, second: &str) -> bool {
     // A quoted part that starts with the bracket means the text was fine up to its end.
     if first == second {
