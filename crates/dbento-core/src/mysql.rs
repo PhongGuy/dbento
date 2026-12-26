@@ -103,6 +103,9 @@ pub(crate) struct MysqlScript {
     /// The session itself is read-only, so each statement also re-sets MariaDB's
     /// max_statement_time; a writable session's export keeps the user's own value.
     resets_timeout: bool,
+    /// A statement the server cannot prepare is refused unsent: an export or a count on a
+    /// writable session has only the prepare to tell what the text does.
+    refuses_unprepared: bool,
     server: ServerInfo,
 }
 
@@ -892,10 +895,12 @@ impl MysqlDriver {
     }
 
     /// Starts a script whose every statement runs in its own read-only transaction behind the
-    /// session's read-only variable, as a read-only session's do, on a writable session.
+    /// session's read-only variable, as a read-only session's do, on a writable session. A
+    /// statement the server cannot prepare is refused before it is sent.
     pub(crate) fn start_read_only_script(&mut self, sql: &str) -> MysqlScript {
         let mut script = self.start(sql, true);
         script.resets_timeout = self.read_only;
+        script.refuses_unprepared = true;
         script
     }
 
@@ -935,6 +940,7 @@ impl MysqlDriver {
             prepare_spent: Duration::ZERO,
             read_only,
             resets_timeout: read_only,
+            refuses_unprepared: false,
             server: self.server,
         }
     }
@@ -2430,7 +2436,7 @@ fn first_cell(answer: Answer) -> Result<String, ExecuteError> {
 /// its own generation: a pending DDL can hold the prepare, so cancel and the timeout stop it.
 /// A server error is the statement's unless `prepare_refused` lets it run; a fatal one closes
 /// the session. Returns the prepared statement's column count, `None` when it was let through
-/// unprepared.
+/// unprepared; a script that `refuses_unprepared` lets only a parsed write through.
 async fn prepare_check(script: &MysqlScript, sql: &str) -> Result<Option<usize>, ExecuteError> {
     let cancel = &script.cancel;
     let Some(g) = cancel.begin().await else {
@@ -2456,13 +2462,25 @@ async fn prepare_check(script: &MysqlScript, sql: &str) -> Result<Option<usize>,
             cancel.end();
             return Err(ExecuteError::SessionClosed);
         }
-        Err(mysql_async::Error::Server(s)) if !prepare_refused(s.code, sql) => (None, None),
+        Err(mysql_async::Error::Server(s)) if !prepare_refused(s.code, sql) => {
+            let refused = script.refuses_unprepared && s.code == 1295;
+            (None, refused.then(unprepared))
+        }
         Err(e) => (None, Some(execute_error(&e, cancel.stopped(g)))),
     };
     lock(&script.shared).held = Some(Held::Idle(held));
     // A stop that raced a prepare which then finished is still its error.
     let finished = cancel.finish(g);
     err.map_or(finished, Err).map(|()| columns)
+}
+
+/// The refusal of a statement whose effect only running it would show.
+fn unprepared() -> ExecuteError {
+    ExecuteError::Unsupported {
+        reason: "the server cannot tell what this statement returns before it runs, so it is not \
+                 exported or counted"
+            .to_owned(),
+    }
 }
 
 /// Whether a prepare error refuses `sql`: every one does, except 1792 (a parsed write, which
