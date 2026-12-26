@@ -1697,15 +1697,20 @@ impl Session {
         if let SessionInner::Sqlite(d) = &self.inner {
             return SessionReached {
                 file: d.file().cloned(),
+                ..SessionReached::default()
             };
         }
         #[cfg(feature = "duckdb")]
         if let SessionInner::Duckdb(d) = &self.inner {
             return SessionReached {
                 file: d.file().cloned(),
+                ..SessionReached::default()
             };
         }
-        SessionReached::default()
+        SessionReached {
+            route: self.ssh.as_ref().and_then(|l| l.reached()).cloned(),
+            ..SessionReached::default()
+        }
     }
 
     /// The loopback SOCKS5 port a tunnelled MongoDB session dials through; `None` otherwise.

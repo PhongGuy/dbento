@@ -103,7 +103,13 @@ fn unchanged(
     }
     let target = ApprovalTarget::of(&found.conn);
     let same_engine = found.conn.engine() == asked.engine;
-    if same_engine && matches!(request.target().compare(&target), TargetMatch::Same) {
+    // What only a session can tell is left to the run's own session, before anything is sent.
+    if same_engine
+        && matches!(
+            request.target().compare(&target),
+            TargetMatch::Same | TargetMatch::NeedsSession
+        )
+    {
         return Ok(found);
     }
     let display = target.display().to_owned();
@@ -115,7 +121,7 @@ fn unchanged(
         }
         // An approval for the old target asks again for this one. Another engine may read the
         // statement differently, so there the classification must not be shown to the user.
-        // A file that is not there cannot be asked about.
+        // A missing file, or a route no session has told yet, cannot be asked about.
         Fate::Unspent if same_engine && target.is_known() => {
             let new = refile(store, request, target)?;
             server.reset_no_response(request.id());
@@ -148,7 +154,7 @@ pub(crate) fn filed_target(
     if target.is_known() {
         Ok(target)
     } else {
-        Err(unreached(conn.name()))
+        Err(unreached(conn))
     }
 }
 
@@ -207,7 +213,7 @@ pub(crate) async fn reached_approved(
 
 /// Fails unless the connection of `approved` can still write, on `engine`, and is still the target
 /// that was approved: opening a session and preparing the statement take time in which the
-/// workspace, or the file it names, can change.
+/// workspace, or the file it names, can change. Call it only after `reached_approved` passed.
 pub(crate) async fn still_claimed(
     server: &DbentoServer,
     approved: &ApprovalRequest,
@@ -222,7 +228,13 @@ pub(crate) async fn still_claimed(
             return Err(read_only_connection(name));
         }
         let target = ApprovalTarget::of(&now);
-        if now.engine() == engine && matches!(approved.target().compare(&target), TargetMatch::Same)
+        // `NeedsSession` may pass only because this very session was already found on the approved
+        // target.
+        if now.engine() == engine
+            && matches!(
+                approved.target().compare(&target),
+                TargetMatch::Same | TargetMatch::NeedsSession
+            )
         {
             return Ok(());
         }
@@ -257,14 +269,20 @@ pub(crate) fn store_failed(e: &ApprovalError) -> ToolError {
     unavailable(&e.to_string())
 }
 
-/// The answer when connection `name`'s database file could not be told, so no request was filed.
-pub(crate) fn unreached(name: &str) -> ToolError {
-    ToolError::new(
-        "connection_changed",
+/// The answer when what `conn` reaches could not be told, so no request was filed.
+fn unreached(conn: &ConnectionConfig) -> ToolError {
+    let name = conn.name();
+    let why = if conn.file_path().is_some() {
         format!(
             "the database file of connection {name:?} changed while it was opened, or its identity \
-             cannot be read, so no approval was asked for and nothing ran; retry the identical call"
-        ),
+             cannot be read"
+        )
+    } else {
+        format!("what connection {name:?} reaches could not be told")
+    };
+    ToolError::new(
+        "connection_changed",
+        format!("{why}, so no approval was asked for and nothing ran; retry the identical call"),
     )
 }
 
@@ -378,6 +396,27 @@ mod tests {
             "the database file of connection \"lite\" changed while it was opened, or its \
              identity cannot be read, so no approval was asked for and nothing ran; retry the \
              identical call"
+        );
+    }
+
+    #[test]
+    fn a_route_no_session_could_tell_is_not_called_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.pg]\nengine = \"postgres\"\nhost = \"db\"\nuser = \"u\"\n\
+             database = \"d\"\n[connections.pg.ssh]\nhost = \"bastion\"\n",
+        )
+        .unwrap();
+        let ws = dbento_core::Workspace::open(dir.path()).unwrap();
+        let store = ApprovalStore::open(&dir.path().join("approvals")).unwrap();
+        let conn = ws.declared("pg").unwrap();
+        let e = filed_target(&store, conn, &SessionReached::default()).unwrap_err();
+        assert_eq!(e.code(), "connection_changed");
+        assert_eq!(
+            e.message(),
+            "what connection \"pg\" reaches could not be told, so no approval was asked for and \
+             nothing ran; retry the identical call"
         );
     }
 

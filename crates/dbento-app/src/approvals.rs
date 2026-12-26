@@ -69,10 +69,11 @@ pub fn next_pending(dir: &Path) -> Option<Shown> {
         .ok()
         .and_then(|ws| ws.connection(request.connection()).map(|c| c.into_owned()));
     let unknown = current.is_none();
+    // What only a session can tell is not a known change; the run's own session settles it.
     let changed = current.as_ref().is_some_and(|c| {
         !matches!(
             request.target().compare(&ApprovalTarget::of(c)),
-            TargetMatch::Same
+            TargetMatch::Same | TargetMatch::NeedsSession
         )
     });
     let (engine, color, production) = match current {

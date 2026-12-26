@@ -38,4 +38,5 @@ mod s3;
 mod saved_queries;
 mod secret_hint;
 mod ssh;
+mod ssh_target;
 mod surreal;

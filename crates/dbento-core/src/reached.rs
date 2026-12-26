@@ -76,12 +76,40 @@ pub(crate) fn opened<T, E>(
     Ok((value, before.filter(|b| after.as_ref() == Some(b))))
 }
 
+/// The SSH servers a tunnel signed in to, as it reached them. It has no `Debug`, since a
+/// ProxyCommand may hold a password.
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SshRoute {
+    /// Each jump host as `user@host:port`, outermost first.
+    pub(crate) hops: Vec<String>,
+    /// The SSH server the database is reached from, as `user@host:port`.
+    pub(crate) server: String,
+    /// The expanded command that dials the first server.
+    pub(crate) proxy_command: Option<String>,
+}
+
+impl SshRoute {
+    /// The way as the user reads it. A command is only said to be there: this text goes to the AI.
+    pub(crate) fn shown(&self) -> String {
+        let command = self.proxy_command.as_ref().map(|_| "a ProxyCommand");
+        let hops = self.hops.iter().map(String::as_str);
+        let stops: Vec<_> = command
+            .into_iter()
+            .chain(hops)
+            .chain([self.server.as_str()])
+            .collect();
+        stops.join(", ")
+    }
+}
+
 /// What one session really reached, as its driver found it when it connected. Opaque: it can only
 /// be turned into an approval target, and its `Debug` shows nothing.
 #[derive(Clone, Default)]
 pub struct SessionReached {
     /// The database file the session has open; `None` on other engines, and when it is not known.
     pub(crate) file: Option<FileId>,
+    /// The way its tunnel took; `None` without one, and when it is not known.
+    pub(crate) route: Option<SshRoute>,
 }
 
 impl fmt::Debug for SessionReached {

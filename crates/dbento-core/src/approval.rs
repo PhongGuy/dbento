@@ -16,9 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::reached::{FileId, SessionReached, file_id};
+use crate::reached::{FileId, SessionReached, SshRoute, file_id};
 use crate::session::{Unguarded, Writes};
 use crate::{AiConfig, ConnectionConfig};
+
+mod key;
 
 /// The file format every store file carries; a file at any other version reads as absent.
 const VERSION: u32 = 2;
@@ -138,6 +140,8 @@ enum Reached {
     Nothing,
     /// A hash of what the connection reaches.
     Seen(String),
+    /// A tunnel, whose way only a session can tell.
+    Unseen,
     /// A database file that is not there or cannot be identified.
     Missing,
 }
@@ -152,8 +156,8 @@ impl Reached {
     }
 }
 
-/// What a connection resolves to when a call is filed: its configuration, the database file
-/// behind it, and the target as the user reads it. Holds no secret.
+/// What a connection resolves to when a call is filed: its configuration, the database file or SSH
+/// route behind it, and the target as the user reads it. Holds no secret.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalTarget {
@@ -165,18 +169,27 @@ pub struct ApprovalTarget {
 
 impl ApprovalTarget {
     /// The target of `conn` as it resolves now, its `ai` table included, since that decides which
-    /// login a call runs as and what it may read. Blocks on a stat for SQLite and DuckDB.
+    /// login a call runs as and what it may read. A tunnel's is not known, since only a session can
+    /// tell its way. Blocks on a stat for SQLite and DuckDB.
     pub fn of(conn: &ConnectionConfig) -> ApprovalTarget {
         let reached = match conn.file_path() {
-            None => Reached::Nothing,
             Some(path) => Reached::file(file_id(path).as_ref()),
+            None if conn.ssh().is_some() => Reached::Unseen,
+            None => Reached::Nothing,
         };
-        ApprovalTarget::reaching(conn, reached)
+        ApprovalTarget::reaching(conn, reached, None)
     }
 
-    /// The target of `conn` when it reaches `reached`.
-    fn reaching(conn: &ConnectionConfig, reached: Reached) -> ApprovalTarget {
+    /// The target of `conn` when it reaches `reached`, by `route` if that is known.
+    fn reaching(
+        conn: &ConnectionConfig,
+        reached: Reached,
+        route: Option<&SshRoute>,
+    ) -> ApprovalTarget {
         let (mut binding, mut display) = (conn.session_binding(), conn.display_target());
+        if let Some(route) = route {
+            display.push_str(&format!(" through {}", route.shown()));
+        }
         if let Some(ai) = conn.ai() {
             binding.push('\n');
             binding.push_str(&ai_binding(ai));
@@ -193,6 +206,7 @@ impl ApprovalTarget {
         let fingerprint = match &reached {
             Reached::Nothing => config.clone(),
             Reached::Seen(h) => sha256_hex(format!("{config}\nreached\n{h}").as_bytes()),
+            Reached::Unseen => sha256_hex(format!("{config}\nunseen").as_bytes()),
             Reached::Missing => sha256_hex(format!("{config}\nmissing").as_bytes()),
         };
         ApprovalTarget {
@@ -204,18 +218,16 @@ impl ApprovalTarget {
     }
 
     /// Compares this approved target with `now`, the display left out. A missing database file
-    /// matches nothing, not even itself.
+    /// matches nothing, not even itself, and neither does an approved target that was not known.
     pub fn compare(&self, now: &ApprovalTarget) -> TargetMatch {
-        let same = self.config == now.config
-            && match (&self.reached, &now.reached) {
-                (Reached::Nothing, Reached::Nothing) => true,
-                (Reached::Seen(approved), Reached::Seen(now)) => approved == now,
-                _ => false,
-            };
-        if same {
-            TargetMatch::Same
-        } else {
-            TargetMatch::Different
+        if self.config != now.config {
+            return TargetMatch::Different;
+        }
+        match (&self.reached, &now.reached) {
+            (Reached::Nothing, Reached::Nothing) => TargetMatch::Same,
+            (Reached::Seen(approved), Reached::Seen(now)) if approved == now => TargetMatch::Same,
+            (Reached::Seen(_), Reached::Unseen) => TargetMatch::NeedsSession,
+            _ => TargetMatch::Different,
         }
     }
 
@@ -223,17 +235,18 @@ impl ApprovalTarget {
     pub fn is_known(&self) -> bool {
         match self.reached {
             Reached::Nothing | Reached::Seen(_) => true,
-            Reached::Missing => false,
+            Reached::Unseen | Reached::Missing => false,
         }
     }
 
     /// Lowercase hex SHA-256 of the connection's session binding, its `ai` table when it has one,
-    /// and the identity of its database file when it is one.
+    /// and what stands behind it: its database file's identity, or its SSH route under a local key.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
 
-    /// The host, database or file the connection reaches, as the user reads it.
+    /// The host, database or file the connection reaches and any SSH route to it, as the user
+    /// reads it.
     pub fn display(&self) -> &str {
         &self.display
     }
@@ -247,6 +260,8 @@ pub enum TargetMatch {
     Same,
     /// It may reach something else, so the approval does not cover it.
     Different,
+    /// The configuration is the approved one, and only a session can tell what it reaches now.
+    NeedsSession,
 }
 
 /// A write the MCP server asks the user to approve.
@@ -546,17 +561,29 @@ impl ApprovalStore {
     }
 
     /// The target of `conn` as the session behind `reached` found it: the database file it has
-    /// open, whatever is at the path now. Any other engine has its `ApprovalTarget::of`. Blocks.
+    /// open, whatever is at the path now, or the way its tunnel took. Any other connection has its
+    /// `ApprovalTarget::of`. Only a tunnel reads the folder's key, so only a tunnel can fail. Blocks.
     pub fn target_of(
         &self,
         conn: &ConnectionConfig,
         reached: &SessionReached,
     ) -> Result<ApprovalTarget, ApprovalError> {
-        if conn.file_path().is_none() {
-            return Ok(ApprovalTarget::of(conn));
+        #[derive(Serialize)]
+        struct Facts<'a> {
+            ssh: &'a SshRoute,
         }
-        let file = Reached::file(reached.file.as_ref());
-        Ok(ApprovalTarget::reaching(conn, file))
+        if conn.file_path().is_some() {
+            let file = Reached::file(reached.file.as_ref());
+            return Ok(ApprovalTarget::reaching(conn, file, None));
+        }
+        let Some(route) = reached.route.as_ref().filter(|_| conn.ssh().is_some()) else {
+            return Ok(ApprovalTarget::of(conn));
+        };
+        #[allow(clippy::expect_used)] // a struct of strings has no unserializable value
+        let facts =
+            serde_json::to_string(&Facts { ssh: route }).expect("a struct of strings serializes");
+        let seen = Reached::Seen(key::keyed(&self.dir, &facts)?);
+        Ok(ApprovalTarget::reaching(conn, seen, Some(route)))
     }
 
     /// Writes `inbox/<id>.json` atomically. A live request for the id is kept as is; an
@@ -1340,7 +1367,7 @@ impl From<&ApprovalRequest> for RawRequest {
     fn from(r: &ApprovalRequest) -> RawRequest {
         let (config, reached) = match &r.target.reached {
             Reached::Seen(h) => (Some(r.target.config.clone()), Some(h.clone())),
-            Reached::Nothing | Reached::Missing => (None, None),
+            Reached::Nothing | Reached::Unseen | Reached::Missing => (None, None),
         };
         RawRequest {
             v: VERSION,
@@ -1512,3 +1539,6 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
+
+#[cfg(test)]
+mod tests;

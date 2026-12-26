@@ -10,6 +10,7 @@ use super::{
 use crate::paths::StatePaths;
 use crate::pool::Reusable;
 use crate::proxy_route::{PROXY_CONNECT_TIMEOUT, ProxyRoute};
+use crate::reached::SshRoute;
 use crate::secrets::SshSecrets;
 use crate::session::ConnectError;
 use crate::workspace::{ConnectionConfig, Workspace};
@@ -212,8 +213,8 @@ pub(crate) struct SshLink {
     runtime: tokio::runtime::Handle,
     /// How long one channel open may wait for the SSH server's answer.
     channel_timeout: Duration,
-    /// The jump host logins, outermost first, named when a channel open stalls.
-    route: Vec<String>,
+    /// The servers signed in to; `None` until the target is.
+    route: Option<SshRoute>,
     /// Set once a channel open stalls: the sessions on it keep it, but none join it.
     retired: AtomicBool,
     /// Stops the route's ProxyCommand once the link is gone, even if russh still holds its
@@ -230,7 +231,7 @@ impl SshLink {
             target: None,
             runtime: tokio::runtime::Handle::current(),
             channel_timeout: Duration::from_secs(1),
-            route: Vec::new(),
+            route: None,
             retired: AtomicBool::new(false),
             _proxy: None,
         }
@@ -276,7 +277,11 @@ impl SshLink {
         if proxy.is_some() {
             link._proxy = proxy;
         }
-        link.route = via;
+        link.route = Some(SshRoute {
+            hops: via,
+            server: resolved.login(),
+            proxy_command: route_proxy(resolved).map(str::to_owned),
+        });
         Ok(link)
     }
 
@@ -306,7 +311,7 @@ impl SshLink {
             target: None,
             runtime: tokio::runtime::Handle::current(),
             channel_timeout: resolved.connect_timeout,
-            route: Vec::new(),
+            route: None,
             retired: AtomicBool::new(false),
             _proxy: None,
         };
@@ -369,12 +374,13 @@ impl SshLink {
                 // A refusal leaves the link usable; only a stall suggests the route is unwell.
                 self.retired.store(true, Ordering::Relaxed);
                 let secs = self.channel_timeout.as_secs();
-                let suspect = if self.route.is_empty() {
+                let hops = self.route();
+                let suspect = if hops.is_empty() {
                     "the SSH server may be stalled".to_owned()
                 } else {
                     format!(
                         "the SSH server or a jump host on the route (via {}) may be stalled",
-                        self.route.join(", ")
+                        hops.join(", ")
                     )
                 };
                 Err(refused(format!("no answer within {secs} s; {suspect}")))
@@ -398,9 +404,14 @@ impl SshLink {
     }
 
     /// The jump host logins, outermost first.
-    #[cfg_attr(not(feature = "dynamodb"), allow(dead_code))] // only the AWS tunnel asks
     pub(crate) fn route(&self) -> &[String] {
-        &self.route
+        self.route.as_ref().map_or(&[], |r| &r.hops)
+    }
+
+    /// Every server this link signed in to and any ProxyCommand; `None` until the target is
+    /// signed in.
+    pub(crate) fn reached(&self) -> Option<&SshRoute> {
+        self.route.as_ref()
     }
 }
 
