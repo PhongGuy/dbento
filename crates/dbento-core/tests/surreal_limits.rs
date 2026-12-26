@@ -204,7 +204,7 @@ async fn a_dropped_stream_stops_a_read_and_lets_a_write_finish() {
 }
 
 // Nobody reads the rest of a unit that may write, so it drains, and a `SLEEP` outlives the bound,
-// shortened here: the socket goes and stops it there, and the statement before it stands.
+// shortened here. The socket goes with the last write unanswered, so the session can only doubt it.
 #[tokio::test]
 async fn a_unit_past_the_drain_bound_closes_the_session_and_earlier_statements_stand() {
     let db = surreal_db().await;
@@ -220,7 +220,13 @@ async fn a_unit_past_the_drain_bound_closes_the_session_and_earlier_statements_s
     let started = Instant::now();
     let settled = s.settle().await;
     assert!(
-        matches!(settled, Err(ExecuteError::StoppedAtDrainCap)),
+        matches!(
+            settled,
+            Err(ExecuteError::AnswerLost {
+                session_open: false,
+                ..
+            })
+        ),
         "{settled:?}"
     );
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -230,7 +236,7 @@ async fn a_unit_past_the_drain_bound_closes_the_session_and_earlier_statements_s
     assert_eq!(
         db.count("late").await,
         0,
-        "the closed socket stopped the rest"
+        "the server stopped at the closed socket, which the session cannot see"
     );
     let next = run(&mut s, "RETURN 1", Limits::default()).await;
     assert!(

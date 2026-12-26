@@ -25,6 +25,8 @@ pub(crate) struct Shared {
     pub(crate) timeout: Option<Duration>,
     pub(crate) closed: AtomicBool,
     pub(crate) cancel: Arc<DynamoCancel>,
+    /// A write was dropped before its answer, and nobody has been told.
+    unanswered: AtomicBool,
     /// The item bytes one fetch may buffer before it pauses.
     batch_cap: usize,
 }
@@ -35,8 +37,19 @@ impl Shared {
             timeout,
             closed: AtomicBool::new(false),
             cancel: Arc::new(DynamoCancel::new()),
+            unanswered: AtomicBool::new(false),
             batch_cap: MAX_BATCH_BYTES,
         }
+    }
+
+    /// The warning of a write dropped before its answer, given once; None when nothing is owed.
+    /// `session_open` says whether the session can still run statements.
+    pub(crate) fn take_unanswered(&self, session_open: bool) -> Option<ExecuteError> {
+        let owed = self.unanswered.swap(false, Ordering::Relaxed);
+        owed.then(|| {
+            let reason = "a write was given up before DynamoDB answered it";
+            ExecuteError::answer_lost(reason, session_open)
+        })
     }
 
     /// Test seam: a smaller fetch byte cap than MAX_BATCH_BYTES.
@@ -45,6 +58,21 @@ impl Shared {
         Shared {
             batch_cap: bytes,
             ..self
+        }
+    }
+}
+
+/// A write whose caller still waits for its answer. Dropped while armed, the caller has gone and
+/// only the next settle or close can tell that the write may have been saved.
+struct Awaited<'a> {
+    shared: &'a Shared,
+    armed: bool,
+}
+
+impl Drop for Awaited<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.unanswered.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -121,6 +149,10 @@ impl DynamoStream {
     /// which drops the request in flight.
     async fn fetch(&mut self) -> Result<(), ExecuteError> {
         let shared = Arc::clone(&self.shared);
+        let mut awaited = Awaited {
+            shared: &shared,
+            armed: self.request.kind != Kind::Select,
+        };
         let pages = self.fetch_pages();
         let bounded = async {
             match shared.timeout {
@@ -130,7 +162,10 @@ impl DynamoStream {
                 None => pages.await,
             }
         };
-        shared.cancel.guard(bounded).await?
+        let answer = shared.cancel.guard(bounded).await;
+        // The caller hears whatever came, a stop or a timeout included.
+        awaited.armed = false;
+        answer?
     }
 
     /// Requests pages, starting at the held token, until the buffer holds the row after the

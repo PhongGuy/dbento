@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use super::*;
@@ -454,13 +456,11 @@ async fn credentials_resolve_on_the_direct_client_and_only_the_api_rides_the_tun
     );
 }
 
-/// Shells take a warning from a settle or a close as the end of the session, so one that leaves
-/// the session open must come from the statement alone.
+/// A settle or a close tells only of a write whose caller had gone, never what its caller heard.
 #[tokio::test]
 async fn a_lost_answer_is_told_by_its_statement_and_never_by_a_settle_or_a_close() {
     use crate::aws::tunnel::fake_server::FakeServer;
     use std::sync::{Arc, atomic::AtomicBool};
-    use std::time::Duration;
     tokio::time::timeout(Duration::from_secs(30), async {
         // The server answers the ping and drops the next request's connection unanswered.
         let dropped = Arc::new(AtomicBool::new(true));
@@ -493,4 +493,133 @@ async fn a_lost_answer_is_told_by_its_statement_and_never_by_a_settle_or_a_close
     })
     .await
     .expect("the test did not end within 30 s");
+}
+
+const DROPPED_WRITE: &str = "INSERT INTO \"t\" VALUE {'pk': 'a'}";
+
+/// The answers to the ping, the write's key lookup, the write itself after a minute, and `then`.
+fn slow_write(then: Vec<Reply>) -> Replay {
+    let mut replies = vec![
+        ping(),
+        Reply::error(400, aws_error("AccessDeniedException", "no DescribeTable")),
+        Reply::ok(page(&[], None, None)).after(Duration::from_secs(60)),
+    ];
+    replies.extend(then);
+    Replay::new(replies)
+}
+
+/// Executes `text` and drops the call after a second, with its statement sent and unanswered.
+async fn give_up(s: &mut DynamoSession, replay: &Replay, text: &str) {
+    let before = statements(replay).len();
+    let mut script = s.start_script(text);
+    let prepared = DynamoSession::prepare_next(&mut script).await;
+    prepared.unwrap().unwrap();
+    let execute = DynamoSession::execute(&mut script, Limits::default());
+    let gave_up = tokio::time::timeout(Duration::from_secs(1), execute).await;
+    assert!(gave_up.is_err(), "answered before the drop");
+    assert_eq!(statements(replay).len(), before + 1, "it was sent");
+}
+
+/// Whether `r` says that a dropped write's answer never came.
+fn given_up<T>(r: &Result<T, ExecuteError>, open: bool) -> bool {
+    matches!(r, Err(ExecuteError::AnswerLost { reason, session_open, .. })
+        if reason.contains("given up") && *session_open == open)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_dropped_before_its_answer_is_told_once_by_the_settle() {
+    let replay = slow_write(vec![Reply::ok(page(&[], None, None))]);
+    let mut s = session(&replay, false, false).await;
+    give_up(&mut s, &replay, DROPPED_WRITE).await;
+    let settled = s.settle().await;
+    assert!(given_up(&settled, true), "{settled:?}");
+    let again = s.settle().await;
+    assert!(again.is_ok(), "told twice: {again:?}");
+    run(&mut s, "SELECT pk FROM \"t\"").await.unwrap();
+    assert!(s.close().await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_dropped_before_its_answer_is_told_by_the_close() {
+    let replay = slow_write(Vec::new());
+    let mut s = session(&replay, false, false).await;
+    give_up(&mut s, &replay, DROPPED_WRITE).await;
+    let closed = s.close().await;
+    assert!(given_up(&closed, false), "{closed:?}");
+}
+
+/// Gives up a write, then ends the session with a SELECT cut under `Close` in the same script.
+async fn dropped_then_closed() -> (DynamoSession, DynamoScript) {
+    let two = [json!({ "pk": { "S": "a" } }), json!({ "pk": { "S": "b" } })];
+    let replay = slow_write(vec![Reply::ok(page(&two, None, None))]);
+    let mut s = session(&replay, false, false).await;
+    give_up(&mut s, &replay, DROPPED_WRITE).await;
+    let mut script = s.start_script("SELECT pk FROM \"t\"; SELECT pk FROM \"t\"");
+    let prepared = DynamoSession::prepare_next(&mut script).await;
+    prepared.unwrap().unwrap();
+    let close = Limits {
+        max_rows: Some(1),
+        max_bytes: None,
+        on_truncate: OnTruncate::Close,
+    };
+    let (_, mut stream) = DynamoSession::execute(&mut script, close).await.unwrap();
+    while let StreamItem::Batch(_) = DynamoSession::next_event(&mut stream).await.unwrap() {}
+    (s, script)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_session_still_tells_of_a_dropped_write_and_only_once() {
+    let (mut s, mut script) = dropped_then_closed().await;
+    let next = DynamoSession::prepare_next(&mut script).await.unwrap();
+    assert!(given_up(&next.map(|_| ()), false));
+    let settled = s.settle().await;
+    assert!(
+        matches!(settled, Err(ExecuteError::SessionClosed)),
+        "told twice: {settled:?}"
+    );
+
+    let (mut s, _script) = dropped_then_closed().await;
+    let settled = s.settle().await;
+    assert!(given_up(&settled, false), "{settled:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_read_or_a_write_never_polled_leaves_nothing_to_tell() {
+    let slow = Reply::ok(page(&[], None, None)).after(Duration::from_secs(60));
+    let replay = Replay::new(vec![ping(), slow]);
+    let mut s = session(&replay, false, false).await;
+    give_up(&mut s, &replay, "SELECT pk FROM \"t\"").await;
+    assert!(s.settle().await.is_ok(), "a read saves nothing");
+
+    let mut script = s.start_script(DROPPED_WRITE);
+    let prepared = DynamoSession::prepare_next(&mut script).await;
+    prepared.unwrap().unwrap();
+    drop(DynamoSession::execute(&mut script, Limits::default()));
+    assert_eq!(statements(&replay).len(), 1, "the write was never sent");
+    assert!(s.settle().await.is_ok());
+    assert!(s.close().await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_write_whose_caller_heard_the_stop_is_not_told_again() {
+    let replay = slow_write(Vec::new());
+    let mut s = session(&replay, false, false).await;
+    let cancel = s.cancel_handle();
+    let stop = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.cancel();
+    };
+    let (r, ()) = tokio::join!(run(&mut s, DROPPED_WRITE), stop);
+    assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
+    assert_eq!(statements(&replay).len(), 1, "it was sent");
+    assert!(s.settle().await.is_ok());
+
+    let replay = slow_write(Vec::new());
+    let timed = test_settings(false, Some(Duration::from_secs(1)));
+    let mut s = DynamoSession::open(timed, TARGET.to_owned(), false, replay.http())
+        .await
+        .unwrap();
+    let r = run(&mut s, DROPPED_WRITE).await;
+    assert!(matches!(r, Err(ExecuteError::Timeout)), "{r:?}");
+    assert!(s.settle().await.is_ok());
 }

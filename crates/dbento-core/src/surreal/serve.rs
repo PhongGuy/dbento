@@ -259,6 +259,9 @@ struct Run {
     orphaned: bool,
     /// The first error, at or past `index`, of a unit read on after its caller left.
     orphan_error: Option<(u64, WireError)>,
+    /// A result was told as cut at its limit while a write of this unit was still unsettled, so a
+    /// stop after it may have undone what the caller was shown.
+    cut_open: bool,
 }
 
 impl Run {
@@ -686,6 +689,7 @@ impl Served {
             extra: 0,
             orphaned: false,
             orphan_error: None,
+            cut_open: false,
         });
         self.result(current, out).await
     }
@@ -745,13 +749,27 @@ impl Served {
 
     // Reads the rest of the unit, counts the statements the lexer did not see, and closes the
     // fence. An error its `end` carried, or one of a statement only the server counted, that no
-    // caller heard is owed to the next settle.
+    // caller heard is owed to the next settle, as is the doubt about a cut write a cancel met.
     async fn finish(&mut self, mut run: Run) {
         if !run.ended {
             self.read_past(&mut run, None).await;
         }
         self.close_fence(run.fence.take()).await;
-        if self.cancel.stopped(run.id) != Some(Stop::Quiet) {
+        let stop = self.cancel.stopped(run.id);
+        // The cancel met a write already shown as cut at its limit. A plain cancel would read as
+        // the stop of a later statement, so the write's own doubt is told instead.
+        let ends = [
+            run.orphan_error.as_ref().map(|(_, e)| e),
+            run.end_error.as_ref(),
+        ];
+        let undid = ends
+            .into_iter()
+            .flatten()
+            .any(|e| e.stopped() || e.undone());
+        if run.cut_open && stop == Some(Stop::Cancelled) && undid {
+            let e = ExecuteError::answer_lost("the statement was cancelled", true);
+            owe(&self.owed, e);
+        } else if stop != Some(Stop::Quiet) {
             if let Some((index, e)) = run.orphan_error.take() {
                 run.index = index;
                 let e = self.end_error(&run, &e);
@@ -796,13 +814,20 @@ impl Served {
     }
 
     // Reads frames until statement `upto` finishes, or the unit ends when `None`, within the
-    // drain bound. Past the bound the socket closes, which stops the statement.
+    // drain bound. Past the bound the socket closes, and a write not yet settled may have been
+    // saved: the last frame read shows how far this end is, not how far the server got.
     async fn read_past(&mut self, run: &mut Run, upto: Option<u64>) {
         let drained = tokio::time::timeout(self.rules.drain_bound, async {
             let mut extras = Vec::new();
             loop {
                 match self.frame(run).await {
-                    Frame::Finished { index, .. } if upto == Some(index) => break,
+                    Frame::Finished { index, error, .. } if upto == Some(index) => {
+                        // Outside a transaction a clean end of its own proves the cut write.
+                        if error.is_none() && run.settles_at.is_some() {
+                            run.cut_open = false;
+                        }
+                        break;
+                    }
                     Frame::Finished {
                         index,
                         error: Some(e),
@@ -864,7 +889,16 @@ impl Served {
             Ok(extras) => run.extra += u32::try_from(extras).unwrap_or(u32::MAX),
             Err(_) => {
                 self.close_quietly("the statement was stopped at the drain bound");
-                owe(&self.owed, ExecuteError::StoppedAtDrainCap);
+                // Only a unit with no write left to settle is known to be merely stopped.
+                let doubt = self.unsettled.swap(false, Ordering::Relaxed);
+                let e = if doubt {
+                    let why = "the server did not say within the drain bound how the statements \
+                               ended";
+                    ExecuteError::answer_lost(why, false)
+                } else {
+                    ExecuteError::StoppedAtDrainCap
+                };
+                owe(&self.owed, e);
                 run.ended = true;
             }
         }
@@ -1209,6 +1243,7 @@ impl Served {
                     self.give_up(run);
                 } else {
                     let index = run.index;
+                    run.cut_open = self.unsettled.load(Ordering::Relaxed);
                     self.read_past(run, Some(index)).await;
                 }
                 run.index += 1;

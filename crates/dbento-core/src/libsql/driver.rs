@@ -544,7 +544,9 @@ impl Shared {
         // Past the dial the request may have reached the server, so a write may have committed.
         let unsure = !matches!(writes, Writes::No)
             && match &e {
-                HttpError::Status { status, .. } => !refuses_unrun(*status),
+                HttpError::Status { status, error, .. } => {
+                    !refuses_unrun(*status) && !refuses_unopened(*status, error.as_deref())
+                }
                 HttpError::Io { refused, .. } => !refused,
                 HttpError::Protocol(_) => true,
                 HttpError::Tls(_) => false,
@@ -755,8 +757,9 @@ impl Shared {
     }
 
     /// Waits for a sent request's head, then drains its cursor, both within one drain bound.
-    /// The answer goes the way a live call's would; past the bound before the head the server
-    /// runs the statement on, its fate unknown, so the socket is dropped and the session closed.
+    /// The answer goes the way a live call's would. Past the bound before the head the socket is
+    /// dropped and the session ends: `UNANSWERED` for a statement its held transaction takes
+    /// back, else closed, since the server runs the statement on and its fate is unknown.
     async fn settle_sent(self: &Arc<Self>, sent: Sent) -> Settled {
         let started = Instant::now();
         let mut waiting = Waiting {
@@ -777,7 +780,14 @@ impl Shared {
             return Settled::session(Ok(()));
         };
         match answer {
-            Err(_) => Settled::session(Err(self.end_with(End::Closed))),
+            Err(_) => {
+                let end = if fate.rolls_back_at_cap {
+                    End::Ended(UNANSWERED)
+                } else {
+                    End::Closed
+                };
+                Settled::session(Err(self.end_with(end)))
+            }
             Ok(Ok(cursor)) => {
                 let left = self.drain.saturating_sub(started.elapsed());
                 self.settle_owed(cursor, fate, left).await
@@ -884,6 +894,16 @@ fn refuses_unrun(status: u16) -> bool {
 /// statements: a 500, like a proxy's, but given before it runs anything.
 fn refuses_unparsed(status: u16, error: Option<&str>) -> bool {
     status == 500 && error.is_some_and(|e| e.starts_with("Internal Error: `SQL string "))
+}
+
+/// Whether an answer is sqld's own refusal for want of a database connection: a 429, like a
+/// proxy's, but given before it opens the stream that would run the request.
+fn refuses_unopened(status: u16, error: Option<&str>) -> bool {
+    status == 429
+        && matches!(
+            error,
+            Some("Timed out while opening database connection" | "Too many concurrent requests")
+        )
 }
 
 /// Whether a `get_autocommit` result says a transaction is open; `None` when it does not say.

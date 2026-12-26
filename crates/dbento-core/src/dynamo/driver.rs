@@ -231,7 +231,9 @@ impl Driver for DynamoSession {
     async fn prepare_next(script: &mut DynamoScript) -> Option<Result<Prepared, ExecuteError>> {
         let next = script.statements.pop_front()?;
         let parsed = if script.shared.closed.load(Ordering::Relaxed) {
-            Err(ExecuteError::SessionClosed)
+            // The session tells a caller of a write in doubt here, so no later call may repeat it.
+            let dropped = script.shared.take_unanswered(false);
+            Err(dropped.unwrap_or(ExecuteError::SessionClosed))
         } else {
             next.map_err(|e| ExecuteError::Syntax {
                 message: e.message,
@@ -330,15 +332,19 @@ impl Driver for DynamoSession {
     }
 
     async fn settle(&mut self) -> Result<(), ExecuteError> {
-        if self.shared.closed.load(Ordering::Relaxed) {
-            return Err(ExecuteError::SessionClosed);
+        let closed = self.shared.closed.load(Ordering::Relaxed);
+        if !closed {
+            self.shared.cancel.spend();
         }
-        self.shared.cancel.spend();
-        Ok(())
+        match self.shared.take_unanswered(!closed) {
+            Some(dropped) => Err(dropped),
+            None if closed => Err(ExecuteError::SessionClosed),
+            None => Ok(()),
+        }
     }
 
     async fn close(self) -> Result<(), ExecuteError> {
-        Ok(())
+        self.shared.take_unanswered(false).map_or(Ok(()), Err)
     }
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, IntrospectError> {
