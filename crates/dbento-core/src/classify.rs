@@ -24,11 +24,15 @@ use crate::{
     session::{Classification, Unguarded, Writes},
 };
 
+mod ends;
 pub(crate) mod merge;
 pub(crate) mod mssql;
 mod reach;
+mod unparsed;
 
+pub use ends::ends_with_session;
 pub(crate) use reach::{PgReach, pg_reach};
+pub(crate) use unparsed::mysql_syntax_error_ran_nothing;
 
 /// Writes from SQLite's own `sqlite3_stmt_readonly`; unguarded statements from sqlite3-parser.
 pub(crate) fn sqlite_classification(sql: &str, readonly: bool) -> Classification {

@@ -249,6 +249,59 @@ async fn execute_still_tells_control_and_reads_from_writes() {
     .await;
 }
 
+/// What these do ends with the call's own instance, so an approval would be spent on nothing.
+#[tokio::test]
+async fn a_statement_that_ends_with_the_call_is_refused_before_anyone_is_asked() {
+    let server = duck_server("CREATE TABLE t(a INTEGER)").await;
+    let other = server.root().join("other.duckdb");
+    let attach = format!("ATTACH '{}' AS o", other.display());
+    for (sql, keyword) in [
+        (attach.as_str(), "ATTACH"),
+        ("DETACH o", "DETACH"),
+        ("USE memory", "USE"),
+        ("LOAD json", "LOAD"),
+        ("SET threads = 1", "SET"),
+        ("SET GLOBAL threads = 1", "SET"),
+        ("SET VARIABLE v = 1", "SET"),
+        ("RESET threads", "RESET"),
+        ("/* a /* b */ c */ SET threads = 1", "SET"),
+        ("\u{a0}SET threads = 1", "SET"),
+        ("; SET threads = 1", "SET"),
+    ] {
+        let e = server.err("execute", q(sql)).await;
+        assert_eq!(e["code"], "not_a_write", "{sql:?}: {e}");
+        let want = format!(
+            "{keyword} is not available through MCP; the user can run it in the Dbento app"
+        );
+        assert_eq!(e["message"], want, "{sql:?}");
+    }
+    assert!(server.approvals().pending().is_empty());
+    assert!(!other.exists(), "nothing was created");
+    for sql in ["CHECKPOINT", "INSTALL json", "PRAGMA force_checkpoint"] {
+        let e = server.err("execute", q(sql)).await;
+        assert_eq!(e["code"], "approval_required", "{sql:?}: {e}");
+    }
+}
+
+#[tokio::test]
+async fn a_duckdb_setting_is_not_sent_in_a_circle() {
+    let server = duck_server("CREATE TABLE t(a INTEGER)").await;
+    for sql in ["SET GLOBAL threads = 1", "RESET GLOBAL threads"] {
+        let e = server.err("query", q(sql)).await;
+        assert_eq!(e["code"], "read_only", "{sql}: {e}");
+        crate::query::assert_dead_end(&e, "query", false);
+    }
+    // A write that lasts still points there.
+    let e = server.err("query", q("INSERT INTO t VALUES (1)")).await;
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("go through the `execute`"),
+        "{e}"
+    );
+}
+
 /// DuckDB applies the write and then the value it returns cannot be shown, so the call fails
 /// though the row is saved, and no record may say otherwise.
 #[tokio::test]

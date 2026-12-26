@@ -347,3 +347,57 @@ async fn a_cancelled_write_with_no_answer_is_recorded_as_unsure() {
     assert!(message.contains("may or may not have"), "{message}");
     assert_eq!(server.approvals().grant_state(&id), GrantState::Started);
 }
+
+/// A table without transactions keeps the rows before the error, so no record may call the
+/// approved write failed, whether it met the error itself or its trigger did.
+#[tokio::test]
+async fn an_approved_write_that_kept_a_row_before_its_error_is_told_as_unsure() {
+    for (label, db) in my_matrix().await {
+        for setup in [
+            "CREATE TABLE m (id INT PRIMARY KEY) ENGINE=MyISAM",
+            "CREATE TABLE f (id INT PRIMARY KEY) ENGINE=MyISAM",
+            "CREATE TABLE audit (id INT)",
+            "CREATE TRIGGER f_ai AFTER INSERT ON f FOR EACH ROW INSERT INTO audit VALUES (NEW.id)",
+            "DROP TABLE audit",
+        ] {
+            db.scalar(setup).await;
+        }
+        let server = TestServer::mysql(&db, "").await;
+        for (sql, number, count) in [
+            (
+                "INSERT INTO m VALUES (1), (1)",
+                "1062",
+                "SELECT COUNT(*) FROM m",
+            ),
+            (
+                "INSERT INTO f VALUES (1), (2)",
+                "1146",
+                "SELECT COUNT(*) FROM f",
+            ),
+        ] {
+            let id = server.decided("my", sql, Decision::Approve).await;
+            let e = server.err("execute", q(sql)).await;
+            assert_eq!(db.scalar(count).await.as_deref(), Some("1"), "{label}: {e}");
+            assert_eq!(e["error_number"], number, "{label}: {e}");
+            let message = e["message"].as_str().unwrap();
+            assert!(
+                message.contains("the server may have kept part of it"),
+                "{label}: {message}"
+            );
+            assert_eq!(
+                message.matches("check before").count(),
+                1,
+                "{label}: {message}"
+            );
+            assert_eq!(
+                server.approvals().grant_state(&id),
+                GrantState::Started,
+                "{label}: {sql}"
+            );
+            let HistoryOutcome::Failed { message } = server.recorded(sql).await else {
+                panic!("{label}: recorded as a success");
+            };
+            assert!(message.contains("may have kept"), "{label}: {message}");
+        }
+    }
+}

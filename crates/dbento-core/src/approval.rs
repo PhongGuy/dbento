@@ -634,6 +634,7 @@ impl ApprovalStore {
             id: id.to_owned(),
             at_ms: millis(now),
             verdict: RawVerdictKind::Withdrawn,
+            approved_ms: self.latest_approval(id),
         };
         // Bookkeeping only: the request is closed whether or not the app can read why.
         let _ = self.write(DECIDED, &raw, &self.file(DECIDED, id), true);
@@ -841,6 +842,10 @@ impl ApprovalStore {
             v: VERSION,
             id: id.to_owned(),
             at_ms: millis(SystemTime::now()),
+            approved_ms: match kind {
+                RawVerdictKind::Denied => self.latest_approval(id),
+                RawVerdictKind::Approved | RawVerdictKind::Withdrawn => None,
+            },
             verdict: kind,
         };
         let verdict = self
@@ -915,16 +920,36 @@ impl ApprovalStore {
         if live(GRANTS).is_some() {
             return Fate::Unspent;
         }
-        let answered = read_verdict(&self.file(DECIDED, id), id).filter(|(at, _)| {
-            millis(*at) >= millis(request.at) && !expired(now, *at, DECISION_TTL)
+        let answered = read_raw_verdict(&self.file(DECIDED, id), id).filter(|raw| {
+            raw.at_ms >= millis(request.at) && !expired(now, to_time(raw.at_ms), DECISION_TTL)
         });
-        match answered {
-            Some((_, Verdict::Denied)) => Fate::Denied,
-            Some((at, Verdict::Approved)) => used_since(at).unwrap_or(Fate::Unknown),
-            _ if self.filed_at_at(id, now).is_some() => Fate::Open,
+        let Some(raw) = answered else {
+            let open = self.filed_at_at(id, now).is_some();
+            return if open { Fate::Open } else { Fate::Unknown };
+        };
+        match raw.verdict {
+            RawVerdictKind::Denied => Fate::Denied,
+            RawVerdictKind::Approved => used_since(to_time(raw.at_ms)).unwrap_or(Fate::Unknown),
+            RawVerdictKind::Withdrawn if self.filed_at_at(id, now).is_some() => Fate::Open,
             // What closed may be a later filing, after a call used the approval of this one.
-            Some((_, Verdict::Withdrawn)) => used_since(request.at).unwrap_or(Fate::Closed),
-            _ => Fate::Unknown,
+            // Without that call's marker, the approval alone says that it may have.
+            RawVerdictKind::Withdrawn => used_since(request.at).unwrap_or_else(|| {
+                if raw.approved_ms.is_some_and(|ms| ms >= millis(request.at)) {
+                    Fate::Unknown
+                } else {
+                    Fate::Closed
+                }
+            }),
+        }
+    }
+
+    /// When the call `id` was last approved, as its stored verdict tells, for the verdict that
+    /// replaces it.
+    fn latest_approval(&self, id: &str) -> Option<u64> {
+        let raw = read_raw_verdict(&self.file(DECIDED, id), id)?;
+        match raw.verdict {
+            RawVerdictKind::Approved => Some(raw.at_ms),
+            RawVerdictKind::Denied | RawVerdictKind::Withdrawn => raw.approved_ms,
         }
     }
 
@@ -1163,6 +1188,10 @@ struct RawVerdict {
     id: String,
     at_ms: u64,
     verdict: RawVerdictKind,
+    /// The time of the latest approval that a denial or withdrawal replaced; absent when there
+    /// was none, and on files from before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1292,13 +1321,19 @@ fn read_raw_decision(path: &Path, id: &str) -> Option<RawDecision> {
 
 /// The time and answer of a valid `decided/<id>.json`.
 fn read_verdict(path: &Path, id: &str) -> Option<(SystemTime, Verdict)> {
-    let raw: RawVerdict = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let raw = read_raw_verdict(path, id)?;
     let verdict = match raw.verdict {
         RawVerdictKind::Approved => Verdict::Approved,
         RawVerdictKind::Denied => Verdict::Denied,
         RawVerdictKind::Withdrawn => Verdict::Withdrawn,
     };
-    (raw.v == VERSION && raw.id == id).then(|| (to_time(raw.at_ms), verdict))
+    Some((to_time(raw.at_ms), verdict))
+}
+
+/// A valid `decided/<id>.json`, with the earlier approval it may name.
+fn read_raw_verdict(path: &Path, id: &str) -> Option<RawVerdict> {
+    let raw: RawVerdict = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (raw.v == VERSION && raw.id == id).then_some(raw)
 }
 
 fn valid_id(id: &str) -> bool {

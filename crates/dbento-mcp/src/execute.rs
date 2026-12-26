@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime};
 use dbento_core::{
     ApprovalRequest, ApprovalStore, ApprovalTarget, Classification, Engine, ExecuteError,
     HistoryEntry, HistoryOutcome, HistorySource, Limits, Outcome, ReadOnlyEnforcement, RunOutcome,
-    RunTicket, Session, Writes, leading_keyword, statement_count,
+    RunTicket, Session, Writes, ends_with_session, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -18,7 +18,7 @@ use crate::error::{RunClass, ToolError};
 use crate::query::{history_outcome, one_statement};
 use crate::server::{DbentoServer, Found};
 use crate::session::{record, until_answered, until_cancelled};
-use crate::wait::wait_for_answer;
+use crate::wait::{Notes, Span, wait_for_answer};
 
 /// `execute` input.
 #[derive(Deserialize, JsonSchema)]
@@ -71,8 +71,17 @@ pub(crate) async fn run(
                 .to_owned(),
         ));
     }
+    // Each call has a session of its own, so nobody is asked to approve what ends with it.
+    if let Some(keyword) = ends_with_session(found.conn.engine(), &args.sql) {
+        return Err(ToolError::new(
+            "not_a_write",
+            format!(
+                "{keyword} is not available through MCP; the user can run it in the Dbento app"
+            ),
+        ));
+    }
     if classification.writes == Writes::No {
-        return Err(not_a_write(found.conn.engine(), &args.sql));
+        return Err(not_a_write());
     }
     // Refused before the store is touched: an approved run could never succeed, and an
     // existing grant stays for a token that can write.
@@ -121,7 +130,10 @@ pub(crate) async fn run(
         server.reset_no_response(&id);
     }
     match (claimed, changed) {
-        (Claimed::Run(found, grant), _) => run_granted(server, &found, &args, context, grant).await,
+        (Claimed::Run(found, grant), _) => {
+            let mut notes = Notes::new(context, arrival, wait, server.approval_progress());
+            run_granted(server, &found, &args, context, &mut notes, grant).await
+        }
         (Claimed::Denied(reason), _) => Err(denied(&id, reason)),
         (Claimed::Late | Claimed::Cancelled, _) => Err(ToolError::new(
             "cancelled",
@@ -147,18 +159,13 @@ pub(crate) async fn run(
 
 /// The refusal of a statement read as a read. `query` refuses some of these too, so the answer
 /// says when to stop instead of sending the client from one tool to the other.
-fn not_a_write(engine: Engine, sql: &str) -> ToolError {
-    let keyword = leading_keyword(sql).to_ascii_uppercase();
-    let attaches = matches!(engine, Engine::Sqlite | Engine::Libsql)
-        && matches!(keyword.as_str(), "ATTACH" | "DETACH");
-    let message = if attaches {
-        format!("{keyword} is not available through MCP; the user can run it in the Dbento app")
-    } else {
+fn not_a_write() -> ToolError {
+    ToolError::new(
+        "not_a_write",
         "Dbento reads this as a read; run it with `query`. If `query` refuses it too, this server \
          cannot run it."
-            .to_owned()
-    };
-    ToolError::new("not_a_write", message)
+            .to_owned(),
+    )
 }
 
 /// The `read_only_connection` refusal: `execute` never runs on a read-only connection.
@@ -275,6 +282,32 @@ fn ended(
     }
 }
 
+/// Settles a run whose statement never left for the database, so nothing ran, whatever stopped it.
+/// The client hears `not_run` with the failure's own words, or `cancelled` when it `gave_up`; the
+/// history keeps the failure as it was.
+fn unsent(answered: Option<Result<Outcome, ToolError>>, gave_up: bool, id: &str) -> Ended {
+    let recorded = Some(RunOutcome::NotRun);
+    let failure = match answered {
+        Some(Err(e)) if !(gave_up && e.stopped()) => Some(e),
+        _ => None,
+    };
+    let (e, history) = match failure {
+        Some(e) => {
+            let history = history_outcome(Err(&e));
+            (e.into_not_run(id), history)
+        }
+        None => (
+            spent(ToolError::not_sent(), id, recorded),
+            HistoryOutcome::Cancelled,
+        ),
+    };
+    Ended {
+        ran: Err(e),
+        history,
+        recorded,
+    }
+}
+
 /// The one answer for a run that failed and a close that failed after it. Close knows better when
 /// it cannot tell what became of the write (`unconfirmed`), or saw a write fail that the run only
 /// stopped or left unproven; the run's own message then follows, unless it was a stop or told a
@@ -293,8 +326,23 @@ fn joined(run: ToolError, closed: ToolError, unconfirmed: bool) -> ToolError {
 }
 
 /// Runs the approved statement in a read-write session, records how the run ended on the
-/// grant, and records it as MCP history. A failure says whether the grant is spent.
+/// grant, and records it as MCP history, with `notes` telling the client that it runs. A failure
+/// says whether the grant is spent.
 pub(crate) async fn run_granted(
+    server: &DbentoServer,
+    found: &Found,
+    args: &ExecuteArgs,
+    context: &RequestContext<RoleServer>,
+    notes: &mut Notes<'_>,
+    grant: Grant,
+) -> Result<ExecuteResult, ToolError> {
+    let text = format!("running the statement approved as request {}", grant.id);
+    // Boxed, since the future of a run is large and every layer around it would copy it.
+    let run = Box::pin(run_and_record(server, found, args, context, grant));
+    notes.during(&text, Span::Run, run).await
+}
+
+async fn run_and_record(
     server: &DbentoServer,
     found: &Found,
     args: &ExecuteArgs,
@@ -328,7 +376,8 @@ pub(crate) async fn run_granted(
             .err();
         changed.is_none()
     };
-    let work = run_once(&mut opened.session, &args.sql, check, || {
+    let mut sent = false;
+    let work = run_once(&mut opened.session, &args.sql, &mut sent, check, || {
         context.ct.is_cancelled()
     });
     // The work borrows the session, so it is over or dropped by the time close runs.
@@ -339,11 +388,20 @@ pub(crate) async fn run_granted(
         return Err(e.into_not_run(&id));
     }
     let elapsed = started.elapsed();
+    let gave_up = context.ct.is_cancelled();
+    let closed = opened.session.close().await;
     let Ended {
         ran,
         history,
         recorded,
-    } = ended(engine, &args.sql, answered, opened.session.close().await);
+    } = if sent {
+        let mut end = ended(engine, &args.sql, answered, closed);
+        end.ran = end.ran.map_err(|e| spent(e, &id, end.recorded));
+        end
+    } else {
+        // Close has nothing to add about a statement that never went out.
+        unsent(answered, gave_up, &id)
+    };
     if let Some(outcome) = recorded {
         record_run(server, ticket, outcome).await;
     }
@@ -359,7 +417,7 @@ pub(crate) async fn run_granted(
         .with_source(HistorySource::Mcp);
         record(path, entry).await;
     }
-    let ran = ran.map_err(|e| spent(e, &id, recorded))?;
+    let ran = ran?;
     Ok(ExecuteResult {
         rows_affected: ran.rows_affected,
         duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
@@ -401,10 +459,13 @@ async fn record_run(server: &DbentoServer, ticket: Option<RunTicket>, outcome: R
 }
 
 /// Executes the script's only statement, dropping any rows it returns; `not_sent` when, once the
-/// statement was prepared, `may_run` answered false or the request was already `cancelled`.
+/// statement was prepared, `may_run` answered false or the request was already `cancelled`. `sent`
+/// turns true just before the statement goes out, and can be read once this is over or dropped:
+/// while it is false, nothing ran.
 async fn run_once(
     session: &mut Session,
     sql: &str,
+    sent: &mut bool,
     may_run: impl Future<Output = bool>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Outcome, ToolError> {
@@ -413,7 +474,8 @@ async fn run_once(
     let mut script = session.script(sql);
     let pending = match script.next().await {
         None => return Err(one_statement("execute")),
-        Some(p) => p.map_err(failed)?,
+        // In the plain words: an engine's own add what a stopped run may have kept.
+        Some(p) => p.map_err(|e| ToolError::from_execute(&e))?,
     };
     // SQLite aims a cancel at the latest prepared statement, so one fired during the prepare has
     // missed this one. Nothing may be awaited between this check and the send.
@@ -421,6 +483,7 @@ async fn run_once(
         pending.skip();
         return Err(ToolError::not_sent());
     }
+    *sent = true;
     let mut stream = pending.execute(Limits::default()).await.map_err(failed)?;
     while stream.next_batch().await.map_err(failed)?.is_some() {}
     stream
@@ -489,7 +552,7 @@ mod tests {
 
     use super::*;
     use crate::McpOptions;
-    use crate::session::answered_within;
+    use crate::session::{Opened, STOP_WAIT, answered_within};
 
     /// One run's end, and what must be answered and recorded for it.
     struct Case {
@@ -922,15 +985,12 @@ mod tests {
         }
     }
 
-    /// SQLite aims a cancel at the latest prepared statement, so one fired while this one is
-    /// still being prepared misses it, and only the check before the send stops the write.
-    #[tokio::test]
-    async fn a_cancel_during_prepare_sends_nothing() {
+    /// A writable session on a new SQLite file made by `setup`; the folder holds the file `app.db`.
+    async fn writable(setup: &str) -> (tempfile::TempDir, Opened) {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("app.db");
-        let direct = rusqlite::Connection::open(&file).unwrap();
-        direct
-            .execute_batch("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1)")
+        rusqlite::Connection::open(dir.path().join("app.db"))
+            .unwrap()
+            .execute_batch(setup)
             .unwrap();
         std::fs::write(
             dir.path().join("dbento.toml"),
@@ -940,7 +1000,183 @@ mod tests {
         let options = McpOptions::new(dir.path()).env_targets(Arc::new(MemoryEnvTargets::new()));
         let server = DbentoServer::new(options, Arc::new(MemoryStore::new())).unwrap();
         let found = server.find("lite").await.unwrap();
-        let mut opened = server.open_writable(&found).await.unwrap();
+        let opened = server.open_writable(&found).await.unwrap();
+        (dir, opened)
+    }
+
+    const ONE_ROW: &str = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1)";
+
+    fn rows_left(dir: &tempfile::TempDir) -> i64 {
+        rusqlite::Connection::open(dir.path().join("app.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// SQLite runs some PRAGMAs while it compiles them. A statement that was only prepared is
+    /// recorded as not run, so none of these may change the file that early.
+    #[tokio::test]
+    async fn a_pragma_that_is_only_prepared_leaves_the_file_as_it_was() {
+        let mut changed = Vec::new();
+        for setup in ["", "VACUUM", ONE_ROW] {
+            for pragma in [
+                "PRAGMA auto_vacuum = FULL",
+                "PRAGMA auto_vacuum = INCREMENTAL",
+                "PRAGMA journal_mode = WAL",
+                "PRAGMA journal_mode(PERSIST)",
+                "PRAGMA user_version = 7",
+                "PRAGMA page_size = 8192",
+                "PRAGMA application_id = 5",
+            ] {
+                let (dir, mut opened) = writable(setup).await;
+                let files = || {
+                    let mut files: Vec<_> = std::fs::read_dir(dir.path())
+                        .unwrap()
+                        .map(|f| f.unwrap().path())
+                        .map(|f| (std::fs::read(&f).unwrap(), f))
+                        .collect();
+                    files.sort();
+                    files
+                };
+                let before = files();
+                let mut sent = false;
+                let refuse = std::future::ready(false);
+                let answer =
+                    run_once(&mut opened.session, pragma, &mut sent, refuse, || false).await;
+                assert_eq!(
+                    answer.unwrap_err().run_class(),
+                    Some(RunClass::NotSent),
+                    "{pragma}"
+                );
+                assert!(!sent, "{pragma}");
+                opened.session.close().await.unwrap();
+                if files() != before {
+                    changed.push((setup, pragma));
+                }
+            }
+        }
+        assert!(changed.is_empty(), "changed the file: {changed:?}");
+    }
+
+    /// The last check reads the workspace, which can hang; the call is then given up with the
+    /// statement still unsent.
+    #[tokio::test]
+    async fn a_cancel_during_a_last_check_that_never_ends_is_recorded_as_not_run() {
+        let (dir, mut opened) = writable(ONE_ROW).await;
+        let cancel = opened.session.cancel_handle();
+        let checking = tokio::sync::Notify::new();
+        let check = async {
+            // From here only the bound on the stop can end the work, so its time is skipped.
+            tokio::time::pause();
+            checking.notify_one();
+            std::future::pending().await
+        };
+        let mut sent = false;
+        let work = run_once(
+            &mut opened.session,
+            "DELETE FROM t",
+            &mut sent,
+            check,
+            || false,
+        );
+        let answered =
+            answered_within(checking.notified(), || cancel.cancel(), STOP_WAIT, work).await;
+        tokio::time::resume();
+        opened.session.close().await.unwrap();
+        assert!(answered.is_none(), "{answered:?}");
+        assert!(!sent);
+        assert_eq!(rows_left(&dir), 1);
+        let end = unsent(answered, true, "abc");
+        let e = end.ran.unwrap_err();
+        assert_eq!(e.code(), "cancelled");
+        assert!(e.message().contains("nothing ran"), "{}", e.message());
+        assert!(
+            e.message().contains("request abc is spent"),
+            "{}",
+            e.message()
+        );
+        assert_eq!(end.history, HistoryOutcome::Cancelled);
+        assert_eq!(end.recorded, Some(RunOutcome::NotRun));
+    }
+
+    /// The other side of the send: a cancel heard in the first poll after it can meet a write that
+    /// ran, so the run must count as sent and never as not run.
+    #[tokio::test]
+    async fn a_cancel_right_after_the_send_is_never_recorded_as_not_run() {
+        for _ in 0..32 {
+            let (dir, mut opened) = writable(ONE_ROW).await;
+            let cancel = opened.session.cancel_handle();
+            let sending = tokio::sync::Notify::new();
+            let mut sent = false;
+            let last_look = || {
+                sending.notify_one();
+                false
+            };
+            let work = run_once(
+                &mut opened.session,
+                "DELETE FROM t",
+                &mut sent,
+                std::future::ready(true),
+                last_look,
+            );
+            let stop = Duration::from_secs(5);
+            let answered =
+                answered_within(sending.notified(), || cancel.cancel(), stop, work).await;
+            assert!(sent, "{answered:?}");
+            let closed = opened.session.close().await;
+            let end = ended(Engine::Sqlite, "DELETE FROM t", answered, closed);
+            let truth = match rows_left(&dir) {
+                0 => RunOutcome::Ran,
+                _ => RunOutcome::Failed,
+            };
+            assert_eq!(end.recorded, Some(truth), "{:?}", end.ran);
+        }
+    }
+
+    #[test]
+    fn a_statement_that_was_not_sent_is_answered_as_not_run_whatever_stopped_it() {
+        let gone = || ExecuteError::database("42P01", "relation \"t\" does not exist");
+        // A client that gave up is told of its cancel, unless the prepare had failed already.
+        for (error, gave_up, code, history) in [
+            (Some(ExecuteError::Cancelled), true, "cancelled", None),
+            (Some(ExecuteError::Timeout), true, "cancelled", None),
+            (None, true, "cancelled", None),
+            (
+                Some(ExecuteError::Timeout),
+                false,
+                "not_run",
+                Some("timed out"),
+            ),
+            (Some(gone()), false, "not_run", Some("does not exist")),
+            (Some(gone()), true, "not_run", Some("does not exist")),
+        ] {
+            let name = format!("{error:?}, gave up: {gave_up}");
+            let answered = error.map(|e| Err(ToolError::from_execute(&e)));
+            let end = unsent(answered, gave_up, "abc");
+            assert_eq!(end.recorded, Some(RunOutcome::NotRun), "{name}");
+            let e = end.ran.unwrap_err();
+            assert_eq!(e.code(), code, "{name}");
+            let text = e.message();
+            assert_eq!(text.matches("nothing ran").count(), 1, "{name}: {text}");
+            assert_eq!(text.matches("abc is spent").count(), 1, "{name}: {text}");
+            assert!(!text.contains("may "), "{name}: {text}");
+            match (history, end.history) {
+                (None, HistoryOutcome::Cancelled) => {}
+                (Some(what), HistoryOutcome::Failed { message }) => {
+                    assert!(message.contains(what), "{name}: {message}");
+                    assert!(!message.contains("not sent"), "{name}: {message}");
+                    assert!(text.ends_with(&message), "{name}: {text}");
+                }
+                (_, got) => panic!("{name}: {got:?}"),
+            }
+        }
+    }
+
+    /// SQLite aims a cancel at the latest prepared statement, so one fired while this one is
+    /// still being prepared misses it, and only the check before the send stops the write.
+    #[tokio::test]
+    async fn a_cancel_during_prepare_sends_nothing() {
+        let (dir, mut opened) = writable(ONE_ROW).await;
         let cancel = opened.session.cancel_handle();
         // The request is cancelled as the work starts, and heard of only at the next poll.
         let flag = AtomicBool::new(false);
@@ -949,16 +1185,23 @@ mod tests {
             tokio::task::yield_now().await;
         };
         let may_run = std::future::ready(true);
-        let work = run_once(&mut opened.session, "DELETE FROM t", may_run, || {
-            flag.load(Ordering::SeqCst)
-        });
+        let mut sent = false;
+        let work = run_once(
+            &mut opened.session,
+            "DELETE FROM t",
+            &mut sent,
+            may_run,
+            || flag.load(Ordering::SeqCst),
+        );
         let answer =
             answered_within(cancelled, || cancel.cancel(), Duration::from_secs(5), work).await;
         opened.session.close().await.unwrap();
-        let left: i64 = direct
-            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(left, 1, "the write ran after the cancel: {answer:?}");
+        assert_eq!(
+            rows_left(&dir),
+            1,
+            "the write ran after the cancel: {answer:?}"
+        );
+        assert!(!sent);
         let Some(Err(e)) = answer else {
             panic!("{answer:?}");
         };

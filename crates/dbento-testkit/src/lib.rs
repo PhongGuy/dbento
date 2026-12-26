@@ -24,6 +24,9 @@ use testcontainers_modules::testcontainers::{
 };
 use tokio_postgres::{Client, Config, NoTls, config::Host};
 
+/// The connection [`PgDb::admin`] gives.
+pub use tokio_postgres::Client as PgClient;
+
 mod connect_proxy;
 #[cfg(feature = "duckdb")]
 mod duck;

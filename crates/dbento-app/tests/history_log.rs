@@ -656,12 +656,18 @@ fn a_stopped_write_leaves_its_doubt_and_a_read_none() {
                 StatementEnd::Skipped,
                 StatementEnd::Complete(Outcome::complete(1)),
                 StatementEnd::Truncated(Outcome::complete(1)),
-                StatementEnd::Failed(ExecuteError::database("1", "no such table")),
                 // Its own text already tells the doubt.
                 StatementEnd::Failed(ExecuteError::WriteUnconfirmed),
             ] {
                 assert_eq!(of(&plain, engine, Some(writes)), Aftermath::Plain);
             }
+            // Only a MySQL table without transactions keeps what came before a plain error.
+            let refused = ExecuteError::database("1", "no such table");
+            let kept = refused.unsure_write(engine, INSERT);
+            assert_eq!(kept.is_some(), engine == Engine::Mysql, "{engine:?}");
+            let want = kept.map_or(Aftermath::Plain, Aftermath::Unsure);
+            let refused = StatementEnd::Failed(refused);
+            assert_eq!(of(&refused, engine, Some(writes)), want, "{engine:?}");
         }
         for writes in [Some(Writes::No), None] {
             for raw in [

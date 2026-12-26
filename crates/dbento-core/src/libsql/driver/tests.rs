@@ -4381,7 +4381,8 @@ async fn sqld_a_write_that_cannot_be_parsed_does_not_say_it_may_have_committed()
 
 /// Whether the error says that the server refused the statement before it ran anything.
 fn refused_unrun(end: &Result<(), ExecuteError>) -> bool {
-    end.as_ref().is_err_and(|e| e.refused_unrun(Engine::Libsql))
+    end.as_ref()
+        .is_err_and(|e| e.refused_unrun(Engine::Libsql, "INSERT"))
 }
 
 /// sqld's own 500 answers to a text it cannot parse, as measured.

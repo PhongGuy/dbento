@@ -45,7 +45,7 @@ rmcp = { workspace = true, features = ["client"] }
 dbento-testkit = { path = "../dbento-testkit" }
 rusqlite.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "time", "io-util", "net"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "io-util", "net", "test-util"] }
 
 [[test]]
 name = "integration"
