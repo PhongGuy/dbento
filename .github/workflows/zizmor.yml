@@ -4,6 +4,8 @@ name: zizmor
 on:
   push:
     branches: [master]
+    paths:
+      - '.github/**'
   pull_request:
   workflow_dispatch:
 

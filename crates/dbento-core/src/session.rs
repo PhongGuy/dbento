@@ -726,6 +726,12 @@ pub enum ExecuteError {
          so it was stopped and any writes it made were rolled back"
     )]
     StoppedAtDrainCap,
+    /// The statement ended the read-only transaction Dbento ran it in; the session is closed.
+    #[error(
+        "The statement ended the read-only transaction Dbento ran it in, so it may have changed \
+         data. The session was closed. Check the data."
+    )]
+    ReadOnlyEscaped,
     /// Dbento's own parser refused the statement.
     #[error("syntax error at byte {offset}: {message}")]
     Syntax {
@@ -921,6 +927,7 @@ impl ExecuteError {
                 | ExecuteError::WriteUnconfirmed
                 | ExecuteError::SessionEnded { .. }
                 | ExecuteError::StoppedAtDrainCap
+                | ExecuteError::ReadOnlyEscaped
                 | ExecuteError::AnswerLost {
                     session_open: false,
                     ..
@@ -934,6 +941,7 @@ impl ExecuteError {
         matches!(
             self,
             ExecuteError::WriteUnconfirmed
+                | ExecuteError::ReadOnlyEscaped
                 | ExecuteError::AnswerLost { .. }
                 | ExecuteError::Database {
                     unconfirmed: true,
@@ -998,6 +1006,17 @@ impl ExecuteError {
             position: None,
             unconfirmed: false,
         }
+    }
+
+    /// The error of a COMMIT that `engine` answered well although it rolled back.
+    pub(crate) fn commit_rolled_back(code: &str, engine: &str) -> Self {
+        Self::database(
+            code,
+            format!(
+                "the transaction had already failed, so {engine} rolled it back; none of its \
+                 changes were saved"
+            ),
+        )
     }
 
     /// This database error of a write that may have been saved, whole or in part. `doubt` follows its
@@ -1097,7 +1116,7 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) ai_session: bool,
 }
 
-#[cfg(all(test, feature = "dynamodb"))]
+#[cfg(test)]
 impl<'a> ConnectParams<'a> {
     /// Direct, writable, no timeout, no SSH secrets, default test bounds.
     pub(crate) fn for_tests(
@@ -1390,9 +1409,10 @@ pub async fn connect(
         Engine::Postgres => {
             let d = PgDriver::connect(params).await?;
             let level = d.read_only_level(read_only);
+            let unconfirmed = flag(level).sharing(d.write_open());
             Ok(Session {
                 inner: SessionInner::Postgres(d),
-                unconfirmed: flag(level),
+                unconfirmed,
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -2100,7 +2120,9 @@ impl Session {
     /// Postgres first waits for the write to end, under the cap, and past it cancels the write:
     /// `StoppedAtDrainCap` once the server confirms the stop, awaited until no further row has
     /// arrived for 2 s and for 15 s at most once the cancel is done, otherwise `SessionClosed`
-    /// with the session closed, its fate unknown; a dropped read's failure is reported, once,
+    /// with the session closed, its fate unknown. A command of the session's own, such as the end
+    /// of a read-only wrapper, that stays unanswered for as long as the cap closes the session too
+    /// and casts no doubt on an earlier write. A dropped read's failure is reported, once,
     /// only when it failed the caller's open transaction, and the transaction state may not
     /// reflect a dropped statement until a settle. A rollback of the transaction discards such a
     /// read's failure, unless a refused statement or a commit already met the failed block, and
@@ -2988,7 +3010,9 @@ impl Session {
     /// session is closed.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
     /// [`ExecuteError::WriteUnconfirmed`]. On Postgres, MySQL and libSQL, when an earlier
-    /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. If
+    /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. A
+    /// stop that Postgres confirmed after such an error is told with it in one
+    /// [`ExecuteError::SessionEnded`]. If
     /// libSQL can name why the session ended, that error stands after the reason, in
     /// [`ExecuteError::SessionEnded`] where no write's fate is unknown.
     pub async fn close(self) -> Result<(), ExecuteError> {
@@ -3887,6 +3911,18 @@ mod tests {
     fn a_lost_answer_closes_the_session_only_when_it_says_so() {
         assert!(ExecuteError::answer_lost("lost", false).closes_session());
         assert!(!ExecuteError::answer_lost("lost", true).closes_session());
+    }
+
+    #[test]
+    fn an_escape_closes_the_session_and_leaves_its_write_in_doubt() {
+        let e = ExecuteError::ReadOnlyEscaped;
+        assert!(e.closes_session() && e.write_unconfirmed());
+        let text = "The statement ended the read-only transaction Dbento ran it in, so it may \
+                    have changed data. The session was closed. Check the data.";
+        assert_eq!(e.to_string(), text);
+        assert_eq!(e.message_for(Engine::Mysql), text);
+        // It tells the doubt itself, so nothing is added for the write.
+        assert_eq!(e.unsure_write(Engine::Mysql, "CALL p()"), None);
     }
 
     #[test]

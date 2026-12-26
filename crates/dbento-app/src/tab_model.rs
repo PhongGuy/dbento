@@ -297,11 +297,12 @@ impl StatementResult {
     }
 
     // Whether `message` tells that doubt itself; libSQL and SQL Server word a stopped write their
-    // own way and end with the advice alone. It is asked while drawing, so it reads the message
-    // and never parses the statement.
+    // own way and end with the advice alone, and an escape has its own words. It is asked while
+    // drawing, so it reads the message and never parses the statement.
     fn says_unsure(message: &str) -> bool {
         message.contains("may or may not have")
             || message.ends_with("check before running it again")
+            || message.contains("so it may have changed data")
     }
 
     // Keeps a late failure beside its rows and its own end. Its doubt is decided here, once, and
@@ -1388,7 +1389,7 @@ impl TabModel {
                 }
             }
             // A run still connecting has no handle yet, so the Stop ends it before its first
-            // statement. Should the connect land first, a later Cancel fires the new handle.
+            // statement. Should the connect land first, `Connected` fires the new handle.
             (None, Some(r)) if self.running && !self.withdrawn && self.cancel.is_none() => {
                 r.send(Command::Stop {
                     run_id: self.run_id,
@@ -1835,6 +1836,11 @@ impl TabModel {
                 self.cancel = Some(cancel);
                 self.error = None;
                 self.failure = None;
+                // A Stop pressed before this was heard had no handle to fire, and a runner whose
+                // statement has started reads none. On an idle session the next prepare spends it.
+                if self.running && self.stop_asked && !self.withdrawn {
+                    self.fire_cancel();
+                }
             }
             Event::ConnectFailed {
                 message,
@@ -4913,6 +4919,7 @@ impl TabModel {
         self.pulling = false;
         self.stopping = false;
         self.withdrawn = false;
+        self.stop_asked = false;
         self.notice = None;
         self.results[0].store.reopen();
         if let Some(r) = &self.runner {

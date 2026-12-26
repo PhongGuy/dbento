@@ -271,11 +271,14 @@ async fn a_failed_key_lookup_is_asked_again_by_the_next_statement() {
 async fn a_cancel_before_execute_sends_nothing_and_settle_spends_it() {
     let replay = Replay::new(vec![ping(), Reply::ok(page(&[], None, None))]);
     let mut s = session(&replay, false, false).await;
+    let mut script = s.start_script("SELECT pk FROM \"t\"");
+    DynamoSession::prepare_next(&mut script)
+        .await
+        .unwrap()
+        .unwrap();
     s.cancel_handle().cancel();
-    assert!(matches!(
-        run(&mut s, "SELECT pk FROM \"t\"").await,
-        Err(ExecuteError::Cancelled)
-    ));
+    let stopped = DynamoSession::execute(&mut script, Limits::default()).await;
+    assert!(matches!(stopped.err(), Some(ExecuteError::Cancelled)));
     assert!(statements(&replay).is_empty());
     s.settle().await.unwrap();
     run(&mut s, "SELECT pk FROM \"t\"").await.unwrap();

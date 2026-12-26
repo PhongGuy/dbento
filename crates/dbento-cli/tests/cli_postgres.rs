@@ -98,6 +98,27 @@ const FAILS_LATE_MAY_WRITE: &str =
 
 const OTHERS_RAN: &str = "note: other statements ran; check what was saved";
 
+const ROLLED_BACK: &str = "the transaction had already failed, so Postgres rolled it back; none \
+                           of its changes were saved";
+
+#[tokio::test]
+async fn a_commit_after_a_cut_read_that_fails_is_marked_failed_in_json() {
+    let db = pg_db().await;
+    table_t(&db).await;
+    let ws = workspace(&db, &[]);
+    let sql = format!("BEGIN; INSERT INTO t VALUES (3, 'x'); {FAILS_LATE}; COMMIT");
+    let args = ["query", "pg", &sql, "--max-rows", "1", "--format", "json"];
+    let out = dbento_pg(&db, &ws, &args);
+    assert_eq!(out.status.code(), Some(1));
+    let doc = json(&out);
+    let commit = &doc["statements"][3];
+    assert_eq!(commit["error"]["code"], "25P02", "{doc}");
+    assert_eq!(commit["error"]["message"], ROLLED_BACK, "{doc}");
+    assert!(commit["error"].get("write_unconfirmed").is_none(), "{doc}");
+    let saved = db.scalar("SELECT count(*) FROM t WHERE id = 3").await;
+    assert_eq!(saved.as_deref(), Some("0"));
+}
+
 /// Runs `sql` with `--max-rows 1`, and returns its exit code and stderr.
 fn cut_at_one_row(db: &PgDb, sql: &str) -> (Option<i32>, String) {
     let ws = workspace(db, &[]);
@@ -125,6 +146,7 @@ async fn a_late_error_that_undid_the_commit_names_the_cut_statement() {
     let db = pg_db().await;
     let (code, err) = cut_at_one_row(&db, &format!("BEGIN; {FAILS_LATE}; COMMIT; SELECT 1"));
     assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains(ROLLED_BACK), "{err}");
     assert!(
         err.contains("error: after statement 2: division by zero (22012)\n"),
         "{err}"

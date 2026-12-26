@@ -77,6 +77,13 @@ test_actionlint_download_retries_a_blip() {
 
 test_ci_runs_on_push_and_pull_request() {
   grep -qxE '  push:' "$CI" && grep -qxF '    branches: [master]' "$CI" || fail "ci does not run on push to master"
+  # A push to master runs only for what the build caches depend on, and only it saves them.
+  local path
+  for path in "'**/Cargo.toml'" "'**/Cargo.lock'" "'.cargo/**'" .github/workflows/ci.yml; do
+    grep -qxF "      - $path" "$CI" || fail "ci does not run on master for $path"
+  done
+  [ "$(grep -c 'uses: Swatinem/rust-cache@' "$CI")" = "$(grep -cF "save-if: \${{ github.ref == 'refs/heads/master' }}" "$CI")" ] \
+    || fail "a rust-cache step saves outside master"
   grep -qxE '  pull_request:' "$CI" || fail "ci does not run on pull requests"
   grep -qxE '  workflow_dispatch:' "$CI" || fail "ci lost workflow_dispatch"
   grep -qxF '  cancel-in-progress: true' "$CI" || fail "ci lost cancel-in-progress"

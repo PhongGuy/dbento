@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::support::{MANY, browsing, exec, fixture, init_tokio, spec, wait_real};
 use dbento_app::browse::BrowseEvent;
 use dbento_app::history::HistoryLog;
+use dbento_app::link::LinkState;
 use dbento_app::results_pane::{skip_notice, summary};
 use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, StatementEnd, StopReason};
 use dbento_app::staged::{GridRow, sort_cell};
@@ -1017,4 +1018,35 @@ fn a_last_key_that_is_not_utf8_skips_only_when_asked(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_last_key_holding_null_skips_only_when_asked(cx: &mut TestAppContext) {
     skips_only_when_asked(cx, "gap");
+}
+
+// Loading more rows after a stopped load reconnects a lost session. The old Stop must not reach it.
+#[gpui_kit::test]
+fn a_load_on_a_new_session_after_a_stopped_one_runs_whole(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let (db, _dir, _spec, m) = pg_browse(cx, &rt, PG, "t");
+    ended(cx, &m);
+    m.update(cx, |m, cx| {
+        assert!(m.continue_browse(cx), "the browse continues");
+        m.cancel();
+    });
+    ended(cx, &m);
+    let state = |m: &TabModel| (m.cancels_fired(), m.results()[0].store.rows());
+    assert_eq!(m.read_with(cx, |m, _| state(m)), (1, 1000));
+    rt.block_on(async {
+        let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND pid <> pg_backend_pid()";
+        db.admin().await.batch_execute(end).await.unwrap();
+    });
+    wait_real(cx, "the lost session", |cx| {
+        m.read_with(cx, |m, _| m.link() == LinkState::Idle)
+    });
+    m.update(cx, |m, cx| assert!(m.continue_browse(cx), "it loads again"));
+    ended(cx, &m);
+    assert_eq!(
+        m.read_with(cx, |m, _| state(m)),
+        (1, 2000),
+        "nobody pressed Stop"
+    );
 }

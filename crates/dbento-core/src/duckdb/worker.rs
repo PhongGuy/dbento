@@ -422,15 +422,6 @@ fn stop_undid_transaction() -> ExecuteError {
     )
 }
 
-/// The error of a COMMIT that DuckDB answered well although it rolled back.
-fn commit_rolled_back() -> ExecuteError {
-    ExecuteError::database(
-        "TransactionContext",
-        "the transaction had already failed, so DuckDB rolled it back; none of its changes were \
-         saved",
-    )
-}
-
 /// Runs one statement under a panic guard. The columns reply lives outside the guarded
 /// closure, so a failure before it goes out answers `Execute` and one after is an event.
 /// A write's failure before it applied is kept for the session when its caller is gone.
@@ -533,7 +524,10 @@ fn run_statement(
                 close_cell(shared);
             }
             let result = match end.result {
-                Ok(_) if failed_block => Err(keep(commit_rolled_back())),
+                Ok(_) if failed_block => Err(keep(ExecuteError::commit_rolled_back(
+                    "TransactionContext",
+                    "DuckDB",
+                ))),
                 Ok(_) if undid => Err(keep(cut_undid_transaction())),
                 Ok(outcome) => Ok(outcome),
                 Err(error) => Err(failed(error, &answer)),

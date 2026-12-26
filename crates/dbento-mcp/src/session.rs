@@ -26,15 +26,16 @@ const POSTGRES: &str = "Read-only sessions on this connection are enforced by th
     use a role without the privileges the rest need; it can still cancel or terminate backends of \
     its own role.";
 
-// MariaDB is the same engine and takes the MYSQL text; the holes it lists are the README's.
-const MYSQL: &str = "Read-only sessions on this connection are enforced by the database: each \
-    statement runs in `START TRANSACTION READ ONLY`. The server still lets a few things through: \
-    `SELECT ... INTO OUTFILE` or `DUMPFILE`, `SET GLOBAL` and `SET PERSIST`, `FLUSH`, `GET_LOCK`, \
-    and a `CALL` of a stored procedure that commits and then writes. On MariaDB an `EXECUTE`, a \
-    `CALL` of `sys.execute_prepared_stmt` and a compound statement can write as well. Only an \
-    account without write privileges prevents these. For a production database, use an \
-    account without the FILE, RELOAD, SYSTEM_VARIABLES_ADMIN or SUPER privileges and without \
-    EXECUTE on such procedures, ideally one granted only SELECT.";
+// The level follows the server, so the text names both. MariaDB is the same engine and takes it.
+const MYSQL: &str = "The level of a read-only session on this connection follows its server and is \
+    known only after connecting: `database` where the server offers XA transactions, because \
+    Dbento then holds each statement in one that the statement cannot end, and `best_effort` on \
+    Galera and on servers without them, where each statement runs in a read-only transaction that \
+    some statements can get past. At either level the server still lets a few things through: \
+    `SELECT ... INTO OUTFILE` and `DUMPFILE`, `SET GLOBAL` and `SET PERSIST`, and `GET_LOCK`. On \
+    MariaDB an account with administrative rights, or one that can read the server's statement \
+    logs, can still get around the protection. The best protection is an account granted only \
+    SELECT. Each `query` result carries the level.";
 
 // The claims below are measured, and the forms BEST_EFFORT quotes are pinned in
 // classify/mssql/tests.rs; a claim added here needs a measurement first.
@@ -130,7 +131,6 @@ pub(crate) fn enforcement_name(level: ReadOnlyEnforcement) -> &'static str {
 fn session_description(engine: Engine, level: ReadOnlyEnforcement) -> &'static str {
     match level {
         ReadOnlyEnforcement::Database if engine == Engine::Mssql => SQL_SERVER_READER,
-        ReadOnlyEnforcement::Database if engine == Engine::Mysql => MYSQL,
         ReadOnlyEnforcement::Database if engine == Engine::Postgres => POSTGRES,
         ReadOnlyEnforcement::Database => ENFORCED,
         ReadOnlyEnforcement::BestEffort if engine == Engine::Dynamodb => DYNAMODB.as_str(),
@@ -140,8 +140,8 @@ fn session_description(engine: Engine, level: ReadOnlyEnforcement) -> &'static s
 }
 
 /// The level name and text `list_connections` shows for a connection configured at `level`.
-/// SurrealDB's, MongoDB's, Redis's and libSQL's levels follow the login or token, which only a
-/// connection reveals.
+/// SurrealDB's, MongoDB's, Redis's and libSQL's levels follow the login or token, and MySQL's
+/// the server, which only a connection reveals.
 pub(crate) fn listed_level(
     engine: Engine,
     level: ReadOnlyEnforcement,
@@ -157,6 +157,9 @@ pub(crate) fn listed_level(
     }
     if engine == Engine::Libsql {
         return ("unknown", LIBSQL);
+    }
+    if engine == Engine::Mysql {
+        return ("unknown", MYSQL);
     }
     (enforcement_name(level), session_description(engine, level))
 }
@@ -470,19 +473,34 @@ mod tests {
 
     // MariaDB shares this arm: `mariadb` is an alias of the `mysql` engine.
     #[test]
-    fn a_mysql_session_lists_what_the_server_still_lets_through() {
-        assert_eq!(
-            session_description(Engine::Mysql, ReadOnlyEnforcement::Database),
-            "Read-only sessions on this connection are enforced by the database: each statement \
-             runs in `START TRANSACTION READ ONLY`. The server still lets a few things through: \
-             `SELECT ... INTO OUTFILE` or `DUMPFILE`, `SET GLOBAL` and `SET PERSIST`, `FLUSH`, \
-             `GET_LOCK`, and a `CALL` of a stored procedure that commits and then writes. On \
-             MariaDB an `EXECUTE`, a `CALL` of `sys.execute_prepared_stmt` and a compound \
-             statement can write as well. Only an account without write privileges prevents \
-             these. For a production database, use an account without the FILE, RELOAD, \
-             SYSTEM_VARIABLES_ADMIN or SUPER privileges and without EXECUTE on such procedures, \
-             ideally one granted only SELECT."
-        );
+    fn a_mysql_listing_leaves_the_level_open_and_names_what_still_passes() {
+        for level in [
+            ReadOnlyEnforcement::Database,
+            ReadOnlyEnforcement::BestEffort,
+        ] {
+            let (name, text) = listed_level(Engine::Mysql, level);
+            assert_eq!(name, "unknown");
+            for word in [
+                "`database`",
+                "`best_effort`",
+                "XA transactions",
+                "Galera",
+                "`SELECT ... INTO OUTFILE`",
+                "`DUMPFILE`",
+                "`SET GLOBAL`",
+                "`SET PERSIST`",
+                "`GET_LOCK`",
+                "MariaDB",
+                "statement logs",
+                "only SELECT",
+                "Each `query` result carries the level",
+            ] {
+                assert!(text.contains(word), "{word}: {text}");
+            }
+            for word in ["read_only_user", "FLUSH", "detect"] {
+                assert!(!text.contains(word), "{word}: {text}");
+            }
+        }
     }
 
     #[test]

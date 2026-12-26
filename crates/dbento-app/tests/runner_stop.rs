@@ -7,6 +7,14 @@ use std::time::Duration;
 
 #[cfg(feature = "duckdb")]
 use crate::support::duck_spec;
+#[cfg(feature = "dynamodb")]
+use crate::support::dynamo_spec;
+#[cfg(feature = "mongodb")]
+use crate::support::mongo_spec;
+#[cfg(feature = "redis")]
+use crate::support::redis_spec;
+#[cfg(feature = "s3")]
+use crate::support::s3_spec;
 use async_channel::Receiver;
 use dbento_app::runner::{
     Command, Event, Runner, RunnerSpec, RunnerTuning, StatementEnd, StopNews, StopReason, spawn_on,
@@ -96,15 +104,17 @@ async fn a_sql_server_stop_while_the_next_statement_prepares_ends_the_script() {
 }
 
 /// Stop and then the cancel, sent after run 1 ended, as a tab whose Stop came too late does;
-/// the cancel lands on an idle session. The next run's `next_sql` must still end complete.
-async fn stop_and_cancel_when_idle_then_run(spec: RunnerSpec, next_sql: &str) {
+/// the cancel lands on an idle session. The next run's `next_sql` must still end complete, on the
+/// session that ran `first_sql`.
+async fn stop_and_cancel_when_idle_then_run(spec: RunnerSpec, first_sql: &str, next_sql: &str) {
     let r = spawn_on(&here(), spec);
     let ev = r.events();
-    r.send(run_cmd(1, "SELECT 1", None));
+    r.send(run_cmd(1, first_sql, None));
     let Event::Connected { cancel, .. } = next_event(&ev).await else {
         panic!("the runner did not connect first");
     };
-    until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
+    let (first, _) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
+    assert!(complete(&first, 1), "{first:?}");
     r.send(Command::Stop { run_id: 1 });
     cancel.cancel();
     r.send(run_cmd(2, next_sql, None));
@@ -115,12 +125,14 @@ async fn stop_and_cancel_when_idle_then_run(spec: RunnerSpec, next_sql: &str) {
     .await
     .expect("the next run never ended");
     assert!(complete(&seen, 2), "{seen:?}");
+    let new_session = |e: &Event| matches!(e, Event::Connected { .. } | Event::Disconnected { .. });
+    assert!(!seen.iter().any(new_session), "{seen:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_postgres_idle_stop_and_cancel_leave_the_next_run_whole() {
     let (_db, _dir, spec) = pg_spec("").await;
-    stop_and_cancel_when_idle_then_run(spec, "SELECT pg_sleep(0.5), 1").await;
+    stop_and_cancel_when_idle_then_run(spec, "SELECT 1", "SELECT pg_sleep(0.5), 1").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -128,7 +140,7 @@ async fn a_mysql_idle_stop_and_cancel_leave_the_next_run_whole() {
     for (label, db) in dbento_testkit::my_matrix().await {
         let (_dir, spec) = my_spec(&db, "");
         eprintln!("{label}");
-        stop_and_cancel_when_idle_then_run(spec, "SELECT SLEEP(0.5), 1").await;
+        stop_and_cancel_when_idle_then_run(spec, "SELECT 1", "SELECT SLEEP(0.5), 1").await;
     }
 }
 
@@ -139,6 +151,7 @@ async fn a_sqlite_idle_stop_and_cancel_leave_the_next_run_whole() {
     let fx = fixture("CREATE TABLE t(x);", "");
     stop_and_cancel_when_idle_then_run(
         spec(&fx, "lite"),
+        "SELECT 1",
         "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 100000) \
          SELECT count(*) FROM r",
     )
@@ -149,7 +162,8 @@ async fn a_sqlite_idle_stop_and_cancel_leave_the_next_run_whole() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_duckdb_idle_stop_and_cancel_leave_the_next_run_whole() {
     let (_dir, spec) = duck_spec("CREATE TABLE t(x INT);");
-    stop_and_cancel_when_idle_then_run(spec, "SELECT count(*) FROM range(50000000)").await;
+    stop_and_cancel_when_idle_then_run(spec, "SELECT 1", "SELECT count(*) FROM range(50000000)")
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -157,7 +171,43 @@ async fn a_sql_server_idle_stop_and_cancel_leave_the_next_run_whole() {
     dbento_testkit::skip_without_mssql!();
     let db = dbento_testkit::mssql_db().await;
     let (_dir, spec) = ms_spec(&db, "tls = \"off\"");
-    stop_and_cancel_when_idle_then_run(spec, "SELECT 1").await;
+    stop_and_cancel_when_idle_then_run(spec, "SELECT 1", "SELECT 1").await;
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redis_idle_stop_and_cancel_leave_the_next_run_whole() {
+    let db = dbento_testkit::redis_db().await;
+    let toml = db.connection_toml("rd", dbento_testkit::RdUser::Reader, "");
+    let (_dir, spec) = redis_spec(&db, toml);
+    stop_and_cancel_when_idle_then_run(spec, "GET nokey", "GET nokey").await;
+}
+
+#[cfg(feature = "mongodb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mongodb_idle_stop_and_cancel_leave_the_next_run_whole() {
+    let db = dbento_testkit::mongo_db().await;
+    let (_dir, spec) = mongo_spec(&db, "");
+    let count = "db.w.countDocuments({})";
+    stop_and_cancel_when_idle_then_run(spec, count, count).await;
+}
+
+#[cfg(feature = "dynamodb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dynamodb_idle_stop_and_cancel_leave_the_next_run_whole() {
+    let db = dbento_testkit::dynamo_db().await;
+    let (_dir, spec) = dynamo_spec(&db, "");
+    let select = "SELECT * FROM \"types\"";
+    stop_and_cancel_when_idle_then_run(spec, select, select).await;
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_s3_idle_stop_and_cancel_leave_the_next_run_whole() {
+    let s3 = dbento_testkit::s3_moto().await;
+    let (_dir, spec) = s3_spec(&s3, "");
+    let list = format!("ls 's3://{}/'", s3.bucket());
+    stop_and_cancel_when_idle_then_run(spec, &list, &list).await;
 }
 
 /// Queues `Explain{2}` and its `Stop` behind a run parked on a full event channel, so the

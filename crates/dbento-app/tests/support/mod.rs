@@ -139,7 +139,15 @@ pub fn palette_pick(cx: &mut TestAppContext, win: AnyWindowHandle, label: &str) 
 pub fn wait_real(
     cx: &mut TestAppContext,
     what: &str,
+    done: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    wait_real_or(cx, done, |_| what.to_owned());
+}
+/// `wait_real` whose failure message is what `what` says once the time is up.
+pub fn wait_real_or(
+    cx: &mut TestAppContext,
     mut done: impl FnMut(&mut TestAppContext) -> bool,
+    what: impl Fn(&mut TestAppContext) -> String,
 ) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -149,7 +157,8 @@ pub fn wait_real(
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out waiting for {what}"
+            "timed out waiting for {}",
+            what(cx)
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -704,6 +713,45 @@ pub fn redis_spec(
         connection: "rd".into(),
         store: Arc::new(dbento_core::MemoryStore::new()),
         env: Arc::new(move |v| (v == var).then(|| password.clone()).flatten()),
+        ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
+    };
+    (dir, spec)
+}
+
+/// A runner spec on `db` as connection `mg` with `extra` keys, logged in as the writer.
+#[cfg(feature = "mongodb")]
+pub fn mongo_spec(db: &dbento_testkit::MgDb, extra: &str) -> (tempfile::TempDir, RunnerSpec) {
+    let user = dbento_testkit::MgUser::Writer;
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!("dbento = 1\n{}", db.connection_toml("mg", user, extra));
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let password = db.password(user).map(str::to_owned);
+    let var = dbento_testkit::MG_SECRET_VAR;
+    let spec = RunnerSpec {
+        workspace: Arc::new(Workspace::open(dir.path()).unwrap()),
+        connection: "mg".into(),
+        store: Arc::new(dbento_core::MemoryStore::new()),
+        env: Arc::new(move |v| (v == var).then(|| password.clone()).flatten()),
+        ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
+    };
+    (dir, spec)
+}
+
+/// A runner spec on `db`'s region on Moto as connection `dy` with `extra` keys.
+#[cfg(feature = "dynamodb")]
+pub fn dynamo_spec(db: &dbento_testkit::DynamoDb, extra: &str) -> (tempfile::TempDir, RunnerSpec) {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!("dbento = 1\n{}", db.connection_toml("dy", extra));
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let spec = RunnerSpec {
+        workspace: Arc::new(Workspace::open(dir.path()).unwrap()),
+        connection: "dy".into(),
+        store: Arc::new(dbento_core::MemoryStore::new()),
+        env: Arc::new(|v| {
+            (v == dbento_testkit::DY_SECRET_VAR).then(|| dbento_testkit::DY_SECRET.to_owned())
+        }),
         ssh: dbento_app::ssh::SshContext::none(),
         untrusted_file: false,
     };

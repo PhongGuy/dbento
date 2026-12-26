@@ -4,7 +4,8 @@ use dbento_app::query_tab::connection_chip_text;
 use dbento_app::query_tab::{
     READ_ONLY_MONGO_BEST_EFFORT_TOOLTIP, READ_ONLY_MONGO_READER_TOOLTIP,
     READ_ONLY_MONGO_UNCONNECTED_TOOLTIP, READ_ONLY_MSSQL_BEST_EFFORT_TOOLTIP,
-    READ_ONLY_MSSQL_READER_TOOLTIP, READ_ONLY_MYSQL_TOOLTIP, READ_ONLY_PG_TOOLTIP,
+    READ_ONLY_MSSQL_READER_TOOLTIP, READ_ONLY_MYSQL_BEST_EFFORT_TOOLTIP,
+    READ_ONLY_MYSQL_DATABASE_TOOLTIP, READ_ONLY_MYSQL_TOOLTIP, READ_ONLY_PG_TOOLTIP,
     READ_ONLY_REDIS_ACL_TOOLTIP, READ_ONLY_REDIS_BEST_EFFORT_TOOLTIP,
     READ_ONLY_REDIS_UNCONNECTED_TOOLTIP, READ_ONLY_SQLITE_TOOLTIP,
     READ_ONLY_SURREAL_BEST_EFFORT_TOOLTIP, READ_ONLY_SURREAL_UNCONNECTED_TOOLTIP,
@@ -468,6 +469,40 @@ fn empty_filter_kinds_explain_what_they_change() {
         confirm_title(Unguarded::DeleteAllDocuments, "shop"),
         "deleteMany with an empty filter on 'shop'"
     );
+}
+
+#[test]
+fn the_mysql_badge_names_the_session_s_level() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        "dbento = 1\n\n[connections.my]\nengine = \"mysql\"\nhost = \"db.example\"\n\
+         user = \"u\"\nread_only = true\n",
+    )
+    .unwrap();
+    let ws = dbento_core::Workspace::open(dir.path()).unwrap();
+    let c = ws.declared("my").unwrap();
+    let database = Some(ReadOnlyEnforcement::Database);
+    let best = Some(ReadOnlyEnforcement::BestEffort);
+    assert_eq!(read_only_badge_text(c, None), READ_ONLY_MYSQL_TOOLTIP);
+    assert_eq!(
+        read_only_badge_text(c, database),
+        READ_ONLY_MYSQL_DATABASE_TOOLTIP
+    );
+    assert_eq!(
+        read_only_badge_text(c, best),
+        READ_ONLY_MYSQL_BEST_EFFORT_TOOLTIP
+    );
+    assert!(READ_ONLY_MYSQL_TOOLTIP.contains("shows once connected"));
+    assert!(READ_ONLY_MYSQL_DATABASE_TOOLTIP.contains("GET_LOCK"));
+    assert!(READ_ONLY_MYSQL_BEST_EFFORT_TOOLTIP.starts_with("Read-only is best effort"));
+    for text in [
+        READ_ONLY_MYSQL_TOOLTIP,
+        READ_ONLY_MYSQL_DATABASE_TOOLTIP,
+        READ_ONLY_MYSQL_BEST_EFFORT_TOOLTIP,
+    ] {
+        assert!(text.contains("only SELECT"), "{text}");
+    }
 }
 
 #[test]

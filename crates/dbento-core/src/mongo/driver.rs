@@ -140,7 +140,7 @@ pub(crate) struct MongoScript {
     current: Option<(MongoStatement, Classification)>,
 }
 
-/// Cancels by generation: `cancel` bumps it, `settle` and a delivered cancel spend it.
+/// Cancels by generation: `cancel` bumps it, a prepare, `settle` and a delivered cancel spend it.
 #[derive(Debug)]
 pub(crate) struct MongoCancel {
     generation: watch::Sender<u64>,
@@ -467,6 +467,8 @@ impl Driver for MongoDriver {
 
     async fn prepare_next(script: &mut MongoScript) -> Option<Result<Prepared, ExecuteError>> {
         let next = script.statements.pop_front()?;
+        // Cancels issued before this statement are spent; a later one stops it before it is sent.
+        script.cancel.spend();
         let parsed = if script.shared.closed.load(Ordering::Relaxed) {
             Err(ExecuteError::SessionClosed)
         } else {

@@ -30,18 +30,26 @@ fn refused(r: Result<Ran, ExecuteError>) -> bool {
     matches!(r, Err(ExecuteError::ReadOnlyViolation { ref message }) if message.contains("READ ONLY"))
 }
 
+/// A DDL statement commits first, and both servers refuse that inside the lock.
+fn refused_ddl(e: Option<&ExecuteError>) -> bool {
+    matches!(
+        e,
+        Some(ExecuteError::ReadOnlyViolation { message })
+            if message.starts_with("this statement is refused here")
+    )
+}
+
 #[tokio::test]
 async fn writes_and_ddl_are_refused_by_the_server_and_reads_run() {
     for (label, fx) in my_fixtures("").await {
         let mut s = setup(&fx, forced()).await;
         assert!(s.is_read_only(), "{label}");
-        for sql in [
-            "INSERT INTO t VALUES (2)",
-            "UPDATE t SET a = 3 WHERE a = 1",
-            "CREATE TABLE u (a INT)",
-            "DROP TABLE t",
-        ] {
+        for sql in ["INSERT INTO t VALUES (2)", "UPDATE t SET a = 3 WHERE a = 1"] {
             assert!(refused(one(&mut s, sql).await), "{label}: {sql}");
+        }
+        for sql in ["CREATE TABLE u (a INT)", "DROP TABLE t"] {
+            let e = one(&mut s, sql).await.err();
+            assert!(refused_ddl(e.as_ref()), "{label}: {sql}: {e:?}");
         }
         assert_eq!(
             one(&mut s, "SELECT a FROM t").await.unwrap().rows,
@@ -329,5 +337,31 @@ async fn the_prepare_and_its_execute_share_one_timeout() {
         let again = one(&mut s, "SELECT 7").await.unwrap();
         assert_eq!(again.rows, vec![vec![text("7")]], "{label}");
         s.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_level_follows_what_the_server_offered_at_connect() {
+    use dbento_core::ReadOnlyEnforcement::{BestEffort, Database};
+    for (label, fx) in my_fixtures("").await {
+        assert_eq!(
+            fx.conn().read_only_enforcement(),
+            BestEffort,
+            "{label}: not connected"
+        );
+        let writable = fx.session(SessionOptions::default()).await;
+        assert_eq!(writable.read_only_enforcement(), None, "{label}");
+        let proxy = dbento_testkit::MyProxy::start(&fx.db).await;
+        let fx = fx.through(proxy.port());
+        for (refuse, want) in [(false, Database), (true, BestEffort)] {
+            proxy.refuse_locks(refuse);
+            let mut s = fx.session(forced()).await;
+            assert!(s.is_read_only(), "{label}");
+            assert_eq!(s.read_only_enforcement(), Some(want), "{label}");
+            // What the server does later never moves the level.
+            proxy.refuse_locks(!refuse);
+            let _ = one(&mut s, "SELECT 1").await;
+            assert_eq!(s.read_only_enforcement(), Some(want), "{label}");
+        }
     }
 }

@@ -116,7 +116,9 @@ The SQL Server container starts only once `DBENTO_MSSQL_ACCEPT_EULA=Y` accepts M
 
 ## CI
 
-Every push to `master` and every pull request runs `.github/workflows/ci.yml`:
+Every pull request runs `.github/workflows/ci.yml`. A push to `master` runs it only when a `Cargo.toml`, a `Cargo.lock`, `.cargo/` or the workflow itself changed, to renew the build caches, which only `master` saves. After a new stable Rust, start one run on `master` by hand with `gh workflow run ci.yml --ref master`.
+
+The jobs:
 
 - **gate:** `make workflows-lint script-test check icons-check windows-check notices-check` with `LOCKED=--locked`, so a stale `Cargo.lock` fails. SQL Server runs here, since the licence is accepted for this job.
 - **macos-clippy:** clippy on macOS, and the core's ProxyCommand and shell command tests, which need no container.
@@ -124,7 +126,7 @@ Every push to `master` and every pull request runs `.github/workflows/ci.yml`:
 - **pilot:** `make pilot-check` against gpui-pilot on software Vulkan, without the session-mode scenarios, which need KDE's KWin and stay in the local gate along with the wheel recordings.
 - **windows:** builds the CLI and app with the release's Windows features and runs the updater, add-to-workspace, script-save and text-file tests, which need no database.
 
-`zizmor.yml` audits the workflows on every push to `master` and every pull request, and `attribution.yml` fails a pull request whose title, body or commits credit an AI agent. `advisories.yml` scans both lockfiles daily and on any change to a `Cargo.toml`, `Cargo.lock` or `deny.toml`, and `weekly.yml` runs clippy on beta and a check after `cargo update`.
+`zizmor.yml` audits the workflows on every pull request and on any change to `.github/` on `master`, and `attribution.yml` fails a pull request whose title, body or commits credit an AI agent. `advisories.yml` scans both lockfiles daily and on any change to a `Cargo.toml`, `Cargo.lock` or `deny.toml`, and `weekly.yml` runs clippy on beta and a check after `cargo update`.
 
 ## Filing an issue
 
