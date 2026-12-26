@@ -216,6 +216,7 @@ fn identity(key: &str) -> crate::aws::identity::AwsIdentity {
         region: "eu-west-1".into(),
         credentials: SharedCredentialsProvider::new(Credentials::new(key, "s", None, None, "test")),
         source: crate::aws::identity::STATIC_SOURCE.into(),
+        who: crate::reached::AwsWho::Rotating,
     }
 }
 

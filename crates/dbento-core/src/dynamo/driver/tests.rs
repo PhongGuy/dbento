@@ -425,6 +425,9 @@ async fn credentials_resolve_on_the_direct_client_and_only_the_api_rides_the_tun
     .await
     .unwrap();
     assert_eq!(session.region, "eu-west-1");
+    // A role's account comes with its first credentials, so a refresh within it stays silent.
+    let role = AwsWho::Account("123456789012".to_owned());
+    assert!(session.reached() == Some(("eu-west-1".to_owned(), role)));
     let uris: Vec<String> = creds.seen().into_iter().map(|s| s.uri).collect();
     assert_eq!(uris.len(), 4, "{uris:?}");
     assert!(

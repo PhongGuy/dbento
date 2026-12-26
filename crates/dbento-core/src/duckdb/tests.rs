@@ -6,10 +6,12 @@ use tokio::sync::mpsc;
 use super::worker::{Event, Failure, tell};
 use super::{DuckDriver, DuckStream, Request, Shared};
 use crate::TxnState;
+use crate::approval::{ApprovalStore, ApprovalTarget, TargetMatch};
 use crate::duckdb::cancel::DuckCancel;
 use crate::first_step::{StepFailed, Unreported, take_unreported};
-use crate::session::ExecuteError;
+use crate::session::{ExecuteError, SessionOptions, connect};
 use crate::txn::TxnError;
+use crate::workspace::Workspace;
 
 /// A driver on an open transaction whose worker settles, then dies with the next job in hand.
 fn driver_whose_worker_dies_mid_job() -> DuckDriver {
@@ -35,7 +37,41 @@ fn driver_whose_worker_dies_mid_job() -> DuckDriver {
         timeout: None,
         drain: crate::session::DRAIN_CAP,
         opened_on: None,
+        file: None,
     }
+}
+
+/// A session on an open instance reports the instance's file, not a new one at the path.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_reports_the_file_its_instance_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = "dbento = 1\n[connections.duck]\nengine = \"duckdb\"\npath = \"a.duckdb\"\n";
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    let conn = ws.declared("duck").unwrap();
+    let (path, new) = (dir.path().join("a.duckdb"), dir.path().join("new.duckdb"));
+    for file in [&path, &new] {
+        drop(::duckdb::Connection::open(file).unwrap());
+    }
+    let store = ApprovalStore::open(&dir.path().join("approvals")).unwrap();
+    let before = ApprovalTarget::of(conn);
+    let first = connect(&ws, conn, None, SessionOptions::default())
+        .await
+        .unwrap();
+    std::fs::rename(&new, &path).unwrap();
+    let joined = connect(&ws, conn, None, SessionOptions::default())
+        .await
+        .unwrap();
+    for s in [first, joined] {
+        let target = store.target_of(conn, &s.reached()).unwrap();
+        assert_eq!(before.compare(&target), TargetMatch::Same);
+        s.close().await.unwrap();
+    }
+    assert_eq!(
+        before.compare(&ApprovalTarget::of(conn)),
+        TargetMatch::Different
+    );
 }
 
 #[tokio::test]

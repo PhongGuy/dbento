@@ -16,8 +16,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "dynamodb")]
+use crate::reached::AwsWho;
+use crate::reached::{FileId, SessionReached, SshRoute, file_id};
 use crate::session::{Unguarded, Writes};
-use crate::{AiConfig, ConnectionConfig};
+use crate::{AiConfig, ConnectionConfig, Engine};
+
+mod key;
 
 /// The file format every store file carries; a file at any other version reads as absent.
 const VERSION: u32 = 2;
@@ -130,20 +135,70 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// What a connection resolves to when a call is filed: a fingerprint of everything that
-/// decides which database a session reaches and how, and the target as the user reads it.
+/// What stands behind a connection's configuration, as far as it was looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reached {
+    /// The configuration says it all, as for a plain server.
+    Nothing,
+    /// A hash of what the connection reaches.
+    Seen(String),
+    /// A tunnel or a DynamoDB connection, whose way or signer only a session can tell.
+    Unseen,
+    /// A database file that is not there or cannot be identified.
+    Missing,
+}
+
+impl Reached {
+    /// The state of a file engine whose database file is `file`.
+    fn file(file: Option<&FileId>) -> Reached {
+        match file {
+            Some(file) => Reached::Seen(sha256_hex(format!("file\n{}", file.as_str()).as_bytes())),
+            None => Reached::Missing,
+        }
+    }
+}
+
+/// What a connection resolves to when a call is filed: its configuration, the database file, SSH
+/// route or AWS account behind it, and the target as the user reads it. Holds no secret.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalTarget {
+    config: String,
+    reached: Reached,
     fingerprint: String,
     display: String,
 }
 
 impl ApprovalTarget {
     /// The target of `conn` as it resolves now, its `ai` table included, since that decides which
-    /// login a call runs as and what it may read; holds no secret.
+    /// login a call runs as and what it may read. A tunnel's and DynamoDB's are not known, since
+    /// only a session can tell the way or who signs. Blocks on a stat for SQLite and DuckDB.
     pub fn of(conn: &ConnectionConfig) -> ApprovalTarget {
+        let reached = match conn.file_path() {
+            Some(path) => Reached::file(file_id(path).as_ref()),
+            None if conn.ssh().is_some() || conn.engine() == Engine::Dynamodb => Reached::Unseen,
+            None => Reached::Nothing,
+        };
+        ApprovalTarget::reaching(conn, reached, &SessionReached::default())
+    }
+
+    /// The target of `conn` when it reaches `reached`, shown with the region and route in `facts`.
+    fn reaching(
+        conn: &ConnectionConfig,
+        reached: Reached,
+        facts: &SessionReached,
+    ) -> ApprovalTarget {
         let (mut binding, mut display) = (conn.session_binding(), conn.display_target());
+        // Without a region of its own the target starts with a note in parentheses in its place.
+        if conn.region().is_none()
+            && let Some(region) = facts.region()
+            && let Some((_, rest)) = display.split_once(')')
+        {
+            display = format!("{region}{rest}");
+        }
+        if let Some(route) = &facts.route {
+            display.push_str(&format!(" through {}", route.shown()));
+        }
         if let Some(ai) = conn.ai() {
             binding.push('\n');
             binding.push_str(&ai_binding(ai));
@@ -151,22 +206,72 @@ impl ApprovalTarget {
                 display.push_str(&format!(" (AI runs as {user})"));
             }
         }
+        ApprovalTarget::compose(sha256_hex(binding.as_bytes()), reached, display)
+    }
+
+    /// The target of these parts. A plain server's fingerprint is its configuration hash itself,
+    /// so requests that older versions filed for one stay valid.
+    fn compose(config: String, reached: Reached, display: String) -> ApprovalTarget {
+        let fingerprint = match &reached {
+            Reached::Nothing => config.clone(),
+            Reached::Seen(h) => sha256_hex(format!("{config}\nreached\n{h}").as_bytes()),
+            Reached::Unseen => sha256_hex(format!("{config}\nunseen").as_bytes()),
+            Reached::Missing => sha256_hex(format!("{config}\nmissing").as_bytes()),
+        };
         ApprovalTarget {
-            fingerprint: sha256_hex(binding.as_bytes()),
+            config,
+            reached,
+            fingerprint,
             display,
         }
     }
 
-    /// Lowercase hex SHA-256 of the connection's session binding and, when it has one, its `ai`
-    /// table.
+    /// Compares this approved target with `now`, the display left out. A missing database file
+    /// matches nothing, not even itself, and neither does an approved target that was not known.
+    pub fn compare(&self, now: &ApprovalTarget) -> TargetMatch {
+        if self.config != now.config {
+            return TargetMatch::Different;
+        }
+        match (&self.reached, &now.reached) {
+            (Reached::Nothing, Reached::Nothing) => TargetMatch::Same,
+            (Reached::Seen(approved), Reached::Seen(now)) if approved == now => TargetMatch::Same,
+            (Reached::Seen(_), Reached::Unseen) => TargetMatch::NeedsSession,
+            _ => TargetMatch::Different,
+        }
+    }
+
+    /// Whether what the connection reaches is known, so a request for it may be filed.
+    pub fn is_known(&self) -> bool {
+        match self.reached {
+            Reached::Nothing | Reached::Seen(_) => true,
+            Reached::Unseen | Reached::Missing => false,
+        }
+    }
+
+    /// Lowercase hex SHA-256 of the connection's session binding, its `ai` table when it has one,
+    /// and what stands behind it: its database file's identity, or its SSH route, AWS region and
+    /// signer under a local key.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
 
-    /// The host, database or file the connection reaches, as the user reads it.
+    /// The host, database or file the connection reaches and any SSH route to it, as the user
+    /// reads it.
     pub fn display(&self) -> &str {
         &self.display
     }
+}
+
+/// How an approved target compares with the target of now.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetMatch {
+    /// The connection reaches what was approved.
+    Same,
+    /// It may reach something else, so the approval does not cover it.
+    Different,
+    /// The configuration is the approved one, and only a session can tell what it reaches now.
+    NeedsSession,
 }
 
 /// A write the MCP server asks the user to approve.
@@ -384,6 +489,12 @@ pub enum Withdraw {
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ApprovalError {
+    /// The request's target is not known, so nobody could say what an approval would cover.
+    #[error("what request {id} would reach is not known, so it cannot be filed")]
+    UnknownTarget {
+        /// The request that was not filed.
+        id: String,
+    },
     /// The folder or a file in it could not be created, written or renamed.
     #[error("approvals folder {}: {message}", path.display())]
     Unavailable {
@@ -459,6 +570,43 @@ impl ApprovalStore {
         &self.dir
     }
 
+    /// The target of `conn` as the session behind `reached` found it, not known when that session
+    /// could not tell. Fails only when the folder's key, which a tunnel or DynamoDB needs, cannot
+    /// be read or made. Blocks.
+    pub fn target_of(
+        &self,
+        conn: &ConnectionConfig,
+        reached: &SessionReached,
+    ) -> Result<ApprovalTarget, ApprovalError> {
+        #[derive(Serialize)]
+        struct Facts<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ssh: Option<&'a SshRoute>,
+            #[cfg(feature = "dynamodb")]
+            #[serde(skip_serializing_if = "Option::is_none")]
+            aws: Option<&'a (String, AwsWho)>,
+        }
+        if conn.file_path().is_some() {
+            let file = Reached::file(reached.file.as_ref());
+            return Ok(ApprovalTarget::reaching(conn, file, reached));
+        }
+        let (tunnel, dynamo) = (conn.ssh().is_some(), conn.engine() == Engine::Dynamodb);
+        // Half of the facts proves nothing, so both must be there where both are needed.
+        let untold = (tunnel && reached.route.is_none()) || (dynamo && reached.region().is_none());
+        if untold || !(tunnel || dynamo) {
+            return Ok(ApprovalTarget::of(conn));
+        }
+        #[allow(clippy::expect_used)] // a struct of strings has no unserializable value
+        let facts = serde_json::to_string(&Facts {
+            ssh: reached.route.as_ref(),
+            #[cfg(feature = "dynamodb")]
+            aws: reached.aws.as_ref(),
+        })
+        .expect("a struct of strings serializes");
+        let seen = Reached::Seen(key::keyed(&self.dir, &facts)?);
+        Ok(ApprovalTarget::reaching(conn, seen, reached))
+    }
+
     /// Writes `inbox/<id>.json` atomically. A live request for the id is kept as is; an
     /// expired or unreadable one is replaced, so a retry is never pruned for its old time.
     pub fn request(&self, request: &ApprovalRequest) -> Result<(), ApprovalError> {
@@ -468,6 +616,11 @@ impl ApprovalStore {
     /// As `request`, returning the filing time of the live request: the kept one's, or
     /// `request`'s own when it was written.
     pub fn file_request(&self, request: &ApprovalRequest) -> Result<SystemTime, ApprovalError> {
+        if !request.target.is_known() {
+            return Err(ApprovalError::UnknownTarget {
+                id: request.id.clone(),
+            });
+        }
         let raw = RawRequest::from(request);
         let target = self.file(INBOX, &request.id);
         match self.write(INBOX, &raw, &target, false) {
@@ -1098,6 +1251,11 @@ struct RawRequest {
     unguarded: Vec<RawUnguarded>,
     target: String,
     target_display: String,
+    /// The two parts `target` is composed of; both absent when it is the configuration alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    config: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reached: Option<String>,
     /// Set only when an AI call waits on the answer; absent otherwise.
     #[serde(default, skip_serializing_if = "is_false")]
     waits: bool,
@@ -1228,6 +1386,10 @@ enum RawUnguarded {
 
 impl From<&ApprovalRequest> for RawRequest {
     fn from(r: &ApprovalRequest) -> RawRequest {
+        let (config, reached) = match &r.target.reached {
+            Reached::Seen(h) => (Some(r.target.config.clone()), Some(h.clone())),
+            Reached::Nothing | Reached::Unseen | Reached::Missing => (None, None),
+        };
         RawRequest {
             v: VERSION,
             id: r.id.clone(),
@@ -1237,6 +1399,8 @@ impl From<&ApprovalRequest> for RawRequest {
             sql: r.sql.clone(),
             target: r.target.fingerprint.clone(),
             target_display: r.target.display.clone(),
+            config,
+            reached,
             waits: r.waits,
             writes: match r.writes {
                 Writes::Yes => RawWrites::Yes,
@@ -1266,13 +1430,17 @@ impl From<&ApprovalRequest> for RawRequest {
 fn read_request(path: &Path, id: &str) -> Option<ApprovalRequest> {
     let raw: RawRequest = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let workspace = PathBuf::from(raw.workspace);
-    let target = ApprovalTarget {
-        fingerprint: raw.target,
-        display: raw.target_display,
+    // Older versions stored no parts, so without them the target is the configuration's own hash.
+    let (config, reached) = match (raw.config, raw.reached) {
+        (None, None) => (raw.target.clone(), Reached::Nothing),
+        (Some(config), Some(h)) if valid_id(&config) && valid_id(&h) => (config, Reached::Seen(h)),
+        _ => return None,
     };
+    let target = ApprovalTarget::compose(config, reached, raw.target_display);
     if raw.v != VERSION
         || raw.id != id
-        || !valid_id(&target.fingerprint)
+        || !valid_id(&raw.target)
+        || target.fingerprint != raw.target
         || approval_id(&workspace, &raw.connection, &raw.sql, &target) != id
     {
         return None;
@@ -1392,3 +1560,6 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
+
+#[cfg(test)]
+mod tests;

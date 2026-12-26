@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, Unguarded, Verdict,
-    Workspace, Writes, display_sql, has_hidden_sql_chars, statement_label,
+    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, TargetMatch,
+    Unguarded, Verdict, Workspace, Writes, display_sql, has_hidden_sql_chars, statement_label,
 };
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -35,7 +35,7 @@ pub const APPROVAL_POLL: Duration = Duration::from_secs(1);
 pub const FOLDER_TIP_DROP: f32 = 6.;
 
 /// What the dialog says when the connection now resolves to another target than the request's.
-pub const CHANGED_NOTE: &str = "This connection changed after the AI asked. Approving can only ever run against the target shown.";
+pub const CHANGED_NOTE: &str = "This connection, or what it points at, changed after the AI asked. Approving can only ever run against the target the AI asked for.";
 
 /// One request as the dialog shows it, with its connection's tag read from its own workspace.
 #[derive(Debug, Clone)]
@@ -69,9 +69,13 @@ pub fn next_pending(dir: &Path) -> Option<Shown> {
         .ok()
         .and_then(|ws| ws.connection(request.connection()).map(|c| c.into_owned()));
     let unknown = current.is_none();
-    let changed = current
-        .as_ref()
-        .is_some_and(|c| ApprovalTarget::of(c).fingerprint() != request.target().fingerprint());
+    // What only a session can tell is not a known change; the run's own session settles it.
+    let changed = current.as_ref().is_some_and(|c| {
+        !matches!(
+            request.target().compare(&ApprovalTarget::of(c)),
+            TargetMatch::Same | TargetMatch::NeedsSession
+        )
+    });
     let (engine, color, production) = match current {
         Some(c) if !changed => (Some(c.engine()), c.effective_color(), c.is_production()),
         _ => (None, None, true),

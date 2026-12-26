@@ -4,16 +4,20 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, ApprovalTarget, Classification, Engine, ExecuteError,
-    HistoryEntry, HistoryOutcome, HistorySource, Limits, Outcome, ReadOnlyEnforcement, RunOutcome,
-    RunTicket, Session, Writes, ends_with_session, statement_count,
+    ApprovalRequest, ApprovalStore, Classification, Engine, ExecuteError, HistoryEntry,
+    HistoryOutcome, HistorySource, Limits, Outcome, ReadOnlyEnforcement, RunOutcome, RunTicket,
+    Session, SessionReached, Writes, ends_with_session, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::claim::{Asked, Claimed, claim_now, still_claimed, store_failed, with_store};
+use crate::ApprovedStep;
+use crate::claim::{
+    Asked, Claimed, claim_now, filed_target, reached_approved, still_claimed, store_failed,
+    with_store,
+};
 use crate::error::{RunClass, ToolError};
 use crate::query::{history_outcome, one_statement};
 use crate::server::{DbentoServer, Found};
@@ -30,10 +34,12 @@ pub(crate) struct ExecuteArgs {
     pub(crate) sql: String,
 }
 
-/// A claimed grant: the request it answered and the ticket its run's outcome is recorded with.
+/// A claimed grant: the request it answered, whose target is the only one the run may reach, and
+/// the ticket its run's outcome is recorded with.
 pub(crate) struct Grant {
     pub(crate) id: String,
     pub(crate) ticket: Option<RunTicket>,
+    pub(crate) approved: Box<ApprovalRequest>,
 }
 
 /// `execute` output.
@@ -62,6 +68,7 @@ pub(crate) async fn run(
     let Classified {
         classification,
         read_only_token,
+        reached,
     } = classify(server, &found, &args, context).await?;
     // SQLite calls `BEGIN` read-only, so transaction control is refused first.
     if classification.transaction_control {
@@ -91,7 +98,9 @@ pub(crate) async fn run(
     let Some(dir) = server.approvals().map(PathBuf::from) else {
         return Err(unavailable("this server has no approvals folder"));
     };
-    let target = ApprovalTarget::of(&found.conn);
+    // The user is asked about what this call's own session reached, not what is there by now.
+    let conn = found.conn.clone();
+    let target = with_store(&dir, move |store| filed_target(store, &conn, &reached)).await?;
     let display = target.display().to_owned();
     let request = ApprovalRequest::new(
         server.root(),
@@ -215,9 +224,9 @@ pub(crate) fn connection_changed(name: &str, old: &str, display: &str, id: &str)
     ToolError::new(
         "connection_changed",
         format!(
-            "connection {name:?} changed (target, session or AI settings) after request {old} was \
-             approved, so it was not run; it now points at {display}; ask the user to approve \
-             request {id} in the Dbento app, then retry the identical call"
+            "connection {name:?} changed (target, session or AI settings, or what it points at) \
+             after request {old} was approved, so it was not run; it now points at {display}; ask \
+             the user to approve request {id} in the Dbento app, then retry the identical call"
         ),
     )
     .with_request_id(id)
@@ -349,7 +358,12 @@ async fn run_and_record(
     context: &RequestContext<RoleServer>,
     grant: Grant,
 ) -> Result<ExecuteResult, ToolError> {
-    let Grant { id, ticket } = grant;
+    let Grant {
+        id,
+        ticket,
+        approved,
+    } = grant;
+    server.at_step(ApprovedStep::Claimed);
     let mut opened = match server.open_writable(found).await {
         Ok(opened) => opened,
         Err(e) => {
@@ -363,6 +377,14 @@ async fn run_and_record(
         record_run(server, ticket, RunOutcome::NotRun).await;
         return Err(read_only_token(&args.connection).into_not_run(&id));
     }
+    // Checked before anything is prepared: this very session must be on what the user approved.
+    let reached = opened.session.reached();
+    if let Err(e) = reached_approved(server, &found.conn, &approved, reached).await {
+        let _ = opened.session.close().await;
+        record_run(server, ticket, RunOutcome::NotRun).await;
+        return Err(e);
+    }
+    server.at_step(ApprovedStep::Opened);
     let started_at = SystemTime::now();
     let started = Instant::now();
     let engine = opened.session.engine();
@@ -371,9 +393,7 @@ async fn run_and_record(
     // changed, so the connection is checked again as the last step before the send.
     let mut changed = None;
     let check = async {
-        changed = still_claimed(server, &args.connection, &found.conn)
-            .await
-            .err();
+        changed = still_claimed(server, &approved, engine).await.err();
         changed.is_none()
     };
     let mut sent = false;
@@ -497,6 +517,8 @@ struct Classified {
     classification: Classification,
     /// The connection's own token refuses every write, whatever the user approves.
     read_only_token: bool,
+    /// What the session that prepared the statement was connected to.
+    reached: SessionReached,
 }
 
 /// Prepares the statement in a forced read-only session, for its classification and whether the
@@ -510,6 +532,7 @@ async fn classify(
     let mut opened = server.open(found).await?;
     let engine = opened.session.engine();
     let read_only_token = token_refuses_writes(&opened.session);
+    let reached = opened.session.reached();
     let cancel = opened.session.cancel_handle();
     let work = async {
         let mut script = opened.session.script(&args.sql);
@@ -529,6 +552,7 @@ async fn classify(
     classified.map(|classification| Classified {
         classification,
         read_only_token,
+        reached,
     })
 }
 

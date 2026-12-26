@@ -34,6 +34,7 @@ use worker::{Ctl, Event, Job, Reply, Request, Shared};
 
 use crate::first_step::{FirstStep, Unreported, take_unreported};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
+use crate::reached::FileId;
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Prepared, StreamItem,
@@ -57,6 +58,8 @@ pub(crate) struct DuckDriver {
     drain: Duration,
     /// `current_database()` right after the open; None if it could not be read.
     opened_on: Option<String>,
+    /// The identity of the file the shared instance opened; `None` when it is not known.
+    file: Option<FileId>,
 }
 
 /// The async handle to one script on the worker.
@@ -271,6 +274,11 @@ impl DuckDriver {
         Ok(self.command("ROLLBACK").await?)
     }
 
+    /// The identity of the file this session's instance opened, or `None` when it is not known.
+    pub(crate) fn file(&self) -> Option<&FileId> {
+        self.file.as_ref()
+    }
+
     /// `current_database()` once a USE moved the session off the one it opened on.
     pub(crate) async fn moved_database(&mut self) -> Option<String> {
         let now = self.current().await?;
@@ -341,7 +349,7 @@ impl Driver for DuckDriver {
             .name("dbento-duckdb".into())
             .spawn(move || match registry::open(&path, mode) {
                 Ok(lease) => {
-                    if opened_tx.send(Ok(())).is_ok() {
+                    if opened_tx.send(Ok(lease.file().cloned())).is_ok() {
                         worker::serve(lease, &owned, &watch, rx);
                     }
                 }
@@ -350,7 +358,7 @@ impl Driver for DuckDriver {
             .map_err(|e| ConnectError::Open {
                 message: e.to_string(),
             })?;
-        opened_rx.await.map_err(|_| ConnectError::Open {
+        let file = opened_rx.await.map_err(|_| ConnectError::Open {
             message: "the DuckDB worker stopped while opening".to_owned(),
         })??;
         let mut driver = DuckDriver {
@@ -360,6 +368,7 @@ impl Driver for DuckDriver {
             timeout,
             drain: bounds.drain.unwrap_or(DRAIN_CAP),
             opened_on: None,
+            file,
         };
         driver.opened_on = driver.current().await;
         Ok(driver)

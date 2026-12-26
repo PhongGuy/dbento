@@ -317,6 +317,8 @@ fn settings_take_the_identity_the_endpoint_and_the_addressing() {
             "AKIDA", "s", None, None, "test",
         )),
         source: "profile `dev`".into(),
+        #[cfg(feature = "dynamodb")]
+        who: crate::reached::AwsWho::Rotating,
     };
     let s = ClientSettings::from_identity(ws.declared("a").unwrap(), identity).unwrap();
     assert_eq!(

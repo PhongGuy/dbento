@@ -10,6 +10,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use ::duckdb::{AccessMode, Config, Connection};
 
+use crate::reached::{FileId, opened};
 use crate::session::ConnectError;
 
 #[cfg(test)]
@@ -23,11 +24,13 @@ pub(crate) enum Mode {
     Locked,
 }
 
-/// One open file: the root connection every lease clones, its mode and its live leases.
+/// One open file: the root connection every lease clones, its mode, its live leases and the
+/// identity of the file at the open.
 struct Entry {
     root: Connection,
     mode: Mode,
     sessions: usize,
+    file: Option<FileId>,
 }
 
 static OPEN: LazyLock<Mutex<HashMap<PathBuf, Entry>>> = LazyLock::new(Default::default);
@@ -42,6 +45,7 @@ fn open_files() -> MutexGuard<'static, HashMap<PathBuf, Entry>> {
 pub(crate) struct Lease {
     conn: Option<Connection>,
     key: PathBuf,
+    file: Option<FileId>,
 }
 
 impl Lease {
@@ -51,6 +55,11 @@ impl Lease {
         self.conn
             .as_ref()
             .expect("a live lease holds its connection")
+    }
+
+    /// The identity of the file the instance has open, or `None` when it is not known.
+    pub(crate) fn file(&self) -> Option<&FileId> {
+        self.file.as_ref()
     }
 }
 
@@ -75,13 +84,16 @@ pub(crate) fn open(path: &Path, mode: Mode) -> Result<Lease, ConnectError> {
         }
         let conn = entry.root.try_clone().map_err(|e| open_error(path, &e))?;
         entry.sessions += 1;
+        // The instance holds the file of its first open, whatever is at the path now.
         return Ok(Lease {
             conn: Some(conn),
+            file: entry.file.clone(),
             key,
         });
     }
-    let root =
-        Connection::open_with_flags(&key, config(mode)?).map_err(|e| open_error(path, &e))?;
+    let config = config(mode)?;
+    let (root, file) = opened(&key, || Connection::open_with_flags(&key, config))
+        .map_err(|e| open_error(path, &e))?;
     let conn = root.try_clone().map_err(|e| open_error(path, &e))?;
     open.insert(
         key.clone(),
@@ -89,10 +101,12 @@ pub(crate) fn open(path: &Path, mode: Mode) -> Result<Lease, ConnectError> {
             root,
             mode,
             sessions: 1,
+            file: file.clone(),
         },
     );
     Ok(Lease {
         conn: Some(conn),
+        file,
         key,
     })
 }

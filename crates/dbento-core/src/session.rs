@@ -33,6 +33,7 @@ use crate::objects::{
 };
 use crate::postgres::{PgCancel, PgDriver};
 use crate::proxy_route::ProxyRoute;
+use crate::reached::SessionReached;
 use crate::redis::browse::{KeyBrowseError, KeyPage, KeyRead, KeyScan, KeyValuePage};
 use crate::redis::catalog::CommandDoc;
 #[cfg(feature = "redis")]
@@ -1708,6 +1709,35 @@ impl Session {
             SessionInner::S3(_) => Engine::S3,
             #[cfg(feature = "libsql")]
             SessionInner::Libsql(_) => Engine::Libsql,
+        }
+    }
+
+    /// What this session reached when it connected, beyond what its configuration says.
+    pub fn reached(&self) -> SessionReached {
+        if let SessionInner::Sqlite(d) = &self.inner {
+            return SessionReached {
+                file: d.file().cloned(),
+                ..SessionReached::default()
+            };
+        }
+        #[cfg(feature = "duckdb")]
+        if let SessionInner::Duckdb(d) = &self.inner {
+            return SessionReached {
+                file: d.file().cloned(),
+                ..SessionReached::default()
+            };
+        }
+        #[cfg(feature = "dynamodb")]
+        let aws = if let SessionInner::Dynamodb(d) = &self.inner {
+            d.reached()
+        } else {
+            None
+        };
+        SessionReached {
+            #[cfg(feature = "dynamodb")]
+            aws,
+            route: self.ssh.as_ref().and_then(|l| l.reached()).cloned(),
+            ..SessionReached::default()
         }
     }
 
