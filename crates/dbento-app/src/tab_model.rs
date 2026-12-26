@@ -1388,7 +1388,7 @@ impl TabModel {
                 }
             }
             // A run still connecting has no handle yet, so the Stop ends it before its first
-            // statement. Should the connect land first, a later Cancel fires the new handle.
+            // statement. Should the connect land first, `Connected` fires the new handle.
             (None, Some(r)) if self.running && !self.withdrawn && self.cancel.is_none() => {
                 r.send(Command::Stop {
                     run_id: self.run_id,
@@ -1835,6 +1835,11 @@ impl TabModel {
                 self.cancel = Some(cancel);
                 self.error = None;
                 self.failure = None;
+                // A Stop pressed before this was heard had no handle to fire, and a runner whose
+                // statement has started reads none. On an idle session the next prepare spends it.
+                if self.running && self.stop_asked && !self.withdrawn {
+                    self.fire_cancel();
+                }
             }
             Event::ConnectFailed {
                 message,
@@ -4913,6 +4918,7 @@ impl TabModel {
         self.pulling = false;
         self.stopping = false;
         self.withdrawn = false;
+        self.stop_asked = false;
         self.notice = None;
         self.results[0].store.reopen();
         if let Some(r) = &self.runner {

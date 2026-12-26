@@ -402,7 +402,7 @@ impl Shared {
     }
 }
 
-/// Cancels by generation: `cancel` bumps it, `settle` spends it.
+/// Cancels by generation: `cancel` bumps it, a prepare, `settle` and a delivered cancel spend it.
 #[derive(Debug)]
 pub(crate) struct RedisCancel {
     generation: watch::Sender<u64>,
@@ -631,6 +631,8 @@ impl Driver for RedisSession {
 
     async fn prepare_next(script: &mut RedisScript) -> Option<Result<Prepared, ExecuteError>> {
         let next = script.statements.pop_front()?;
+        // Cancels issued before this statement are spent; a later one stops it before it is sent.
+        script.shared.cancel.spend();
         let prepared = next
             .map_err(|e| ExecuteError::Syntax {
                 message: e.message,

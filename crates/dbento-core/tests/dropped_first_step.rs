@@ -109,10 +109,13 @@ async fn first_cell(s: &mut Session, sql: &str) -> crate::support::Cell {
         .remove(0)
 }
 
+pub(crate) use postgres::polled_once;
+
 mod postgres {
     use super::*;
     use std::future::Future;
 
+    use crate::pg_failed_commit::rolled_back;
     use crate::support::pg_proxy::{
         Cancels, late_ready_fixture, proxied_fixture, uncancellable_fixture,
     };
@@ -650,6 +653,33 @@ mod postgres {
         assert_eq!(first_cell(&mut s, "SELECT v FROM t").await, text("session"));
         closed(s).await.unwrap();
         assert_eq!(values(&fx).await.as_deref(), Some("session"));
+    }
+
+    // The commit outlasts the cap's cancel, then cancels its own statement, so an error like the
+    // cap's own follows the end of a saved write.
+    #[tokio::test]
+    async fn a_dropped_write_saved_past_the_cap_is_not_called_stopped() {
+        bounded(async {
+            let fx = pg_fixture("").await;
+            let admin = fx.db.admin().await;
+            admin.batch_execute(STUBBORN).await.unwrap();
+            let cancels = "CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                PERFORM stubborn(statement_timestamp() + interval '2 s', false); \
+                RETURN CASE WHEN pg_cancel_backend(pg_backend_pid()) THEN NULL::t END; END $$; \
+                CREATE CONSTRAINT TRIGGER lingers AFTER INSERT ON t DEFERRABLE INITIALLY \
+                DEFERRED FOR EACH ROW EXECUTE FUNCTION linger()";
+            admin.batch_execute(cancels).await.unwrap();
+            let mut opts = SessionOptions::default();
+            opts.bounds.drain = Some(Duration::from_millis(300));
+            let mut s = fx.session(opts).await;
+            run_all(&mut s, "SET log_min_duration_statement = 0", "log").await;
+            abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+            assert!(stubborn_sleeps(&fx).await, "the commit never slept");
+            settled(&mut s).await.unwrap();
+            assert_eq!(first_cell(&mut s, "SELECT v FROM t").await, text("session"));
+            closed(s).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -1350,17 +1380,26 @@ mod postgres {
         closed(s).await.unwrap();
     }
 
+    /// Runs `BEGIN`, a cut read that fails and `end`, whose answer says that the transaction was
+    /// rolled back.
+    async fn end_after_a_failed_read(s: &mut Session, end: &str) {
+        run_cut(s, &format!("BEGIN; {FAILS_ONCE_CUT}")).await;
+        let r = run(s, end, one_row()).await.remove(0).map(|_| ());
+        assert!(rolled_back(&r), "{end}: {r:?}");
+    }
+
     #[tokio::test]
     async fn a_typed_commit_of_a_failed_transaction_still_reports_the_read_error() {
-        for end in [
-            "COMMIT",
-            "END",
-            "PREPARE TRANSACTION 'never_prepared'",
-            "COMMIT AND CHAIN; ROLLBACK",
-            "COMMIT; BEGIN; ROLLBACK",
+        for (end, then) in [
+            ("COMMIT", ""),
+            ("END", ""),
+            ("PREPARE TRANSACTION 'never_prepared'", ""),
+            ("COMMIT AND CHAIN", "ROLLBACK"),
+            ("COMMIT", "BEGIN; ROLLBACK"),
         ] {
             let (_fx, mut s) = plain_session().await;
-            run_cut(&mut s, &format!("BEGIN; {FAILS_ONCE_CUT}; {end}")).await;
+            end_after_a_failed_read(&mut s, end).await;
+            run_cut(&mut s, then).await;
             reported_once(end, &mut s).await;
             assert_eq!(s.transaction_state(), TxnState::Idle, "{end}");
             closed(s).await.unwrap();
@@ -1481,11 +1520,11 @@ mod postgres {
         closed(s).await.unwrap();
     }
 
-    /// A session that owes the report of a read's failure from a committed transaction, and
+    /// A session that owes the report of a read's failure, whose COMMIT was answered, and
     /// whose dropped insert now waits on the holder's open insert of its key.
     async fn read_error_then_waiting_insert(opts: SessionOptions) -> Held {
         let mut held = behind_a_holder(opts, HOLD_KEY).await;
-        run_cut(&mut held.s, &format!("BEGIN; {FAILS_ONCE_CUT}; COMMIT")).await;
+        end_after_a_failed_read(&mut held.s, "COMMIT").await;
         abandon(&mut held.s, "INSERT INTO t VALUES (1, 'session')").await;
         assert!(
             waiting_on_a_lock(&held.fx, &held.pid).await,
@@ -2079,7 +2118,7 @@ mod postgres {
     }
 
     /// Polls `f` once and drops it, returning what it answered.
-    async fn polled_once<F: Future>(f: F) -> std::task::Poll<F::Output> {
+    pub(crate) async fn polled_once<F: Future>(f: F) -> std::task::Poll<F::Output> {
         let mut f = std::pin::pin!(f);
         std::future::poll_fn(|cx| std::task::Poll::Ready(f.as_mut().poll(cx))).await
     }
@@ -2793,12 +2832,14 @@ mod mongodb {
         let fx = two_docs(true).await;
         let mut s = fx.session(Writer, SessionOptions::default()).await;
         abandon(&mut s, &slow_update(2000)).await;
-        s.cancel_handle().cancel();
+        let cancel = s.cancel_handle();
         let started = Instant::now();
-        let r = run(&mut s, "db.w.countDocuments({})", Limits::default())
-            .await
-            .remove(0)
-            .map(|_| ());
+        let r = {
+            let mut script = s.script("db.w.countDocuments({})");
+            let pending = script.next().await.unwrap().unwrap();
+            cancel.cancel();
+            pending.execute(Limits::default()).await.map(|_| ())
+        };
         let took = started.elapsed();
         assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
         assert!(took < Duration::from_secs(1), "the statement took {took:?}");
