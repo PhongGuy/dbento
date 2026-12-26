@@ -11,9 +11,10 @@ use dbento_app::approvals::{
 use dbento_app::confirm::DIALOG_TOP;
 use dbento_app::ui::NoticeKind;
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Engine, Unguarded, Verdict, Withdraw,
-    Writes,
+    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Engine, Secret, SessionOptions, SshEnv,
+    SshHome, StatePaths, Unguarded, Verdict, Withdraw, Workspace, Writes, connect,
 };
+use dbento_testkit::SSH_PASSWORD;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ParentElement as _, TestAppContext, px};
@@ -911,6 +912,53 @@ fn only_a_bound_field_marks_a_request_changed() {
         (s.color, s.production, s.unknown, s.changed),
         (None, true, false, true)
     );
+}
+
+/// Only a run's own session can tell where a tunnel leads, so the dialog reports no change for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tunnel_reads_as_changed_only_when_its_settings_did() {
+    let net = dbento_testkit::ssh_net().await;
+    let (dir, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let toml = dir.path().join("dbento.toml");
+    let text = format!(
+        "dbento = 1\n{}",
+        crate::host_key_prompt::tunnelled(&net, "tun", net.db_host())
+    );
+    std::fs::write(&toml, &text).unwrap();
+    let known = StatePaths::in_dir(files.path()).ssh_known_hosts;
+    std::fs::create_dir_all(known.parent().unwrap()).unwrap();
+    let line = format!("[127.0.0.1]:{} {}\n", net.ssh_port(), net.host_key());
+    std::fs::write(&known, line).unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    let conn = ws.declared("tun").unwrap();
+    let mut opts = SessionOptions::default();
+    opts.ssh_env = Some(SshEnv::new(SshHome::new(files.path(), "tester"), known));
+    opts.ssh_secrets.password = Some(Secret::new(SSH_PASSWORD));
+    let password = Some(Secret::new(net.pg().password()));
+    let session = connect(&ws, conn, password, opts).await.unwrap();
+    let store = ApprovalStore::open(&files.path().join("approvals")).unwrap();
+    let target = store.target_of(conn, &session.reached()).unwrap();
+    session.close().await.unwrap();
+    let r = ApprovalRequest::new(
+        dir.path(),
+        "tun",
+        target,
+        "DELETE FROM t",
+        Writes::Yes,
+        vec![],
+    );
+    store.request(&r).unwrap();
+    let s = next_pending(store.dir()).unwrap();
+    assert!(
+        s.request.target().display().contains(" through "),
+        "{:?}",
+        s.request
+    );
+    assert_eq!((s.engine, s.changed), (Some(Engine::Postgres), false));
+    let edited = text.replace("tls = \"off\"", "tls = \"off\"\nstatement_timeout = \"5s\"");
+    assert_ne!(edited, text);
+    std::fs::write(&toml, edited).unwrap();
+    assert!(next_pending(store.dir()).unwrap().changed);
 }
 
 const RLO_SQL: &str = "DELETE FROM t WHERE id = 1 \u{202E}-- x";

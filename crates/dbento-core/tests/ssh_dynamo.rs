@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use crate::ssh_support::password;
 use crate::support::{failure, read};
 use dbento_core::{
-    ConnectError, ExecuteError, Secret, Session, SessionOptions, SshChainCheck, SshEnv, SshHome,
-    StatePaths, Workspace, connect, resolve_ssh,
+    ApprovalStore, ConnectError, ExecuteError, Secret, Session, SessionOptions, SshChainCheck,
+    SshEnv, SshHome, StatePaths, Workspace, connect, resolve_ssh,
 };
 use dbento_testkit::{
     DY_ACCESS_KEY, DY_SECRET, DY_SECRET_VAR, DynamoDb, InnerSshd, ORDERS, SSH_KEY_USER,
@@ -223,4 +223,26 @@ async fn sixteen_channels_open_at_once_on_one_link() {
             String::from_utf8_lossy(&reply)
         );
     }
+}
+
+#[tokio::test]
+async fn an_approval_target_names_every_server_on_the_way() {
+    let d = dy(SSH_USER, true).await;
+    let conn = d.ws.declared("dy").unwrap();
+    let store = ApprovalStore::open(&d.state.path().join("approvals")).unwrap();
+    let mut s = d.session().await.unwrap();
+    let target = store.target_of(conn, &s.reached()).unwrap();
+    assert!(target.is_known());
+    assert_eq!(
+        target.display(),
+        format!(
+            "{} at http://127.0.0.1:{} through {SSH_KEY_USER}@127.0.0.1:{}, {SSH_USER}@{}:22",
+            d.db.region(),
+            d.port,
+            d.net.ssh_port(),
+            d.inner.as_ref().unwrap().alias()
+        )
+    );
+    read(&mut s, SELECT).await;
+    s.close().await.unwrap();
 }

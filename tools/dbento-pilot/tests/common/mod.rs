@@ -305,12 +305,17 @@ pub fn approval_target(ws: &Path, conn: &str) -> dbento_core::ApprovalTarget {
         dbento_core::Workspace::from_text(
             PathBuf::from("/nowhere"),
             Path::new("/nowhere/dbento.toml"),
-            "dbento = 1\n[connections.x]\nengine = \"sqlite\"\npath = \"x.db\"\n",
+            "dbento = 1\n[connections.x]\nengine = \"postgres\"\nhost = \"nowhere\"\nuser = \"u\"\ndatabase = \"x\"\n",
         )
         .unwrap()
         .declared("x")
         .unwrap()
         .clone()
     });
+    // Only a file that exists can be approved, so a missing one is made empty.
+    if let Some(file) = config.file_path().filter(|f| !f.exists()) {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+    }
     dbento_core::ApprovalTarget::of(&config)
 }
