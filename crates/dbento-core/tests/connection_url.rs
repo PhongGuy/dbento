@@ -313,6 +313,9 @@ fn tls_requests() {
         "mysql",
         &[
             same("sslMode=VERIFY_IDENTITY", "verify"),
+            same("ssl_mode=VERIFY_IDENTITY", "verify"),
+            same("SSL_MODE=REQUIRED", "verify stricter(ssl-mode=REQUIRED)"),
+            ("ssl_mode=DISABLED", "off", "off plaintext"),
             same("useSSL=true", "verify"),
             same("requireSSL=true", "verify"),
             same("verifyServerCertificate=true", "verify"),
@@ -494,9 +497,54 @@ fn what_must_stay_out_of_a_visible_field() {
         "jdbc",
         "redis:6379\npostgres:5432",
         "HOST=redis:6379\nmy-jdbc:x",
-        "see jdbc:x\nand sqlite:x",
+        "see sqlite:x",
     ] {
         assert!(!is_connection_url(text), "{text}");
+    }
+}
+
+#[test]
+fn a_password_option_of_an_unknown_scheme_stays_out_of_a_visible_field() {
+    for text in [
+        "cockroachdb://h:26257/shop?user=app&password=S3cret",
+        "clickhouse://h/shop?password=S3cret",
+        "redshift://h:5439/shop?PASSWORD=S3cret",
+        "https://h:8443/?user=default&password=S3cret",
+    ] {
+        assert!(is_connection_url(text), "{text}");
+    }
+}
+
+#[test]
+fn a_jdbc_url_stays_out_of_a_visible_field_wherever_it_stands() {
+    for text in [
+        "# DB=jdbc:postgresql:shop?password=x",
+        "spring.datasource.url=jdbc:postgresql:shop?password=x",
+        "url: jdbc:postgresql:shop?password=x",
+        "<url>JDBC:oracle:thin:scott/S3cret@h:1521/x</url>",
+        "my-jdbc:x and jdbc:x",
+        "see jdbc:x\nand sqlite:x",
+    ] {
+        assert!(is_connection_url(text), "{text}");
+    }
+    for text in [
+        "my-jdbc:x",
+        "my_jdbc:x",
+        "ajdbc:x",
+        "1jdbc:x",
+        "\u{e9}jdbc:x",
+    ] {
+        assert!(!is_connection_url(text), "{text}");
+    }
+}
+
+#[test]
+fn a_port_after_a_file_scheme_is_no_url() {
+    for text in ["file:8080", "sqlite:8080", "DUCKDB:5432", "a\nfile:8080"] {
+        assert!(!is_connection_url(text), "{text}");
+    }
+    for text in ["file:8080.db", "file:", "file:8080\nsqlite:a.db"] {
+        assert!(is_connection_url(text), "{text}");
     }
 }
 

@@ -61,7 +61,7 @@ impl Rule {
     }
 }
 
-/// `value` as the tables spell it.
+/// A value as the tables spell it, or a name to compare.
 fn plain(value: &str) -> String {
     let mut value = value.to_lowercase().replace('_', "-");
     value.retain(|c| !c.is_whitespace());
@@ -248,7 +248,7 @@ fn scheme_asks(engine: Engine, scheme: &str) -> Option<Meaning> {
     (engine == Engine::Redis).then_some(if secure { ON } else { OFF })
 }
 
-/// The rule for an option of `engine`, its name in any case.
+/// The rule for an option of `engine`, its name in any case and with `_` as `-`.
 pub(super) fn rule(engine: Engine, option: &str) -> Option<&'static Rule> {
     let rules = match engine {
         Engine::Postgres => POSTGRES,
@@ -263,7 +263,8 @@ pub(super) fn rule(engine: Engine, option: &str) -> Option<&'static Rule> {
         | Engine::Dynamodb
         | Engine::S3 => &[],
     };
-    rules.iter().find(|r| r.option.eq_ignore_ascii_case(option))
+    let option = plain(option);
+    rules.iter().find(|r| plain(r.option) == option)
 }
 
 /// The `tls` value to write, or None for the default, and what to tell the user.

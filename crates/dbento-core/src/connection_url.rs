@@ -207,17 +207,11 @@ const SCHEMES: &[(&str, Engine)] = &[
     ("duckdb", Engine::Duckdb),
 ];
 
-/// Whether pasted `text` must be kept out of a visible field: a known `scheme://` anywhere in
-/// it, a line that starts with `jdbc:`, `sqlite:`, `duckdb:` or `file:`, or any `scheme://` with
-/// a userinfo or an `authToken`.
+/// Whether pasted `text` must be kept out of a visible field: a known `scheme://` or a `jdbc:`
+/// anywhere in it, a line that starts with `sqlite:`, `duckdb:` or `file:`, or any `scheme://`
+/// with a userinfo, a `password` or an `authToken`.
 pub fn is_connection_url(text: &str) -> bool {
-    // A JDBC URL may lack `//` and still carry a password, as in `jdbc:postgresql:shop?...`.
-    // The quote in front goes even without its pair: a comment may follow the closing one.
-    let bare_url = |line: &str| {
-        let start = value_of(line.trim()).trim_start_matches(QUOTES);
-        strip_jdbc(start).is_some() || start.split_once(':').is_some_and(|(s, _)| names_file(s))
-    };
-    if text.lines().any(bare_url) {
+    if holds_jdbc(text) || text.lines().any(starts_with_file_url) {
         return true;
     }
     text.match_indices("://").any(|(at, _)| {
@@ -225,11 +219,32 @@ pub fn is_connection_url(text: &str) -> bool {
         let scheme = &text[text[..at].trim_end_matches(in_scheme).len()..at];
         let rest = &text[at + 3..];
         let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-        // The last two hold for a scheme Dbento does not know: it may still carry a secret.
+        let options = rest.to_ascii_lowercase();
+        // All but the first hold for a scheme Dbento does not know: it may still carry a secret.
         known_scheme(scheme).is_some()
             || authority.contains('@')
             || (rest.contains('@') && authority.contains(':') && !split::is_host_port(authority))
-            || rest.to_ascii_lowercase().contains("authtoken=")
+            || ["password=", "authtoken="]
+                .iter()
+                .any(|name| options.contains(name))
+    })
+}
+
+/// Whether `text` holds a `jdbc:` that ends no longer word. Such a URL may lack `//` and still
+/// carry a password, as in `jdbc:postgresql:shop?...`, and no host name looks like it.
+fn holds_jdbc(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    text.match_indices("jdbc:")
+        .any(|(at, _)| !text[..at].ends_with(in_word))
+}
+
+/// Whether `line` is a database file's URL, which needs no `//`. Digits alone are a port.
+fn starts_with_file_url(line: &str) -> bool {
+    let start = value_of(line.trim()).trim_start_matches(QUOTES);
+    start.split_once(':').is_some_and(|(scheme, rest)| {
+        let port = !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+        names_file(scheme) && !port
     })
 }
 

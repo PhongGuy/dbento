@@ -17,7 +17,12 @@ pub(super) fn redis(url: &Url<'_>) -> Result<UrlConnection, ConnectionUrlError> 
     if url.scheme == "redis+unix" {
         return Err(ConnectionUrlError::Socket);
     }
-    let fields = Fields::new(url, &REDIS)?;
+    let mut fields = Fields::new(url, &REDIS)?;
+    // Redis clients read a userinfo without `:` as the password. Beside a password option it
+    // can only be the user.
+    if fields.parts.password.is_none() && fields.option(&["password"]).is_none() {
+        fields.parts.password = fields.parts.user.take();
+    }
     let hosts = Hosts::read(fields.parts.hosts, false)?;
     let database = match fields.text(&["db"])? {
         Some(index) => index,

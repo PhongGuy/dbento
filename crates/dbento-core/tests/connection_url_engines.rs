@@ -89,6 +89,24 @@ fn redis() {
             "redis app@db.co:6380/2 pw=secret off plaintext",
         ),
         ("valkey://db.co", "redis @db.co:/ pw=- off plaintext"),
+        // Without a `:` the userinfo is the password, unless an option already gives one.
+        (
+            "redis://S3cret@db.co:6379/0",
+            "redis @db.co:6379/0 pw=S3cret off plaintext",
+        ),
+        (
+            "redis://S3cret@db.co?user=app",
+            "redis app@db.co:/ pw=S3cret off plaintext",
+        ),
+        (
+            "redis://app@db.co?password=S3cret",
+            "redis app@db.co:/ pw=S3cret off plaintext",
+        ),
+        ("redis://app:@db.co", "redis app@db.co:/ pw=- off plaintext"),
+        (
+            "rediss://db.co?ssl-cert-reqs=none",
+            "redis @db.co:/ pw=- verify stricter(ssl_cert_reqs=none)",
+        ),
         ("rediss://:secret@db.co", "redis @db.co:/ pw=secret verify"),
         ("valkeys://db.co", "redis @db.co:/ pw=- verify"),
         ("redis://localhost/0?db=3", "redis @localhost:/3 pw=- off"),
@@ -278,6 +296,16 @@ fn no_part_of_a_password_shows() {
             assert_eq!(leaks(&safe, &pw), Vec::<String>::new(), "{safe}");
             let want = if decodes { pw.clone() } else { encoded(&pw) };
             assert_eq!(secret(&safe), Some(want), "{safe}");
+        }
+    }
+    // A raw `:` would make its first half a user, so only passwords without one count there.
+    for pw in passwords() {
+        let safe = format!("redis://{}@db.co", encoded(&pw));
+        assert_eq!(leaks(&safe, &pw), Vec::<String>::new(), "{safe}");
+        assert_eq!(secret(&safe).as_deref(), Some(pw.as_str()), "{safe}");
+        if !pw.contains(':') {
+            let raw = format!("redis://{pw}@db.co");
+            assert_eq!(leaks(&raw, &pw), Vec::<String>::new(), "{raw}");
         }
     }
     // Here the secret belongs to no field, so it goes nowhere at all.
