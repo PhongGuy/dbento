@@ -94,3 +94,67 @@ async fn a_missing_edit_target_leaves_the_mysql_session_usable() {
         );
     }
 }
+
+/// A table without transactions keeps the rows before the error, so the error must say so,
+/// whether the statement met it itself or its trigger did.
+#[tokio::test]
+async fn a_failed_write_that_kept_a_row_says_it_may_have() {
+    for (label, fx) in my_fixtures("").await {
+        for setup in [
+            "CREATE TABLE m (id INT PRIMARY KEY) ENGINE=MyISAM",
+            "CREATE TABLE f (id INT PRIMARY KEY) ENGINE=MyISAM",
+            "CREATE TABLE audit (id INT)",
+            "CREATE TRIGGER f_ai AFTER INSERT ON f FOR EACH ROW INSERT INTO audit VALUES (NEW.id)",
+            "DROP TABLE audit",
+        ] {
+            fx.db.scalar(setup).await;
+        }
+        let mut s = fx.session(SessionOptions::default()).await;
+        for (sql, number, count) in [
+            (
+                "INSERT INTO m VALUES (1), (1), (2)",
+                "1062",
+                "SELECT COUNT(*) FROM m",
+            ),
+            (
+                "INSERT INTO f VALUES (1), (2)",
+                "1146",
+                "SELECT COUNT(*) FROM f",
+            ),
+        ] {
+            let ran = run(&mut s, sql, Limits::default()).await.remove(0);
+            let Err(e) = ran else {
+                panic!("{label}: {sql} ran");
+            };
+            let ExecuteError::Database { code, message, .. } = &e else {
+                panic!("{label}: {sql}: {e:?}");
+            };
+            assert_eq!(code, number, "{label}: {sql}");
+            assert_eq!(
+                fx.db.scalar(count).await.as_deref(),
+                Some("1"),
+                "{label}: {sql}"
+            );
+            let want = format!(
+                "{message}; the server may have kept part of it, for example in a table without \
+                 transactions, so check before running it again"
+            );
+            assert_eq!(
+                e.unsure_write(Engine::Mysql, sql),
+                Some(want),
+                "{label}: {sql}"
+            );
+        }
+        let typo = run(&mut s, "INSERT INTO m VALUS (3)", Limits::default()).await;
+        let e = typo.into_iter().next().unwrap().err().unwrap();
+        assert!(
+            matches!(&e, ExecuteError::Database { code, .. } if code == "1064"),
+            "{label}: {e:?}"
+        );
+        assert_eq!(
+            e.unsure_write(Engine::Mysql, "INSERT INTO m VALUS (3)"),
+            None,
+            "{label}"
+        );
+    }
+}

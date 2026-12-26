@@ -51,6 +51,12 @@ fn the_panel_the_tab_and_the_history_tell_the_same_doubt() {
     for (engine, sql, e, code) in [
         (Engine::Duckdb, insert, ExecuteError::Timeout, None),
         (Engine::Mysql, insert, ExecuteError::Timeout, None),
+        (
+            Engine::Mysql,
+            insert,
+            database("1062", "Duplicate entry '1' for key 'PRIMARY'"),
+            Some("1062"),
+        ),
         (Engine::Libsql, insert, ExecuteError::Timeout, None),
         (Engine::Mssql, insert, ExecuteError::Timeout, None),
         (Engine::Dynamodb, insert, ExecuteError::Timeout, None),

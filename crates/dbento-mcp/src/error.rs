@@ -329,11 +329,10 @@ impl ToolError {
     pub(crate) fn from_execute_on(e: &ExecuteError, engine: Engine) -> Self {
         let mut error = ToolError::from_execute(e);
         // Only these engines roll the whole statement back on an error; elsewhere, and on any
-        // engine added later, a database error can follow a write that landed, unless it says
-        // that the statement never ran.
+        // engine added later, a database error can follow a write that landed.
         let rolled_back = matches!(e, ExecuteError::Database { .. })
             && matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Duckdb);
-        if rolled_back || e.refused_unrun(engine) {
+        if rolled_back {
             error.run_class = Some(RunClass::Failed);
         }
         if matches!(
@@ -363,7 +362,7 @@ impl ToolError {
             error.run_class = Some(RunClass::Ran);
         } else if error.unsure.is_some() {
             error.run_class = None;
-        } else if error.stopped() {
+        } else if error.stopped() || e.refused_unrun(engine, sql) {
             error.run_class = Some(RunClass::Failed);
         }
         error
@@ -914,12 +913,17 @@ mod tests {
             );
         }
         let unrun = ExecuteError::database("SQL_PARSE_ERROR", "unsupported statement");
-        for (engine, class) in [
-            (Engine::Libsql, Some(RunClass::Failed)),
-            (Engine::Mysql, None),
+        let syntax = ExecuteError::database("1064", "near VALUS");
+        let insert = "INSERT INTO t VALUS (1)";
+        for (e, engine, sql, class) in [
+            (&unrun, Engine::Libsql, insert, Some(RunClass::Failed)),
+            (&unrun, Engine::Mysql, insert, None),
+            (&syntax, Engine::Mysql, insert, Some(RunClass::Failed)),
+            (&syntax, Engine::Mysql, "CALL p()", None),
+            (&db, Engine::Mysql, insert, None),
         ] {
-            let e = ToolError::from_execute_on(&unrun, engine);
-            assert_eq!(e.run_class(), class, "{engine:?}");
+            let e = ToolError::from_write(e, engine, sql);
+            assert_eq!(e.run_class(), class, "{engine:?} {sql}");
         }
         assert_eq!(ToolError::from_execute(&db).run_class(), None);
         let closed = ToolError::from_execute_on(&ExecuteError::SessionClosed, Engine::Postgres);
