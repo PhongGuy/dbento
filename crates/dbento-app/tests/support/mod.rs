@@ -139,7 +139,15 @@ pub fn palette_pick(cx: &mut TestAppContext, win: AnyWindowHandle, label: &str) 
 pub fn wait_real(
     cx: &mut TestAppContext,
     what: &str,
+    done: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    wait_real_or(cx, done, |_| what.to_owned());
+}
+/// `wait_real` whose failure message is what `what` says once the time is up.
+pub fn wait_real_or(
+    cx: &mut TestAppContext,
     mut done: impl FnMut(&mut TestAppContext) -> bool,
+    what: impl Fn(&mut TestAppContext) -> String,
 ) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -149,7 +157,8 @@ pub fn wait_real(
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out waiting for {what}"
+            "timed out waiting for {}",
+            what(cx)
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }

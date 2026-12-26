@@ -446,7 +446,8 @@ fn a_stopped_script_sent_whole_claims_nothing_of_later_statements(cx: &mut TestA
 }
 
 /// The tab hears nothing until this test lets it, so it holds no cancel handle yet and Stop only
-/// queues: the statement under way finishes and the runner ends the script after it.
+/// queues: the statement under way finishes and the runner ends the script after it. Once the tab
+/// hears of the connection it fires the cancel, so the write must have ended by then.
 #[gpui_kit::test]
 fn a_real_stop_that_lets_a_write_finish_says_the_rest_did_not_run(cx: &mut TestAppContext) {
     let fx = fixture(T, "");
@@ -468,9 +469,20 @@ fn a_real_stop_that_lets_a_write_finish_says_the_rest_did_not_run(cx: &mut TestA
         assert!(Instant::now() < deadline, "the first write never landed");
         std::thread::sleep(Duration::from_millis(2));
     }
+    // Long enough for the second write to reach the lock, so the Stop finds it under way.
+    std::thread::sleep(Duration::from_millis(300));
     m.update(cx, |m, _| m.cancel());
     m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 0));
     held.execute_batch("ROLLBACK").unwrap();
+    let landed = || {
+        let rows = held.query_row("SELECT count(*) FROM h", [], |r| r.get::<_, i64>(0));
+        rows.is_ok_and(|n| n > 0)
+    };
+    // It never lands if the Stop was read before it, which only a stalled runner does.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !landed() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
     ended(cx, &m);
     // The Stop is read before the second write or after it; the third never runs.
     assert_eq!(fx.count("SELECT count(*) FROM t"), 1, "the third never ran");

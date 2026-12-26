@@ -1,5 +1,5 @@
 use crate::support;
-use crate::support::{LONG, fixture, init_tokio, opened, spec, wait_real};
+use crate::support::{LONG, fixture, init_tokio, opened, spec, wait_real, wait_real_or};
 use dbento_app::app::AppPaths;
 use dbento_app::history::{HistoryLog, history_outcome};
 use dbento_app::result_body::{ResultBody, result_body};
@@ -534,11 +534,59 @@ fn a_cancelled_postgres_call_is_recorded_as_unknown(cx: &mut TestAppContext) {
     };
     wait_real(cx, "the first commit", |_| saved() == 1);
     m.update(cx, |m, _| m.cancel());
-    wait_real(cx, "the entry", |_| entries(&path).len() == 1);
+    the_entry_after_a_cancel(cx, &m, &path);
     let unsure = ExecuteError::cancelled_write(Engine::Postgres, "CALL p()").unwrap();
     let e = entries(&path);
     assert_eq!((e[0].sql(), e[0].outcome()), ("CALL p()", &failed(&unsure)));
     assert_eq!(saved(), 1, "the first commit stands");
+}
+
+/// Waits for the one entry of a cancelled run. The failure tells a cancel that was never fired
+/// from one that was fired and lost.
+fn the_entry_after_a_cancel(cx: &mut TestAppContext, m: &Entity<TabModel>, path: &Path) {
+    let ended = |_: &mut TestAppContext| entries(path).len() == 1;
+    wait_real_or(cx, ended, |cx| {
+        let fired = m.read_with(cx, |m, _| m.cancels_fired());
+        format!("the entry, with {fired} cancels fired")
+    });
+}
+
+/// The session connects and runs its statement on tokio's threads, so a Stop can come before the
+/// tab has heard that it connected. It must still reach the running statement.
+#[gpui_kit::test]
+fn a_stop_before_the_tab_heard_of_the_connection_ends_the_statement(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (db, _ws, spec) = rt.block_on(support::pg_spec(""));
+    let admin = rt.block_on(db.admin());
+    rt.block_on(async {
+        let setup = "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ \
+                     BEGIN COMMIT; PERFORM pg_sleep(30); END $$";
+        admin.batch_execute(setup).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (m, path) = logged_on(cx, spec, dir.path());
+    m.update(cx, |m, cx| m.run("CALL p()".into(), cx));
+    // Nothing here lets the tab read its events until the Stop.
+    let asleep = async {
+        let probe = "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event = 'PgSleep'";
+        while admin.query_one(probe, &[]).await.unwrap().get::<_, i64>(0) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let asleep = rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), asleep).await });
+    assert!(asleep.is_ok(), "the procedure never slept");
+    m.update(cx, |m, _| {
+        assert_eq!(m.read_only(), None, "the tab already heard of the session");
+        m.cancel();
+    });
+    the_entry_after_a_cancel(cx, &m, &path);
+    let unsure = ExecuteError::cancelled_write(Engine::Postgres, "CALL p()").unwrap();
+    let e = entries(&path);
+    assert_eq!((e[0].sql(), e[0].outcome()), ("CALL p()", &failed(&unsure)));
+    m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 1));
 }
 
 #[gpui_kit::test]
