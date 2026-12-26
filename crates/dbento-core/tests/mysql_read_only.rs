@@ -30,18 +30,26 @@ fn refused(r: Result<Ran, ExecuteError>) -> bool {
     matches!(r, Err(ExecuteError::ReadOnlyViolation { ref message }) if message.contains("READ ONLY"))
 }
 
+/// A DDL statement commits first, which the lock around it refuses before the read-only
+/// transaction could, so either may answer.
+fn refused_ddl(r: Result<Ran, ExecuteError>) -> bool {
+    matches!(
+        r,
+        Err(ExecuteError::ReadOnlyViolation { ref message })
+            if message.contains("READ ONLY") || message.starts_with("this statement is refused here")
+    )
+}
+
 #[tokio::test]
 async fn writes_and_ddl_are_refused_by_the_server_and_reads_run() {
     for (label, fx) in my_fixtures("").await {
         let mut s = setup(&fx, forced()).await;
         assert!(s.is_read_only(), "{label}");
-        for sql in [
-            "INSERT INTO t VALUES (2)",
-            "UPDATE t SET a = 3 WHERE a = 1",
-            "CREATE TABLE u (a INT)",
-            "DROP TABLE t",
-        ] {
+        for sql in ["INSERT INTO t VALUES (2)", "UPDATE t SET a = 3 WHERE a = 1"] {
             assert!(refused(one(&mut s, sql).await), "{label}: {sql}");
+        }
+        for sql in ["CREATE TABLE u (a INT)", "DROP TABLE t"] {
+            assert!(refused_ddl(one(&mut s, sql).await), "{label}: {sql}");
         }
         assert_eq!(
             one(&mut s, "SELECT a FROM t").await.unwrap().rows,

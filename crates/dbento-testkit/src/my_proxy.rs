@@ -30,7 +30,8 @@ pub struct MyProxy {
 
 impl MyProxy {
     /// Starts a proxy to `db`'s server on a free port of 127.0.0.1. It passes everything on, but
-    /// puts the connection's latest lock id where a query says [`KNOWN_LOCK`].
+    /// puts the connection's latest lock id where a query says [`KNOWN_LOCK`]. Plain connections
+    /// only: it reads the packets, which TLS would hide.
     pub async fn start(db: &MyDb) -> MyProxy {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await

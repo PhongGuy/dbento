@@ -139,6 +139,7 @@ mod mysql_definitions;
 mod mysql_engine;
 mod mysql_exec;
 mod mysql_limits;
+mod mysql_lock;
 mod mysql_objects;
 mod mysql_read_only;
 mod mysql_read_only_cases;
