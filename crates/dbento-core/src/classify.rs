@@ -33,6 +33,10 @@ mod unparsed;
 pub use ends::ends_with_session;
 pub(crate) use reach::{PgReach, pg_reach};
 pub(crate) use unparsed::mysql_syntax_error_ran_nothing;
+#[expect(unused_imports, reason = "the MySQL driver asks with them next")]
+pub(crate) use unparsed::{
+    MissingTarget, mysql_broke_before_the_tail, mysql_missing_target, mysql_unparsable_text,
+};
 
 /// Writes from SQLite's own `sqlite3_stmt_readonly`; unguarded statements from sqlite3-parser.
 pub(crate) fn sqlite_classification(sql: &str, readonly: bool) -> Classification {
@@ -739,15 +743,8 @@ fn mysql_commits_implicitly(sql: &str) -> bool {
 /// `first`, the leading keyword of `sql`. None when `sql` has no label.
 fn mysql_labelled_keyword<'a>(sql: &'a str, first: &'a str) -> Option<&'a str> {
     let start = &sql[first.as_ptr() as usize - sql.as_ptr() as usize..];
-    let name_len = if let Some(quoted) = start.strip_prefix('`') {
-        // A doubled backquote is one inside the name, so the name ends at a lone one.
-        let mut chars = quoted.char_indices().peekable();
-        loop {
-            let (k, c) = chars.next()?;
-            if c == '`' && chars.next_if(|&(_, c)| c == '`').is_none() {
-                break k + 2;
-            }
-        }
+    let name_len = if start.starts_with('`') {
+        mysql_backquoted_len(start)?
     } else {
         start
             .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$')))
@@ -756,6 +753,19 @@ fn mysql_labelled_keyword<'a>(sql: &'a str, first: &'a str) -> Option<&'a str> {
     let rest = start[name_len..].trim_start_matches(|c: char| c.is_ascii_whitespace());
     let after = rest.strip_prefix(':')?;
     (name_len > 0).then(|| mysql_whole_keyword(after))
+}
+
+/// The length of the backquoted name `sql` starts with, its quotes included; `None` when it does
+/// not start with one or the name never ends.
+fn mysql_backquoted_len(sql: &str) -> Option<usize> {
+    // A doubled backquote is one inside the name, so the name ends at a lone one.
+    let mut chars = sql.strip_prefix('`')?.char_indices().peekable();
+    loop {
+        let (k, c) = chars.next()?;
+        if c == '`' && chars.next_if(|&(_, c)| c == '`').is_none() {
+            return Some(k + 2);
+        }
+    }
 }
 
 /// `mysql_leading_keyword`, but empty at the same place when the letters are only the front of
