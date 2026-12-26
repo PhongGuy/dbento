@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use crate::common::{TestServer, text, unfence};
 use crate::execute_wait::{Recorder, filed_in, piped, until};
 use crate::query::assert_dead_end;
-use dbento_core::{ApprovalStore, Decision, GrantState, RunOutcome, Unguarded, Writes};
+use dbento_core::{
+    ApprovalStore, Decision, GrantState, HistoryOutcome, RunOutcome, Unguarded, Writes,
+};
 use dbento_mcp::McpOptions;
 use dbento_testkit::{
     LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, libsql_server, private_libsql_server,
@@ -606,6 +608,41 @@ async fn a_token_made_read_only_after_the_claim_sends_nothing_and_records_it() {
     assert_eq!(mcp.approvals().grant_state(&id), GrantState::NotRun);
     assert!(!sent.load(Ordering::SeqCst), "the statement was sent");
     assert_eq!(rows(&mcp, "ex_claimed").await, "2");
+}
+
+#[tokio::test]
+async fn a_cancel_while_the_statement_is_described_is_recorded_as_not_run() {
+    const SQL: &str = "DELETE FROM ex_described WHERE a = 1";
+    let server = libsql_server().await;
+    seed(&server, "ex_described").await;
+    let (holding, hold) = watch::channel(false);
+    let (count, mut held) = watch::channel(0);
+    let front = LibsqlFront::start(&server, move |call| {
+        let (mut hold, count) = (hold.clone(), count.clone());
+        async move {
+            if *hold.borrow() && call.describes(SQL) {
+                count.send_modify(|n| *n += 1);
+                let _ = hold.wait_for(|holding| !holding).await;
+            }
+            call.pass().await;
+        }
+    })
+    .await;
+    let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+    let mcp = through(&server, &front, &token, waiting(LONG_WAIT)).await;
+    let (call, id) = filed(&mcp, SQL).await;
+    // The classification described it before the filing, so this holds only the run's describe.
+    holding.send_replace(true);
+    mcp.approvals().decide(&id, Decision::Approve).unwrap();
+    within("the describe", held.wait_for(|n| *n > 0))
+        .await
+        .unwrap();
+    call.cancel(None).await.expect("cancel sent");
+    let outcome = within("the record", mcp.recorded(SQL)).await;
+    assert_eq!(outcome, HistoryOutcome::Cancelled);
+    assert_eq!(mcp.approvals().grant_state(&id), GrantState::NotRun);
+    holding.send_replace(false);
+    assert_eq!(rows(&mcp, "ex_described").await, "2", "the write ran");
 }
 
 /// A server whose requests are held unanswered while `holding`, each counted in `held`.

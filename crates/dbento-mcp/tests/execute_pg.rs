@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::common::proxy::HoldProxy;
 use crate::common::{TestServer, text, unfence};
 use dbento_core::{Decision, GrantState, History, HistoryFilter, HistoryOutcome};
-use dbento_testkit::{PgDb, pg_db};
+use dbento_testkit::{PgClient, PgDb, pg_db};
 use rmcp::RoleClient;
 use rmcp::model::ServerResult;
 use rmcp::service::RequestHandle;
@@ -262,9 +262,20 @@ async fn an_error_after_a_procedure_committed_leaves_the_grant_unknown() {
     }
 }
 
-/// Approves a waiting UPDATE, holds its prepare on a lock of the table while `edit` rewrites
-/// dbento.toml, then lets the prepare finish. Gives the call's message.
-async fn changed_while_prepared(edit: impl FnOnce(String) -> String) -> String {
+const HELD: &str = "UPDATE t SET a = 2 WHERE a = 1";
+
+/// An approved run of `HELD` whose prepare waits on a lock of the table `t`, which holds 1.
+struct HeldPrepare {
+    db: PgDb,
+    /// Holds the lock in an open transaction.
+    locker: PgClient,
+    server: TestServer,
+    call: RequestHandle<RoleClient>,
+    /// The approved request.
+    id: String,
+}
+
+async fn hold_prepare() -> HeldPrepare {
     let db = pg_db().await;
     let locker = db.admin().await;
     locker
@@ -276,9 +287,8 @@ async fn changed_while_prepared(edit: impl FnOnce(String) -> String) -> String {
             .approval_poll(Duration::from_millis(20))
     })
     .await;
-    let sql = "UPDATE t SET a = 2 WHERE a = 1";
-    let handle = server
-        .start_call("execute", json!({"connection": "pg", "sql": sql}))
+    let call = server
+        .start_call("execute", json!({"connection": "pg", "sql": HELD}))
         .await;
     let filed = async {
         while server.approvals().pending().is_empty() {
@@ -296,16 +306,46 @@ async fn changed_while_prepared(edit: impl FnOnce(String) -> String) -> String {
         .unwrap();
     server.approvals().decide(&id, Decision::Approve).unwrap();
     let blocked = format!(
-        "SELECT count(*) FROM pg_stat_activity WHERE query = '{sql}' AND datname = '{}' \
+        "SELECT count(*) FROM pg_stat_activity WHERE query = '{HELD}' AND datname = '{}' \
          AND wait_event_type = 'Lock'",
         db.database()
     );
     assert!(until(&db, &blocked, "1").await, "the prepare never waited");
+    HeldPrepare {
+        db,
+        locker,
+        server,
+        call,
+        id,
+    }
+}
+
+/// How the history says each run of `HELD` ended.
+fn runs_recorded(server: &TestServer) -> Vec<HistoryOutcome> {
+    History::open(&server.history_file())
+        .unwrap()
+        .recent(&HistoryFilter::default(), 10)
+        .iter()
+        .filter(|e| e.sql() == HELD)
+        .map(|e| e.outcome().clone())
+        .collect()
+}
+
+/// Rewrites dbento.toml with `edit` while the prepare is held, then lets it finish. Gives the
+/// call's message.
+async fn changed_while_prepared(edit: impl FnOnce(String) -> String) -> String {
+    let HeldPrepare {
+        db,
+        locker,
+        server,
+        call,
+        id,
+    } = hold_prepare().await;
     let toml = server.root().join("dbento.toml");
     let text = std::fs::read_to_string(&toml).unwrap();
     std::fs::write(&toml, edit(text)).unwrap();
     locker.batch_execute("COMMIT").await.unwrap();
-    let e = finish(handle).await;
+    let e = finish(call).await;
     assert_eq!(
         db.scalar("SELECT a FROM t").await.as_deref(),
         Some("1"),
@@ -322,6 +362,57 @@ async fn changed_while_prepared(edit: impl FnOnce(String) -> String) -> String {
     let message = e["message"].as_str().unwrap().to_owned();
     assert!(message.contains("is spent"), "{message}");
     message
+}
+
+#[tokio::test]
+async fn a_cancel_while_the_statement_is_prepared_is_recorded_as_not_run() {
+    let held = hold_prepare().await;
+    held.call.cancel(None).await.expect("cancel sent");
+    let outcome = held.server.recorded(HELD).await;
+    assert_eq!(outcome, HistoryOutcome::Cancelled);
+    assert_eq!(
+        held.server.approvals().grant_state(&held.id),
+        GrantState::NotRun
+    );
+    held.locker.batch_execute("COMMIT").await.unwrap();
+    let left = held.db.scalar("SELECT a FROM t").await;
+    assert_eq!(left.as_deref(), Some("1"), "the write ran");
+    assert_eq!(runs_recorded(&held.server).len(), 1);
+}
+
+#[tokio::test]
+async fn a_table_dropped_while_the_statement_is_prepared_leaves_it_not_run() {
+    let held = hold_prepare().await;
+    held.locker
+        .batch_execute("DROP TABLE t; COMMIT")
+        .await
+        .unwrap();
+    let e = finish(held.call).await.expect_err("the table is gone");
+    assert_eq!(e["code"], "not_run", "{e}");
+    assert_eq!(e["sqlstate"], "42P01", "{e}");
+    assert_eq!(e["request_id"], held.id.as_str(), "{e}");
+    let message = e["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("the statement was not sent, so nothing ran, and approval request "),
+        "{message}"
+    );
+    assert!(!message.contains("retry"), "{message}");
+    assert_eq!(
+        held.server.approvals().grant_state(&held.id),
+        GrantState::NotRun
+    );
+    let [HistoryOutcome::Failed { message: recorded }] = &runs_recorded(&held.server)[..] else {
+        panic!("{:?}", runs_recorded(&held.server));
+    };
+    assert_eq!(recorded, "relation \"t\" does not exist");
+    assert!(message.ends_with(recorded.as_str()), "{message}");
+    // The same text no longer prepares, so the user is not asked about it again.
+    let again = held
+        .server
+        .err("execute", json!({"connection": "pg", "sql": HELD}))
+        .await;
+    assert_eq!(again["code"], "database", "{again}");
+    assert!(held.server.approvals().pending().is_empty());
 }
 
 /// What a started call answered: its result, or its error.
