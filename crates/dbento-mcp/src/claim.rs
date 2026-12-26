@@ -223,6 +223,7 @@ mod tests {
             "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\n",
         )
         .unwrap();
+        std::fs::write(dir.path().join("app.db"), "").unwrap();
         let options = McpOptions::new(dir.path()).env_targets(Arc::new(MemoryEnvTargets::new()));
         let server = DbentoServer::new(options, Arc::new(MemoryStore::new())).unwrap();
         let store = ApprovalStore::open(&dir.path().join("approvals")).unwrap();

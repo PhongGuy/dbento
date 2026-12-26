@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 const W: &str = "/w";
 
 fn lite() -> ApprovalTarget {
-    let text = "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"a.db\"\n";
+    let text = "dbento = 1\n[connections.lite]\nengine = \"postgres\"\nhost = \"db\"\nuser = \"app\"\ndatabase = \"a.db\"\n";
     let ws =
         Workspace::from_text(PathBuf::from(W), &Path::new(W).join("dbento.toml"), text).unwrap();
     ApprovalTarget::of(&ws.declared("lite").unwrap().clone())
