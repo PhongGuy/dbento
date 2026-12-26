@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::common::{TestServer, text, unfence};
-use crate::execute_wait::{Recorder, filed_in, piped, until};
+use crate::execute_wait::{Recorder, filed_in, piped, running, until};
 use crate::query::assert_dead_end;
 use dbento_core::{
     ApprovalStore, Decision, GrantState, HistoryOutcome, RunOutcome, Unguarded, Writes,
@@ -1101,7 +1101,12 @@ async fn notes_while_checking(
     tokio::time::sleep(Duration::from_millis(400)).await;
     let notes = recorder.notes();
     assert_eq!(notes.len(), settled, "progress after the answer");
-    for n in &notes {
+    // The delete can last long enough for a note of its own, which counts towards no end.
+    let about = running(&id);
+    for n in notes
+        .iter()
+        .filter(|n| n.message.as_deref() != Some(about.as_str()))
+    {
         assert_eq!(n.total, Some(wait.as_secs_f64()), "the total is the wait");
         assert!(
             n.progress <= wait.as_secs_f64(),

@@ -110,7 +110,7 @@ pub(crate) async fn wait_for_answer(
             }
         }
     };
-    let seen = notes.during(&waiting, watch).await;
+    let seen = notes.during(&waiting, Span::Wait, watch).await;
     let settled = match seen {
         Ok(()) => settle(&call, &mut notes, deadline).await,
         Err(exit) => Err(exit),
@@ -119,7 +119,7 @@ pub(crate) async fn wait_for_answer(
         Ok(answer) => {
             // The marker goes before the statement runs, so the app stops counting down.
             release(guard).await;
-            respond(&call, answer).await
+            respond(&call, &mut notes, answer).await
         }
         Err(exit) => {
             let late_bound = deadline + 4 * poll;
@@ -128,9 +128,18 @@ pub(crate) async fn wait_for_answer(
     }
 }
 
+/// What the notes of a part of a call count towards.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Span {
+    /// The wait for an answer: its length is the total, and no note tells of more time.
+    Wait,
+    /// The run of the statement, whose length nobody knows: no total and no last note.
+    Run,
+}
+
 /// The progress notes of one call, sent only to a client that asked for them. Each tells the
-/// seconds since the call arrived, and none tells of more time than the wait, its total.
-struct Notes<'a> {
+/// seconds since the call arrived, so the value rises from the wait into the run.
+pub(crate) struct Notes<'a> {
     context: &'a RequestContext<RoleServer>,
     token: Option<ProgressToken>,
     arrival: Instant,
@@ -143,7 +152,7 @@ struct Notes<'a> {
 }
 
 impl<'a> Notes<'a> {
-    fn new(
+    pub(crate) fn new(
         context: &'a RequestContext<RoleServer>,
         arrival: Instant,
         wait: Duration,
@@ -162,37 +171,42 @@ impl<'a> Notes<'a> {
 
     /// `work`'s output, with `text` sent on each note's time until then. The work is polled
     /// first, so a stuck send delays nothing and no note is started after the work is over.
-    async fn during<T>(&mut self, text: &str, work: impl Future<Output = T>) -> T {
+    pub(crate) async fn during<T>(
+        &mut self,
+        text: &str,
+        span: Span,
+        work: impl Future<Output = T>,
+    ) -> T {
         tokio::select! {
             biased;
             done = work => done,
-            never = self.keep_telling(text) => match never {},
+            never = self.keep_telling(text, span) => match never {},
         }
     }
 
-    /// Sends `text` on each note's time, one note after the other, until the wait or the client's
+    /// Sends `text` on each note's time, one note after the other, until `span` or the client's
     /// interest ends; then only waits to be dropped.
-    async fn keep_telling(&mut self, text: &str) -> Infallible {
+    async fn keep_telling(&mut self, text: &str, span: Span) -> Infallible {
         while let Some(token) = self.token.clone() {
             if let Some(sending) = &mut self.sending {
                 sending.await;
                 self.sending = None;
             }
-            if self.next >= self.arrival + self.wait {
+            if span == Span::Wait && self.next >= self.arrival + self.wait {
                 break;
             }
             tokio::time::sleep_until(self.next.into()).await;
             if self.context.ct.is_cancelled() {
                 break;
             }
-            self.start(token, text);
+            self.start(token, text, span);
         }
         std::future::pending().await
     }
 
     /// Makes the next note, for `keep_telling` to send. A note that comes too late for the wait is
     /// left out.
-    fn start(&mut self, token: ProgressToken, text: &str) {
+    fn start(&mut self, token: ProgressToken, text: &str, span: Span) {
         let now = Instant::now();
         // A late note keeps the cadence rather than sending a burst to catch up.
         self.next += self.every;
@@ -200,12 +214,14 @@ impl<'a> Notes<'a> {
             self.next = now + self.every;
         }
         let since = now.duration_since(self.arrival);
-        if since >= self.wait {
-            return;
+        let mut note =
+            ProgressNotificationParam::new(token, since.as_secs_f64()).with_message(text);
+        if span == Span::Wait {
+            if since >= self.wait {
+                return;
+            }
+            note = note.with_total(self.wait.as_secs_f64());
         }
-        let note = ProgressNotificationParam::new(token, since.as_secs_f64())
-            .with_total(self.wait.as_secs_f64())
-            .with_message(text);
         let peer = &self.context.peer;
         self.sending = Some(Box::pin(async move {
             // Progress is only a courtesy, so a failed send is ignored.
@@ -286,7 +302,7 @@ async fn usable(
     // Boxed, since the future of a connect is large and every layer around it would copy it.
     let check = Box::pin(check_token(call.server, found));
     let check = tokio::time::timeout_at(claim_by.into(), check);
-    let check = notes.during(&text, check);
+    let check = notes.during(&text, Span::Wait, check);
     match first_cancel(call.context.ct.cancelled(), check).await {
         None => Err(Exit::Cancelled),
         Some(Ok(Ok(()))) => Ok(true),
@@ -325,10 +341,14 @@ fn check_timed_out() -> ToolError {
 }
 
 /// Answers a claimed answer: runs a granted statement once, or reports the denial.
-async fn respond(call: &Call<'_>, answer: Answer) -> Result<ExecuteResult, ToolError> {
+async fn respond(
+    call: &Call<'_>,
+    notes: &mut Notes<'_>,
+    answer: Answer,
+) -> Result<ExecuteResult, ToolError> {
     match answer {
         Answer::Run(found, grant) => {
-            run_granted(call.server, &found, call.args, call.context, grant).await
+            run_granted(call.server, &found, call.args, call.context, notes, grant).await
         }
         Answer::Denied(e) => Err(e),
     }
@@ -373,7 +393,7 @@ async fn leave(
             if others == 0 && withdraw(dir, id, filed_at).await? == Withdraw::Lost {
                 match peek(dir, id, server.approval_poll()).await? {
                     Peeked::Answered => match settle(call, notes, late_bound).await {
-                        Ok(answer) => return respond(call, answer).await,
+                        Ok(answer) => return respond(call, notes, answer).await,
                         Err(Exit::Failed(e)) => return Err(e),
                         Err(_) => {}
                     },

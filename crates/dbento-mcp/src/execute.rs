@@ -18,7 +18,7 @@ use crate::error::{RunClass, ToolError};
 use crate::query::{history_outcome, one_statement};
 use crate::server::{DbentoServer, Found};
 use crate::session::{record, until_answered, until_cancelled};
-use crate::wait::wait_for_answer;
+use crate::wait::{Notes, Span, wait_for_answer};
 
 /// `execute` input.
 #[derive(Deserialize, JsonSchema)]
@@ -130,7 +130,10 @@ pub(crate) async fn run(
         server.reset_no_response(&id);
     }
     match (claimed, changed) {
-        (Claimed::Run(found, grant), _) => run_granted(server, &found, &args, context, grant).await,
+        (Claimed::Run(found, grant), _) => {
+            let mut notes = Notes::new(context, arrival, wait, server.approval_progress());
+            run_granted(server, &found, &args, context, &mut notes, grant).await
+        }
         (Claimed::Denied(reason), _) => Err(denied(&id, reason)),
         (Claimed::Late | Claimed::Cancelled, _) => Err(ToolError::new(
             "cancelled",
@@ -323,8 +326,23 @@ fn joined(run: ToolError, closed: ToolError, unconfirmed: bool) -> ToolError {
 }
 
 /// Runs the approved statement in a read-write session, records how the run ended on the
-/// grant, and records it as MCP history. A failure says whether the grant is spent.
+/// grant, and records it as MCP history, with `notes` telling the client that it runs. A failure
+/// says whether the grant is spent.
 pub(crate) async fn run_granted(
+    server: &DbentoServer,
+    found: &Found,
+    args: &ExecuteArgs,
+    context: &RequestContext<RoleServer>,
+    notes: &mut Notes<'_>,
+    grant: Grant,
+) -> Result<ExecuteResult, ToolError> {
+    let text = format!("running the statement approved as request {}", grant.id);
+    // Boxed, since the future of a run is large and every layer around it would copy it.
+    let run = Box::pin(run_and_record(server, found, args, context, grant));
+    notes.during(&text, Span::Run, run).await
+}
+
+async fn run_and_record(
     server: &DbentoServer,
     found: &Found,
     args: &ExecuteArgs,

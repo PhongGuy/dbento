@@ -601,10 +601,20 @@ async fn progress_reports_the_wait_to_a_client_that_asked_and_stops_at_the_answe
             n.progress_token, notes[0].progress_token,
             "one call, one token"
         );
+        // The insert can last long enough for a note of its own, which counts towards no end.
+        if n.message.as_deref() == Some(running(&id).as_str()) {
+            assert_eq!(n.total, None);
+            continue;
+        }
         assert_eq!(n.total, Some(10.0), "total is the wait in seconds");
         assert_eq!(n.message.as_deref(), Some(message.as_str()));
     }
     client.cancel().await.unwrap();
+}
+
+/// What a note says while the statement approved as request `id` runs.
+pub(crate) fn running(id: &str) -> String {
+    format!("running the statement approved as request {id}")
 }
 
 /// The write lock of the `lite` database in `ws`, which an insert waits for until it is dropped.
@@ -612,6 +622,93 @@ fn write_lock(ws: &TempDir) -> rusqlite::Connection {
     let locker = rusqlite::Connection::open(ws.path().join("data/app.db")).unwrap();
     locker.execute_batch("BEGIN IMMEDIATE").unwrap();
     locker
+}
+
+/// Runs an approved insert that stays blocked until two notes told of it, on a server that waits
+/// up to `wait` for the approval. Gives every note, by rising value, and the request's id.
+async fn notes_of_a_slow_write(wait: Duration) -> (Vec<ProgressNotificationParam>, String) {
+    let (ws, state, io) = served(wait, ROOMY).await;
+    let recorder = Recorder::default();
+    let client = recorder.clone().serve(io).await.expect("client connects");
+    let start = || {
+        let peer = client.peer().clone();
+        let Value::Object(args) = call("INSERT INTO t VALUES (9)") else {
+            unreachable!()
+        };
+        let params = CallToolRequestParams::new("execute".to_owned()).with_arguments(args);
+        tokio::spawn(async move { peer.call_tool(params).await })
+    };
+    let store = ApprovalStore::open(&state.path().join("approvals")).unwrap();
+    let mut pending = start();
+    let id = filed_in(&store).await;
+    let noted = || recorder.0.lock().unwrap().clone();
+    if wait.is_zero() {
+        // This call has answered `approval_required`, and the next finds the approval there.
+        let asked = tokio::time::timeout(Duration::from_secs(10), &mut pending).await;
+        let asked = asked.expect("the call ends").unwrap().expect("tools/call");
+        assert_eq!(
+            error_of(&asked)["code"],
+            "approval_required",
+            "it asks first"
+        );
+    } else {
+        until("a note of the wait", || !noted().is_empty()).await;
+    }
+    let locker = write_lock(&ws);
+    store.decide(&id, Decision::Approve).unwrap();
+    if wait.is_zero() {
+        pending = start();
+    }
+    let about = running(&id);
+    until("two notes of the run", || {
+        let notes = noted();
+        let of_run = |n: &&ProgressNotificationParam| n.message.as_deref() == Some(about.as_str());
+        notes.iter().filter(of_run).count() >= 2
+    })
+    .await;
+    drop(locker);
+    let result = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("the call ends")
+        .unwrap()
+        .expect("tools/call");
+    assert_eq!(body_of(&result)["rows_affected"], 1, "the insert ran");
+    // rmcp runs each notification handler in its own task, so the last may land after the answer.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = noted().len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut notes = noted();
+    assert_eq!(notes.len(), settled, "progress after the answer");
+    notes.sort_by(|a, b| a.progress.total_cmp(&b.progress));
+    client.cancel().await.unwrap();
+    (notes, id)
+}
+
+/// Checks that `notes` rise, and that those of the run of request `id` come last with no total.
+fn assert_rising_into_the_run(notes: &[ProgressNotificationParam], id: &str) {
+    for pair in notes.windows(2) {
+        assert!(pair[1].progress > pair[0].progress, "{notes:?}");
+    }
+    let about = running(id);
+    let of_run = |n: &ProgressNotificationParam| n.message.as_deref() == Some(about.as_str());
+    let first = notes.iter().position(of_run).expect("a note of the run");
+    for n in &notes[first..] {
+        assert!(of_run(n), "the wait is told of after the run: {notes:?}");
+        assert_eq!(n.total, None, "nobody knows how long a run takes");
+    }
+}
+
+#[tokio::test]
+async fn progress_goes_on_while_the_approved_statement_runs() {
+    let (notes, id) = notes_of_a_slow_write(Duration::from_secs(10)).await;
+    assert_eq!(notes[0].total, Some(10.0), "the wait is told of first");
+    assert_rising_into_the_run(&notes, &id);
+}
+
+#[tokio::test]
+async fn progress_tells_of_a_run_whose_approval_was_already_there() {
+    let (notes, id) = notes_of_a_slow_write(Duration::ZERO).await;
+    assert_rising_into_the_run(&notes, &id);
 }
 
 /// A client that asked for progress and stopped reading once its `execute` of an insert was on
@@ -743,6 +840,8 @@ async fn a_client_that_reads_nothing_does_not_hold_up_an_approved_run() {
         deaf.store.grant_state(&id) == GrantState::Started
     })
     .await;
+    // Notes of the run come due as well, and must not join the one that is stuck.
+    let_a_note_get_stuck().await;
     drop(locker);
     until("the record", || {
         deaf.store.grant_state(&id) == GrantState::Ran
