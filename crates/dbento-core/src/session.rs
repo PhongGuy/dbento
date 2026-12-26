@@ -144,7 +144,8 @@ pub struct TestBounds {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OnTruncate {
-    /// Discard the remaining rows and keep the session.
+    /// Discard the remaining rows and keep the session. DuckDB reads the queries named under
+    /// [`Close`](Self::Close) to their end first.
     #[default]
     Drain,
     /// Close the session at once, stopping the statement where the engine can; later statements
@@ -153,11 +154,14 @@ pub enum OnTruncate {
     /// libSQL the next statement, settle or close returns [`ExecuteError::WriteUnconfirmed`]
     /// instead, and other engines may not warn. On libSQL one cut inside a transaction it does not
     /// end is surely undone, so they return [`ExecuteError::SessionEnded`] naming the rollback.
-    /// DuckDB first reads a query over a write in its WITH to its end, which saves it. SurrealDB
+    /// DuckDB first reads a query over a write in its WITH to its end, which saves it, and in an
+    /// open transaction also one that calls `nextval` or `setval`: a moved sequence is a change,
+    /// and ending it early would undo the transaction. On an endless source both run until a stop,
+    /// the timeout or the drain cap. SurrealDB
     /// closes only for a read and drains a write.
     Close,
     /// Keep the statement open at a row cut; see [`ResultStream::extend`]. A byte cut drains.
-    /// On DuckDB giving up a query over a write in its WITH drains it, which saves the write.
+    /// On DuckDB giving up a query that `Close` reads to its end there drains it as well.
     Park,
 }
 
