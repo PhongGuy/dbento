@@ -157,8 +157,7 @@ pub enum OnTruncate {
     /// DuckDB first reads a query over a write in its WITH to its end, which saves it, and in an
     /// open transaction also one that calls `nextval` or `setval`: a moved sequence is a change,
     /// and ending it early would undo the transaction. On an endless source both run until a stop,
-    /// the timeout or the drain cap. SurrealDB
-    /// closes only for a read and drains a write.
+    /// the timeout or the drain cap. SurrealDB closes only for a read and drains a write.
     Close,
     /// Keep the statement open at a row cut; see [`ResultStream::extend`]. A byte cut drains.
     /// On DuckDB giving up a query that `Close` reads to its end there drains it as well.
