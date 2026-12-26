@@ -32,13 +32,35 @@ async fn one(s: &mut Session, sql: &str) -> Result<Ran, ExecuteError> {
         .unwrap()
 }
 
+async fn open(fx: &MyFixture, opts: SessionOptions) -> Session {
+    within("connect", fx.session(opts)).await
+}
+
+async fn thread_id(s: &mut Session) -> String {
+    within("thread id", my_thread_id(s)).await
+}
+
+/// Waits until connection `id` runs a SLEEP, so what a test does next meets it there.
+async fn asleep(fx: &MyFixture, id: &str) {
+    let sql = format!(
+        "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+         WHERE ID = {id} AND STATE = 'User sleep'"
+    );
+    within("the statement's sleep", async {
+        while fx.db.scalar(&sql).await.as_deref() != Some("1") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
 /// The session answers, and its connection holds no transaction, open or prepared.
 async fn at_rest(fx: &MyFixture, s: &mut Session, id: &str, label: &str) {
     let ran = one(s, "SELECT 7")
         .await
         .unwrap_or_else(|e| panic!("{label}: {e}"));
     assert_eq!(ran.rows, vec![vec![text("7")]], "{label}");
-    s.settle().await.unwrap();
+    within(label, s.settle()).await.unwrap();
     left_nothing(fx, id, label).await;
 }
 
@@ -46,41 +68,42 @@ async fn left_nothing(fx: &MyFixture, id: &str, label: &str) {
     let open = format!(
         "SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = {id}"
     );
-    for tries in 0.. {
-        if fx.db.scalar(&open).await.as_deref() == Some("0") {
-            break;
+    // InnoDB refreshes this view only once nobody has read it for 100 ms.
+    within(&format!("{label}: a transaction is still open"), async {
+        while fx.db.scalar(&open).await.as_deref() != Some("0") {
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        assert!(tries < 100, "{label}: a transaction is still open");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(fx.db.scalar("XA RECOVER").await, None, "{label}: prepared");
+    })
+    .await;
+    let prepared = within(label, fx.db.scalar("XA RECOVER")).await;
+    assert_eq!(prepared, None, "{label}: prepared");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_known_way_through_changes_a_table() {
     for (label, fx) in my_fixtures("").await {
-        prepare_ways(&fx.db).await;
-        let mut s = fx.session(forced()).await;
+        within("prepare", prepare_ways(&fx.db)).await;
+        let mut s = open(&fx, forced()).await;
         for sql in ways_through(&fx.db) {
             let r = one(&mut s, &sql).await;
-            let same = untouched(&fx.db).await;
+            let same = within("untouched", untouched(&fx.db)).await;
             assert!(same, "{label}: {sql}: {:?}", r.err());
             assert!(
                 !r.is_err_and(|e| e.closes_session()),
                 "{label}: {sql}: closed"
             );
         }
-        let id = my_thread_id(&mut s).await;
+        let id = thread_id(&mut s).await;
         at_rest(&fx, &mut s, &id, &label).await;
-        assert!(untouched(&fx.db).await, "{label}");
+        assert!(within("untouched", untouched(&fx.db)).await, "{label}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_server_keeps_out_of_a_lock_is_a_read_only_violation() {
     for (label, fx) in my_fixtures("").await {
-        prepare_ways(&fx.db).await;
-        let mut s = fx.session(forced()).await;
+        within("prepare", prepare_ways(&fx.db)).await;
+        let mut s = open(&fx, forced()).await;
         for sql in ["CHECK TABLE t", "ANALYZE TABLE t", "FLUSH TABLES"] {
             let e = one(&mut s, sql).await.err();
             assert!(
@@ -94,10 +117,10 @@ async fn what_the_server_keeps_out_of_a_lock_is_a_read_only_violation() {
                 "{label}: {sql}: {said}"
             );
         }
-        let id = my_thread_id(&mut s).await;
+        let id = thread_id(&mut s).await;
         at_rest(&fx, &mut s, &id, &label).await;
         // A writable session takes no lock.
-        let mut w = fx.session(SessionOptions::default()).await;
+        let mut w = open(&fx, SessionOptions::default()).await;
         assert!(one(&mut w, "ANALYZE TABLE t").await.is_ok(), "{label}");
     }
 }
@@ -105,9 +128,9 @@ async fn what_the_server_keeps_out_of_a_lock_is_a_read_only_violation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn losing_the_lock_mid_session_refuses_the_statement_and_quotes_no_id() {
     for (label, fx) in my_fixtures("").await {
-        let proxy = MyProxy::start(&fx.db).await;
+        let proxy = within("proxy", MyProxy::start(&fx.db)).await;
         let fx = fx.through(proxy.port());
-        let mut s = fx.session(forced()).await;
+        let mut s = open(&fx, forced()).await;
         assert!(one(&mut s, "SELECT 1").await.is_ok(), "{label}");
         proxy.refuse_locks(true);
         let e = one(&mut s, "SELECT 1").await.err();
@@ -131,11 +154,11 @@ async fn losing_the_lock_mid_session_refuses_the_statement_and_quotes_no_id() {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_the_lock_a_session_still_refuses_plain_writes() {
     for (label, fx) in my_fixtures("").await {
-        prepare_ways(&fx.db).await;
-        let proxy = MyProxy::start(&fx.db).await;
+        within("prepare", prepare_ways(&fx.db)).await;
+        let proxy = within("proxy", MyProxy::start(&fx.db)).await;
         proxy.refuse_locks(true);
         let fx = fx.through(proxy.port());
-        let mut s = fx.session(forced()).await;
+        let mut s = open(&fx, forced()).await;
         // The fence is fixed at connect, so a lock offered later changes nothing.
         proxy.refuse_locks(false);
         assert!(one(&mut s, "CHECK TABLE t").await.is_ok(), "{label}");
@@ -146,7 +169,7 @@ async fn without_the_lock_a_session_still_refuses_plain_writes() {
             "{label}: {:?}",
             r.err()
         );
-        assert!(untouched(&fx.db).await, "{label}");
+        assert!(within("untouched", untouched(&fx.db)).await, "{label}");
     }
 }
 
@@ -155,10 +178,10 @@ async fn without_the_lock_a_session_still_refuses_plain_writes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_told_its_id_escapes_and_the_session_says_so() {
     let fx = my_fixture(mariadb_db().await, "");
-    prepare_ways(&fx.db).await;
-    let proxy = MyProxy::start(&fx.db).await;
+    within("prepare", prepare_ways(&fx.db)).await;
+    let proxy = within("proxy", MyProxy::start(&fx.db)).await;
     let fx = fx.through(proxy.port());
-    let mut s = fx.session(forced()).await;
+    let mut s = open(&fx, forced()).await;
     let sql = format!(
         "DELIMITER $$\nIF 1 THEN EXECUTE IMMEDIATE 'XA END ''{KNOWN_LOCK}'''; \
          EXECUTE IMMEDIATE 'XA ROLLBACK ''{KNOWN_LOCK}'''; \
@@ -171,7 +194,7 @@ async fn a_statement_told_its_id_escapes_and_the_session_says_so() {
         r.err()
     );
     assert!(
-        !untouched(&fx.db).await,
+        !within("untouched", untouched(&fx.db)).await,
         "it did not get out, so this test proves nothing"
     );
     let next = one(&mut s, "SELECT 1").await;
@@ -185,9 +208,12 @@ async fn a_statement_told_its_id_escapes_and_the_session_says_so() {
 #[tokio::test(flavor = "multi_thread")]
 async fn turning_autocommit_back_on_inside_a_statement_is_refused() {
     for (label, fx) in my_fixtures("").await {
-        fx.exec("CREATE PROCEDURE p_again() BEGIN SET autocommit = 0; SET autocommit = 1; END")
-            .await;
-        let mut s = fx.session(forced()).await;
+        within(
+            &label,
+            fx.exec("CREATE PROCEDURE p_again() BEGIN SET autocommit = 0; SET autocommit = 1; END"),
+        )
+        .await;
+        let mut s = open(&fx, forced()).await;
         let e = one(&mut s, "CALL p_again()").await.err();
         assert!(
             matches!(e, Some(ExecuteError::ReadOnlyViolation { .. })),
@@ -198,7 +224,7 @@ async fn turning_autocommit_back_on_inside_a_statement_is_refused() {
             let e = one(&mut s, sql).await.err();
             assert!(e.is_none(), "{label}: {sql}: {e:?}");
         }
-        let id = my_thread_id(&mut s).await;
+        let id = thread_id(&mut s).await;
         at_rest(&fx, &mut s, &id, &label).await;
     }
 }
@@ -206,11 +232,9 @@ async fn turning_autocommit_back_on_inside_a_statement_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ordinary_reads_answer_as_before() {
     for (label, fx) in my_fixtures("").await {
-        prepare_ways(&fx.db).await;
-        let mut s = fx.session(forced()).await;
+        within("prepare", prepare_ways(&fx.db)).await;
+        let mut s = open(&fx, forced()).await;
         for sql in [
-            "SELECT a FROM t",
-            "WITH x AS (SELECT a FROM t) SELECT * FROM x",
             "SHOW TABLES",
             "SHOW CREATE TABLE t",
             "SHOW WARNINGS",
@@ -220,6 +244,17 @@ async fn ordinary_reads_answer_as_before() {
         ] {
             let r = one(&mut s, sql).await;
             assert!(r.is_ok(), "{label}: {sql}: {:?}", r.err());
+        }
+        for sql in [
+            "SELECT a FROM t ORDER BY a",
+            "WITH x AS (SELECT a FROM t) SELECT * FROM x ORDER BY a",
+        ] {
+            let ran = one(&mut s, sql).await.unwrap();
+            assert_eq!(
+                ran.rows,
+                vec![vec![text("1")], vec![text("2")]],
+                "{label}: {sql}"
+            );
         }
         let kept = one(&mut s, "SELECT @x").await.unwrap();
         assert_eq!(kept.rows, vec![vec![text("5")]], "{label}");
@@ -232,54 +267,60 @@ async fn ordinary_reads_answer_as_before() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_setting_one_statement_changed_does_not_reach_the_next() {
     for (label, fx) in my_fixtures("").await {
-        prepare_ways(&fx.db).await;
-        let mut s = fx.session(forced()).await;
+        within("prepare", prepare_ways(&fx.db)).await;
+        let mut s = open(&fx, forced()).await;
         one(&mut s, "SET autocommit = 0").await.unwrap();
         // This read opens a transaction, since autocommit is off, and no statement ends it.
-        assert_eq!(s.columns(&fx.rel("t")).await.unwrap().len(), 1, "{label}");
+        let columns = within(&label, s.columns(&fx.rel("t"))).await.unwrap();
+        assert_eq!(columns.len(), 1, "{label}");
         let ran = one(&mut s, "SELECT @@autocommit").await.unwrap();
         assert_eq!(ran.rows, vec![vec![text("1")]], "{label}");
         let var = match fx.db.flavor() {
             MyFlavor::Mysql => "transaction_read_only",
             MyFlavor::Mariadb => "tx_read_only",
         };
-        let _ = one(&mut s, &format!("SET SESSION {var} = 0")).await;
+        let lifted = one(&mut s, &format!("SET SESSION {var} = 0")).await;
+        assert!(lifted.is_ok(), "{label}: {:?}", lifted.err());
         let r = one(&mut s, "DELETE FROM t").await;
         assert!(
             matches!(r, Err(ExecuteError::ReadOnlyViolation { .. })),
             "{label}: {:?}",
             r.err()
         );
-        assert!(untouched(&fx.db).await, "{label}");
+        assert!(within("untouched", untouched(&fx.db)).await, "{label}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deadlock_keeps_its_own_error_and_the_session() {
     for (label, fx) in my_fixtures("").await {
-        fx.exec(
-            "CREATE TABLE t (a INT PRIMARY KEY, b INT) ENGINE = InnoDB; \
+        within(
+            &label,
+            fx.exec(
+                "CREATE TABLE t (a INT PRIMARY KEY, b INT) ENGINE = InnoDB; \
              INSERT INTO t VALUES (1, 0), (2, 0); \
              CREATE TABLE big (x INT) ENGINE = InnoDB; INSERT INTO big VALUES (1), (2), (3), (4); \
              CREATE PROCEDURE p_share() BEGIN \
-             SELECT a FROM t WHERE a = 2 LOCK IN SHARE MODE; DO SLEEP(3); \
+             SELECT a FROM t WHERE a = 2 LOCK IN SHARE MODE; DO SLEEP(10); \
              SELECT a FROM t WHERE a = 1 LOCK IN SHARE MODE; END",
+            ),
         )
         .await;
-        let mut s = fx.session(forced()).await;
-        let id = my_thread_id(&mut s).await;
+        let mut s = open(&fx, forced()).await;
+        let id = thread_id(&mut s).await;
         // The writer has changed more rows, so the server picks the reader as the victim.
-        let mut writer = fx.db.admin().await;
+        let mut writer = within(&label, fx.db.admin()).await;
         for sql in [
             "BEGIN",
             "INSERT INTO big SELECT * FROM big",
             "INSERT INTO big SELECT * FROM big",
             "UPDATE t SET b = 1 WHERE a = 1",
         ] {
-            writer.query_drop(sql).await.unwrap();
+            within(sql, writer.query_drop(sql)).await.unwrap();
         }
         let blocked = async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Asleep, the reader holds row 2 and has yet to ask for row 1.
+            asleep(&fx, &id).await;
             writer.query_drop("UPDATE t SET b = 1 WHERE a = 2").await
         };
         let (r, wrote) = tokio::join!(one(&mut s, "CALL p_share()"), within(&label, blocked));
@@ -289,7 +330,7 @@ async fn a_deadlock_keeps_its_own_error_and_the_session() {
             "{label}: {:?}",
             r.err()
         );
-        writer.query_drop("ROLLBACK").await.unwrap();
+        within(&label, writer.query_drop("ROLLBACK")).await.unwrap();
         at_rest(&fx, &mut s, &id, &label).await;
     }
 }
@@ -297,13 +338,16 @@ async fn a_deadlock_keeps_its_own_error_and_the_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_statement_leaves_no_lock_behind() {
     for (label, fx) in my_fixtures("").await {
-        fx.exec("CREATE PROCEDURE p_sleep() BEGIN SELECT 1; DO SLEEP(30); END")
-            .await;
+        within(
+            &label,
+            fx.exec("CREATE PROCEDURE p_sleep() BEGIN SELECT 1; DO SLEEP(30); END"),
+        )
+        .await;
         for sql in ["SELECT SLEEP(30)", "CALL p_sleep()"] {
             let mut opts = forced();
             opts.statement_timeout = Some(Duration::from_secs(1));
-            let mut s = fx.session(opts).await;
-            let id = my_thread_id(&mut s).await;
+            let mut s = open(&fx, opts).await;
+            let id = thread_id(&mut s).await;
             let r = one(&mut s, sql).await;
             assert!(
                 matches!(r, Err(ExecuteError::Timeout)),
@@ -312,11 +356,11 @@ async fn a_stopped_statement_leaves_no_lock_behind() {
             );
             at_rest(&fx, &mut s, &id, &format!("{label}: timeout of {sql}")).await;
 
-            let mut s = fx.session(forced()).await;
-            let id = my_thread_id(&mut s).await;
+            let mut s = open(&fx, forced()).await;
+            let id = thread_id(&mut s).await;
             let cancel = s.cancel_handle();
             let stop = async {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                asleep(&fx, &id).await;
                 cancel.cancel();
             };
             let (r, ()) = tokio::join!(one(&mut s, sql), stop);
@@ -333,19 +377,20 @@ async fn a_stopped_statement_leaves_no_lock_behind() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_or_capped_result_leaves_no_lock_behind() {
     for (label, fx) in my_fixtures("").await {
-        fx.exec(NUMS_SQL).await;
+        within(&label, fx.exec(NUMS_SQL)).await;
         for (rows, capped) in [("nums a", false), ("nums a, nums b, nums c", true)] {
-            let mut s = fx.session(forced()).await;
-            let id = my_thread_id(&mut s).await;
+            let mut s = open(&fx, forced()).await;
+            let id = thread_id(&mut s).await;
             {
                 let sql = format!("SELECT a.n FROM {rows}");
                 let mut script = s.script(&sql);
-                let pending = script.next().await.unwrap().unwrap();
+                let pending = within(&label, script.next()).await.unwrap().unwrap();
                 let mut limits = Limits::default();
                 limits.max_rows = Some(1);
                 limits.on_truncate = OnTruncate::Drain;
-                let mut stream = pending.execute(limits).await.unwrap();
-                assert!(stream.next_batch().await.unwrap().is_some(), "{label}");
+                let mut stream = within(&label, pending.execute(limits)).await.unwrap();
+                let batch = within(&label, stream.next_batch()).await.unwrap();
+                assert!(batch.is_some(), "{label}");
             }
             if capped {
                 // No drain ends within the cap, so the session is closed with the statement.
@@ -364,9 +409,9 @@ async fn a_dropped_or_capped_result_leaves_no_lock_behind() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_locked_session_exports_the_unpreparable_unless_it_may_write() {
     for (label, fx) in my_fixtures("").await {
-        prepare_ways(&fx.db).await;
-        let mut s = fx.session(forced()).await;
-        let id = my_thread_id(&mut s).await;
+        within("prepare", prepare_ways(&fx.db)).await;
+        let mut s = open(&fx, forced()).await;
+        let id = thread_id(&mut s).await;
         let out = fx.dir.path().join("out.csv");
         let sql = match fx.db.flavor() {
             MyFlavor::Mysql => "SHOW WARNINGS",
