@@ -143,6 +143,52 @@ fn the_button_says_why_a_text_is_no_url(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_help_stands_beside_the_button(cx: &mut TestAppContext) {
+    let o = new_form(cx);
+    let (button, help) = cx
+        .update_window(o.win, |_, w, _| {
+            (
+                w.find("conn-paste-url").bounds(),
+                w.find("conn-paste-url-help").bounds(),
+            )
+        })
+        .unwrap();
+    assert!(help.left() >= button.right(), "{button:?} {help:?}");
+    assert!(
+        help.top() >= button.top() && help.bottom() <= button.bottom(),
+        "{button:?} {help:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_fill_and_its_undo_mask_a_shown_password(cx: &mut TestAppContext) {
+    let o = new_form(cx);
+    fill(cx, &o, Field::Password, "old");
+    let masked = |cx: &mut TestAppContext| {
+        let input = form(cx, &o).read_with(cx, |f, _| f.input(Field::Password).clone());
+        input.read_with(cx, |s, _| s.presentation().is_masked())
+    };
+    let open_eye = |cx: &mut TestAppContext| {
+        cx.update_window(o.win, |_, w, cx| {
+            w.within("conn-password").click("toggle-mask", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    open_eye(cx);
+    assert!(!masked(cx), "the eye shows the password");
+    copy(cx, "postgres://app:Q9z-one@db.co/shop");
+    click_id(cx, o.win, "conn-paste-url");
+    assert_eq!(value(cx, &o, Field::Password), "Q9z-one");
+    assert!(masked(cx), "a pasted password is not in sight");
+    open_eye(cx);
+    assert!(!masked(cx));
+    click_id(cx, o.win, "conn-url-undo");
+    assert_eq!(value(cx, &o, Field::Password), "old");
+    assert!(masked(cx), "nor is the one Undo puts back");
+}
+
+#[gpui_kit::test]
 fn a_url_pasted_into_a_field_fills_the_form(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     for (ix, field, url, shows) in [
@@ -181,6 +227,8 @@ fn a_refused_url_never_lands_in_the_field(cx: &mut TestAppContext) {
         (0, Field::Host, "postgres://u:Q9z@ss/w@host"),
         (0, Field::Host, "cockroachdb://u:Q9z@h"),
         (0, Field::Host, "psql 'postgres://u:Q9z@h/db'"),
+        (0, Field::Host, "cockroachdb://h/shop?user=u&password=Q9z"),
+        (0, Field::Host, "url: jdbc:postgresql:shop?password=Q9z"),
         (6, Field::Uri, "mongodb://u:Q9z@ss/w@host"),
         (10, Field::Url, "https://db.turso.io?authToken=Q9z"),
     ] {

@@ -1840,6 +1840,7 @@ impl ConnectionForm {
     }
 
     // Sets an input's text; its own undo history goes with it, so Ctrl+Z reveals no old text.
+    // The password is masked again, since an eye opened for another one must not show it.
     fn write(
         &self,
         field: Field,
@@ -1848,9 +1849,12 @@ impl ConnectionForm {
         cx: &mut Context<Self>,
     ) {
         let text = text.into();
-        self.input(field)
-            .clone()
-            .update(cx, |s, cx| s.set_value(text, window, cx));
+        self.input(field).clone().update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            if field == Field::Password {
+                s.set_masked(true, window, cx);
+            }
+        });
     }
 
     fn row(label: &'static str, control: impl IntoElement, cx: &App) -> AnyElement {
@@ -1910,7 +1914,7 @@ impl ConnectionForm {
         })
     }
 
-    // The Paste URL button and, under its help, what the last paste did. The button comes
+    // The Paste URL button with its help and, below, what the last paste did. The button comes
     // first, so it stays under the pointer when those lines come and go.
     fn url_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let paste = ui::secondary(Button::new("conn-paste-url"))
@@ -1920,14 +1924,13 @@ impl ConnectionForm {
                 let copied = cx.read_from_clipboard().and_then(|item| item.text());
                 this.fill_from_url(&copied.unwrap_or_default(), window, cx);
             }));
-        let mut rows = vec![
-            Self::row("URL", h_flex().child(paste), cx),
-            Self::help_line(
-                "conn-paste-url-help".into(),
-                "Fills the form from a copied connection URL.",
-                cx,
-            ),
-        ];
+        let help = Self::dim_line(
+            "conn-paste-url-help".into(),
+            "Fills the form from a copied connection URL.".into(),
+            cx,
+        );
+        let line = h_flex().flex_wrap().gap_2().child(paste).child(help);
+        let mut rows = vec![Self::row("URL", line, cx)];
         if self.filled_from_url() {
             let undo = ui::secondary(Button::new("conn-url-undo"))
                 .small()
