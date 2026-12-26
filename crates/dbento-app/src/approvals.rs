@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, Unguarded, Verdict,
-    Workspace, Writes, display_sql, has_hidden_sql_chars, statement_label,
+    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, TargetMatch,
+    Unguarded, Verdict, Workspace, Writes, display_sql, has_hidden_sql_chars, statement_label,
 };
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -69,9 +69,12 @@ pub fn next_pending(dir: &Path) -> Option<Shown> {
         .ok()
         .and_then(|ws| ws.connection(request.connection()).map(|c| c.into_owned()));
     let unknown = current.is_none();
-    let changed = current
-        .as_ref()
-        .is_some_and(|c| ApprovalTarget::of(c).fingerprint() != request.target().fingerprint());
+    let changed = current.as_ref().is_some_and(|c| {
+        !matches!(
+            request.target().compare(&ApprovalTarget::of(c)),
+            TargetMatch::Same
+        )
+    });
     let (engine, color, production) = match current {
         Some(c) if !changed => (Some(c.engine()), c.effective_color(), c.is_production()),
         _ => (None, None, true),

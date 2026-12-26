@@ -2874,6 +2874,7 @@ dependencies = [
  "duckdb",
  "encoding_rs",
  "fast-socks5",
+ "file-id",
  "flate2",
  "foldhash 0.2.0",
  "futures-util",

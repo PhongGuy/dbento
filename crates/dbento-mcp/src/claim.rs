@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use dbento_core::{
     ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, ConnectionConfig, Engine,
-    Fate,
+    Fate, TargetMatch,
 };
 
 use crate::error::ToolError;
@@ -99,7 +99,7 @@ fn unchanged(
     }
     let target = ApprovalTarget::of(&found.conn);
     let same_engine = found.conn.engine() == asked.engine;
-    if same_engine && target == *request.target() {
+    if same_engine && matches!(request.target().compare(&target), TargetMatch::Same) {
         return Ok(found);
     }
     let display = target.display().to_owned();
@@ -111,7 +111,8 @@ fn unchanged(
         }
         // An approval for the old target asks again for this one. Another engine may read the
         // statement differently, so there the classification must not be shown to the user.
-        Fate::Unspent if same_engine => {
+        // A file that is not there cannot be asked about.
+        Fate::Unspent if same_engine && target.is_known() => {
             let new = ApprovalRequest::new(
                 request.workspace(),
                 name,
@@ -179,6 +180,17 @@ pub(crate) async fn with_store<T: Send + 'static>(
 /// A failure of the approval store, as the client hears it.
 pub(crate) fn store_failed(e: &ApprovalError) -> ToolError {
     unavailable(&e.to_string())
+}
+
+/// The answer when connection `name`'s database file could not be told, so no request was filed.
+pub(crate) fn unreached(name: &str) -> ToolError {
+    ToolError::new(
+        "connection_changed",
+        format!(
+            "the database file of connection {name:?} changed while it was opened, or its identity \
+             cannot be read, so no approval was asked for and nothing ran; retry the identical call"
+        ),
+    )
 }
 
 /// The answer when the user denied request `old` and its connection has since changed.

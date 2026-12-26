@@ -13,7 +13,7 @@ use rmcp::service::RequestContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::claim::{Asked, Claimed, claim_now, still_claimed, store_failed, with_store};
+use crate::claim::{Asked, Claimed, claim_now, still_claimed, store_failed, unreached, with_store};
 use crate::error::{RunClass, ToolError};
 use crate::query::{history_outcome, one_statement};
 use crate::server::{DbentoServer, Found};
@@ -91,7 +91,12 @@ pub(crate) async fn run(
     let Some(dir) = server.approvals().map(PathBuf::from) else {
         return Err(unavailable("this server has no approvals folder"));
     };
-    let target = ApprovalTarget::of(&found.conn);
+    // A file's identity is read from the disk, so this runs off the async runtime.
+    let conn = found.conn.clone();
+    let target = with_store(&dir, move |_| Ok(ApprovalTarget::of(&conn))).await?;
+    if !target.is_known() {
+        return Err(unreached(&args.connection));
+    }
     let display = target.display().to_owned();
     let request = ApprovalRequest::new(
         server.root(),
@@ -215,9 +220,9 @@ pub(crate) fn connection_changed(name: &str, old: &str, display: &str, id: &str)
     ToolError::new(
         "connection_changed",
         format!(
-            "connection {name:?} changed (target, session or AI settings) after request {old} was \
-             approved, so it was not run; it now points at {display}; ask the user to approve \
-             request {id} in the Dbento app, then retry the identical call"
+            "connection {name:?} changed (target, session or AI settings, or what it points at) \
+             after request {old} was approved, so it was not run; it now points at {display}; ask \
+             the user to approve request {id} in the Dbento app, then retry the identical call"
         ),
     )
     .with_request_id(id)
