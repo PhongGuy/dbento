@@ -28,7 +28,7 @@ use crate::grid::{ColumnView, cell_display, fit_width_at};
 use crate::history::{HistoryLog, history_outcome};
 use crate::host_keys::{Gated, with_trust};
 use crate::key_view::KeyView;
-use crate::link::{ConnectFailure, LinkState};
+use crate::link::{ConnectFailure, LinkNews, LinkState, stamp};
 use crate::message_view::{
     Follow, GroupRow, MESSAGE_PAGE, MessageView, Panel, RING_BYTES, RING_ROWS, group_text,
     pending_text,
@@ -677,6 +677,9 @@ pub struct TabModel {
     error: Option<String>,
     /// The session's failure to open, with its fix; a session that stopped later has none.
     failure: Option<ConnectFailure>,
+    /// When a session of this connection last opened and last failed, as link stamps.
+    connected_at: Option<u64>,
+    failed_at: Option<u64>,
     /// The parked statement's script index; each `pull` releases one more batch of it.
     paused: Option<usize>,
     /// A `Pull` is in flight; the next batch or end clears it, so scrolling sends one at a time.
@@ -944,6 +947,8 @@ impl TabModel {
             confirm: None,
             error: None,
             failure: None,
+            connected_at: None,
+            failed_at: None,
             paused: None,
             pulling: false,
             filling: false,
@@ -1514,6 +1519,8 @@ impl TabModel {
         self.read_only_level = None;
         self.error = None;
         self.failure = None;
+        self.connected_at = None;
+        self.failed_at = None;
         self.fence = None;
         self.start_runner(cx);
         if let Some(r) = &self.runner {
@@ -1563,6 +1570,8 @@ impl TabModel {
         self.read_only_level = None;
         self.error = None;
         self.failure = None;
+        self.connected_at = None;
+        self.failed_at = None;
         self.fence = None;
         self.start_runner(cx);
         if let Some(r) = &self.runner {
@@ -1831,6 +1840,7 @@ impl TabModel {
                 self.read_only = Some(read_only);
                 self.read_only_level = level;
                 self.connected = true;
+                self.connected_at = Some(stamp());
                 self.settings_changed = false;
                 self.current_database = None;
                 self.cancel = Some(cancel);
@@ -1850,6 +1860,7 @@ impl TabModel {
                 self.failure =
                     Some(ConnectFailure::new(message.clone(), fix).with_retarget(retarget));
                 self.error = Some(message);
+                self.failed_at = Some(stamp());
             }
             Event::SettingsChanged { database } => {
                 self.settings_changed = true;
@@ -1888,6 +1899,7 @@ impl TabModel {
                 });
                 self.end_count(|_| CountState::Failed(message.clone()));
                 self.error = Some(message);
+                self.failed_at = Some(stamp());
                 self.failure = None;
                 // No statement of a dead runner ends by itself, so none may stay "running".
                 self.finish_unfinished(StopReason::Lost);
@@ -5298,6 +5310,11 @@ impl TabModel {
         } else {
             LinkState::Connecting
         }
+    }
+
+    /// The session's link with the stamps of its last connect and last failure.
+    pub fn news(&self) -> LinkNews {
+        LinkNews::new(self.link(), self.connected_at, self.failed_at)
     }
 
     /// The last connection or session error.

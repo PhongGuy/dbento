@@ -321,6 +321,7 @@ mod theme;
 mod title_controls;
 mod total_cap;
 mod tree_affordances;
+mod tree_link_state;
 mod tree_menu;
 mod txn;
 mod txn_prompts;

@@ -42,7 +42,7 @@ use crate::keymap::{
 use crate::keys::{
     KeyFilter, display_key, filter_text, folder_count_text, parse_key_filter, ttl_text, type_name,
 };
-use crate::link::{LinkState, shows_read_only};
+use crate::link::{LinkNews, LinkState, merged, shows_read_only};
 use crate::objects::{s3_url, size_words};
 use crate::runner::RunnerSpec;
 use crate::schema_tree::{
@@ -386,8 +386,11 @@ pub struct Sidebar {
     focus: FocusHandle,
     // A Generate INSERT waiting for its relation's columns to load; the newest request wins.
     pending_insert: Option<(String, RelationRef, Engine)>,
-    // The merged link of every tab session, per connection name; the shell keeps it current.
-    session_links: HashMap<String, LinkState>,
+    // The news of every tab session, per connection name; the shell keeps it current.
+    session_links: HashMap<String, Vec<LinkNews>>,
+    // The stamp of each connection's last successful connect, only ever raised, so an older
+    // failure stays retired once the session that connected is gone.
+    good: HashMap<String, u64>,
     // The connections with a tab session that reported read-only; the shell keeps it current.
     session_read_only: HashSet<String>,
     // Set while the context menu shows, so no row tooltip draws over it.
@@ -456,6 +459,7 @@ impl Sidebar {
             focus: cx.focus_handle(),
             pending_insert: None,
             session_links: HashMap::new(),
+            good: HashMap::new(),
             session_read_only: HashSet::new(),
             menu_open: false,
             hovered: None,
@@ -497,8 +501,17 @@ impl Sidebar {
         self.selection_serial
     }
 
-    /// Replaces the merged tab-session state per connection name; absent names are Idle.
-    pub fn set_session_links(&mut self, links: HashMap<String, LinkState>, cx: &mut Context<Self>) {
+    /// Replaces the tab sessions' news per connection name; absent names are Idle.
+    pub fn set_session_links(
+        &mut self,
+        links: HashMap<String, Vec<LinkNews>>,
+        cx: &mut Context<Self>,
+    ) {
+        for (conn, news) in &links {
+            for at in news.iter().filter_map(|n| n.connected_at) {
+                self.raise_good(conn, at);
+            }
+        }
         if self.session_links != links {
             self.session_links = links;
             cx.notify();
@@ -519,10 +532,17 @@ impl Sidebar {
         shows_read_only(c, session)
     }
 
-    /// The catalog's state merged with the sessions'.
+    fn raise_good(&mut self, conn: &str, at: u64) {
+        let good = self.good.entry(conn.to_owned()).or_default();
+        *good = at.max(*good);
+    }
+
+    /// The catalog's state merged with the sessions', without the failures a later connect
+    /// retired.
     pub fn link(&self, conn: &str) -> LinkState {
-        let session = self.session_links.get(conn).cloned().unwrap_or_default();
-        self.tree.link(conn).merge(session)
+        let sessions = self.session_links.get(conn).into_iter().flatten().cloned();
+        let good = self.good.get(conn).copied().unwrap_or_default();
+        merged(std::iter::once(self.tree.news(conn)).chain(sessions), good)
     }
 
     /// The selected catalog node, if the selection is one.
@@ -947,6 +967,7 @@ impl Sidebar {
             self.auto_opened.remove(name);
             // Keyed by name, so a later connection of that name starts clean.
             self.session_links.remove(name);
+            self.good.remove(name);
             if self.hovered.as_ref() == Some(name) {
                 self.hovered = None;
             }
@@ -1081,6 +1102,9 @@ impl Sidebar {
                 failed_insert = Some(e.clone());
             }
             self.tree.apply(conn, r);
+        }
+        if let Some(at) = self.tree.news(conn).connected_at {
+            self.raise_good(conn, at);
         }
         if let Some(e) = failed_insert {
             self.pending_insert = None;

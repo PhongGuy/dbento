@@ -63,12 +63,13 @@ fn explorer_depth_stops_growing_past_eight_levels() {
 
 #[gpui_kit::test]
 fn a_connection_that_goes_and_comes_back_starts_idle(cx: &mut TestAppContext) {
-    use dbento_app::link::LinkState;
+    use dbento_app::link::{LinkNews, LinkState};
     let s = started(cx, TREE);
     let sidebar = s
         .shell
         .read_with(cx, |sh, _| sh.sidebar().cloned().unwrap());
-    let links = std::collections::HashMap::from([("top".to_owned(), LinkState::Connected)]);
+    let up = LinkNews::new(LinkState::Connected, Some(1), None);
+    let links = std::collections::HashMap::from([("top".to_owned(), vec![up])]);
     sidebar.update(cx, |sb, cx| sb.set_session_links(links, cx));
     let gone = TREE.split("\n[connections.top]").next().unwrap();
     std::fs::write(s.dir.path().join("dbento.toml"), gone).unwrap();
