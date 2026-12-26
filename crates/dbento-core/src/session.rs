@@ -1053,7 +1053,7 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) ai_session: bool,
 }
 
-#[cfg(all(test, feature = "dynamodb"))]
+#[cfg(test)]
 impl<'a> ConnectParams<'a> {
     /// Direct, writable, no timeout, no SSH secrets, default test bounds.
     pub(crate) fn for_tests(

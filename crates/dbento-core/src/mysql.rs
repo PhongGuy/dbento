@@ -73,12 +73,27 @@ pub(crate) struct MysqlDriver {
     timeout: Option<Duration>,
     /// Every statement runs in its own read-only transaction.
     read_only: bool,
+    /// What the connect probe found; `Transaction` on a writable session, which is not probed.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "statements take the lock in the next change")
+    )]
+    fence: Fence,
     /// `@@lower_case_table_names` was 1 or 2 at connect, so the server folds names.
     fold_names: bool,
     /// `DATABASE()` at connect: the configured database, or None without one.
     opened_on: Option<String>,
     /// The warning count the last bound statement's OK packet reported.
     last_warnings: u16,
+}
+
+/// What holds a read-only session's statements. Fixed at connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    /// `START TRANSACTION READ ONLY`, which a statement can end. Also every writable session.
+    Transaction,
+    /// An XA transaction whose id only Dbento knows.
+    Lock,
 }
 
 /// One script: the trimmed statement texts not yet prepared and the one prepared last.
@@ -1323,17 +1338,25 @@ impl Driver for MysqlDriver {
                     .await
                     .map_err(|e| connect_error(conn, &e))?;
             }
-            Ok::<_, ConnectError>((c, server, lower_case != 0, opened_on))
+            let fence = if params.read_only {
+                Box::pin(probe_fence(&mut c))
+                    .await
+                    .map_err(|e| connect_error(conn, &e))?
+            } else {
+                Fence::Transaction
+            };
+            Ok::<_, ConnectError>((c, server, fence, lower_case != 0, opened_on))
         };
-        let (c, server, fold_names, opened_on) = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
-            .await
-            .map_err(|_| ConnectError::Open {
-                message: format!(
-                    "{}: the server did not answer within {} s",
-                    conn.display_target(),
-                    CONNECT_TIMEOUT.as_secs()
-                ),
-            })??;
+        let (c, server, fence, fold_names, opened_on) =
+            tokio::time::timeout(CONNECT_TIMEOUT, handshake)
+                .await
+                .map_err(|_| ConnectError::Open {
+                    message: format!(
+                        "{}: the server did not answer within {} s",
+                        conn.display_target(),
+                        CONNECT_TIMEOUT.as_secs()
+                    ),
+                })??;
         let door = Arc::new(KillDoor {
             dial,
             thread: c.id(),
@@ -1354,6 +1377,7 @@ impl Driver for MysqlDriver {
             next_txn_pending: Arc::default(),
             timeout: params.timeout,
             read_only: params.read_only,
+            fence,
             fold_names,
             opened_on,
             last_warnings: 0,
@@ -2746,6 +2770,70 @@ fn connect_sets(server: ServerInfo, read_only: bool, timeout: Option<Duration>) 
     (!sets.is_empty()).then(|| sets.join("; "))
 }
 
+/// One statement's lock id: 32 lower-case hex digits from 16 random bytes. Secret, so `Debug`
+/// does not show it.
+struct LockId(String);
+
+impl LockId {
+    /// A fresh id; `Unsupported` when the system gives no random bytes.
+    fn new() -> Result<LockId, ExecuteError> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|e| ExecuteError::Unsupported {
+            reason: format!("the system gave no random bytes for a read-only lock: {e}"),
+        })?;
+        Ok(LockId(bytes.iter().map(|b| format!("{b:02x}")).collect()))
+    }
+
+    fn start(&self) -> String {
+        format!("XA START '{}'", self.0)
+    }
+
+    fn end(&self) -> String {
+        format!("XA END '{}'", self.0)
+    }
+
+    fn rollback(&self) -> String {
+        format!("XA ROLLBACK '{}'", self.0)
+    }
+}
+
+impl std::fmt::Debug for LockId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockId").finish_non_exhaustive()
+    }
+}
+
+/// The fence the probe's answers prove, each the server's error number or OK, in the order sent:
+/// XA START, COMMIT, XA END, XA ROLLBACK.
+fn fence_of(answers: [Result<(), u16>; 4]) -> Fence {
+    // 1399 is the server refusing to commit inside a lock; the lock must then also end cleanly.
+    match answers {
+        [Ok(()), Err(1399), Ok(()), Ok(())] => Fence::Lock,
+        _ => Fence::Transaction,
+    }
+}
+
+/// Asks a connection whose session is already read-only whether it offers the lock, and leaves no
+/// transaction open. A fatal error, or a clean-up the server refuses, is the error.
+async fn probe_fence(conn: &mut Conn) -> mysql_async::Result<Fence> {
+    let id = LockId::new().map_err(|e| mysql_async::Error::Other(Box::new(e)))?;
+    let probe = [id.start(), "COMMIT".to_owned(), id.end(), id.rollback()];
+    let mut answers = [Ok(()); 4];
+    for (answer, sql) in answers.iter_mut().zip(probe) {
+        // Only the number is kept: the server's message can quote the text, and so the id.
+        *answer = match conn.query_drop(sql).await {
+            Ok(()) => Ok(()),
+            Err(mysql_async::Error::Server(e)) => Err(e.code),
+            Err(e) => return Err(e),
+        };
+    }
+    let fence = fence_of(answers);
+    if fence == Fence::Transaction {
+        conn.query_drop("ROLLBACK").await?;
+    }
+    Ok(fence)
+}
+
 /// The session variable that holds read-only: MariaDB before 11.1 knows only `tx_read_only`.
 fn read_only_var(server: ServerInfo) -> &'static str {
     if server.flavor == Flavor::Mariadb && server.version < (11, 1, 0) {
@@ -3664,9 +3752,22 @@ mod tests {
         [&len[..3], &[seq], payload].concat()
     }
 
+    /// Error numbers by the start of the query they answer.
+    type Refusals = &'static [(&'static str, u16)];
+
     /// A connection to a tiny server that answers OK to every query, except 1146 to `FAIL` and
     /// `LEAVE`, and the queries it received, in order. After `LEAVE` it hangs up on the next one.
     async fn recorded() -> (Guarded, Arc<Mutex<Vec<String>>>) {
+        fake_server(&[("FAIL", 1146), ("LEAVE", 1146)], false).await
+    }
+
+    /// A connection to a tiny server that answers OK, except where `refusals` says, and the
+    /// queries it received, in order; refused ones only when `keep_refused`. After `LEAVE` it
+    /// hangs up on the next one.
+    async fn fake_server(
+        refusals: Refusals,
+        keep_refused: bool,
+    ) -> (Guarded, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         async fn read(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
             let mut head = [0; 4];
@@ -3706,12 +3807,18 @@ mod tests {
                     return;
                 }
                 leaving = sql == "LEAVE";
-                let answer = if leaving || sql == "FAIL" {
-                    packet(1, b"\xff\x7a\x04#42S02no such table")
-                } else {
-                    lock(&seen).push(sql);
-                    packet(1, b"\0\0\0\x02\0\0\0")
+                let refused = refusals.iter().find(|(start, _)| sql.starts_with(start));
+                let answer = match refused {
+                    Some((_, code)) => {
+                        let number = code.to_le_bytes();
+                        let error = [b"\xff".as_slice(), &number, b"#42S02no such table"];
+                        packet(1, &error.concat())
+                    }
+                    None => packet(1, b"\0\0\0\x02\0\0\0"),
                 };
+                if keep_refused || refused.is_none() {
+                    lock(&seen).push(sql);
+                }
                 socket.write_all(&answer).await.unwrap();
             }
         });
@@ -4009,5 +4116,110 @@ mod tests {
         assert!(settled.is_ok(), "{settled:?}");
         let left = lock(&shared).unreported.take();
         assert!(left.is_none(), "{left:?}");
+    }
+
+    #[test]
+    fn a_lock_id_is_fresh_hex_and_never_shown() {
+        let (a, b) = (LockId::new().unwrap(), LockId::new().unwrap());
+        assert_ne!(a.0, b.0);
+        assert_eq!(a.0.len(), 32, "{}", a.0);
+        let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+        assert!(a.0.chars().all(hex), "{}", a.0);
+        assert!(!format!("{a:?}").contains(&a.0), "Debug shows the id");
+        let k = LockId("k".to_owned());
+        let texts = [k.start(), k.end(), k.rollback()];
+        assert_eq!(texts, ["XA START 'k'", "XA END 'k'", "XA ROLLBACK 'k'"]);
+    }
+
+    #[test]
+    fn only_a_server_that_holds_a_commit_back_offers_the_lock() {
+        assert_eq!(fence_of([Ok(()), Err(1399), Ok(()), Ok(())]), Fence::Lock);
+        for answers in [
+            // Galera, a server that lets the COMMIT through, and endings that are not clean.
+            [Err(1235), Ok(()), Err(1399), Err(1397)],
+            [Ok(()), Ok(()), Err(1399), Err(1397)],
+            [Ok(()), Err(1064), Ok(()), Ok(())],
+            [Ok(()), Err(1399), Err(1399), Ok(())],
+            [Ok(()), Err(1399), Ok(()), Err(1399)],
+        ] {
+            assert_eq!(fence_of(answers), Fence::Transaction, "{answers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_finds_no_lock_leaves_no_transaction_or_fails() {
+        let cases: [(Refusals, Option<Fence>); 4] = [
+            (&[("COMMIT", 1399)], Some(Fence::Lock)),
+            (&[("XA", 1235)], Some(Fence::Transaction)),
+            (&[], Some(Fence::Transaction)),
+            (&[("XA", 1235), ("ROLLBACK", 1399)], None),
+        ];
+        for (refusals, want) in cases {
+            let (mut conn, queries) = fake_server(refusals, true).await;
+            let got = probe_fence(conn.conn().unwrap()).await.ok();
+            assert_eq!(got, want, "{refusals:?}");
+            let sent = lock(&queries).clone();
+            let verbs: Vec<&str> = sent
+                .iter()
+                .map(|q| q.split(" '").next().unwrap_or_default())
+                .collect();
+            let probe = ["XA START", "COMMIT", "XA END", "XA ROLLBACK"];
+            assert_eq!(verbs[..4], probe, "{refusals:?}");
+            let cleaned: &[&str] = if want == Some(Fence::Lock) {
+                &[]
+            } else {
+                &["ROLLBACK"]
+            };
+            assert_eq!(&verbs[4..], cleaned, "{refusals:?}");
+        }
+        let (mut conn, _) = fake_server(&[("LEAVE", 1146)], true).await;
+        let conn = conn.conn().unwrap();
+        assert!(conn.query_drop("LEAVE").await.is_err());
+        assert!(probe_fence(conn).await.is_err(), "the server hung up");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_probe_tells_a_server_with_the_lock_from_one_without() {
+        for (label, db) in dbento_testkit::my_matrix().await {
+            let proxy = dbento_testkit::MyProxy::start(&db).await;
+            for (refuse, want) in [(false, Fence::Lock), (true, Fence::Transaction)] {
+                proxy.refuse_locks(refuse);
+                let opts = OptsBuilder::default()
+                    .ip_or_hostname("127.0.0.1")
+                    .tcp_port(proxy.port())
+                    .user(Some(db.user()))
+                    .pass(Some(db.password()))
+                    .db_name(Some(db.database()))
+                    .prefer_socket(false);
+                let mut conn = Conn::new(opts).await.unwrap();
+                conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+                    .await
+                    .unwrap();
+                assert_eq!(probe_fence(&mut conn).await.unwrap(), want, "{label}");
+                // Setting the next transaction's mode fails inside a transaction, so none is open.
+                conn.query_drop("SET TRANSACTION READ ONLY").await.unwrap();
+            }
+        }
+    }
+
+    // Opens the driver itself, since a session does not tell which fence it holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_read_only_connect_takes_the_lock() {
+        for (label, db) in dbento_testkit::my_matrix().await {
+            let dir = tempfile::tempdir().unwrap();
+            let toml = format!("dbento = 1\n{}", db.connection_toml("my", ""));
+            std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+            let ws = crate::Workspace::open(dir.path()).unwrap();
+            let secret = Secret::new(db.password());
+            for (read_only, want) in [(true, Fence::Lock), (false, Fence::Transaction)] {
+                let conn = ws.declared("my").unwrap();
+                let params = ConnectParams {
+                    read_only,
+                    ..ConnectParams::for_tests(conn, Some(&secret), dir.path())
+                };
+                let driver = MysqlDriver::connect(params).await.unwrap();
+                assert_eq!(driver.fence, want, "{label}, read-only {read_only}");
+            }
+        }
     }
 }
