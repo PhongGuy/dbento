@@ -21,12 +21,20 @@ fn conn(text: &str, name: &str) -> ConnectionConfig {
         .clone()
 }
 
-/// The target of a SQLite `lite` at `path`, plus any `extra` lines.
-fn lite_at(path: &str, extra: &str) -> ApprovalTarget {
-    ApprovalTarget::of(&conn(
-        &format!("dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"{path}\"\n{extra}"),
+/// Connection `lite` on a server, to `database`, plus any `extra` lines. A server is known by its
+/// configuration alone, so these tests need no database file.
+fn lite_conn(database: &str, extra: &str) -> ConnectionConfig {
+    conn(
+        &format!(
+            "dbento = 1\n[connections.lite]\nengine = \"postgres\"\nhost = \"db\"\nuser = \"app\"\n\
+             database = \"{database}\"\n{extra}"
+        ),
         "lite",
-    ))
+    )
+}
+
+fn lite_at(database: &str, extra: &str) -> ApprovalTarget {
+    ApprovalTarget::of(&lite_conn(database, extra))
 }
 
 fn lite() -> ApprovalTarget {
@@ -80,7 +88,7 @@ fn the_id_binds_workspace_connection_exact_text_and_target() {
     let id = approval_id(ws, "lite", "DELETE FROM t", &lite());
     assert_eq!(
         id,
-        "d8f341cca98e01448bfac7617d8b7122de484624605ead079bf4a68c965030fe"
+        "e1a434a2ef3f8ed21e79b19e289d62c7c82a44d4cf04cf6bdc35f45e762652a7"
     );
     let input = json!({"v": 2, "workspace": "/w", "connection": "lite", "sql": "DELETE FROM t",
                        "target": lite().fingerprint()});
@@ -117,17 +125,14 @@ fn the_id_binds_workspace_connection_exact_text_and_target() {
 
 #[test]
 fn a_target_is_the_hashed_binding_and_the_display() {
-    let c = conn(
-        "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"a.db\"\n",
-        "lite",
-    );
+    let c = lite_conn("a.db", "");
     let t = ApprovalTarget::of(&c);
     assert_eq!(
         t.fingerprint(),
-        "1be41e82ba6713978921dd5cfc084c0a3af4755174f4421bff2b55b55afd3f38"
+        "cf62f7fabe20ea00effa358c21d8c5cc1071eb17054dd24fbb70ec56f662570e"
     );
     assert_eq!(t.fingerprint(), hex(c.session_binding().as_bytes()));
-    assert_eq!(t.display(), "a.db");
+    assert_eq!(t.display(), "app@db:5432/a.db");
     assert_eq!(t, lite_at("a.db", "color = \"red\"\n"));
     assert_ne!(t, lite_at("b.db", ""));
 }
@@ -156,8 +161,8 @@ fn the_request_file_holds_the_documented_fields() {
         json!({"v": FORMAT, "id": r.id(), "at_ms": 1_700_000_000_123u64, "workspace": "/w",
                "connection": "lite", "sql": "UPDATE t SET a = 1", "writes": "yes",
                "unguarded": ["update_without_where"],
-               "target": "1be41e82ba6713978921dd5cfc084c0a3af4755174f4421bff2b55b55afd3f38",
-               "target_display": "a.db"})
+               "target": "cf62f7fabe20ea00effa358c21d8c5cc1071eb17054dd24fbb70ec56f662570e",
+               "target_display": "app@db:5432/a.db"})
     );
 }
 
@@ -176,7 +181,7 @@ fn a_filed_request_reads_back_with_its_target() {
     let pending = store.pending();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].target(), &lite_at("b.db", ""));
-    assert_eq!(pending[0].target().display(), "b.db");
+    assert_eq!(pending[0].target().display(), "app@db:5432/b.db");
     assert_eq!(r.target(), &lite_at("b.db", ""));
 }
 

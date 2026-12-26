@@ -163,13 +163,19 @@ async fn an_approval_mid_wait_runs_the_call_once_and_returns_its_result() {
     assert_eq!(markers(&server), 0, "the marker is gone");
 }
 
+/// The file keeps its identity, so the approval is claimed and only the run's connect fails.
+#[cfg(unix)]
 #[tokio::test]
 async fn an_approval_that_cannot_connect_reads_not_run_and_says_it_is_spent() {
+    use std::os::unix::fs::PermissionsExt;
     let server = waiting(Duration::from_secs(10)).await;
     let handle = server.start_call("execute", call(DELETE)).await;
     let request = filed(&server).await;
-    // The database goes away after the classification, so only the run's connect fails.
-    std::fs::remove_file(server.root().join("data/app.db")).unwrap();
+    let app = server.root().join("data/app.db");
+    std::fs::set_permissions(&app, PermissionsExt::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&app).is_ok() {
+        panic!("this test cannot run as root, who may open any file");
+    }
     server
         .approvals()
         .decide(request.id(), Decision::Approve)
@@ -180,13 +186,42 @@ async fn an_approval_that_cannot_connect_reads_not_run_and_says_it_is_spent() {
     let message = e["message"].as_str().unwrap_or_default();
     assert!(message.contains("is spent"), "{e}");
     assert!(
-        message.contains("database file does not exist"),
+        message.contains("unable to open database file"),
         "the open error's own words stay: {e}"
     );
     assert_eq!(
         server.approvals().grant_state(request.id()),
         GrantState::NotRun
     );
+}
+
+/// There is no file to approve instead, so nothing is filed and the approval stays unspent.
+#[tokio::test]
+async fn a_file_gone_while_the_call_waits_leaves_the_approval_unspent() {
+    let server = waiting(Duration::from_secs(10)).await;
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    let app = server.root().join("data/app.db");
+    let away = server.root().join("data/away.db");
+    std::fs::rename(&app, &away).unwrap();
+    server
+        .approvals()
+        .decide(request.id(), Decision::Approve)
+        .unwrap();
+    let e = error_of(&finish(handle).await);
+    assert_eq!(e["code"], "connection_changed", "{e}");
+    assert_eq!(e["request_id"], Value::Null, "{e}");
+    let message = e["message"].as_str().unwrap_or_default();
+    assert!(message.contains("retry the identical call"), "{e}");
+    assert!(server.approvals().pending().is_empty());
+    assert_eq!(
+        server.approvals().grant_state(request.id()),
+        GrantState::Waiting
+    );
+    // The very file comes back, and so does its approval.
+    std::fs::rename(&away, &app).unwrap();
+    let out = body_of(&finish(server.start_call("execute", call(DELETE)).await).await);
+    assert_eq!(out["rows_affected"], 1, "{out}");
 }
 
 #[tokio::test]

@@ -253,3 +253,34 @@ fn an_open_leaves_no_duckdb_directory_in_home() {
     Holder::start("rw", &path, Some(&home)).release();
     assert!(!home.join(".duckdb").exists(), "DuckDB wrote ~/.duckdb");
 }
+
+/// A new file at the path while the instance is open changes nothing: every lease is on the first
+/// file. A checkpoint keeps the identity, and the next instance reports the new file.
+#[test]
+fn every_lease_reports_the_file_its_instance_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed(dir.path(), "a.duckdb");
+    let new = seed(dir.path(), "new.duckdb");
+    let first = crate::reached::file_id(&path);
+    assert!(first.is_some());
+    let a = open(&path, Mode::ReadWrite).unwrap();
+    assert_eq!(a.file(), first.as_ref());
+    a.conn()
+        .execute_batch("INSERT INTO t VALUES (2); CHECKPOINT")
+        .unwrap();
+    assert_eq!(crate::reached::file_id(&path), first, "after a checkpoint");
+    // Windows lets nobody rename over a file DuckDB holds.
+    #[cfg(unix)]
+    {
+        std::fs::rename(&new, &path).unwrap();
+        let b = open(&path, Mode::ReadWrite).unwrap();
+        assert_eq!(b.file(), first.as_ref());
+        assert_eq!(count(b.conn()), 2);
+        drop((a, b));
+        let c = open(&path, Mode::ReadWrite).unwrap();
+        assert_ne!(c.file(), first.as_ref());
+        assert_eq!(c.file(), crate::reached::file_id(&path).as_ref());
+    }
+    #[cfg(windows)]
+    drop((a, new));
+}

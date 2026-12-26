@@ -4,8 +4,9 @@
 use crate::ssh_openssh_real::system_ssh;
 use crate::ssh_support::{password, scalar};
 use dbento_core::{
-    ConnectError, ConnectionConfig, HostKeyStatus, Secret, Session, SessionOptions, SshEnv,
-    SshHome, SshLinks, SshSecrets, StatePaths, Workspace, connect, probe_host_key, resolve_ssh,
+    ApprovalStore, ConnectError, ConnectionConfig, HostKeyStatus, Secret, Session, SessionOptions,
+    SshEnv, SshHome, SshLinks, SshSecrets, StatePaths, TargetMatch, Workspace, connect,
+    probe_host_key, resolve_ssh,
 };
 use dbento_testkit::{InnerSshd, SSH_PASSWORD, SshNet, ssh_net, sshd_on};
 use std::time::{Duration, Instant};
@@ -468,4 +469,28 @@ async fn a_slow_proxycommand_under_the_default_timeout_connects() {
         took >= Duration::from_secs(5),
         "the delay was waited out: {took:?}"
     );
+}
+
+#[tokio::test]
+async fn an_approval_target_counts_the_proxy_command_and_shows_none_of_it() {
+    let Some(p) = proxied(DIRECT_SSH, DIRECT, false).await else {
+        return;
+    };
+    p.trust(&[p.bastion_line()]);
+    let store = ApprovalStore::open(&p.state.path().join("approvals")).unwrap();
+    let target = async || {
+        let s = p.session(None).await.unwrap();
+        let target = store.target_of(p.conn(), &s.reached()).unwrap();
+        s.close().await.unwrap();
+        target
+    };
+    let approved = target().await;
+    let shown = approved.display();
+    let route = format!(" through a ProxyCommand, tunnel@127.0.0.1:{}", p.dead);
+    assert!(shown.ends_with(&route), "{shown}");
+    assert_eq!(approved.compare(&target().await), TargetMatch::Same);
+    let config = p.home.path().join(".ssh/config");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace(".pids", ".other")).unwrap();
+    assert_eq!(approved.compare(&target().await), TargetMatch::Different);
 }
