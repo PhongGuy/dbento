@@ -437,9 +437,9 @@ impl Driver for SqliteDriver {
         self.settle_worker().await?;
         match take_unreported(&self.unreported) {
             None => Ok(()),
-            Some(ExecuteError::StoppedAtDrainCap) => {
+            Some(e @ (ExecuteError::StoppedAtDrainCap | ExecuteError::WriteUnconfirmed)) => {
                 self.close_behind();
-                Err(ExecuteError::StoppedAtDrainCap)
+                Err(e)
             }
             Some(e) => Err(e),
         }
@@ -1234,9 +1234,14 @@ struct Control {
 
 impl Control {
     /// Only the progress and busy handlers stop a statement, so a stop here is a drain cap's cut
-    /// or a cancel of this generation, or else the deadline; a dropped stream's is handled before this.
-    fn map_error(&self, e: rusqlite::Error) -> ExecuteError {
-        match self.stopped(&e) {
+    /// or a cancel of this generation, or else the deadline; a dropped stream's is handled before
+    /// this. The stop of a write that `conn` could not undo is in doubt.
+    fn map_error(&self, conn: &Connection, e: rusqlite::Error) -> ExecuteError {
+        let stopped = self.stopped(&e);
+        if stopped && self.keeps_failure && self.keeps_no_journal(conn) {
+            return self.stopped_in_doubt(&e);
+        }
+        match stopped {
             true if self.cancel.capped(self.generation) => ExecuteError::StoppedAtDrainCap,
             true if self.cancel.hits(self.generation) => ExecuteError::Cancelled,
             true => ExecuteError::Timeout,
@@ -1252,6 +1257,45 @@ impl Control {
             }
             _ => error_behind(e, &self.watch),
         }
+    }
+
+    /// Whether the main or an attached database has its rollback journal off; one whose mode cannot
+    /// be read counts as off. The stop that came before is disarmed, or it would end this too.
+    fn keeps_no_journal(&self, conn: &Connection) -> bool {
+        *self.armed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let journaled = || -> rusqlite::Result<bool> {
+            let mut list = conn.prepare("PRAGMA database_list")?;
+            let mut names = list.query_map([], |r| r.get::<_, String>(1))?;
+            names.try_fold(true, |all, name| {
+                let name = name?;
+                // Temporary tables end with the session, so nothing of them is ever saved.
+                if name == "temp" {
+                    return Ok(all);
+                }
+                let mode: String =
+                    conn.pragma_query_value(Some(name.as_str()), "journal_mode", |r| r.get(0))?;
+                Ok(all && !mode.eq_ignore_ascii_case("off"))
+            })
+        };
+        !journaled().unwrap_or(false)
+    }
+
+    /// The error of the stop `e` of a write that SQLite could not undo. A drain cap's cut closes
+    /// the session, so it is told as the unconfirmed write of a closed one.
+    fn stopped_in_doubt(&self, e: &rusqlite::Error) -> ExecuteError {
+        if self.cancel.capped(self.generation) {
+            return ExecuteError::WriteUnconfirmed;
+        }
+        let stop = if self.cancel.hits(self.generation) {
+            ExecuteError::Cancelled
+        } else {
+            ExecuteError::Timeout
+        };
+        let code = e.sqlite_error().map(|f| f.extended_code.to_string());
+        ExecuteError::database(code.unwrap_or_default(), stop.to_string()).doubting(
+            "with the rollback journal off, SQLite could not undo it, so part of it may have been \
+             saved; check before running it again",
+        )
     }
 
     /// Whether `e` is a stop: the progress handler's interrupt, or the busy error of a lock
@@ -1349,7 +1393,7 @@ fn stream_rows(
                     Err(e) => {
                         control.status.publish(conn_state(conn));
                         let failed = StepFailed {
-                            error: control.map_error(e),
+                            error: control.map_error(conn, e),
                             keeps_failure,
                         };
                         fail_first(r, failed, &control.unreported);
@@ -1379,7 +1423,7 @@ fn stream_rows(
                     break;
                 }
                 Err(e) => {
-                    failure = Some(control.map_error(e));
+                    failure = Some(control.map_error(conn, e));
                     break;
                 }
                 Ok(None) => break,
@@ -1422,7 +1466,9 @@ fn stream_rows(
                         // A reset would swallow a write's failed commit, such as a deferred
                         // key check, so the write steps to its end and reports it.
                         if keeps_failure {
-                            failure = finish_write(&mut rows).err().map(|e| control.map_error(e));
+                            failure = finish_write(&mut rows)
+                                .err()
+                                .map(|e| control.map_error(conn, e));
                         }
                         break;
                     }
@@ -1453,7 +1499,7 @@ fn stream_rows(
             && keeps_failure
             && let Err(e) = finish_write(&mut rows)
         {
-            owe(&control.unreported, control.map_error(e));
+            owe(&control.unreported, control.map_error(conn, e));
         }
     }
     if let Some(r) = reply.take() {
@@ -1714,6 +1760,7 @@ mod cancel_tests {
 
     #[test]
     fn a_cap_cut_marks_only_the_current_generation_and_reads_as_stopped_at_the_cap() {
+        let conn = Connection::open_in_memory().unwrap();
         let cancel = Arc::new(SqliteCancel {
             generation: AtomicU64::new(3),
             cancelled: AtomicU64::new(0),
@@ -1722,7 +1769,7 @@ mod cancel_tests {
         cancel.cut_at_cap();
         assert!(cancel.capped(3) && cancel.hits(3));
         assert!(matches!(
-            control(&cancel, 3).map_error(interrupted()),
+            control(&cancel, 3).map_error(&conn, interrupted()),
             ExecuteError::StoppedAtDrainCap
         ));
         // The next statement's plain cancel stays a cancel; the cap mark never reaches it.
@@ -1730,7 +1777,7 @@ mod cancel_tests {
         assert!(!cancel.capped(4));
         cancel.cancel();
         assert!(matches!(
-            control(&cancel, 4).map_error(interrupted()),
+            control(&cancel, 4).map_error(&conn, interrupted()),
             ExecuteError::Cancelled
         ));
     }

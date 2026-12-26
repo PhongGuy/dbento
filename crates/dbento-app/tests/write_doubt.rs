@@ -1,12 +1,16 @@
 //! A write that failed and may have been saved says so in the same words in the result panel and in
 //! the history, and one that was surely undone never does.
-use dbento_app::history::history_outcome;
+use crate::support::{fixture, init_tokio, spec, wait_real};
+use dbento_app::history::{HistoryLog, history_outcome};
 use dbento_app::result_body::{ErrorView, code_label, error_view_timed};
 use dbento_app::results::ResultStore;
 use dbento_app::results_pane::summary;
 use dbento_app::runner::StatementEnd;
-use dbento_app::tab_model::{Aftermath, CountState, StatementResult};
-use dbento_core::{Engine, ExecuteError, HistoryOutcome, Writes};
+use dbento_app::tab_model::{Aftermath, CountState, StatementResult, TabModel};
+use dbento_core::{
+    Engine, ExecuteError, History, HistoryFilter, HistoryOutcome, TransactionMode, Writes,
+};
+use gpui_kit::{AppContext as _, TestAppContext};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -177,6 +181,65 @@ fn a_stopped_write_that_was_surely_undone_says_that_nothing_was_saved() {
                 assert_eq!(entry, HistoryOutcome::Cancelled);
             }
         }
+    }
+}
+
+/// SQLite cannot undo what it stops once the rollback journal is off, in a transaction or not.
+#[gpui_kit::test]
+fn a_sqlite_write_stopped_without_a_rollback_journal_is_doubted(cx: &mut TestAppContext) {
+    let setup = "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER); INSERT INTO t VALUES (2, 0);";
+    let sql = "UPDATE t SET b = (WITH RECURSIVE r(x) AS \
+               (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT count(*) FROM r WHERE x < t.a) \
+               WHERE a > 0";
+    let (fx, dir) = (
+        fixture(setup, "statement_timeout = \"500ms\""),
+        tempfile::tempdir().unwrap(),
+    );
+    init_tokio(cx);
+    for (n, mode) in [TransactionMode::Auto, TransactionMode::Manual]
+        .into_iter()
+        .enumerate()
+    {
+        let path = dir.path().join(format!("history{n}.jsonl"));
+        let log = cx.new(|_| HistoryLog::new(path.clone()));
+        let m = cx.new(|_| TabModel::new(spec(&fx, "lite")));
+        m.update(cx, |m, _| m.set_history(log));
+        // A journal mode cannot change inside the block that Manual opens.
+        m.update(cx, |m, cx| m.run("PRAGMA journal_mode = OFF".into(), cx));
+        wait_real(cx, "the pragma", |cx| m.read_with(cx, |m, _| !m.running()));
+        m.update(cx, |m, cx| {
+            m.set_txn_mode(mode, cx);
+            m.run(sql.into(), cx);
+        });
+        wait_real(cx, "the stop", |cx| m.read_with(cx, |m, _| !m.running()));
+        let newest = || {
+            let history = History::open(&path).ok()?;
+            let entry = history
+                .recent(&HistoryFilter::default(), 10)
+                .first()?
+                .clone();
+            entry
+                .sql()
+                .starts_with("UPDATE")
+                .then(|| entry.outcome().clone())
+        };
+        wait_real(cx, "the entry", |_| newest().is_some());
+        let Some(HistoryOutcome::Failed { message }) = newest() else {
+            panic!("{:?}", newest());
+        };
+        assert!(message.contains("timed out"), "{mode:?}: {message}");
+        assert!(
+            message.contains("may have been saved"),
+            "{mode:?}: {message}"
+        );
+        m.read_with(cx, |m, _| {
+            let shown = m.results().last().expect("a result");
+            let said = panel(shown).message;
+            assert!(said.contains("may have been saved"), "{mode:?}: {said}");
+            assert!(!said.contains("nothing it changed"), "{mode:?}: {said}");
+        });
+        let _closing = m.update(cx, |m, cx| m.close(cx));
+        cx.run_until_parked();
     }
 }
 

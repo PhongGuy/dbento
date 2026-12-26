@@ -224,6 +224,7 @@ mod sqlite_exec;
 mod sqlite_explain;
 mod sqlite_followups;
 mod sqlite_introspect;
+mod sqlite_journal;
 mod sqlite_params;
 mod sqlite_park;
 mod sqlite_pragma;
