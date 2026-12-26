@@ -3,8 +3,15 @@
 use std::time::Duration;
 
 use crate::support::{MyFixture, Ran, my_fixture, my_fixtures, my_thread_id, run, text};
-use dbento_core::{ExecuteError, Limits, Session, SessionOptions};
-use dbento_testkit::{KNOWN_LOCK, MyProxy, mariadb_db, prepare_ways, untouched, ways_through};
+use dbento_core::export::{
+    ExportCancel, ExportError, ExportFormat, ExportJob, ExportOptions, ExportRefusal,
+    export_statement,
+};
+use dbento_core::{ExecuteError, Limits, OnTruncate, Session, SessionOptions};
+use dbento_testkit::{
+    KNOWN_LOCK, MyFlavor, MyProxy, NUMS_SQL, mariadb_db, prepare_ways, untouched, ways_through,
+};
+use mysql_async::prelude::Queryable;
 
 fn forced() -> SessionOptions {
     let mut o = SessionOptions::default();
@@ -192,6 +199,201 @@ async fn turning_autocommit_back_on_inside_a_statement_is_refused() {
             assert!(e.is_none(), "{label}: {sql}: {e:?}");
         }
         let id = my_thread_id(&mut s).await;
+        at_rest(&fx, &mut s, &id, &label).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_reads_answer_as_before() {
+    for (label, fx) in my_fixtures("").await {
+        prepare_ways(&fx.db).await;
+        let mut s = fx.session(forced()).await;
+        for sql in [
+            "SELECT a FROM t",
+            "WITH x AS (SELECT a FROM t) SELECT * FROM x",
+            "SHOW TABLES",
+            "SHOW CREATE TABLE t",
+            "SHOW WARNINGS",
+            "EXPLAIN SELECT a FROM t",
+            "SELECT TABLE_NAME FROM information_schema.TABLES LIMIT 1",
+            "SET @x = 5",
+        ] {
+            let r = one(&mut s, sql).await;
+            assert!(r.is_ok(), "{label}: {sql}: {:?}", r.err());
+        }
+        let kept = one(&mut s, "SELECT @x").await.unwrap();
+        assert_eq!(kept.rows, vec![vec![text("5")]], "{label}");
+        let ran = one(&mut s, "CALL p_read()").await.unwrap();
+        assert_eq!(ran.rows, vec![vec![text("1")], vec![text("2")]], "{label}");
+        assert_eq!(ran.outcome.extra_results, 1, "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setting_one_statement_changed_does_not_reach_the_next() {
+    for (label, fx) in my_fixtures("").await {
+        prepare_ways(&fx.db).await;
+        let mut s = fx.session(forced()).await;
+        one(&mut s, "SET autocommit = 0").await.unwrap();
+        // This read opens a transaction, since autocommit is off, and no statement ends it.
+        assert_eq!(s.columns(&fx.rel("t")).await.unwrap().len(), 1, "{label}");
+        let ran = one(&mut s, "SELECT @@autocommit").await.unwrap();
+        assert_eq!(ran.rows, vec![vec![text("1")]], "{label}");
+        let var = match fx.db.flavor() {
+            MyFlavor::Mysql => "transaction_read_only",
+            MyFlavor::Mariadb => "tx_read_only",
+        };
+        let _ = one(&mut s, &format!("SET SESSION {var} = 0")).await;
+        let r = one(&mut s, "DELETE FROM t").await;
+        assert!(
+            matches!(r, Err(ExecuteError::ReadOnlyViolation { .. })),
+            "{label}: {:?}",
+            r.err()
+        );
+        assert!(untouched(&fx.db).await, "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deadlock_keeps_its_own_error_and_the_session() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(
+            "CREATE TABLE t (a INT PRIMARY KEY, b INT) ENGINE = InnoDB; \
+             INSERT INTO t VALUES (1, 0), (2, 0); \
+             CREATE TABLE big (x INT) ENGINE = InnoDB; INSERT INTO big VALUES (1), (2), (3), (4); \
+             CREATE PROCEDURE p_share() BEGIN \
+             SELECT a FROM t WHERE a = 2 LOCK IN SHARE MODE; DO SLEEP(3); \
+             SELECT a FROM t WHERE a = 1 LOCK IN SHARE MODE; END",
+        )
+        .await;
+        let mut s = fx.session(forced()).await;
+        let id = my_thread_id(&mut s).await;
+        // The writer has changed more rows, so the server picks the reader as the victim.
+        let mut writer = fx.db.admin().await;
+        for sql in [
+            "BEGIN",
+            "INSERT INTO big SELECT * FROM big",
+            "INSERT INTO big SELECT * FROM big",
+            "UPDATE t SET b = 1 WHERE a = 1",
+        ] {
+            writer.query_drop(sql).await.unwrap();
+        }
+        let blocked = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            writer.query_drop("UPDATE t SET b = 1 WHERE a = 2").await
+        };
+        let (r, wrote) = tokio::join!(one(&mut s, "CALL p_share()"), within(&label, blocked));
+        assert!(wrote.is_ok(), "{label}: {wrote:?}");
+        assert!(
+            matches!(&r, Err(ExecuteError::Database { code, .. }) if code == "1213"),
+            "{label}: {:?}",
+            r.err()
+        );
+        writer.query_drop("ROLLBACK").await.unwrap();
+        at_rest(&fx, &mut s, &id, &label).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_statement_leaves_no_lock_behind() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec("CREATE PROCEDURE p_sleep() BEGIN SELECT 1; DO SLEEP(30); END")
+            .await;
+        for sql in ["SELECT SLEEP(30)", "CALL p_sleep()"] {
+            let mut opts = forced();
+            opts.statement_timeout = Some(Duration::from_secs(1));
+            let mut s = fx.session(opts).await;
+            let id = my_thread_id(&mut s).await;
+            let r = one(&mut s, sql).await;
+            assert!(
+                matches!(r, Err(ExecuteError::Timeout)),
+                "{label}: {sql}: {:?}",
+                r.err()
+            );
+            at_rest(&fx, &mut s, &id, &format!("{label}: timeout of {sql}")).await;
+
+            let mut s = fx.session(forced()).await;
+            let id = my_thread_id(&mut s).await;
+            let cancel = s.cancel_handle();
+            let stop = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                cancel.cancel();
+            };
+            let (r, ()) = tokio::join!(one(&mut s, sql), stop);
+            assert!(
+                matches!(r, Err(ExecuteError::Cancelled)),
+                "{label}: {sql}: {:?}",
+                r.err()
+            );
+            at_rest(&fx, &mut s, &id, &format!("{label}: cancel of {sql}")).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_or_capped_result_leaves_no_lock_behind() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(NUMS_SQL).await;
+        for (rows, capped) in [("nums a", false), ("nums a, nums b, nums c", true)] {
+            let mut s = fx.session(forced()).await;
+            let id = my_thread_id(&mut s).await;
+            {
+                let sql = format!("SELECT a.n FROM {rows}");
+                let mut script = s.script(&sql);
+                let pending = script.next().await.unwrap().unwrap();
+                let mut limits = Limits::default();
+                limits.max_rows = Some(1);
+                limits.on_truncate = OnTruncate::Drain;
+                let mut stream = pending.execute(limits).await.unwrap();
+                assert!(stream.next_batch().await.unwrap().is_some(), "{label}");
+            }
+            if capped {
+                // No drain ends within the cap, so the session is closed with the statement.
+                let settled = within(&label, s.settle()).await;
+                assert!(settled.is_err_and(|e| e.closes_session()), "{label}");
+                left_nothing(&fx, &id, &label).await;
+            } else {
+                at_rest(&fx, &mut s, &id, &label).await;
+            }
+        }
+    }
+}
+
+// Neither text can be prepared. A writable session refuses MySQL's for that; a locked one runs it.
+// Dynamic SQL counts as a write, so MariaDB's is read in the session but never exported.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_session_exports_the_unpreparable_unless_it_may_write() {
+    for (label, fx) in my_fixtures("").await {
+        prepare_ways(&fx.db).await;
+        let mut s = fx.session(forced()).await;
+        let id = my_thread_id(&mut s).await;
+        let out = fx.dir.path().join("out.csv");
+        let sql = match fx.db.flavor() {
+            MyFlavor::Mysql => "SHOW WARNINGS",
+            MyFlavor::Mariadb => "EXECUTE IMMEDIATE 'SELECT a FROM t ORDER BY a'",
+        };
+        let options = ExportOptions::default()
+            .with_headers(true)
+            .with_trailing_newline(true);
+        let job = ExportJob::new(sql, ExportFormat::Csv, &out, options);
+        let cancel = ExportCancel::new();
+        let r = within(&label, export_statement(&mut s, job, &cancel, &|_| {})).await;
+        match fx.db.flavor() {
+            MyFlavor::Mysql => {
+                assert!(r.is_ok(), "{label}: {r:?}");
+                let wrote = std::fs::read_to_string(&out).unwrap();
+                assert_eq!(wrote, "Level,Code,Message\n", "{label}");
+            }
+            MyFlavor::Mariadb => {
+                assert!(
+                    matches!(r, Err(ExportError::Refused(ExportRefusal::Writes))),
+                    "{label}: {r:?}"
+                );
+                assert!(!out.exists(), "{label}");
+                let ran = one(&mut s, sql).await.unwrap();
+                assert_eq!(ran.rows, vec![vec![text("1")], vec![text("2")]], "{label}");
+            }
+        }
         at_rest(&fx, &mut s, &id, &label).await;
     }
 }
