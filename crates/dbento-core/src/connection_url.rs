@@ -208,12 +208,16 @@ const SCHEMES: &[(&str, Engine)] = &[
 ];
 
 /// Whether pasted `text` must be kept out of a visible field: a known `scheme://` anywhere in
-/// it, `jdbc:`, `sqlite:`, `duckdb:` or `file:` at its start, or any `scheme://` with a userinfo
-/// or an `authToken`.
+/// it, a line that starts with `jdbc:`, `sqlite:`, `duckdb:` or `file:`, or any `scheme://` with
+/// a userinfo or an `authToken`.
 pub fn is_connection_url(text: &str) -> bool {
-    let start = unwrap(text).unwrap_or_default();
     // A JDBC URL may lack `//` and still carry a password, as in `jdbc:postgresql:shop?...`.
-    if strip_jdbc(start).is_some() || start.split_once(':').is_some_and(|(s, _)| names_file(s)) {
+    // The quote in front goes even without its pair: a comment may follow the closing one.
+    let bare_url = |line: &str| {
+        let start = value_of(line.trim()).trim_start_matches(QUOTES);
+        strip_jdbc(start).is_some() || start.split_once(':').is_some_and(|(s, _)| names_file(s))
+    };
+    if text.lines().any(bare_url) {
         return true;
     }
     text.match_indices("://").any(|(at, _)| {
@@ -274,15 +278,22 @@ fn unwrap(text: &str) -> Result<&str, ConnectionUrlError> {
     if lines.next().is_some() {
         return Err(ConnectionUrlError::SeveralLines);
     }
-    let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
-    let value = match line.split_once('=') {
-        Some((name, value)) if is_variable(name) => value.trim_start(),
-        _ => line,
-    };
-    let unquoted = ['\'', '"', '`']
+    let value = value_of(line);
+    let unquoted = QUOTES
         .into_iter()
         .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote));
     Ok(unquoted.unwrap_or(value))
+}
+
+const QUOTES: [char; 3] = ['\'', '"', '`'];
+
+/// A trimmed line without `export` and a `NAME=`, its quotes still on.
+fn value_of(line: &str) -> &str {
+    let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+    match line.split_once('=') {
+        Some((name, value)) if is_variable(name) => value.trim_start(),
+        _ => line,
+    }
 }
 
 fn is_variable(name: &str) -> bool {

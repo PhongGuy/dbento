@@ -469,6 +469,16 @@ fn what_must_stay_out_of_a_visible_field() {
         "a\nredis://:p@h",
         "jdbc:postgresql:shop?password=x",
         " export DB='JDBC:oracle:thin:u/x@h'\n",
+        // One such line among others is enough, whatever stands around it.
+        "# db\nDATABASE_URL=\"jdbc:postgresql:shop?password=x\"",
+        "PORT=5432\nexport DB='jdbc:postgresql:shop?password=x'\nUSER=app",
+        "jdbc:postgresql:shop?password=x\nshop",
+        "shop\r\n  sqlite:a.db\r\n",
+        "shop\nDB=duckdb:a",
+        "shop\nfile:a.db",
+        // The closing quote may be missing or followed by more text.
+        "DB=\"jdbc:postgresql:shop?password=x\" # shop",
+        "shop\nDB='jdbc:postgresql:shop?password=x",
     ] {
         assert!(is_connection_url(text), "{text}");
     }
@@ -482,6 +492,9 @@ fn what_must_stay_out_of_a_visible_field() {
         "my-sqlite:x",
         "my-jdbc:x",
         "jdbc",
+        "redis:6379\npostgres:5432",
+        "HOST=redis:6379\nmy-jdbc:x",
+        "see jdbc:x\nand sqlite:x",
     ] {
         assert!(!is_connection_url(text), "{text}");
     }
