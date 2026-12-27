@@ -30,6 +30,28 @@ pub(crate) fn in_a_child(name: &str, told: &Path) {
     assert!(said.contains("1 passed"), "{name}: {child:?}");
 }
 
+/// The path [`in_a_child_with_small_files`] told this process of, when it is such a child.
+#[cfg(unix)]
+pub(crate) fn told() -> Option<PathBuf> {
+    std::env::var_os(CHILD).map(PathBuf::from)
+}
+
+/// As [`in_a_child`], in a process that can write no file past a few dozen kilobytes: a longer
+/// write fails partway, as on a full disk.
+#[cfg(unix)]
+pub(crate) fn in_a_child_with_small_files(name: &str, told: &Path) {
+    let child = Command::new("sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 64 && exec \"$0\" \"$1\" --exact --nocapture")
+        .arg(std::env::current_exe().unwrap())
+        .arg(name)
+        .env(CHILD, told)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(said.contains("1 passed"), "{name}: {child:?}");
+}
+
 /// A database with an open write transaction, as a session has it.
 pub(crate) struct Locked {
     pub(crate) file: PathBuf,

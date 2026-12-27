@@ -136,6 +136,21 @@ fn download_asks_for_a_file_lands_it_and_replaces_only_what_was_chosen(cx: &mut 
     wait_real(cx, "the replace", |_| {
         std::fs::read(&dest).unwrap() == b"hello, bento\n"
     });
+    // Choosing a database answers the dialog's question, but the file stays.
+    let db = out.path().join("app.db");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1)")
+        .unwrap();
+    drop(c);
+    let before = std::fs::read(&db).unwrap();
+    click_id(cx, s.win, "object-download");
+    let target = db.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    let why = "app.db is a database file; choose another name, or delete it first";
+    wait_real(cx, "the refusal", |cx| {
+        d.read_with(cx, |d, _| d.state(2)) == Some(DownloadState::Failed(why.to_owned()))
+    });
+    assert_eq!(std::fs::read(&db).unwrap(), before);
 }
 
 #[gpui_kit::test]

@@ -2290,6 +2290,9 @@ impl TabModel {
                     Err(ExportFailed::Export(ExportError::Cancelled { rows })) => {
                         ExportEnd::Cancelled { file, rows }
                     }
+                    Err(ExportFailed::Export(ExportError::Destination(e))) => ExportEnd::Refused {
+                        reason: e.to_string(),
+                    },
                     Err(ExportFailed::Export(e)) => ExportEnd::Failed {
                         file,
                         rows,

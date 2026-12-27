@@ -174,3 +174,42 @@ fn a_redis_read_on_a_writable_session_offers_a_whole_export(cx: &mut TestAppCont
     click_id(cx, s.win, "result-export");
     assert!(present(cx, s.win, "export-scope-whole"));
 }
+
+/// An export of `scope` over the database the window has open gives the reason as its notice, and
+/// the database keeps its rows.
+fn refused_over_the_open_database(cx: &mut TestAppContext, scope: &'static str) {
+    let table = "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2);";
+    let o = opened(cx, table, "read_only = true", 0);
+    o.run(cx, "SELECT a FROM t");
+    o.idle(cx);
+    click_id(cx, o.win, "result-export");
+    click_id(cx, o.win, scope);
+    click_id(cx, o.win, "export-format-csv");
+    click_id(cx, o.win, "export-save");
+    let db = o.fx.dir.path().join("data/app.db");
+    cx.simulate_new_path_selection(move |_| Some(db));
+    let mut notice = None;
+    wait_real(cx, "the notice", |cx| {
+        notice = label_of(cx, o.win, "notice");
+        notice.is_some()
+    });
+    assert_eq!(
+        notice.as_deref(),
+        Some(
+            "Nothing exported: app.db is a database file; choose another name, or delete it first"
+        ),
+        "{scope}"
+    );
+    let rows = o.fx.count("SELECT count(*) FROM t");
+    assert_eq!(rows, 2, "{scope}: the database keeps its rows");
+}
+
+#[gpui_kit::test]
+fn loaded_rows_are_not_exported_over_the_open_database(cx: &mut TestAppContext) {
+    refused_over_the_open_database(cx, "export-scope-loaded");
+}
+
+#[gpui_kit::test]
+fn a_whole_result_is_not_exported_over_the_open_database(cx: &mut TestAppContext) {
+    refused_over_the_open_database(cx, "export-scope-whole");
+}

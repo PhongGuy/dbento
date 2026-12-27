@@ -1,4 +1,6 @@
 //! Loaded rows written through core's encoders, without the GPUI pane.
+#[cfg(unix)]
+use crate::file_locks::{in_a_child_with_small_files, told};
 use crate::support;
 use dbento_app::export::{
     Done, Failed, Rest, Written, export_file_name, export_kind, export_notice, export_rows,
@@ -6,6 +8,7 @@ use dbento_app::export::{
 };
 use dbento_app::results::ResultStore;
 use dbento_core::export::{ExportFormat, ExportFormatKind};
+use dbento_core::file_look::EngineHold;
 use std::path::Path;
 
 fn store(sql: &str) -> ResultStore {
@@ -15,6 +18,16 @@ fn store(sql: &str) -> ResultStore {
         s.push(b);
     }
     s
+}
+
+/// What `dir` holds, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 fn exported(store: &ResultStore, format: ExportFormat) -> String {
@@ -247,7 +260,7 @@ fn a_failed_export_leaves_the_old_file_and_no_temp() {
 
 #[cfg(unix)]
 #[test]
-fn a_write_that_fails_midway_leaves_the_old_file_whole() {
+fn a_folder_that_takes_no_file_is_named_and_the_old_file_stays() {
     use std::os::unix::fs::PermissionsExt as _;
     let s = store("SELECT 1 AS a");
     let dir = tempfile::tempdir().unwrap();
@@ -255,10 +268,44 @@ fn a_write_that_fails_midway_leaves_the_old_file_whole() {
     std::fs::write(&p, "old").unwrap();
     // A read-only folder refuses the temp sibling, so the export fails before the rename.
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = std::fs::write(dir.path().join("probe"), "");
     let failed = export_rows(&s, &ExportFormat::Csv, &p, false);
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(failed.is_err(), "{failed:?}");
+    assert!(probe.is_err(), "run this as a user, not root");
+    let says = failed.unwrap_err().reason;
+    let starts = format!(
+        "no file can be created in {}, so choose another folder",
+        dir.path().display()
+    );
+    assert!(says.starts_with(&starts), "{says}");
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "old");
+    assert_eq!(names(dir.path()), ["out.csv"]);
+}
+
+/// A full disk, as a limit on the size of a file in a process of its own.
+#[cfg(unix)]
+#[test]
+fn an_export_that_fails_halfway_leaves_the_old_file_whole() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const NAME: &str = "export_rows::an_export_that_fails_halfway_leaves_the_old_file_whole";
+    if let Some(p) = told() {
+        let many = store(
+            "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 50000) \
+             SELECT x, 'some text' AS t FROM r",
+        );
+        let failed = export_rows(&many, &ExportFormat::Csv, &p, false).unwrap_err();
+        assert!(failed.rows > 0, "{failed:?}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("out.csv");
+    std::fs::write(&p, "old").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+    in_a_child_with_small_files(NAME, &p);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "old");
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640, "got {mode:o}");
+    assert_eq!(names(dir.path()), ["out.csv"], "no temp file left");
 }
 
 #[cfg(unix)]
@@ -283,8 +330,98 @@ fn an_export_keeps_an_overwritten_files_mode() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("out.csv");
     std::fs::write(&p, "old").unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
-    export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p, false).unwrap();
-    let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o640, "got {mode:o}");
+    for keeps in [0o640, 0o600] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(keeps)).unwrap();
+        export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p, false).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, keeps, "got {mode:o}");
+    }
+}
+
+/// The connection's last write commits after the refusal, and its rows are where others find them.
+#[test]
+fn an_export_never_replaces_an_open_database_or_its_working_files() {
+    let one = store("SELECT 1 AS a");
+    for (end, mode, says) in [
+        ("", "DELETE", "app.db is a database file"),
+        ("", "WAL", "app.db is a database file"),
+        ("-wal", "WAL", "app.db-wal belongs to the database app.db"),
+        ("-shm", "WAL", "app.db-shm belongs to the database app.db"),
+        (
+            "-journal",
+            "DELETE",
+            "app.db-journal belongs to the database app.db",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.db");
+        let hold = EngineHold::new();
+        let c = rusqlite::Connection::open(&file).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA journal_mode = {mode}; CREATE TABLE t(a); \
+             BEGIN IMMEDIATE; INSERT INTO t VALUES (1)"
+        ))
+        .unwrap();
+        let to = dir.path().join(format!("app.db{end}"));
+        assert!(to.exists(), "{mode} {end}");
+        let failed = export_rows(&one, &ExportFormat::Csv, &to, false).unwrap_err();
+        assert_eq!(failed.rows, 0);
+        assert!(failed.reason.starts_with(says), "{}", failed.reason);
+        c.execute_batch("COMMIT").unwrap();
+        drop(c);
+        drop(hold);
+        let c = rusqlite::Connection::open(&file).unwrap();
+        let rows = c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0));
+        assert_eq!(rows, Ok(1), "{mode} {end}");
+        drop(c);
+        assert_eq!(names(dir.path()), ["app.db"], "no temp file left");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_through_a_link_keeps_the_link() {
+    let one = store("SELECT 1 AS a");
+    let dir = tempfile::tempdir().unwrap();
+    let at = |n: &str| dir.path().join(n);
+    std::fs::write(at("plain.csv"), "old").unwrap();
+    std::os::unix::fs::symlink(at("plain.csv"), at("link.csv")).unwrap();
+    std::os::unix::fs::symlink(at("missing.csv"), at("dangling.csv")).unwrap();
+    export_rows(&one, &ExportFormat::Csv, &at("link.csv"), false).unwrap();
+    assert_eq!(std::fs::read_to_string(at("plain.csv")).unwrap(), "a\n1\n");
+    let failed = export_rows(&one, &ExportFormat::Csv, &at("dangling.csv"), false).unwrap_err();
+    let says = "dangling.csv is a link to a file that does not exist";
+    assert!(failed.reason.starts_with(says), "{}", failed.reason);
+    for link in ["link.csv", "dangling.csv"] {
+        assert!(std::fs::symlink_metadata(at(link)).unwrap().is_symlink());
+    }
+    assert_eq!(names(dir.path()), ["dangling.csv", "link.csv", "plain.csv"]);
+}
+
+#[test]
+fn two_exports_to_one_file_leave_one_of_them_whole() {
+    let stores = ["a", "b"].map(|t| {
+        store(&format!(
+            "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2000) \
+             SELECT '{t}' AS t FROM r"
+        ))
+    });
+    let whole = stores.each_ref().map(|s| exported(s, ExportFormat::Csv));
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("out.csv");
+    for _ in 0..20 {
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for s in stores.each_ref().map(ResultStore::snapshot) {
+                let (barrier, p) = (&barrier, &p);
+                scope.spawn(move || {
+                    barrier.wait();
+                    export_rows(&s, &ExportFormat::Csv, p, false).unwrap();
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(whole.contains(&text), "torn");
+    }
+    assert_eq!(names(dir.path()), ["out.csv"], "no temp file left");
 }

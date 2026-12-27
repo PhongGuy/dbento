@@ -3,10 +3,10 @@
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
-use dbento_core::Engine;
 use dbento_core::export::{
     ExportCut, ExportFormatKind, ExportOptions, ExportWriter, RowView, RowWritten,
 };
+use dbento_core::{Engine, LandError, Landing, Over};
 
 use crate::labels::group_digits;
 use crate::results::ResultStore;
@@ -90,6 +90,11 @@ pub fn failed_notice(rows: u64, file: &str, reason: &str) -> String {
     )
 }
 
+/// The notice for an export whose file could not be made or put in place; `reason` names the file.
+pub fn refused_notice(reason: &str) -> String {
+    format!("Nothing exported: {reason}")
+}
+
 /// How a whole-result export ended, for its notice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportEnd {
@@ -120,6 +125,11 @@ pub enum ExportEnd {
         /// Rows written before the failure.
         rows: u64,
         /// The failure, for the notice.
+        reason: String,
+    },
+    /// The file may not be replaced, or its folder takes no file; nothing was changed.
+    Refused {
+        /// Why, naming the file or the folder.
         reason: String,
     },
 }
@@ -182,6 +192,7 @@ pub fn whole_export_notice(end: &ExportEnd) -> (String, bool) {
             false,
         ),
         ExportEnd::Failed { file, rows, reason } => (failed_notice(*rows, file, reason), false),
+        ExportEnd::Refused { reason } => (refused_notice(reason), false),
     }
 }
 
@@ -239,12 +250,32 @@ pub struct Failed {
     pub rows: u64,
     /// The failure, for the notice.
     pub reason: String,
+    /// Whether the file could not be made or put in place, which `reason` then names.
+    pub refused: bool,
+}
+
+impl Failed {
+    fn landing(rows: u64, e: &LandError) -> Self {
+        Self {
+            rows,
+            reason: e.to_string(),
+            refused: true,
+        }
+    }
+
+    /// The notice for this failure of an export to `file`.
+    pub fn notice(&self, file: &str) -> String {
+        if self.refused {
+            refused_notice(&self.reason)
+        } else {
+            failed_notice(self.rows, file, &self.reason)
+        }
+    }
 }
 
 /// Every loaded row of `store` as `format`, CSV and TSV formula cells escaped when
-/// `escape_formulas` asks, through a `.dbento-export-` temp sibling renamed
-/// over `path`, so a reader never sees half a file and a failed export leaves the old one whole.
-/// A new file gets the umask's mode like `File::create`; an overwritten one keeps its mode.
+/// `escape_formulas` asks, through a [`Landing`], so a reader never sees half a file and a failed
+/// export leaves the old one whole. A database file and a read-only one are refused.
 pub fn export_rows(
     store: &ResultStore,
     format: &dbento_core::export::ExportFormat,
@@ -255,34 +286,17 @@ pub fn export_rows(
     let failed = |rows, e: &dyn Display| Failed {
         rows,
         reason: e.to_string(),
+        refused: false,
     };
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    // A temp file defaults to 0600, which the rename would carry over to the export, so
-    // ask for 0666 through the umask and then copy any existing file's mode onto it.
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".dbento-export-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    let tmp = builder.tempfile_in(dir).map_err(|e| failed(0, &e))?;
-    #[cfg(unix)]
-    if let Ok(meta) = std::fs::metadata(path) {
-        tmp.as_file()
-            .set_permissions(meta.permissions())
-            .map_err(|e| failed(0, &e))?;
-    }
+    let landing =
+        Landing::begin(path, Over::Writable, false).map_err(|e| Failed::landing(0, &e))?;
     // Stored documents replace the cells only when every row has one, as copying does.
     let documents = store.rows() > 0 && (0..store.rows()).all(|r| store.document(r).is_some());
     let options = ExportOptions::default()
         .with_documents(documents)
         .with_escape_formulas(escape_formulas)
-        .with_temp_dir(dir);
-    let mut writer = ExportWriter::new(format, store.columns(), options, tmp.as_file())
+        .with_temp_dir(landing.folder());
+    let mut writer = ExportWriter::new(format, store.columns(), options, landing.file())
         .map_err(|e| failed(0, &e))?;
     let width = store.columns().len();
     for row in 0..store.rows() {
@@ -304,8 +318,7 @@ pub fn export_rows(
         rows += 1;
     }
     let summary = writer.finish().map_err(|e| failed(rows, &e))?;
-    tmp.as_file().sync_all().map_err(|e| failed(rows, &e))?;
-    tmp.persist(path).map_err(|e| failed(rows, &e.error))?;
+    landing.land().map_err(|e| Failed::landing(rows, &e))?;
     Ok(Written {
         rows: summary.rows,
         sheet_full: summary.truncated == Some(ExportCut::XlsxRowLimit),

@@ -27,7 +27,8 @@ use crate::value_view::{
     Declared, DraftCheck, HIDDEN_CHARACTERS, IMAGE_LIMITS, Prepared, PreviewError,
     REPLACE_FILE_CAP, ReadCapped, RgbaPreview, ValueKind, ValueTab, check_draft, copy_cell,
     count_label, default_tab, edit_offer, file_bytes, format_draft, has_hidden, hex_row,
-    hex_row_count, image_caption, prepare, read_capped, suggested_name, tabs_for, whole_copy,
+    hex_row_count, image_caption, prepare, read_capped, save_bytes, suggested_name, tabs_for,
+    whole_copy,
 };
 use crate::{theme, ui};
 
@@ -580,7 +581,7 @@ impl ValuePanel {
             let written = cx
                 .background_spawn(async move {
                     let bytes = file_bytes(copy, &declared).ok_or(RESULT_CHANGED.to_owned())?;
-                    std::fs::write(&to, &bytes)
+                    save_bytes(&to, &bytes)
                         .map(|()| bytes.len())
                         .map_err(|e| format!("Could not save the file: {e}"))
                 })

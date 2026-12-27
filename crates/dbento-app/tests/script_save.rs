@@ -111,7 +111,10 @@ fn save_as_refuses_the_database_its_sidecars_and_other_databases(cx: &mut TestAp
         ("app.sqlite-wal", "app.sqlite-wal belongs to a database"),
         ("app.wal", "app.wal belongs to a database"),
         ("APP.SQLITE-WAL", "APP.SQLITE-WAL belongs to a database"),
-        ("other.sql", "other.sql is a database file"),
+        (
+            "other.sql",
+            "other.sql is a database file; choose another name, or delete it first",
+        ),
     ] {
         save_as(cx, &o, &dir, dir.join(name));
         assert_eq!(label_of(cx, o.win, "notice").as_deref(), Some(says));
@@ -142,7 +145,7 @@ fn overwrite_refuses_a_script_replaced_by_a_database(cx: &mut TestAppContext) {
     click_id(cx, o.win, "save-conflict-overwrite");
     assert_eq!(
         label_of(cx, o.win, "notice").as_deref(),
-        Some("out.sql is a database file")
+        Some("out.sql is a database file; choose another name, or delete it first")
     );
     assert_eq!(
         std::fs::read(&out).unwrap(),
@@ -173,7 +176,9 @@ fn child_saves_at_the_cap(cx: &mut TestAppContext) {
     save_as(cx, &o, &dir, dir.join("out.sql"));
     assert_eq!(
         label_of(cx, o.win, "notice"),
-        Some(format!("out.sql cannot be checked: {FULL}"))
+        Some(format!(
+            "out.sql could not be checked for a database, so nothing was written to it: {FULL}"
+        ))
     );
     assert_eq!(outside(cx, &o.shell), None, "not bound");
     let kept = std::fs::read_to_string(dir.join("out.sql")).unwrap();
@@ -198,6 +203,36 @@ fn a_link_binds_its_target(cx: &mut TestAppContext) {
             .file_type()
             .is_symlink()
     );
+}
+
+// Neither the header nor the name gives these away: a link to nothing, and an empty file whose
+// journal says a database is being made in it.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn save_as_refuses_a_broken_link_and_a_database_under_creation(cx: &mut TestAppContext) {
+    let (_d, dir) = canonical_tmp();
+    let o = session(cx, &dir, "SELECT 1");
+    std::os::unix::fs::symlink(dir.join("gone.sql"), dir.join("link.sql")).unwrap();
+    std::fs::write(dir.join("new.sql"), "").unwrap();
+    std::fs::write(dir.join("new.sql-journal"), "pages").unwrap();
+    for (name, says) in [
+        (
+            "link.sql",
+            "link.sql is a link to a file that does not exist; choose another name, or delete \
+             the link first",
+        ),
+        (
+            "new.sql",
+            "new.sql has a database's working file beside it (new.sql-journal) and may be in \
+             use; choose another name",
+        ),
+    ] {
+        save_as(cx, &o, &dir, dir.join(name));
+        assert_eq!(label_of(cx, o.win, "notice").as_deref(), Some(says));
+        assert_eq!(outside(cx, &o.shell), None, "{name} is not bound");
+    }
+    assert!(!dir.join("gone.sql").exists());
+    assert_eq!(std::fs::read(dir.join("new.sql")).unwrap(), b"");
 }
 
 #[gpui_kit::test]
@@ -285,7 +320,9 @@ fn save_target_refuses_a_fifo_without_reading_it() {
     let got = rx.recv_timeout(std::time::Duration::from_secs(10));
     assert_eq!(
         got.ok(),
-        Some(Err("pipe.sql is not a file".to_owned())),
+        Some(Err(
+            "pipe.sql is not a regular file; choose another name".to_owned()
+        )),
         "refused at once"
     );
 }

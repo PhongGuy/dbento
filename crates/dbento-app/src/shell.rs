@@ -20,7 +20,7 @@ use dbento_core::{
     Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, ai_follow, ai_guidance,
     apply_ai_follow, apply_proxy_follow, bind_ca, bind_key_from_disk, connect, display_key,
     file_session_dir, file_workspace, migrate_legacy_passwords, move_secret, plan_edit,
-    probe_writable, proxy_follow, proxy_secret_for, read_ca, read_text_file,
+    probe_writable, proxy_follow, proxy_secret_for, read_ca, read_text_file, refuse_database,
     resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
     seen_workspace, sniff, suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key,
     write_text_atomic,
@@ -94,7 +94,7 @@ use crate::password_follow::{
 };
 use crate::persist::ChangeQueue;
 use crate::pick_row::ConnectionPick;
-use crate::query_files::{ask_name, name_problem, not_a_script, query_rel, save_target};
+use crate::query_files::{ask_name, name_problem, query_rel, save_target};
 use crate::query_tab::{
     FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, notify_after_frame, toolbar_level,
 };
@@ -3182,7 +3182,8 @@ impl Shell {
             }
             FileBinding::Outside(path) => {
                 // The script may have been replaced by a database since it was bound.
-                if let Some(text) = not_a_script(path) {
+                if let Err(e) = refuse_database(path) {
+                    let text = e.to_string();
                     let kind = ui::NoticeKind::Warning;
                     return ui::notice(window, cx, ui::Notice { text, kind });
                 }

@@ -375,6 +375,7 @@ pub fn download_error_text(e: &DownloadError) -> String {
             size_words(*limit)
         ),
         DownloadError::Exists
+        | DownloadError::Refused(_)
         | DownloadError::Destination(_)
         | DownloadError::Truncated
         | DownloadError::Cancelled

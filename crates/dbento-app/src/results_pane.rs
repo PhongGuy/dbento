@@ -2362,7 +2362,7 @@ impl ResultsPane {
                     }
                 }
                 Err(f) => ui::Notice {
-                    text: failed_notice(f.rows, &file, &f.reason),
+                    text: f.notice(&file),
                     kind: ui::NoticeKind::Warning,
                 },
             };
