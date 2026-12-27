@@ -181,3 +181,81 @@ fn a_merge_in_progress_is_refused() {
         "M dbento.toml"
     );
 }
+
+fn committed(sb: &Sandbox, w: &Path) -> Vec<String> {
+    let names = sb.git(w, &["show", "--name-only", "--format=", "HEAD"]);
+    names.lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn snippets_are_committed_changed_and_deleted_like_queries() {
+    let sb = Sandbox::new();
+    let w = workspace(&sb);
+    write(&w, "snippets/rec.sql", "select 1;\n");
+    assert!(commit(&sb, &w).unwrap());
+    assert_eq!(committed(&sb, &w), ["snippets/rec.sql"]);
+    write(&w, "snippets/rec.sql", "select 2;\n");
+    assert!(commit(&sb, &w).unwrap());
+    fs::remove_dir_all(w.join("snippets")).unwrap();
+    assert!(commit(&sb, &w).unwrap());
+    assert_eq!(sb.git(&w, &["ls-files", "snippets"]), "");
+    fs::create_dir(w.join("snippets")).unwrap();
+    assert!(!commit(&sb, &w).unwrap(), "an empty folder is no change");
+}
+
+#[test]
+fn an_ignored_snippets_folder_is_left_out_and_never_stops_a_save() {
+    for rule in ["snippets/\n", "snippets\n", "/snippets/*\n"] {
+        let sb = Sandbox::new();
+        let w = workspace(&sb);
+        write(&w, ".gitignore", rule);
+        write(&w, "snippets/own.sql", "select 1;\n");
+        write(&w, "dbento.toml", "name = \"edited\"\n");
+        assert!(commit(&sb, &w).unwrap(), "{rule:?}");
+        assert_eq!(
+            committed(&sb, &w),
+            [".gitignore", "dbento.toml"],
+            "{rule:?}"
+        );
+        assert!(!commit(&sb, &w).unwrap(), "{rule:?}: nothing is left over");
+    }
+}
+
+#[test]
+fn tracked_files_of_an_ignored_folder_still_follow() {
+    let sb = Sandbox::new();
+    let w = workspace(&sb);
+    write(&w, "snippets/team.sql", "select 1;\n");
+    assert!(commit(&sb, &w).unwrap());
+    write(&w, ".gitignore", "snippets/\n");
+    write(&w, "snippets/team.sql", "select 2;\n");
+    write(&w, "snippets/own.sql", "select 3;\n");
+    assert!(commit(&sb, &w).unwrap());
+    assert_eq!(committed(&sb, &w), [".gitignore", "snippets/team.sql"]);
+    fs::remove_file(w.join("snippets/team.sql")).unwrap();
+    assert!(commit(&sb, &w).unwrap());
+    assert_eq!(sb.git(&w, &["ls-files", "snippets"]), "");
+    assert!(w.join("snippets/own.sql").exists());
+}
+
+#[test]
+fn a_partly_ignored_folder_commits_the_rest() {
+    let sb = Sandbox::new();
+    let w = workspace(&sb);
+    write(&w, ".gitignore", "snippets/my_*\n");
+    write(&w, "snippets/my_own.sql", "select 1;\n");
+    write(&w, "snippets/team.sql", "select 2;\n");
+    assert!(commit(&sb, &w).unwrap());
+    assert_eq!(committed(&sb, &w), [".gitignore", "snippets/team.sql"]);
+}
+
+#[test]
+fn a_snippets_folder_removed_with_git_rm_is_committed() {
+    let sb = Sandbox::new();
+    let w = workspace(&sb);
+    write(&w, "snippets/rec.sql", "select 1;\n");
+    assert!(commit(&sb, &w).unwrap());
+    sb.git(&w, &["rm", "-rq", "snippets"]);
+    assert!(commit(&sb, &w).unwrap());
+    assert_eq!(sb.git(&w, &["ls-tree", "-r", "HEAD", "snippets"]), "");
+}

@@ -305,3 +305,28 @@ fn a_failure_never_shows_the_token() {
     let text = format!("{err} {err:?}");
     assert!(!text.contains("testtoken123"), "{text}");
 }
+
+#[test]
+fn a_snippet_reaches_a_teammate_and_a_conflict_keeps_both_sides() {
+    const FILE: &str = "snippets/rec.sql";
+    let sb = Sandbox::new();
+    sb.origin();
+    let (a, b) = (sb.clone_as("a"), sb.clone_as("b"));
+    write(&a, FILE, "select 1;\n");
+    assert_eq!(sync(&sb, &a, &sb.options()).unwrap(), SyncOutcome::Synced);
+    assert_eq!(sync(&sb, &b, &sb.options()).unwrap(), SyncOutcome::Synced);
+    assert_eq!(read(&b, FILE).as_deref(), Some("select 1;\n"));
+    write(&a, FILE, "select 'theirs';\n");
+    assert_eq!(sync(&sb, &a, &sb.options()).unwrap(), SyncOutcome::Synced);
+    write(&b, FILE, "select 'mine';\n");
+    let got = sync(&sb, &b, &sb.options()).unwrap();
+    let SyncOutcome::Conflicted(files) = got else {
+        panic!("no conflict: {got:?}")
+    };
+    assert_eq!((files.len(), files[0].path.as_str()), (1, FILE));
+    assert_eq!(files[0].kind, ConflictKind::BothChanged);
+    assert_eq!(read(&b, FILE).as_deref(), Some("select 'theirs';\n"));
+    let store = ConflictStore::for_workspace(&state(&sb), &b).unwrap();
+    let mine = fs::read_to_string(store.copy_path(FILE)).unwrap();
+    assert_eq!(mine, "select 'mine';\n");
+}

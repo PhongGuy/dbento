@@ -6,7 +6,10 @@ use super::{GitError, GitOptions, SyncError, run};
 use crate::team::Binding;
 
 /// The paths a team workspace syncs; everything else in the folder stays local.
-const WORKSPACE_PATHS: [&str; 3] = ["dbento.toml", "queries", ".gitignore"];
+const WORKSPACE_PATHS: [&str; 4] = ["dbento.toml", "queries", ".gitignore", SNIPPETS];
+
+/// The snippets folder, which is staged on its own.
+const SNIPPETS: &str = "snippets";
 
 /// Commit every change to the workspace paths with `message`, leaving other files, staged or
 /// not, alone. Returns whether a commit was made; refuses with `WrongBranch` before any write
@@ -20,7 +23,7 @@ pub fn commit_pending(
     ensure_on_branch(binding, opts)?;
     // Stage what is on disk or in the index, so a deleted folder still stages as deletes.
     let mut staged = Vec::new();
-    for path in WORKSPACE_PATHS {
+    for path in WORKSPACE_PATHS.into_iter().filter(|p| *p != SNIPPETS) {
         let on_disk = dir.join(path).symlink_metadata().is_ok();
         if on_disk || listed(&["ls-files", "-z", "--", path], dir, opts)? {
             staged.push(path);
@@ -33,6 +36,7 @@ pub fn commit_pending(
             opts,
         )?;
     }
+    stage_snippets(dir, opts)?;
     // Commit only paths the index or HEAD knows: an empty folder matches neither and would
     // fail the pathspec, while a folder removed by hand with `git rm` is known to HEAD alone.
     let head = run::git(
@@ -68,6 +72,28 @@ pub fn commit_pending(
     let commit = [&["commit", "-q", "-m", message, "--"], paths.as_slice()].concat();
     local(&commit, dir, &with_identity(binding, opts)?)?;
     Ok(true)
+}
+
+/// Stages `snippets/`. Named plainly, a folder that `.gitignore` excludes would fail the whole
+/// save, so new files are added only when git would take one, and else only tracked ones follow.
+fn stage_snippets(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
+    let new = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        "--",
+        SNIPPETS,
+    ];
+    let how = if listed(&new, dir, opts)? {
+        "-A"
+    } else if listed(&["ls-files", "-z", "--", SNIPPETS], dir, opts)? {
+        "-u"
+    } else {
+        return Ok(());
+    };
+    local(&["add", how, "--", SNIPPETS], dir, opts)?;
+    Ok(())
 }
 
 /// Refuse unless `HEAD` is the bound branch and no rebase, merge or cherry-pick is under way.

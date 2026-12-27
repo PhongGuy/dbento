@@ -77,6 +77,7 @@ fn near_misses_and_pem_pass() {
         "login.keychain-dbx",
         "dbento.toml",
         "queries/a/q.sql",
+        "snippets/rec.postgres.sql",
     ] {
         assert_eq!(refused(path), None, "{path}");
     }
@@ -98,6 +99,7 @@ fn reads_only_dbento_toml_by_basename_ignoring_ascii_case() {
         "dbento.toml/x",
         "dbento.yml",
         "queries/q.sql",
+        "snippets/rec.postgres.sql",
         "dbento",
     ] {
         assert!(!RULES.reads(path), "{path}");
