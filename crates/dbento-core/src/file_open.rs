@@ -109,7 +109,7 @@ pub fn sniff(path: &Path) -> Result<FileKind, FileOpenError> {
         {
             Ok(FileKind::Sqlite)
         }
-        None => Err(FileOpenError::NotADatabase {
+        Some(_) | None => Err(FileOpenError::NotADatabase {
             path: path.to_owned(),
         }),
     }

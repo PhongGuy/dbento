@@ -482,9 +482,10 @@ fn download_row(
         | DownloadState::Cancelled => cx.theme().foreground,
     };
     // A refusal's reason names the file or its folder already.
-    let says = match item.state {
-        DownloadState::Refused(_) => format!("Not downloaded: {words}"),
-        _ => format!("{} · {words}", file_name(&item.req.dest)),
+    let says = if matches!(item.state, DownloadState::Refused(_)) {
+        format!("Not downloaded: {words}")
+    } else {
+        format!("{} · {words}", file_name(&item.req.dest))
     };
     let mut row = h_flex().gap_2().child(label(("download", id), says, color));
     if item.state == DownloadState::Running {

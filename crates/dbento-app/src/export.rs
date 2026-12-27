@@ -98,12 +98,11 @@ pub fn refused_notice(reason: &str) -> String {
 /// `e` as a notice or an error line says it. A failed write adds what to try, and that the old
 /// file is still there; a refusal's own text already says that nothing was written.
 pub fn land_error_text(e: &LandError) -> String {
-    match e {
-        LandError::Io { path, source } => {
-            let hint = busy_hint(source);
-            format!("{e}{hint}; {} was not changed", file_label(path))
-        }
-        _ => e.to_string(),
+    if let LandError::Io { path, source } = e {
+        let hint = busy_hint(source);
+        format!("{e}{hint}; {} was not changed", file_label(path))
+    } else {
+        e.to_string()
     }
 }
 

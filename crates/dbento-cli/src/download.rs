@@ -131,10 +131,12 @@ fn failure(e: &DownloadError, shown: &str, dest: &Path) -> (String, Exit) {
             (format!("error: cannot write {dest}: {kind}"), Exit::Failed)
         }
         DownloadError::Refused(e) => {
-            let exit = match e {
-                LandError::FolderName { .. } => Exit::Usage,
-                LandError::Folder { .. } | LandError::NoFolder { .. } => Exit::Failed,
-                _ => Exit::Refused,
+            let exit = if matches!(e, LandError::FolderName { .. }) {
+                Exit::Usage
+            } else if matches!(e, LandError::Folder { .. } | LandError::NoFolder { .. }) {
+                Exit::Failed
+            } else {
+                Exit::Refused
             };
             (format!("error: {e}"), exit)
         }
