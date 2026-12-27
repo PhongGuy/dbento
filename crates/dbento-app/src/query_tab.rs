@@ -779,6 +779,8 @@ pub struct QueryTab {
     results: Entity<ResultsPane>,
     /// The `(run_id, stmt)` whose dialog is on screen, so a re-render never asks twice.
     asking: Option<(u64, usize)>,
+    /// The ranges the last of those dialogs coloured as code behind a carriage return.
+    question_code: Vec<Range<usize>>,
     /// The id of the apply prompt whose dialog is on screen.
     prompting: Option<u64>,
     /// The id of the discard question whose dialog is on screen.
@@ -962,6 +964,7 @@ impl QueryTab {
             returns,
             results,
             asking: None,
+            question_code: Vec::new(),
             prompting: None,
             discarding: None,
             asking_params: None,
@@ -1058,6 +1061,11 @@ impl QueryTab {
     pub fn runnable(&self, cx: &gpui_kit::App) -> bool {
         let m = self.model.read(cx);
         !m.closed() && m.fence().is_none()
+    }
+
+    /// The ranges the last run question coloured as code in the SQL it showed.
+    pub fn question_code(&self) -> &[Range<usize>] {
+        &self.question_code
     }
 
     /// The editor's ranges coloured as code behind a comment that ended at a lone carriage return,
@@ -1725,7 +1733,9 @@ impl QueryTab {
                 unguarded_ask(kind, write.as_ref(), production, engine, connection, &sql)
             }
         };
-        let reply = ask_on(engine, spec, window, cx);
+        let asked = ask_on(engine, spec, window, cx);
+        self.question_code = asked.code;
+        let reply = asked.answer;
         cx.spawn_in(window, async move |this, cx| {
             // A dialog that closes unanswered counts as Cancel, which stops the run.
             let reply = reply.recv().await;

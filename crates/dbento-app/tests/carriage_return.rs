@@ -13,7 +13,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::highlighter::SyntaxHighlighter;
 use gpui_kit::component::input::Rope;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, FontStyle, FontWeight, TestAppContext};
+use gpui_kit::{AppContext as _, Entity, FontStyle, TestAppContext};
 use std::ops::Range;
 
 const AT_CR: [Engine; 4] = [Postgres, Duckdb, Mssql, Surrealdb];
@@ -129,17 +129,102 @@ fn recoloured_code_wears_the_colours_it_would_wear_on_a_line_of_its_own(cx: &mut
 }
 
 #[gpui_kit::test]
-fn very_long_code_is_recoloured_plainly(cx: &mut TestAppContext) {
+fn code_past_a_cap_keeps_its_labels_but_is_not_recoloured(cx: &mut TestAppContext) {
     crate::support::init(cx);
     cx.update(|cx| {
-        let sql = format!("-- c\r{}", "SELECT 1; ".repeat(30_000));
-        let ranges = code_ranges(Some(Postgres), &sql);
-        let got = styled(&Rope::from(sql.as_str()), &ranges, cx);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].range, 5..sql.len());
-        assert_eq!(got[0].style.color, Some(cx.theme().foreground));
-        assert_eq!(got[0].style.font_weight, Some(FontWeight::NORMAL));
+        let long = format!("-- c\r{}", "SELECT 1; ".repeat(30_000));
+        let many = "-- c\rSELECT 1;\r".repeat(5_000);
+        for (sql, returns) in [(long, 1), (many, 10_000)] {
+            let ranges = code_ranges(Some(Postgres), &sql);
+            assert!(!ranges.is_empty());
+            let got = styled(&Rope::from(sql.as_str()), &ranges, cx);
+            assert!(got.is_empty(), "{} styles", got.len());
+            assert_eq!(labels(&sql).len(), returns);
+        }
+        let few = "-- c\rSELECT 1;\r".repeat(100);
+        let ranges = code_ranges(Some(Postgres), &few);
+        let got = styled(&Rope::from(few.as_str()), &ranges, cx);
+        assert_eq!(got.last().unwrap().range.end, few.len() - 1);
     });
+}
+
+#[test]
+fn the_code_found_is_what_a_plain_search_finds() {
+    // Each range runs from behind its return to the nearest of the next line feed and the next
+    // comment's end; every piece here is one of those shapes.
+    let pieces = ["-- a\r", "SELECT 1", "\n", "-- b\r\n", "\r", "-- c\n", " "];
+    let mut seed = 7_usize;
+    for _ in 0..500 {
+        let mut sql = String::new();
+        for _ in 0..12 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            sql.push_str(pieces[(seed >> 33) % pieces.len()]);
+        }
+        let mut want = Vec::new();
+        for (at, _) in sql.match_indices('\r') {
+            let line = sql[..at].rfind(['\n', '\r']).map_or(0, |n| n + 1);
+            if !sql[line..at].contains("--") || sql[at + 1..].starts_with('\n') {
+                continue;
+            }
+            let mut end = at + 1;
+            while let Some(c) = sql[end..].chars().next().filter(|&c| c != '\n') {
+                let line = sql[..end].rfind('\r').map_or(0, |n| n + 1);
+                if c == '\r' && sql[line..end].contains("--") && !sql[end + 1..].starts_with('\n') {
+                    break;
+                }
+                end += 1;
+            }
+            let code = sql[at + 1..end].trim_end_matches('\r');
+            if !code.is_empty() {
+                want.push(at + 1..at + 1 + code.len());
+            }
+        }
+        assert_eq!(code_ranges(Some(Duckdb), &sql), want, "{sql:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_run_question_recolours_code_as_the_tabs_engine_reads_it(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    let sql = "-- c\rDELETE FROM a";
+    let shown = display_sql(sql);
+    let code = shown.find("DELETE").unwrap()..shown.len();
+    for (run, name, want) in [(1, "nopg", vec![code]), (2, "lite", vec![])] {
+        cx.update_window(o.win, |_, w, cx| {
+            o.shell
+                .update(cx, |s, cx| s.switch_tab_connection(&tab, name, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let model = tab.read_with(cx, |t, _| t.model().clone());
+        model.update(cx, |m, cx| {
+            m.apply(dbento_app::runner::Event::NeedsConfirm {
+                run_id: m.run_id(),
+                stmt: run,
+                sql: sql.into(),
+                kinds: Vec::new(),
+                analyze: false,
+                write: None,
+                commits_open: Some(1),
+            });
+            cx.notify();
+        });
+        crate::support::wait_real(cx, "the dialog", |cx| {
+            crate::support::present(cx, o.win, "confirm-dialog")
+        });
+        assert_eq!(
+            crate::support::label_of(cx, o.win, "confirm-sql").as_deref(),
+            Some(shown.as_str())
+        );
+        assert_eq!(
+            tab.read_with(cx, |t, _| t.question_code().to_vec()),
+            want,
+            "{name}"
+        );
+        crate::support::click_id(cx, o.win, "confirm-skip");
+        cx.run_until_parked();
+    }
 }
 
 fn recoloured(cx: &mut TestAppContext, o: &Opened) -> Vec<String> {

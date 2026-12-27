@@ -356,6 +356,8 @@ pub(crate) fn hidden_note(cx: &App) -> impl IntoElement + use<> {
 pub struct Asked {
     /// Yields the chosen index once; errs when the dialog goes away unanswered.
     pub answer: async_channel::Receiver<usize>,
+    /// The ranges of the shown SQL coloured as code where the grammar reads a comment.
+    pub code: Vec<Range<usize>>,
     buttons: Rc<Vec<FocusHandle>>,
 }
 
@@ -376,14 +378,9 @@ pub fn ask(spec: Ask, window: &mut Window, cx: &mut App) -> async_channel::Recei
     ask_closable(spec, window, cx).answer
 }
 
-/// [`ask`] for a statement about to run on `engine`, coloured as that engine reads it.
-pub fn ask_on(
-    engine: Engine,
-    spec: Ask,
-    window: &mut Window,
-    cx: &mut App,
-) -> async_channel::Receiver<usize> {
-    open_ask(spec, Some(engine), window, cx).answer
+/// [`ask_closable`] for a statement about to run on `engine`, coloured as that engine reads it.
+pub fn ask_on(engine: Engine, spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
+    open_ask(spec, Some(engine), window, cx)
 }
 
 /// [`ask`], also returning a way to close the dialog unanswered.
@@ -407,6 +404,7 @@ fn open_ask(mut spec: Ask, engine: Option<Engine>, window: &mut Window, cx: &mut
         Rc::new(spec.choices.iter().map(|_| cx.focus_handle()).collect());
     let asked = Asked {
         answer: rx,
+        code: code.clone(),
         buttons: Rc::clone(&handles),
     };
     window.defer(cx, move |window, cx| {

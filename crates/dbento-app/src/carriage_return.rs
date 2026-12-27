@@ -18,8 +18,9 @@ use lsp_types::{InlayHint, InlayHintLabel, Position};
 use crate::completion::{TokKind, lex};
 use crate::run_target::line_ends;
 
-/// The most recoloured text that is parsed for its colours; more is shown in the plain one.
+/// The most code parsed for its colours on one edit; past either cap nothing is recoloured.
 const PARSED_BYTES: usize = 256 * 1024;
+const PARSED_RANGES: usize = 500;
 
 /// Whether the character at `at`, a carriage return, stands alone rather than in a CRLF.
 fn is_lone(text: &str, at: usize) -> bool {
@@ -44,14 +45,24 @@ pub fn code_ranges(engine: Option<Engine>, text: &str) -> Vec<Range<usize>> {
         .map(|t| t.range.end)
         .filter(|&end| text[end..].starts_with('\r') && is_lone(text, end))
         .collect();
+    ranges_behind(text, &ends, |s| s.find('\n'))
+}
+
+/// The range of code behind each of `ends`, in order. `line_feed` finds the next line feed.
+fn ranges_behind(
+    text: &str,
+    ends: &[usize],
+    mut line_feed: impl FnMut(&str) -> Option<usize>,
+) -> Vec<Range<usize>> {
     // The grammar needs a fresh start behind every such comment, so one range stops where the
     // next comment ends even when no line feed lies between them.
     ends.iter()
         .enumerate()
         .map(|(ix, &end)| {
             let start = end + 1;
-            let line = text[start..].find('\n').map_or(text.len(), |n| start + n);
-            let stop = ends.get(ix + 1).map_or(line, |&next| next.min(line));
+            // No further than the next end, so no part of the text is searched twice.
+            let next = ends.get(ix + 1).map_or(text.len(), |&next| next);
+            let stop = line_feed(&text[start..next]).map_or(next, |n| start + n);
             start..start + text[start..stop].trim_end_matches('\r').len()
         })
         .filter(|r| !r.is_empty())
@@ -79,8 +90,12 @@ pub fn shown_ranges(sql: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
 }
 
 /// The colours of `ranges` in `text`, each highlighted as SQL of its own. Every style sets
-/// colour, weight and slant, so none of the comment's shows through.
+/// colour, weight and slant, so none of the comment's shows through. Empty past the caps.
 pub fn styled(text: &Rope, ranges: &[Range<usize>], cx: &App) -> Vec<TextDecoration> {
+    let bytes: usize = ranges.iter().map(Range::len).sum();
+    if bytes > PARSED_BYTES || ranges.len() > PARSED_RANGES {
+        return Vec::new();
+    }
     let theme = cx.theme();
     let opaque = |style: HighlightStyle| HighlightStyle {
         color: style.color.or(Some(theme.foreground)),
@@ -89,9 +104,6 @@ pub fn styled(text: &Rope, ranges: &[Range<usize>], cx: &App) -> Vec<TextDecorat
         ..style
     };
     let plain = |range| TextDecoration::new(range, opaque(HighlightStyle::default()));
-    if ranges.iter().map(Range::len).sum::<usize>() > PARSED_BYTES {
-        return ranges.iter().cloned().map(plain).collect();
-    }
     let mut highlighter = SyntaxHighlighter::new("sql");
     let mut out = Vec::new();
     for range in ranges {
@@ -239,5 +251,28 @@ impl ReturnMarks {
     /// The ranges recoloured now, in pieces of one style each.
     pub(crate) fn ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.colours.get_ranges(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ranges_behind;
+
+    #[test]
+    fn no_part_of_the_text_is_searched_twice() {
+        let text = "-- c\rSELECT 1;\r".repeat(1_000);
+        let ends: Vec<usize> = text.match_indices("c\r").map(|(at, _)| at + 1).collect();
+        let mut searched = 0;
+        let got = ranges_behind(&text, &ends, |s| {
+            let found = s.find('\n');
+            searched += found.unwrap_or(s.len());
+            found
+        });
+        assert_eq!(got.len(), 1_000);
+        assert!(
+            searched <= text.len(),
+            "searched {searched} of {}",
+            text.len()
+        );
     }
 }

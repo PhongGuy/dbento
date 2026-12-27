@@ -79,3 +79,12 @@ pub(crate) fn line_ends(engine: Engine) -> &'static [char] {
         | Engine::S3 => &['\n'],
     }
 }
+
+/// Whether `text` holds a character that ends a line comment on `engine` in the middle of a
+/// line; a carriage return before a line feed is part of the line break.
+pub(crate) fn ends_inside_a_line(engine: Engine, text: &str) -> bool {
+    let ends = line_ends(engine);
+    text.char_indices().any(|(at, c)| {
+        c != '\n' && ends.contains(&c) && !(c == '\r' && text[at + 1..].starts_with('\n'))
+    })
+}
