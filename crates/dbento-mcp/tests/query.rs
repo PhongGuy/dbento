@@ -25,6 +25,15 @@ pub(crate) fn assert_dead_end(e: &Value, tool: &str, attaches: bool) {
     assert!(!message.contains("go through the `execute`"), "{message}");
 }
 
+/// The end of an answer that points to the app; nothing on `lq`, the libSQL connection, whose
+/// server refuses most temporary objects itself.
+fn in_the_app(connection: &str) -> &'static str {
+    match connection {
+        "lq" => "",
+        _ => " The user can run it in the Dbento app.",
+    }
+}
+
 /// Neither tool runs `sql`, which makes `what` alone: `query` says so instead of sending it to
 /// `execute`, and `execute` refuses it before anyone is asked.
 pub(crate) async fn assert_only_temporary(
@@ -36,10 +45,13 @@ pub(crate) async fn assert_only_temporary(
     let call = json!({"connection": connection, "sql": sql});
     let e = server.err("query", call.clone()).await;
     assert_eq!(e["code"], "read_only", "{sql}: {e}");
-    let says = "; `execute` refuses this too, since a temporary object is gone when the call ends: \
-                this server cannot run it. The user can run it in the Dbento app.";
+    let says = format!(
+        "; `execute` refuses this too, since a temporary object is gone when the call ends: \
+         this server cannot run it.{}",
+        in_the_app(connection)
+    );
     let message = e["message"].as_str().unwrap();
-    assert!(message.ends_with(says), "{sql}: {message}");
+    assert!(message.ends_with(&says), "{sql}: {message}");
     assert!(!message.contains("go through the `execute`"), "{message}");
     assert_refused_as_temporary(server, connection, sql, what).await;
 }
@@ -57,14 +69,14 @@ pub(crate) async fn assert_refused_as_temporary(
     assert_eq!(e["code"], "not_a_write", "{sql}: {e}");
     assert_eq!(e["request_id"], Value::Null, "{sql}: {e}");
     let instead = if what.contains(" TABLE") {
-        "To use rows in one statement, put them in a CTE (`WITH ...`) or a subquery; to keep them, \
+        " To use rows in one statement, put them in a CTE (`WITH ...`) or a subquery; to keep them, \
          create a real table with `execute`."
     } else {
-        "The user can run it in the Dbento app."
+        in_the_app(connection)
     };
     let want = format!(
         "{what} makes only a temporary object, and each `execute` call has a session of its own, \
-         so it would be gone when the call ends. Nobody was asked and nothing ran. {instead}"
+         so it would be gone when the call ends. Nobody was asked and nothing ran.{instead}"
     );
     assert_eq!(e["message"], want, "{sql}");
     assert_eq!(server.approvals().pending().len(), filed, "{sql}");

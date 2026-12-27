@@ -1161,6 +1161,7 @@ async fn a_temporary_object_is_refused_and_one_that_a_query_fills_is_asked_for()
     for (sql, what) in [
         ("CREATE TEMP TABLE ex_temp(a)", "CREATE TEMP TABLE"),
         ("CREATE TEMP VIEW ex_temp AS SELECT 1", "CREATE TEMP VIEW"),
+        ("CREATE VIEW temp.ex_temp AS SELECT 1", "CREATE TEMP VIEW"),
     ] {
         let refused = crate::query::assert_only_temporary(&mcp, "lq", sql, what);
         within(sql, refused).await;

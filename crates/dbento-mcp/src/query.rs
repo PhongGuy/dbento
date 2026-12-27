@@ -175,7 +175,7 @@ pub(crate) async fn run_read(
         if tool != Tool::Query {
             e
         } else if makes_only_temporary(engine, sql).is_some() {
-            e.temporary_for_execute()
+            e.temporary_for_execute(engine)
         } else if class.writes == Writes::No || ends_with_session(engine, sql).is_some() {
             e.not_for_execute()
         } else {

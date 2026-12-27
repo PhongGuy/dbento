@@ -88,7 +88,7 @@ pub(crate) async fn run(
         ));
     }
     if let Some(what) = makes_only_temporary(found.conn.engine(), &args.sql) {
-        return Err(only_temporary(what));
+        return Err(only_temporary(found.conn.engine(), what));
     }
     if classification.writes == Writes::No {
         return Err(not_a_write());
@@ -181,19 +181,22 @@ fn not_a_write() -> ToolError {
 }
 
 /// The refusal of a statement that makes only `what`, a temporary object, with a way to go on.
-fn only_temporary(what: &str) -> ToolError {
+/// On libSQL it does not point to the app, since the server refuses most temporary objects itself.
+fn only_temporary(engine: Engine, what: &str) -> ToolError {
     let instead = if what.contains(" TABLE") {
-        "To use rows in one statement, put them in a CTE (`WITH ...`) or a subquery; to keep them, \
+        " To use rows in one statement, put them in a CTE (`WITH ...`) or a subquery; to keep them, \
          create a real table with `execute`."
+    } else if engine == Engine::Libsql {
+        ""
     } else {
-        "The user can run it in the Dbento app."
+        " The user can run it in the Dbento app."
     };
     ToolError::new(
         "not_a_write",
         format!(
             "{what} makes only a temporary object, and each `execute` call has a session of its \
-             own, so it would be gone when the call ends. Nobody was asked and nothing ran. \
-             {instead}"
+             own, so it would be gone when the call ends. Nobody was asked and nothing \
+             ran.{instead}"
         ),
     )
 }

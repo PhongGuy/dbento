@@ -160,6 +160,8 @@ fn duckdb_names_temporary_tables_and_sequences_but_nothing_that_binds_a_query() 
             "CREATE TEMP TABLE t(a INTEGER DEFAULT (SUMMARIZE u))",
             "CREATE TEMP TABLE t(a INTEGER DEFAULT (DESCRIBE u))",
             "CREATE TEMP TABLE t(a INTEGER DEFAULT (SHOW u))",
+            "CREATE TEMP TABLE t(a INTEGER DEFAULT (PIVOT_LONGER u ON b))",
+            "CREATE TEMP TABLE t(a INTEGER DEFAULT (DESC u))",
             "CREATE TEMP TABLE t(a INTEGER) x",
             "CREATE TEMP TABLE t(a INTEGER",
             "CREATE TEMP TABLE t(a VARCHAR DEFAULT ')",

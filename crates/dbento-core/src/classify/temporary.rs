@@ -193,7 +193,7 @@ fn one_list<'p, 'a>(pieces: &'p [Piece<'a>]) -> Option<&'p [Piece<'a>]> {
 
 fn duckdb(sql: &str) -> Option<&'static str> {
     // Words that can open a query inside a column's type or default.
-    const QUERY: [&str; 11] = [
+    const QUERY: [&str; 13] = [
         "SELECT",
         "FROM",
         "VALUES",
@@ -201,9 +201,11 @@ fn duckdb(sql: &str) -> Option<&'static str> {
         "WITH",
         "PIVOT",
         "PIVOT_WIDER",
+        "PIVOT_LONGER",
         "UNPIVOT",
         "SUMMARIZE",
         "DESCRIBE",
+        "DESC",
         "SHOW",
     ];
     let text = strip_unicode_spaces(sql);
