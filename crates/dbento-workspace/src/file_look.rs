@@ -32,6 +32,7 @@ pub fn too_many_files(e: &io::Error) -> bool {
 
 /// The engine whose database a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Header {
     /// SQLite.
     Sqlite,

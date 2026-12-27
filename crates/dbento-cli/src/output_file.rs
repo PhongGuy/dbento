@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use dbento_core::{LandError, Landing, Over};
+use dbento_core::{LandError, Landing, Over, busy_hint};
 
 use crate::Exit;
 
@@ -153,16 +153,6 @@ fn persist_hint(e: &io::Error, force: bool) -> &'static str {
          --force to write it anyway"
     } else {
         busy_hint(e)
-    }
-}
-
-/// On Windows, a file another program holds open cannot be replaced.
-fn busy_hint(e: &io::Error) -> &'static str {
-    let busy = e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32);
-    if cfg!(windows) && busy {
-        "; close it in other programs"
-    } else {
-        ""
     }
 }
 

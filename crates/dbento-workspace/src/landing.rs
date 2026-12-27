@@ -27,17 +27,14 @@ pub enum Over {
 #[derive(Debug, thiserror::Error)]
 pub enum LandError {
     /// The file is a database.
-    #[error(
-        "{} is a database file; choose another name, or delete it first",
-        name(path)
-    )]
+    #[error("{} is a database file; choose another name", name(path))]
     Database {
         /// The path as given.
         path: PathBuf,
     },
     /// The file is empty and has a database's extension, so it may be a database just made.
     #[error(
-        "{} is empty and may be a new database; choose another name, or delete it first",
+        "{} is empty and may be a new database; choose another name",
         name(path)
     )]
     EmptyDatabase {
@@ -145,6 +142,17 @@ pub enum LandError {
         /// The operating system's error.
         source: io::Error,
     },
+}
+
+/// What to add to the text of `e`, a failed write or rename: on Windows, a file another program
+/// holds open cannot be replaced. Empty when that is not why.
+pub fn busy_hint(e: &io::Error) -> &'static str {
+    let busy = e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32);
+    if cfg!(windows) && busy {
+        "; close it in other programs"
+    } else {
+        ""
+    }
 }
 
 /// The file name `path` is shown by; the whole path when it has none.

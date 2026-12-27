@@ -96,10 +96,7 @@ fn a_database_is_never_replaced_by_text() {
     match write_text_atomic(&p, "SELECT 1") {
         Err(QueryFileError::Refused { path, reason }) => {
             assert_eq!(path, p);
-            assert_eq!(
-                reason,
-                "notes.sql is a database file; choose another name, or delete it first"
-            );
+            assert_eq!(reason, "notes.sql is a database file; choose another name");
         }
         other => panic!("{other:?}"),
     }
@@ -209,7 +206,12 @@ fn two_texts_written_at_once_leave_one_of_them_whole() {
             for text in &texts {
                 s.spawn(|| {
                     barrier.wait();
-                    write_text_atomic(&p, text).unwrap();
+                    // Windows may deny the rename while the other writer has the file open.
+                    match write_text_atomic(&p, text) {
+                        Err(QueryFileError::Io { message, .. })
+                            if cfg!(windows) && message.to_lowercase().contains("denied") => {}
+                        ended => ended.unwrap(),
+                    }
                 });
             }
         });

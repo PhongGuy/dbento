@@ -16,6 +16,7 @@ use gpui_kit::{
     uniform_list,
 };
 
+use crate::export::land_error_text;
 use crate::objects::size_words;
 use crate::query_tab::QueryTab;
 use crate::results_pane::CursorCell;
@@ -554,6 +555,7 @@ impl ValuePanel {
             (None, GridRow::Loaded(_)) => None,
         };
         self.file_error = None;
+        cx.notify();
         let dir = model.read(cx).spec().workspace.dir().to_path_buf();
         let reply = cx.prompt_for_new_path(&dir, Some(name));
         cx.spawn_in(window, async move |this, cx| {
@@ -583,7 +585,7 @@ impl ValuePanel {
                     let bytes = file_bytes(copy, &declared).ok_or(RESULT_CHANGED.to_owned())?;
                     save_bytes(&to, &bytes)
                         .map(|()| bytes.len())
-                        .map_err(|e| format!("Could not save the file: {e}"))
+                        .map_err(|e| format!("Could not save the file: {}", land_error_text(&e)))
                 })
                 .await;
             let file = path.file_name().map_or_else(
@@ -612,6 +614,7 @@ impl ValuePanel {
             return;
         };
         self.file_error = None;
+        cx.notify();
         let reply = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,

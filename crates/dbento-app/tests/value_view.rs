@@ -13,7 +13,7 @@ use dbento_app::value_view::{
     prepare, read_bounded, read_capped, save_bytes, sniff_image, suggested_name, tabs_for,
     whole_copy,
 };
-use dbento_core::CellRef;
+use dbento_core::{CellRef, LandError};
 
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 const JPEG_MAGIC: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF";
@@ -913,7 +913,13 @@ fn two_values_saved_to_one_file_leave_one_of_them_whole() {
             for v in &values {
                 s.spawn(|| {
                     barrier.wait();
-                    save_bytes(&p, v).unwrap();
+                    // Windows may deny the rename while the other save has the file open.
+                    match save_bytes(&p, v) {
+                        Err(LandError::Io { source, .. })
+                            if cfg!(windows)
+                                && source.kind() == std::io::ErrorKind::PermissionDenied => {}
+                        ended => ended.unwrap(),
+                    }
                 });
             }
         });

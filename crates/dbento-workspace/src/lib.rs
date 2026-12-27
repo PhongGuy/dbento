@@ -33,7 +33,7 @@ pub use folder::{is_invisible, visible};
 pub use jump::JumpSpec;
 pub use kinds::{Capabilities, ConstraintKind, DefinitionKind, QueryLanguage, ReadOnlyEnforcement};
 #[doc(hidden)]
-pub use landing::{LandError, Landing, Over, refuse_database};
+pub use landing::{LandError, Landing, Over, busy_hint, refuse_database};
 #[doc(hidden)]
 pub use mongo_uri::BAD_PORT as MONGO_BAD_PORT;
 pub use secret_key::{BoundId, CaUnbound, SecretKey};

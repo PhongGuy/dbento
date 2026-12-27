@@ -113,7 +113,7 @@ fn save_as_refuses_the_database_its_sidecars_and_other_databases(cx: &mut TestAp
         ("APP.SQLITE-WAL", "APP.SQLITE-WAL belongs to a database"),
         (
             "other.sql",
-            "other.sql is a database file; choose another name, or delete it first",
+            "other.sql is a database file; choose another name",
         ),
     ] {
         save_as(cx, &o, &dir, dir.join(name));
@@ -145,7 +145,7 @@ fn overwrite_refuses_a_script_replaced_by_a_database(cx: &mut TestAppContext) {
     click_id(cx, o.win, "save-conflict-overwrite");
     assert_eq!(
         label_of(cx, o.win, "notice").as_deref(),
-        Some("out.sql is a database file; choose another name, or delete it first")
+        Some("out.sql is a database file; choose another name")
     );
     assert_eq!(
         std::fs::read(&out).unwrap(),

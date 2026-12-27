@@ -4,9 +4,10 @@ use crate::file_locks::{in_a_child_with_small_files, told};
 use crate::support;
 use dbento_app::export::{
     Done, Failed, Rest, Written, export_file_name, export_kind, export_notice, export_rows,
-    failed_notice,
+    failed_notice, land_error_text,
 };
 use dbento_app::results::ResultStore;
+use dbento_core::LandError;
 use dbento_core::export::{ExportFormat, ExportFormatKind};
 use dbento_core::file_look::EngineHold;
 use std::path::Path;
@@ -399,6 +400,29 @@ fn an_export_through_a_link_keeps_the_link() {
 }
 
 #[test]
+fn a_file_that_could_not_be_replaced_is_said_to_be_unchanged() {
+    let failed = |kind: std::io::ErrorKind| {
+        land_error_text(&LandError::Io {
+            path: "/w/out.csv".into(),
+            source: kind.into(),
+        })
+    };
+    assert_eq!(
+        failed(std::io::ErrorKind::StorageFull),
+        "cannot write out.csv: no storage space; out.csv was not changed"
+    );
+    let hint = if cfg!(windows) {
+        "; close it in other programs"
+    } else {
+        ""
+    };
+    assert_eq!(
+        failed(std::io::ErrorKind::PermissionDenied),
+        format!("cannot write out.csv: permission denied{hint}; out.csv was not changed")
+    );
+}
+
+#[test]
 fn two_exports_to_one_file_leave_one_of_them_whole() {
     let stores = ["a", "b"].map(|t| {
         store(&format!(
@@ -416,7 +440,11 @@ fn two_exports_to_one_file_leave_one_of_them_whole() {
                 let (barrier, p) = (&barrier, &p);
                 scope.spawn(move || {
                     barrier.wait();
-                    export_rows(&s, &ExportFormat::Csv, p, false).unwrap();
+                    // Windows may deny the rename while the other export has the file open.
+                    match export_rows(&s, &ExportFormat::Csv, p, false) {
+                        Err(e) if cfg!(windows) && e.reason.contains("permission denied") => {}
+                        ended => drop(ended.unwrap()),
+                    }
                 });
             }
         });

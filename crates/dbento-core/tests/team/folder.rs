@@ -6,8 +6,8 @@ use dbento_core::paths::StatePaths;
 use dbento_core::{
     AccountRecord, ApiError, ConflictStore, FolderSync, FolderSyncError, JoinError,
     MemoryTokenStore, Resolution, ServerUrl, SyncOutcome, TeamAccount, TeamFile,
-    TeamResolveError as ResolveError, TokenStore, file_look, holds_database, repo_lock, team_join,
-    team_resolve, team_sync, unpushed,
+    TeamResolveError as ResolveError, TokenStore, file_look, repo_lock, team_join, team_resolve,
+    team_sync, unpushed,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -754,7 +754,8 @@ async fn child_keeps_mine_at_the_cap() {
     for n in 0..64 {
         let file = e.sb.path().join(format!("{n}.db"));
         std::fs::write(&file, DATABASE).unwrap();
-        assert!(holds_database(&file), "{n} is looked at and kept");
+        let found = file_look::header(&file).unwrap();
+        assert!(found.is_some(), "{n} is looked at and kept");
     }
     let why = format!("dbento.toml cannot be checked: {FULL}");
     refused_keep_mine(&e, &why).await;

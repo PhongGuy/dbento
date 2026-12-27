@@ -195,9 +195,7 @@ fn refused_over_the_open_database(cx: &mut TestAppContext, scope: &'static str) 
     });
     assert_eq!(
         notice.as_deref(),
-        Some(
-            "Nothing exported: app.db is a database file; choose another name, or delete it first"
-        ),
+        Some("Nothing exported: app.db is a database file; choose another name"),
         "{scope}"
     );
     let rows = o.fx.count("SELECT count(*) FROM t");

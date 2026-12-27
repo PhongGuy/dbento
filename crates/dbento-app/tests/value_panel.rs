@@ -1394,14 +1394,22 @@ fn a_value_is_not_saved_over_the_open_database(cx: &mut TestAppContext) {
     let before = std::fs::read(&db).unwrap();
     assert_eq!(
         save_value(cx, &o, &db).as_deref(),
-        Some(
-            "Could not save the file: app.db is a database file; choose another name, or delete \
-             it first"
-        )
+        Some("Could not save the file: app.db is a database file; choose another name")
     );
     assert_eq!(std::fs::read(&db).unwrap(), before, "the database is whole");
     assert_eq!(shown_text(cx, &o).as_deref(), Some("plain"), "still shown");
-    // A name that can be written takes the value and clears the line.
+    // The line goes when the next save starts, by a notify of its own: a key press redraws less.
+    let (count, _sub) = count_notifies(cx, &o);
+    let p = panel(cx, &o);
+    cx.update_window(o.win, |_, w, cx| {
+        p.update(cx, |p, cx| p.save_to_file(w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(count.get() > 0, "the panel is drawn again");
+    assert_eq!(label_of(cx, o.win, "value-panel-error"), None);
+    cx.simulate_new_path_selection(|_| None);
+    // A name that can be written takes the value.
     let out = o.files.path().join("value.txt");
     assert_eq!(save_value(cx, &o, &out), None);
     assert_eq!(std::fs::read(&out).unwrap(), b"plain");

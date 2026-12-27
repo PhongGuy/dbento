@@ -146,9 +146,9 @@ fn download_asks_for_a_file_lands_it_and_replaces_only_what_was_chosen(cx: &mut 
     click_id(cx, s.win, "object-download");
     let target = db.clone();
     cx.simulate_new_path_selection(move |_| Some(target));
-    let why = "app.db is a database file; choose another name, or delete it first";
+    let says = "Not downloaded: app.db is a database file; choose another name";
     wait_real(cx, "the refusal", |cx| {
-        d.read_with(cx, |d, _| d.state(2)) == Some(DownloadState::Failed(why.to_owned()))
+        label_of(cx, s.win, ("download", 2usize)).as_deref() == Some(says)
     });
     assert_eq!(std::fs::read(&db).unwrap(), before);
 }

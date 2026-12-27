@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use dbento_core::export::{
     ExportCut, ExportFormatKind, ExportOptions, ExportWriter, RowView, RowWritten,
 };
-use dbento_core::{Engine, LandError, Landing, Over};
+use dbento_core::{Engine, LandError, Landing, Over, busy_hint};
 
 use crate::labels::group_digits;
 use crate::results::ResultStore;
-use crate::results_pane::format_rows;
+use crate::results_pane::{file_label, format_rows};
 
 /// What an export left behind in its result beyond the loaded rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +93,18 @@ pub fn failed_notice(rows: u64, file: &str, reason: &str) -> String {
 /// The notice for an export whose file could not be made or put in place; `reason` names the file.
 pub fn refused_notice(reason: &str) -> String {
     format!("Nothing exported: {reason}")
+}
+
+/// `e` as a notice or an error line says it. A failed write adds what to try, and that the old
+/// file is still there; a refusal's own text already says that nothing was written.
+pub fn land_error_text(e: &LandError) -> String {
+    match e {
+        LandError::Io { path, source } => {
+            let hint = busy_hint(source);
+            format!("{e}{hint}; {} was not changed", file_label(path))
+        }
+        _ => e.to_string(),
+    }
 }
 
 /// How a whole-result export ended, for its notice.
@@ -258,7 +270,7 @@ impl Failed {
     fn landing(rows: u64, e: &LandError) -> Self {
         Self {
             rows,
-            reason: e.to_string(),
+            reason: land_error_text(e),
             refused: true,
         }
     }

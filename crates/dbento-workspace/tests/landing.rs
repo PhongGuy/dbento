@@ -141,11 +141,11 @@ fn the_messages_name_the_file_and_what_to_do() {
     };
     assert_eq!(
         says("shop.db"),
-        "shop.db is a database file; choose another name, or delete it first"
+        "shop.db is a database file; choose another name"
     );
     assert_eq!(
         says("new.db"),
-        "new.db is empty and may be a new database; choose another name, or delete it first"
+        "new.db is empty and may be a new database; choose another name"
     );
     assert_eq!(
         says("shop.db-wal"),
@@ -315,7 +315,16 @@ fn both(dest: &Path, over: Over) -> [String; 2] {
                     .write_all(text.repeat(9000).as_bytes())
                     .unwrap();
                 barrier.wait();
-                said(landing.land())
+                match landing.land() {
+                    // Windows may deny the rename while the other writer has the file open.
+                    Err(LandError::Io { source, .. })
+                        if cfg!(windows)
+                            && source.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        "denied".to_owned()
+                    }
+                    ended => said(ended),
+                }
             })
         };
         [run("a"), run("b")].map(|t| t.join().unwrap())
@@ -328,10 +337,16 @@ fn two_landings_at_once_leave_one_whole_file() {
     for _ in 0..50 {
         let dir = folder(&[("over.csv", b"old")]);
         let at = |n: &str| dir.path().join(n);
-        assert_eq!(both(&at("over.csv"), Over::Writable), ["landed", "landed"]);
+        let ends = both(&at("over.csv"), Over::Writable);
+        let landed = |e: &String| e == "landed" || e == "denied";
+        assert!(ends.iter().all(landed), "{ends:?}");
+        assert!(ends.contains(&"landed".to_owned()), "{ends:?}");
         let mut ends = both(&at("new.csv"), Over::Nothing);
         ends.sort();
-        assert_eq!(ends, ["Exists", "landed"]);
+        assert!(
+            ends == ["Exists", "landed"] || ends == ["denied", "landed"],
+            "{ends:?}"
+        );
         for name in ["over.csv", "new.csv"] {
             let text = fs::read_to_string(at(name)).unwrap();
             assert!(["a", "b"].iter().any(|t| text == t.repeat(9000)), "{name}");

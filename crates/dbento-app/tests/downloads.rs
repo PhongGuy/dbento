@@ -300,7 +300,7 @@ fn download_texts_name_sizes_and_reasons() {
     let refused = DownloadError::Refused(dbento_core::refuse_database(&db).unwrap_err());
     assert_eq!(
         download_error_text(&refused),
-        "app.db is a database file; choose another name, or delete it first"
+        "app.db is a database file; choose another name"
     );
     let missing = DownloadError::Remote(ObjectBrowseError::NotFound {
         key: "s3://b/a\u{1b}x".into(),

@@ -671,7 +671,7 @@ async fn a_file_that_may_not_be_replaced_is_refused_before_the_statement_runs() 
     let r = export_statement(&mut s, csv(FAILS, &database), &ExportCancel::new(), &quiet).await;
     assert_eq!(
         r.unwrap_err().to_string(),
-        "other.db is a database file; choose another name, or delete it first"
+        "other.db is a database file; choose another name"
     );
     // A cut result lands under another name, which is checked before it is replaced.
     let job = csv(MANY, &fx.dir.path().join("whole.csv"))

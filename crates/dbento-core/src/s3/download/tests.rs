@@ -285,7 +285,7 @@ fn rows(file: &Path) -> i64 {
         .unwrap()
 }
 
-const IS_DATABASE: &str = "app.db is a database file; choose another name, or delete it first";
+const IS_DATABASE: &str = "app.db is a database file; choose another name";
 
 #[tokio::test]
 async fn a_database_another_program_holds_is_never_replaced() {

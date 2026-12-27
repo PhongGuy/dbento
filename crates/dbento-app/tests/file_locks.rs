@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use dbento_app::value_view::{REPLACE_FILE_CAP, read_capped};
-use dbento_core::file_look::EngineHold;
-use dbento_core::holds_database;
+use dbento_core::file_look::{EngineHold, header};
 
 pub(crate) const FULL: &str =
     "too many database files are in use; close all file connections, then try again";
@@ -98,7 +97,10 @@ pub(crate) fn fill_the_table(dir: &Path) -> EngineHold {
     for n in 0..64 {
         let file = dir.join(format!("kept-{n}.db"));
         std::fs::write(&file, b"SQLite format 3\0 and the rest").unwrap();
-        assert!(holds_database(&file), "{n} is looked at and kept");
+        assert!(
+            header(&file).unwrap().is_some(),
+            "{n} is looked at and kept"
+        );
     }
     hold
 }

@@ -23,7 +23,7 @@ use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task};
 
 use crate::browse::{self, BrowseEvent, BrowseState, EditBlock};
 use crate::catalog::catalog_options;
-use crate::export::{EXPORT_REFUSED, ExportEnd, SESSION_REOPENED};
+use crate::export::{EXPORT_REFUSED, ExportEnd, SESSION_REOPENED, land_error_text};
 use crate::grid::{ColumnView, cell_display, fit_width_at};
 use crate::history::{HistoryLog, history_outcome};
 use crate::host_keys::{Gated, with_trust};
@@ -2291,7 +2291,7 @@ impl TabModel {
                         ExportEnd::Cancelled { file, rows }
                     }
                     Err(ExportFailed::Export(ExportError::Destination(e))) => ExportEnd::Refused {
-                        reason: e.to_string(),
+                        reason: land_error_text(&e),
                     },
                     Err(ExportFailed::Export(e)) => ExportEnd::Failed {
                         file,
