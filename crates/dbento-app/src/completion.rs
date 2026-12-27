@@ -22,18 +22,20 @@ pub enum CandidateKind {
     Schema,
     /// An SQL keyword.
     Keyword,
+    /// A snippet, which expands instead of being inserted as it reads.
+    Snippet,
 }
 
 /// One completion item.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
-    /// The name, or the keyword as inserted.
+    /// The name, the keyword as inserted, or the snippet's trigger.
     pub label: String,
-    /// The text to insert: the quoted name, or the keyword.
+    /// The text to insert: the quoted name, the keyword, or the snippet's text.
     pub insert: String,
     /// What the candidate names.
     pub kind: CandidateKind,
-    /// The column type, the relation kind, "schema" or "keyword".
+    /// The column type, the relation kind, "schema", "keyword" or "snippet".
     pub detail: String,
 }
 
@@ -890,6 +892,23 @@ fn site(toks: &[Tok], src: &str, off: usize) -> Option<Site> {
         qualifier,
         relation_context,
     })
+}
+
+/// Whether a snippet may be offered at byte `off` of the statement text `stmt`: None where
+/// keywords are not, else whether the word there is the first of its statement.
+pub fn snippet_site(engine: Engine, stmt: &str, off: usize) -> Option<bool> {
+    if off > stmt.len() || !stmt.is_char_boundary(off) {
+        return None;
+    }
+    let toks = lex(engine, stmt);
+    let site = site(&toks, stmt, off)?;
+    if site.qualifier.is_some() || site.relation_context {
+        return None;
+    }
+    // A SQL Server batch holds several statements, so a `;` inside `stmt` starts one too.
+    let before =
+        (toks.iter().rev()).find(|t| t.kind != TokKind::Comment && t.range.end <= site.word.start);
+    Some(before.is_none_or(|t| t.kind == TokKind::Punct(';')))
 }
 
 /// One relation a FROM or JOIN names, with the alias it is declared under.

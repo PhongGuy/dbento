@@ -25,6 +25,7 @@ pub mod definition_panel;
 pub mod downloads;
 pub mod drafts;
 pub mod editor_completion;
+pub mod editor_snippets;
 pub mod exit;
 pub mod explorer;
 pub mod export;
