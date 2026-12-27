@@ -7,7 +7,7 @@ use dbento_app::catalog::{CatalogData, CatalogQuery, spawn_catalog};
 use dbento_app::results_pane::outcome_note;
 use dbento_app::runner::{Event, RunnerSpec, StatementEnd, spawn_on};
 use dbento_app::txn::WRITE_UNCONFIRMED;
-use dbento_core::{Outcome, ReadOnlyEnforcement, Workspace};
+use dbento_core::{Engine, Outcome, ReadOnlyEnforcement, Workspace};
 use dbento_testkit::{SrDb, surreal_db};
 
 const SR_SECRET_VAR: &str = "DBENTO_SECRET_TEST_SR";
@@ -163,7 +163,7 @@ async fn a_fenced_result_notes_that_its_changes_were_rolled_back() {
     assert_eq!(rows, 1);
     assert!(o.rolled_back);
     assert_eq!(
-        outcome_note("RETURN fn::w()", &o).as_deref(),
+        outcome_note(Some(Engine::Surrealdb), "RETURN fn::w()", &o).as_deref(),
         Some("any changes were rolled back")
     );
     assert_eq!(db.count("fnt").await, 0, "the fence undid the write");
@@ -171,7 +171,10 @@ async fn a_fenced_result_notes_that_its_changes_were_rolled_back() {
     let (_b, writer) = sr_spec(&db, ("ro", "root"), "");
     let (o, _) = outcome_of(writer, "CREATE w:1 SET x = 1").await;
     assert!(!o.rolled_back);
-    assert_eq!(outcome_note("CREATE w:1 SET x = 1", &o), None);
+    assert_eq!(
+        outcome_note(Some(Engine::Surrealdb), "CREATE w:1 SET x = 1", &o),
+        None
+    );
     assert_eq!(db.count("w").await, 1);
 }
 

@@ -8,6 +8,7 @@ use dbento_core::{
 };
 
 use crate::catalog::CatalogQuery;
+use crate::run_target::line_ends;
 use crate::schema_tree::{CatalogTree, lone_schema};
 
 /// What a candidate names.
@@ -643,14 +644,14 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$' || (!c.is_ascii() && c.is_alphanumeric())
 }
 
-/// Splits one statement into words, quoted names, strings, comments and punctuation. Dollar
-/// quotes and nested comments are Postgres's, which DuckDB shares (a bracket opens its list);
-/// brackets and backticks quote names on SQLite.
+/// Splits one statement into words, quoted names, strings, comments and punctuation. A line
+/// comment runs to the engine's [`line_ends`].
+/// Dollar quotes and nested comments are Postgres's, which DuckDB shares (a bracket opens its
+/// list); brackets and backticks quote names on SQLite.
 /// MySQL is read under the default `sql_mode`: backslash escapes, `"` quotes a string, `#` and
 /// `-- ` start line comments, and only backticks quote names.
 /// SQL Server mirrors core's T-SQL lexer: `[..]` and `"..."` quote names with the close
-/// doubled, `N'..'` is a string, `--` runs to `\n` or `\r`, comments nest, and `@` and `#` are
-/// word characters.
+/// doubled, `N'..'` is a string, comments nest, and `@` and `#` are word characters.
 /// SurrealDB reads `'..'` and `"..."` as strings with backslash escapes (one `rdubsf` prefix
 /// letter joins them), backticks and `⟨..⟩` as names, `--`, `//` and `#` as line comments, and
 /// `::` as part of a function path word.
@@ -679,13 +680,7 @@ pub(crate) fn lex(engine: Engine, s: &str) -> Vec<Tok> {
             i += c.len_utf8();
             continue;
         } else if line_comment {
-            let end = s[i..]
-                .find(|ch| {
-                    ch == '\n'
-                        || ((ms || sr) && ch == '\r')
-                        || (sr && matches!(ch, '\u{85}' | '\u{2028}' | '\u{2029}'))
-                })
-                .map_or(s.len(), |n| i + n);
+            let end = s[i..].find(line_ends(engine)).map_or(s.len(), |n| i + n);
             (TokKind::Comment, end, true)
         } else if s[i..].starts_with("/*") {
             let (end, open) = block_comment(s, i, pg || ms);

@@ -25,6 +25,7 @@ mod browse_state;
 mod browse_tab;
 mod browse_view;
 mod budget;
+mod carriage_return;
 mod catalog;
 mod cell_filter;
 mod chrome;

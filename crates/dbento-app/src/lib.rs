@@ -13,6 +13,7 @@ pub mod approvals_panel;
 pub mod bench;
 pub mod bench_driver;
 pub mod browse;
+pub mod carriage_return;
 pub mod catalog;
 pub mod comment;
 pub mod completion;
