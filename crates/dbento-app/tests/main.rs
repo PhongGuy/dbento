@@ -294,6 +294,7 @@ mod ssh_prompt;
 mod ssh_share;
 mod staged;
 mod staged_rows;
+mod stalled_stream;
 mod start;
 mod start_card;
 mod state_dir;

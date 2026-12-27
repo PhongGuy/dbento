@@ -18,7 +18,7 @@ fn sr_spec(db: &SrDb, login: (&str, &str), extra: &str) -> (tempfile::TempDir, R
 }
 
 /// `sr_spec` dialling `port`, where a relay to `db` may listen.
-fn sr_spec_at(
+pub(crate) fn sr_spec_at(
     db: &SrDb,
     port: u16,
     login: (&str, &str),
