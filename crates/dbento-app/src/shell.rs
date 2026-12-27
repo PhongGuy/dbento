@@ -4859,8 +4859,9 @@ impl Shell {
     }
 
     /// Takes one report from the watcher of `generation`: a failure, of the whole watch or of
-    /// `snippets/` alone, is kept for display, and a change starts a reload. Reports from any watcher
-    /// but the current one are dropped.
+    /// `snippets/` alone, is kept for display, and a change starts a reload. Once `snippets/` is
+    /// watched again its files are reread. Reports from any watcher but the current one are
+    /// dropped.
     pub fn watch_event(
         &mut self,
         generation: u64,
@@ -4877,6 +4878,10 @@ impl Shell {
             self.watch_problem = Some(reason);
             cx.notify();
         } else if let WatchEvent::SnippetsWatch { problem } = event {
+            // What changed while nobody watched was never reported, so read the files again.
+            if problem.is_none() {
+                self.load_snippets(cx);
+            }
             self.snippets_watch_problem = problem;
             cx.notify();
         } else {
@@ -8208,7 +8213,10 @@ impl Shell {
                     cx.notify();
                 }))
         });
-        let snippets_watch = self.snippets_watch_problem.as_deref().map(|why| {
+        // A failed watch of the whole workspace already covers `snippets/`.
+        let snippets_only = self.snippets_watch_problem.as_deref();
+        let snippets_only = snippets_only.filter(|_| self.watch_problem.is_none());
+        let snippets_watch = snippets_only.map(|why| {
             let says = workspace_reload::snippet_watch_text(why);
             update_banner::label(
                 "workspace-banner-snippets-watch",

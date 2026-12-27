@@ -187,8 +187,34 @@ fn an_unwatched_folder_says_so_until_it_is_watched_again(cx: &mut TestAppContext
     write_snippet(o.fx.dir.path(), "zap.sql", "SELECT 1");
     click_id(cx, o.win, "workspace-banner-reload");
     assert!(offered(cx, &o.shell, "zap").is_some());
+    write_snippet(o.fx.dir.path(), "unseen.sql", "SELECT 2");
     tell(cx, None);
     assert!(!present(cx, o.win, "workspace-banner"));
+    assert_eq!(
+        offered(cx, &o.shell, "unseen").as_deref(),
+        Some("SELECT 2"),
+        "what changed unwatched is read once watching works"
+    );
+}
+
+#[gpui_kit::test]
+fn a_failed_watch_of_the_workspace_speaks_for_the_snippets_too(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let generation = o.shell.read_with(cx, |s, _| s.watch_generation());
+    let why = || "no more watches".to_owned();
+    on_shell(cx, o.win, &o.shell, |s, w, cx| {
+        let event = WatchEvent::SnippetsWatch {
+            problem: Some(why()),
+        };
+        s.watch_event(generation, event, w, cx);
+    });
+    assert!(present(cx, o.win, "workspace-banner-snippets-watch"));
+    on_shell(cx, o.win, &o.shell, |s, w, cx| {
+        s.watch_event(generation, WatchEvent::Failed { reason: why() }, w, cx);
+    });
+    assert!(present(cx, o.win, "workspace-banner-watch"));
+    assert!(present(cx, o.win, "workspace-banner-reload"));
+    assert!(!present(cx, o.win, "workspace-banner-snippets-watch"));
 }
 
 #[gpui_kit::test]
