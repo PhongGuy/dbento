@@ -1030,6 +1030,7 @@ async fn a_mysql_read_cut_mid_wait_leaves_the_next_run_whole() {
 }
 
 /// The host and port of an `http://host:port` address.
+#[cfg(any(feature = "libsql", feature = "s3"))]
 fn http_address(url: &str) -> (String, u16) {
     let (host, port) = url.trim_start_matches("http://").rsplit_once(':').unwrap();
     (host.to_owned(), port.trim_end_matches('/').parse().unwrap())
