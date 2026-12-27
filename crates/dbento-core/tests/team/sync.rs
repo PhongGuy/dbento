@@ -330,3 +330,38 @@ fn a_snippet_reaches_a_teammate_and_a_conflict_keeps_both_sides() {
     let mine = fs::read_to_string(store.copy_path(FILE)).unwrap();
     assert_eq!(mine, "select 'mine';\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_link_a_teammate_pushed_as_snippets_stops_nobody_and_can_be_fixed() {
+    let sb = Sandbox::new();
+    sb.origin();
+    let (a, b) = (sb.clone_as("a"), sb.clone_as("b"));
+    let away = sb.path().join("away");
+    write(&away, "rec.sql", "private\n");
+    std::os::unix::fs::symlink(&away, a.join("snippets")).unwrap();
+    sb.git(&a, &["add", "snippets"]);
+    sb.git(&a, &["commit", "-qm", "link"]);
+    sb.git(&a, &["push", "-q", "origin", "main"]);
+    assert_eq!(sync(&sb, &b, &sb.options()).unwrap(), SyncOutcome::Synced);
+    // Dbento checks a link out as a file holding its target.
+    assert_eq!(read(&b, "snippets").as_deref(), away.to_str());
+    write(&b, "queries/b.sql", "select 3;\n");
+    assert_eq!(sync(&sb, &b, &sb.options()).unwrap(), SyncOutcome::Synced);
+    assert_eq!(
+        sb.origin_show("queries/b.sql").as_deref(),
+        Some("select 3;\n")
+    );
+
+    sb.git(&a, &["pull", "-q", "--ff-only", "origin", "main"]);
+    sb.git(&a, &["rm", "-q", "snippets"]);
+    write(&a, "snippets/rec.sql", "select 1;\n");
+    sb.git(&a, &["add", "snippets"]);
+    sb.git(&a, &["commit", "-qm", "fix"]);
+    sb.git(&a, &["push", "-q", "origin", "main"]);
+    // An edit of its own makes the teammate rebase onto the fix.
+    write(&b, "queries/b.sql", "select 4;\n");
+    assert_eq!(sync(&sb, &b, &sb.options()).unwrap(), SyncOutcome::Synced);
+    assert_eq!(read(&b, "snippets/rec.sql").as_deref(), Some("select 1;\n"));
+    assert_eq!(read(&away, "rec.sql").as_deref(), Some("private\n"));
+}

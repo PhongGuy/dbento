@@ -259,3 +259,115 @@ fn a_snippets_folder_removed_with_git_rm_is_committed() {
     assert!(commit(&sb, &w).unwrap());
     assert_eq!(sb.git(&w, &["ls-tree", "-r", "HEAD", "snippets"]), "");
 }
+
+/// A workspace whose HEAD holds two snippets and whose dbento.toml has an unsaved edit.
+fn with_team_snippets(sb: &Sandbox) -> PathBuf {
+    let w = workspace(sb);
+    write(&w, "snippets/a.sql", "select 1;\n");
+    write(&w, "snippets/b.sql", "select 2;\n");
+    assert!(commit(sb, &w).unwrap(), "the snippets are committed");
+    write(&w, "dbento.toml", "name = \"edited\"\n");
+    w
+}
+
+/// Asserts that a save is refused for the snippets folder and changes neither HEAD nor the index.
+fn refused_untouched(sb: &Sandbox, w: &Path, what: &str) {
+    let staged = || sb.git(w, &["diff", "--cached", "--name-status"]);
+    let before = (sb.rev(w, "HEAD"), staged());
+    let err = commit(sb, w).unwrap_err();
+    assert!(matches!(err, SyncError::UnusableSnippets), "{what}: {err}");
+    assert_eq!(
+        err.to_string(),
+        "snippets must be a readable folder and not a link; nothing was synced",
+        "{what}"
+    );
+    assert_eq!((sb.rev(w, "HEAD"), staged()), before, "{what}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_team_snippets_is_refused_and_never_read_through() {
+    for rule in ["snippets\n", "snippets/\n", ""] {
+        // With a private file for one team file, then for each of them.
+        for names in [&["a.sql"][..], &["a.sql", "b.sql"]] {
+            let sb = Sandbox::new();
+            let w = with_team_snippets(&sb);
+            write(&w, ".gitignore", rule);
+            let away = sb.path().join("away");
+            for name in names {
+                write(&away, name, "private\n");
+            }
+            fs::remove_dir_all(w.join("snippets")).unwrap();
+            std::os::unix::fs::symlink(&away, w.join("snippets")).unwrap();
+            refused_untouched(&sb, &w, &format!("{rule:?} {names:?}"));
+        }
+    }
+}
+
+#[test]
+fn a_file_in_place_of_team_snippets_is_refused() {
+    let sb = Sandbox::new();
+    let w = with_team_snippets(&sb);
+    fs::remove_dir_all(w.join("snippets")).unwrap();
+    write(&w, "snippets", "not a folder\n");
+    refused_untouched(&sb, &w, "known to HEAD and the index");
+    sb.git(&w, &["rm", "-rq", "--cached", "snippets"]);
+    refused_untouched(&sb, &w, "known to HEAD alone");
+    // Removing it is a delete like any other.
+    fs::remove_file(w.join("snippets")).unwrap();
+    assert!(commit(&sb, &w).unwrap());
+    assert_eq!(sb.git(&w, &["ls-tree", "-r", "HEAD", "snippets"]), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_snippets_folder_that_cannot_be_read_is_not_taken_for_empty() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sb = Sandbox::new();
+    let w = with_team_snippets(&sb);
+    let dir = w.join("snippets");
+    let mode = |bits| fs::set_permissions(&dir, fs::Permissions::from_mode(bits)).unwrap();
+    // Neither, only listing, only entering.
+    for bits in [0o000, 0o444, 0o311] {
+        mode(bits);
+        // Root reads anything, so there is nothing to see.
+        if bits == 0 && fs::read_dir(&dir).is_ok() {
+            return;
+        }
+        refused_untouched(&sb, &w, &format!("{bits:o}"));
+    }
+    mode(0o755);
+    assert!(commit(&sb, &w).unwrap());
+    assert_eq!(committed(&sb, &w), ["dbento.toml"], "nothing was deleted");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_git_does_not_know_is_left_out_of_a_save() {
+    for rule in ["snippets\n", "snippets/\n", "# none\n"] {
+        let sb = Sandbox::new();
+        let w = workspace(&sb);
+        let away = sb.path().join("away");
+        write(&away, "own.sql", "private\n");
+        std::os::unix::fs::symlink(&away, w.join("snippets")).unwrap();
+        write(&w, ".gitignore", rule);
+        write(&w, "dbento.toml", "name = \"edited\"\n");
+        assert!(commit(&sb, &w).unwrap(), "{rule:?}");
+        assert_eq!(
+            committed(&sb, &w),
+            [".gitignore", "dbento.toml"],
+            "{rule:?}"
+        );
+        assert!(!commit(&sb, &w).unwrap(), "{rule:?}: nothing is left over");
+    }
+}
+
+#[test]
+fn a_file_git_does_not_know_is_left_out_of_a_save() {
+    let sb = Sandbox::new();
+    let w = workspace(&sb);
+    write(&w, "snippets", "not a folder\n");
+    write(&w, "dbento.toml", "name = \"edited\"\n");
+    assert!(commit(&sb, &w).unwrap());
+    assert_eq!(committed(&sb, &w), ["dbento.toml"]);
+}
