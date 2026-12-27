@@ -1,8 +1,8 @@
 use super::holder::Holder;
 use super::support::{client, gated, get, head, key, names, stub};
 use crate::aws::AwsCancel;
-use crate::s3::download::download;
-use crate::{DownloadError, DownloadOptions, LandError, ObjectBrowseError};
+use crate::s3::download::{download, land};
+use crate::{DownloadError, DownloadOptions, LandError, Landing, ObjectBrowseError, Over};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -341,6 +341,18 @@ async fn a_target_that_becomes_a_database_meanwhile_is_kept() {
     );
     assert_eq!(rows(&dest), 1);
     assert_eq!(names(dir.path()), ["out.bin"]);
+}
+
+#[tokio::test]
+async fn a_cancel_too_late_for_one_download_does_not_stop_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = AwsCancel::new();
+    let landing = Landing::begin(&dir.path().join("out.bin"), Over::Nothing, false).unwrap();
+    cancel.cancel();
+    land(&cancel, landing).await.unwrap();
+    assert_eq!(names(dir.path()), ["out.bin"], "the file landed");
+    let next = cancel.guard(std::future::ready(())).await;
+    assert!(next.is_ok(), "{next:?}");
 }
 
 #[tokio::test]

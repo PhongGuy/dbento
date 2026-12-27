@@ -113,13 +113,20 @@ pub(crate) async fn download(
         .guard(run)
         .await
         .map_err(|_| DownloadError::Cancelled)??;
-    // Outside the guard: a landing runs to its end on its own thread, so a cancel here would be
-    // reported for a file that then appears.
-    blocking(move || landing.land()).await?;
+    land(cancel, landing).await?;
     Ok(DownloadReport {
         bytes,
         path: dest.to_owned(),
     })
+}
+
+/// Lands the file, cancelled or not: this runs to its end on its own thread, so a cancel would be
+/// reported for a file that then appears.
+async fn land(cancel: &AwsCancel, landing: Landing) -> Result<(), DownloadError> {
+    let landed = blocking(move || landing.land()).await;
+    // A cancel that came too late for this download must not stop the session's next call.
+    cancel.spend();
+    landed
 }
 
 /// Runs a step of the landing off the async threads.
@@ -135,6 +142,8 @@ async fn blocking<T: Send + 'static>(
             | LandError::InUse { .. }
             | LandError::DatabasePart { .. }
             | LandError::NotAFile { .. }
+            | LandError::FolderName { .. }
+            | LandError::NoFolder { .. }
             | LandError::BrokenLink { .. }
             | LandError::ReadOnly { .. }
             | LandError::Unchecked { .. }
