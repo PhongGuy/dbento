@@ -112,7 +112,11 @@ fn problems_are_counted_listed_and_dismissed_until_they_change(cx: &mut TestAppC
     assert_eq!(line, format!("{BAD_LINE} 2 more problems."));
     click_id(cx, o.win, "workspace-banner-snippets-all");
     let list = label_of(cx, o.win, "confirm-detail").unwrap();
-    let files: Vec<_> = list.lines().map(|l| l.split(' ').next().unwrap()).collect();
+    // A blank line between them, since a long problem wraps.
+    let files: Vec<_> = list
+        .split("\n\n")
+        .map(|l| l.split(' ').next().unwrap())
+        .collect();
     assert_eq!(
         files,
         ["snippets/bad.sql", "snippets/c.sql", "snippets/d.sql"]
