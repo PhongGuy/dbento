@@ -84,6 +84,8 @@ pub use env_targets::{
 pub mod paths;
 pub use paths::StatePaths;
 
+pub mod ddl;
+
 pub mod ai_policy;
 pub use ai_policy::{
     AiTuningPolicy, AppendAuditError, AuditOutcome, Limit, LogOutcome, ReadLogError,
