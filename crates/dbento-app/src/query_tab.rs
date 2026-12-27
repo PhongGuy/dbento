@@ -19,7 +19,7 @@ use dbento_core::{
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp,
+    Editor, EditorState, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, OutdentInline,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarAxis;
@@ -29,9 +29,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, EventEmitter, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, EventEmitter,
+    Focusable as _, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Render, Role,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt,
     UniformListScrollHandle, WeakEntity, Window, div, px, uniform_list,
 };
 
@@ -1664,6 +1664,46 @@ impl QueryTab {
         }
     }
 
+    // Tab accepts the highlighted row, else goes to the next stop. A row that would change
+    // nothing must not hold the user in a stop they have finished typing.
+    fn tab_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let popup = self.completion.read(cx);
+        let accepts = popup.is_live(window, cx) && !popup.repeats_typed(cx);
+        if accepts || !self.jump_key(window, cx, EditorSnippets::go_next) {
+            self.popup_key(window, cx, |p, window, cx| p.accept(None, window, cx));
+        }
+    }
+
+    // Moves between snippet stops with `go` and keeps the key from the editor; false when no
+    // stop took it. The popup is closed by hand, since a jump can leave the caret in place.
+    fn jump_key(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        go: impl FnOnce(&mut EditorSnippets, &Window, &mut Context<EditorSnippets>) -> bool,
+    ) -> bool {
+        let moved = self.snippets.update(cx, |s, cx| go(s, window, cx));
+        if moved {
+            cx.stop_propagation();
+            self.dismiss_completion(cx);
+        }
+        moved
+    }
+
+    // Escape closes the popup first and ends the snippet session on the next press. The search
+    // panel's Escape and an input method's cancel are not the session's.
+    fn escape_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.completion.read(cx).is_live(window, cx) {
+            return self.popup_key(window, cx, |p, _, cx| p.close(cx));
+        }
+        let editor = self.editor.read(cx);
+        let typing = editor.focus_handle(cx).is_focused(window) && !editor.is_composing();
+        if typing && self.snippets.read(cx).current().is_some() {
+            cx.stop_propagation();
+            self.snippets.update(cx, |s, _| s.end());
+        }
+    }
+
     /// Stops the run; one waiting on its question skips that statement and ends the script.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| {
@@ -2707,10 +2747,13 @@ impl Render for QueryTab {
                 }
             }))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                this.popup_key(window, cx, |p, window, cx| p.accept(None, window, cx))
+                this.tab_key(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                this.jump_key(window, cx, EditorSnippets::go_back);
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                this.popup_key(window, cx, |p, _, cx| p.close(cx))
+                this.escape_key(window, cx);
             }))
             .child(self.completion.clone())
             .context_menu({

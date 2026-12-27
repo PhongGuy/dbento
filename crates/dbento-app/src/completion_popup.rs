@@ -126,6 +126,15 @@ impl CompletionPopup {
             && e.text().len() == self.len
     }
 
+    /// Whether the highlighted row would insert exactly the text it replaces. False when the
+    /// popup is closed or the text has changed since the answer.
+    pub fn repeats_typed(&self, cx: &App) -> bool {
+        let text = self.editor.read(cx).text();
+        text.len() == self.len
+            && (self.items.get(self.selected))
+                .is_some_and(|c| text.slice(self.replace.clone()) == c.insert)
+    }
+
     /// Moves the highlight `step` rows, wrapping, and scrolls it into view.
     pub fn select_by(&mut self, step: isize, cx: &mut Context<Self>) {
         let n = self.items.len() as isize;

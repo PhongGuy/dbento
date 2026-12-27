@@ -288,6 +288,7 @@ mod shortcut_recorder;
 mod sidebar;
 mod smooth_scroll;
 mod snippet_editor;
+mod snippet_keys;
 mod snippet_probes;
 mod sort_after_edit;
 mod ssh_form;
