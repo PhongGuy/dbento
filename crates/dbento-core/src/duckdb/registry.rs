@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use ::duckdb::{AccessMode, Config, Connection};
+use dbento_workspace::file_look::EngineHold;
 
 use crate::reached::{FileId, opened};
 use crate::session::ConnectError;
@@ -28,6 +29,8 @@ pub(crate) enum Mode {
 /// identity of the file at the open.
 struct Entry {
     root: Connection,
+    /// After `root`, so the instance has closed its file when this drops.
+    _hold: EngineHold,
     mode: Mode,
     sessions: usize,
     file: Option<FileId>,
@@ -92,13 +95,15 @@ pub(crate) fn open(path: &Path, mode: Mode) -> Result<Lease, ConnectError> {
         });
     }
     let config = config(mode)?;
-    let (root, file) = opened(&key, || Connection::open_with_flags(&key, config))
+    let hold = EngineHold::new();
+    let (root, file) = opened(&key, &hold, || Connection::open_with_flags(&key, config))
         .map_err(|e| open_error(path, &e))?;
     let conn = root.try_clone().map_err(|e| open_error(path, &e))?;
     open.insert(
         key.clone(),
         Entry {
             root,
+            _hold: hold,
             mode,
             sessions: 1,
             file: file.clone(),

@@ -1,5 +1,7 @@
 //! A connection's link state, as the explorer and the status bar show it.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use dbento_core::{
     ConnectError, ConnectionConfig, EnvTargets, EnvUse, HintAudience, SecretError, SecretSource,
     env_target_fix, pin_env_target, proxy_password_env_var,
@@ -55,6 +57,47 @@ impl LinkState {
             LinkState::Failed(_) => 3,
         }
     }
+}
+
+static CLOCK: AtomicU64 = AtomicU64::new(1);
+
+/// The next stamp, from 1 up: later news anywhere in the process gets a higher one.
+pub(crate) fn stamp() -> u64 {
+    CLOCK.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One session's link with when it last connected and last failed, so that news from different
+/// sessions can be put in order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct LinkNews {
+    /// The session's link.
+    pub state: LinkState,
+    /// The stamp of its last successful connect.
+    pub connected_at: Option<u64>,
+    /// The stamp of its last failure.
+    pub failed_at: Option<u64>,
+}
+
+impl LinkNews {
+    /// News of `state` with its two stamps.
+    pub fn new(state: LinkState, connected_at: Option<u64>, failed_at: Option<u64>) -> Self {
+        LinkNews {
+            state,
+            connected_at,
+            failed_at,
+        }
+    }
+}
+
+/// The merged link of one connection's sessions, `good` being the stamp of its last successful
+/// connect, 0 for none. A failure older than `good` counts as Idle.
+pub fn merged(news: impl IntoIterator<Item = LinkNews>, good: u64) -> LinkState {
+    news.into_iter().fold(LinkState::Idle, |link, n| {
+        let retired =
+            matches!(n.state, LinkState::Failed(_)) && n.failed_at.is_some_and(|at| at < good);
+        link.merge(if retired { LinkState::Idle } else { n.state })
+    })
 }
 
 /// A failed connect as core typed it: the secret lookup or the connect itself.

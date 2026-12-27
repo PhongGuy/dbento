@@ -50,6 +50,7 @@ mod datagrip_read;
 mod dbeaver_read;
 mod derived;
 mod derived_sessions;
+mod direct_opens;
 mod dropped_first_step;
 mod duckdb_ask;
 mod duckdb_cancel;
@@ -83,6 +84,8 @@ mod explain_plan;
 mod explain_request;
 mod export_gated;
 mod export_whole;
+#[cfg(unix)]
+mod file_locks;
 mod file_open;
 mod fkeys_my;
 mod fkeys_pg;

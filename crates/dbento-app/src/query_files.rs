@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use dbento_core::{Workspace, holds_database};
+use dbento_core::{Workspace, database_in_the_way};
 use gpui_kit::{App, SharedString, Window};
 
 use crate::confirm::{TextAsk, TextConfirm, ask_text_confirming};
@@ -138,7 +138,8 @@ pub fn save_target(picked: &Path, database: &Path) -> Result<PathBuf, String> {
 }
 
 /// Why the existing `path` must not be written as a script: it is not a regular file, or its
-/// header is a SQLite or DuckDB database. None when it may be, or does not exist.
+/// header is a SQLite or DuckDB database, or too many of those are in use to look at it. None
+/// when it may be, or does not exist.
 pub fn not_a_script(path: &Path) -> Option<String> {
     let name = path
         .file_name()
@@ -146,7 +147,7 @@ pub fn not_a_script(path: &Path) -> Option<String> {
     // A header is read only from a regular file: a FIFO would block the read.
     match std::fs::metadata(path) {
         Ok(meta) if !meta.is_file() => Some(format!("{name} is not a file")),
-        Ok(_) if holds_database(path) => Some(format!("{name} is a database file")),
-        Ok(_) | Err(_) => None,
+        Ok(_) => database_in_the_way(path, &name),
+        Err(_) => None,
     }
 }

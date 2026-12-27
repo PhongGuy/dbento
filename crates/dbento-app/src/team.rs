@@ -2,10 +2,12 @@
 //! the session that runs the sync of an open bound workspace. Without installed hooks the app
 //! shows no team UI at all.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use dbento_core::file_look::{Look, too_many_files};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
     BindingRecord, ConflictStore, GitOptions, SyncConfig, SyncState, SyncStatus, TeamFile,
@@ -218,6 +220,19 @@ impl TeamSession {
     pub fn saved_copy(&self, rel: &str) -> Option<String> {
         let path = self.conflicts.as_ref()?.copy_path(rel);
         std::fs::read_to_string(path).ok()
+    }
+
+    /// The text of the server's side of conflicted `rel`, which is on disk; empty when there is
+    /// none to read. Err is the notice text when too many database files are in use to look.
+    pub fn server_side(&self, rel: &str) -> Result<String, String> {
+        let mut text = String::new();
+        // The path may be a database a session has open.
+        let read = Look::regular(&self.dir.join(rel)).and_then(|mut l| l.read_to_string(&mut text));
+        match read {
+            Ok(_) => Ok(text),
+            Err(e) if too_many_files(&e) => Err(format!("{rel} cannot be read: {e}")),
+            Err(_) => Ok(String::new()),
+        }
     }
 
     /// Shows `view` as the sync's status, telling the window when a conflict left the list.

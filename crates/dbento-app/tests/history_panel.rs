@@ -182,6 +182,51 @@ fn a_dash_dash_line_inside_a_literal_stays_in_the_label() {
 }
 
 #[test]
+fn a_statement_behind_a_comment_ended_by_a_carriage_return_stays_in_the_label() {
+    let sql = "-- c\rDELETE FROM a\nWHERE id <= 2";
+    for engine in [
+        Engine::Postgres,
+        Engine::Duckdb,
+        Engine::Mssql,
+        Engine::Surrealdb,
+    ] {
+        assert_eq!(
+            one_line(engine, sql),
+            "DELETE FROM a WHERE id <= 2",
+            "{engine:?}"
+        );
+    }
+    for engine in [Engine::Sqlite, Engine::Libsql, Engine::Mysql] {
+        assert_eq!(one_line(engine, sql), "WHERE id <= 2", "{engine:?}");
+    }
+    let pg = |sql| one_line(Engine::Postgres, sql);
+    assert_eq!(pg("-- a\r-- b\r\n-- c\r\rSELECT 1"), "SELECT 1");
+    // The literal opens behind the return, so its `--` line is text; one left open is not read.
+    assert_eq!(pg("-- it's\rSELECT 'a\n-- b'"), "SELECT 'a -- b'");
+    assert_eq!(pg("-- c\rSELECT 'open\n-- dropped"), "SELECT 'open");
+}
+
+#[gpui_kit::test]
+fn a_row_without_its_connection_hides_no_line(cx: &mut TestAppContext) {
+    let (fx, files, win, shell) = started(cx);
+    let mut h = History::open(&AppPaths::in_dir(files.path()).history).unwrap();
+    let sql = "SELECT 5\n--1";
+    h.append(&HistoryEntry::new(
+        SystemTime::now(),
+        fx.ws.dir(),
+        "gone",
+        sql,
+        Duration::ZERO,
+        OK,
+    ))
+    .unwrap();
+    // Searching reads the file again.
+    let panel = shell.read_with(cx, |s, _| s.history_panel().unwrap().clone());
+    panel.update(cx, |p, cx| p.set_connection_filter(Some("gone".into()), cx));
+    wait_rows(cx, win, &["SELECT 5 --1"]);
+}
+
+#[test]
 fn a_comment_only_statement_shows_its_first_line() {
     assert_eq!(
         one_line(Engine::Sqlite, "\n  -- just a note  \n-- another"),

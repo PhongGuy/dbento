@@ -5,6 +5,7 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use dbento_workspace::file_look::{DUCKDB_MAGIC, EngineHold, Look, SQLITE_MAGIC, too_many_files};
 use sha2::{Digest as _, Sha256};
 
 use crate::workspace::{Engine, Workspace};
@@ -66,8 +67,6 @@ pub enum FileOpenError {
     },
 }
 
-const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-const DUCKDB_MAGIC: &[u8; 4] = b"DUCK";
 /// Extensions under which a zero-byte file is taken as a new, empty SQLite database.
 const EMPTY_SQLITE_EXTENSIONS: [&str; 3] = ["sqlite", "sqlite3", "db"];
 
@@ -115,16 +114,26 @@ pub fn sniff(path: &Path) -> Result<FileKind, FileOpenError> {
     }
 }
 
-/// Whether the first bytes of `path` are a SQLite or DuckDB header, whatever its name;
-/// false when it cannot be read.
+/// Whether the first bytes of `path` are a SQLite or DuckDB header, whatever its name; false
+/// when it cannot be read. True when too many database files are in use to look at it, so a save
+/// never replaces a database unseen.
 pub fn holds_database(path: &Path) -> bool {
-    read_head(path).is_ok_and(|head| header_kind(&head).is_some())
+    database_in_the_way(path, "").is_some()
+}
+
+/// Why a save must not replace `path`, which the text calls `name`: [`holds_database`] is true
+/// of it. When it could not be looked at, the text says what to do about that.
+pub fn database_in_the_way(path: &Path, name: &str) -> Option<String> {
+    match read_head(path) {
+        Ok(head) => header_kind(&head).map(|_| format!("{name} is a database file")),
+        Err(e) => too_many_files(&e).then(|| format!("{name} cannot be checked: {e}")),
+    }
 }
 
 /// The first 16 bytes of `path`, fewer for a shorter file.
 fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut head = Vec::with_capacity(16);
-    std::fs::File::open(path)?.take(16).read_to_end(&mut head)?;
+    Look::regular(path)?.take(16).read_to_end(&mut head)?;
     Ok(head)
 }
 
@@ -220,6 +229,7 @@ fn probe_sqlite(path: &Path) -> Result<(), FileOpenError> {
     let open_error = |e: rusqlite::Error| FileOpenError::Open {
         message: e.to_string(),
     };
+    let _hold = EngineHold::new();
     let conn =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(open_error)?;

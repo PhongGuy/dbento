@@ -16,6 +16,7 @@ use crate::query_tab::QueryTab;
 use crate::results_pane::{
     MORE_ROWS, MORE_ROWS_RELEASED, format_rows, kept_rows, row_count, stopped,
 };
+use crate::run_target::line_ends;
 use crate::runner::{StatementEnd, StopReason};
 use crate::sidebar::{color_name, tag_color};
 use crate::tab_model::{Aftermath, CapView, StatementResult, TabModel};
@@ -46,7 +47,8 @@ pub fn first_line(text: &str) -> Option<&str> {
 /// in `engine`'s language are skipped (Postgres's when None); a statement of comments alone
 /// keeps its first non-blank line, and blank text gives "".
 pub fn statement_label(sql: &str, engine: Option<Engine>) -> String {
-    let language = engine.unwrap_or(Engine::Postgres).capabilities().language;
+    let engine = engine.unwrap_or(Engine::Postgres);
+    let language = engine.capabilities().language;
     let marker = language.line_comment();
     // Redis commands have no block comment; every other language takes /* */.
     let blocks = language != QueryLanguage::RedisCommands;
@@ -55,7 +57,7 @@ pub fn statement_label(sql: &str, engine: Option<Engine>) -> String {
         rest = rest.trim_start();
         if let Some(m) = marker.filter(|m| rest.starts_with(m)) {
             rest = rest[m.len()..]
-                .split_once('\n')
+                .split_once(line_ends(engine))
                 .map_or("", |(_, after)| after);
         } else if blocks && let Some(body) = rest.strip_prefix("/*") {
             rest = body.split_once("*/").map_or("", |(_, after)| after);

@@ -84,7 +84,7 @@ use crate::keymap::{
     ToggleValuePanel, all_keys_for, chip_keys, keys_for,
 };
 use crate::launch::Target;
-use crate::link::{ConnectFailure, LinkState, pin_retarget, secret_failure};
+use crate::link::{ConnectFailure, LinkNews, pin_retarget, secret_failure};
 use crate::memory_trim::Trimmer;
 use crate::nav::{Hop, NavHistory};
 use crate::palette::{self, Mode, PaletteCommand, PaletteEvent, PaletteInit, TableRef};
@@ -3510,19 +3510,18 @@ impl Shell {
         }
     }
 
-    // Hands the explorer every tab session's link, merged per connection name, and the
+    // Hands the explorer every tab session's news per connection name, and the
     // connections a tab session reported read-only, which the lock draws like the badge.
     fn sync_links(&self, cx: &mut Context<Self>) {
         let Some(sidebar) = self.sidebar.clone() else {
             return;
         };
-        let mut links: HashMap<String, LinkState> = HashMap::new();
+        let mut links: HashMap<String, Vec<LinkNews>> = HashMap::new();
         let mut read_only = HashSet::new();
         for tab in &self.tabs {
             let model = tab.read(cx).model().read(cx);
-            let link = model.link();
             let entry = links.entry(model.spec().connection.clone()).or_default();
-            *entry = std::mem::take(entry).merge(link);
+            entry.push(model.news());
             if model.read_only() == Some(true) {
                 read_only.insert(model.spec().connection.clone());
             }
@@ -5067,7 +5066,13 @@ impl Shell {
             return;
         };
         let session = team.read(cx);
-        let theirs = std::fs::read_to_string(session.dir().join(&path)).unwrap_or_default();
+        let theirs = match session.server_side(&path) {
+            Ok(text) => text,
+            Err(text) => {
+                let kind = ui::NoticeKind::Warning;
+                return ui::notice(window, cx, ui::Notice { text, kind });
+            }
+        };
         let mine = session.saved_copy(&path).unwrap_or_default();
         let reply = ask(
             Ask {

@@ -22,9 +22,11 @@ use gpui_kit::{
     uniform_list,
 };
 
+use crate::completion::{Tok, TokKind, lex};
 use crate::history::HistoryLog;
 use crate::pick_row::{ConnectionPick, dot_slot, pick_row, pickable_connections};
 use crate::results_pane::format_rows;
+use crate::run_target::{ends_inside_a_line, line_ends};
 use crate::scroll::scroll_list;
 use crate::sidebar::{Sidebar, color_name, tag_color};
 use crate::status_bar::{first_line, format_elapsed};
@@ -232,9 +234,11 @@ impl HistoryPanel {
             .map(|ix| {
                 let entry = &self.rows[ix];
                 let conn = self.workspace.connection(entry.connection());
-                // A connection since removed lexes as Postgres, the stricter of the two.
-                let engine = conn.as_ref().map_or(Engine::Postgres, |c| c.engine());
-                let sql = one_line(engine, entry.sql());
+                // Without its connection nobody knows what the engine takes for a comment.
+                let sql = conn.as_ref().map_or_else(
+                    || every_line(entry.sql()),
+                    |c| one_line(c.engine(), entry.sql()),
+                );
                 // A name that no longer resolves fails closed: its dot reads as production.
                 let tag = conn.map_or(Tag::Unknown, |c| {
                     c.effective_color().map_or(Tag::None, Tag::Color)
@@ -338,11 +342,12 @@ impl HistoryPanel {
 }
 
 /// `sql` as one line: each line trimmed, empty lines and lines that start with a `--`
-/// comment dropped, joined by one space. A `--` inside a literal, quoted identifier or block
-/// comment, lexed as `engine` does, is text; SQL that does not lex drops every `--` line.
-/// A statement made only of comments shows its first non-empty line instead.
+/// comment dropped, joined by one space. Code on such a line behind the comment's end, as
+/// `engine` ends it, stays. A `--` inside a literal, quoted identifier or block comment is
+/// text; SQL that does not lex drops every `--` line. A statement made only of comments shows
+/// its first non-empty line instead.
 pub fn one_line(engine: Engine, sql: &str) -> String {
-    let comments = line_comment_starts(engine, sql);
+    let comments = comment_starts(engine, sql);
     let is_comment = |at: usize, line: &str| match &comments {
         Some(starts) => starts.binary_search(&at).is_ok(),
         None => line.starts_with("--"),
@@ -351,22 +356,58 @@ pub fn one_line(engine: Engine, sql: &str) -> String {
     let mut at = 0;
     let mut kept = Vec::new();
     for raw in sql.split_inclusive('\n') {
-        let line = raw.trim();
-        let start = at + (raw.len() - raw.trim_start().len());
-        at += raw.len();
-        if !line.is_empty() && !is_comment(start, line) {
-            kept.push(line);
+        let (mut from, stop) = (at, at + raw.len());
+        at = stop;
+        // Behind a comment the engine ends before the line does, the line goes on.
+        loop {
+            let rest = &sql[from..stop];
+            let start = stop - rest.trim_start().len();
+            let line = rest.trim();
+            if line.is_empty() {
+                break;
+            }
+            if !is_comment(start, line) {
+                kept.push(line);
+                break;
+            }
+            let Some(end) = sql[start..stop].find(line_ends(engine)) else {
+                break;
+            };
+            from = start + end;
         }
     }
-    let joined = kept.join(" ");
-    if !joined.is_empty() {
-        return joined;
+    if kept.is_empty() {
+        return first_line(sql).unwrap_or_default().to_owned();
     }
-    sql.lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or_default()
-        .to_string()
+    kept.join(" ")
+}
+
+/// Where the line comments of `sql` start, in order; None when a literal, a quoted name or a
+/// block comment in it never closes.
+fn comment_starts(engine: Engine, sql: &str) -> Option<Vec<usize>> {
+    if !ends_inside_a_line(engine, sql) {
+        return line_comment_starts(engine, sql);
+    }
+    // The formatter's lexer ends comments at a line feed, so it would miss what opens or
+    // closes behind an earlier end; completion's follows the engine.
+    let toks = lex(engine, sql);
+    let line_comment =
+        |t: &Tok| t.kind == TokKind::Comment && !sql[t.range.clone()].starts_with("/*");
+    if toks.iter().any(|t| t.open && !line_comment(t)) {
+        return None;
+    }
+    Some(
+        toks.iter()
+            .filter(|t| line_comment(t))
+            .map(|t| t.range.start)
+            .collect(),
+    )
+}
+
+/// `sql` as one line with nothing dropped but blank lines, for an engine nobody knows.
+fn every_line(sql: &str) -> String {
+    let lines = sql.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.collect::<Vec<_>>().join(" ")
 }
 
 // A row's connection tag: its colour, none, or a name the workspace no longer resolves.

@@ -28,7 +28,7 @@ use crate::grid::{ColumnView, cell_display, fit_width_at};
 use crate::history::{HistoryLog, history_outcome};
 use crate::host_keys::{Gated, with_trust};
 use crate::key_view::KeyView;
-use crate::link::{ConnectFailure, LinkState};
+use crate::link::{ConnectFailure, LinkNews, LinkState, stamp};
 use crate::message_view::{
     Follow, GroupRow, MESSAGE_PAGE, MessageView, Panel, RING_BYTES, RING_ROWS, group_text,
     pending_text,
@@ -232,7 +232,7 @@ pub enum DroppedIn {
 /// How far a Stop of a write that reads on has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StopStage {
-    /// A Commit or Rollback already waits for its end, whose rows are still kept.
+    /// A Commit or Rollback already waits for its end, whose rows are kept while they keep coming.
     Waiting,
     /// Its remaining rows are read and dropped.
     Discarding,
@@ -249,7 +249,7 @@ pub enum StopStage {
 #[derive(Debug, Clone, Copy)]
 struct StopSent {
     at: Instant,
-    /// It came behind a Commit or Rollback, where the runner does not read it.
+    /// It came behind a Commit or Rollback, where the runner reads it only once the rows stop.
     behind: bool,
     /// The runner told that the write takes long, and whether a transaction is surely open.
     overdue: Option<bool>,
@@ -677,6 +677,9 @@ pub struct TabModel {
     error: Option<String>,
     /// The session's failure to open, with its fix; a session that stopped later has none.
     failure: Option<ConnectFailure>,
+    /// When a session of this connection last opened and last failed, as link stamps.
+    connected_at: Option<u64>,
+    failed_at: Option<u64>,
     /// The parked statement's script index; each `pull` releases one more batch of it.
     paused: Option<usize>,
     /// A `Pull` is in flight; the next batch or end clears it, so scrolling sends one at a time.
@@ -944,6 +947,8 @@ impl TabModel {
             confirm: None,
             error: None,
             failure: None,
+            connected_at: None,
+            failed_at: None,
             paused: None,
             pulling: false,
             filling: false,
@@ -1373,7 +1378,8 @@ impl TabModel {
                 r.send(Command::Stop {
                     run_id: self.run_id,
                 });
-                // A runner that holds a Commit for the write reads no Stop, so the cancel goes too.
+                // A runner that holds a Commit for the write reads a Stop only once the rows stop
+                // coming, so the cancel goes too.
                 let alone = (self.tracks_txn() && !self.txn.open()) || self.txn.ending();
                 if self.paused_write().is_some() {
                     self.stop_sent = Some(StopSent {
@@ -1424,11 +1430,20 @@ impl TabModel {
         })
     }
 
-    /// How far the Stop of statement `stmt` has come, while it reads on for its end.
+    // Whether `stmt` executes and has not ended, wherever its rows stand.
+    fn unended(&self, stmt: usize) -> bool {
+        let ended = |r: &StatementResult| r.stmt == stmt && r.store.end().is_some();
+        self.running
+            && self.executing.is_some_and(|(s, ..)| s == stmt)
+            && !self.results.iter().any(ended)
+    }
+
+    /// How far the Stop of statement `stmt` has come, while it reads on for its end. Short of its
+    /// first-rows pause only the runner's word that it takes long is told.
     pub fn stop_stage(&self, stmt: usize) -> Option<StopStage> {
-        let sent = self
-            .stop_sent
-            .filter(|_| self.paused_write() == Some(stmt))?;
+        let sent = self.stop_sent.filter(|sent| {
+            self.paused_write() == Some(stmt) || (sent.overdue.is_some() && self.unended(stmt))
+        })?;
         let Some(open) = sent.overdue else {
             return Some(match sent.behind {
                 true => StopStage::Waiting,
@@ -1441,8 +1456,8 @@ impl TabModel {
     }
 
     // Whether one more Stop ends a write that reads on: once the runner said that it takes long,
-    // or when a Roll back waits. A silent stream keeps the runner from reading the first Stop, and
-    // so from saying anything; there it counts once that word is overdue by `STOP_GRACE`.
+    // or when a Roll back waits. The runner says nothing of a write that stands alone; there it
+    // counts once that word would be overdue by `STOP_GRACE`.
     fn stops_again(&self) -> bool {
         let silent = self.tuning.stop_reads + STOP_GRACE;
         let late = |s: StopSent| s.overdue.is_some() || s.at.elapsed() >= silent;
@@ -1514,6 +1529,8 @@ impl TabModel {
         self.read_only_level = None;
         self.error = None;
         self.failure = None;
+        self.connected_at = None;
+        self.failed_at = None;
         self.fence = None;
         self.start_runner(cx);
         if let Some(r) = &self.runner {
@@ -1563,6 +1580,8 @@ impl TabModel {
         self.read_only_level = None;
         self.error = None;
         self.failure = None;
+        self.connected_at = None;
+        self.failed_at = None;
         self.fence = None;
         self.start_runner(cx);
         if let Some(r) = &self.runner {
@@ -1831,6 +1850,7 @@ impl TabModel {
                 self.read_only = Some(read_only);
                 self.read_only_level = level;
                 self.connected = true;
+                self.connected_at = Some(stamp());
                 self.settings_changed = false;
                 self.current_database = None;
                 self.cancel = Some(cancel);
@@ -1850,6 +1870,7 @@ impl TabModel {
                 self.failure =
                     Some(ConnectFailure::new(message.clone(), fix).with_retarget(retarget));
                 self.error = Some(message);
+                self.failed_at = Some(stamp());
             }
             Event::SettingsChanged { database } => {
                 self.settings_changed = true;
@@ -1888,6 +1909,7 @@ impl TabModel {
                 });
                 self.end_count(|_| CountState::Failed(message.clone()));
                 self.error = Some(message);
+                self.failed_at = Some(stamp());
                 self.failure = None;
                 // No statement of a dead runner ends by itself, so none may stay "running".
                 self.finish_unfinished(StopReason::Lost);
@@ -2150,6 +2172,7 @@ impl TabModel {
             } if run_id == self.run_id => {
                 self.pulling = false;
                 self.paused = None;
+                self.stop_sent = None;
                 self.filling = false;
                 let fetching = self
                     .cap
@@ -5298,6 +5321,11 @@ impl TabModel {
         } else {
             LinkState::Connecting
         }
+    }
+
+    /// The session's link with the stamps of its last connect and last failure.
+    pub fn news(&self) -> LinkNews {
+        LinkNews::new(self.link(), self.connected_at, self.failed_at)
     }
 
     /// The last connection or session error.

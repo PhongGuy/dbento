@@ -466,7 +466,7 @@ fn plan_queries(
                     break;
                 }
                 Ok(_) => {
-                    if std::fs::read(&target).map_err(|e| io(&target, e))? == q.content() {
+                    if super::read_query_file(&target).map_err(|e| io(&target, e))? == q.content() {
                         actions.push(Action::QueryUnchanged { path, origin });
                         break;
                     }
