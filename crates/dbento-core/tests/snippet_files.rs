@@ -1,0 +1,264 @@
+//! Snippet files of a workspace: what loads, each limit, and every refusal.
+use dbento_core::Engine;
+use dbento_core::snippet::{SnippetFileError as E, SnippetOrigin, WorkspaceSnippets};
+use std::path::PathBuf;
+
+const NONE: [(Option<&str>, &E); 0] = [];
+
+struct Ws(tempfile::TempDir);
+
+impl Ws {
+    fn new(files: &[(&str, &str)]) -> Ws {
+        let ws = Ws(tempfile::tempdir().unwrap());
+        std::fs::create_dir(ws.at("")).unwrap();
+        for (name, text) in files {
+            ws.put(name, text.as_bytes());
+        }
+        ws
+    }
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.path().join("snippets").join(name)
+    }
+    fn put(&self, name: &str, bytes: &[u8]) {
+        std::fs::write(self.at(name), bytes).unwrap();
+    }
+    fn load(&self) -> WorkspaceSnippets {
+        WorkspaceSnippets::load(self.0.path())
+    }
+}
+/// The bodies the workspace offers for `word` on `engine`.
+fn bodies(loaded: &WorkspaceSnippets, engine: Engine, word: &str) -> Vec<String> {
+    let offers = loaded.set().offers(engine, word, true);
+    let files = offers
+        .iter()
+        .filter(|s| s.origin() == SnippetOrigin::Workspace);
+    files.map(|s| s.body().text().to_owned()).collect()
+}
+fn problems(loaded: &WorkspaceSnippets) -> Vec<(Option<&str>, &E)> {
+    let all = loaded.problems().iter();
+    all.map(|p| (p.file(), p.error())).collect()
+}
+/// The one problem of a folder holding `name` with `bytes`; a good file beside it still loads.
+fn refusal(name: &str, bytes: &[u8]) -> E {
+    let ws = Ws::new(&[("good.sql", "fine")]);
+    ws.put(name, bytes);
+    let loaded = ws.load();
+    assert_eq!(bodies(&loaded, Engine::Sqlite, "good"), ["fine"], "{name}");
+    let [problem] = loaded.problems() else {
+        panic!("{name}: {:?}", loaded.problems());
+    };
+    assert_eq!(problem.file(), Some(name), "the file is named");
+    problem.error().clone()
+}
+
+#[test]
+fn a_workspace_without_the_folder_has_the_built_ins_and_no_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let loaded = WorkspaceSnippets::load(dir.path());
+    assert!(loaded.problems().is_empty());
+    assert_eq!(loaded.set().offers(Engine::Sqlite, "selw", true).len(), 1);
+    assert!(
+        !dir.path().join("snippets").exists(),
+        "a load makes nothing"
+    );
+}
+
+#[test]
+fn a_name_says_the_word_and_the_engine() {
+    let ws = Ws::new(&[
+        ("rec.sql", "all"),
+        ("rec.Postgres.SQL", "pg"),
+        ("notes.txt", "x"),
+        ("rec.sql~", "x"),
+        (".rec.sql", "x"),
+        (".#rec.sql", "x"),
+        ("ab.sql", "short"),
+    ]);
+    let long = "a".repeat(32);
+    ws.put(&format!("{long}.sql"), b"long");
+    let loaded = ws.load();
+    assert_eq!(problems(&loaded), NONE);
+    assert_eq!(bodies(&loaded, Engine::Postgres, "rec"), ["pg"]);
+    assert_eq!(bodies(&loaded, Engine::Mysql, "rec"), ["all"]);
+    assert_eq!(bodies(&loaded, Engine::Mysql, "ab"), ["short"]);
+    assert_eq!(bodies(&loaded, Engine::Mysql, &long), ["long"]);
+    for engine in [
+        Engine::Postgres,
+        Engine::Sqlite,
+        Engine::Libsql,
+        Engine::Mysql,
+        Engine::Mssql,
+        Engine::Duckdb,
+    ] {
+        let ws = Ws::new(&[]);
+        ws.put(&format!("one.{}.sql", engine.name()), b"x");
+        assert_eq!(bodies(&ws.load(), engine, "one"), ["x"], "{engine:?}");
+    }
+}
+
+#[test]
+fn bad_names_are_refused() {
+    let long = format!("{}.sql", "a".repeat(33));
+    for name in [
+        "a.sql",
+        "1ab.sql",
+        "_ab.sql",
+        "a-b.sql",
+        "a b.sql",
+        "ab .sql",
+        "é2.sql",
+        "ab..sql",
+        "a.postgres.sql",
+        &long,
+    ] {
+        assert_eq!(refusal(name, b"x"), E::BadName, "{name}");
+    }
+    let unknown = |engine: &str, suggestion| E::UnknownEngine {
+        engine: engine.to_owned(),
+        suggestion,
+    };
+    for (name, want) in [
+        ("ab.oracle.sql", unknown("oracle", None)),
+        ("ab.x.postgres.sql", unknown("x.postgres", None)),
+        ("ab.MariaDB.sql", unknown("MariaDB", Some("mysql"))),
+        ("ab.sqlserver.sql", unknown("sqlserver", Some("mssql"))),
+        ("ab.turso.sql", unknown("turso", Some("libsql"))),
+        (
+            "ab.redis.sql",
+            E::NotSqlEngine {
+                engine: Engine::Redis,
+            },
+        ),
+        (
+            "ab.valkey.sql",
+            E::NotSqlEngine {
+                engine: Engine::Redis,
+            },
+        ),
+        (
+            "ab.surrealdb.sql",
+            E::NotSqlEngine {
+                engine: Engine::Surrealdb,
+            },
+        ),
+    ] {
+        assert_eq!(refusal(name, b"x"), want, "{name}");
+    }
+}
+
+// Windows itself cannot make these files.
+#[cfg(not(windows))]
+#[test]
+fn names_windows_reserves_are_refused_everywhere() {
+    for name in ["con.sql", "NUL.sql", "com1.postgres.sql", "Lpt9.sql"] {
+        assert_eq!(refusal(name, b"x"), E::DeviceName, "{name}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn files_that_differ_only_in_case_are_all_refused() {
+    let ws = Ws::new(&[
+        ("rec.sql", "a"),
+        ("Rec.sql", "b"),
+        ("rec.postgres.sql", "c"),
+        ("rec.Postgres.sql", "d"),
+        ("rec.sqlite.sql", "e"),
+    ]);
+    let loaded = ws.load();
+    let same = |file, other: &str| (file, other.to_owned());
+    let mut found: Vec<_> = loaded
+        .problems()
+        .iter()
+        .map(|p| {
+            let E::SameName { other } = p.error() else {
+                panic!("{p}")
+            };
+            (p.file().unwrap(), other.clone())
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            same("Rec.sql", "rec.sql"),
+            same("rec.Postgres.sql", "rec.postgres.sql"),
+            same("rec.postgres.sql", "rec.Postgres.sql"),
+            same("rec.sql", "Rec.sql"),
+        ]
+    );
+    assert_eq!(bodies(&loaded, Engine::Sqlite, "rec"), ["e"]);
+    assert!(bodies(&loaded, Engine::Postgres, "rec").is_empty());
+}
+
+#[test]
+fn forty_eight_files_load_and_forty_nine_do_not() {
+    let ws = Ws::new(&[]);
+    for n in 0..48 {
+        ws.put(&format!("s{n:02}.sql"), b"x");
+    }
+    let loaded = ws.load();
+    assert_eq!(problems(&loaded), NONE);
+    assert_eq!(bodies(&loaded, Engine::Sqlite, "s").len(), 48);
+    // A file that would be refused counts too: names are counted before they are judged.
+    ws.put("-.sql", b"x");
+    let loaded = ws.load();
+    assert_eq!(problems(&loaded), [(None, &E::TooMany)]);
+    assert!(bodies(&loaded, Engine::Sqlite, "s").is_empty());
+    assert_eq!(loaded.set().offers(Engine::Sqlite, "selw", true).len(), 1);
+}
+
+#[test]
+fn a_thousand_entries_load_and_one_more_does_not() {
+    let ws = Ws::new(&[("rec.sql", "x")]);
+    for n in 0..999 {
+        ws.put(&format!("{n}.txt"), b"");
+    }
+    assert_eq!(problems(&ws.load()), NONE);
+    ws.put("last.txt", b"");
+    assert_eq!(problems(&ws.load()), [(None, &E::TooMany)]);
+}
+
+#[test]
+fn a_hostile_name_is_escaped_and_cut() {
+    let ws = Ws::new(&[]);
+    ws.put("de\u{202e}lw.sql", b"x");
+    assert_eq!(
+        problems(&ws.load()),
+        [(Some(r"de\u{202e}lw.sql"), &E::BadName)]
+    );
+    let ws = Ws::new(&[]);
+    ws.put(&format!("{}.sql", "-".repeat(200)), b"x");
+    let loaded = ws.load();
+    let shown = loaded.problems()[0].file().unwrap();
+    assert_eq!(shown.chars().count(), 80);
+    assert!(shown.ends_with('\u{2026}'), "{shown}");
+    let ws = Ws::new(&[]);
+    ws.put(&format!("ab.{}.sql", "\u{202e}".repeat(60)), b"x");
+    let text = ws.load().problems()[0].to_string();
+    assert!(!text.contains('\u{202e}'), "the engine word is escaped too");
+}
+
+#[cfg(unix)]
+#[test]
+fn line_ends_in_a_name_are_escaped() {
+    let ws = Ws::new(&[]);
+    ws.put("a\nb\t\r\nc.sql", b"x");
+    assert_eq!(
+        problems(&ws.load()),
+        [(Some(r"a\u{a}b\u{9}\u{d}\u{a}c.sql"), &E::BadName)]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let ws = Ws::new(&[]);
+    let name = std::ffi::OsStr::from_bytes(b"ab\xff.sql");
+    std::fs::write(ws.at("").join(name), "x").unwrap();
+    assert_eq!(
+        problems(&ws.load()),
+        [(Some("ab\u{fffd}.sql"), &E::BadName)]
+    );
+}

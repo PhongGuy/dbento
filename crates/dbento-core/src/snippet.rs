@@ -6,8 +6,11 @@ use std::sync::Arc;
 
 use crate::Engine;
 
+mod files;
 #[cfg(test)]
 mod offer_tests;
+
+pub use files::{SnippetFileError, SnippetFileProblem, WorkspaceSnippets};
 
 /// The most stops one body may have, the final one included.
 const MAX_STOPS: usize = 50;
@@ -451,7 +454,6 @@ impl SnippetSet {
     }
 
     /// This set and a snippet per file: its word, the one engine it is for, and its body.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the file loader fills it"))]
     pub(crate) fn with_workspace(
         mut self,
         files: Vec<(String, Option<Engine>, SnippetBody)>,

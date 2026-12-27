@@ -65,7 +65,7 @@ fn trim_ends(s: &str) -> &str {
 
 /// Windows reserves these stems whatever the case or extension: CON, PRN, AUX, NUL, CONIN$,
 /// CONOUT$, and COM or LPT followed by a digit 1-9 or a superscript one, two or three.
-fn is_device_name(name: &str) -> bool {
+pub(crate) fn is_device_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
