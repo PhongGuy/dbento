@@ -18,7 +18,7 @@ use lsp_types::{InlayHint, InlayHintLabel, Position};
 use crate::completion::{TokKind, lex};
 use crate::run_target::line_ends;
 
-/// The most code parsed for its colours on one edit; past either cap nothing is recoloured.
+/// The most code parsed for its colours on one edit; past either cap it takes the plain one.
 const PARSED_BYTES: usize = 256 * 1024;
 const PARSED_RANGES: usize = 500;
 
@@ -90,12 +90,9 @@ pub fn shown_ranges(sql: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
 }
 
 /// The colours of `ranges` in `text`, each highlighted as SQL of its own. Every style sets
-/// colour, weight and slant, so none of the comment's shows through. Empty past the caps.
+/// colour, weight and slant, so none of the comment's shows through. Past the caps the
+/// code is plain, and behind the first [`PARSED_RANGES`] so are the comments between.
 pub fn styled(text: &Rope, ranges: &[Range<usize>], cx: &App) -> Vec<TextDecoration> {
-    let bytes: usize = ranges.iter().map(Range::len).sum();
-    if bytes > PARSED_BYTES || ranges.len() > PARSED_RANGES {
-        return Vec::new();
-    }
     let theme = cx.theme();
     let opaque = |style: HighlightStyle| HighlightStyle {
         color: style.color.or(Some(theme.foreground)),
@@ -104,6 +101,14 @@ pub fn styled(text: &Rope, ranges: &[Range<usize>], cx: &App) -> Vec<TextDecorat
         ..style
     };
     let plain = |range| TextDecoration::new(range, opaque(HighlightStyle::default()));
+    let bytes: usize = ranges.iter().map(Range::len).sum();
+    if bytes > PARSED_BYTES || ranges.len() > PARSED_RANGES {
+        // One range over the rest keeps the editor's work small. It draws comments as code
+        // there, never code as comment.
+        let (each, rest) = ranges.split_at(ranges.len().min(PARSED_RANGES));
+        let rest = rest.first().zip(rest.last()).map(|(a, b)| a.start..b.end);
+        return each.iter().cloned().chain(rest).map(plain).collect();
+    }
     let mut highlighter = SyntaxHighlighter::new("sql");
     let mut out = Vec::new();
     for range in ranges {

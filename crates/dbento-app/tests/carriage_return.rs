@@ -13,7 +13,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::highlighter::SyntaxHighlighter;
 use gpui_kit::component::input::Rope;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, FontStyle, TestAppContext};
+use gpui_kit::{AppContext as _, Entity, FontStyle, FontWeight, TestAppContext};
 use std::ops::Range;
 
 const AT_CR: [Engine; 4] = [Postgres, Duckdb, Mssql, Surrealdb];
@@ -129,22 +129,46 @@ fn recoloured_code_wears_the_colours_it_would_wear_on_a_line_of_its_own(cx: &mut
 }
 
 #[gpui_kit::test]
-fn code_past_a_cap_keeps_its_labels_but_is_not_recoloured(cx: &mut TestAppContext) {
+fn very_long_code_is_recoloured_plainly(cx: &mut TestAppContext) {
     crate::support::init(cx);
     cx.update(|cx| {
-        let long = format!("-- c\r{}", "SELECT 1; ".repeat(30_000));
-        let many = "-- c\rSELECT 1;\r".repeat(5_000);
-        for (sql, returns) in [(long, 1), (many, 10_000)] {
-            let ranges = code_ranges(Some(Postgres), &sql);
-            assert!(!ranges.is_empty());
-            let got = styled(&Rope::from(sql.as_str()), &ranges, cx);
-            assert!(got.is_empty(), "{} styles", got.len());
-            assert_eq!(labels(&sql).len(), returns);
+        let sql = format!("-- c\r{}", "SELECT 1; ".repeat(30_000));
+        let ranges = code_ranges(Some(Postgres), &sql);
+        let got = styled(&Rope::from(sql.as_str()), &ranges, cx);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].range, 5..sql.len());
+        assert_eq!(got[0].style.color, Some(cx.theme().foreground));
+        assert_eq!(got[0].style.font_weight, Some(FontWeight::NORMAL));
+        assert_eq!(got[0].style.font_style, Some(FontStyle::Normal));
+    });
+}
+
+#[gpui_kit::test]
+fn code_behind_very_many_comments_is_never_left_as_comment(cx: &mut TestAppContext) {
+    crate::support::init(cx);
+    cx.update(|cx| {
+        let sql = "-- c\rSELECT 1;\r".repeat(5_000);
+        let ranges = code_ranges(Some(Postgres), &sql);
+        assert_eq!(ranges.len(), 5_000);
+        let got = styled(&Rope::from(sql.as_str()), &ranges, cx);
+        // The first ones exactly, then one style over the rest, comments included.
+        assert_eq!(got.len(), 501);
+        assert!(
+            got.iter()
+                .zip(&ranges)
+                .take(500)
+                .all(|(d, r)| d.range == *r)
+        );
+        assert_eq!(got[500].range, ranges[500].start..ranges[4_999].end);
+        for d in &got {
+            assert_eq!(d.style.color, Some(cx.theme().foreground));
+            assert_eq!(d.style.font_style, Some(FontStyle::Normal));
         }
-        let few = "-- c\rSELECT 1;\r".repeat(100);
+        assert_eq!(labels(&sql).len(), 10_000);
+        let few = "-- c\rSELECT 1;\r".repeat(500);
         let ranges = code_ranges(Some(Postgres), &few);
         let got = styled(&Rope::from(few.as_str()), &ranges, cx);
-        assert_eq!(got.last().unwrap().range.end, few.len() - 1);
+        assert!(got.len() > 500, "500 ranges are still parsed");
     });
 }
 
