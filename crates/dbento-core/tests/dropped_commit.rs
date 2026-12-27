@@ -75,16 +75,24 @@ where
     ] {
         for answered in [false, true] {
             let mut told = 0;
-            // The early polls only settle, so nothing is refused there; the last one sends.
-            for polls in 1..=4 {
+            let mut polls = 1;
+            // The early polls only settle, so nothing is refused there. A commit that answers its
+            // caller on poll n had sent COMMIT by poll n - 1, however many the engine needs.
+            for _ in 0..40 {
                 let label = format!("{then:?}, answered {answered}, {polls} polls");
                 let (_keep, mut s) = open().await;
                 if !commit_dropped(&mut s, polls, answered).await {
                     settled(&mut s)
                         .await
                         .unwrap_or_else(|e| panic!("{label}: told twice: {e}"));
+                    if told > 0 {
+                        break;
+                    }
+                    // A slower worker had not come that far when the poll before was the last.
+                    polls = (polls - 1).max(1);
                     continue;
                 }
+                polls += 1;
                 match then {
                     Then::Settle | Then::Close => {}
                     // Each may be refused for the state it finds; only the kept error matters.
@@ -284,4 +292,247 @@ mod duckdb {
         })
         .await;
     }
+}
+
+/// Each server is its own, since the global read lock that blocks a COMMIT stops all its writes.
+mod mysql {
+    use super::*;
+    use crate::support::{MyFixture, my_fixture, my_thread_id};
+    use dbento_testkit::{MyFlavor, MyProxy, my_throwaway};
+    use mysql_async::prelude::Queryable;
+
+    const COMMITTING: &str = "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                              WHERE INFO = 'COMMIT' AND ID = ";
+
+    async fn within<F: Future>(f: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(240), f)
+            .await
+            .expect("the test hung")
+    }
+
+    async fn server(flavor: MyFlavor) -> MyFixture {
+        let fx = my_fixture(my_throwaway(flavor).await, "");
+        fx.exec("CREATE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB")
+            .await;
+        fx
+    }
+
+    /// A session with row `id` in its open transaction, whose COMMIT waits at most `limit` s.
+    async fn writer(fx: &MyFixture, id: u32, limit: u32) -> (Session, String) {
+        let mut s = fx.session(SessionOptions::default()).await;
+        let thread = my_thread_id(&mut s).await;
+        exec(&mut s, &format!("SET SESSION lock_wait_timeout = {limit}")).await;
+        s.begin().await.unwrap();
+        exec(&mut s, &format!("INSERT INTO t VALUES ({id})")).await;
+        (s, thread)
+    }
+
+    /// Drops the COMMIT of session `thread` once the server waits in it, after `wait` more.
+    async fn drop_blocked(fx: &MyFixture, s: &mut Session, thread: &str, wait: Duration) {
+        let mut commit = pin!(s.commit());
+        let mut waiting = false;
+        for _ in 0..50 {
+            let now = poll_fn(|cx| Poll::Ready(commit.as_mut().poll(cx))).await;
+            assert!(now.is_pending(), "the COMMIT was not blocked: {now:?}");
+            let count = fx.db.scalar(&format!("{COMMITTING}{thread}")).await;
+            waiting = count.as_deref() == Some("1");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(waiting, "the COMMIT never reached the server");
+        tokio::time::sleep(wait).await;
+    }
+
+    fn timed_out(e: &ExecuteError) -> bool {
+        matches!(e, ExecuteError::Database { code, .. } if code == "1205")
+    }
+
+    fn interrupted(e: &ExecuteError) -> bool {
+        matches!(
+            e,
+            ExecuteError::AnswerLost {
+                session_open: true,
+                ..
+            }
+        ) && e.write_unconfirmed()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mysql_tells_a_dropped_commits_refusal_once() {
+        within(async {
+            for flavor in [MyFlavor::Mysql, MyFlavor::Mariadb] {
+                let fx = server(flavor).await;
+                let mut admin = fx.db.admin().await;
+                let (before, after) = (Duration::ZERO, Duration::from_millis(2500));
+                let mut id = 0;
+                for (then, wait, kill) in [
+                    (Then::Settle, before, false),
+                    (Then::Settle, after, false),
+                    (Then::Close, before, false),
+                    (Then::Close, after, false),
+                    (Then::Begin, before, false),
+                    (Then::Commit, before, false),
+                    (Then::Rollback, before, false),
+                    (Then::Settle, before, true),
+                    (Then::Close, before, true),
+                    (Then::Begin, before, true),
+                ] {
+                    id += 1;
+                    let label = format!("{flavor:?} {then:?} {wait:?} killed: {kill}");
+                    let (mut s, thread) = writer(&fx, id, if kill { 60 } else { 2 }).await;
+                    admin
+                        .query_drop("FLUSH TABLES WITH READ LOCK")
+                        .await
+                        .unwrap();
+                    drop_blocked(&fx, &mut s, &thread, wait).await;
+                    if kill {
+                        admin
+                            .query_drop(format!("KILL QUERY {thread}"))
+                            .await
+                            .unwrap();
+                    }
+                    match then {
+                        Then::Settle | Then::Close => {}
+                        Then::Begin => s.begin().await.unwrap(),
+                        // The refusal ended the transaction, so there is none left to end.
+                        Then::Commit => assert!(s.commit().await.is_err(), "{label}"),
+                        Then::Rollback => assert!(s.rollback().await.is_err(), "{label}"),
+                    }
+                    let refused = if kill { interrupted } else { timed_out };
+                    if matches!(then, Then::Close) {
+                        let r = closed(s).await;
+                        assert!(r.as_ref().is_err_and(refused), "{label}: {r:?}");
+                    } else {
+                        let r = settled(&mut s).await;
+                        assert!(r.as_ref().is_err_and(refused), "{label}: {r:?}");
+                        let r = settled(&mut s).await;
+                        assert!(r.is_ok(), "{label}: told twice: {r:?}");
+                        closed(s).await.unwrap();
+                    }
+                    admin.query_drop("UNLOCK TABLES").await.unwrap();
+                }
+                assert_eq!(
+                    fx.db.scalar("SELECT COUNT(*) FROM t").await.as_deref(),
+                    Some("0")
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mysql_saves_what_a_dropped_commit_sent_and_says_nothing() {
+        within(async {
+            for flavor in [MyFlavor::Mysql, MyFlavor::Mariadb] {
+                let fx = server(flavor).await;
+                let mut admin = fx.db.admin().await;
+                let (mut s, thread) = writer(&fx, 1, 60).await;
+                admin
+                    .query_drop("FLUSH TABLES WITH READ LOCK")
+                    .await
+                    .unwrap();
+                drop_blocked(&fx, &mut s, &thread, Duration::ZERO).await;
+                // Time for a KILL that must not come.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                admin.query_drop("UNLOCK TABLES").await.unwrap();
+                settled(&mut s).await.unwrap();
+                closed(s).await.unwrap();
+                let rows = fx.db.scalar("SELECT COUNT(*) FROM t").await;
+                assert_eq!(rows.as_deref(), Some("1"), "{flavor:?}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mysql_never_calls_a_commit_past_the_drain_limit_rolled_back() {
+        within(async {
+            for flavor in [MyFlavor::Mysql, MyFlavor::Mariadb] {
+                let fx = server(flavor).await;
+                let mut admin = fx.db.admin().await;
+                let (mut s, thread) = writer(&fx, 1, 120).await;
+                admin
+                    .query_drop("FLUSH TABLES WITH READ LOCK")
+                    .await
+                    .unwrap();
+                drop_blocked(&fx, &mut s, &thread, Duration::ZERO).await;
+                // The drain limit is 10 s, so the usual 15 s of `settled` could be too short.
+                let r = tokio::time::timeout(Duration::from_secs(40), s.settle())
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(r, Err(ExecuteError::WriteUnconfirmed)),
+                    "{flavor:?}: {r:?}"
+                );
+                let r = settled(&mut s).await;
+                assert!(
+                    matches!(r, Err(ExecuteError::SessionClosed)),
+                    "{flavor:?}: {r:?}"
+                );
+                admin.query_drop("UNLOCK TABLES").await.unwrap();
+            }
+        })
+        .await;
+    }
+
+    /// An unread error of the statement before the COMMIT, then the COMMIT's answer is lost.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mysql_tells_an_earlier_error_and_a_lost_commit() {
+        within(async {
+            for flavor in [MyFlavor::Mysql, MyFlavor::Mariadb] {
+                let fx = server(flavor).await;
+                let proxy = MyProxy::start(&fx.db).await;
+                let fx = fx.through(proxy.port());
+                let mut admin = fx.db.admin().await;
+                let (mut s, thread) = writer(&fx, 1, 60).await;
+                {
+                    let mut script = s.script("DELIMITER $$\nSELECT 1; garbage$$");
+                    let pending = script.next().await.unwrap().unwrap();
+                    drop(pending.execute(Limits::default()).await.unwrap());
+                }
+                admin
+                    .query_drop("FLUSH TABLES WITH READ LOCK")
+                    .await
+                    .unwrap();
+                drop_blocked(&fx, &mut s, &thread, Duration::ZERO).await;
+                proxy.cut();
+                let told = [settled(&mut s).await, closed(s).await];
+                admin.query_drop("UNLOCK TABLES").await.unwrap();
+                let errors: Vec<_> = told.iter().filter_map(|r| r.as_ref().err()).collect();
+                let doubts = errors.iter().filter(|e| e.write_unconfirmed()).count();
+                assert_eq!(doubts, 1, "{flavor:?}: {errors:?}");
+                let named = errors
+                    .iter()
+                    .filter(|e| e.to_string().contains("garbage"))
+                    .count();
+                assert_eq!(named, 1, "{flavor:?}: {errors:?}");
+            }
+        })
+        .await;
+    }
+}
+
+/// `SET NOEXEC ON` leaves the probe before COMMIT without an answer, so COMMIT is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_server_tells_a_dropped_commits_refusal_once() {
+    dbento_testkit::skip_without_mssql!();
+    let open = || async {
+        let fx = crate::support::ms_off().await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        exec(&mut s, "CREATE TABLE dbo.t (id int PRIMARY KEY)").await;
+        s.begin().await.unwrap();
+        exec(&mut s, "INSERT dbo.t VALUES (1)").await;
+        exec(&mut s, "SET NOEXEC ON").await;
+        (fx, s)
+    };
+    let refused =
+        |e: &ExecuteError| matches!(e, ExecuteError::Database { code, .. } if code == "probe");
+    tokio::time::timeout(
+        Duration::from_secs(300),
+        a_refusal_is_told_once(open, refused),
+    )
+    .await
+    .expect("the test hung");
 }

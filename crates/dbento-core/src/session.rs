@@ -1029,8 +1029,14 @@ impl ExecuteError {
             return self;
         }
         let open = !self.closes_session();
+        // A lost answer adds its own warning to the reason, so only its reason is taken over.
+        let said = if let ExecuteError::AnswerLost { reason, .. } = self {
+            reason
+        } else {
+            self.to_string()
+        };
         ExecuteError::answer_lost(
-            format!("an earlier statement failed: {earlier}; {self}"),
+            format!("an earlier statement failed: {earlier}; {said}"),
             open,
         )
     }
@@ -2968,8 +2974,8 @@ impl Session {
         let committed = match self.txn_driver().ok_or(TxnError::Unsupported)? {
             TxnDriver::Postgres(d) => d.commit(&sent).await,
             TxnDriver::Sqlite(d) => d.commit(&sent).await,
-            TxnDriver::Mysql(d) => d.commit().await,
-            TxnDriver::Mssql(d) => d.commit().await,
+            TxnDriver::Mysql(d) => d.commit(&sent).await,
+            TxnDriver::Mssql(d) => d.commit(&sent).await,
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.commit(&sent).await,
         };
@@ -3881,6 +3887,12 @@ mod tests {
             matches!(&both, ExecuteError::Database { code, message, .. }
                 if code == "1205" && message == want),
             "{both:?}"
+        );
+        let lost = ExecuteError::answer_lost("interrupted", true).behind(&earlier);
+        let want = "an earlier statement failed: too late (1644); interrupted";
+        assert!(
+            matches!(&lost, ExecuteError::AnswerLost { reason, .. } if reason == want),
+            "the warning would stand twice: {lost:?}"
         );
         for (later, open) in [
             (ExecuteError::Cancelled, true),

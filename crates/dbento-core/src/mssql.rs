@@ -38,7 +38,7 @@ const ATTENTION_BOUND: Duration = Duration::from_secs(5);
 
 /// The async handle to one session's connection thread.
 pub(crate) struct MssqlDriver {
-    requests: mpsc::UnboundedSender<Request>,
+    requests: Requests,
     server: ServerInfo,
     cancel: Arc<MssqlCancel>,
     /// The database refuses this read-only session's writes: a reader, or an `ai.user` that
@@ -48,6 +48,90 @@ pub(crate) struct MssqlDriver {
     settings_changed: Arc<AtomicBool>,
     /// The transaction state the connection thread publishes between responses.
     txn: TxnCell,
+}
+
+/// Where the thread answers a transaction command.
+type TxnReply = oneshot::Receiver<Result<(), TxnError>>;
+
+/// The way to the connection thread, and the one answer that must outlive its caller.
+struct Requests {
+    sender: mpsc::UnboundedSender<Request>,
+    /// A COMMIT handed to the thread whose answer nobody has read, and its flag.
+    unread_commit: Option<(TxnReply, Arc<AtomicBool>)>,
+}
+
+impl Requests {
+    fn new(sender: mpsc::UnboundedSender<Request>) -> Self {
+        Requests {
+            sender,
+            unread_commit: None,
+        }
+    }
+
+    /// Hands `request` over; the error is a thread that is gone.
+    fn send(&self, request: Request) -> Result<(), ExecuteError> {
+        self.sender
+            .send(request)
+            .map_err(|_| ExecuteError::SessionClosed)
+    }
+
+    /// Hands COMMIT over and sets `sent`, which whoever reads the answer clears. Dropped, it leaves
+    /// the answer to `read_dropped_commit`.
+    async fn commit(&mut self, sent: &Arc<AtomicBool>) -> Result<(), TxnError> {
+        let (reply, wait) = oneshot::channel();
+        let command = TxnCommand::Commit;
+        self.send(Request::Txn { command, reply })?;
+        sent.store(true, Ordering::SeqCst);
+        let (wait, _) = self.unread_commit.insert((wait, Arc::clone(sent)));
+        let answer = wait
+            .await
+            .unwrap_or(Err(TxnError::CommitUnknown(ExecuteError::SessionClosed)));
+        self.unread_commit = None;
+        sent.store(false, Ordering::SeqCst);
+        answer
+    }
+
+    /// Waits for the answer of a COMMIT whose caller is gone and hands it to the thread, which
+    /// keeps it for a settle or close. `WriteUnconfirmed`, with its flag still set, once the
+    /// thread is gone.
+    async fn read_dropped_commit(&mut self) -> Result<(), ExecuteError> {
+        // Awaited in its place, so a settle dropped here leaves it for the next one.
+        let Some((wait, _)) = &mut self.unread_commit else {
+            return Ok(());
+        };
+        let answer = wait.await;
+        let Some((_, sent)) = self.unread_commit.take() else {
+            return Ok(());
+        };
+        let answer = answer.map_err(|_| ExecuteError::WriteUnconfirmed)?;
+        self.sender
+            .send(Request::UnreadCommit { answer, sent })
+            .map_err(|_| ExecuteError::WriteUnconfirmed)
+    }
+
+    /// Asks the thread what it owes; `statement` as in `Request::Settle`.
+    async fn ask_settle(&self, statement: bool) -> Result<(), ExecuteError> {
+        let (done, wait) = oneshot::channel();
+        self.send(Request::Settle { statement, done })?;
+        wait.await.unwrap_or(Err(ExecuteError::SessionClosed))
+    }
+
+    /// Takes what the thread owes, a dropped COMMIT's answer included; `statement` as in
+    /// `Request::Settle`.
+    async fn settle(&mut self, statement: bool) -> Result<(), ExecuteError> {
+        self.read_dropped_commit().await?;
+        self.ask_settle(statement).await
+    }
+
+    /// Drops the client on its thread and returns any unreported error.
+    async fn close(&mut self) -> Result<(), ExecuteError> {
+        self.read_dropped_commit().await?;
+        let (done, wait) = oneshot::channel();
+        if self.send(Request::Close { done }).is_err() {
+            return Ok(());
+        }
+        wait.await.unwrap_or(Ok(()))
+    }
 }
 
 /// The async handle to one script on the connection thread.
@@ -310,13 +394,15 @@ impl MssqlDriver {
     }
 
     /// Commits every nesting level. The thread asks the server first, so an implicit
-    /// transaction the descriptor missed still commits and a doomed one is refused unsent.
-    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+    /// transaction the descriptor missed still commits and a doomed one is refused unsent. Sets
+    /// `sent` as it hands COMMIT over; whoever reads the answer clears it. Dropped, it leaves the
+    /// answer to the next settle, close or transaction command.
+    pub(crate) async fn commit(&mut self, sent: &Arc<AtomicBool>) -> Result<(), TxnError> {
         self.settle_for_txn().await?;
         if self.transaction_state() == TxnState::Unknown {
             return Err(ExecuteError::SessionClosed.into());
         }
-        self.txn_command(TxnCommand::Commit).await
+        self.requests.commit(sent).await
     }
 
     /// Rolls the open transaction back, doomed or not.
@@ -339,9 +425,10 @@ impl MssqlDriver {
             .unwrap_or_else(|_| Err(ExecuteError::SessionClosed.into()))
     }
 
-    /// Settles before a transaction command, so the published state is the last batch's.
+    /// Settles before a transaction command, so the published state is the last batch's. A
+    /// statement's unread error stays for the settle or close that tells it.
     async fn settle_for_txn(&mut self) -> Result<(), TxnError> {
-        crate::txn::settled_for_txn(self.settle().await)
+        crate::txn::settled_for_txn(self.requests.settle(false).await)
     }
 }
 
@@ -394,7 +481,7 @@ impl Driver for MssqlDriver {
         )
         .await?;
         Ok(MssqlDriver {
-            requests,
+            requests: Requests::new(requests),
             server,
             cancel,
             reader: refuses_writes,
@@ -502,20 +589,12 @@ impl Driver for MssqlDriver {
 
     /// Reports, once, the drain error of a statement whose stream nobody was reading.
     async fn settle(&mut self) -> Result<(), ExecuteError> {
-        let (done, wait) = oneshot::channel();
-        if self.requests.send(Request::Settle { done }).is_err() {
-            return Err(ExecuteError::SessionClosed);
-        }
-        wait.await.unwrap_or(Err(ExecuteError::SessionClosed))
+        self.requests.settle(true).await
     }
 
     /// Drops the client on its thread and returns any unreported drain error.
-    async fn close(self) -> Result<(), ExecuteError> {
-        let (done, wait) = oneshot::channel();
-        if self.requests.send(Request::Close { done }).is_err() {
-            return Ok(());
-        }
-        wait.await.unwrap_or(Ok(()))
+    async fn close(mut self) -> Result<(), ExecuteError> {
+        self.requests.close().await
     }
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, IntrospectError> {
@@ -695,6 +774,7 @@ fn product_version(text: &str) -> Option<(u16, u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
     use tiberius::error::Error;
 
     #[test]
@@ -945,5 +1025,119 @@ mod tests {
             shown.contains(&format!("Bundle {{ len: {} }}", der.len())),
             "{shown}"
         );
+    }
+
+    /// Commits through `requests` and drops the call once COMMIT is handed over.
+    fn dropped_commit(requests: &mut Requests, sent: &Arc<AtomicBool>) {
+        let mut commit = std::pin::pin!(requests.commit(sent));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(commit.as_mut().poll(&mut cx).is_pending());
+        assert!(sent.load(Ordering::SeqCst), "COMMIT was not handed over");
+    }
+
+    /// The answer half of a COMMIT the test plays the thread for.
+    fn asked_to_commit(
+        thread: &mut mpsc::UnboundedReceiver<Request>,
+    ) -> oneshot::Sender<Result<(), TxnError>> {
+        match thread.try_recv() {
+            Ok(Request::Txn {
+                command: TxnCommand::Commit,
+                reply,
+            }) => reply,
+            _ => panic!("no COMMIT was handed over"),
+        }
+    }
+
+    // The settle comes second, so the thread owes the refusal before it is asked what it owes.
+    #[tokio::test]
+    async fn a_dropped_commits_answer_goes_to_the_thread_before_the_settle() {
+        for (answered_first, statement) in [(true, true), (false, true), (true, false)] {
+            let (sender, mut thread) = mpsc::unbounded_channel();
+            let (mut requests, sent) = (Requests::new(sender), Arc::default());
+            dropped_commit(&mut requests, &sent);
+            let refused = || Err(ExecuteError::database("3998", "doomed").into());
+            let mut reply = Some(asked_to_commit(&mut thread));
+            if answered_first {
+                assert!(reply.take().unwrap().send(refused()).is_ok(), "no reader");
+            }
+            {
+                // A settle dropped while it waits leaves the answer for the next one.
+                let mut early = std::pin::pin!(requests.settle(statement));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(early.as_mut().poll(&mut cx).is_pending());
+            }
+            if let Some(reply) = reply {
+                assert!(thread.try_recv().is_err(), "asked before the answer");
+                assert!(reply.send(refused()).is_ok(), "no reader");
+            }
+            let play = async {
+                match thread.recv().await {
+                    Some(Request::UnreadCommit { answer, sent }) => {
+                        assert!(matches!(answer, Err(TxnError::Session(_))), "{answer:?}");
+                        sent.store(false, Ordering::SeqCst);
+                    }
+                    _ => panic!("the thread was not told of the refusal first"),
+                }
+                while let Some(Request::Settle { statement: s, done }) = thread.recv().await {
+                    assert_eq!(s, statement);
+                    // The dropped settle asked too, and nobody reads that answer.
+                    if done.send(Ok(())).is_ok() {
+                        return;
+                    }
+                }
+                panic!("the settle never came");
+            };
+            let both = futures_util::future::join(requests.settle(statement), play);
+            let (told, ()) = tokio::time::timeout(Duration::from_secs(10), both)
+                .await
+                .expect("the settle ends");
+            assert!(told.is_ok(), "{told:?}");
+            assert!(!sent.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_commit_whose_thread_is_gone_is_an_unknown_write() {
+        for answered in [false, true] {
+            for closing in [false, true] {
+                let (sender, mut thread) = mpsc::unbounded_channel();
+                let (mut requests, sent) = (Requests::new(sender), Arc::default());
+                dropped_commit(&mut requests, &sent);
+                let reply = asked_to_commit(&mut thread);
+                if answered {
+                    let unknown = TxnError::CommitUnknown(ExecuteError::SessionClosed);
+                    assert!(reply.send(Err(unknown)).is_ok(), "no reader");
+                } else {
+                    drop(reply);
+                }
+                drop(thread);
+                let told = if closing {
+                    requests.close().await
+                } else {
+                    requests.settle(true).await
+                };
+                assert!(
+                    matches!(told, Err(ExecuteError::WriteUnconfirmed)),
+                    "answered {answered}: {told:?}"
+                );
+                assert!(sent.load(Ordering::SeqCst), "nobody else clears it");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_awaited_commit_reads_its_own_answer() {
+        let (sender, mut thread) = mpsc::unbounded_channel();
+        let (mut requests, sent) = (Requests::new(sender), Arc::default());
+        let play = async {
+            match thread.recv().await {
+                Some(Request::Txn { reply, .. }) => reply.send(Err(TxnError::Failed)),
+                _ => panic!("no COMMIT was handed over"),
+            }
+        };
+        let (told, _) = futures_util::future::join(requests.commit(&sent), play).await;
+        assert!(matches!(told, Err(TxnError::Failed)), "{told:?}");
+        assert!(!sent.load(Ordering::SeqCst));
+        assert!(requests.unread_commit.is_none());
     }
 }

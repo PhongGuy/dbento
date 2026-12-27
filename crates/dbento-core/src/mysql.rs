@@ -670,6 +670,8 @@ struct Slot {
     unread: bool,
     /// A drain error not yet reported to the caller.
     unreported: Option<ExecuteError>,
+    /// The flag of a COMMIT whose caller is gone, while `held` still reads its answer.
+    unread_commit: Option<Arc<AtomicBool>>,
     /// What a settle cut short left for the next one, more than the cap when KILLs were still
     /// in flight; `None` is the full `DRAIN_CAP`.
     settle_budget: Option<Duration>,
@@ -703,6 +705,7 @@ impl Slot {
             read_only,
             unread: false,
             unreported: None,
+            unread_commit: None,
             settle_budget: None,
             cap_left: None,
             stop_reported: false,
@@ -712,6 +715,25 @@ impl Slot {
             unanswered: false,
             later_lost: Arc::default(),
         }
+    }
+
+    /// Keeps the refusal `e` of a COMMIT nobody waits for, told as one with an error kept before.
+    fn keep_refusal(&mut self, e: &mysql_async::Error) {
+        let e = commit_refusal(self, e);
+        self.unreported = Some(match self.unreported.take() {
+            Some(earlier) => e.behind(&earlier),
+            None => e,
+        });
+    }
+}
+
+/// The error a refused COMMIT is kept as. An interrupted one may still have committed.
+fn commit_refusal(slot: &Slot, e: &mysql_async::Error) -> ExecuteError {
+    let error = statement_error(slot, e, None);
+    if interrupted(e) {
+        ExecuteError::answer_lost(error.to_string(), true)
+    } else {
+        error
     }
 }
 
@@ -855,12 +877,15 @@ async fn answer(conn: &mut Conn, sql: String, params: Vec<Value>) -> mysql_async
 
 /// A catalog query in flight as statement `g`. Dropped before it finished, as an MCP cancel
 /// drops it, it parks the query in the slot as a drain and kills it, so the next request's
-/// settle reads back the interruption instead of the session being severed.
+/// settle reads back the interruption instead of the session being severed. A COMMIT is parked the
+/// same way but never killed, since one cut short may still have committed.
 struct Asked<'a> {
     shared: &'a Shared,
     cancel: &'a MysqlCancel,
     g: u64,
     fut: Option<CatalogFut>,
+    /// The flag of the COMMIT this waits for; `None` for anything else.
+    commit: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for Asked<'_> {
@@ -868,6 +893,13 @@ impl Drop for Asked<'_> {
         let Some(fut) = self.fut.take() else {
             return;
         };
+        if let Some(sent) = self.commit.take() {
+            let answer = fut.map(|(held, rows)| (held, rows.map(|_| 0)));
+            let mut slot = lock(self.shared);
+            slot.held = Some(Held::Draining(Drain::uncounted(Box::pin(answer))));
+            slot.unread_commit = Some(sent);
+            return;
+        }
         // Nobody waits for this answer, so only a fatal error, which closes the session, is kept.
         let drain = Drain::uncounted(Box::pin(fut.map(|(held, rows)| {
             let ended = match rows {
@@ -1014,8 +1046,8 @@ impl MysqlDriver {
     }
 
     /// Commits the open transaction; a COMMIT whose session ends before the answer is
-    /// `CommitUnknown`.
-    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+    /// `CommitUnknown`. `sent` is as for `send_commit`.
+    pub(crate) async fn commit(&mut self, sent: &Arc<AtomicBool>) -> Result<(), TxnError> {
         self.settle_for_txn().await?;
         match self.transaction_state() {
             TxnState::Open | TxnState::Failed => {}
@@ -1024,13 +1056,78 @@ impl MysqlDriver {
         }
         // A lost session, or a cancel that had to sever the connection mid-COMMIT (the state
         // then reads Unknown), leaves the server's answer unread.
-        match self.txn_command("COMMIT").await {
+        match self.send_commit(sent).await {
             Ok(()) => Ok(()),
             Err(lost) if lost.closes_session() || self.transaction_state() == TxnState::Unknown => {
                 Err(TxnError::CommitUnknown(lost))
             }
             Err(other) => Err(TxnError::Session(other)),
         }
+    }
+
+    /// Sends COMMIT on the settled connection and sets `sent` in the poll that does; whoever reads
+    /// the answer clears it. Dropped, it leaves the COMMIT running, and the next settle or close
+    /// reads the answer and tells a refusal once. A lost connection leaves `sent` set.
+    async fn send_commit(&mut self, sent: &Arc<AtomicBool>) -> Result<(), ExecuteError> {
+        let cancel = &self.cancel;
+        let Some(g) = cancel.begin().await else {
+            return Err(ExecuteError::Cancelled);
+        };
+        let mut held = take_idle(&self.shared)
+            .inspect_err(|_| cancel.end())
+            .map_err(|e| closing(&self.shared, e))?;
+        let sending = Arc::clone(sent);
+        let mut asked = Asked {
+            shared: &self.shared,
+            cancel,
+            g,
+            fut: Some(Box::pin(async move {
+                let rows = match held.conn() {
+                    Ok(conn) => {
+                        sending.store(true, Ordering::SeqCst);
+                        answer(conn, "COMMIT".to_owned(), Vec::new()).await
+                    }
+                    Err(e) => Err(e),
+                };
+                (held, rows)
+            })),
+            commit: Some(Arc::clone(sent)),
+        };
+        let Some(fut) = asked.fut.as_mut() else {
+            return Err(closing(&self.shared, ExecuteError::SessionClosed));
+        };
+        let answered = unless_abandoned(cancel, g, fut).await;
+        asked.fut = None;
+        let Some((held, answer)) = answered else {
+            return Err(abandoned_error(&self.shared, cancel, g));
+        };
+        let stop = cancel.stopped(g);
+        cancel.end();
+        let refused = match answer {
+            Err(e) if e.is_fatal() => {
+                return Err(closing(&self.shared, ExecuteError::SessionClosed));
+            }
+            answer => answer.err(),
+        };
+        // The refusal and the connection wait where a settle finds them before anything is
+        // awaited, so a call dropped while the state is asked for loses neither.
+        let parked = refused.map(|e| {
+            let (own, kept) = {
+                let slot = lock(&self.shared);
+                (statement_error(&slot, &e, stop), commit_refusal(&slot, &e))
+            };
+            (own, Parked::new(&self.shared, kept))
+        });
+        lock(&self.shared).held = Some(Held::Idle(held));
+        sent.store(false, Ordering::SeqCst);
+        // A connection lost here leaves the state unknown, which `commit` reads.
+        let _ = settle(&self.shared, &self.door, cancel).await;
+        if let Some((own, parked)) = parked {
+            parked.take_back();
+            return Err(own);
+        }
+        self.next_txn_pending.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Rolls the open transaction back.
@@ -1045,8 +1142,7 @@ impl MysqlDriver {
     }
 
     /// Runs a transaction command on the settled connection, which publishes like any
-    /// statement. No watchdog, since a COMMIT its KILL QUERY cut short may still have
-    /// committed; and an OK answer wins over a cancel that lost the race to it.
+    /// statement. No watchdog, and an OK answer wins over a cancel that lost the race to it.
     async fn txn_command(&mut self, sql: &str) -> Result<(), ExecuteError> {
         self.ask_on_settled(sql.to_owned(), Vec::new(), true)
             .await?;
@@ -1238,6 +1334,7 @@ impl MysqlDriver {
                 };
                 (held, rows)
             })),
+            commit: None,
         };
         let Some(fut) = asked.fut.as_mut() else {
             return Err(closing(&self.shared, ExecuteError::SessionClosed));
@@ -1812,8 +1909,9 @@ impl Driver for MysqlDriver {
                 }
                 Ok(()) | Err(_) => false,
             };
-            // An error kept from before goes first; the flag tells of the loss behind it.
-            let earlier = if lost || settled.is_ok() {
+            // An error kept from before goes first; the flag tells of the loss behind it, as a
+            // COMMIT's own does.
+            let earlier = if lost || settled.is_ok() || slot.unread_commit.is_some() {
                 slot.unreported.take()
             } else {
                 None
@@ -2268,7 +2366,10 @@ async fn settle_lent(
             Err(e) => {
                 let mut slot = lock(shared);
                 slot.unanswered = false;
-                if let Some(err) = drain_report(&slot, &e, cancel.running_stop()) {
+                if let Some(sent) = slot.unread_commit.take() {
+                    slot.keep_refusal(&e);
+                    sent.store(false, Ordering::SeqCst);
+                } else if let Some(err) = drain_report(&slot, &e, cancel.running_stop()) {
                     slot.unreported.get_or_insert(err);
                 }
                 drop(slot);
@@ -2277,7 +2378,12 @@ async fn settle_lent(
             }
             // At rest again; the loop's first arm ends a read-only transaction still owed.
             Ok(_) => {
-                lock(shared).unanswered = false;
+                let mut slot = lock(shared);
+                slot.unanswered = false;
+                if let Some(sent) = slot.unread_commit.take() {
+                    sent.store(false, Ordering::SeqCst);
+                }
+                drop(slot);
                 lent.held = Some(Held::Idle(conn));
             }
         }
@@ -3849,6 +3955,7 @@ mod tests {
             last_flags: None,
             unread: false,
             unreported: None,
+            unread_commit: None,
             settle_budget: None,
             cap_left: None,
             stop_reported: false,
@@ -4953,7 +5060,11 @@ mod tests {
     /// A driver of `flavor` on `conn` whose session may write and owes nothing.
     fn writing_driver(conn: Guarded, flavor: Flavor) -> MysqlDriver {
         let mut driver = owing_driver(conn);
-        lock(&driver.shared).owed = None;
+        {
+            let mut slot = lock(&driver.shared);
+            slot.owed = None;
+            slot.read_only = false;
+        }
         driver.read_only = false;
         driver.fence = Fence::Transaction;
         driver.server = server(flavor, (11, 4, 13));
@@ -5340,5 +5451,161 @@ mod tests {
                 assert_eq!(driver.fence, want, "{label}, read-only {read_only}");
             }
         }
+    }
+
+    /// Sends COMMIT and drops the call in the poll that set the flag.
+    async fn dropped_commit(driver: &mut MysqlDriver, sent: &Arc<AtomicBool>) {
+        let mut commit = std::pin::pin!(driver.send_commit(sent));
+        for _ in 0..200 {
+            assert!(
+                commit.as_mut().now_or_never().is_none(),
+                "answered its caller"
+            );
+            if sent.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("COMMIT was never sent");
+    }
+
+    async fn settled(driver: &mut MysqlDriver) -> Result<(), ExecuteError> {
+        tokio::time::timeout(Duration::from_secs(20), driver.settle())
+            .await
+            .expect("the settle ends")
+    }
+
+    #[tokio::test]
+    async fn a_dropped_commits_refusal_waits_for_the_next_settle() {
+        const REFUSED: Refusals = &[("COMMIT", 1205)];
+        const CUT: Refusals = &[("COMMIT", 1317)];
+        for earlier in [false, true] {
+            for (refusals, interrupted) in [(REFUSED, false), (CUT, true)] {
+                let (conn, _) = fake_server(refusals, true).await;
+                let mut driver = writing_driver(conn, Flavor::Mysql);
+                let kept_before = earlier.then(|| ExecuteError::database("1644", "too late"));
+                lock(&driver.shared).unreported = kept_before;
+                let sent = Arc::default();
+                dropped_commit(&mut driver, &sent).await;
+                let told = settled(&mut driver).await.expect_err("the refusal is told");
+                let text = told.to_string();
+                assert_eq!(
+                    text.contains("an earlier statement failed: too late"),
+                    earlier,
+                    "{text}"
+                );
+                if interrupted {
+                    let lost = matches!(
+                        told,
+                        ExecuteError::AnswerLost {
+                            session_open: true,
+                            ..
+                        }
+                    );
+                    assert!(lost, "{told:?}");
+                } else {
+                    assert_eq!(proof(Some(&told)), Some(("1205", false)));
+                }
+                assert!(!sent.load(Ordering::SeqCst), "the answer was read");
+                assert!(settled(&mut driver).await.is_ok(), "told twice");
+                assert!(kept(&driver.shared), "the session stays usable");
+            }
+        }
+    }
+
+    // The refusal is read, then `DO 0`, which asks for the transaction state, gets no answer.
+    #[tokio::test]
+    async fn a_commit_dropped_after_its_refusal_was_read_keeps_the_refusal() {
+        const STUCK: Refusals = &[("COMMIT", 1205), ("DO 0", MUTE)];
+        for earlier in [false, true] {
+            let (conn, _) = fake_server(STUCK, true).await;
+            let mut driver = writing_driver(conn, Flavor::Mysql);
+            lock(&driver.shared).unreported =
+                earlier.then(|| ExecuteError::database("1644", "too late"));
+            let sent = Arc::new(AtomicBool::new(false));
+            {
+                let mut commit = std::pin::pin!(driver.send_commit(&sent));
+                let (mut was_sent, mut read) = (false, false);
+                for _ in 0..200 {
+                    assert!(
+                        commit.as_mut().now_or_never().is_none(),
+                        "answered its caller"
+                    );
+                    let now = sent.load(Ordering::SeqCst);
+                    read = was_sent && !now;
+                    was_sent |= now;
+                    if read {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(read, "the refusal was never read");
+            }
+            let mut slot = lock(&driver.shared);
+            let probing = matches!(slot.held, Some(Held::Housekeeping(..)));
+            assert!(probing, "the connection went with the dropped call");
+            let kept = slot.unreported.take();
+            assert_eq!(proof(kept.as_ref()), Some(("1205", false)));
+            let text = kept.unwrap().to_string();
+            assert_eq!(
+                text.contains("an earlier statement failed: too late"),
+                earlier,
+                "{text}"
+            );
+        }
+    }
+
+    // A caller that waited reads its own refusal, and an earlier error stays for the settle.
+    #[tokio::test]
+    async fn an_awaited_commits_refusal_is_told_to_its_caller_only() {
+        const REFUSED: Refusals = &[("COMMIT", 1205)];
+        for earlier in [false, true] {
+            let (conn, _) = fake_server(REFUSED, true).await;
+            let mut driver = writing_driver(conn, Flavor::Mysql);
+            lock(&driver.shared).unreported =
+                earlier.then(|| ExecuteError::database("1644", "too late"));
+            let sent = Arc::default();
+            let limit = Duration::from_secs(20);
+            let told = tokio::time::timeout(limit, driver.send_commit(&sent))
+                .await
+                .unwrap();
+            let told = told.expect_err("refused");
+            assert_eq!(proof(Some(&told)), Some(("1205", false)));
+            assert!(!told.to_string().contains("too late"), "{told}");
+            assert!(!sent.load(Ordering::SeqCst));
+            let left = lock(&driver.shared).unreported.take();
+            let left = proof(left.as_ref()).map(|(code, _)| code.to_owned());
+            assert_eq!(left.as_deref(), earlier.then_some("1644"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_commit_is_not_killed_and_a_good_one_says_nothing() {
+        let (conn, queries) = fake_server(&[], true).await;
+        let mut driver = writing_driver(conn, Flavor::Mysql);
+        let sent = Arc::default();
+        dropped_commit(&mut driver, &sent).await;
+        assert!(
+            driver.cancel.running_stop().is_none(),
+            "a stop was asked of the COMMIT"
+        );
+        assert!(settled(&mut driver).await.is_ok());
+        assert!(!sent.load(Ordering::SeqCst));
+        assert!(lock(&queries).iter().any(|q| q == "COMMIT"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_commit_without_an_answer_leaves_its_flag_set() {
+        let (conn, _) = fake_server(&[("COMMIT", MUTE)], true).await;
+        let mut driver = writing_driver(conn, Flavor::Mysql);
+        let sent = Arc::default();
+        dropped_commit(&mut driver, &sent).await;
+        lock(&driver.shared).settle_budget = Some(Duration::ZERO);
+        let told = settled(&mut driver).await;
+        assert!(
+            told.as_ref().is_err_and(ExecuteError::closes_session),
+            "{told:?}"
+        );
+        assert!(sent.load(Ordering::SeqCst), "nobody read the answer");
     }
 }
