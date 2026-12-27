@@ -441,3 +441,25 @@ fn the_lines_a_person_reads() {
         "snippets/ was not loaded: it is a link or not a folder"
     );
 }
+
+/// The example in the format document is a file that loads, and the limits it names are ours.
+#[test]
+fn format_md_shows_a_snippet_that_loads() {
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dbento-workspace/FORMAT.md"
+    ))
+    .unwrap()
+    .replace("\r\n", "\n");
+    let (_, rest) = raw.split_once("\n## The `snippets/` folder\n").unwrap();
+    let (section, _) = rest.split_once("\n## ").unwrap();
+    let (_, example) = section.split_once("```sql\n").unwrap();
+    let (example, _) = example.split_once("```").unwrap();
+    let loaded = Ws::new(&[("recent.postgres.sql", example)]).load();
+    assert_eq!(problems(&loaded), NONE);
+    let offers = loaded.set().offers(Engine::Postgres, "recent", true);
+    assert_eq!(offers[0].body().stops().len(), 5, "four stops and the end");
+    for limit in ["48 `.sql` files", "1,000 entries", "16 KiB", "2 to 32"] {
+        assert!(section.contains(limit), "{limit}");
+    }
+}
