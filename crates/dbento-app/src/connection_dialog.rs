@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use dbento_core::{
     AuthLevel, Color, ConnectionSpec, Databases, Engine, FieldKind, Folder, FolderPath, FormField,
-    ProxyKind, Secret, SecretSource, TlsMode, inherited_color, proxy_engine, secret_env_var,
-    valid_database_name,
+    ProxyKind, Secret, SecretSource, TlsMode, UrlNote, inherited_color, is_connection_url,
+    parse_connection_url, proxy_engine, secret_env_var, valid_database_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -19,10 +19,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window, div, px,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Pixels,
+    Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    TestSupportExt as _, Window, div, px,
 };
 
 use crate::confirm::{self, ChoiceStyle, with_keys};
@@ -375,11 +375,57 @@ pub struct ConnectionForm {
     env_fallback: bool,
     pin_moved: bool,
     test: TestState,
+    // One snapshot per URL fill, the latest last, and what the dialog says about that one.
+    url_fills: Vec<BeforeUrl>,
+    url_notes: Vec<String>,
+    url_error: Option<String>,
     // Held by the form's root so Ctrl+S reaches SaveConnection while no field has focus.
     focus: FocusHandle,
     _folder_changes: Subscription,
     _field_changes: Vec<Subscription>,
 }
+
+/// What a URL fill can change, as it was before one. Every text is a [`Secret`], since the
+/// typed password and passphrase are among them.
+struct BeforeUrl {
+    texts: Vec<(Field, Secret)>,
+    engine: Engine,
+    secret: SecretChoice,
+    tls: TlsChoice,
+    read_only: bool,
+    flags: Flags,
+    databases_choice: DatabasesChoice,
+    chosen: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// Every input that a URL fill, or the engine change it may cause, can write.
+const URL_FIELDS: [Field; 22] = [
+    Field::Name,
+    Field::Path,
+    Field::Host,
+    Field::Port,
+    Field::Uri,
+    Field::Url,
+    Field::Namespace,
+    Field::Database,
+    Field::User,
+    Field::Password,
+    Field::EnvVar,
+    Field::TlsCa,
+    Field::TlsCert,
+    Field::TlsKey,
+    Field::KeyPassphrase,
+    Field::ReadOnlyUser,
+    Field::AuthLevel,
+    Field::Region,
+    Field::Endpoint,
+    Field::Profile,
+    Field::AccessKeyId,
+    Field::Buckets,
+];
+
+const TLS_BACK_TO_DEFAULT: &str = "TLS was off and is now the default for the new server.";
 
 /// The most folder suggestions offered, and the database rows shown before the list scrolls.
 const MAX_SUGGESTIONS: usize = 8;
@@ -589,6 +635,9 @@ impl ConnectionForm {
             env_fallback: false,
             pin_moved: false,
             test: TestState::Idle,
+            url_fills: Vec::new(),
+            url_notes: Vec::new(),
+            url_error: None,
             focus: cx.focus_handle(),
             _folder_changes: folder_changes,
             _field_changes: field_changes,
@@ -652,7 +701,8 @@ impl ConnectionForm {
 
     /// Moves the form onto `loaded`, the edited connection's keys after a reload: a control
     /// the user left as first shown takes the new value, a changed one keeps the user's input.
-    /// `None` keeps the form as it is and leaves Save to report the missing connection.
+    /// `None` keeps the form as it is and leaves Save to report the missing connection. Either
+    /// way the URL fills can no longer be undone, since that would bring back older values.
     pub fn rebase(
         &mut self,
         loaded: Option<ConnectionSpec>,
@@ -660,6 +710,7 @@ impl ConnectionForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.forget_url_fills();
         self.folders = folders;
         self.suggestions.clear();
         // A reload may move the server under the form, so a Test lists the databases again.
@@ -1192,6 +1243,7 @@ impl ConnectionForm {
     // which only Reload resolves.
     fn untested(&mut self, cx: &mut Context<Self>) {
         self.test = TestState::Idle;
+        self.url_error = None;
         if !self.stale {
             self.error = None;
             self.error_at = None;
@@ -1634,6 +1686,177 @@ impl ConnectionForm {
         cx.notify();
     }
 
+    /// Fills the controls from a connection URL; a refused one changes nothing and shows why.
+    pub fn fill_from_url(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let url = match parse_connection_url(text) {
+            Ok(url) => url,
+            Err(why) => {
+                self.url_error = Some(why.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let before = self.before_url(cx);
+        self.url_fills.push(before);
+        self.set_engine(url.spec.engine, window, cx);
+
+        // A part the URL lacks is emptied, so an old user or password never meets a new host.
+        let shown = Shown::of(&url.spec);
+        for field in [
+            Field::Path,
+            Field::Host,
+            Field::Port,
+            Field::Uri,
+            Field::Url,
+            Field::Database,
+            Field::User,
+        ] {
+            self.write(field, shown.value(field), window, cx);
+        }
+        let password = url.password.as_ref().map_or("", Secret::expose);
+        self.write(Field::Password, password, window, cx);
+        if url.password.is_some() {
+            self.secret = SecretChoice::Keychain;
+        }
+        if let Some(name) = &url.suggested_name
+            && self.name.read(cx).value().trim().is_empty()
+        {
+            self.write(Field::Name, name.clone(), window, cx);
+        }
+        self.read_only |= shown.read_only;
+
+        // Files the URL does not name stay, in sight. A new pair has a passphrase of its own.
+        if url.spec.tls_ca.is_some() {
+            self.write(Field::TlsCa, shown.tls_ca.clone(), window, cx);
+        }
+        if url.spec.tls_cert.is_some() {
+            self.write(Field::TlsCert, shown.tls_cert.clone(), window, cx);
+            self.write(Field::TlsKey, shown.tls_key.clone(), window, cx);
+            self.write(Field::KeyPassphrase, "", window, cx);
+        }
+        let mut notes: Vec<String> = url.notes.iter().map(UrlNote::to_string).collect();
+        if descriptor_fields(self.engine)
+            .iter()
+            .any(|f| f.kind == FieldKind::Tls)
+        {
+            let optional = url.notes.iter().any(|note| {
+                matches!(
+                    note,
+                    UrlNote::TlsOptional { .. } | UrlNote::TlsStricter { .. }
+                )
+            });
+            if url.spec.tls.is_some() || optional {
+                self.tls = shown.tls;
+            } else if self.tls == TlsChoice::Off {
+                // Plaintext was chosen for the old server, so a silent URL does not inherit it.
+                self.tls = TlsChoice::Default;
+                notes.push(TLS_BACK_TO_DEFAULT.to_owned());
+            }
+            let verifies = match self.tls {
+                TlsChoice::Verify => true,
+                TlsChoice::Default => !url.on_this_machine(),
+                TlsChoice::Off => false,
+            };
+            if client_cert(self.engine) && !verifies {
+                notes.extend(self.drop_client_files(window, cx));
+            }
+        }
+        self.url_notes = notes;
+        // `set_value` emits no Change, so the last Test answer is dropped here, once.
+        self.touched(cx);
+    }
+
+    // The loader refuses a client certificate without verified TLS. The note is for a pair
+    // that was really there.
+    fn drop_client_files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        let held = [Field::TlsCert, Field::TlsKey]
+            .into_iter()
+            .any(|field| !self.input(field).read(cx).value().trim().is_empty());
+        for field in [Field::TlsCert, Field::TlsKey, Field::KeyPassphrase] {
+            self.write(field, "", window, cx);
+        }
+        held.then(|| UrlNote::ClientFilesDropped.to_string())
+    }
+
+    fn before_url(&self, cx: &App) -> BeforeUrl {
+        let text = |field| Secret::new(self.input(field).read(cx).value().to_string());
+        BeforeUrl {
+            texts: URL_FIELDS.map(|field| (field, text(field))).into(),
+            engine: self.engine,
+            secret: self.secret,
+            tls: self.tls,
+            read_only: self.read_only,
+            flags: self.flags.clone(),
+            databases_choice: self.databases_choice,
+            chosen: self.chosen.clone(),
+            notes: self.url_notes.clone(),
+        }
+    }
+
+    /// Puts back what the last fill changed, later edits to those controls included.
+    pub fn undo_url_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(before) = self.url_fills.pop() else {
+            return;
+        };
+        // Not `set_engine`, which would empty or reload fields that are written back below.
+        if self.engine != before.engine {
+            self.engine = before.engine;
+            self.error_room = None;
+            self.show_placeholders(window, cx);
+        }
+        for (field, text) in &before.texts {
+            self.write(*field, text.expose(), window, cx);
+        }
+        self.secret = before.secret;
+        self.tls = before.tls;
+        self.read_only = before.read_only;
+        self.flags = before.flags;
+        self.databases_choice = before.databases_choice;
+        self.chosen = before.chosen;
+        self.url_notes = before.notes;
+        self.touched(cx);
+    }
+
+    /// Whether a fill can be undone.
+    pub fn filled_from_url(&self) -> bool {
+        !self.url_fills.is_empty()
+    }
+
+    /// The sentences about the fill in effect.
+    pub fn url_notes(&self) -> &[String] {
+        &self.url_notes
+    }
+
+    /// Why the last pasted text was refused; None after an edit.
+    pub fn url_error(&self) -> Option<&str> {
+        self.url_error.as_deref()
+    }
+
+    /// Drops every snapshot, note and error, so no typed secret outlives the dialog.
+    pub(crate) fn forget_url_fills(&mut self) {
+        self.url_fills.clear();
+        self.url_notes.clear();
+        self.url_error = None;
+    }
+
+    // Sets an input's text; its own undo history goes with it, so Ctrl+Z reveals no old text.
+    // The password is masked again, since an eye opened for another one must not show it.
+    fn write(
+        &self,
+        field: Field,
+        text: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = text.into();
+        self.input(field).clone().update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            if field == Field::Password {
+                s.set_masked(true, window, cx);
+            }
+        });
+    }
+
     fn row(label: &'static str, control: impl IntoElement, cx: &App) -> AnyElement {
         h_flex()
             .gap_3()
@@ -1655,10 +1878,10 @@ impl ConnectionForm {
         label: &'static str,
         id: &'static str,
         field: Field,
-        cx: &App,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let input = Self::styled(Input::new(self.input(field)), field != Field::Name, cx);
-        let input = self.marked(input, field, cx);
+        let input = Self::takes_url(self.marked(input, field, cx), field, cx);
         let input = if matches!(
             field,
             Field::Password
@@ -1672,6 +1895,80 @@ impl ConnectionForm {
             input
         };
         Self::row(label, div().id(id).test_support().child(input), cx)
+    }
+
+    // A URL pasted into a field that names the server fills the form instead. A refused one
+    // stays out of the field too, since it may hold a password that would then be in sight.
+    fn takes_url(input: Input, field: Field, cx: &Context<Self>) -> Input {
+        if !matches!(field, Field::Host | Field::Uri | Field::Url) {
+            return input;
+        }
+        let form = cx.weak_entity();
+        input.on_paste(move |item, window, cx| {
+            let text = item.text().unwrap_or_default();
+            if !is_connection_url(&text) {
+                return false;
+            }
+            let _ = form.update(cx, |form, cx| form.fill_from_url(&text, window, cx));
+            true
+        })
+    }
+
+    // The Paste URL button with its help and, below, what the last paste did. The button comes
+    // first, so it stays under the pointer when those lines come and go.
+    fn url_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let paste = ui::secondary(Button::new("conn-paste-url"))
+            .small()
+            .label("Paste URL")
+            .on_click(cx.listener(|this, _, window, cx| {
+                let copied = cx.read_from_clipboard().and_then(|item| item.text());
+                this.fill_from_url(&copied.unwrap_or_default(), window, cx);
+            }));
+        let help = Self::dim_line(
+            "conn-paste-url-help".into(),
+            "Fills the form from a copied connection URL.".into(),
+            cx,
+        );
+        let line = h_flex().flex_wrap().gap_2().child(paste).child(help);
+        let mut rows = vec![Self::row("URL", line, cx)];
+        if self.filled_from_url() {
+            let undo = ui::secondary(Button::new("conn-url-undo"))
+                .small()
+                .label("Undo")
+                .on_click(cx.listener(|this, _, window, cx| this.undo_url_fill(window, cx)));
+            let says = Self::dim_line("conn-url-filled".into(), "Filled from the URL.".into(), cx);
+            let line = h_flex()
+                .gap_2()
+                .pl(px(LABEL_WIDTH + 12.))
+                .child(says.flex_1().min_w_0())
+                .child(undo);
+            rows.push(line.into_any_element());
+        }
+        if !self.url_notes.is_empty() {
+            let lines = self.url_notes.iter().enumerate().map(|(ix, says)| {
+                Self::dim_line(("conn-url-note", ix).into(), says.clone().into(), cx)
+            });
+            let block = v_flex()
+                .id("conn-url-notes")
+                .aria_label(SharedString::from(self.url_notes.join(" ")))
+                .test_support()
+                .gap_1()
+                .pl(px(LABEL_WIDTH + 12.))
+                .children(lines);
+            rows.push(block.into_any_element());
+        }
+        if let Some(says) = self.url_error.clone() {
+            let line = div()
+                .id("conn-url-error")
+                .aria_label(SharedString::from(says.clone()))
+                .test_support()
+                .pl(px(LABEL_WIDTH + 12.))
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(says);
+            rows.push(line.into_any_element());
+        }
+        rows
     }
 
     // A path field with a picker button after it, the button's id being the field's plus `-pick`.
@@ -1716,13 +2013,14 @@ impl ConnectionForm {
         label: &'static str,
         (id, field): (&'static str, Field),
         (port_id, port_field): (&'static str, Field),
-        cx: &App,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let host = self.marked(
             Self::styled(Input::new(self.input(field)), true, cx),
             field,
             cx,
         );
+        let host = Self::takes_url(host, field, cx);
         let port = Self::styled(Input::new(self.input(port_field)), true, cx).w(px(PORT_WIDTH));
         let port = self.marked(port, port_field, cx);
         let line = h_flex()
@@ -1841,15 +2139,19 @@ impl ConnectionForm {
 
     // A dim line under a row, aligned with the controls, as the notes are.
     fn help_line(id: SharedString, says: &'static str, cx: &App) -> AnyElement {
+        Self::dim_line(id.into(), says.into(), cx)
+            .pl(px(LABEL_WIDTH + 12.))
+            .into_any_element()
+    }
+
+    fn dim_line(id: ElementId, says: SharedString, cx: &App) -> impl IntoElement + Styled + use<> {
         div()
             .id(id)
-            .aria_label(says)
+            .aria_label(says.clone())
             .test_support()
-            .pl(px(LABEL_WIDTH + 12.))
             .text_xs()
             .text_color(theme::dim(cx))
             .child(says)
-            .into_any_element()
     }
 
     // A parent lists its databases through Database, so in All or Choose its help says so
@@ -2620,11 +2922,12 @@ impl Render for ConnectionForm {
             window,
             cx,
         );
-        let mut first = vec![self.text_row("Name", "conn-name", Field::Name, cx)];
+        let mut first = self.url_rows(cx);
+        first.push(self.text_row("Name", "conn-name", Field::Name, cx));
         first.extend(self.error_line(Some(ErrorAt::Field(Field::Name)), cx));
         first.push(Self::row("Engine", engine, cx));
         let mut sections: Vec<(&'static str, Vec<AnyElement>)> = vec![("Connection", first)];
-        // Rows join the section of the same title, so Name and Engine lead Connection and the
+        // Rows join the section of the same title, so URL, Name and Engine lead Connection and the
         // common rows end Options, which SQLite's descriptor lacks.
         let form = dbento_core::connection_form(self.engine);
         for s in &form.sections {

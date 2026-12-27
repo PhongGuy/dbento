@@ -49,6 +49,11 @@ pub use ssh::{
 mod form;
 pub use form::{ConnectionForm, FieldKind, FormField, FormSection, connection_form};
 
+mod connection_url;
+pub use connection_url::{
+    ConnectionUrlError, UrlConnection, UrlNote, is_connection_url, parse_connection_url,
+};
+
 mod edit;
 mod write;
 pub use edit::{
