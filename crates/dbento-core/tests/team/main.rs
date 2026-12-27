@@ -5,6 +5,7 @@ mod api;
 mod clone;
 mod commit;
 mod folder;
+#[cfg(unix)]
 #[path = "../holder.rs"]
 mod holder;
 mod live;

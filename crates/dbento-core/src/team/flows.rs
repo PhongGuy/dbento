@@ -877,12 +877,22 @@ fn kept(e: LandError, rel: &str) -> TeamResolveError {
         LandError::ReadOnly { .. } => Io(format!(
             "{rel} is read-only; make it writable, then try again"
         )),
-        LandError::Folder { source, .. } => Io(format!(
-            "no file can be created in the folder of {rel}: {source}; make it writable, then try \
-             again"
-        )),
+        LandError::Folder { source, .. } => {
+            let advice = if source.kind() == io::ErrorKind::PermissionDenied {
+                "; make it writable, then try again"
+            } else {
+                ""
+            };
+            Io(format!(
+                "no file can be created in the folder of {rel}: {source}{advice}"
+            ))
+        }
         LandError::Io { source, .. } => Io(format!("cannot write {rel}: {source}")),
-        e @ (LandError::Exists { .. } | LandError::BrokenLink { .. } | _) => Io(e.to_string()),
+        e @ (LandError::Exists { .. }
+        | LandError::BrokenLink { .. }
+        | LandError::FolderName { .. }
+        | LandError::NoFolder { .. }
+        | _) => Io(e.to_string()),
     }
 }
 
@@ -903,4 +913,21 @@ fn forget(store: &ConflictStore, rel: &str) -> io::Result<()> {
         let _ = fs::remove_dir(store.mark_path(parent));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeping_mine_on_a_full_disk_is_not_told_to_make_the_folder_writable() {
+        let full = LandError::Folder {
+            folder: PathBuf::from("/ws/queries"),
+            source: io::ErrorKind::StorageFull.into(),
+        };
+        assert_eq!(
+            kept(full, "queries/a.sql").to_string(),
+            "no file can be created in the folder of queries/a.sql: no storage space"
+        );
+    }
 }
