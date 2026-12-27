@@ -715,6 +715,34 @@ mod unix {
 }
 
 #[tokio::test]
+async fn a_new_query_and_a_snippet_kept_as_mine_reach_the_team() {
+    let e = joined().await;
+    for rel in ["queries/q.sql", "snippets/rec.sql"] {
+        let (mine, theirs) = ("select 'mine';\n", "select 'theirs';\n");
+        e.sb.git(&e.mate, &["pull", "-q", "--rebase"]);
+        e.sb.teammate(&e.mate, rel, Some(theirs));
+        write(&e.ws, rel, mine);
+        let done = e.sync().await.unwrap();
+        let SyncOutcome::Conflicted(files) = &done.outcome else {
+            panic!("{rel}: {:?}", done.outcome)
+        };
+        assert_eq!(files[0].path, rel);
+        assert_eq!(read(&e.ws, rel).as_deref(), Some(theirs), "{rel}");
+        let kept = e.resolve(rel, Resolution::KeepMine).await.unwrap().unwrap();
+        assert!(
+            matches!(kept.outcome, SyncOutcome::Synced),
+            "{rel}: {:?}",
+            kept.outcome
+        );
+        assert_eq!(e.origin_show(rel), mine, "{rel} is pushed");
+    }
+    let bare = e.bare.to_str().unwrap();
+    let args = ["--git-dir", bare, "ls-tree", "-r", "--name-only", "main"];
+    let pushed = e.sb.git(e.sb.path(), &args);
+    assert!(!pushed.contains(".dbento-export-"), "{pushed}");
+}
+
+#[tokio::test]
 async fn keeping_mine_twice_at_once_writes_it_once_and_whole() {
     let e = joined().await;
     std::fs::write(e.ws.join("a.txt"), "old").unwrap();
