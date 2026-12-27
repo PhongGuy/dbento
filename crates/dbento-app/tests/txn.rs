@@ -4,7 +4,7 @@ use dbento_app::txn::{
     COMMIT_UNCONFIRMED, COMMIT_UNCONFIRMED_REFUSED, IDLE_ROLLBACK, IDLE_WARNING, IdleClock,
     IdleStep, MODE_BROWSE, MODE_READ_ONLY, MYSQL_DDL_HINT, MYSQL_LOCK_TABLES, Refusal, TabTxn,
     TxnOutcome, TxnReport, TxnTrack, WRITE_UNCONFIRMED, commits_text, elapsed_text, ended_text,
-    indicator_text, lost_text, may_keep_on, mode_blocked, mode_tip, refused_text,
+    indicator_text, kept_on, lost_text, mode_blocked, mode_tip, refused_text,
 };
 use dbento_core::{Engine, TransactionMode, TxnState};
 use std::time::{Duration, SystemTime};
@@ -62,7 +62,7 @@ fn a_lost_session_with_dbentos_unreported_begin_refuses_one_run() {
     t.began();
     t.executing();
     assert_eq!(
-        t.lost(false),
+        t.lost(None),
         Some(1),
         "the cut statement went with the session"
     );
@@ -70,14 +70,14 @@ fn a_lost_session_with_dbentos_unreported_begin_refuses_one_run() {
         t.take_refusal(),
         Some(Refusal::RolledBack {
             statements: 1,
-            may_keep: false
+            kept: None
         })
     );
-    assert_eq!(t.lost(false), None, "a loss clears what Dbento began");
+    assert_eq!(t.lost(None), None, "a loss clears what Dbento began");
     t.began();
     t.observe(TxnState::Idle, 0, at(0));
     assert_eq!(
-        t.lost(false),
+        t.lost(None),
         None,
         "an unused begin rolled back refuses nothing"
     );
@@ -86,7 +86,7 @@ fn a_lost_session_with_dbentos_unreported_begin_refuses_one_run() {
     t.observe(TxnState::Open, 1, at(1));
     t.executing();
     assert_eq!(
-        t.lost(false),
+        t.lost(None),
         Some(2),
         "statements since the last report count too"
     );
@@ -104,25 +104,21 @@ fn an_end_always_reports_even_when_nothing_changed() {
 #[test]
 fn a_lost_open_or_failed_session_refuses_exactly_one_run() {
     let mut t = TxnTrack::default();
-    assert_eq!(
-        t.lost(false),
-        None,
-        "losing an idle session refuses nothing"
-    );
+    assert_eq!(t.lost(None), None, "losing an idle session refuses nothing");
     assert_eq!(t.take_refusal(), None);
     t.observe(TxnState::Open, 3, at(0));
-    assert_eq!(t.lost(false), Some(3));
+    assert_eq!(t.lost(None), Some(3));
     assert_eq!(t.last(), TxnReport::IDLE);
     assert_eq!(
         t.take_refusal(),
         Some(Refusal::RolledBack {
             statements: 3,
-            may_keep: false
+            kept: None
         })
     );
     assert_eq!(t.take_refusal(), None);
     t.observe(TxnState::Failed, 1, at(5));
-    assert_eq!(t.lost(false), Some(1));
+    assert_eq!(t.lost(None), Some(1));
 }
 
 #[test]
@@ -140,12 +136,12 @@ fn an_unconfirmed_commit_refuses_one_run_without_claiming_a_rollback() {
     assert!(t.unconfirmed(), "Dbento's own unreported begin counts");
     assert_eq!(t.take_refusal(), Some(Refusal::Unconfirmed));
     t.observe(TxnState::Open, 2, at(5));
-    assert_eq!(t.lost(false), Some(2));
+    assert_eq!(t.lost(None), Some(2));
     assert_eq!(
         t.take_refusal(),
         Some(Refusal::RolledBack {
             statements: 2,
-            may_keep: false
+            kept: None
         })
     );
 }
@@ -235,8 +231,8 @@ fn a_lost_session_fails_a_waiting_end() {
     let mut t = TabTxn::new(TransactionMode::Manual);
     t.observe(open(2), at(0));
     let rx = t.begin_end(false);
-    t.lost(2, false);
-    assert_eq!(rx.try_recv(), Ok(TxnOutcome::Failed(lost_text(2, false))));
+    t.lost(2, None);
+    assert_eq!(rx.try_recv(), Ok(TxnOutcome::Failed(lost_text(2, None))));
     t.observe(TxnReport::IDLE, at(1));
     assert!(!t.open() && !t.ending());
 }
@@ -354,10 +350,10 @@ fn the_words_the_tab_shows() {
         "Transaction failed · 1:00 · 3 statements"
     );
     assert_eq!(
-        lost_text(2, false),
+        lost_text(2, None),
         "Transaction lost: the connection dropped, so its 2 statements were rolled back and the session's settings were reset. Run again to go on."
     );
-    assert!(lost_text(1, false).contains("its 1 statement was rolled back"));
+    assert!(lost_text(1, None).contains("its 1 statement was rolled back"));
 }
 
 #[test]
@@ -451,28 +447,26 @@ fn the_sql_server_notice_names_the_batch_not_a_statement() {
 
 #[test]
 fn a_block_that_may_have_kept_writes_is_never_called_rolled_back() {
+    const KEPT: &str = dbento_core::KEPT_WITHOUT_TRANSACTIONS;
     let mut t = TxnTrack::default();
     t.observe(TxnState::Open, 1, at(0));
-    assert_eq!(t.lost(true), Some(1));
+    assert_eq!(t.lost(Some(KEPT)), Some(1));
     let kept = Refusal::RolledBack {
         statements: 1,
-        may_keep: true,
+        kept: Some(KEPT),
     };
     assert_eq!(t.take_refusal(), Some(kept));
-    assert!(may_keep_on(Some(Engine::Mysql)));
+    assert!(kept_on(Some(Engine::Mysql)).is_some_and(|t| !t.contains("rolled back")));
     for engine in [
         None,
         Some(Engine::Postgres),
         Some(Engine::Sqlite),
         Some(Engine::Mssql),
     ] {
-        assert!(!may_keep_on(engine), "{engine:?}");
+        assert!(kept_on(engine).is_none(), "{engine:?}");
     }
 
-    let text = lost_text(2, true);
-    assert!(
-        text.contains(dbento_core::KEPT_WITHOUT_TRANSACTIONS),
-        "{text}"
-    );
+    let text = lost_text(2, Some(KEPT));
+    assert!(text.contains(KEPT), "{text}");
     assert!(!text.contains("statements were rolled back"), "{text}");
 }

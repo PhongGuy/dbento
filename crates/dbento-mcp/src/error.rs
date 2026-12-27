@@ -357,7 +357,7 @@ impl ToolError {
             error.run_class = Some(RunClass::Ran);
         } else if error.unsure.is_some() {
             error.run_class = None;
-        } else if error.stopped() || e.refused_unrun(engine, sql) {
+        } else if error.stopped() || e.refused_unrun(engine) {
             error.run_class = Some(RunClass::Failed);
             if let Some(undone) = e.undone_write(engine, sql) {
                 error.message = undone;

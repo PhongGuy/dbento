@@ -150,18 +150,18 @@ fn a_lost_transaction_says_so_and_fails_a_waiting_commit(cx: &mut TestAppContext
         let done = m.end_txn(true, cx).unwrap();
         m.apply(Event::TransactionLost {
             statements: 1,
-            may_keep: false,
+            kept: None,
         });
         done
     });
-    assert_eq!(done.try_recv(), Ok(TxnOutcome::Failed(lost_text(1, false))));
+    assert_eq!(done.try_recv(), Ok(TxnOutcome::Failed(lost_text(1, None))));
     // The real Commit still lands; once drained, the injected loss is what the tab says.
     wait_real(cx, "the real commit to drain", |cx| {
         m.read_with(cx, |m, _| !m.txn().open())
     });
     assert_eq!(
         m.read_with(cx, |m, _| m.notice().map(str::to_owned)),
-        Some(lost_text(1, false))
+        Some(lost_text(1, None))
     );
 }
 
@@ -349,7 +349,7 @@ fn a_sqlite_tab_that_lost_its_runner_says_the_block_was_rolled_back(cx: &mut Tes
         });
         (statements, done)
     });
-    let lost = TxnOutcome::Failed(lost_text(statements, false));
+    let lost = TxnOutcome::Failed(lost_text(statements, None));
     assert_eq!(done.try_recv(), Ok(lost));
     assert!(!m.read_with(cx, |m, _| m.txn().open()));
 }

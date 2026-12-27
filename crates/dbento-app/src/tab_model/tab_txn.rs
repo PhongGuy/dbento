@@ -198,11 +198,11 @@ impl TabModel {
     }
 
     /// The session died with `statements` in its open block: a waiting end fails and the tab
-    /// says what was lost, and with `may_keep` what may have stayed.
-    pub(super) fn txn_lost(&mut self, statements: u64, may_keep: bool) {
-        self.txn.lost(statements, may_keep);
+    /// says what was lost, and with `kept` what may have stayed.
+    pub(super) fn txn_lost(&mut self, statements: u64, kept: Option<&str>) {
+        self.txn.lost(statements, kept);
         self.block_ended(true);
-        self.notice = Some(lost_text(statements, may_keep));
+        self.notice = Some(lost_text(statements, kept));
     }
 
     /// A manual run stopped before statement `stmt` because its transaction had ended; the
@@ -235,8 +235,8 @@ impl TabModel {
     /// waiting end fails, and the tab shows none open.
     pub(super) fn txn_gone(&mut self) {
         if self.txn.open() {
-            let may_keep = txn::may_keep_on(self.run_engine());
-            self.txn.lost(self.txn.report().statements, may_keep);
+            let kept = txn::kept_on(self.run_engine());
+            self.txn.lost(self.txn.report().statements, kept);
             self.txn.observe(TxnReport::IDLE, (self.clock)());
         }
         self.block_ended(false);

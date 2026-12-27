@@ -118,6 +118,35 @@ pub(crate) fn mysql_may_commit(sql: &str) -> bool {
     .is_some()
 }
 
+/// Whether `sql` is nothing but a BEGIN, START TRANSACTION or COMMIT with its own options, read
+/// one way by every server. It runs no other code, and its success proves that the transaction
+/// open before it was committed.
+pub(crate) fn mysql_only_commits(sql: &str) -> bool {
+    let mut words = Vec::new();
+    for lexeme in mysql_lexemes(sql, true) {
+        match lexeme {
+            Lexeme::Code(code) => words.extend(
+                code.split(|c: char| !set_word_char(c))
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_ascii_uppercase),
+            ),
+            Lexeme::Comment(_) => {}
+            Lexeme::Quoted(_) | Lexeme::Versioned(_) => return false,
+        }
+    }
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (rest, options): (_, &[&str]) = match words.as_slice() {
+        ["BEGIN", rest @ ..] => (rest, &["WORK"]),
+        ["START", "TRANSACTION", rest @ ..] => (
+            rest,
+            &["WITH", "CONSISTENT", "SNAPSHOT", "READ", "ONLY", "WRITE"],
+        ),
+        ["COMMIT", rest @ ..] => (rest, &["WORK", "AND", "NO", "CHAIN", "RELEASE"]),
+        _ => return false,
+    };
+    rest.iter().all(|w| options.contains(w))
+}
+
 /// `read`'s answer on `sql`'s upper-cased code words, quotes and comments left out, or else on
 /// the readings with every versioned comment's body as code; on each, also on the statement a
 /// SET STATEMENT wraps.
@@ -711,7 +740,8 @@ fn mysql_keyword_classification(sql: &str) -> Classification {
         transaction_control,
         categories: Vec::new(),
         implicit_commit: mysql_commits_implicitly(sql),
-        session_only: false,
+        // The parser does not know every option, such as WITH CONSISTENT SNAPSHOT.
+        session_only: mysql_only_commits(sql),
     }
 }
 
@@ -2726,6 +2756,35 @@ mod mysql_tests {
             "DO 0",
         ] {
             assert!(!commits(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_start_only_steers_the_transaction_unless_more_stands_beside_it() {
+        for (sql, only) in [
+            ("START TRANSACTION WITH CONSISTENT SNAPSHOT", true),
+            (
+                "start transaction /* c */ with consistent snapshot, read only;",
+                true,
+            ),
+            (
+                "START TRANSACTION /*!50000 WITH CONSISTENT SNAPSHOT */",
+                true,
+            ),
+            (
+                "START TRANSACTION WITH CONSISTENT SNAPSHOT; DELETE FROM t",
+                false,
+            ),
+            ("START TRANSACTION WITH CONSISTENT SNAPSHOT 'x'", false),
+            (
+                "START TRANSACTION WITH CONSISTENT SNAPSHOT /*! ; CALL p() */",
+                false,
+            ),
+            ("START SLAVE", false),
+        ] {
+            let c = mysql_classification(sql);
+            assert_eq!(c.session_only, only, "{sql}");
+            assert_ne!(c.writes, Writes::No, "{sql}: only the flag tells it apart");
         }
     }
 

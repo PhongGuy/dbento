@@ -87,6 +87,17 @@ impl RunTrail {
         e.unsure_write(engine, &write.sql)
     }
 
+    /// The text of a settle or close error `e` without the doubt [`unsure`](Self::unsure) adds,
+    /// worded for the write of the statement [`blamed`](Self::blamed), if it is one.
+    pub fn message(&self, engine: Engine, e: &ExecuteError) -> String {
+        let stmt = self.blamed(e);
+        let write = self.writes.iter().find(|w| Some(w.stmt) == stmt);
+        write.map_or_else(
+            || e.message_for(engine),
+            |w| e.message_for_statement(engine, &w.sql),
+        )
+    }
+
     /// The text of `stmt`'s own error `e` when it surely undid the statement's write, from
     /// [`ExecuteError::undone_write`].
     pub fn undone_of(&self, stmt: usize, engine: Engine, e: &ExecuteError) -> Option<String> {
@@ -199,6 +210,18 @@ mod tests {
         // Once it ran to its end no late error is about it.
         reads.executed(3);
         assert_eq!(said(&reads, Engine::Mysql, true), None);
+    }
+
+    #[test]
+    fn a_late_stop_is_worded_for_the_statement_it_belongs_to() {
+        let (cap, my) = (ExecuteError::StoppedAtDrainCap, Engine::Mysql);
+        let mut trail = RunTrail::default();
+        assert_eq!(trail.message(my, &cap), cap.message_for(my));
+        trail.executed(0);
+        trail.wrote(0, "CALL p()");
+        assert!(!trail.message(my, &cap).contains("rolled back"));
+        trail.executed(1);
+        assert_eq!(trail.message(my, &cap), cap.message_for(my), "a read");
     }
 
     #[test]

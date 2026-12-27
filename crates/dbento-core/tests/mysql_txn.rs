@@ -537,7 +537,7 @@ async fn a_connection_lost_in_a_block_says_what_was_kept() {
             s.begin().await.unwrap();
             exec(&mut s, sql).await;
             assert_eq!(
-                s.may_keep_writes(),
+                s.lost_block().is_some(),
                 sql != "SELECT COUNT(*) FROM t",
                 "{label}: {sql}"
             );
@@ -634,5 +634,128 @@ async fn a_capped_calls_own_late_error_waits_for_the_settle() {
             "{label}: {late:?}"
         );
         assert!(s.settle().await.is_ok(), "{label}: told twice");
+    }
+}
+
+/// The connection is cut once the script has run, so the state at rest is what decides.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_block_tells_only_of_writes_that_block_still_held() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(SETUP).await;
+        fx.exec("CREATE TABLE my (a INT) ENGINE=MyISAM").await;
+        let proxy = MyProxy::start(&fx.db).await;
+        let fx = fx.through(proxy.port());
+        for (sql, kept) in [
+            // Measured: MariaDB opens no block for a table without transactions alone. The write
+            // was confirmed and stands, and nothing else was pending, so there is no more to tell.
+            (
+                "SET autocommit = 0; INSERT INTO my VALUES (1)",
+                fx.db.flavor() == MyFlavor::Mysql,
+            ),
+            // A write after it does open one, and that one is lost.
+            (
+                "SET autocommit = 0; INSERT INTO my VALUES (1); INSERT INTO t VALUES (3, 0)",
+                true,
+            ),
+            (
+                "SET autocommit = 0; INSERT INTO my SELECT COUNT(*) FROM t",
+                true,
+            ),
+            ("INSERT INTO my VALUES (1)", false),
+            ("BEGIN; INSERT INTO t VALUES (1, 0); BEGIN", false),
+            (
+                "BEGIN; INSERT INTO t VALUES (2, 0); COMMIT AND CHAIN",
+                false,
+            ),
+            ("BEGIN; INSERT INTO my VALUES (1); ROLLBACK AND CHAIN", true),
+            (
+                "START TRANSACTION WITH CONSISTENT SNAPSHOT; SELECT COUNT(*) FROM t",
+                false,
+            ),
+        ] {
+            let mut s = fx.session(SessionOptions::default()).await;
+            exec(&mut s, sql).await;
+            proxy.cut();
+            let next = run(&mut s, "SELECT 1", Limits::default());
+            let lost = tokio::time::timeout(Duration::from_secs(20), next)
+                .await
+                .expect("the loss is noticed")
+                .remove(0)
+                .err()
+                .expect("the loss is told");
+            assert!(lost.closes_session(), "{label}: {sql}: {lost:?}");
+            assert_eq!(lost.may_keep_writes(), kept, "{label}: {sql}: {lost:?}");
+        }
+        let saved = fx.db.scalar("SELECT COUNT(*) FROM t").await;
+        assert_eq!(saved.as_deref(), Some("2"), "{label}: both were committed");
+    }
+}
+
+/// The procedure's row was committed on its own, so nothing may claim that it was rolled back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_stopped_at_the_cap_outside_a_block_claims_no_rollback_at_the_close() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(SETUP).await;
+        fx.exec(
+            "CREATE PROCEDURE p_slow() BEGIN INSERT INTO t VALUES (1, 0); \
+             WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 300) \
+             SELECT REPEAT('x', 20000), SLEEP(0.1) FROM r; END",
+        )
+        .await;
+        let limit = Duration::from_secs(30);
+        let mut s = fx.session(SessionOptions::default()).await;
+        let mut limits = Limits::default();
+        limits.max_rows = Some(1);
+        limits.on_truncate = OnTruncate::Drain;
+        let mut ran = tokio::time::timeout(limit, run(&mut s, "CALL p_slow(); SELECT 2", limits))
+            .await
+            .expect("the cap ends it");
+        let capped = ran.pop().and_then(Result::err);
+        assert!(
+            matches!(capped, Some(ExecuteError::StoppedAtDrainCap)),
+            "{label}: {capped:?}"
+        );
+        let closed = tokio::time::timeout(limit, s.close()).await.unwrap();
+        assert!(
+            matches!(closed, Ok(()) | Err(ExecuteError::SessionClosed)),
+            "{label}: {closed:?}"
+        );
+        let saved = fx.db.scalar("SELECT COUNT(*) FROM t").await;
+        assert_eq!(saved.as_deref(), Some("1"), "{label}");
+    }
+}
+
+/// The procedure commits and opens a block of its own, so the server still reports one open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_block_whose_call_committed_is_not_called_rolled_back() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(SETUP).await;
+        fx.exec(
+            "CREATE PROCEDURE p_split() BEGIN INSERT INTO t VALUES (1, 0); COMMIT; \
+             START TRANSACTION; INSERT INTO t VALUES (2, 0); END",
+        )
+        .await;
+        let proxy = MyProxy::start(&fx.db).await;
+        let fx = fx.through(proxy.port());
+        let mut s = fx.session(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        exec(&mut s, "CALL p_split(); SELECT 1").await;
+        assert_eq!(s.transaction_state(), Open, "{label}");
+        proxy.cut();
+        let next = run(&mut s, "SELECT 1", Limits::default());
+        let lost = tokio::time::timeout(Duration::from_secs(20), next)
+            .await
+            .expect("the loss is noticed")
+            .remove(0)
+            .err()
+            .expect("the loss is told");
+        let told = lost.to_string();
+        assert!(lost.may_keep_writes(), "{label}: {told}");
+        assert!(
+            told.contains("not known what was saved") && !told.contains("rolled back"),
+            "{label}: {told}"
+        );
+        let saved = fx.db.scalar("SELECT COUNT(*) FROM t").await;
+        assert_eq!(saved.as_deref(), Some("1"), "{label}");
     }
 }

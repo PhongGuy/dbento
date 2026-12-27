@@ -15,16 +15,19 @@ use crate::exec::{Sink, WriteFate};
 pub(crate) struct JsonSink<W: Write> {
     out: W,
     engine: Engine,
+    read_only: bool,
     wrote_statement: bool,
     /// Rows written for the statement in progress; `None` before `started` or after its close.
     open_rows: Option<u64>,
 }
 
 impl<W: Write> JsonSink<W> {
-    pub(crate) fn new(out: W, engine: Engine) -> Self {
+    /// `read_only` is whether the session is, so no error advises to make it so.
+    pub(crate) fn new(out: W, engine: Engine, read_only: bool) -> Self {
         Self {
             out,
             engine,
+            read_only,
             wrote_statement: false,
             open_rows: None,
         }
@@ -67,16 +70,19 @@ fn quote(s: &str) -> String {
 
 /// Writes the `"error"` object; an error with its own SQLSTATE (MySQL) also carries it, with
 /// the native code repeated as `error_number`, so Postgres and SQLite output stays unchanged.
-/// A write that may have been saved, whole or in part, carries `write_unconfirmed`, else absent;
+/// A write that may have been saved, whole or in part, carries `write_unconfirmed`, else absent,
+/// and so do the rows that a lost transaction kept in tables without transactions;
 /// `fate` is the error's text when it says what a stop or an unreadable value left of the write.
 fn write_error(
     out: &mut impl Write,
     e: &ExecuteError,
     fate: Option<&WriteFate>,
     engine: Engine,
+    read_only: bool,
 ) -> io::Result<()> {
     let (code, message) = error_code(e, engine);
-    let message = fate.map_or(message, |fate| hinted(e, fate.text().to_owned()));
+    let message = fate.map_or(message, |fate| fate.text().to_owned());
+    let message = hinted(e, message, read_only);
     write!(
         out,
         "{{\"code\":{},\"message\":{}",
@@ -92,22 +98,20 @@ fn write_error(
         )?;
     }
     // Other failures share its codes, so the mark is how a script tells this one apart.
-    if e.write_unconfirmed() || matches!(fate, Some(WriteFate::Unsure(_))) {
+    let unsure = matches!(fate, Some(WriteFate::Unsure(_)));
+    if unsure || e.write_unconfirmed() || e.may_keep_writes() {
         out.write_all(b",\"write_unconfirmed\":true")?;
     }
     out.write_all(b"}")
 }
 
-/// The error as the CLI words it for `engine`.
-pub(crate) fn described(e: &ExecuteError, engine: Engine) -> String {
-    hinted(e, e.message_for(engine))
-}
-
 /// `text`, which tells `e`; a statement stopped at the drain cap also names the flag that avoids
-/// the drain.
-pub(crate) fn hinted(e: &ExecuteError, text: String) -> String {
+/// the drain, unless the session is `read_only` as it is.
+pub(crate) fn hinted(e: &ExecuteError, text: String, read_only: bool) -> String {
     match e {
-        ExecuteError::StoppedAtDrainCap => format!("{text}; use --read-only for plain reads"),
+        ExecuteError::StoppedAtDrainCap if !read_only => {
+            format!("{text}; use --read-only for plain reads")
+        }
         _ => text,
     }
 }
@@ -147,7 +151,7 @@ pub(crate) fn error_code(e: &ExecuteError, engine: Engine) -> (String, String) {
         // Over HTTP the session goes on, so this keeps the code of any other transport failure.
         ExecuteError::AnswerLost { .. } => ("transport".to_owned(), e.message_for(engine)),
         // The session is gone either way, so the code stays; the message says why.
-        ExecuteError::StoppedAtDrainCap => ("session_closed".to_owned(), described(e, engine)),
+        ExecuteError::StoppedAtDrainCap => ("session_closed".to_owned(), e.message_for(engine)),
         _ => ("error".to_owned(), e.message_for(engine)),
     }
 }
@@ -266,7 +270,7 @@ impl<W: Write> Sink for JsonSink<W> {
             write!(self.out, "{{\"index\":{index},\"sql\":{sql}")?;
         }
         self.out.write_all(b",\"status\":\"error\",\"error\":")?;
-        write_error(&mut self.out, error, fate, self.engine)?;
+        write_error(&mut self.out, error, fate, self.engine, self.read_only)?;
         self.out.write_all(b"}")?;
         self.out.flush()
     }
@@ -295,7 +299,7 @@ impl<W: Write> Sink for JsonSink<W> {
         if let Some(e) = closing {
             self.out.write_all(b",\"error\":")?;
             let fate = unsure.map(|text| WriteFate::Unsure(text.to_owned()));
-            write_error(&mut self.out, e, fate.as_ref(), self.engine)?;
+            write_error(&mut self.out, e, fate.as_ref(), self.engine, self.read_only)?;
         }
         self.out.write_all(b"}\n")?;
         self.out.flush()
@@ -359,7 +363,7 @@ mod tests {
     #[test]
     fn a_write_stopped_at_the_cap_is_the_run_level_error() {
         let mut out = Vec::new();
-        let mut sink = JsonSink::new(&mut out, Engine::Postgres);
+        let mut sink = JsonSink::new(&mut out, Engine::Postgres, false);
         sink.begin("pg").unwrap();
         sink.end(Some(&ExecuteError::StoppedAtDrainCap), None)
             .unwrap();
@@ -375,7 +379,7 @@ mod tests {
     #[test]
     fn a_mysql_write_stopped_at_the_cap_says_a_non_transactional_write_may_stay() {
         let mut out = Vec::new();
-        let mut sink = JsonSink::new(&mut out, Engine::Mysql);
+        let mut sink = JsonSink::new(&mut out, Engine::Mysql, false);
         sink.begin("my").unwrap();
         sink.end(Some(&ExecuteError::StoppedAtDrainCap), None)
             .unwrap();
@@ -397,7 +401,7 @@ mod tests {
     /// `failed_json` of an error whose text is `unsure` because it leaves a write in doubt.
     fn unsure_json(e: &ExecuteError, unsure: Option<&str>, at_close: bool) -> serde_json::Value {
         let mut out = Vec::new();
-        let mut sink = JsonSink::new(&mut out, Engine::Postgres);
+        let mut sink = JsonSink::new(&mut out, Engine::Postgres, false);
         sink.begin("pg").unwrap();
         if at_close {
             sink.end(Some(e), unsure).unwrap();
@@ -449,6 +453,24 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_session_is_not_told_to_be_read_only() {
+        for (read_only, hinted) in [(false, true), (true, false)] {
+            let mut out = Vec::new();
+            let mut sink = JsonSink::new(&mut out, Engine::Mysql, read_only);
+            sink.begin("my").unwrap();
+            let cap = ExecuteError::StoppedAtDrainCap;
+            sink.failed(0, Some("SELECT 1"), &cap, None, Duration::ZERO)
+                .unwrap();
+            sink.end(Some(&cap), Some("it may stand")).unwrap();
+            let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            for error in [&doc["error"], &doc["statements"][0]["error"]] {
+                let said = error["message"].as_str().unwrap();
+                assert_eq!(said.contains("--read-only"), hinted, "{said}");
+            }
+        }
+    }
+
+    #[test]
     fn an_unconfirmed_write_is_marked_at_the_close_and_on_a_statement() {
         let want = serde_json::json!({
             "code": "session_closed",
@@ -480,6 +502,20 @@ mod tests {
             let plain = serde_json::json!({"code": code, "message": e.to_string()});
             assert_eq!(failed_json(&e, true)["error"], plain);
         }
+    }
+
+    #[test]
+    fn rows_a_lost_block_kept_are_marked_at_the_close_and_on_a_statement() {
+        let e = &ExecuteError::SessionEnded {
+            reason: dbento_core::KEPT_WITHOUT_TRANSACTIONS.to_owned(),
+        };
+        let want = serde_json::json!({
+            "code": "session_closed",
+            "message": e.to_string(),
+            "write_unconfirmed": true,
+        });
+        assert_eq!(failed_json(e, true)["error"], want);
+        assert_eq!(failed_json(e, false)["statements"][0]["error"], want);
     }
 
     #[test]
@@ -529,7 +565,7 @@ mod tests {
     #[test]
     fn an_error_without_a_sqlstate_writes_code_and_message_only() {
         let mut out = Vec::new();
-        let mut sink = JsonSink::new(&mut out, Engine::Postgres);
+        let mut sink = JsonSink::new(&mut out, Engine::Postgres, false);
         sink.begin("pg").unwrap();
         let e = ExecuteError::database("42P01", "relation \"x\" does not exist");
         sink.failed(
@@ -554,7 +590,7 @@ mod tests {
 
     fn finished_json(outcome: &Outcome) -> serde_json::Value {
         let mut out = Vec::new();
-        let mut sink = JsonSink::new(&mut out, Engine::Dynamodb);
+        let mut sink = JsonSink::new(&mut out, Engine::Dynamodb, false);
         sink.begin("dy").unwrap();
         sink.started(0, "SELECT * FROM \"t\"", &[]).unwrap();
         sink.finished(outcome, Duration::from_millis(3)).unwrap();

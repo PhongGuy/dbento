@@ -186,6 +186,47 @@ async fn a_mysql_drain_past_the_cap_never_promises_a_rollback() {
     }
 }
 
+/// The procedure's row was committed before the stop, so no report of it may say otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mysql_call_stopped_at_the_cap_is_never_called_rolled_back() {
+    for (label, db) in dbento_testkit::my_matrix().await {
+        db.scalar("CREATE TABLE t (id INT) ENGINE=InnoDB").await;
+        db.scalar(
+            "CREATE PROCEDURE p_slow() BEGIN INSERT INTO t VALUES (1); \
+             WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 300) \
+             SELECT REPEAT('x', 20000), SLEEP(0.1) FROM r; END",
+        )
+        .await;
+        let (_dir, spec) = my_spec(&db, "");
+        let r = spawn_tuned(&here(), spec, tuning());
+        let ev = r.events();
+        r.send(run_cmd(1, "CALL p_slow()", Some(1)));
+        let seen = run_done(&ev, 1).await;
+        let failed = settle_failures(&seen, 1);
+        assert!(
+            matches!(failed[..], [(Some(0), text)] if text.contains("may have been saved")),
+            "{label}: {failed:?}"
+        );
+        let reason = seen.iter().find_map(|e| {
+            if let Event::Disconnected { reason } = e {
+                Some(reason.as_str())
+            } else {
+                None
+            }
+        });
+        let reason = reason.expect("the session closed");
+        assert!(
+            reason.contains("when the row limit was hit"),
+            "{label}: {reason}"
+        );
+        for said in [failed[0].1, reason] {
+            assert!(!said.contains("rolled back"), "{label}: {said}");
+        }
+        let saved = db.scalar("SELECT COUNT(*) FROM t").await;
+        assert_eq!(saved.as_deref(), Some("1"), "{label}");
+    }
+}
+
 /// The statement and message of every settle failure in `seen`, all of them run `id`'s own.
 fn settle_failures(seen: &[Event], id: u64) -> Vec<(Option<usize>, &str)> {
     seen.iter()

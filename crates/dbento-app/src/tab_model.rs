@@ -1907,10 +1907,7 @@ impl TabModel {
                 statements,
                 since,
             } => self.txn_reported(state, statements, since),
-            Event::TransactionLost {
-                statements,
-                may_keep,
-            } => self.txn_lost(statements, may_keep),
+            Event::TransactionLost { statements, kept } => self.txn_lost(statements, kept),
             Event::TransactionEnded { run_id, stmt } if run_id == self.run_id => {
                 self.txn_ended(stmt);
             }

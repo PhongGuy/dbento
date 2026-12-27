@@ -1471,7 +1471,7 @@ async fn a_commit_queued_in_a_settle_that_loses_the_session_is_told_the_loss() {
             None
         }
     });
-    let lost = dbento_app::txn::lost_text(undone.expect("the block was lost"), false);
+    let lost = dbento_app::txn::lost_text(undone.expect("the block was lost"), None);
     assert_eq!(txn_failures(&seen), [(lost.as_str(), false)], "{seen:?}");
     let told = (seen.iter()).position(|e| matches!(e, Event::TransactionFailed { .. }));
     let (before, after) = seen.split_at(told.unwrap());
@@ -1525,7 +1525,7 @@ async fn a_lost_mysql_block_with_kept_rows_is_not_called_rolled_back() {
                 // Run 2 meets the loss, run 3 is refused once because of it.
                 r.send(manual_cmd(run_id, "SELECT 1", false));
                 let seen = run_done(&ev, run_id).await;
-                let kept = |e: &Event| matches!(e, Event::TransactionLost { may_keep: true, .. });
+                let kept = |e: &Event| matches!(e, Event::TransactionLost { kept: Some(_), .. });
                 assert!(seen.iter().any(kept), "{label}, run {run_id}: {seen:?}");
                 if run_id == 2 {
                     let told = disconnects(&seen);
@@ -1537,6 +1537,49 @@ async fn a_lost_mysql_block_with_kept_rows_is_not_called_rolled_back() {
                 db.scalar("SELECT COUNT(*) FROM my").await.as_deref(),
                 Some("1")
             );
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), round)
+        .await
+        .expect("the test hung");
+}
+
+/// The procedure committed its first row, so neither the reason nor the notices may say otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_mysql_block_whose_call_committed_is_never_called_rolled_back() {
+    let round = async {
+        for (label, db) in dbento_testkit::my_matrix().await {
+            db.scalar("CREATE TABLE t (a INT) ENGINE=InnoDB").await;
+            db.scalar(
+                "CREATE PROCEDURE p_split() BEGIN INSERT INTO t VALUES (1); COMMIT; \
+                 START TRANSACTION; INSERT INTO t VALUES (2); END",
+            )
+            .await;
+            let proxy = dbento_testkit::MyProxy::start(&db).await;
+            let (dir, mut spec) = my_spec(&db, "");
+            let file = dir.path().join("dbento.toml");
+            let toml = std::fs::read_to_string(&file).unwrap();
+            let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
+            assert!(toml.contains(&direct), "{toml}");
+            let through = format!("host = \"127.0.0.1\"\nport = {}\n", proxy.port());
+            std::fs::write(&file, toml.replace(&direct, &through)).unwrap();
+            spec.workspace = dbento_core::Workspace::open(dir.path()).unwrap().into();
+            let r = spawn_on(&here(), spec);
+            let ev = r.events();
+            r.send(manual_cmd(1, "CALL p_split()", false));
+            run_done(&ev, 1).await;
+            proxy.cut();
+            r.send(manual_cmd(2, "SELECT 1", false));
+            let seen = run_done(&ev, 2).await;
+            let told = disconnects(&seen);
+            assert!(!told.is_empty(), "{label}: {seen:?}");
+            let unknown = Some(dbento_core::LOST_BLOCK_UNKNOWN);
+            let notice =
+                |e: &Event| matches!(e, Event::TransactionLost { kept, .. } if *kept == unknown);
+            assert!(seen.iter().any(notice), "{label}: {seen:?}");
+            for text in &told {
+                assert!(!text.contains("rolled back"), "{label}: {text}");
+            }
         }
     };
     tokio::time::timeout(Duration::from_secs(120), round)
@@ -1592,7 +1635,7 @@ async fn a_stop_that_severs_a_mysql_block_says_what_was_kept() {
             r.send(Command::Stop { run_id: 2 });
             cancel.cancel();
             let seen = run_done(&ev, 2).await;
-            let kept = |e: &Event| matches!(e, Event::TransactionLost { may_keep: true, .. });
+            let kept = |e: &Event| matches!(e, Event::TransactionLost { kept: Some(_), .. });
             assert!(seen.iter().any(kept), "{label}: {seen:?}");
             relay.abort();
         }
@@ -1627,7 +1670,7 @@ async fn a_mysql_block_stopped_at_the_drain_cap_says_what_was_kept() {
                 manual: true,
             });
             let seen = run_done(&ev, 1).await;
-            let kept = |e: &Event| matches!(e, Event::TransactionLost { may_keep: true, .. });
+            let kept = |e: &Event| matches!(e, Event::TransactionLost { kept: Some(_), .. });
             assert!(seen.iter().any(kept), "{label}: {seen:?}");
             let late = |e: &&Event| matches!(e, Event::SettleFailed { .. });
             assert_eq!(seen.iter().filter(late).count(), 1, "{label}: {seen:?}");

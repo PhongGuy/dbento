@@ -16,17 +16,19 @@ pub(crate) struct CsvSink<W: Write, E: Write> {
     out: W,
     err: E,
     engine: Engine,
+    read_only: bool,
     printed: bool,
     /// The statement in progress, for the truncation note.
     index: usize,
 }
 
 impl<W: Write, E: Write> CsvSink<W, E> {
-    pub(crate) fn new(out: W, err: E, engine: Engine) -> Self {
+    pub(crate) fn new(out: W, err: E, engine: Engine, read_only: bool) -> Self {
         Self {
             out,
             err,
             engine,
+            read_only,
             printed: false,
             index: 0,
         }
@@ -124,7 +126,11 @@ impl<W: Write, E: Write> Sink for CsvSink<W, E> {
         fate: Option<&WriteFate>,
         _elapsed: Duration,
     ) -> io::Result<()> {
-        writeln!(self.err, "{}", error_note(index, error, fate, self.engine))
+        writeln!(
+            self.err,
+            "{}",
+            error_note(index, error, fate, self.engine, self.read_only)
+        )
     }
 
     fn refused(&mut self, index: usize, _sql: &str, refusal: &Refusal) -> io::Result<()> {
@@ -147,7 +153,7 @@ mod tests {
     #[test]
     fn the_consumed_capacity_goes_to_stderr() {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut sink = CsvSink::new(&mut out, &mut err, Engine::Dynamodb);
+        let mut sink = CsvSink::new(&mut out, &mut err, Engine::Dynamodb, false);
         sink.begin("dy").unwrap();
         sink.started(0, "SELECT * FROM \"t\"", &[]).unwrap();
         let mut o = Outcome::complete(1);

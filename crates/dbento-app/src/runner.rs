@@ -332,12 +332,12 @@ pub enum Event {
         /// When the block opened; None when idle.
         since: Option<SystemTime>,
     },
-    /// The session died with a transaction open; its `statements` were rolled back, except that
-    /// with `may_keep` a table without transactions may still hold what they wrote. Never sent
+    /// The session died with a transaction open; its `statements` were rolled back, unless `kept`
+    /// has the core's words for writes of theirs that may stand. Never sent
     /// when the transaction may have committed: that is a `TransactionFailed` marked `unknown`.
     TransactionLost {
         statements: u64,
-        may_keep: bool,
+        kept: Option<&'static str>,
     },
     /// Manual mode stopped the run before statement `stmt`: the transaction had ended, so
     /// that statement and every later one did not run. Sent before `RunDone`.
@@ -905,13 +905,9 @@ async fn run(
             }
             if let Some(refusal) = txn_lost {
                 let refused = match refusal {
-                    Refusal::RolledBack {
-                        statements,
-                        may_keep,
-                    } => Event::TransactionLost {
-                        statements,
-                        may_keep,
-                    },
+                    Refusal::RolledBack { statements, kept } => {
+                        Event::TransactionLost { statements, kept }
+                    }
                     Refusal::Unconfirmed => commit_unconfirmed(refused_text(settings)),
                 };
                 let _ = events.send(refused).await;
@@ -1397,7 +1393,7 @@ async fn finish(
     let reason = match &tail {
         Tail::Lost { reason, .. } => Some(reason.clone().unwrap_or_else(|| LOST.to_owned())),
         Tail::Unconfirmed => None,
-        Tail::StoppedAtCap => Some(ExecuteError::StoppedAtDrainCap.message_for(engine)),
+        Tail::StoppedAtCap => Some(run.trail.message(engine, &ExecuteError::StoppedAtDrainCap)),
         Tail::Escaped => {
             let e = ExecuteError::ReadOnlyEscaped;
             // A read parked at its cap ended without telling its error. An export or a count,
@@ -1431,7 +1427,7 @@ async fn finish(
                 // here, in its own words.
                 Err(e @ (ExecuteError::StoppedAtDrainCap | ExecuteError::ReadOnlyEscaped)) => {
                     let _ = events.send(late(&mut run, engine, &e, answered)).await;
-                    Some(e.message_for(engine))
+                    Some(run.trail.message(engine, &e))
                 }
                 Err(e) if e.write_unconfirmed() && e.closes_session() => {
                     let _ = events.send(late(&mut run, engine, &e, answered)).await;
@@ -1450,7 +1446,9 @@ async fn finish(
         }
     };
     let mut gone = close_session(session, lost, reason, run, stopped, events).await;
-    gone.may_keep |= matches!(tail, Tail::Lost { may_keep: true, .. });
+    if let Tail::Lost { kept, .. } = tail {
+        gone.kept = gone.kept.or(kept);
+    }
     Settled::Gone(gone)
 }
 
@@ -1487,8 +1485,8 @@ struct Gone {
     reason: Option<String>,
     /// What closing it told that nothing had shown before.
     also: Option<String>,
-    /// Its transaction may have written to tables that keep their rows.
-    may_keep: bool,
+    /// The core's words when some of what its transaction wrote may stand.
+    kept: Option<&'static str>,
 }
 
 /// Closes the session, whose end `reason` explains (None: a write went unconfirmed). An error that
@@ -1505,14 +1503,14 @@ async fn close_session(
     let mut gone = Gone {
         reason,
         also: None,
-        may_keep: false,
+        kept: None,
     };
     let Some(s) = drop_session(session, lost) else {
         return gone;
     };
     // Asked before the close takes the session: a stop that severed the connection ended as a
     // plain cancel, which says nothing of the block.
-    gone.may_keep = s.may_keep_writes();
+    gone.kept = s.lost_block();
     let engine = s.engine();
     let Err(e) = s.close().await else {
         return gone;
@@ -1584,7 +1582,7 @@ impl Gone {
         let (open, statements) = if unconfirmed {
             (lock(txn).unconfirmed(), None)
         } else {
-            let statements = lock(txn).lost(self.may_keep);
+            let statements = lock(txn).lost(self.kept);
             (statements.is_some(), statements)
         };
         let why = self.reason.unwrap_or_else(|| {
@@ -1599,12 +1597,9 @@ impl Gone {
         let mut notice = reason.clone();
         let _ = events.send(Event::Disconnected { reason }).await;
         if let Some(statements) = statements {
-            let may_keep = self.may_keep;
-            notice = lost_text(statements, may_keep);
-            let lost = Event::TransactionLost {
-                statements,
-                may_keep,
-            };
+            let kept = self.kept;
+            notice = lost_text(statements, kept);
+            let lost = Event::TransactionLost { statements, kept };
             let _ = events.send(lost).await;
         }
         if commit || (unconfirmed && open) {
@@ -1946,10 +1941,11 @@ enum Tail {
         quiet: bool,
     },
     /// The connection is gone. `reason` is the error's own text, None when it only says that the
-    /// session is closed; `may_keep` that the lost transaction may have left writes behind.
+    /// session is closed; `kept` what the core says of a lost transaction that may have
+    /// left writes behind.
     Lost {
         reason: Option<String>,
-        may_keep: bool,
+        kept: Option<&'static str>,
     },
     /// The connection is gone, and a statement that may have saved changes went unconfirmed.
     Unconfirmed,
@@ -2010,7 +2006,7 @@ impl Tail {
         } else {
             Tail::Lost {
                 reason: (!matches!(e, ExecuteError::SessionClosed)).then(|| e.to_string()),
-                may_keep: e.may_keep_writes(),
+                kept: e.lost_block(),
             }
         }
     }
@@ -3962,7 +3958,7 @@ mod tests {
             failed(ExecuteError::SessionClosed),
             Some(Tail::Lost {
                 reason: None,
-                may_keep: false
+                kept: None
             })
         );
         assert_eq!(
@@ -3977,7 +3973,7 @@ mod tests {
             Tail::lost(&ExecuteError::SessionClosed),
             Tail::Lost {
                 reason: None,
-                may_keep: false
+                kept: None
             }
         );
         assert_eq!(
@@ -4057,7 +4053,7 @@ mod tests {
         let mut gone = Gone {
             reason: Some(CUT_READ_ONLY.to_owned()),
             also: None,
-            may_keep: false,
+            kept: None,
         };
         gone.learn(&e, &text, &[]);
         assert_eq!((gone.reason, gone.also), (Some(text.clone()), None));
@@ -4065,7 +4061,7 @@ mod tests {
         let mut gone = Gone {
             reason: None,
             also: None,
-            may_keep: false,
+            kept: None,
         };
         gone.learn(&e, &text, &[]);
         assert_eq!((gone.reason, gone.also), (None, Some(text)));
@@ -4127,16 +4123,23 @@ mod tests {
 
     #[test]
     fn a_lost_session_carries_the_cores_reason() {
-        for (reason, may_keep) in [
-            (dbento_core::KEPT_WITHOUT_TRANSACTIONS, true),
-            (dbento_core::READ_ONLY_STOPPED, false),
+        for (reason, kept) in [
+            (
+                dbento_core::KEPT_WITHOUT_TRANSACTIONS,
+                Some(dbento_core::KEPT_WITHOUT_TRANSACTIONS),
+            ),
+            (
+                dbento_core::LOST_BLOCK_UNKNOWN,
+                Some(dbento_core::LOST_BLOCK_UNKNOWN),
+            ),
+            (dbento_core::READ_ONLY_STOPPED, None),
         ] {
             let e = ExecuteError::SessionEnded {
                 reason: reason.to_owned(),
             };
             let want = Tail::Lost {
                 reason: Some(e.to_string()),
-                may_keep,
+                kept,
             };
             assert_eq!(Tail::lost(&e), want);
             assert_eq!(Tail::of(&StatementEnd::Failed(e), Writes::No), Some(want));

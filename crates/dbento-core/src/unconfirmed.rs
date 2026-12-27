@@ -2,8 +2,10 @@
 
 use crate::{
     ExecuteError, TxnError, TxnState,
-    classify::{leading_keyword, mssql::mssql_executes, mysql_may_commit},
-    session::{Classification, KEPT_WITHOUT_TRANSACTIONS, READ_ONLY_STOPPED, Writes},
+    classify::{leading_keyword, mssql::mssql_executes, mysql_may_commit, mysql_only_commits},
+    session::{
+        Classification, KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN, READ_ONLY_STOPPED, Writes,
+    },
     sqlite::{lead, past_filler},
 };
 use dbento_workspace::Engine;
@@ -11,6 +13,17 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+
+/// What the open MySQL block may hold of writes: a table without transactions keeps its rows
+/// whatever becomes of the block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockWrites {
+    No,
+    /// Sent with no block open. Only a first write under `autocommit = 0` leaves one behind it;
+    /// until that shows, the statement's own error tells of it.
+    Sent,
+    Yes,
+}
 
 /// One session's flag: a statement that could save changes was handed to the driver and the
 /// database has not confirmed its end.
@@ -25,9 +38,12 @@ pub(crate) struct Unconfirmed {
     /// A `Session::commit` sent its COMMIT and nobody has told how it ended. Apart from `open`, so
     /// a refused commit leaves an earlier statement's flag alone.
     commit_sent: Arc<AtomicBool>,
-    /// A statement that may have written ran in the open MySQL block, where a table without
-    /// transactions keeps its rows whatever becomes of the block.
-    wrote_in_block: bool,
+    in_block: BlockWrites,
+    /// The statement sent last commits the block of `in_block` if it succeeds.
+    commits_block: bool,
+    /// A statement that may have committed ran in that block, such as a CALL, so nobody can say
+    /// that a loss rolls it back.
+    may_have_committed: bool,
     /// The caller has heard what the lost block, or a write nobody confirmed, left behind.
     loss_told: bool,
 }
@@ -40,7 +56,9 @@ impl Unconfirmed {
             enforced,
             open: Arc::default(),
             commit_sent: Arc::default(),
-            wrote_in_block: false,
+            in_block: BlockWrites::No,
+            commits_block: false,
+            may_have_committed: false,
             loss_told: false,
         }
     }
@@ -78,20 +96,40 @@ impl Unconfirmed {
     pub(crate) fn sending(&mut self, sql: &str, c: &Classification, state: TxnState) -> bool {
         let persists = may_persist(self.engine, self.enforced, sql, c, state);
         self.open.fetch_or(persists, Ordering::SeqCst);
-        // Cleared first, so the write that opens a block under `autocommit = 0` still counts.
         self.at_rest(state);
-        self.wrote_in_block |= self.engine == Engine::Mysql
-            && !self.enforced
-            && c.writes != Writes::No
-            && !c.session_only;
+        let tracked = self.engine == Engine::Mysql && !self.enforced;
+        let commits = tracked && c.may_commit(self.engine, sql);
+        self.commits_block = commits && mysql_only_commits(sql);
+        self.may_have_committed |= commits;
+        let writes = tracked && c.writes != Writes::No && !c.session_only;
+        if writes {
+            self.in_block = if state == TxnState::Idle {
+                BlockWrites::Sent
+            } else {
+                BlockWrites::Yes
+            };
+        }
         persists
     }
 
     /// Notes the transaction `state` of a session that runs nothing: with no block open, none of
-    /// its writes hangs on one.
+    /// its writes hangs on one, and an open one holds what was sent before it.
     pub(crate) fn at_rest(&mut self, state: TxnState) {
-        if state == TxnState::Idle {
-            self.wrote_in_block = false;
+        match state {
+            TxnState::Idle => self.forget_block(),
+            TxnState::Open | TxnState::Failed => self.sent_in_block(),
+            TxnState::Unknown => {}
+        }
+    }
+
+    fn forget_block(&mut self) {
+        self.in_block = BlockWrites::No;
+        self.may_have_committed = false;
+    }
+
+    fn sent_in_block(&mut self) {
+        if self.in_block == BlockWrites::Sent {
+            self.in_block = BlockWrites::Yes;
         }
     }
 
@@ -102,10 +140,14 @@ impl Unconfirmed {
         }
     }
 
-    /// Whether the open MySQL block, or the one the session was lost with, may have left writes
-    /// behind that no rollback undoes.
-    pub(crate) fn may_keep_writes(&self) -> bool {
-        self.wrote_in_block
+    /// What to say of the open MySQL block, or the one the session was lost with, if it may have
+    /// left writes behind that no rollback undoes.
+    pub(crate) fn lost_block(&self) -> Option<&'static str> {
+        (self.in_block != BlockWrites::No).then_some(if self.may_have_committed {
+            LOST_BLOCK_UNKNOWN
+        } else {
+            KEPT_WITHOUT_TRANSACTIONS
+        })
     }
 
     /// Whether a stop or a loss of `sql`, run in transaction `state`, could leave changes behind.
@@ -166,9 +208,13 @@ impl Unconfirmed {
         let closed = matches!(e, ExecuteError::SessionClosed);
         let reason = if capped && self.enforced && self.engine == Engine::Mysql {
             READ_ONLY_STOPPED
-        } else if closed && self.wrote_in_block && !self.loss_told {
+        } else if closed
+            && self.in_block == BlockWrites::Yes
+            && !self.loss_told
+            && let Some(text) = self.lost_block()
+        {
             self.loss_told = true;
-            KEPT_WITHOUT_TRANSACTIONS
+            text
         } else {
             self.loss_told |= e.closes_session() && e.write_unconfirmed();
             return e;
@@ -246,6 +292,9 @@ impl Unconfirmed {
         if !self.answers_in_parts() {
             self.ended();
         }
+        if std::mem::take(&mut self.commits_block) {
+            self.forget_block();
+        }
     }
 
     /// `seen` for a script's next statement, which may prove the end of the one before.
@@ -288,7 +337,7 @@ impl Unconfirmed {
         match r {
             Ok(()) => {
                 self.ended();
-                self.wrote_in_block = false;
+                self.forget_block();
                 Ok(())
             }
             Err(TxnError::Session(e)) => self.seen(Err(e)).map_err(TxnError::Session),
@@ -306,10 +355,12 @@ impl Unconfirmed {
         }
     }
 
-    /// The database confirmed the end of everything sent.
+    /// The database confirmed the end of everything sent. No error will tell of it any more, so a
+    /// block it may have opened counts until the state at rest says that there is none.
     fn ended(&mut self) {
         self.open.store(false, Ordering::SeqCst);
         self.commit_answered();
+        self.sent_in_block();
     }
 
     /// Whether one batch of this engine answers with several results.
@@ -1284,7 +1335,7 @@ mod tests {
     fn a_lost_block_still_says_that_it_may_keep_writes_once_that_was_told() {
         let mut flag = wrote_in_block();
         assert!(flag.seen(CLOSED).unwrap_err().may_keep_writes());
-        assert!(flag.may_keep_writes(), "a later notice needs it too");
+        assert!(flag.lost_block().is_some(), "a later notice needs it too");
     }
 
     #[test]
@@ -1312,7 +1363,164 @@ mod tests {
         ] {
             let mut flag = wrote_in_block();
             flag.failed(e, state);
-            assert_eq!(flag.may_keep_writes(), keeps, "{e} {state:?}");
+            assert_eq!(flag.lost_block().is_some(), keeps, "{e} {state:?}");
         }
+    }
+
+    /// Sends each of `sql` as MySQL's own classifier reads it, in `state`, and reads its end.
+    fn ran_in(flag: &mut Unconfirmed, sql: &str, state: TxnState) {
+        flag.sending(sql, &classified(Engine::Mysql, sql), state);
+        flag.done();
+    }
+
+    #[test]
+    fn a_first_write_that_told_its_own_doubt_is_not_followed_by_a_claim_of_a_rollback() {
+        // The session is lost with each of these, so no state at rest says whether a block was open.
+        let ends = [
+            ExecuteError::StoppedAtDrainCap,
+            ExecuteError::database("1053", "server shutdown in progress"),
+            ExecuteError::SessionClosed,
+        ];
+        for e in ends {
+            let label = e.to_string();
+            let mut flag = Unconfirmed::new(Engine::Mysql, false);
+            flag.sending(
+                "CALL p()",
+                &classified(Engine::Mysql, "CALL p()"),
+                TxnState::Idle,
+            );
+            assert!(flag.seen::<()>(Err(e)).is_err());
+            flag.at_rest(TxnState::Unknown);
+            let later = flag.seen(CLOSED);
+            assert!(plain(&later), "{label}: {later:?}");
+        }
+        for stop in [|| ExecuteError::Cancelled, || ExecuteError::Timeout] {
+            let mut flag = Unconfirmed::new(Engine::Mysql, false);
+            flag.sending(WRITE, &classified(Engine::Mysql, WRITE), TxnState::Idle);
+            assert!(flag.seen::<()>(Err(stop())).is_err());
+            let severed = flag.unheard::<()>(Err(stop()), true);
+            assert!(unconfirmed(&flag.settled(severed)), "{}", stop());
+            let later = flag.seen(CLOSED);
+            assert!(plain(&later), "{}: {later:?}", stop());
+        }
+    }
+
+    #[test]
+    fn a_first_write_counts_once_its_block_is_seen_open_or_nobody_can_tell() {
+        use TxnState::{Idle, Open, Unknown};
+        let kept = |flag: &mut Unconfirmed| flag.seen(CLOSED).unwrap_err().may_keep_writes();
+        for (rest, keeps) in [(Open, true), (Unknown, true), (Idle, false)] {
+            let mut flag = Unconfirmed::new(Engine::Mysql, false);
+            ran_in(&mut flag, WRITE, Idle);
+            flag.at_rest(rest);
+            assert_eq!(kept(&mut flag), keeps, "{rest:?}");
+        }
+        // Stopped, then seen to have opened the block.
+        let mut flag = Unconfirmed::new(Engine::Mysql, false);
+        flag.sending(WRITE, &classified(Engine::Mysql, WRITE), Idle);
+        assert!(flag.settled(Err(ExecuteError::Cancelled)).is_err());
+        flag.at_rest(Open);
+        assert!(kept(&mut flag));
+        // The cap tells of its own statement only, not of the block before it.
+        let mut flag = Unconfirmed::new(Engine::Mysql, false);
+        ran_in(&mut flag, WRITE, Idle);
+        flag.at_rest(Open);
+        flag.sending("CALL p()", &classified(Engine::Mysql, "CALL p()"), Open);
+        assert!(
+            flag.seen::<()>(Err(ExecuteError::StoppedAtDrainCap))
+                .is_err()
+        );
+        assert!(kept(&mut flag));
+    }
+
+    #[test]
+    fn a_commit_that_leaves_a_block_open_ends_the_memory_of_the_one_before() {
+        for (sql, ends) in [
+            ("BEGIN", true),
+            ("begin work;", true),
+            ("START TRANSACTION", true),
+            ("START TRANSACTION READ WRITE", true),
+            (
+                "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+                true,
+            ),
+            ("COMMIT", true),
+            ("COMMIT AND CHAIN", true),
+            ("-- next\n commit work and chain no release", true),
+            // None of these surely commits, whatever else it does.
+            ("ROLLBACK AND CHAIN", false),
+            ("SAVEPOINT a", false),
+            ("BEGIN NOT ATOMIC SELECT 1; END", false),
+            ("BEGIN /*!99999 NOT ATOMIC SELECT 1; END */", false),
+            ("SET STATEMENT max_statement_time=5 FOR BEGIN", false),
+            ("IF @a THEN COMMIT AND CHAIN; END IF", false),
+            ("CALL p()", false),
+            ("SELECT 1", false),
+        ] {
+            let mut flag = wrote_in_block();
+            ran_in(&mut flag, sql, TxnState::Open);
+            flag.at_rest(TxnState::Open);
+            assert_eq!(flag.lost_block().is_some(), !ends, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_commit_that_may_have_failed_ends_no_memory() {
+        let begin = classified(Engine::Mysql, "BEGIN");
+        // Refused, stopped, and dropped before its answer.
+        let refused = ExecuteError::database("1180", "got an error during COMMIT");
+        for e in [Some(refused), Some(ExecuteError::Cancelled), None] {
+            let mut flag = wrote_in_block();
+            flag.sending("BEGIN", &begin, TxnState::Open);
+            if let Some(e) = e {
+                assert!(flag.seen::<()>(Err(e)).is_err());
+            }
+            assert!(flag.settled(Ok(())).is_ok());
+            flag.at_rest(TxnState::Open);
+            ran_in(&mut flag, "SELECT 1", TxnState::Open);
+            flag.at_rest(TxnState::Open);
+            // It may have gone through as well, so no rollback is claimed either.
+            assert_eq!(flag.lost_block(), Some(LOST_BLOCK_UNKNOWN));
+        }
+    }
+
+    #[test]
+    fn a_block_with_a_statement_that_may_have_committed_is_not_called_rolled_back() {
+        use TxnState::{Idle, Open};
+        let told = |steps: &[(&str, TxnState)]| {
+            let mut flag = Unconfirmed::new(Engine::Mysql, false);
+            for &(sql, state) in steps {
+                ran_in(&mut flag, sql, state);
+                flag.at_rest(Open);
+            }
+            flag.seen(CLOSED).unwrap_err().lost_block()
+        };
+        let (kept, unknown) = (Some(KEPT_WITHOUT_TRANSACTIONS), Some(LOST_BLOCK_UNKNOWN));
+        for (steps, want) in [
+            (&[("BEGIN", Idle), (WRITE, Open)][..], kept),
+            (&[("BEGIN", Idle), ("CALL p()", Open)], unknown),
+            (
+                &[(WRITE, Open), ("CALL p()", Open), ("SELECT 1", Open)],
+                unknown,
+            ),
+            // One that opened the block itself, and one that a later commit left behind.
+            (&[("CALL p()", Idle)], unknown),
+            (&[("CALL p()", Open), ("BEGIN", Open), (WRITE, Open)], kept),
+            (&[("CALL p()", Open), ("COMMIT AND CHAIN", Open)], None),
+        ] {
+            assert_eq!(told(steps), want, "{steps:?}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_alone_is_no_write() {
+        let snapshot = "START TRANSACTION WITH CONSISTENT SNAPSHOT";
+        assert!(!persists(Engine::Mysql, TxnState::Idle, snapshot));
+        let mut flag = Unconfirmed::new(Engine::Mysql, false);
+        ran_in(&mut flag, snapshot, TxnState::Idle);
+        flag.at_rest(TxnState::Open);
+        ran_in(&mut flag, "SELECT 1", TxnState::Open);
+        assert!(!flag.lost_block().is_some());
+        assert!(plain(&flag.seen(CLOSED)));
     }
 }

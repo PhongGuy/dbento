@@ -642,6 +642,11 @@ pub const KEPT_WITHOUT_TRANSACTIONS: &str = "the connection was lost inside a tr
      with transactions were rolled back, but tables without them keep what was written, so check \
      before running it again";
 
+/// `KEPT_WITHOUT_TRANSACTIONS` for a transaction whose end nobody can tell, such as one with a
+/// CALL in it, whose procedure may have committed.
+pub const LOST_BLOCK_UNKNOWN: &str = "the connection was lost inside a transaction that may have \
+     been committed in part, so it is not known what was saved; check before running it again";
+
 /// Why a MySQL or MariaDB session that the database keeps read-only ended when its statement was
 /// stopped past the drain cap.
 pub const READ_ONLY_STOPPED: &str = "the statement was still running when the row limit was hit, \
@@ -855,6 +860,18 @@ impl ExecuteError {
         }
     }
 
+    /// [`message_for`](Self::message_for) the statement `sql`: a MySQL one that can commit on its
+    /// own, such as a CALL, is not called rolled back when the drain cap stops it.
+    pub fn message_for_statement(&self, engine: Engine, sql: &str) -> String {
+        let commits = || crate::classify::mysql_classification(sql).may_commit(Engine::Mysql, sql);
+        if engine == Engine::Mysql && matches!(self, ExecuteError::StoppedAtDrainCap) && commits() {
+            return "the statement was still running when the row limit was hit, so it was stopped; \
+                    part of its changes may have been saved"
+                .to_owned();
+        }
+        self.message_for(engine)
+    }
+
     /// The whole text for `sql` on `engine` when this error leaves its write in doubt; None when
     /// the error proves the outcome or already tells the doubt. A database error's code is left
     /// out; a surface that does not show it on its own adds it with [`ExecuteError::with_code`].
@@ -864,7 +881,7 @@ impl ExecuteError {
     pub fn unsure_write(&self, engine: Engine, sql: &str) -> Option<String> {
         // Only these engines' texts for the cap leave a write open; libSQL's gives the advice too.
         if matches!(self, ExecuteError::StoppedAtDrainCap) {
-            let said = self.message_for(engine);
+            let said = self.message_for_statement(engine, sql);
             return if engine == Engine::Mysql {
                 Some(format!("{said}; check before running it again"))
             } else {
@@ -876,7 +893,7 @@ impl ExecuteError {
             !crate::classify::cancel_saves_nothing(engine, sql)
         } else if let ExecuteError::Database { code, .. } = self {
             !self.write_unconfirmed()
-                && ((engine == Engine::Mysql && !self.refused_unrun(engine, sql))
+                && ((engine == Engine::Mysql && !self.refused_unrun(engine))
                     || crate::classify::error_may_follow_a_commit(engine, sql)
                     || (engine == Engine::Surrealdb && SURREAL_UNREAD.contains(&code.as_str())))
         } else {
@@ -971,16 +988,25 @@ impl ExecuteError {
         )
     }
 
-    /// True when the session was lost inside a transaction and a table without transactions may
-    /// keep what that transaction wrote.
+    /// True when the session was lost inside a transaction whose writes may stand, all or some.
     pub fn may_keep_writes(&self) -> bool {
-        matches!(self, ExecuteError::SessionEnded { reason } if reason == KEPT_WITHOUT_TRANSACTIONS)
+        self.lost_block().is_some()
     }
 
-    /// True when `engine` refused the statement `sql` before it ran anything, so nothing was
+    /// What became of the writes of the transaction the session was lost in, when some may stand:
+    /// [`KEPT_WITHOUT_TRANSACTIONS`] or [`LOST_BLOCK_UNKNOWN`].
+    pub fn lost_block(&self) -> Option<&'static str> {
+        let ExecuteError::SessionEnded { reason } = self else {
+            return None;
+        };
+        let texts = [KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN];
+        texts.into_iter().find(|text| reason == text)
+    }
+
+    /// True when `engine` refused the statement before it ran anything, so nothing was
     /// saved. Only two errors tell it: libSQL's when its server cannot parse the text, and a MySQL
     /// error whose driver had the server prove it.
-    pub fn refused_unrun(&self, engine: Engine, _sql: &str) -> bool {
+    pub fn refused_unrun(&self, engine: Engine) -> bool {
         let ExecuteError::Database {
             code, ran_nothing, ..
         } = self
@@ -2981,11 +3007,11 @@ impl Session {
         }
     }
 
-    /// Whether the open MySQL or MariaDB transaction, or the one the session was lost with, may
-    /// have written to a table without transactions, which keeps its rows even when the
-    /// transaction is rolled back. Always false on other engines.
-    pub fn may_keep_writes(&self) -> bool {
-        self.unconfirmed.may_keep_writes()
+    /// What to say of the open MySQL or MariaDB transaction, or the one the session was lost with,
+    /// when a rollback need not have undone all it wrote; see [`ExecuteError::lost_block`]. Always
+    /// None on other engines.
+    pub fn lost_block(&self) -> Option<&'static str> {
+        self.unconfirmed.lost_block()
     }
 
     /// Opens a transaction block. Refused on an engine without manual transactions, then on a
@@ -3240,11 +3266,6 @@ impl Script<'_> {
     /// stays with the next statement.
     pub fn failed_settling(&self) -> bool {
         self.inner.failed_settling()
-    }
-
-    /// See [`Session::may_keep_writes`].
-    pub fn may_keep_writes(&self) -> bool {
-        self.unconfirmed.may_keep_writes()
     }
 
     /// Prepares the next statement; `None` once the script is done. A statement that fails
@@ -3912,10 +3933,35 @@ mod tests {
     }
 
     #[test]
+    fn a_mysql_statement_that_commits_on_its_own_is_not_called_rolled_back_at_the_cap() {
+        let told = |sql| ExecuteError::StoppedAtDrainCap.unsure_write(Engine::Mysql, sql);
+        for sql in [
+            "CALL p()",
+            "/*!50000 CALL p() */",
+            "CREATE TABLE n AS SELECT 1",
+            "BEGIN NOT ATOMIC INSERT INTO t VALUES (1); SELECT 1; END",
+        ] {
+            assert_eq!(
+                told(sql).as_deref(),
+                Some(
+                    "the statement was still running when the row limit was hit, so it was \
+                     stopped; part of its changes may have been saved; check before running it \
+                     again"
+                ),
+                "{sql}"
+            );
+        }
+        let plain = told("INSERT INTO t VALUES (1)").unwrap();
+        assert!(
+            plain.contains("a transactional write was rolled back"),
+            "{plain}"
+        );
+    }
+
+    #[test]
     fn only_a_libsql_parse_refusal_proves_that_nothing_ran() {
         let parse = ExecuteError::database("SQL_PARSE_ERROR", "no");
-        let insert = "INSERT INTO t VALUES (1)";
-        assert!(parse.refused_unrun(Engine::Libsql, insert));
+        assert!(parse.refused_unrun(Engine::Libsql));
         for engine in [
             Engine::Postgres,
             Engine::Sqlite,
@@ -3923,7 +3969,7 @@ mod tests {
             Engine::Mssql,
             Engine::Surrealdb,
         ] {
-            assert!(!parse.refused_unrun(engine, insert), "{engine:?}");
+            assert!(!parse.refused_unrun(engine), "{engine:?}");
         }
         for other in [
             ExecuteError::database("HTTP 500", "no"),
@@ -3931,7 +3977,7 @@ mod tests {
             ExecuteError::Cancelled,
             ExecuteError::WriteUnconfirmed,
         ] {
-            assert!(!other.refused_unrun(Engine::Libsql, insert), "{other}");
+            assert!(!other.refused_unrun(Engine::Libsql), "{other}");
         }
     }
 
@@ -3952,8 +3998,8 @@ mod tests {
                     want,
                     "{code}"
                 );
-                assert_eq!(e.refused_unrun(Engine::Mysql, insert), proved, "{code}");
-                assert!(!e.refused_unrun(Engine::Postgres, insert), "{code}");
+                assert_eq!(e.refused_unrun(Engine::Mysql), proved, "{code}");
+                assert!(!e.refused_unrun(Engine::Postgres), "{code}");
             }
         }
         // The error tells its own doubt, so nothing is added.
