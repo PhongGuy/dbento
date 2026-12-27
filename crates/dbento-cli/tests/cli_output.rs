@@ -218,22 +218,40 @@ fn umask() -> u32 {
 
 #[cfg(unix)]
 #[test]
-fn a_symlink_counts_as_existing_and_force_replaces_the_link() {
+fn a_symlink_counts_as_existing_and_force_writes_the_file_behind_it() {
     let ws = sqlite_ws(TABLE);
     use std::os::unix::fs::PermissionsExt as _;
     let target = ws.path().join("target.csv");
+    let link = ws.path().join("link.csv");
     std::fs::write(&target, "old").unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o604)).unwrap();
-    std::os::unix::fs::symlink(&target, ws.path().join("link.csv")).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
     let (code, _, err) = query(&ws, &["select 1 as a", "-o", "link.csv"]);
     assert_eq!(code, 2, "{err}");
+    assert!(err.contains("pass --force"), "{err}");
     let (code, _, err) = query(&ws, &["select 1 as a", "-o", "link.csv", "--force"]);
     assert_eq!(code, 0, "{err}");
-    let link = ws.path().join("link.csv");
-    assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
-    assert_eq!(mode(&link), 0o666 & !umask(), "not the target's mode");
-    assert_eq!(std::fs::read_to_string(&link).unwrap(), "a\n1\n");
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+    assert!(link.is_symlink(), "the link survives");
+    assert_eq!(mode(&target), 0o604);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "a\n1\n");
+    assert!(leftovers(ws.path()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_nothing_is_refused_whatever_the_flags() {
+    let ws = sqlite_ws(TABLE);
+    std::os::unix::fs::symlink("missing.csv", ws.path().join("link.csv")).unwrap();
+    for force in [&[][..], &["--force"]] {
+        let args = [&["select 1 as a", "-o", "link.csv"], force].concat();
+        let (code, _, err) = query(&ws, &args);
+        assert_eq!(code, 2, "{err}");
+        assert!(
+            err.contains("a link to a file that does not exist"),
+            "{err}"
+        );
+    }
+    assert!(!ws.path().join("missing.csv").exists());
 }
 
 #[cfg(unix)]
@@ -247,10 +265,12 @@ fn a_new_file_follows_the_umask_and_a_replaced_one_keeps_its_mode() {
     assert_eq!(mode(&ws.path().join("new.csv")), 0o666 & !umask);
     let kept = ws.path().join("kept.csv");
     std::fs::write(&kept, "old").unwrap();
-    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o640)).unwrap();
-    let (code, _, err) = query(&ws, &["select 1 as a", "-o", "kept.csv", "--force"]);
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(mode(&kept), 0o640);
+    for old in [0o640, 0o600] {
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(old)).unwrap();
+        let (code, _, err) = query(&ws, &["select 1 as a", "-o", "kept.csv", "--force"]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(mode(&kept), old);
+    }
 }
 
 #[test]
@@ -318,5 +338,190 @@ fn sigterm_mid_run_leaves_no_file_and_no_temp_file() {
     };
     assert_eq!(status.code(), Some(143));
     assert!(!ws.path().join("out.csv").exists());
+    assert!(leftovers(ws.path()).is_empty());
+}
+
+/// `t`'s rows in the database `file`, which must be whole.
+fn rows(file: &Path) -> i64 {
+    let c = rusqlite::Connection::open(file).unwrap();
+    c.query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// The output named like the database it is read from, by its own name or another.
+#[cfg(unix)]
+#[test]
+fn an_output_never_replaces_the_database_it_reads() {
+    for mode in ["DELETE", "WAL"] {
+        let ws = sqlite_ws(TABLE);
+        let data = ws.path().join("data");
+        rusqlite::Connection::open(data.join("app.db"))
+            .unwrap()
+            .execute_batch(&format!("PRAGMA journal_mode = {mode}"))
+            .unwrap();
+        std::fs::hard_link(data.join("app.db"), data.join("hard.csv")).unwrap();
+        std::os::unix::fs::symlink("app.db", data.join("soft.csv")).unwrap();
+        for name in ["app.db", "hard.csv", "soft.csv"] {
+            for force in [&[][..], &["--force"]] {
+                let to = format!("data/{name}");
+                let args = ["select id from t", "--format", "csv", "-o", &to];
+                let (code, _, err) = query(&ws, &[&args, force].concat());
+                assert_eq!(code, 2, "{mode} {name} {force:?}: {err}");
+                assert!(
+                    err.contains(&format!("error: {name} is a database file")),
+                    "{err}"
+                );
+            }
+        }
+        assert_eq!(rows(&data.join("app.db")), 2, "{mode}");
+        assert!(leftovers(&data).is_empty());
+    }
+}
+
+/// This test is another program to `dbento`: its open connection must go on as if nothing
+/// happened.
+#[test]
+fn an_output_never_replaces_a_database_or_working_file_another_program_uses() {
+    let idle = "INSERT INTO t VALUES (2)";
+    let txn = "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)";
+    for (journal, held, to) in [
+        ("DELETE", idle, "other.db"),
+        ("DELETE", txn, "other.db"),
+        ("DELETE", txn, "other.db-journal"),
+        ("WAL", idle, "other.db"),
+        ("WAL", idle, "other.db-wal"),
+        ("WAL", idle, "other.db-shm"),
+    ] {
+        let ws = sqlite_ws(TABLE);
+        let file = ws.path().join("other.db");
+        let c = rusqlite::Connection::open(&file).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA journal_mode = {journal}; CREATE TABLE t(a); INSERT INTO t VALUES (1); {held}"
+        ))
+        .unwrap();
+        let args = ["select id from t", "--format", "csv", "--force", "-o", to];
+        let (code, _, err) = query(&ws, &args);
+        assert_eq!(code, 2, "{journal} {to}: {err}");
+        assert!(err.contains(&format!("error: {to} ")), "{err}");
+        if held == txn {
+            c.execute_batch("COMMIT").unwrap();
+        }
+        c.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+        drop(c);
+        assert_eq!(rows(&file), 3, "{journal} {to}");
+        assert!(leftovers(ws.path()).is_empty());
+    }
+}
+
+#[test]
+fn an_output_never_replaces_an_empty_file_that_may_be_a_new_database() {
+    let ws = sqlite_ws(TABLE);
+    std::fs::write(ws.path().join("new.db"), "").unwrap();
+    for force in [&[][..], &["--force"]] {
+        let args = ["select id from t", "--format", "csv", "-o", "new.db"];
+        let (code, _, err) = query(&ws, &[&args, force].concat());
+        assert_eq!(code, 2, "{err}");
+        assert!(
+            err.contains("error: new.db is empty and may be a new database"),
+            "{err}"
+        );
+    }
+    assert_eq!(
+        std::fs::metadata(ws.path().join("new.db")).unwrap().len(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_takes_no_file_is_named_before_anything_connects() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let ws = sqlite_ws("");
+    // A run that got as far as connecting would fail on this instead.
+    std::fs::remove_dir_all(ws.path().join("data")).unwrap();
+    let shut = ws.path().join("shut");
+    std::fs::create_dir(&shut).unwrap();
+    std::fs::write(shut.join("out.csv"), "old").unwrap();
+    let chmod = |mode| std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(mode));
+    chmod(0o555).unwrap();
+    let probe = std::fs::write(shut.join("probe"), "");
+    let (code, _, err) = query(&ws, &["select 1 as a", "-o", "shut/out.csv", "--force"]);
+    chmod(0o755).unwrap();
+    assert!(probe.is_err(), "run this as a user, not root");
+    assert_eq!(code, 3, "{err}");
+    let why = format!(
+        "no file can be created in {}, so choose another folder",
+        std::fs::canonicalize(&shut).unwrap().display()
+    );
+    assert!(err.contains(&why), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(shut.join("out.csv")).unwrap(),
+        "old"
+    );
+    assert_eq!(std::fs::read_dir(&shut).unwrap().count(), 1);
+}
+
+// A file size limit stops the write halfway, as a full disk does; the signal sent along with
+// the error is ignored so the error is what the run sees.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_disk_that_fills_halfway_keeps_the_old_file_and_its_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let ws = sqlite_ws("");
+    let dest = ws.path().join("out.csv");
+    std::fs::write(&dest, "old").unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let sql = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 300000) SELECT x FROM r";
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 512 && exec \"$0\" \"$@\"")
+        .arg(assert_cmd::cargo::cargo_bin("dbento"))
+        .args(["query", "lite", sql, "-o", "out.csv", "--force"])
+        .env(
+            "DBENTO_STATE_DIR",
+            dbento_testkit::fresh_state_dir(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )
+        .env_remove("DBENTO_TEST_ASSUME_TTY")
+        .current_dir(ws.path())
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("error: out.csv was not written"), "{err}");
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
+    assert_eq!(mode(&dest), 0o640);
+    assert!(leftovers(ws.path()).is_empty());
+}
+
+#[test]
+fn two_outputs_to_one_path_at_once_leave_one_whole_file() {
+    let ws = sqlite_ws("");
+    let both = |to: &str, force: &[&str]| {
+        let barrier = std::sync::Barrier::new(2);
+        let mut codes = std::thread::scope(|s| {
+            ["select 'a' as x", "select 'b' as x"]
+                .map(|sql| {
+                    let (ws, barrier) = (&ws, &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        query(ws, &[&[sql, "-o", to], force].concat())
+                    })
+                })
+                .map(|t| t.join().unwrap())
+        })
+        .map(|(code, _, err)| {
+            assert!(code == 0 || err.contains("already exists"), "{err}");
+            code
+        });
+        codes.sort_unstable();
+        codes
+    };
+    std::fs::write(ws.path().join("over.csv"), "old").unwrap();
+    assert_eq!(both("over.csv", &["--force"]), [0, 0]);
+    assert_eq!(both("new.csv", &[]), [0, 2]);
+    for name in ["over.csv", "new.csv"] {
+        let text = std::fs::read_to_string(ws.path().join(name)).unwrap();
+        assert!(["x\na\n", "x\nb\n"].contains(&text.as_str()), "{text:?}");
+    }
     assert!(leftovers(ws.path()).is_empty());
 }

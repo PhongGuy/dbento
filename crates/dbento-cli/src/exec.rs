@@ -32,7 +32,7 @@ pub(crate) struct ExecArgs {
     /// Write the output to this file instead of stdout, only once the run succeeds.
     #[arg(short, long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub output: Option<PathBuf>,
-    /// Replace the `--output` file when it already exists.
+    /// Replace the `--output` file when it already exists; a database file never is.
     #[arg(long)]
     pub force: bool,
     /// Stop collecting a result after N rows and mark it truncated.
@@ -188,7 +188,7 @@ pub(crate) async fn execute(
     {
         Ok(file) => file,
         Err(Unwritable::Usage(why)) => anyhow::bail!(why),
-        Err(Unwritable::Exists(why)) => {
+        Err(Unwritable::Refused(why)) => {
             eprintln!("error: {why}");
             return Ok(Exit::Refused);
         }
