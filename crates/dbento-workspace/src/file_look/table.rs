@@ -51,6 +51,9 @@ struct Kept {
     file: Arc<File>,
     /// What the looks that overlapped on it saw: `Some(true)` once one saw a possible database.
     may_be_database: Option<bool>,
+    /// Whether the file had a name when it was opened, so that none later means deleted. Some
+    /// filesystems never count names.
+    was_linked: bool,
 }
 
 impl Kept {
@@ -87,12 +90,16 @@ impl State {
         });
     }
 
-    /// Records what a look at `file` saw. One that saw a possible database outweighs the rest.
+    /// Records what a look at `file` saw, for every descriptor of the same file: closing any of
+    /// them drops the locks. A look that saw a possible database outweighs those it overlapped.
     fn saw(&mut self, file: &Arc<File>, may_be_database: bool) {
-        for k in &mut self.kept {
-            if Arc::ptr_eq(&k.file, file) {
-                k.may_be_database = Some(may_be_database || k.may_be_database == Some(true));
-            }
+        let is_it = |k: &Kept| Arc::ptr_eq(&k.file, file);
+        let id = self.kept.iter().find(|k| is_it(k)).and_then(|k| k.id);
+        let same = |k: &Kept| is_it(k) || (id.is_some() && k.id == id);
+        let mut seen = self.kept.iter().filter(|k| same(k));
+        let any = may_be_database || seen.any(|k| k.may_be_database == Some(true));
+        for k in self.kept.iter_mut().filter(|k| same(k)) {
+            k.may_be_database = Some(any);
         }
     }
 }
@@ -164,7 +171,7 @@ impl Table {
                     return Err(e);
                 }
                 Ok(meta) if meta.is_file() => {
-                    let file = self.register(Some(Id::of(&meta)), file);
+                    let file = self.register(Some(&meta), file);
                     return Ok(self.reading(Source::Kept { file, at: 0 }));
                 }
                 Ok(meta) if kind == Kind::Regular => {
@@ -200,14 +207,15 @@ impl Table {
 
     /// Turns the caller's slot into an entry, never merged with one of the same file: merging
     /// would close a descriptor. Give the clone back with [`State::give_back`].
-    fn register(&self, id: Option<Id>, file: File) -> Arc<File> {
+    fn register(&self, meta: Option<&Metadata>, file: File) -> Arc<File> {
         let file = Arc::new(file);
         let mut state = self.state();
         state.reserved -= 1;
         state.kept.push(Kept {
-            id,
+            id: meta.map(Id::of),
             file: Arc::clone(&file),
             may_be_database: None,
+            was_linked: meta.is_some_and(|m| m.nlink() > 0),
         });
         file
     }
@@ -228,7 +236,7 @@ impl Table {
     fn close_deleted(&self) {
         let unused: Vec<_> = {
             let state = self.state();
-            let unused = state.kept.iter().filter(|k| k.id.is_some() && k.unused());
+            let unused = state.kept.iter().filter(|k| k.was_linked && k.unused());
             unused.map(|k| Arc::clone(&k.file)).collect()
         };
         for file in unused {

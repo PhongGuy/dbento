@@ -234,6 +234,28 @@ fn a_deleted_file_is_released_by_the_next_look_once_unused() {
     assert_eq!(kept(t), 0);
 }
 
+/// Some filesystems say so of every file, live ones included.
+#[test]
+fn a_file_that_never_had_a_link_count_is_not_taken_for_deleted() {
+    let (d, t) = (Dir::new(), table());
+    let path = d.file("a.db", DB);
+    let hold = t.hold();
+    let open = |p: &Path, wait| {
+        let file = open_file(p, wait);
+        fs::remove_file(p).unwrap();
+        file
+    };
+    let sys = Sys {
+        open: &open,
+        identify: &File::metadata,
+    };
+    assert_eq!(read(t.look_through(&path, Regular, &sys).unwrap()), DB);
+    read(t.look(&d.file("other", TEXT), Regular).unwrap());
+    assert_eq!(kept(t), 1);
+    drop(hold);
+    assert_eq!(kept(t), 0);
+}
+
 #[test]
 fn only_a_regular_look_skips_the_open_of_an_empty_file() {
     let (d, t) = (Dir::new(), table());
@@ -355,6 +377,35 @@ fn two_looks_that_raced_to_open_one_file_keep_both_descriptors() {
     assert_eq!(kept(t), 0);
 }
 
+/// The look that ends last read its descriptor before the file became a database.
+#[test]
+fn what_one_look_saw_counts_for_every_descriptor_of_the_file() {
+    let (d, t) = (Dir::new(), table());
+    let path = d.file("a", TEXT);
+    let _hold = t.hold();
+    let second = Cell::new(None);
+    let open = |p: &Path, wait| {
+        second.set(Some(t.look(p, Regular).unwrap()));
+        open_file(p, wait)
+    };
+    let sys = Sys {
+        open: &open,
+        identify: &File::metadata,
+    };
+    let first = t.look_through(&path, Regular, &sys).unwrap();
+    assert_eq!(kept(t), 2);
+    end_through(first, |f| {
+        let before = head_of(f);
+        fs::write(&path, DB).unwrap();
+        drop(second.take());
+        before
+    });
+    assert_eq!(kept(t), 2, "closing either would drop the locks");
+    fs::write(&path, TEXT).unwrap();
+    read(t.look(&path, Regular).unwrap());
+    assert_eq!(kept(t), 0, "a later look that saw plain text frees both");
+}
+
 #[test]
 fn a_path_replaced_before_the_open_is_kept_as_the_file_it_opened() {
     let (d, path, t, _hold) = looked_at(DB);
@@ -450,12 +501,13 @@ fn any_streams_a_fifo_even_when_it_replaced_a_file() {
         let d = Dir::new();
         let (pipe, path) = (d.fifo(), d.file("a", TEXT));
         let target = if replaced { path } else { pipe.clone() };
-        let (looked, late) = (target.clone(), pipe.clone());
+        let looked = target.clone();
+        let (waits, waiting) = mpsc::channel();
         let writer = std::thread::spawn(move || {
-            // The writer comes late and writes in two parts, which a non-blocking look loses.
-            std::thread::sleep(Duration::from_millis(100));
-            let at = if replaced { target } else { late };
-            let mut w = File::options().write(true).open(at).unwrap();
+            // The writer comes once the look waits for it, so the pipe is at the path by then,
+            // and writes in two parts, which a non-blocking look loses.
+            waiting.recv().unwrap();
+            let mut w = File::options().write(true).open(target).unwrap();
             w.write_all(b"one ").unwrap();
             std::thread::sleep(Duration::from_millis(100));
             w.write_all(b"two").unwrap();
@@ -464,6 +516,9 @@ fn any_streams_a_fifo_even_when_it_replaced_a_file() {
             let open = |p: &Path, wait| {
                 if replaced && !wait {
                     fs::rename(&pipe, p).unwrap();
+                }
+                if wait {
+                    waits.send(()).unwrap();
                 }
                 open_file(p, wait)
             };
