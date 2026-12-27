@@ -118,6 +118,32 @@ pub(crate) fn mysql_may_commit(sql: &str) -> bool {
     .is_some()
 }
 
+/// Whether `sql` is one INSERT, REPLACE, UPDATE or DELETE, also under WITH or a SET STATEMENT, on
+/// every reading. None of them can commit, nor can a trigger or function they run. LOAD DATA is
+/// left out: it commits on NDB tables.
+pub(crate) fn mysql_only_dml(sql: &str) -> bool {
+    let other = mysql_read_texts(sql, |text| {
+        if mysql_set_statement(text).is_some() {
+            // The statement inside is read next.
+            return None;
+        }
+        let code: Vec<&str> = mysql_lexemes(text, true)
+            .iter()
+            .filter_map(|l| match l {
+                Lexeme::Code(code) => Some(*code),
+                Lexeme::Quoted(_) | Lexeme::Comment(_) | Lexeme::Versioned(_) => None,
+            })
+            .collect();
+        let code = code.join(" ");
+        let mut statements = code.split(';').filter(|s| !s.trim().is_empty());
+        let first = mysql_whole_keyword(statements.next()?);
+        let dml = ["INSERT", "REPLACE", "UPDATE", "DELETE", "WITH"];
+        let plain = dml.iter().any(|w| w.eq_ignore_ascii_case(first));
+        (!plain || statements.next().is_some()).then_some(())
+    });
+    other.is_none()
+}
+
 /// Whether `sql` is nothing but a BEGIN, START TRANSACTION or COMMIT with its own options, read
 /// one way by every server. It runs no other code, and its success proves that the transaction
 /// open before it was committed.
@@ -164,9 +190,13 @@ fn mysql_read_words<T>(sql: &str, read: impl Fn(&[String]) -> Option<T>) -> Opti
             .map(str::to_ascii_uppercase)
             .collect()
     };
-    let read = |text: &str| {
-        read(&words(text)).or_else(|| mysql_set_statement(text).and_then(|t| read(&words(t))))
-    };
+    mysql_read_texts(sql, |text| read(&words(text)))
+}
+
+/// `read`'s first answer on `sql` as written, or else on the readings with every versioned
+/// comment's body as code; on each, also on the statement a SET STATEMENT wraps.
+fn mysql_read_texts<T>(sql: &str, read: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let read = |text: &str| read(text).or_else(|| mysql_set_statement(text).and_then(&read));
     read(sql).or_else(|| {
         let lexemes = mysql_lexemes(sql, true);
         mysql_readings(&lexemes, false)

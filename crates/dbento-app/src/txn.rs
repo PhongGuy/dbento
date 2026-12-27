@@ -388,8 +388,8 @@ impl TabTxn {
         self.resolve(&TxnOutcome::Failed(message));
     }
 
-    /// The session died with `statements` in its open block; a waiting end fails, since
-    /// nothing was committed. `kept` is as in [`lost_text`].
+    /// The session died with `statements` in its open block; a waiting Commit or Rollback fails,
+    /// since it never ran. `kept` is as in [`lost_text`].
     pub fn lost(&mut self, statements: u64, kept: Option<&str>) {
         self.resolve(&TxnOutcome::Failed(lost_text(statements, kept)));
     }

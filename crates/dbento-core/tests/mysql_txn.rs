@@ -725,9 +725,17 @@ async fn a_call_stopped_at_the_cap_outside_a_block_claims_no_rollback_at_the_clo
     }
 }
 
-/// The procedure commits and opens a block of its own, so the server still reports one open.
+/// Each case commits a row and opens a new block, so the server still reports one open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_block_whose_call_committed_is_not_called_rolled_back() {
+    lost_after_a_split("SELECT 1", "CALL p_split(); SELECT 1").await;
+    // EXECUTE hides what it runs.
+    lost_after_a_split("PREPARE s FROM 'CALL p_split()'", "EXECUTE s").await;
+}
+
+/// Runs `sql`, which commits through `p_split`, in a block, cuts the connection and checks what
+/// is told.
+async fn lost_after_a_split(before: &str, sql: &str) {
     for (label, fx) in my_fixtures("").await {
         fx.exec(SETUP).await;
         fx.exec(
@@ -738,9 +746,10 @@ async fn a_lost_block_whose_call_committed_is_not_called_rolled_back() {
         let proxy = MyProxy::start(&fx.db).await;
         let fx = fx.through(proxy.port());
         let mut s = fx.session(SessionOptions::default()).await;
+        exec(&mut s, before).await;
         s.begin().await.unwrap();
-        exec(&mut s, "CALL p_split(); SELECT 1").await;
-        assert_eq!(s.transaction_state(), Open, "{label}");
+        exec(&mut s, sql).await;
+        assert_eq!(s.transaction_state(), Open, "{label}: {sql}");
         proxy.cut();
         let next = run(&mut s, "SELECT 1", Limits::default());
         let lost = tokio::time::timeout(Duration::from_secs(20), next)
@@ -750,12 +759,12 @@ async fn a_lost_block_whose_call_committed_is_not_called_rolled_back() {
             .err()
             .expect("the loss is told");
         let told = lost.to_string();
-        assert!(lost.may_keep_writes(), "{label}: {told}");
+        assert!(lost.may_keep_writes(), "{label}: {sql}: {told}");
         assert!(
             told.contains("not known what was saved") && !told.contains("rolled back"),
-            "{label}: {told}"
+            "{label}: {sql}: {told}"
         );
         let saved = fx.db.scalar("SELECT COUNT(*) FROM t").await;
-        assert_eq!(saved.as_deref(), Some("1"), "{label}");
+        assert_eq!(saved.as_deref(), Some("1"), "{label}: {sql}");
     }
 }

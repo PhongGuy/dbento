@@ -2,7 +2,10 @@
 
 use crate::{
     ExecuteError, TxnError, TxnState,
-    classify::{leading_keyword, mssql::mssql_executes, mysql_may_commit, mysql_only_commits},
+    classify::{
+        leading_keyword, mssql::mssql_executes, mysql_may_commit, mysql_only_commits,
+        mysql_only_dml,
+    },
     session::{
         Classification, KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN, READ_ONLY_STOPPED, Writes,
     },
@@ -450,7 +453,11 @@ fn may_commit(engine: Engine, sql: &str, c: &Classification) -> bool {
             c.transaction_control && !is_any(first_word(sql), &KEEPS_OPEN)
         }
         Engine::Sqlite | Engine::Libsql => leads_with_sqlite_end(sql),
-        Engine::Mysql => mysql_may_commit(sql),
+        // Too many statements commit, or hide one that does, to list, so only plain DML is cleared.
+        Engine::Mysql => {
+            let writes = c.writes != Writes::No && !c.session_only;
+            mysql_may_commit(sql) || (writes && !mysql_only_dml(sql))
+        }
         Engine::Mssql => c.transaction_control || mssql_executes(sql),
         Engine::Redis => is_any(first_word(sql), &["EXEC"]),
         Engine::Surrealdb => is_any(first_word(sql), &["COMMIT"]),
@@ -685,6 +692,11 @@ mod tests {
             (Mysql, WRITE, false, true),
             (Mysql, "CALL p()", true, false),
             (Mysql, "CREATE TABLE n (a int)", true, false),
+            (Mysql, "EXECUTE s", true, false),
+            (Mysql, "LOAD DATA INFILE 'f' INTO TABLE t", true, false),
+            (Mysql, "SET autocommit = 0", false, true),
+            (Mysql, "SET NAMES utf8mb4", false, true),
+            (Mysql, "USE d", false, true),
             (Mssql, WRITE, false, false),
             (Mssql, "COMMIT", true, false),
             (Mssql, "EXEC p", true, false),
@@ -1435,32 +1447,33 @@ mod tests {
 
     #[test]
     fn a_commit_that_leaves_a_block_open_ends_the_memory_of_the_one_before() {
-        for (sql, ends) in [
-            ("BEGIN", true),
-            ("begin work;", true),
-            ("START TRANSACTION", true),
-            ("START TRANSACTION READ WRITE", true),
+        let (kept, unknown) = (Some(KEPT_WITHOUT_TRANSACTIONS), Some(LOST_BLOCK_UNKNOWN));
+        for (sql, left) in [
+            ("BEGIN", None),
+            ("begin work;", None),
+            ("START TRANSACTION", None),
+            ("START TRANSACTION READ WRITE", None),
             (
                 "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
-                true,
+                None,
             ),
-            ("COMMIT", true),
-            ("COMMIT AND CHAIN", true),
-            ("-- next\n commit work and chain no release", true),
+            ("COMMIT", None),
+            ("COMMIT AND CHAIN", None),
+            ("-- next\n commit work and chain no release", None),
             // None of these surely commits, whatever else it does.
-            ("ROLLBACK AND CHAIN", false),
-            ("SAVEPOINT a", false),
-            ("BEGIN NOT ATOMIC SELECT 1; END", false),
-            ("BEGIN /*!99999 NOT ATOMIC SELECT 1; END */", false),
-            ("SET STATEMENT max_statement_time=5 FOR BEGIN", false),
-            ("IF @a THEN COMMIT AND CHAIN; END IF", false),
-            ("CALL p()", false),
-            ("SELECT 1", false),
+            ("ROLLBACK AND CHAIN", kept),
+            ("SAVEPOINT a", kept),
+            ("BEGIN NOT ATOMIC SELECT 1; END", unknown),
+            ("BEGIN /*!99999 NOT ATOMIC SELECT 1; END */", unknown),
+            ("SET STATEMENT max_statement_time=5 FOR BEGIN", unknown),
+            ("IF @a THEN COMMIT AND CHAIN; END IF", unknown),
+            ("CALL p()", unknown),
+            ("SELECT 1", kept),
         ] {
             let mut flag = wrote_in_block();
             ran_in(&mut flag, sql, TxnState::Open);
             flag.at_rest(TxnState::Open);
-            assert_eq!(flag.lost_block().is_some(), !ends, "{sql}");
+            assert_eq!(flag.lost_block(), left, "{sql}");
         }
     }
 
@@ -1509,6 +1522,51 @@ mod tests {
             (&[("CALL p()", Open), ("COMMIT AND CHAIN", Open)], None),
         ] {
             assert_eq!(told(steps), want, "{steps:?}");
+        }
+    }
+
+    #[test]
+    fn only_plain_mysql_writes_let_a_lost_block_be_called_rolled_back() {
+        let (kept, unknown) = (Some(KEPT_WITHOUT_TRANSACTIONS), Some(LOST_BLOCK_UNKNOWN));
+        for (sql, want) in [
+            ("INSERT INTO t VALUES ('a;b\\'c')", kept),
+            ("insert /*!50000 IGNORE */ into t values (1);", kept),
+            ("REPLACE INTO t VALUES (1)", kept),
+            ("UPDATE t SET a = 1 WHERE a = 2 -- one; row", kept),
+            ("DELETE FROM t WHERE a = 1", kept),
+            (
+                "WITH c AS (SELECT 1 AS a) DELETE FROM t WHERE a IN (SELECT a FROM c)",
+                kept,
+            ),
+            (
+                "SET STATEMENT max_statement_time=5 FOR INSERT INTO t VALUES (1)",
+                kept,
+            ),
+            ("EXECUTE s", unknown),
+            ("EXECUTE IMMEDIATE 'COMMIT'", unknown),
+            ("ANALYZE TABLE t", unknown),
+            ("OPTIMIZE TABLE t", unknown),
+            ("FLUSH TABLES", unknown),
+            ("SET PASSWORD = 'x'", unknown),
+            ("LOAD DATA INFILE 'f' INTO TABLE t", unknown),
+            ("IF 1 THEN CALL p(); END IF", unknown),
+            ("IF 1 THEN COMMIT; END IF", unknown),
+            ("BEGIN NOT ATOMIC CALL p(); END", unknown),
+            ("SET STATEMENT max_statement_time=5 FOR EXECUTE s", unknown),
+            ("INSERT INTO t VALUES (1) /*!50000 ; CALL p() */", unknown),
+            ("INSERT INTO t VALUES (1); EXECUTE s", unknown),
+            ("CREATE TABLE n (a INT)", unknown),
+            ("no such statement", unknown),
+            ("SELECT 1", None),
+            ("USE d", None),
+            ("SET NAMES utf8mb4", None),
+            ("SET autocommit = 0", None),
+        ] {
+            let mut flag = Unconfirmed::new(Engine::Mysql, false);
+            ran_in(&mut flag, sql, TxnState::Open);
+            flag.at_rest(TxnState::Open);
+            assert_eq!(flag.lost_block(), want, "{sql}");
+            assert_eq!(flag.seen(CLOSED).unwrap_err().lost_block(), want, "{sql}");
         }
     }
 

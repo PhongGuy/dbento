@@ -860,8 +860,8 @@ impl ExecuteError {
         }
     }
 
-    /// [`message_for`](Self::message_for) the statement `sql`: a MySQL one that can commit on its
-    /// own, such as a CALL, is not called rolled back when the drain cap stops it.
+    /// [`message_for`](Self::message_for) the statement `sql`: on MySQL only a plain INSERT,
+    /// REPLACE, UPDATE or DELETE is called rolled back when the drain cap stops it.
     pub fn message_for_statement(&self, engine: Engine, sql: &str) -> String {
         let commits = || crate::classify::mysql_classification(sql).may_commit(Engine::Mysql, sql);
         if engine == Engine::Mysql && matches!(self, ExecuteError::StoppedAtDrainCap) && commits() {
@@ -3940,6 +3940,11 @@ mod tests {
             "/*!50000 CALL p() */",
             "CREATE TABLE n AS SELECT 1",
             "BEGIN NOT ATOMIC INSERT INTO t VALUES (1); SELECT 1; END",
+            "IF 1 THEN COMMIT; END IF",
+            "EXECUTE s",
+            "ANALYZE TABLE t",
+            "FLUSH TABLES",
+            "SET PASSWORD = 'x'",
         ] {
             assert_eq!(
                 told(sql).as_deref(),
@@ -3951,11 +3956,30 @@ mod tests {
                 "{sql}"
             );
         }
-        let plain = told("INSERT INTO t VALUES (1)").unwrap();
-        assert!(
-            plain.contains("a transactional write was rolled back"),
-            "{plain}"
-        );
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "REPLACE INTO t VALUES (1)",
+            "UPDATE t SET a = 1 WHERE a = 2",
+            "DELETE FROM t WHERE a = 1",
+        ] {
+            let plain = told(sql).unwrap();
+            assert!(
+                plain.contains("a transactional write was rolled back"),
+                "{sql}: {plain}"
+            );
+        }
+        // Every other engine keeps its own words, whatever the statement.
+        for engine in [
+            Engine::Postgres,
+            Engine::Sqlite,
+            Engine::Duckdb,
+            Engine::Mssql,
+            Engine::Libsql,
+        ] {
+            let e = ExecuteError::StoppedAtDrainCap;
+            let said = e.message_for_statement(engine, "EXECUTE s");
+            assert_eq!(said, e.message_for(engine), "{engine:?}");
+        }
     }
 
     #[test]
