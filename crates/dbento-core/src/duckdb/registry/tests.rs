@@ -254,6 +254,44 @@ fn an_open_leaves_no_duckdb_directory_in_home() {
     assert!(!home.join(".duckdb").exists(), "DuckDB wrote ~/.duckdb");
 }
 
+/// How many descriptors of `path` or its WAL this process has open.
+#[cfg(target_os = "linux")]
+fn descriptors(path: &Path) -> usize {
+    let path = path.canonicalize().unwrap();
+    let wal = path.with_extension("duckdb.wal");
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| std::fs::read_link(e.unwrap().path()).ok())
+        .filter(|to| *to == path || *to == wal)
+        .count()
+}
+
+/// The engine hold goes with the last lease, so a file DuckDB closed later could lose its locks
+/// to a look, or cost a new instance its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_file_is_closed_when_the_drop_of_its_last_lease_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed(dir.path(), "a.duckdb");
+    for _ in 0..10 {
+        let (a, b) = (
+            open(&path, Mode::ReadWrite).unwrap(),
+            open(&path, Mode::ReadWrite).unwrap(),
+        );
+        // A session's cancel handle may outlive its lease.
+        let handle = b.conn().interrupt_handle();
+        a.conn()
+            .execute_batch("INSERT INTO t SELECT range FROM range(300000)")
+            .unwrap();
+        assert!(count(b.conn()) > 0);
+        drop(a);
+        assert!(descriptors(&path) > 0, "control: the other lease has it");
+        drop(b);
+        assert_eq!(descriptors(&path), 0);
+        drop(handle);
+    }
+}
+
 /// A new file at the path while the instance is open changes nothing: every lease is on the first
 /// file. A checkpoint keeps the identity, and the next instance reports the new file.
 #[test]

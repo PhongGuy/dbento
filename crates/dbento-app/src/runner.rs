@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -521,6 +522,9 @@ pub struct RunnerTuning {
     /// How long the rows of a stopped write are read and dropped before its end is given up as
     /// unknown. A silence between them counts for a tenth of it at most.
     pub stop_reads: Duration,
+    /// How long a command waits for the batch under way before it is read without one, so an
+    /// answer to the cancel sent with it still comes first.
+    pub quiet: Duration,
 }
 
 /// How long a stream parked at its cap waits for a Fetch by default.
@@ -528,6 +532,9 @@ pub const PARK_AT_CAP: Duration = Duration::from_secs(60);
 
 /// How long a stopped write's rows are read on for its end by default.
 pub const STOP_READS: Duration = Duration::from_secs(10);
+
+/// How long a command waits for the batch under way by default.
+pub const QUIET: Duration = Duration::from_secs(1);
 
 impl Default for RunnerTuning {
     fn default() -> Self {
@@ -537,6 +544,7 @@ impl Default for RunnerTuning {
             events_capacity: 64,
             park_at_cap: PARK_AT_CAP,
             stop_reads: STOP_READS,
+            quiet: QUIET,
         }
     }
 }
@@ -633,12 +641,25 @@ pub async fn guarded(body: impl Future<Output = ()>, slot: SessionSlot, events: 
     }
 }
 
+/// A command and when it reached the runner.
+struct Arrival {
+    command: Command,
+    at: tokio::time::Instant,
+}
+
+impl Arrival {
+    fn now(command: Command) -> Arrival {
+        let at = tokio::time::Instant::now();
+        Arrival { command, at }
+    }
+}
+
 /// The runner's queue of commands. A command can be taken from behind others, which keep their
 /// order; each wait receives and is never left holding one, so dropping it loses none.
 struct Inbox {
     queue: Receiver<Command>,
     /// Commands already read past, ahead of the queue's.
-    passed: Mutex<VecDeque<Command>>,
+    passed: Mutex<VecDeque<Arrival>>,
 }
 
 impl From<Receiver<Command>> for Inbox {
@@ -652,26 +673,69 @@ impl From<Receiver<Command>> for Inbox {
 
 impl Inbox {
     fn try_recv(&self) -> Result<Command, TryRecvError> {
+        self.try_arrival().map(|a| a.command)
+    }
+
+    fn try_arrival(&self) -> Result<Arrival, TryRecvError> {
         let passed = lock(&self.passed).pop_front();
-        passed.map_or_else(|| self.queue.try_recv(), Ok)
+        passed.map_or_else(|| self.queue.try_recv().map(Arrival::now), Ok)
+    }
+
+    /// [`Self::try_arrival`], but None for one that `waits`, which stays first in the queue.
+    fn try_arrival_unless(
+        &self,
+        waits: impl FnOnce(&Arrival) -> bool,
+    ) -> Result<Option<Arrival>, TryRecvError> {
+        let arrival = self.try_arrival()?;
+        if waits(&arrival) {
+            lock(&self.passed).push_front(arrival);
+            return Ok(None);
+        }
+        Ok(Some(arrival))
     }
 
     async fn recv(&self) -> Result<Command, RecvError> {
         let passed = lock(&self.passed).pop_front();
         match passed {
-            Some(command) => Ok(command),
+            Some(arrival) => Ok(arrival.command),
             None => self.queue.recv().await,
         }
     }
 
+    /// Waits for one more command and leaves it queued behind the others; an error once the
+    /// queue is closed and empty.
+    async fn arrived(&self) -> Result<(), RecvError> {
+        // Nothing is awaited between receiving and queueing, so a dropped wait loses no command.
+        let command = self.queue.recv().await?;
+        lock(&self.passed).push_back(Arrival::now(command));
+        Ok(())
+    }
+
     /// Takes the first queued command that `wanted` accepts.
     fn take(&self, wanted: impl Fn(&Command) -> bool) -> Option<Command> {
+        self.take_arrival(|a| wanted(&a.command)).map(|a| a.command)
+    }
+
+    fn take_arrival(&self, wanted: impl FnMut(&Arrival) -> bool) -> Option<Arrival> {
         let mut passed = lock(&self.passed);
         while let Ok(command) = self.queue.try_recv() {
-            passed.push_back(command);
+            passed.push_back(Arrival::now(command));
         }
         let at = passed.iter().position(wanted)?;
         passed.remove(at)
+    }
+
+    /// The earliest time that `when` gives a command already read past.
+    fn earliest(
+        &self,
+        when: impl FnMut(&Arrival) -> Option<tokio::time::Instant>,
+    ) -> Option<tokio::time::Instant> {
+        lock(&self.passed).iter().filter_map(when).min()
+    }
+
+    /// Whether `is` accepts a command already read past.
+    fn holds(&self, is: impl Fn(&Command) -> bool) -> bool {
+        lock(&self.passed).iter().any(|a| is(&a.command))
     }
 }
 
@@ -2072,6 +2136,11 @@ impl Ctx<'_> {
         matches!(command, Command::Stop { run_id } if *run_id == self.run_id)
     }
 
+    /// Whether `command` is a Pull of this run.
+    fn pulls(&self, command: &Command) -> bool {
+        matches!(command, Command::Pull { run_id } if *run_id == self.run_id)
+    }
+
     /// Counts statement `stmt`, whose text is `sql` and which began executing.
     /// `can_persist` as `Event::Executing` tells it.
     fn executing(&self, stmt: usize, sql: &str, can_persist: bool) {
@@ -2763,6 +2832,39 @@ fn cut_by(command: Command, run_id: u64) -> Option<Flow> {
     }
 }
 
+/// What a command read while a statement streams does to it.
+// Matched at once by its caller, so boxing the flow buys nothing.
+#[allow(clippy::large_enum_variant)]
+enum Heard {
+    /// A Pull of this run, whose credit only [`pump`] can weigh.
+    Pull,
+    /// The statement reads on to its real end and may not park again.
+    Noted,
+    Cut(Flow),
+    /// Refused or meant for something else.
+    Nothing,
+}
+
+/// Reads one command for the statement under way: a new Run, a Close, a Commit, a Rollback or
+/// this run's Stop cuts it, though the last three only end a write (see `Plan::to_end`) once it is
+/// read; a Count or Export is refused and the rest is dropped.
+async fn hear(arrival: Arrival, cx: &Ctx<'_>, plan: &Plan, tally: &mut Tally) -> Heard {
+    if cx.pulls(&arrival.command) {
+        return Heard::Pull;
+    }
+    if matches!(
+        arrival.command,
+        Command::Export { .. } | Command::Count { .. }
+    ) {
+        refuse_busy(arrival.command, cx.events).await;
+        return Heard::Nothing;
+    }
+    match tally.reads_on(arrival, plan, cx.run_id) {
+        None => Heard::Noted,
+        Some(command) => cut_by(command, cx.run_id).map_or(Heard::Nothing, Heard::Cut),
+    }
+}
+
 /// Answers a Count or Export that arrived while the session was busy: it never starts, and its
 /// end is sent losslessly so the tab never waits on it. Any other command is left alone.
 async fn refuse_busy(command: Command, events: &Sender<Event>) {
@@ -2814,6 +2916,12 @@ impl Plan {
     fn ran(&self, tally: &Tally) -> Duration {
         self.started.elapsed().saturating_sub(tally.parked)
     }
+
+    /// Whether `command` is a Commit that waits for a read's next batch: cutting a silent one could
+    /// cost the open transaction whose work it asks to keep. A write notes its Commit in `Tally::then`.
+    fn holds_back(&self, command: &Command) -> bool {
+        matches!(command, Command::Commit) && !self.to_end && self.state != TxnState::Idle
+    }
 }
 
 /// What `pump` has done so far.
@@ -2830,8 +2938,8 @@ struct Tally {
     /// This run's Stop, or a Commit or Rollback, reached a statement that reads on to its real
     /// end (see [`Plan::to_end`]) and then ends the script.
     stop_seen: bool,
-    /// The Commit or Rollback that runs once the statement has ended. While it waits the inbox
-    /// is left unread, so nothing queued behind it can replace it.
+    /// The Commit or Rollback that runs once the statement has ended. While it waits only a Stop
+    /// or a Close is read from the inbox, so nothing queued behind it can replace it.
     then: Option<Command>,
     /// When a Stop came. It leaves the write's end to learn, not its rows, so those are read and
     /// dropped from then on.
@@ -2848,7 +2956,8 @@ struct Tally {
 impl Tally {
     // Notes a command that lets a statement read on to its real end, and gives back any other.
     // The stream must not park again after one, since nothing would end that wait.
-    fn reads_on(&mut self, command: Command, plan: &Plan, run_id: u64) -> Option<Command> {
+    fn reads_on(&mut self, arrival: Arrival, plan: &Plan, run_id: u64) -> Option<Command> {
+        let Arrival { command, at } = arrival;
         let stop = matches!(command, Command::Stop { run_id: r } if r == run_id);
         let end = matches!(command, Command::Commit | Command::Rollback);
         if !plan.to_end || !(stop || end) || (stop && self.overdue) {
@@ -2856,7 +2965,7 @@ impl Tally {
         }
         self.stop_seen = true;
         if stop {
-            self.stop_at.get_or_insert_with(tokio::time::Instant::now);
+            self.stop_at.get_or_insert(at);
         }
         if end {
             self.then = Some(command);
@@ -2879,6 +2988,57 @@ impl Tally {
     fn overdue_at(&self, plan: &Plan, time: Duration) -> Option<tokio::time::Instant> {
         let waits = !self.overdue && !self.limited(plan);
         self.stop_at.filter(|_| waits).map(|at| at + time)
+    }
+
+    fn is_overdue(&self, plan: &Plan, time: Duration) -> bool {
+        self.overdue_at(plan, time)
+            .is_some_and(|at| at <= tokio::time::Instant::now())
+    }
+
+    // Whether a Stop that came `at` ends a silent statement that an earlier one left reading on.
+    // An autocommit write is never overdue, so there the first Stop's age decides.
+    fn stops_again(&self, at: tokio::time::Instant, time: Duration) -> bool {
+        self.stop_at.is_some_and(|first| {
+            self.overdue
+                || matches!(self.then, Some(Command::Rollback))
+                || at.saturating_duration_since(first) >= time
+        })
+    }
+
+    // When a close that came at `from` ends a silent statement. `behind` a Commit or Rollback the
+    // statement first gets its reading time, since closing must not be what discards a Commit.
+    fn closes_at(
+        &self,
+        from: tokio::time::Instant,
+        behind: bool,
+        tuning: &RunnerTuning,
+    ) -> tokio::time::Instant {
+        if behind && !self.overdue {
+            from + tuning.quiet.max(tuning.stop_reads)
+        } else {
+            from + tuning.quiet
+        }
+    }
+
+    // Says of each queued command in turn when it is read while no batch has come since `began`.
+    // None leaves it queued: a Pull for the credit it brings, a Commit that waits out a read, and
+    // all but a Stop or a Close behind a Commit or Rollback.
+    fn reads(
+        &self,
+        plan: &Plan,
+        began: tokio::time::Instant,
+        cx: &Ctx<'_>,
+    ) -> impl FnMut(&Arrival) -> Option<tokio::time::Instant> {
+        let mut behind = self.then.is_some();
+        move |arrival| {
+            let (command, from) = (&arrival.command, arrival.at.max(began));
+            if matches!(command, Command::Close) {
+                return Some(self.closes_at(from, behind, &cx.tuning));
+            }
+            behind |= plan.holds_back(command);
+            let read = cx.stops(command) || !(behind || cx.pulls(command));
+            read.then(|| from + cx.tuning.quiet)
+        }
     }
 
     // Drops a batch; false when the write had already used up its `time`. A server may hold back
@@ -2966,17 +3126,29 @@ async fn pump(
     let mut automatic = false;
     let mut paused_sent = false;
     let mut held: Option<ResultBatch> = None;
+    // When the stream last yielded anything.
+    let mut came: Option<tokio::time::Instant> = None;
     loop {
-        // Between batches a new Run, a Close, a Commit, a Rollback or this run's Stop cuts the
-        // stream, though the last three only end a write (see `Plan::to_end`) once it is read;
-        // a Count or Export is refused and the rest is dropped.
+        // A Stop noted while a batch was awaited rules out a pause, as one read below does.
+        if tally.stop_seen {
+            (parks, automatic) = (false, false);
+        }
+        // Between batches the inbox is read dry (see `hear`), up to a Commit or Rollback that waits.
+        // A Commit that `holds_back` cuts only once a batch was read after it: the link may have
+        // gone silent just now, and a live one brings the next batch at once.
         while tally.then.is_none() {
-            match cx.inbox.try_recv() {
+            let unproven =
+                |a: &Arrival| plan.holds_back(&a.command) && came.is_none_or(|came| came < a.at);
+            let arrival = match cx.inbox.try_arrival_unless(unproven) {
+                Ok(Some(arrival)) => arrival,
+                Ok(None) | Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Closed) => return Flow::Hangup,
+            };
+            match hear(arrival, cx, plan, tally).await {
                 // On a held stream a Pull turns an automatic completion back into a park, so
                 // Fetch next fills on; one released or past its lifetime may not wait again.
-                Ok(Command::Pull { run_id })
-                    if run_id == cx.run_id
-                        && credit == Some(0)
+                Heard::Pull
+                    if credit == Some(0)
                         && automatic
                         && plan.gated
                         && tally.hold_reason(plan, cx.ledger).is_some() =>
@@ -2987,22 +3159,10 @@ async fn pump(
                     }
                 }
                 // A Pull that beat the park is kept as its credit, so it is never lost.
-                Ok(Command::Pull { run_id }) if run_id == cx.run_id && credit == Some(0) => {
-                    credit = Some(1)
-                }
-                Ok(c @ (Command::Export { .. } | Command::Count { .. })) => {
-                    refuse_busy(c, cx.events).await;
-                }
-                Ok(c) => match tally.reads_on(c, plan, cx.run_id) {
-                    None => (parks, automatic) = (false, false),
-                    Some(c) => {
-                        if let Some(flow) = cut_by(c, cx.run_id) {
-                            return flow;
-                        }
-                    }
-                },
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Closed) => return Flow::Hangup,
+                Heard::Pull if credit == Some(0) => credit = Some(1),
+                Heard::Noted => (parks, automatic) = (false, false),
+                Heard::Cut(flow) => return flow,
+                Heard::Pull | Heard::Nothing => {}
             }
         }
         // What waits behind a Commit is read only for the end the user was told they can ask for.
@@ -3023,8 +3183,15 @@ async fn pump(
         // ends normally.
         if (parks || reason.is_some()) && credit == Some(0) {
             if held.is_none() {
-                match stream.next_batch().await {
-                    Ok(Some(batch)) => held = Some(batch),
+                let ahead = match next_batch(stream, cx, plan, tally).await {
+                    ControlFlow::Continue(ahead) => ahead,
+                    ControlFlow::Break(flow) => return flow,
+                };
+                match ahead {
+                    Ok(Some(batch)) => {
+                        came = Some(tokio::time::Instant::now());
+                        held = Some(batch);
+                    }
                     Ok(None) => match at_cap(stream, cx, plan, tally, parked).await {
                         AtCap::Resume => {
                             (parks, automatic) = (false, false);
@@ -3035,8 +3202,9 @@ async fn pump(
                     Err(e) => return failed(e, cx, plan).await,
                 }
                 // The inbox is read again before a held end, so a Pull sent during the read
-                // parks the stream again, as a park's own wait would keep it.
-                if reason.is_some() {
+                // parks the stream again, as a park's own wait would keep it. A Stop noted
+                // during the read rules the pause out.
+                if reason.is_some() || tally.stop_seen {
                     continue;
                 }
             }
@@ -3075,22 +3243,16 @@ async fn pump(
                     (parks, automatic) = (false, true);
                     continue;
                 }
-                Some(Ok(Some(Command::Pull { .. }))) => credit = Some(1),
-                Some(Ok(Some(c @ (Command::Export { .. } | Command::Count { .. })))) => {
-                    refuse_busy(c, cx.events).await;
-                    continue; // park again
-                }
-                // The held batch goes next, then the rest up to the cap, the memory budget or
-                // the cancel of a further Stop.
-                Some(Ok(Some(c))) => match tally.reads_on(c, plan, cx.run_id) {
-                    None => {
+                Some(Ok(Some(c))) => match hear(Arrival::now(c), cx, plan, tally).await {
+                    Heard::Pull => credit = Some(1),
+                    // The held batch goes next, then the rest up to the cap, the memory budget or
+                    // the cancel of a further Stop.
+                    Heard::Noted => {
                         (parks, automatic) = (false, false);
                         continue;
                     }
-                    Some(c) => match cut_by(c, cx.run_id) {
-                        Some(flow) => return flow,
-                        None => continue, // park again
-                    },
+                    Heard::Cut(flow) => return flow,
+                    Heard::Nothing => continue, // park again
                 },
                 Some(Ok(None)) => return Flow::Hangup,
             }
@@ -3101,7 +3263,13 @@ async fn pump(
         }
         let next = match held.take() {
             Some(batch) => Ok(Some(batch)),
-            None => next_batch(stream, cx, plan, tally).await,
+            None => match next_batch(stream, cx, plan, tally).await {
+                ControlFlow::Continue(next) => {
+                    came = Some(tokio::time::Instant::now());
+                    next
+                }
+                ControlFlow::Break(flow) => return flow,
+            },
         };
         match next {
             Ok(Some(_)) if tally.drops() => {
@@ -3142,30 +3310,100 @@ async fn pump(
     }
 }
 
-/// The stream's next batch. Meanwhile it tells the tab, once, when a stopped statement that may
-/// not be cut takes long; only a Stop sent after that ends it.
+/// The stream's next batch, or how a command cut the wait for it. A command is read only once it
+/// has waited `quiet` without a batch, and a Stop that a write reads on for is noted while the same
+/// batch is awaited. The tab is told, once, when a stopped statement that may not be cut takes long.
 async fn next_batch(
     stream: &mut ResultStream<'_>,
     cx: &Ctx<'_>,
     plan: &Plan,
     tally: &mut Tally,
-) -> Result<Option<ResultBatch>, ExecuteError> {
-    let Some(at) = tally.overdue_at(plan, cx.tuning.stop_reads) else {
-        return stream.next_batch().await;
-    };
+) -> ControlFlow<Flow, Result<Option<ResultBatch>, ExecuteError>> {
+    let reads = cx.tuning.stop_reads;
+    // Dropped only by a cut: a driver may lose rows with an unfinished read.
     let mut batch = std::pin::pin!(stream.next_batch());
     // A steady stream always has a batch ready, so the clock is asked first.
-    let mark = std::pin::pin!(tokio::time::sleep_until(at));
-    if let Either::Right((ready, _)) = select(mark, batch.as_mut()).await {
-        return ready;
+    if tally.is_overdue(plan, reads) {
+        tell_overdue(cx, plan, tally).await;
     }
+    if let Some(ready) = batch.as_mut().now_or_never() {
+        return ControlFlow::Continue(ready);
+    }
+    let began = tokio::time::Instant::now();
+    let mut closed = None;
+    loop {
+        let behind = tally.then.is_some() || cx.inbox.holds(|c| plan.holds_back(c));
+        let hangup = closed.map(|at| tally.closes_at(at, behind, &cx.tuning));
+        let read = cx.inbox.earliest(tally.reads(plan, began, cx));
+        let wake = [tally.overdue_at(plan, reads), hangup, read];
+        let wake = wake.into_iter().flatten().min();
+        tokio::select! {
+            biased;
+            ready = batch.as_mut() => return ControlFlow::Continue(ready),
+            more = cx.inbox.arrived(), if closed.is_none() => {
+                if more.is_err() {
+                    closed = Some(tokio::time::Instant::now());
+                }
+                continue;
+            }
+            () = tokio::time::sleep_until(wake.unwrap_or(began)), if wake.is_some() => {}
+        }
+        // One thing at a time, so a batch that arrives meanwhile still comes first.
+        if tally.is_overdue(plan, reads) {
+            tell_overdue(cx, plan, tally).await;
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        let due = |at: Option<tokio::time::Instant>| at.is_some_and(|at| at <= now);
+        let arrival = {
+            let mut reads = tally.reads(plan, began, cx);
+            cx.inbox.take_arrival(|a| due(reads(a)))
+        };
+        if let Some(arrival) = arrival {
+            if let Some(flow) = hear_in_silence(arrival, cx, plan, tally).await {
+                return ControlFlow::Break(flow);
+            }
+        } else if due(hangup) {
+            return ControlFlow::Break(Flow::Hangup);
+        }
+    }
+}
+
+/// Reads a command that is due while the statement is silent, and returns the cut it makes.
+/// Behind a waiting Commit or Rollback that is only this run's Stop or a Close.
+async fn hear_in_silence(
+    arrival: Arrival,
+    cx: &Ctx<'_>,
+    plan: &Plan,
+    tally: &mut Tally,
+) -> Option<Flow> {
+    let stop = cx.stops(&arrival.command);
+    if stop && tally.stops_again(arrival.at, cx.tuning.stop_reads) {
+        return Some(Flow::Cut(StopReason::User, None));
+    }
+    if tally.then.is_some() {
+        if stop {
+            tally.stop_at.get_or_insert(arrival.at);
+            return None;
+        }
+        return cut_by(arrival.command, cx.run_id);
+    }
+    if let Heard::Cut(flow) = hear(arrival, cx, plan, tally).await {
+        Some(flow)
+    } else {
+        None
+    }
+}
+
+/// Tells the tab that a stopped statement takes long. Only a Stop sent after that ends it, so
+/// the earlier ones are spent.
+async fn tell_overdue(cx: &Ctx<'_>, plan: &Plan, tally: &mut Tally) {
     tally.overdue = true;
     while cx.inbox.take(|c| cx.stops(c)).is_some() {}
     let news = StopNews::Overdue {
         open: plan.state != TxnState::Unknown,
     };
     cx.after_stop(plan.stmt, news).await;
-    batch.await
 }
 
 /// Whether a stream that stopped yielding batches resumes or ends.
@@ -3491,6 +3729,40 @@ mod tests {
             (TxnState::Unknown, false),
         ] {
             assert_eq!(super::in_block(state), open, "{state:?}");
+        }
+    }
+
+    /// Whatever may be open is worth a Commit's wait, on an engine that does not tell too.
+    #[test]
+    fn a_commit_waits_out_a_silent_read_unless_nothing_is_open() {
+        for (state, waits) in [
+            (TxnState::Open, true),
+            (TxnState::Failed, true),
+            (TxnState::Unknown, true),
+            (TxnState::Idle, false),
+        ] {
+            let mut plan = read_in(state);
+            assert_eq!(plan.holds_back(&Command::Commit), waits, "{state:?}");
+            assert!(!plan.holds_back(&Command::Rollback), "{state:?}");
+            plan.to_end = true;
+            assert!(!plan.holds_back(&Command::Commit), "a write notes it");
+        }
+    }
+
+    fn read_in(state: TxnState) -> super::Plan {
+        super::Plan {
+            stmt: 0,
+            last: true,
+            park: false,
+            budget: u64::MAX,
+            auto_load_rows: u64::MAX,
+            base_rows: 0,
+            base_bytes: 0,
+            life: None,
+            gated: false,
+            to_end: false,
+            state,
+            started: std::time::Instant::now(),
         }
     }
 

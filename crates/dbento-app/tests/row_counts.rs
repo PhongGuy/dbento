@@ -83,6 +83,14 @@ fn the_statement_label_skips_leading_comments_and_blank_lines() {
         statement_label("# flush\nGET k", Some(Engine::Redis)),
         "GET k"
     );
+    // Code behind a carriage return names the statement where the engine ends the comment there.
+    let behind = "-- c\rDELETE FROM a\nWHERE id <= 2";
+    for engine in [pg, Some(Engine::Duckdb), Some(Engine::Mssql), None] {
+        assert_eq!(statement_label(behind, engine), "DELETE FROM a");
+    }
+    for engine in [Engine::Sqlite, Engine::Mysql] {
+        assert_eq!(statement_label(behind, Some(engine)), "WHERE id <= 2");
+    }
     // Comments alone still name the statement by its first line.
     assert_eq!(statement_label("-- only\n", pg), "-- only");
     assert_eq!(statement_label("", pg), "");

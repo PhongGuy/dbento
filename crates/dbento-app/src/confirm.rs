@@ -5,9 +5,10 @@
 // dialog placement helper.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
-use dbento_core::{EnvUse, display_sql, has_hidden_sql_chars};
+use dbento_core::{Engine, EnvUse, display_sql, has_hidden_sql_chars};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::Dialog;
@@ -21,6 +22,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
+use crate::carriage_return::{Code, ReturnMarks, code_ranges, shown_ranges};
 use crate::pick_row::{ConnectionPick, pick_row};
 use crate::scroll::ScrollArea as _;
 use crate::staged::PREVIEW_LINES;
@@ -236,23 +238,26 @@ pub fn capped(
 
 /// A read-only SQL editor holding `sql`: highlighted, no line numbers, folding or soft wrap.
 pub fn sql_preview(sql: &str, window: &mut Window, cx: &mut App) -> Entity<EditorState> {
-    preview_editor(sql, "sql", false, window, cx)
+    preview_editor(sql, "sql", Vec::new(), false, window, cx)
 }
 
 /// A read-only editor holding `text` highlighted as `language`, with no line numbers or
-/// folding, wrapping long lines at the confirm dialog's width.
+/// folding, wrapping long lines at the confirm dialog's width. `code` is the ranges of `text`
+/// to colour as code where the grammar reads a comment.
 pub fn code_preview(
     text: &str,
     language: &'static str,
+    code: Vec<Range<usize>>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<EditorState> {
-    preview_editor(text, language, true, window, cx)
+    preview_editor(text, language, code, true, window, cx)
 }
 
 fn preview_editor(
     text: &str,
     language: &'static str,
+    code: Vec<Range<usize>>,
     wrap: bool,
     window: &mut Window,
     cx: &mut App,
@@ -262,7 +267,7 @@ fn preview_editor(
         cx.theme().mono_font_family.clone(),
         cx.theme().mono_font_size,
     );
-    cx.new(|cx| {
+    let editor = cx.new(|cx| {
         let mut state = EditorState::new(window, cx)
             .language(language)
             .line_number(false)
@@ -275,7 +280,9 @@ fn preview_editor(
             state.prewrap(gpui_kit::font(font), size, PREVIEW_TEXT_WIDTH, cx);
         }
         state
-    })
+    });
+    ReturnMarks::attach(&editor, Code::Fixed(code), cx);
+    editor
 }
 
 /// The prompt's boxed SQL, `confirm-sql` labelled by `sql`, holding the read-only `state` in
@@ -349,6 +356,8 @@ pub(crate) fn hidden_note(cx: &App) -> impl IntoElement + use<> {
 pub struct Asked {
     /// Yields the chosen index once; errs when the dialog goes away unanswered.
     pub answer: async_channel::Receiver<usize>,
+    /// The ranges of the shown SQL coloured as code where the grammar reads a comment.
+    pub code: Vec<Range<usize>>,
     buttons: Rc<Vec<FocusHandle>>,
 }
 
@@ -369,8 +378,23 @@ pub fn ask(spec: Ask, window: &mut Window, cx: &mut App) -> async_channel::Recei
     ask_closable(spec, window, cx).answer
 }
 
+/// [`ask_closable`] for a statement about to run on `engine`, coloured as that engine reads it.
+pub fn ask_on(engine: Engine, spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
+    open_ask(spec, Some(engine), window, cx)
+}
+
 /// [`ask`], also returning a way to close the dialog unanswered.
-pub fn ask_closable(mut spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
+pub fn ask_closable(spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
+    open_ask(spec, None, window, cx)
+}
+
+fn open_ask(mut spec: Ask, engine: Option<Engine>, window: &mut Window, cx: &mut App) -> Asked {
+    // Found before the escapes are written, which leave no carriage return to end a comment.
+    let code = spec
+        .sql
+        .as_ref()
+        .map(|sql| shown_ranges(sql, &code_ranges(engine, sql)))
+        .unwrap_or_default();
     let hidden = reveal_hidden(&mut spec.sql);
     // A one-slot channel and try_send: whichever answer lands first wins, later ones drop.
     let (tx, rx) = async_channel::bounded(1);
@@ -380,6 +404,7 @@ pub fn ask_closable(mut spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
         Rc::new(spec.choices.iter().map(|_| cx.focus_handle()).collect());
     let asked = Asked {
         answer: rx,
+        code: code.clone(),
         buttons: Rc::clone(&handles),
     };
     window.defer(cx, move |window, cx| {
@@ -389,7 +414,7 @@ pub fn ask_closable(mut spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
         let preview = spec
             .sql
             .as_ref()
-            .map(|sql| code_preview(sql, language, window, cx));
+            .map(|sql| code_preview(sql, language, code, window, cx));
         window.open_dialog(cx, move |dialog, window, cx| {
             // Once the first frame holding the buttons is drawn, focus the first button (Cancel
             // beside a danger choice), so Space never answers Run.

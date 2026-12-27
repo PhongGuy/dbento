@@ -163,7 +163,8 @@ fn a_second_cancel_on_a_paused_write_in_a_block_fires(cx: &mut TestAppContext) {
     });
 }
 
-/// The runner reads no Stop behind a Commit, so its rows are kept and none may be called dropped.
+/// Behind a Commit the runner reads a Stop only once the rows stop coming, so while they come they
+/// are kept and none may be called dropped.
 #[gpui_kit::test]
 fn a_stop_behind_a_commit_never_says_that_rows_are_discarded(cx: &mut TestAppContext) {
     let fx = fixture(T, "");
@@ -314,7 +315,7 @@ fn cancel_on_a_paused_postgres_write_keeps_a_capped_write_before_it(cx: &mut Tes
     assert_eq!(saved.as_deref(), Some("6500"));
 }
 
-/// The runner reads no Stop while a Commit waits, so only the cancel can end the write.
+/// While a Commit waits and rows keep coming the runner reads no Stop, so the cancel ends the write.
 #[gpui_kit::test]
 fn cancel_while_a_commit_waits_on_a_paused_write_fires_and_fails_the_commit(
     cx: &mut TestAppContext,

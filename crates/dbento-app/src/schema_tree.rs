@@ -17,7 +17,7 @@ use crate::catalog::{CatalogData, CatalogQuery, CatalogReply};
 use crate::keymap::{OpenSelected, keys_for};
 use crate::keys::{KeyFilter, KeyItem, KeyToken, display_key, filter_text, key_levels};
 use crate::labels::{MenuEntry, group_digits};
-use crate::link::LinkState;
+use crate::link::{LinkNews, LinkState, stamp};
 use crate::objects::{ObjectEntry, ObjectItem, segment_label};
 use crate::redis_completion::RedisDoc;
 
@@ -302,6 +302,8 @@ pub struct CatalogTree {
     schemas: HashMap<String, Load<Vec<SchemaInfo>>>,
     // A parent connection's listed databases, its derived children.
     databases: HashMap<String, Load<Vec<String>>>,
+    // The link stamp of each connection's last top-level answer, a load or a failure.
+    landed: HashMap<String, u64>,
     relations: HashMap<(String, String), Load<RelationList>>,
     columns: HashMap<(String, RelationRef), Load<Vec<ColumnMeta>>>,
     // Relations whose columns are the declared keys alone, with why sampling failed.
@@ -876,7 +878,16 @@ impl CatalogTree {
         if !self.is_current(conn, reply.generation) {
             return;
         }
+        // Only the level `link` follows dates it: a parent's own schemas say nothing there.
+        let top = match self.parent(conn) {
+            Some(Parent::All) => matches!(reply.query, CatalogQuery::Databases),
+            Some(Parent::Listed(_)) => false,
+            None => matches!(reply.query, CatalogQuery::Schemas),
+        };
         let conn = conn.to_owned();
+        if top {
+            self.landed.insert(conn.clone(), stamp());
+        }
         let result = reply.result;
         // Data that does not fit its query fails that level rather than being dropped.
         match reply.query {
@@ -1450,6 +1461,7 @@ impl CatalogTree {
         self.collapsed_kinds.retain(|k| node_connection(k) != conn);
         self.schemas.remove(conn);
         self.databases.remove(conn);
+        self.landed.remove(conn);
         self.relations.retain(|(c, _), _| c != conn);
         self.columns.retain(|(c, _), _| c != conn);
         self.sample_errors.retain(|(c, _), _| c != conn);
@@ -1470,6 +1482,17 @@ impl CatalogTree {
             Some(Load::Loading) => LinkState::Connecting,
             Some(Load::Ready(())) => LinkState::Connected,
             Some(Load::Failed(m)) => LinkState::Failed(m),
+        }
+    }
+
+    /// [`Self::link`] with the stamp of the load that brought it.
+    pub fn news(&self, conn: &str) -> LinkNews {
+        let state = self.link(conn);
+        let at = self.landed.get(conn).copied();
+        match state {
+            LinkState::Connected => LinkNews::new(state, at, None),
+            LinkState::Failed(_) => LinkNews::new(state, None, at),
+            LinkState::Idle | LinkState::Connecting => LinkNews::new(state, None, None),
         }
     }
 

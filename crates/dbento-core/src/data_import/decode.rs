@@ -5,10 +5,10 @@
 //! decoded without replacement, and a malformed sequence fails with its file offset.
 
 use std::fmt;
-use std::fs::File;
 use std::io::{self, Cursor, ErrorKind, Read};
 use std::path::Path;
 
+use dbento_workspace::file_look::Look;
 use encoding_rs::{Decoder, DecoderResult, Encoding};
 
 use super::ReadError;
@@ -118,9 +118,9 @@ pub(crate) fn read_error(e: io::Error) -> ReadError {
     }
 }
 
-/// The file at `path` as text in `encoding`.
+/// The file or pipe at `path` as text in `encoding`; it may be a database a session has open.
 pub(crate) fn open(path: &Path, encoding: TextEncoding) -> Result<Text, ReadError> {
-    let file = File::open(path).map_err(|e| ReadError::Io(e.to_string()))?;
+    let file = Look::any(path).map_err(|e| ReadError::Io(e.to_string()))?;
     open_reader(file, encoding)
 }
 

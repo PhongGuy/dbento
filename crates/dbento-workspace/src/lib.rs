@@ -12,6 +12,8 @@
 
 mod ai;
 mod duration;
+#[doc(hidden)]
+pub mod file_look;
 mod folder;
 mod jump;
 mod kinds;

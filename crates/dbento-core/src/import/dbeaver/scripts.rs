@@ -4,6 +4,7 @@
 use super::DBeaverError;
 use super::project::io;
 use crate::import::model::{ImportSet, ImportedQuery, ItemKind, SkipReason, WarningKind};
+use crate::import::read_query_file;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -62,7 +63,7 @@ impl Walk<'_> {
 
     /// Adds one script byte for byte, warning when it is not UTF-8.
     fn file(&self, path: PathBuf, rel: PathBuf, set: &mut ImportSet) -> Result<(), DBeaverError> {
-        let content = std::fs::read(&path).map_err(|e| io(&path, e))?;
+        let content = read_query_file(&path).map_err(|e| io(&path, e))?;
         if std::str::from_utf8(&content).is_err() {
             set.warn(path.display().to_string(), WarningKind::NotUtf8);
         }

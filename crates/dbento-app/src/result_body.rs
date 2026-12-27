@@ -6,6 +6,7 @@ use dbento_core::{Engine, ExecuteError, leading_keyword};
 
 use crate::keymap::plus_keys;
 use crate::results_pane::{displayed, format_rows};
+use crate::run_target::body_start;
 use crate::runner::{StatementEnd, StopReason};
 use crate::tab_model::{Aftermath, HELD_WRITE, StatementResult};
 
@@ -53,7 +54,7 @@ pub fn result_body(results: &[StatementResult], selected: Option<usize>) -> Resu
             })
         }
         Some(StatementEnd::Complete(o)) if r.store.columns().is_empty() => {
-            let text = dml_text(&r.sql, o.rows_affected);
+            let text = dml_text(r.engine, &r.sql, o.rows_affected);
             ResultBody::Dml(match r.after {
                 Aftermath::Failed(_) => failed_late(&text, r),
                 Aftermath::Plain
@@ -85,23 +86,28 @@ fn cut_on_purpose(reason: StopReason) -> bool {
 
 /// "N row(s) updated|inserted|deleted" by `leading_keyword`; another statement:
 /// "N row(s) affected" when N > 0, else "Statement completed".
-pub fn dml_text(sql: &str, rows_affected: Option<u64>) -> String {
-    match (dml_verb(sql), rows_affected) {
-        (Some(_), Some(n)) => changed_rows(sql, n),
-        (None, Some(n)) if n > 0 => changed_rows(sql, n),
+pub fn dml_text(engine: Option<Engine>, sql: &str, rows_affected: Option<u64>) -> String {
+    match (dml_verb(engine, sql), rows_affected) {
+        (Some(_), Some(n)) => changed_rows(engine, sql, n),
+        (None, Some(n)) if n > 0 => changed_rows(engine, sql, n),
         _ => "Statement completed".to_owned(),
     }
 }
 
 /// "N row(s) updated|inserted|deleted" by `leading_keyword`, else "N row(s) affected"; the
 /// tab, its tooltip and the footer all word a count this way so they agree.
-pub fn changed_rows(sql: &str, n: u64) -> String {
-    format!("{} {}", format_rows(n), dml_verb(sql).unwrap_or("affected"))
+pub fn changed_rows(engine: Option<Engine>, sql: &str, n: u64) -> String {
+    let verb = dml_verb(engine, sql).unwrap_or("affected");
+    format!("{} {verb}", format_rows(n))
 }
 
-fn dml_verb(sql: &str) -> Option<&'static str> {
+/// The past tense of the DML keyword `sql` opens with, past the comments as `engine` ends them; an
+/// unknown engine ends them at a line feed only.
+fn dml_verb(engine: Option<Engine>, sql: &str) -> Option<&'static str> {
     // DuckDB runs a text that opens with a byte order mark, which is no whitespace to Rust.
-    let keyword = leading_keyword(sql.trim_start_matches('\u{feff}'));
+    let sql = sql.trim_start_matches('\u{feff}');
+    let body = body_start(engine.unwrap_or(Engine::Sqlite), sql, &(0..sql.len()));
+    let keyword = leading_keyword(&sql[body..]);
     [
         ("UPDATE", "updated"),
         ("INSERT", "inserted"),

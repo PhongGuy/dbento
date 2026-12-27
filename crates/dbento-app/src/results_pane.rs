@@ -595,7 +595,7 @@ pub fn result_mark(r: &StatementResult, asking: Option<usize>, more: bool) -> Re
     } else if let Some(StatementEnd::Complete(o)) = r.store.end()
         && r.store.columns().is_empty()
     {
-        ResultMark::Changed(dml_text(&r.sql, o.rows_affected))
+        ResultMark::Changed(dml_text(r.engine, &r.sql, o.rows_affected))
     } else {
         ResultMark::Rows(r.store.rows())
     }
@@ -608,8 +608,8 @@ pub fn stopped(r: &StatementResult) -> bool {
 
 /// The footer note for a completed `sql`: its count as [`changed_rows`] words it, "any changes
 /// were rolled back", or both joined by ", "; None when neither applies.
-pub fn outcome_note(sql: &str, o: &Outcome) -> Option<String> {
-    let affected = o.rows_affected.map(|n| changed_rows(sql, n));
+pub fn outcome_note(engine: Option<Engine>, sql: &str, o: &Outcome) -> Option<String> {
+    let affected = o.rows_affected.map(|n| changed_rows(engine, sql, n));
     let rolled_back = o
         .rolled_back
         .then(|| "any changes were rolled back".to_owned());
@@ -623,7 +623,7 @@ pub fn outcome_note(sql: &str, o: &Outcome) -> Option<String> {
 fn reported_text(r: &StatementResult) -> String {
     match r.store.end() {
         Some(StatementEnd::Complete(o)) if r.store.columns().is_empty() => {
-            dml_text(&r.sql, o.rows_affected)
+            dml_text(r.engine, &r.sql, o.rows_affected)
         }
         Some(StatementEnd::Stopped { .. }) if r.store.columns().is_empty() => "stopped".into(),
         Some(StatementEnd::Complete(_)) => row_count(r.store.rows(), false),
@@ -727,7 +727,7 @@ fn stopped_text(after: &Aftermath) -> &'static str {
 /// One line describing how a statement ended, or "running" while it has not.
 pub fn summary(r: &StatementResult) -> String {
     let outcome = |o: &Outcome| match o.rows_affected {
-        Some(n) => changed_rows(&r.sql, n),
+        Some(n) => changed_rows(r.engine, &r.sql, n),
         None => format_rows(o.rows),
     };
     if let Aftermath::Failed(message) = &r.after {
@@ -4035,7 +4035,7 @@ impl Render for ResultsPane {
                     None,
                 )),
                 Some(StatementEnd::Complete(o)) => {
-                    outcome_note(&r.sql, o).map(|n| (n, dim, None, None))
+                    outcome_note(r.engine, &r.sql, o).map(|n| (n, dim, None, None))
                 }
                 Some(StatementEnd::Failed(_)) => Some((summary(r), danger, None, None)),
                 Some(StatementEnd::Stopped { .. }) => {

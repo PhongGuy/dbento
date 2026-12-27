@@ -2,6 +2,7 @@
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
+use dbento_workspace::file_look::EngineHold;
 use rusqlite::Connection;
 
 use super::{file_id, opened};
@@ -95,19 +96,20 @@ fn another_file_at_the_path_has_another_identity() {
 
 #[test]
 fn a_file_swapped_around_the_open_or_gone_is_not_told() {
+    let hold = EngineHold::new();
     let lite = Lite::new();
     let copy = lite.dir.path().join("copy.db");
     std::fs::copy(&lite.db, &copy).unwrap();
-    let ((), steady) = opened(&lite.db, || Ok::<_, Infallible>(())).unwrap();
+    let ((), steady) = opened(&lite.db, &hold, || Ok::<_, Infallible>(())).unwrap();
     assert_eq!(steady, file_id(&lite.db));
     assert!(steady.is_some());
-    let ((), swapped) = opened(&lite.db, || {
+    let ((), swapped) = opened(&lite.db, &hold, || {
         std::fs::rename(&copy, &lite.db).unwrap();
         Ok::<_, Infallible>(())
     })
     .unwrap();
     assert_eq!(swapped, None);
-    let ((), gone) = opened(&copy, || Ok::<_, Infallible>(())).unwrap();
+    let ((), gone) = opened(&copy, &hold, || Ok::<_, Infallible>(())).unwrap();
     assert_eq!(gone, None);
 }
 

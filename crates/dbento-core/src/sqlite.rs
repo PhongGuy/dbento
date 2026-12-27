@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
+use dbento_workspace::file_look::EngineHold;
 use rusqlite::config::DbConfig;
 use rusqlite::fallible_iterator::FallibleIterator as _;
 use rusqlite::limits::Limit;
@@ -298,6 +299,8 @@ impl Driver for SqliteDriver {
         std::thread::Builder::new()
             .name("dbento-sqlite".into())
             .spawn(move || {
+                // Declared first, so it outlives the connection wherever this thread ends.
+                let hold = EngineHold::new();
                 let cancel = Arc::new(SqliteCancel {
                     generation: AtomicU64::new(0),
                     cancelled: AtomicU64::new(0),
@@ -306,7 +309,7 @@ impl Driver for SqliteDriver {
                 let armed = Armed::default();
                 let busy = bounds.busy.unwrap_or(BUSY_WAIT);
                 let hidden = hidden.as_deref();
-                let ready = opened(&path, || {
+                let ready = opened(&path, &hold, || {
                     open(&path, read_only, untrusted_file, hidden, watched.clone())
                 })
                 .and_then(|((mut conn, guard), file)| {

@@ -4,6 +4,7 @@
 use super::BeekeeperError;
 use crate::FolderPath;
 use crate::import::datagrip::clean_folder;
+use dbento_workspace::file_look::EngineHold;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Row};
 use std::collections::{HashMap, HashSet};
@@ -198,6 +199,7 @@ pub(crate) fn locate(path: &Path) -> Result<(PathBuf, PathBuf), BeekeeperError> 
 /// Opens `app_db` read-only with a 2 s busy timeout and reads every row.
 pub(crate) fn read_db(app_db: &Path) -> Result<RawDb, BeekeeperError> {
     let err = |e| classify(app_db, e);
+    let _hold = EngineHold::new();
     // No CREATE, URI or immutable: a busy or crashed source must fail to open, never be read
     // half-written, and the folder must stay byte-identical.
     let mut conn = Connection::open_with_flags(

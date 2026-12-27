@@ -17,7 +17,7 @@ use crate::git::run::{self, Reach};
 use crate::git::{CloneError, GitOptions, SyncError, clone, ensure_on_branch, repo_lock, set_up};
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
-use crate::{SecretRename, Workspace, secret_renames};
+use crate::{SecretRename, Workspace, database_in_the_way, secret_renames};
 
 /// How a login proves who the user is.
 #[non_exhaustive]
@@ -464,6 +464,9 @@ pub enum TeamResolveError {
     /// No conflict kept a local side of this path.
     #[error("no saved copy of {0}; nothing to resolve")]
     NoSavedCopy(String),
+    /// A database is at the path, or it could not be checked for one; nothing was written.
+    #[error("{0}")]
+    Database(String),
     /// Reading or writing the files failed.
     #[error("{0}")]
     Io(String),
@@ -797,6 +800,10 @@ pub(crate) fn settle_path(
                 _ => {}
             }
         } else {
+            // Writing over a database would destroy it, and closing it would drop its locks.
+            if let Some(why) = database_in_the_way(&target, rel) {
+                return Err(TeamResolveError::Database(why));
+            }
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(io)?;
             }

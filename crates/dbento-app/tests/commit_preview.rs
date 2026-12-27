@@ -206,7 +206,7 @@ fn a_long_statement_wraps_inside_the_box(cx: &mut TestAppContext) {
                xmin = '750'::xid;";
     let win = cx.add_window(|w, cx| Preview {
         sql,
-        state: code_preview(sql, "sql", w, cx),
+        state: code_preview(sql, "sql", Vec::new(), w, cx),
     });
     let state = win.update(cx, |p, _, _| p.state.clone()).unwrap();
     for _ in 0..3 {

@@ -7,6 +7,8 @@ use dbento_app::workspace_reload::{disk_diff, labelled_diff};
 use dbento_core::{ConflictKind, SyncState, parse_refusal};
 use gpui_kit::{AppContext as _, TestAppContext};
 
+#[cfg(unix)]
+use crate::file_locks::{FULL, Locked, fill_the_table, in_a_child, is_child};
 use crate::support::team::{TeamFx, TeamStarted, show, team_fx, team_started, view_of, wait_view};
 use crate::support::{click_id, label_of, present, wait_real};
 
@@ -132,6 +134,42 @@ fn compare_shows_both_sides_and_its_keep_mine_settles(cx: &mut TestAppContext) {
         fx.origin_show(A).as_deref() == Some("select 2;\n")
     });
     assert_eq!(fx.origin_show(A).as_deref(), Some("select 2;\n"));
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn comparing_a_path_that_is_a_database_in_use_keeps_its_lock(cx: &mut TestAppContext) {
+    let (fx, s) = conflicted(cx);
+    std::fs::remove_file(fx.ws.join(A)).unwrap();
+    let db = Locked::at(&fx.ws.join(A));
+    click_id(cx, s.win, part_id("team-conflict-compare", A));
+    wait_real(cx, "the compare dialog", |cx| {
+        present(cx, s.win, "confirm-dialog")
+    });
+    db.keeps_others_out();
+}
+
+#[cfg(unix)]
+#[test]
+fn compare_says_what_to_do_when_too_many_databases_are_in_use() {
+    let name = "team_conflict::child_compares_at_the_cap";
+    in_a_child(name, std::path::Path::new("at the cap"));
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn child_compares_at_the_cap(cx: &mut TestAppContext) {
+    if !is_child() {
+        return;
+    }
+    let (fx, s) = conflicted(cx);
+    let _hold = fill_the_table(&fx.root);
+    click_id(cx, s.win, part_id("team-conflict-compare", A));
+    assert_eq!(
+        label_of(cx, s.win, "notice"),
+        Some(format!("{A} cannot be read: {FULL}"))
+    );
+    assert!(!present(cx, s.win, "confirm-dialog"), "no empty side shown");
 }
 
 // Opens `A` as the palette opens a saved query and returns the tab's text.

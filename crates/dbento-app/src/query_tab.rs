@@ -36,9 +36,10 @@ use gpui_kit::{
 };
 
 use crate::browse::{BrowseEvent, unavailable_text};
+use crate::carriage_return::{Code, ReturnMarks};
 use crate::comment::toggle_line_comments;
 use crate::completion_popup::{CompletionPopup, ExpandSnippet};
-use crate::confirm::{Ask, Choice, ask};
+use crate::confirm::{Ask, Choice, ask, ask_on};
 use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftSlot};
 use crate::editor_completion::SqlCompletionProvider;
 use crate::editor_snippets::EditorSnippets;
@@ -772,6 +773,8 @@ pub struct QueryTab {
     // The explorer whose catalog feeds completion and the read-only note, by connection name.
     sidebar: Option<WeakEntity<Sidebar>>,
     editor: Entity<EditorState>,
+    // The editor's labels and colours for lone carriage returns, read as the session's engine.
+    returns: ReturnMarks,
     // The completion list the editor's provider fills and the tab draws over the editor.
     completion: Entity<CompletionPopup>,
     // The snippet being filled in, if any.
@@ -779,6 +782,8 @@ pub struct QueryTab {
     results: Entity<ResultsPane>,
     /// The `(run_id, stmt)` whose dialog is on screen, so a re-render never asks twice.
     asking: Option<(u64, usize)>,
+    /// The ranges the last of those dialogs coloured as code behind a carriage return.
+    question_code: Vec<Range<usize>>,
     /// The id of the apply prompt whose dialog is on screen.
     prompting: Option<u64>,
     /// The id of the discard question whose dialog is on screen.
@@ -873,6 +878,7 @@ impl QueryTab {
             Self::complete_from(&editor, &completion, sidebar, &conn, cx);
         }
         editor.update(cx, |e, cx| e.focus(window, cx));
+        let returns = ReturnMarks::attach(&editor, Code::On(Some(conn.engine())), cx);
         let results = cx.new(|cx| {
             let mut pane = ResultsPane::new(model.clone(), window, cx);
             pane.attach_editor(&editor, cx);
@@ -892,6 +898,7 @@ impl QueryTab {
         let editor_changes = cx.subscribe(&editor, |this, editor, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
                 this.restore_replace_caret(&editor, cx);
+                this.returns.refresh(cx);
                 this.model.update(cx, |m, cx| m.request_clear_browse(cx));
                 this.schedule_draft(cx);
             }
@@ -969,8 +976,10 @@ impl QueryTab {
             state: ConnState::Current,
             sidebar,
             editor,
+            returns,
             results,
             asking: None,
+            question_code: Vec::new(),
             prompting: None,
             discarding: None,
             asking_params: None,
@@ -1048,6 +1057,7 @@ impl QueryTab {
         let (on, prod) = (c.confirms_writes(), c.is_production());
         self.model.update(cx, |m, _| m.set_display(on, prod));
         self.conn = c.clone();
+        self.returns.set_engine(c.engine(), cx);
         self.session_conn = c;
         self.state = ConnState::Current;
         self.schedule_draft(cx);
@@ -1058,7 +1068,8 @@ impl QueryTab {
     pub fn set_sql(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |e, cx| e.set_value(sql.to_owned(), window, cx));
-        // set_value reports no edit, so the snippet ends and the draft is scheduled here.
+        // set_value emits no Change event, so what follows one is done here.
+        self.returns.refresh(cx);
         self.snippets.update(cx, |s, _| s.end());
         self.schedule_draft(cx);
     }
@@ -1067,6 +1078,17 @@ impl QueryTab {
     pub fn runnable(&self, cx: &gpui_kit::App) -> bool {
         let m = self.model.read(cx);
         !m.closed() && m.fence().is_none()
+    }
+
+    /// The ranges the last run question coloured as code in the SQL it showed.
+    pub fn question_code(&self) -> &[Range<usize>] {
+        &self.question_code
+    }
+
+    /// The editor's ranges coloured as code behind a comment that ended at a lone carriage return,
+    /// in pieces of one style each.
+    pub fn recoloured(&self, cx: &gpui_kit::App) -> Vec<Range<usize>> {
+        self.returns.ranges(cx)
     }
 
     /// The editor's text.
@@ -1392,6 +1414,7 @@ impl QueryTab {
         let spec = self.model.read(cx).spec();
         if let Some(session) = spec.workspace.connection(&spec.connection) {
             self.session_conn = session.into_owned();
+            self.returns.set_engine(self.session_conn.engine(), cx);
         }
         // A gone connection keeps its last display config, so the title and colour stay.
         self.state = match ws.connection(self.session_conn.name()) {
@@ -1772,7 +1795,9 @@ impl QueryTab {
                 unguarded_ask(kind, write.as_ref(), production, engine, connection, &sql)
             }
         };
-        let reply = ask(spec, window, cx);
+        let asked = ask_on(engine, spec, window, cx);
+        self.question_code = asked.code;
+        let reply = asked.answer;
         cx.spawn_in(window, async move |this, cx| {
             // A dialog that closes unanswered counts as Cancel, which stops the run.
             let reply = reply.recv().await;

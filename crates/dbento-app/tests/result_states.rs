@@ -10,28 +10,37 @@ const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); \
 
 #[test]
 fn dml_text_names_the_verb() {
-    assert_eq!(dml_text("UPDATE t SET a = 1", Some(1)), "1 row updated");
     assert_eq!(
-        dml_text("  insert into t values (1), (2)", Some(2)),
+        dml_text(None, "UPDATE t SET a = 1", Some(1)),
+        "1 row updated"
+    );
+    assert_eq!(
+        dml_text(None, "  insert into t values (1), (2)", Some(2)),
         "2 rows inserted"
     );
-    assert_eq!(dml_text("-- c\nDELETE FROM t", Some(0)), "0 rows deleted");
     assert_eq!(
-        dml_text("WITH x AS (SELECT 1) UPDATE t SET a = 2", Some(3)),
+        dml_text(None, "-- c\nDELETE FROM t", Some(0)),
+        "0 rows deleted"
+    );
+    assert_eq!(
+        dml_text(None, "WITH x AS (SELECT 1) UPDATE t SET a = 2", Some(3)),
         "3 rows affected"
     );
     assert_eq!(
-        dml_text("CREATE TABLE u(a)", Some(0)),
+        dml_text(None, "CREATE TABLE u(a)", Some(0)),
         "Statement completed"
     );
-    assert_eq!(dml_text("VACUUM", None), "Statement completed");
+    assert_eq!(dml_text(None, "VACUUM", None), "Statement completed");
 }
 
 #[test]
 fn dml_text_names_the_verb_behind_a_byte_order_mark() {
-    assert_eq!(dml_text("\u{feff}DELETE FROM t", Some(2)), "2 rows deleted");
     assert_eq!(
-        dml_text("\u{feff} DELETE FROM t", Some(0)),
+        dml_text(None, "\u{feff}DELETE FROM t", Some(2)),
+        "2 rows deleted"
+    );
+    assert_eq!(
+        dml_text(None, "\u{feff} DELETE FROM t", Some(0)),
         "0 rows deleted"
     );
 }

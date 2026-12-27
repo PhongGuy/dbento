@@ -4,6 +4,7 @@
 
 use crate::ai::{AiConfig, HiddenColumn};
 use crate::duration::parse_duration;
+use crate::file_look::Look;
 use crate::folder::{FolderPath, parse_written};
 use crate::jump::JumpSpec;
 use crate::kinds::{
@@ -738,7 +739,8 @@ fn read_capped(path: &Path) -> std::io::Result<Vec<u8>> {
         return Err(too_big());
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    // By its name alone the file may be a database a session has open.
+    Look::regular(path)?
         .take(MAX_QUERY_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_QUERY_FILE_BYTES {

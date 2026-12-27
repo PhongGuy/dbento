@@ -5,6 +5,7 @@ use super::DataGripError;
 use super::xml::Project;
 use crate::import::model::{ImportSet, ImportedQuery, ItemKind, SkipReason, WarningKind};
 use crate::import::plan::normalize;
+use crate::import::{read_failure, read_query_file};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -126,7 +127,7 @@ fn is_sql(path: &Path) -> bool {
 
 /// Reads a query file, warning when it is not UTF-8 (it is still copied byte for byte).
 fn read_query(path: &Path, set: &mut ImportSet) -> Result<Vec<u8>, DataGripError> {
-    let bytes = std::fs::read(path).map_err(|e| io(path, &e))?;
+    let bytes = read_query_file(path).map_err(|e| io(path, &e))?;
     if std::str::from_utf8(&bytes).is_err() {
         set.warn(path.display().to_string(), WarningKind::NotUtf8);
     }
@@ -234,7 +235,7 @@ fn free_name(
 fn io(path: &Path, e: &std::io::Error) -> DataGripError {
     DataGripError::Io {
         path: path.to_path_buf(),
-        message: e.kind().to_string(),
+        message: read_failure(e),
     }
 }
 

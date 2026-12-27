@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::io::Read;
 use std::path::Path;
 
+use dbento_core::file_look::Look;
 use dbento_core::{CellRef, ColumnInfo};
 
 use crate::object_view::{HEX_ROW, MAX_HEX_ROWS, hex_line, hidden, safe_text};
@@ -854,37 +855,16 @@ impl std::fmt::Display for ReadCapped {
 pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, ReadCapped> {
     let meta = std::fs::metadata(path).map_err(ReadCapped::Io)?;
     if !meta.is_file() {
-        return Err(not_regular());
+        let e = std::io::Error::other("not a regular file");
+        return Err(ReadCapped::Io(e));
     }
     if meta.len() > cap {
         return Err(ReadCapped::TooLarge { cap });
     }
-    // A FIFO or device swapped in after the check is caught on the handle itself.
-    let file = open_nonblocking(path).map_err(ReadCapped::Io)?;
-    if !file.metadata().map_err(ReadCapped::Io)?.is_file() {
-        return Err(not_regular());
-    }
-    read_bounded(file, cap)
-}
-
-fn not_regular() -> ReadCapped {
-    ReadCapped::Io(std::io::Error::other("not a regular file"))
-}
-
-// Opening a FIFO without a writer blocks; O_NONBLOCK makes it return at once instead, and has
-// no effect on reading a regular file.
-#[cfg(unix)]
-fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(path)
+    // The file may be a database a session has open. The look also refuses a FIFO or device
+    // swapped in after the check.
+    let look = Look::regular(path).map_err(ReadCapped::Io)?;
+    read_bounded(look, cap)
 }
 
 /// At most `cap` bytes of `r`; TooLarge when it yields more.

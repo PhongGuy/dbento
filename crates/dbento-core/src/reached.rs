@@ -3,6 +3,8 @@
 use std::fmt;
 use std::path::Path;
 
+use dbento_workspace::file_look::EngineHold;
+
 #[cfg(test)]
 mod tests;
 
@@ -63,9 +65,11 @@ pub(crate) fn file_id(path: &Path) -> Option<FileId> {
 }
 
 /// Runs `open` on the file at `path` and returns the identity of the file it opened, or `None` when
-/// that identity changed around the open or cannot be read. Blocks.
+/// that identity changed around the open or cannot be read. Blocks. The caller keeps `hold` until
+/// the connection is closed; asking for it here is what makes every engine open take one.
 pub(crate) fn opened<T, E>(
     path: &Path,
+    _hold: &EngineHold,
     open: impl FnOnce() -> Result<T, E>,
 ) -> Result<(T, Option<FileId>), E> {
     // The engine opens by path, so only the same identity on both sides of its open is proof of
