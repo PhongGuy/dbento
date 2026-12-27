@@ -41,7 +41,8 @@ fn driver_whose_worker_dies_mid_job() -> DuckDriver {
     }
 }
 
-/// A session on an open instance reports the instance's file, not a new one at the path.
+/// A session keeps reporting the file it opened, and one asked for on a new file at the path is
+/// refused rather than put on the old one.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_session_reports_the_file_its_instance_opened() {
@@ -60,14 +61,15 @@ async fn a_session_reports_the_file_its_instance_opened() {
         .await
         .unwrap();
     std::fs::rename(&new, &path).unwrap();
-    let joined = connect(&ws, conn, None, SessionOptions::default())
-        .await
-        .unwrap();
-    for s in [first, joined] {
-        let target = store.target_of(conn, &s.reached()).unwrap();
-        assert_eq!(before.compare(&target), TargetMatch::Same);
-        s.close().await.unwrap();
-    }
+    let joined = connect(&ws, conn, None, SessionOptions::default()).await;
+    let refused = joined.map(drop).unwrap_err().to_string();
+    assert!(
+        refused.contains("was replaced by another file"),
+        "{refused}"
+    );
+    let target = store.target_of(conn, &first.reached()).unwrap();
+    assert_eq!(before.compare(&target), TargetMatch::Same);
+    first.close().await.unwrap();
     assert_eq!(
         before.compare(&ApprovalTarget::of(conn)),
         TargetMatch::Different

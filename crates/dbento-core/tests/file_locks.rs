@@ -804,3 +804,6 @@ mod duck {
         assert_eq!(state, [owed(&us), owed(&them)]);
     }
 }
+
+#[cfg(feature = "duckdb")]
+mod aliases;

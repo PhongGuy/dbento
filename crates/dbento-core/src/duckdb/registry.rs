@@ -1,8 +1,9 @@
-//! One DuckDB instance per canonical file path, shared by every session as a lease.
+//! One DuckDB instance per file, shared by every session on its path as a lease.
 //!
 //! DuckDB loses data when one process opens a file twice, so every session on a file
 //! clones the one root `Connection` the registry keeps, and the instance closes when the
-//! last lease drops.
+//! last lease drops. A second name of an open file is refused, since the instance keeps its
+//! `.wal` under the first one.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,25 @@ pub(crate) enum Mode {
     Locked,
 }
 
+/// What tells an open file from every other one: the device and inode, which no new file gets
+/// while this one is open. A `FileId` also holds the creation time, which may change.
+#[cfg(unix)]
+type LiveId = (u64, u64);
+#[cfg(windows)]
+type LiveId = FileId;
+
+/// The live identity of the file at `path`, or `None` when it cannot be read. Never opens the
+/// file: closing a second descriptor would drop DuckDB's lock.
+#[cfg(unix)]
+fn live_id(path: &Path) -> Option<LiveId> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+#[cfg(windows)]
+fn live_id(path: &Path) -> Option<LiveId> {
+    crate::reached::file_id(path)
+}
+
 /// One open file: the root connection every lease clones, its mode, its live leases and the
 /// identity of the file at the open.
 struct Entry {
@@ -34,6 +54,8 @@ struct Entry {
     mode: Mode,
     sessions: usize,
     file: Option<FileId>,
+    /// `None` when the file changed around the open; then only the path is matched.
+    live: Option<LiveId>,
 }
 
 static OPEN: LazyLock<Mutex<HashMap<PathBuf, Entry>>> = LazyLock::new(Default::default);
@@ -68,9 +90,21 @@ impl Lease {
 
 /// Opens `path` in `mode`, sharing the instance already open on it in this process.
 ///
-/// A missing file is `NotFound` and is never created; the file open in the other mode
-/// here, or locked by another process, and any other DuckDB failure are `Open`.
+/// A missing file is `NotFound` and is never created; the file open in the other mode or
+/// under another name here, replaced since it was opened here, or locked by another process,
+/// and any other DuckDB failure are `Open`.
 pub(crate) fn open(path: &Path, mode: Mode) -> Result<Lease, ConnectError> {
+    open_by(path, mode, |file, config| {
+        Connection::open_with_flags(file, config)
+    })
+}
+
+/// [`open`], where `connect` is DuckDB's own open of the canonical path.
+fn open_by(
+    path: &Path,
+    mode: Mode,
+    connect: impl FnOnce(&Path, Config) -> Result<Connection, ::duckdb::Error>,
+) -> Result<Lease, ConnectError> {
     if !path.exists() {
         return Err(ConnectError::NotFound {
             path: path.to_owned(),
@@ -81,23 +115,38 @@ pub(crate) fn open(path: &Path, mode: Mode) -> Result<Lease, ConnectError> {
     })?;
     // One lock across lookup and open: two sessions racing on a new file get one instance.
     let mut open = open_files();
+    let before = live_id(&key);
     if let Some(entry) = open.get_mut(&key) {
+        if let (Some(held), Some(now)) = (&entry.live, &before)
+            && held != now
+        {
+            return Err(replaced(path));
+        }
         if entry.mode != mode {
             return Err(conflict(path, entry.mode));
         }
         let conn = entry.root.try_clone().map_err(|e| open_error(path, &e))?;
         entry.sessions += 1;
-        // The instance holds the file of its first open, whatever is at the path now.
         return Ok(Lease {
             conn: Some(conn),
             file: entry.file.clone(),
             key,
         });
     }
+    // Before DuckDB opens the file: closing it again would already drop the first one's lock.
+    if let Some(first) = open_as(&open, before.as_ref()) {
+        return Err(second_name(path, first));
+    }
     let config = config(mode)?;
     let hold = EngineHold::new();
-    let (root, file) = opened(&key, &hold, || Connection::open_with_flags(&key, config))
-        .map_err(|e| open_error(path, &e))?;
+    let (root, file) =
+        opened(&key, &hold, || connect(&key, config)).map_err(|e| open_error(path, &e))?;
+    // A file swapped in meanwhile may be one already open here. Its lock is lost by now, but two
+    // instances would lose rows too.
+    let after = live_id(&key);
+    if let Some(first) = open_as(&open, after.as_ref()) {
+        return Err(second_name(path, first));
+    }
     let conn = root.try_clone().map_err(|e| open_error(path, &e))?;
     open.insert(
         key.clone(),
@@ -107,6 +156,7 @@ pub(crate) fn open(path: &Path, mode: Mode) -> Result<Lease, ConnectError> {
             mode,
             sessions: 1,
             file: file.clone(),
+            live: before.filter(|b| after.as_ref() == Some(b)),
         },
     );
     Ok(Lease {
@@ -161,6 +211,43 @@ fn home_dir() -> Result<PathBuf, ConnectError> {
         message: format!("{}: {e}", dir.display()),
     })?;
     Ok(dir)
+}
+
+/// The path under which the file `live` names is open here.
+fn open_as<'a>(open: &'a HashMap<PathBuf, Entry>, live: Option<&LiveId>) -> Option<&'a Path> {
+    let live = live?;
+    open.iter()
+        .find(|(_, entry)| entry.live.as_ref() == Some(live))
+        .map(|(path, _)| path.as_path())
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+// The two texts below reach an AI client, so they name files and never a folder.
+fn second_name(path: &Path, first: &Path) -> ConnectError {
+    let (name, first) = (file_name(path), file_name(first));
+    let what = if name == first {
+        format!("This `{name}` is the same file as one already open here under another path.")
+    } else {
+        format!("`{name}` is the same file as `{first}`, which is already open here.")
+    };
+    ConnectError::Open {
+        message: format!("{what} Use that connection, or close it first."),
+    }
+}
+
+fn replaced(path: &Path) -> ConnectError {
+    let name = file_name(path);
+    ConnectError::Open {
+        message: format!(
+            "`{name}` was replaced by another file while it was open here. Close every session on it, then open it again."
+        ),
+    }
 }
 
 fn conflict(path: &Path, held: Mode) -> ConnectError {
