@@ -272,3 +272,38 @@ fn switching_tab_or_connection_keeps_the_session(cx: &mut TestAppContext) {
     assert!(go(cx, &o, true));
     assert_eq!(selected(cx, &o), "tbl");
 }
+
+#[gpui_kit::test]
+fn undoing_a_body_that_is_one_stop_ends_the_session(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    const BEFORE: &str = "SELECT 1;\nzzz";
+    for source in ["${1:SELECT 2}", "${1}", "${1:a\nb}", "${1:SELECT 2}${0}"] {
+        place(cx, &o, BEFORE, BEFORE.len());
+        expand(cx, &o, 10..13, source);
+        assert!(stop(cx, &o).is_some(), "{source}");
+        press(cx, &o, "ctrl-z");
+        assert_eq!(text(cx, &o), BEFORE, "{source}");
+        assert_eq!(stop(cx, &o), None, "{source}");
+        press(cx, &o, "tab");
+        let indented = text(cx, &o);
+        assert!(indented.len() > BEFORE.len(), "{source}: Tab indents again");
+        let words: Vec<_> = indented.split_whitespace().collect();
+        assert_eq!(words, ["SELECT", "1;", "zzz"], "{source}");
+    }
+}
+
+#[gpui_kit::test]
+fn typing_as_much_as_the_trigger_held_keeps_a_one_stop_session(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    place(cx, &o, "zzz", 3);
+    expand(cx, &o, 0..3, "${1:SELECT 2}");
+    for (letter, end) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+        typed(cx, &o, letter);
+        assert_eq!(stop(cx, &o), Some(0..end));
+    }
+    press(cx, &o, "ctrl-z");
+    assert!(
+        stop(cx, &o).is_some(),
+        "undoing the typing alone stays inside"
+    );
+}
