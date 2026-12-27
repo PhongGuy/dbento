@@ -4,14 +4,22 @@
 //! never conflicts inside its own process, so each check is made from a child process.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "duckdb")]
 use crate::support::Cell;
-use crate::support::run;
+use crate::support::{csv_file, csv_request, run, sqlite_fixture};
+use dbento_core::data_import::{
+    CsvOptions, FileFormat, ImportError, ImportProgress, PreviewError, ReadError, json_layout,
+    preview_file,
+};
+use dbento_core::import::datagrip::{DataGripOptions, read_datagrip};
+use dbento_core::import::dbeaver::{DBeaverOptions, read_dbeaver};
+use dbento_core::import::{Action, OnConflict, plan};
 use dbento_core::{
-    FileKind, Limits, Session, SessionOptions, connect, file_session_dir, file_workspace,
-    holds_database, probe_writable, sniff,
+    FileKind, Limits, QueryFileError, RelationRef, Session, SessionOptions, connect,
+    file_session_dir, file_workspace, holds_database, probe_writable, read_text_file, sniff,
 };
 
 /// What the child does to the file; unset, the child's test returns at once.
@@ -21,14 +29,27 @@ const FILE: &str = "DBENTO_TEST_LOCKS_FILE";
 const SAID: &str = "CHILD-SAID ";
 const HANG: Duration = Duration::from_secs(60);
 
-/// Every way Dbento looks at a file by its path before opening it.
+/// Every way Dbento reads a file at a path someone chose.
 #[derive(Debug, Clone, Copy)]
 enum Look {
     Sniff,
     Holds,
     Probe,
+    /// The guess at a JSON file's layout.
+    Layout,
+    /// The import dialog's preview.
+    Preview,
+    /// A script or saved query.
+    Script,
+    /// The three below need the folders [`Db::script`] makes.
+    DataGrip,
+    DBeaver,
+    Plan,
 }
-use Look::{Holds, Probe, Sniff};
+use Look::{DBeaver, DataGrip, Holds, Layout, Plan, Preview, Probe, Script, Sniff};
+
+/// The looks that take any file, whatever its folder.
+const READS: [Look; 5] = [Sniff, Holds, Layout, Preview, Script];
 
 impl Look {
     fn at(self, file: &Path, kind: FileKind) {
@@ -37,9 +58,45 @@ impl Look {
             Holds => assert!(holds_database(file), "the look reads the file"),
             // Refused for a file open read-only here, which is an answer too.
             Probe => drop(probe_writable(file, kind)),
+            // Its answer hides a failed read, and a DuckDB file may start with any byte.
+            Layout => drop(json_layout(file)),
+            Preview => {
+                let read = preview_file(file, &FileFormat::Csv(CsvOptions::default()), 5);
+                let failed = matches!(read, Err(PreviewError::File(ReadError::Io(_))));
+                assert!(!failed, "the look reads the file: {read:?}");
+            }
+            Script => {
+                let read = read_text_file(file);
+                let failed = matches!(read, Ok(None) | Err(QueryFileError::Io { .. }));
+                assert!(!failed, "the look reads the file: {read:?}");
+            }
+            DataGrip => {
+                let set = read_datagrip(root_of(file), &DataGripOptions::new()).unwrap();
+                assert_eq!(set.queries().len(), 1, "the look reads the file");
+            }
+            DBeaver => {
+                let read = read_dbeaver(root_of(file), &DBeaverOptions::new()).unwrap();
+                assert_eq!(read.set().queries().len(), 1, "the look reads the file");
+            }
+            Plan => {
+                let root = root_of(file);
+                let set = read_datagrip(&root.join("from"), &DataGripOptions::new()).unwrap();
+                let plan = plan(root, &set, OnConflict::Skip).unwrap();
+                let [.., Action::CreateQuery { path, .. }] = plan.actions() else {
+                    panic!("{:?}", plan.actions());
+                };
+                assert!(path.ends_with("app-2.sql"), "the look reads the file");
+            }
         }
     }
 }
+
+/// The project folder [`Db::script`] put `file` in.
+fn root_of(file: &Path) -> &Path {
+    file.parent().unwrap().parent().unwrap()
+}
+
+const DATAGRIP: &str = r#"<project version="4"><component name="DataSourceManagerImpl"><data-source source="LOCAL" name="lite" uuid="bbbbbbbb-0000-4000-8000-000000000001"><driver-ref>sqlite.xerial</driver-ref><jdbc-url>jdbc:sqlite:$PROJECT_DIR$/lite.db</jdbc-url></data-source></component></project>"#;
 
 struct Db {
     dir: tempfile::TempDir,
@@ -58,6 +115,28 @@ impl Db {
             file,
             kind: FileKind::Sqlite,
         }
+    }
+
+    /// A database named `app.sql` in `folder` of a DataGrip and DBeaver project, which is a
+    /// workspace too; `from` is a DataGrip project whose query goes to the same name.
+    fn script(folder: &str) -> Self {
+        let mut db = Self::lite(LITE);
+        let root = db.file.parent().unwrap().to_owned();
+        for (rel, text) in [
+            (".idea/dataSources.xml", DATAGRIP),
+            (".dbeaver/data-sources.json", r#"{"connections": {}}"#),
+            ("from/.idea/dataSources.xml", DATAGRIP),
+            ("from/queries/app.sql", "select 1;\n"),
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        std::fs::create_dir(root.join(folder)).unwrap();
+        let file = root.join(folder).join("app.sql");
+        std::fs::rename(&db.file, &file).unwrap();
+        db.file = file;
+        db
     }
 
     #[cfg(feature = "duckdb")]
@@ -190,6 +269,7 @@ fn cap_act() -> String {
     }
     let plain = db.dir.path().join("notes.txt");
     std::fs::write(&plain, "just notes").unwrap();
+    let [datagrip, dbeaver] = ["queries", "Scripts"].map(Db::script);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -203,6 +283,23 @@ fn cap_act() -> String {
     let shown = format!("cannot read {}: {FULL}", db.file.display());
     assert_eq!(refused.to_string(), shown, "the whole advice is shown");
     assert!(holds_database(&plain), "a save must not replace it unseen");
+    let refused = preview_file(&plain, &FileFormat::Csv(CsvOptions::default()), 5).unwrap_err();
+    let shown = format!("the file could not be read: {FULL}");
+    assert_eq!(refused.to_string(), shown, "an import says it too");
+    let refused = read_text_file(&plain).unwrap_err().to_string();
+    assert!(refused.ends_with(FULL), "a script says it too: {refused}");
+    let refused = read_datagrip(root_of(&datagrip.file), &DataGripOptions::new()).unwrap_err();
+    let refused = refused.to_string();
+    assert!(
+        refused.ends_with(FULL),
+        "a DataGrip query says it too: {refused}"
+    );
+    let refused = read_dbeaver(root_of(&dbeaver.file), &DBeaverOptions::new()).unwrap_err();
+    let refused = refused.to_string();
+    assert!(
+        refused.ends_with(FULL),
+        "a DBeaver script says it too: {refused}"
+    );
     for look in [Sniff, Holds] {
         look.at(&at(3), db.kind);
     }
@@ -268,8 +365,164 @@ const LITE_LEAVE_WAL: &str = "lite:PRAGMA journal_mode = DELETE";
 #[tokio::test]
 async fn a_look_keeps_the_write_lock_of_a_sqlite_transaction() {
     let held = "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)";
-    let open = let_through(|| Db::lite(LITE), false, held, LITE_INSERT, &[Sniff, Holds]).await;
+    let open = let_through(|| Db::lite(LITE), false, held, LITE_INSERT, &READS).await;
     assert_eq!(open, NONE);
+}
+
+/// Projects and workspaces are read by the `.sql` name alone.
+#[tokio::test]
+async fn an_import_of_a_project_keeps_the_lock_of_a_database_named_sql() {
+    let held = "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)";
+    for (folder, looks) in [
+        ("queries", [DataGrip, Plan]),
+        ("Scripts", [DBeaver, Script]),
+    ] {
+        let fresh = || Db::script(folder);
+        let open = let_through(fresh, false, held, LITE_INSERT, &looks).await;
+        assert_eq!(open, NONE);
+    }
+}
+
+#[tokio::test]
+async fn an_import_from_a_database_in_use_keeps_its_lock() {
+    let db = Db::lite(LITE);
+    let mut s = db.session(false).await;
+    all_ok(&mut s, "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)").await;
+    let fx = sqlite_fixture("CREATE TABLE t(a TEXT)", "");
+    let table = RelationRef::new("main", "t");
+    let req = csv_request(db.file.clone(), table, &[(0, "a")]);
+    let ran = fx.import(req, &ImportProgress::new()).await;
+    let failed = matches!(ran, Err(ImportError::File(ReadError::Io(_))));
+    assert!(!failed, "the run reads the file: {ran:?}");
+    let after = db.child(LITE_INSERT);
+    assert!(after.starts_with("refused"), "{after}");
+}
+
+#[tokio::test]
+async fn a_look_through_a_hard_link_keeps_the_lock() {
+    let db = Db::lite(LITE);
+    let link = db.dir.path().join("link.db");
+    std::fs::hard_link(&db.file, &link).unwrap();
+    let mut s = db.session(false).await;
+    all_ok(&mut s, "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)").await;
+    for look in READS {
+        look.at(&link, db.kind);
+        let after = db.child(LITE_INSERT);
+        assert!(after.starts_with("refused"), "{look:?}: {after}");
+    }
+}
+
+#[tokio::test]
+async fn a_look_keeps_the_lock_on_an_attached_sqlite_database() {
+    let held = "BEGIN IMMEDIATE; INSERT INTO other.t VALUES (2)";
+    attached(|| Db::lite(LITE), held, LITE_INSERT).await;
+}
+
+/// Each look at a file that a session on another one has attached leaves `act` refused.
+async fn attached(fresh: impl Fn() -> Db, held: &str, act: &str) {
+    let (db, other) = (fresh(), fresh());
+    let mut s = db.session(false).await;
+    let attach = format!("ATTACH '{}' AS other; {held}", other.file.display());
+    all_ok(&mut s, &attach).await;
+    let before = other.child(act);
+    assert!(before.starts_with("refused"), "control: {before}");
+    for look in READS {
+        look.at(&other.file, other.kind);
+        let after = other.child(act);
+        assert!(after.starts_with("refused"), "{look:?}: {after}");
+    }
+}
+
+/// Looks run on threads of their own while sessions on the same file come and go. Whenever a
+/// session holds its lock, another program is refused.
+fn looks_beside_sessions(db: Db, held: &str, act: &str) {
+    let stop = AtomicBool::new(false);
+    let db = &db;
+    let looks = || {
+        while !stop.load(Ordering::Relaxed) {
+            for look in READS {
+                look.at(&db.file, db.kind);
+            }
+        }
+    };
+    let rounds = || {
+        // Ends the looks even when a round fails, or the scope would wait for them forever.
+        let _stop = StopLooks(&stop);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for round in 0..12 {
+            rt.block_on(async {
+                let mut s = db.session(false).await;
+                all_ok(&mut s, held).await;
+                let mut second = db.session(false).await;
+                all_ok(&mut second, "SELECT * FROM t").await;
+                second.close().await.unwrap();
+                let said = db.child(act);
+                assert!(said.starts_with("refused"), "round {round}: {said}");
+                s.close().await.unwrap();
+            });
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(looks);
+        }
+        scope.spawn(rounds);
+    });
+}
+
+struct StopLooks<'a>(&'a AtomicBool);
+
+impl Drop for StopLooks<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn looks_that_race_sqlite_sessions_never_let_another_writer_in() {
+    let held = "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)";
+    looks_beside_sessions(Db::lite(LITE), held, LITE_INSERT);
+}
+
+#[tokio::test]
+async fn an_import_reads_a_fifo() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = fifo(dir.path(), "rows.csv");
+    let feed = || {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || csv_file(pipe.parent().unwrap(), "rows.csv", "id,n\n1,1\n2,2\n"))
+    };
+    feed();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let at = pipe.clone();
+    std::thread::spawn(move || {
+        tx.send(preview_file(
+            &at,
+            &FileFormat::Csv(CsvOptions::default()),
+            5,
+        ))
+    });
+    let preview = rx.recv_timeout(HANG).expect("the preview ends").unwrap();
+    assert_eq!(preview.rows.len(), 2);
+    feed();
+    let fx = sqlite_fixture("CREATE TABLE t(id INTEGER, n INTEGER)", "");
+    let table = RelationRef::new("main", "t");
+    let req = csv_request(pipe.clone(), table, &[(0, "id"), (1, "n")]);
+    let progress = ImportProgress::new();
+    let ran = tokio::time::timeout(HANG, fx.import(req, &progress)).await;
+    let applied = ran.expect("the import ends").unwrap();
+    assert_eq!(applied.affected(), 2);
+    applied.commit().await.unwrap();
+}
+
+fn fifo(dir: &Path, name: &str) -> PathBuf {
+    let pipe = dir.join(name);
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success(), "mkfifo");
+    pipe
 }
 
 #[tokio::test]
@@ -311,9 +564,10 @@ async fn a_look_keeps_the_lock_on_a_new_database_that_has_no_header_yet() {
         assert_eq!(db.child("head:"), format!("{:?}", [0; 16]), "control");
         let before = db.child("lite:CREATE TABLE theirs(a)");
         assert!(before.starts_with("refused"), "control: {before}");
-        match look {
-            Holds => assert!(!holds_database(&db.file), "no header"),
-            Sniff | Probe => assert!(sniff(&db.file).is_err(), "no header"),
+        if let Holds = look {
+            assert!(!holds_database(&db.file), "no header");
+        } else {
+            assert!(sniff(&db.file).is_err(), "no header");
         }
         let after = db.child("lite:CREATE TABLE theirs(a)");
         assert!(after.starts_with("refused"), "{look:?}: {after}");
@@ -330,9 +584,10 @@ async fn a_look_at_the_shm_file_keeps_the_write_lock_of_a_wal_transaction() {
         let before = db.child(LITE_INSERT);
         assert!(before.starts_with("refused"), "control: {before}");
         let shm = db.beside("-shm");
-        match look {
-            Holds => assert!(!holds_database(&shm), "no database"),
-            Sniff | Probe => assert!(sniff(&shm).is_err(), "no database"),
+        if let Holds = look {
+            assert!(!holds_database(&shm), "no database");
+        } else {
+            assert!(sniff(&shm).is_err(), "no database");
         }
         let after = db.child(LITE_INSERT);
         assert!(after.starts_with("refused"), "{look:?}: {after}");
@@ -347,9 +602,7 @@ fn past_the_cap_a_look_is_refused_and_a_save_is_too() {
 #[test]
 fn a_look_at_a_fifo_or_a_directory_fails_at_once() {
     let dir = tempfile::tempdir().unwrap();
-    let pipe = dir.path().join("pipe.db");
-    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
-    assert!(made.success(), "mkfifo");
+    let pipe = fifo(dir.path(), "pipe.db");
     let (tx, rx) = std::sync::mpsc::channel();
     let (looked, folder) = (pipe.clone(), dir.path().to_owned());
     std::thread::spawn(move || {
@@ -382,9 +635,22 @@ async fn a_reader_beside_a_looked_at_wal_session_leaves_the_wal_and_its_rows() {
     s.close().await.unwrap();
 }
 
-/// The kernel's own list of the locks this process holds on `file`.
+/// The kernel's own list of the locks this process holds on `file`. Reading it is not atomic: a
+/// lock can show twice while others come and go, so repeats count once and two reads must agree.
 #[cfg(target_os = "linux")]
-fn locks_on(file: &Path) -> Vec<String> {
+fn locks_on(file: &Path) -> std::collections::BTreeSet<String> {
+    let mut last = locks_read(file);
+    loop {
+        let next = locks_read(file);
+        if next == last {
+            return next;
+        }
+        last = next;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn locks_read(file: &Path) -> std::collections::BTreeSet<String> {
     use std::os::unix::fs::MetadataExt as _;
     let inode = format!(":{}", std::fs::metadata(file).unwrap().ino());
     let me = std::process::id().to_string();
@@ -403,7 +669,7 @@ fn locks_on(file: &Path) -> Vec<String> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_look_keeps_the_database_file_lock_of_a_wal_session() {
-    for look in [Probe, Sniff, Holds] {
+    for look in [Probe].into_iter().chain(READS) {
         let db = Db::lite(LITE_WAL);
         let mut s = db.session(false).await;
         all_ok(&mut s, "SELECT * FROM t").await;
@@ -473,7 +739,9 @@ async fn two_wal_writers_after_a_look_lose_nothing() {
 
 #[cfg(feature = "duckdb")]
 mod duck {
-    use super::{Db, Holds, NONE, Probe, Sniff, first, let_through, owed};
+    use super::{
+        Db, NONE, Probe, READS, Sniff, attached, first, let_through, looks_beside_sessions, owed,
+    };
     use crate::support::{run, text};
     use dbento_core::Limits;
 
@@ -482,16 +750,24 @@ mod duck {
 
     #[tokio::test]
     async fn a_look_keeps_the_lock_of_a_writable_duckdb_session() {
-        let looks = [Sniff, Holds];
-        let open = let_through(|| Db::duck(DUCK), false, "SELECT 1", DUCK_INSERT, &looks).await;
+        let open = let_through(|| Db::duck(DUCK), false, "SELECT 1", DUCK_INSERT, &READS).await;
         assert_eq!(open, NONE);
     }
 
     #[tokio::test]
     async fn a_look_keeps_the_lock_of_a_read_only_duckdb_session() {
-        let looks = [Sniff, Holds];
-        let open = let_through(|| Db::duck(DUCK), true, "SELECT 1", DUCK_INSERT, &looks).await;
+        let open = let_through(|| Db::duck(DUCK), true, "SELECT 1", DUCK_INSERT, &READS).await;
         assert_eq!(open, NONE);
+    }
+
+    #[tokio::test]
+    async fn a_look_keeps_the_lock_on_an_attached_duckdb_database() {
+        attached(|| Db::duck(DUCK), "SELECT * FROM other.t", DUCK_INSERT).await;
+    }
+
+    #[test]
+    fn looks_that_race_duckdb_sessions_never_let_another_writer_in() {
+        looks_beside_sessions(Db::duck(DUCK), "SELECT * FROM t", DUCK_INSERT);
     }
 
     /// The probe goes through the registry, which never opens a file it already has.

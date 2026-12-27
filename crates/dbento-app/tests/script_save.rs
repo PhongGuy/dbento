@@ -2,6 +2,8 @@
 //! and the conflict check on later saves.
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use crate::file_locks::{FULL, fill_the_table, in_a_child, is_child};
 use crate::support::{
     FileOpened, click_id, file_opened, label_of, present, restored_outside, wait_real,
 };
@@ -147,6 +149,35 @@ fn overwrite_refuses_a_script_replaced_by_a_database(cx: &mut TestAppContext) {
         db,
         "the database is untouched"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_says_what_to_do_when_too_many_databases_are_in_use() {
+    in_a_child(
+        "script_save::child_saves_at_the_cap",
+        Path::new("at the cap"),
+    );
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn child_saves_at_the_cap(cx: &mut TestAppContext) {
+    if !is_child() {
+        return;
+    }
+    let (_d, dir) = canonical_tmp();
+    let o = session(cx, &dir, "SELECT 1");
+    std::fs::write(dir.join("out.sql"), "theirs").unwrap();
+    let _hold = fill_the_table(&dir);
+    save_as(cx, &o, &dir, dir.join("out.sql"));
+    assert_eq!(
+        label_of(cx, o.win, "notice"),
+        Some(format!("out.sql cannot be checked: {FULL}"))
+    );
+    assert_eq!(outside(cx, &o.shell), None, "not bound");
+    let kept = std::fs::read_to_string(dir.join("out.sql")).unwrap();
+    assert_eq!(kept, "theirs", "not replaced");
 }
 
 #[cfg(unix)]

@@ -339,7 +339,7 @@ fn read_object(path: &Path) -> Result<Option<Map<String, Value>>, DBeaverError> 
 pub(super) fn io(path: &Path, e: std::io::Error) -> DBeaverError {
     DBeaverError::Io {
         path: path.to_path_buf(),
-        message: e.kind().to_string(),
+        message: crate::import::read_failure(&e),
     }
 }
 

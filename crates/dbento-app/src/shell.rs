@@ -5066,7 +5066,13 @@ impl Shell {
             return;
         };
         let session = team.read(cx);
-        let theirs = std::fs::read_to_string(session.dir().join(&path)).unwrap_or_default();
+        let theirs = match session.server_side(&path) {
+            Ok(text) => text,
+            Err(text) => {
+                let kind = ui::NoticeKind::Warning;
+                return ui::notice(window, cx, ui::Notice { text, kind });
+            }
+        };
         let mine = session.saved_copy(&path).unwrap_or_default();
         let reply = ask(
             Ask {

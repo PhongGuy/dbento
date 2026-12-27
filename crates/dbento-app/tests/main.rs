@@ -116,6 +116,8 @@ mod fetch_next_view;
 mod fetch_on_scroll;
 mod file_hardening;
 mod file_launch;
+#[cfg(unix)]
+mod file_locks;
 mod file_mode;
 mod file_state;
 mod file_unlock;

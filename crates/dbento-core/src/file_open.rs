@@ -118,9 +118,15 @@ pub fn sniff(path: &Path) -> Result<FileKind, FileOpenError> {
 /// when it cannot be read. True when too many database files are in use to look at it, so a save
 /// never replaces a database unseen.
 pub fn holds_database(path: &Path) -> bool {
+    database_in_the_way(path, "").is_some()
+}
+
+/// Why a save must not replace `path`, which the text calls `name`: [`holds_database`] is true
+/// of it. When it could not be looked at, the text says what to do about that.
+pub fn database_in_the_way(path: &Path, name: &str) -> Option<String> {
     match read_head(path) {
-        Ok(head) => header_kind(&head).is_some(),
-        Err(e) => too_many_files(&e),
+        Ok(head) => header_kind(&head).map(|_| format!("{name} is a database file")),
+        Err(e) => too_many_files(&e).then(|| format!("{name} cannot be checked: {e}")),
     }
 }
 

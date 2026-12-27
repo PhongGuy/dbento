@@ -5,8 +5,8 @@ use dbento_core::paths::StatePaths;
 use dbento_core::{
     AccountRecord, ApiError, ConflictStore, FolderSync, FolderSyncError, JoinError,
     MemoryTokenStore, Resolution, ServerUrl, SyncOutcome, TeamAccount, TeamFile,
-    TeamResolveError as ResolveError, TokenStore, repo_lock, team_join, team_resolve, team_sync,
-    unpushed,
+    TeamResolveError as ResolveError, TokenStore, file_look, holds_database, repo_lock, team_join,
+    team_resolve, team_sync, unpushed,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -435,6 +435,57 @@ async fn keep_mine_writes_my_copy_back_and_pushes_it() {
         mine,
         "mine reached the server"
     );
+}
+
+const FULL: &str = "too many database files are in use; close all file connections, then try again";
+const DATABASE: &[u8] = b"SQLite format 3\0 and the rest";
+/// Set in the process that fills the table of kept files, which other tests would share.
+const AT_THE_CAP: &str = "DBENTO_TEST_TEAM_AT_THE_CAP";
+
+/// Keeping mine on dbento.toml fails with `why`, writes nothing and keeps the saved copy.
+async fn refused_keep_mine(e: &Env, why: &str) {
+    let before = std::fs::read(e.ws.join("dbento.toml")).unwrap();
+    let refused = e.resolve("dbento.toml", Resolution::KeepMine).await;
+    assert_eq!(refused.unwrap_err().to_string(), why, "the reason shown");
+    let after = std::fs::read(e.ws.join("dbento.toml")).unwrap();
+    assert_eq!(after, before, "nothing written");
+    let store = ConflictStore::for_workspace(&e.paths, &e.ws).unwrap();
+    assert!(store.copy_path("dbento.toml").is_file(), "the copy stays");
+}
+
+#[tokio::test]
+async fn keep_mine_never_writes_over_a_database() {
+    let e = joined().await;
+    e.conflicted().await;
+    std::fs::write(e.ws.join("dbento.toml"), DATABASE).unwrap();
+    refused_keep_mine(&e, "dbento.toml is a database file").await;
+}
+
+#[test]
+fn keep_mine_says_what_to_do_when_too_many_databases_are_in_use() {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["folder::child_keeps_mine_at_the_cap", "--exact"])
+        .env(AT_THE_CAP, "1")
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+}
+
+#[tokio::test]
+async fn child_keeps_mine_at_the_cap() {
+    if std::env::var_os(AT_THE_CAP).is_none() {
+        return;
+    }
+    let e = joined().await;
+    e.conflicted().await;
+    let _hold = file_look::EngineHold::new();
+    for n in 0..64 {
+        let file = e.sb.path().join(format!("{n}.db"));
+        std::fs::write(&file, DATABASE).unwrap();
+        assert!(holds_database(&file), "{n} is looked at and kept");
+    }
+    let why = format!("dbento.toml cannot be checked: {FULL}");
+    refused_keep_mine(&e, &why).await;
 }
 
 #[tokio::test]

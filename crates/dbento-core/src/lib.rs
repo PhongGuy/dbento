@@ -12,9 +12,12 @@ pub use value::{CellRef, ColumnInfo, ColumnSource, DocumentRef, ResultBatch, is_
 
 mod file_open;
 pub use file_open::{
-    ASSOCIATED_EXTENSIONS, AssociatedExtension, FileKind, FileOpenError, file_session_dir,
-    file_workspace, holds_database, probe_writable, sniff,
+    ASSOCIATED_EXTENSIONS, AssociatedExtension, FileKind, FileOpenError, database_in_the_way,
+    file_session_dir, file_workspace, holds_database, probe_writable, sniff,
 };
+
+#[doc(hidden)]
+pub use dbento_workspace::file_look;
 
 mod folder;
 pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
