@@ -512,9 +512,11 @@ fn place(stmt: Option<usize>) -> String {
 }
 
 /// The one error the run reports, from what settling and closing answered: one that leaves a
-/// write in doubt if either does, else the settle's, since that one ended the script.
+/// write in doubt, or says that a lost transaction kept some, if either does, else the settle's,
+/// since that one ended the script.
 fn run_error<'e>(settled: Option<&'e Late>, closed: Option<&'e Late>) -> Option<&'e Late> {
-    let doubts = |l: &&Late| l.unsure.is_some() || l.error.write_unconfirmed();
+    let doubts =
+        |l: &&Late| l.unsure.is_some() || l.error.write_unconfirmed() || l.error.may_keep_writes();
     let doubted = closed.filter(doubts).or(settled.filter(doubts));
     doubted.or(settled).or(closed)
 }
@@ -591,7 +593,9 @@ async fn run_script(
             Err(e) => {
                 exit = Exit::Failed;
                 let (text, continues) = prepare_failure(sql, &ranges, index);
-                if let Some(after) = settles_earlier(trail, engine, &e, text, continues) {
+                if let Some(after) =
+                    settles_earlier(trail, engine, &e, text, continues, script.failed_settling())
+                {
                     let unsure = after.and_then(|n| trail.unsure_of(n, engine, &e));
                     settled = Some(Late {
                         after,
@@ -678,16 +682,17 @@ async fn run_script(
 }
 
 /// The statement an error from preparing statement `text` belongs to when it settled what ran
-/// before it: an error the trail owns, or one past the script's end or inside the previous
-/// result's unit. `None` when it is `text`'s own, `Some(None)` when nothing was executed.
+/// before it: an error the trail owns, `settling` included, or one past the script's end or
+/// inside the previous result's unit. `None` when it is `text`'s own, `Some(None)` when nothing was executed.
 fn settles_earlier(
     trail: &RunTrail,
     engine: Engine,
     e: &ExecuteError,
     text: Option<&str>,
     continues: bool,
+    settling: bool,
 ) -> Option<Option<usize>> {
-    trail.owns(engine, e, false).or_else(|| {
+    trail.owns(engine, e, settling).or_else(|| {
         let ran = trail.last().is_some() && (text.is_none() || continues);
         ran.then(|| trail.last())
     })
@@ -907,7 +912,7 @@ mod tests {
         trail.executed(0);
         trail.executed(1);
         let pg = Engine::Postgres;
-        let settles = |e: &ExecuteError| settles_earlier(&trail, pg, e, next, false);
+        let settles = |e: &ExecuteError| settles_earlier(&trail, pg, e, next, false, false);
         assert_eq!(settles(&ExecuteError::WriteUnconfirmed), Some(Some(1)));
         for open in [true, false] {
             let lost = ExecuteError::answer_lost("lost", open);
@@ -917,13 +922,13 @@ mod tests {
         let closed = &ExecuteError::SessionClosed;
         assert_eq!(settles(closed), None);
         let first = RunTrail::default();
-        assert_eq!(settles_earlier(&first, pg, closed, None, true), None);
+        assert_eq!(settles_earlier(&first, pg, closed, None, true, false), None);
         assert_eq!(
-            settles_earlier(&trail, pg, closed, None, false),
+            settles_earlier(&trail, pg, closed, None, false, false),
             Some(Some(1))
         );
         assert_eq!(
-            settles_earlier(&trail, pg, closed, next, true),
+            settles_earlier(&trail, pg, closed, next, true, false),
             Some(Some(1))
         );
     }
@@ -938,6 +943,7 @@ mod tests {
                 engine,
                 &ExecuteError::Cancelled,
                 Some("SELECT 2"),
+                false,
                 false,
             )
         };
@@ -980,7 +986,9 @@ mod tests {
         assert!(is(run_error(None, Some(closed)), closed));
         assert!(is(run_error(Some(stop), None), stop));
         assert!(run_error(None, None).is_none());
-        for doubt in [lost, unanswered, timed_out] {
+        let reason = dbento_core::KEPT_WITHOUT_TRANSACTIONS.to_owned();
+        let kept = &late(ExecuteError::SessionEnded { reason }, None);
+        for doubt in [lost, unanswered, timed_out, kept] {
             assert!(is(run_error(Some(doubt), Some(closed)), doubt));
             assert!(is(run_error(Some(stop), Some(doubt)), doubt));
         }
@@ -1172,5 +1180,18 @@ mod tests {
             "{note}"
         );
         assert!(read_only_notes(Engine::Libsql, "edge", ReadOnlyEnforcement::Database).is_empty());
+    }
+
+    #[test]
+    fn a_stop_met_while_settling_belongs_to_the_statement_that_ran() {
+        let mut trail = RunTrail::default();
+        trail.executed(0);
+        for e in [ExecuteError::Cancelled, ExecuteError::Timeout] {
+            let of = |settling| {
+                settles_earlier(&trail, Engine::Mysql, &e, Some("SELECT 2"), false, settling)
+            };
+            assert_eq!(of(true), Some(Some(0)), "{e}");
+            assert_eq!(of(false), None, "{e}");
+        }
     }
 }
