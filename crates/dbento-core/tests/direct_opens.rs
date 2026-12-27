@@ -1,4 +1,7 @@
-//! Every place the product opens a file directly, and why it may.
+//! The places where the product's own code names one of [`OPENS`], and why each may.
+//!
+//! It counts those names per file, so it sees no alias, and no open inside a dependency, such as
+//! `pem_file_iter(cert_path)` in postgres.rs, which reads a certificate the config names.
 //!
 //! On Unix, closing a file drops this process's locks on it, a SQLite or DuckDB session's too.
 //! So a path that may be such a session's file is read through `file_look::Look`, and an engine

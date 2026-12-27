@@ -468,7 +468,9 @@ fn keep_mine_says_what_to_do_when_too_many_databases_are_in_use() {
         .env(AT_THE_CAP, "1")
         .output()
         .unwrap();
-    assert!(child.status.success(), "{child:?}");
+    // A child that matches no test still exits with success.
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(said.contains("1 passed"), "{child:?}");
 }
 
 #[tokio::test]
