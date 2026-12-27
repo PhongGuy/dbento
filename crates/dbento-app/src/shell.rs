@@ -8255,11 +8255,16 @@ impl Shell {
         Some(row.into_any_element())
     }
 
-    // Lists every snippet file problem, one a line.
+    // Lists every snippet file problem, with a blank line between, since long ones wrap.
     fn show_snippet_problems(&self, window: &mut Window, cx: &mut Context<Self>) {
         let problems = self.snippet_store.read(cx).problems();
         let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
-        show_error("Snippet files with problems", lines.join("\n"), window, cx);
+        show_error(
+            "Snippet files with problems",
+            lines.join("\n\n"),
+            window,
+            cx,
+        );
     }
 
     // The status bar over the open tab's connection and model, when there is a tab.
