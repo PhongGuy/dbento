@@ -287,6 +287,7 @@ mod shell_link;
 mod shortcut_recorder;
 mod sidebar;
 mod smooth_scroll;
+mod snippet_probes;
 mod sort_after_edit;
 mod ssh_form;
 mod ssh_link;
