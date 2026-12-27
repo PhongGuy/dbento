@@ -1013,9 +1013,18 @@ impl ExecuteError {
     }
 
     /// This error and the `earlier` one nobody read, told as one. A database error keeps its own
-    /// code; any other becomes a lost answer, since only that carries a text.
+    /// code; any other becomes a lost answer, since only that carries a text. A doubt of either
+    /// stays, and a proof that this one never ran says nothing of the earlier one.
     pub(crate) fn behind(mut self, earlier: &ExecuteError) -> ExecuteError {
-        if let ExecuteError::Database { message, .. } = &mut self {
+        if let ExecuteError::Database {
+            message,
+            unconfirmed,
+            ran_nothing,
+            ..
+        } = &mut self
+        {
+            *unconfirmed |= earlier.write_unconfirmed();
+            *ran_nothing = false;
             *message = format!("an earlier statement failed: {earlier}; {message}");
             return self;
         }
@@ -3883,6 +3892,39 @@ mod tests {
                 matches!(&both, ExecuteError::AnswerLost { reason, session_open, .. }
                     if *reason == want && *session_open == open),
                 "{both:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_errors_told_as_one_keep_the_earlier_ones_doubt() {
+        let told = |earlier: ExecuteError| {
+            let mut later = ExecuteError::database("1146", "no table");
+            if let ExecuteError::Database { ran_nothing, .. } = &mut later {
+                *ran_nothing = true;
+            }
+            later.behind(&earlier)
+        };
+        for (earlier, doubt) in [
+            (ExecuteError::database("1644", "too late"), false),
+            (ExecuteError::Timeout, false),
+            (
+                ExecuteError::database("9", "cut").doubting("part may stand"),
+                true,
+            ),
+            (ExecuteError::answer_lost("gone", true), true),
+        ] {
+            let both = told(earlier);
+            assert_eq!(both.write_unconfirmed(), doubt, "{both:?}");
+            assert!(
+                matches!(
+                    &both,
+                    ExecuteError::Database {
+                        ran_nothing: false,
+                        ..
+                    }
+                ),
+                "the proof is about the later statement only: {both:?}"
             );
         }
     }

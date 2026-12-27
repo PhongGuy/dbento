@@ -148,11 +148,19 @@ impl CommitReply {
 }
 
 /// Settles a COMMIT whose answer has no reader. A refusal is owed and ends the doubt. An answer that
-/// closes the session leaves `sent` set, so the session tells an unknown fate and no rollback.
+/// closes the session is owed as an unknown fate and no rollback, unless the session, which then
+/// cleared `sent`, has told that already.
 fn commit_unread(answer: Result<(), ExecuteError>, unreported: &Unreported, sent: &AtomicBool) {
     match answer {
         Ok(()) => sent.store(false, Ordering::SeqCst),
-        Err(e) if e.closes_session() => owe_commit(unreported, ExecuteError::SessionClosed),
+        Err(e) if e.closes_session() => {
+            let e = if sent.swap(false, Ordering::SeqCst) {
+                ExecuteError::WriteUnconfirmed
+            } else {
+                ExecuteError::SessionClosed
+            };
+            owe_commit(unreported, e);
+        }
         Err(e) => {
             owe_commit(unreported, e);
             sent.store(false, Ordering::SeqCst);
@@ -356,7 +364,7 @@ mod tests {
                     drop(guard);
                     reply.tell(Err(ExecuteError::StoppedAtDrainCap));
                 }
-                assert!(sent.load(Ordering::SeqCst), "its fate is still unknown");
+                assert!(!sent.load(Ordering::SeqCst), "the kept error has the doubt");
                 let e = kept(&unreported).unwrap();
                 assert!(e.closes_session(), "{e:?}");
                 if had_earlier {
@@ -366,10 +374,22 @@ mod tests {
                         "{e:?}"
                     );
                 } else {
-                    assert!(matches!(e, ExecuteError::SessionClosed), "{e:?}");
+                    assert!(matches!(e, ExecuteError::WriteUnconfirmed), "{e:?}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_cut_commit_whose_doubt_the_session_told_is_not_doubted_again() {
+        let (unreported, sent) = (Unreported::default(), Arc::default());
+        let (reply, guard) = commit_answer(&unreported, &sent);
+        drop(guard);
+        // As a settle does that gave up on the worker.
+        sent.store(false, Ordering::SeqCst);
+        reply.tell(Err(ExecuteError::StoppedAtDrainCap));
+        let e = kept(&unreported);
+        assert!(matches!(e, Some(ExecuteError::SessionClosed)), "{e:?}");
     }
 
     #[test]

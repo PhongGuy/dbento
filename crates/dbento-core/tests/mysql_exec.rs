@@ -328,28 +328,164 @@ async fn a_view_that_forges_a_missing_table_keeps_the_doubt() {
     );
 }
 
-/// On MariaDB a SHOW of this view runs its function, so the driver must not send one. The trigger
-/// notes how often the function had run when the statement failed.
+/// On MariaDB a SHOW of these views runs their function, so the driver must not send one, whatever
+/// the session's settings hide from its look. The trigger notes how often the function had run
+/// when the statement failed.
 #[tokio::test]
 async fn the_question_about_a_mariadb_view_never_runs_its_function() {
     let fx = crate::support::my_fixture(dbento_testkit::mariadb_db().await, "");
+    let latin1 = format!("ALTER DATABASE `{}` CHARACTER SET latin1", fx.db.database());
+    let view =
+        |name| format!("CREATE VIEW `{name}` AS SELECT a, SUBSTRING('abc', g(1)) AS x FROM t");
     for setup in [
+        latin1.as_str(),
         "CREATE TABLE t (a INT) ENGINE=InnoDB",
         "CREATE FUNCTION g(n INT) RETURNS INT DETERMINISTIC NO SQL BEGIN \
          SET @runs = COALESCE(@runs, 0) + 1; RETURN n; END",
-        "CREATE VIEW w AS SELECT a, SUBSTRING('abc', g(1)) AS x FROM t",
+        &view("w"),
+        &view("水"),
+        &view("aÄ"),
         "CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW BEGIN \
          SET @seen = COALESCE(@runs, 0); INSERT INTO absent VALUES (1); END",
     ] {
         within(setup, fx.exec(setup)).await;
     }
+    let mut ran = Vec::new();
+    for (set, target) in [
+        ("DO 0", "w"),
+        ("SET sql_select_limit = 0", "w"),
+        ("SET sql_big_selects = 0, max_join_size = 1", "w"),
+        ("SET sql_mode = 'ORACLE,NO_BACKSLASH_ESCAPES'", "w"),
+        ("SET NAMES binary", "w"),
+        // The connection's character set is then latin1, which has no such letter.
+        ("SET CHARACTER SET utf8mb4", "水"),
+        // In swe7 the byte of `[` is the letter Ä.
+        ("SET NAMES swe7", "a["),
+    ] {
+        let mut s = fx.session(SessionOptions::default()).await;
+        within(set, run(&mut s, set, Limits::default()))
+            .await
+            .remove(0)
+            .unwrap();
+        let sql = format!("INSERT INTO `{target}` (a) VALUES (1)");
+        let (number, doubt) = doubt_of(&mut s, &sql).await;
+        assert_eq!(number, "1146", "{set}");
+        assert!(doubt.is_some(), "{set}: the trigger had begun");
+        let count = "SET sql_select_limit = DEFAULT; SELECT COALESCE(@runs, 0) - @seen";
+        let after = within(count, run(&mut s, count, Limits::default()))
+            .await
+            .pop()
+            .unwrap();
+        if after.unwrap().rows != vec![vec![text("0")]] {
+            ran.push(set);
+        }
+    }
+    assert_eq!(ran, Vec::<&str>::new(), "the question ran the function");
+}
+
+#[tokio::test]
+async fn a_missing_table_leaves_no_doubt_whatever_the_row_limit() {
+    for (label, fx) in my_fixtures("").await {
+        let mut s = fx.session(SessionOptions::default()).await;
+        let set = "SET sql_select_limit = 0";
+        within(set, run(&mut s, set, Limits::default()))
+            .await
+            .remove(0)
+            .unwrap();
+        assert_eq!(
+            doubt_of(&mut s, "INSERT INTO nope VALUES (1)").await,
+            ("1146".to_owned(), None),
+            "{label}"
+        );
+    }
+}
+
+/// Polls the processlist on one connection until a thread matches `filter`.
+async fn wait_for(admin: &mut mysql_async::Conn, filter: &str) {
+    use mysql_async::prelude::Queryable;
+    let sql = format!("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE {filter}");
+    for _ in 0..1000 {
+        let count: Option<u32> = admin.query_first(&sql).await.unwrap();
+        if count != Some(0) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("no thread matched {filter}");
+}
+
+/// The question waits for the table's lock, which DDL took the moment the statement failed. Only
+/// MySQL is asked about a table that exists; MariaDB's look needs no such lock.
+#[tokio::test]
+async fn a_cancel_during_the_question_keeps_the_doubt_and_the_session() {
+    use mysql_async::prelude::Queryable;
+    use std::time::{Duration, Instant};
+    let fx = crate::support::my_fixture(dbento_testkit::mysql_db().await, "");
+    for setup in [
+        "CREATE TABLE t (a INT)",
+        "CREATE TABLE u (a INT)",
+        "CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW BEGIN \
+         DO GET_LOCK(CONCAT(DATABASE(), '.gate'), 30); \
+         DO RELEASE_LOCK(CONCAT(DATABASE(), '.gate')); INSERT INTO absent VALUES (1); END",
+    ] {
+        within(setup, fx.exec(setup)).await;
+    }
+    let mut admin = fx.db.admin().await;
     let mut s = fx.session(SessionOptions::default()).await;
-    let (number, doubt) = doubt_of(&mut s, "INSERT INTO w (a) VALUES (1)").await;
-    assert_eq!(number, "1146");
-    assert!(doubt.is_some(), "the trigger had begun");
-    let count = "SELECT COALESCE(@runs, 0) - @seen";
-    let after = within(count, run(&mut s, count, Limits::default()))
-        .await
-        .remove(0);
-    assert_eq!(after.unwrap().rows, vec![vec![text("0")]]);
+    let me = crate::support::my_thread_id(&mut s).await;
+    // Without a cancel the question ends after 2 s, so only a faster end is the cancel's.
+    let mut stopped = false;
+    for _ in 0..5 {
+        let mut holder = fx.db.admin().await;
+        holder.query_drop("START TRANSACTION").await.unwrap();
+        holder.query_drop("SELECT a FROM u").await.unwrap();
+        let gate = "DO GET_LOCK(CONCAT(DATABASE(), '.gate'), 0)";
+        admin.query_drop(gate).await.unwrap();
+        let mut ddl = fx.db.admin().await;
+        ddl.query_drop("SET SESSION lock_wait_timeout = 60")
+            .await
+            .unwrap();
+        let cancel = s.cancel_handle();
+        let stop = async {
+            wait_for(&mut admin, &format!("ID = {me} AND STATE = 'User lock'")).await;
+            // It gets `t` once the insert lets go, and keeps it while it waits for `u`.
+            let ddl = tokio::spawn(async move {
+                ddl.query_drop("RENAME TABLE t TO t2, u TO u2")
+                    .await
+                    .unwrap();
+                ddl.query_drop("RENAME TABLE t2 TO t, u2 TO u")
+                    .await
+                    .unwrap();
+            });
+            let waits = "STATE = 'Waiting for table metadata lock'";
+            let db = fx.db.database();
+            let queued = format!("DB = '{db}' AND INFO LIKE 'RENAME TABLE t TO%' AND {waits}");
+            wait_for(&mut admin, &queued).await;
+            let opened = Instant::now();
+            let open = "DO RELEASE_LOCK(CONCAT(DATABASE(), '.gate'))";
+            admin.query_drop(open).await.unwrap();
+            let asked = format!("ID = {me} AND INFO LIKE 'SHOW CREATE TABLE t%' AND {waits}");
+            wait_for(&mut admin, &asked).await;
+            cancel.cancel();
+            (ddl, opened)
+        };
+        let failed = async {
+            let failed = doubt_of(&mut s, "INSERT INTO t VALUES (1)").await;
+            (failed, Instant::now())
+        };
+        let work = futures_util::future::join(failed, stop);
+        let (((number, doubt), ended), (ddl, opened)) = within("the question", work).await;
+        assert_eq!(number, "1146");
+        assert!(doubt.is_some_and(|d| d.contains("may have kept part")));
+        let after = within("after", run(&mut s, "SELECT 7", Limits::default()));
+        assert_eq!(after.await.remove(0).unwrap().rows, vec![vec![text("7")]]);
+        holder.query_drop("ROLLBACK").await.unwrap();
+        within("the rename", ddl).await.unwrap();
+        stopped = ended.duration_since(opened) < Duration::from_secs(2);
+        if stopped {
+            break;
+        }
+    }
+    assert!(stopped, "the cancel never ended the question");
+    within("close", s.close()).await.unwrap();
 }

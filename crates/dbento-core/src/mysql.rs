@@ -36,9 +36,7 @@ use crate::classify::{
     mysql_syntax_error_ran_nothing, mysql_table_locks, mysql_unparsable_text,
     mysql_wraps_more_than_a_read,
 };
-use crate::introspect::{
-    ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo, quote_literal,
-};
+use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
 use crate::rowedit::{EditValue, Param};
 use crate::session::{
@@ -2785,9 +2783,12 @@ enum Question<'a> {
 impl<'a> Question<'a> {
     /// The question that can prove that `sql`, which failed with `first`, never ran. `None` when
     /// no question can.
-    fn about(sql: &'a str, first: &ServerError) -> Option<Self> {
+    fn about(sql: &'a str, first: &ServerError, flavor: Flavor) -> Option<Self> {
         match first.code {
-            1146 => mysql_missing_target(sql).map(Question::Table),
+            // The look on MariaDB could not be sure to mean the same table by another name.
+            1146 => mysql_missing_target(sql)
+                .filter(|t| flavor != Flavor::Mariadb || ascii_named(t))
+                .map(Question::Table),
             1064 if mysql_syntax_error_ran_nothing(sql) => {
                 mysql_unparsable_text(sql).map(Question::Text)
             }
@@ -2805,12 +2806,14 @@ impl<'a> Question<'a> {
     ) -> mysql_async::Result<bool> {
         match self {
             Question::Table(target) => {
-                // MariaDB's SHOW on a view can run a function of the view, so a name that exists
-                // there is never shown.
-                if flavor == Flavor::Mariadb
-                    && !conn.query::<Row, _>(lists_table(target)).await?.is_empty()
-                {
-                    return Ok(false);
+                // MariaDB's SHOW on a view can run a function of the view, so only a name counted
+                // as absent is shown there. A missing answer is no such count.
+                if flavor == Flavor::Mariadb {
+                    let counted: Option<Row> = conn.query_first(counts_table(target)).await?;
+                    let count = counted.as_ref().and_then(|row| row.as_ref(0));
+                    if !matches!(count, Some(Value::Bytes(n)) if n == b"0") {
+                        return Ok(false);
+                    }
                 }
                 let show = format!("SHOW CREATE TABLE {}", target.written);
                 match conn.query_drop(show).await {
@@ -2832,21 +2835,33 @@ impl<'a> Question<'a> {
     }
 }
 
-/// The query that finds `target` among the tables and views without opening it.
-fn lists_table(target: &MissingTarget<'_>) -> String {
-    let literal = |name: &str| quote_literal(Engine::Mysql, name);
+/// Whether both of `target`'s names are ASCII.
+fn ascii_named(target: &MissingTarget<'_>) -> bool {
+    target.table.is_ascii() && target.schema.as_deref().is_none_or(str::is_ascii)
+}
+
+/// The query that counts `target`, whose names are ASCII, among the tables and views without
+/// opening it. No session setting may make a table that exists count 0: the row limit is its own,
+/// the names carry their character set, and swe7, where ASCII bytes are other letters, adds one.
+fn counts_table(target: &MissingTarget<'_>) -> String {
+    let literal = |name: &str| {
+        let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("_latin1 X'{hex}'")
+    };
     let schema = target
         .schema
         .as_deref()
         .map_or_else(|| "DATABASE()".to_owned(), literal);
     format!(
-        "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {}",
+        "SELECT COUNT(*) + (@@character_set_client = 'swe7') FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {} LIMIT 1",
         literal(&target.table)
     )
 }
 
 /// The slot for unread errors while it holds a statement's error. Dropped, it leaves the error
-/// there, so a caller that stopped waiting still gets it from the next settle or close.
+/// there. A dropped question takes the connection with it, so a settle then finds the session
+/// closed and only the close tells the error.
 struct Parked<'a> {
     shared: &'a Shared,
     earlier: Option<ExecuteError>,
@@ -2887,7 +2902,7 @@ async fn first_failed(
     let asked = if let mysql_async::Error::Server(first) = e
         && asks
     {
-        Question::about(sql, first).map(|question| (question, first))
+        Question::about(sql, first, script.server.flavor).map(|question| (question, first))
     } else {
         None
     };
@@ -4246,7 +4261,7 @@ mod tests {
 
     /// A connection to a tiny server that answers OK, except where `refusals` says, and the
     /// queries it received, in order; refused ones only when `keep_refused`. After `LEAVE` it
-    /// hangs up on the next one.
+    /// hangs up on the next one. A look in information_schema gets the count 0.
     async fn fake_server(
         refusals: Refusals,
         keep_refused: bool,
@@ -4300,6 +4315,14 @@ mod tests {
                         let error = [b"\xff".as_slice(), &number, b"#42S02no such table"];
                         packet(1, &error.concat())
                     }
+                    None if sql.contains("information_schema") => [
+                        packet(1, b"\x01"),
+                        packet(2, b"\x03def\0\0\0\x01n\0\x0c\x2d\0\x04\0\0\0\xfd\0\0\0\0\0"),
+                        packet(3, b"\xfe\0\0\x02\0"),
+                        packet(4, b"\x010"),
+                        packet(5, b"\xfe\0\0\x02\0"),
+                    ]
+                    .concat(),
                     None => packet(1, b"\0\0\0\x02\0\0\0"),
                 };
                 if keep_refused || refused.is_none() {
@@ -4999,6 +5022,29 @@ mod tests {
         }
     }
 
+    // The client's character set decides which name such bytes mean, so the look could miss a view.
+    #[tokio::test]
+    async fn mariadb_is_asked_nothing_about_a_name_beyond_ascii() {
+        const GONE: Refusals = &[("INSERT", 1146), ("SHOW CREATE", 1146)];
+        for (flavor, sql, want) in [
+            (Flavor::Mariadb, "INSERT INTO `水` VALUES (1)", None),
+            (Flavor::Mariadb, "INSERT INTO `水`.t VALUES (1)", None),
+            (
+                Flavor::Mysql,
+                "INSERT INTO `水` VALUES (1)",
+                Some("SHOW CREATE TABLE `水`"),
+            ),
+        ] {
+            let (conn, queries) = fake_server(GONE, true).await;
+            let mut driver = writing_driver(conn, flavor);
+            let told = execute_text(&mut driver, sql).await;
+            let proved = Some(("1146", want.is_some()));
+            assert_eq!(proof(told.as_ref()), proved, "{flavor:?} {sql}");
+            let asked = asked(&queries);
+            assert_eq!(asked.last().map(String::as_str), want, "{flavor:?} {sql}");
+        }
+    }
+
     #[tokio::test]
     async fn a_read_only_session_asks_nothing() {
         let refused: Refusals = &[("INSERT", 1146), ("SHOW CREATE", 1146)];
@@ -5055,14 +5101,23 @@ mod tests {
             let (conn, _) = fake_server(mute, true).await;
             let mut driver = writing_driver(conn, Flavor::Mysql);
             lock(&driver.shared).unreported = earlier;
-            let shared = Arc::clone(&driver.shared);
             let cut = tokio::time::timeout(
                 Duration::from_millis(500),
                 execute_text(&mut driver, MISSING),
             )
             .await;
             assert!(cut.is_err(), "answered early: {cut:?}");
-            let owed = lock(&shared).unreported.take();
+            // The connection went with the call, so a settle only finds the session closed.
+            for _ in 0..2 {
+                let settled = Driver::settle(&mut driver).await;
+                assert!(
+                    matches!(settled, Err(ExecuteError::SessionClosed)),
+                    "{settled:?}"
+                );
+            }
+            let later_lost = driver.later_lost();
+            let owed = Driver::close(driver).await.err();
+            assert!(!later_lost.load(Ordering::SeqCst), "no later answer is due");
             assert_eq!(proof(owed.as_ref()), Some(("1146", false)));
             let text = owed.unwrap().to_string();
             let both = text.contains("an earlier statement failed: too late");

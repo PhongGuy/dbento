@@ -21,7 +21,8 @@ async fn polled_with<F: Future + Unpin>(f: &mut F, ready: usize) -> Poll<F::Outp
     let spend = |cx: &mut Context<'_>| pin!(tokio::task::consume_budget()).poll(cx).is_ready();
     // The budget is fresh after a yield, so one round measures it and the next leaves `ready`.
     tokio::task::yield_now().await;
-    let budget = poll_fn(|cx| Poll::Ready((0..).take_while(|_| spend(cx)).count())).await;
+    let budget = poll_fn(|cx| Poll::Ready((0..10_000).take_while(|_| spend(cx)).count())).await;
+    assert!(budget < 10_000, "this task has no budget");
     tokio::task::yield_now().await;
     poll_fn(|cx| {
         for _ in ready..budget {
@@ -153,6 +154,42 @@ async fn sqlite_keeps_the_transaction_a_dropped_commit_could_not_end() {
             }
         }
         panic!("the refusal was never told");
+    })
+    .await;
+}
+
+/// A reader blocks the COMMIT until the busy wait of 5 s ends, so the refusal comes long after the
+/// call was dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_tells_a_dropped_busy_commit_once_and_can_retry_it() {
+    let busy = |e: &ExecuteError| matches!(e, ExecuteError::Database { code, .. } if code == "5");
+    bounded(async {
+        for retry in [true, false] {
+            let (fx, mut s) = sqlite_with(1).await;
+            let reader = rusqlite::Connection::open(fx.db_path()).unwrap();
+            reader
+                .execute_batch("BEGIN; SELECT count(*) FROM t")
+                .unwrap();
+            let mut told = None;
+            for polls in 1..=4 {
+                assert!(commit_dropped(&mut s, polls, false).await, "not blocked");
+                if let Err(e) = settled(&mut s).await {
+                    told = Some(e);
+                    break;
+                }
+            }
+            assert!(told.as_ref().is_some_and(busy), "{told:?}");
+            settled(&mut s).await.unwrap();
+            assert_eq!(s.transaction_state(), TxnState::Open);
+            reader.execute_batch("ROLLBACK").unwrap();
+            if retry {
+                s.commit().await.unwrap();
+            } else {
+                s.rollback().await.unwrap();
+            }
+            closed(s).await.unwrap();
+            assert_eq!(fx.count("SELECT count(*) FROM t"), i64::from(retry));
+        }
     })
     .await;
 }
