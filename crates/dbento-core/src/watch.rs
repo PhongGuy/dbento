@@ -31,7 +31,8 @@ pub enum WatchEvent {
     Changed,
     /// Watching `snippets/` stopped working, or works again; everything else is still watched.
     SnippetsWatch {
-        /// Why it is not watched, readable by a person; `None` once it is.
+        /// Why it is not watched, readable by a person. `None` once it is, or once no real
+        /// folder is left there to watch.
         problem: Option<String>,
     },
     /// Watching stopped for good; no further events follow.
@@ -45,7 +46,7 @@ pub enum WatchEvent {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum WatchError {
-    /// The folder, or `queries/` in it, could not be watched.
+    /// The folder, or `queries/` or `snippets/` in it, could not be watched.
     #[error("cannot watch {}: {message}", path.display())]
     Io {
         /// The path that could not be watched.
@@ -79,7 +80,8 @@ pub struct WorkspaceWatcher {
 
 impl WorkspaceWatcher {
     /// Starts watching `dir`, calling `on_event` from the watcher's thread for every report.
-    /// A `snippets/` that cannot be watched is reported there, never as an error from here.
+    /// A `snippets/` that cannot be watched is reported there, and is an error from here only
+    /// when trying stopped the other watches.
     ///
     /// # Errors
     ///
@@ -106,7 +108,7 @@ impl WorkspaceWatcher {
         let mut placed =
             queries.is_dir() && place(&mut debouncer, &queries, RecursiveMode::Recursive)?;
         let mut snippets = SnippetsWatch::new(&root);
-        let problem_at_start = snippets.place(&mut debouncer);
+        let problem_at_start = snippets.place(&mut debouncer)?;
         let stopped = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stopped);
         // Tests count re-placements to pin that an idle watcher leaves its watch alone.
@@ -174,8 +176,13 @@ impl WorkspaceWatcher {
                     if snippets.is_stale(&events) {
                         #[cfg(test)]
                         re_placing.fetch_add(1, Ordering::SeqCst);
-                        if let Some(e) = snippets.place(&mut debouncer) {
-                            emit(e);
+                        match snippets.place(&mut debouncer) {
+                            Ok(report) => report.into_iter().for_each(emit),
+                            Err(e) => {
+                                return emit(WatchEvent::Failed {
+                                    reason: e.to_string(),
+                                });
+                            }
                         }
                     }
                     if batch_counts(&root, &events) {
@@ -235,25 +242,46 @@ impl SnippetsWatch {
             || self.problem.is_some()
     }
 
-    // Places the watch afresh; returns a report only when the problem changed.
-    fn place(&mut self, d: &mut FolderDebouncer) -> Option<WatchEvent> {
-        // The old watch may already be gone with its folder (WatchNotFound).
+    // Places the watch afresh; returns a report only when the problem changed, and an error when
+    // nothing else is watched any more either.
+    fn place(&mut self, d: &mut FolderDebouncer) -> Result<Option<WatchEvent>, WatchError> {
+        let mut calls = Vec::new();
         if self.placed {
-            let _ = d.unwatch(&self.path);
+            calls.push(d.unwatch(&self.path));
         }
         let result = if self.is_real_folder() {
             place(d, &self.path, RecursiveMode::NonRecursive)
         } else {
             Ok(false)
         };
+        match result {
+            Ok(true) => calls.push(Ok(())),
+            Ok(false) => {}
+            // Taking the failed watch back starts the stream it may have stopped.
+            Err(_) => calls.push(d.unwatch(&self.path)),
+        }
+        if let Some(e) = rest_stopped(calls) {
+            return Err(start_error(&self.path, &e));
+        }
         self.placed = matches!(result, Ok(true));
         let problem = result.err().map(|e| e.to_string());
         if problem == self.problem {
-            return None;
+            return Ok(None);
         }
         self.problem.clone_from(&problem);
-        Some(WatchEvent::SnippetsWatch { problem })
+        Ok(Some(WatchEvent::SnippetsWatch { problem }))
     }
+}
+
+// Why the other folders are not watched after `calls` to watch or unwatch one, oldest first. On
+// macOS all share one stream, which each call stops and starts again, so the last call that did
+// anything decides. WatchNotFound did nothing: the watch may have gone with its folder.
+fn rest_stopped(calls: impl IntoIterator<Item = Result<(), NotifyError>>) -> Option<NotifyError> {
+    calls.into_iter().fold(None, |stopped, call| match call {
+        Ok(()) => None,
+        Err(e) if matches!(e.kind, ErrorKind::WatchNotFound) => stopped,
+        Err(e) => Some(e),
+    })
 }
 
 // Places a watch on a folder the caller just saw; false means it is gone again, and the next
@@ -453,6 +481,26 @@ mod tests {
             "reads replace nothing"
         );
         assert!(rx.try_recv().is_err(), "and ask for no reload");
+    }
+
+    #[test]
+    fn a_stream_that_did_not_start_again_stops_the_rest() {
+        let ok = || Ok(());
+        let missing = || Err(NotifyError::watch_not_found());
+        let broken = || Err(NotifyError::new(ErrorKind::WatchStartFailed));
+        for (calls, stopped) in [
+            (vec![], false),
+            (vec![ok()], false),
+            (vec![missing()], false),
+            (vec![broken()], true),
+            (vec![ok(), broken()], true),
+            // A later call that found nothing to do started nothing either.
+            (vec![broken(), missing()], true),
+            (vec![broken(), ok()], false),
+        ] {
+            let shown = format!("{calls:?}");
+            assert_eq!(rest_stopped(calls).is_some(), stopped, "{shown}");
+        }
     }
 
     #[test]

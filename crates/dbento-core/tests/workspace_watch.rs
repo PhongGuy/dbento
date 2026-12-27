@@ -224,6 +224,21 @@ fn a_linked_snippets_folder_is_not_followed() {
     changed(&rx, "a file in it");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_watched_snippets_folder_swapped_for_a_link_is_let_go() {
+    let (tmp, root) = workspace();
+    let (dir, away) = (root.join("snippets"), tmp.path().join("away"));
+    fs::create_dir(&dir).unwrap();
+    let (_w, rx) = start(&root);
+    fs::rename(&dir, &away).unwrap();
+    std::os::unix::fs::symlink(&away, &dir).unwrap();
+    changed(&rx, "the swap");
+    drain(&rx);
+    fs::write(away.join("rec.sql"), "SELECT 1").unwrap();
+    quiet(&rx, "a write behind the link");
+}
+
 // Only inotify needs read access to watch a folder.
 #[cfg(target_os = "linux")]
 #[test]
