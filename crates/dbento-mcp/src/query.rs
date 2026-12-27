@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::error::ToolError;
 use crate::server::{DbentoServer, Found};
-use crate::session::{enforcement_name, record, until_cancelled};
+use crate::session::{enforcement_name, first_cancel, record};
 use crate::tuning::resolve;
 
 /// `query` input.
@@ -144,9 +144,17 @@ pub(crate) async fn run_read(
     let started = Instant::now();
     let engine = opened.session.engine();
     let cancel = opened.session.cancel_handle();
-    let mut writes = Writes::Unknown;
-    let work = collect(&mut opened.session, sql, limits, cuts, &mut writes);
-    let collected = until_cancelled(context, &cancel, engine, work).await;
+    let mut class = Class::default();
+    let work = collect(&mut opened.session, sql, limits, cuts, &mut class);
+    // rmcp keeps the handler running after a client cancel, so the statement is stopped in the
+    // database here.
+    let collected = match first_cancel(context.ct.cancelled(), work).await {
+        Some(collected) => collected,
+        None => {
+            cancel.cancel();
+            Err(class.failure(&ExecuteError::Cancelled, engine, sql))
+        }
+    };
     let elapsed = started.elapsed();
     let enforcement = opened.session.read_only_enforcement();
     let cut = collected.as_ref().is_ok_and(|(_, _, _, o)| o.truncated);
@@ -157,14 +165,14 @@ pub(crate) async fn run_read(
             Err(ToolError::from_execute(&e))
         }
         (Err(e), Ok(_)) if close_fails(&e, engine, enforcement, cut) => {
-            Err(ToolError::from_execute_on(&e, engine))
+            Err(class.failure(&e, engine, sql))
         }
         (_, collected) => collected,
     };
     // `execute` refuses what is classified as a read and what ends with the call, so it must not
     // be named as the way out.
-    let dead_end =
-        tool == Tool::Query && (writes == Writes::No || ends_with_session(engine, sql).is_some());
+    let dead_end = tool == Tool::Query
+        && (class.writes == Writes::No || ends_with_session(engine, sql).is_some());
     let collected = collected.map_err(|e| if dead_end { e.not_for_execute() } else { e });
     // Once a session opened, the statement is recorded however it ended.
     if let Some(path) = server.history_file() {
@@ -254,7 +262,35 @@ pub(crate) fn refused_category(c: &Classification) -> Option<&'static str> {
         .find(|refused| c.categories.iter().any(|have| have == refused))
 }
 
-/// Executes the script's only statement, whose class it stores in `writes`, walks every batch into
+/// What is known of a call's statement before it is sent.
+struct Class {
+    writes: Writes,
+    /// Whether it may leave changes behind although the session is read-only.
+    can_persist: bool,
+}
+
+impl Default for Class {
+    fn default() -> Self {
+        Class {
+            writes: Writes::Unknown,
+            can_persist: false,
+        }
+    }
+}
+
+impl Class {
+    /// The answer for `e`, met by the statement `sql` or after it, with the doubt it leaves when
+    /// `sql` may have written.
+    fn failure(&self, e: &ExecuteError, engine: Engine, sql: &str) -> ToolError {
+        if self.can_persist {
+            ToolError::from_write(e, engine, sql).telling_doubt()
+        } else {
+            ToolError::from_execute_on(e, engine)
+        }
+    }
+}
+
+/// Executes the script's only statement, whose class it stores in `class`, walks every batch into
 /// JSON rows (and the rows' documents, when the first row carries one) and, unless a cut stopped
 /// it, reads the rest of the script to its end.
 async fn collect(
@@ -262,17 +298,17 @@ async fn collect(
     sql: &str,
     limits: Limits,
     cuts: Cuts,
-    writes: &mut Writes,
+    class: &mut Class,
 ) -> Result<Collected, ToolError> {
     let engine = session.engine();
     let enforcement = session.read_only_enforcement();
-    let failed = |e: ExecuteError| ToolError::from_execute_on(&e, engine);
     let mut script = session.script(sql);
     let pending = match script.next().await {
         None => return Err(one_statement("query")),
-        Some(p) => p.map_err(failed)?,
+        Some(p) => p.map_err(|e| ToolError::from_execute_on(&e, engine))?,
     };
-    *writes = pending.classification().writes;
+    class.writes = pending.classification().writes;
+    class.can_persist = pending.can_persist();
     if let Some(category) = refused_category(pending.classification()) {
         let command = command_word(pending.sql());
         pending.skip();
@@ -284,6 +320,7 @@ async fn collect(
             ),
         ));
     }
+    let failed = |e: ExecuteError| class.failure(&e, engine, sql);
     let mut stream = pending.execute(limits).await.map_err(failed)?;
     let names: Vec<&str> = stream.columns().iter().map(ColumnInfo::name).collect();
     let cat = is_s3_cat(engine, &names);
@@ -394,7 +431,8 @@ pub(crate) fn history_outcome(ended: Result<&Outcome, &ToolError>) -> HistoryOut
             truncated: o.truncated,
             rows_affected: o.rows_affected,
         },
-        Err(e) if e.code() == "cancelled" => HistoryOutcome::Cancelled,
+        // A stop that may have saved a write is no plain cancel.
+        Err(e) if e.code() == "cancelled" && !e.tells_doubt() => HistoryOutcome::Cancelled,
         Err(e) => HistoryOutcome::Failed {
             message: e.message().to_owned(),
         },

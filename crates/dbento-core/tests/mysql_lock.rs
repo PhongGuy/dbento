@@ -7,7 +7,7 @@ use dbento_core::export::{
     ExportCancel, ExportError, ExportFormat, ExportJob, ExportOptions, ExportRefusal,
     export_statement,
 };
-use dbento_core::{ExecuteError, Limits, OnTruncate, Session, SessionOptions};
+use dbento_core::{ExecuteError, Limits, OnTruncate, READ_ONLY_STOPPED, Session, SessionOptions};
 use dbento_testkit::{
     KNOWN_LOCK, MyFlavor, MyProxy, NUMS_SQL, mariadb_db, prepare_ways, untouched, ways_through,
 };
@@ -479,5 +479,31 @@ async fn a_lost_call_is_in_doubt_only_where_the_server_offers_no_lock() {
             };
             assert_eq!(told, doubt, "{label}: {sql}, lock refused: {refuse}");
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_statement_stopped_at_the_cap_says_nothing_was_written() {
+    for (label, fx) in my_fixtures("").await {
+        within(&label, fx.exec(NUMS_SQL)).await;
+        let mut s = open(&fx, forced()).await;
+        let mut script = s.script("SELECT a.n FROM nums a, nums b, nums c; SELECT 2");
+        {
+            let pending = within(&label, script.next()).await.unwrap().unwrap();
+            let mut limits = Limits::default();
+            limits.max_rows = Some(1);
+            limits.on_truncate = OnTruncate::Drain;
+            let mut stream = within(&label, pending.execute(limits)).await.unwrap();
+            assert!(within(&label, stream.next_batch()).await.unwrap().is_some());
+        }
+        let e = within(&label, script.next()).await.expect("an error").err();
+        assert!(
+            matches!(&e, Some(ExecuteError::SessionEnded { reason }) if reason == READ_ONLY_STOPPED),
+            "{label}: {e:?}"
+        );
+        assert!(
+            script.failed_settling(),
+            "{label}: the second statement never ran"
+        );
     }
 }

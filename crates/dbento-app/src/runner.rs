@@ -333,10 +333,12 @@ pub enum Event {
         /// When the block opened; None when idle.
         since: Option<SystemTime>,
     },
-    /// The session died with a transaction open; its `statements` were rolled back. Never sent
+    /// The session died with a transaction open; its `statements` were rolled back, unless `kept`
+    /// has the core's words for writes of theirs that may stand. Never sent
     /// when the transaction may have committed: that is a `TransactionFailed` marked `unknown`.
     TransactionLost {
         statements: u64,
+        kept: Option<&'static str>,
     },
     /// Manual mode stopped the run before statement `stmt`: the transaction had ended, so
     /// that statement and every later one did not run. Sent before `RunDone`.
@@ -967,7 +969,9 @@ async fn run(
             }
             if let Some(refusal) = txn_lost {
                 let refused = match refusal {
-                    Refusal::RolledBack(statements) => Event::TransactionLost { statements },
+                    Refusal::RolledBack { statements, kept } => {
+                        Event::TransactionLost { statements, kept }
+                    }
                     Refusal::Unconfirmed => commit_unconfirmed(refused_text(settings)),
                 };
                 let _ = events.send(refused).await;
@@ -1450,10 +1454,10 @@ async fn finish(
     // The cancel that ended it is the user's own, so its echo from the close is no news.
     let stopped = s.is_read_only() || tail.expects_cancel(engine);
     // None when the session closed on a write the database never confirmed.
-    let reason = match tail {
-        Tail::Lost => Some(LOST.to_owned()),
+    let reason = match &tail {
+        Tail::Lost { reason, .. } => Some(reason.clone().unwrap_or_else(|| LOST.to_owned())),
         Tail::Unconfirmed => None,
-        Tail::StoppedAtCap => Some(ExecuteError::StoppedAtDrainCap.message_for(engine)),
+        Tail::StoppedAtCap => Some(run.trail.message(engine, &ExecuteError::StoppedAtDrainCap)),
         Tail::Escaped => {
             let e = ExecuteError::ReadOnlyEscaped;
             // A read parked at its cap ended without telling its error. An export or a count,
@@ -1487,7 +1491,7 @@ async fn finish(
                 // here, in its own words.
                 Err(e @ (ExecuteError::StoppedAtDrainCap | ExecuteError::ReadOnlyEscaped)) => {
                     let _ = events.send(late(&mut run, engine, &e, answered)).await;
-                    Some(e.message_for(engine))
+                    Some(run.trail.message(engine, &e))
                 }
                 Err(e) if e.write_unconfirmed() && e.closes_session() => {
                     let _ = events.send(late(&mut run, engine, &e, answered)).await;
@@ -1505,7 +1509,10 @@ async fn finish(
             }
         }
     };
-    let gone = close_session(session, lost, reason, run, stopped, events).await;
+    let mut gone = close_session(session, lost, reason, run, stopped, events).await;
+    if let Tail::Lost { kept, .. } = tail {
+        gone.kept = gone.kept.or(kept);
+    }
     Settled::Gone(gone)
 }
 
@@ -1542,6 +1549,8 @@ struct Gone {
     reason: Option<String>,
     /// What closing it told that nothing had shown before.
     also: Option<String>,
+    /// The core's words when some of what its transaction wrote may stand.
+    kept: Option<&'static str>,
 }
 
 /// Closes the session, whose end `reason` explains (None: a write went unconfirmed). An error that
@@ -1555,15 +1564,27 @@ async fn close_session(
     stopped: bool,
     events: &Sender<Event>,
 ) -> Gone {
-    let mut gone = Gone { reason, also: None };
+    let mut gone = Gone {
+        reason,
+        also: None,
+        kept: None,
+    };
     let Some(s) = drop_session(session, lost) else {
         return gone;
     };
+    // Asked before the close takes the session: a stop that severed the connection ended as a
+    // plain cancel, which says nothing of the block.
+    gone.kept = s.lost_block();
     let engine = s.engine();
     let Err(e) = s.close().await else {
         return gone;
     };
     if !close_is_news(&e, &run.told, gone.reason.is_none(), stopped) {
+        return gone;
+    }
+    // What the lost block kept is news of the session: it fails no statement that ran.
+    if e.may_keep_writes() {
+        gone.learn(&e, &e.to_string(), &run.told);
         return gone;
     }
     let heard = run.told.clone();
@@ -1625,7 +1646,7 @@ impl Gone {
         let (open, statements) = if unconfirmed {
             (lock(txn).unconfirmed(), None)
         } else {
-            let statements = lock(txn).lost();
+            let statements = lock(txn).lost(self.kept);
             (statements.is_some(), statements)
         };
         let why = self.reason.unwrap_or_else(|| {
@@ -1640,8 +1661,10 @@ impl Gone {
         let mut notice = reason.clone();
         let _ = events.send(Event::Disconnected { reason }).await;
         if let Some(statements) = statements {
-            notice = lost_text(statements);
-            let _ = events.send(Event::TransactionLost { statements }).await;
+            let kept = self.kept;
+            notice = lost_text(statements, kept);
+            let lost = Event::TransactionLost { statements, kept };
+            let _ = events.send(lost).await;
         }
         if commit || (unconfirmed && open) {
             let failed = Event::TransactionFailed {
@@ -1970,7 +1993,7 @@ enum After {
 }
 
 /// How the last statement a script executed left the session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Tail {
     Clean,
     /// It ran to its end though this run's Stop came: nothing was cut, and the cancel fired
@@ -1981,8 +2004,13 @@ enum Tail {
     Cut {
         quiet: bool,
     },
-    /// The connection is gone.
-    Lost,
+    /// The connection is gone. `reason` is the error's own text, None when it only says that the
+    /// session is closed; `kept` what the core says of a lost transaction that may have
+    /// left writes behind.
+    Lost {
+        reason: Option<String>,
+        kept: Option<&'static str>,
+    },
     /// The connection is gone, and a statement that may have saved changes went unconfirmed.
     Unconfirmed,
     /// The connection was dropped to stop a write that outlasted the drain cap.
@@ -2015,16 +2043,18 @@ impl Tail {
 
     /// Whether a settle that answers `Cancelled` on `engine` is only the user's Stop landing
     /// late, and so no failure to report.
-    fn expects_cancel(self, engine: Engine) -> bool {
+    fn expects_cancel(&self, engine: Engine) -> bool {
         match self {
             // A SQL Server batch goes on past its first result, so a later part was stopped.
             Tail::Answered => engine != Engine::Mssql,
             // SurrealDB sends several statements as one unit, so the cancel may have stopped a
             // later one while the capped write was saved.
-            Tail::Cut { quiet } => quiet || engine == Engine::Surrealdb,
-            Tail::Clean | Tail::Lost | Tail::Unconfirmed | Tail::StoppedAtCap | Tail::Escaped => {
-                false
-            }
+            Tail::Cut { quiet } => *quiet || engine == Engine::Surrealdb,
+            Tail::Clean
+            | Tail::Lost { .. }
+            | Tail::Unconfirmed
+            | Tail::StoppedAtCap
+            | Tail::Escaped => false,
         }
     }
 
@@ -2034,8 +2064,14 @@ impl Tail {
             Tail::Escaped
         } else if e.write_unconfirmed() {
             Tail::Unconfirmed
+        } else if matches!(e, ExecuteError::StoppedAtDrainCap) {
+            // Its text depends on the engine, which `finish` knows.
+            Tail::StoppedAtCap
         } else {
-            Tail::Lost
+            Tail::Lost {
+                reason: (!matches!(e, ExecuteError::SessionClosed)).then(|| e.to_string()),
+                kept: e.lost_block(),
+            }
         }
     }
 }
@@ -2354,7 +2390,7 @@ async fn run_script(
             // next one never ran then and is not blamed.
             Some(Err(e)) => {
                 let trail = lock(&cx.trail).clone();
-                let owner = trail.owns(engine, &e);
+                let owner = trail.owns(engine, &e, script.failed_settling());
                 if let Some(earlier) = owner {
                     lock(&cx.told).push(e.to_string());
                     let unsure = earlier.and_then(|n| trail.unsure_of(n, engine, &e));
@@ -4190,7 +4226,13 @@ mod tests {
             failed(ExecuteError::WriteUnconfirmed),
             Some(Tail::Unconfirmed)
         );
-        assert_eq!(failed(ExecuteError::SessionClosed), Some(Tail::Lost));
+        assert_eq!(
+            failed(ExecuteError::SessionClosed),
+            Some(Tail::Lost {
+                reason: None,
+                kept: None
+            })
+        );
         assert_eq!(
             failed(ExecuteError::StoppedAtDrainCap),
             Some(Tail::StoppedAtCap)
@@ -4199,7 +4241,13 @@ mod tests {
             Tail::lost(&ExecuteError::WriteUnconfirmed),
             Tail::Unconfirmed
         );
-        assert_eq!(Tail::lost(&ExecuteError::SessionClosed), Tail::Lost);
+        assert_eq!(
+            Tail::lost(&ExecuteError::SessionClosed),
+            Tail::Lost {
+                reason: None,
+                kept: None
+            }
+        );
         assert_eq!(
             failed(ExecuteError::answer_lost("lost", false)),
             Some(Tail::Unconfirmed)
@@ -4277,6 +4325,7 @@ mod tests {
         let mut gone = Gone {
             reason: Some(CUT_READ_ONLY.to_owned()),
             also: None,
+            kept: None,
         };
         gone.learn(&e, &text, &[]);
         assert_eq!((gone.reason, gone.also), (Some(text.clone()), None));
@@ -4284,6 +4333,7 @@ mod tests {
         let mut gone = Gone {
             reason: None,
             also: None,
+            kept: None,
         };
         gone.learn(&e, &text, &[]);
         assert_eq!((gone.reason, gone.also), (None, Some(text)));
@@ -4340,6 +4390,36 @@ mod tests {
         assert_eq!(
             after_park(&ExecuteError::database("1146", "no such table")),
             AfterPark::Failed
+        );
+    }
+
+    #[test]
+    fn a_lost_session_carries_the_cores_reason() {
+        for (reason, kept) in [
+            (
+                dbento_core::KEPT_WITHOUT_TRANSACTIONS,
+                Some(dbento_core::KEPT_WITHOUT_TRANSACTIONS),
+            ),
+            (
+                dbento_core::LOST_BLOCK_UNKNOWN,
+                Some(dbento_core::LOST_BLOCK_UNKNOWN),
+            ),
+            (dbento_core::READ_ONLY_STOPPED, None),
+        ] {
+            let e = ExecuteError::SessionEnded {
+                reason: reason.to_owned(),
+            };
+            let want = Tail::Lost {
+                reason: Some(e.to_string()),
+                kept,
+            };
+            assert_eq!(Tail::lost(&e), want);
+            assert_eq!(Tail::of(&StatementEnd::Failed(e), Writes::No), Some(want));
+        }
+        // The cap's own words depend on the engine, so they are left to `finish`.
+        assert_eq!(
+            Tail::lost(&ExecuteError::StoppedAtDrainCap),
+            Tail::StoppedAtCap
         );
     }
 }

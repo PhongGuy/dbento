@@ -32,7 +32,10 @@ mod unparsed;
 
 pub use ends::ends_with_session;
 pub(crate) use reach::{PgReach, pg_reach};
-pub(crate) use unparsed::mysql_syntax_error_ran_nothing;
+pub(crate) use unparsed::{
+    MissingTarget, mysql_broke_before_the_tail, mysql_missing_target,
+    mysql_syntax_error_ran_nothing, mysql_unparsable_text,
+};
 
 /// Writes from SQLite's own `sqlite3_stmt_readonly`; unguarded statements from sqlite3-parser.
 pub(crate) fn sqlite_classification(sql: &str, readonly: bool) -> Classification {
@@ -115,6 +118,61 @@ pub(crate) fn mysql_may_commit(sql: &str) -> bool {
     .is_some()
 }
 
+/// Whether `sql` is one INSERT, REPLACE, UPDATE or DELETE, also under WITH or a SET STATEMENT, on
+/// every reading. None of them can commit, nor can a trigger or function they run. LOAD DATA is
+/// left out: it commits on NDB tables.
+pub(crate) fn mysql_only_dml(sql: &str) -> bool {
+    let other = mysql_read_texts(sql, |text| {
+        if mysql_set_statement(text).is_some() {
+            // The statement inside is read next.
+            return None;
+        }
+        let code: Vec<&str> = mysql_lexemes(text, true)
+            .iter()
+            .filter_map(|l| match l {
+                Lexeme::Code(code) => Some(*code),
+                Lexeme::Quoted(_) | Lexeme::Comment(_) | Lexeme::Versioned(_) => None,
+            })
+            .collect();
+        let code = code.join(" ");
+        let mut statements = code.split(';').filter(|s| !s.trim().is_empty());
+        let first = mysql_whole_keyword(statements.next()?);
+        let dml = ["INSERT", "REPLACE", "UPDATE", "DELETE", "WITH"];
+        let plain = dml.iter().any(|w| w.eq_ignore_ascii_case(first));
+        (!plain || statements.next().is_some()).then_some(())
+    });
+    other.is_none()
+}
+
+/// Whether `sql` is nothing but a BEGIN, START TRANSACTION or COMMIT with its own options, read
+/// one way by every server. It runs no other code, and its success proves that the transaction
+/// open before it was committed.
+pub(crate) fn mysql_only_commits(sql: &str) -> bool {
+    let mut words = Vec::new();
+    for lexeme in mysql_lexemes(sql, true) {
+        match lexeme {
+            Lexeme::Code(code) => words.extend(
+                code.split(|c: char| !set_word_char(c))
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_ascii_uppercase),
+            ),
+            Lexeme::Comment(_) => {}
+            Lexeme::Quoted(_) | Lexeme::Versioned(_) => return false,
+        }
+    }
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (rest, options): (_, &[&str]) = match words.as_slice() {
+        ["BEGIN", rest @ ..] => (rest, &["WORK"]),
+        ["START", "TRANSACTION", rest @ ..] => (
+            rest,
+            &["WITH", "CONSISTENT", "SNAPSHOT", "READ", "ONLY", "WRITE"],
+        ),
+        ["COMMIT", rest @ ..] => (rest, &["WORK", "AND", "NO", "CHAIN", "RELEASE"]),
+        _ => return false,
+    };
+    rest.iter().all(|w| options.contains(w))
+}
+
 /// `read`'s answer on `sql`'s upper-cased code words, quotes and comments left out, or else on
 /// the readings with every versioned comment's body as code; on each, also on the statement a
 /// SET STATEMENT wraps.
@@ -132,9 +190,13 @@ fn mysql_read_words<T>(sql: &str, read: impl Fn(&[String]) -> Option<T>) -> Opti
             .map(str::to_ascii_uppercase)
             .collect()
     };
-    let read = |text: &str| {
-        read(&words(text)).or_else(|| mysql_set_statement(text).and_then(|t| read(&words(t))))
-    };
+    mysql_read_texts(sql, |text| read(&words(text)))
+}
+
+/// `read`'s first answer on `sql` as written, or else on the readings with every versioned
+/// comment's body as code; on each, also on the statement a SET STATEMENT wraps.
+fn mysql_read_texts<T>(sql: &str, read: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let read = |text: &str| read(text).or_else(|| mysql_set_statement(text).and_then(&read));
     read(sql).or_else(|| {
         let lexemes = mysql_lexemes(sql, true);
         mysql_readings(&lexemes, false)
@@ -708,7 +770,8 @@ fn mysql_keyword_classification(sql: &str) -> Classification {
         transaction_control,
         categories: Vec::new(),
         implicit_commit: mysql_commits_implicitly(sql),
-        session_only: false,
+        // The parser does not know every option, such as WITH CONSISTENT SNAPSHOT.
+        session_only: mysql_only_commits(sql),
     }
 }
 
@@ -739,15 +802,8 @@ fn mysql_commits_implicitly(sql: &str) -> bool {
 /// `first`, the leading keyword of `sql`. None when `sql` has no label.
 fn mysql_labelled_keyword<'a>(sql: &'a str, first: &'a str) -> Option<&'a str> {
     let start = &sql[first.as_ptr() as usize - sql.as_ptr() as usize..];
-    let name_len = if let Some(quoted) = start.strip_prefix('`') {
-        // A doubled backquote is one inside the name, so the name ends at a lone one.
-        let mut chars = quoted.char_indices().peekable();
-        loop {
-            let (k, c) = chars.next()?;
-            if c == '`' && chars.next_if(|&(_, c)| c == '`').is_none() {
-                break k + 2;
-            }
-        }
+    let name_len = if start.starts_with('`') {
+        mysql_backquoted_len(start)?
     } else {
         start
             .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$')))
@@ -756,6 +812,19 @@ fn mysql_labelled_keyword<'a>(sql: &'a str, first: &'a str) -> Option<&'a str> {
     let rest = start[name_len..].trim_start_matches(|c: char| c.is_ascii_whitespace());
     let after = rest.strip_prefix(':')?;
     (name_len > 0).then(|| mysql_whole_keyword(after))
+}
+
+/// The length of the backquoted name `sql` starts with, its quotes included; `None` when it does
+/// not start with one or the name never ends.
+fn mysql_backquoted_len(sql: &str) -> Option<usize> {
+    // A doubled backquote is one inside the name, so the name ends at a lone one.
+    let mut chars = sql.strip_prefix('`')?.char_indices().peekable();
+    loop {
+        let (k, c) = chars.next()?;
+        if c == '`' && chars.next_if(|&(_, c)| c == '`').is_none() {
+            return Some(k + 2);
+        }
+    }
 }
 
 /// `mysql_leading_keyword`, but empty at the same place when the letters are only the front of
@@ -2717,6 +2786,35 @@ mod mysql_tests {
             "DO 0",
         ] {
             assert!(!commits(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_start_only_steers_the_transaction_unless_more_stands_beside_it() {
+        for (sql, only) in [
+            ("START TRANSACTION WITH CONSISTENT SNAPSHOT", true),
+            (
+                "start transaction /* c */ with consistent snapshot, read only;",
+                true,
+            ),
+            (
+                "START TRANSACTION /*!50000 WITH CONSISTENT SNAPSHOT */",
+                true,
+            ),
+            (
+                "START TRANSACTION WITH CONSISTENT SNAPSHOT; DELETE FROM t",
+                false,
+            ),
+            ("START TRANSACTION WITH CONSISTENT SNAPSHOT 'x'", false),
+            (
+                "START TRANSACTION WITH CONSISTENT SNAPSHOT /*! ; CALL p() */",
+                false,
+            ),
+            ("START SLAVE", false),
+        ] {
+            let c = mysql_classification(sql);
+            assert_eq!(c.session_only, only, "{sql}");
+            assert_ne!(c.writes, Writes::No, "{sql}: only the flag tells it apart");
         }
     }
 

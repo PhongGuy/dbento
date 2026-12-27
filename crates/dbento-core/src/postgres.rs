@@ -759,10 +759,10 @@ impl Owed {
         // Why the transaction failed and that its COMMIT saved nothing are told as one: only one
         // error can wait.
         if effect == Effect::EndsFailedBlock
-            && let ExecuteError::Database { message, .. } = &mut e
+            && matches!(e, ExecuteError::Database { .. })
             && let Some(kept) = self.unreported.take()
         {
-            *message = format!("an earlier statement failed: {}; {message}", kept.error);
+            e = e.behind(&kept.error);
         }
         // Being refused by a failed block is no fate of its own: it only tells of that block.
         if self.unreported.is_some() && block_failed(&e) {
@@ -3285,6 +3285,7 @@ fn execute_error(e: tokio_postgres::Error, cancel: &PgCancel, sql: Option<&str>)
                 hint: db.hint().map(str::to_owned),
                 position,
                 unconfirmed: false,
+                ran_nothing: false,
             }
         }
         None => ExecuteError::SessionClosed,
@@ -3310,6 +3311,7 @@ mod tests {
             hint: None,
             position: None,
             unconfirmed: false,
+            ran_nothing: false,
         }
     }
 

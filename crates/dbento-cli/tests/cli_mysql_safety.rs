@@ -227,3 +227,98 @@ async fn a_failed_mysql_write_that_may_have_kept_rows_is_marked_in_the_json() {
         assert!(typo.get("write_unconfirmed").is_none(), "{label}: {typo}");
     }
 }
+
+/// The procedure outlives the drain of its cut result. The document keeps the stop's own doubt and
+/// its hint; what a block around it kept is told on stderr as well, and nothing is where none was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_stopped_at_the_cap_keeps_its_doubt_whatever_the_close_adds() {
+    for (label, db) in my_matrix().await {
+        within(&label, async {
+            db.scalar("CREATE TABLE t (id INT) ENGINE=InnoDB").await;
+            db.scalar("CREATE TABLE m (id INT) ENGINE=MyISAM").await;
+            db.scalar(
+                "CREATE PROCEDURE p_slow() BEGIN INSERT INTO t VALUES (1); \
+                 WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 300) \
+                 SELECT REPEAT('x', 20000), SLEEP(0.1) FROM r; END",
+            )
+            .await;
+            let ws = workspace(&db);
+            for (sql, in_block) in [
+                ("CALL p_slow(); SELECT 2", false),
+                (
+                    "BEGIN; INSERT INTO m VALUES (1); CALL p_slow(); SELECT 2",
+                    true,
+                ),
+            ] {
+                let args = ["query", "my", sql, "--format", "json", "--max-rows", "1"];
+                let (code, out, err) = cli(&db, &ws, &args, None);
+                assert_eq!(code, 1, "{label}: {sql}: {err}");
+                let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+                let error = &doc["error"];
+                assert_eq!(error["write_unconfirmed"], true, "{label}: {sql}: {doc}");
+                let message = error["message"].as_str().unwrap();
+                assert!(
+                    message.contains("when the row limit was hit")
+                        && message.contains("use --read-only for plain reads"),
+                    "{label}: {sql}: {message}"
+                );
+                assert!(
+                    !message.contains("rolled back"),
+                    "{label}: {sql}: {message}"
+                );
+                assert!(err.contains(message), "{label}: {sql}: {err}");
+                assert_eq!(
+                    err.contains("not known what was saved"),
+                    in_block,
+                    "{label}: {sql}: {err}"
+                );
+                assert!(!err.contains("rolled back"), "{label}: {sql}: {err}");
+            }
+        })
+        .await;
+    }
+}
+
+/// A server without the lock lets the read run past the cap, but the advice was already taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_run_stopped_at_the_cap_is_not_told_to_use_read_only() {
+    let slow = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 300) \
+                SELECT REPEAT('x', 20000), SLEEP(0.1) FROM r";
+    for (label, db) in my_matrix().await {
+        within(&label, async {
+            let proxy = MyProxy::start(&db).await;
+            proxy.refuse_locks(true);
+            let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
+            let toml = db.connection_toml("my", "");
+            assert!(toml.contains(&direct), "{toml}");
+            let there = format!("host = \"127.0.0.1\"\nport = {}\n", proxy.port());
+            let toml = format!("dbento = 1\n{}", toml.replace(&direct, &there));
+            let ws = write_tree(&[("dbento.toml", toml.as_str())]);
+            for format in ["table", "json"] {
+                let args = [
+                    "query",
+                    "my",
+                    slow,
+                    "--read-only",
+                    "--format",
+                    format,
+                    "--max-rows",
+                    "1",
+                ];
+                let (code, out, err) = cli(&db, &ws, &args, None);
+                assert_eq!(code, 1, "{label}: {format}: {err}");
+                assert!(
+                    err.contains("best effort") && err.contains("when the row limit was hit"),
+                    "{label}: {format}: {err}"
+                );
+                for said in [&out, &err] {
+                    assert!(
+                        !said.contains("use --read-only"),
+                        "{label}: {format}: {said}"
+                    );
+                }
+            }
+        })
+        .await;
+    }
+}

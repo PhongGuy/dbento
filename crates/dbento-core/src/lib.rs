@@ -225,9 +225,10 @@ mod surreal;
 mod unconfirmed;
 pub use session::{
     AiLogin, CancelHandle, Capabilities, Classification, ConnectError, ExecuteError, ExtendError,
-    Flavor, Limits, OnTruncate, Outcome, Pending, PendingExplain, QueryLanguage,
-    ReadOnlyEnforcement, ResultStream, Script, ServerInfo, Session, SessionOptions, TlsSetting,
-    TruncatedBy, Unguarded, Writes, connect, read_only_residual,
+    Flavor, KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN, Limits, OnTruncate, Outcome, Pending,
+    PendingExplain, QueryLanguage, READ_ONLY_STOPPED, ReadOnlyEnforcement, ResultStream, Script,
+    ServerInfo, Session, SessionOptions, TlsSetting, TruncatedBy, Unguarded, Writes, connect,
+    read_only_residual,
 };
 
 pub mod snippet;

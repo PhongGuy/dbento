@@ -10,7 +10,7 @@ use dbento_core::{CapacityUnits, ColumnInfo, Engine, ExecuteError, Outcome, Resu
 use crate::cell::cell_text;
 use crate::confirm::Refusal;
 use crate::exec::{Sink, WriteFate};
-use crate::json::{error_code, error_sqlstate};
+use crate::json::{error_code, error_sqlstate, hinted};
 
 /// Renders `headers` and `rows` as left-aligned columns joined by ` | `, with a `-+-` rule
 /// under the header. Widths are display columns, so CJK and emoji align. Lines are
@@ -40,15 +40,18 @@ pub(crate) fn render(headers: &[&str], rows: &[Vec<String>]) -> String {
 }
 
 /// The stderr line for a failed statement; `index` counts from 0, the message from 1. `fate` is
-/// the error's text when it says what became of the statement's write.
+/// the error's text when it says what became of the statement's write; `read_only` as for
+/// [`hinted`].
 pub(crate) fn error_note(
     index: usize,
     error: &ExecuteError,
     fate: Option<&WriteFate>,
     engine: Engine,
+    read_only: bool,
 ) -> String {
     let (code, message) = error_code(error, engine);
-    let message = fate.map_or(message.as_str(), WriteFate::text);
+    let message = fate.map_or(message, |fate| fate.text().to_owned());
+    let message = hinted(error, message, read_only);
     match error_sqlstate(error) {
         Some(s) => format!(
             "error: statement {}: {message} ({code}, SQLSTATE {s})",
@@ -99,6 +102,7 @@ pub(crate) struct TableSink<W: Write, E: Write> {
     out: W,
     err: E,
     engine: Engine,
+    read_only: bool,
     printed: bool,
     headers: Vec<String>,
     rows: Vec<Vec<String>>,
@@ -106,11 +110,12 @@ pub(crate) struct TableSink<W: Write, E: Write> {
 }
 
 impl<W: Write, E: Write> TableSink<W, E> {
-    pub(crate) fn new(out: W, err: E, engine: Engine) -> Self {
+    pub(crate) fn new(out: W, err: E, engine: Engine, read_only: bool) -> Self {
         Self {
             out,
             err,
             engine,
+            read_only,
             printed: false,
             headers: Vec::new(),
             rows: Vec::new(),
@@ -209,7 +214,11 @@ impl<W: Write, E: Write> Sink for TableSink<W, E> {
     ) -> io::Result<()> {
         // Rows that arrived before the failure are still worth showing.
         self.flush_table()?;
-        writeln!(self.err, "{}", error_note(index, error, fate, self.engine))
+        writeln!(
+            self.err,
+            "{}",
+            error_note(index, error, fate, self.engine, self.read_only)
+        )
     }
 
     fn refused(&mut self, index: usize, _sql: &str, refusal: &Refusal) -> io::Result<()> {
@@ -258,14 +267,20 @@ mod tests {
     #[test]
     fn a_failed_statement_note_is_worded_for_the_engine() {
         assert_eq!(
-            error_note(0, &ExecuteError::StoppedAtDrainCap, None, Engine::Mysql),
+            error_note(
+                0,
+                &ExecuteError::StoppedAtDrainCap,
+                None,
+                Engine::Mysql,
+                false
+            ),
             "error: statement 1: the statement was still running when the row limit was hit, \
              so it was stopped; a transactional write was rolled back, but a non-transactional \
              one may have kept part of its changes; use --read-only for plain reads \
              (session_closed)"
         );
         assert_eq!(
-            error_note(2, &ExecuteError::Timeout, None, Engine::Sqlite),
+            error_note(2, &ExecuteError::Timeout, None, Engine::Sqlite, false),
             "error: statement 3: the statement timed out (timeout)"
         );
         assert_eq!(
@@ -275,16 +290,33 @@ mod tests {
                 Some(&crate::exec::WriteFate::Unsure(
                     "timed out, in doubt".to_owned()
                 )),
-                Engine::Redis
+                Engine::Redis,
+                false
             ),
             "error: statement 1: timed out, in doubt (timeout)"
+        );
+        assert_eq!(
+            error_note(
+                0,
+                &ExecuteError::StoppedAtDrainCap,
+                Some(&crate::exec::WriteFate::Unsure("it may stand".to_owned())),
+                Engine::Mysql,
+                false
+            ),
+            "error: statement 1: it may stand; use --read-only for plain reads (session_closed)"
         );
     }
 
     #[test]
     fn an_unconfirmed_write_note_says_to_check_before_running_it_again() {
         assert_eq!(
-            error_note(0, &ExecuteError::WriteUnconfirmed, None, Engine::Postgres),
+            error_note(
+                0,
+                &ExecuteError::WriteUnconfirmed,
+                None,
+                Engine::Postgres,
+                false
+            ),
             "error: statement 1: the connection closed before the database confirmed the last \
              write, so it may or may not have been saved; check the data before running it again \
              (session_closed)"
@@ -297,7 +329,7 @@ mod tests {
                        been saved; check the data before running it again";
         let note = |open| {
             let e = ExecuteError::answer_lost("broken pipe", open);
-            error_note(0, &e, None, Engine::Redis)
+            error_note(0, &e, None, Engine::Redis, false)
         };
         assert_eq!(
             note(false),
@@ -318,7 +350,8 @@ mod tests {
                 0,
                 &ExecuteError::database("42P01", "relation \"x\" does not exist"),
                 None,
-                Engine::Postgres
+                Engine::Postgres,
+                false
             ),
             "error: statement 1: relation \"x\" does not exist (42P01)"
         );
@@ -348,7 +381,7 @@ mod tests {
             "consumed 2.5 capacity units"
         );
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut sink = TableSink::new(&mut out, &mut err, Engine::Dynamodb);
+        let mut sink = TableSink::new(&mut out, &mut err, Engine::Dynamodb, false);
         sink.begin("dy").unwrap();
         sink.started(0, "UPDATE \"h\" SET n = 1 WHERE id = 'a'", &[])
             .unwrap();

@@ -19,7 +19,7 @@ use crate::confirm::{Refusal, Why, confirm};
 use crate::csv::CsvSink;
 use crate::export_sink::{ExportSink, parse_table, xlsx_refusal};
 use crate::interrupt::Interrupt;
-use crate::json::{JsonSink, described};
+use crate::json::{JsonSink, hinted};
 use crate::output_file::{OutputFile, Unwritable};
 use crate::table::TableSink;
 
@@ -274,19 +274,24 @@ async fn emit<O: io::Write + Copy + Send>(
     out: O,
     temp_dir: Option<PathBuf>,
 ) -> Exit {
-    let engine = session.engine();
+    let (engine, read_only) = (session.engine(), session.is_read_only());
     let buffered = io::BufWriter::new(out);
     let kind = match output.format {
         Format::Table => {
-            let mut sink =
-                TableSink::new(buffered, io::stderr(), engine).with_default_cap(output.default_cap);
+            let mut sink = TableSink::new(buffered, io::stderr(), engine, read_only)
+                .with_default_cap(output.default_cap);
             return run_and_close(session, run, &mut sink).await;
         }
         Format::Json => {
-            return run_and_close(session, run, &mut JsonSink::new(buffered, engine)).await;
+            return run_and_close(
+                session,
+                run,
+                &mut JsonSink::new(buffered, engine, read_only),
+            )
+            .await;
         }
         Format::Csv => {
-            let mut sink = CsvSink::new(buffered, io::stderr(), engine);
+            let mut sink = CsvSink::new(buffered, io::stderr(), engine, read_only);
             return run_and_close(session, run, &mut sink).await;
         }
         Format::Jsonl => ExportFormatKind::JsonLines,
@@ -295,8 +300,8 @@ async fn emit<O: io::Write + Copy + Send>(
         Format::Xlsx => ExportFormatKind::Xlsx,
     };
     // The core export writers buffer for themselves, so they take `out` directly.
-    let mut sink =
-        ExportSink::new(kind, output.table, engine, out, io::stderr()).with_temp_dir(temp_dir);
+    let mut sink = ExportSink::new(kind, output.table, engine, read_only, out, io::stderr())
+        .with_temp_dir(temp_dir);
     run_and_close(session, run, &mut sink).await
 }
 
@@ -471,9 +476,10 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
         Ok((exit, settled)) => (Ok(exit), settled),
         Err(e) => (Err(e), None),
     };
-    let engine = session.engine();
+    let (engine, read_only) = (session.engine(), session.is_read_only());
     if let Some(s) = &settled {
-        eprintln!("error: after {}: {}", place(s.after), s.text(engine));
+        let text = s.text(engine, read_only);
+        eprintln!("error: after {}: {text}", place(s.after));
     }
     // Close drains a cut-short write, so its failed commit is only known here.
     let closed = session.close().await.err().map(|error| Late {
@@ -482,7 +488,8 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
         error,
     });
     if let Some(c) = &closed {
-        eprintln!("error: after {}: {}", place(c.after), c.text(engine));
+        let text = c.text(engine, read_only);
+        eprintln!("error: after {}: {text}", place(c.after));
         // Whether the other statements' work survived depends on the script's transactions.
         if c.after != trail.last() {
             eprintln!("note: other statements ran; check what was saved");
@@ -513,11 +520,14 @@ fn place(stmt: Option<usize>) -> String {
 }
 
 /// The one error the run reports, from what settling and closing answered: one that leaves a
-/// write in doubt if either does, else the settle's, since that one ended the script.
+/// statement's own write in doubt, else one that says what a lost transaction kept, else the
+/// settle's, since that one ended the script.
 fn run_error<'e>(settled: Option<&'e Late>, closed: Option<&'e Late>) -> Option<&'e Late> {
     let doubts = |l: &&Late| l.unsure.is_some() || l.error.write_unconfirmed();
+    let kept = |l: &&Late| l.error.may_keep_writes();
     let doubted = closed.filter(doubts).or(settled.filter(doubts));
-    doubted.or(settled).or(closed)
+    let kept = closed.filter(kept).or(settled.filter(kept));
+    doubted.or(kept).or(settled).or(closed)
 }
 
 /// A failure of what a finished statement left owed, such as its drain past the cap, met while
@@ -531,9 +541,12 @@ struct Late {
 }
 
 impl Late {
-    fn text(&self, engine: Engine) -> String {
-        let unsure = self.unsure.clone().map(|text| self.error.with_code(text));
-        unsure.unwrap_or_else(|| described(&self.error, engine))
+    fn text(&self, engine: Engine, read_only: bool) -> String {
+        let text = match self.unsure.clone() {
+            Some(text) => self.error.with_code(text),
+            None => self.error.message_for(engine),
+        };
+        hinted(&self.error, text, read_only)
     }
 }
 
@@ -592,7 +605,9 @@ async fn run_script(
             Err(e) => {
                 exit = Exit::Failed;
                 let (text, continues) = prepare_failure(sql, &ranges, index);
-                if let Some(after) = settles_earlier(trail, engine, &e, text, continues) {
+                if let Some(after) =
+                    settles_earlier(trail, engine, &e, text, continues, script.failed_settling())
+                {
                     let unsure = after.and_then(|n| trail.unsure_of(n, engine, &e));
                     settled = Some(Late {
                         after,
@@ -679,16 +694,18 @@ async fn run_script(
 }
 
 /// The statement an error from preparing statement `text` belongs to when it settled what ran
-/// before it: an error the trail owns, or one past the script's end or inside the previous
-/// result's unit. `None` when it is `text`'s own, `Some(None)` when nothing was executed.
+/// before it: an error the trail owns, `settling` included, or one past the script's end or
+/// inside the previous result's unit. `None` when it is `text`'s own, `Some(None)` when nothing
+/// was executed.
 fn settles_earlier(
     trail: &RunTrail,
     engine: Engine,
     e: &ExecuteError,
     text: Option<&str>,
     continues: bool,
+    settling: bool,
 ) -> Option<Option<usize>> {
-    trail.owns(engine, e).or_else(|| {
+    trail.owns(engine, e, settling).or_else(|| {
         let ran = trail.last().is_some() && (text.is_none() || continues);
         ran.then(|| trail.last())
     })
@@ -908,7 +925,7 @@ mod tests {
         trail.executed(0);
         trail.executed(1);
         let pg = Engine::Postgres;
-        let settles = |e: &ExecuteError| settles_earlier(&trail, pg, e, next, false);
+        let settles = |e: &ExecuteError| settles_earlier(&trail, pg, e, next, false, false);
         assert_eq!(settles(&ExecuteError::WriteUnconfirmed), Some(Some(1)));
         for open in [true, false] {
             let lost = ExecuteError::answer_lost("lost", open);
@@ -918,13 +935,13 @@ mod tests {
         let closed = &ExecuteError::SessionClosed;
         assert_eq!(settles(closed), None);
         let first = RunTrail::default();
-        assert_eq!(settles_earlier(&first, pg, closed, None, true), None);
+        assert_eq!(settles_earlier(&first, pg, closed, None, true, false), None);
         assert_eq!(
-            settles_earlier(&trail, pg, closed, None, false),
+            settles_earlier(&trail, pg, closed, None, false, false),
             Some(Some(1))
         );
         assert_eq!(
-            settles_earlier(&trail, pg, closed, next, true),
+            settles_earlier(&trail, pg, closed, next, true, false),
             Some(Some(1))
         );
     }
@@ -939,6 +956,7 @@ mod tests {
                 engine,
                 &ExecuteError::Cancelled,
                 Some("SELECT 2"),
+                false,
                 false,
             )
         };
@@ -957,10 +975,10 @@ mod tests {
             error: ExecuteError::database("P0001", "stopped half way"),
             unsure,
         };
-        let text = late(unsure).text(Engine::Postgres);
+        let text = late(unsure).text(Engine::Postgres, false);
         assert!(text.contains("may or may not have committed"), "{text}");
         assert!(text.ends_with(" (P0001)"), "{text}");
-        let plain = late(None).text(Engine::Postgres);
+        let plain = late(None).text(Engine::Postgres, false);
         assert_eq!(plain, "stopped half way (P0001)");
     }
 
@@ -981,9 +999,17 @@ mod tests {
         assert!(is(run_error(None, Some(closed)), closed));
         assert!(is(run_error(Some(stop), None), stop));
         assert!(run_error(None, None).is_none());
-        for doubt in [lost, unanswered, timed_out] {
+        let reason = dbento_core::KEPT_WITHOUT_TRANSACTIONS.to_owned();
+        let kept = &late(ExecuteError::SessionEnded { reason }, None);
+        for doubt in [lost, unanswered, timed_out, kept] {
             assert!(is(run_error(Some(doubt), Some(closed)), doubt));
             assert!(is(run_error(Some(stop), Some(doubt)), doubt));
+        }
+        // What the statement itself left in doubt says more than the rows its block kept.
+        let capped = &late(ExecuteError::StoppedAtDrainCap, Some("it may stand"));
+        for doubt in [lost, unanswered, timed_out, capped] {
+            assert!(is(run_error(Some(doubt), Some(kept)), doubt));
+            assert!(is(run_error(Some(kept), Some(doubt)), doubt));
         }
     }
 
@@ -1173,5 +1199,42 @@ mod tests {
             "{note}"
         );
         assert!(read_only_notes(Engine::Libsql, "edge", ReadOnlyEnforcement::Database).is_empty());
+    }
+
+    #[test]
+    fn a_stop_met_while_settling_belongs_to_the_statement_that_ran() {
+        let mut trail = RunTrail::default();
+        trail.executed(0);
+        for e in [ExecuteError::Cancelled, ExecuteError::Timeout] {
+            let of = |settling| {
+                settles_earlier(&trail, Engine::Mysql, &e, Some("SELECT 2"), false, settling)
+            };
+            assert_eq!(of(true), Some(Some(0)), "{e}");
+            assert_eq!(of(false), None, "{e}");
+        }
+    }
+
+    #[test]
+    fn a_late_stop_at_the_cap_keeps_its_doubt_and_names_the_flag_once() {
+        let hint = "; use --read-only for plain reads";
+        let error = || ExecuteError::StoppedAtDrainCap;
+        let unsure = error().unsure_write(Engine::Mysql, "INSERT INTO t VALUES (1)");
+        assert!(unsure.is_some());
+        for unsure in [None, unsure] {
+            let doubted = unsure.is_some();
+            let late = Late {
+                after: Some(0),
+                error: error(),
+                unsure,
+            };
+            assert!(!late.text(Engine::Mysql, true).contains("--read-only"));
+            let text = late.text(Engine::Mysql, false);
+            assert_eq!(text.matches(hint).count(), 1, "{text}");
+            assert_eq!(
+                text.contains("check before running it again"),
+                doubted,
+                "{text}"
+            );
+        }
     }
 }

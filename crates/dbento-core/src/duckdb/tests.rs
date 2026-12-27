@@ -81,7 +81,7 @@ async fn a_commit_whose_worker_is_lost_is_commit_unknown() {
     let mut d = driver_whose_worker_dies_mid_job();
     assert!(
         matches!(
-            d.commit().await,
+            d.commit(&Arc::default()).await,
             Err(TxnError::CommitUnknown(ExecuteError::SessionClosed))
         ),
         "the COMMIT may have landed"

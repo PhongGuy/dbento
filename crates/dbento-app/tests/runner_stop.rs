@@ -1561,7 +1561,15 @@ async fn a_late_second_stop_cuts_and_tells_the_loss() {
             last_end(&ended)
         );
         let seen = b.done().await;
-        let lost = |e: &Event| matches!(e, Event::TransactionLost { statements: 3 | 2 });
+        let lost = |e: &Event| {
+            matches!(
+                e,
+                Event::TransactionLost {
+                    statements: 3 | 2,
+                    ..
+                }
+            )
+        };
         assert!(seen.iter().any(lost), "{seen:?}");
         assert_eq!(stop_news(&seen), [], "no block is left to hold it");
         let refused = |e: &&Event| matches!(e, Event::TransactionFailed { .. });
