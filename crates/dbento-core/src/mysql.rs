@@ -103,6 +103,8 @@ pub(crate) struct MysqlScript {
     pieces: std::vec::IntoIter<String>,
     current: Option<String>,
     ended: bool,
+    /// The settle of the earlier statement failed, and not with a session found closed.
+    failed_settling: bool,
     door: Arc<KillDoor>,
     cancel: Arc<MysqlCancel>,
     settings_changed: Arc<AtomicBool>,
@@ -1016,6 +1018,7 @@ impl MysqlDriver {
             pieces: pieces.into_iter(),
             current: None,
             ended: false,
+            failed_settling: false,
             door: Arc::clone(&self.door),
             cancel: Arc::clone(&self.cancel),
             settings_changed: Arc::clone(&self.settings_changed),
@@ -1576,6 +1579,7 @@ impl Driver for MysqlDriver {
         // Settle before reporting the end too, so a result cut at the last statement drains.
         if let Err(e) = settle(&script.shared, &script.door, &script.cancel).await {
             script.ended = true;
+            script.failed_settling = !matches!(e, ExecuteError::SessionClosed);
             return Some(Err(e));
         }
         let Some(sql) = script.pieces.next() else {
@@ -1612,6 +1616,10 @@ impl Driver for MysqlDriver {
             column_count,
             classification,
         }))
+    }
+
+    fn failed_settling(script: &MysqlScript) -> bool {
+        script.failed_settling
     }
 
     async fn is_last(script: &mut MysqlScript) -> bool {

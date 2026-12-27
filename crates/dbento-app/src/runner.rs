@@ -2285,7 +2285,7 @@ async fn run_script(
             // next one never ran then and is not blamed.
             Some(Err(e)) => {
                 let trail = lock(&cx.trail).clone();
-                let owner = trail.owns(engine, &e);
+                let owner = trail.owns(engine, &e, false);
                 if let Some(earlier) = owner {
                     lock(&cx.told).push(e.to_string());
                     let unsure = earlier.and_then(|n| trail.unsure_of(n, engine, &e));

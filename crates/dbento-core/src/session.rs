@@ -637,6 +637,16 @@ pub(crate) fn refused(e: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// Why a MySQL or MariaDB session ended when it was lost inside a transaction that had written.
+pub const KEPT_WITHOUT_TRANSACTIONS: &str = "the connection was lost inside a transaction; tables \
+     with transactions were rolled back, but tables without them keep what was written, so check \
+     before running it again";
+
+/// Why a MySQL or MariaDB session that the database keeps read-only ended when its statement was
+/// stopped past the drain cap.
+pub const READ_ONLY_STOPPED: &str = "the statement was still running when the row limit was hit, \
+     so it was stopped; nothing was written, since the session is read-only";
+
 /// Why a statement failed.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
@@ -952,6 +962,12 @@ impl ExecuteError {
         )
     }
 
+    /// True when the session was lost inside a transaction and a table without transactions may
+    /// keep what that transaction wrote.
+    pub fn may_keep_writes(&self) -> bool {
+        matches!(self, ExecuteError::SessionEnded { reason } if reason == KEPT_WITHOUT_TRANSACTIONS)
+    }
+
     /// True when `engine` refused the statement `sql` before it ran anything, so nothing was
     /// saved. Only two errors tell it: libSQL's when its server cannot parse the text, and a MySQL
     /// error whose driver had the server prove it.
@@ -1186,6 +1202,10 @@ pub(crate) trait Driver: Sized + Send {
     async fn prepare_next(script: &mut Self::Script) -> Option<Result<Prepared, ExecuteError>>;
     /// Whether what `prepare_next` last gave is a later result of the batch already running.
     fn continues(_script: &Self::Script) -> bool {
+        false
+    }
+    /// Whether the last error of `prepare_next` came while the earlier statement was settled.
+    fn failed_settling(_script: &Self::Script) -> bool {
         false
     }
     async fn is_last(script: &mut Self::Script) -> bool;
@@ -2198,7 +2218,10 @@ impl Session {
             #[cfg(feature = "libsql")]
             SessionInner::Libsql(d) => Box::pin(d.settle()).await,
         };
-        self.unconfirmed.settled(settled)
+        let settled = self.unconfirmed.settled(settled);
+        let state = self.transaction_state();
+        self.unconfirmed.at_rest(state);
+        settled
     }
 
     /// Resolves once the session's connection has ended (the server closed it or the network
@@ -2949,6 +2972,13 @@ impl Session {
         }
     }
 
+    /// Whether the open MySQL or MariaDB transaction, or the one the session was lost with, may
+    /// have written to a table without transactions, which keeps its rows even when the
+    /// transaction is rolled back. Always false on other engines.
+    pub fn may_keep_writes(&self) -> bool {
+        self.unconfirmed.may_keep_writes()
+    }
+
     /// Opens a transaction block. Refused on an engine without manual transactions, then on a
     /// read-only or AI session, then when a block is already open.
     pub async fn begin(&mut self) -> Result<(), TxnError> {
@@ -3141,6 +3171,30 @@ impl ScriptInner {
         }
     }
 
+    /// See [`Driver::failed_settling`].
+    fn failed_settling(&self) -> bool {
+        match self {
+            ScriptInner::Sqlite(s) => SqliteDriver::failed_settling(s),
+            ScriptInner::Postgres(s) => PgDriver::failed_settling(s),
+            ScriptInner::Mysql(s) => MysqlDriver::failed_settling(s),
+            ScriptInner::Mssql(s) => MssqlDriver::failed_settling(s),
+            #[cfg(feature = "duckdb")]
+            ScriptInner::Duckdb(s) => DuckDriver::failed_settling(s),
+            #[cfg(feature = "surrealdb")]
+            ScriptInner::Surreal(s) => SurrealDriver::failed_settling(s),
+            #[cfg(feature = "mongodb")]
+            ScriptInner::Mongodb(s) => MongoDriver::failed_settling(s),
+            #[cfg(feature = "redis")]
+            ScriptInner::Redis(s) => RedisSession::failed_settling(s),
+            #[cfg(feature = "dynamodb")]
+            ScriptInner::Dynamodb(s) => DynamoSession::failed_settling(s),
+            #[cfg(feature = "s3")]
+            ScriptInner::S3(s) => S3Session::failed_settling(s),
+            #[cfg(feature = "libsql")]
+            ScriptInner::Libsql(s) => LibsqlDriver::failed_settling(s),
+        }
+    }
+
     /// See [`ResultStream::uncounted`].
     fn uncounted(&self) -> u64 {
         #[cfg(feature = "surrealdb")]
@@ -3172,6 +3226,18 @@ impl Script<'_> {
         self.inner.uncounted()
     }
 
+    /// Whether the last error of [`next`](Self::next) came while an earlier statement was settled,
+    /// so it is not the next statement's own. Only MySQL and MariaDB tell. A session found closed
+    /// stays with the next statement.
+    pub fn failed_settling(&self) -> bool {
+        self.inner.failed_settling()
+    }
+
+    /// See [`Session::may_keep_writes`].
+    pub fn may_keep_writes(&self) -> bool {
+        self.unconfirmed.may_keep_writes()
+    }
+
     /// Prepares the next statement; `None` once the script is done. A statement that fails
     /// to prepare ends the script.
     pub async fn next(&mut self) -> Option<Result<Pending<'_>, ExecuteError>> {
@@ -3197,6 +3263,7 @@ impl Script<'_> {
             #[cfg(feature = "libsql")]
             ScriptInner::Libsql(s) => Box::pin(LibsqlDriver::prepare_next(s)).await,
         };
+        self.unconfirmed.at_rest(self.inner.transaction_state());
         let prepared = self.unconfirmed.next(prepared, self.inner.continues())?;
         Some(prepared.map(|prepared| Pending {
             script: &mut self.inner,
@@ -3347,7 +3414,10 @@ impl<'a> Pending<'a> {
             }
         };
         let ran = self.unconfirmed.broke_off(ran, self.script.ended());
-        let (columns, stream) = self.unconfirmed.ran(ran, persists)?;
+        let (columns, stream) = self.unconfirmed.ran(ran, persists).inspect_err(|e| {
+            let state = self.script.transaction_state();
+            self.unconfirmed.failed(e, state);
+        })?;
         Ok(ResultStream {
             script: self.script,
             unconfirmed: self.unconfirmed,
@@ -3418,6 +3488,8 @@ impl ResultStream<'_> {
             Ok(i) => i,
             Err(e) => {
                 self.failed = true;
+                let state = self.script.transaction_state();
+                self.unconfirmed.failed(&e, state);
                 return Err(e);
             }
         };
@@ -3427,6 +3499,8 @@ impl ResultStream<'_> {
                 // A cut statement's own end is only known once the session settles.
                 if !o.truncated {
                     self.unconfirmed.done();
+                    let state = self.script.transaction_state();
+                    self.unconfirmed.at_rest(state);
                 }
                 self.outcome = Some(o);
                 Ok(None)

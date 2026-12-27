@@ -4,8 +4,11 @@ use crate::support::{
     Cell, Later, my_fixture, my_fixtures, my_thread_id, pending_states, run, states,
 };
 use TxnState::{Idle, Open};
-use dbento_core::{AiLogin, Limits, OnTruncate, Session, SessionOptions, TxnError, TxnState};
-use dbento_testkit::{MyFlavor, NUMS_SQL, my_throwaway};
+use dbento_core::{
+    AiLogin, ExecuteError, KEPT_WITHOUT_TRANSACTIONS, Limits, OnTruncate, Session, SessionOptions,
+    TxnError, TxnState,
+};
+use dbento_testkit::{MyFlavor, MyProxy, NUMS_SQL, my_throwaway};
 use mysql_async::consts::StatusFlags;
 use mysql_async::prelude::Queryable;
 use std::time::{Duration, Instant};
@@ -506,5 +509,122 @@ async fn a_settle_that_severs_the_connection_reads_unknown() {
             "{label}: {committed:?}"
         );
         assert_eq!(s.transaction_state(), TxnState::Unknown, "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_lost_in_a_block_says_what_was_kept() {
+    let both = "INSERT INTO my VALUES (1); INSERT INTO t VALUES (1, 0)";
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(SETUP).await;
+        fx.exec("CREATE TABLE my (a INT) ENGINE=MyISAM").await;
+        let proxy = MyProxy::start(&fx.db).await;
+        let fx = fx.through(proxy.port());
+        for (sql, commit, kept) in [
+            (both, false, true),
+            ("SELECT COUNT(*) FROM t", false, false),
+            ("INSERT INTO t VALUES (2, 0)", true, false),
+        ] {
+            let mut s = fx.session(SessionOptions::default()).await;
+            s.begin().await.unwrap();
+            exec(&mut s, sql).await;
+            assert_eq!(
+                s.may_keep_writes(),
+                sql != "SELECT COUNT(*) FROM t",
+                "{label}: {sql}"
+            );
+            if commit {
+                s.commit().await.unwrap();
+            }
+            proxy.cut();
+            let lost = tokio::time::timeout(
+                Duration::from_secs(20),
+                run(&mut s, "SELECT 1", Limits::default()),
+            )
+            .await
+            .expect("the loss is noticed")
+            .remove(0)
+            .err()
+            .expect("the loss is told");
+            assert!(lost.closes_session(), "{label}: {sql}: {lost:?}");
+            assert_eq!(lost.may_keep_writes(), kept, "{label}: {sql}: {lost:?}");
+            let named = lost.to_string().contains(KEPT_WITHOUT_TRANSACTIONS);
+            assert_eq!(named, kept, "{label}: {lost}");
+        }
+        assert_eq!(
+            fx.db.scalar("SELECT COUNT(*) FROM my").await.as_deref(),
+            Some("1")
+        );
+        let open = "SELECT COUNT(*) FROM t WHERE id = 1";
+        assert_eq!(fx.db.scalar(open).await.as_deref(), Some("0"), "{label}");
+    }
+}
+
+/// The KILL cannot reach the server, so the settle before the next statement meets the cancel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_during_the_settle_is_not_the_next_statements() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(NUMS_SQL).await;
+        let fx = fx.proxied(Later::Refuse).await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let cancel = s.cancel_handle();
+        let mut script = s.script("SELECT a.n FROM nums a, nums b, nums c; SELECT 2");
+        {
+            let pending = script.next().await.unwrap().unwrap();
+            let mut limits = Limits::default();
+            limits.max_rows = Some(1);
+            limits.on_truncate = OnTruncate::Drain;
+            let mut stream = pending.execute(limits).await.unwrap();
+            assert!(stream.next_batch().await.unwrap().is_some(), "{label}");
+        }
+        assert!(!script.failed_settling(), "{label}");
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            cancel.cancel();
+        });
+        let next = tokio::time::timeout(Duration::from_secs(30), script.next())
+            .await
+            .expect("the settle ends");
+        t.join().unwrap();
+        let e = next.expect("an error").err();
+        assert!(matches!(e, Some(ExecuteError::Cancelled)), "{label}: {e:?}");
+        assert!(script.failed_settling(), "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capped_calls_own_late_error_waits_for_the_settle() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(
+            "CREATE PROCEDURE p() BEGIN SELECT 1 AS n UNION ALL SELECT 2; \
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'too late'; END",
+        )
+        .await;
+        let limit = Duration::from_secs(20);
+        let mut s = fx.session(SessionOptions::default()).await;
+        {
+            let mut script = s.script("CALL p(); SELECT 2");
+            {
+                let pending = script.next().await.unwrap().unwrap();
+                let mut limits = Limits::default();
+                limits.max_rows = Some(1);
+                limits.on_truncate = OnTruncate::Drain;
+                let mut stream = pending.execute(limits).await.unwrap();
+                assert!(stream.next_batch().await.unwrap().is_some(), "{label}");
+            }
+            let next = tokio::time::timeout(limit, script.next()).await.unwrap();
+            let next = next.expect("a second statement");
+            assert_eq!(
+                next.map(|p| p.sql().to_owned()).ok().as_deref(),
+                Some("SELECT 2")
+            );
+            assert!(!script.failed_settling(), "{label}");
+        }
+        let late = tokio::time::timeout(limit, s.settle()).await.unwrap();
+        assert!(
+            matches!(&late, Err(ExecuteError::Database { message, .. }) if message == "too late"),
+            "{label}: {late:?}"
+        );
+        assert!(s.settle().await.is_ok(), "{label}: told twice");
     }
 }

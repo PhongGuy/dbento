@@ -687,7 +687,7 @@ fn settles_earlier(
     text: Option<&str>,
     continues: bool,
 ) -> Option<Option<usize>> {
-    trail.owns(engine, e).or_else(|| {
+    trail.owns(engine, e, false).or_else(|| {
         let ran = trail.last().is_some() && (text.is_none() || continues);
         ran.then(|| trail.last())
     })

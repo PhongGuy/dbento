@@ -96,8 +96,9 @@ impl RunTrail {
 
     /// Whose an error met while asking for the next statement is: `None` when it is that next
     /// statement's own, else `Some` with the last statement executed, so `Some(None)` means
-    /// that nothing was executed, never that several statements were cut.
-    pub fn owns(&self, engine: Engine, e: &ExecuteError) -> Option<Option<usize>> {
+    /// that nothing was executed, never that several statements were cut. `settling` is
+    /// [`Script::failed_settling`](crate::Script::failed_settling), which settles it.
+    pub fn owns(&self, engine: Engine, e: &ExecuteError, settling: bool) -> Option<Option<usize>> {
         // SQL Server answers a stop of a cut batch's unread rest to the next request. Other
         // engines can really stop the next statement's own prepare.
         let stopped = engine == Engine::Mssql
@@ -105,7 +106,7 @@ impl RunTrail {
             && self.last.is_some()
             && self.cut == self.last;
         let ran = e.write_unconfirmed() || matches!(e, ExecuteError::StoppedAtDrainCap);
-        (stopped || ran).then_some(self.last)
+        (settling || stopped || ran).then_some(self.last)
     }
 }
 
@@ -209,9 +210,9 @@ mod tests {
                 ExecuteError::answer_lost("dispatch failure", true),
                 ExecuteError::StoppedAtDrainCap,
             ] {
-                assert_eq!(trail(3, &[]).owns(engine, &e), Some(Some(2)));
-                assert_eq!(trail(3, &[0, 1]).owns(engine, &e), Some(Some(2)));
-                assert_eq!(trail(0, &[]).owns(engine, &e), Some(None));
+                assert_eq!(trail(3, &[]).owns(engine, &e, false), Some(Some(2)));
+                assert_eq!(trail(3, &[0, 1]).owns(engine, &e, false), Some(Some(2)));
+                assert_eq!(trail(0, &[]).owns(engine, &e, false), Some(None));
             }
         }
     }
@@ -219,7 +220,7 @@ mod tests {
     #[test]
     fn a_stop_belongs_to_the_statement_before_only_on_sql_server_after_a_cut() {
         for e in [ExecuteError::Cancelled, ExecuteError::Timeout] {
-            let owns = |engine, ran, cuts: &[usize]| trail(ran, cuts).owns(engine, &e);
+            let owns = |engine, ran, cuts: &[usize]| trail(ran, cuts).owns(engine, &e, false);
             assert_eq!(owns(Engine::Mssql, 3, &[2]), Some(Some(2)));
             assert_eq!(owns(Engine::Mssql, 3, &[0, 2]), Some(Some(2)));
             assert_eq!(owns(Engine::Mssql, 3, &[0]), None);
@@ -233,7 +234,26 @@ mod tests {
     fn any_other_error_is_the_next_statements_own() {
         for engine in [Engine::Postgres, Engine::Mssql] {
             for e in [failed(), ExecuteError::SessionClosed] {
-                assert_eq!(trail(3, &[2]).owns(engine, &e), None);
+                assert_eq!(trail(3, &[2]).owns(engine, &e, false), None);
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_met_while_settling_belongs_to_the_statement_that_ran() {
+        let ended = ExecuteError::SessionEnded {
+            reason: "stopped".to_owned(),
+        };
+        for e in [
+            ExecuteError::Cancelled,
+            ExecuteError::Timeout,
+            failed(),
+            ended,
+        ] {
+            for engine in [Engine::Mysql, Engine::Postgres] {
+                assert_eq!(trail(3, &[]).owns(engine, &e, true), Some(Some(2)), "{e}");
+                assert_eq!(trail(0, &[]).owns(engine, &e, true), Some(None), "{e}");
+                assert_eq!(trail(3, &[]).owns(engine, &e, false), None, "{e}");
             }
         }
     }
