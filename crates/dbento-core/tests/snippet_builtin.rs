@@ -45,6 +45,7 @@ fn filled(engine: Engine, trigger: &str, values: &[&str]) -> String {
                 assert_eq!(i + 1, values.len(), "{trigger}: a value has no stop");
                 return out;
             }
+            other => panic!("{trigger}: unexpected {other:?}"),
         }
     }
     panic!("{trigger}: a stop has no value");

@@ -115,6 +115,11 @@ impl EditorSnippets {
                 self.live = None;
                 stop
             }
+            // A step this editor does not know: leave the key and the text alone.
+            _ => {
+                self.live = None;
+                return false;
+            }
         };
         self.editor
             .update(cx, |e, cx| e.set_selected_range(stop, cx));

@@ -226,6 +226,7 @@ pub enum SnippetSyntaxError {
 
 /// Where [`SnippetSession::advance`] went.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Step {
     /// A numbered stop; the session goes on.
     Stop(Range<usize>),
