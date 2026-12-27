@@ -6814,14 +6814,21 @@ impl Shell {
         }
     }
 
-    // Lets go of the form, its typed password and any running test; true when one was open.
+    // Lets go of the form, its typed secrets and any running test; true when one was open.
     fn drop_connection_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.connection_test = None;
         self.form_base = None;
         let Some((form, _)) = self.connection_form.take() else {
             return false;
         };
-        for field in [Field::Password, Field::KeyPassphrase, Field::ProxyPassword] {
+        form.update(cx, |f, _| f.forget_url_fills());
+        for field in [
+            Field::Password,
+            Field::KeyPassphrase,
+            Field::SshPassword,
+            Field::SshKeyPassphrase,
+            Field::ProxyPassword,
+        ] {
             let typed = form.read(cx).input(field).clone();
             typed.update(cx, |s, cx| s.set_value("", window, cx));
         }

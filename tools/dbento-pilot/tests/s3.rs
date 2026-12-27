@@ -116,8 +116,13 @@ async fn row(pilot: &Pilot, aria: &str, part: &str, extra: Value) {
 }
 
 async fn launch(ws: &Path) -> Pilot {
+    launch_at(ws, 800).await
+}
+
+async fn launch_at(ws: &Path, height: u32) -> Pilot {
     let pilot = Pilot::start().await;
     let mut args = launch_args("headless", ws);
+    args["height"] = json!(height);
     args["env"] = json!({ S3_SECRET_VAR: S3_SECRET });
     pilot.ok("launch", args).await;
     pilot
@@ -219,7 +224,8 @@ async fn an_s3_connection_made_in_the_dialog_saves_its_buckets_and_lists_them() 
     let s3 = s3_moto().await;
     let ws = tempfile::tempdir().unwrap();
     std::fs::write(ws.path().join("dbento.toml"), "dbento = 1\n").unwrap();
-    let pilot = launch(ws.path()).await;
+    // Tall enough that Access key ID is in view before the first wheel.
+    let pilot = launch_at(ws.path(), 900).await;
     click(&pilot, "connection-new", json!({})).await;
     until(&pilot, "the dialog", |t| {
         find_node(t, "conn-name").is_some()

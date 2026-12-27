@@ -85,7 +85,10 @@ async fn launch(f: &SshNet, ws: &Path, state: &Path) -> Pilot {
 async fn the_connection_form_has_an_ssh_section_with_its_note() {
     let ws = common::sqlite_workspace();
     let pilot = Pilot::start().await;
-    pilot.ok("launch", launch_args("headless", ws.path())).await;
+    let mut args = launch_args("headless", ws.path());
+    // Tall enough that the SSH tick is in view without scrolling.
+    args["height"] = json!(900);
+    pilot.ok("launch", args).await;
     pilot
         .ok("tree", json!({ "wait_for": { "id": ["connection-new"] } }))
         .await;

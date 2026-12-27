@@ -121,6 +121,11 @@ fn tls_off_and_an_absolute_identity_add_their_notes(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn saving_writes_the_ssh_table_under_the_entry(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
+    // Tall enough that the whole SSH section is in view without scrolling.
+    cx.simulate_window_resize(
+        o.win,
+        gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(1400.)),
+    );
     new_pg(cx, &o);
     click_id(cx, o.win, "conn-ssh");
     fill(cx, &o, Field::SshHost, "bastion");
