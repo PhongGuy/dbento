@@ -1,6 +1,9 @@
 //! Editor snippets: a body with numbered stops, and the session that tracks those stops
 //! while the inserted text is edited. Offsets are bytes; nothing here knows an editor.
 use std::ops::Range;
+use std::sync::Arc;
+
+use crate::Engine;
 
 /// The most stops one body may have, the final one included.
 const MAX_STOPS: usize = 50;
@@ -297,5 +300,151 @@ impl SnippetSession {
     pub fn back(&mut self) -> Range<usize> {
         self.current = self.current.saturating_sub(1);
         self.current()
+    }
+}
+
+/// Where a snippet comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SnippetOrigin {
+    /// Shipped with Dbento.
+    BuiltIn,
+}
+
+/// A snippet body and the trigger that offers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Snippet {
+    trigger: String,
+    origin: SnippetOrigin,
+    engine: Option<Engine>,
+    body: SnippetBody,
+}
+
+impl Snippet {
+    /// The word that offers the snippet.
+    pub fn trigger(&self) -> &str {
+        &self.trigger
+    }
+
+    /// Where the snippet comes from.
+    pub fn origin(&self) -> SnippetOrigin {
+        self.origin
+    }
+
+    /// The one engine the snippet is for, or `None` for every SQL engine that gets built-ins.
+    pub fn engine(&self) -> Option<Engine> {
+        self.engine
+    }
+
+    /// The text to insert and its stops.
+    pub fn body(&self) -> &SnippetBody {
+        &self.body
+    }
+
+    fn is_for(&self, engine: Engine) -> bool {
+        match self.engine {
+            Some(only) => only == engine,
+            None => gets_built_ins(engine),
+        }
+    }
+}
+
+/// Whether the snippets written for every SQL engine run on `engine`. SurrealQL is too far from
+/// SQL for them.
+fn gets_built_ins(engine: Engine) -> bool {
+    match engine {
+        Engine::Postgres
+        | Engine::Sqlite
+        | Engine::Libsql
+        | Engine::Mysql
+        | Engine::Mssql
+        | Engine::Duckdb => true,
+        Engine::Mongodb | Engine::Surrealdb | Engine::Redis | Engine::Dynamodb | Engine::S3 => {
+            false
+        }
+    }
+}
+
+const SELECT_LIMIT: &str = "SELECT ${1:*}\nFROM ${2:table}\nWHERE ${3:condition}\nLIMIT ${4:100}";
+const SELECT_TOP: &str = "SELECT TOP (${4:100}) ${1:*}\nFROM ${2:table}\nWHERE ${3:condition}";
+
+/// The built-in triggers, engines and bodies. The conditions of `updw` and `delw` start empty,
+/// so a statement run before one is typed fails instead of changing every row.
+const BUILT_IN: [(&str, Option<Engine>, &str); 15] = [
+    (
+        "cte",
+        None,
+        "WITH ${1:name} AS (\n    ${2:query}\n)\nSELECT ${3:*}\nFROM ${4:name}",
+    ),
+    ("delw", None, "DELETE FROM ${1:table}\nWHERE ${2}"),
+    ("exa", Some(Engine::Postgres), "EXPLAIN ANALYZE ${0}"),
+    ("exa", Some(Engine::Duckdb), "EXPLAIN ANALYZE ${0}"),
+    ("exa", Some(Engine::Sqlite), "EXPLAIN QUERY PLAN ${0}"),
+    ("exa", Some(Engine::Libsql), "EXPLAIN QUERY PLAN ${0}"),
+    ("exa", Some(Engine::Mysql), "EXPLAIN ${0}"),
+    (
+        "insv",
+        None,
+        "INSERT INTO ${1:table} (${2:columns})\nVALUES (${3:values})",
+    ),
+    ("selw", Some(Engine::Postgres), SELECT_LIMIT),
+    ("selw", Some(Engine::Sqlite), SELECT_LIMIT),
+    ("selw", Some(Engine::Libsql), SELECT_LIMIT),
+    ("selw", Some(Engine::Mysql), SELECT_LIMIT),
+    ("selw", Some(Engine::Duckdb), SELECT_LIMIT),
+    ("selw", Some(Engine::Mssql), SELECT_TOP),
+    (
+        "updw",
+        None,
+        "UPDATE ${1:table}\nSET ${2:column} = ${3:value}\nWHERE ${4}",
+    ),
+];
+
+/// The snippets an editor can offer.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct SnippetSet {
+    snippets: Vec<Arc<Snippet>>,
+}
+
+impl SnippetSet {
+    /// The snippets shipped with Dbento.
+    pub fn built_in() -> SnippetSet {
+        let snippets = BUILT_IN
+            .into_iter()
+            .filter_map(|(trigger, engine, source)| {
+                // A body that does not parse is left out; the tests ask for every trigger.
+                let body = SnippetBody::parse(source).ok()?;
+                Some(Arc::new(Snippet {
+                    trigger: trigger.to_owned(),
+                    origin: SnippetOrigin::BuiltIn,
+                    engine,
+                    body,
+                }))
+            })
+            .collect();
+        SnippetSet { snippets }
+    }
+
+    /// The snippets for `engine` whose trigger starts with `prefix`, ignoring case, ordered by
+    /// trigger. Nothing for an empty prefix, and built-ins only when `statement_start`.
+    pub fn offers(&self, engine: Engine, prefix: &str, statement_start: bool) -> Vec<Arc<Snippet>> {
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let prefix = prefix.to_lowercase();
+        let mut offers: Vec<_> = self
+            .snippets
+            .iter()
+            .filter(|snippet| match snippet.origin {
+                SnippetOrigin::BuiltIn => statement_start,
+            })
+            .filter(|snippet| snippet.is_for(engine))
+            .filter(|snippet| snippet.trigger.to_lowercase().starts_with(&prefix))
+            .cloned()
+            .collect();
+        offers.sort_by(|a, b| a.trigger.cmp(&b.trigger));
+        offers
     }
 }
