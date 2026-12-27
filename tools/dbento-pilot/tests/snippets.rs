@@ -2,6 +2,7 @@
 //! and the filled query runs. A `table` or `condition` left in place is an SQL error, and the
 //! five rows prove the condition and the limit were filled in their own stops.
 //! With DBENTO_SHOTS_DIR set, the popup and the expanded text are also shot in both themes.
+//! The second scenario adds, breaks and fixes workspace snippet files while the app runs.
 mod common;
 
 use std::path::PathBuf;
@@ -99,4 +100,73 @@ async fn a_snippet_expands_and_tab_reaches_every_stop() {
     if shots().is_some() {
         scenario("light").await;
     }
+}
+
+// The editor's whole text, copied through the clipboard, which ends any snippet.
+async fn editor_text(pilot: &Pilot) -> String {
+    click(pilot, "editor").await;
+    for keys in ["ctrl-a", "ctrl-c", "ctrl-end"] {
+        key(pilot, keys).await;
+    }
+    let clip = pilot.ok("clipboard", json!({})).await;
+    clip["text"].as_str().unwrap_or_default().to_owned()
+}
+// `word` alone in the editor, with a moment for the popup, which has no tree node.
+async fn retype(pilot: &Pilot, word: &str) {
+    click(pilot, "editor").await;
+    key(pilot, "ctrl-a").await;
+    key(pilot, "delete").await;
+    type_text(pilot, word).await;
+    pilot.ok("wait", json!({ "ms": 500 })).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_files_are_followed_and_never_replace_a_built_in() {
+    let (_dir, ws) = demo_workspace().await;
+    let state = tempfile::tempdir().unwrap();
+    let pilot = Pilot::start().await;
+    pilot
+        .ok(
+            "launch",
+            json!({
+                "mode": "headless", "build": false, "width": 1280, "height": 800, "scale": 1.0,
+                "args": [&ws],
+                "env": { "DBENTO_STATE_DIR": state.path(), dbento_pilot::THEME_VAR: "dark" },
+            }),
+        )
+        .await;
+    common::open_connection(&pilot, "connection-shop").await;
+    until(&pilot, "the editor", |t| find_node(t, "editor").is_some()).await;
+
+    // The broken file is written last, so the banner that names it also says the others loaded.
+    let folder = ws.join("snippets");
+    std::fs::create_dir(&folder).unwrap();
+    let top10 = "SELECT id, status\nFROM ${1:nowhere}\nORDER BY id\nLIMIT ${2:10}\n";
+    std::fs::write(folder.join("top10.sql"), top10).unwrap();
+    std::fs::write(folder.join("delw.sql"), "DELETE FROM ${1:orders}\n").unwrap();
+    std::fs::write(folder.join("bad.sql"), "SELECT ${1").unwrap();
+    const LINE: &str = "workspace-banner-snippets";
+    until(&pilot, "the banner", |t| find_node(t, LINE).is_some()).await;
+    shot(&pilot, "snippet-file-banner.png").await;
+    std::fs::write(folder.join("bad.sql"), "SELECT ${1}").unwrap();
+    until(&pilot, "the banner to go", |t| find_node(t, LINE).is_none()).await;
+
+    retype(&pilot, "delw").await;
+    shot(&pilot, "snippet-file-popup.png").await;
+    key(&pilot, "enter").await;
+    assert_eq!(editor_text(&pilot).await, "DELETE FROM table\nWHERE ");
+
+    // `nowhere` is no table, so the run succeeds only if the first stop was filled.
+    retype(&pilot, "top10").await;
+    key(&pilot, "enter").await;
+    type_text(&pilot, "orders").await;
+    key(&pilot, "tab").await;
+    key(&pilot, "tab").await;
+    click(&pilot, "run-all").await;
+    let tree = until(&pilot, "the result", |t| {
+        find_node(t, "footer-rows").is_some_and(|n| n["name"] == json!("10 rows"))
+            || find_node(t, "result-error").is_some()
+    })
+    .await;
+    assert!(find_node(&tree, "result-error").is_none(), "{tree}");
 }

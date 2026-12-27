@@ -199,7 +199,7 @@ impl Engine {
     /// The engine a `dbento.toml` `engine` value names; `mariadb` is an alias of `mysql`,
     /// `sqlserver` one of `mssql`, `mongo` one of `mongodb`, `surreal` one of `surrealdb`,
     /// `valkey` one of `redis`, `dynamo` one of `dynamodb` and `turso` one of `libsql`.
-    fn parse(name: &str) -> Option<Engine> {
+    pub fn parse(name: &str) -> Option<Engine> {
         match name {
             "postgres" => Some(Engine::Postgres),
             "mysql" | "mariadb" => Some(Engine::Mysql),

@@ -272,3 +272,77 @@ fn switching_tab_or_connection_keeps_the_session(cx: &mut TestAppContext) {
     assert!(go(cx, &o, true));
     assert_eq!(selected(cx, &o), "tbl");
 }
+
+#[gpui_kit::test]
+fn undoing_a_body_that_is_one_stop_ends_the_session(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    const BEFORE: &str = "SELECT 1;\nzzz";
+    for source in ["${1:SELECT 2}", "${1}", "${1:a\nb}", "${1:SELECT 2}${0}"] {
+        place(cx, &o, BEFORE, BEFORE.len());
+        expand(cx, &o, 10..13, source);
+        assert!(stop(cx, &o).is_some(), "{source}");
+        press(cx, &o, "ctrl-z");
+        assert_eq!(text(cx, &o), BEFORE, "{source}");
+        assert_eq!(stop(cx, &o), None, "{source}");
+        press(cx, &o, "tab");
+        let indented = text(cx, &o);
+        assert!(indented.len() > BEFORE.len(), "{source}: Tab indents again");
+        let words: Vec<_> = indented.split_whitespace().collect();
+        assert_eq!(words, ["SELECT", "1;", "zzz"], "{source}");
+    }
+}
+
+#[gpui_kit::test]
+fn typing_as_much_as_the_trigger_held_keeps_a_one_stop_session(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    place(cx, &o, "zzz", 3);
+    expand(cx, &o, 0..3, "${1:SELECT 2}");
+    for (letter, end) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+        typed(cx, &o, letter);
+        assert_eq!(stop(cx, &o), Some(0..end));
+    }
+    press(cx, &o, "ctrl-z");
+    assert!(
+        stop(cx, &o).is_some(),
+        "undoing the typing alone stays inside"
+    );
+}
+
+// Two empty stops side by side: the first is the whole body, yet the second is live too.
+#[gpui_kit::test]
+fn typing_in_a_second_stop_to_the_old_length_is_no_undo(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    place(cx, &o, "top", 3);
+    expand(cx, &o, 0..3, "${1}${2}");
+    typed(cx, &o, "x");
+    press(cx, &o, "tab");
+    typed(cx, &o, "yz");
+    assert_eq!((text(cx, &o), stop(cx, &o)), ("xyz".into(), Some(1..3)));
+}
+
+#[gpui_kit::test]
+fn typing_in_a_second_stop_before_multi_byte_text_is_no_undo(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    place(cx, &o, "topé", 3);
+    expand(cx, &o, 0..3, "${1}${2}");
+    typed(cx, &o, "x");
+    press(cx, &o, "tab");
+    typed(cx, &o, "yz");
+    assert_eq!((text(cx, &o), stop(cx, &o)), ("xyzé".into(), Some(1..3)));
+}
+
+#[gpui_kit::test]
+fn going_back_from_a_second_stop_and_typing_is_no_undo(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    place(cx, &o, "topé", 3);
+    expand(cx, &o, 0..3, "${1}${2}");
+    typed(cx, &o, "x");
+    press(cx, &o, "tab");
+    typed(cx, &o, "y");
+    press(cx, &o, "shift-tab");
+    assert_eq!(selected(cx, &o), "x");
+    typed(cx, &o, "ab");
+    assert_eq!((text(cx, &o), stop(cx, &o)), ("abyé".into(), Some(0..2)));
+    press(cx, &o, "tab");
+    assert_eq!(selected(cx, &o), "y");
+}
