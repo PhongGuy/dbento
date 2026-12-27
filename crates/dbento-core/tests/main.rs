@@ -81,6 +81,8 @@ mod explain_plan;
 mod explain_request;
 mod export_gated;
 mod export_whole;
+#[cfg(unix)]
+mod file_locks;
 mod file_open;
 mod fkeys_my;
 mod fkeys_pg;

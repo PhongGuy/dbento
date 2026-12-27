@@ -2898,6 +2898,7 @@ dependencies = [
 name = "dbento-workspace"
 version = "0.8.0"
 dependencies = [
+ "libc",
  "percent-encoding",
  "serde",
  "serde_json",
