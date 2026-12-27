@@ -21,19 +21,29 @@ struct Live {
     // Set once the expansion's own edit has been reported; edits before that are not the user's.
     armed: bool,
     // Set when the first stop is the whole body, where undoing the expansion looks like an edit
-    // inside the stop: the document's length before it and the text it replaced.
-    before: Option<(usize, String)>,
+    // inside the stop.
+    before: Option<Before>,
+}
+
+// The document before an expansion: its length, and the text replaced at byte `at`.
+struct Before {
+    len: usize,
+    at: usize,
+    replaced: String,
 }
 
 impl Live {
     // Whether `text` is the document as it was before the expansion.
     fn is_undone(&self, text: &Rope) -> bool {
-        let Some((len, replaced)) = &self.before else {
+        let Some(Before { len, at, replaced }) = &self.before else {
             return false;
         };
-        // The length goes first, so ordinary typing never reads the document.
-        let at = self.session.current().start;
-        text.len() == *len && text.slice(at..at + replaced.len()) == replaced.as_str()
+        // The length goes first, so ordinary typing never reads the document. The bounds are
+        // checked here because `try_slice` panics past the end; a split character is its error.
+        let end = *at + replaced.len();
+        text.len() == *len
+            && end <= *len
+            && (text.try_slice(*at..end)).is_ok_and(|now| now == replaced.as_str())
     }
 }
 
@@ -68,8 +78,11 @@ impl EditorSnippets {
             let session = SnippetSession::start(at, &body);
             // The first stop in visiting order, which is the final one when it stands alone.
             let first = body.stops()[0].clone();
-            let before = (first == (0..body.text().len()))
-                .then(|| (e.text().len(), e.text().slice(range.clone()).to_string()));
+            let before = (first == (0..body.text().len())).then(|| Before {
+                len: e.text().len(),
+                at,
+                replaced: e.text().slice(range.clone()).to_string(),
+            });
 
             e.begin_undo_group();
             e.set_selected_range(range, cx);
