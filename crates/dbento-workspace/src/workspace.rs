@@ -653,7 +653,8 @@ pub enum QueryFileError {
         /// The path as given.
         path: PathBuf,
     },
-    /// The path must not be replaced: it is a database file, or no regular file.
+    /// The path must not be replaced: it is or may be a database or a database's working file,
+    /// has one beside it, cannot be read to tell, is no regular file, or is a broken link.
     #[error("{reason}")]
     Refused {
         /// The path, relative to the workspace directory for a saved query.
@@ -735,6 +736,7 @@ fn refused(e: LandError) -> QueryFileError {
             message: format!("{source}; choose another folder"),
         },
         LandError::Database { path }
+        | LandError::EmptyDatabase { path }
         | LandError::InUse { path, .. }
         | LandError::DatabasePart { path, .. }
         | LandError::NotAFile { path }
@@ -1496,7 +1498,18 @@ impl Workspace {
         let shown = |path: &Path| self.shown(if linked { &file } else { path });
         Landing::begin_unfollowed(&target, Over::Anything)
             .and_then(|landing| land_text(landing, &target, text))
-            .map_err(|e| match refused(e) {
+            .map_err(|e| {
+                // A saved query has its folder in the workspace, so no other one is suggested.
+                if let LandError::Folder { folder, source } = e {
+                    QueryFileError::Io {
+                        path: folder,
+                        message: format!("{source}; make the folder writable first"),
+                    }
+                } else {
+                    refused(e)
+                }
+            })
+            .map_err(|e| match e {
                 QueryFileError::Io { path, message } => QueryFileError::Io {
                     path: shown(&path),
                     message,

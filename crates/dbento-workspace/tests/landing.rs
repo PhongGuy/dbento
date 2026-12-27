@@ -50,11 +50,11 @@ fn a_database_and_its_working_files_are_never_replaced() {
         ("shop.db", &[("shop.db", LITE)], "Database"),
         ("notes.csv", &[("notes.csv", LITE)], "Database"),
         ("shop.duckdb", &[("shop.duckdb", DUCK)], "Database"),
-        ("new.db", &[("new.db", b"")], "Database"),
-        ("NEW.SQLite3", &[("NEW.SQLite3", b"")], "Database"),
-        ("new.db3", &[("new.db3", b"")], "Database"),
-        ("new.sqlite", &[("new.sqlite", b"")], "Database"),
-        ("new.duckdb", &[("new.duckdb", b"")], "Database"),
+        ("new.db", &[("new.db", b"")], "EmptyDatabase"),
+        ("NEW.SQLite3", &[("NEW.SQLite3", b"")], "EmptyDatabase"),
+        ("new.db3", &[("new.db3", b"")], "EmptyDatabase"),
+        ("new.sqlite", &[("new.sqlite", b"")], "EmptyDatabase"),
+        ("new.duckdb", &[("new.duckdb", b"")], "EmptyDatabase"),
         ("app", &[("app", b""), ("app-journal", b"j")], "InUse"),
         ("app", &[("app", b"x"), ("app-wal", b"w")], "InUse"),
         ("app", &[("app", b"x"), ("app-shm", b"s")], "InUse"),
@@ -115,8 +115,25 @@ fn a_name_that_only_looks_like_a_database_is_written() {
 }
 
 #[test]
+fn a_folder_named_like_a_database_or_its_working_file_is_neither() {
+    let dir = folder(&[("notes", b"old")]);
+    fs::create_dir(dir.path().join("notes.wal")).unwrap();
+    fs::create_dir(dir.path().join("x.db")).unwrap();
+    for name in ["notes", "x.db-wal"] {
+        let dest = dir.path().join(name);
+        assert_eq!(said(put(&dest, Over::Writable)), "landed", "{name}");
+        assert_eq!(fs::read(&dest).unwrap(), b"new", "{name}");
+    }
+}
+
+#[test]
 fn the_messages_name_the_file_and_what_to_do() {
-    let dir = folder(&[("shop.db", LITE), ("a.csv", b"x"), ("a.csv-wal", b"w")]);
+    let dir = folder(&[
+        ("shop.db", LITE),
+        ("a.csv", b"x"),
+        ("a.csv-wal", b"w"),
+        ("new.db", b""),
+    ]);
     let says = |name: &str| {
         put(&dir.path().join(name), Over::Anything)
             .unwrap_err()
@@ -125,6 +142,10 @@ fn the_messages_name_the_file_and_what_to_do() {
     assert_eq!(
         says("shop.db"),
         "shop.db is a database file; choose another name, or delete it first"
+    );
+    assert_eq!(
+        says("new.db"),
+        "new.db is empty and may be a new database; choose another name, or delete it first"
     );
     assert_eq!(
         says("shop.db-wal"),
@@ -352,6 +373,17 @@ mod unix {
     }
 
     #[test]
+    fn both_names_of_a_linked_file_are_checked() {
+        let real = folder(&[("app", b"x"), ("new.db", b"")]);
+        let dir = folder(&[("link-journal", b"j")]);
+        let at = |n: &str| dir.path().join(n);
+        symlink(real.path().join("app"), at("link")).unwrap();
+        assert_eq!(said(put(&at("link"), Over::Anything)), "InUse");
+        symlink(real.path().join("new.db"), at("empty")).unwrap();
+        assert_eq!(said(put(&at("empty"), Over::Anything)), "EmptyDatabase");
+    }
+
+    #[test]
     fn a_link_to_nothing_and_a_loop_are_errors() {
         let dir = folder(&[]);
         let at = |n: &str| dir.path().join(n);
@@ -413,6 +445,58 @@ mod unix {
     }
 
     #[test]
+    fn the_temporary_file_has_the_old_mode_while_it_is_written() {
+        let dir = folder(&[("a.csv", b"old")]);
+        let dest = dir.path().join("a.csv");
+        chmod(&dest, 0o640);
+        let landing = Landing::begin(&dest, Over::Writable, false).unwrap();
+        assert_eq!(mode(landing.temp_path()), 0o640);
+    }
+
+    #[test]
+    fn a_mode_changed_meanwhile_is_the_one_kept() {
+        let dir = folder(&[("a.csv", b"old")]);
+        let dest = dir.path().join("a.csv");
+        chmod(&dest, 0o644);
+        let landing = Landing::begin(&dest, Over::Writable, false).unwrap();
+        chmod(&dest, 0o600);
+        landing.land().unwrap();
+        assert_eq!(mode(&dest), 0o600);
+    }
+
+    #[test]
+    fn a_file_made_read_only_meanwhile_is_kept() {
+        let dir = folder(&[("a.csv", b"old")]);
+        let dest = dir.path().join("a.csv");
+        let landing = Landing::begin(&dest, Over::Writable, false).unwrap();
+        chmod(&dest, 0o444);
+        assert_eq!(said(landing.land()), "ReadOnly");
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_file_in_another_group_stays_in_it() {
+        let dir = folder(&[("a.csv", b"old")]);
+        let dest = dir.path().join("a.csv");
+        let own = fs::metadata(&dest).unwrap().gid();
+        let ids = std::process::Command::new("id").arg("-G").output().unwrap();
+        let ids = String::from_utf8(ids.stdout).unwrap();
+        let mut others = ids.split_whitespace().map(|id| id.parse().unwrap());
+        // A user in one group only has no file to test with.
+        let Some(other) = others.find(|id| *id != own) else {
+            println!("not run: this user is in no second group");
+            return;
+        };
+        std::os::unix::fs::chown(&dest, None, Some(other)).unwrap();
+        chmod(&dest, 0o660);
+        let landing = Landing::begin(&dest, Over::Writable, false).unwrap();
+        assert_eq!(fs::metadata(landing.temp_path()).unwrap().gid(), other);
+        landing.land().unwrap();
+        assert_eq!(fs::metadata(&dest).unwrap().gid(), other);
+        assert_eq!(mode(&dest), 0o660);
+    }
+
+    #[test]
     fn a_private_file_is_owner_only_whatever_it_replaces() {
         let dir = folder(&[("a.csv", b"old")]);
         chmod(&dir.path().join("a.csv"), 0o644);
@@ -458,6 +542,13 @@ mod unix {
                 "{name}: {e:?}"
             );
         }
+        let says = put(&at("x.db-wal"), Over::Anything)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            says.contains(": x.db, the database it may belong to, cannot be read: "),
+            "{says}"
+        );
         assert_eq!(names(dir.path()), ["a.csv", "x.db"]);
     }
 

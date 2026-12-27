@@ -475,3 +475,21 @@ fn a_link_inside_queries_survives_a_save_and_its_target_is_written() {
         other => panic!("{other:?}"),
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_query_folder_that_takes_no_file_is_named_without_suggesting_another() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (dir, ws) = workspace();
+    let shut = dir.path().join("queries/lite");
+    fs::create_dir_all(&shut).unwrap();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = fs::write(shut.join("probe"), "");
+    let result = ws.write_query(Path::new("queries/lite/q.sql"), "SELECT 1");
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(probe.is_err(), "run this as a user, not root");
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "cannot access queries/lite: permission denied; make the folder writable first"
+    );
+}

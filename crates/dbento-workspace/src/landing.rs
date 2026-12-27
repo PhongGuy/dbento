@@ -18,7 +18,7 @@ pub enum Over {
     Nothing,
     /// Any but a read-only one.
     Writable,
-    /// Read-only ones too.
+    /// Read-only ones too, though Windows itself may refuse to replace one.
     Anything,
 }
 
@@ -32,6 +32,15 @@ pub enum LandError {
         name(path)
     )]
     Database {
+        /// The path as given.
+        path: PathBuf,
+    },
+    /// The file is empty and has a database's extension, so it may be a database just made.
+    #[error(
+        "{} is empty and may be a new database; choose another name, or delete it first",
+        name(path)
+    )]
+    EmptyDatabase {
         /// The path as given.
         path: PathBuf,
     },
@@ -161,9 +170,25 @@ impl Landing {
     }
 
     fn start(dest: &Path, over: Over, follow: bool, private: bool) -> Result<Landing, LandError> {
+        let (landing, target) = Self::prepare(dest, over, follow, private)?;
+        // Before the first byte, so what is written is never more readable than the old file.
+        landing.keep_attributes(&target)?;
+        Ok(landing)
+    }
+
+    /// The landing and what it replaces, before the temporary file has the old one's attributes.
+    fn prepare(
+        dest: &Path,
+        over: Over,
+        follow: bool,
+        private: bool,
+    ) -> Result<(Landing, Target), LandError> {
         let target = check(dest, over, follow)?;
         let folder = folder_of(&target.path).to_owned();
-        let tmp = temp_in(&folder, private).map_err(|e| LandError::Folder {
+        // Whoever opens the file while it is still open to all could read every later byte, so
+        // one that takes over an old file's mode starts closed.
+        let closed = private || target.old.is_some();
+        let tmp = temp_in(&folder, closed).map_err(|e| LandError::Folder {
             folder: folder.clone(),
             source: without_path(e),
         })?;
@@ -175,9 +200,7 @@ impl Landing {
             folder,
             tmp,
         };
-        // Before the first byte, so a long write is never more readable than the file it replaces.
-        landing.keep_attributes(&target)?;
-        Ok(landing)
+        Ok((landing, target))
     }
 
     /// The temporary file, to write to.
@@ -236,17 +259,13 @@ impl Landing {
         let file = self.tmp.as_file();
         let keep = || {
             let new = file.metadata()?;
-            let mut mode = old.mode() & 0o777;
             let same = (new.uid(), new.gid()) == (old.uid(), old.gid());
-            // Only root may give a file away, but its owner may pick any group they are in. A
-            // group that cannot be kept must not leave its rights to another one.
-            if !same
-                && fchown(file, Some(old.uid()), Some(old.gid())).is_err()
-                && new.gid() != old.gid()
-                && fchown(file, None, Some(old.gid())).is_err()
-            {
-                mode = without_group(mode);
-            }
+            // Only root may give a file away, but its owner may pick any group they are in.
+            let group_kept = same
+                || fchown(file, Some(old.uid()), Some(old.gid())).is_ok()
+                || new.gid() == old.gid()
+                || fchown(file, None, Some(old.gid())).is_ok();
+            let mode = mode_to_keep(old.mode(), group_kept);
             file.set_permissions(std::fs::Permissions::from_mode(mode))
         };
         keep().map_err(|source| LandError::Io {
@@ -262,11 +281,13 @@ impl Landing {
     }
 }
 
-/// `mode` with the group's rights cut to those everyone has.
+/// The rights in `mode` a new file takes over. When it is in another group than the old one, that
+/// group gets no more than everyone has.
 #[cfg(unix)]
-fn without_group(mode: u32) -> u32 {
+fn mode_to_keep(mode: u32, group_kept: bool) -> u32 {
     let everyone = mode & 0o007;
-    mode & (0o707 | everyone << 3)
+    let group = if group_kept { 0o070 } else { everyone << 3 };
+    mode & (0o707 | group)
 }
 
 /// Whether the file at `path`, a link followed, may be deleted: an error when it is a database
@@ -316,7 +337,9 @@ fn check(dest: &Path, over: Over, follow: bool) -> Result<Target, LandError> {
         return Err(LandError::NotAFile { path: given() });
     }
     if linked && follow {
+        // From here on only the real path counts: the link may lead elsewhere at any time.
         target.path = fs::canonicalize(dest).map_err(io)?;
+        target.old = Some(fs::metadata(&target.path).map_err(io)?);
     }
 
     let mut paths = vec![dest];
@@ -324,7 +347,7 @@ fn check(dest: &Path, over: Over, follow: bool) -> Result<Target, LandError> {
         paths.push(&target.path);
     }
     if let Some(old) = &target.old {
-        not_a_database(dest, &paths, old)?;
+        not_a_database(dest, &target.path, &paths, old)?;
     }
     for path in paths {
         not_a_sidecar(dest, path)?;
@@ -344,34 +367,38 @@ fn check(dest: &Path, over: Over, follow: bool) -> Result<Target, LandError> {
     }
 }
 
-/// Refuses the existing file `dest`, reached by each of `paths`, when it is a database: by its
-/// header, by a working file beside it, or as an empty file with a database's extension.
-fn not_a_database(dest: &Path, paths: &[&Path], old: &Metadata) -> Result<(), LandError> {
-    let database = || LandError::Database {
-        path: dest.to_owned(),
-    };
-    let header = file_look::header(dest).map_err(|source| LandError::Unchecked {
-        path: dest.to_owned(),
-        source,
-    })?;
-    if header.is_some() {
-        return Err(database());
-    }
-    // A database under creation is empty until its first commit; the rest is in its journal.
-    for path in paths {
-        if let Some(sidecar) = SIDECARS
-            .iter()
-            .map(|end| beside(path, end))
-            .find(|p| exists(p))
-        {
-            return Err(LandError::InUse {
-                path: dest.to_owned(),
-                sidecar: name(&sidecar),
+/// Refuses `dest`, whose existing file is at `real` and has the names `paths`, when it is a
+/// database: by its header, by a working file beside it, or as an empty file with a database's
+/// extension.
+fn not_a_database(
+    dest: &Path,
+    real: &Path,
+    paths: &[&Path],
+    old: &Metadata,
+) -> Result<(), LandError> {
+    let path = || dest.to_owned();
+    match file_look::header(real) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(LandError::Database { path: path() }),
+        Err(source) => {
+            return Err(LandError::Unchecked {
+                path: path(),
+                source,
             });
         }
     }
+    // A database under creation is empty until its first commit; the rest is in its journal.
+    let mut sidecars = paths
+        .iter()
+        .flat_map(|p| SIDECARS.iter().map(|end| beside(p, end)));
+    if let Some(sidecar) = sidecars.find(|p| is_no_folder(p)) {
+        return Err(LandError::InUse {
+            path: path(),
+            sidecar: name(&sidecar),
+        });
+    }
     if old.len() == 0 && paths.iter().any(|p| has_database_extension(p)) {
-        return Err(database());
+        return Err(LandError::EmptyDatabase { path: path() });
     }
     Ok(())
 }
@@ -379,11 +406,16 @@ fn not_a_database(dest: &Path, paths: &[&Path], old: &Metadata) -> Result<(), La
 /// Refuses `path`, one of the names of `dest`, when it is a working file's name and the database
 /// it would belong to is there, even if the working file is not.
 fn not_a_sidecar(dest: &Path, path: &Path) -> Result<(), LandError> {
-    let unchecked = |source| LandError::Unchecked {
-        path: dest.to_owned(),
-        source,
-    };
     for base in SIDECARS.iter().filter_map(|end| base_of(path, end)) {
+        // The file that could not be read is the base, so the reason names it.
+        let unchecked = |e: io::Error| {
+            let base = name(&base);
+            let why = format!("{base}, the database it may belong to, cannot be read: {e}");
+            LandError::Unchecked {
+                path: dest.to_owned(),
+                source: io::Error::new(e.kind(), why),
+            }
+        };
         let Some(meta) = existing(fs::metadata(&base)).map_err(unchecked)? else {
             continue;
         };
@@ -391,7 +423,7 @@ fn not_a_sidecar(dest: &Path, path: &Path) -> Result<(), LandError> {
             continue;
         }
         let is_database = if meta.len() == 0 {
-            has_database_extension(&base) || exists(path)
+            has_database_extension(&base) || is_no_folder(path)
         } else {
             file_look::header(&base).map_err(unchecked)?.is_some()
         };
@@ -414,8 +446,9 @@ fn existing(meta: io::Result<Metadata>) -> io::Result<Option<Metadata>> {
     }
 }
 
-fn exists(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok()
+/// Whether something other than a folder is at `path`.
+fn is_no_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
 }
 
 fn has_database_extension(path: &Path) -> bool {
@@ -459,20 +492,21 @@ fn folder_of(path: &Path) -> &Path {
     }
 }
 
-/// A temporary file in `folder`, readable as the umask lets a new file be unless `private`.
-fn temp_in(folder: &Path, private: bool) -> io::Result<NamedTempFile> {
+/// A temporary file in `folder`, open to others as far as the umask lets a new file be, or only
+/// to its owner when `closed`.
+fn temp_in(folder: &Path, closed: bool) -> io::Result<NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     // The export folder's sweep and quota know a leftover by this prefix.
     builder.prefix(".dbento-export-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = if private { 0o600 } else { 0o666 };
+        let mode = if closed { 0o600 } else { 0o666 };
         builder.permissions(std::fs::Permissions::from_mode(mode));
     }
     // Off Unix there is no mode to set: the file takes its folder's access list.
     #[cfg(not(unix))]
-    let _ = private;
+    let _ = closed;
     builder.tempfile_in(folder)
 }
 
@@ -498,18 +532,45 @@ fn without_path(e: io::Error) -> io::Error {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::without_group;
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
-    fn a_lost_group_never_leaves_its_rights_to_another() {
-        for (had, left) in [
-            (0o660, 0o600),
-            (0o640, 0o600),
-            (0o664, 0o644),
-            (0o604, 0o604),
-            (0o755, 0o755),
+    fn a_group_that_is_lost_never_leaves_its_rights_to_another() {
+        for (had, kept, lost) in [
+            (0o660, 0o660, 0o600),
+            (0o640, 0o640, 0o600),
+            (0o664, 0o664, 0o644),
+            (0o604, 0o604, 0o604),
+            (0o4755, 0o755, 0o755),
         ] {
-            assert_eq!(without_group(had), left, "{had:o}");
+            assert_eq!(mode_to_keep(had, true), kept, "{had:o}, group kept");
+            assert_eq!(mode_to_keep(had, false), lost, "{had:o}, group lost");
         }
+    }
+
+    #[test]
+    fn a_temporary_file_over_an_old_one_is_never_open_to_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.csv");
+        fs::write(&dest, "old").unwrap();
+        let (landing, _) = Landing::prepare(&dest, Over::Writable, true, false).unwrap();
+        let mode = landing.file().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "before it has the old one's mode");
+    }
+
+    #[test]
+    fn the_file_that_would_be_replaced_is_the_one_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dest, real) = (dir.path().join("link.csv"), dir.path().join("real.csv"));
+        // As when the link led to the database and leads to a plain file by now.
+        fs::write(&dest, "plain").unwrap();
+        fs::write(&real, b"SQLite format 3\0pages").unwrap();
+        let old = fs::metadata(&real).unwrap();
+        let checked = not_a_database(&dest, &real, &[&dest, &real], &old);
+        assert!(
+            matches!(checked, Err(LandError::Database { .. })),
+            "{checked:?}"
+        );
     }
 }
