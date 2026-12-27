@@ -57,6 +57,8 @@ async fn a_tested_postgres_server_offers_its_databases_to_pick() {
     std::fs::write(ws.path().join("dbento.toml"), "dbento = 1\n").unwrap();
     let pilot = Pilot::start().await;
     let mut args = launch_args("headless", ws.path());
+    // Tall enough that the variable's input is in view without scrolling.
+    args["height"] = json!(900);
     args["env"] = json!({ dbento_testkit::SECRET_VAR: db.password() });
     pilot.ok("launch", args).await;
 
