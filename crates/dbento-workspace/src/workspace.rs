@@ -735,11 +735,16 @@ fn refused(e: LandError) -> QueryFileError {
             path: folder,
             message: format!("{source}; choose another folder"),
         },
+        LandError::NoFolder { folder } => QueryFileError::Io {
+            path: folder,
+            message: "the folder does not exist; create it first, or choose another".to_owned(),
+        },
         LandError::Database { path }
         | LandError::EmptyDatabase { path }
         | LandError::InUse { path, .. }
         | LandError::DatabasePart { path, .. }
         | LandError::NotAFile { path }
+        | LandError::FolderName { path }
         | LandError::BrokenLink { path }
         | LandError::ReadOnly { path }
         | LandError::Exists { path }

@@ -70,7 +70,10 @@ impl OutputFile {
             if let LandError::Io { source, .. } = &e {
                 return Unwritable::Usage(format!("cannot write {shown}: {source}"));
             }
-            if matches!(e, LandError::Folder { .. }) {
+            if matches!(e, LandError::FolderName { .. }) {
+                return Unwritable::Usage(e.to_string());
+            }
+            if matches!(e, LandError::Folder { .. } | LandError::NoFolder { .. }) {
                 return Unwritable::Usage(format!("cannot write {shown}: {e}"));
             }
             Unwritable::Refused(refusal(&e, &shown))

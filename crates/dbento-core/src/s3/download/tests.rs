@@ -179,7 +179,7 @@ async fn a_missing_directory_is_named_before_any_request() {
     )
     .await;
     assert!(
-        matches!(&e, Err(DownloadError::Refused(LandError::Folder { .. }))),
+        matches!(&e, Err(DownloadError::Refused(LandError::NoFolder { .. }))),
         "{e:?}"
     );
     assert_eq!(s.seen.load(Ordering::SeqCst), 0);

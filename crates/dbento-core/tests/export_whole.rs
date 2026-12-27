@@ -160,7 +160,10 @@ async fn a_writer_that_cannot_create_its_file_fails_and_keeps_the_session() {
     let out = fx.dir.path().join("missing").join("out.csv");
     let r = export_statement(&mut s, csv(MANY, &out), &ExportCancel::new(), &quiet).await;
     assert!(
-        matches!(&r, Err(ExportError::Destination(LandError::Folder { .. }))),
+        matches!(
+            &r,
+            Err(ExportError::Destination(LandError::NoFolder { .. }))
+        ),
         "{r:?}"
     );
     assert!(!out.exists(), "the file was written");
@@ -683,6 +686,20 @@ async fn a_file_that_may_not_be_replaced_is_refused_before_the_statement_runs() 
         "{r:?}"
     );
     assert_eq!(std::fs::read(&database).unwrap(), before);
+    let r = export_statement(
+        &mut s,
+        csv(FAILS, &fx.dir.path().join("new.csv/")),
+        &ExportCancel::new(),
+        &quiet,
+    )
+    .await;
+    assert!(
+        matches!(
+            &r,
+            Err(ExportError::Destination(LandError::FolderName { .. }))
+        ),
+        "{r:?}"
+    );
     assert!(temps(fx.dir.path()).is_empty(), "a temp file was left");
     writes_again(&mut s).await;
 }

@@ -231,6 +231,26 @@ fn the_temporary_file_sits_beside_the_target_and_goes_when_dropped() {
 }
 
 #[test]
+fn a_name_that_ends_as_a_folder_is_refused_before_the_work_starts() {
+    let dir = folder(&[("old.csv", b"old")]);
+    for end in ["new.csv/", "new.csv/.", "new.csv/..", "old.csv/"] {
+        for over in EVERY {
+            let dest = dir.path().join(end);
+            let e = Landing::begin(&dest, over, false).unwrap_err();
+            assert_eq!(kind(&e), "FolderName", "{end}");
+        }
+    }
+    let e = Landing::begin(&dir.path().join("new.csv/"), Over::Nothing, false).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "new.csv/ names a folder; leave out the slash, or add a file name"
+    );
+    let e = Landing::begin(&dir.path().join("./"), Over::Nothing, false).unwrap_err();
+    assert_eq!(kind(&e), "NotAFile", "a folder that is there");
+    assert_eq!(names(dir.path()), ["old.csv"]);
+}
+
+#[test]
 fn a_folder_is_refused_and_a_missing_folder_is_named() {
     let dir = folder(&[]);
     fs::create_dir(dir.path().join("sub.csv")).unwrap();
@@ -239,11 +259,14 @@ fn a_folder_is_refused_and_a_missing_folder_is_named() {
     }
     let gone = dir.path().join("gone");
     let e = put(&gone.join("a.csv"), Over::Writable).unwrap_err();
-    assert_eq!(kind(&e), "Folder");
-    let says = e.to_string();
-    let starts = format!("no file can be created in {}, so choose", gone.display());
-    assert!(says.starts_with(&starts), "{says}");
-    assert!(!says.contains(".dbento-export-"), "{says}");
+    assert_eq!(kind(&e), "NoFolder");
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "the folder `{}` does not exist; create it first, or choose another",
+            gone.display()
+        )
+    );
 }
 
 /// A disk with `room` bytes left.

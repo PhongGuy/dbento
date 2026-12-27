@@ -259,8 +259,9 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 /// Re-runs `job`'s one statement read-only on `session` and streams every row to its file,
 /// which appears only once every row is written; any other end leaves the destination as it
-/// was. A destination that may not be replaced is refused before the statement runs. The
-/// session is settled and its read-only mode undone before the file is committed.
+/// was. A destination that may not be replaced is refused before the statement runs, a
+/// `cut_to` path only once the rows are written. The session is settled and its read-only mode
+/// undone before the file is committed.
 pub async fn export_statement(
     session: &mut Session,
     job: ExportJob,

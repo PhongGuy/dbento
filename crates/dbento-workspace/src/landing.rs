@@ -111,6 +111,24 @@ pub enum LandError {
         /// The operating system's error.
         source: io::Error,
     },
+    /// The path names a folder, by a slash or dots at its end, and none is there.
+    #[error(
+        "{}/ names a folder; leave out the slash, or add a file name",
+        name(path)
+    )]
+    FolderName {
+        /// The path as given.
+        path: PathBuf,
+    },
+    /// The folder does not exist.
+    #[error(
+        "the folder `{}` does not exist; create it first, or choose another",
+        folder.display()
+    )]
+    NoFolder {
+        /// The folder.
+        folder: PathBuf,
+    },
     /// No file can be made in the folder.
     #[error("no file can be created in {}, so choose another folder: {source}", folder.display())]
     Folder {
@@ -188,9 +206,13 @@ impl Landing {
         // Whoever opens the file while it is still open to all could read every later byte, so
         // one that takes over an old file's mode starts closed.
         let closed = private || target.old.is_some();
-        let tmp = temp_in(&folder, closed).map_err(|e| LandError::Folder {
-            folder: folder.clone(),
-            source: without_path(e),
+        let tmp = temp_in(&folder, closed).map_err(|e| {
+            let folder = folder.clone();
+            if e.kind() == io::ErrorKind::NotFound {
+                return LandError::NoFolder { folder };
+            }
+            let source = without_path(e);
+            LandError::Folder { folder, source }
         })?;
         let landing = Landing {
             given: dest.to_owned(),
@@ -319,6 +341,10 @@ fn check(dest: &Path, over: Over, follow: bool) -> Result<Target, LandError> {
         path: given(),
         source,
     };
+    // Nothing can be renamed to such a name, which would show only after the work is done.
+    if names_a_folder(dest) && !dest.is_dir() {
+        return Err(LandError::FolderName { path: given() });
+    }
     let entry = existing(fs::symlink_metadata(dest)).map_err(io)?;
     let linked = entry.as_ref().is_some_and(Metadata::is_symlink);
     let mut target = Target {
@@ -446,6 +472,15 @@ fn existing(meta: io::Result<Metadata>) -> io::Result<Option<Metadata>> {
     }
 }
 
+/// Whether `path` ends in a separator, `.` or `..`, which `Path` itself hides.
+fn names_a_folder(path: &Path) -> bool {
+    let whole = path.as_os_str().as_encoded_bytes();
+    let last = whole
+        .rsplit(|&b| std::path::is_separator(char::from(b)))
+        .next();
+    matches!(last, Some(b"" | b"." | b".."))
+}
+
 /// Whether something other than a folder is at `path`.
 fn is_no_folder(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
@@ -513,11 +548,10 @@ fn temp_in(folder: &Path, closed: bool) -> io::Result<NamedTempFile> {
 /// `e` without the temporary file's random path, which means nothing to the user.
 fn without_path(e: io::Error) -> io::Error {
     use io::ErrorKind::{
-        NotADirectory, NotFound, PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull,
+        NotADirectory, PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull,
     };
     let plain = [
         NotADirectory,
-        NotFound,
         PermissionDenied,
         QuotaExceeded,
         ReadOnlyFilesystem,

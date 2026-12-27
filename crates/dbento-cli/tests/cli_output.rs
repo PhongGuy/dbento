@@ -136,6 +136,17 @@ fn a_bad_destination_or_format_is_a_usage_error_with_no_file() {
     let (code, _, err) = query(&ws, &["select 1 as a", "-o", "folder.csv"]);
     assert_eq!(code, 3, "{err}");
     assert!(ws.path().join("folder.csv").is_dir());
+    let missing = ws.path().canonicalize().unwrap().join("missing");
+    let (_, _, err) = query(&ws, &["select 1 as a", "-o", "missing/out.csv"]);
+    let why = format!("the folder `{}` does not exist", missing.display());
+    assert!(err.contains(&why), "{err}");
+    // Refused before the run: the row must not be there.
+    let insert = "insert into t values (3, 'c') returning id";
+    let args = [insert, "--format", "csv", "-o", "new.csv/"];
+    let (code, _, err) = query(&ws, &args);
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("new.csv/ names a folder"), "{err}");
+    assert_eq!(count(&ws, "select count(*) from t"), 2);
     let (_, _, err) = query(&ws, &["select 1 as a", "-o", "out.dat"]);
     assert!(
         err.contains("cannot tell the format of out.dat; pass --format"),
