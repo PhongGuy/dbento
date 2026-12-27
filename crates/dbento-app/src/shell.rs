@@ -114,6 +114,7 @@ use crate::settings_index::SettingsPage;
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
 use crate::shell_link::{self, ShellLinkAction};
 use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
+use crate::snippet_store::SnippetStore;
 use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
@@ -794,6 +795,8 @@ pub struct Shell {
     reload_running: bool,
     reload_again: bool,
     reloads_run: u64,
+    // The snippets every tab's editor offers.
+    snippet_store: Entity<SnippetStore>,
 }
 
 impl Shell {
@@ -1061,6 +1064,7 @@ impl Shell {
             reload_running: false,
             reload_again: false,
             reloads_run: 0,
+            snippet_store: cx.new(|_| SnippetStore::new()),
         };
         // The OS close goes through `request_close`; a shell already gone lets it close.
         let this = cx.weak_entity();
@@ -2112,8 +2116,10 @@ impl Shell {
         let sidebar = self.sidebar.as_ref().map(Entity::downgrade);
         let draft = DraftSlot::new(Drafts::new(self.services.paths.drafts.clone()), draft_id);
         let height = self.editor_height.map(px);
+        let snippets = self.snippet_store.clone();
         let tab = cx.new(|cx| {
-            let mut tab = QueryTab::new(model.clone(), conn, sidebar, Some(draft), window, cx);
+            let (model, draft) = (model.clone(), Some(draft));
+            let mut tab = QueryTab::new(model, conn, sidebar, draft, snippets, window, cx);
             if let Some(h) = height {
                 tab.set_editor_height(h);
             }
@@ -4823,6 +4829,11 @@ impl Shell {
     /// The open workspace's watcher generation; events tagged with any other are dropped.
     pub fn watch_generation(&self) -> u64 {
         self.watch_generation
+    }
+
+    /// The snippets every editor of this window offers.
+    pub fn snippet_store(&self) -> &Entity<SnippetStore> {
+        &self.snippet_store
     }
 
     /// Whether a reload of the workspace files is running.

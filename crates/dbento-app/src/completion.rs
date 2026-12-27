@@ -24,6 +24,8 @@ pub enum CandidateKind {
     Keyword,
     /// A snippet, which expands instead of being inserted as it reads.
     Snippet,
+    /// A snippet from a file in the workspace.
+    WorkspaceSnippet,
 }
 
 /// One completion item.
@@ -35,7 +37,8 @@ pub struct Candidate {
     pub insert: String,
     /// What the candidate names.
     pub kind: CandidateKind,
-    /// The column type, the relation kind, "schema", "keyword" or "snippet".
+    /// The column type, the relation kind, "schema", "keyword", "snippet" or
+    /// "workspace snippet".
     pub detail: String,
 }
 

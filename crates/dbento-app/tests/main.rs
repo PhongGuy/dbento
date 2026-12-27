@@ -294,6 +294,7 @@ mod snippet_editor;
 mod snippet_keys;
 mod snippet_probes;
 mod snippet_rows;
+mod snippet_store;
 mod sort_after_edit;
 mod ssh_form;
 mod ssh_link;
