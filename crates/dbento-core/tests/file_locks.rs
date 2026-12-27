@@ -17,8 +17,9 @@ use dbento_core::data_import::{
 use dbento_core::import::datagrip::{DataGripOptions, read_datagrip};
 use dbento_core::import::dbeaver::{DBeaverOptions, read_dbeaver};
 use dbento_core::import::{Action, OnConflict, plan};
+use dbento_core::snippet::{SnippetFileError, WorkspaceSnippets};
 use dbento_core::{
-    FileKind, Limits, QueryFileError, RelationRef, Session, SessionOptions, connect,
+    Engine, FileKind, Limits, QueryFileError, RelationRef, Session, SessionOptions, connect,
     file_session_dir, file_workspace, holds_database, probe_writable, read_text_file, sniff,
 };
 
@@ -45,8 +46,10 @@ enum Look {
     DataGrip,
     DBeaver,
     Plan,
+    /// A load of the workspace's snippet files, which needs the folder of [`Db::script`].
+    Snippets,
 }
-use Look::{DBeaver, DataGrip, Holds, Layout, Plan, Preview, Probe, Script, Sniff};
+use Look::{DBeaver, DataGrip, Holds, Layout, Plan, Preview, Probe, Script, Sniff, Snippets};
 
 /// The looks that take any file, whatever its folder.
 const READS: [Look; 5] = [Sniff, Holds, Layout, Preview, Script];
@@ -86,6 +89,17 @@ impl Look {
                     panic!("{:?}", plan.actions());
                 };
                 assert!(path.ends_with("app-2.sql"), "the look reads the file");
+            }
+            Snippets => {
+                let loaded = WorkspaceSnippets::load(root_of(file));
+                let [problem] = loaded.problems() else {
+                    panic!("{:?}", loaded.problems());
+                };
+                let read = matches!(
+                    problem.error(),
+                    SnippetFileError::NotUtf8 | SnippetFileError::Hidden { .. }
+                );
+                assert!(read, "the look reads the file: {problem}");
             }
         }
     }
@@ -231,6 +245,7 @@ fn child_acts_on_the_file() {
         // Reading the head in the test's own process would drop the locks under test.
         ("head", _) => Ok(format!("{:?}", &std::fs::read(&file).unwrap()[..16])),
         ("cap", _) => Ok(cap_act()),
+        ("snippets", _) => Ok(snippets_cap_act()),
         other => panic!("{other:?}"),
     };
     let said = said.unwrap_or_else(|e| format!("refused: {}", e.replace('\n', " ")));
@@ -313,6 +328,53 @@ fn cap_act() -> String {
         std::thread::sleep(Duration::from_millis(10));
     }
     Sniff.at(&db.file, db.kind);
+    "ok".to_owned()
+}
+
+/// Loads the most snippet files there may be, each of which could be a database, then loads
+/// again with one descriptor left. In a process of its own, as [`cap_act`].
+fn snippets_cap_act() -> String {
+    let (db, other) = (Db::lite(LITE), Db::lite(LITE));
+    let folder = |root: &Path| {
+        let folder = root.join("snippets");
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    };
+    let full = folder(db.dir.path());
+    for n in 0..48 {
+        std::fs::write(full.join(format!("s{n:02}.sql")), "S").unwrap();
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let s = rt.block_on(db.session(false));
+    let loaded = WorkspaceSnippets::load(db.dir.path());
+    assert!(loaded.problems().is_empty(), "{:?}", loaded.problems());
+    // 48 are kept. Fifteen databases later one place is left.
+    for n in 0..15 {
+        let at = other.dir.path().join(format!("{n}.db"));
+        std::fs::copy(&other.file, &at).unwrap();
+        Sniff.at(&at, other.kind);
+    }
+    let last = tempfile::tempdir().unwrap();
+    let few = folder(last.path());
+    for name in ["aa.sql", "bb.sql", "cc.sql"] {
+        std::fs::write(few.join(name), "S").unwrap();
+    }
+    let loaded = WorkspaceSnippets::load(last.path());
+    let [problem] = loaded.problems() else {
+        panic!("{:?}", loaded.problems());
+    };
+    assert_eq!(problem.error(), &SnippetFileError::TooManyFiles, "it stops");
+    assert_eq!(problem.file(), None, "and it is the folder's problem");
+    let offered = |word| loaded.set().offers(Engine::Sqlite, word, true).len();
+    assert_eq!(
+        (offered("aa"), offered("bb"), offered("selw")),
+        (1, 0, 1),
+        "what was read stays"
+    );
+    rt.block_on(s.close()).unwrap();
     "ok".to_owned()
 }
 
@@ -803,4 +865,17 @@ mod duck {
         println!("them {them:?}, us {us:?}, close {closed:?}, state {state:?}");
         assert_eq!(state, [owed(&us), owed(&them)]);
     }
+}
+
+#[test]
+fn snippets_never_fill_the_table_of_kept_files() {
+    assert_eq!(Db::lite(LITE).child("snippets:"), "ok");
+}
+
+#[tokio::test]
+async fn a_load_of_snippets_keeps_the_lock_of_a_database_named_as_one() {
+    let held = "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)";
+    let fresh = || Db::script("snippets");
+    let open = let_through(fresh, false, held, LITE_INSERT, &[Snippets]).await;
+    assert_eq!(open, NONE);
 }

@@ -1,6 +1,8 @@
 //! Snippet files of a workspace: what loads, each limit, and every refusal.
 use dbento_core::Engine;
-use dbento_core::snippet::{SnippetFileError as E, SnippetOrigin, WorkspaceSnippets};
+use dbento_core::snippet::{
+    SnippetFileError as E, SnippetOrigin, SnippetSyntaxError, WorkspaceSnippets,
+};
 use std::path::PathBuf;
 
 const NONE: [(Option<&str>, &E); 0] = [];
@@ -167,7 +169,7 @@ fn files_that_differ_only_in_case_are_all_refused() {
     ]);
     let loaded = ws.load();
     let same = |file, other: &str| (file, other.to_owned());
-    let mut found: Vec<_> = loaded
+    let found: Vec<_> = loaded
         .problems()
         .iter()
         .map(|p| {
@@ -177,7 +179,6 @@ fn files_that_differ_only_in_case_are_all_refused() {
             (p.file().unwrap(), other.clone())
         })
         .collect();
-    found.sort();
     assert_eq!(
         found,
         [
@@ -260,5 +261,176 @@ fn a_name_that_is_not_utf8_is_refused() {
     assert_eq!(
         problems(&ws.load()),
         [(Some("ab\u{fffd}.sql"), &E::BadName)]
+    );
+}
+
+#[test]
+fn a_file_holds_at_most_sixteen_kib() {
+    let ws = Ws::new(&[]);
+    ws.put("big.sql", &[b'x'; 16 * 1024]);
+    let loaded = ws.load();
+    assert_eq!(bodies(&loaded, Engine::Sqlite, "big")[0].len(), 16 * 1024);
+    assert_eq!(refusal("big.sql", &[b'x'; 16 * 1024 + 1]), E::TooBig);
+}
+
+#[test]
+fn a_mark_and_foreign_line_ends_are_taken_off() {
+    for (source, want) in [
+        ("\u{feff}SELECT 1\n", "SELECT 1"),
+        ("a\r\nb\r\n", "a\nb"),
+        ("a\r\r\nb", "a\nb"),
+        ("a -- c\rb", "a -- c\nb"),
+        ("a\tb", "a\tb"),
+    ] {
+        let loaded = Ws::new(&[("rec.sql", source)]).load();
+        assert_eq!(bodies(&loaded, Engine::Sqlite, "rec"), [want], "{source:?}");
+    }
+}
+
+#[test]
+fn bad_contents_are_refused_with_their_place_and_never_quoted() {
+    let hidden = |ch, line, column| E::Hidden { ch, line, column };
+    let unclosed = SnippetSyntaxError::Unclosed { line: 2, column: 1 };
+    for (bytes, want) in [
+        (&b""[..], E::Syntax(SnippetSyntaxError::Empty)),
+        (b"\r\n\n", E::Syntax(SnippetSyntaxError::Empty)),
+        (b"hunter2\r\n${1", E::Syntax(unclosed)),
+        (b"hunter2\xff", E::NotUtf8),
+        (
+            "hunter2\r\n  \u{202e}x".as_bytes(),
+            hidden('\u{202e}', 2, 3),
+        ),
+        ("é\u{a0}hunter2".as_bytes(), hidden('\u{a0}', 1, 2)),
+        ("\u{feff}\u{feff}x".as_bytes(), hidden('\u{feff}', 1, 1)),
+        (b"x\0", hidden('\0', 1, 2)),
+        // The hidden character is named even when the body is malformed too.
+        ("${1\u{200b}".as_bytes(), hidden('\u{200b}', 1, 4)),
+    ] {
+        let found = refusal("bad.sql", bytes);
+        assert_eq!(found, want, "{bytes:?}");
+        assert!(!found.to_string().contains("hunter2"), "{found}");
+    }
+}
+
+#[test]
+fn the_folder_and_its_files_must_be_real() {
+    let ws = Ws::new(&[("good.sql", "fine")]);
+    std::fs::create_dir(ws.at("dir.sql")).unwrap();
+    let loaded = ws.load();
+    assert_eq!(problems(&loaded), [(Some("dir.sql"), &E::NotAFile)]);
+    assert_eq!(bodies(&loaded, Engine::Sqlite, "good"), ["fine"]);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("snippets"), "x").unwrap();
+    let loaded = WorkspaceSnippets::load(dir.path());
+    assert_eq!(problems(&loaded), [(None, &E::NotAFolder)]);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_refused_for_the_folder_and_for_a_file() {
+    use std::os::unix::fs::symlink;
+    let ws = Ws::new(&[("good.sql", "fine")]);
+    let secret = ws.0.path().join("secret");
+    std::fs::write(&secret, "hunter2").unwrap();
+    symlink(&secret, ws.at("link.sql")).unwrap();
+    symlink("nowhere", ws.at("dead.sql")).unwrap();
+    let want = [
+        (Some("dead.sql"), &E::NotAFile),
+        (Some("link.sql"), &E::NotAFile),
+    ];
+    assert_eq!(problems(&ws.load()), want);
+    let dir = tempfile::tempdir().unwrap();
+    symlink(ws.at(""), dir.path().join("snippets")).unwrap();
+    let loaded = WorkspaceSnippets::load(dir.path());
+    assert_eq!(problems(&loaded), [(None, &E::NotAFolder)]);
+    assert!(bodies(&loaded, Engine::Sqlite, "good").is_empty());
+}
+
+// A junction needs no rights to make, unlike a symbolic link.
+#[cfg(windows)]
+#[test]
+fn a_junction_in_place_of_the_folder_is_refused() {
+    let ws = Ws::new(&[("good.sql", "fine")]);
+    let dir = tempfile::tempdir().unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(dir.path().join("snippets"))
+        .arg(ws.0.path().join("snippets"))
+        .status();
+    assert!(made.unwrap().success(), "mklink");
+    let loaded = WorkspaceSnippets::load(dir.path());
+    assert_eq!(problems(&loaded), [(None, &E::NotAFolder)]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_refused_without_waiting_for_it() {
+    let ws = Ws::new(&[]);
+    let made = std::process::Command::new("mkfifo")
+        .arg(ws.at("pipe.sql"))
+        .status();
+    assert!(made.unwrap().success(), "mkfifo");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = ws.0.path().to_owned();
+    std::thread::spawn(move || tx.send(WorkspaceSnippets::load(&dir)));
+    let loaded = rx.recv_timeout(std::time::Duration::from_secs(10));
+    let loaded = loaded.expect("the load never waits");
+    assert_eq!(problems(&loaded), [(Some("pipe.sql"), &E::NotAFile)]);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_cannot_be_read_is_reported() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |at: PathBuf, bits| {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    let ws = Ws::new(&[("good.sql", "fine"), ("shut.sql", "x")]);
+    mode(ws.at("shut.sql"), 0o000);
+    // Root reads anything, so there is nothing to see.
+    if std::fs::read(ws.at("shut.sql")).is_ok() {
+        return;
+    }
+    let loaded = ws.load();
+    let [p] = loaded.problems() else {
+        panic!("{:?}", loaded.problems())
+    };
+    assert!(matches!(p.error(), E::Unreadable { .. }), "{p}");
+    assert_eq!(p.file(), Some("shut.sql"));
+    assert_eq!(bodies(&loaded, Engine::Sqlite, "good"), ["fine"]);
+    mode(ws.at(""), 0o000);
+    let loaded = ws.load();
+    mode(ws.at(""), 0o755);
+    let [p] = loaded.problems() else {
+        panic!("{:?}", loaded.problems())
+    };
+    assert!(matches!(p.error(), E::Unreadable { .. }), "{p}");
+    assert_eq!(p.file(), None);
+}
+
+#[test]
+fn the_lines_a_person_reads() {
+    let line = |name: &str, bytes: &[u8]| {
+        let ws = Ws::new(&[]);
+        ws.put(name, bytes);
+        ws.load().problems()[0].to_string()
+    };
+    assert_eq!(
+        line("ab.mariadb.sql", b"x"),
+        "snippets/ab.mariadb.sql is not offered: `mariadb` is not an engine snippets can name; write `mysql`"
+    );
+    assert_eq!(
+        line("ab.redis.sql", b"x"),
+        "snippets/ab.redis.sql is not offered: there are no snippets for redis"
+    );
+    assert_eq!(
+        line("ab.sql", "\u{202e}".as_bytes()),
+        "snippets/ab.sql is not offered: line 1, column 1: hidden character U+202E"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("snippets"), "x").unwrap();
+    assert_eq!(
+        WorkspaceSnippets::load(dir.path()).problems()[0].to_string(),
+        "snippets/ was not loaded: it is a link or not a folder"
     );
 }

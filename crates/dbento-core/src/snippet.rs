@@ -498,7 +498,7 @@ impl SnippetSet {
         offers.retain(|(from_file, word, snippet)| {
             !from_file || snippet.engine.is_some() || !own.contains(word)
         });
-        // One sort over both origins would put a file `dela` above the built-in `delw`.
+        // Sorting by word alone would put a file `dela` above the built-in `delw`.
         offers.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         offers
             .into_iter()

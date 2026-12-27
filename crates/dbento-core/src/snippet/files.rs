@@ -4,16 +4,18 @@ use std::fmt;
 use std::io::{self, ErrorKind, Read as _};
 use std::path::Path;
 
-use dbento_workspace::file_look::Look;
+use dbento_workspace::file_look::{Look, too_many_files};
 
-use super::{SnippetBody, SnippetSet, SnippetSyntaxError, gets_built_ins};
+use super::{SnippetBody, SnippetSet, SnippetSyntaxError, gets_built_ins, position, unix_lines};
 use crate::s3::names::is_device_name;
-use crate::{Engine, display_sql};
+use crate::{Engine, display_sql, is_hidden_sql_char};
 
 /// The most `.sql` files the folder may hold. Each one read may keep a descriptor open.
 const MAX_FILES: usize = 48;
 /// The most entries of any kind the folder may hold.
 const MAX_ENTRIES: usize = 1000;
+/// The most bytes one file may hold.
+const MAX_BYTES: u64 = 16 * 1024;
 /// The most characters of a name that are shown.
 const MAX_SHOWN: usize = 80;
 
@@ -37,10 +39,16 @@ impl WorkspaceSnippets {
             Ok(names) => {
                 for (name, judged) in judge_all(&names) {
                     let file = judged.and_then(|(word, engine)| {
-                        Ok((word.to_owned(), engine, read(&folder.join(name))?))
+                        let body = read(&folder.join(name))?;
+                        Ok(body.map(|body| (word.to_owned(), engine, body)))
                     });
                     match file {
-                        Ok(file) => files.push(file),
+                        Ok(file) => files.extend(file),
+                        // Every later file would fail the same way.
+                        Err(error @ SnippetFileError::TooManyFiles) => {
+                            problems.push(SnippetFileProblem { file: None, error });
+                            break;
+                        }
                         Err(error) => problems.push(SnippetFileProblem {
                             file: Some(shown(name)),
                             error,
@@ -70,10 +78,15 @@ impl WorkspaceSnippets {
 /// The `.sql` names in `folder`, sorted, so that problems come in the same order on every
 /// system. A name that is not UTF-8 gets replacement characters, which no judged name may hold.
 fn list(folder: &Path) -> Result<Vec<String>, SnippetFileError> {
-    let entries = match folder.read_dir() {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(unreadable(e)),
+    // The link itself is judged: a workspace must not offer files from outside it.
+    let Some(meta) = if_there(folder.symlink_metadata())? else {
+        return Ok(Vec::new());
+    };
+    if !meta.is_dir() {
+        return Err(SnippetFileError::NotAFolder);
+    }
+    let Some(entries) = if_there(folder.read_dir())? else {
+        return Ok(Vec::new());
     };
     let mut names = Vec::new();
     for (seen, entry) in entries.enumerate() {
@@ -157,15 +170,56 @@ fn judge_engine(written: &str) -> Result<Engine, SnippetFileError> {
     Ok(engine)
 }
 
-/// Reads and parses one file. `Look` keeps the descriptor when the file is a database a session
-/// has open; closing it would drop that session's locks.
-fn read(path: &Path) -> Result<SnippetBody, SnippetFileError> {
-    let mut bytes = Vec::new();
-    Look::regular(path)
-        .and_then(|mut look| look.read_to_end(&mut bytes))
-        .map_err(unreadable)?;
+/// Reads and parses one file; `None` when it is gone since the folder was listed.
+fn read(path: &Path) -> Result<Option<SnippetBody>, SnippetFileError> {
+    // `Look` follows links, and on Windows it opens anything, so the entry is judged first.
+    let Some(meta) = if_there(path.symlink_metadata())? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Err(SnippetFileError::NotAFile);
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(SnippetFileError::TooBig);
+    }
+    let Some(bytes) = if_there(first_bytes(path))? else {
+        return Ok(None);
+    };
+    // It may have grown since it was judged.
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(SnippetFileError::TooBig);
+    }
     let source = String::from_utf8(bytes).map_err(|_| SnippetFileError::NotUtf8)?;
-    SnippetBody::parse(&source).map_err(SnippetFileError::Syntax)
+    // Line ends first: a CR counts as hidden, and CRLF files are fine.
+    let source = unix_lines(source.strip_prefix('\u{feff}').unwrap_or(&source));
+    let hidden = |&(_, ch): &(usize, char)| is_hidden_sql_char(ch);
+    if let Some((offset, ch)) = source.char_indices().find(hidden) {
+        let (line, column) = position(&source, offset);
+        return Err(SnippetFileError::Hidden { ch, line, column });
+    }
+    SnippetBody::parse(&source)
+        .map(Some)
+        .map_err(SnippetFileError::Syntax)
+}
+
+/// Reads up to one byte past [`MAX_BYTES`]. `Look` keeps the descriptor when the file is a
+/// database a session has open; closing it would drop that session's locks.
+fn first_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    Look::regular(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// What the system answered, or `None` when nothing is at the path.
+fn if_there<T>(answer: io::Result<T>) -> Result<Option<T>, SnippetFileError> {
+    match answer {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if too_many_files(&e) => Err(SnippetFileError::TooManyFiles),
+        Err(e) => Err(unreadable(e)),
+    }
 }
 
 fn unreadable(e: io::Error) -> SnippetFileError {

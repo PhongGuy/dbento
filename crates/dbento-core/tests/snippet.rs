@@ -50,6 +50,8 @@ fn escapes_work_outside_and_inside_a_default() {
 fn line_endings_are_normalised_and_trailing_spaces_kept() {
     let b = body("a\r\nb${1}\r\n\r\n");
     assert_eq!((b.text(), b.stops()), ("a\nb", &[3..3, 3..3][..]));
+    let b = body("a\r\r\nb${1}c");
+    assert_eq!((b.text(), b.stops()), ("a\nbc", &[3..3, 4..4][..]));
     let b = body("WHERE ${1}\n");
     assert_eq!((b.text(), b.stops()), ("WHERE ", &[6..6, 6..6][..]));
     for (source, want) in [
