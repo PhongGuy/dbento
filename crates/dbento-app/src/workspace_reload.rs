@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use dbento_core::snippet::SnippetFileProblem;
 use gpui_kit::{App, Global};
 use similar::TextDiff;
 
@@ -163,6 +164,25 @@ pub fn toml_problem_text(reason: &str) -> String {
 pub fn watch_problem_text(reason: &str) -> String {
     let reason = reason.trim_end_matches('.');
     format!("Not watching this folder for changes: {reason}. Use Reload after changing files.")
+}
+
+/// The banner line for snippet files that are not offered: the first problem and how many more
+/// there are. None without problems.
+pub fn snippet_problem_text(problems: &[SnippetFileProblem]) -> Option<String> {
+    let (first, rest) = problems.split_first()?;
+    let first = first.to_string();
+    let first = first.trim_end_matches('.');
+    Some(match rest.len() {
+        0 => format!("{first}."),
+        1 => format!("{first}. 1 more problem."),
+        n => format!("{first}. {n} more problems."),
+    })
+}
+
+/// The banner line for a `snippets` folder that is not being watched, given why.
+pub fn snippet_watch_text(reason: &str) -> String {
+    let reason = reason.trim_end_matches('.');
+    format!("Not watching snippets/ for changes: {reason}. Use Reload after changing them.")
 }
 
 /// Why a reload could not use dbento.toml when the file is gone.

@@ -291,6 +291,7 @@ mod shortcut_recorder;
 mod sidebar;
 mod smooth_scroll;
 mod snippet_editor;
+mod snippet_files;
 mod snippet_keys;
 mod snippet_probes;
 mod snippet_rows;
