@@ -226,6 +226,7 @@ pub use session::{
     read_only_residual,
 };
 
+pub mod snippet;
 mod source;
 mod sources;
 pub use source::single_source;
