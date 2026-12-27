@@ -880,7 +880,8 @@ async fn answer(conn: &mut Conn, sql: String, params: Vec<Value>) -> mysql_async
 /// A catalog query in flight as statement `g`. Dropped before it finished, as an MCP cancel
 /// drops it, it parks the query in the slot as a drain and kills it, so the next request's
 /// settle reads back the interruption instead of the session being severed. A COMMIT is parked the
-/// same way but never killed, since one cut short may still have committed.
+/// same way but the drop does not kill it, since one cut short may still have committed; only
+/// the settle that reads it does, once past its cap.
 struct Asked<'a> {
     shared: &'a Shared,
     cancel: &'a MysqlCancel,
@@ -1207,20 +1208,14 @@ impl MysqlDriver {
         }
         let explained = self.explain_fenced(sql).await;
         // Isolate this settle's own outcome from any earlier drain error still waiting.
-        let earlier = lock(&self.shared).unreported.take();
+        let aside = SetAside::new(&self.shared);
         let settled = settle(&self.shared, &self.door, &self.cancel).await;
-        let cleanup = {
-            let mut slot = lock(&self.shared);
-            let cleanup = std::mem::replace(&mut slot.unreported, earlier);
-            if explained.is_err()
-                && let Some(e) = cleanup
-            {
-                slot.unreported.get_or_insert(e);
-                None
-            } else {
-                cleanup
-            }
-        };
+        let mut cleanup = aside.put_back();
+        if explained.is_err()
+            && let Some(e) = cleanup.take()
+        {
+            lock(&self.shared).unreported.get_or_insert(e);
+        }
         let answer = match (explained, settled) {
             (Ok(answer), Ok(())) => answer,
             (Ok(_), Err(ended)) => return Err(ended),
@@ -3000,6 +2995,37 @@ impl<'a> Parked<'a> {
     }
 }
 
+/// The unread error taken out of its slot while a settle uses the slot for its own. Dropped, it
+/// goes back, told as one with what the settle left there.
+struct SetAside<'a> {
+    shared: &'a Shared,
+    earlier: Option<ExecuteError>,
+}
+
+impl<'a> SetAside<'a> {
+    fn new(shared: &'a Shared) -> Self {
+        let earlier = lock(shared).unreported.take();
+        SetAside { shared, earlier }
+    }
+
+    /// Puts the error back in its slot and returns the one the settle left there.
+    fn put_back(mut self) -> Option<ExecuteError> {
+        std::mem::replace(&mut lock(self.shared).unreported, self.earlier.take())
+    }
+}
+
+impl Drop for SetAside<'_> {
+    fn drop(&mut self) {
+        if let Some(earlier) = self.earlier.take() {
+            let mut slot = lock(self.shared);
+            slot.unreported = Some(match slot.unreported.take() {
+                Some(later) => later.behind(&earlier),
+                None => earlier,
+            });
+        }
+    }
+}
+
 /// As `failed`, for the first answer `e` to statement `g`, whose text is `sql`. On a session that
 /// may write it first asks the server whether the statement ran at all.
 async fn first_failed(
@@ -4376,7 +4402,8 @@ mod tests {
 
     /// A connection to a tiny server that answers OK, except where `refusals` says, and the
     /// queries it received, in order; refused ones only when `keep_refused`. After `LEAVE` it
-    /// hangs up on the next one. A look in information_schema gets the count 0.
+    /// hangs up on the next one. A look in information_schema gets the count 0, and a read of
+    /// `explain_json_format_version` the value 0.
     async fn fake_server(
         refusals: Refusals,
         keep_refused: bool,
@@ -4430,14 +4457,18 @@ mod tests {
                         let error = [b"\xff".as_slice(), &number, b"#42S02no such table"];
                         packet(1, &error.concat())
                     }
-                    None if sql.contains("information_schema") => [
-                        packet(1, b"\x01"),
-                        packet(2, b"\x03def\0\0\0\x01n\0\x0c\x2d\0\x04\0\0\0\xfd\0\0\0\0\0"),
-                        packet(3, b"\xfe\0\0\x02\0"),
-                        packet(4, b"\x010"),
-                        packet(5, b"\xfe\0\0\x02\0"),
-                    ]
-                    .concat(),
+                    None if sql.contains("information_schema")
+                        || sql.contains("@@session.expl") =>
+                    {
+                        [
+                            packet(1, b"\x01"),
+                            packet(2, b"\x03def\0\0\0\x01n\0\x0c\x2d\0\x04\0\0\0\xfd\0\0\0\0\0"),
+                            packet(3, b"\xfe\0\0\x02\0"),
+                            packet(4, b"\x010"),
+                            packet(5, b"\xfe\0\0\x02\0"),
+                        ]
+                        .concat()
+                    }
                     None => packet(1, b"\0\0\0\x02\0\0\0"),
                 };
                 if keep_refused || refused.is_none() {
@@ -5310,6 +5341,35 @@ mod tests {
             for (sent, want) in sent.iter().zip(want) {
                 assert!(sent.starts_with(want), "{fence:?}: {sent} is not {want}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explain_dropped_while_it_cleans_up_keeps_an_earlier_refusal() {
+        const RESTORE: &str = "SET SESSION explain_json_format_version = 0";
+        for (refusals, read_only, want) in [
+            (&[(RESTORE, MUTE)] as Refusals, false, "doomed"),
+            // The fence's end fails first, so both are owed.
+            (
+                &[("ROLLBACK", 1146), (RESTORE, MUTE)],
+                true,
+                "an earlier statement failed: doomed (3819); no such table",
+            ),
+        ] {
+            let (conn, queries) = fake_server(refusals, true).await;
+            let mut driver = writing_driver(conn, Flavor::Mysql);
+            driver.read_only = read_only;
+            lock(&driver.shared).unreported = Some(ExecuteError::database("3819", "doomed"));
+            let explain = driver.explain("EXPLAIN SELECT 1", true);
+            let cut = tokio::time::timeout(Duration::from_millis(500), explain).await;
+            assert!(cut.is_err(), "the restore answered: {cut:?}");
+            let sent = lock(&queries).clone();
+            assert!(sent.iter().any(|q| q == "EXPLAIN SELECT 1"), "{sent:?}");
+            let owed = lock(&driver.shared).unreported.take();
+            let Some(ExecuteError::Database { message, .. }) = owed else {
+                panic!("the refusal is lost: {owed:?}");
+            };
+            assert_eq!(message, want);
         }
     }
 

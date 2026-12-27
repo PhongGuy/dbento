@@ -400,18 +400,20 @@ async fn a_missing_table_leaves_no_doubt_whatever_the_row_limit() {
     }
 }
 
-/// Polls the processlist on one connection until a thread matches `filter`.
-async fn wait_for(admin: &mut mysql_async::Conn, filter: &str) {
+/// Polls the processlist on one connection until a thread matches `filter`; false once `limit`
+/// passed without one.
+async fn seen(admin: &mut mysql_async::Conn, filter: &str, limit: std::time::Duration) -> bool {
     use mysql_async::prelude::Queryable;
+    let started = std::time::Instant::now();
     let sql = format!("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE {filter}");
-    for _ in 0..1000 {
+    while started.elapsed() < limit {
         let count: Option<u32> = admin.query_first(&sql).await.unwrap();
         if count != Some(0) {
-            return;
+            return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    panic!("no thread matched {filter}");
+    false
 }
 
 /// The question waits for the table's lock, which DDL took the moment the statement failed. Only
@@ -433,7 +435,8 @@ async fn a_cancel_during_the_question_keeps_the_doubt_and_the_session() {
     let mut admin = fx.db.admin().await;
     let mut s = fx.session(SessionOptions::default()).await;
     let me = crate::support::my_thread_id(&mut s).await;
-    // Without a cancel the question ends after 2 s, so only a faster end is the cancel's.
+    // Without a cancel the question ends after 2 s, so only a faster end is the cancel's. A try
+    // whose steps this test does not see in time proves nothing, and the next one starts.
     let mut stopped = false;
     for _ in 0..5 {
         let mut holder = fx.db.admin().await;
@@ -447,41 +450,49 @@ async fn a_cancel_during_the_question_keeps_the_doubt_and_the_session() {
             .unwrap();
         let cancel = s.cancel_handle();
         let stop = async {
-            wait_for(&mut admin, &format!("ID = {me} AND STATE = 'User lock'")).await;
-            // It gets `t` once the insert lets go, and keeps it while it waits for `u`.
-            let ddl = tokio::spawn(async move {
+            let (step, short) = (Duration::from_secs(10), Duration::from_secs(4));
+            let gated = format!("ID = {me} AND STATE = 'User lock'");
+            let gated = seen(&mut admin, &gated, step).await;
+            // It gets `t` once the insert lets go, and keeps it while it waits for `u`. Never sent
+            // before the insert holds `t`, which would then wait for it.
+            let rename = async move {
                 ddl.query_drop("RENAME TABLE t TO t2, u TO u2")
                     .await
                     .unwrap();
                 ddl.query_drop("RENAME TABLE t2 TO t, u2 TO u")
                     .await
                     .unwrap();
-            });
+            };
+            let ddl = gated.then(|| tokio::spawn(rename));
             let waits = "STATE = 'Waiting for table metadata lock'";
             let db = fx.db.database();
             let queued = format!("DB = '{db}' AND INFO LIKE 'RENAME TABLE t TO%' AND {waits}");
-            wait_for(&mut admin, &queued).await;
+            let queued = gated && seen(&mut admin, &queued, step).await;
             let opened = Instant::now();
             let open = "DO RELEASE_LOCK(CONCAT(DATABASE(), '.gate'))";
             admin.query_drop(open).await.unwrap();
             let asked = format!("ID = {me} AND INFO LIKE 'SHOW CREATE TABLE t%' AND {waits}");
-            wait_for(&mut admin, &asked).await;
-            cancel.cancel();
-            (ddl, opened)
+            let asked = queued && seen(&mut admin, &asked, short).await;
+            if asked {
+                cancel.cancel();
+            }
+            (ddl, opened, asked)
         };
         let failed = async {
             let failed = doubt_of(&mut s, "INSERT INTO t VALUES (1)").await;
             (failed, Instant::now())
         };
         let work = futures_util::future::join(failed, stop);
-        let (((number, doubt), ended), (ddl, opened)) = within("the question", work).await;
+        let (((number, doubt), ended), (ddl, opened, asked)) = within("the question", work).await;
         assert_eq!(number, "1146");
         assert!(doubt.is_some_and(|d| d.contains("may have kept part")));
         let after = within("after", run(&mut s, "SELECT 7", Limits::default()));
         assert_eq!(after.await.remove(0).unwrap().rows, vec![vec![text("7")]]);
         holder.query_drop("ROLLBACK").await.unwrap();
-        within("the rename", ddl).await.unwrap();
-        stopped = ended.duration_since(opened) < Duration::from_secs(2);
+        if let Some(ddl) = ddl {
+            within("the rename", ddl).await.unwrap();
+        }
+        stopped = asked && ended.duration_since(opened) < Duration::from_secs(2);
         if stopped {
             break;
         }

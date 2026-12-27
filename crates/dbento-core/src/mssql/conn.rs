@@ -580,17 +580,7 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                 }
             }
             Request::Settle { statement, done } => {
-                let kept = if statement {
-                    owed.take()
-                } else {
-                    owed.closing.take()
-                };
-                let answer = match (kept, &client) {
-                    (Some(e), _) => Err(e),
-                    (None, Some(_)) => Ok(()),
-                    (None, None) => Err(ExecuteError::SessionClosed),
-                };
-                let _ = done.send(answer);
+                owed.answer_settle(statement, client.is_some(), done);
             }
             Request::Close { done } => {
                 client = None;
@@ -852,7 +842,7 @@ struct Lost(ExecuteError);
 /// see the loss. Each `Next`, settle or close takes one.
 /// A fence verdict takes the statement slot from an older error, since writes may have committed.
 #[derive(Default)]
-struct Owed {
+pub(super) struct Owed {
     statement: Option<ExecuteError>,
     closing: Option<ExecuteError>,
     /// The send in progress met an error, delivered or kept, so its fence count is not judged.
@@ -899,7 +889,7 @@ impl Owed {
     /// Settles the answer of a COMMIT whose caller is gone. A refusal is owed, told as one with a
     /// statement's unread error, and clears `sent`; a success or a COMMIT never sent only clears
     /// it. An unknown fate leaves `sent` set for the session to tell.
-    fn unread_commit(&mut self, answer: Result<(), TxnError>, sent: &AtomicBool) {
+    pub(super) fn unread_commit(&mut self, answer: Result<(), TxnError>, sent: &AtomicBool) {
         // Between two sends, so the fence's own mark stays as it was.
         let send_failed = self.send_failed;
         match answer {
@@ -936,6 +926,33 @@ impl Owed {
             self.keep_closed();
         }
         lost
+    }
+
+    /// Answers `Request::Settle` on a session whose client is still there, or not (`open`). An
+    /// error whose caller is gone goes back to its slot, so the next settle tells it.
+    pub(super) fn answer_settle(
+        &mut self,
+        statement: bool,
+        open: bool,
+        done: oneshot::Sender<Result<(), ExecuteError>>,
+    ) {
+        let slot = if statement && self.statement.is_some() {
+            &mut self.statement
+        } else {
+            &mut self.closing
+        };
+        let Some(e) = slot.take() else {
+            let answer = if open {
+                Ok(())
+            } else {
+                Err(ExecuteError::SessionClosed)
+            };
+            let _ = done.send(answer);
+            return;
+        };
+        if let Err(unheard) = done.send(Err(e)) {
+            *slot = unheard.err();
+        }
     }
 
     fn take(&mut self) -> Option<ExecuteError> {

@@ -1048,6 +1048,29 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_settle_nobody_waits_for_leaves_what_a_lost_session_owes() {
+        let mut owed = conn::Owed::default();
+        let sent = AtomicBool::new(true);
+        for e in [ExecuteError::Timeout, ExecuteError::StoppedAtDrainCap] {
+            owed.unread_commit(Err(e.into()), &sent);
+        }
+        // Every settle is dropped before its answer once, then asked again.
+        for (statement, want) in [
+            (false, "row limit"),
+            (true, "timed out"),
+            (true, "is closed"),
+        ] {
+            let (gone, unread) = oneshot::channel();
+            drop(unread);
+            owed.answer_settle(statement, false, gone);
+            let (done, wait) = oneshot::channel();
+            owed.answer_settle(statement, false, done);
+            let told = wait.await.unwrap().unwrap_err().to_string();
+            assert!(told.contains(want), "{statement}: {told}");
+        }
+    }
+
     // The settle comes second, so the thread owes the refusal before it is asked what it owes.
     #[tokio::test]
     async fn a_dropped_commits_answer_goes_to_the_thread_before_the_settle() {
@@ -1070,28 +1093,34 @@ mod tests {
                 assert!(thread.try_recv().is_err(), "asked before the answer");
                 assert!(reply.send(refused()).is_ok(), "no reader");
             }
-            let play = async {
+            // The thread, which keeps what it owes as the real one does.
+            tokio::spawn(async move {
+                let mut owed = conn::Owed::default();
                 match thread.recv().await {
                     Some(Request::UnreadCommit { answer, sent }) => {
                         assert!(matches!(answer, Err(TxnError::Session(_))), "{answer:?}");
-                        sent.store(false, Ordering::SeqCst);
+                        owed.unread_commit(answer, &sent);
                     }
                     _ => panic!("the thread was not told of the refusal first"),
                 }
-                while let Some(Request::Settle { statement: s, done }) = thread.recv().await {
-                    assert_eq!(s, statement);
-                    // The dropped settle asked too, and nobody reads that answer.
-                    if done.send(Ok(())).is_ok() {
-                        return;
-                    }
+                while let Some(Request::Settle { statement, done }) = thread.recv().await {
+                    owed.answer_settle(statement, true, done);
                 }
-                panic!("the settle never came");
+            });
+            let mut told = Vec::new();
+            // Asked for a lost session only, the thread keeps the refusal for the next full settle.
+            for full in [statement, true, true] {
+                let settle = requests.settle(full);
+                let ended = tokio::time::timeout(Duration::from_secs(10), settle).await;
+                told.push(ended.expect("the settle ends").err().map(|e| e.to_string()));
+            }
+            let refusal = Some("doomed (3998)".to_owned());
+            let want = if statement {
+                [refusal, None, None]
+            } else {
+                [None, refusal, None]
             };
-            let both = futures_util::future::join(requests.settle(statement), play);
-            let (told, ()) = tokio::time::timeout(Duration::from_secs(10), both)
-                .await
-                .expect("the settle ends");
-            assert!(told.is_ok(), "{told:?}");
+            assert_eq!(told, want, "answered first {answered_first}, {statement}");
             assert!(!sent.load(Ordering::SeqCst));
         }
     }
