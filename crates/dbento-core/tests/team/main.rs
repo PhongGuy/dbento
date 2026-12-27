@@ -5,6 +5,8 @@ mod api;
 mod clone;
 mod commit;
 mod folder;
+#[path = "../holder.rs"]
+mod holder;
 mod live;
 mod merge;
 mod potluck;

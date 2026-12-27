@@ -1,4 +1,5 @@
 #![cfg(unix)]
+use crate::holder::Holder;
 use crate::potluck::{answer, blocking, fresh_token, me, ws};
 use crate::support::{Sandbox, read, write};
 use dbento_core::paths::StatePaths;
@@ -459,6 +460,275 @@ async fn keep_mine_never_writes_over_a_database() {
     e.conflicted().await;
     std::fs::write(e.ws.join("dbento.toml"), DATABASE).unwrap();
     refused_keep_mine(&e, "dbento.toml is a database file").await;
+}
+
+/// How keeping mine has something of mine to keep.
+#[derive(Debug, Clone, Copy)]
+enum Mine {
+    Copy,
+    Delete,
+}
+
+impl Env {
+    fn store(&self) -> ConflictStore {
+        ConflictStore::for_workspace(&self.paths, &self.ws).unwrap()
+    }
+
+    /// Saves `mine` for `rel` as a conflict would: an owner-only file.
+    fn keep(&self, rel: &str, mine: Mine) {
+        let store = self.store();
+        let (at, text) = match mine {
+            Mine::Copy => (store.copy_path(rel), "mine"),
+            Mine::Delete => (store.mark_path(rel), ""),
+        };
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let mut tmp = tempfile::NamedTempFile::new_in(at.parent().unwrap()).unwrap();
+        std::io::Write::write_all(&mut tmp, text.as_bytes()).unwrap();
+        tmp.persist(&at).unwrap();
+    }
+
+    /// Keeping `mine` on `rel` fails with `why` and what was saved stays.
+    async fn refuses(&self, rel: &str, mine: Mine, why: &str) {
+        self.keep(rel, mine);
+        let e = self.resolve(rel, Resolution::KeepMine).await.unwrap_err();
+        assert_eq!(e.to_string(), why, "{mine:?}");
+        let store = self.store();
+        let saved = match mine {
+            Mine::Copy => store.copy_path(rel),
+            Mine::Delete => store.mark_path(rel),
+        };
+        assert!(saved.is_file(), "{mine:?}: what was saved stays");
+        std::fs::remove_file(saved).unwrap();
+    }
+
+    /// Keeps `mine` on `rel`; the sync that follows may say anything about other files.
+    async fn keeps(&self, rel: &str, mine: Mine) {
+        self.keep(rel, mine);
+        match self.resolve(rel, Resolution::KeepMine).await {
+            Ok(_) | Err(ResolveError::Sync(_)) => {}
+            Err(e) => panic!("{rel} {mine:?}: {e}"),
+        }
+        assert!(no_temps(&self.ws), "a temp file was left");
+    }
+}
+
+fn no_temps(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().all(|e| {
+        let name = e.unwrap().file_name();
+        !name.to_string_lossy().starts_with(".dbento-export-")
+    })
+}
+
+fn rows(file: &Path) -> i64 {
+    let c = rusqlite::Connection::open(file).unwrap();
+    c.query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn keep_mine_never_takes_a_database_another_program_holds() {
+    let e = joined().await;
+    let file = e.ws.join("app.db");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1)")
+        .unwrap();
+    let holder = Holder::idle(&file);
+    for mine in [Mine::Copy, Mine::Delete] {
+        e.refuses("app.db", mine, "app.db is a database file").await;
+        let why = "app.db-wal belongs to the database app.db";
+        std::fs::write(e.ws.join("app.db-wal"), "").unwrap();
+        e.refuses("app.db-wal", mine, why).await;
+        std::fs::remove_file(e.ws.join("app.db-wal")).unwrap();
+    }
+    std::fs::write(e.ws.join("new.db"), "").unwrap();
+    for mine in [Mine::Copy, Mine::Delete] {
+        let why = "new.db is empty and may be a new database";
+        e.refuses("new.db", mine, why).await;
+    }
+    holder.commit();
+    assert_eq!(rows(&file), 2);
+}
+
+#[tokio::test]
+async fn a_refused_keep_mine_leaves_this_process_s_lock_on_the_database() {
+    let e = joined().await;
+    // A session holds this while it is open; the plain connection below cannot.
+    let _hold = file_look::EngineHold::new();
+    let file = e.ws.join("app.db");
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch("CREATE TABLE t(a); BEGIN IMMEDIATE; INSERT INTO t VALUES (1)")
+        .unwrap();
+    for mine in [Mine::Copy, Mine::Delete] {
+        e.refuses("app.db", mine, "app.db is a database file").await;
+        assert_eq!(Holder::insert(&file), "database is locked", "{mine:?}");
+    }
+    c.execute_batch("COMMIT").unwrap();
+    drop(c);
+    assert_eq!(rows(&file), 1);
+}
+
+#[tokio::test]
+async fn keep_my_delete_removes_an_ordinary_file_and_one_that_is_gone_already() {
+    let e = joined().await;
+    std::fs::write(e.ws.join("notes.txt"), "old").unwrap();
+    for _ in 0..2 {
+        e.keeps("notes.txt", Mine::Delete).await;
+        assert!(!e.ws.join("notes.txt").exists());
+        assert!(!e.store().mark_path("notes.txt").exists());
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[tokio::test]
+    async fn keep_mine_takes_a_link_s_place_and_leaves_its_target_alone() {
+        let e = joined().await;
+        let outside = e.sb.path().join("outside.db");
+        std::fs::write(&outside, DATABASE).unwrap();
+        for target in [outside.clone(), e.sb.path().join("missing")] {
+            for mine in [Mine::Copy, Mine::Delete] {
+                let link = e.ws.join("link.txt");
+                symlink(&target, &link).unwrap();
+                e.keeps("link.txt", mine).await;
+                assert!(!link.is_symlink(), "{mine:?}");
+                match mine {
+                    Mine::Copy => {
+                        assert_eq!(std::fs::read(&link).unwrap(), b"mine");
+                        std::fs::remove_file(&link).unwrap();
+                    }
+                    Mine::Delete => assert!(!link.exists()),
+                }
+            }
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(), DATABASE);
+        assert!(!e.sb.path().join("missing").exists());
+    }
+
+    #[tokio::test]
+    async fn keep_mine_never_goes_through_a_linked_folder() {
+        let e = joined().await;
+        let outside = e.sb.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("a.txt"), "theirs").unwrap();
+        std::fs::create_dir(e.ws.join("real")).unwrap();
+        symlink(&outside, e.ws.join("real/linked")).unwrap();
+        let why =
+            "real/linked is a link to another folder; put a real folder there, then try again";
+        for mine in [Mine::Copy, Mine::Delete] {
+            e.refuses("real/linked/a.txt", mine, why).await;
+            e.refuses("real/linked/new/b.txt", mine, why).await;
+        }
+        assert_eq!(std::fs::read(outside.join("a.txt")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn keep_mine_gives_a_new_file_the_umask_s_mode_and_keeps_an_old_one_s() {
+        let e = joined().await;
+        std::fs::write(e.ws.join("plain.txt"), "").unwrap();
+        let file = e.ws.join("sub/new.txt");
+        for old in [None, Some(0o640), Some(0o600)] {
+            if let Some(old) = old {
+                chmod(&file, old);
+            }
+            e.keeps("sub/new.txt", Mine::Copy).await;
+            assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+            let want = old.unwrap_or(mode(&e.ws.join("plain.txt")));
+            assert_eq!(mode(&file), want, "{old:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keep_mine_names_a_folder_that_takes_no_file() {
+        let e = joined().await;
+        let shut = e.ws.join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::write(shut.join("a.txt"), "old").unwrap();
+        e.keep("shut/a.txt", Mine::Copy);
+        chmod(&shut, 0o555);
+        let probe = std::fs::write(shut.join("probe"), "");
+        let got = e.resolve("shut/a.txt", Resolution::KeepMine).await;
+        chmod(&shut, 0o755);
+        assert!(probe.is_err(), "run this as a user, not root");
+        assert_eq!(
+            got.unwrap_err().to_string(),
+            "no file can be created in the folder of shut/a.txt: permission denied; make it \
+             writable, then try again"
+        );
+        assert_eq!(std::fs::read(shut.join("a.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&shut).unwrap().count(), 1);
+        assert!(e.store().copy_path("shut/a.txt").is_file());
+    }
+
+    // A file size limit stops the write halfway, as a full disk does. It holds for a whole
+    // process, so the child gets the long file it copies from here.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_disk_that_fills_halfway_keeps_the_old_file_and_the_saved_copy() {
+        const LONG: &str = "DBENTO_TEST_FULL_DISK_KEEP_MINE";
+        const NAME: &str =
+            "folder::unix::a_disk_that_fills_halfway_keeps_the_old_file_and_the_saved_copy";
+        let Some(long) = std::env::var_os(LONG) else {
+            let dir = tempfile::tempdir().unwrap();
+            let long = dir.path().join("long");
+            std::fs::write(&long, "x".repeat(1024 * 1024)).unwrap();
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("trap '' XFSZ; ulimit -f 512 && exec \"$0\" --exact \"$1\"")
+                .arg(std::env::current_exe().unwrap())
+                .arg(NAME)
+                .env(LONG, &long)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        };
+        let e = joined().await;
+        let file = e.ws.join("a.txt");
+        std::fs::write(&file, "old").unwrap();
+        chmod(&file, 0o640);
+        e.keep("a.txt", Mine::Copy);
+        let copy = e.store().copy_path("a.txt");
+        std::fs::remove_file(&copy).unwrap();
+        symlink(long, &copy).unwrap();
+        let got = e.resolve("a.txt", Resolution::KeepMine).await.unwrap_err();
+        let got = got.to_string();
+        assert!(got.starts_with("cannot write a.txt: "), "{got}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(mode(&file), 0o640);
+        assert!(copy.is_file(), "the copy stays");
+        assert!(no_temps(&e.ws), "a temp file was left");
+    }
+}
+
+#[tokio::test]
+async fn keeping_mine_twice_at_once_writes_it_once_and_whole() {
+    let e = joined().await;
+    std::fs::write(e.ws.join("a.txt"), "old").unwrap();
+    e.keep("a.txt", Mine::Copy);
+    let (a, b) = tokio::join!(
+        e.resolve("a.txt", Resolution::KeepMine),
+        e.resolve("a.txt", Resolution::KeepMine)
+    );
+    // The repo lock lets one write; the other finds nothing saved, or the lock still held.
+    let wrote = |r: &Result<_, _>| matches!(r, Ok(_) | Err(ResolveError::Sync(_)));
+    let ended = [&a, &b];
+    assert_eq!(ended.iter().filter(|r| wrote(r)).count(), 1, "{ended:?}");
+    assert_eq!(std::fs::read(e.ws.join("a.txt")).unwrap(), b"mine");
+    assert!(no_temps(&e.ws), "a temp file was left");
 }
 
 #[test]
