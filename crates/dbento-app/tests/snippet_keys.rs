@@ -3,7 +3,10 @@ use crate::snippet_editor::{
     BODY, TEXT, editor, expand, expanded, place, press, selected, selection, stop, tab, text, typed,
 };
 use crate::support::{Opened, opened, present, wait_real};
-use gpui_kit::{AppContext as _, Focusable as _, TestAppContext};
+use gpui_kit::component::input::Escape;
+use gpui_kit::test::TestInput;
+use gpui_kit::{AppContext as _, Bounds, ElementInputHandler, Focusable as _, TestAppContext};
+use std::{cell::Cell, rc::Rc};
 
 fn menu(cx: &mut TestAppContext, o: &Opened) -> Vec<String> {
     if !present(cx, o.win, "completion-popup") {
@@ -13,6 +16,11 @@ fn menu(cx: &mut TestAppContext, o: &Opened) -> Vec<String> {
     popup.read_with(cx, |p, _| {
         p.items().iter().map(|i| i.label.clone()).collect()
     })
+}
+fn editor_focused(cx: &mut TestAppContext, o: &Opened) -> bool {
+    let e = editor(cx, o);
+    cx.update_window(o.win, |_, w, cx| e.read(cx).focus_handle(cx).is_focused(w))
+        .unwrap()
 }
 /// The app on a database with table Album, its catalog loaded, and `source` expanded.
 fn with_album(cx: &mut TestAppContext, source: &str) -> Opened {
@@ -152,19 +160,67 @@ fn shift_tab_on_the_first_stop_closes_the_popup(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn tab_in_the_search_panel_leaves_the_stop_alone(cx: &mut TestAppContext) {
+fn shift_tab_without_a_stop_outdents_past_an_open_popup(cx: &mut TestAppContext) {
+    let o = with_album(cx, "  SELECT * FROM ");
+    typed(cx, &o, "Alb");
+    assert_eq!(menu(cx, &o), ["Album"]);
+    assert_eq!(stop(cx, &o), None);
+    press(cx, &o, "shift-tab");
+    assert_eq!(text(cx, &o), "SELECT * FROM Alb");
+    assert!(menu(cx, &o).is_empty());
+}
+
+// Each key is checked on its own: a jump there and back would end where it began.
+#[gpui_kit::test]
+fn keys_in_the_search_panel_leave_the_stop_alone(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     place(cx, &o, "", 0);
     expand(cx, &o, 0..0, BODY);
     press(cx, &o, "ctrl-f");
     present(cx, o.win, "editor");
+    assert!(!editor_focused(cx, &o), "the search panel took the focus");
+    let before = (TEXT.to_owned(), 7..11, Some(7..11));
+    for key in ["tab", "shift-tab", "escape"] {
+        assert!(!editor_focused(cx, &o), "{key} goes to the panel");
+        press(cx, &o, key);
+        let after = (text(cx, &o), selection(cx, &o), stop(cx, &o));
+        assert_eq!(after, before, "after {key}");
+    }
+    assert!(editor_focused(cx, &o), "Escape closed the panel");
+}
+
+#[gpui_kit::test]
+fn escape_while_composing_keeps_the_session(cx: &mut TestAppContext) {
+    let o = expanded(cx);
     let e = editor(cx, &o);
-    let focused = cx
-        .update_window(o.win, |_, w, cx| e.read(cx).focus_handle(cx).is_focused(w))
-        .unwrap();
-    assert!(!focused, "the search panel took the focus");
-    let before = selection(cx, &o);
-    press(cx, &o, "tab");
-    press(cx, &o, "shift-tab");
-    assert_eq!((text(cx, &o), selection(cx, &o)), (TEXT.into(), before));
+    cx.update_window(o.win, |_, w, cx| {
+        let handler = ElementInputHandler::new(Bounds::default(), e.clone());
+        TestInput::new(handler, w).compose_text(None, "ni", Some(2..2), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(e.read_with(cx, |e, _| e.is_composing()));
+    press(cx, &o, "escape");
+    assert!(
+        !e.read_with(cx, |e, _| e.is_composing()),
+        "it was the input method's"
+    );
+    assert_eq!(text(cx, &o), "SELECT ni FROM tbl WHERE ");
+    assert_eq!(stop(cx, &o), Some(7..9));
+}
+
+// The editor passes on an Escape it has no use for, so a listener behind it sees each one
+// that the session did not keep.
+#[gpui_kit::test]
+fn escape_that_ends_the_session_goes_no_further(cx: &mut TestAppContext) {
+    let o = expanded(cx);
+    let seen = Rc::new(Cell::new(0));
+    let count = Rc::clone(&seen);
+    cx.update(|cx| {
+        cx.on_action(move |_: &Escape, _| count.set(count.get() + 1));
+    });
+    press(cx, &o, "escape");
+    assert_eq!((stop(cx, &o), seen.get()), (None, 0));
+    press(cx, &o, "escape");
+    assert_eq!(seen.get(), 1, "without a session it passes through");
 }
