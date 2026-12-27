@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use dbento_core::{
-    ConnectionConfig, DownloadError, DownloadOptions, Engine, ObjectKey, SessionOptions, Workspace,
-    display_key,
+    ConnectionConfig, DownloadError, DownloadOptions, Engine, LandError, ObjectKey, SessionOptions,
+    Workspace, display_key,
 };
 
 use crate::Exit;
@@ -21,7 +21,7 @@ pub(crate) struct DownloadArgs {
     /// The file to write.
     #[arg(short, long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     output: PathBuf,
-    /// Replace the file when it already exists.
+    /// Replace the file when it already exists; a database file never is.
     #[arg(long)]
     force: bool,
     /// Refuse a larger object: bytes, or a KiB, MiB or GiB suffix.
@@ -127,6 +127,14 @@ fn failure(e: &DownloadError, shown: &str, dest: &Path) -> (String, Exit) {
         DownloadError::Cancelled => ("interrupted".to_owned(), Exit::Failed),
         DownloadError::Destination(kind) => {
             (format!("error: cannot write {dest}: {kind}"), Exit::Failed)
+        }
+        DownloadError::Refused(e) => {
+            let exit = if matches!(e, LandError::Folder { .. }) {
+                Exit::Failed
+            } else {
+                Exit::Refused
+            };
+            (format!("error: {e}"), exit)
         }
         // The store's words and a not-found key can carry raw key bytes, so they are escaped.
         other => (

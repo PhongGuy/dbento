@@ -1,7 +1,10 @@
-use super::support::{client, get, head, key, names, stub};
+use super::holder::Holder;
+use super::support::{client, gated, get, head, key, names, stub};
 use crate::aws::AwsCancel;
 use crate::s3::download::download;
-use crate::{DownloadError, DownloadOptions, ObjectBrowseError};
+use crate::{DownloadError, DownloadOptions, LandError, ObjectBrowseError};
+use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 #[tokio::test]
@@ -26,7 +29,7 @@ async fn writes_through_a_sibling_partial_then_renames() {
 }
 
 #[tokio::test]
-async fn the_partial_is_a_hidden_random_sibling_while_bytes_arrive() {
+async fn the_partial_is_a_hidden_sibling_while_bytes_arrive() {
     let s = stub(vec![head(100), get(100, &[7; 10], true)]).await;
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("out.bin");
@@ -39,13 +42,7 @@ async fn the_partial_is_a_hidden_random_sibling_while_bytes_arrive() {
         names(dir.path())
     });
     assert_eq!(during.len(), 1, "{during:?}");
-    let n = &during[0];
-    assert!(
-        n.starts_with(".out.bin.")
-            && n.ends_with(".partial")
-            && n.len() == ".out.bin.".len() + 8 + ".partial".len(),
-        "{n}"
-    );
+    assert!(during[0].starts_with(".dbento-export-"), "{during:?}");
     assert!(matches!(result, Err(DownloadError::Timeout)), "{result:?}");
     assert!(names(dir.path()).is_empty());
 }
@@ -170,7 +167,7 @@ async fn cancel_mid_body_deletes_the_partial() {
 }
 
 #[tokio::test]
-async fn a_missing_directory_is_a_destination_error() {
+async fn a_missing_directory_is_named_before_any_request() {
     let s = stub(vec![head(1), get(1, b"x", false)]).await;
     let dir = tempfile::tempdir().unwrap();
     let e = download(
@@ -182,12 +179,10 @@ async fn a_missing_directory_is_a_destination_error() {
     )
     .await;
     assert!(
-        matches!(
-            e,
-            Err(DownloadError::Destination(std::io::ErrorKind::NotFound))
-        ),
+        matches!(&e, Err(DownloadError::Refused(LandError::Folder { .. }))),
         "{e:?}"
     );
+    assert_eq!(s.seen.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -255,4 +250,226 @@ async fn a_forbidden_head_is_remote_access_denied() {
         "{e:?}"
     );
     assert!(names(dir.path()).is_empty());
+}
+
+/// Downloads `body` over `dest`, whatever is there.
+async fn forced(body: &[u8], dest: &Path) -> Result<(), DownloadError> {
+    let s = stub(vec![head(body.len()), get(body.len(), body, false)]).await;
+    let opts = DownloadOptions::default().with_force(true);
+    download(&client(s.port), &AwsCancel::new(), &key(), dest, &opts)
+        .await
+        .map(drop)
+}
+
+/// Downloads over `dest` with force, which must be refused as `why` before any request.
+async fn refused_unasked(dest: &Path, why: &str) {
+    let s = stub(vec![]).await;
+    let opts = DownloadOptions::default().with_force(true);
+    let e = download(&client(s.port), &AwsCancel::new(), &key(), dest, &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(e.to_string(), why);
+    assert_eq!(s.seen.load(Ordering::SeqCst), 0, "no request");
+}
+
+fn database(file: &Path) -> rusqlite::Connection {
+    let c = rusqlite::Connection::open(file).unwrap();
+    c.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1)")
+        .unwrap();
+    c
+}
+
+fn rows(file: &Path) -> i64 {
+    let c = rusqlite::Connection::open(file).unwrap();
+    c.query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap()
+}
+
+const IS_DATABASE: &str = "app.db is a database file; choose another name, or delete it first";
+
+#[tokio::test]
+async fn a_database_another_program_holds_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.db");
+    drop(database(&file));
+    let holder = Holder::idle(&file);
+    refused_unasked(&file, IS_DATABASE).await;
+    holder.commit();
+    assert_eq!(rows(&file), 2);
+    assert_eq!(names(dir.path()), ["app.db"]);
+}
+
+#[tokio::test]
+async fn a_refused_download_leaves_this_process_s_lock_on_the_database() {
+    // A session holds this while it is open; the plain connection below cannot.
+    let _hold = crate::file_look::EngineHold::new();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.db");
+    let c = database(&file);
+    c.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (2)")
+        .unwrap();
+    refused_unasked(&file, IS_DATABASE).await;
+    assert_eq!(Holder::insert(&file), "database is locked");
+    c.execute_batch("COMMIT").unwrap();
+    drop(c);
+    assert_eq!(rows(&file), 2);
+}
+
+#[tokio::test]
+async fn a_target_that_becomes_a_database_meanwhile_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out.bin");
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let s = gated(
+        vec![head(3), get(3, b"new", false)],
+        std::sync::Arc::clone(&gate),
+    )
+    .await;
+    let (c, cancel, k) = (client(s.port), AwsCancel::new(), key());
+    let opts = DownloadOptions::default().with_force(true);
+    // The first check has passed once the server is asked.
+    let (e, ()) = tokio::join!(download(&c, &cancel, &k, &dest, &opts), async {
+        while s.seen.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(database(&dest));
+        gate.wait().await;
+    });
+    assert!(
+        matches!(&e, Err(DownloadError::Refused(LandError::Database { .. }))),
+        "{e:?}"
+    );
+    assert_eq!(rows(&dest), 1);
+    assert_eq!(names(dir.path()), ["out.bin"]);
+}
+
+#[tokio::test]
+async fn two_downloads_to_one_path_at_once_leave_one_whole_file() {
+    for force in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        if force {
+            std::fs::write(&dest, "old").unwrap();
+        }
+        // Neither server answers before both downloads have made their file and asked.
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let opts = DownloadOptions::default().with_force(force);
+        let one = |byte: u8| {
+            let (gate, dest, opts) = (std::sync::Arc::clone(&gate), &dest, &opts);
+            async move {
+                let s = gated(vec![head(9000), get(9000, &[byte; 9000], false)], gate).await;
+                download(&client(s.port), &AwsCancel::new(), &key(), dest, opts).await
+            }
+        };
+        let (a, b) = tokio::join!(one(b'a'), one(b'b'));
+        let ended = [a, b];
+        let won = ended.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(won, if force { 2 } else { 1 }, "{ended:?}");
+        for lost in ended.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(matches!(lost, DownloadError::Exists), "{lost:?}");
+        }
+        let got = std::fs::read(&dest).unwrap();
+        assert!(got == [b'a'; 9000] || got == [b'b'; 9000]);
+        assert_eq!(names(dir.path()), ["out.bin"]);
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[tokio::test]
+    async fn a_forced_download_through_a_link_writes_the_file_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        std::fs::write(at("real.bin"), "old").unwrap();
+        symlink("real.bin", at("link.bin")).unwrap();
+        forced(b"new", &at("link.bin")).await.unwrap();
+        assert!(at("link.bin").is_symlink(), "the link survives");
+        assert_eq!(std::fs::read(at("real.bin")).unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn a_new_file_follows_the_umask_and_an_old_one_keeps_its_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dest, plain) = (dir.path().join("out.bin"), dir.path().join("plain"));
+        std::fs::write(&plain, "").unwrap();
+        for old in [None, Some(0o640), Some(0o600)] {
+            if let Some(old) = old {
+                chmod(&dest, old);
+            }
+            forced(b"new", &dest).await.unwrap();
+            assert_eq!(mode(&dest), old.unwrap_or(mode(&plain)), "{old:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_takes_no_file_is_named_before_any_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let shut = dir.path().join("shut");
+        let dest = shut.join("out.bin");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::write(&dest, "old").unwrap();
+        chmod(&shut, 0o555);
+        let probe = std::fs::write(shut.join("probe"), "");
+        let why = format!(
+            "no file can be created in {}, so choose another folder: permission denied",
+            shut.display()
+        );
+        // The mode is put back before a failed check can leave the folder undeletable.
+        let run = tokio::spawn({
+            let dest = dest.clone();
+            async move { refused_unasked(&dest, &why).await }
+        });
+        let refused = run.await;
+        chmod(&shut, 0o755);
+        assert!(probe.is_err(), "run this as a user, not root");
+        refused.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        assert_eq!(names(&shut), ["out.bin"]);
+    }
+
+    // A file size limit stops the write halfway, as a full disk does. It holds for a whole
+    // process, so the download runs in a child that ignores the signal sent with the error.
+    #[tokio::test]
+    async fn a_disk_that_fills_halfway_keeps_the_old_file_and_its_mode() {
+        const DIR: &str = "DBENTO_TEST_FULL_DISK_DOWNLOAD";
+        const NAME: &str =
+            "s3::download::tests::unix::a_disk_that_fills_halfway_keeps_the_old_file_and_its_mode";
+        if let Some(dir) = std::env::var_os(DIR) {
+            let e = forced(&[7; 1024 * 1024], &Path::new(&dir).join("out.bin")).await;
+            let full = std::io::ErrorKind::FileTooLarge;
+            assert!(
+                matches!(&e, Err(DownloadError::Destination(kind)) if *kind == full),
+                "{e:?}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        std::fs::write(&dest, "old").unwrap();
+        chmod(&dest, 0o640);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("trap '' XFSZ; ulimit -f 64 && exec \"$0\" --exact \"$1\"")
+            .arg(std::env::current_exe().unwrap())
+            .arg(NAME)
+            .env(DIR, dir.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        assert_eq!(mode(&dest), 0o640);
+        assert_eq!(names(dir.path()), ["out.bin"]);
+    }
 }

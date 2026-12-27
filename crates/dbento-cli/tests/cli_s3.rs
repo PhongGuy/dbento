@@ -64,6 +64,13 @@ async fn download_writes_the_object_and_refuses_to_overwrite_without_force() {
         std::fs::metadata(ws.path().join("big.bin")).unwrap().len(),
         3 << 20
     );
+    drop(
+        rusqlite::Connection::open(ws.path().join("own.db"))
+            .map(|c| c.execute_batch("CREATE TABLE t(a)")),
+    );
+    let (code, _, err) = run(&ws, &["download", "s3", &url, "-o", "own.db", "--force"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("error: own.db is a database file"), "{err}");
 }
 
 #[tokio::test]
