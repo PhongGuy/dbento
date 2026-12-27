@@ -807,3 +807,5 @@ mod duck {
 
 #[cfg(feature = "duckdb")]
 mod aliases;
+
+mod replace;

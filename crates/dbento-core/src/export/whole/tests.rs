@@ -351,6 +351,28 @@ async fn an_xlsx_save_that_runs_out_of_disk_fails_as_a_write_and_leaves_nothing(
     assert_eq!(count(&dir), 1);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_csv_save_that_runs_out_of_disk_halfway_keeps_the_old_file_and_its_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (dir, ws) = lite("CREATE TABLE t(a)");
+    let mut s = lite_session(&ws, SessionOptions::default()).await;
+    let out = dir.path().join("disk.csv");
+    std::fs::write(&out, "old").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let job = ExportJob::new(MANY_ROWS, ExportFormat::Csv, &out, ExportOptions::default())
+        .with_room(100_000);
+    let r = export_statement(&mut s, job, &ExportCancel::new(), &quiet).await;
+    assert!(
+        matches!(&r, Err(ExportError::Io { source }) if source.kind() == std::io::ErrorKind::StorageFull),
+        "{r:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "old");
+    let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+    assert!(temps(&dir).is_empty(), "{:?}", temps(&dir));
+}
+
 #[test]
 fn pragma_counts_as_a_whole_word_anywhere() {
     for sql in [
