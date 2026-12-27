@@ -18,6 +18,8 @@ pub use file_open::{
 
 #[doc(hidden)]
 pub use dbento_workspace::file_look;
+#[doc(hidden)]
+pub use dbento_workspace::{LandError, Landing, Over, refuse_database};
 
 mod folder;
 pub use folder::{FolderPath, FolderPathError, WorkspaceItem};

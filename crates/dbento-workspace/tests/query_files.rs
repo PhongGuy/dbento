@@ -430,3 +430,48 @@ fn query_io_errors_name_the_file_relative_to_the_workspace() {
     let gone = ws.read_query(&q).unwrap_err().to_string();
     assert!(gone.starts_with("cannot access queries/q.sql: "), "{gone}");
 }
+
+#[test]
+fn a_database_under_queries_is_never_replaced() {
+    let (dir, ws) = workspace();
+    fs::create_dir_all(dir.path().join("queries/lite")).unwrap();
+    let file = dir.path().join("queries/lite/q.sql");
+    fs::write(&file, b"SQLite format 3\0pages").unwrap();
+    match ws.write_query(Path::new("queries/lite/q.sql"), "SELECT 1") {
+        Err(QueryFileError::Refused { path, reason }) => {
+            assert_eq!(path, Path::new("queries/lite/q.sql"));
+            assert!(reason.starts_with("q.sql is a database file"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fs::read(&file).unwrap(), b"SQLite format 3\0pages");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_inside_queries_survives_a_save_and_its_target_is_written() {
+    let (dir, ws) = workspace();
+    // The folder itself may be a link, so messages must not show where it leads.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("queries")).unwrap();
+    fs::create_dir(elsewhere.path().join("lite")).unwrap();
+    let real = elsewhere.path().join("lite/real.sql");
+    fs::write(&real, "SELECT 1").unwrap();
+    let link = dir.path().join("queries/alias.sql");
+    std::os::unix::fs::symlink("lite/real.sql", &link).unwrap();
+    let q = ws
+        .write_query(Path::new("queries/alias.sql"), "SELECT 2")
+        .unwrap();
+    assert_eq!(q.path(), Path::new("queries/alias.sql"));
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&real).unwrap(), "SELECT 2");
+
+    fs::write(&real, b"SQLite format 3\0pages").unwrap();
+    match ws.write_query(Path::new("queries/alias.sql"), "SELECT 3") {
+        Err(QueryFileError::Refused { path, reason }) => {
+            assert_eq!(path, Path::new("queries/alias.sql"));
+            assert!(reason.starts_with("real.sql is a database"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
