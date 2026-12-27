@@ -618,7 +618,8 @@ once, and has no leading zero. Stops cannot stand inside each other, and a file 
 the final one. Line breaks at the end of the file are dropped, and lines after the first are
 indented like the line you typed the word on.
 
-A file is refused, and named with the reason in a line above the editor, when:
+A file is refused when one of these holds. A line above the editor names the first such file with
+the reason and counts the rest, and **Show all** lists every one:
 
 - its name or engine is wrong, or another file's name differs from it only in case (then both are);
 - it is a link or not a regular file;
@@ -628,9 +629,10 @@ A file is refused, and named with the reason in a line above the editor, when:
   in some emoji), or a private or unassigned code point. A byte order mark at the start is allowed;
 - a stop is malformed.
 
-The other files still load. The folder holds at most 48 `.sql` files and 1,000 entries of any
-kind; with more, none load. `snippets/` itself must be a real folder, not a link. When too many
-database files are in use at once, the files not read yet are left out until you reload.
+The other files still load. A file that could not be read may need **Reload** once it is fixed. The
+folder holds at most 48 `.sql` files and 1,000 entries of any kind; with more, none load.
+`snippets/` itself must be a real folder, not a link. When too many database files are in use at
+once, the files not read yet are left out until you reload.
 
 In a team workspace the folder is synced like `queries/`. If `.gitignore` excludes it, new files in
 it stay out of the sync, while files the team already tracks still follow. That does not protect
