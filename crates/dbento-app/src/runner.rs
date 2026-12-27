@@ -701,7 +701,7 @@ impl Inbox {
         self.take_arrival(|a| wanted(&a.command)).map(|a| a.command)
     }
 
-    fn take_arrival(&self, wanted: impl Fn(&Arrival) -> bool) -> Option<Arrival> {
+    fn take_arrival(&self, wanted: impl FnMut(&Arrival) -> bool) -> Option<Arrival> {
         let mut passed = lock(&self.passed);
         while let Ok(command) = self.queue.try_recv() {
             passed.push_back(Arrival::now(command));
@@ -713,9 +713,14 @@ impl Inbox {
     /// The earliest time that `when` gives a command already read past.
     fn earliest(
         &self,
-        when: impl Fn(&Arrival) -> Option<tokio::time::Instant>,
+        when: impl FnMut(&Arrival) -> Option<tokio::time::Instant>,
     ) -> Option<tokio::time::Instant> {
         lock(&self.passed).iter().filter_map(when).min()
+    }
+
+    /// Whether `is` accepts a command already read past.
+    fn holds(&self, is: impl Fn(&Command) -> bool) -> bool {
+        lock(&self.passed).iter().any(|a| is(&a.command))
     }
 }
 
@@ -2862,6 +2867,12 @@ impl Plan {
     fn ran(&self, tally: &Tally) -> Duration {
         self.started.elapsed().saturating_sub(tally.parked)
     }
+
+    /// Whether `command` is a Commit that waits out a silent read: cutting that one could cost the
+    /// open transaction whose work it asks to keep. A write notes its Commit in `Tally::then`.
+    fn holds_back(&self, command: &Command) -> bool {
+        matches!(command, Command::Commit) && !self.to_end && self.state != TxnState::Idle
+    }
 }
 
 /// What `pump` has done so far.
@@ -2945,34 +2956,40 @@ impl Tally {
         })
     }
 
-    // When a close that came at `from` ends a silent statement. A Commit may wait behind it, and
-    // closing must not be what discards that one, so the statement first gets its reading time.
-    fn closes_at(&self, from: tokio::time::Instant, tuning: &RunnerTuning) -> tokio::time::Instant {
-        if self.then.is_some() && !self.overdue {
+    // When a close that came at `from` ends a silent statement. `behind` a Commit or Rollback the
+    // statement first gets its reading time, since closing must not be what discards a Commit.
+    fn closes_at(
+        &self,
+        from: tokio::time::Instant,
+        behind: bool,
+        tuning: &RunnerTuning,
+    ) -> tokio::time::Instant {
+        if behind && !self.overdue {
             from + tuning.quiet.max(tuning.stop_reads)
         } else {
             from + tuning.quiet
         }
     }
 
-    // When a queued command is read while no batch has come since `began`; None leaves it queued:
-    // a Pull for the credit it brings, and all but a Stop or a Close behind a Commit or Rollback.
-    fn read_at(
+    // Says of each queued command in turn when it is read while no batch has come since `began`.
+    // None leaves it queued: a Pull for the credit it brings, a Commit that waits out a read, and
+    // all but a Stop or a Close behind a Commit or Rollback.
+    fn reads(
         &self,
-        arrival: &Arrival,
+        plan: &Plan,
         began: tokio::time::Instant,
         cx: &Ctx<'_>,
-    ) -> Option<tokio::time::Instant> {
-        let (command, from) = (&arrival.command, arrival.at.max(began));
-        if matches!(command, Command::Close) {
-            return Some(self.closes_at(from, &cx.tuning));
+    ) -> impl FnMut(&Arrival) -> Option<tokio::time::Instant> {
+        let mut behind = self.then.is_some();
+        move |arrival| {
+            let (command, from) = (&arrival.command, arrival.at.max(began));
+            if matches!(command, Command::Close) {
+                return Some(self.closes_at(from, behind, &cx.tuning));
+            }
+            behind |= plan.holds_back(command);
+            let read = cx.stops(command) || !(behind || cx.pulls(command));
+            read.then(|| from + cx.tuning.quiet)
         }
-        let read = if self.then.is_some() {
-            cx.stops(command)
-        } else {
-            !cx.pulls(command)
-        };
-        read.then(|| from + cx.tuning.quiet)
     }
 
     // Drops a batch; false when the write had already used up its `time`. A server may hold back
@@ -3254,8 +3271,9 @@ async fn next_batch(
     let began = tokio::time::Instant::now();
     let mut closed = None;
     loop {
-        let hangup = closed.map(|at| tally.closes_at(at, &cx.tuning));
-        let read = cx.inbox.earliest(|a| tally.read_at(a, began, cx));
+        let behind = tally.then.is_some() || cx.inbox.holds(|c| plan.holds_back(c));
+        let hangup = closed.map(|at| tally.closes_at(at, behind, &cx.tuning));
+        let read = cx.inbox.earliest(tally.reads(plan, began, cx));
         let wake = [tally.overdue_at(plan, reads), hangup, read];
         let wake = wake.into_iter().flatten().min();
         tokio::select! {
@@ -3276,7 +3294,10 @@ async fn next_batch(
         }
         let now = tokio::time::Instant::now();
         let due = |at: Option<tokio::time::Instant>| at.is_some_and(|at| at <= now);
-        let arrival = (cx.inbox).take_arrival(|a| due(tally.read_at(a, began, cx)));
+        let arrival = {
+            let mut reads = tally.reads(plan, began, cx);
+            cx.inbox.take_arrival(|a| due(reads(a)))
+        };
         if let Some(arrival) = arrival {
             if let Some(flow) = hear_in_silence(arrival, cx, plan, tally).await {
                 return ControlFlow::Break(flow);
@@ -3647,6 +3668,40 @@ mod tests {
             (TxnState::Unknown, false),
         ] {
             assert_eq!(super::in_block(state), open, "{state:?}");
+        }
+    }
+
+    /// Whatever may be open is worth a Commit's wait, on an engine that does not tell too.
+    #[test]
+    fn a_commit_waits_out_a_silent_read_unless_nothing_is_open() {
+        for (state, waits) in [
+            (TxnState::Open, true),
+            (TxnState::Failed, true),
+            (TxnState::Unknown, true),
+            (TxnState::Idle, false),
+        ] {
+            let mut plan = read_in(state);
+            assert_eq!(plan.holds_back(&Command::Commit), waits, "{state:?}");
+            assert!(!plan.holds_back(&Command::Rollback), "{state:?}");
+            plan.to_end = true;
+            assert!(!plan.holds_back(&Command::Commit), "a write notes it");
+        }
+    }
+
+    fn read_in(state: TxnState) -> super::Plan {
+        super::Plan {
+            stmt: 0,
+            last: true,
+            park: false,
+            budget: u64::MAX,
+            auto_load_rows: u64::MAX,
+            base_rows: 0,
+            base_bytes: 0,
+            life: None,
+            gated: false,
+            to_end: false,
+            state,
+            started: std::time::Instant::now(),
         }
     }
 

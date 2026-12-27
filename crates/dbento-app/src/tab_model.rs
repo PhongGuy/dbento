@@ -232,7 +232,7 @@ pub enum DroppedIn {
 /// How far a Stop of a write that reads on has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StopStage {
-    /// A Commit or Rollback already waits for its end, whose rows are still kept.
+    /// A Commit or Rollback already waits for its end, whose rows are kept while they keep coming.
     Waiting,
     /// Its remaining rows are read and dropped.
     Discarding,
@@ -249,7 +249,7 @@ pub enum StopStage {
 #[derive(Debug, Clone, Copy)]
 struct StopSent {
     at: Instant,
-    /// It came behind a Commit or Rollback, where the runner does not read it.
+    /// It came behind a Commit or Rollback, where the runner reads it only once the rows stop.
     behind: bool,
     /// The runner told that the write takes long, and whether a transaction is surely open.
     overdue: Option<bool>,
@@ -1378,7 +1378,8 @@ impl TabModel {
                 r.send(Command::Stop {
                     run_id: self.run_id,
                 });
-                // A runner that holds a Commit for the write reads no Stop, so the cancel goes too.
+                // A runner that holds a Commit for the write reads a Stop only once the rows stop
+                // coming, so the cancel goes too.
                 let alone = (self.tracks_txn() && !self.txn.open()) || self.txn.ending();
                 if self.paused_write().is_some() {
                     self.stop_sent = Some(StopSent {
@@ -1446,8 +1447,8 @@ impl TabModel {
     }
 
     // Whether one more Stop ends a write that reads on: once the runner said that it takes long,
-    // or when a Roll back waits. A silent stream keeps the runner from reading the first Stop, and
-    // so from saying anything; there it counts once that word is overdue by `STOP_GRACE`.
+    // or when a Roll back waits. The runner says nothing of a write that stands alone; there it
+    // counts once that word would be overdue by `STOP_GRACE`.
     fn stops_again(&self) -> bool {
         let silent = self.tuning.stop_reads + STOP_GRACE;
         let late = |s: StopSent| s.overdue.is_some() || s.at.elapsed() >= silent;

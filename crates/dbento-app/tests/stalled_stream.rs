@@ -7,6 +7,7 @@ use dbento_app::runner::{
     StopReason, spawn_tuned,
 };
 use dbento_core::export::CountJob;
+use dbento_core::{Engine, ExplainMode, explain_request};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -184,6 +185,15 @@ async fn link(extra: &str, first_rows: u64) -> Link {
 
 /// [`link`] with `stop_reads` as the time a stopped write is read on for.
 async fn link_that_reads_for(stop_reads: Duration, extra: &str, first_rows: u64) -> Link {
+    let tuning = RunnerTuning {
+        first_rows,
+        stop_reads,
+        ..RunnerTuning::default()
+    };
+    link_tuned(tuning, extra).await
+}
+
+async fn link_tuned(tuning: RunnerTuning, extra: &str) -> Link {
     let (db, dir, mut spec): (_, _, RunnerSpec) = pg_spec("").await;
     let relay = Relay::to(db.host().to_owned(), db.port()).await;
     let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
@@ -199,11 +209,9 @@ async fn link_that_reads_for(stop_reads: Duration, extra: &str, first_rows: u64)
         .await
         .unwrap();
     let tuning = RunnerTuning {
-        first_rows,
-        stop_reads,
         // No pause of these tests may end by itself.
         idle_complete: Duration::from_secs(600),
-        ..RunnerTuning::default()
+        ..tuning
     };
     let r = spawn_tuned(&here(), spec, tuning);
     let ev = r.events();
@@ -454,6 +462,19 @@ async fn a_new_run_ends_a_stalled_read() {
     l.must_end("read, new Run", Some(statement_done)).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explain_ends_a_stalled_read() {
+    let l = link("", u64::MAX).await;
+    l.stalled_in(READ).await;
+    l.cancel.cancel();
+    l.send(Command::Explain {
+        run_id: 2,
+        request: explain_request(Engine::Postgres, "SELECT 1", ExplainMode::Plan).unwrap(),
+        confirm_writes: false,
+    });
+    l.must_end("read, Explain", Some(statement_done)).await;
+}
+
 /// A pause hears its commands, so a cut there shows what settling costs on a silent link.
 async fn cut_at_a_pause(
     what: &str,
@@ -528,15 +549,22 @@ async fn a_late_second_stop_ends_a_stalled_autocommit_write() {
         .await;
 }
 
-/// The time counts from the Stop, not from when the runner looked at it.
+/// The time counts from the Stop: from when the runner looked at it, `quiet` later, the news would
+/// come after 9 s.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_overdue_news_counts_from_the_stop() {
-    let l = link_that_reads_for(Duration::from_secs(3), "", u64::MAX).await;
+    let tuning = RunnerTuning {
+        first_rows: u64::MAX,
+        stop_reads: Duration::from_secs(5),
+        quiet: Duration::from_secs(4),
+        ..RunnerTuning::default()
+    };
+    let l = link_tuned(tuning, "").await;
     l.stalled_in(&format!("BEGIN; {WRITE}")).await;
     l.stop();
     let news = l.wait(DEAF, Some(overdue)).await;
     let at = news.at.expect("the news");
-    let span = Duration::from_millis(2_900)..Duration::from_millis(3_800);
+    let span = Duration::from_millis(4_900)..Duration::from_millis(8_500);
     assert!(span.contains(&at), "{at:?}");
 }
 
@@ -642,6 +670,139 @@ async fn a_new_run_behind_a_commit_waits_for_a_stalled_write() {
     let second = |e: &Event| matches!(e, Event::RunDone { run_id: 2 });
     let rest = commit_through_a_stall(run, Some(second)).await;
     assert_eq!(rest.saw("Stopped"), 0, "{:?}", rest.seen);
+}
+
+/// A block with an update and a read of which one more batch was pulled past its pause, on a link
+/// that then went silent.
+async fn silent_read_in_a_block(stop_reads: Duration) -> Link {
+    let l = link_that_reads_for(stop_reads, "", 1).await;
+    let admin = l.db.admin().await;
+    let one = "CREATE TABLE u(v text); INSERT INTO u VALUES ('old')";
+    admin.batch_execute(one).await.unwrap();
+    l.relay.stall_after(STEP);
+    let sql = format!("BEGIN; UPDATE u SET v = 'new' WHERE v = 'old'; {READ}");
+    l.send(run_cmd(1, &sql, None));
+    let stepping = async {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(300), l.ev.recv()).await {
+                Ok(Ok(Event::Paused { .. })) => return,
+                Ok(e) => drop(e.expect("the runner lives")),
+                Err(_) if l.relay.valve.is_stalled() => l.relay.pass(STEP),
+                Err(_) => {}
+            }
+        }
+    };
+    let paused = tokio::time::timeout(SETTLED, stepping).await;
+    paused.expect("the read never paused");
+    l.relay.stall_now();
+    // The batch read ahead goes out for the first Pull, so the next one is what is waited for.
+    l.send(Command::Pull { run_id: 1 });
+    let batch = |e: &Event| matches!(e, Event::Batch { .. });
+    let pulled = l.wait(DEAF, Some(batch)).await;
+    assert!(pulled.at.is_some(), "{:?}", pulled.seen);
+    l
+}
+
+impl Link {
+    async fn value(&self) -> Option<String> {
+        self.db.scalar("SELECT v FROM u").await
+    }
+}
+
+fn idle(e: &Event) -> bool {
+    matches!(e, Event::Transaction { state, .. } if *state == dbento_core::TxnState::Idle)
+}
+
+/// Cutting the read would settle a silent link, and past the drain's ten seconds that costs the
+/// block whose work the Commit asks to keep.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_waits_for_a_silent_read_and_saves_its_block() {
+    let l = silent_read_in_a_block(Duration::from_secs(10)).await;
+    l.send(Command::Commit);
+    let silent = l.wait(Duration::from_secs(13), None).await;
+    l.relay.resume();
+    let rest = l.wait(SETTLED, Some(idle)).await;
+    assert_eq!(
+        l.value().await.as_deref(),
+        Some("new"),
+        "{:?} {:?}",
+        silent.seen,
+        rest.seen
+    );
+    assert_eq!(silent.saw("StatementDone"), 0, "{:?}", silent.seen);
+    assert_eq!(rest.saw("TransactionFailed"), 0, "{:?}", rest.seen);
+}
+
+/// The Commit is refused with the session that is lost, before anything reads as committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_behind_a_commit_ends_a_dead_read_and_refuses_the_commit() {
+    let l = silent_read_in_a_block(Duration::from_secs(10)).await;
+    l.send(Command::Commit);
+    l.send(Command::Stop { run_id: 1 });
+    l.must_end("read in a block, Commit, Stop", Some(stopped))
+        .await;
+    let rest = l.wait(SETTLED, Some(run_done)).await;
+    eprintln!("Commit behind a stopped read: {:?}", rest.seen);
+    assert!(rest.at.is_some(), "{:?}", rest.seen);
+    let at = |what: &str| rest.seen.iter().position(|e| e.contains(what));
+    let refused = at("TransactionLost").or(at("TransactionFailed"));
+    let told = refused.expect("the loss is told");
+    assert!(
+        at("state: Idle").is_none_or(|idle| told < idle),
+        "{:?}",
+        rest.seen
+    );
+    assert_eq!(l.value().await.as_deref(), Some("old"));
+}
+
+/// On a link that comes back the settle keeps the block, and the Commit then runs for real.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_runs_once_the_read_stopped_behind_it_has_settled() {
+    let l = silent_read_in_a_block(Duration::from_secs(10)).await;
+    l.send(Command::Commit);
+    l.send(Command::Stop { run_id: 1 });
+    l.must_end("read in a block, Commit, Stop", Some(stopped))
+        .await;
+    assert_eq!(l.value().await.as_deref(), Some("old"));
+    l.relay.resume();
+    let rest = l.wait(SETTLED, Some(idle)).await;
+    assert_eq!(l.value().await.as_deref(), Some("new"), "{:?}", rest.seen);
+}
+
+/// What is sent behind that Commit keeps its place, and leaving does not discard it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_overtakes_a_commit_that_waits_for_a_silent_read() {
+    let run: fn(&mut Link) = |l| l.send(run_cmd(2, "SELECT 2", None));
+    let close: fn(&mut Link) = |l| l.send(Command::Close);
+    let gone: fn(&mut Link) = |l| l.r = None;
+    for (what, then) in [("Run", run), ("Close", close), ("dropped", gone)] {
+        let mut l = silent_read_in_a_block(Duration::from_secs(10)).await;
+        l.send(Command::Commit);
+        then(&mut l);
+        let silent = l.wait(HEARD, Some(statement_done)).await;
+        assert!(silent.at.is_none(), "{what}: {:?}", silent.seen);
+        l.relay.resume();
+        let second = |e: &Event| matches!(e, Event::RunDone { run_id: 2 });
+        let done: Option<fn(&Event) -> bool> = if what == "Run" { Some(second) } else { None };
+        let rest = l.wait(SETTLED, done).await;
+        assert!(rest.at.is_some(), "{what}: {:?}", rest.seen);
+        assert_eq!(
+            l.value().await.as_deref(),
+            Some("new"),
+            "{what}: {:?}",
+            rest.seen
+        );
+    }
+}
+
+/// Neither asks to keep the block, so both end the read as they do elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_or_a_close_ends_a_silent_read_in_a_block() {
+    for command in [Command::Rollback, Command::Close] {
+        let l = silent_read_in_a_block(Duration::from_secs(10)).await;
+        l.send(command);
+        l.must_end("read in a block", Some(statement_done)).await;
+    }
 }
 
 /// The first two batches go out before a pause, so the third is the one read ahead of it.
