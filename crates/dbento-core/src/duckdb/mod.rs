@@ -16,7 +16,7 @@ mod worker;
 mod tests;
 
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ use registry::Mode;
 pub(crate) use replay::CHANGES;
 use worker::{Ctl, Event, Job, Reply, Request, Shared};
 
-use crate::first_step::{FirstStep, Unreported, take_unreported};
+use crate::first_step::{FirstStep, Unreported, commit_answer, take_unreported};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::reached::FileId;
 use crate::session::{
@@ -132,14 +132,14 @@ impl DuckDriver {
         Err(ExecuteError::SessionClosed)
     }
 
-    /// Whether a drain cap cut a dropped write whose error no one has reported yet.
+    /// Whether a drain cap cut a dropped write or COMMIT whose error no one has reported yet.
     fn cut_a_write(&self) -> bool {
         let kept = self
             .shared
             .unreported
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        matches!(*kept, Some(ExecuteError::StoppedAtDrainCap))
+        kept.as_ref().is_some_and(ExecuteError::closes_session)
     }
 
     /// Closes the session behind every queued request, without waiting for the worker.
@@ -173,20 +173,34 @@ impl DuckDriver {
         timeout: Option<Duration>,
         read: impl FnOnce(&Connection) -> ::duckdb::Result<T> + Send + 'static,
     ) -> Result<T, ExecuteError> {
-        let (cancel, read_only) = (Arc::clone(&self.cancel), self.shared.read_only);
         let (reply, answer) = oneshot::channel();
+        self.send_job(generation, timeout, read, move |result| {
+            drop(reply.send(result));
+        })?;
+        answer.await.unwrap_or(Err(ExecuteError::SessionClosed))
+    }
+
+    /// Queues `read` as `on_worker` does, for the worker to hand its result to `tell` once the
+    /// transaction state is published.
+    fn send_job<T: Send + 'static>(
+        &self,
+        generation: u64,
+        timeout: Option<Duration>,
+        read: impl FnOnce(&Connection) -> ::duckdb::Result<T> + Send + 'static,
+        tell: impl FnOnce(Result<T, ExecuteError>) + Send + 'static,
+    ) -> Result<(), ExecuteError> {
+        let (cancel, read_only) = (Arc::clone(&self.cancel), self.shared.read_only);
         let job: Job = Box::new(move |conn: Option<&Connection>| {
             let result = match conn {
                 Some(c) => worker::run_read(c, &cancel, generation, timeout, read_only, read),
                 None => Err(ExecuteError::SessionClosed),
             };
-            let answer: Reply = Box::new(move || drop(reply.send(result)));
+            let answer: Reply = Box::new(move || tell(result));
             answer
         });
-        if self.requests.send(Request::Introspect(job)).is_err() {
-            return Err(ExecuteError::SessionClosed);
-        }
-        answer.await.unwrap_or(Err(ExecuteError::SessionClosed))
+        self.requests
+            .send(Request::Introspect(job))
+            .map_err(|_| ExecuteError::SessionClosed)
     }
 
     /// Runs `sql` on the worker behind every earlier script as a statement of a fresh
@@ -248,7 +262,9 @@ impl DuckDriver {
 
     /// Commits the open transaction. A failed one is refused unsent: DuckDB would turn the
     /// COMMIT into a rollback. A COMMIT whose session ends before the answer is `CommitUnknown`.
-    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+    /// Sets `sent` in the poll that sends the COMMIT; dropped after it, a refusal is kept for
+    /// `settle` or `close`.
+    pub(crate) async fn commit(&mut self, sent: &Arc<AtomicBool>) -> Result<(), TxnError> {
         self.settle_worker().await?;
         match self.transaction_state() {
             TxnState::Open => {}
@@ -256,7 +272,16 @@ impl DuckDriver {
             TxnState::Idle => return Err(TxnError::NotOpen),
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
-        match self.command("COMMIT").await {
+        let (reply, answer) = commit_answer(&self.shared.unreported, sent);
+        let generation = self.cancel.next_generation();
+        let commit = |c: &Connection| c.execute_batch("COMMIT");
+        let queued = self.send_job(generation, None, commit, |r| reply.tell(r));
+        if let Err(e) = queued {
+            // The worker is gone, so no COMMIT went out.
+            sent.store(false, Ordering::SeqCst);
+            return Err(e.into());
+        }
+        match answer.answer().await {
             Ok(()) => Ok(()),
             Err(lost) if lost.closes_session() => Err(TxnError::CommitUnknown(lost)),
             Err(other) => Err(TxnError::Session(other)),

@@ -56,8 +56,13 @@ impl Unconfirmed {
 
     /// Whether a statement or a COMMIT was still unconfirmed, which the caller now tells.
     fn take_open(&mut self) -> bool {
-        let commit = self.commit_sent.swap(false, Ordering::SeqCst);
+        let commit = self.take_commit();
         self.open.swap(false, Ordering::SeqCst) || commit
+    }
+
+    /// Whether a dropped COMMIT's end was still unknown, which the caller now tells.
+    fn take_commit(&mut self) -> bool {
+        self.commit_sent.swap(false, Ordering::SeqCst)
     }
 
     /// Notes `sql`, about to run in transaction `state`. Called before `execute` awaits, so a
@@ -96,7 +101,9 @@ impl Unconfirmed {
     }
 
     /// Passes a driver's answer on, turning the first `SessionClosed` after an unconfirmed
-    /// statement into `WriteUnconfirmed`. An `Ok` changes nothing; see `done` and `next`.
+    /// statement into `WriteUnconfirmed`. `StoppedAtDrainCap` says that the writes were rolled back,
+    /// so it becomes that too while a COMMIT is unconfirmed. An `Ok` changes nothing; see `done`
+    /// and `next`.
     pub(crate) fn seen<T>(&mut self, r: Result<T, ExecuteError>) -> Result<T, ExecuteError> {
         r.map_err(|e| {
             // A stopped statement may run on, and so may one whose value could not be read or the
@@ -108,8 +115,11 @@ impl Unconfirmed {
             if runs_on {
                 return e;
             }
-            let open = self.take_open();
-            if open && matches!(e, ExecuteError::SessionClosed) {
+            let commit = self.take_commit();
+            let open = self.take_open() || commit;
+            let lost = (open && matches!(e, ExecuteError::SessionClosed))
+                || (commit && matches!(e, ExecuteError::StoppedAtDrainCap));
+            if lost {
                 ExecuteError::WriteUnconfirmed
             } else {
                 e
@@ -169,6 +179,16 @@ impl Unconfirmed {
         })
     }
 
+    /// Passes a settle's or close's answer on, before `seen`: a driver that returns an earlier
+    /// error while a COMMIT is still unconfirmed has lost that one's answer, so both are told.
+    pub(crate) fn before_commit<T>(
+        &mut self,
+        r: Result<T, ExecuteError>,
+    ) -> Result<T, ExecuteError> {
+        let lost = self.commit_sent.load(Ordering::SeqCst);
+        self.after_earlier(r, lost)
+    }
+
     /// A result was read to its end. Where one batch gives several results, that proves nothing
     /// about the statements after it.
     pub(crate) fn done(&mut self) {
@@ -200,6 +220,7 @@ impl Unconfirmed {
     /// error then tells the end of everything sent as well as `Ok` does. Not on SQL Server, where
     /// a statement's owed error is answered first even when the client is already lost.
     pub(crate) fn settled(&mut self, r: Result<(), ExecuteError>) -> Result<(), ExecuteError> {
+        let r = self.before_commit(r);
         let ended = match &r {
             Ok(()) => true,
             Err(e) => self.engine != Engine::Mssql && !e.closes_session(),
@@ -1064,6 +1085,50 @@ mod tests {
         }
         let mut flag = after(&[WRITE]);
         assert!(flag.after_earlier(Ok(()), true).is_ok() && is_open(&flag));
+    }
+
+    #[test]
+    fn a_dropped_commit_past_the_drain_cap_is_unconfirmed_and_a_write_there_is_not() {
+        let cap = || Err::<(), _>(ExecuteError::StoppedAtDrainCap);
+        for tell in [Unconfirmed::seen::<()>, Unconfirmed::settled] {
+            let mut flag = dropped_commit(&[]);
+            let first = tell(&mut flag, cap());
+            assert!(unconfirmed(&first), "{first:?}");
+            let second = tell(&mut flag, CLOSED);
+            assert!(plain(&second), "{second:?}");
+            let write = tell(&mut after(&[WRITE]), cap());
+            assert!(
+                matches!(write, Err(ExecuteError::StoppedAtDrainCap)),
+                "{write:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_settle_with_an_earlier_error_tells_of_the_dropped_commit_too() {
+        let earlier = || Err(ExecuteError::database("1644", "too late"));
+        for engine in SETTLING.into_iter().chain([Engine::Mssql]) {
+            let mut flag = Unconfirmed::new(engine, false);
+            flag.commit_sent().store(true, Ordering::SeqCst);
+            let told = flag.settled(earlier()).unwrap_err();
+            let ExecuteError::AnswerLost {
+                reason,
+                session_open: false,
+                ..
+            } = &told
+            else {
+                panic!("{engine:?}: {told:?}");
+            };
+            assert_eq!(
+                reason, "an earlier statement failed: too late (1644)",
+                "{engine:?}"
+            );
+            let later = flag.settled(CLOSED);
+            assert!(plain(&later), "{engine:?}: {later:?}");
+            // With the COMMIT answered the earlier error stands alone.
+            let alone = flag.settled(earlier()).unwrap_err();
+            assert!(!alone.write_unconfirmed(), "{engine:?}: {alone}");
+        }
     }
 
     #[test]

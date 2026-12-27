@@ -2958,11 +2958,11 @@ impl Session {
         let sent = self.unconfirmed.commit_sent();
         let committed = match self.txn_driver().ok_or(TxnError::Unsupported)? {
             TxnDriver::Postgres(d) => d.commit(&sent).await,
-            TxnDriver::Sqlite(d) => d.commit().await,
+            TxnDriver::Sqlite(d) => d.commit(&sent).await,
             TxnDriver::Mysql(d) => d.commit().await,
             TxnDriver::Mssql(d) => d.commit().await,
             #[cfg(feature = "duckdb")]
-            TxnDriver::Duckdb(d) => d.commit().await,
+            TxnDriver::Duckdb(d) => d.commit(&sent).await,
         };
         // The opening settle may have met the loss of an earlier, dropped commit, so that one is
         // told before the flag goes.
@@ -3065,6 +3065,7 @@ impl Session {
                 unconfirmed.after_earlier(closed, later_lost.load(Ordering::SeqCst))
             }
         };
+        let closed = unconfirmed.before_commit(closed);
         unconfirmed.seen(closed)
     }
 }
