@@ -679,6 +679,19 @@ impl Inbox {
         passed.map_or_else(|| self.queue.try_recv().map(Arrival::now), Ok)
     }
 
+    /// [`Self::try_arrival`], but None for one that `waits`, which stays first in the queue.
+    fn try_arrival_unless(
+        &self,
+        waits: impl FnOnce(&Arrival) -> bool,
+    ) -> Result<Option<Arrival>, TryRecvError> {
+        let arrival = self.try_arrival()?;
+        if waits(&arrival) {
+            lock(&self.passed).push_front(arrival);
+            return Ok(None);
+        }
+        Ok(Some(arrival))
+    }
+
     async fn recv(&self) -> Result<Command, RecvError> {
         let passed = lock(&self.passed).pop_front();
         match passed {
@@ -2868,8 +2881,8 @@ impl Plan {
         self.started.elapsed().saturating_sub(tally.parked)
     }
 
-    /// Whether `command` is a Commit that waits out a silent read: cutting that one could cost the
-    /// open transaction whose work it asks to keep. A write notes its Commit in `Tally::then`.
+    /// Whether `command` is a Commit that waits for a read's next batch: cutting a silent one could
+    /// cost the open transaction whose work it asks to keep. A write notes its Commit in `Tally::then`.
     fn holds_back(&self, command: &Command) -> bool {
         matches!(command, Command::Commit) && !self.to_end && self.state != TxnState::Idle
     }
@@ -3077,16 +3090,22 @@ async fn pump(
     let mut automatic = false;
     let mut paused_sent = false;
     let mut held: Option<ResultBatch> = None;
+    // When the stream last yielded anything.
+    let mut came: Option<tokio::time::Instant> = None;
     loop {
         // A Stop noted while a batch was awaited rules out a pause, as one read below does.
         if tally.stop_seen {
             (parks, automatic) = (false, false);
         }
         // Between batches the inbox is read dry (see `hear`), up to a Commit or Rollback that waits.
+        // A Commit that `holds_back` cuts only once a batch was read after it: the link may have
+        // gone silent just now, and a live one brings the next batch at once.
         while tally.then.is_none() {
-            let arrival = match cx.inbox.try_arrival() {
-                Ok(arrival) => arrival,
-                Err(TryRecvError::Empty) => break,
+            let unproven =
+                |a: &Arrival| plan.holds_back(&a.command) && came.is_none_or(|came| came < a.at);
+            let arrival = match cx.inbox.try_arrival_unless(unproven) {
+                Ok(Some(arrival)) => arrival,
+                Ok(None) | Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Closed) => return Flow::Hangup,
             };
             match hear(arrival, cx, plan, tally).await {
@@ -3133,7 +3152,10 @@ async fn pump(
                     ControlFlow::Break(flow) => return flow,
                 };
                 match ahead {
-                    Ok(Some(batch)) => held = Some(batch),
+                    Ok(Some(batch)) => {
+                        came = Some(tokio::time::Instant::now());
+                        held = Some(batch);
+                    }
                     Ok(None) => match at_cap(stream, cx, plan, tally, parked).await {
                         AtCap::Resume => {
                             (parks, automatic) = (false, false);
@@ -3206,7 +3228,10 @@ async fn pump(
         let next = match held.take() {
             Some(batch) => Ok(Some(batch)),
             None => match next_batch(stream, cx, plan, tally).await {
-                ControlFlow::Continue(next) => next,
+                ControlFlow::Continue(next) => {
+                    came = Some(tokio::time::Instant::now());
+                    next
+                }
                 ControlFlow::Break(flow) => return flow,
             },
         };

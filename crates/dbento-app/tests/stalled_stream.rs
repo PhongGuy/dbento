@@ -5,14 +5,14 @@ use crate::support::{
 };
 use async_channel::Receiver;
 use dbento_app::runner::{
-    Command, CountFailed, Event, Runner, RunnerSpec, RunnerTuning, StatementEnd, StopNews,
+    Command, CountFailed, Event, QUIET, Runner, RunnerSpec, RunnerTuning, StatementEnd, StopNews,
     StopReason, spawn_tuned,
 };
 use dbento_app::tab_model::{StopStage, TabModel};
 use dbento_core::export::CountJob;
 use dbento_core::{Engine, ExplainMode, explain_request};
 use gpui_kit::{AppContext as _, TestAppContext};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -42,6 +42,8 @@ const HEARD: Duration = Duration::from_millis(1_600);
 struct Valve {
     /// The server's bytes left before it stalls; `usize::MAX` is open.
     left: AtomicUsize,
+    /// Whether `left` ends with the next write, so that it can't arrive in two pieces.
+    one_write: AtomicBool,
     stalled: AtomicBool,
     /// Every byte the server has sent.
     sent: AtomicUsize,
@@ -57,7 +59,9 @@ impl Valve {
         }
         let pass = n.min(left);
         self.sent.fetch_add(pass, Ordering::SeqCst);
-        self.left.store(left - pass, Ordering::SeqCst);
+        let one_write = self.one_write.load(Ordering::SeqCst);
+        let after = if one_write { 0 } else { left - pass };
+        self.left.store(after, Ordering::SeqCst);
         if pass < n {
             self.stalled.store(true, Ordering::SeqCst);
         }
@@ -114,6 +118,7 @@ impl Relay {
 
     /// Stalls once the server has sent `bytes` more.
     fn stall_after(&self, bytes: usize) {
+        self.valve.one_write.store(false, Ordering::SeqCst);
         self.valve.left.store(bytes, Ordering::SeqCst);
     }
 
@@ -127,9 +132,10 @@ impl Relay {
         self.pass(usize::MAX);
     }
 
-    /// Passes on `bytes` more, then stalls again.
+    /// Passes on `bytes` more at most, in one write, then stalls again.
     fn pass(&self, bytes: usize) {
         self.stall_after(bytes);
+        self.valve.one_write.store(true, Ordering::SeqCst);
         self.valve.stalled.store(false, Ordering::SeqCst);
     }
 
@@ -265,9 +271,65 @@ impl Waited {
     }
 }
 
-/// Reads until the link has stalled and everything that arrived has been read, so the runner waits
-/// for a batch that never comes; returns the rows of run 1 seen.
-async fn stalled(ev: &Receiver<Event>, valve: &Valve) -> usize {
+/// What came before the runner had nothing left to do but wait.
+#[derive(Default)]
+struct Rest {
+    batches: usize,
+    rows: usize,
+    paused: bool,
+}
+
+/// Returns once the runner waits for a batch, or has reported a pause. It refuses a Count at once
+/// between batches and at a pause, and only after `QUIET` while it waits. The first may be slow
+/// because the runner was busy; a second slow one was sent to a runner that waits. `pulls` sends a
+/// Pull for each quick answer, which leads it out of a pause it no longer reports.
+async fn waiting(r: &Runner, pulls: bool) -> Rest {
+    static ASKED: AtomicU64 = AtomicU64::new(9_000);
+    let ev = r.events();
+    let mut rest = Rest::default();
+    let mut slow = 0;
+    let asking = async {
+        while slow < 2 {
+            let count_id = ASKED.fetch_add(1, Ordering::SeqCst);
+            let (from, before) = (Instant::now(), rest.batches);
+            r.send(Command::Count {
+                count_id,
+                session_gen: 0,
+                job: CountJob::new("SELECT 1"),
+            });
+            loop {
+                let e = ev.recv().await.expect("the runner lives");
+                let ended = matches!(e, Event::RunDone { run_id: 1 });
+                assert!(!ended, "the run ended instead of waiting");
+                if let Event::Batch { batch, .. } = e {
+                    rest.batches += 1;
+                    rest.rows += batch.len();
+                } else if matches!(e, Event::Paused { .. }) {
+                    rest.paused = true;
+                    return;
+                } else if matches!(e, Event::CountDone { count_id: id, .. } if id == count_id) {
+                    break;
+                }
+            }
+            if from.elapsed() >= QUIET && rest.batches == before {
+                slow += 1;
+                continue;
+            }
+            slow = 0;
+            if pulls {
+                r.send(Command::Pull { run_id: 1 });
+            }
+        }
+    };
+    let asked = tokio::time::timeout(SETTLED, asking).await;
+    asked.expect("the runner never waited for a batch");
+    rest
+}
+
+/// Reads until the link has stalled inside the rows of run 1 and the runner waits for a batch that
+/// never comes; returns the rows seen.
+async fn stalled(r: &Runner, valve: &Valve) -> usize {
+    let ev = r.events();
     let mut rows = 0;
     let reading = async {
         loop {
@@ -280,14 +342,14 @@ async fn stalled(ev: &Receiver<Event>, valve: &Valve) -> usize {
                         rows += batch.len();
                     }
                 }
-                Err(_) if valve.is_stalled() => return,
+                Err(_) if rows > 0 && valve.is_stalled() => return,
                 Err(_) => {}
             }
         }
     };
     let stalls = tokio::time::timeout(SETTLED, reading).await;
     stalls.expect("the link never stalled");
-    rows
+    rows + waiting(r, false).await.rows
 }
 
 /// Reads events until `done` accepts one, or the channel closes when `done` is None.
@@ -323,7 +385,7 @@ async fn wait_on(
 
 impl Link {
     fn send(&self, command: Command) {
-        self.r.as_ref().expect("the runner").send(command);
+        self.runner().send(command);
     }
     /// The tab's Stop of an executing statement: the command, then the cancel.
     fn stop(&self) {
@@ -331,12 +393,16 @@ impl Link {
         self.cancel.cancel();
     }
 
-    /// Starts `sql` and returns once the link has stalled inside its rows and everything that
-    /// arrived has been read, so the runner waits for a batch that never comes.
+    fn runner(&self) -> &Runner {
+        self.r.as_ref().expect("the runner")
+    }
+
+    /// Starts `sql` and returns once the link has stalled inside its rows and the runner waits for
+    /// a batch that never comes.
     async fn stalled_in(&self, sql: &str) {
         self.relay.stall_after(SOME);
         self.send(run_cmd(1, sql, None));
-        let rows = stalled(&self.ev, &self.relay.valve).await;
+        let rows = stalled(self.runner(), &self.relay.valve).await;
         assert!(rows > 0 && rows < 10_000, "{rows} rows before the stall");
         eprintln!("stalled after {rows} rows");
     }
@@ -349,16 +415,13 @@ impl Link {
         let mut out = 0;
         let stepping = async {
             loop {
-                match tokio::time::timeout(Duration::from_millis(300), self.ev.recv()).await {
-                    Ok(e) => {
-                        let e = e.expect("the runner lives");
-                        assert!(!matches!(e, Event::Paused { .. }), "{e:?}");
-                        out += usize::from(matches!(e, Event::Batch { .. }));
-                    }
-                    Err(_) if out >= batches => return,
-                    Err(_) if self.relay.valve.is_stalled() => self.relay.pass(STEP),
-                    Err(_) => {}
+                let rest = waiting(self.runner(), false).await;
+                assert!(!rest.paused, "paused after {out} batches");
+                out += rest.batches;
+                if out >= batches {
+                    return;
                 }
+                self.relay.pass(STEP);
             }
         };
         let stepped = tokio::time::timeout(SETTLED, stepping).await;
@@ -727,9 +790,8 @@ async fn a_new_run_behind_a_commit_waits_for_a_stalled_write() {
     assert_eq!(rest.saw("Stopped"), 0, "{:?}", rest.seen);
 }
 
-/// A block with an update and a read of which one more batch was pulled past its pause, on a link
-/// that then went silent.
-async fn silent_read_in_a_block(stop_reads: Duration) -> Link {
+/// A block with an update and a read that has paused, on a link that then went silent.
+async fn paused_read_in_a_block(stop_reads: Duration) -> Link {
     let l = link_that_reads_for(stop_reads, "", 1).await;
     let admin = l.db.admin().await;
     let one = "CREATE TABLE u(v text); INSERT INTO u VALUES ('old')";
@@ -738,23 +800,22 @@ async fn silent_read_in_a_block(stop_reads: Duration) -> Link {
     let sql = format!("BEGIN; UPDATE u SET v = 'new' WHERE v = 'old'; {READ}");
     l.send(run_cmd(1, &sql, None));
     let stepping = async {
-        loop {
-            match tokio::time::timeout(Duration::from_millis(300), l.ev.recv()).await {
-                Ok(Ok(Event::Paused { .. })) => return,
-                Ok(e) => drop(e.expect("the runner lives")),
-                Err(_) if l.relay.valve.is_stalled() => l.relay.pass(STEP),
-                Err(_) => {}
-            }
+        while !waiting(l.runner(), false).await.paused {
+            l.relay.pass(STEP);
         }
     };
     let paused = tokio::time::timeout(SETTLED, stepping).await;
     paused.expect("the read never paused");
     l.relay.stall_now();
-    // The batch read ahead goes out for the first Pull, so the next one is what is waited for.
-    l.send(Command::Pull { run_id: 1 });
-    let batch = |e: &Event| matches!(e, Event::Batch { .. });
-    let pulled = l.wait(DEAF, Some(batch)).await;
-    assert!(pulled.at.is_some(), "{:?}", pulled.seen);
+    l
+}
+
+/// [`paused_read_in_a_block`] pulled past its pause, so the runner waits for the next batch.
+async fn silent_read_in_a_block(stop_reads: Duration) -> Link {
+    let l = paused_read_in_a_block(stop_reads).await;
+    // The batch read ahead goes out for a Pull, so the next one is what is waited for.
+    let pulled = waiting(l.runner(), true).await;
+    assert!(pulled.batches > 0, "the batch read ahead never came");
     l
 }
 
@@ -786,6 +847,72 @@ async fn a_commit_waits_for_a_silent_read_and_saves_its_block() {
     );
     assert_eq!(silent.saw("StatementDone"), 0, "{:?}", silent.seen);
     assert_eq!(rest.saw("TransactionFailed"), 0, "{:?}", rest.seen);
+}
+
+/// Sent right behind the Pull, the Commit is there when the batch has gone out and nothing tells
+/// yet that no other follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_between_the_last_batch_and_the_silence_waits_too() {
+    let l = paused_read_in_a_block(Duration::from_secs(10)).await;
+    l.send(Command::Pull { run_id: 1 });
+    l.send(Command::Commit);
+    let silent = l.wait(HEARD, Some(statement_done)).await;
+    assert!(silent.at.is_none(), "{:?}", silent.seen);
+    assert_eq!(silent.batches, 1, "the pulled one");
+    l.relay.resume();
+    let rest = l.wait(SETTLED, Some(idle)).await;
+    assert_eq!(l.value().await.as_deref(), Some("new"), "{:?}", rest.seen);
+}
+
+/// A Commit right behind a Pull ends a live read at the next pause at the latest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_between_batches_of_a_live_read_stops_it() {
+    let l = paused_read_in_a_block(Duration::from_secs(10)).await;
+    l.relay.resume();
+    l.send(Command::Pull { run_id: 1 });
+    l.send(Command::Commit);
+    let end = l.must_end("live read, Commit", Some(stopped)).await;
+    assert!(end.batches <= 2, "{} batches", end.batches);
+    let rest = l.wait(SETTLED, Some(idle)).await;
+    assert_eq!(l.value().await.as_deref(), Some("new"), "{:?}", rest.seen);
+}
+
+/// Nothing pauses this read, so only the Commit can end it short of its 100,000 rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_during_a_long_live_read_takes_effect_at_the_next_batch() {
+    let tuning = RunnerTuning {
+        first_rows: u64::MAX,
+        // Few batches fit between the runner and this test, so those that follow can be counted.
+        events_capacity: 1,
+        ..RunnerTuning::default()
+    };
+    let l = link_tuned(tuning, "").await;
+    let admin = l.db.admin().await;
+    let one = "CREATE TABLE u(v text); INSERT INTO u VALUES ('old')";
+    admin.batch_execute(one).await.unwrap();
+    let read = "SELECT repeat('x', 100) FROM generate_series(1, 100000)";
+    let sql = format!("BEGIN; UPDATE u SET v = 'new' WHERE v = 'old'; {read}");
+    l.send(run_cmd(1, &sql, None));
+    let batch = |e: &Event| matches!(e, Event::Batch { .. });
+    let first = l.wait(DEAF, Some(batch)).await;
+    assert!(first.at.is_some(), "{:?}", first.seen);
+    l.send(Command::Commit);
+    let end = l.must_end("long live read, Commit", Some(stopped)).await;
+    assert!(end.batches <= 4, "{} batches", end.batches);
+    let rest = l.wait(SETTLED, Some(idle)).await;
+    assert_eq!(l.value().await.as_deref(), Some("new"), "{:?}", rest.seen);
+}
+
+/// At a pause nothing is being waited for, so the Commit stops the read without another batch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_at_a_pause_stops_the_read_at_once() {
+    let l = paused_read_in_a_block(Duration::from_secs(10)).await;
+    l.relay.resume();
+    l.send(Command::Commit);
+    let end = l.must_end("paused read, Commit", Some(stopped)).await;
+    assert_eq!(end.batches, 0, "the batch read ahead is dropped");
+    let rest = l.wait(SETTLED, Some(idle)).await;
+    assert_eq!(l.value().await.as_deref(), Some("new"), "{:?}", rest.seen);
 }
 
 /// The Commit is refused with the session that is lost, before anything reads as committed.
@@ -900,7 +1027,7 @@ async fn a_silence_with_only_a_pull_queued_loses_no_rows() {
     let l = link("", u64::MAX).await;
     l.relay.stall_after(SOME);
     l.send(run_cmd(1, READ, None));
-    let before = stalled(&l.ev, &l.relay.valve).await;
+    let before = stalled(l.runner(), &l.relay.valve).await;
     l.send(Command::Pull { run_id: 1 });
     tokio::time::sleep(2 * HEARD).await;
     l.relay.resume();
@@ -1000,7 +1127,7 @@ async fn a_cut_leaves_the_next_run_whole(
     let size = relay.valve.sent.load(Ordering::SeqCst) - before;
     relay.stall_after(size / 100 * share);
     r.send(run_cmd(1, sql, None));
-    let rows = stalled(&ev, &relay.valve).await;
+    let rows = stalled(&r, &relay.valve).await;
     assert!(rows > 0 && rows < whole.rows, "{what}: {rows} rows");
     cut_then_run(what, &r, || relay.resume(), sql, whole.rows).await;
 }
