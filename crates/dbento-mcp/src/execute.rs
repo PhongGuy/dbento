@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime};
 use dbento_core::{
     ApprovalRequest, ApprovalStore, Classification, Engine, ExecuteError, HistoryEntry,
     HistoryOutcome, HistorySource, Limits, Outcome, ReadOnlyEnforcement, RunOutcome, RunTicket,
-    Session, SessionReached, Writes, ends_with_session, statement_count,
+    Session, SessionReached, Writes, ends_with_session, makes_only_temporary, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -86,6 +86,9 @@ pub(crate) async fn run(
                 "{keyword} is not available through MCP; the user can run it in the Dbento app"
             ),
         ));
+    }
+    if let Some(what) = makes_only_temporary(found.conn.engine(), &args.sql) {
+        return Err(only_temporary(what));
     }
     if classification.writes == Writes::No {
         return Err(not_a_write());
@@ -174,6 +177,24 @@ fn not_a_write() -> ToolError {
         "Dbento reads this as a read; run it with `query`. If `query` refuses it too, this server \
          cannot run it."
             .to_owned(),
+    )
+}
+
+/// The refusal of a statement that makes only `what`, a temporary object, with a way to go on.
+fn only_temporary(what: &str) -> ToolError {
+    let instead = if what.contains(" TABLE") {
+        "To use rows in one statement, put them in a CTE (`WITH ...`) or a subquery; to keep them, \
+         create a real table with `execute`."
+    } else {
+        "The user can run it in the Dbento app."
+    };
+    ToolError::new(
+        "not_a_write",
+        format!(
+            "{what} makes only a temporary object, and each `execute` call has a session of its \
+             own, so it would be gone when the call ends. Nobody was asked and nothing ran. \
+             {instead}"
+        ),
     )
 }
 

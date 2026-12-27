@@ -455,11 +455,23 @@ impl ToolError {
 
     /// This failure of a statement that `execute` refuses too, as a read or as one that ends with
     /// the call: a read-only refusal then says that no tool runs it instead of pointing there.
-    pub(crate) fn not_for_execute(mut self) -> Self {
+    pub(crate) fn not_for_execute(self) -> Self {
+        self.refused_by_both("`execute` takes only writes, so it refuses this too")
+    }
+
+    /// `not_for_execute` for a statement that makes only a temporary object.
+    pub(crate) fn temporary_for_execute(self) -> Self {
+        self.refused_by_both(
+            "`execute` refuses this too, since a temporary object is gone when the call ends",
+        )
+    }
+
+    /// Puts `why` in place of the pointer to `execute`, where a read-only refusal has one.
+    fn refused_by_both(mut self, why: &str) -> Self {
         if let Some(refusal) = self.message.strip_suffix(USE_EXECUTE) {
             self.message = format!(
-                "{refusal}; `execute` takes only writes, so it refuses this too: this server \
-                 cannot run it. The user can run it in the Dbento app."
+                "{refusal}; {why}: this server cannot run it. The user can run it in the Dbento \
+                 app."
             );
         }
         self

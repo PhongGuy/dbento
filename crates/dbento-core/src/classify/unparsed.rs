@@ -171,7 +171,7 @@ fn leading_name(sql: &str) -> Option<(String, usize)> {
 }
 
 /// Whether a plain MySQL name may hold `c`.
-fn name_char(c: char) -> bool {
+pub(super) fn name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '$') || !c.is_ascii()
 }
 

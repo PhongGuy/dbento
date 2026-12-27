@@ -1153,3 +1153,20 @@ async fn what_neither_tool_runs_is_not_sent_in_a_circle() {
     }
     assert!(mcp.approvals().pending().is_empty());
 }
+
+#[tokio::test]
+async fn a_temporary_object_is_refused_and_one_that_a_query_fills_is_asked_for() {
+    let server = libsql_server().await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    for (sql, what) in [
+        ("CREATE TEMP TABLE ex_temp(a)", "CREATE TEMP TABLE"),
+        ("CREATE TEMP VIEW ex_temp AS SELECT 1", "CREATE TEMP VIEW"),
+    ] {
+        let refused = crate::query::assert_only_temporary(&mcp, "lq", sql, what);
+        within(sql, refused).await;
+    }
+    let sql = "CREATE TEMP TABLE ex_temp AS SELECT 1 AS a";
+    let e = refused(&mcp, "execute", sql).await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    assert_eq!(mcp.approvals().pending().len(), 1);
+}

@@ -455,3 +455,26 @@ async fn a_connection_removed_while_the_statement_is_prepared_advises_no_retry()
     assert!(message.contains("call list_connections"), "{message}");
     assert!(!message.contains("retry"), "{message}");
 }
+
+#[tokio::test]
+async fn postgres_refuses_a_temporary_object_and_asks_for_one_that_a_query_fills() {
+    let db = pg_db().await;
+    let server = TestServer::postgres(&db, "").await;
+    for (sql, what) in [
+        ("CREATE TEMP TABLE x(a int)", "CREATE TEMP TABLE"),
+        ("CREATE TEMP VIEW v AS SELECT 1 AS a", "CREATE TEMP VIEW"),
+        ("CREATE TEMP SEQUENCE s", "CREATE TEMP SEQUENCE"),
+    ] {
+        crate::query::assert_only_temporary(&server, "pg", sql, what).await;
+    }
+    for sql in [
+        "CREATE TEMP TABLE x AS SELECT 1 AS a",
+        "SELECT 1 AS a INTO TEMP x",
+    ] {
+        let e = server
+            .err("execute", json!({"connection": "pg", "sql": sql}))
+            .await;
+        assert_eq!(e["code"], "approval_required", "{sql}: {e}");
+    }
+    assert_eq!(server.approvals().pending().len(), 2);
+}
