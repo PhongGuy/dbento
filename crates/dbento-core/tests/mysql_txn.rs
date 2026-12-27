@@ -230,20 +230,23 @@ async fn an_error_under_autocommit_off_probes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deadlock_victim_reads_idle() {
     for (label, fx) in my_fixtures("").await {
-        let mut admin = fx.db.admin().await;
-        admin.query_drop(SETUP).await.unwrap();
-        admin
-            .query_drop("INSERT INTO t VALUES (1, 0), (2, 0)")
-            .await
-            .unwrap();
+        for sql in [
+            SETUP,
+            "CREATE TABLE u(id INT PRIMARY KEY, v INT) ENGINE=InnoDB",
+            "INSERT INTO t VALUES (1, 0)",
+            "INSERT INTO u VALUES (1, 0)",
+        ] {
+            fx.exec(sql).await;
+        }
         let mut a = fx.session(SessionOptions::default()).await;
         let mut b = fx.session(SessionOptions::default()).await;
-        exec(&mut a, "START TRANSACTION; UPDATE t SET v = 1 WHERE id = 1").await;
-        exec(&mut b, "START TRANSACTION; UPDATE t SET v = 1 WHERE id = 2").await;
+        exec(&mut a, "START TRANSACTION; UPDATE u SET v = 1 WHERE id = 1").await;
+        exec(&mut b, "START TRANSACTION; UPDATE t SET v = 1 WHERE id = 1").await;
         let a_id = my_thread_id(&mut a).await;
-        // `a` waits on b's row; once it waits, b closes the cycle and InnoDB picks a victim.
+        // `a` waits on b's row in `t`; once it waits, b closes the cycle on `u` and InnoDB picks
+        // a victim. Two tables, since a flush between two updates of one hides the deadlock.
         let waiting = tokio::spawn(async move {
-            let seen = states(&mut a, "UPDATE t SET v = 2 WHERE id = 2").await;
+            let seen = states(&mut a, "UPDATE t SET v = 2 WHERE id = 1").await;
             (a, seen)
         });
         // Generous: under the full suite, other tests' FLUSH TABLES and open transactions on
@@ -259,8 +262,13 @@ async fn a_deadlock_victim_reads_idle() {
             // a faster poll keeps rereading the snapshot taken before `a` began to wait.
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        let seen_b = states(&mut b, "UPDATE t SET v = 2 WHERE id = 1").await;
-        let (_a, seen_a) = waiting.await.unwrap();
+        let limit = Duration::from_secs(120);
+        let closing = states(&mut b, "UPDATE u SET v = 2 WHERE id = 1");
+        let seen_b = tokio::time::timeout(limit, closing).await.expect("b ends");
+        let (_a, seen_a) = tokio::time::timeout(limit, waiting)
+            .await
+            .expect("a ends")
+            .unwrap();
         let mut both = [seen_a[0], seen_b[0]];
         both.sort_by_key(|(ok, _)| *ok);
         assert_eq!(both, [(false, Idle), (true, Open)], "{label}");

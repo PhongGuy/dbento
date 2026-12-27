@@ -10,7 +10,7 @@ use dbento_core::{CapacityUnits, ColumnInfo, Engine, ExecuteError, Outcome, Resu
 use crate::cell::cell_text;
 use crate::confirm::Refusal;
 use crate::exec::{Sink, WriteFate};
-use crate::json::{error_code, error_sqlstate};
+use crate::json::{error_code, error_sqlstate, hinted};
 
 /// Renders `headers` and `rows` as left-aligned columns joined by ` | `, with a `-+-` rule
 /// under the header. Widths are display columns, so CJK and emoji align. Lines are
@@ -48,7 +48,7 @@ pub(crate) fn error_note(
     engine: Engine,
 ) -> String {
     let (code, message) = error_code(error, engine);
-    let message = fate.map_or(message.as_str(), WriteFate::text);
+    let message = fate.map_or(message, |fate| hinted(error, fate.text().to_owned()));
     match error_sqlstate(error) {
         Some(s) => format!(
             "error: statement {}: {message} ({code}, SQLSTATE {s})",
@@ -278,6 +278,15 @@ mod tests {
                 Engine::Redis
             ),
             "error: statement 1: timed out, in doubt (timeout)"
+        );
+        assert_eq!(
+            error_note(
+                0,
+                &ExecuteError::StoppedAtDrainCap,
+                Some(&crate::exec::WriteFate::Unsure("it may stand".to_owned())),
+                Engine::Mysql
+            ),
+            "error: statement 1: it may stand; use --read-only for plain reads (session_closed)"
         );
     }
 

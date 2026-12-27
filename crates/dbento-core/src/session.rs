@@ -862,6 +862,15 @@ impl ExecuteError {
     /// script. A sequence moved by `setval` or a remote commit by `dblink_exec` is outside what a
     /// stop surely undoes.
     pub fn unsure_write(&self, engine: Engine, sql: &str) -> Option<String> {
+        // Only these engines' texts for the cap leave a write open; libSQL's gives the advice too.
+        if matches!(self, ExecuteError::StoppedAtDrainCap) {
+            let said = self.message_for(engine);
+            return if engine == Engine::Mysql {
+                Some(format!("{said}; check before running it again"))
+            } else {
+                (engine == Engine::Libsql).then_some(said)
+            };
+        }
         let stopped = matches!(self, ExecuteError::Cancelled | ExecuteError::Timeout);
         let doubted = if stopped {
             !crate::classify::cancel_saves_nothing(engine, sql)
@@ -4191,13 +4200,20 @@ mod tests {
                 ExecuteError::WriteUnconfirmed,
                 ExecuteError::answer_lost("lost", false),
                 ExecuteError::SessionClosed,
-                ExecuteError::StoppedAtDrainCap,
                 ExecuteError::Unsupported {
                     reason: "no".to_owned(),
                 },
             ] {
                 assert_eq!(told.unsure_write(engine, insert), None, "{engine:?} {told}");
             }
+            let cap = ExecuteError::StoppedAtDrainCap;
+            let said = cap.message_for(engine);
+            let want = if engine == Engine::Mysql {
+                Some(format!("{said}; check before running it again"))
+            } else {
+                (engine == Engine::Libsql).then_some(said)
+            };
+            assert_eq!(cap.unsure_write(engine, insert), want, "{engine:?}");
             // MySQL alone may have kept what an error then ended.
             let refused = ExecuteError::database("1", "refused").unsure_write(engine, insert);
             assert_eq!(refused.is_some(), engine == Engine::Mysql, "{engine:?}");

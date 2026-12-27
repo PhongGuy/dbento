@@ -347,20 +347,12 @@ impl ToolError {
         error
     }
 
-    /// As `from_execute_on`, for the approved write `sql`: it also knows what the error proves
+    /// As `from_execute_on`, for `sql`, a possible write: it also knows what the error proves
     /// about the write, and the words for the doubt it leaves otherwise.
     pub(crate) fn from_write(e: &ExecuteError, engine: Engine, sql: &str) -> Self {
         let mut error = ToolError::from_execute_on(e, engine);
         error.tells_doubt = e.write_unconfirmed();
-        error.unsure = match (e, engine) {
-            // The cap's own texts here leave a write open, one of them without the advice.
-            (ExecuteError::StoppedAtDrainCap, Engine::Libsql) => Some(error.message.clone()),
-            (ExecuteError::StoppedAtDrainCap, Engine::Mysql) => {
-                Some(format!("{}; check before running it again", error.message))
-            }
-            _ => e.unsure_write(engine, sql),
-        }
-        .map(String::into_boxed_str);
+        error.unsure = e.unsure_write(engine, sql).map(String::into_boxed_str);
         if matches!(e, ExecuteError::Unreadable { applied: true, .. }) {
             error.run_class = Some(RunClass::Ran);
         } else if error.unsure.is_some() {

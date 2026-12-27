@@ -76,12 +76,12 @@ fn write_error(
     engine: Engine,
 ) -> io::Result<()> {
     let (code, message) = error_code(e, engine);
-    let message = fate.map_or(message.as_str(), WriteFate::text);
+    let message = fate.map_or(message, |fate| hinted(e, fate.text().to_owned()));
     write!(
         out,
         "{{\"code\":{},\"message\":{}",
         quote(&code),
-        quote(message)
+        quote(&message)
     )?;
     if let Some(sqlstate) = error_sqlstate(e) {
         write!(
@@ -98,13 +98,17 @@ fn write_error(
     out.write_all(b"}")
 }
 
-/// The error as the CLI words it for `engine`: a write stopped at the drain cap names the
-/// flag that avoids the drain.
+/// The error as the CLI words it for `engine`.
 pub(crate) fn described(e: &ExecuteError, engine: Engine) -> String {
-    let message = e.message_for(engine);
+    hinted(e, e.message_for(engine))
+}
+
+/// `text`, which tells `e`; a statement stopped at the drain cap also names the flag that avoids
+/// the drain.
+pub(crate) fn hinted(e: &ExecuteError, text: String) -> String {
     match e {
-        ExecuteError::StoppedAtDrainCap => format!("{message}; use --read-only for plain reads"),
-        _ => message,
+        ExecuteError::StoppedAtDrainCap => format!("{text}; use --read-only for plain reads"),
+        _ => text,
     }
 }
 
@@ -411,6 +415,37 @@ mod tests {
             sink.end(None, None).unwrap();
         }
         serde_json::from_slice(&out).unwrap()
+    }
+
+    #[test]
+    fn the_read_only_hint_follows_every_stop_at_the_cap_and_nothing_else() {
+        let hint = "; use --read-only for plain reads";
+        for at_close in [true, false] {
+            for (e, hinted) in [
+                (ExecuteError::StoppedAtDrainCap, true),
+                (ExecuteError::Timeout, false),
+                (
+                    ExecuteError::SessionEnded {
+                        reason: dbento_core::READ_ONLY_STOPPED.to_owned(),
+                    },
+                    false,
+                ),
+            ] {
+                for unsure in [None, Some("it may stand")] {
+                    let doc = unsure_json(&e, unsure, at_close);
+                    let error = if at_close {
+                        &doc["error"]
+                    } else {
+                        &doc["statements"][0]["error"]
+                    };
+                    let said = error["message"].as_str().unwrap();
+                    assert_eq!(said.matches(hint).count(), usize::from(hinted), "{said}");
+                    assert!(said.starts_with(unsure.unwrap_or_default()), "{said}");
+                    let marked = error.get("write_unconfirmed").is_some();
+                    assert_eq!(marked, unsure.is_some(), "{doc}");
+                }
+            }
+        }
     }
 
     #[test]

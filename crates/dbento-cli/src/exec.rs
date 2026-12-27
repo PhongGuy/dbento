@@ -19,7 +19,7 @@ use crate::confirm::{Refusal, Why, confirm};
 use crate::csv::CsvSink;
 use crate::export_sink::{ExportSink, parse_table, xlsx_refusal};
 use crate::interrupt::Interrupt;
-use crate::json::{JsonSink, described};
+use crate::json::{JsonSink, described, hinted};
 use crate::output_file::{OutputFile, Unwritable};
 use crate::table::TableSink;
 
@@ -533,8 +533,10 @@ struct Late {
 
 impl Late {
     fn text(&self, engine: Engine) -> String {
-        let unsure = self.unsure.clone().map(|text| self.error.with_code(text));
-        unsure.unwrap_or_else(|| described(&self.error, engine))
+        match self.unsure.clone() {
+            Some(text) => hinted(&self.error, self.error.with_code(text)),
+            None => described(&self.error, engine),
+        }
     }
 }
 
@@ -1192,6 +1194,29 @@ mod tests {
             };
             assert_eq!(of(true), Some(Some(0)), "{e}");
             assert_eq!(of(false), None, "{e}");
+        }
+    }
+
+    #[test]
+    fn a_late_stop_at_the_cap_keeps_its_doubt_and_names_the_flag_once() {
+        let hint = "; use --read-only for plain reads";
+        let error = || ExecuteError::StoppedAtDrainCap;
+        let unsure = error().unsure_write(Engine::Mysql, "INSERT INTO t VALUES (1)");
+        assert!(unsure.is_some());
+        for unsure in [None, unsure] {
+            let doubted = unsure.is_some();
+            let late = Late {
+                after: Some(0),
+                error: error(),
+                unsure,
+            };
+            let text = late.text(Engine::Mysql);
+            assert_eq!(text.matches(hint).count(), 1, "{text}");
+            assert_eq!(
+                text.contains("check before running it again"),
+                doubted,
+                "{text}"
+            );
         }
     }
 }
