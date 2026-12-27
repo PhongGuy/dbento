@@ -19,7 +19,7 @@ use dbento_core::{
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp,
+    Editor, EditorState, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, OutdentInline,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarAxis;
@@ -29,18 +29,19 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, EventEmitter, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, EventEmitter,
+    Focusable as _, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Render, Role,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt,
     UniformListScrollHandle, WeakEntity, Window, div, px, uniform_list,
 };
 
 use crate::browse::{BrowseEvent, unavailable_text};
 use crate::comment::toggle_line_comments;
-use crate::completion_popup::CompletionPopup;
+use crate::completion_popup::{CompletionPopup, ExpandSnippet};
 use crate::confirm::{Ask, Choice, ask};
 use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftSlot};
 use crate::editor_completion::SqlCompletionProvider;
+use crate::editor_snippets::EditorSnippets;
 use crate::format::format_edit;
 use crate::grid_menu::MenuEntry;
 use crate::key_view::KeyView;
@@ -773,6 +774,8 @@ pub struct QueryTab {
     editor: Entity<EditorState>,
     // The completion list the editor's provider fills and the tab draws over the editor.
     completion: Entity<CompletionPopup>,
+    // The snippet being filled in, if any.
+    snippets: Entity<EditorSnippets>,
     results: Entity<ResultsPane>,
     /// The `(run_id, stmt)` whose dialog is on screen, so a re-render never asks twice.
     asking: Option<(u64, usize)>,
@@ -828,6 +831,7 @@ pub struct QueryTab {
     _open_table: Subscription,
     _catalog: Option<Subscription>,
     _results_events: [Subscription; 4],
+    _expand_snippet: Subscription,
 }
 
 // What one Format SQL or comment toggle replaced: the text and selection before it, and the
@@ -855,6 +859,16 @@ impl QueryTab {
         let editor =
             cx.new(|cx| EditorState::new(window, cx).language(editor_language(conn.engine())));
         let completion = cx.new(|cx| CompletionPopup::new(&editor, cx));
+        let snippets = cx.new(|cx| EditorSnippets::new(&editor, cx));
+        let expand_snippet = cx.subscribe_in(
+            &completion,
+            window,
+            |this, _, e: &ExpandSnippet, window, cx| {
+                this.snippets.update(cx, |s, cx| {
+                    s.expand(e.range.clone(), e.snippet.body(), window, cx);
+                });
+            },
+        );
         if let Some(sidebar) = sidebar.clone() {
             Self::complete_from(&editor, &completion, sidebar, &conn, cx);
         }
@@ -948,6 +962,7 @@ impl QueryTab {
         QueryTab {
             workspace,
             completion,
+            snippets,
             model,
             session_conn: conn.clone(),
             conn,
@@ -987,6 +1002,7 @@ impl QueryTab {
             _open_table: open_table,
             _catalog: catalog,
             _results_events: results_events,
+            _expand_snippet: expand_snippet,
         }
     }
 
@@ -1042,7 +1058,8 @@ impl QueryTab {
     pub fn set_sql(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |e, cx| e.set_value(sql.to_owned(), window, cx));
-        // set_value emits no Change event, so the draft is scheduled here.
+        // set_value reports no edit, so the snippet ends and the draft is scheduled here.
+        self.snippets.update(cx, |s, _| s.end());
         self.schedule_draft(cx);
     }
 
@@ -1435,6 +1452,11 @@ impl QueryTab {
         &self.completion
     }
 
+    /// The editor's snippet session.
+    pub fn snippets(&self) -> &Entity<EditorSnippets> {
+        &self.snippets
+    }
+
     /// The state of the editor-over-results split.
     pub fn split_state(&self) -> &Entity<ResizableState> {
         &self.split
@@ -1650,6 +1672,46 @@ impl QueryTab {
         if self.completion.read(cx).is_live(window, cx) {
             cx.stop_propagation();
             self.completion.update(cx, |p, cx| f(p, window, cx));
+        }
+    }
+
+    // Tab accepts the highlighted row, else goes to the next stop. A row that would change
+    // nothing must not hold the user in a stop they have finished typing.
+    fn tab_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let popup = self.completion.read(cx);
+        let accepts = popup.is_live(window, cx) && !popup.repeats_typed(cx);
+        if accepts || !self.jump_key(window, cx, EditorSnippets::go_next) {
+            self.popup_key(window, cx, |p, window, cx| p.accept(None, window, cx));
+        }
+    }
+
+    // Moves between snippet stops with `go` and keeps the key from the editor; false when no
+    // stop took it. The popup is closed by hand, since a jump can leave the caret in place.
+    fn jump_key(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        go: impl FnOnce(&mut EditorSnippets, &Window, &mut Context<EditorSnippets>) -> bool,
+    ) -> bool {
+        let moved = self.snippets.update(cx, |s, cx| go(s, window, cx));
+        if moved {
+            cx.stop_propagation();
+            self.dismiss_completion(cx);
+        }
+        moved
+    }
+
+    // Escape closes the popup first and ends the snippet session on the next press. The search
+    // panel's Escape and an input method's cancel are not the session's.
+    fn escape_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.completion.read(cx).is_live(window, cx) {
+            return self.popup_key(window, cx, |p, _, cx| p.close(cx));
+        }
+        let editor = self.editor.read(cx);
+        let typing = editor.focus_handle(cx).is_focused(window) && !editor.is_composing();
+        if typing && self.snippets.read(cx).current().is_some() {
+            cx.stop_propagation();
+            self.snippets.update(cx, |s, _| s.end());
         }
     }
 
@@ -2696,10 +2758,13 @@ impl Render for QueryTab {
                 }
             }))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                this.popup_key(window, cx, |p, window, cx| p.accept(None, window, cx))
+                this.tab_key(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                this.jump_key(window, cx, EditorSnippets::go_back);
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                this.popup_key(window, cx, |p, _, cx| p.close(cx))
+                this.escape_key(window, cx);
             }))
             .child(self.completion.clone())
             .context_menu({

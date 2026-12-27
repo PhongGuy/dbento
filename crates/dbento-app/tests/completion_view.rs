@@ -277,6 +277,7 @@ fn each_kind_draws_its_explorer_glyph(_cx: &mut TestAppContext) {
     assert_eq!(kind_icon(CandidateKind::Relation), Icons::Table2);
     assert_eq!(kind_icon(CandidateKind::Schema), Icons::Layers);
     assert_eq!(kind_icon(CandidateKind::Keyword), Icons::FileCode);
+    assert_eq!(kind_icon(CandidateKind::Snippet), Icons::TextCursorInput);
 }
 
 // A command's usage line or a long type yields to the label, which keeps its full width.
