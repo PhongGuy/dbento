@@ -157,6 +157,24 @@ fn a_click_expands_the_row_and_keeps_the_editor_focused(cx: &mut TestAppContext)
     assert_eq!(selected(cx, &o), "table");
 }
 
+// The stop is what tells an expansion from the body inserted as plain text.
+#[gpui_kit::test]
+fn down_and_enter_expand_a_row_below_an_ordinary_one(cx: &mut TestAppContext) {
+    let o = after(cx, "", "sel");
+    assert_eq!(labels(cx, &o), ["select", "selw"]);
+    press(cx, &o, "down");
+    press(cx, &o, "enter");
+    assert_eq!((text(cx, &o), stop(cx, &o)), (SELW.into(), Some(7..8)));
+}
+
+#[gpui_kit::test]
+fn a_click_expands_a_row_below_an_ordinary_one(cx: &mut TestAppContext) {
+    let o = after(cx, "", "sel");
+    assert_eq!(labels(cx, &o), ["select", "selw"]);
+    click_id(cx, o.win, ("completion-row", 1usize));
+    assert_eq!((text(cx, &o), stop(cx, &o)), (SELW.into(), Some(7..8)));
+}
+
 #[gpui_kit::test]
 fn a_closed_popup_leaves_the_trigger_and_tab_alone(cx: &mut TestAppContext) {
     let o = after(cx, "", "selw");

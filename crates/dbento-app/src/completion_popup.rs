@@ -266,10 +266,10 @@ pub fn kind_icon(kind: CandidateKind) -> IconName {
 }
 
 /// `items` with a row per snippet after them, the ordinary rows trimmed to keep within
-/// [`MAX_ITEMS`].
+/// [`MAX_ITEMS`]; the caller passes no more snippets than that.
 pub fn with_snippets(mut items: Vec<Candidate>, snippets: &[Arc<Snippet>]) -> Vec<Candidate> {
     items.truncate(MAX_ITEMS.saturating_sub(snippets.len()));
-    items.extend(snippets.iter().take(MAX_ITEMS).map(|s| Candidate {
+    items.extend(snippets.iter().map(|s| Candidate {
         label: s.trigger().to_owned(),
         insert: s.body().text().to_owned(),
         kind: CandidateKind::Snippet,
