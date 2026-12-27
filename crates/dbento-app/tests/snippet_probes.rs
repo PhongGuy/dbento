@@ -1,9 +1,10 @@
-//! What the snippet session needs from the kit's editor, checked on the kit alone: undo groups
-//! restoring selections, the order of caret and edit reports, composition, and key capture.
+//! What the snippet session needs from the kit's editor, most of it checked in the app's own tab:
+//! undo groups restoring selections, the order of caret and edit reports, composition, and key
+//! capture.
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::support::{Opened, init, open_window, opened};
+use crate::support::{Opened, open_window, opened};
 use gpui_kit::component::input::{Editor, EditorState, InputEditsEvent, OutdentInline};
 use gpui_kit::test::{TestInput, TestWindowExt as _};
 use gpui_kit::{
@@ -124,7 +125,7 @@ fn a_keystroke_reports_the_caret_before_its_one_edit(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_composition_reports_nothing_and_its_commit_replaces_the_document(cx: &mut TestAppContext) {
+fn a_composition_reports_no_edit_and_its_commit_replaces_the_document(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     let e = editor(cx, &o);
     start(cx, &o, "ab cd", 2);
@@ -169,7 +170,7 @@ impl Render for Host {
 
 #[gpui_kit::test]
 fn a_parent_captures_shift_tab_before_the_editor_outdents(cx: &mut TestAppContext) {
-    init(cx);
+    crate::support::init(cx);
     let (win, host) = open_window(cx, Default::default(), |w, cx| {
         cx.new(|cx| Host {
             editor: cx.new(|cx| EditorState::new(w, cx)),
