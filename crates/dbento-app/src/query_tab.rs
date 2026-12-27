@@ -41,6 +41,7 @@ use crate::completion_popup::CompletionPopup;
 use crate::confirm::{Ask, Choice, ask};
 use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftSlot};
 use crate::editor_completion::SqlCompletionProvider;
+use crate::editor_snippets::EditorSnippets;
 use crate::format::format_edit;
 use crate::grid_menu::MenuEntry;
 use crate::key_view::KeyView;
@@ -773,6 +774,8 @@ pub struct QueryTab {
     editor: Entity<EditorState>,
     // The completion list the editor's provider fills and the tab draws over the editor.
     completion: Entity<CompletionPopup>,
+    // The snippet being filled in, if any.
+    snippets: Entity<EditorSnippets>,
     results: Entity<ResultsPane>,
     /// The `(run_id, stmt)` whose dialog is on screen, so a re-render never asks twice.
     asking: Option<(u64, usize)>,
@@ -855,6 +858,7 @@ impl QueryTab {
         let editor =
             cx.new(|cx| EditorState::new(window, cx).language(editor_language(conn.engine())));
         let completion = cx.new(|cx| CompletionPopup::new(&editor, cx));
+        let snippets = cx.new(|cx| EditorSnippets::new(&editor, cx));
         if let Some(sidebar) = sidebar.clone() {
             Self::complete_from(&editor, &completion, sidebar, &conn, cx);
         }
@@ -948,6 +952,7 @@ impl QueryTab {
         QueryTab {
             workspace,
             completion,
+            snippets,
             model,
             session_conn: conn.clone(),
             conn,
@@ -1042,7 +1047,8 @@ impl QueryTab {
     pub fn set_sql(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |e, cx| e.set_value(sql.to_owned(), window, cx));
-        // set_value emits no Change event, so the draft is scheduled here.
+        // set_value reports no edit, so the snippet ends and the draft is scheduled here.
+        self.snippets.update(cx, |s, _| s.end());
         self.schedule_draft(cx);
     }
 
@@ -1433,6 +1439,11 @@ impl QueryTab {
     /// The editor's completion popup.
     pub fn completion(&self) -> &Entity<CompletionPopup> {
         &self.completion
+    }
+
+    /// The editor's snippet session.
+    pub fn snippets(&self) -> &Entity<EditorSnippets> {
+        &self.snippets
     }
 
     /// The state of the editor-over-results split.
