@@ -156,6 +156,7 @@ fn an_open_popup_and_an_active_snippet_outlive_a_new_set(cx: &mut TestAppContext
 
     place(cx, &o, "", 0);
     expand(cx, &o, 0..0, BODY);
+    write_snippet(o.fx.dir.path(), "zap.sql", "SELECT 'newest'");
     install(cx, &o);
     assert_eq!(stop(cx, &o), Some(7..11));
     press(cx, &o, "tab");
