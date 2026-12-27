@@ -161,7 +161,8 @@ pub(crate) trait Sink {
 
 /// Runs `sql` on `conn`, statement by statement, writing the chosen format to stdout or to
 /// `--output`. A usage or connect failure is an `Err` (exit 3); an existing `--output` without
-/// `--force` is exit 2; a statement or output failure is exit 1.
+/// `--force`, or one that may never be replaced (a database, a broken link, a pipe or device), is
+/// exit 2; a statement or output failure is exit 1.
 pub(crate) async fn execute(
     ws: &Workspace,
     conn: &ConnectionConfig,

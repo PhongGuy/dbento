@@ -506,6 +506,8 @@ fn a_disk_that_fills_halfway_keeps_the_old_file_and_its_mode() {
 
 #[test]
 fn two_outputs_to_one_path_at_once_leave_one_whole_file() {
+    /// Stands for a run whose rename was denied, past every real exit code.
+    const DENIED: i32 = 999;
     let ws = sqlite_ws("");
     let both = |to: &str, force: &[&str]| {
         let barrier = std::sync::Barrier::new(2);
@@ -521,15 +523,22 @@ fn two_outputs_to_one_path_at_once_leave_one_whole_file() {
                 .map(|t| t.join().unwrap())
         })
         .map(|(code, _, err)| {
-            assert!(code == 0 || err.contains("already exists"), "{err}");
-            code
+            // Windows may deny the rename while the other run has the file open.
+            let denied = cfg!(windows) && err.contains("permission denied");
+            assert!(
+                code == 0 || err.contains("already exists") || denied,
+                "{err}"
+            );
+            if denied { DENIED } else { code }
         });
         codes.sort_unstable();
         codes
     };
     std::fs::write(ws.path().join("over.csv"), "old").unwrap();
-    assert_eq!(both("over.csv", &["--force"]), [0, 0]);
-    assert_eq!(both("new.csv", &[]), [0, 2]);
+    let ended = both("over.csv", &["--force"]);
+    assert!(ended == [0, 0] || ended == [0, DENIED], "{ended:?}");
+    let ended = both("new.csv", &[]);
+    assert!(ended == [0, 2] || ended == [0, DENIED], "{ended:?}");
     for name in ["over.csv", "new.csv"] {
         let text = std::fs::read_to_string(ws.path().join(name)).unwrap();
         assert!(["x\na\n", "x\nb\n"].contains(&text.as_str()), "{text:?}");

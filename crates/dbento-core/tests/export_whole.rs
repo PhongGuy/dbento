@@ -744,14 +744,22 @@ fn two_exports_to_one_path_at_once_leave_one_whole_file() {
         let dir = tempfile::tempdir().unwrap();
         let (over, new) = (dir.path().join("over.csv"), dir.path().join("new.csv"));
         std::fs::write(&over, "old").unwrap();
-        for ended in both(&over, false) {
-            ended.unwrap();
+        // Windows may deny the rename while the other export has the file open.
+        let denied = |e: &ExportError| {
+            cfg!(windows)
+                && matches!(e, ExportError::Destination(LandError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::PermissionDenied)
+        };
+        let ended = both(&over, false);
+        assert!(ended.iter().any(Result::is_ok), "{ended:?}");
+        for lost in ended.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(denied(lost), "{lost:?}");
         }
         let ended = both(&new, true);
         assert_eq!(ended.iter().filter(|r| r.is_ok()).count(), 1, "{ended:?}");
         let lost = ended.into_iter().find_map(Result::err).unwrap();
         assert!(
-            matches!(&lost, ExportError::Destination(LandError::Exists { .. })),
+            matches!(&lost, ExportError::Destination(LandError::Exists { .. })) || denied(&lost),
             "{lost:?}"
         );
         for file in [over, new] {

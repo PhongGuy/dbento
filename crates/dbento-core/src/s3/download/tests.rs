@@ -376,9 +376,18 @@ async fn two_downloads_to_one_path_at_once_leave_one_whole_file() {
         let (a, b) = tokio::join!(one(b'a'), one(b'b'));
         let ended = [a, b];
         let won = ended.iter().filter(|r| r.is_ok()).count();
-        assert_eq!(won, if force { 2 } else { 1 }, "{ended:?}");
+        // Windows may deny the rename while the other download has the file open.
+        let denied = |e: &DownloadError| {
+            cfg!(windows)
+                && matches!(
+                    e,
+                    DownloadError::Destination(std::io::ErrorKind::PermissionDenied)
+                )
+        };
+        assert!(won >= 1 && (force || won == 1), "{ended:?}");
         for lost in ended.iter().filter_map(|r| r.as_ref().err()) {
-            assert!(matches!(lost, DownloadError::Exists), "{lost:?}");
+            let exists = !force && matches!(lost, DownloadError::Exists);
+            assert!(exists || denied(lost), "{lost:?}");
         }
         let got = std::fs::read(&dest).unwrap();
         assert!(got == [b'a'; 9000] || got == [b'b'; 9000]);
@@ -411,16 +420,15 @@ mod unix {
     }
 
     #[tokio::test]
-    async fn a_new_file_follows_the_umask_and_an_old_one_keeps_its_mode() {
+    async fn a_new_file_is_its_owner_s_alone_and_an_old_one_keeps_its_mode() {
         let dir = tempfile::tempdir().unwrap();
-        let (dest, plain) = (dir.path().join("out.bin"), dir.path().join("plain"));
-        std::fs::write(&plain, "").unwrap();
-        for old in [None, Some(0o640), Some(0o600)] {
+        let dest = dir.path().join("out.bin");
+        for old in [None, Some(0o640), Some(0o644)] {
             if let Some(old) = old {
                 chmod(&dest, old);
             }
             forced(b"new", &dest).await.unwrap();
-            assert_eq!(mode(&dest), old.unwrap_or(mode(&plain)), "{old:?}");
+            assert_eq!(mode(&dest), old.unwrap_or(0o600), "{old:?}");
         }
     }
 

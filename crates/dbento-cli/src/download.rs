@@ -55,7 +55,9 @@ pub(crate) fn parse_size(text: &str) -> Result<u64, String> {
 }
 
 /// Downloads `args.url` from `conn`. A bad URL or a non-S3 connection is refused before any
-/// connect (exit 3); an existing file or an object over `--max-size` is a refusal (exit 2).
+/// connect, and an output name ending in a slash before any request (exit 3). An existing file
+/// without `--force`, an output that may never be replaced (a database, a broken link, a pipe or
+/// device) and an object over `--max-size` are refusals (exit 2).
 pub(crate) async fn download(
     ws: &Workspace,
     conn: &ConnectionConfig,
@@ -129,10 +131,10 @@ fn failure(e: &DownloadError, shown: &str, dest: &Path) -> (String, Exit) {
             (format!("error: cannot write {dest}: {kind}"), Exit::Failed)
         }
         DownloadError::Refused(e) => {
-            let exit = if matches!(e, LandError::Folder { .. } | LandError::NoFolder { .. }) {
-                Exit::Failed
-            } else {
-                Exit::Refused
+            let exit = match e {
+                LandError::FolderName { .. } => Exit::Usage,
+                LandError::Folder { .. } | LandError::NoFolder { .. } => Exit::Failed,
+                _ => Exit::Refused,
             };
             (format!("error: {e}"), exit)
         }

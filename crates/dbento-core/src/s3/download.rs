@@ -42,7 +42,8 @@ impl S3Session {
 /// Refuses a destination that may not be replaced before any request, checks the size by HEAD,
 /// then streams the GET into a hidden sibling and lands it only once every expected byte is on
 /// disk. Each response and chunk waits at most `idle_timeout`, and cancel drops the whole run up
-/// to the landing; either way the partial file is deleted when its [`Landing`] drops.
+/// to the landing; either way the partial file is deleted when its [`Landing`] drops. A new file
+/// is readable by its owner only, and a replaced one keeps its mode.
 pub(crate) async fn download(
     client: &S3Client,
     cancel: &AwsCancel,
@@ -63,7 +64,12 @@ pub(crate) async fn download(
         Over::Nothing
     };
     let run = async {
-        let landing = blocking(move || Landing::begin(&target, over, false)).await?;
+        // Objects can be private, so a new file is its owner's alone; a replaced one keeps its mode.
+        let landing = blocking(move || {
+            let private = !target.exists();
+            Landing::begin(&target, over, private)
+        })
+        .await?;
         let meta = idle(opts.idle_timeout, client.head_object(&key.bucket, &key.key))
             .await?
             .map_err(|e| remote(classify(e)))?;
