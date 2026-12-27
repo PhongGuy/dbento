@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use dbento_core::data_import::{self, ImportError};
+use dbento_core::snippet::WorkspaceSnippets;
 use dbento_core::{
     AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec,
     Decision, Edit, EditError, EditPlan, EditTarget, Engine, EnvUse, FileKind, FileOpenError,
@@ -114,6 +115,7 @@ use crate::settings_index::SettingsPage;
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
 use crate::shell_link::{self, ShellLinkAction};
 use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
+use crate::snippet_store::SnippetStore;
 use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
@@ -794,6 +796,13 @@ pub struct Shell {
     reload_running: bool,
     reload_again: bool,
     reloads_run: u64,
+    // The snippets every tab's editor offers.
+    snippet_store: Entity<SnippetStore>,
+    // A snippet load is reading; `snippets_again` asks for one more once it ends.
+    snippets_loading: bool,
+    snippets_again: bool,
+    // Why changes in `snippets/` go unnoticed, while they do.
+    snippets_watch_problem: Option<String>,
 }
 
 impl Shell {
@@ -1061,6 +1070,10 @@ impl Shell {
             reload_running: false,
             reload_again: false,
             reloads_run: 0,
+            snippet_store: cx.new(|_| SnippetStore::new()),
+            snippets_loading: false,
+            snippets_again: false,
+            snippets_watch_problem: None,
         };
         // The OS close goes through `request_close`; a shell already gone lets it close.
         let this = cx.weak_entity();
@@ -2112,8 +2125,10 @@ impl Shell {
         let sidebar = self.sidebar.as_ref().map(Entity::downgrade);
         let draft = DraftSlot::new(Drafts::new(self.services.paths.drafts.clone()), draft_id);
         let height = self.editor_height.map(px);
+        let snippets = self.snippet_store.clone();
         let tab = cx.new(|cx| {
-            let mut tab = QueryTab::new(model.clone(), conn, sidebar, Some(draft), window, cx);
+            let (model, draft) = (model.clone(), Some(draft));
+            let mut tab = QueryTab::new(model, conn, sidebar, draft, snippets, window, cx);
             if let Some(h) = height {
                 tab.set_editor_height(h);
             }
@@ -3923,6 +3938,8 @@ impl Shell {
         self.watch_generation = self.watch_generation.wrapping_add(1);
         self.watch_problem = None;
         self.toml_problem = None;
+        self.snippets_watch_problem = None;
+        self.snippet_store.update(cx, |store, _| store.clear());
         self.stop_team(cx);
     }
 
@@ -4430,6 +4447,7 @@ impl Shell {
             return;
         };
         self.start_watch(&real, window, cx);
+        self.load_snippets(cx);
         self.team = team::session_for(&real, cx).map(|session| {
             let redraw = cx.observe(&session, |_, _, cx| cx.notify());
             // Settling a conflict writes the winning side; the sync made that change, so
@@ -4825,6 +4843,11 @@ impl Shell {
         self.watch_generation
     }
 
+    /// The snippets every editor of this window offers.
+    pub fn snippet_store(&self) -> &Entity<SnippetStore> {
+        &self.snippet_store
+    }
+
     /// Whether a reload of the workspace files is running.
     pub fn reloading(&self) -> bool {
         self.reload_running
@@ -4835,8 +4858,10 @@ impl Shell {
         self.reloads_run
     }
 
-    /// Takes one report from the watcher of `generation`: a failure is kept for display, a
-    /// change starts a reload. Reports from any watcher but the current one are dropped.
+    /// Takes one report from the watcher of `generation`: a failure, of the whole watch or of
+    /// `snippets/` alone, is kept for display, and a change starts a reload. Once `snippets/` is
+    /// watched again its files are reread. Reports from any watcher but the current one are
+    /// dropped.
     pub fn watch_event(
         &mut self,
         generation: u64,
@@ -4851,6 +4876,13 @@ impl Shell {
         // the stopped watcher's channel closes.
         if let WatchEvent::Failed { reason } = event {
             self.watch_problem = Some(reason);
+            cx.notify();
+        } else if let WatchEvent::SnippetsWatch { problem } = event {
+            // What changed while nobody watched was never reported, so read the files again.
+            if problem.is_none() {
+                self.load_snippets(cx);
+            }
+            self.snippets_watch_problem = problem;
             cx.notify();
         } else {
             self.workspace_files_changed(window, cx);
@@ -4874,12 +4906,48 @@ impl Shell {
         if self.closing || self.workspace.is_none() {
             return;
         }
+        self.load_snippets(cx);
         if self.reload_running {
             self.reload_again = true;
             return;
         }
         self.reload_running = true;
         self.read_workspace_files(false, window, cx);
+    }
+
+    // Reads the workspace's snippet files off the main thread. Apart from the dbento.toml pass,
+    // so a broken dbento.toml does not stop them. A single opened file has no workspace folder.
+    fn load_snippets(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self
+            .workspace
+            .as_ref()
+            .filter(|_| self.file.is_none() && !self.closing)
+        else {
+            return;
+        };
+        if self.snippets_loading {
+            self.snippets_again = true;
+            return;
+        }
+        self.snippets_loading = true;
+        let (dir, generation) = (ws.dir().to_path_buf(), self.watch_generation);
+        let read = cx.background_spawn(async move { WorkspaceSnippets::load(&dir) });
+        cx.spawn(async move |this, cx| {
+            let loaded = read.await;
+            let _ = this.update(cx, |s, cx| {
+                s.snippets_loading = false;
+                // Another workspace may be open by now; its own load was asked for meanwhile.
+                if s.watch_generation == generation {
+                    s.snippet_store
+                        .update(cx, |store, _| store.install(&loaded));
+                    cx.notify();
+                }
+                if std::mem::take(&mut s.snippets_again) {
+                    s.load_snippets(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     // Watches `dir` when this process asked for watching, pumping each report into
@@ -8105,9 +8173,18 @@ impl Shell {
     }
 
     // The row under the title bar saying why the shown workspace may not match the folder: a
-    // dbento.toml that could not be used, and watching that is off, with Reload beside it.
+    // dbento.toml that could not be used, snippet files that are not offered, and watching that
+    // is off, with Reload where a change would go unnoticed.
     fn workspace_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.toml_problem.is_none() && self.watch_problem.is_none() {
+        let store = self.snippet_store.read(cx);
+        let problems = match store.shows_problems() {
+            true => store.problems(),
+            false => &[],
+        };
+        let unnoticed = self.watch_problem.is_some()
+            || self.snippets_watch_problem.is_some()
+            || (!problems.is_empty() && store.needs_reload());
+        if self.toml_problem.is_none() && problems.is_empty() && !unnoticed {
             return None;
         }
         let error = self.toml_problem.as_deref().map(|why| {
@@ -8118,7 +8195,36 @@ impl Shell {
             let says = workspace_reload::watch_problem_text(why);
             update_banner::label("workspace-banner-watch", says, cx.theme().foreground)
         });
-        let reload = self.watch_problem.is_some().then(|| {
+        let snippets = workspace_reload::snippet_problem_text(problems).map(|says| {
+            update_banner::label("workspace-banner-snippets", says, cx.theme().foreground)
+        });
+        let show_all = (problems.len() > 1).then(|| {
+            ui::secondary(Button::new("workspace-banner-snippets-all"))
+                .small()
+                .label("Show all")
+                .on_click(cx.listener(|this, _, w, cx| this.show_snippet_problems(w, cx)))
+        });
+        let dismiss = (!problems.is_empty()).then(|| {
+            ui::secondary(Button::new("workspace-banner-snippets-dismiss"))
+                .small()
+                .label("Dismiss")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.snippet_store.update(cx, |store, _| store.dismiss());
+                    cx.notify();
+                }))
+        });
+        // A failed watch of the whole workspace already covers `snippets/`.
+        let snippets_only = self.snippets_watch_problem.as_deref();
+        let snippets_only = snippets_only.filter(|_| self.watch_problem.is_none());
+        let snippets_watch = snippets_only.map(|why| {
+            let says = workspace_reload::snippet_watch_text(why);
+            update_banner::label(
+                "workspace-banner-snippets-watch",
+                says,
+                cx.theme().foreground,
+            )
+        });
+        let reload = unnoticed.then(|| {
             ui::secondary(Button::new("workspace-banner-reload"))
                 .small()
                 .label("Reload")
@@ -8140,9 +8246,25 @@ impl Shell {
             .bg(cx.theme().secondary)
             .text_sm()
             .children(error)
+            .children(snippets)
+            .children(show_all)
+            .children(dismiss)
             .children(watch)
+            .children(snippets_watch)
             .children(reload);
         Some(row.into_any_element())
+    }
+
+    // Lists every snippet file problem, with a blank line between, since long ones wrap.
+    fn show_snippet_problems(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let problems = self.snippet_store.read(cx).problems();
+        let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        show_error(
+            "Snippet files with problems",
+            lines.join("\n\n"),
+            window,
+            cx,
+        );
     }
 
     // The status bar over the open tab's connection and model, when there is a tab.

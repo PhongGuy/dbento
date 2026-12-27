@@ -1,16 +1,21 @@
 //! Saving a workspace's own files as one commit on the bound branch, as the right person.
 
+use std::io::ErrorKind;
 use std::path::Path;
 
 use super::{GitError, GitOptions, SyncError, run};
 use crate::team::Binding;
 
-/// The paths a team workspace syncs; everything else in the folder stays local.
+/// The paths a team workspace syncs beside [`SNIPPETS`]; everything else stays local.
 const WORKSPACE_PATHS: [&str; 3] = ["dbento.toml", "queries", ".gitignore"];
 
+/// The snippets folder, which syncs too but is judged and staged on its own.
+const SNIPPETS: &str = "snippets";
+
 /// Commit every change to the workspace paths with `message`, leaving other files, staged or
-/// not, alone. Returns whether a commit was made; refuses with `WrongBranch` before any write
-/// when the folder is not cleanly on the bound branch.
+/// not, alone. Returns whether a commit was made. Refuses before any write: with `WrongBranch`
+/// when the folder is not cleanly on the bound branch, and with `UnusableSnippets` when git holds
+/// files below `snippets` but it is not a readable folder.
 pub fn commit_pending(
     binding: &Binding,
     message: &str,
@@ -18,6 +23,25 @@ pub fn commit_pending(
 ) -> Result<bool, SyncError> {
     let dir = binding.dir.as_path();
     ensure_on_branch(binding, opts)?;
+    let head = run::git(
+        &["rev-parse", "-q", "--verify", "HEAD"],
+        dir,
+        run::Reach::Local,
+        opts,
+    )?;
+    let has_head = head.status.success();
+    // Whether HEAD or the index holds `path` or anything below it.
+    let known = |path: &str| -> Result<bool, SyncError> {
+        let tree = ["ls-tree", "-z", "--name-only", "HEAD", "--", path];
+        Ok((has_head && listed(&tree, dir, opts)?)
+            || listed(&["ls-files", "-z", "--", path], dir, opts)?)
+    };
+    // Git would commit what a link leads to, and take files it cannot see for deleted. A link or
+    // file that git knows as such is left alone, so that a pull can bring the folder back.
+    let snippets = missing_or_readable(&dir.join(SNIPPETS));
+    if !snippets && known("snippets/")? {
+        return Err(SyncError::UnusableSnippets);
+    }
     // Stage what is on disk or in the index, so a deleted folder still stages as deletes.
     let mut staged = Vec::new();
     for path in WORKSPACE_PATHS {
@@ -33,23 +57,17 @@ pub fn commit_pending(
             opts,
         )?;
     }
+    if snippets {
+        stage_snippets(dir, opts)?;
+    }
     // Commit only paths the index or HEAD knows: an empty folder matches neither and would
     // fail the pathspec, while a folder removed by hand with `git rm` is known to HEAD alone.
-    let head = run::git(
-        &["rev-parse", "-q", "--verify", "HEAD"],
-        dir,
-        run::Reach::Local,
-        opts,
-    )?;
     let mut paths = Vec::new();
-    for path in WORKSPACE_PATHS {
-        let in_head = head.status.success()
-            && listed(
-                &["ls-tree", "-z", "--name-only", "HEAD", "--", path],
-                dir,
-                opts,
-            )?;
-        if in_head || listed(&["ls-files", "-z", "--", path], dir, opts)? {
+    let synced = WORKSPACE_PATHS
+        .into_iter()
+        .chain(snippets.then_some(SNIPPETS));
+    for path in synced {
+        if known(path)? {
             paths.push(path);
         }
     }
@@ -68,6 +86,39 @@ pub fn commit_pending(
     let commit = [&["commit", "-q", "-m", message, "--"], paths.as_slice()].concat();
     local(&commit, dir, &with_identity(binding, opts)?)?;
     Ok(true)
+}
+
+/// Whether nothing is at `path`, or a folder, not a link, whose files can be listed and seen.
+fn missing_or_readable(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        // Listing needs one permission and seeing the files another, which `.` needs too.
+        Ok(meta) => {
+            meta.is_dir() && path.read_dir().is_ok() && path.join(".").symlink_metadata().is_ok()
+        }
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    }
+}
+
+/// Stages `snippets/`. Named plainly, a folder that `.gitignore` excludes would fail the whole
+/// save, so new files are added only when git would take one, and else only tracked ones follow.
+fn stage_snippets(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
+    let new = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        "--",
+        SNIPPETS,
+    ];
+    let how = if listed(&new, dir, opts)? {
+        "-A"
+    } else if listed(&["ls-files", "-z", "--", SNIPPETS], dir, opts)? {
+        "-u"
+    } else {
+        return Ok(());
+    };
+    local(&["add", how, "--", SNIPPETS], dir, opts)?;
+    Ok(())
 }
 
 /// Refuse unless `HEAD` is the bound branch and no rebase, merge or cherry-pick is under way.

@@ -87,6 +87,7 @@ pub mod shell;
 pub mod shell_link;
 pub mod sidebar;
 pub mod smooth_scroll;
+pub mod snippet_store;
 pub mod ssh;
 pub mod ssh_form;
 pub mod ssh_prompt;

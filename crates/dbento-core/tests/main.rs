@@ -230,6 +230,7 @@ mod single_source;
 mod smoke;
 mod snippet;
 mod snippet_builtin;
+mod snippet_files;
 mod sqlite_busy;
 mod sqlite_classify;
 mod sqlite_exec;

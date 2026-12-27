@@ -64,6 +64,7 @@ use crate::results_pane::{
 use crate::run_target::run_range;
 use crate::scroll::{ScrollArea as _, scroll_list};
 use crate::sidebar::{Sidebar, color_name, tag_color};
+use crate::snippet_store::SnippetStore;
 use crate::status_bar::run_elapsed;
 use crate::tab_model::{
     CountState, CountTool, Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text,
@@ -779,6 +780,8 @@ pub struct QueryTab {
     completion: Entity<CompletionPopup>,
     // The snippet being filled in, if any.
     snippets: Entity<EditorSnippets>,
+    // The snippets completion offers, kept for the provider a moved tab gets.
+    snippet_store: Entity<SnippetStore>,
     results: Entity<ResultsPane>,
     /// The `(run_id, stmt)` whose dialog is on screen, so a re-render never asks twice.
     asking: Option<(u64, usize)>,
@@ -852,12 +855,14 @@ type DraftOp = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
 
 impl QueryTab {
     /// A tab over `model` for `conn`, with the editor focused. With `sidebar`, the editor
-    /// completes from its catalog cache; with `draft`, edited text is kept as that draft.
+    /// completes from its catalog cache and offers the snippets in `snippet_store`; with
+    /// `draft`, edited text is kept as that draft.
     pub fn new(
         model: Entity<TabModel>,
         conn: ConnectionConfig,
         sidebar: Option<WeakEntity<Sidebar>>,
         draft: Option<DraftSlot>,
+        snippet_store: Entity<SnippetStore>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -875,7 +880,8 @@ impl QueryTab {
             },
         );
         if let Some(sidebar) = sidebar.clone() {
-            Self::complete_from(&editor, &completion, sidebar, &conn, cx);
+            let store = snippet_store.clone();
+            Self::complete_from(&editor, &completion, sidebar, &conn, store, cx);
         }
         editor.update(cx, |e, cx| e.focus(window, cx));
         let returns = ReturnMarks::attach(&editor, Code::On(Some(conn.engine())), cx);
@@ -970,6 +976,7 @@ impl QueryTab {
             workspace,
             completion,
             snippets,
+            snippet_store,
             model,
             session_conn: conn.clone(),
             conn,
@@ -1015,19 +1022,21 @@ impl QueryTab {
         }
     }
 
-    // Points the editor's completion at `conn`'s catalog in the explorer, and its highlighter at
-    // `conn`'s language, so a tab moved to another engine stops or starts reading SQL.
+    // Points the editor's completion at `conn`'s catalog in the explorer and at `snippets`, and
+    // its highlighter at `conn`'s language, so a tab moved to another engine stops or starts
+    // reading SQL.
     fn complete_from(
         editor: &Entity<EditorState>,
         popup: &Entity<CompletionPopup>,
         sidebar: WeakEntity<Sidebar>,
         conn: &ConnectionConfig,
+        snippets: Entity<SnippetStore>,
         cx: &mut gpui_kit::App,
     ) {
         let (name, engine) = (conn.name().to_owned(), conn.engine());
         let default = dbento_core::default_schema(engine, conn);
         let provider =
-            SqlCompletionProvider::new(sidebar, popup.downgrade(), name, engine, default);
+            SqlCompletionProvider::new(sidebar, popup.downgrade(), name, engine, default, snippets);
         let lang = editor_language(engine);
         editor.update(cx, |e, cx| {
             e.lsp_mut().completion_provider = Some(std::rc::Rc::new(provider));
@@ -1049,7 +1058,8 @@ impl QueryTab {
             return;
         };
         if let Some(sidebar) = self.sidebar.clone() {
-            Self::complete_from(&self.editor, &self.completion, sidebar.clone(), &c, cx);
+            let (editor, store) = (&self.editor, self.snippet_store.clone());
+            Self::complete_from(editor, &self.completion, sidebar.clone(), &c, store, cx);
             let name = c.name().to_owned();
             self.results.update(cx, |p, _| p.set_catalog(sidebar, name));
         }
