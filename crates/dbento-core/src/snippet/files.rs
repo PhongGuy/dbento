@@ -182,13 +182,13 @@ fn read(path: &Path) -> Result<Option<SnippetBody>, SnippetFileError> {
     if meta.len() > MAX_BYTES {
         return Err(SnippetFileError::TooBig);
     }
-    let Some(bytes) = if_there(first_bytes(path))? else {
+    // `Look` keeps the descriptor when the file is a database a session has open; closing it
+    // would drop that session's locks.
+    let Some(file) = if_there(Look::regular(path))? else {
         return Ok(None);
     };
     // It may have grown since it was judged.
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(SnippetFileError::TooBig);
-    }
+    let bytes = read_capped(file)?;
     let source = String::from_utf8(bytes).map_err(|_| SnippetFileError::NotUtf8)?;
     // Line ends first: a CR counts as hidden, and CRLF files are fine.
     let source = unix_lines(source.strip_prefix('\u{feff}').unwrap_or(&source));
@@ -202,13 +202,15 @@ fn read(path: &Path) -> Result<Option<SnippetBody>, SnippetFileError> {
         .map_err(SnippetFileError::Syntax)
 }
 
-/// Reads up to one byte past [`MAX_BYTES`]. `Look` keeps the descriptor when the file is a
-/// database a session has open; closing it would drop that session's locks.
-fn first_bytes(path: &Path) -> io::Result<Vec<u8>> {
+/// All of `file`, refused when it is over [`MAX_BYTES`], of which at most one byte more is read.
+fn read_capped(file: impl io::Read) -> Result<Vec<u8>, SnippetFileError> {
     let mut bytes = Vec::new();
-    Look::regular(path)?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(SnippetFileError::TooBig);
+    }
     Ok(bytes)
 }
 
@@ -266,9 +268,13 @@ impl SnippetFileProblem {
 
 impl fmt::Display for SnippetFileProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.file {
-            Some(file) => write!(f, "snippets/{file} is not offered: {}", self.error),
-            None => write!(f, "snippets/ was not loaded: {}", self.error),
+        match (&self.file, &self.error) {
+            (Some(file), error) => write!(f, "snippets/{file} is not offered: {error}"),
+            // The files read before the table was full stay.
+            (None, error @ SnippetFileError::TooManyFiles) => {
+                write!(f, "snippets/ was not fully loaded: {error}")
+            }
+            (None, error) => write!(f, "snippets/ was not loaded: {error}"),
         }
     }
 }
@@ -346,4 +352,17 @@ pub enum SnippetFileError {
         /// The system's reason.
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The size is judged before the file is opened, so only the read sees one that grew since.
+    #[test]
+    fn a_file_that_grew_past_the_limit_is_refused() {
+        assert_eq!(read_capped(&[b'x'; 16384][..]).unwrap().len(), 16384);
+        let grown = read_capped(&[b'x'; 16385][..]);
+        assert_eq!(grown, Err(SnippetFileError::TooBig));
+    }
 }

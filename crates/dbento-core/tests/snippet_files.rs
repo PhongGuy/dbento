@@ -271,6 +271,13 @@ fn a_file_holds_at_most_sixteen_kib() {
     let loaded = ws.load();
     assert_eq!(bodies(&loaded, Engine::Sqlite, "big")[0].len(), 16 * 1024);
     assert_eq!(refusal("big.sql", &[b'x'; 16 * 1024 + 1]), E::TooBig);
+    // A byte order mark is dropped from the text, but its three bytes count.
+    let marked = |len| [b"\xef\xbb\xbf".as_slice(), &vec![b'x'; len]].concat();
+    ws.put("big.sql", &marked(16381));
+    let loaded = ws.load();
+    assert_eq!(problems(&loaded), NONE);
+    assert_eq!(bodies(&loaded, Engine::Sqlite, "big")[0].len(), 16381);
+    assert_eq!(refusal("big.sql", &marked(16382)), E::TooBig);
 }
 
 #[test]

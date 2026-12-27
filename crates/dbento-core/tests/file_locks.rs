@@ -368,6 +368,11 @@ fn snippets_cap_act() -> String {
     };
     assert_eq!(problem.error(), &SnippetFileError::TooManyFiles, "it stops");
     assert_eq!(problem.file(), None, "and it is the folder's problem");
+    let line = problem.to_string();
+    assert!(
+        line.starts_with("snippets/ was not fully loaded: too many"),
+        "{line}"
+    );
     let offered = |word| loaded.set().offers(Engine::Sqlite, word, true).len();
     assert_eq!(
         (offered("aa"), offered("bb"), offered("selw")),
