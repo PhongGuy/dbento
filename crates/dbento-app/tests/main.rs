@@ -290,6 +290,7 @@ mod smooth_scroll;
 mod snippet_editor;
 mod snippet_keys;
 mod snippet_probes;
+mod snippet_rows;
 mod sort_after_edit;
 mod ssh_form;
 mod ssh_link;

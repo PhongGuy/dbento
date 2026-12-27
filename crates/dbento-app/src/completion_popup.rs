@@ -3,20 +3,22 @@
 //! the accepted item; the provider hands the kit no items, so its menu never opens.
 
 use std::ops::Range;
+use std::sync::Arc;
 
+use dbento_core::snippet::Snippet;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{EditorState, RopeExt as _};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Focusable as _, HighlightStyle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, TestSupportExt as _,
-    Window, anchored, deferred, div, point, prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, Entity, EventEmitter, Focusable as _, HighlightStyle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription,
+    TestSupportExt as _, Window, anchored, deferred, div, point, prelude::FluentBuilder as _, px,
 };
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
 
-use crate::completion::{Candidate, CandidateKind, Completion};
+use crate::completion::{Candidate, CandidateKind, Completion, MAX_ITEMS};
 use crate::scroll::ScrollArea as _;
 use crate::theme;
 use crate::ui::{self, Icons};
@@ -27,10 +29,23 @@ const MIN_WIDTH: Pixels = px(160.);
 const MAX_HEIGHT: Pixels = px(240.);
 const ROW_HEIGHT: Pixels = px(22.);
 
+/// A snippet row was accepted: `range` of the editor is to become its body.
+#[derive(Debug, Clone)]
+pub struct ExpandSnippet {
+    /// The accepted snippet.
+    pub snippet: Arc<Snippet>,
+    /// The typed prefix, in bytes of the editor's text.
+    pub range: Range<usize>,
+}
+
+impl EventEmitter<ExpandSnippet> for CompletionPopup {}
+
 /// The answer the editor shows, tied to the buffer state it was computed for.
 pub struct CompletionPopup {
     editor: Entity<EditorState>,
     items: Vec<Candidate>,
+    // The snippets behind the last rows of `items`, one each and in the same order.
+    snippets: Vec<Arc<Snippet>>,
     // Each label's lit prefix, in bytes of the label.
     lit: Vec<usize>,
     replace: Range<usize>,
@@ -50,6 +65,7 @@ impl CompletionPopup {
         CompletionPopup {
             editor: editor.clone(),
             items: Vec::new(),
+            snippets: Vec::new(),
             lit: Vec::new(),
             replace: 0..0,
             caret: 0,
@@ -61,20 +77,23 @@ impl CompletionPopup {
         }
     }
 
-    /// Shows `answer` for a caret at `caret` of a `len`-byte buffer whose replaced prefix
-    /// reads `typed`; an answer without items closes the popup.
+    /// Shows `answer` and a row per snippet for a caret at `caret` of a `len`-byte buffer whose
+    /// replaced prefix reads `typed`; without any row the popup closes.
     pub fn show(
         &mut self,
         answer: Completion,
+        mut snippets: Vec<Arc<Snippet>>,
         typed: &str,
         caret: usize,
         len: usize,
         cx: &mut Context<Self>,
     ) {
-        self.lit = (answer.items.iter())
+        snippets.truncate(MAX_ITEMS);
+        self.items = with_snippets(answer.items, &snippets);
+        self.snippets = snippets;
+        self.lit = (self.items.iter())
             .map(|c| label_prefix(&c.label, typed).len())
             .collect();
-        self.items = answer.items;
         self.awaiting = !answer.wants.is_empty();
         self.replace = answer.replace;
         (self.caret, self.len, self.selected) = (caret, len, 0);
@@ -87,6 +106,7 @@ impl CompletionPopup {
         self.awaiting = false;
         if !self.items.is_empty() {
             self.items.clear();
+            self.snippets.clear();
             cx.notify();
         }
     }
@@ -146,13 +166,26 @@ impl CompletionPopup {
         cx.notify();
     }
 
-    /// Replaces the typed prefix with row `ix`'s insert text, or the highlighted row's.
+    // The snippet row `ix` offers, None for an ordinary row.
+    fn snippet_at(&self, ix: usize) -> Option<&Arc<Snippet>> {
+        let ordinary = self.items.len() - self.snippets.len();
+        self.snippets.get(ix.checked_sub(ordinary)?)
+    }
+
+    /// Accepts row `ix`, or the highlighted one: its insert text replaces the typed prefix, or
+    /// a snippet row is handed on as [`ExpandSnippet`].
     pub fn accept(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(c) = self.items.get(ix.unwrap_or(self.selected)).cloned() else {
+        let ix = ix.unwrap_or(self.selected);
+        let Some(c) = self.items.get(ix).cloned() else {
             return;
         };
         let range = self.replace.clone();
+        let snippet = self.snippet_at(ix).cloned();
         self.close(cx);
+        if let Some(snippet) = snippet {
+            cx.emit(ExpandSnippet { snippet, range });
+            return;
+        }
         self.editor.update(cx, |e, cx| {
             // LSP positions count characters, as the editor's own `position_to_offset` reads them.
             let lsp = lsp_types::Range::new(
@@ -228,7 +261,21 @@ pub fn kind_icon(kind: CandidateKind) -> IconName {
         CandidateKind::Relation => Icons::Table2,
         CandidateKind::Schema => Icons::Layers,
         CandidateKind::Keyword => Icons::FileCode,
+        CandidateKind::Snippet => Icons::TextCursorInput,
     }
+}
+
+/// `items` with a row per snippet after them, the ordinary rows trimmed to keep within
+/// [`MAX_ITEMS`].
+pub fn with_snippets(mut items: Vec<Candidate>, snippets: &[Arc<Snippet>]) -> Vec<Candidate> {
+    items.truncate(MAX_ITEMS.saturating_sub(snippets.len()));
+    items.extend(snippets.iter().take(MAX_ITEMS).map(|s| Candidate {
+        label: s.trigger().to_owned(),
+        insert: s.body().text().to_owned(),
+        kind: CandidateKind::Snippet,
+        detail: "snippet".into(),
+    }));
+    items
 }
 
 /// The prefix of `label` that matches `typed` ignoring case, or "" when none does. Case
@@ -246,6 +293,7 @@ impl Render for CompletionPopup {
         // An answer the editor has moved past (a caret move, a deletion, a blur) closes for good.
         if !self.is_live(window, cx) {
             self.items.clear();
+            self.snippets.clear();
             return div().into_any_element();
         }
         let e = self.editor.read(cx);

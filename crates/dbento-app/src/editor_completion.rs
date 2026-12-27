@@ -3,13 +3,15 @@
 //! sidebar to load whatever level the answer found missing. It never waits on a load.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
+use dbento_core::snippet::{Snippet, SnippetSet};
 use dbento_core::{Engine, QueryLanguage};
 use gpui_kit::component::input::{CompletionProvider, Rope, RopeExt as _};
 use gpui_kit::{App, Task, WeakEntity, Window};
 use lsp_types::{CompletionContext, CompletionResponse};
 
-use crate::completion::complete_in;
+use crate::completion::{complete_in, snippet_site};
 use crate::completion_popup::CompletionPopup;
 use crate::sidebar::Sidebar;
 use crate::statements::StatementIndex;
@@ -24,6 +26,7 @@ pub struct SqlCompletionProvider {
     default_schema: Option<String>,
     // Statement ends found on earlier keystrokes, so a keystroke splits only near the caret.
     statements: RefCell<StatementIndex>,
+    snippets: Arc<SnippetSet>,
 }
 
 impl SqlCompletionProvider {
@@ -43,7 +46,19 @@ impl SqlCompletionProvider {
             engine,
             default_schema,
             statements: RefCell::new(StatementIndex::new(engine)),
+            snippets: Arc::new(SnippetSet::built_in()),
         }
+    }
+
+    // The snippets for the word `typed`, which ends at byte `off` of the statement `stmt`. Only
+    // a word that begins some trigger is worth lexing the statement for.
+    fn snippets(&self, stmt: &str, off: usize, typed: &str) -> Vec<Arc<Snippet>> {
+        if self.snippets.offers(self.engine, typed, true).is_empty() {
+            return Vec::new();
+        }
+        snippet_site(self.engine, stmt, off)
+            .map(|first| self.snippets.offers(self.engine, typed, first))
+            .unwrap_or_default()
     }
 }
 
@@ -85,8 +100,11 @@ impl CompletionProvider for SqlCompletionProvider {
             sidebar.update(cx, |s, cx| s.ensure_loaded(&self.conn, &answer.wants, cx));
         }
         let typed = text.slice(answer.replace.clone()).to_string();
+        let snippets = self.snippets(&stmt, offset.saturating_sub(base.start), &typed);
         let len = text.len();
-        popup.update(cx, |p, cx| p.show(answer, &typed, offset, len, cx));
+        popup.update(cx, |p, cx| {
+            p.show(answer, snippets, &typed, offset, len, cx)
+        });
         none
     }
 

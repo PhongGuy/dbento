@@ -37,7 +37,7 @@ use gpui_kit::{
 
 use crate::browse::{BrowseEvent, unavailable_text};
 use crate::comment::toggle_line_comments;
-use crate::completion_popup::CompletionPopup;
+use crate::completion_popup::{CompletionPopup, ExpandSnippet};
 use crate::confirm::{Ask, Choice, ask};
 use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftSlot};
 use crate::editor_completion::SqlCompletionProvider;
@@ -831,6 +831,7 @@ pub struct QueryTab {
     _open_table: Subscription,
     _catalog: Option<Subscription>,
     _results_events: [Subscription; 4],
+    _expand_snippet: Subscription,
 }
 
 // What one Format SQL or comment toggle replaced: the text and selection before it, and the
@@ -859,6 +860,15 @@ impl QueryTab {
             cx.new(|cx| EditorState::new(window, cx).language(editor_language(conn.engine())));
         let completion = cx.new(|cx| CompletionPopup::new(&editor, cx));
         let snippets = cx.new(|cx| EditorSnippets::new(&editor, cx));
+        let expand_snippet = cx.subscribe_in(
+            &completion,
+            window,
+            |this, _, e: &ExpandSnippet, window, cx| {
+                this.snippets.update(cx, |s, cx| {
+                    s.expand(e.range.clone(), e.snippet.body(), window, cx);
+                });
+            },
+        );
         if let Some(sidebar) = sidebar.clone() {
             Self::complete_from(&editor, &completion, sidebar, &conn, cx);
         }
@@ -992,6 +1002,7 @@ impl QueryTab {
             _open_table: open_table,
             _catalog: catalog,
             _results_events: results_events,
+            _expand_snippet: expand_snippet,
         }
     }
 
