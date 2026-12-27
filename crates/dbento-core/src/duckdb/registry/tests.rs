@@ -4,7 +4,9 @@ use std::process::{Child, Command, Stdio};
 
 use ::duckdb::{Config, Connection};
 
-use super::{Mode, lock_message, open, open_by};
+#[cfg(unix)]
+use super::open_by;
+use super::{Mode, lock_message, open};
 use crate::session::ConnectError;
 
 /// A DuckDB file at `dir/name` holding `t(a INTEGER)` with one row, closed again.
@@ -363,7 +365,7 @@ fn a_replaced_file_is_refused_in_every_mode() {
     for mode in [Mode::ReadWrite, Mode::Locked] {
         assert_eq!(
             open_message(open(&path, mode)),
-            "`a.duckdb` was replaced by another file while it was open here. Close every session on it, then open it again."
+            "`a.duckdb` was replaced by another file while it was open here. Disconnect it, then open it again."
         );
     }
     assert_eq!(count(lease.conn()), 1);

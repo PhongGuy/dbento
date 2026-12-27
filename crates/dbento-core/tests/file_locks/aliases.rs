@@ -119,7 +119,7 @@ async fn a_renamed_open_file_is_refused_under_its_new_name() {
 #[tokio::test]
 async fn a_new_file_at_an_open_path_is_refused_until_the_old_one_is_closed() {
     let why = "`app.duckdb` was replaced by another file while it was open here. \
-               Close every session on it, then open it again.";
+               Disconnect it, then open it again.";
     let db = Db::duck(DUCK);
     let mut s = db.session(false).await;
     assert_eq!(first(&mut s, COUNT).await, text("1"));

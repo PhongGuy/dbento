@@ -245,7 +245,7 @@ fn replaced(path: &Path) -> ConnectError {
     let name = file_name(path);
     ConnectError::Open {
         message: format!(
-            "`{name}` was replaced by another file while it was open here. Close every session on it, then open it again."
+            "`{name}` was replaced by another file while it was open here. Disconnect it, then open it again."
         ),
     }
 }
