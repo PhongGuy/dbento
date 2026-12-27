@@ -1,8 +1,9 @@
 # The `dbento.toml` workspace format
 
-A Dbento workspace is a folder holding a `dbento.toml` file and, optionally, a `queries/` folder.
-This document describes format version 1 as the `dbento-workspace` crate reads it. The file
-holds connection settings and folder colours, never a password, so it can be committed to git.
+A Dbento workspace is a folder holding a `dbento.toml` file and, optionally, a `queries/` folder
+and a `snippets/` folder. This document describes format version 1 as the `dbento-workspace` crate
+reads it. The file holds connection settings and folder colours, never a password, so it can be
+committed to git.
 
 A single SQLite or DuckDB file opened directly in the desktop app is not a workspace and has no
 `dbento.toml`. Nothing is written next to it: whether it is unlocked and which tabs it has open
@@ -571,6 +572,77 @@ Saved queries are files below `queries/` with the extension of their language, i
 - Every read and write stays inside `queries/`: a path that leaves it, lexically or through a
   symlink, is refused.
 - A query file is at most 16 MiB (`MAX_QUERY_FILE_BYTES`, 16777216 bytes) and must be UTF-8.
+
+## The `snippets/` folder
+
+Each file is one snippet that the desktop app's SQL editor offers. Typing the start of its word as
+the first word of a statement shows it in the completion list; accepting it inserts the file's
+text. Nothing runs until you run it. For a single database file opened on its own, no folder is
+read.
+
+| File | Offered on |
+| --- | --- |
+| `snippets/<word>.sql` | PostgreSQL, SQLite, libSQL, MySQL and MariaDB, SQL Server and DuckDB |
+| `snippets/<word>.<engine>.sql` | One engine: `postgres`, `sqlite`, `libsql`, `mysql`, `mssql` or `duckdb` |
+
+- `<word>` is 2 to 32 letters (A to Z), digits or `_`, starting with a letter. Case does not
+  matter anywhere in the name. Names Windows reserves, such as `con`, `nul` and `com1`, are
+  refused on every system.
+- Every other engine name is refused here, including those `dbento.toml` takes: write `mysql` for
+  `mariadb`, `mssql` for `sqlserver` and `libsql` for `turso`.
+- On its engine, `<word>.<engine>.sql` is offered instead of `<word>.sql`.
+- A file never replaces a snippet that comes with Dbento. With the same word both are offered, the
+  built-in one first, and yours says `workspace snippet`.
+- Files in subfolders, files with another extension and names starting with `.` are ignored.
+
+The whole file, in UTF-8, is the text to insert. `snippets/recent.postgres.sql` could hold:
+
+```sql
+SELECT ${1:*}
+FROM ${2:table}
+WHERE created_at > now() - interval '${3:1 day}'
+ORDER BY created_at DESC
+LIMIT ${4:100};
+```
+
+| Write | Meaning |
+| --- | --- |
+| `${1}` | A stop. Tab goes to the next number, Shift+Tab back. |
+| `${1:text}` | A stop that holds `text`, selected on arrival so that typing replaces it. |
+| `${0}` or `${0:text}` | Where Tab ends. Without it, the end of the text. |
+| `\${` | A plain `${`. |
+| `\}` and `\\` | A plain `}` and `\`, inside a stop's text only. |
+
+Everything else is taken as it is, `$1` and `$$` included. A stop's number is 0 to 999, is used
+once, and has no leading zero. Stops cannot stand inside each other, and a file has at most 50 with
+the final one. Line breaks at the end of the file are dropped, and lines after the first are
+indented like the line you typed the word on.
+
+A file is refused when one of these holds. A line above the editor names the first such file with
+the reason and counts the rest, and **Show all** lists every one:
+
+- its name or engine is wrong, or another file's name differs from it only in case (then both are);
+- it is a link or not a regular file;
+- it cannot be read, is larger than 16 KiB, is not UTF-8, or is empty;
+- it holds a hidden character: a control character other than tab and line breaks, a zero-width,
+  filler or text-direction character, a space other than the ordinary one, a variation selector (as
+  in some emoji), or a private or unassigned code point. A byte order mark at the start is allowed;
+- a stop is malformed.
+
+The other files still load. A file that could not be read may need **Reload** once it is fixed. The
+folder holds at most 48 `.sql` files and 1,000 entries of any kind; with more, none load.
+`snippets/` itself must be a real folder, not a link. When too many database files are in use at
+once, the files not read yet are left out until you reload.
+
+In a team workspace the folder is synced like `queries/`. If `.gitignore` excludes it, new files in
+it stay out of the sync, while files the team already tracks still follow. That does not protect
+your files: when a teammate pushes a file with the same name, the sync overwrites yours. Keep
+private files outside `snippets/`. Nothing looks for secrets in snippets, so never write one there.
+Once the team has snippets, the sync stops with an error while `snippets` is a link, a file or a
+folder that cannot be read.
+
+Versions of Dbento from before this folder existed ignore it and never commit it. A snippet
+changed by hand there can stop that version's sync until the change is committed or undone.
 
 ## Error codes
 

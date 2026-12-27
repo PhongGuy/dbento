@@ -5,15 +5,16 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use dbento_core::snippet::{Snippet, SnippetSet};
+use dbento_core::snippet::Snippet;
 use dbento_core::{Engine, QueryLanguage};
 use gpui_kit::component::input::{CompletionProvider, Rope, RopeExt as _};
-use gpui_kit::{App, Task, WeakEntity, Window};
+use gpui_kit::{App, Entity, Task, WeakEntity, Window};
 use lsp_types::{CompletionContext, CompletionResponse};
 
 use crate::completion::{complete_in, snippet_site};
 use crate::completion_popup::CompletionPopup;
 use crate::sidebar::Sidebar;
+use crate::snippet_store::SnippetStore;
 use crate::statements::StatementIndex;
 
 /// Completes SQL for one connection from the sidebar's cached catalog.
@@ -26,18 +27,21 @@ pub struct SqlCompletionProvider {
     default_schema: Option<String>,
     // Statement ends found on earlier keystrokes, so a keystroke splits only near the caret.
     statements: RefCell<StatementIndex>,
-    snippets: Arc<SnippetSet>,
+    // Shared by every editor and read on each keystroke, so a new set needs no new provider.
+    snippets: Entity<SnippetStore>,
 }
 
 impl SqlCompletionProvider {
     /// A provider for connection `conn` on `engine`, reading `sidebar`'s catalog tree and
-    /// showing its answers in `popup`; unqualified relations complete from `default_schema`.
+    /// showing its answers in `popup`; unqualified relations complete from `default_schema`,
+    /// and `snippets` holds the snippets to offer.
     pub fn new(
         sidebar: WeakEntity<Sidebar>,
         popup: WeakEntity<CompletionPopup>,
         conn: String,
         engine: Engine,
         default_schema: Option<String>,
+        snippets: Entity<SnippetStore>,
     ) -> Self {
         SqlCompletionProvider {
             sidebar,
@@ -46,18 +50,19 @@ impl SqlCompletionProvider {
             engine,
             default_schema,
             statements: RefCell::new(StatementIndex::new(engine)),
-            snippets: Arc::new(SnippetSet::built_in()),
+            snippets,
         }
     }
 
     // The snippets for the word `typed`, which ends at byte `off` of the statement `stmt`. Only
     // a word that begins some trigger is worth lexing the statement for.
-    fn snippets(&self, stmt: &str, off: usize, typed: &str) -> Vec<Arc<Snippet>> {
-        if self.snippets.offers(self.engine, typed, true).is_empty() {
+    fn snippets(&self, stmt: &str, off: usize, typed: &str, cx: &App) -> Vec<Arc<Snippet>> {
+        let set = self.snippets.read(cx).set();
+        if set.offers(self.engine, typed, true).is_empty() {
             return Vec::new();
         }
         snippet_site(self.engine, stmt, off)
-            .map(|first| self.snippets.offers(self.engine, typed, first))
+            .map(|first| set.offers(self.engine, typed, first))
             .unwrap_or_default()
     }
 }
@@ -100,7 +105,7 @@ impl CompletionProvider for SqlCompletionProvider {
             sidebar.update(cx, |s, cx| s.ensure_loaded(&self.conn, &answer.wants, cx));
         }
         let typed = text.slice(answer.replace.clone()).to_string();
-        let snippets = self.snippets(&stmt, offset.saturating_sub(base.start), &typed);
+        let snippets = self.snippets(&stmt, offset.saturating_sub(base.start), &typed, cx);
         let len = text.len();
         popup.update(cx, |p, cx| {
             p.show(answer, snippets, &typed, offset, len, cx)

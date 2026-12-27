@@ -5,7 +5,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use dbento_core::snippet::Snippet;
+use dbento_core::snippet::{Snippet, SnippetOrigin};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{EditorState, RopeExt as _};
@@ -214,7 +214,7 @@ impl CompletionPopup {
             .with_highlights([(0..self.highlight(ix), lit)]);
         div()
             .id(("completion-row", ix))
-            .aria_label(SharedString::from(c.label.clone()))
+            .aria_label(row_label(c))
             .flex()
             .items_center()
             .gap_2()
@@ -262,6 +262,20 @@ pub fn kind_icon(kind: CandidateKind) -> IconName {
         CandidateKind::Schema => Icons::Layers,
         CandidateKind::Keyword => Icons::FileCode,
         CandidateKind::Snippet => Icons::TextCursorInput,
+        CandidateKind::WorkspaceSnippet => Icons::Folder,
+    }
+}
+
+// What a screen reader says for a row. A file may share a built-in's word, so its row says
+// where it comes from.
+fn row_label(c: &Candidate) -> SharedString {
+    match c.kind {
+        CandidateKind::WorkspaceSnippet => format!("{}, {}", c.label, c.detail).into(),
+        CandidateKind::Column
+        | CandidateKind::Relation
+        | CandidateKind::Schema
+        | CandidateKind::Keyword
+        | CandidateKind::Snippet => c.label.clone().into(),
     }
 }
 
@@ -269,11 +283,19 @@ pub fn kind_icon(kind: CandidateKind) -> IconName {
 /// [`MAX_ITEMS`]; the caller passes no more snippets than that.
 pub fn with_snippets(mut items: Vec<Candidate>, snippets: &[Arc<Snippet>]) -> Vec<Candidate> {
     items.truncate(MAX_ITEMS.saturating_sub(snippets.len()));
-    items.extend(snippets.iter().map(|s| Candidate {
-        label: s.trigger().to_owned(),
-        insert: s.body().text().to_owned(),
-        kind: CandidateKind::Snippet,
-        detail: "snippet".into(),
+    items.extend(snippets.iter().map(|s| {
+        // Only a known built-in is shown as one; an origin added later must not pass for it.
+        let (kind, detail) = if s.origin() == SnippetOrigin::BuiltIn {
+            (CandidateKind::Snippet, "snippet")
+        } else {
+            (CandidateKind::WorkspaceSnippet, "workspace snippet")
+        };
+        Candidate {
+            label: s.trigger().to_owned(),
+            insert: s.body().text().to_owned(),
+            kind,
+            detail: detail.into(),
+        }
     }));
     items
 }

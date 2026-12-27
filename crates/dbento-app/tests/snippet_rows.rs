@@ -2,11 +2,12 @@
 //! accepting one expands it.
 use crate::carriage_return::recoloured;
 use crate::snippet_editor::{expand, place, press, selected, selection, stop, tab, text, typed};
+use crate::snippet_store::write_snippet;
 use crate::support::{Opened, click_id, opened, present};
 use dbento_app::completion::{Candidate, CandidateKind, KEYWORDS, MAX_ITEMS, snippet_site};
 use dbento_app::completion_popup::with_snippets;
 use dbento_core::Engine;
-use dbento_core::snippet::SnippetSet;
+use dbento_core::snippet::{SnippetSet, WorkspaceSnippets};
 use gpui_kit::{AppContext as _, TestAppContext};
 
 const SELW: &str = "SELECT *\nFROM table\nWHERE condition\nLIMIT 100";
@@ -89,6 +90,32 @@ fn a_full_list_gives_up_ordinary_rows_not_snippets() {
     assert_eq!(all[MAX_ITEMS - 1].label, "selw");
     let few = with_snippets(vec![row(0)], &snippets);
     assert_eq!(few.len(), 2);
+}
+
+// As many files as a workspace may hold, all matching the one letter typed.
+#[test]
+fn a_full_workspace_keeps_the_first_row_and_the_built_in_above_its_own() {
+    let ws = tempfile::tempdir().unwrap();
+    for n in 0..48 {
+        write_snippet(ws.path(), &format!("sa{n:02}.sql"), "SELECT 1");
+    }
+    let loaded = WorkspaceSnippets::load(ws.path());
+    assert!(loaded.problems().is_empty(), "{:?}", loaded.problems());
+    let snippets = loaded.set().offers(Engine::Sqlite, "s", true);
+    let row = |n: usize| Candidate {
+        label: format!("c{n}"),
+        insert: format!("c{n}"),
+        kind: CandidateKind::Column,
+        detail: String::new(),
+    };
+    let all = with_snippets((0..MAX_ITEMS).map(row).collect(), &snippets);
+    assert_eq!(all.len(), MAX_ITEMS);
+    assert_eq!(all[0].label, "c0");
+    let first = all.iter().position(|c| c.detail == "workspace snippet");
+    let first = first.expect("a workspace row");
+    assert_eq!(all[first - 1].label, "selw");
+    assert_eq!(all[first - 1].kind, CandidateKind::Snippet);
+    assert_eq!(all.len() - first, 48, "every file has its row");
 }
 
 #[gpui_kit::test]

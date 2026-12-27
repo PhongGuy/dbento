@@ -1,8 +1,10 @@
 //! Watching a workspace folder for outside changes.
 //!
-//! `dbento.toml` is watched through a non-recursive watch on the folder and `queries/` through a
-//! recursive one. A debounced batch asks for a reread when it touches either; everything else in
-//! the folder (temp files, `.git`) is ignored, and a rescan notice always counts.
+//! `dbento.toml` is watched through a non-recursive watch on the folder, `queries/` through a
+//! recursive one and `snippets/` through a non-recursive one of its own. A debounced batch asks
+//! for a reread when it touches any of them; everything else in the folder (temp files, `.git`)
+//! is ignored, and a rescan notice always counts. Only `snippets/` may fail to be watched
+//! without ending the rest.
 
 use notify_debouncer_full::notify::{
     Error as NotifyError, ErrorKind, EventKind, RecommendedWatcher, RecursiveMode,
@@ -25,8 +27,14 @@ pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WatchEvent {
-    /// `dbento.toml` or something under `queries/` changed; the workspace should be reread.
+    /// `dbento.toml` or something under `queries/` or in `snippets/` changed; reread it.
     Changed,
+    /// Watching `snippets/` stopped working, or works again; everything else is still watched.
+    SnippetsWatch {
+        /// Why it is not watched, readable by a person. `None` once it is, or once no real
+        /// folder is left there to watch.
+        problem: Option<String>,
+    },
     /// Watching stopped for good; no further events follow.
     Failed {
         /// Why watching stopped, readable by a person.
@@ -38,7 +46,7 @@ pub enum WatchEvent {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum WatchError {
-    /// The folder, or `queries/` in it, could not be watched.
+    /// The folder, or `queries/` or `snippets/` in it, could not be watched.
     #[error("cannot watch {}: {message}", path.display())]
     Io {
         /// The path that could not be watched.
@@ -53,6 +61,8 @@ pub enum WatchError {
         message: String,
     },
 }
+
+type FolderDebouncer = Debouncer<RecommendedWatcher, RecommendedCache>;
 
 enum Input {
     Events(DebounceEventResult),
@@ -70,6 +80,8 @@ pub struct WorkspaceWatcher {
 
 impl WorkspaceWatcher {
     /// Starts watching `dir`, calling `on_event` from the watcher's thread for every report.
+    /// A `snippets/` that cannot be watched is reported there, and is an error from here only
+    /// when trying stopped the other watches.
     ///
     /// # Errors
     ///
@@ -93,7 +105,10 @@ impl WorkspaceWatcher {
         debouncer
             .watch(&root, RecursiveMode::NonRecursive)
             .map_err(|e| start_error(&root, &e))?;
-        let mut placed = place(&mut debouncer, &queries)?;
+        let mut placed =
+            queries.is_dir() && place(&mut debouncer, &queries, RecursiveMode::Recursive)?;
+        let mut snippets = SnippetsWatch::new(&root);
+        let problem_at_start = snippets.place(&mut debouncer)?;
         let stopped = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stopped);
         // Tests count re-placements to pin that an idle watcher leaves its watch alone.
@@ -110,6 +125,9 @@ impl WorkspaceWatcher {
                         on_event(e);
                     }
                 };
+                if let Some(e) = problem_at_start {
+                    emit(e);
+                }
                 // Ends on Stop or a failure; ending drops the debouncer and its watches.
                 while let Ok(Input::Events(result)) = rx.recv() {
                     if flag.load(Ordering::SeqCst) {
@@ -137,23 +155,37 @@ impl WorkspaceWatcher {
                     }
                     // A replaced queries/ leaves a dead watch, so a change naming it, or a folder
                     // that came or went, places the recursive watch afresh.
-                    if replaces_queries(&events, &queries) || placed != queries.is_dir() {
+                    if replaces(&events, &queries) || placed != queries.is_dir() {
                         #[cfg(test)]
                         re_placing.fetch_add(1, Ordering::SeqCst);
                         // The old watch may already be gone with its folder (WatchNotFound).
                         if placed {
                             let _ = debouncer.unwatch(&queries);
                         }
-                        placed = match place(&mut debouncer, &queries) {
-                            Ok(p) => p,
+                        placed = queries.is_dir()
+                            && match place(&mut debouncer, &queries, RecursiveMode::Recursive) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    return emit(WatchEvent::Failed {
+                                        reason: e.to_string(),
+                                    });
+                                }
+                            };
+                    }
+                    // Before `Changed`, so the reread sees files written ahead of the new watch.
+                    if snippets.is_stale(&events) {
+                        #[cfg(test)]
+                        re_placing.fetch_add(1, Ordering::SeqCst);
+                        match snippets.place(&mut debouncer) {
+                            Ok(report) => report.into_iter().for_each(emit),
                             Err(e) => {
                                 return emit(WatchEvent::Failed {
                                     reason: e.to_string(),
                                 });
                             }
-                        };
+                        }
                     }
-                    if batch_counts(&root, &queries, &events) {
+                    if batch_counts(&root, &events) {
                         emit(WatchEvent::Changed);
                     }
                 }
@@ -181,19 +213,84 @@ impl Drop for WorkspaceWatcher {
     }
 }
 
-// Places the recursive watch on queries/ when it exists; false means there is nothing to watch.
-fn place(
-    d: &mut Debouncer<RecommendedWatcher, RecommendedCache>,
-    queries: &Path,
-) -> Result<bool, WatchError> {
-    if !queries.is_dir() {
-        return Ok(false);
+// The watch on snippets/ and why it is missing, if it is.
+struct SnippetsWatch {
+    path: PathBuf,
+    placed: bool,
+    problem: Option<String>,
+}
+
+impl SnippetsWatch {
+    fn new(root: &Path) -> SnippetsWatch {
+        SnippetsWatch {
+            path: root.join("snippets"),
+            placed: false,
+            problem: None,
+        }
     }
-    match d.watch(queries, RecursiveMode::Recursive) {
+
+    // A link is no snippets folder: following one could watch any folder on the machine.
+    fn is_real_folder(&self) -> bool {
+        std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_dir())
+    }
+
+    // The rule queries/ follows. A folder that could not be watched stays unplaced, so every
+    // later batch finds it stale and tries again.
+    fn is_stale(&self, events: &[DebouncedEvent]) -> bool {
+        replaces(events, &self.path)
+            || self.placed != self.is_real_folder()
+            || self.problem.is_some()
+    }
+
+    // Places the watch afresh; returns a report only when the problem changed, and an error when
+    // nothing else is watched any more either.
+    fn place(&mut self, d: &mut FolderDebouncer) -> Result<Option<WatchEvent>, WatchError> {
+        let mut calls = Vec::new();
+        if self.placed {
+            calls.push(d.unwatch(&self.path));
+        }
+        let result = if self.is_real_folder() {
+            place(d, &self.path, RecursiveMode::NonRecursive)
+        } else {
+            Ok(false)
+        };
+        match result {
+            Ok(true) => calls.push(Ok(())),
+            Ok(false) => {}
+            // Taking the failed watch back starts the stream it may have stopped.
+            Err(_) => calls.push(d.unwatch(&self.path)),
+        }
+        if let Some(e) = rest_stopped(calls) {
+            return Err(start_error(&self.path, &e));
+        }
+        self.placed = matches!(result, Ok(true));
+        let problem = result.err().map(|e| e.to_string());
+        if problem == self.problem {
+            return Ok(None);
+        }
+        self.problem.clone_from(&problem);
+        Ok(Some(WatchEvent::SnippetsWatch { problem }))
+    }
+}
+
+// Why the other folders are not watched after `calls` to watch or unwatch one, oldest first. On
+// macOS all share one stream, which each call stops and starts again, so the last call that did
+// anything decides. WatchNotFound did nothing: the watch may have gone with its folder.
+fn rest_stopped(calls: impl IntoIterator<Item = Result<(), NotifyError>>) -> Option<NotifyError> {
+    calls.into_iter().fold(None, |stopped, call| match call {
+        Ok(()) => None,
+        Err(e) if matches!(e.kind, ErrorKind::WatchNotFound) => stopped,
+        Err(e) => Some(e),
+    })
+}
+
+// Places a watch on a folder the caller just saw; false means it is gone again, and the next
+// batch tries again.
+fn place(d: &mut FolderDebouncer, dir: &Path, mode: RecursiveMode) -> Result<bool, WatchError> {
+    match d.watch(dir, mode) {
         Ok(()) => Ok(true),
-        // Gone again between the check and the watch; the next batch tries again.
         Err(e) if gone(&e) => Ok(false),
-        Err(e) => Err(start_error(queries, &e)),
+        Err(e) => Err(start_error(dir, &e)),
     }
 }
 
@@ -215,21 +312,22 @@ fn start_error(path: &Path, e: &NotifyError) -> WatchError {
     }
 }
 
-// Only a non-access event naming queries/ can have replaced it. Reads of the folder, including
-// the walk that placing the watch does, must not ask again, or the watch is rebuilt forever.
-fn replaces_queries(events: &[DebouncedEvent], queries: &Path) -> bool {
+// Only a non-access event naming `dir` itself can have replaced it. Reads of the folder,
+// including the walk that placing a recursive watch does, must not ask again, or the watch is
+// rebuilt forever.
+fn replaces(events: &[DebouncedEvent], dir: &Path) -> bool {
     events
         .iter()
-        .any(|e| !matches!(e.kind, EventKind::Access(_)) && e.paths.iter().any(|p| p == queries))
+        .any(|e| !matches!(e.kind, EventKind::Access(_)) && e.paths.iter().any(|p| p == dir))
 }
 
-// A rescan notice, or any non-access event on dbento.toml, the queries entry or below it.
-fn batch_counts(root: &Path, queries: &Path, events: &[DebouncedEvent]) -> bool {
+// A rescan notice, or any non-access event on dbento.toml, on either folder or below one.
+fn batch_counts(root: &Path, events: &[DebouncedEvent]) -> bool {
     let toml = root.join("dbento.toml");
+    let folders = [root.join("queries"), root.join("snippets")];
+    let counts = |p: &PathBuf| *p == toml || folders.iter().any(|dir| p.starts_with(dir));
     events.iter().any(|e| {
-        e.need_rescan()
-            || (!matches!(e.kind, EventKind::Access(_))
-                && e.paths.iter().any(|p| *p == toml || p.starts_with(queries)))
+        e.need_rescan() || (!matches!(e.kind, EventKind::Access(_)) && e.paths.iter().any(counts))
     })
 }
 
@@ -253,7 +351,7 @@ mod tests {
         let q = Path::new("/w/queries");
         let re_places = |kinds: &[EventKind]| {
             let events: Vec<DebouncedEvent> = kinds.iter().map(|k| ev(*k, q)).collect();
-            replaces_queries(&events, q)
+            replaces(&events, q)
         };
         assert!(
             !re_places(&[
@@ -283,7 +381,7 @@ mod tests {
             "a rename among reads"
         );
         assert!(
-            !replaces_queries(
+            !replaces(
                 &[ev(EventKind::Create(CreateKind::File), &q.join("a.sql"))],
                 q
             ),
@@ -309,7 +407,7 @@ mod tests {
     fn which_batches_ask_for_a_reread() {
         let root = Path::new("/w");
         let q = root.join("queries");
-        let counts = |e: DebouncedEvent| batch_counts(root, &q, &[e]);
+        let counts = |e: DebouncedEvent| batch_counts(root, &[e]);
         assert!(
             counts(ev(
                 EventKind::Modify(ModifyKind::Any),
@@ -357,10 +455,67 @@ mod tests {
             Event::new(EventKind::Other).set_flag(Flag::Rescan),
             Instant::now(),
         );
-        assert!(
-            batch_counts(root, &q, &[rescan]),
-            "a path-less rescan notice"
+        assert!(batch_counts(root, &[rescan]), "a path-less rescan notice");
+    }
+
+    #[test]
+    fn an_idle_watcher_keeps_its_snippets_watch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("snippets");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("rec.sql"), "SELECT 1").unwrap();
+        let (tx, rx) = channel();
+        let w = WorkspaceWatcher::start(tmp.path(), move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        // What a reload does: list the folder and read its files.
+        for _ in 0..3 {
+            let loaded = crate::snippet::WorkspaceSnippets::load(tmp.path());
+            assert!(loaded.problems().is_empty());
+            std::thread::sleep(WATCH_DEBOUNCE * 2);
+        }
+        assert_eq!(
+            w.re_placed.load(Ordering::SeqCst),
+            0,
+            "reads replace nothing"
         );
+        assert!(rx.try_recv().is_err(), "and ask for no reload");
+    }
+
+    #[test]
+    fn a_stream_that_did_not_start_again_stops_the_rest() {
+        let ok = || Ok(());
+        let missing = || Err(NotifyError::watch_not_found());
+        let broken = || Err(NotifyError::new(ErrorKind::WatchStartFailed));
+        for (calls, stopped) in [
+            (vec![], false),
+            (vec![ok()], false),
+            (vec![missing()], false),
+            (vec![broken()], true),
+            (vec![ok(), broken()], true),
+            // A later call that found nothing to do started nothing either.
+            (vec![broken(), missing()], true),
+            (vec![broken(), ok()], false),
+        ] {
+            let shown = format!("{calls:?}");
+            assert_eq!(rest_stopped(calls).is_some(), stopped, "{shown}");
+        }
+    }
+
+    #[test]
+    fn snippets_count_like_queries() {
+        let root = Path::new("/w");
+        let s = root.join("snippets");
+        let counts = |kind, at: &Path| batch_counts(root, &[ev(kind, at)]);
+        let made = EventKind::Create(CreateKind::File);
+        assert!(counts(EventKind::Create(CreateKind::Folder), &s), "itself");
+        assert!(counts(made, &s.join("rec.sql")), "a file in it");
+        assert!(
+            !counts(EventKind::Access(AccessKind::Any), &s.join("rec.sql")),
+            "a read"
+        );
+        assert!(!counts(made, &root.join("snippets.bak")), "a lookalike");
     }
 }
 

@@ -221,6 +221,10 @@ pub enum SyncError {
         /// cherry-pick is under way.
         found: Option<String>,
     },
+    /// The team has snippets, but `snippets` here is a link, a file or a folder that cannot be
+    /// read; nothing was written.
+    #[error("snippets must be a readable folder and not a link; nothing was synced")]
+    UnusableSnippets,
     /// Another sync held the repository lock for the whole wait.
     #[error("another Dbento is syncing this workspace; try again")]
     Busy {

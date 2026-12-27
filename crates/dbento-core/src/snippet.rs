@@ -1,9 +1,16 @@
 //! Editor snippets: a body with numbered stops, and the session that tracks those stops
 //! while the inserted text is edited. Offsets are bytes; nothing here knows an editor.
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::Engine;
+
+mod files;
+#[cfg(test)]
+mod offer_tests;
+
+pub use files::{SnippetFileError, SnippetFileProblem, WorkspaceSnippets};
 
 /// The most stops one body may have, the final one included.
 const MAX_STOPS: usize = 50;
@@ -24,10 +31,10 @@ impl SnippetBody {
     /// Parses a body. `${N}` and `${N:default}` are stops visited in number order, and
     /// `${0}` or `${0:text}` is the final one, by default empty at the end of the text.
     /// `\${` is a literal `${`; inside a default `\}` and `\\` are `}` and `\`. All else is
-    /// literal, but CRLF becomes LF and trailing newlines are dropped. Fails on an empty
-    /// body, a malformed or repeated stop, or more than 49 numbered stops.
+    /// literal, but every line break becomes one LF and trailing ones are dropped. Fails on an
+    /// empty body, a malformed or repeated stop, or more than 49 numbered stops.
     pub fn parse(source: &str) -> Result<SnippetBody, SnippetSyntaxError> {
-        let source = source.replace("\r\n", "\n");
+        let source = unix_lines(source);
         let source = source.trim_end_matches('\n');
         if source.is_empty() {
             return Err(SnippetSyntaxError::Empty);
@@ -105,6 +112,22 @@ impl SnippetBody {
             places: self.places.clone(),
         }
     }
+}
+
+/// `text` with every line break as one LF: any run of CR before an LF is dropped, and every
+/// other CR is an LF.
+pub(crate) fn unix_lines(text: &str) -> String {
+    let mut lines = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        match line.strip_suffix('\n') {
+            Some(line) => {
+                lines.push_str(line.trim_end_matches('\r'));
+                lines.push('\n');
+            }
+            None => lines.push_str(line),
+        }
+    }
+    lines.replace('\r', "\n")
 }
 
 /// Reads the stop whose `${` is at `open`, appending its default to `text`. Returns its
@@ -310,6 +333,8 @@ impl SnippetSession {
 pub enum SnippetOrigin {
     /// Shipped with Dbento.
     BuiltIn,
+    /// A file in the workspace.
+    Workspace,
 }
 
 /// A snippet body and the trigger that offers it.
@@ -428,24 +453,56 @@ impl SnippetSet {
         SnippetSet { snippets }
     }
 
-    /// The snippets for `engine` whose trigger starts with `prefix`, ignoring case, ordered by
-    /// trigger. Nothing for an empty prefix, and built-ins only when `statement_start`.
+    /// This set and a snippet per file: its word, the one engine it is for, and its body.
+    pub(crate) fn with_workspace(
+        mut self,
+        files: Vec<(String, Option<Engine>, SnippetBody)>,
+    ) -> SnippetSet {
+        let files = files.into_iter().map(|(trigger, engine, body)| {
+            Arc::new(Snippet {
+                trigger,
+                origin: SnippetOrigin::Workspace,
+                engine,
+                body,
+            })
+        });
+        self.snippets.extend(files);
+        self
+    }
+
+    /// The snippets for `engine` whose trigger starts with `prefix`, ignoring case: all
+    /// built-ins by trigger, then all workspace snippets by trigger. A workspace snippet for
+    /// just `engine` hides the general one of the same word. Nothing for an empty prefix or
+    /// outside a statement start.
     pub fn offers(&self, engine: Engine, prefix: &str, statement_start: bool) -> Vec<Arc<Snippet>> {
-        if prefix.is_empty() {
+        if prefix.is_empty() || !statement_start {
             return Vec::new();
         }
         let prefix = prefix.to_lowercase();
-        let mut offers: Vec<_> = self
+        let mut offers: Vec<(bool, String, &Arc<Snippet>)> = self
             .snippets
             .iter()
-            .filter(|snippet| match snippet.origin {
-                SnippetOrigin::BuiltIn => statement_start,
-            })
             .filter(|snippet| snippet.is_for(engine))
-            .filter(|snippet| snippet.trigger.to_lowercase().starts_with(&prefix))
-            .cloned()
+            .map(|snippet| {
+                let from_file = snippet.origin == SnippetOrigin::Workspace;
+                (from_file, snippet.trigger.to_lowercase(), snippet)
+            })
+            .filter(|(_, word, _)| word.starts_with(&prefix))
             .collect();
-        offers.sort_by(|a, b| a.trigger.cmp(&b.trigger));
+        // The words with a file for just this engine; the general file of such a word is hidden.
+        let own: HashSet<String> = offers
+            .iter()
+            .filter(|(from_file, _, snippet)| *from_file && snippet.engine.is_some())
+            .map(|(_, word, _)| word.clone())
+            .collect();
+        offers.retain(|(from_file, word, snippet)| {
+            !from_file || snippet.engine.is_some() || !own.contains(word)
+        });
+        // Sorting by word alone would put a file `dela` above the built-in `delw`.
+        offers.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         offers
+            .into_iter()
+            .map(|(_, _, snippet)| Arc::clone(snippet))
+            .collect()
     }
 }

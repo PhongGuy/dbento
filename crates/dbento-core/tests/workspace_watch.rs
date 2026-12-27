@@ -1,5 +1,5 @@
 //! The workspace watcher on real folders: what counts as a change, what is ignored, and
-//! that `queries/` is followed when it is replaced.
+//! that `queries/` and `snippets/` are followed when they are replaced.
 #![cfg(feature = "watch")]
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -154,4 +154,125 @@ fn a_missing_folder_cannot_be_watched() {
     let tmp = tempfile::tempdir().unwrap();
     let err = WorkspaceWatcher::start(&tmp.path().join("nope"), |_| {}).unwrap_err();
     assert!(err.to_string().contains("nope"), "{err}");
+}
+
+#[test]
+fn a_snippet_file_is_a_change_when_written_replaced_or_removed() {
+    let (_tmp, root) = workspace();
+    let file = root.join("snippets/rec.sql");
+    fs::create_dir(root.join("snippets")).unwrap();
+    let (_w, rx) = start(&root);
+    fs::write(&file, "SELECT 1").unwrap();
+    changed(&rx, "a new file");
+    drain(&rx);
+    fs::write(root.join("snippets/.rec.swp"), "SELECT 2").unwrap();
+    fs::rename(root.join("snippets/.rec.swp"), &file).unwrap();
+    changed(&rx, "rename-over");
+    drain(&rx);
+    fs::remove_file(&file).unwrap();
+    changed(&rx, "delete");
+}
+
+#[test]
+fn a_snippets_folder_made_removed_and_made_again_is_followed() {
+    let (_tmp, root) = workspace();
+    let dir = root.join("snippets");
+    let (_w, rx) = start(&root);
+    for round in ["first", "second"] {
+        fs::create_dir(&dir).unwrap();
+        changed(&rx, round);
+        drain(&rx);
+        fs::write(dir.join("rec.sql"), round).unwrap();
+        changed(&rx, "a file in the new folder");
+        drain(&rx);
+        fs::remove_dir_all(&dir).unwrap();
+        changed(&rx, "removal");
+        drain(&rx);
+    }
+}
+
+#[test]
+fn a_replaced_snippets_folder_is_followed() {
+    let (_tmp, root) = workspace();
+    let dir = root.join("snippets");
+    fs::create_dir(&dir).unwrap();
+    let (_w, rx) = start(&root);
+    fs::rename(&dir, root.join("old-snippets")).unwrap();
+    fs::create_dir(&dir).unwrap();
+    changed(&rx, "replacement");
+    drain(&rx);
+    fs::write(dir.join("rec.sql"), "SELECT 1").unwrap();
+    changed(&rx, "a file in the replacement");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_snippets_folder_is_not_followed() {
+    let (tmp, root) = workspace();
+    let away = tmp.path().join("away");
+    fs::create_dir(&away).unwrap();
+    std::os::unix::fs::symlink(&away, root.join("snippets")).unwrap();
+    let (_w, rx) = start(&root);
+    fs::write(away.join("rec.sql"), "SELECT 1").unwrap();
+    quiet(&rx, "a write behind the link");
+    // A real folder in the link's place is watched.
+    fs::remove_file(root.join("snippets")).unwrap();
+    fs::create_dir(root.join("snippets")).unwrap();
+    changed(&rx, "the real folder");
+    drain(&rx);
+    fs::write(root.join("snippets/rec.sql"), "SELECT 1").unwrap();
+    changed(&rx, "a file in it");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_watched_snippets_folder_swapped_for_a_link_is_let_go() {
+    let (tmp, root) = workspace();
+    let (dir, away) = (root.join("snippets"), tmp.path().join("away"));
+    fs::create_dir(&dir).unwrap();
+    let (_w, rx) = start(&root);
+    fs::rename(&dir, &away).unwrap();
+    std::os::unix::fs::symlink(&away, &dir).unwrap();
+    changed(&rx, "the swap");
+    drain(&rx);
+    fs::write(away.join("rec.sql"), "SELECT 1").unwrap();
+    quiet(&rx, "a write behind the link");
+}
+
+// Only inotify needs read access to watch a folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_snippets_folder_that_cannot_be_watched_ends_nothing_else() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_tmp, root) = workspace();
+    let dir = root.join("snippets");
+    let mode = |bits| fs::set_permissions(&dir, fs::Permissions::from_mode(bits)).unwrap();
+    fs::create_dir(&dir).unwrap();
+    mode(0o000);
+    // Root may watch anything, so there is nothing to see.
+    if fs::read_dir(&dir).is_ok() {
+        return;
+    }
+    let (_w, rx) = start(&root);
+    match rx.recv_timeout(WAIT) {
+        Ok(WatchEvent::SnippetsWatch { problem: Some(why) }) => {
+            assert!(why.contains("snippets"), "{why}");
+        }
+        other => panic!("expected the problem, got {other:?}"),
+    }
+    fs::write(root.join("dbento.toml"), "dbento = 1\n# edited\n").unwrap();
+    changed(
+        &rx,
+        "dbento.toml is still watched, and the problem is not repeated",
+    );
+    drain(&rx);
+    mode(0o755);
+    match rx.recv_timeout(WAIT) {
+        Ok(WatchEvent::SnippetsWatch { problem: None }) => {}
+        other => panic!("expected the all-clear, got {other:?}"),
+    }
+    changed(&rx, "the folder can be read now");
+    drain(&rx);
+    fs::write(dir.join("rec.sql"), "SELECT 1").unwrap();
+    changed(&rx, "a file in it");
 }
