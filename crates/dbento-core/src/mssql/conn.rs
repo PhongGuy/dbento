@@ -48,8 +48,10 @@ pub(crate) enum Request {
         sql: String,
         ctl: mpsc::UnboundedReceiver<Ctl>,
     },
-    /// Answered with the drain error no caller has reported.
+    /// Answered with the drain error no caller has reported. Without `statement` only one that
+    /// closed the session is, and a statement's stays owed.
     Settle {
+        statement: bool,
         done: oneshot::Sender<Result<(), ExecuteError>>,
     },
     Close {
@@ -70,6 +72,11 @@ pub(crate) enum Request {
     Txn {
         command: TxnCommand,
         reply: oneshot::Sender<Result<(), TxnError>>,
+    },
+    /// The answer to a COMMIT whose caller is gone, for the thread to keep.
+    UnreadCommit {
+        answer: Result<(), TxnError>,
+        sent: Arc<AtomicBool>,
     },
 }
 
@@ -572,13 +579,8 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                     msg.reject(e.unwrap_or(ExecuteError::SessionClosed));
                 }
             }
-            Request::Settle { done } => {
-                let answer = match (owed.take(), &client) {
-                    (Some(e), _) => Err(e),
-                    (None, Some(_)) => Ok(()),
-                    (None, None) => Err(ExecuteError::SessionClosed),
-                };
-                let _ = done.send(answer);
+            Request::Settle { statement, done } => {
+                owed.answer_settle(statement, client.is_some(), done);
             }
             Request::Close { done } => {
                 client = None;
@@ -621,6 +623,7 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                 };
                 let _ = reply.send(now.flatten().filter(|db| *db != session.database));
             }
+            Request::UnreadCommit { answer, sent } => owed.unread_commit(answer, &sent),
             Request::Txn { command, reply } => {
                 let answer = match client.as_mut() {
                     Some(c) => txn_command(c, session, command).await,
@@ -839,7 +842,7 @@ struct Lost(ExecuteError);
 /// see the loss. Each `Next`, settle or close takes one.
 /// A fence verdict takes the statement slot from an older error, since writes may have committed.
 #[derive(Default)]
-struct Owed {
+pub(super) struct Owed {
     statement: Option<ExecuteError>,
     closing: Option<ExecuteError>,
     /// The send in progress met an error, delivered or kept, so its fence count is not judged.
@@ -883,6 +886,39 @@ impl Owed {
         self.closing.get_or_insert(ExecuteError::SessionClosed);
     }
 
+    /// Settles the answer of a COMMIT whose caller is gone. A refusal is owed, told as one with a
+    /// statement's unread error, and clears `sent`; a success or a COMMIT never sent only clears
+    /// it. An unknown fate leaves `sent` set for the session to tell.
+    pub(super) fn unread_commit(&mut self, answer: Result<(), TxnError>, sent: &AtomicBool) {
+        // Between two sends, so the fence's own mark stays as it was.
+        let send_failed = self.send_failed;
+        match answer {
+            Err(TxnError::CommitUnknown(_)) => self.keep_closed(),
+            Err(TxnError::Session(e)) => {
+                if matches!(e, ExecuteError::SessionClosed) {
+                    self.keep_closed();
+                } else if e.closes_session() {
+                    self.keep(e);
+                } else {
+                    self.statement = Some(match self.statement.take() {
+                        Some(earlier) => e.behind(&earlier),
+                        None => e,
+                    });
+                }
+                sent.store(false, Ordering::SeqCst);
+            }
+            Ok(())
+            | Err(
+                TxnError::NotOpen
+                | TxnError::Failed
+                | TxnError::AlreadyOpen
+                | TxnError::ReadOnly
+                | TxnError::Unsupported,
+            ) => sent.store(false, Ordering::SeqCst),
+        }
+        self.send_failed = send_failed;
+    }
+
     /// Passes on a client lost after its send's outcome went out: no call is left waiting to
     /// answer the loss, so it is kept for the next one.
     fn unheard(&mut self, lost: Lost) -> Lost {
@@ -890,6 +926,33 @@ impl Owed {
             self.keep_closed();
         }
         lost
+    }
+
+    /// Answers `Request::Settle` on a session whose client is still there, or not (`open`). An
+    /// error whose caller is gone goes back to its slot, so the next settle tells it.
+    pub(super) fn answer_settle(
+        &mut self,
+        statement: bool,
+        open: bool,
+        done: oneshot::Sender<Result<(), ExecuteError>>,
+    ) {
+        let slot = if statement && self.statement.is_some() {
+            &mut self.statement
+        } else {
+            &mut self.closing
+        };
+        let Some(e) = slot.take() else {
+            let answer = if open {
+                Ok(())
+            } else {
+                Err(ExecuteError::SessionClosed)
+            };
+            let _ = done.send(answer);
+            return;
+        };
+        if let Err(unheard) = done.send(Err(e)) {
+            *slot = unheard.err();
+        }
     }
 
     fn take(&mut self) -> Option<ExecuteError> {
@@ -2543,5 +2606,43 @@ mod tests {
         assert!(matches!(commit_refusal((0, 0)), Some(TxnError::NotOpen)));
         assert!(commit_refusal((1, 1)).is_none());
         assert!(commit_refusal((3, 1)).is_none(), "nested levels all commit");
+    }
+
+    #[test]
+    fn an_unread_commit_answer_is_kept_and_clears_its_flag_only_when_it_tells_the_end() {
+        let refused = || TxnError::Session(ExecuteError::database("3998", "doomed"));
+        let unknown = || TxnError::CommitUnknown(ExecuteError::SessionClosed);
+        for (answer, told, still_sent) in [
+            (Ok(()), None, false),
+            (Err(TxnError::NotOpen), None, false),
+            (Err(TxnError::Failed), None, false),
+            (Err(refused()), Some("doomed (3998)"), false),
+            (Err(unknown()), Some("the session is closed"), true),
+        ] {
+            let mut owed = Owed::default();
+            let sent = AtomicBool::new(true);
+            owed.unread_commit(answer, &sent);
+            assert_eq!(sent.load(Ordering::SeqCst), still_sent, "{told:?}");
+            let text = owed.take().map(|e| e.to_string());
+            match told {
+                None => assert_eq!(text, None),
+                Some(t) => assert!(
+                    text.as_deref().is_some_and(|s| s.starts_with(t)),
+                    "{text:?}"
+                ),
+            }
+            assert!(owed.take().is_none(), "told twice");
+        }
+        // The slot is taken: one error tells both, under the refusal's code.
+        let mut owed = Owed::default();
+        owed.keep(ExecuteError::database("208", "no table x"));
+        owed.unread_commit(Err(refused()), &AtomicBool::new(true));
+        let both = owed.take();
+        assert!(
+            matches!(&both, Some(ExecuteError::Database { code, message, .. })
+                if code == "3998" && message == "an earlier statement failed: no table x (208); doomed"),
+            "{both:?}"
+        );
+        assert!(owed.take().is_none());
     }
 }

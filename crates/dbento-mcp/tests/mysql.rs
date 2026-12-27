@@ -505,3 +505,70 @@ async fn an_approved_write_that_kept_a_row_before_its_error_is_told_as_unsure() 
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_that_may_have_written_tells_its_doubt() {
+    for (label, db) in my_matrix().await {
+        within(&label, async {
+            let var = match db.flavor() {
+                dbento_testkit::MyFlavor::Mysql => "transaction_read_only",
+                dbento_testkit::MyFlavor::Mariadb => "tx_read_only",
+            };
+            db.scalar("CREATE TABLE kept (a INT) ENGINE=MyISAM").await;
+            for (name, last) in [
+                (
+                    "p_fails",
+                    "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'too late'",
+                ),
+                ("p_waits", "DO SLEEP(60)"),
+            ] {
+                db.scalar(&format!(
+                    "CREATE PROCEDURE {name}() BEGIN COMMIT; SET SESSION {var} = 0; \
+                     INSERT INTO kept VALUES (1); {last}; END"
+                ))
+                .await;
+            }
+            let proxy = MyProxy::start(&db).await;
+            proxy.refuse_locks(true);
+            let server = TestServer::mysql_through(&db, proxy.port()).await;
+
+            let e = server.err("query", q("CALL p_fails()")).await;
+            assert_eq!(e["code"], "database", "{label}: {e}");
+            let message = e["message"].as_str().unwrap();
+            assert!(message.starts_with("too late"), "{label}: {e}");
+            assert!(
+                message.contains("check before running it again"),
+                "{label}: {e}"
+            );
+            let kept = db.scalar("SELECT COUNT(*) FROM kept").await;
+            assert_eq!(kept.as_deref(), Some("1"), "{label}: it wrote nothing");
+
+            let asleep = "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                          WHERE DB = DATABASE() AND STATE = 'User sleep'";
+            for (sql, doubted) in [("CALL p_waits()", true), ("SELECT SLEEP(60)", false)] {
+                assert!(
+                    until(&db, asleep, "0").await,
+                    "{label}: {sql}: one still sleeps"
+                );
+                let handle = server.start_call("query", q(sql)).await;
+                assert!(until(&db, asleep, "1").await, "{label}: {sql} never slept");
+                handle.cancel(None).await.expect("cancel sent");
+                match server.recorded(sql).await {
+                    HistoryOutcome::Failed { message } if doubted => {
+                        assert!(
+                            message.contains("check before running it again"),
+                            "{message}"
+                        );
+                    }
+                    HistoryOutcome::Cancelled if !doubted => {}
+                    other => panic!("{label}: {sql}: {other:?}"),
+                }
+            }
+            // A read that fails wrote nothing, so nothing is added.
+            let e = server.err("query", q("SELECT nope")).await;
+            let message = e["message"].as_str().unwrap();
+            assert!(!message.contains("check before"), "{label}: {e}");
+        })
+        .await;
+    }
+}

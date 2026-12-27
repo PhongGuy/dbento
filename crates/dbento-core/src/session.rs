@@ -637,6 +637,21 @@ pub(crate) fn refused(e: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// Why a MySQL or MariaDB session ended when it was lost inside a transaction that had written.
+pub const KEPT_WITHOUT_TRANSACTIONS: &str = "the connection was lost inside a transaction; tables \
+     with transactions were rolled back, but tables without them keep what was written, so check \
+     before running it again";
+
+/// `KEPT_WITHOUT_TRANSACTIONS` for a transaction whose end nobody can tell, such as one with a
+/// CALL in it, whose procedure may have committed.
+pub const LOST_BLOCK_UNKNOWN: &str = "the connection was lost inside a transaction that may have \
+     been committed in part, so it is not known what was saved; check before running it again";
+
+/// Why a MySQL or MariaDB session that the database keeps read-only ended when its statement was
+/// stopped past the drain cap.
+pub const READ_ONLY_STOPPED: &str = "the statement was still running when the row limit was hit, \
+     so it was stopped; nothing was written, since the session is read-only";
+
 /// Why a statement failed.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
@@ -667,6 +682,8 @@ pub enum ExecuteError {
         position: Option<usize>,
         /// The statement may have saved changes in spite of the error, as `message` then says.
         unconfirmed: bool,
+        /// The server proved that the statement never ran.
+        ran_nothing: bool,
     },
     /// The statement ran past the statement timeout.
     #[error("the statement timed out")]
@@ -843,6 +860,18 @@ impl ExecuteError {
         }
     }
 
+    /// [`message_for`](Self::message_for) the statement `sql`: on MySQL only a plain INSERT,
+    /// REPLACE, UPDATE or DELETE is called rolled back when the drain cap stops it.
+    pub fn message_for_statement(&self, engine: Engine, sql: &str) -> String {
+        let commits = || crate::classify::mysql_classification(sql).may_commit(Engine::Mysql, sql);
+        if engine == Engine::Mysql && matches!(self, ExecuteError::StoppedAtDrainCap) && commits() {
+            return "the statement was still running when the row limit was hit, so it was stopped; \
+                    part of its changes may have been saved"
+                .to_owned();
+        }
+        self.message_for(engine)
+    }
+
     /// The whole text for `sql` on `engine` when this error leaves its write in doubt; None when
     /// the error proves the outcome or already tells the doubt. A database error's code is left
     /// out; a surface that does not show it on its own adds it with [`ExecuteError::with_code`].
@@ -850,12 +879,21 @@ impl ExecuteError {
     /// script. A sequence moved by `setval` or a remote commit by `dblink_exec` is outside what a
     /// stop surely undoes.
     pub fn unsure_write(&self, engine: Engine, sql: &str) -> Option<String> {
+        // Only these engines' texts for the cap leave a write open; libSQL's gives the advice too.
+        if matches!(self, ExecuteError::StoppedAtDrainCap) {
+            let said = self.message_for_statement(engine, sql);
+            return if engine == Engine::Mysql {
+                Some(format!("{said}; check before running it again"))
+            } else {
+                (engine == Engine::Libsql).then_some(said)
+            };
+        }
         let stopped = matches!(self, ExecuteError::Cancelled | ExecuteError::Timeout);
         let doubted = if stopped {
             !crate::classify::cancel_saves_nothing(engine, sql)
         } else if let ExecuteError::Database { code, .. } = self {
             !self.write_unconfirmed()
-                && ((engine == Engine::Mysql && !self.refused_unrun(engine, sql))
+                && ((engine == Engine::Mysql && !self.refused_unrun(engine))
                     || crate::classify::error_may_follow_a_commit(engine, sql)
                     || (engine == Engine::Surrealdb && SURREAL_UNREAD.contains(&code.as_str())))
         } else {
@@ -950,18 +988,34 @@ impl ExecuteError {
         )
     }
 
-    /// True when `engine` refused the statement `sql` before it ran anything, so nothing was
-    /// saved. Only two errors tell it: libSQL's when its server cannot parse the text, and MySQL's
-    /// syntax error, unless `sql` runs other statements that can raise it later.
-    pub fn refused_unrun(&self, engine: Engine, sql: &str) -> bool {
-        let ExecuteError::Database { code, .. } = self else {
+    /// True when the session was lost inside a transaction whose writes may stand, all or some.
+    pub fn may_keep_writes(&self) -> bool {
+        self.lost_block().is_some()
+    }
+
+    /// What became of the writes of the transaction the session was lost in, when some may stand:
+    /// [`KEPT_WITHOUT_TRANSACTIONS`] or [`LOST_BLOCK_UNKNOWN`].
+    pub fn lost_block(&self) -> Option<&'static str> {
+        let ExecuteError::SessionEnded { reason } = self else {
+            return None;
+        };
+        let texts = [KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN];
+        texts.into_iter().find(|text| reason == text)
+    }
+
+    /// True when `engine` refused the statement before it ran anything, so nothing was
+    /// saved. Only two errors tell it: libSQL's when its server cannot parse the text, and a MySQL
+    /// error whose driver had the server prove it.
+    pub fn refused_unrun(&self, engine: Engine) -> bool {
+        let ExecuteError::Database {
+            code, ran_nothing, ..
+        } = self
+        else {
             return false;
         };
         match engine {
             Engine::Libsql => code == LIBSQL_UNPARSED,
-            Engine::Mysql => {
-                code == MYSQL_UNPARSED && crate::classify::mysql_syntax_error_ran_nothing(sql)
-            }
+            Engine::Mysql => *ran_nothing,
             Engine::Postgres
             | Engine::Sqlite
             | Engine::Duckdb
@@ -1005,7 +1059,37 @@ impl ExecuteError {
             hint: None,
             position: None,
             unconfirmed: false,
+            ran_nothing: false,
         }
+    }
+
+    /// This error and the `earlier` one nobody read, told as one. A database error keeps its own
+    /// code; any other becomes a lost answer, since only that carries a text. A doubt of either
+    /// stays, and a proof that this one never ran says nothing of the earlier one.
+    pub(crate) fn behind(mut self, earlier: &ExecuteError) -> ExecuteError {
+        if let ExecuteError::Database {
+            message,
+            unconfirmed,
+            ran_nothing,
+            ..
+        } = &mut self
+        {
+            *unconfirmed |= earlier.write_unconfirmed();
+            *ran_nothing = false;
+            *message = format!("an earlier statement failed: {earlier}; {message}");
+            return self;
+        }
+        let open = !self.closes_session();
+        // A lost answer adds its own warning to the reason, so only its reason is taken over.
+        let said = if let ExecuteError::AnswerLost { reason, .. } = self {
+            reason
+        } else {
+            self.to_string()
+        };
+        ExecuteError::answer_lost(
+            format!("an earlier statement failed: {earlier}; {said}"),
+            open,
+        )
     }
 
     /// The error of a COMMIT that `engine` answered well although it rolled back.
@@ -1044,9 +1128,6 @@ const SURREAL_UNREAD: [&str; 2] = ["reply", "-32700"];
 
 /// The code of a statement sqld refused because it could not parse it, before running anything.
 pub(crate) const LIBSQL_UNPARSED: &str = "SQL_PARSE_ERROR";
-
-/// The number MySQL and MariaDB answer a text with that they cannot parse.
-const MYSQL_UNPARSED: &str = "1064";
 
 /// What a stopped libSQL statement did to the session: true of the drop exception, of a statement
 /// stopped before it was sent or while it was prepared, of one that was rolled back, and of a
@@ -1156,6 +1237,10 @@ pub(crate) trait Driver: Sized + Send {
     async fn prepare_next(script: &mut Self::Script) -> Option<Result<Prepared, ExecuteError>>;
     /// Whether what `prepare_next` last gave is a later result of the batch already running.
     fn continues(_script: &Self::Script) -> bool {
+        false
+    }
+    /// Whether the last error of `prepare_next` came while the earlier statement was settled.
+    fn failed_settling(_script: &Self::Script) -> bool {
         false
     }
     async fn is_last(script: &mut Self::Script) -> bool;
@@ -2168,7 +2253,10 @@ impl Session {
             #[cfg(feature = "libsql")]
             SessionInner::Libsql(d) => Box::pin(d.settle()).await,
         };
-        self.unconfirmed.settled(settled)
+        let settled = self.unconfirmed.settled(settled);
+        let state = self.transaction_state();
+        self.unconfirmed.at_rest(state);
+        settled
     }
 
     /// Resolves once the session's connection has ended (the server closed it or the network
@@ -2919,6 +3007,13 @@ impl Session {
         }
     }
 
+    /// What to say of the open MySQL or MariaDB transaction, or the one the session was lost with,
+    /// when a rollback need not have undone all it wrote; see [`ExecuteError::lost_block`]. Always
+    /// None on other engines.
+    pub fn lost_block(&self) -> Option<&'static str> {
+        self.unconfirmed.lost_block()
+    }
+
     /// Opens a transaction block. Refused on an engine without manual transactions, then on a
     /// read-only or AI session, then when a block is already open.
     pub async fn begin(&mut self) -> Result<(), TxnError> {
@@ -2943,11 +3038,11 @@ impl Session {
         let sent = self.unconfirmed.commit_sent();
         let committed = match self.txn_driver().ok_or(TxnError::Unsupported)? {
             TxnDriver::Postgres(d) => d.commit(&sent).await,
-            TxnDriver::Sqlite(d) => d.commit().await,
-            TxnDriver::Mysql(d) => d.commit().await,
-            TxnDriver::Mssql(d) => d.commit().await,
+            TxnDriver::Sqlite(d) => d.commit(&sent).await,
+            TxnDriver::Mysql(d) => d.commit(&sent).await,
+            TxnDriver::Mssql(d) => d.commit(&sent).await,
             #[cfg(feature = "duckdb")]
-            TxnDriver::Duckdb(d) => d.commit().await,
+            TxnDriver::Duckdb(d) => d.commit(&sent).await,
         };
         // The opening settle may have met the loss of an earlier, dropped commit, so that one is
         // told before the flag goes.
@@ -3050,6 +3145,7 @@ impl Session {
                 unconfirmed.after_earlier(closed, later_lost.load(Ordering::SeqCst))
             }
         };
+        let closed = unconfirmed.before_commit(closed);
         unconfirmed.seen(closed)
     }
 }
@@ -3110,6 +3206,30 @@ impl ScriptInner {
         }
     }
 
+    /// See [`Driver::failed_settling`].
+    fn failed_settling(&self) -> bool {
+        match self {
+            ScriptInner::Sqlite(s) => SqliteDriver::failed_settling(s),
+            ScriptInner::Postgres(s) => PgDriver::failed_settling(s),
+            ScriptInner::Mysql(s) => MysqlDriver::failed_settling(s),
+            ScriptInner::Mssql(s) => MssqlDriver::failed_settling(s),
+            #[cfg(feature = "duckdb")]
+            ScriptInner::Duckdb(s) => DuckDriver::failed_settling(s),
+            #[cfg(feature = "surrealdb")]
+            ScriptInner::Surreal(s) => SurrealDriver::failed_settling(s),
+            #[cfg(feature = "mongodb")]
+            ScriptInner::Mongodb(s) => MongoDriver::failed_settling(s),
+            #[cfg(feature = "redis")]
+            ScriptInner::Redis(s) => RedisSession::failed_settling(s),
+            #[cfg(feature = "dynamodb")]
+            ScriptInner::Dynamodb(s) => DynamoSession::failed_settling(s),
+            #[cfg(feature = "s3")]
+            ScriptInner::S3(s) => S3Session::failed_settling(s),
+            #[cfg(feature = "libsql")]
+            ScriptInner::Libsql(s) => LibsqlDriver::failed_settling(s),
+        }
+    }
+
     /// See [`ResultStream::uncounted`].
     fn uncounted(&self) -> u64 {
         #[cfg(feature = "surrealdb")]
@@ -3141,6 +3261,13 @@ impl Script<'_> {
         self.inner.uncounted()
     }
 
+    /// Whether the last error of [`next`](Self::next) came while an earlier statement was settled,
+    /// so it is not the next statement's own. Only MySQL and MariaDB tell. A session found closed
+    /// stays with the next statement.
+    pub fn failed_settling(&self) -> bool {
+        self.inner.failed_settling()
+    }
+
     /// Prepares the next statement; `None` once the script is done. A statement that fails
     /// to prepare ends the script.
     pub async fn next(&mut self) -> Option<Result<Pending<'_>, ExecuteError>> {
@@ -3166,6 +3293,7 @@ impl Script<'_> {
             #[cfg(feature = "libsql")]
             ScriptInner::Libsql(s) => Box::pin(LibsqlDriver::prepare_next(s)).await,
         };
+        self.unconfirmed.at_rest(self.inner.transaction_state());
         let prepared = self.unconfirmed.next(prepared, self.inner.continues())?;
         Some(prepared.map(|prepared| Pending {
             script: &mut self.inner,
@@ -3316,7 +3444,10 @@ impl<'a> Pending<'a> {
             }
         };
         let ran = self.unconfirmed.broke_off(ran, self.script.ended());
-        let (columns, stream) = self.unconfirmed.ran(ran, persists)?;
+        let (columns, stream) = self.unconfirmed.ran(ran, persists).inspect_err(|e| {
+            let state = self.script.transaction_state();
+            self.unconfirmed.failed(e, state);
+        })?;
         Ok(ResultStream {
             script: self.script,
             unconfirmed: self.unconfirmed,
@@ -3387,6 +3518,8 @@ impl ResultStream<'_> {
             Ok(i) => i,
             Err(e) => {
                 self.failed = true;
+                let state = self.script.transaction_state();
+                self.unconfirmed.failed(&e, state);
                 return Err(e);
             }
         };
@@ -3396,6 +3529,8 @@ impl ResultStream<'_> {
                 // A cut statement's own end is only known once the session settles.
                 if !o.truncated {
                     self.unconfirmed.done();
+                    let state = self.script.transaction_state();
+                    self.unconfirmed.at_rest(state);
                 }
                 self.outcome = Some(o);
                 Ok(None)
@@ -3798,10 +3933,59 @@ mod tests {
     }
 
     #[test]
+    fn a_mysql_statement_that_commits_on_its_own_is_not_called_rolled_back_at_the_cap() {
+        let told = |sql| ExecuteError::StoppedAtDrainCap.unsure_write(Engine::Mysql, sql);
+        for sql in [
+            "CALL p()",
+            "/*!50000 CALL p() */",
+            "CREATE TABLE n AS SELECT 1",
+            "BEGIN NOT ATOMIC INSERT INTO t VALUES (1); SELECT 1; END",
+            "IF 1 THEN COMMIT; END IF",
+            "EXECUTE s",
+            "ANALYZE TABLE t",
+            "FLUSH TABLES",
+            "SET PASSWORD = 'x'",
+        ] {
+            assert_eq!(
+                told(sql).as_deref(),
+                Some(
+                    "the statement was still running when the row limit was hit, so it was \
+                     stopped; part of its changes may have been saved; check before running it \
+                     again"
+                ),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "REPLACE INTO t VALUES (1)",
+            "UPDATE t SET a = 1 WHERE a = 2",
+            "DELETE FROM t WHERE a = 1",
+        ] {
+            let plain = told(sql).unwrap();
+            assert!(
+                plain.contains("a transactional write was rolled back"),
+                "{sql}: {plain}"
+            );
+        }
+        // Every other engine keeps its own words, whatever the statement.
+        for engine in [
+            Engine::Postgres,
+            Engine::Sqlite,
+            Engine::Duckdb,
+            Engine::Mssql,
+            Engine::Libsql,
+        ] {
+            let e = ExecuteError::StoppedAtDrainCap;
+            let said = e.message_for_statement(engine, "EXECUTE s");
+            assert_eq!(said, e.message_for(engine), "{engine:?}");
+        }
+    }
+
+    #[test]
     fn only_a_libsql_parse_refusal_proves_that_nothing_ran() {
         let parse = ExecuteError::database("SQL_PARSE_ERROR", "no");
-        let insert = "INSERT INTO t VALUES (1)";
-        assert!(parse.refused_unrun(Engine::Libsql, insert));
+        assert!(parse.refused_unrun(Engine::Libsql));
         for engine in [
             Engine::Postgres,
             Engine::Sqlite,
@@ -3809,7 +3993,7 @@ mod tests {
             Engine::Mssql,
             Engine::Surrealdb,
         ] {
-            assert!(!parse.refused_unrun(engine, insert), "{engine:?}");
+            assert!(!parse.refused_unrun(engine), "{engine:?}");
         }
         for other in [
             ExecuteError::database("HTTP 500", "no"),
@@ -3817,76 +4001,97 @@ mod tests {
             ExecuteError::Cancelled,
             ExecuteError::WriteUnconfirmed,
         ] {
-            assert!(!other.refused_unrun(Engine::Libsql, insert), "{other}");
+            assert!(!other.refused_unrun(Engine::Libsql), "{other}");
         }
     }
 
     #[test]
-    fn a_mysql_error_leaves_a_write_in_doubt_unless_the_text_never_parsed() {
+    fn a_mysql_error_leaves_a_write_in_doubt_unless_the_server_proved_it_never_ran() {
         let insert = "INSERT INTO t VALUES (1), (1)";
-        let doubt = |code: &str, sql: &str| {
-            let e = ExecuteError::database(code, "no");
-            let said = e.unsure_write(Engine::Mysql, sql);
-            assert_eq!(said.is_none(), e.refused_unrun(Engine::Mysql, sql), "{sql}");
-            said
-        };
         let kept = "no; the server may have kept part of it, for example in a table without \
                     transactions, so check before running it again";
-        // A trigger raises 1146 and 1054 after the row it fired for was kept.
-        for code in ["1062", "1146", "1054", "1213"] {
-            assert_eq!(doubt(code, insert).as_deref(), Some(kept), "{code}");
-        }
-        for sql in [
-            insert,
-            "INSERT INTO t VALUES (1); -- end; of it\n # and; this\n /* ; */ ",
-            "INSERT INTO t VALUES (';', \"a;b\", `c;d`) garbage",
-            "INSERT INTO t VALUES ('it\\'s fine') garbage",
-            "/*!80000 INSERT */ INTO t VALUES (1)",
-            "/*!80000 INSERT */ INTO t VALUES (1) garbage;\n",
-            "SET STATEMENT max_statement_time=5 FOR DELETE FROM t WHER a",
-            "UPDATE t SET iff = 1 WHER a",
-            "IFF x",
-            "SELEC 1",
-        ] {
-            assert_eq!(doubt("1064", sql), None, "{sql}");
-        }
-        for sql in [
-            "CALL p()",
-            "/* c */ call p()",
-            "/*!50003 CALL p() */",
-            "/*M!100100 CALL p() */",
-            "SET STATEMENT max_statement_time=5 FOR CALL p()",
-            "EXECUTE s",
-            "EXECUTE IMMEDIATE 'x'",
-            "BEGIN NOT ATOMIC INSERT INTO t VALUES (1); END",
-            "BEGIN NOT ATOMIC EXECUTE IMMEDIATE 'x'",
-            "IF 1 THEN EXECUTE IMMEDIATE 'x'",
-            "IF(1) THEN EXECUTE IMMEDIATE 'x'",
-            "CASE 1 WHEN 1 THEN EXECUTE IMMEDIATE 'x'",
-            "LOOP EXECUTE IMMEDIATE 'x'",
-            "WHILE 1 DO EXECUTE IMMEDIATE 'x'",
-            "REPEAT EXECUTE IMMEDIATE 'x'",
-            "FOR i IN 1..2 DO EXECUTE IMMEDIATE 'x'",
-            "a: LOOP EXECUTE IMMEDIATE 'x'",
-            "`a b`: BEGIN NOT ATOMIC EXECUTE IMMEDIATE 'x'",
-            "a /* c */ : WHILE 1 DO EXECUTE IMMEDIATE 'x'",
-            "INSERT INTO t VALUES (1); SELEC 1",
-            "INSERT INTO t VALUES (1); 'x'",
-            "INSERT INTO t VALUES (1); /*!80000 SELEC */",
-            // With NO_BACKSLASH_ESCAPES the string ends before the semicolon.
-            "INSERT INTO t VALUES ('\\'); SELEC 1 -- '",
-            "SET STATEMENT default_master_connection='\\' FOR CALL p() -- '",
-            // The server skips the first comment and runs the second.
-            "/*!999999 SELECT */ /*!50003 CALL p() */",
-            "/*!999999 SELECT */ /*!50003call p() */",
-            "/*!999999 SELECT ' */ /*M!100100 BEGIN NOT ATOMIC DELETE FROM t; PREPARE s FROM 'x'; END */ -- '",
-            "/*!999999 SELECT ' */ /*!50003 DELETE FROM t; SELEC 1 */ -- '",
-        ] {
-            assert_eq!(doubt("1064", sql).as_deref(), Some(kept), "{sql}");
+        for code in ["1062", "1064", "1146", "1054", "1213"] {
+            for proved in [false, true] {
+                let mut e = ExecuteError::database(code, "no");
+                if let ExecuteError::Database { ran_nothing, .. } = &mut e {
+                    *ran_nothing = proved;
+                }
+                let want = (!proved).then_some(kept);
+                assert_eq!(
+                    e.unsure_write(Engine::Mysql, insert).as_deref(),
+                    want,
+                    "{code}"
+                );
+                assert_eq!(e.refused_unrun(Engine::Mysql), proved, "{code}");
+                assert!(!e.refused_unrun(Engine::Postgres), "{code}");
+            }
         }
         // The error tells its own doubt, so nothing is added.
         let told = ExecuteError::database("1062", "no").doubting("it may stand");
         assert_eq!(told.unsure_write(Engine::Mysql, insert), None);
+    }
+
+    #[test]
+    fn two_errors_told_as_one_keep_the_later_ones_code() {
+        let earlier = ExecuteError::database("1644", "too late");
+        let both = ExecuteError::database("1205", "lock wait").behind(&earlier);
+        let want = "an earlier statement failed: too late (1644); lock wait";
+        assert!(
+            matches!(&both, ExecuteError::Database { code, message, .. }
+                if code == "1205" && message == want),
+            "{both:?}"
+        );
+        let lost = ExecuteError::answer_lost("interrupted", true).behind(&earlier);
+        let want = "an earlier statement failed: too late (1644); interrupted";
+        assert!(
+            matches!(&lost, ExecuteError::AnswerLost { reason, .. } if reason == want),
+            "the warning would stand twice: {lost:?}"
+        );
+        for (later, open) in [
+            (ExecuteError::Cancelled, true),
+            (ExecuteError::StoppedAtDrainCap, false),
+        ] {
+            let want = format!("an earlier statement failed: too late (1644); {later}");
+            let both = later.behind(&earlier);
+            assert!(
+                matches!(&both, ExecuteError::AnswerLost { reason, session_open, .. }
+                    if *reason == want && *session_open == open),
+                "{both:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_errors_told_as_one_keep_the_earlier_ones_doubt() {
+        let told = |earlier: ExecuteError| {
+            let mut later = ExecuteError::database("1146", "no table");
+            if let ExecuteError::Database { ran_nothing, .. } = &mut later {
+                *ran_nothing = true;
+            }
+            later.behind(&earlier)
+        };
+        for (earlier, doubt) in [
+            (ExecuteError::database("1644", "too late"), false),
+            (ExecuteError::Timeout, false),
+            (
+                ExecuteError::database("9", "cut").doubting("part may stand"),
+                true,
+            ),
+            (ExecuteError::answer_lost("gone", true), true),
+        ] {
+            let both = told(earlier);
+            assert_eq!(both.write_unconfirmed(), doubt, "{both:?}");
+            assert!(
+                matches!(
+                    &both,
+                    ExecuteError::Database {
+                        ran_nothing: false,
+                        ..
+                    }
+                ),
+                "the proof is about the later statement only: {both:?}"
+            );
+        }
     }
 
     #[test]
@@ -4065,13 +4270,20 @@ mod tests {
                 ExecuteError::WriteUnconfirmed,
                 ExecuteError::answer_lost("lost", false),
                 ExecuteError::SessionClosed,
-                ExecuteError::StoppedAtDrainCap,
                 ExecuteError::Unsupported {
                     reason: "no".to_owned(),
                 },
             ] {
                 assert_eq!(told.unsure_write(engine, insert), None, "{engine:?} {told}");
             }
+            let cap = ExecuteError::StoppedAtDrainCap;
+            let said = cap.message_for(engine);
+            let want = if engine == Engine::Mysql {
+                Some(format!("{said}; check before running it again"))
+            } else {
+                (engine == Engine::Libsql).then_some(said)
+            };
+            assert_eq!(cap.unsure_write(engine, insert), want, "{engine:?}");
             // MySQL alone may have kept what an error then ended.
             let refused = ExecuteError::database("1", "refused").unsure_write(engine, insert);
             assert_eq!(refused.is_some(), engine == Engine::Mysql, "{engine:?}");

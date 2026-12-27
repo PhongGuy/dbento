@@ -151,6 +151,7 @@ pub(crate) fn statement_error(e: &WireError, reading: Reading) -> ExecuteError {
             hint: Some(STRING_CAST.to_owned()),
             position: None,
             unconfirmed: false,
+            ran_nothing: false,
         };
     }
     ExecuteError::Database {
@@ -163,6 +164,7 @@ pub(crate) fn statement_error(e: &WireError, reading: Reading) -> ExecuteError {
         hint: None,
         position: None,
         unconfirmed: false,
+        ran_nothing: false,
     }
 }
 

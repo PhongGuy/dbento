@@ -2,7 +2,7 @@
 //! changes are worth reporting, what a lost session refuses, the idle clock that rolls a
 //! forgotten transaction back, and the words the tab shows. Pure, so no gpui here.
 
-use dbento_core::{Engine, TransactionMode, TxnState};
+use dbento_core::{Engine, LOST_BLOCK_UNKNOWN, TransactionMode, TxnState};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -86,8 +86,13 @@ fn is_open(state: TxnState) -> bool {
 /// Why the run after a lost transaction is refused once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// This many statements were rolled back with the session.
-    RolledBack(u64),
+    /// The session was lost with a block open, which was rolled back.
+    RolledBack {
+        /// How many statements the block had run.
+        statements: u64,
+        /// The core's words when some of what they wrote may stand.
+        kept: Option<&'static str>,
+    },
     /// The session closed during the commit, so the changes may or may not have been saved.
     Unconfirmed,
 }
@@ -153,15 +158,15 @@ impl TxnTrack {
 
     /// The session died: returns the statements lost when a block was open or Dbento had
     /// begun one, and arms one refusal so the next run says so instead of silently starting
-    /// afresh.
-    pub fn lost(&mut self) -> Option<u64> {
+    /// afresh. `kept` is as in [`lost_text`].
+    pub fn lost(&mut self, kept: Option<&'static str>) -> Option<u64> {
         let was = std::mem::replace(&mut self.last, TxnReport::IDLE);
         let unreported = std::mem::take(&mut self.unreported);
         let lost =
             (was.open() || std::mem::take(&mut self.began)).then_some(was.statements + unreported);
         self.began = false;
-        if lost.is_some() {
-            self.refusal = lost.map(Refusal::RolledBack);
+        if let Some(statements) = lost {
+            self.refusal = Some(Refusal::RolledBack { statements, kept });
         }
         lost
     }
@@ -169,7 +174,7 @@ impl TxnTrack {
     /// The session died under a statement that may have committed: returns whether a block was
     /// open, and if so arms one refusal that never claims a rollback.
     pub fn unconfirmed(&mut self) -> bool {
-        let open = self.lost().is_some();
+        let open = self.lost(None).is_some();
         if open {
             self.refusal = Some(Refusal::Unconfirmed);
         }
@@ -383,10 +388,10 @@ impl TabTxn {
         self.resolve(&TxnOutcome::Failed(message));
     }
 
-    /// The session died with `statements` in its open block; a waiting end fails, since
-    /// nothing was committed.
-    pub fn lost(&mut self, statements: u64) {
-        self.resolve(&TxnOutcome::Failed(lost_text(statements)));
+    /// The session died with `statements` in its open block; a waiting Commit or Rollback fails,
+    /// since it never ran. `kept` is as in [`lost_text`].
+    pub fn lost(&mut self, statements: u64, kept: Option<&str>) {
+        self.resolve(&TxnOutcome::Failed(lost_text(statements, kept)));
     }
 
     /// The user chose to keep the transaction: restart the idle clock.
@@ -476,8 +481,20 @@ pub fn indicator_text(report: TxnReport, now: SystemTime) -> String {
     )
 }
 
-/// What the tab says when the connection dropped with a transaction open.
-pub fn lost_text(statements: u64) -> String {
+/// The core's words for a transaction lost on `engine` when nobody is left to say what it held:
+/// MySQL and MariaDB have tables without transactions and procedures that commit.
+pub fn kept_on(engine: Option<Engine>) -> Option<&'static str> {
+    (engine == Some(Engine::Mysql)).then_some(LOST_BLOCK_UNKNOWN)
+}
+
+/// What the tab says when the connection dropped with a transaction open. `kept` is what the core
+/// says of its writes when some may stand; without it all were rolled back.
+pub fn lost_text(statements: u64, kept: Option<&str>) -> String {
+    if let Some(kept) = kept {
+        return format!(
+            "Transaction lost: {kept}. The session's settings were reset. Run again to go on."
+        );
+    }
     let rolled = if statements == 1 {
         "its 1 statement was rolled back".to_owned()
     } else {

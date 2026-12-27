@@ -777,7 +777,7 @@ async fn a_dropped_connection_loses_the_transaction_and_refuses_one_run() {
     );
     assert!(
         seen.iter()
-            .any(|e| matches!(e, Event::TransactionLost { statements: 2 })),
+            .any(|e| matches!(e, Event::TransactionLost { statements: 2, .. })),
         "{seen:?}"
     );
     assert!(
@@ -796,7 +796,7 @@ async fn a_dropped_connection_loses_the_transaction_and_refuses_one_run() {
     assert!(
         refused
             .iter()
-            .any(|e| matches!(e, Event::TransactionLost { statements: 2 })),
+            .any(|e| matches!(e, Event::TransactionLost { statements: 2, .. })),
         "{refused:?}"
     );
     assert!(
@@ -823,7 +823,7 @@ async fn a_session_lost_during_the_first_statement_still_refuses_one_run() {
     let seen = run_done(&ev, 1).await;
     assert!(
         seen.iter()
-            .any(|e| matches!(e, Event::TransactionLost { statements: 1 })),
+            .any(|e| matches!(e, Event::TransactionLost { statements: 1, .. })),
         "{seen:?}"
     );
     r.send(run_cmd(2, "SELECT 1", Some(1000)));
@@ -831,7 +831,7 @@ async fn a_session_lost_during_the_first_statement_still_refuses_one_run() {
     assert!(
         refused
             .iter()
-            .any(|e| matches!(e, Event::TransactionLost { statements: 1 })),
+            .any(|e| matches!(e, Event::TransactionLost { statements: 1, .. })),
         "{refused:?}"
     );
     assert!(
@@ -1000,7 +1000,7 @@ async fn a_connection_cut_during_a_write_in_an_open_transaction_loses_the_transa
     let seen = run_done(&ev, 1).await;
     assert!(
         seen.iter()
-            .any(|e| matches!(e, Event::TransactionLost { statements: 2 })),
+            .any(|e| matches!(e, Event::TransactionLost { statements: 2, .. })),
         "{seen:?}"
     );
     assert!(
@@ -1465,13 +1465,13 @@ async fn cut_in_the_settle(end: Command) -> (dbento_testkit::PgDb, Vec<Event>) {
 async fn a_commit_queued_in_a_settle_that_loses_the_session_is_told_the_loss() {
     let (db, seen) = cut_in_the_settle(Command::Commit).await;
     let undone = seen.iter().find_map(|e| {
-        if let Event::TransactionLost { statements } = e {
+        if let Event::TransactionLost { statements, .. } = e {
             Some(*statements)
         } else {
             None
         }
     });
-    let lost = dbento_app::txn::lost_text(undone.expect("the block was lost"));
+    let lost = dbento_app::txn::lost_text(undone.expect("the block was lost"), None);
     assert_eq!(txn_failures(&seen), [(lost.as_str(), false)], "{seen:?}");
     let told = (seen.iter()).position(|e| matches!(e, Event::TransactionFailed { .. }));
     let (before, after) = seen.split_at(told.unwrap());
@@ -1494,4 +1494,193 @@ async fn a_rollback_queued_in_a_settle_that_loses_the_session_ends_quietly() {
         Some(&(TxnState::Idle, 0)),
         "{seen:?}"
     );
+}
+
+/// The tab and the refused run after it say that a table without transactions kept its row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_mysql_block_with_kept_rows_is_not_called_rolled_back() {
+    let round = async {
+        for (label, db) in dbento_testkit::my_matrix().await {
+            db.scalar("CREATE TABLE my (a INT) ENGINE=MyISAM").await;
+            db.scalar("CREATE TABLE t (a INT) ENGINE=InnoDB").await;
+            let proxy = dbento_testkit::MyProxy::start(&db).await;
+            let (dir, mut spec) = my_spec(&db, "");
+            let file = dir.path().join("dbento.toml");
+            let toml = std::fs::read_to_string(&file).unwrap();
+            let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
+            assert!(toml.contains(&direct), "{toml}");
+            let through = format!("host = \"127.0.0.1\"\nport = {}\n", proxy.port());
+            std::fs::write(&file, toml.replace(&direct, &through)).unwrap();
+            spec.workspace = dbento_core::Workspace::open(dir.path()).unwrap().into();
+            let r = spawn_on(&here(), spec);
+            let ev = r.events();
+            r.send(manual_cmd(
+                1,
+                "INSERT INTO my VALUES (1); INSERT INTO t VALUES (1)",
+                false,
+            ));
+            run_done(&ev, 1).await;
+            proxy.cut();
+            for run_id in [2, 3] {
+                // Run 2 meets the loss, run 3 is refused once because of it.
+                r.send(manual_cmd(run_id, "SELECT 1", false));
+                let seen = run_done(&ev, run_id).await;
+                let kept = |e: &Event| matches!(e, Event::TransactionLost { kept: Some(_), .. });
+                assert!(seen.iter().any(kept), "{label}, run {run_id}: {seen:?}");
+                if run_id == 2 {
+                    let told = disconnects(&seen);
+                    let core = dbento_core::KEPT_WITHOUT_TRANSACTIONS;
+                    assert!(told.iter().any(|t| t.contains(core)), "{label}: {told:?}");
+                }
+            }
+            assert_eq!(
+                db.scalar("SELECT COUNT(*) FROM my").await.as_deref(),
+                Some("1")
+            );
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), round)
+        .await
+        .expect("the test hung");
+}
+
+/// The procedure committed its first row, so neither the reason nor the notices may say otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_mysql_block_whose_call_committed_is_never_called_rolled_back() {
+    let round = async {
+        for (label, db) in dbento_testkit::my_matrix().await {
+            db.scalar("CREATE TABLE t (a INT) ENGINE=InnoDB").await;
+            db.scalar(
+                "CREATE PROCEDURE p_split() BEGIN INSERT INTO t VALUES (1); COMMIT; \
+                 START TRANSACTION; INSERT INTO t VALUES (2); END",
+            )
+            .await;
+            let proxy = dbento_testkit::MyProxy::start(&db).await;
+            let (dir, mut spec) = my_spec(&db, "");
+            let file = dir.path().join("dbento.toml");
+            let toml = std::fs::read_to_string(&file).unwrap();
+            let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
+            assert!(toml.contains(&direct), "{toml}");
+            let through = format!("host = \"127.0.0.1\"\nport = {}\n", proxy.port());
+            std::fs::write(&file, toml.replace(&direct, &through)).unwrap();
+            spec.workspace = dbento_core::Workspace::open(dir.path()).unwrap().into();
+            let r = spawn_on(&here(), spec);
+            let ev = r.events();
+            r.send(manual_cmd(1, "CALL p_split()", false));
+            run_done(&ev, 1).await;
+            proxy.cut();
+            r.send(manual_cmd(2, "SELECT 1", false));
+            let seen = run_done(&ev, 2).await;
+            let told = disconnects(&seen);
+            assert!(!told.is_empty(), "{label}: {seen:?}");
+            let unknown = Some(dbento_core::LOST_BLOCK_UNKNOWN);
+            let notice =
+                |e: &Event| matches!(e, Event::TransactionLost { kept, .. } if *kept == unknown);
+            assert!(seen.iter().any(notice), "{label}: {seen:?}");
+            for text in &told {
+                assert!(!text.contains("rolled back"), "{label}: {text}");
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), round)
+        .await
+        .expect("the test hung");
+}
+
+/// Only the session's own connection gets through, so the Stop's KILL cannot and the connection
+/// is severed: the statement ends as cancelled, and the block with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_severs_a_mysql_block_says_what_was_kept() {
+    let round = async {
+        for (label, db) in dbento_testkit::my_matrix().await {
+            db.scalar("CREATE TABLE my (a INT) ENGINE=MyISAM").await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (dir, mut spec) = my_spec(&db, "");
+            let file = dir.path().join("dbento.toml");
+            let toml = std::fs::read_to_string(&file).unwrap();
+            let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
+            assert!(toml.contains(&direct), "{toml}");
+            let through = format!("host = \"127.0.0.1\"\nport = {port}\n");
+            std::fs::write(&file, toml.replace(&direct, &through)).unwrap();
+            spec.workspace = dbento_core::Workspace::open(dir.path()).unwrap().into();
+            let (host, server) = (db.host().to_owned(), db.port());
+            let relay = tokio::spawn(async move {
+                let (mut client, _) = listener.accept().await.unwrap();
+                drop(listener);
+                let to = (host.as_str(), server);
+                let mut server = tokio::net::TcpStream::connect(to).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+            let r = spawn_on(&here(), spec);
+            let ev = r.events();
+            r.send(Command::Connect);
+            let Event::Connected { cancel, .. } = next_event(&ev).await else {
+                panic!("{label}: the runner did not connect first");
+            };
+            r.send(manual_cmd(1, "INSERT INTO my VALUES (1)", false));
+            run_done(&ev, 1).await;
+            r.send(manual_cmd(2, "SELECT SLEEP(60)", false));
+            let asleep = "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                          WHERE DB = DATABASE() AND STATE = 'User sleep'";
+            let mut sleeps = false;
+            for _ in 0..100 {
+                sleeps = db.scalar(asleep).await.as_deref() == Some("1");
+                if sleeps {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(sleeps, "{label}: the statement never slept");
+            r.send(Command::Stop { run_id: 2 });
+            cancel.cancel();
+            let seen = run_done(&ev, 2).await;
+            let kept = |e: &Event| matches!(e, Event::TransactionLost { kept: Some(_), .. });
+            assert!(seen.iter().any(kept), "{label}: {seen:?}");
+            relay.abort();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), round)
+        .await
+        .expect("the test hung");
+}
+
+/// A stop past the drain cap closes the session without naming the block, which the notice then
+/// does; the statement that was stopped is told once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mysql_block_stopped_at_the_drain_cap_says_what_was_kept() {
+    let slow = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 300) \
+                SELECT REPEAT('x', 20000), SLEEP(0.1) FROM r";
+    let round = async {
+        for (label, db) in dbento_testkit::my_matrix().await {
+            db.scalar("CREATE TABLE my (a INT) ENGINE=MyISAM").await;
+            let (_dir, spec) = my_spec(&db, "");
+            let r = spawn_on(&here(), spec);
+            let ev = r.events();
+            let limits = AppLimits {
+                max_rows: Some(1),
+                ..AppLimits::default()
+            };
+            r.send(Command::Run {
+                run_id: 1,
+                sql: format!("INSERT INTO my VALUES (1); {slow}; SELECT 1"),
+                limits,
+                confirm_writes: false,
+                params: dbento_core::ParamValues::default(),
+                manual: true,
+            });
+            let seen = run_done(&ev, 1).await;
+            let kept = |e: &Event| matches!(e, Event::TransactionLost { kept: Some(_), .. });
+            assert!(seen.iter().any(kept), "{label}: {seen:?}");
+            let late = |e: &&Event| matches!(e, Event::SettleFailed { .. });
+            assert_eq!(seen.iter().filter(late).count(), 1, "{label}: {seen:?}");
+            assert_eq!(
+                db.scalar("SELECT COUNT(*) FROM my").await.as_deref(),
+                Some("1")
+            );
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), round)
+        .await
+        .expect("the test hung");
 }

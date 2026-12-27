@@ -51,6 +51,7 @@ mod dbeaver_read;
 mod derived;
 mod derived_sessions;
 mod direct_opens;
+mod dropped_commit;
 mod dropped_first_step;
 mod duckdb_ask;
 mod duckdb_cancel;

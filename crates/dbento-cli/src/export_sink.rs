@@ -96,6 +96,7 @@ pub(crate) struct ExportSink<O: Write + Copy + Send, E: Write> {
     /// The INSERT target table, the same for every result of the run.
     table: Option<RelationRef>,
     engine: Engine,
+    read_only: bool,
     err: E,
     /// The current result's writer, until the output refuses a row as full.
     writer: Option<ExportWriter<O>>,
@@ -111,6 +112,7 @@ impl<O: Write + Copy + Send, E: Write> ExportSink<O, E> {
         kind: ExportFormatKind,
         table: Option<RelationRef>,
         engine: Engine,
+        read_only: bool,
         out: O,
         err: E,
     ) -> Self {
@@ -120,6 +122,7 @@ impl<O: Write + Copy + Send, E: Write> ExportSink<O, E> {
             temp_dir: None,
             table,
             engine,
+            read_only,
             err,
             writer: None,
             results: 0,
@@ -242,7 +245,11 @@ impl<O: Write + Copy + Send, E: Write> Sink for ExportSink<O, E> {
         _elapsed: Duration,
     ) -> io::Result<()> {
         let closed = self.close();
-        writeln!(self.err, "{}", error_note(index, error, fate, self.engine))?;
+        writeln!(
+            self.err,
+            "{}",
+            error_note(index, error, fate, self.engine, self.read_only)
+        )?;
         closed
     }
 

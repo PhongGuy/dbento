@@ -2,7 +2,7 @@
 //! a forgotten transaction back. A child module, so it reads `TabModel`'s private state.
 
 use async_channel::Receiver;
-use dbento_core::{TransactionMode, TxnState};
+use dbento_core::{Engine, TransactionMode, TxnState};
 use gpui_kit::Context;
 use std::time::SystemTime;
 
@@ -198,26 +198,30 @@ impl TabModel {
     }
 
     /// The session died with `statements` in its open block: a waiting end fails and the tab
-    /// says what was lost.
-    pub(super) fn txn_lost(&mut self, statements: u64) {
-        self.txn.lost(statements);
+    /// says what was lost, and with `kept` what may have stayed.
+    pub(super) fn txn_lost(&mut self, statements: u64, kept: Option<&str>) {
+        self.txn.lost(statements, kept);
         self.block_ended(true);
-        self.notice = Some(lost_text(statements));
+        self.notice = Some(lost_text(statements, kept));
     }
 
     /// A manual run stopped before statement `stmt` because its transaction had ended; the
     /// tab says which statements did not run, in the words of the run's engine.
     pub(super) fn txn_ended(&mut self, stmt: usize) {
-        let engine = match &self.run_text {
+        if let Some(engine) = self.run_engine() {
+            self.notice = Some(txn::ended_text(engine, stmt));
+        }
+    }
+
+    // The engine the last run went to, else the connection's.
+    fn run_engine(&self) -> Option<Engine> {
+        match &self.run_text {
             Some((engine, _)) => Some(*engine),
             None => self
                 .spec
                 .workspace
                 .connection(&self.spec.connection)
                 .map(|c| c.engine()),
-        };
-        if let Some(engine) = engine {
-            self.notice = Some(txn::ended_text(engine, stmt));
         }
     }
 
@@ -231,7 +235,8 @@ impl TabModel {
     /// waiting end fails, and the tab shows none open.
     pub(super) fn txn_gone(&mut self) {
         if self.txn.open() {
-            self.txn.lost(self.txn.report().statements);
+            let kept = txn::kept_on(self.run_engine());
+            self.txn.lost(self.txn.report().statements, kept);
             self.txn.observe(TxnReport::IDLE, (self.clock)());
         }
         self.block_ended(false);

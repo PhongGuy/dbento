@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::classify::{counts_rows, leading_keyword, sqlite_classification};
 use crate::first_step::{
-    FirstReply, FirstStep, StepFailed, Unreported, fail_first, owe, take_unreported,
+    FirstReply, FirstStep, StepFailed, Unreported, commit_answer, fail_first, owe, take_unreported,
 };
 use crate::introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,
@@ -451,7 +451,7 @@ impl Driver for SqliteDriver {
         self.settle_worker().await?;
         match take_unreported(&self.unreported) {
             None => Ok(()),
-            Some(e @ (ExecuteError::StoppedAtDrainCap | ExecuteError::WriteUnconfirmed)) => {
+            Some(e) if e.closes_session() => {
                 self.close_behind();
                 Err(e)
             }
@@ -714,6 +714,18 @@ impl SqliteDriver {
             return Err(ExecuteError::SessionClosed);
         }
         let (reply, answer) = oneshot::channel();
+        self.send_job(text, job, move |result| drop(reply.send(result)))?;
+        answer.await.unwrap_or(Err(ExecuteError::SessionClosed))
+    }
+
+    /// Queues `job` over `text` behind every earlier request; the worker publishes the
+    /// transaction state and then hands the result to `tell`.
+    fn send_job<T: 'static>(
+        &self,
+        text: &str,
+        job: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+        tell: impl FnOnce(Result<T, ExecuteError>) + Send + 'static,
+    ) -> Result<(), ExecuteError> {
         let status = self.status.clone();
         let watch = self.watch.clone();
         let job = Box::new(move |conn: Option<&Connection>| {
@@ -725,13 +737,12 @@ impl SqliteDriver {
                 }
                 None => Err(ExecuteError::SessionClosed),
             };
-            let _ = reply.send(result);
+            tell(result);
         });
         let text = text.to_owned();
-        if self.requests.send(Request::Job { text, job }).is_err() {
-            return Err(ExecuteError::SessionClosed);
-        }
-        answer.await.unwrap_or(Err(ExecuteError::SessionClosed))
+        self.requests
+            .send(Request::Job { text, job })
+            .map_err(|_| ExecuteError::SessionClosed)
     }
 
     /// The session's transaction state after the last statement that ended.
@@ -752,8 +763,9 @@ impl SqliteDriver {
     }
 
     /// Commits the open transaction; `NotOpen` when none is. SQLite never leaves a transaction
-    /// failed, so the `Failed` refusal is there only to match the other engines.
-    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+    /// failed, so the `Failed` refusal is there only to match the other engines. Sets `sent` in the
+    /// poll that sends the COMMIT; dropped after it, a refusal is kept for `settle` or `close`.
+    pub(crate) async fn commit(&mut self, sent: &Arc<AtomicBool>) -> Result<(), TxnError> {
         self.settle_worker().await?;
         match self.transaction_state() {
             TxnState::Open => {}
@@ -761,7 +773,14 @@ impl SqliteDriver {
             TxnState::Idle => return Err(TxnError::NotOpen),
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
-        Ok(self.on_worker("", |c| c.execute_batch("COMMIT")).await?)
+        let (reply, answer) = commit_answer(&self.unreported, sent);
+        let queued = self.send_job("", |c| c.execute_batch("COMMIT"), |r| reply.tell(r));
+        if let Err(e) = queued {
+            // The worker is gone, so no COMMIT went out.
+            sent.store(false, Ordering::SeqCst);
+            return Err(e.into());
+        }
+        Ok(answer.answer().await?)
     }
 
     /// Rolls the open transaction back.
