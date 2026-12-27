@@ -251,7 +251,8 @@ fn the_run_question_recolours_code_as_the_tabs_engine_reads_it(cx: &mut TestAppC
     }
 }
 
-fn recoloured(cx: &mut TestAppContext, o: &Opened) -> Vec<String> {
+/// The recoloured code of the open tab, pieces that touch joined.
+pub(crate) fn recoloured(cx: &mut TestAppContext, o: &Opened) -> Vec<String> {
     o.shell.read_with(cx, |s, cx| {
         let t = s.tab().unwrap().read(cx);
         let sql = t.sql(cx);

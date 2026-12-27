@@ -1,12 +1,13 @@
 //! Snippet rows in the completion popup: where they are offered, how they rank, and that
 //! accepting one expands it.
+use crate::carriage_return::recoloured;
 use crate::snippet_editor::{expand, place, press, selected, selection, stop, tab, text, typed};
 use crate::support::{Opened, click_id, opened, present};
 use dbento_app::completion::{Candidate, CandidateKind, KEYWORDS, MAX_ITEMS, snippet_site};
 use dbento_app::completion_popup::with_snippets;
 use dbento_core::Engine;
 use dbento_core::snippet::SnippetSet;
-use gpui_kit::TestAppContext;
+use gpui_kit::{AppContext as _, TestAppContext};
 
 const SELW: &str = "SELECT *\nFROM table\nWHERE condition\nLIMIT 100";
 
@@ -107,6 +108,41 @@ fn a_trigger_typed_in_full_stands_alone_and_is_labelled(cx: &mut TestAppContext)
     assert_eq!(rows[0].label, "selw");
     assert_eq!(rows[0].kind, CandidateKind::Snippet);
     assert_eq!(rows[0].detail, "snippet");
+}
+
+// Postgres ends the comment at the lone carriage return, so the word starts a statement there;
+// SQLite reads it as more comment.
+#[gpui_kit::test]
+fn a_word_behind_a_carriage_return_is_offered_where_the_engine_ends_the_comment(
+    cx: &mut TestAppContext,
+) {
+    const BEFORE: &str = "SELECT 1; -- c\r";
+    let o = opened(cx, "", "", 0);
+    let t = tab(cx, &o);
+    for (name, offered, code) in [
+        ("nopg", &["selw"][..], &["selw"][..]),
+        ("lite", &[][..], &[][..]),
+    ] {
+        cx.update_window(o.win, |_, w, cx| {
+            o.shell
+                .update(cx, |s, cx| s.switch_tab_connection(&t, name, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        place(cx, &o, BEFORE, BEFORE.len());
+        typed(cx, &o, "selw");
+        assert_eq!(labels(cx, &o), offered, "{name}");
+        assert_eq!(recoloured(cx, &o), code, "{name}");
+        if offered.is_empty() {
+            continue;
+        }
+        press(cx, &o, "enter");
+        assert_eq!(text(cx, &o), format!("{BEFORE}{SELW}"));
+        assert_eq!(selected(cx, &o), "*");
+        assert_eq!(recoloured(cx, &o), ["SELECT *"], "the expansion too");
+        press(cx, &o, "tab");
+        assert_eq!(selected(cx, &o), "table");
+    }
 }
 
 #[gpui_kit::test]
