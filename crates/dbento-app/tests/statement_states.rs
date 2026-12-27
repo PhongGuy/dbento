@@ -514,6 +514,71 @@ fn the_footer_tells_an_overdue_stop(cx: &mut TestAppContext) {
     }
 }
 
+/// A write that has not paused is warned of in the same words, for as long as it runs.
+#[gpui_kit::test]
+fn the_footer_tells_an_overdue_stop_of_an_executing_write(cx: &mut TestAppContext) {
+    // It counts forever before its first row, so every event below is this test's own.
+    let write = "BEGIN; WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) \
+                 INSERT INTO t SELECT count(*) FROM r RETURNING x";
+    let stopped = StatementEnd::Stopped {
+        rows: 0,
+        reason: StopReason::User,
+    };
+    for end in [
+        StatementEnd::Complete(Outcome::complete(0)),
+        StatementEnd::Failed(ExecuteError::Timeout),
+        stopped,
+    ] {
+        let o = opened(cx, T, "", 0);
+        o.run(cx, write);
+        let m = o.model(cx);
+        wait_real(cx, "the write", |cx| {
+            m.read_with(cx, |m, _| m.awaiting_rows(1).is_some())
+        });
+        assert_eq!(label_of(cx, o.win, "footer-note"), None);
+        let (run_id, how) = (m.read_with(cx, |m, _| m.run_id()), format!("{end:?}"));
+        let apply = |cx: &mut TestAppContext, event: Event| {
+            m.update(cx, |m, cx| {
+                m.apply(event);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            label_of(cx, o.win, "footer-note").unwrap_or_default()
+        };
+        let news = Event::AfterStop {
+            run_id,
+            stmt: 1,
+            news: StopNews::Overdue { open: true },
+        };
+        let note = apply(cx, news);
+        let told = StopStage::Overdue {
+            open: true,
+            certain: true,
+        };
+        assert_eq!(note, stop_stage_note(told).0);
+        let done = Event::StatementDone {
+            run_id,
+            stmt: 1,
+            end,
+            elapsed: Duration::ZERO,
+        };
+        let note = apply(cx, done);
+        assert!(!note.contains("Still reading"), "{how}: {note}");
+        let next = Event::Executing {
+            run_id,
+            stmt: 2,
+            sql: "SELECT 1".into(),
+            writes: Writes::No,
+            can_persist: false,
+        };
+        apply(cx, next);
+        m.update(cx, |m, _| {
+            assert_eq!(m.stop_stage(2), None, "{how}: the next one is not told of");
+            m.cancel();
+        });
+    }
+}
+
 #[gpui_kit::test]
 fn a_paused_read_keeps_its_mark(cx: &mut TestAppContext) {
     let o = paused_at_first_rows(cx, support::MANY);

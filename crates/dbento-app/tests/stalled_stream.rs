@@ -1,13 +1,17 @@
 //! A link that goes silent mid-result, with its socket open, still lets a Stop, a Close or a
 //! new Run end the statement.
-use crate::support::{fixture, here, my_spec, pg_spec, run_cmd, spec, until_event};
+use crate::support::{
+    fixture, here, init_tokio, my_spec, pg_spec, run_cmd, spec, until_event, wait_real,
+};
 use async_channel::Receiver;
 use dbento_app::runner::{
     Command, CountFailed, Event, Runner, RunnerSpec, RunnerTuning, StatementEnd, StopNews,
     StopReason, spawn_tuned,
 };
+use dbento_app::tab_model::{StopStage, TabModel};
 use dbento_core::export::CountJob;
 use dbento_core::{Engine, ExplainMode, explain_request};
+use gpui_kit::{AppContext as _, TestAppContext};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -193,7 +197,8 @@ async fn link_that_reads_for(stop_reads: Duration, extra: &str, first_rows: u64)
     link_tuned(tuning, extra).await
 }
 
-async fn link_tuned(tuning: RunnerTuning, extra: &str) -> Link {
+/// A database with a table `t(v text)`, and a spec that reaches it through a [`Relay`].
+async fn relayed(extra: &str) -> (dbento_testkit::PgDb, tempfile::TempDir, Relay, RunnerSpec) {
     let (db, dir, mut spec): (_, _, RunnerSpec) = pg_spec("").await;
     let relay = Relay::to(db.host().to_owned(), db.port()).await;
     let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
@@ -208,6 +213,11 @@ async fn link_tuned(tuning: RunnerTuning, extra: &str) -> Link {
         .batch_execute("CREATE TABLE t(v text)")
         .await
         .unwrap();
+    (db, dir, relay, spec)
+}
+
+async fn link_tuned(tuning: RunnerTuning, extra: &str) -> Link {
+    let (db, dir, relay, spec) = relayed(extra).await;
     let tuning = RunnerTuning {
         // No pause of these tests may end by itself.
         idle_complete: Duration::from_secs(600),
@@ -434,6 +444,51 @@ async fn a_second_stop_ends_a_stalled_write_after_its_overdue_news() {
     l.stop();
     l.must_end("write, second Stop after the news", Some(statement_done))
         .await;
+}
+
+/// The write has not reached its pause, so the tab tells of it as of any executing statement. The
+/// first Stop alone promises nothing; the second is warned of before it ends the write.
+#[gpui_kit::test]
+fn the_tab_warns_before_a_second_stop_ends_a_write_stalled_in_its_rows(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (_db, _dir, relay, spec) = rt.block_on(relayed(""));
+    let tuning = RunnerTuning {
+        first_rows: u64::MAX,
+        stop_reads: Duration::from_millis(500),
+        ..RunnerTuning::default()
+    };
+    let m = cx.new(|_| TabModel::with_tuning(spec, tuning));
+    m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "the connect", |cx| m.read_with(cx, |m, _| !m.running()));
+    relay.stall_after(SOME);
+    m.update(cx, |m, cx| {
+        m.set_max_rows(None);
+        m.run(format!("BEGIN; {WRITE}"), cx);
+    });
+    wait_real(cx, "the stall", |_| relay.valve.is_stalled());
+    m.update(cx, |m, _| {
+        assert_eq!(m.paused(), None);
+        m.cancel();
+        assert_eq!(m.stop_stage(1), None, "nothing is known yet");
+    });
+    let told = StopStage::Overdue {
+        open: true,
+        certain: true,
+    };
+    wait_real(cx, "the warning", |cx| {
+        m.read_with(cx, |m, _| m.stop_stage(1) == Some(told))
+    });
+    m.update(cx, |m, _| {
+        assert!(m.running(), "one Stop leaves the write alone");
+        assert_eq!(m.stop_stage(0), None, "only the write is told of");
+        m.cancel();
+    });
+    wait_real(cx, "the write's end", |cx| {
+        m.read_with(cx, |m, _| m.results()[1].store.end().is_some())
+    });
+    m.read_with(cx, |m, _| assert_eq!(m.stop_stage(1), None));
 }
 
 #[tokio::test(flavor = "multi_thread")]

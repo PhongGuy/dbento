@@ -1430,11 +1430,20 @@ impl TabModel {
         })
     }
 
-    /// How far the Stop of statement `stmt` has come, while it reads on for its end.
+    // Whether `stmt` executes and has not ended, wherever its rows stand.
+    fn unended(&self, stmt: usize) -> bool {
+        let ended = |r: &StatementResult| r.stmt == stmt && r.store.end().is_some();
+        self.running
+            && self.executing.is_some_and(|(s, ..)| s == stmt)
+            && !self.results.iter().any(ended)
+    }
+
+    /// How far the Stop of statement `stmt` has come, while it reads on for its end. Short of its
+    /// first-rows pause only the runner's word that it takes long is told.
     pub fn stop_stage(&self, stmt: usize) -> Option<StopStage> {
-        let sent = self
-            .stop_sent
-            .filter(|_| self.paused_write() == Some(stmt))?;
+        let sent = self.stop_sent.filter(|sent| {
+            self.paused_write() == Some(stmt) || (sent.overdue.is_some() && self.unended(stmt))
+        })?;
         let Some(open) = sent.overdue else {
             return Some(match sent.behind {
                 true => StopStage::Waiting,
@@ -2163,6 +2172,7 @@ impl TabModel {
             } if run_id == self.run_id => {
                 self.pulling = false;
                 self.paused = None;
+                self.stop_sent = None;
                 self.filling = false;
                 let fetching = self
                     .cap
