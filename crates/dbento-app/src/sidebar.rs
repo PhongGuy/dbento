@@ -737,7 +737,19 @@ impl Sidebar {
     /// Drops the cached levels of `conn` and its derived children and reloads the expanded
     /// ones; other connections keep theirs.
     pub fn refresh_connection(&mut self, conn: &str, cx: &mut Context<Self>) {
-        for request in self.tree.refresh_connection(conn) {
+        let loads = self.tree.refresh_connection(conn);
+        self.send_refresh(conn, loads, cx);
+    }
+
+    /// `CatalogTree::refresh_quietly`, with its loads sent.
+    pub fn refresh_quietly(&mut self, conn: &str, cx: &mut Context<Self>) {
+        let loads = self.tree.refresh_quietly(conn);
+        self.send_refresh(conn, loads, cx);
+    }
+
+    // Sends the loads a refresh of `conn` asked for.
+    fn send_refresh(&mut self, conn: &str, loads: Vec<LoadRequest>, cx: &mut Context<Self>) {
+        for request in loads {
             self.send(request, cx);
         }
         // A waiting Generate INSERT under `conn` reloads its columns, as in `refresh`.

@@ -214,6 +214,7 @@ mod proxy_form;
 mod query_params;
 mod query_params_saved;
 mod query_tab;
+mod quiet_refresh;
 mod quit;
 mod quit_ask;
 mod readonly_note;
