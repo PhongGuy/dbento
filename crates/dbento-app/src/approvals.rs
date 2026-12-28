@@ -3,12 +3,13 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::{
     ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, TargetMatch,
     Unguarded, Verdict, Workspace, Writes, display_sql, has_hidden_sql_chars, statement_label,
 };
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollbarAxis;
@@ -16,11 +17,13 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Placement, WindowExt, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Div, FocusHandle, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
+    App, AppContext as _, Bounds, Div, FocusHandle, InteractiveElement, ParentElement, Pixels,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window, div,
+    point, px,
 };
 
 use crate::confirm::{DIALOG_WIDTH, HIDDEN_NOTE, capped, capped_top, footer, frame, title_row};
+use crate::import_data::one_line;
 use crate::scroll::ScrollArea as _;
 use crate::sidebar::tag_color;
 use crate::ui::{Notice, NoticeKind};
@@ -33,6 +36,10 @@ pub const APPROVAL_POLL: Duration = Duration::from_secs(1);
 /// that area, so it sits half this lower: its shadow clears the headline and the tooltip stays
 /// clear of the SQL box, where only its soft shadow tail may reach the top padding.
 pub const FOLDER_TIP_DROP: f32 = 6.;
+
+/// How long the answers wait after the dialog opens, its buttons move or a warning appears, so a
+/// click meant for what was there before answers nothing.
+pub const ANSWER_HOLD: Duration = Duration::from_millis(500);
 
 /// What the dialog says when the connection now resolves to another target than the request's.
 pub const CHANGED_NOTE: &str = "This connection, or what it points at, changed after the AI asked. Approving can only ever run against the target the AI asked for.";
@@ -379,9 +386,47 @@ impl Asked {
     }
 }
 
+// Holds the answers back for ANSWER_HOLD after anything that could put a button, or a new
+// meaning, under a press already on its way.
+#[derive(Default)]
+struct Hold {
+    buttons: Cell<Option<Bounds<Pixels>>>,
+    since: Cell<Option<Instant>>,
+    early: Cell<bool>,
+}
+
+impl Hold {
+    fn restart(&self, now: Instant) {
+        self.since.set(Some(now));
+    }
+
+    // Takes where the buttons were just laid out; the first layout counts as a move.
+    fn laid_out(&self, buttons: Bounds<Pixels>, now: Instant) {
+        if self.buttons.replace(Some(buttons)) != Some(buttons) {
+            self.restart(now);
+        }
+    }
+
+    fn over(&self, now: Instant) -> bool {
+        self.since
+            .get()
+            .is_some_and(|since| now.duration_since(since) >= ANSWER_HOLD)
+    }
+
+    // A press begun during the hold answers nothing, however late it is let go.
+    fn pressed(&self, now: Instant) {
+        self.early.set(!self.over(now));
+    }
+
+    fn lets_answer(&self, now: Instant) -> bool {
+        !self.early.take() && self.over(now)
+    }
+}
+
 /// Opens the modal; `answer` yields the user's decision once. `shown`, `queued` (the pending
 /// requests, this one included) and `deadline` (when a waiting AI call gives up) are read at every
-/// paint, so later readings show. Past the deadline the answers are disabled.
+/// paint, so later readings show. Past the deadline the answers are disabled, and for
+/// [`ANSWER_HOLD`] after a move they are ignored.
 pub fn ask_approval(
     shown: Rc<RefCell<Shown>>,
     queued: impl Fn(&App) -> usize + 'static,
@@ -408,13 +453,16 @@ pub fn ask_approval(
     let lines: SharedString = line_caption(&sql).into();
     let class: Option<SharedString> = class_label(r.writes(), r.unguarded()).map(Into::into);
     // The folder name reads at a glance; the full path stays in the tooltip.
-    let path: SharedString = r.workspace().display().to_string().into();
-    let target: SharedString = display_sql(r.target().display()).into();
+    let path: SharedString = one_line(&r.workspace().display().to_string()).into();
+    let target: SharedString = one_line(r.target().display()).into();
     let workspace: SharedString = r
         .workspace()
         .file_name()
-        .map_or(path.clone(), |n| n.to_string_lossy().into_owned().into());
+        .map_or(path.clone(), |n| one_line(&n.to_string_lossy()).into());
     let content_focus = focus.clone();
+    let hold = Rc::new(Hold::default());
+    let body = ScrollHandle::new();
+    let warned_before = Cell::new([false; 3]);
     // Built once and shared, since the frame takes a fresh content builder at every paint.
     let content = Rc::new(
         move |column: Div, window: &mut Window, cx: &mut App| -> Div {
@@ -422,8 +470,21 @@ pub fn ask_approval(
             let (color, production, unknown) = (now.color, now.production, now.unknown);
             let (changed, again) = (now.changed, now.approved_elsewhere);
             // The connection's name comes from the request, so it can carry hidden characters too.
-            let connection: SharedString = display_sql(&now.headline).into();
+            let connection: SharedString = one_line(&now.headline).into();
             drop(now);
+            // A warning that appears must be seen before the next answer, so it comes into view.
+            let warned = [production, changed || unknown, again];
+            let before = warned_before.replace(warned);
+            if warned != before {
+                hold.restart(cx.background_executor().now());
+            }
+            if warned
+                .iter()
+                .zip(before)
+                .any(|(now, before)| *now && !before)
+            {
+                body.set_offset(point(px(0.), px(0.)));
+            }
             // Red warns but never disables: only an answer makes the AI's server look at the
             // connection again, and an approval covers no target but the one asked for.
             let danger = approve_is_danger(production, r.unguarded());
@@ -435,13 +496,16 @@ pub fn ask_approval(
             // call's deadline the answers are disabled, and a click the kit still delivers to a
             // disabled button rechecks the deadline and answers nothing.
             let answer = |id: &'static str, decision: Decision| {
-                let (tx, input, deadline) =
-                    (tx.clone(), reason_input.clone(), Rc::clone(&deadline));
+                let (tx, input) = (tx.clone(), reason_input.clone());
+                let (deadline, hold) = (Rc::clone(&deadline), Rc::clone(&hold));
                 Button::new(id)
                     .accessibility_id(id)
                     .h(px(32.))
                     .disabled(done)
                     .on_click(move |_, window, cx| {
+                        if !hold.lets_answer(cx.background_executor().now()) {
+                            return;
+                        }
                         let now = SystemTime::now();
                         if deadline
                             .get()
@@ -456,6 +520,7 @@ pub fn ask_approval(
                         window.close_dialog(cx);
                     })
             };
+            let [mouse, keys, layout] = [(); 3].map(|()| Rc::clone(&hold));
             let queued = queued(cx);
             let queue: Option<SharedString> = (queued > 1).then(|| format!("1 of {queued}").into());
             let theme = cx.theme();
@@ -614,25 +679,41 @@ pub fn ask_approval(
                                             .child(Input::new(&reason_input)),
                                     ),
                             )
-                            .scrolls(ScrollbarAxis::Vertical),
+                            .scrolls_with(ScrollbarAxis::Vertical, &body)
+                            .always_shown(),
                     )
                     .child(
                         footer(cx)
                             .children(queue.map(|q| text("approval-queue", q)))
                             .child(div().flex_1())
                             .child(
-                                ui::secondary(answer("approval-deny", Decision::Deny))
-                                    .label("Deny"),
-                            )
-                            .child({
-                                let approve = answer("approval-approve", Decision::Approve);
-                                if danger {
-                                    approve.danger()
-                                } else {
-                                    approve.primary()
-                                }
-                                .label("Approve")
-                            }),
+                                h_flex()
+                                    .relative()
+                                    .flex_none()
+                                    .gap_2()
+                                    .capture_any_mouse_down(move |_, _, cx| {
+                                        mouse.pressed(cx.background_executor().now());
+                                    })
+                                    .capture_key_down(move |_, _, cx| {
+                                        keys.pressed(cx.background_executor().now());
+                                    })
+                                    .child(
+                                        ui::secondary(answer("approval-deny", Decision::Deny))
+                                            .label("Deny"),
+                                    )
+                                    .child({
+                                        let approve = answer("approval-approve", Decision::Approve);
+                                        if danger {
+                                            approve.danger()
+                                        } else {
+                                            approve.primary()
+                                        }
+                                        .label("Approve")
+                                    })
+                                    .on_prepaint(move |bounds, _, cx| {
+                                        layout.laid_out(bounds, cx.background_executor().now());
+                                    }),
+                            ),
                     ),
             )
         },

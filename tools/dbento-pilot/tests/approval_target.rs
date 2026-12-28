@@ -72,6 +72,8 @@ async fn the_dialog_and_panel_name_the_target() {
     assert!(find_node(&tree, "approval-changed").is_none());
     assert!(find_node(&tree, "approval-production").is_none());
     shot(&pilot, "approval-target-normal.png").await;
+    // The answers wait a moment after the dialog opens or its buttons move.
+    pilot.ok("wait", json!({ "ms": 1000 })).await;
     pilot
         .ok("click", json!({ "target": { "id": ["approval-approve"] } }))
         .await;
@@ -96,6 +98,8 @@ async fn the_dialog_and_panel_name_the_target() {
     })
     .await;
     shot(&pilot, "approval-target-panel.png").await;
+    // The answers wait a moment after the dialog opens or its buttons move.
+    pilot.ok("wait", json!({ "ms": 1000 })).await;
     pilot
         .ok("click", json!({ "target": { "id": ["approval-deny"] } }))
         .await;
@@ -124,6 +128,8 @@ async fn a_target_changed_before_launch_reads_as_production_with_a_note() {
     assert!(find_node(&tree, "approval-production").is_some());
     assert_eq!(name(&tree, "approval-target"), Some("app.db"));
     shot(&pilot, "approval-target-changed.png").await;
+    // The answers wait a moment after the dialog opens or its buttons move.
+    pilot.ok("wait", json!({ "ms": 1000 })).await;
     pilot
         .ok("click", json!({ "target": { "id": ["approval-deny"] } }))
         .await;
@@ -154,6 +160,8 @@ async fn a_file_swapped_under_an_open_dialog_shows_and_the_next_request_says_why
     .await;
     assert!(find_node(&tree, "approval-production").is_some());
     shot(&pilot, "approval-target-swapped.png").await;
+    // The answers wait a moment after the dialog opens or its buttons move.
+    pilot.ok("wait", json!({ "ms": 1000 })).await;
     pilot
         .ok("click", json!({ "target": { "id": ["approval-approve"] } }))
         .await;
@@ -171,6 +179,8 @@ async fn a_file_swapped_under_an_open_dialog_shows_and_the_next_request_says_why
     // The dialog has just opened; let its entrance end before the shot.
     pilot.ok("wait", json!({ "ms": 400 })).await;
     shot(&pilot, "approval-target-again.png").await;
+    // The answers wait a moment after the dialog opens or its buttons move.
+    pilot.ok("wait", json!({ "ms": 1000 })).await;
     pilot
         .ok("click", json!({ "target": { "id": ["approval-deny"] } }))
         .await;

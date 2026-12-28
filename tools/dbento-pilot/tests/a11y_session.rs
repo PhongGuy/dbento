@@ -66,6 +66,8 @@ async fn the_session_tree_names_the_chrome_and_the_approval_buttons() {
         &tree,
         &[("window-minimize", "Minimize"), ("window-close", "Close")],
     );
+    // The answers wait a moment after the dialog opens or its buttons move.
+    pilot.ok("wait", json!({ "ms": 1000 })).await;
     pilot
         .ok("click", json!({ "target": { "id": ["approval-deny"] } }))
         .await;
