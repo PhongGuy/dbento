@@ -47,6 +47,8 @@ fn at_rest(sb: &Sandbox, w: &Path) {
     for state in ["rebase-merge", "rebase-apply", "index.lock", "MERGE_HEAD"] {
         assert!(!w.join(".git").join(state).exists(), "{state} is left");
     }
+    let unmerged = sb.git(w, &["ls-files", "-u"]);
+    assert_eq!(unmerged, "", "no file is left with a conflict");
     let landing = sb.git(w, &["for-each-ref", "refs/worktree"]);
     assert_eq!(landing, "", "no landing is left");
 }

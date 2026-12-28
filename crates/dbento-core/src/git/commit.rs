@@ -9,7 +9,7 @@ use super::shape::{
     pathspec_file, to_name, under,
 };
 use super::{GitError, GitOptions, SyncError, run};
-use crate::team::Binding;
+use crate::team::{Binding, Role};
 
 /// The paths a team workspace syncs; everything else stays local.
 const WORKSPACE_PATHS: [&str; 4] = ["dbento.toml", "queries", "snippets", ".gitignore"];
@@ -74,6 +74,8 @@ pub fn commit_pending(
         }
     }
     if !known.is_empty() {
+        // The next step marks files with a conflict as settled, so this is the last look at them.
+        ensure_on_branch(binding, opts)?;
         let update = [&["add", "-u", "--"], known.as_slice()].concat();
         local(&update, dir, opts)?;
     }
@@ -189,7 +191,8 @@ pub(super) fn with_paths(args: &[&str], list: &Path) -> Vec<OsString> {
     all
 }
 
-/// Refuse unless `HEAD` is the bound branch and no rebase, merge or cherry-pick is under way.
+/// Refuse unless `HEAD` is the bound branch, no rebase, merge, cherry-pick or revert is under way
+/// and no file waits in the index with a conflict.
 pub(crate) fn ensure_on_branch(binding: &Binding, opts: &GitOptions) -> Result<(), SyncError> {
     let dir = binding.dir.as_path();
     let wrong = |found: Option<String>| SyncError::WrongBranch {
@@ -208,22 +211,40 @@ pub(crate) fn ensure_on_branch(binding: &Binding, opts: &GitOptions) -> Result<(
         return Err(wrong(Some(name.to_owned())));
     }
     // Mid-operation the folder holds a half-applied state, so no step may build on it.
-    let states = [
+    let under_way = |states: &[&str]| -> Result<bool, SyncError> {
+        let mut args = vec!["rev-parse"];
+        for state in states {
+            args.extend(["--git-path", state]);
+        }
+        let paths = String::from_utf8_lossy(&local(&args, dir, opts)?).into_owned();
+        Ok(paths
+            .lines()
+            .any(|p| dir.join(p).symlink_metadata().is_ok()))
+    };
+    if under_way(&[
         "rebase-merge",
         "rebase-apply",
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
-    ];
-    let mut args = vec!["rev-parse"];
-    for state in states {
-        args.extend(["--git-path", state]);
-    }
-    let paths = String::from_utf8_lossy(&local(&args, dir, opts)?).into_owned();
-    if paths
-        .lines()
-        .any(|p| dir.join(p).symlink_metadata().is_ok())
-    {
+    ])? {
         return Err(wrong(None));
+    }
+    // `sequencer` alone is what a cherry-pick without commits leaves.
+    let started = under_way(&["REVERT_HEAD", "sequencer"])?;
+    // Of a stash that did not apply cleanly, only the index tells.
+    let unmerged = local(&["ls-files", "-u", "-z"], dir, opts)?;
+    let mut files: Vec<String> = String::from_utf8_lossy(&unmerged)
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'))
+        .map(|(_, path)| path.to_owned())
+        .collect();
+    files.dedup();
+    if started || !files.is_empty() {
+        return Err(SyncError::Unfinished {
+            paths: files,
+            started,
+            reads: binding.role == Role::Read,
+        });
     }
     Ok(())
 }

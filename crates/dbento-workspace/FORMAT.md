@@ -649,6 +649,8 @@ nothing when:
   does not sync does not stop a sync: the team's version is written;
 - the team changed a file that you staged by hand, or a query that git was told not to look at. Commit
   it or undo that in git; a member who may only read has to undo it;
+- a file still has a conflict from git, as after `git stash pop`, or a `git revert` or
+  `git cherry-pick` is not finished. Settle or undo it in git;
 - the team changed a SQLite database that has a `-wal` or `-journal` file beside it. Close the
   database and move both files out of the folder;
 - `queries/`, `snippets/` or a folder in them that holds files of the team is a link, a file or a

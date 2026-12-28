@@ -709,6 +709,7 @@ fn ended_by(e: SyncError) -> Ended {
         SyncError::Busy { .. } | SyncError::Raced { .. } | SyncError::Moving => Ended::Busy,
         other @ (SyncError::Git(_)
         | SyncError::WrongBranch { .. }
+        | SyncError::Unfinished { .. }
         | SyncError::UnusableFolder { .. }
         | SyncError::LinkedFile { .. }
         | SyncError::InTheWay { .. }

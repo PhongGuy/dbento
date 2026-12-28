@@ -252,6 +252,18 @@ pub enum SyncError {
         /// cherry-pick is under way.
         found: Option<String>,
     },
+    /// Git waits for the user to settle a conflict, or to finish a revert or a cherry-pick; nothing
+    /// was written.
+    #[error("{}", unfinished(paths, *started, *reads))]
+    Unfinished {
+        /// The files with a conflict relative to the workspace, `/`-separated and sorted; empty when
+        /// none is left.
+        paths: Vec<String>,
+        /// Whether a revert or a cherry-pick is under way.
+        started: bool,
+        /// Whether the member may only read.
+        reads: bool,
+    },
     /// The team has files below this folder, but here it is something else or cannot be read;
     /// nothing was written.
     #[error("\"{}\" {}", crate::display_key(path), unusable(path, *found))]
@@ -508,6 +520,32 @@ fn met_before(conflicts: &[String]) -> String {
          that with dbento team resolve {path} --keep-mine or --take-theirs.",
         few(conflicts)
     )
+}
+
+fn unfinished(paths: &[String], started: bool, reads: bool) -> String {
+    let (have, them) = if paths.len() == 1 {
+        ("still has a conflict", "it")
+    } else {
+        ("still have conflicts", "each of them")
+    };
+    let what = match (paths.is_empty(), started) {
+        (true, _) => "A revert or cherry-pick is not finished in this folder.".to_owned(),
+        (false, true) => format!(
+            "{} {have} from git, and a revert or cherry-pick is not finished.",
+            few(paths)
+        ),
+        (false, false) => format!("{} {have} from git.", few(paths)),
+    };
+    // Finishing a revert makes a commit, and one of a reader's own would block every later update.
+    let help = match (started, reads) {
+        (false, _) => format!(
+            "Settle {} and run \"git add\" on {them}, or undo what you started in git",
+            if paths.len() == 1 { "it" } else { "them" }
+        ),
+        (true, true) => "You can only read here. Undo it the way \"git status\" says".to_owned(),
+        (true, false) => "Finish or undo it the way \"git status\" says".to_owned(),
+    };
+    format!("{what} {help}, then sync again. Nothing was synced.")
 }
 
 /// `reads` for a member who may only read: a commit of theirs would block every later update.

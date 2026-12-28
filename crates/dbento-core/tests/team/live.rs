@@ -543,6 +543,56 @@ fn a_git_401_confirmed_by_me_signs_out_and_saves_stay_local_until_retry() {
 }
 
 #[test]
+fn signed_out_a_conflict_from_git_is_told_and_saved_only_once_settled() {
+    for start in ["revert --no-edit HEAD~1", "stash pop"] {
+        let l = live("write");
+        for text in ["two\n", "three\n"] {
+            l.sb.teammate(&l.mate, "queries/a.sql", Some(text));
+        }
+        l.sb.git(&l.ws, &["fetch", "-q"]);
+        l.sb.git(&l.ws, &["reset", "-q", "--hard", "origin/main~1"]);
+        write(&l.ws, "queries/a.sql", "mine\n");
+        l.sb.git(&l.ws, &["stash", "-q"]);
+        l.sb.git(&l.ws, &["reset", "-q", "--hard", "origin/main"]);
+        let sync = l.start(l.config());
+        l.seen.wait(0, |s| s.state == SyncState::Synced);
+        l.push_to_stub(Reply::Status(401));
+        l.stub.reply("GET", "/api/v1/me", Reply::Status(401));
+        let from = l.seen.mark();
+        write(&l.ws, "queries/b.sql", "select 2;\n");
+        sync.flush();
+        l.seen.wait(from, |s| s.state == SyncState::SignedOut);
+
+        // The save above is one commit more to go back over.
+        let start = start.replace("HEAD~1", "HEAD~2");
+        let alias = format!("alias.stops=!git {start} || true");
+        l.sb.git(&l.ws, &["-c", &alias, "stops"]);
+        let head = l.sb.rev(&l.ws, "HEAD");
+        let from = l.seen.mark();
+        sync.flush();
+        l.seen.wait(
+            from,
+            |s| matches!(&s.state, SyncState::Failed(why) if why.starts_with("queries/a.sql still has a conflict")),
+        );
+        assert_eq!(l.sb.rev(&l.ws, "HEAD"), head, "{start}: nothing was saved");
+        assert_ne!(l.sb.git(&l.ws, &["ls-files", "-u"]), "", "{start}");
+
+        write(&l.ws, "queries/a.sql", "settled\n");
+        l.sb.git(&l.ws, &["add", "queries/a.sql"]);
+        if start.starts_with("revert") {
+            let finish = ["-c", "core.editor=true", "revert", "--continue"];
+            l.sb.git(&l.ws, &finish);
+        }
+        let from = l.seen.mark();
+        sync.flush();
+        l.seen
+            .wait(from, |s| s.state == SyncState::SignedOut && s.unpushed == 2);
+        let saved = l.sb.git(&l.ws, &["show", "HEAD:queries/a.sql"]);
+        assert_eq!(saved, "settled\n", "{start}");
+    }
+}
+
+#[test]
 fn a_push_403_after_a_demotion_lands_read_only_with_the_save_kept() {
     let l = live("write");
     let sync = l.start(l.config());
