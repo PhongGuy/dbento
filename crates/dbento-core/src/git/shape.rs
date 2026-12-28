@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempPath;
 
 use super::commit::local;
-use super::{GitOptions, SyncError};
+use super::{Found, GitOptions, SyncError};
 
 /// The root files, whose place no folder may take.
 const ROOT_FILES: [&[u8]; 2] = [b"dbento.toml", b".gitignore"];
@@ -55,9 +55,11 @@ pub(super) fn held(dir: &Path, roots: &[&str], opts: &GitOptions) -> Result<Vec<
 pub(super) fn check_shapes(dir: &Path, held: &[Held]) -> Result<(), SyncError> {
     let folders: BTreeSet<(usize, &[u8])> = held.iter().flat_map(|h| folders_of(&h.path)).collect();
     for (_, folder) in folders {
-        if !missing_or_readable(&on_disk(dir, folder)) {
+        let at = on_disk(dir, folder);
+        if !missing_or_readable(&at) {
             return Err(SyncError::UnusableFolder {
                 path: String::from_utf8_lossy(folder).into_owned(),
+                found: at.symlink_metadata().map_or(Found::Unreadable, found),
             });
         }
     }
@@ -75,7 +77,7 @@ pub(super) fn check_shapes(dir: &Path, held: &[Held]) -> Result<(), SyncError> {
             Kind::Link => true,
         };
         if !fits {
-            return Err(linked_file(path));
+            return Err(linked_file(path, found(meta)));
         }
     }
     Ok(())
@@ -111,28 +113,42 @@ pub(super) fn to_name<'a>(
         .map(|(_, folder)| folder)
         .collect();
     for path in old {
-        let found = on_disk(dir, path).symlink_metadata();
+        let there = on_disk(dir, path).symlink_metadata();
         // A link would tell the team its target, and git cannot name a plain folder, but a
         // repository never stops a save.
         if held.get(path) == Some(&Kind::Repository)
-            && found.as_ref().is_ok_and(|m| {
+            && there.as_ref().is_ok_and(|m| {
                 m.is_symlink() || (m.is_dir() && !is_repository(&on_disk(dir, path)))
             })
         {
             continue;
         }
-        if found.is_err() || is_committable(dir, path) {
+        if there.is_err() || is_committable(dir, path) {
             named.push(path);
         } else if !filled.contains(path) {
-            return Err(linked_file(path));
+            return Err(linked_file(path, Found::Folder));
         }
     }
     Ok(named)
 }
 
-fn linked_file(path: &[u8]) -> SyncError {
+fn linked_file(path: &[u8], found: Found) -> SyncError {
     SyncError::LinkedFile {
         path: String::from_utf8_lossy(path).into_owned(),
+        found,
+    }
+}
+
+/// What `meta`, read without following a link, tells of.
+fn found(meta: std::fs::Metadata) -> Found {
+    if meta.is_symlink() {
+        Found::Link
+    } else if meta.is_dir() {
+        Found::Folder
+    } else if meta.is_file() {
+        Found::File
+    } else {
+        Found::Other
     }
 }
 

@@ -74,8 +74,8 @@ pub enum ConflictKind {
 /// Save pending workspace changes, fetch the bound branch from `origin` and bring the local
 /// branch onto it: a fast-forward when nothing is unpushed, otherwise the unpushed changes as one
 /// commit on the server's tip. Where both sides changed a path differently the server's wins and
-/// the local side goes to `store`. `Unsaved` and `InTheWay` name what of the user's own stops the
-/// pull, `SettleFirst` an earlier conflict that does, and `Unrelated` is a replaced history. An
+/// the local side goes to `store`. `Unsaved`, `NotSynced`, `HeldInGit`, `InUse` and `InTheWay` name
+/// what of the user's own stops the pull, `SettleFirst` an earlier conflict that does, and `Unrelated` is a replaced history. An
 /// error leaves the folder on its branch with every save, or a stopped step that the next call
 /// undoes first.
 pub fn pull_rebase(
@@ -130,7 +130,7 @@ pub(crate) fn pull(
     undoes_nothing(dir, &tips, &built, &built, opts)?;
     if !conflicts.is_empty() {
         // A pull that is refused must not leave copies of conflicts that never happened.
-        refusal(dir, &sides.mine, &built, opts)?;
+        refusal(binding, &sides.mine, &built, opts)?;
         settled_before(store, &conflicts)?;
         for (file, copy) in &conflicts {
             match copy {

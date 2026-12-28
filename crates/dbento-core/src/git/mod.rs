@@ -30,7 +30,7 @@ pub(crate) use push::{send, squash};
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
 pub(crate) use rebase::{Fetched, fetch_tips, pull};
 pub use refusal::{Finding, Refusal, parse_refusal, redact_token, rule_text};
-pub(crate) use way::{Spots, few};
+pub(crate) use way::few;
 
 /// How a team sync calls git: extra environment, time limits and an optional cancel flag.
 #[derive(Clone)]
@@ -229,7 +229,19 @@ pub const SAVE_MESSAGE: &str = "Save changes";
 pub enum SyncError {
     /// A git call failed.
     #[error(transparent)]
-    Git(#[from] GitError),
+    Git(GitError),
+    /// Git found one of its lock files: another git is at work, or one was killed and left it.
+    /// Nobody but the user may tell which, so it is never removed.
+    #[error(
+        "Another program is using this folder's git data, or the last sync was interrupted. Sync \
+         again in a minute. If this stays and no other program is using the folder, delete {} and \
+         sync again.",
+        lock.display()
+    )]
+    Locked {
+        /// The lock file.
+        lock: PathBuf,
+    },
     /// The folder is not cleanly on the bound branch; nothing was written.
     #[error("workspace is not on {expected}")]
     WrongBranch {
@@ -239,48 +251,65 @@ pub enum SyncError {
         /// cherry-pick is under way.
         found: Option<String>,
     },
-    /// The team has files below this folder, but here it is a link, a file or a folder that
-    /// cannot be read; nothing was written.
-    #[error(
-        "{} must be a readable folder and not a link; nothing was synced",
-        crate::display_key(path)
-    )]
+    /// The team has files below this folder, but here it is something else or cannot be read;
+    /// nothing was written.
+    #[error("\"{}\" {}", crate::display_key(path), unusable(path, *found))]
     UnusableFolder {
         /// The folder relative to the workspace, `/`-separated.
         path: String,
+        /// What is there.
+        found: Found,
     },
     /// The team has a regular file at this path, but here it is a link, a pipe, a device or a
     /// repository, or a folder in place of `dbento.toml` or `.gitignore` or with nothing to sync;
     /// nothing was committed.
-    #[error(
-        "{} must be a regular file, not a link or a folder; nothing was synced",
-        crate::display_key(path)
-    )]
+    #[error("{} {}", crate::display_key(path), no_file(*found))]
     LinkedFile {
         /// The path relative to the workspace, `/`-separated.
         path: String,
+        /// What is there.
+        found: Found,
     },
     /// Files git does not hold, ignored ones included, stand where the server's commits have
     /// some; none was overwritten, and a save made before the pull stays a local commit.
-    #[error(
-        "the team has files where you have your own: {}; move or rename yours, then sync again; \
-         nothing was overwritten",
-        few(paths)
-    )]
+    #[error("{}; your saved changes are sent after that.", in_the_way(paths))]
     InTheWay {
         /// The user's files relative to the workspace, `/`-separated and sorted.
         paths: Vec<String>,
     },
-    /// The server's commits change files that have a change of the user's own not yet committed;
-    /// nothing was overwritten.
-    #[error(
-        "you and the team both changed {}, and your change is not saved yet; sync again, or \
-         commit or undo it in git",
-        few(paths)
-    )]
+    /// Files a sync saves were changed while it ran, and the server's commits change them too;
+    /// nothing was overwritten, and the next sync saves them first.
+    #[error("{} changed while syncing. Sync again.", few(paths))]
     Unsaved {
         /// Those files relative to the workspace, `/`-separated and sorted.
         paths: Vec<String>,
+    },
+    /// The user and the server's commits both changed files no sync saves; nothing was
+    /// overwritten. Without the user's file, a sync writes the team's.
+    #[error(
+        "You and the team both changed {}, which Dbento does not sync. Move or rename yours, then \
+         sync again to get the team's. Your saved queries are sent after that.",
+        few(paths)
+    )]
+    NotSynced {
+        /// Those files relative to the workspace, `/`-separated and sorted.
+        paths: Vec<String>,
+    },
+    /// The server's commits change files with a change staged by hand, or queries git was told not
+    /// to look at; only git can settle it, and nothing was overwritten.
+    #[error("{}", held_in_git(paths))]
+    HeldInGit {
+        /// Those files relative to the workspace, `/`-separated and sorted.
+        paths: Vec<String>,
+    },
+    /// The server's commits change a database whose log lies beside it, so some of its rows may
+    /// be in the log alone; nothing was overwritten.
+    #[error("{}", in_use(path, log))]
+    InUse {
+        /// The database relative to the workspace, `/`-separated.
+        path: String,
+        /// The log beside it.
+        log: String,
     },
     /// The server's branch and the local one share no commit; a save made before the pull stays
     /// a local commit.
@@ -292,9 +321,10 @@ pub enum SyncError {
     /// A stopped pull was undone, and files git may have cut short, or the user shortened
     /// meanwhile, have their last saved version back. The next sync goes on as usual.
     #[error(
-        "a stopped sync may have cut {} short, so the last saved version is back; what was \
-         there is in {}; sync again",
+        "The last sync was interrupted. {} {} back to your last saved version, and a copy of what \
+         was there is in {}. Sync again.",
         few(paths),
+        if paths.len() == 1 { "is" } else { "are" },
         kept.display()
     )]
     PutBack {
@@ -370,6 +400,110 @@ pub enum SyncError {
     Io(#[from] std::io::Error),
 }
 
+impl From<GitError> for SyncError {
+    fn from(e: GitError) -> SyncError {
+        if let GitError::Failed { stderr, .. } = &e
+            && let Some(lock) = lock_in(stderr)
+        {
+            return SyncError::Locked { lock };
+        }
+        SyncError::Git(e)
+    }
+}
+
+/// The lock file git says it could not make because it is there already. One the server's git
+/// tells of is not on this machine.
+fn lock_in(stderr: &str) -> Option<PathBuf> {
+    let lines = stderr.lines().filter(|line| !line.starts_with("remote:"));
+    lines
+        .filter_map(|line| {
+            line.split_once("Unable to create '")?
+                .1
+                .split_once("': File exists")
+        })
+        .map(|(lock, _)| PathBuf::from(lock))
+        .find(|lock| lock.is_absolute() && lock.extension().is_some_and(|e| e == "lock"))
+}
+
+/// What stands where the team has something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Found {
+    /// A link.
+    Link,
+    /// A regular file.
+    File,
+    /// A folder, or a repository.
+    Folder,
+    /// A folder that cannot be listed.
+    Unreadable,
+    /// A pipe, a device or the like.
+    Other,
+}
+
+fn unusable(path: &str, found: Found) -> String {
+    let is = match found {
+        Found::Link => "is a link, not a folder",
+        Found::File => "is a file, not a folder",
+        Found::Folder | Found::Unreadable => {
+            return "cannot be read. Allow access to it, then sync again. Nothing was synced."
+                .to_owned();
+        }
+        Found::Other => "is not a folder",
+    };
+    let files = path.split('/').next().unwrap_or(path);
+    format!(
+        "{is}. Put the original folder with your {files} back, then sync again. Nothing was \
+         synced."
+    )
+}
+
+fn no_file(found: Found) -> &'static str {
+    match found {
+        Found::Link => {
+            "is a link. Replace it with a copy of the file it points to, then sync again. Nothing \
+             was synced."
+        }
+        Found::Folder | Found::Unreadable => {
+            "is a folder. Put the file back, then sync again. Nothing was synced."
+        }
+        Found::File | Found::Other => {
+            "is not a regular file. Put the file back, then sync again. Nothing was synced."
+        }
+    }
+}
+
+pub(crate) fn in_the_way(paths: &[String]) -> String {
+    let both = few(paths);
+    let what = if paths.len() == 1 {
+        format!("The team added {both}, and you already have your own {both}.")
+    } else {
+        format!("The team added files where you have your own: {both}.")
+    };
+    format!("{what} Rename or move yours, then sync again. Nothing was overwritten")
+}
+
+pub(crate) fn held_in_git(paths: &[String]) -> String {
+    let (is, it) = if paths.len() == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+    format!(
+        "{} {is} staged or flagged in git, and the team changed {it} too. Commit {it}, or undo \
+         that in git, then sync again.",
+        few(paths)
+    )
+}
+
+pub(crate) fn in_use(path: &str, log: &str) -> String {
+    let (path, log) = (crate::display_key(path), crate::display_key(log));
+    format!(
+        "The team changed {path}, and yours is in use ({log}). Close it, move both files out of \
+         the folder, then sync again."
+    )
+}
+
 fn undoing(paths: &[String]) -> String {
     if paths.is_empty() {
         "Sending this would undo the team's changes.".to_owned()
@@ -424,7 +558,30 @@ fn parse_version(line: &str) -> Option<GitVersion> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::lock_in;
     use super::parse_version;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+
+    // Unix paths, since only those are absolute there.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_lock_on_this_machine_is_named() {
+        let said = "fatal: Unable to create '/w/.git/index.lock': File exists.\n\nAnother git";
+        assert_eq!(lock_in(said), Some(PathBuf::from("/w/.git/index.lock")));
+        let quoted = "error: Unable to create '/it's/.git/HEAD.lock': File exists.";
+        let quoted_lock = PathBuf::from("/it's/.git/HEAD.lock");
+        assert_eq!(lock_in(quoted), Some(quoted_lock));
+        for other in [
+            "remote: fatal: Unable to create '/srv/x.git/main.lock': File exists.",
+            "fatal: Unable to create '/w/.git/index.lock': Permission denied",
+            "fatal: Unable to create '/w/notes.txt': File exists.",
+            "fatal: not a git repository",
+        ] {
+            assert_eq!(lock_in(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn vendor_versions_parse_and_other_text_does_not() {

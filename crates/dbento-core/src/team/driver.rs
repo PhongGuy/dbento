@@ -690,6 +690,10 @@ fn ended_by(e: SyncError) -> Ended {
         | SyncError::LinkedFile { .. }
         | SyncError::InTheWay { .. }
         | SyncError::Unsaved { .. }
+        | SyncError::NotSynced { .. }
+        | SyncError::HeldInGit { .. }
+        | SyncError::InUse { .. }
+        | SyncError::Locked { .. }
         | SyncError::Unrelated
         | SyncError::PutBack { .. }
         | SyncError::BrokenRecord { .. }

@@ -6,13 +6,22 @@ use std::path::Path;
 use super::land::undo_landing;
 use super::shape::{
     Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, paths,
-    pathspec_file, to_name,
+    pathspec_file, to_name, under,
 };
 use super::{GitError, GitOptions, SyncError, run};
 use crate::team::Binding;
 
 /// The paths a team workspace syncs; everything else stays local.
 const WORKSPACE_PATHS: [&str; 4] = ["dbento.toml", "queries", "snippets", ".gitignore"];
+
+/// Whether a save takes every change of a file git holds at `path`. A root folder the team holds as
+/// a file is never saved.
+pub(super) fn is_synced(path: &[u8]) -> bool {
+    WORKSPACE_PATHS.iter().any(|root| match *root {
+        "queries" | "snippets" => under(path, root.as_bytes()),
+        _ => path == root.as_bytes(),
+    })
+}
 
 /// New files a save leaves out whatever `.gitignore` says: the temporary files Dbento writes
 /// beside a file it replaces, and databases an older join `.gitignore` does not name.
@@ -56,10 +65,11 @@ pub fn commit_pending(
     if usable.is_empty() {
         return Ok(false);
     }
-    // Git fails on a root the index holds nothing of.
+    // Git fails on a root the index holds nothing of, or only files marked skip-worktree.
     let mut known = Vec::new();
     for root in &usable {
-        if !local(&["ls-files", "-z", "--", root], dir, opts)?.is_empty() {
+        let held = local(&["ls-files", "-v", "-z", "--", root], dir, opts)?;
+        if paths(&held).any(|entry| !entry.starts_with(b"S ") && !entry.starts_with(b"s ")) {
             known.push(*root);
         }
     }

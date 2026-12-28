@@ -57,8 +57,15 @@ fn refused(sb: &Sandbox, w: &Path, why: &str) {
     assert_eq!(look(), before, "{why}");
 }
 
-fn folder(path: &str) -> String {
-    format!("{path} must be a readable folder and not a link; nothing was synced")
+/// What is said of `path`, where a folder should be, when it `is` something else.
+fn folder(path: &str, is: &str) -> String {
+    let files = path.split('/').next().unwrap();
+    let help = if is == "cannot be read" {
+        "Allow access to it, then sync again.".to_owned()
+    } else {
+        format!("Put the original folder with your {files} back, then sync again.")
+    };
+    format!("\"{path}\" {is}. {help} Nothing was synced.")
 }
 
 #[test]
@@ -68,12 +75,13 @@ fn a_file_in_place_of_a_team_folder_is_refused() {
         let w = team(&sb);
         fs::remove_dir_all(w.join(at)).unwrap();
         write(&w, at, "not a folder\n");
-        refused(&sb, &w, &folder(at));
+        refused(&sb, &w, &folder(at, "is a file, not a folder"));
     }
 }
 
+/// What is said of `path` when a folder is where a file should be.
 fn file(path: &str) -> String {
-    format!("{path} must be a regular file, not a link or a folder; nothing was synced")
+    format!("{path} is a folder. Put the file back, then sync again. Nothing was synced.")
 }
 
 #[test]
@@ -513,7 +521,7 @@ mod unix {
                 let w = team(&sb);
                 write(&w, ".gitignore", rule);
                 link_away(&sb, &w, at);
-                refused(&sb, &w, &folder(at));
+                refused(&sb, &w, &folder(at, "is a link, not a folder"));
                 let all = ["--git-dir", "origin.git", "grep", "-c", "PRIVATE", "main"];
                 let found = std::process::Command::new("git")
                     .args(all)
@@ -542,7 +550,7 @@ mod unix {
                 if bits == 0 && fs::read_dir(&dir).is_ok() {
                     return;
                 }
-                refused(&sb, &w, &folder(at));
+                refused(&sb, &w, &folder(at, "cannot be read"));
             }
             mode(0o755);
             let before = origin(&sb);
@@ -559,7 +567,11 @@ mod unix {
             write(&w, ".gitignore", "*.db\n");
             synced(&sb, &w);
             link_away(&sb, &w, at);
-            refused(&sb, &w, &file(at));
+            let why = format!(
+                "{at} is a link. Replace it with a copy of the file it points to, then sync \
+                 again. Nothing was synced."
+            );
+            refused(&sb, &w, &why);
         }
     }
 
@@ -610,6 +622,10 @@ mod unix {
         synced(&sb, &w);
         fs::remove_dir_all(w.join("queries/\u{202e}lqs")).unwrap();
         write(&w, "queries/\u{202e}lqs", "a file\n");
-        refused(&sb, &w, &folder("queries/\\u{202e}lqs"));
+        refused(
+            &sb,
+            &w,
+            &folder("queries/\\u{202e}lqs", "is a file, not a folder"),
+        );
     }
 }

@@ -10,7 +10,7 @@ mod notice;
 mod team_file;
 mod toml_merge;
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub use account::{
@@ -32,8 +32,9 @@ pub(crate) use toml_merge::merge_workspace_text;
 
 use crate::git::run::{self, Reach};
 use crate::git::{
-    ConflictFile, Fetched, GitOptions, Pulled, PushOutcome, Refusal, Spots, SyncError,
-    ensure_on_branch, fetch_tips, few, land, pull, repo_lock, send, squash, undo_landing,
+    ConflictFile, Fetched, GitOptions, Pulled, PushOutcome, Refusal, SyncError, ensure_on_branch,
+    fetch_tips, few, held_in_git, in_the_way, in_use, land, pull, repo_lock, send, squash,
+    undo_landing,
 };
 use crate::paths::StatePaths;
 
@@ -145,21 +146,33 @@ pub enum ReadBlock {
     Commits(u32),
     /// Files git ignores that stand where the server has files, sorted.
     InTheWay(Vec<String>),
+    /// Changes staged by hand on paths the server changed, sorted.
+    HeldInGit(Vec<String>),
+    /// A database the server changed, whose log lies beside it.
+    InUse {
+        /// The database.
+        path: String,
+        /// The log.
+        log: String,
+    },
 }
 
 impl std::fmt::Display for ReadBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadBlock::Edits(paths) => {
-                write!(f, "local edits block updates ({})", paths.join(", "))
+                write!(
+                    f,
+                    "You changed {}, and so did the team. You can only read here. Move or rename \
+                     yours, then sync again.",
+                    few(paths)
+                )
             }
             ReadBlock::Commits(1) => f.write_str("1 local commit blocks updates"),
             ReadBlock::Commits(n) => write!(f, "{n} local commits block updates"),
-            ReadBlock::InTheWay(paths) => write!(
-                f,
-                "your own files are in the way of updates ({}); move or rename them",
-                few(paths)
-            ),
+            ReadBlock::InTheWay(paths) => write!(f, "{}.", in_the_way(paths)),
+            ReadBlock::HeldInGit(paths) => f.write_str(&held_in_git(paths)),
+            ReadBlock::InUse { path, log } => f.write_str(&in_use(path, log)),
         }
     }
 }
@@ -210,8 +223,10 @@ pub(crate) fn sync_steps(
         });
         let commit = match squashed {
             Ok(done) => done.send,
-            // Another program was at work since the pull; pull what it brought too.
-            Err(e @ (SyncError::Moving | SyncError::Diverged { .. })) => {
+            // Something changed since this round saved and fetched, so the next one takes it in.
+            Err(
+                e @ (SyncError::Moving | SyncError::Diverged { .. } | SyncError::Unsaved { .. }),
+            ) => {
                 why = e;
                 continue;
             }
@@ -257,71 +272,32 @@ fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError
     if ahead > 0 {
         return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Commits(ahead)));
     }
-    // Tracked changes and untracked files both stand in the way of a path the server changed.
-    let mut dirty = paths_of(
-        &[
-            "diff",
-            "--ignore-submodules=all",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            &mine,
-        ],
-        binding,
-        opts,
-    )?;
-    let untracked = ["ls-files", "--others", "--exclude-standard", "-z"];
-    dirty.extend(paths_of(&untracked, binding, opts)?);
-    let incoming = paths_of(
-        &[
-            "diff",
-            "--ignore-submodules=none",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            &mine,
-            &theirs,
-        ],
-        binding,
-        opts,
-    )?;
-    let incoming = Spots::new(incoming.iter().map(String::as_bytes));
-    dirty.retain(|mine| incoming.meet(mine.as_bytes()));
-    if !dirty.is_empty() {
-        let blocked = dirty.into_iter().collect();
-        return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Edits(blocked)));
-    }
-    // The landing also looks for what the lists above leave out: ignored and staged files.
-    match land(binding, &mine, &theirs, opts) {
-        Ok(()) => Ok(SyncOutcome::ReadOnly),
-        Err(SyncError::Unsaved { paths }) => {
-            Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Edits(paths)))
+    let block = match land(binding, &mine, &theirs, opts) {
+        Ok(()) => return Ok(SyncOutcome::ReadOnly),
+        Err(SyncError::NotSynced { paths }) => ReadBlock::Edits(paths),
+        Err(SyncError::HeldInGit { paths }) => ReadBlock::HeldInGit(paths),
+        Err(SyncError::InUse { path, log }) => ReadBlock::InUse { path, log },
+        Err(SyncError::InTheWay { mut paths }) => {
+            // One git would list as new is the reader's own edit.
+            let untracked = ["ls-files", "--others", "--exclude-standard", "-z"];
+            let new = git_text(&untracked, binding, opts)?;
+            let new: HashSet<&str> = new.split('\0').collect();
+            if paths.iter().any(|path| new.contains(path.as_str())) {
+                paths.retain(|path| new.contains(path.as_str()));
+                ReadBlock::Edits(paths)
+            } else {
+                ReadBlock::InTheWay(paths)
+            }
         }
-        Err(SyncError::InTheWay { paths }) => {
-            Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::InTheWay(paths)))
-        }
-        Err(e) => Err(e),
-    }
+        Err(e) => return Err(e),
+    };
+    Ok(SyncOutcome::ReadOnlyBlocked(block))
 }
 
 /// The stdout of a local git call in the folder, lossily decoded.
 fn git_text(args: &[&str], binding: &Binding, opts: &GitOptions) -> Result<String, SyncError> {
     let out = run::git_ok(args, &binding.dir, Reach::Local, opts)?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// The NUL-separated paths a local git call prints, sorted.
-fn paths_of(
-    args: &[&str],
-    binding: &Binding,
-    opts: &GitOptions,
-) -> Result<BTreeSet<String>, SyncError> {
-    let text = git_text(args, binding, opts)?;
-    Ok(text
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect())
 }
 
 /// `Synced` when no path conflicted, else every conflict the cycle met.

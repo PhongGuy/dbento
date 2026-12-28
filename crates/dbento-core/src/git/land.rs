@@ -82,8 +82,8 @@ pub(super) fn changes(
 }
 
 /// Moves the branch and the folder from commit `from`, its tip, to `to`, which descends from it.
-/// Refuses, with nothing touched, over an unsaved change (`Unsaved`) or a file git does not hold
-/// (`InTheWay`) where the two commits differ. After any other error the folder is back at `from`,
+/// Refuses, with nothing touched, over what of the user's own stands where the two commits differ,
+/// as [`refusal`] tells it. After any other error the folder is back at `from`,
 /// with `PutBack` when that replaced something, or [`undo_landing`] still has to put it there. A
 /// cancel does not stop it.
 pub(crate) fn land(
@@ -95,7 +95,7 @@ pub(crate) fn land(
     let dir = binding.dir.as_path();
     // Looked at before the journal exists: an undo could not tell an empty file of the user's
     // from one git had only begun to write.
-    refusal(dir, from, to, opts)?;
+    refusal(binding, from, to, opts)?;
     let steady = &steady(opts);
     let record = record(dir, from, to, steady)?;
     let ready = local(&["update-ref", JOURNAL, &record], dir, steady)
@@ -127,9 +127,9 @@ pub(crate) fn land(
         (Ok(_), Ok(false)) => Err(unexpected("merge left the branch where it was")),
         (Err(e @ SyncError::Git(GitError::Failed { .. })), Ok(false)) => {
             // Something of the user's may have come in the way since the first look.
-            Err(match refusal(dir, from, to, opts) {
-                Err(why @ (SyncError::Unsaved { .. } | SyncError::InTheWay { .. })) => why,
-                _ => e,
+            Err(match refusal(binding, from, to, opts) {
+                Err(SyncError::Git(_) | SyncError::Io(_)) | Ok(()) => e,
+                Err(why) => why,
             })
         }
         (Err(e), _) => Err(e),

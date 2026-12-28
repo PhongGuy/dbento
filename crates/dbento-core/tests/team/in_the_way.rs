@@ -57,14 +57,17 @@ fn pair(sb: &Sandbox) -> (PathBuf, PathBuf) {
     (mate, w)
 }
 
-const WRITER: (&str, &str) = (
-    "the team has files where you have your own: ",
-    "; move or rename yours, then sync again; nothing was overwritten",
-);
-const READER: (&str, &str) = (
-    "your own files are in the way of updates (",
-    "); move or rename them",
-);
+/// What is said when one file of mine, `own`, is in the way.
+fn in_the_way(own: &str, role: Role) -> String {
+    let sent = match role {
+        Role::Read => "",
+        _ => "; your saved changes are sent after that",
+    };
+    format!(
+        "The team added {own}, and you already have your own {own}. Rename or move yours, then \
+         sync again. Nothing was overwritten{sent}."
+    )
+}
 
 #[test]
 fn an_ignored_file_in_the_way_is_kept_and_named() {
@@ -79,7 +82,7 @@ fn an_ignored_file_in_the_way_is_kept_and_named() {
             let sb = Sandbox::new();
             let (mate, w) = pair(&sb);
             write(&w, own, "PRECIOUS");
-            let (mut role, mut text, mut saved) = (Role::Write, WRITER, 0);
+            let (mut role, mut saved) = (Role::Write, 0);
             match route {
                 "rebase" => {
                     write(&w, "queries/mine.sql", "mine\n");
@@ -90,7 +93,7 @@ fn an_ignored_file_in_the_way_is_kept_and_named() {
                     write(&w, "queries/a.sql", "mine\n");
                     saved = 1;
                 }
-                "reader" => (role, text) = (Role::Read, READER),
+                "reader" => role = Role::Read,
                 _ => {}
             }
             team_adds(&sb, &mate, &[theirs]);
@@ -99,7 +102,7 @@ fn an_ignored_file_in_the_way_is_kept_and_named() {
             for _ in 0..2 {
                 let got = said(sync(&sb, &w, &sb.options(), role));
                 assert_eq!(read(&w, own).as_deref(), Some("PRECIOUS"), "{what}: {got}");
-                assert_eq!(got, format!("{}{own}{}", text.0, text.1), "{what}");
+                assert_eq!(got, in_the_way(own, role), "{what}");
                 on_main(&sb, &w);
                 assert_eq!(unpushed(&binding(&w), &sb.options()).unwrap(), saved);
             }
@@ -130,7 +133,11 @@ fn many_files_in_the_way_are_counted_and_shown_safely() {
     team_adds(&sb, &mate, &rels);
     let got = said(sync(&sb, &w, &sb.options(), Role::Write));
     let names = "a.db, b\\u{202e}.db, c.txt and 2 more";
-    assert_eq!(got, format!("{}{names}{}", WRITER.0, WRITER.1));
+    let want = format!(
+        "The team added files where you have your own: {names}. Rename or move yours, then sync \
+         again. Nothing was overwritten; your saved changes are sent after that."
+    );
+    assert_eq!(got, want);
     for rel in rels {
         assert_eq!(read(&w, rel).as_deref(), Some("PRECIOUS"), "{rel}");
     }
@@ -152,7 +159,7 @@ fn an_edited_file_dbento_does_not_sync_stops_a_pull_only_when_the_team_changed_i
             }
             let got = sync(&sb, &w, &sb.options(), Role::Write);
             if theirs == "README.md" {
-                let Err(SyncError::Unsaved { paths }) = got else {
+                let Err(SyncError::NotSynced { paths }) = got else {
                     panic!("{theirs}: {got:?}")
                 };
                 assert_eq!(paths, ["README.md"]);
@@ -334,7 +341,7 @@ mod unix {
                     case \" $* \" in *' commit-tree '*) printf PRECIOUS > x.db;; esac\nexit $rc";
         let got = said(sync(&sb, &w, &sb.wrapped(body), Role::Write));
         assert_eq!(read(&w, "x.db").as_deref(), Some("PRECIOUS"), "{got}");
-        assert_eq!(got, format!("{}x.db{}", WRITER.0, WRITER.1));
+        assert_eq!(got, in_the_way("x.db", Role::Write));
         fs::remove_file(w.join("x.db")).unwrap();
         recovers(&sb, &w);
     }

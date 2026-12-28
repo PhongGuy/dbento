@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod api;
+mod both_changed;
 mod clone;
 mod commit;
 mod folder;

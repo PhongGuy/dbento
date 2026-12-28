@@ -120,11 +120,15 @@ fn an_unsaved_edit_of_a_file_the_team_changed_is_named_and_kept() {
         push_all(&sb, &mate);
         for _ in 0..2 {
             let got = sync(&sb, &w, &sb.options(), Role::Write).unwrap_err();
-            assert_eq!(
-                got.to_string(),
-                "you and the team both changed README.md, and your change is not saved yet; \
-                 sync again, or commit or undo it in git"
-            );
+            let why = if staged {
+                "README.md is staged or flagged in git, and the team changed it too. Commit it, \
+                 or undo that in git, then sync again."
+            } else {
+                "You and the team both changed README.md, which Dbento does not sync. Move or \
+                 rename yours, then sync again to get the team's. Your saved queries are sent \
+                 after that."
+            };
+            assert_eq!(got.to_string(), why);
             assert_eq!(sb.git(&w, &["status", "--porcelain", "README.md"]), before);
             at_rest(&sb, &w);
         }
@@ -319,7 +323,7 @@ fn an_edit_git_was_told_to_ignore_is_named_and_kept() {
                 write(&mate, "README.md", "one\ntwo\nthree\n");
                 push_all(&sb, &mate);
                 let named = match sync(&sb, &w, &sb.options(), role) {
-                    Err(SyncError::Unsaved { paths }) => paths,
+                    Err(SyncError::NotSynced { paths }) => paths,
                     Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Edits(paths))) => paths,
                     got => panic!("{flag} {text:?}: {got:?}"),
                 };
@@ -616,12 +620,11 @@ mod unix {
         }
     }
 
-    /// The next sync takes the team's side and keeps both of my edits.
+    /// The sync that ended as `got` took the team's side and kept both of my edits.
     #[track_caller]
-    fn both_edits_conflict(sb: &Sandbox, w: &Path) {
-        let got = synced(sb, w);
+    fn both_edits_conflict(sb: &Sandbox, w: &Path, got: &SyncOutcome) {
         let both = ["queries/a.sql", "queries/mine.sql"];
-        assert_eq!(conflicts(&got), both, "both edits conflict");
+        assert_eq!(conflicts(got), both, "both edits conflict");
         for (name, text) in [("a", "my a\n"), ("mine", "TYPED\n")] {
             let copy = store(sb, w).copy_path(&format!("queries/{name}.sql"));
             assert_eq!(fs::read_to_string(copy).unwrap(), text, "{name}");
@@ -648,7 +651,7 @@ mod unix {
         assert!(kept.starts_with(fs::canonicalize(w.join(".git/dbento-kept")).unwrap()));
         undone(&w);
         at_rest(&sb, &w);
-        both_edits_conflict(&sb, &w);
+        both_edits_conflict(&sb, &w, &synced(&sb, &w));
     }
 
     /// A git whose landing runs `half`, and which from then on fails every call like `step`.
@@ -695,7 +698,7 @@ mod unix {
             if step != "*' update-ref -d '*)" {
                 put_back(sync(&sb, &w, &sb.options(), Role::Write));
             }
-            both_edits_conflict(&sb, &w);
+            both_edits_conflict(&sb, &w, &synced(&sb, &w));
         }
     }
 
@@ -715,7 +718,7 @@ mod unix {
         fs::remove_file(w.join(".git/dbento-kept")).unwrap();
         put_back(sync(&sb, &w, &sb.options(), Role::Write));
         undone(&w);
-        both_edits_conflict(&sb, &w);
+        both_edits_conflict(&sb, &w, &synced(&sb, &w));
     }
 
     #[test]
@@ -923,7 +926,7 @@ mod unix {
         assert!(save().unwrap(), "my typing is saved");
         let saved = sb.git(&w, &["show", "--name-only", "--format=", "HEAD"]);
         assert_eq!(saved, "queries/mine.sql\n");
-        both_edits_conflict(&sb, &w);
+        both_edits_conflict(&sb, &w, &synced(&sb, &w));
     }
 
     #[test]
@@ -1090,7 +1093,7 @@ mod unix {
     }
 
     #[test]
-    fn a_query_saved_while_the_pull_runs_is_kept_and_synced_next() {
+    fn a_query_saved_while_the_pull_runs_is_kept_and_synced_too() {
         // Before the pull looks for unsaved work, and once git is about to land.
         for at in ["*' commit-tree '*", LAND] {
             let sb = Sandbox::new();
@@ -1099,12 +1102,9 @@ mod unix {
                 "case \" $* \" in {at}) printf 'TYPED\\n' > queries/mine.sql;; esac\n\
                  exec \"$real\" \"$@\""
             );
-            let got = sync(&sb, &w, &sb.wrapped(&body), Role::Write).unwrap_err();
-            let why = "you and the team both changed queries/mine.sql, and your change is not \
-                       saved yet; sync again, or commit or undo it in git";
-            assert_eq!(got.to_string(), why, "{at}");
-            at_rest(&sb, &w);
-            both_edits_conflict(&sb, &w);
+            // The first pull stops at it, and the next one of the same sync has it saved.
+            let got = sync(&sb, &w, &sb.wrapped(&body), Role::Write).unwrap();
+            both_edits_conflict(&sb, &w, &got);
         }
     }
 
@@ -1356,7 +1356,7 @@ mod unix {
                 outside.display()
             );
             let got = sync(&sb, &w, &sb.wrapped(&body), Role::Write).unwrap_err();
-            assert!(matches!(got, SyncError::Unsaved { .. }), "{at}: {got:?}");
+            assert!(matches!(got, SyncError::LinkedFile { .. }), "{at}: {got:?}");
             assert_eq!(fs::read_to_string(&outside).unwrap(), "PRECIOUS", "{at}");
             assert!(w.join("dbento.toml").is_symlink(), "{at}: my link stays");
             at_rest(&sb, &w);
