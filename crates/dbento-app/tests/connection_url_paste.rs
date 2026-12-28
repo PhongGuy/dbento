@@ -455,3 +455,35 @@ fn plain_servers_and_files_still_land(cx: &mut TestAppContext) {
         discard(cx, &o);
     }
 }
+
+#[gpui_kit::test]
+fn save_and_test_refuse_a_login_typed_as_a_host_or_file(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let file = o.fx.dir.path().join("dbento.toml");
+    let before = std::fs::read_to_string(&file).unwrap();
+    for (ix, field, text) in [
+        (0, Field::Host, "app:Q9z@db.co"),
+        (0, Field::Host, "postgres://app:Q9z@db.co/shop"),
+        (1, Field::Path, "Filename=x.db;Password=Q9z"),
+    ] {
+        show_form(cx, &o, ix);
+        fill(cx, &o, Field::Name, "typed");
+        if ix == 0 {
+            fill(cx, &o, Field::Database, "d");
+            fill(cx, &o, Field::User, "u");
+        }
+        fill(cx, &o, field, text);
+        click_id(cx, o.win, "conn-test");
+        let failed = label_of(cx, o.win, "conn-test-result").unwrap();
+        assert!(failed.contains("may hold a password"), "{failed}");
+        assert!(!failed.contains("Q9z"), "{failed}");
+        click_id(cx, o.win, "conn-save");
+        let says = label_of(cx, o.win, "conn-error").unwrap();
+        assert!(says.contains("may hold a password"), "{says}");
+        assert!(!says.contains("Q9z"), "{says}");
+        let at = form(cx, &o).read_with(cx, |f, _| f.error_field());
+        assert_eq!(at, Some(field), "{text}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        discard(cx, &o);
+    }
+}

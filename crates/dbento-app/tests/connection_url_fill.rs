@@ -312,6 +312,21 @@ fn save_puts_the_password_in_the_keychain_and_not_in_the_file(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn a_stored_host_or_file_that_reads_as_a_login_blocks_no_save(cx: &mut TestAppContext) {
+    let mut lite = ConnectionSpec::new(Engine::Sqlite);
+    lite.path = Some("Filename=x.db;Password=Q9z".into());
+    let mut server = pg();
+    server.host = Some("app:Q9z@db.co".into());
+    support::init(cx);
+    for mut stored in [server, lite] {
+        let form = window(cx, Some(stored.clone()));
+        set(cx, &form, Field::Timeout, "30s");
+        stored.statement_timeout = Some("30s".into());
+        assert_eq!(spec(cx, &form.1), stored);
+    }
+}
+
+#[gpui_kit::test]
 fn closing_forgets_every_secret(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     click_id(cx, o.win, "connection-new");

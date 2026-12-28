@@ -430,6 +430,9 @@ const URL_FIELDS: [Field; 22] = [
 const PASTE_LEFT_OUT: &str =
     "The pasted text may hold a password, so it was left out. Type the fields by hand.";
 
+/// Shown under Host or File when Save or Test finds what looks like a connection typed there.
+const LOGIN_IN_FIELD: &str = "This looks like a whole connection and may hold a password. Type the fields by hand, or copy it and use Paste URL.";
+
 const TLS_BACK_TO_DEFAULT: &str = "TLS was off and is now the default for the new server.";
 
 /// The most folder suggestions offered, and the database rows shown before the list scrolls.
@@ -1497,6 +1500,15 @@ impl ConnectionForm {
                         | Field::ProxyPassword => continue,
                     };
                     if let Some(v) = changed(field, was) {
+                        // Typed text passes no paste check. The file would show a password in
+                        // it, and a Test would send it to a name server as the host.
+                        if matches!(field, Field::Host | Field::Path)
+                            && let Some(typed) = &v
+                            && read_pasted_connection(typed, self.engine, paste_into(field))
+                                .is_some()
+                        {
+                            return Err(at(field)(LOGIN_IN_FIELD.to_owned()));
+                        }
                         *key = v;
                     }
                 }
