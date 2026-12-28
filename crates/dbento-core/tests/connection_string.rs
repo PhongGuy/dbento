@@ -157,7 +157,6 @@ fn one_certain_sign_makes_a_string_sql_server() {
         ("Server=TCP:h", "h:/ pw=Q9z"),
         ("Server=h,1433", "h:1433/ pw=Q9z"),
         ("Server=tcp:h, 1433", "h:1433/ pw=Q9z"),
-        ("Server=h\\SQL$1", "h:/ pw=Q9z ignored(instanceName)"),
         (
             "Server=.\\SQLEXPRESS,1444",
             "localhost:1444/ pw=Q9z ignored(instanceName)",
@@ -430,6 +429,150 @@ fn ordinary_text_lands() {
     );
 }
 
+#[test]
+fn a_password_behind_another_separator_never_shows() {
+    everywhere(&[
+        ("Server=h,1;User=u;Database=d,Password=Q9z", "UnclearString"),
+        ("Server=h,1;User=u,Password=Q9z", "UnclearString"),
+        ("Server=h,1;User=u;Database=d&pwd=Q9z", "UnclearString"),
+        ("Server=h,1;User=u;Database=d|Password=Q9z", "UnclearString"),
+        (
+            "Server=h,1;User=u;Database=d,DB_PASSWORD=Q9z",
+            "UnclearString",
+        ),
+        ("Server=h,Password=Q9z", "UnclearString"),
+        // In quotes it is plainly part of the value.
+        (
+            "Server=h,1;User=u;Database=\"d,x=1\";Password='a,Password=b'",
+            "mssql u@h:1/d,x=1 pw=a,Password=b",
+        ),
+    ]);
+}
+
+#[test]
+fn a_password_behind_a_server_is_refused() {
+    on(
+        &[Postgres, Mssql, Redis, Sqlite],
+        &[
+            (
+                "x.redis.cache.windows.net:6380,password=Q9z=,ssl=True",
+                "OtherString",
+            ),
+            ("h:5432/shop?user=u&password=Q9z", "OtherString"),
+            ("h/shop?password=Q9z", "OtherString"),
+            ("h&password=Q9z", "OtherString"),
+            ("h|pwd=Q9z", "OtherString"),
+            // Read as a login, the end of the password would be the host.
+            ("h:6380,password=Q9@z", "OtherString"),
+            ("https://h/?mail=a&pwd=Q9z", "OtherString"),
+            ("h,1433", "None"),
+        ],
+    );
+}
+
+#[test]
+fn a_string_with_escapes_is_refused() {
+    everywhere(&[
+        (r#""Server=h,1;User=u;Password=Q9\\z""#, "UnclearString"),
+        (r#""Server=h,1;User=u;Password=\"Q9z\"""#, "UnclearString"),
+        (r#""Server=h,1;User=u;Password=Q9\u0026z""#, "UnclearString"),
+        (r#"DB="Server=h\\I,1;User=u;Password=Q9z""#, "UnclearString"),
+        (
+            r"Server=h\I,1;User=u;Password=Q9\z",
+            r"mssql u@h:1/ pw=Q9\z ignored(instanceName)",
+        ),
+        (
+            r"'Server=h\I,1;User=u;Password=Q9\z'",
+            r"mssql u@h:1/ pw=Q9\z ignored(instanceName)",
+        ),
+    ]);
+}
+
+#[test]
+fn a_login_in_a_file_url_is_refused() {
+    everywhere(&[
+        ("sqlite+pysqlcipher://:Q9z@/x.db", "Refused"),
+        ("sqlite://u:Q9z@h/x.db", "Refused"),
+        ("sqlite://u@h/x.db", "Refused"),
+        ("duckdb://us:Q9/z@h/x.duckdb", "Refused"),
+        ("sqlite://us:Q9?z@h/x.db", "Refused"),
+        ("sqlite://us:Q9#z@h/x.db", "Refused"),
+        ("sqlite:////a@b/x.db", "sqlite /a@b/x.db pw=-"),
+        ("file:///a@b.db", "sqlite /a@b.db pw=-"),
+        ("sqlite:a@b.db", "sqlite a@b.db pw=-"),
+        ("sqlite://C:/a@b.db", "sqlite C:/a@b.db pw=-"),
+        ("sqlite://x.db?key=Q9@z", "sqlite x.db pw=- ignored(key)"),
+    ]);
+}
+
+#[test]
+fn a_login_is_seen_beside_a_later_scheme() {
+    on(
+        &[Postgres],
+        &[
+            (
+                "u:Q9z@h/db?x=https://a",
+                "postgres u@h:/db pw=Q9z ignored(+1)",
+            ),
+            ("u:Q9://z/c@h", "UnclearLogin"),
+            ("https://h/?mail=a@b.com", "None"),
+            ("DB='https://h/?mail=a@b.com'", "None"),
+        ],
+    );
+}
+
+#[test]
+fn a_named_password_alone_is_refused() {
+    on(
+        &[Postgres, Mssql, Mongodb, Sqlite],
+        &[
+            ("DB_PASSWORD=Q9z", "OtherString"),
+            ("export PGPASSWORD='Q9z'", "OtherString"),
+            ("password: Q9z", "OtherString"),
+            ("password:Q9z", "OtherString"),
+            ("Passwd : Q9z", "OtherString"),
+            ("\"password\":\"Q9z\"", "OtherString"),
+            ("\"password\": \"Q9@z\",", "OtherString"),
+            ("\"db_pwd\": 5432", "OtherString"),
+            ("mysql -h h --password=Q9z", "OtherString"),
+            ("DB_HOST=h\nDB_PASSWORD=Q9z", "OtherString"),
+            // A server may have such a name, and an empty value hides nothing.
+            ("password", "None"),
+            ("password:5432", "None"),
+            ("db-password:5432", "None"),
+            ("password:5432/shop", "None"),
+            ("DB_PASSWORD=\nDB_HOST=h", "None"),
+            ("\"password\": \"\"", "None"),
+        ],
+    );
+    on(
+        &[Postgres],
+        &[("db_pwd:Q9z@h/db", "postgres db_pwd@h:/db pw=Q9z")],
+    );
+    for text in ["DB_PASSWORD=1.db", "a,password=1.db", "pwd: x.db"] {
+        assert_eq!(show(text, Sqlite, File), "None", "{text}");
+    }
+}
+
+#[test]
+fn a_file_with_a_backslash_is_no_sql_server() {
+    let file = "Data Source=data\\x.db;Password=Q9z";
+    on(&[Sqlite, Engine::Duckdb], &[(file, "OtherString")]);
+    on(&[Postgres, Mysql], &[(file, "UnclearEngine")]);
+    on(&[Mssql], &[(file, "BadHost")]);
+
+    let instance = "Server=h\\SQL$1;User=u;Password=Q9z";
+    let fills = "mssql u@h:/ pw=Q9z ignored(instanceName)";
+    on(&[Sqlite, Engine::Duckdb], &[(instance, "OtherString")]);
+    on(&[Postgres, Mysql, Mssql], &[(instance, fills)]);
+    // Any other sign is enough on every form.
+    let encrypted = format!("{instance};Encrypt=true");
+    everywhere(&[(
+        &encrypted,
+        "mssql u@h:/ pw=Q9z verify ignored(instanceName)",
+    )]);
+}
+
 /// The secret a reading took, None when it was refused.
 fn taken(text: &str, form: Engine) -> Option<String> {
     let c = read_pasted_connection(text, form, Server)?.ok()?;
@@ -466,6 +609,12 @@ fn no_part_of_a_password_shows() {
             format!("app:{}@db.co/shop", encoded(&pw)),
             format!("sqlite:///x.db&key={pw}"),
             format!("duckdb:x.duckdb;key={pw}"),
+            format!("Server=h,1;User ID=app;Database=d,Password={pw}"),
+            format!("h:6380,password={pw},ssl=True"),
+            format!("h:5432/shop?user=u&password={pw}"),
+            format!("DB_PASSWORD={pw}"),
+            format!("\"password\": \"{pw}\""),
+            format!("sqlite://user:{pw}@h/x.db"),
         ] {
             for form in [Postgres, Mysql, Mssql, Redis, Mongodb, Sqlite] {
                 let read = read_pasted_connection(&text, form, Server);

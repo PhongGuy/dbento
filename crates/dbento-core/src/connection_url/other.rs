@@ -253,9 +253,23 @@ fn check_with_loader(spec: &ConnectionSpec) -> Result<(), ConnectionUrlError> {
     Ok(())
 }
 
+/// Whether a file URL names a user or a password where other URLs do: an `@` before the path, or
+/// a `:` there and any later `@`, since a password may hold a `/`. A drive's `C:` is no login.
+fn holds_login(rest: &str) -> bool {
+    let Some(rest) = rest.strip_prefix("//") else {
+        return false;
+    };
+    let start = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let drive = matches!(start.as_bytes(), [d, b':'] if d.is_ascii_alphabetic());
+    start.contains('@') || (start.contains(':') && !drive && rest.contains('@'))
+}
+
 /// Reads what follows the scheme's `:` of a SQLite, DuckDB or `file:` URL. A path may hold `@`,
 /// so there is no userinfo.
 pub(super) fn file(scheme: &str, rest: &str) -> Result<UrlConnection, ConnectionUrlError> {
+    if holds_login(rest) {
+        return Err(ConnectionUrlError::Refused);
+    }
     let (rest, fragment) = match rest.split_once('#') {
         Some((rest, _)) => (rest, true),
         None => (rest, false),
