@@ -16,9 +16,10 @@ use crate::query_tab::QueryTab;
 use crate::results_pane::{
     MORE_ROWS, MORE_ROWS_RELEASED, format_rows, kept_rows, row_count, stopped,
 };
+use crate::row_color::tag_mark;
 use crate::run_target::line_ends;
 use crate::runner::{StatementEnd, StopReason};
-use crate::sidebar::{color_name, tag_color};
+use crate::sidebar::color_name;
 use crate::tab_model::{Aftermath, CapView, StatementResult, TabModel};
 use crate::{theme, ui};
 
@@ -238,14 +239,10 @@ pub fn status_bar(
     connection.style().flex_shrink = Some(0.01);
     if let Some(color) = conn.effective_color() {
         connection = connection.child(
-            div()
+            tag_mark(Some(color))
                 .id("status-color")
                 .aria_label(color_name(color))
-                .test_support()
-                .size(px(8.))
-                .flex_none()
-                .rounded_full()
-                .bg(tag_color(color)),
+                .test_support(),
         );
     }
     left = left.child(connection.child(div().min_w_0().truncate().child(label)));

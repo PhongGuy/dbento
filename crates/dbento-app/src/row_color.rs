@@ -1,9 +1,10 @@
-//! The colours that carry a folder's or connection's tag onto its rows: the muted fill, the
-//! guides drawn over it and the ring that keeps a selected row visible among tinted ones.
+//! How a folder's or connection's colour tag is drawn: its mark, and on its rows the muted fill,
+//! the guides over it and the ring that keeps a selected row visible among tinted ones.
 
 use dbento_core::Color;
 use gpui_kit::component::Theme;
-use gpui_kit::{App, Hsla};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{App, Div, Hsla, Styled as _, div, px};
 
 use crate::sidebar::tag_color;
 
@@ -13,6 +14,16 @@ const GUIDE: f32 = 0.12;
 const DROP: f32 = 0.20;
 // How far a name moves from its tag towards the text colour before it reads in both themes.
 const NAME: f32 = 0.55;
+
+/// The mark of a colour tag: an 8 px rounded square, a shape no state uses. Untagged, the same
+/// space stays empty, so names line up.
+pub fn tag_mark(color: Option<Color>) -> Div {
+    div()
+        .size(px(8.))
+        .flex_none()
+        .rounded(px(2.))
+        .when_some(color, |mark, c| mark.bg(tag_color(c)))
+}
 
 /// How a row shows the colour of its folder or connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
