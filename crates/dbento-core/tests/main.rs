@@ -36,6 +36,7 @@ mod client_cert;
 mod column_source;
 mod connect_refused;
 mod connection_form;
+mod connection_string;
 mod connection_url;
 mod connection_url_engines;
 mod cut_writes;

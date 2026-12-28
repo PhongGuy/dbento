@@ -53,7 +53,7 @@ pub use form::{ConnectionForm, FieldKind, FormField, FormSection, connection_for
 
 mod connection_url;
 pub use connection_url::{
-    ConnectionUrlError, UrlConnection, UrlNote, is_connection_url, parse_connection_url,
+    ConnectionUrlError, PasteInto, UrlConnection, UrlNote, read_pasted_connection,
 };
 
 mod edit;

@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use dbento_core::{
-    AuthLevel, Color, ConnectionSpec, Databases, Engine, FieldKind, Folder, FolderPath, FormField,
-    ProxyKind, Secret, SecretSource, TlsMode, UrlNote, inherited_color, is_connection_url,
-    parse_connection_url, proxy_engine, secret_env_var, valid_database_name,
+    AuthLevel, Color, ConnectionSpec, ConnectionUrlError, Databases, Engine, FieldKind, Folder,
+    FolderPath, FormField, PasteInto, ProxyKind, Secret, SecretSource, TlsMode, UrlConnection,
+    UrlNote, inherited_color, proxy_engine, read_pasted_connection, secret_env_var,
+    valid_database_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -1688,7 +1689,17 @@ impl ConnectionForm {
 
     /// Fills the controls from a connection URL; a refused one changes nothing and shows why.
     pub fn fill_from_url(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let url = match parse_connection_url(text) {
+        let read = read_pasted_connection(text, self.engine, PasteInto::Server);
+        self.fill_from(read.unwrap_or(Err(ConnectionUrlError::NotAUrl)), window, cx);
+    }
+
+    fn fill_from(
+        &mut self,
+        read: Result<UrlConnection, ConnectionUrlError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = match read {
             Ok(url) => url,
             Err(why) => {
                 self.url_error = Some(why.to_string());
@@ -1906,11 +1917,11 @@ impl ConnectionForm {
         let form = cx.weak_entity();
         input.on_paste(move |item, window, cx| {
             let text = item.text().unwrap_or_default();
-            if !is_connection_url(&text) {
-                return false;
-            }
-            let _ = form.update(cx, |form, cx| form.fill_from_url(&text, window, cx));
-            true
+            let fill = form.update(cx, |form, cx| {
+                let read = read_pasted_connection(&text, form.engine, PasteInto::Server);
+                read.map(|read| form.fill_from(read, window, cx)).is_some()
+            });
+            fill.unwrap_or(true)
         })
     }
 

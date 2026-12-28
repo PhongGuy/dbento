@@ -1,5 +1,6 @@
 //! Redis, MongoDB, libSQL and database file URLs.
 
+use super::split::names_option;
 use super::{
     ConnectionUrlError, Fields, Hosts, Names, Unused, Url, UrlConnection, UrlNote, decode, find,
     first_label, host_and_port, is_local, missing_note, suggest_name, tls,
@@ -260,6 +261,10 @@ pub(super) fn file(scheme: &str, rest: &str) -> Result<UrlConnection, Connection
         None => (rest, false),
     };
     let (path, options) = rest.split_once('?').unwrap_or((rest, ""));
+    // `x.db&key=...`, a mistyped `?`, would show the key as part of the path.
+    if names_option(path) {
+        return Err(ConnectionUrlError::UnclearFile);
+    }
     let path = match path.strip_prefix("//") {
         Some(path) if path.starts_with("//") => &path[1..],
         Some(path) => path,
