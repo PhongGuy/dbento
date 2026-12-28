@@ -36,6 +36,8 @@ pub const SQLD_TAG: &str = "v0.24.32";
 pub const LIBSQL_SECRET_VAR: &str = "DBENTO_SECRET_TEST_LIBSQL";
 
 const SQLD_PORT: u16 = 8080;
+/// The port of sqld's admin API, which only `blockable_libsql_server` opens.
+const ADMIN_PORT: u16 = 8081;
 /// How long each step of a `run` exchange may take before the test gives up on sqld.
 const STEP_LIMIT: Duration = Duration::from_secs(30);
 
@@ -45,6 +47,8 @@ static SHARED: Mutex<Weak<Sqld>> = Mutex::const_new(Weak::new());
 /// The running container and the key its tokens are signed with.
 struct Sqld {
     url: String,
+    /// The `host:port` of the admin API, where it is open.
+    admin: Option<String>,
     id: String,
     key: Ed25519KeyPair,
     _container: ContainerAsync<GenericImage>,
@@ -127,6 +131,22 @@ impl LibsqlServer {
         );
         let raw = exchange(addr, request.as_bytes(), STEP_LIMIT).await;
         check_reply(statements, &raw);
+    }
+
+    /// Makes the server refuse every later write with `BLOCKED`; reads go on. Panics on a server
+    /// that `blockable_libsql_server` did not start.
+    pub async fn block_writes(&self) {
+        let admin = self.sqld.admin.as_deref();
+        let addr = admin.expect("only a blockable server has an admin API");
+        let body = r#"{"block_reads":false,"block_writes":true}"#;
+        let request = format!(
+            "POST /v1/namespaces/default/config HTTP/1.1\r\nhost: {addr}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let raw = exchange(addr, request.as_bytes(), STEP_LIMIT).await;
+        let reply = String::from_utf8_lossy(&raw);
+        assert_eq!(reply.split(' ').nth(1), Some("200"), "{reply}");
     }
 }
 
@@ -215,7 +235,7 @@ pub async fn libsql_server() -> LibsqlServer {
     if let Some(sqld) = shared.upgrade() {
         return LibsqlServer { sqld };
     }
-    let sqld = Arc::new(start().await);
+    let sqld = Arc::new(start(false).await);
     *shared = Arc::downgrade(&sqld);
     LibsqlServer { sqld }
 }
@@ -223,7 +243,14 @@ pub async fn libsql_server() -> LibsqlServer {
 /// A container of its own, for a test that could leave its server unable to answer.
 pub async fn private_libsql_server() -> LibsqlServer {
     LibsqlServer {
-        sqld: Arc::new(start().await),
+        sqld: Arc::new(start(false).await),
+    }
+}
+
+/// As `private_libsql_server`, with the admin API that `LibsqlServer::block_writes` needs.
+pub async fn blockable_libsql_server() -> LibsqlServer {
+    LibsqlServer {
+        sqld: Arc::new(start(true).await),
     }
 }
 
@@ -245,8 +272,8 @@ fn mint(key: &Ed25519KeyPair, claims: &serde_json::Value) -> String {
 }
 
 /// Starts the image labelled, memory-capped and published on loopback only, retried when its
-/// host port turns out to be taken, and waits until it answers.
-async fn start() -> Sqld {
+/// host port turns out to be taken, and waits until it answers. `admin` also opens the admin API.
+async fn start(admin: bool) -> Sqld {
     sweep_orphans().await;
     let (key, public) = key();
     let c = retry_start(|_| {
@@ -255,16 +282,29 @@ async fn start() -> Sqld {
             std::process::id(),
             NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed)
         );
-        let request = GenericImage::new(SQLD_IMAGE, SQLD_TAG)
-            .with_exposed_port(ContainerPort::Tcp(SQLD_PORT))
+        let mut image = GenericImage::new(SQLD_IMAGE, SQLD_TAG)
+            .with_exposed_port(ContainerPort::Tcp(SQLD_PORT));
+        if admin {
+            image = image.with_exposed_port(ContainerPort::Tcp(ADMIN_PORT));
+        }
+        let mut request = image
             .with_env_var("SQLD_AUTH_JWT_KEY", public.clone())
             .with_label("dbento.role", "test")
             .with_label("dbento.pid", std::process::id().to_string())
             .with_label(ATTEMPT_LABEL, attempt.clone())
-            .with_host_config_modifier(|h| {
+            .with_host_config_modifier(move |h| {
                 h.memory = Some(512 << 20);
-                loopback_only(h, &["8080/tcp"]);
+                let ports: &[&str] = if admin {
+                    &["8080/tcp", "8081/tcp"]
+                } else {
+                    &["8080/tcp"]
+                };
+                loopback_only(h, ports);
             });
+        if admin {
+            let listen = format!("0.0.0.0:{ADMIN_PORT}");
+            request = request.with_env_var("SQLD_ADMIN_LISTEN_ADDR", listen);
+        }
         async move {
             match request.start().await {
                 Ok(container) => Ok(container),
@@ -287,8 +327,15 @@ async fn start() -> Sqld {
         .await
         .expect("no mapped sqld port");
     wait_ready(&c, "libsql", || answers_200(port)).await;
+    let admin = if admin {
+        let port = c.get_host_port_ipv4(ADMIN_PORT).await;
+        Some(format!("127.0.0.1:{}", port.expect("no mapped admin port")))
+    } else {
+        None
+    };
     Sqld {
         url: format!("http://127.0.0.1:{port}"),
+        admin,
         id: c.id().to_owned(),
         key,
         _container: c,

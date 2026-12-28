@@ -8,8 +8,9 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 /// Whether `c` is hidden or can disguise text: controls other than tab and LF (a CR counts),
 /// format characters, spaces other than U+0020, line and paragraph separators, private-use and
-/// unassigned code points, and the invisible letters and marks (variation selectors, CGJ,
-/// Hangul fillers, the blank braille pattern).
+/// unassigned code points, and the letters, marks and symbols that draw nothing: every
+/// default-ignorable code point, and the blank ones Unicode does not list as ignorable (the blank
+/// braille pattern, the Khitan filler, the null notehead, the Egyptian blanks).
 pub fn is_hidden_sql_char(c: char) -> bool {
     let hidden_category = match c.general_category() {
         GeneralCategory::Control => !matches!(c, '\t' | '\n'),
@@ -43,7 +44,7 @@ pub fn is_hidden_sql_char(c: char) -> bool {
         | GeneralCategory::OtherSymbol
         | GeneralCategory::Surrogate => false,
     };
-    // Letters and marks that draw nothing, which their category alone would let through.
+    // Letters, marks and symbols that draw nothing, which their category alone would let through.
     hidden_category
         || matches!(
             c,
@@ -54,7 +55,13 @@ pub fn is_hidden_sql_char(c: char) -> bool {
                 | '\u{1160}'
                 | '\u{3164}'
                 | '\u{FFA0}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180D}'
+                | '\u{180F}'
                 | '\u{2800}'
+                | '\u{16FE4}'
+                | '\u{1D159}'
+                | '\u{13441}'..='\u{13442}'
         )
 }
 
@@ -310,5 +317,97 @@ mod tests {
             assert!(!is_hidden_sql_char(c), "{c:?} is visible");
         }
         assert!(is_hidden_sql_char('\r'), "CR on its own counts as hidden");
+    }
+
+    /// Every `Default_Ignorable_Code_Point` range of Unicode 16.0.0, inclusive, neighbours merged.
+    /// Taken from the consortium's DerivedCoreProperties.txt.
+    const DEFAULT_IGNORABLE: [(u32, u32); 17] = [
+        (0x00AD, 0x00AD),
+        (0x034F, 0x034F),
+        (0x061C, 0x061C),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x206F),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0xFFF0, 0xFFF8),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE0FFF),
+    ];
+
+    /// How many code points the official list holds, so a row lost from the table shows.
+    const DEFAULT_IGNORABLE_TOTAL: usize = 4174;
+
+    #[test]
+    fn every_default_ignorable_character_is_hidden() {
+        let points: Vec<u32> = DEFAULT_IGNORABLE
+            .iter()
+            .flat_map(|&(first, last)| first..=last)
+            .collect();
+        assert_eq!(
+            points.len(),
+            DEFAULT_IGNORABLE_TOTAL,
+            "the table must hold the whole official list"
+        );
+        // Collect every miss before failing, so one run names the whole gap.
+        let missed: Vec<String> = points
+            .into_iter()
+            .filter(|&point| {
+                let c = char::from_u32(point).expect("no surrogate is default-ignorable");
+                !is_hidden_sql_char(c)
+                    || display_sql(&format!("a{c}b")) != format!("a\\u{{{point:x}}}b")
+            })
+            .map(|point| format!("U+{point:04X}"))
+            .collect();
+        assert!(missed.is_empty(), "shown as nothing: {}", missed.join(", "));
+    }
+
+    #[test]
+    fn the_table_is_for_the_unicode_version_in_use() {
+        assert_eq!(
+            unicode_properties::UNICODE_VERSION,
+            (16, 0, 0),
+            "regenerate DEFAULT_IGNORABLE and its total from the Default_Ignorable_Code_Point \
+             lines of DerivedCoreProperties.txt of the new Unicode version"
+        );
+    }
+
+    // Unicode does not list these as ignorable, yet a font draws them as empty space or nothing.
+    #[test]
+    fn khitan_small_script_filler_is_escaped() {
+        assert_escaped('\u{16FE4}');
+    }
+
+    #[test]
+    fn musical_null_notehead_is_escaped() {
+        assert_escaped('\u{1D159}');
+    }
+
+    #[test]
+    fn egyptian_full_blank_is_escaped() {
+        assert_escaped('\u{13441}');
+    }
+
+    #[test]
+    fn egyptian_half_blank_is_escaped() {
+        assert_escaped('\u{13442}');
+    }
+
+    #[test]
+    fn ordinary_khmer_and_mongolian_text_is_unchanged() {
+        // The last word of each line holds the visible neighbours of the hidden code points.
+        for text in [
+            "ភាសាខ្មែរ \u{17B3}\u{1780}\u{17B6}",
+            "ᠮᠣᠩᠭᠣᠯ ᠪᠢᠴᠢᠭ \u{180A}\u{1810}",
+        ] {
+            assert_eq!(display_sql(text), text, "visible letters and signs stay");
+            assert!(!has_hidden_sql_chars(text), "{text} holds nothing hidden");
+        }
     }
 }

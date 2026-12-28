@@ -178,6 +178,21 @@ impl SqliteCancel {
 /// Empty between statements, so nothing else is ever interrupted.
 type Armed = Arc<Mutex<Option<Arming>>>;
 
+/// Raised by the connection's commit hook, so that a statement that fails tells whether SQLite
+/// had started to commit it.
+type Committed = Arc<AtomicBool>;
+
+/// What the error of a statement that a FAIL rule cut short adds.
+const FAIL_KEEPS: &str = "a FAIL rule keeps the rows changed before the error, so part of it may \
+     have been saved; check before running it again";
+
+/// What the error of a commit that broke off adds: over several files, one may be saved already.
+const COMMIT_BROKE: &str = "part of it may have been saved; check before running it again";
+
+/// What a write that ended early without a rollback journal adds.
+const NO_JOURNAL: &str = "with the rollback journal off, SQLite could not undo it, so part of it \
+     may have been saved; check before running it again";
+
 /// The running statement's stop conditions: a cancel of its generation, its deadline, and
 /// for a read only, its dropped stream. A write or transaction control is never stopped by a drop.
 struct Arming {
@@ -219,6 +234,8 @@ pub(crate) struct SqliteDriver {
     unreported: Unreported,
     status: TxnCell,
     watch: Watch,
+    /// Raised by the commit hook; see `send_job`.
+    committed: Committed,
     /// The identity of the file the connection opened; `None` when it is not known.
     file: Option<FileId>,
 }
@@ -294,6 +311,8 @@ impl Driver for SqliteDriver {
         let published = status.clone();
         let watch = Watch::default();
         let watched = watch.clone();
+        let committed = Committed::default();
+        let raised = Arc::clone(&committed);
         let (requests, rx) = std_mpsc::channel();
         let (opened_tx, opened_rx) = oneshot::channel();
         std::thread::Builder::new()
@@ -314,6 +333,7 @@ impl Driver for SqliteDriver {
                 })
                 .and_then(|((mut conn, guard), file)| {
                     install_stops(&mut conn, &armed, &cancel, busy)?;
+                    install_commit_watch(&mut conn, &raised)?;
                     Ok((conn, guard, file))
                 });
                 match ready {
@@ -325,6 +345,7 @@ impl Driver for SqliteDriver {
                                 unreported: &owed,
                                 status: &published,
                                 armed: &armed,
+                                committed: &raised,
                                 watch: &watched,
                             };
                             worker(conn, &guard, &shared, rx);
@@ -347,6 +368,7 @@ impl Driver for SqliteDriver {
             unreported,
             status,
             watch,
+            committed,
             file,
         })
     }
@@ -719,7 +741,8 @@ impl SqliteDriver {
     }
 
     /// Queues `job` over `text` behind every earlier request; the worker publishes the
-    /// transaction state and then hands the result to `tell`.
+    /// transaction state and then hands the result to `tell`. The error of a commit that broke off
+    /// after SQLite began it says that part of it may have been saved.
     fn send_job<T: 'static>(
         &self,
         text: &str,
@@ -728,10 +751,18 @@ impl SqliteDriver {
     ) -> Result<(), ExecuteError> {
         let status = self.status.clone();
         let watch = self.watch.clone();
+        let committed = Arc::clone(&self.committed);
         let job = Box::new(move |conn: Option<&Connection>| {
             let result = match conn {
                 Some(c) => {
-                    let result = job(c).map_err(|e| error_behind(e, &watch));
+                    committed.store(false, Ordering::SeqCst);
+                    let result = job(c).map_err(|e| {
+                        let error = error_behind(e, &watch);
+                        match committed.load(Ordering::SeqCst) {
+                            true => error.doubting(COMMIT_BROKE),
+                            false => error,
+                        }
+                    });
                     status.publish(conn_state(c));
                     result
                 }
@@ -774,7 +805,7 @@ impl SqliteDriver {
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
         let (reply, answer) = commit_answer(&self.unreported, sent);
-        let queued = self.send_job("", |c| c.execute_batch("COMMIT"), |r| reply.tell(r));
+        let queued = self.send_job("", |c| c.execute_batch("COMMIT"), move |r| reply.tell(r));
         if let Err(e) = queued {
             // The worker is gone, so no COMMIT went out.
             sent.store(false, Ordering::SeqCst);
@@ -889,6 +920,18 @@ fn install_stops(
     .map_err(open_error)
 }
 
+/// Installs the commit hook that raises `committed`. It never vetoes a commit.
+fn install_commit_watch(conn: &mut Connection, committed: &Committed) -> Result<(), ConnectError> {
+    let raised = Arc::clone(committed);
+    conn.commit_hook(Some(move || {
+        raised.store(true, Ordering::SeqCst);
+        false
+    }))
+    .map_err(|e| ConnectError::Open {
+        message: e.to_string(),
+    })
+}
+
 /// What the worker shares with the session's handles and the connection's hooks.
 struct Shared<'a> {
     read_only: bool,
@@ -896,6 +939,7 @@ struct Shared<'a> {
     unreported: &'a Unreported,
     status: &'a TxnCell,
     armed: &'a Armed,
+    committed: &'a Committed,
     watch: &'a Watch,
 }
 
@@ -1066,6 +1110,7 @@ fn serve_script(
                         unreported: Arc::clone(shared.unreported),
                         status: shared.status.clone(),
                         armed: Arc::clone(shared.armed),
+                        committed: Arc::clone(shared.committed),
                         watch: shared.watch.clone(),
                         dropped,
                         keeps_failure,
@@ -1259,6 +1304,8 @@ struct Control {
     status: TxnCell,
     /// The slot the connection's progress handler polls for this statement's stop condition.
     armed: Armed,
+    /// Lowered as this statement starts, and raised when SQLite commits.
+    committed: Committed,
     /// Where the authorizer leaves what it denied.
     watch: Watch,
     /// Raised when the statement's stream is dropped.
@@ -1273,32 +1320,56 @@ struct Control {
 impl Control {
     /// Only the progress and busy handlers stop a statement, so a stop here is a drain cap's cut
     /// or a cancel of this generation, or else the deadline; a dropped stream's is handled before
-    /// this. The stop of a write that `conn` could not undo is in doubt.
+    /// this. A write that `conn` could not undo is in doubt, whether it was stopped or failed.
     fn map_error(&self, conn: &Connection, e: rusqlite::Error) -> ExecuteError {
-        let stopped = self.stopped(&e);
-        if stopped && self.keeps_failure && self.keeps_no_journal(conn) {
-            return self.stopped_in_doubt(&e);
-        }
-        match stopped {
-            true if self.cancel.capped(self.generation) => ExecuteError::StoppedAtDrainCap,
-            true if self.cancel.hits(self.generation) => ExecuteError::Cancelled,
-            true => ExecuteError::Timeout,
-            // `open` sets the ATTACH limit to 0 on a read-only session; report that as a refusal.
-            _ if self.read_only && e.to_string().contains("too many attached databases") => {
-                let refused = match self.kind {
-                    Kind::Vacuum => "VACUUM",
-                    Kind::Analyze | Kind::Other => "ATTACH",
-                };
-                ExecuteError::ReadOnlyViolation {
-                    message: format!("{refused} is refused on a read-only session"),
-                }
+        if self.stopped(&e) {
+            if self.keeps_failure && self.keeps_no_journal(conn) {
+                return self.stopped_in_doubt(&e);
             }
-            _ => error_behind(e, &self.watch),
+            return if self.cancel.capped(self.generation) {
+                ExecuteError::StoppedAtDrainCap
+            } else if self.cancel.hits(self.generation) {
+                ExecuteError::Cancelled
+            } else {
+                ExecuteError::Timeout
+            };
+        }
+        // `open` sets the ATTACH limit to 0 on a read-only session; report that as a refusal.
+        if self.read_only && e.to_string().contains("too many attached databases") {
+            let refused = match self.kind {
+                Kind::Vacuum => "VACUUM",
+                Kind::Analyze | Kind::Other => "ATTACH",
+            };
+            return ExecuteError::read_only(format!("{refused} is refused on a read-only session"))
+                .saving_nothing();
+        }
+        let constraint = e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation);
+        // Mapped before the journal is read, which asks the authorizer again.
+        let error = error_behind(e, &self.watch);
+        match self.kept(conn, constraint) {
+            Some(doubt) => error.doubting(doubt),
+            None => error,
+        }
+    }
+
+    /// Why part of a statement that failed may be saved all the same, or `None` when SQLite undid
+    /// it. A read-only session can only have changed temporary tables, which end with it.
+    fn kept(&self, conn: &Connection, constraint: bool) -> Option<&'static str> {
+        if self.read_only {
+            None
+        } else if self.committed.load(Ordering::SeqCst) {
+            // A FAIL rule commits what came before its constraint; any other error past the hook
+            // is the commit's own.
+            Some(if constraint { FAIL_KEEPS } else { COMMIT_BROKE })
+        } else if self.keeps_failure && self.keeps_no_journal(conn) {
+            Some(NO_JOURNAL)
+        } else {
+            None
         }
     }
 
     /// Whether the main or an attached database has its rollback journal off; one whose mode cannot
-    /// be read counts as off. The stop that came before is disarmed, or it would end this too.
+    /// be read counts as off. The statement's stop is disarmed first, or it would end this too.
     fn keeps_no_journal(&self, conn: &Connection) -> bool {
         *self.armed.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let journaled = || -> rusqlite::Result<bool> {
@@ -1330,10 +1401,7 @@ impl Control {
             ExecuteError::Timeout
         };
         let code = e.sqlite_error().map(|f| f.extended_code.to_string());
-        ExecuteError::database(code.unwrap_or_default(), stop.to_string()).doubting(
-            "with the rollback journal off, SQLite could not undo it, so part of it may have been \
-             saved; check before running it again",
-        )
+        ExecuteError::database(code.unwrap_or_default(), stop.to_string()).doubting(NO_JOURNAL)
     }
 
     /// Whether `e` is a stop: the progress handler's interrupt, or the busy error of a lock
@@ -1380,6 +1448,7 @@ fn run_statement(
         dropped: (!control.keeps_failure).then(|| Arc::clone(&control.dropped)),
         busy_cut: false,
     }));
+    control.committed.store(false, Ordering::SeqCst);
     let Streamed {
         truncated,
         abandoned,
@@ -1707,9 +1776,7 @@ fn error_behind(e: rusqlite::Error, watch: &Watch) -> ExecuteError {
 /// A SQLite failure carries its extended result code; anything else has an empty code.
 fn map_error(e: rusqlite::Error) -> ExecuteError {
     if e.sqlite_error_code() == Some(ErrorCode::ReadOnly) {
-        return ExecuteError::ReadOnlyViolation {
-            message: e.to_string(),
-        };
+        return ExecuteError::read_only(e.to_string());
     }
     #[allow(
         clippy::wildcard_enum_match_arm,
@@ -1782,6 +1849,7 @@ mod cancel_tests {
             unreported: Unreported::default(),
             status: TxnCell::new(TxnState::Idle),
             armed: Armed::default(),
+            committed: Committed::default(),
             watch: Watch::default(),
             kind: Kind::Other,
             dropped: Arc::new(AtomicBool::new(false)),
@@ -1794,6 +1862,44 @@ mod cancel_tests {
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
             None,
         )
+    }
+
+    /// Every step's error goes through `map_error`, a later step's as well as the first's.
+    #[test]
+    fn a_failure_is_in_doubt_once_sqlite_began_to_commit_unless_the_session_is_read_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        let cancel = Arc::new(SqliteCancel {
+            generation: AtomicU64::new(3),
+            cancelled: AtomicU64::new(0),
+            capped: AtomicU64::new(0),
+        });
+        let raised = rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER;
+        let unwritten = rusqlite::ffi::SQLITE_IOERR_WRITE;
+        for (code, committed, read_only, doubt) in [
+            (raised, true, false, Some(FAIL_KEEPS)),
+            (unwritten, true, false, Some(COMMIT_BROKE)),
+            (raised, false, false, None),
+            (unwritten, false, false, None),
+            (raised, true, true, None),
+            (unwritten, true, true, None),
+        ] {
+            let mut control = control(&cancel, 3);
+            control.read_only = read_only;
+            control.keeps_failure = true;
+            control.committed.store(committed, Ordering::SeqCst);
+            let e = rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("no".to_owned()),
+            );
+            let e = control.map_error(&conn, e);
+            let case = format!("{code} {committed} {read_only}: {e:?}");
+            assert_eq!(e.write_unconfirmed(), doubt.is_some(), "{case}");
+            let said = doubt.map_or_else(|| "no".to_owned(), |d| format!("no; {d}"));
+            assert!(
+                matches!(&e, ExecuteError::Database { message, .. } if *message == said),
+                "{case}"
+            );
+        }
     }
 
     #[test]

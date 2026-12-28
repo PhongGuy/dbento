@@ -130,7 +130,9 @@ pub(crate) fn error_code(e: &ExecuteError, engine: Engine) -> (String, String) {
         ExecuteError::Database { code, message, .. } => (code.clone(), message.clone()),
         ExecuteError::Timeout => ("timeout".to_owned(), e.message_for(engine)),
         ExecuteError::Cancelled => ("cancelled".to_owned(), e.message_for(engine)),
-        ExecuteError::ReadOnlyViolation { message } => ("read_only".to_owned(), message.clone()),
+        ExecuteError::ReadOnlyViolation { message, .. } => {
+            ("read_only".to_owned(), message.clone())
+        }
         ExecuteError::ReadOnlyEscaped => ("read_only_escaped".to_owned(), e.message_for(engine)),
         ExecuteError::Unsupported { reason } => ("unsupported".to_owned(), reason.clone()),
         // The CLI's JSON contract predates both splits, so an unreadable value and transaction

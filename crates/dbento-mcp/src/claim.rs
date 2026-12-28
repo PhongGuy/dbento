@@ -10,7 +10,7 @@ use dbento_core::{
 };
 
 use crate::error::ToolError;
-use crate::execute::{Grant, connection_changed, read_only_connection, unavailable};
+use crate::execute::{Grant, connection_changed, read_only_connection, reason_text, unavailable};
 use crate::server::{DbentoServer, Found, reading_failed};
 use crate::wait::{became, maybe_used};
 
@@ -21,12 +21,44 @@ pub(crate) struct Asked {
     pub(crate) engine: Engine,
 }
 
+/// What a call is told about the user's denial of it.
+#[derive(Default)]
+pub(crate) struct Denial {
+    /// The reason the user gave.
+    pub(crate) reason: Option<String>,
+    /// An identical call was approved before the denial and may have run the statement.
+    pub(crate) maybe_ran: bool,
+}
+
+impl Denial {
+    /// The denial of `request`, whichever call took it. `filed` says whether this call filed the
+    /// request. Only reads: the denial itself was judged before.
+    pub(crate) fn of(store: &ApprovalStore, request: &ApprovalRequest, filed: bool) -> Denial {
+        Denial::taken(store.denial_reason(request), store, request, filed)
+    }
+
+    /// As `of`, with the `reason` that came with the denial this call took.
+    fn taken(
+        reason: Option<String>,
+        store: &ApprovalStore,
+        request: &ApprovalRequest,
+        filed: bool,
+    ) -> Denial {
+        // A waiting call is told only of an approval given since it asked. One that just arrived
+        // is newer than any answer and may be a retry, so it is told of every approval on record.
+        let maybe_ran = store
+            .last_approval(request.id())
+            .is_some_and(|at| !filed || at >= request.time());
+        Denial { reason, maybe_ran }
+    }
+}
+
 /// What `claim_now` found.
 pub(crate) enum Claimed {
     /// The approval is used; the statement may run once, on this connection.
     Run(Box<Found>, Grant),
-    /// The user refused the call, with the reason they gave.
-    Denied(Option<String>),
+    /// The user refused the call.
+    Denied(Denial),
     /// No answer to use.
     Unanswered,
     /// `claim_by` had passed, so nothing was looked at.
@@ -64,7 +96,8 @@ pub(crate) fn claim_now(
         return Ok(Claimed::Cancelled);
     }
     // Only a call that waits has a bound, and it filed its request before.
-    let found = unchanged(server, store, asked, claim_by.is_some(), found)?;
+    let filed = claim_by.is_some();
+    let found = unchanged(server, store, asked, filed, found)?;
     let id = asked.request.id();
     let (claim, reason, ticket) = store.claim_run(id).map_err(|e| store_failed(&e))?;
     match claim {
@@ -79,7 +112,8 @@ pub(crate) fn claim_now(
         }
         Claim::Denied => {
             server.reset_no_response(id);
-            Ok(Claimed::Denied(reason))
+            let denial = Denial::taken(reason, store, &asked.request, filed);
+            Ok(Claimed::Denied(denial))
         }
         Claim::None => Ok(Claimed::Unanswered),
         // A claim this build does not know must not read as "nobody answered".
@@ -117,7 +151,8 @@ fn unchanged(
         // A denial is never turned into a fresh request to approve.
         Fate::Denied => {
             server.reset_no_response(request.id());
-            Err(denied_then_changed(name, request.id(), &display))
+            let denial = Denial::of(store, request, filed);
+            Err(denied_then_changed(name, request.id(), &display, denial))
         }
         // An approval for the old target asks again for this one. Another engine may read the
         // statement differently, so there the classification must not be shown to the user.
@@ -312,16 +347,25 @@ fn ran_elsewhere(old: &ApprovalRequest, display: &str, new: Option<&str>) -> Too
 }
 
 /// The answer when the user denied request `old` and its connection has since changed.
-fn denied_then_changed(name: &str, old: &str, display: &str) -> ToolError {
+fn denied_then_changed(name: &str, old: &str, display: &str, denial: Denial) -> ToolError {
+    let Denial { reason, maybe_ran } = denial;
+    let because = reason_text(reason.as_deref());
+    let doubt = if maybe_ran {
+        " An identical call was approved before that denial and may have run the statement: check \
+         the data."
+    } else {
+        ""
+    };
     ToolError::new(
         "connection_changed",
         format!(
-            "the user denied request {old} for connection {name:?}, and the connection has \
-             since changed (it now points at {display}); this call ran nothing. Do not retry it \
-             unchanged."
+            "the user denied request {old} for connection {name:?}{because}, and the connection \
+             has since changed (it now points at {display}); this call ran nothing. Do not retry \
+             it unchanged.{doubt}"
         ),
     )
     .with_request_id(old)
+    .with_reason(reason)
 }
 
 /// The answer when the connection changed with no approval to ask again for; `next` says what that

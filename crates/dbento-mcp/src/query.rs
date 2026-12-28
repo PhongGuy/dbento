@@ -5,7 +5,7 @@ use std::time::{Instant, SystemTime};
 use dbento_core::{
     CapacityUnits, CellRef, Classification, ColumnInfo, Engine, ExecuteError, HistoryEntry,
     HistoryOutcome, HistorySource, Limits, OnTruncate, Outcome, Pending, ReadOnlyEnforcement,
-    Script, TruncatedBy, Writes, ends_with_session, statement_count,
+    Script, TruncatedBy, Writes, ends_with_session, makes_only_temporary, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -162,7 +162,7 @@ pub(crate) async fn run_read(
     // escaped write outranks even the statement's own failure.
     let collected = match (opened.session.close().await, collected) {
         (Err(e @ (ExecuteError::ReadOnlyViolation { .. } | ExecuteError::ReadOnlyEscaped)), _) => {
-            Err(ToolError::from_execute(&e))
+            Err(class.failure(&e, engine, sql))
         }
         (Err(e), Ok(_)) if close_fails(&e, engine, enforcement, cut) => {
             Err(class.failure(&e, engine, sql))
@@ -170,10 +170,18 @@ pub(crate) async fn run_read(
         (_, collected) => collected,
     };
     // `execute` refuses what is classified as a read and what ends with the call, so it must not
-    // be named as the way out.
-    let dead_end = tool == Tool::Query
-        && (class.writes == Writes::No || ends_with_session(engine, sql).is_some());
-    let collected = collected.map_err(|e| if dead_end { e.not_for_execute() } else { e });
+    // be named as the way out. Only a failed call pays for the check.
+    let collected = collected.map_err(|e| {
+        if tool != Tool::Query {
+            e
+        } else if makes_only_temporary(engine, sql).is_some() {
+            e.temporary_for_execute(engine)
+        } else if class.writes == Writes::No || ends_with_session(engine, sql).is_some() {
+            e.not_for_execute()
+        } else {
+            e
+        }
+    });
     // Once a session opened, the statement is recorded however it ended.
     if let Some(path) = server.history_file() {
         let entry = HistoryEntry::new(
@@ -605,11 +613,33 @@ mod tests {
         assert_eq!(capacity_json(None), None);
     }
 
+    /// The fence's close-out can fail after the batch committed, and `execute` would run it again.
+    #[test]
+    fn a_refusal_that_leaves_a_doubt_tells_it_and_names_no_way_to_run_it_again() {
+        let sql = "EXEC('INSERT dbo.t VALUES (1)')";
+        let class = Class {
+            writes: Writes::Unknown,
+            can_persist: true,
+        };
+        let e = class.failure(&ExecuteError::read_only("no answer"), Engine::Mssql, sql);
+        assert_eq!(e.code(), "read_only");
+        assert!(
+            e.message().contains("may have been saved"),
+            "{}",
+            e.message()
+        );
+        assert!(!e.message().contains("`execute` tool"), "{}", e.message());
+        let fenced = Class {
+            can_persist: false,
+            ..class
+        };
+        let e = fenced.failure(&ExecuteError::read_only("no answer"), Engine::Mssql, sql);
+        assert!(e.message().contains("`execute` tool"), "{}", e.message());
+    }
+
     #[test]
     fn a_late_error_fails_a_good_result_only_where_it_leaves_doubt() {
-        let refused = ExecuteError::ReadOnlyViolation {
-            message: "no".into(),
-        };
+        let refused = ExecuteError::read_only("no");
         let database = Some(ReadOnlyEnforcement::Database);
         let best = Some(ReadOnlyEnforcement::BestEffort);
         for engine in [Engine::Mysql, Engine::Mssql] {

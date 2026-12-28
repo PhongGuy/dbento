@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use crate::support::{Started, click_id, label_of, present, started};
+use crate::support::{Started, answer_id, click_id, label_of, present, started};
 use dbento_app::app::AppPaths;
 use dbento_app::approvals::{
     APPIMAGE_HINT, APPROVAL_POLL, CliPath, Quoting, cli_hint, connect_command, connect_command_with,
@@ -303,7 +303,7 @@ fn an_approval_waits_then_reads_ran_once_the_ai_retries(cx: &mut TestAppContext)
     click_id(cx, s.win, "rail-approvals");
     let r = file(&s, 1);
     tick(cx);
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     tick(cx);
     assert!(!present(cx, s.win, ("approvals-pending", 0usize)));
     assert_eq!(
@@ -324,7 +324,7 @@ fn approved(cx: &mut TestAppContext, s: &Started) -> ApprovalRequest {
     click_id(cx, s.win, "rail-approvals");
     let r = file(s, 1);
     tick(cx);
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     tick(cx);
     r
 }
@@ -392,7 +392,7 @@ fn a_denial_reads_denied(cx: &mut TestAppContext) {
     click_id(cx, s.win, "rail-approvals");
     file(&s, 1);
     tick(cx);
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     tick(cx);
     assert_eq!(
         decided(cx, &s).as_deref(),
@@ -419,7 +419,7 @@ fn an_expired_reading_waits_one_tick_for_the_marker(cx: &mut TestAppContext) {
     click_id(cx, s.win, "rail-approvals");
     let r = file(&s, 1);
     tick(cx);
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     tick(cx);
     // The server has taken the grant but not yet written its marker.
     let dir = AppPaths::in_dir(s.files.path()).approvals;
@@ -451,7 +451,7 @@ fn a_grant_gone_without_a_marker_reads_expired_on_the_second_tick(cx: &mut TestA
     click_id(cx, s.win, "rail-approvals");
     let r = file(&s, 1);
     tick(cx);
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     tick(cx);
     let dir = AppPaths::in_dir(s.files.path()).approvals;
     std::fs::remove_file(dir.join("grants").join(format!("{}.json", r.id()))).unwrap();
@@ -478,7 +478,7 @@ fn a_long_statement_never_hides_its_outcome(cx: &mut TestAppContext) {
     );
     store(&s).request(&r).unwrap();
     tick(cx);
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     tick(cx);
     assert!(present(cx, s.win, ("approvals-decided", 0usize)));
     cx.update_window(s.win, |_, w, cx| {
@@ -559,7 +559,7 @@ fn the_title_and_its_x_stay_put_while_the_list_scrolls(cx: &mut TestAppContext) 
     for age in 1..=4 {
         file(&s, age);
         tick(cx);
-        click_id(cx, s.win, "approval-deny");
+        answer_id(cx, s.win, "approval-deny");
         tick(cx);
     }
     let at = |cx: &mut TestAppContext, id: &'static str| {

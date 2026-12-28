@@ -63,6 +63,12 @@ impl WireError {
         self.message.contains(STOPPED)
     }
 
+    /// A call refused with this error never ran, as long as no frame came before it. A reply the
+    /// server could not encode and a stopped query may both follow a write.
+    pub(crate) fn never_ran(&self) -> bool {
+        self.code != UNENCODABLE && !self.stopped()
+    }
+
     fn timed_out(&self) -> bool {
         self.code == TIMED_OUT || self.has("TimedOut")
     }
@@ -138,7 +144,7 @@ pub(crate) fn statement_error(e: &WireError, reading: Reading) -> ExecuteError {
         } else {
             e.message.clone()
         };
-        return ExecuteError::ReadOnlyViolation { message };
+        return ExecuteError::read_only(message);
     }
     if e.code == UNENCODABLE {
         return ExecuteError::Database {
@@ -151,7 +157,7 @@ pub(crate) fn statement_error(e: &WireError, reading: Reading) -> ExecuteError {
             hint: Some(STRING_CAST.to_owned()),
             position: None,
             unconfirmed: false,
-            ran_nothing: false,
+            saved_nothing: false,
         };
     }
     ExecuteError::Database {
@@ -164,7 +170,7 @@ pub(crate) fn statement_error(e: &WireError, reading: Reading) -> ExecuteError {
         hint: None,
         position: None,
         unconfirmed: false,
-        ran_nothing: false,
+        saved_nothing: false,
     }
 }
 

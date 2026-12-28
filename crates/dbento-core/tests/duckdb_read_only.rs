@@ -14,7 +14,7 @@ fn forced(trusted: bool) -> SessionOptions {
 
 async fn refused(s: &mut dbento_core::Session, sql: &str) -> String {
     match run(s, sql, Limits::default()).await.pop().unwrap() {
-        Err(ExecuteError::ReadOnlyViolation { message }) => message,
+        Err(ExecuteError::ReadOnlyViolation { message, .. }) => message,
         other => panic!("{sql}: {:?}", other.err()),
     }
 }
@@ -120,7 +120,7 @@ async fn a_trusted_read_only_session_runs_no_view_that_changes_the_shared_instan
         "SELECT count(*) FROM main.hidden",
     ] {
         let message = match run(&mut r, sql, Limits::default()).await.remove(0) {
-            Err(ExecuteError::ReadOnlyViolation { message }) => message,
+            Err(ExecuteError::ReadOnlyViolation { message, .. }) => message,
             other => panic!("{sql}: {:?}", other.err()),
         };
         assert!(!message.contains("again"), "a first run: {message}");

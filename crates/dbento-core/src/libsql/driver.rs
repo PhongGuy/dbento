@@ -21,12 +21,14 @@ use crate::export::pragma_admitted;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    LIBSQL_UNPARSED, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem,
-    TruncatedBy, Writes,
+    Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem, TruncatedBy, Writes,
 };
 use crate::sqlite::{lead, past_filler};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
 use crate::{Engine, statement_ranges};
+
+/// The code of a statement sqld refused because it could not parse it, before running anything.
+const LIBSQL_UNPARSED: &str = "SQL_PARSE_ERROR";
 
 pub(crate) const EXPIRED: &str =
     "the server ended the session after 10 s idle and rolled back the open transaction";
@@ -241,7 +243,7 @@ pub(crate) fn keyword_refusal(sql: &str) -> Option<ExecuteError> {
     } else {
         return None;
     };
-    Some(ExecuteError::ReadOnlyViolation { message })
+    Some(ExecuteError::read_only(message).saving_nothing())
 }
 
 /// What `execute` refuses before anything is sent: in a read-only session a leading PRAGMA, ATTACH
@@ -256,11 +258,7 @@ fn gate(read_only: bool, sql: &str, writes: Writes) -> Option<ExecuteError> {
         Writes::Unknown => "the server did not say whether this statement writes",
         Writes::No => return keyword_refusal(sql),
     };
-    keyword_refusal(sql).or_else(|| {
-        Some(ExecuteError::ReadOnlyViolation {
-            message: why.to_owned(),
-        })
-    })
+    keyword_refusal(sql).or_else(|| Some(ExecuteError::read_only(why).saving_nothing()))
 }
 
 /// The lowercased pragma name opening `rest`, past an optional `schema.` qualifier.
@@ -539,18 +537,18 @@ impl Shared {
             && refuses_unparsed(*status, error.as_deref())
         {
             let message = error.clone().unwrap_or_default();
-            return ExecuteError::database(LIBSQL_UNPARSED, message);
+            return ExecuteError::database(LIBSQL_UNPARSED, message).saving_nothing();
         }
-        // Past the dial the request may have reached the server, so a write may have committed.
-        let unsure = !matches!(writes, Writes::No)
-            && match &e {
-                HttpError::Status { status, error, .. } => {
-                    !refuses_unrun(*status) && !refuses_unopened(*status, error.as_deref())
-                }
-                HttpError::Io { refused, .. } => !refused,
-                HttpError::Protocol(_) => true,
-                HttpError::Tls(_) => false,
-            };
+        // Past the dial the request may have reached the server, so only a known refusal of it
+        // proves that nothing ran, whatever the statement was read as.
+        let never_ran = match &e {
+            HttpError::Status { status, error, .. } => {
+                refuses_unrun(*status) || refuses_unopened(*status, error.as_deref())
+            }
+            HttpError::Io { refused, .. } => *refused,
+            HttpError::Protocol(_) => false,
+            HttpError::Tls(_) => true,
+        };
         let error = match e {
             HttpError::Status {
                 status,
@@ -562,10 +560,12 @@ impl Shared {
             | HttpError::Tls(message)
             | HttpError::Protocol(message) => ExecuteError::database("", message),
         };
-        if unsure {
-            error.doubting(MAY_HAVE_COMMITTED)
-        } else {
+        if never_ran {
+            error.saving_nothing()
+        } else if matches!(writes, Writes::No) {
             error
+        } else {
+            error.doubting(MAY_HAVE_COMMITTED)
         }
     }
 
@@ -1111,6 +1111,12 @@ impl Drop for Taken<'_> {
     }
 }
 
+/// A statement's own error, with the proof that it saved nothing when the server never ran it.
+fn own_error(code: String, message: String, unrun: bool) -> ExecuteError {
+    let error = ExecuteError::database(code, message);
+    if unrun { error.saving_nothing() } else { error }
+}
+
 /// Reads the cursor in `slot` on to its terminal entry, discarding rows. `Some` holds the
 /// statement's own failure, if it ended in one; `None` is a cut.
 async fn read_to_end(slot: &mut Option<Cursor>) -> Option<Option<ExecuteError>> {
@@ -1119,9 +1125,11 @@ async fn read_to_end(slot: &mut Option<Cursor>) -> Option<Option<ExecuteError>> 
         match cursor.next().await {
             Ok(Some(Entry::Row(_) | Entry::Begin(_))) => {}
             Ok(Some(Entry::End { .. })) => return Some(None),
-            Ok(Some(Entry::Failed { code, message })) => {
-                return Some(Some(ExecuteError::database(code, message)));
-            }
+            Ok(Some(Entry::Failed {
+                code,
+                message,
+                unrun,
+            })) => return Some(Some(own_error(code, message, unrun))),
             Ok(None) | Err(_) => return None,
         }
     }
@@ -1374,9 +1382,11 @@ impl LibsqlStream {
                 self.builder = BatchBuilder::new(self.columns.len());
                 Ok(self.columns.clone())
             }
-            Ok(Some(Entry::Failed { code, message })) => {
-                Err(self.ended_in_error(code, message).await)
-            }
+            Ok(Some(Entry::Failed {
+                code,
+                message,
+                unrun,
+            })) => Err(self.ended_in_error(code, message, unrun).await),
             // A row or an end before the columns is not the Hrana this reader expects.
             Ok(Some(Entry::Row(_) | Entry::End { .. }) | None) | Err(_) => {
                 self.stop();
@@ -1436,8 +1446,8 @@ impl LibsqlStream {
 
     /// `terminal` for a statement that ended in its own error, which stands whatever the check
     /// finds.
-    async fn ended_in_error(&mut self, code: String, message: String) -> ExecuteError {
-        let error = || ExecuteError::database(code.clone(), message.clone());
+    async fn ended_in_error(&mut self, code: String, message: String, unrun: bool) -> ExecuteError {
+        let error = || own_error(code.clone(), message.clone(), unrun);
         self.failed = Some(error());
         let _ = self.terminal().await;
         self.failed = None;
@@ -2142,8 +2152,12 @@ impl Driver for LibsqlDriver {
                     }
                 }
                 Ok(Some(Entry::End { affected })) => return stream.ended(affected).await,
-                Ok(Some(Entry::Failed { code, message })) => {
-                    let error = stream.ended_in_error(code, message).await;
+                Ok(Some(Entry::Failed {
+                    code,
+                    message,
+                    unrun,
+                })) => {
+                    let error = stream.ended_in_error(code, message, unrun).await;
                     let batch = stream.flush();
                     return stream.deliver(batch, Err(error));
                 }

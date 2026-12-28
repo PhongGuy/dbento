@@ -6,10 +6,13 @@
 //! to the innermost area that can still scroll its way and only then on to the areas around it.
 
 use std::mem;
+use std::rc::Rc;
 
 use gpui_kit::base::ScrollBounce;
 use gpui_kit::component::StyledExt as _;
-use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarAxis};
+use gpui_kit::component::scroll::{
+    ScrollableElement as _, Scrollbar, ScrollbarAxis, ScrollbarMode,
+};
 use gpui_kit::{
     App, Div, ElementId, InteractiveElement, IntoElement, Length, ParentElement as _, RenderOnce,
     ScrollHandle, Stateful, StatefulInteractiveElement, StyleRefinement, Styled,
@@ -27,6 +30,7 @@ pub trait ScrollArea: StatefulInteractiveElement + Styled + IntoElement + 'stati
             area: self,
             axis,
             handle: None,
+            always: false,
         }
     }
 
@@ -36,6 +40,7 @@ pub trait ScrollArea: StatefulInteractiveElement + Styled + IntoElement + 'stati
             area: self,
             axis,
             handle: Some(handle.clone()),
+            always: false,
         }
     }
 }
@@ -47,6 +52,16 @@ pub struct Scrolled<E> {
     area: E,
     axis: ScrollbarAxis,
     handle: Option<ScrollHandle>,
+    always: bool,
+}
+
+impl<E> Scrolled<E> {
+    /// Keeps the bar in view whenever the content overflows, for an area whose reader must not
+    /// miss that there is more.
+    pub fn always_shown(mut self) -> Self {
+        self.always = true;
+        self
+    }
 }
 
 impl<E: ScrollArea> RenderOnce for Scrolled<E> {
@@ -55,6 +70,7 @@ impl<E: ScrollArea> RenderOnce for Scrolled<E> {
             mut area,
             axis,
             handle,
+            always,
         } = self;
         let id = area_id(&mut area);
         let handle = handle.unwrap_or_else(|| {
@@ -73,7 +89,28 @@ impl<E: ScrollArea> RenderOnce for Scrolled<E> {
             ScrollbarAxis::Both => area.overflow_scroll(),
         };
         let area = ScrollBounce::new((id.clone(), "scroll-bounce"), &handle, area);
-        frame(id, &outer, axis).child(area).scrollbar(&handle, axis)
+        let framed = frame(id.clone(), &outer, axis).child(area);
+        if !always {
+            return framed.scrollbar(&handle, axis);
+        }
+        // The kit's helper takes no mode, so this is its layer with the mode set. The thumb takes
+        // the edge colour, since the usual one is too faint to say that there is more.
+        let edge = crate::theme::code_edge(cx);
+        Scrollbar::bind_scroll_parent(framed, Rc::new(handle.clone()), axis).child(
+            div().absolute().inset_0().child(
+                Scrollbar::new(&handle)
+                    .id((id, "scrollbar"))
+                    .axis(axis)
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always)
+                    .styles(|styles| {
+                        styles
+                            .thumb(|thumb| thumb.bg(edge))
+                            .thumb_hover(|thumb| thumb.bg(edge))
+                            .thumb_active(|thumb| thumb.bg(edge))
+                    }),
+            ),
+        )
     }
 }
 

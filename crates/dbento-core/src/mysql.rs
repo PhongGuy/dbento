@@ -32,8 +32,8 @@ use crate::Secret;
 use crate::ca::CaPem;
 use crate::classify::{
     MissingTarget, mysql_broke_before_the_tail, mysql_changes_settings, mysql_classification,
-    mysql_counts_rows, mysql_missing_target, mysql_sets_next_transaction,
-    mysql_syntax_error_ran_nothing, mysql_table_locks, mysql_unparsable_text,
+    mysql_counts_rows, mysql_missing_target, mysql_refusal_ran_nothing,
+    mysql_sets_next_transaction, mysql_table_locks, mysql_unparsable_text,
     mysql_wraps_more_than_a_read,
 };
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
@@ -1629,11 +1629,11 @@ impl Driver for MysqlDriver {
         // Refused here and not at prepare, so a caller that only wants the class still gets it.
         // Nothing is armed, owed or sent yet, so the session stays as it was.
         if script.read_only && mysql_wraps_more_than_a_read(&sql) {
-            return Err(ExecuteError::ReadOnlyViolation {
-                message: "a read-only session runs SET STATEMENT only around a statement that \
-                          only reads, with no backslash or versioned comment in the text"
-                    .to_owned(),
-            });
+            return Err(ExecuteError::read_only(
+                "a read-only session runs SET STATEMENT only around a statement that only reads, \
+                 with no backslash or versioned comment in the text",
+            )
+            .saving_nothing());
         }
         // Made while nothing is armed or sent: without an id the statement does not run.
         let id = match script.fence {
@@ -2898,7 +2898,7 @@ impl<'a> Question<'a> {
             1146 => mysql_missing_target(sql)
                 .filter(|t| flavor != Flavor::Mariadb || ascii_named(t))
                 .map(Question::Table),
-            1064 if mysql_syntax_error_ran_nothing(sql) => {
+            1064 if mysql_refusal_ran_nothing(sql) => {
                 mysql_unparsable_text(sql).map(Question::Text)
             }
             _ => None,
@@ -3027,7 +3027,8 @@ impl Drop for SetAside<'_> {
 }
 
 /// As `failed`, for the first answer `e` to statement `g`, whose text is `sql`. On a session that
-/// may write it first asks the server whether the statement ran at all.
+/// may write it first asks the server whether the statement ran at all; on a read-only one a
+/// refused write proves that itself.
 async fn first_failed(
     script: &MysqlScript,
     g: u64,
@@ -3047,7 +3048,13 @@ async fn first_failed(
         None
     };
     let Some((question, first)) = asked else {
-        return failed(shared, door, cancel, g, held, e).await;
+        let told = failed(shared, door, cancel, g, held, e).await;
+        // Only on a read-only session is the transaction sure to have been read-only from the
+        // start, so that the refusal came before the statement changed anything.
+        let refused = script.read_only
+            && matches!(e, mysql_async::Error::Server(first) if first.code == 1792)
+            && mysql_refusal_ran_nothing(sql);
+        return if refused { told.saving_nothing() } else { told };
     };
     lock(shared).unanswered = false;
     let parked = Parked::new(shared, execute_error(e, None));
@@ -3059,8 +3066,8 @@ async fn first_failed(
         execute_error(e, None)
     };
     parked.take_back();
-    if let ExecuteError::Database { ran_nothing, .. } = &mut told {
-        *ran_nothing = unrun;
+    if unrun {
+        told = told.saving_nothing();
     }
     told
 }
@@ -3613,9 +3620,9 @@ fn execute_error(e: &mysql_async::Error, stop: Option<Stop>) -> ExecuteError {
     }
     match e {
         mysql_async::Error::Server(s) if s.code == 1969 => ExecuteError::Timeout,
-        mysql_async::Error::Server(s) if s.code == 1792 => ExecuteError::ReadOnlyViolation {
-            message: s.message.clone(),
-        },
+        mysql_async::Error::Server(s) if s.code == 1792 => {
+            ExecuteError::read_only(s.message.clone())
+        }
         mysql_async::Error::Server(s) => ExecuteError::Database {
             code: s.code.to_string(),
             sqlstate: Some(s.state.clone()),
@@ -3626,7 +3633,7 @@ fn execute_error(e: &mysql_async::Error, stop: Option<Stop>) -> ExecuteError {
             hint: None,
             position: None,
             unconfirmed: false,
-            ran_nothing: false,
+            saved_nothing: false,
         },
         mysql_async::Error::Driver(_)
         | mysql_async::Error::Io(_)
@@ -3640,11 +3647,11 @@ fn execute_error(e: &mysql_async::Error, stop: Option<Stop>) -> ExecuteError {
 fn statement_error(slot: &Slot, e: &mysql_async::Error, stop: Option<Stop>) -> ExecuteError {
     let locked = matches!(slot.owed, Some(Owed::Lock { taken: true, .. }));
     if locked && server_code(e) == Some(1399) {
-        return ExecuteError::ReadOnlyViolation {
-            message: "this statement is refused here, because the server cannot run it inside the \
-                      transaction that keeps the session read-only"
-                .to_owned(),
-        };
+        return ExecuteError::read_only(
+            "this statement is refused here, because the server cannot run it inside the \
+             transaction that keeps the session read-only",
+        )
+        .saving_nothing();
     }
     execute_error(e, stop)
 }
@@ -3937,7 +3944,7 @@ mod tests {
         owe_lock(&shared, false);
         assert_eq!(said(Some(&told())), "1399");
         owe_lock(&shared, true);
-        assert!(matches!(told(), ExecuteError::ReadOnlyViolation { .. }));
+        assert_eq!(refusal(Some(&told())), Some(true));
     }
 
     #[test]
@@ -5045,10 +5052,7 @@ mod tests {
                     lock(&shared).unreported.take()
                 }
             };
-            assert!(
-                matches!(told, Some(ExecuteError::ReadOnlyViolation { .. })),
-                "{path}: {told:?}"
-            );
+            assert_eq!(refusal(told.as_ref()), Some(true), "{path}: {told:?}");
         }
     }
 
@@ -5125,12 +5129,67 @@ mod tests {
     /// The number of a database error and whether it proves that nothing ran.
     fn proof(e: Option<&ExecuteError>) -> Option<(&str, bool)> {
         let Some(ExecuteError::Database {
-            code, ran_nothing, ..
+            code,
+            saved_nothing,
+            ..
         }) = e
         else {
             return None;
         };
-        Some((code, *ran_nothing))
+        Some((code, *saved_nothing))
+    }
+
+    /// Whether a read-only refusal proves that nothing was saved; None for any other error.
+    fn refusal(e: Option<&ExecuteError>) -> Option<bool> {
+        let Some(ExecuteError::ReadOnlyViolation { saved_nothing, .. }) = e else {
+            return None;
+        };
+        Some(*saved_nothing)
+    }
+
+    /// A driver on `conn` whose session is kept read-only by `fence` and owes nothing.
+    fn reading_driver(conn: Guarded, fence: Fence) -> MysqlDriver {
+        let mut driver = owing_driver(conn);
+        lock(&driver.shared).owed = None;
+        driver.fence = fence;
+        driver
+    }
+
+    /// A server without the lock leaves the doubt visible, so a plain refused write must prove
+    /// itself there, while a procedure may have committed before the refusal.
+    #[tokio::test]
+    async fn a_write_refused_in_a_read_only_session_is_in_doubt_only_if_it_runs_other_statements() {
+        const READ_ONLY: Refusals = &[("INSERT", 1792), ("CALL", 1792)];
+        for (sql, proved) in [("INSERT INTO t VALUES (1)", true), ("CALL p()", false)] {
+            for fence in [Fence::Transaction, Fence::Lock] {
+                let (conn, _) = fake_server(READ_ONLY, true).await;
+                let mut driver = reading_driver(conn, fence);
+                let told = execute_text(&mut driver, sql).await;
+                assert_eq!(refusal(told.as_ref()), Some(proved), "{sql}: {told:?}");
+                let doubt = told.unwrap().unsure_write(Engine::Mysql, sql);
+                assert_eq!(doubt.is_none(), proved, "{sql}: {doubt:?}");
+            }
+        }
+    }
+
+    /// On a session that may write the server can have moved to a read-only transaction by
+    /// itself, after a commit, so its refusal proves nothing.
+    #[tokio::test]
+    async fn a_read_only_refusal_in_a_writable_session_proves_nothing() {
+        let (conn, _) = fake_server(&[("INSERT", 1792)], true).await;
+        let mut driver = writing_driver(conn, Flavor::Mysql);
+        let told = execute_text(&mut driver, "INSERT INTO t VALUES (1)").await;
+        assert_eq!(refusal(told.as_ref()), Some(false), "{told:?}");
+    }
+
+    #[tokio::test]
+    async fn a_set_statement_refused_unsent_proves_that_nothing_was_saved() {
+        let sql = "SET STATEMENT max_statement_time=5 FOR INSERT INTO t VALUES (1)";
+        let (conn, queries) = fake_server(CLEAN, true).await;
+        let mut driver = reading_driver(conn, Fence::Transaction);
+        let told = execute_text(&mut driver, sql).await;
+        assert_eq!(refusal(told.as_ref()), Some(true), "{told:?}");
+        assert!(lock(&queries).is_empty(), "it was never sent");
     }
 
     /// What was asked about the failed statement.

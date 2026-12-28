@@ -852,8 +852,13 @@ fn rd_name(user: dbento_testkit::RdUser) -> &'static str {
 /// Connections `admin`, `ro` and `writer` on a fresh `redis_db()`.
 #[cfg(feature = "redis")]
 pub async fn rd(extra_toml: &str) -> RdFixture {
+    rd_on(dbento_testkit::redis_db().await, extra_toml)
+}
+
+/// As `rd`, on `db`.
+#[cfg(feature = "redis")]
+pub fn rd_on(db: dbento_testkit::RedisDb, extra_toml: &str) -> RdFixture {
     use dbento_testkit::RdUser::{Admin, Reader, Writer};
-    let db = dbento_testkit::redis_db().await;
     let dir = tempfile::tempdir().unwrap();
     let mut toml = "dbento = 1\n".to_owned();
     for user in [Admin, Reader, Writer] {

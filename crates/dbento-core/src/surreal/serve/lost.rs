@@ -7,8 +7,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, accept_async, client_async};
 
 use super::*;
+use crate::session::WriteFate;
 use crate::ssh::stream::DbStream;
 use crate::surreal::rpc::encoded;
+use crate::workspace::Engine;
 
 type Requests = mpsc::UnboundedSender<Request>;
 type Ran = Vec<Result<Outcome, ExecuteError>>;
@@ -704,4 +706,45 @@ async fn a_cancel_behind_a_saved_write_stays_a_plain_cancel() {
         "{settled:?}"
     );
     assert!(again.is_ok(), "told twice: {again:?}");
+}
+
+/// The whole call refused with `code` and `message`, in place of any further frame.
+fn refused(code: i64, message: &'static str) -> Vec<u8> {
+    let error = vec![
+        ("code", Param::Int(code)),
+        ("message", Param::Text(message)),
+    ];
+    let reply = vec![("id", Param::Int(1)), ("error", Param::Object(error))];
+    encoded(&Param::Object(reply))
+}
+
+/// What the error of `CREATE a`, answered with `frames`, says of the write.
+async fn fate_after(frames: Vec<Vec<u8>>) -> WriteFate {
+    let (ran, _) = lost("CREATE a", frames).await;
+    let Some(Err(e)) = ran.first() else {
+        panic!("{ran:?}")
+    };
+    assert!(matches!(e, ExecuteError::Database { .. }), "{e:?}");
+    e.write_fate(Engine::Surrealdb, "CREATE a")
+}
+
+#[tokio::test]
+async fn a_call_refused_before_its_first_frame_saved_nothing() {
+    let fate = fate_after(vec![refused(-32000, "Parse error")]).await;
+    assert_eq!(fate, WriteFate::NotSaved);
+}
+
+#[tokio::test]
+async fn no_other_failure_proves_that_nothing_was_saved() {
+    let stopped = "The streaming query was stopped before it completed";
+    for (what, frames) in [
+        ("an unencodable reply", vec![refused(-32700, "no CBOR")]),
+        ("a stop", vec![refused(-32000, stopped)]),
+        ("an unreadable frame", vec![frame("nonsense", Vec::new())]),
+        ("begin", vec![begin(1), refused(-32000, "late")]),
+        ("a result", vec![finished(0), refused(-32000, "late")]),
+        ("a failed statement", vec![begin(1), failed(0), end()]),
+    ] {
+        assert_eq!(fate_after(frames).await, WriteFate::Unknown, "{what}");
+    }
 }

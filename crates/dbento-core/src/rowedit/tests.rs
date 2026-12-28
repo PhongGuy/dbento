@@ -2218,3 +2218,41 @@ fn a_copied_sqlite_insert_stores_the_loaded_class() {
         .unwrap();
     assert_eq!(classes, ("integer".to_owned(), "real".to_owned()));
 }
+
+/// Only an error that proves the COMMIT undone may say that nothing was committed.
+#[test]
+fn a_commit_error_is_a_failed_commit_only_when_the_verdict_proves_it() {
+    use super::apply::{ApplyError, commit_error};
+    use crate::ExecuteError;
+    let refused = || ExecuteError::database("1", "refused");
+    let read_only = || ExecuteError::read_only("no");
+    let mut wrong = Vec::new();
+    for (engine, undone) in [
+        (Engine::Postgres, true),
+        (Engine::Sqlite, true),
+        // MariaDB too. It says nothing about what a failed COMMIT left.
+        (Engine::Mysql, false),
+    ] {
+        for (e, failed) in [
+            (refused(), undone),
+            (read_only(), undone),
+            (refused().saving_nothing(), true),
+            (refused().doubting("it may stand"), false),
+            (read_only().doubting("it may stand"), false),
+            (ExecuteError::Timeout, false),
+            (ExecuteError::Cancelled, false),
+            (ExecuteError::StoppedAtDrainCap, false),
+            (ExecuteError::SessionClosed, false),
+        ] {
+            let told = commit_error(engine, e);
+            let right = match failed {
+                true => matches!(told, ApplyError::CommitFailed(_)),
+                false => matches!(told, ApplyError::CommitUnknown(_)),
+            };
+            if !right {
+                wrong.push(format!("{engine:?} {told:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

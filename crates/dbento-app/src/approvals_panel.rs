@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 
 use crate::approvals::{CliPath, Countdown, cli_hint, connect_command, countdown};
+use crate::import_data::one_line;
 use crate::scroll::ScrollArea as _;
 use crate::status_bar::first_line;
 use crate::{theme, ui};
@@ -160,8 +161,8 @@ fn outcome_word(o: Outcome) -> &'static str {
 fn summary(r: &ApprovalRequest) -> String {
     format!(
         "{} \u{b7} {} \u{b7} {}",
-        r.connection(),
-        display_sql(r.target().display()),
+        one_line(r.connection()),
+        one_line(r.target().display()),
         first_line(&display_sql(r.sql())).unwrap_or_default()
     )
 }

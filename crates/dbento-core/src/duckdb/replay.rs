@@ -189,7 +189,5 @@ fn unseen() -> ExecuteError {
 }
 
 fn refused(message: &str) -> ExecuteError {
-    ExecuteError::ReadOnlyViolation {
-        message: message.to_owned(),
-    }
+    ExecuteError::read_only(message).saving_nothing()
 }

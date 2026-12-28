@@ -5,10 +5,10 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::capacity::CapacityUnits;
-use crate::dynamo::replay::{Replay, Reply, page};
+use crate::dynamo::replay::{Replay, Reply, aws_error, page};
 use crate::dynamo::statement::Kind;
 use crate::session::{
-    ExecuteError, ExtendError, Limits, OnTruncate, Outcome, StreamItem, TruncatedBy,
+    ExecuteError, ExtendError, Limits, OnTruncate, Outcome, StreamItem, TruncatedBy, WriteFate,
 };
 use crate::value::{CellRef, ColumnInfo};
 
@@ -287,4 +287,41 @@ async fn a_zero_byte_limit_follows_leading_empty_pages_to_the_row_that_proves_th
     assert!(pks.is_empty(), "no row fits in zero bytes");
     assert_eq!(o.truncated_by, Some(TruncatedBy::Bytes));
     assert_eq!(replay.seen().len(), 3);
+}
+
+/// The error of an UPDATE that gets `replies`.
+async fn failed_update(replies: Vec<Reply>) -> ExecuteError {
+    let replay = Replay::new(replies);
+    let shared = Arc::new(Shared::new(None));
+    match open_with(
+        &replay,
+        Kind::Update,
+        limits(None, OnTruncate::Drain),
+        shared,
+    )
+    .await
+    {
+        Ok(_) => panic!("the update succeeded"),
+        Err(e) => e,
+    }
+}
+
+// An answered page shows that the statement ran, so a refusal of the next one says nothing of it.
+#[tokio::test]
+async fn a_refusal_proves_nothing_once_a_page_of_the_write_was_answered() {
+    let sql = "UPDATE \"t\" SET a = 1 WHERE pk = 'p' RETURNING ALL NEW *";
+    let refusal = || Reply::error(400, aws_error("ValidationException", "bad token"));
+    let first = failed_update(vec![refusal()]).await;
+    assert_eq!(
+        first.write_fate(crate::Engine::Dynamodb, sql),
+        WriteFate::NotSaved,
+        "{first:?}"
+    );
+    let answered = Reply::ok(page(&items(0..1), Some("t1"), None));
+    let later = failed_update(vec![answered, refusal()]).await;
+    assert_eq!(
+        later.write_fate(crate::Engine::Dynamodb, sql),
+        WriteFate::Unknown,
+        "{later:?}"
+    );
 }

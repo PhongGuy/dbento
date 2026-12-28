@@ -572,3 +572,19 @@ async fn a_query_that_may_have_written_tells_its_doubt() {
         .await;
     }
 }
+
+#[tokio::test]
+async fn a_temporary_table_is_refused_and_one_that_a_query_fills_is_asked_for() {
+    for (label, db) in my_matrix().await {
+        within(&label, async {
+            let server = TestServer::mysql(&db, "").await;
+            let (sql, what) = ("CREATE TEMPORARY TABLE x (a INT)", "CREATE TEMPORARY TABLE");
+            crate::query::assert_refused_as_temporary(&server, "my", sql, what).await;
+            let sql = "CREATE TEMPORARY TABLE x AS SELECT 1 AS a";
+            let e = server.err("execute", q(sql)).await;
+            assert_eq!(e["code"], "approval_required", "{label}: {e}");
+            assert_eq!(server.approvals().pending().len(), 1, "{label}");
+        })
+        .await;
+    }
+}

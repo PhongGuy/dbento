@@ -29,13 +29,15 @@ mod ends;
 pub(crate) mod merge;
 pub(crate) mod mssql;
 mod reach;
+mod temporary;
 mod unparsed;
 
 pub use ends::ends_with_session;
 pub(crate) use reach::{PgReach, pg_reach};
+pub use temporary::makes_only_temporary;
 pub(crate) use unparsed::{
-    MissingTarget, mysql_broke_before_the_tail, mysql_missing_target,
-    mysql_syntax_error_ran_nothing, mysql_unparsable_text,
+    MissingTarget, mysql_broke_before_the_tail, mysql_missing_target, mysql_refusal_ran_nothing,
+    mysql_unparsable_text,
 };
 
 /// Writes from SQLite's own `sqlite3_stmt_readonly`; unguarded statements from sqlite3-parser.
@@ -1604,11 +1606,23 @@ fn pg_detaches_partition(cmd: &pg_query::protobuf::Node) -> bool {
     )
 }
 
-/// Whether an error that `engine` answered `sql` with leaves open what it saved, outside a
-/// transaction. Only Postgres commits as it goes and is still sure to undo every other statement;
-/// a text whose tree cannot be read counts as one that may. `sql` must be one statement's text.
-pub(crate) fn error_may_follow_a_commit(engine: Engine, sql: &str) -> bool {
-    engine == Engine::Postgres && with_pg_tree(sql, pg_commits_as_it_goes).unwrap_or(true)
+/// Whether an error that `engine` answered the write `sql` with surely undid it, outside a
+/// transaction. Postgres does, but for a kind that commits as it goes; a text whose tree cannot be
+/// read counts as one. A new engine says false until it is measured. `sql` must be one statement's
+/// text.
+pub(crate) fn error_undoes_write(engine: Engine, sql: &str) -> bool {
+    match engine {
+        Engine::Postgres => with_pg_tree(sql, |tree| !pg_commits_as_it_goes(tree)).unwrap_or(false),
+        Engine::Sqlite | Engine::Duckdb => true,
+        Engine::Mysql
+        | Engine::Mssql
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3
+        | Engine::Libsql => false,
+    }
 }
 
 /// Whether a script holds a kind that commits on its own before it ends. Unlike `pg_is_atomic`
@@ -2116,7 +2130,7 @@ mod pg_tests {
 
 #[cfg(test)]
 mod cancel_tests {
-    use super::{cancel_saves_nothing, error_may_follow_a_commit};
+    use super::{cancel_saves_nothing, error_undoes_write};
     use crate::{Engine, parse_stack::fail_next_reads};
 
     fn check(engine: Engine, atomic: bool, statements: &[&str]) {
@@ -2184,7 +2198,7 @@ mod cancel_tests {
     }
 
     #[test]
-    fn a_postgres_error_leaves_open_what_only_a_kind_that_commits_as_it_goes_saved() {
+    fn a_postgres_error_undoes_every_write_but_a_kind_that_commits_as_it_goes() {
         for sql in [
             "CALL p()",
             "/* c */ call p(1);",
@@ -2200,10 +2214,7 @@ mod cancel_tests {
             "DROP INDEX CONCURRENTLY i",
             "ALTER TABLE t DETACH PARTITION p CONCURRENTLY",
         ] {
-            assert!(error_may_follow_a_commit(Engine::Postgres, sql), "{sql}");
-            for engine in [Engine::Sqlite, Engine::Duckdb, Engine::Mysql] {
-                assert!(!error_may_follow_a_commit(engine, sql), "{engine:?}: {sql}");
-            }
+            assert!(!error_undoes_write(Engine::Postgres, sql), "{sql}");
         }
         for sql in [
             "INSERT INTO t VALUES (1)",
@@ -2219,10 +2230,31 @@ mod cancel_tests {
             "COPY t FROM '/tmp/x'",
             "COMMIT",
         ] {
-            assert!(!error_may_follow_a_commit(Engine::Postgres, sql), "{sql}");
+            assert!(error_undoes_write(Engine::Postgres, sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_error_undoes_a_write_only_on_engines_known_to_roll_it_back() {
+        for sql in ["INSERT INTO t VALUES (1)", "CALL p()", "not a statement"] {
+            for engine in [Engine::Sqlite, Engine::Duckdb] {
+                assert!(error_undoes_write(engine, sql), "{engine:?}: {sql}");
+            }
+            for engine in [
+                Engine::Mysql,
+                Engine::Mssql,
+                Engine::Mongodb,
+                Engine::Surrealdb,
+                Engine::Redis,
+                Engine::Dynamodb,
+                Engine::S3,
+                Engine::Libsql,
+            ] {
+                assert!(!error_undoes_write(engine, sql), "{engine:?}: {sql}");
+            }
         }
         fail_next_reads(1);
-        assert!(error_may_follow_a_commit(
+        assert!(!error_undoes_write(
             Engine::Postgres,
             "INSERT INTO t VALUES (1)"
         ));

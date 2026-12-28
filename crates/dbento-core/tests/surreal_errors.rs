@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::support::{collect, run, sr_proxied, sr_root, sr_session, text};
-use dbento_core::{ExecuteError, Limits, Session, SessionOptions};
+use dbento_core::{Engine, ExecuteError, Limits, Session, SessionOptions, WriteFate};
 use dbento_testkit::surreal_db;
 
 #[tokio::test]
@@ -30,6 +30,35 @@ async fn a_parse_error_points_at_its_byte_in_the_unit() {
         Some("SELEC ".len()),
         "offset into the unit's own text"
     );
+}
+
+/// The first failure of `unit`, and what it says of the write in it.
+async fn unit_fails(s: &mut Session, unit: &str) -> (ExecuteError, WriteFate) {
+    let e = ended(s, unit).await;
+    let fate = e.write_fate(Engine::Surrealdb, unit);
+    (e, fate)
+}
+
+// The LET keeps the statements in one call, so the server has read the first CREATE when it meets
+// the broken one.
+#[tokio::test]
+async fn a_unit_the_server_cannot_parse_saved_nothing_and_says_so() {
+    let db = surreal_db().await;
+    let mut s = sr_root(&db, "", SessionOptions::default()).await;
+    let unit = "LET $x = 1; CREATE refused:1; CREATE refused:2 SET";
+    let (e, fate) = unit_fails(&mut s, unit).await;
+    assert_eq!(db.count("refused").await, 0, "{e:?}");
+    assert_eq!(fate, WriteFate::NotSaved, "{e:?}");
+}
+
+#[tokio::test]
+async fn a_unit_that_fails_after_a_write_of_its_own_stays_unknown() {
+    let db = surreal_db().await;
+    let mut s = sr_root(&db, "", SessionOptions::default()).await;
+    let unit = "LET $x = 1; CREATE twice:1; CREATE twice:1";
+    let (e, fate) = unit_fails(&mut s, unit).await;
+    assert_eq!(db.count("twice").await, 1, "{e:?}");
+    assert_eq!(fate, WriteFate::Unknown, "{e:?}");
 }
 
 #[tokio::test]

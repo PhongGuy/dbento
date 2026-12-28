@@ -2,6 +2,7 @@
 //! table tools, the category refusals on `query`, and a flush waiting on `execute`.
 #![cfg(feature = "redis")]
 use crate::common::TestServer;
+use dbento_core::{Decision, GrantState};
 use dbento_testkit::{RdUser, redis_db};
 use serde_json::{Value, json};
 
@@ -87,4 +88,30 @@ async fn execute_skips_the_category_check_and_a_flush_waits_for_approval() {
     assert_eq!(e["code"], "approval_required", "{e}");
     let e = server.err("execute", q("GET mcpt:k")).await;
     assert_eq!(e["code"], "not_a_write", "{e}");
+}
+
+/// Runs `text` once approved; it must fail. Its message, and what became of the grant.
+async fn approved(server: &TestServer, text: &str) -> (String, GrantState) {
+    let id = server.decided("rd", text, Decision::Approve).await;
+    let e = server.err("execute", q(text)).await;
+    assert_eq!(e["code"], "database", "{e}");
+    let message = e["message"].as_str().unwrap().to_owned();
+    (message, server.approvals().grant_state(&id))
+}
+
+#[tokio::test]
+async fn an_approved_write_is_recorded_as_failed_only_when_it_surely_saved_nothing() {
+    let db = redis_db().await;
+    let server = TestServer::redis(&db, RdUser::Writer, "").await;
+    let (message, state) = approved(&server, "LPUSH str v").await;
+    assert_eq!(state, GrantState::Failed, "{message}");
+    assert!(!message.contains("check before"), "{message}");
+
+    // The script saves its key and then fails with the code of a refusal.
+    let script = "EVAL \"redis.call('SET', KEYS[1], 'v') return redis.error_reply('READONLY no')\" \
+                  1 mcpt:wrote";
+    let (message, state) = approved(&server, script).await;
+    assert_eq!(db.text(&["GET", "mcpt:wrote"]).await.as_deref(), Some("v"));
+    assert_eq!(state, GrantState::Started, "{message}");
+    assert_eq!(message.matches("check before").count(), 1, "{message}");
 }

@@ -13,7 +13,7 @@ use super::{
 use crate::libsql::fake::{Parts, Routed, at_once, chunked, reply, routed, workspace};
 use crate::session::Writes;
 use crate::{
-    Engine, ExecuteError, Limits, Secret, Session, SessionOptions, TxnState, connect,
+    Engine, ExecuteError, Limits, Secret, Session, SessionOptions, TxnState, WriteFate, connect,
     statement_ranges,
 };
 
@@ -747,7 +747,7 @@ use super::keyword_refusal;
 
 fn refused(sql: &str) -> String {
     match keyword_refusal(sql) {
-        Some(ExecuteError::ReadOnlyViolation { message }) => message,
+        Some(ExecuteError::ReadOnlyViolation { message, .. }) => message,
         other => panic!("{sql}: {other:?}"),
     }
 }
@@ -4336,7 +4336,7 @@ async fn an_autocommit_write_refused_before_it_ran_does_not_say_it_may_have_comm
             let refusal = reply(status, "", r#"{"error":"no"}"#);
             let end = autocommit_write_answered(caller, refusal).await;
             assert!(
-                end.is_err() && !says_may_have_committed(&end),
+                proves_unsaved(&end) && !says_may_have_committed(&end),
                 "{caller:?}, {status}: {end:?}"
             );
         }
@@ -4375,13 +4375,14 @@ async fn sqld_a_write_that_cannot_be_parsed_does_not_say_it_may_have_committed()
         matches!(&end, Err(ExecuteError::Database { code, .. }) if code == "SQL_PARSE_ERROR"),
         "{end:?}"
     );
-    assert!(refused_unrun(&end), "{end:?}");
+    assert!(proves_unsaved(&end), "{end:?}");
     assert!(!says_may_have_committed(&end), "{end:?}");
 }
 
-/// Whether the error says that the server refused the statement before it ran anything.
-fn refused_unrun(end: &Result<(), ExecuteError>) -> bool {
-    end.as_ref().is_err_and(|e| e.refused_unrun(Engine::Libsql))
+/// Whether the error proves that the write saved nothing.
+fn proves_unsaved(end: &Result<(), ExecuteError>) -> bool {
+    end.as_ref()
+        .is_err_and(|e| e.write_fate(Engine::Libsql, FAILED_WRITE) == WriteFate::NotSaved)
 }
 
 /// sqld's own 500 answers to a text it cannot parse, as measured.
@@ -4418,7 +4419,7 @@ async fn an_autocommit_write_answered_by_any_status_a_proxy_may_give_says_it_may
         for answer in &answers {
             let end = autocommit_write_answered(caller, answer.clone()).await;
             assert!(
-                says_may_have_committed(&end) && !refused_unrun(&end),
+                says_may_have_committed(&end) && !proves_unsaved(&end),
                 "{caller:?}, {}: {end:?}",
                 String::from_utf8_lossy(answer)
             );
@@ -4437,7 +4438,7 @@ async fn an_autocommit_write_sqld_cannot_parse_keeps_its_plain_message() {
                     if code == "SQL_PARSE_ERROR" && message == error),
                 "{caller:?}: {end:?}"
             );
-            assert!(refused_unrun(&end), "{caller:?}: {end:?}");
+            assert!(proves_unsaved(&end), "{caller:?}: {end:?}");
         }
     }
 }
@@ -4460,6 +4461,7 @@ async fn an_autocommit_write_sqld_has_no_connection_for_is_not_in_doubt() {
                 "{caller:?}: {end:?}"
             );
             assert!(!says_may_have_committed(&end), "{caller:?}: {end:?}");
+            assert!(proves_unsaved(&end), "{caller:?}: {end:?}");
         }
     }
 }
@@ -4483,7 +4485,105 @@ async fn a_write_a_proxy_answers_with_429_says_it_may_have_committed() {
         json_error("503 Service Unavailable", UNOPENED[0]),
     ] {
         let end = autocommit_write_answered(Caller::Waits, answer).await;
-        assert!(says_may_have_committed(&end), "{end:?}");
+        assert!(
+            says_may_have_committed(&end) && !proves_unsaved(&end),
+            "{end:?}"
+        );
+    }
+}
+
+/// sqld names the columns before it runs a statement, so its own error before that is about one that
+/// never ran. No other order, and no other sender, proves anything.
+#[tokio::test]
+async fn an_error_proves_that_nothing_was_saved_only_as_the_steps_own_before_its_columns() {
+    let failed = |kind: &str, code: &str| {
+        json!({"type": kind, "step": 0, "error": {"message": "no", "code": code}}).to_string()
+    };
+    let unprepared = failed("step_error", "SQLITE_UNKNOWN");
+    let blocked = failed("step_error", "BLOCKED");
+    // A replica passes on what its primary said, and drops what came before it.
+    let proxied = failed("step_error", "PROXY_ERROR");
+    // The batch's own error may come once the statement was handed on.
+    let batch = failed("error", "SQLITE_UNKNOWN");
+    let c1 = head("c1");
+    let cases: [(&str, bool, &[&str]); 9] = [
+        ("unprepared", true, &[&unprepared]),
+        ("blocked", true, &[&blocked]),
+        ("a constraint before the columns", true, &[FAILED]),
+        ("a constraint", false, &[BEGIN_NONE, FAILED]),
+        (
+            "unprepared after the columns",
+            false,
+            &[BEGIN_NONE, &unprepared],
+        ),
+        ("a replica's", false, &[&proxied]),
+        (
+            "a replica's after the columns",
+            false,
+            &[BEGIN_NONE, &proxied],
+        ),
+        ("the batch's", false, &[&batch]),
+        (
+            "the batch's after the columns",
+            false,
+            &[BEGIN_NONE, &batch],
+        ),
+    ];
+    for (name, proved, lines) in cases {
+        for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+            let body = [&[c1.as_str()][..], lines].concat();
+            let end = autocommit_write_answered(caller, chunked(&body, true)).await;
+            let case = format!("{name}, {caller:?}: {end:?}");
+            assert_eq!(proves_unsaved(&end), proved, "{case}");
+            let e = end.expect_err(name);
+            assert!(matches!(e, ExecuteError::Database { .. }), "{case}");
+            let doubt = e.unsure_write(Engine::Libsql, FAILED_WRITE);
+            assert_eq!(doubt.is_some(), !proved, "{case}");
+        }
+    }
+}
+
+/// The proof comes from how the request failed. What the statement was read as only decides
+/// whether a failure that proves nothing says so.
+#[tokio::test]
+async fn a_failed_request_proves_that_nothing_was_saved_by_its_kind_alone() {
+    use crate::libsql::client::HttpError;
+
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let driver = bare_driver(&server, ROOMY_DRAIN).await;
+    let io = |refused: bool| HttpError::Io {
+        refused,
+        message: "no".to_owned(),
+    };
+    let status = |status: u16, error: &str| {
+        let body = json!({"error": error}).to_string();
+        HttpError::status(status, body.as_bytes(), None, None)
+    };
+    let kinds: [(&str, bool, &dyn Fn() -> HttpError); 13] = [
+        ("unparsed", true, &|| status(500, UNPARSED[0])),
+        ("two statements", true, &|| status(500, UNPARSED[1])),
+        ("400", true, &|| status(400, "no")),
+        ("401", true, &|| status(401, "no")),
+        ("429 at open", true, &|| status(429, UNOPENED[0])),
+        ("429 at once", true, &|| status(429, UNOPENED[1])),
+        ("refused dial", true, &|| io(true)),
+        ("TLS", true, &|| {
+            HttpError::Tls("bad certificate".to_owned())
+        }),
+        ("a proxy's 429", false, &|| status(429, "slow down")),
+        ("500", false, &|| status(500, "upstream failed")),
+        ("502", false, &|| status(502, "bad gateway")),
+        ("a broken socket", false, &|| io(false)),
+        ("not HTTP", false, &|| HttpError::Protocol("no".to_owned())),
+    ];
+    for (name, proved, failure) in kinds {
+        for writes in [Writes::No, Writes::Yes, Writes::Unknown] {
+            let doubted = !proved && writes != Writes::No;
+            let end = Err(driver.shared.failed_request(failure(), writes));
+            let case = format!("{name}, {writes:?}: {end:?}");
+            assert_eq!(proves_unsaved(&end), proved, "{case}");
+            assert_eq!(says_may_have_committed(&end), doubted, "{case}");
+        }
     }
 }
 
@@ -6918,7 +7018,7 @@ async fn refused_when_run(s: &mut Session, sql: &str) -> (Writes, String) {
     };
     let writes = p.classification().writes;
     match soon(p.execute(Limits::default())).await.map(|_| ()) {
-        Err(ExecuteError::ReadOnlyViolation { message }) => (writes, message),
+        Err(ExecuteError::ReadOnlyViolation { message, .. }) => (writes, message),
         other => panic!("{sql} was not refused: {other:?}"),
     }
 }
@@ -7029,7 +7129,7 @@ async fn a_read_only_session_refuses_a_setting_behind_what_sqlite_skips() {
         let mut s = session_that(&server, true).await;
         let (_, end) = soon(read(&mut s, sql)).await;
         assert!(
-            matches!(&end, Err(ExecuteError::ReadOnlyViolation { message })
+            matches!(&end, Err(ExecuteError::ReadOnlyViolation { message, .. })
                 if message.starts_with("PRAGMA may write")),
             "{sql:?}: {end:?}"
         );
@@ -7249,17 +7349,23 @@ fn the_gate_refuses_by_the_keyword_whatever_the_class_and_by_the_class_otherwise
         "DETACH y",
     ] {
         for writes in all {
+            let refusal = gate(true, sql, writes);
             assert!(
-                matches!(
-                    gate(true, sql, writes),
-                    Some(ExecuteError::ReadOnlyViolation { .. })
-                ),
+                matches!(&refusal, Some(ExecuteError::ReadOnlyViolation { .. })),
                 "{sql:?} {writes:?}"
             );
+            assert!(proves_unsaved(&refusal.map_or(Ok(()), Err)), "{sql:?}");
         }
     }
     let why = |writes| match gate(true, "SELECT 'PRAGMA'", writes) {
-        Some(ExecuteError::ReadOnlyViolation { message }) => Some(message),
+        Some(ExecuteError::ReadOnlyViolation {
+            message,
+            saved_nothing,
+            ..
+        }) => {
+            assert!(saved_nothing, "it was never sent");
+            Some(message)
+        }
         Some(other) => panic!("{other:?}"),
         None => None,
     };

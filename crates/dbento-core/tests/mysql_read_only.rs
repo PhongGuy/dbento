@@ -27,14 +27,14 @@ async fn setup(fx: &MyFixture, opts: SessionOptions) -> Session {
 }
 
 fn refused(r: Result<Ran, ExecuteError>) -> bool {
-    matches!(r, Err(ExecuteError::ReadOnlyViolation { ref message }) if message.contains("READ ONLY"))
+    matches!(r, Err(ExecuteError::ReadOnlyViolation { ref message, .. }) if message.contains("READ ONLY"))
 }
 
 /// A DDL statement commits first, and both servers refuse that inside the lock.
 fn refused_ddl(e: Option<&ExecuteError>) -> bool {
     matches!(
         e,
-        Some(ExecuteError::ReadOnlyViolation { message })
+        Some(ExecuteError::ReadOnlyViolation { message, .. })
             if message.starts_with("this statement is refused here")
     )
 }
@@ -74,6 +74,54 @@ async fn writes_and_ddl_are_refused_by_the_server_and_reads_run() {
             refused(one(&mut s, "INSERT INTO t VALUES (2)").await),
             "{label}: read_only = true"
         );
+    }
+}
+
+/// The proof that a refused plain write saved nothing rests on the server refusing it before it
+/// changes a row, also in a table without transactions and through what the write calls.
+#[tokio::test]
+async fn a_refused_plain_write_changed_nothing_in_any_kind_of_table() {
+    for (label, fx) in my_fixtures("").await {
+        for setup in [
+            "CREATE TABLE log (a INT) ENGINE = MyISAM",
+            "CREATE TABLE i (a INT PRIMARY KEY) ENGINE = InnoDB",
+            "CREATE TABLE m (a INT PRIMARY KEY) ENGINE = MyISAM",
+            "INSERT INTO i VALUES (1), (2)",
+            "INSERT INTO m VALUES (1), (2)",
+            "CREATE TRIGGER ti BEFORE INSERT ON i FOR EACH ROW INSERT INTO log VALUES (1)",
+            "CREATE TRIGGER tm BEFORE INSERT ON m FOR EACH ROW INSERT INTO log VALUES (1)",
+            "CREATE FUNCTION f() RETURNS INT DETERMINISTIC MODIFIES SQL DATA \
+             BEGIN INSERT INTO log VALUES (1); RETURN 9; END",
+        ] {
+            fx.exec(setup).await;
+        }
+        let state = "SELECT CONCAT_WS(',', (SELECT SUM(a) FROM i), (SELECT SUM(a) FROM m), \
+                     (SELECT COUNT(*) FROM log))";
+        let mut s = fx.session(forced()).await;
+        for table in ["i", "m"] {
+            for sql in [
+                format!("INSERT INTO {table} VALUES (3), (4)"),
+                format!("INSERT INTO {table} SELECT a + 10 FROM {table}"),
+                format!("INSERT INTO {table} SELECT f()"),
+                format!("REPLACE INTO {table} VALUES (1), (5)"),
+                format!("UPDATE {table} SET a = a + 10"),
+                format!("DELETE FROM {table}"),
+            ] {
+                let e = one(&mut s, &sql).await.err();
+                assert!(
+                    matches!(
+                        e,
+                        Some(ExecuteError::ReadOnlyViolation {
+                            saved_nothing: true,
+                            ..
+                        })
+                    ),
+                    "{label}: {sql}: {e:?}"
+                );
+                let kept = fx.db.scalar(state).await;
+                assert_eq!(kept.as_deref(), Some("3,3,0"), "{label}: {sql}");
+            }
+        }
     }
 }
 
