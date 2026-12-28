@@ -1,15 +1,15 @@
 //! The results footer at the total memory cap: its words at every width, and after a memory end.
 use crate::support::{
-    MANY, Opened, click_id, hover, label_of, launched, opened, present, wait_real,
+    MANY, Opened, batches, click_id, hover, label_of, launched, opened, present, wait_real,
 };
-use dbento_app::results::{OwnLimit, own_pause};
+use dbento_app::results::{OwnLimit, ResultStore, own_pause};
 use dbento_app::results_pane::{
     MORE_ROWS_RELEASED, MemoryStop, auto_pause_compact, auto_pause_short, auto_pause_text,
     expiry_note, expiry_note_short, expiry_tip, expiry_warns, memory_tip, note_tip,
 };
-use dbento_app::runner::{Event, ParkEnd};
+use dbento_app::runner::{Event, ParkEnd, StatementEnd};
 use dbento_app::tab_model::{AutoPause, Expiry};
-use dbento_core::RelationKind;
+use dbento_core::{ExecuteError, RelationKind};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, Pixels, TestAppContext, px, size};
 use std::time::Duration;
@@ -980,7 +980,7 @@ fn a_narrowing_memory_footer_gives_up_the_note_then_the_time_then_the_label(
                 ],
             );
             let (footer, items) = (footer.unwrap(), items.unwrap());
-            assert_eq!(footer.size.height, px(28.), "{at}");
+            assert_eq!(footer.size.height, px(32.), "{at}");
             let rows = rows.expect("the row count");
             assert!(
                 rows.left() >= items.left() - px(0.5) && rows.right() <= items.right() + px(0.5),
@@ -1215,4 +1215,66 @@ fn a_late_failure_outranks_the_memory_note(cx: &mut TestAppContext) {
         label_of(cx, o.win, "footer-note").as_deref(),
         Some("failed afterwards: boom")
     );
+}
+
+// Two runs can end within one frame, so the footer never draws empty between them.
+#[gpui_kit::test]
+fn a_short_error_after_a_long_one_starts_from_the_full_footer(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    o.run(cx, &format!("SELECT * FROM {}", "n".repeat(300)));
+    o.idle(cx);
+    resize(cx, &o, 900.);
+    let lock = |cx: &mut TestAppContext| width_of(cx, &o, "footer-read-only");
+    assert!(lock(cx) <= 14., "the long error collapses the footer");
+    let m = o.model(cx);
+    m.update(cx, |m, cx| {
+        m.run("SELECT * FROM nope".into(), cx);
+        m.apply(Event::StatementDone {
+            run_id: m.run_id(),
+            stmt: 0,
+            end: StatementEnd::Failed(ExecuteError::database("1", "no such table: nope")),
+            elapsed: Duration::from_millis(1),
+        });
+    });
+    o.idle(cx);
+    resize(cx, &o, 900.);
+    assert!(lock(cx) > 14., "the short error leaves room for the words");
+}
+
+// Another tab's rows change what all results hold, which this footer's shape does not turn on.
+#[gpui_kit::test]
+fn a_paused_footer_keeps_its_level_while_other_results_grow(cx: &mut TestAppContext) {
+    let o = total_paused(cx);
+    resize(cx, &o, 900.);
+    let ids = ["auto-load-paused", "fetch-next", "footer-left"];
+    let before = frame_of(cx, &o, ids);
+    let sentence = label_of(cx, o.win, "auto-load-paused").unwrap();
+    let ledger = o.shell.read_with(cx, |s, _| s.result_ledger().clone());
+    let (columns, batches) = batches(MANY);
+    let mut other = ResultStore::with_ledger(columns, &ledger);
+    batches.into_iter().for_each(|b| other.push(b));
+    // Only the first frame after the change shows whether the footer started over.
+    assert_eq!(frame_of(cx, &o, ids), before, "the footer jumped");
+    assert_ne!(
+        label_of(cx, o.win, "auto-load-paused").unwrap(),
+        sentence,
+        "the sentence names what all results hold now"
+    );
+}
+
+#[gpui_kit::test]
+fn a_failed_statements_time_moves_to_its_notes_tooltip(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    o.run(cx, "SELECT * FROM nope");
+    o.idle(cx);
+    resize(cx, &o, 2_400.);
+    let time = label_of(cx, o.win, "footer-elapsed").expect("a failure shows its time");
+    let note = label_of(cx, o.win, "footer-note").unwrap();
+    resize(cx, &o, 480.);
+    assert!(
+        !present(cx, o.win, "footer-elapsed"),
+        "no room for the time"
+    );
+    let want = format!("{note}\n{time}");
+    assert_eq!(note_tooltip(cx, &o).as_deref(), Some(want.as_str()));
 }

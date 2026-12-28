@@ -844,6 +844,31 @@ pub fn panel_header(label: &str, cx: &App) -> Div {
         .child(div().flex_1())
 }
 
+/// The height of a tool button and of the text buttons beside one, the split Run's.
+pub const TOOL_HEIGHT: Pixels = px(28.);
+
+/// A square ghost tool button holding a 16 px `glyph` in `color`, named `label`; the glyph
+/// takes the id `<id>-icon`.
+pub fn tool_button(
+    id: &'static str,
+    glyph: IconName,
+    label: impl Into<SharedString>,
+    color: Hsla,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .size(TOOL_HEIGHT)
+        .p_0()
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-icon")))
+                .test_support()
+                .size(px(16.))
+                .child(icon(glyph, px(16.), color)),
+        )
+        .accessibility_label(label)
+}
+
 /// A dock panel's close X under `id`: a ghost xsmall button with a 12 px X and a "Close" tooltip.
 pub fn panel_close(id: &'static str, cx: &App) -> Button {
     accessibility_id(Button::new(id), id)

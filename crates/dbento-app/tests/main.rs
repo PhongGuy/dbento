@@ -238,6 +238,7 @@ mod result_error;
 mod result_marks;
 mod result_states;
 mod results;
+mod results_buttons;
 mod results_memory_setting;
 mod row_color;
 mod row_counts;
