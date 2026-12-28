@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+// `execute` waits through deeply nested async functions, and proving them `Send` takes more than the
+// default 128 steps. Newer compilers refuse to go past the limit.
+#![recursion_limit = "256"]
 
 mod claim;
 mod client_log;
