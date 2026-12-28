@@ -152,6 +152,10 @@ struct Frame {
     /// `ROWS`, `RANGE` or `GROUPS` has started a window's frame.
     span: bool,
     cases: usize,
+    /// A `SELECT` has started the query, so its columns and tables can have aliases.
+    selects: bool,
+    /// The open brackets, each with whether a `FOR` has made it a list comprehension.
+    lists: Vec<bool>,
 }
 
 /// What a statement is, from its first words.
@@ -164,8 +168,8 @@ struct Statement {
     object: String,
     /// A `CREATE VIRTUAL TABLE`.
     module: bool,
-    /// The open `BEGIN`s of a trigger or a routine, each with whether it was a sure keyword, so
-    /// its `END` comes out alike.
+    /// The open `BEGIN`s of a trigger, a routine or an event, each with whether it was a sure
+    /// keyword, so its `END` comes out alike.
     blocks: Vec<bool>,
 }
 
@@ -401,7 +405,10 @@ impl Reader {
                         && self.back(k, 2) == "create")
                     || (word == "function" && self.after(k, 1, &["execute"]))
             }
-            "if" => ddl && (next == "exists" || (next == "not" && next2 == "exists")),
+            "if" => {
+                (ddl && (next == "exists" || (next == "not" && next2 == "exists")))
+                    || (operand && f.lists.last() == Some(&true))
+            }
             "exists" => {
                 self.after(k, 1, &["if"])
                     || (self.after(k, 1, &["not"]) && self.after(k, 2, &["if"]))
@@ -511,9 +518,14 @@ impl Reader {
                     && (matches!(next, "select" | "all" | "distinct" | "values" | "with")
                         || (next == "(" && next2 == "select"))
             }
+            // Only MySQL gets here, which has no RETURNING and takes the word for an alias in a
+            // select list or behind a table. What may follow an alias differs by version, so only
+            // the places where none can stand are sure.
             "returning" => {
                 (f.insert || f.update || s.verb == "delete")
                     && operand
+                    && !f.selects
+                    && (f.insert || f.clause != Clause::Tables)
                     && next != "("
                     && (next == "*" || self.opens_operand(k + 1))
             }
@@ -573,22 +585,22 @@ impl Reader {
                 || self.ahead_kind(k, 1) == Some(Kind::Number))
     }
 
-    /// Whether the statement is a trigger or a routine, whose body has its own statements.
+    /// Whether the statement is a trigger, a routine or an event, whose body has statements.
     fn has_body(&self) -> bool {
         self.statement.verb == "create"
             && matches!(
                 self.statement.object.as_str(),
-                "trigger" | "function" | "procedure"
+                "trigger" | "function" | "procedure" | "event"
             )
     }
 
-    /// Whether the word at `k` can open the body of a trigger or a routine, and names nothing.
+    /// Whether the word at `k` can open the body of such a statement, and names nothing.
     fn opens_body(&self, k: usize) -> bool {
         self.has_body()
             && self.top()
             && !matches!(
                 self.back(k, 1),
-                "trigger" | "function" | "procedure" | "exists" | "on" | "."
+                "trigger" | "function" | "procedure" | "event" | "exists" | "on" | "."
             )
     }
 
@@ -643,6 +655,14 @@ impl Reader {
                 self.statement.started = false;
                 self.outer.clear();
                 self.now = Frame::default();
+            }
+            // Only DuckDB's lexer leaves a bracket as code, for a list or a subscript.
+            "[" if self.code[k].kind == Kind::Punct => {
+                self.now.lists.push(false);
+                self.statement.started = true;
+            }
+            "]" if self.code[k].kind == Kind::Punct => {
+                self.now.lists.pop();
             }
             "," => {
                 if self.now.clause == Clause::On {
@@ -716,7 +736,7 @@ impl Reader {
             && matches!(s.verb.as_str(), "create" | "alter" | "drop")
             && matches!(
                 word,
-                "table" | "view" | "index" | "trigger" | "function" | "procedure"
+                "table" | "view" | "index" | "trigger" | "function" | "procedure" | "event"
             )
         {
             word.clone_into(&mut s.object);
@@ -742,11 +762,19 @@ impl Reader {
         }
         match word {
             "case" => f.cases += 1,
+            "for" => {
+                if let Some(comprehends) = f.lists.last_mut() {
+                    *comprehends = true;
+                }
+            }
             "with" => f.with |= !f.query,
             "insert" | "replace" if leads && !names_event => f.insert = true,
             "into" => f.clause = Clause::Into,
             "update" if !names_event => (f.update, f.clause) = (true, Clause::Tables),
-            "select" | "values" => (f.query, f.clause) = (true, Clause::Other),
+            "select" | "values" => {
+                f.selects |= word == "select";
+                (f.query, f.clause) = (true, Clause::Other);
+            }
             "when" if f.clause == Clause::Start => f.clause = Clause::Other,
             // `IS DISTINCT FROM` is one operator.
             "from" if !distinct => (f.query, f.clause) = (true, Clause::Tables),

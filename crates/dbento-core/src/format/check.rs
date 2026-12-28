@@ -66,7 +66,8 @@ fn ends_at_first_close(comment: &str) -> bool {
 }
 
 /// Whether every word that differs between `before`, whose tokens are `toks`, and `after` is one
-/// that `keywords` calls a sure keyword. Nothing else may have changed.
+/// that `keywords` calls a sure keyword. Nothing else may have changed. `keywords` comes from the
+/// same pass as the layout's, so a name which that pass takes for a keyword is not caught.
 pub(super) fn same_names(
     engine: Engine,
     before: &str,

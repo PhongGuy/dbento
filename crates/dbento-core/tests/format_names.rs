@@ -268,6 +268,10 @@ fn duckdb_finds_every_name_as_it_was_written() {
         "insert into base as @ values (1) returning a",
         "update base as @ set a = 1",
         "create schema @",
+        "select [x for x in [1, 2] if x > 1]::varchar as @",
+        "select [@ for @ in [1, 2] if @ > 1]::varchar as s",
+        "select [x for x, @ in [1, 2] if @ > 1]::varchar as s",
+        "select [if(@ > 1, 1, 0) for @ in [1, 2]]::varchar as s",
         "create sequence @",
     ];
     let places: Vec<&str> = PLACES.iter().chain(&more).copied().collect();
@@ -303,9 +307,17 @@ async fn mysql_and_mariadb_find_every_name_as_it_was_written() {
         "select 1 as a from base b join base @ on b.a = `@`.a",
         "select 1 as a from base b, base @ limit 1",
         "select `@`.a from base @ order by 1 limit 5",
+        "select `@`.a from base @ use index (i)",
+        "select `@`.a from base @ straight_join base b",
+        "select `@`.a from base @ lock in share mode",
+        "create temporary table t (a int); insert into t select `@`.a from base @ use index (i); select * from t",
+        "create temporary table t (a int); insert into t select `@`.a from base @ force index (i); select * from t",
+        "create temporary table t (a int); insert into t select `@`.a from base @ ignore index (i); select * from t",
+        "create temporary table t (a int); insert into t select `@`.a from base @ straight_join base b; select * from t",
+        "create temporary table t (a int); insert into t select `@`.a from base @ lock in share mode; select * from t",
     ];
     for (label, fx) in my_fixtures("").await {
-        fx.exec("create table base (a int)").await;
+        fx.exec("create table base (a int, key i (a))").await;
         fx.exec("insert into base values (1)").await;
         let mut s = fx.session(SessionOptions::default()).await;
         let mut taken = 0;
@@ -412,6 +424,31 @@ fn a_few_places_a_name_can_hide_in() {
     }
 }
 
+/// MySQL has no RETURNING, so there it is an alias, whatever goes on with the query behind it.
+#[test]
+fn a_mysql_alias_named_returning_is_kept_before_any_word() {
+    for rest in [
+        "use index (i)",
+        "force index (i)",
+        "ignore index (i)",
+        "straight_join y",
+        "lock in share mode",
+        "qualify a > 1",
+        "window w as (order by a)",
+    ] {
+        for head in [
+            "insert into t select returning.a from x",
+            "insert into t select a",
+            "delete returning from x",
+        ] {
+            let sql = format!("{head} returning {rest}");
+            let out = fmt(Mysql, &sql, KeywordCase::Upper);
+            assert_ne!(out, sql, "nothing was formatted");
+            assert!(!out.contains("RETURNING"), "{out}");
+        }
+    }
+}
+
 /// Ordinary statements with every keyword of the house style in capitals and nothing else.
 const ORDINARY: &[&str] = &[
     "SELECT a, b FROM t WHERE a = 1 AND b IS NOT NULL OR a IN (1, 2) ORDER BY a DESC, b ASC LIMIT 10 OFFSET 5",
@@ -473,6 +510,7 @@ const ORDINARY_DUCKDB: &[&str] = &[
     "DROP INDEX i; ALTER TABLE t ALTER column a SET DEFAULT 1; SET x = 1",
     "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
     "UPDATE t AS x SET a = 1 FROM u WHERE x.a = u.a",
+    "SELECT [x FOR x IN l IF x > 1] AS b, [y FOR y IN [z FOR z IN l IF z > 1] IF y > 1] AS c FROM t",
 ];
 
 const ORDINARY_MYSQL: &[&str] = &[
@@ -487,6 +525,8 @@ const ORDINARY_MYSQL: &[&str] = &[
     "CREATE procedure p() begin label: loop SELECT 1; end loop; end; SELECT 1",
     "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN SET new.a = 1; END",
     "SELECT * FROM t, LATERAL (SELECT a FROM u) x; DO 1",
+    "DELETE FROM t WHERE a = 1 RETURNING a; INSERT INTO t (a) VALUES (1) ON duplicate KEY UPDATE a = 2 RETURNING a",
+    "CREATE event e ON schedule every 1 day do BEGIN SELECT 1; END; SELECT 1",
 ];
 
 /// Laid out from all lower case, an ordinary statement has every keyword in capitals again, and
