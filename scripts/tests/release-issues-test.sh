@@ -29,11 +29,11 @@ jq -n --arg q "$query" --argjson short "${FAKE_SHORT:-0}" --slurpfile prs "$FAKE
 STUB
 chmod +x "$WORK/bin/gh"
 
-# issue <number> <title> [labels,comma separated] [state] [reason] [repository]
+# issue <number> <title> [labels,comma separated] [state] [reason] [repository] [closing pull request]
 issue() {
   jq -cn --argjson n "$1" --arg t "$2" --arg l "${3:-bug}" --arg s "${4:-CLOSED}" --arg r "${5:-COMPLETED}" \
-    --arg repo "${6:-PhongGuy/dbento}" '{number: $n, title: $t, state: $s, stateReason: $r,
-      repository: {nameWithOwner: $repo}, labels: {nodes: ($l | split(",") | map({name: .}))}}'
+    --arg repo "${6:-PhongGuy/dbento}" --argjson by "${7:-null}" '{number: $n, title: $t, state: $s, stateReason: $r,
+      repository: {nameWithOwner: $repo}, timelineItems: {nodes: [{closer: (if $by then {number: $by} else null end)}]}, labels: {nodes: ($l | split(",") | map({name: .}))}}'
 }
 # pr <number>: the issues on stdin become the ones that pull request closed.
 prs() { echo '{}' >"$WORK/prs"; : >"$WORK/gh-log"; }
@@ -75,9 +75,10 @@ test_a_heading_without_a_visible_character_names_nothing() {
 
 test_only_issues_this_repository_finished_count() {
   local skip
-  for skip in "$(issue 2 No bug OPEN '')" "$(issue 2 No bug CLOSED NOT_PLANNED)" "$(issue 2 No bug CLOSED COMPLETED other/repo)"; do
+  for skip in "$(issue 2 No bug OPEN '')" "$(issue 2 No bug CLOSED NOT_PLANNED)" "$(issue 2 No bug CLOSED COMPLETED other/repo)" \
+    "$(issue 2 No bug CLOSED COMPLETED '' 40)"; do
     prs
-    { issue 1 Yes; echo "$skip"; issue 3 'Yes too'; } | pr 41
+    { issue 1 Yes; echo "$skip"; issue 3 'Yes too' bug CLOSED COMPLETED '' 41; } | pr 41
     [[ $(line x 41 | filter | tail -n +2) == $'  - Yes #1\n  - Yes too #3' ]] || fail "listed: $(line x 41 | filter)"
     # One issue left after the others are gone is no list.
     { issue 1 Yes; echo "$skip"; } | pr 41

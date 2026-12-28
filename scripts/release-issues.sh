@@ -6,7 +6,7 @@
 # A failed or incomplete lookup prints nothing and fails, so notes never ship with a list missing.
 set -euo pipefail
 
-# GitHub refuses a query that could return 500,000 nodes, and each pull request here counts as 10,100.
+# GitHub refuses a query that could return 500,000 nodes, and each pull request here counts as 10,200.
 BATCH=25
 body=$(cat)
 # The pull request each generated bullet ends in; New Contributors names some again.
@@ -26,7 +26,9 @@ while [[ -n $numbers ]]; do
   # shellcheck disable=SC2016
   query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {'$fields' } }
     fragment closed on PullRequest { body closingIssuesReferences(first: 100) { totalCount nodes {
-      number title state stateReason repository { nameWithOwner } labels(first: 100) { nodes { name } } } } }'
+      number title state stateReason repository { nameWithOwner }
+      timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) { nodes { ... on ClosedEvent { closer { ... on PullRequest { number } } } } }
+      labels(first: 100) { nodes { name } } } } }'
   answer=$(gh api graphql -F 'owner={owner}' -F 'name={repo}' -f "query=$query")
   jq -c --arg asked "$asked" '
     .data.repository as $r
@@ -58,9 +60,11 @@ jq -Rrs --slurpfile found "$found" '
          else $line | capture("^\\* .* in https://(?<host>[^/ ]+)/(?<repo>[^ ]+)/pull/(?<n>[0-9]+)$") // null end) as $pr
       | if $pr == null then .
         else ($closed[$pr.n].body | headings) as $names
-          | ([$closed[$pr.n].issues[] | select(.state == "CLOSED" and .stateReason == "COMPLETED"
-                 and .repository.nameWithOwner == $pr.repo and (housekeeping | not))
-                 | .number as $n | ([$names | to_entries[] | select(.value.number == $n)][0]) as $named
+          | $pr.n as $n | ([$closed[$pr.n].issues[] | select(.state == "CLOSED" and .stateReason == "COMPLETED"
+                 and .repository.nameWithOwner == $pr.repo and (housekeeping | not)
+                 # GitHub links every pull request that names the issue; one that closed it is its own.
+                 and ((.timelineItems.nodes[0].closer.number // $n | tostring) == $n))
+                 | .number as $i | ([$names | to_entries[] | select(.value.number == $i)][0]) as $named
                  | {number, name: ($named.value.name // .title), at: ($named.key // infinite)}]
                | sort_by(.at, .number)) as $list
           | if ($list | length) < 2 then . else .out += [$list[] | "  - \(.name | safe) #\(.number)"] end
