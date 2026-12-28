@@ -1134,8 +1134,12 @@ impl Shell {
         self.flush_saved();
         // The window waits for the sync's last push like it waits for the sessions.
         self.stop_team(cx);
-        // The window goes without closing its dialogs, so what was typed there goes here.
-        self.drop_connection_form(window, cx);
+        // What was typed goes with its dialog, and so does all above it: the window may still be
+        // drawn for a while, and nobody would clear what is typed into it then.
+        let form = self.drop_connection_form(window, cx);
+        if self.drop_team_dialog(window, cx) || form {
+            window.close_all_dialogs(cx);
+        }
         let catalogs = self
             .sidebar
             .as_ref()

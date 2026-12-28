@@ -202,11 +202,6 @@ fn test_connection_during_a_rename_finds_the_passphrase_under_the_old_name(
 
 /// A tunnelled connection with two jump hosts, so its form shows every kind of secret.
 const TUNNELLED: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\njump = [\"ops@bastion\", \"dev@inner:2222\"]\n";
-const UNDO: &str = if cfg!(target_os = "macos") {
-    "cmd-z"
-} else {
-    "ctrl-z"
-};
 
 type Secrets = Vec<Entity<InputState>>;
 
@@ -251,6 +246,7 @@ fn all_typed(
     assert_eq!(texts(cx, &inputs), vec!["Q9z"; 9], "typed into each");
     (f, inputs)
 }
+
 /// Types as a keyboard does, so the input's own undo knows the text.
 fn type_into(cx: &mut TestAppContext, win: AnyWindowHandle, input: &Entity<InputState>) {
     cx.update_window(win, |_, w, cx| {
@@ -261,10 +257,12 @@ fn type_into(cx: &mut TestAppContext, win: AnyWindowHandle, input: &Entity<Input
     .unwrap();
     cx.run_until_parked();
 }
+
 fn texts(cx: &mut TestAppContext, inputs: &Secrets) -> Vec<String> {
     let text = |i: &Entity<InputState>| i.read_with(cx, |s, _| s.value().to_string());
     inputs.iter().map(text).collect()
 }
+
 fn assert_empty(cx: &mut TestAppContext, inputs: &Secrets, when: &str) {
     assert_eq!(texts(cx, inputs), vec![""; inputs.len()], "{when}");
 }
@@ -307,27 +305,47 @@ fn a_window_that_closes_at_once_forgets_every_secret(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_window_that_waits_for_a_session_forgets_every_secret(cx: &mut TestAppContext) {
+fn a_window_that_waits_for_a_session_takes_the_dialog_away(cx: &mut TestAppContext) {
     let o = opened(cx, "", TUNNELLED, 0);
     let (_, inputs) = all_typed(cx, o.win, &o.shell);
+    // One update throughout, so the session cannot end and take the window away in between.
     let after = cx
         .update_window(o.win, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("conn-dialog").is_some(), "open before the close");
             let closes = o.shell.update(cx, |sh, cx| sh.request_close(w, cx));
             assert!(!closes, "the open tab's session closes first");
-            // The dialog is still drawn while the window waits, so Ctrl+Z still reaches it.
+            w.render_frame(cx);
+            assert!(w.try_find("conn-dialog").is_none(), "gone while it waits");
+            // Nothing typed now may land in a form that nobody clears any more.
             inputs
                 .iter()
                 .map(|input| {
-                    assert_eq!(input.read(cx).value(), "", "before any undo");
                     input.update(cx, |s, cx| s.focus(w, cx));
-                    w.render_frame(cx);
-                    w.press(UNDO, cx);
+                    w.input("Q9z", cx);
                     input.read(cx).value().to_string()
                 })
                 .collect::<Vec<_>>()
         })
         .unwrap();
     assert_eq!(after, vec![""; inputs.len()]);
+}
+
+#[gpui_kit::test]
+fn a_question_over_the_dialog_goes_with_it(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNNELLED, 0);
+    let (_, inputs) = all_typed(cx, o.win, &o.shell);
+    click_id(cx, o.win, "conn-delete");
+    assert!(present(cx, o.win, "delete-ok"), "Delete tun?");
+    cx.update_window(o.win, |_, w, cx| {
+        let closes = o.shell.update(cx, |sh, cx| sh.request_close(w, cx));
+        assert!(!closes, "the open tab's session closes first");
+        w.render_frame(cx);
+        assert!(w.try_find("delete-ok").is_none(), "the question is gone");
+        assert!(w.try_find("conn-dialog").is_none(), "and so is the form");
+    })
+    .unwrap();
+    assert_empty(cx, &inputs, "after the close");
 }
 
 #[gpui_kit::test]
