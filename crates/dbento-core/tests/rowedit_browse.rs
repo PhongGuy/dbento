@@ -1,7 +1,8 @@
+use crate::support::paging::{assert_pages_match, cursor, typed_rows};
 use crate::support::{PgFixture, pg_fixture, run, sqlite_fixture, text};
 use dbento_core::{
-    Browse, BrowseError, EditTarget, Engine, FormatOptions, Limits, SessionOptions, Sort,
-    browse_sql, format_sql,
+    Browse, BrowseError, EditTarget, Engine, FormatOptions, Limits, Session, SessionOptions, Sort,
+    browse_count_sql, browse_sql, check_filter, format_sql,
 };
 
 const PG_SETUP: &str = r#"
@@ -243,4 +244,71 @@ async fn sqlite_browse_uses_the_rowid_alias_and_runs() {
         .unwrap();
     let ids: Vec<_> = ran.rows.iter().map(|r| r[0].clone()).collect();
     assert_eq!(ids, [text("3"), text("2")]);
+}
+
+const LEAK_SETUP_LITE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); \
+    INSERT INTO t VALUES (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,9),(10,10); \
+    CREATE TABLE d(id INTEGER PRIMARY KEY DESC, v INTEGER); INSERT INTO d SELECT id, v FROM t;";
+const LEAK_SETUP_PG: &str = "CREATE TABLE t(id int PRIMARY KEY, v int); \
+    INSERT INTO t SELECT x, x FROM generate_series(1, 10) x;";
+
+/// Filters that leave the parentheses around them, each beside its condition written balanced.
+const LEAKS: [(&str, &str); 2] = [
+    ("id > 5) OR (id < 3", "(id > 5) OR (id < 3)"),
+    ("id < 3) OR (id > 5", "(id < 3) OR (id > 5)"),
+];
+
+/// Every builder refuses each of `LEAKS` on `t`, and its balanced form pages like one full run.
+async fn assert_stays_inside(s: &mut Session, t: &EditTarget, sort: Option<(&str, bool)>) {
+    let engine = t.engine();
+    for (leak, balanced) in LEAKS {
+        let leaking = browse(Some(leak), sort);
+        for refused in [
+            browse_sql(t, &leaking).map(drop),
+            browse_count_sql(t, &leaking).map(drop),
+            check_filter(engine, leak),
+        ] {
+            assert_eq!(refused, Err(BrowseError::Unbalanced), "{engine:?} {leak}");
+        }
+        // Four rows a page put a cursor between the seven rows of either condition.
+        assert_pages_match(s, t, &browse(Some(balanced), sort), 4).await;
+    }
+}
+
+#[tokio::test]
+async fn a_filter_cannot_leave_its_parentheses() {
+    let lite = sqlite_fixture(LEAK_SETUP_LITE, "");
+    let mut s = lite.session(SessionOptions::default()).await;
+    let t = lite.target("t").await;
+    assert_stays_inside(&mut s, &t, None).await;
+    assert_stays_inside(&mut s, &t, Some(("id", true))).await;
+    // A nullable key sorted descending continues through the wrapped union.
+    let d = lite.target("d").await;
+    let last = &typed_rows(&mut s, "SELECT * FROM d WHERE id = 9", None).await[0];
+    let next = browse(None, Some(("id", true))).with_after(cursor(&d, last, Some("id")).unwrap());
+    assert!(browse_sql(&d, &next).unwrap().contains("UNION ALL"));
+    assert_stays_inside(&mut s, &d, Some(("id", true))).await;
+    let pg = pg_fixture("").await;
+    pg.db
+        .admin()
+        .await
+        .batch_execute(LEAK_SETUP_PG)
+        .await
+        .unwrap();
+    let mut s = pg.session(SessionOptions::default()).await;
+    let t = pg.target("public", "t").await;
+    assert_stays_inside(&mut s, &t, None).await;
+    assert_stays_inside(&mut s, &t, Some(("id", true))).await;
+}
+
+#[test]
+fn sqlite_reads_a_named_parameter_and_its_suffix_as_one_token() {
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    // Were the suffix code, either text would end with a parenthesis left open.
+    for sql in [
+        "SELECT 1 WHERE (\n$a(() IS NULL ) OR (1\n)",
+        "SELECT 1 WHERE (\n#a::b(() IS NULL ) OR (1\n)",
+    ] {
+        assert_eq!(c.prepare(sql).unwrap().parameter_count(), 1, "{sql}");
+    }
 }

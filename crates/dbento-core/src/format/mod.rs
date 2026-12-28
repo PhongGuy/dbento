@@ -7,6 +7,7 @@ mod lex;
 mod names;
 #[cfg(test)]
 mod names_tests;
+mod parens;
 #[cfg(test)]
 mod props;
 
@@ -16,6 +17,7 @@ use crate::duck_lex::{Lexeme, Token, Tokens, strip_unicode_spaces};
 use crate::ranges::{MssqlBatch, mssql_ranges};
 use crate::tsql::{TsqlKind, tsql_tokens};
 use lex::{Kind, Tok};
+pub(crate) use parens::closes_unopened;
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 

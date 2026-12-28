@@ -5,9 +5,11 @@ use super::sorted::{
     number_ok, tuple_cmp,
 };
 use super::{
-    Browse, BrowseError, Keyset, Sort, SortValue, browse_sql, keyset_fits, keyset_refusal,
+    Browse, BrowseError, Keyset, Sort, SortValue, browse_count_sql, browse_sql, check_filter,
+    keyset_fits, keyset_refusal,
 };
 use crate::CellRef;
+use crate::format::closes_unopened;
 use crate::rowedit::{EditColumn, EditTarget};
 use crate::{ColumnMeta, Engine, RelationRef};
 
@@ -1456,7 +1458,6 @@ fn a_null_key_part_still_refuses_the_wrapped_continuation() {
 
 #[test]
 fn a_duckdb_filter_is_refused_only_when_duckdb_reads_it_as_open_or_as_several() {
-    use super::check_filter;
     for open in ["a = 'x", "a = \"x", "a = `x", "a = $$x", "a = 1 /* x"] {
         let r = check_filter(Engine::Duckdb, open);
         assert_eq!(r, Err(BrowseError::Unterminated), "{open}");
@@ -1468,5 +1469,176 @@ fn a_duckdb_filter_is_refused_only_when_duckdb_reads_it_as_open_or_as_several() 
     );
     for one in ["`a;b` = 1", "a = 'x;' -- c", "a = 1 /* /* ; */ */"] {
         assert_eq!(check_filter(Engine::Duckdb, one), Ok(()), "{one}");
+    }
+}
+
+#[test]
+fn a_where_text_cannot_close_the_parentheses_around_it() {
+    for engine in [
+        Engine::Postgres,
+        Engine::Mysql,
+        Engine::Sqlite,
+        Engine::Mssql,
+        Engine::Duckdb,
+        Engine::Libsql,
+    ] {
+        for (filter, closes) in [
+            ("a) OR (b", true),
+            (") OR (b", true),
+            ("a = 1)", true),
+            ("a = ')'", false),
+            ("\"a)b\" = 1", false),
+            ("a = 1 /* ) */", false),
+            ("(a) AND (b OR (c))", false),
+            ("a = 1 -- )", false),
+            ("a = 1 -- )\n) OR (b", true),
+        ] {
+            assert_eq!(
+                closes_unopened(engine, filter),
+                closes,
+                "{engine:?} {filter}"
+            );
+        }
+    }
+    for engine in [Engine::Sqlite, Engine::Libsql, Engine::Mssql] {
+        assert!(!closes_unopened(engine, "[a)b] = 1"), "{engine:?}");
+        assert!(closes_unopened(engine, "[(] = 1) OR (b"), "{engine:?}");
+    }
+    for engine in [
+        Engine::Sqlite,
+        Engine::Libsql,
+        Engine::Mysql,
+        Engine::Duckdb,
+    ] {
+        assert!(!closes_unopened(engine, "`a)b` = 1"), "{engine:?}");
+        assert!(closes_unopened(engine, "`(` = 1) OR (b"), "{engine:?}");
+    }
+    let browse = Browse::new(Some("true) OR (true".into()), None);
+    assert_eq!(browse_sql(&pg(), &browse), Err(BrowseError::Unbalanced));
+    assert_eq!(
+        browse_count_sql(&pg(), &browse),
+        Err(BrowseError::Unbalanced)
+    );
+    let checked = check_filter(Engine::Postgres, "true) OR (true");
+    assert_eq!(checked, Err(BrowseError::Unbalanced));
+}
+
+fn assert_closes(engine: Engine, cases: &[(&str, bool)]) {
+    for (filter, closes) in cases {
+        assert_eq!(
+            closes_unopened(engine, filter),
+            *closes,
+            "{engine:?} {filter}"
+        );
+    }
+}
+
+#[test]
+fn a_backslash_is_read_every_way_a_mysql_session_may_read_it() {
+    assert_closes(
+        Engine::Mysql,
+        &[
+            (r"a = 'it\'s (x)'", false),
+            (r"a = 'x\\') OR (b = 'y'", true),
+            (r"a = 'x\') OR (b = 'y'", true),
+            // A backslash never escapes in a name, whatever it does in the string beside it.
+            (r"`a\` = 'it\'s'", false),
+            (r"`a\` = 'it\'s') OR (b", true),
+            // With ANSI_QUOTES a double quote opens a name, and it ends at the next one.
+            (r#""a\" = 'it\'s') OR (b"#, true),
+            (r#"a = "x\" ) OR (b = "y""#, true),
+            // `delimiter` is a word like any other to the server.
+            ("a = 1 OR\ndelimiter = 2", false),
+            ("a = 1) OR (\ndelimiter = 2", true),
+            // A bracket quotes a name in MariaDB's MSSQL mode, and hides what it holds.
+            ("[(] = 1) OR (b", true),
+            ("[a]](] = 1) OR (b", true),
+        ],
+    );
+}
+
+#[test]
+fn a_mysql_comment_that_may_run_must_be_balanced_by_itself() {
+    assert_closes(
+        Engine::Mysql,
+        &[
+            ("a /*!50000 ) OR (b */", true),
+            ("a /*! AND (b) */", false),
+            ("a /*!50000 AND b = ')' */", false),
+            ("a /* plain */ /*M! ) OR (b */", true),
+            ("a /*M!100100 AND (b) */", false),
+            ("a /*!*/", false),
+            // Skipped by a server older than the version, run by a newer one.
+            ("a /*!99999 ( */ ) OR (b", true),
+            ("(a /*!99999 ) */", true),
+            // A line comment hides the end of the comment that runs.
+            ("a /*! -- */ ( \n */ ) OR (b", true),
+            ("a /*! # */ ( \n */ ) OR (b", true),
+            ("a /*! # note\n AND (b) */", false),
+            // So does a quote.
+            ("a /*! = '*/ ( /*' */ ) OR (b", true),
+            // One comment nested in it is counted by a server that skips it.
+            ("a /*! /* b */ c */", true),
+            ("a /*!99999 '/*' */ ( /* */ ) OR (b", true),
+            ("a /*! + 1 /*/ ( /* */ ) OR (b */", true),
+            // An optimizer hint is read by a scanner of its own.
+            ("a IN (SELECT /*+ BKA(t) */ b FROM t)", false),
+            ("a IN (SELECT /*+ \"*/ ( \" */ 1) ) OR (b /* \" */", true),
+            // Without backslash escapes the comment ends later than it seems to, and only the text
+            // past its seeming end leaves a quote open.
+            ("a /*! + 'x\\'' */ + ' */ ) OR (b = \"\\'\" /* ' */", true),
+            // A plain comment is never code.
+            ("a /* it's ( */", false),
+            ("a /* ( */ ) OR (b", true),
+        ],
+    );
+}
+
+#[test]
+fn a_postgres_text_is_read_with_backslash_escapes_on_and_off() {
+    assert_closes(
+        Engine::Postgres,
+        &[
+            (r"a = E'it\'s )'", false),
+            (r"a = E'it\'s') OR (b", true),
+            ("a = $$)$$ AND b = $q$ ) $$ $q$", false),
+            ("a = $$($$) OR (b", true),
+            (r"a = 'x\' ) OR (b = 'y'", true),
+            (r"a = 'x\\' AND (b)", false),
+            (r"a = 'x\') OR (b = 'y'", true),
+            // A string goes on after a line break, and keeps the escapes it opened with.
+            ("a = E'a'\n'\\'' ) OR (b = E'\\''", true),
+            ("a = E'a'\n'\\')' ", false),
+        ],
+    );
+}
+
+#[test]
+fn duckdb_and_sqlite_texts_are_read_by_their_own_rules() {
+    assert_closes(
+        Engine::Duckdb,
+        &[
+            ("a = $$)$$", false),
+            (r"a = E'it\'s )'", false),
+            ("a = 'x\\' ) OR (b = 'y'", true),
+            ("a = E'a'\n'\\'' ) OR (b = E'\\''", true),
+        ],
+    );
+    for engine in [Engine::Sqlite, Engine::Libsql] {
+        assert_closes(
+            engine,
+            &[
+                (r"a = 'x\' AND (b)", false),
+                (r"a = 'x\') OR (b", true),
+                // The parentheses after a named parameter belong to its name, up to the first
+                // closing one.
+                ("a = $p(x)", false),
+                ("a = $p(() ) OR (b", true),
+                ("a = :p::q(() ) OR (b", true),
+                ("a = @p(() ) OR (b", true),
+                ("a = 1+#p(() ) OR (b", true),
+                ("a = ?1 AND (b)", false),
+            ],
+        );
     }
 }

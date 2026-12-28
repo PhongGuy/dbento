@@ -4,6 +4,7 @@
 use super::sql::{Affinity, pg_hex, sqlite_affinity};
 use super::{EditTarget, EditValue};
 use crate::Engine;
+use crate::format::closes_unopened;
 use crate::introspect::{quote_ident, quote_literal};
 use crate::ranges::statement_ranges;
 
@@ -127,6 +128,10 @@ pub enum BrowseError {
     /// The filter leaves a comment, quoted text or dollar quote open.
     #[error("the filter leaves a comment or quoted text open")]
     Unterminated,
+    /// The filter closes a parenthesis it did not open, so rows could pass around the conditions
+    /// that follow it.
+    #[error("the filter closes a parenthesis it did not open")]
+    Unbalanced,
     /// The sort column's type has no ordering, so the engine would refuse the browse.
     #[error("column {column} cannot be sorted")]
     Unsortable {
@@ -155,7 +160,8 @@ pub enum BrowseError {
 }
 
 /// The SELECT that browses `target`, one clause per line, refusing a filter that would make
-/// it more than one statement or leave a comment or quote open, as the engine's splitter sees it.
+/// it more than one statement or leave a comment or quote open, as the engine's splitter sees it,
+/// or that closes a parenthesis it did not open, as some session of the engine may read it.
 /// On a stable-key target the order ends with the key, so pages split at the same rows.
 pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, BrowseError> {
     let engine = target.engine();
@@ -171,7 +177,7 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         // Only a target with a rowid tiebreak continues through a union.
         let alias = target.row_tiebreak().ok_or(BrowseError::Keyset)?;
         let sql = wrapped_union(target, browse, alias, loc, branches, &order);
-        one_statement(engine, &sql)?;
+        contained(engine, &sql, browse)?;
         return Ok(sql);
     }
     let mut sql = String::from("SELECT ");
@@ -193,7 +199,7 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
     if !order.is_empty() {
         sql.push_str(&format!("\nORDER BY {}", order.join(", ")));
     }
-    one_statement(engine, &sql)?;
+    contained(engine, &sql, browse)?;
     Ok(sql)
 }
 
@@ -313,7 +319,7 @@ fn wrapped_union(
 /// way; locators, sort and keyset change no count, so they are left out.
 pub fn browse_count_sql(target: &EditTarget, browse: &Browse) -> Result<String, BrowseError> {
     let sql = format!("SELECT count(*)\n{}", from_where(target, browse));
-    one_statement(target.engine(), &sql)?;
+    contained(target.engine(), &sql, browse)?;
     Ok(sql)
 }
 
@@ -345,14 +351,31 @@ fn from_where(target: &EditTarget, browse: &Browse) -> String {
 }
 
 /// The refusal [`browse_sql`] gives `filter` on an `engine` target, checked before a table is
-/// described, against a stand-in browse. Only the filter is blamed: on an engine whose browse
-/// is refused even unfiltered, every filter passes here and the browse fails on its own.
+/// described, against a stand-in browse: several statements, a comment or quote left open, or a
+/// parenthesis closed that the filter did not open. Only the filter is blamed: on an engine whose
+/// browse is refused even unfiltered, every filter passes here and the browse fails on its own.
 pub fn check_filter(engine: Engine, filter: &str) -> Result<(), BrowseError> {
     let base = "SELECT *\nFROM t";
     if filter.trim().is_empty() || one_statement(engine, base).is_err() {
         return Ok(());
     }
-    one_statement(engine, &format!("{base}\nWHERE (\n{filter}\n)"))
+    one_statement(engine, &format!("{base}\nWHERE (\n{filter}\n)"))?;
+    stays_inside(engine, filter)
+}
+
+// Refuses `sql` unless it is one statement and the filter of `browse` stays inside its parentheses.
+fn contained(engine: Engine, sql: &str, browse: &Browse) -> Result<(), BrowseError> {
+    one_statement(engine, sql)?;
+    filter(browse).map_or(Ok(()), |f| stays_inside(engine, f))
+}
+
+// Refuses a `filter` like `a) OR (b`: rows matching `a` would skip the conditions after it, the
+// cursor of the next page among them.
+fn stays_inside(engine: Engine, filter: &str) -> Result<(), BrowseError> {
+    if closes_unopened(engine, filter) {
+        return Err(BrowseError::Unbalanced);
+    }
+    Ok(())
 }
 
 // Refuses `sql` unless the engine's splitter reads it as exactly one statement.
