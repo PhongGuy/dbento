@@ -120,7 +120,31 @@ async fn any_other_use_is_refused_before_sending() {
             panic!("{bad}: {:?}", ran[0].as_ref().err());
         };
         assert!(reason.contains("USE"), "{reason}");
+        assert!(!reason.contains("script"), "{reason}");
     }
+    assert_eq!(db.count("leak").await, 0);
+}
+
+// Here the USE is a statement of its own already, so the message has to name the script.
+#[tokio::test]
+async fn a_use_past_a_script_nobody_can_read_is_refused_with_the_way_out() {
+    let db = surreal_db().await;
+    let mut s = sr_session(&db, RO, "", SessionOptions::default()).await;
+    let sql = "RETURN function() { if (1) {} /\"/.test(1) }; USE DB app; CREATE leak:1";
+    let ran = run(&mut s, sql, Limits::default()).await;
+    assert_eq!(ran.len(), 1);
+    let Err(ExecuteError::Unsupported { reason }) = &ran[0] else {
+        panic!("{:?}", ran[0].as_ref().err());
+    };
+    for part in [
+        "USE must be a statement of its own",
+        "script before it",
+        "send the USE alone",
+    ] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    let ran = run(&mut s, "USE DB app", Limits::default()).await;
+    assert!(ran[0].is_ok(), "{:?}", ran[0].as_ref().err());
     assert_eq!(db.count("leak").await, 0);
 }
 

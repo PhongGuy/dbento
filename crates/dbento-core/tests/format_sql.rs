@@ -436,10 +436,14 @@ fn alignment_counts_display_width() {
 
 #[test]
 fn begin_as_a_name_opens_no_block() {
-    both(
-        "create table begin (a int);\nselect a, b from t",
-        "CREATE TABLE BEGIN (a int);\nSELECT a,\n       b\nFROM t",
-    );
+    // Postgres folds the name; SQLite keeps it, so it stays as written there.
+    for (e, name) in [(Postgres, "BEGIN"), (Sqlite, "begin")] {
+        assert_eq!(
+            fmt(e, "create table begin (a int);\nselect a, b from t"),
+            format!("CREATE TABLE {name} (a int);\nSELECT a,\n       b\nFROM t"),
+            "{e:?}"
+        );
+    }
 }
 
 #[test]

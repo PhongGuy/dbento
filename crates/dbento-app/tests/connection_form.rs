@@ -654,11 +654,20 @@ fn a_client_certificate_stays_with_postgres_when_switching_to_sql_server(cx: &mu
     assert_eq!(edit(cx, &f), Ok(("pg".into(), want)));
     radio(cx, win, "conn-engine", 0);
     assert_eq!(edit(cx, &f), Ok(("pg".into(), pg)));
-    let typed = f.read_with(cx, |f, cx| f.key_passphrase(cx));
-    assert_eq!(
-        typed.map(|s| s.expose().to_owned()).as_deref(),
-        Some("typed")
-    );
+    // SQL Server has no row for the passphrase, so it was not kept out of sight meanwhile.
+    assert!(f.read_with(cx, |f, cx| f.key_passphrase(cx)).is_none());
+}
+
+#[gpui_kit::test]
+fn a_passphrase_typed_on_another_engine_goes_on_the_way_back(cx: &mut TestAppContext) {
+    let (win, f) = open(cx, Some(("ms", ms())));
+    radio(cx, win, "conn-engine", 0);
+    set(cx, win, &f, Field::KeyPassphrase, "typed");
+    // MySQL takes a client certificate too, so the row stays and so does its text.
+    radio(cx, win, "conn-engine", 2);
+    assert_eq!(value_and_hint(cx, &f, Field::KeyPassphrase).0, "typed");
+    radio(cx, win, "conn-engine", 4);
+    assert_eq!(value_and_hint(cx, &f, Field::KeyPassphrase).0, "");
 }
 
 fn sr() -> ConnectionSpec {

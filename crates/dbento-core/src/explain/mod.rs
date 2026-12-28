@@ -8,6 +8,7 @@ pub use plan::*;
 
 use crate::Engine;
 use crate::classify::{leading_keyword, mysql_classification, pg_class_or_unread};
+use crate::comments::line_comment_ends;
 use crate::parse_stack::UNCHECKED;
 use crate::ranges::statement_ranges;
 use crate::session::{Classification, Writes};
@@ -211,10 +212,10 @@ fn check(engine: Engine, statement: &str) -> Result<&str, ExplainError> {
     if statement_ranges(engine, statement).len() != 1 {
         return Err(ExplainError::NotOneStatement);
     }
-    if leading_keyword(statement).eq_ignore_ascii_case("EXPLAIN") {
+    if leading_keyword(engine, statement).eq_ignore_ascii_case("EXPLAIN") {
         return Err(ExplainError::AlreadyExplain);
     }
-    if !explainable(statement, explainable_statements(engine)) {
+    if !explainable(engine, statement) {
         return Err(ExplainError::NotExplainable { engine });
     }
     Ok(statement.trim())
@@ -229,21 +230,24 @@ fn prefixed(engine: Engine, prefix: &str, inner: &str) -> Result<String, Explain
     Ok(sql)
 }
 
-/// Whether `sql` opens with one of `keywords` as a whole word, after only ASCII
-/// whitespace and line comments, each ended at the first CR or LF as Postgres ends them.
-/// Block comments are refused there: Postgres nests them, so skipping one without its lexer
-/// could hide an `ANALYZE` that would land right after `EXPLAIN`.
-fn explainable(sql: &str, keywords: &[&str]) -> bool {
+/// Whether `sql` opens with one of `engine`'s explainable keywords as a whole word, after only
+/// ASCII whitespace and `--` comments, each ended where the engine ends it. Block comments are
+/// refused there: Postgres nests them, so skipping one without its lexer could hide an `ANALYZE`
+/// that would land right after `EXPLAIN`.
+fn explainable(engine: Engine, sql: &str) -> bool {
+    let ends = line_comment_ends(engine);
     let blank = |s: &str| {
         s.trim_start_matches(|c: char| c.is_ascii_whitespace())
             .to_owned()
     };
     let mut rest = blank(sql);
     while let Some(after) = rest.strip_prefix("--") {
-        rest = blank(after.find(['\n', '\r']).map_or("", |i| &after[i..]));
+        rest = blank(after.find(ends).map_or("", |i| &after[i..]));
     }
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
         .unwrap_or(rest.len());
-    keywords.iter().any(|k| rest[..end].eq_ignore_ascii_case(k))
+    explainable_statements(engine)
+        .iter()
+        .any(|k| rest[..end].eq_ignore_ascii_case(k))
 }

@@ -19,6 +19,7 @@ use sqlparser::{
 
 use crate::{
     Engine,
+    comments::{line_comment_ends, opening_letters, past_comments},
     parse_stack::{NoTree, UNCHECKED, on_parse_stack, parse_sql, with_pg_tree},
     ranges::is_id_byte,
     session::{Classification, Unguarded, Writes},
@@ -47,6 +48,7 @@ pub(crate) fn sqlite_classification(sql: &str, readonly: bool) -> Classification
         writes: if readonly { Writes::No } else { Writes::Yes },
         unguarded: unguarded(sql),
         transaction_control: keyword_in(
+            Engine::Sqlite,
             sql,
             &["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"],
         ),
@@ -56,16 +58,17 @@ pub(crate) fn sqlite_classification(sql: &str, readonly: bool) -> Classification
     }
 }
 
-/// Whether `sql`'s leading keyword is one of `words`, compared without allocating.
-fn keyword_in(sql: &str, words: &[&str]) -> bool {
-    let keyword = leading_keyword(sql);
+/// Whether `sql`'s leading keyword on `engine` is one of `words`, compared without allocating.
+fn keyword_in(engine: Engine, sql: &str, words: &[&str]) -> bool {
+    let keyword = leading_keyword(engine, sql);
     words.iter().any(|w| w.eq_ignore_ascii_case(keyword))
 }
 
-/// Whether a statement without columns reports a row count: DML, possibly under WITH, and
-/// the Postgres commands whose tag counts rows. DDL, SET and transaction control count none.
-pub(crate) fn counts_rows(sql: &str) -> bool {
-    keyword_in(sql, COUNTING)
+/// Whether a statement on `engine` without columns reports a row count: DML, possibly under
+/// WITH, and the Postgres commands whose tag counts rows. DDL, SET and transaction control count
+/// none.
+pub(crate) fn counts_rows(engine: Engine, sql: &str) -> bool {
+    keyword_in(engine, sql, COUNTING)
 }
 
 const COUNTING: &[&str] = &[
@@ -217,6 +220,11 @@ fn mysql_read_texts<T>(sql: &str, read: impl Fn(&str) -> Option<T>) -> Option<T>
 /// character or the end follows, and `/* */` except `/*!` and `/*+`, which are code.
 /// The keyword is always a slice of `sql`, empty at its end when a comment runs to the end.
 pub(crate) fn mysql_leading_keyword(sql: &str) -> &str {
+    opening_letters(past_mysql_comments(sql))
+}
+
+/// `sql` past the whitespace and comments [`mysql_leading_keyword`] skips.
+pub(crate) fn past_mysql_comments(sql: &str) -> &str {
     let mut rest = sql;
     loop {
         rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
@@ -224,19 +232,16 @@ pub(crate) fn mysql_leading_keyword(sql: &str) -> &str {
         let line = b.first() == Some(&b'#')
             || (rest.starts_with("--") && crate::ranges::mysql_dashes_comment(b.get(2)));
         if line {
-            rest = rest.find('\n').map_or(&rest[rest.len()..], |i| &rest[i..]);
+            let ends = line_comment_ends(Engine::Mysql);
+            rest = rest.find(ends).map_or(&rest[rest.len()..], |i| &rest[i..]);
         } else if rest.starts_with("/*") && !matches!(b.get(2), Some(b'!' | b'+')) {
             rest = rest[2..]
                 .find("*/")
                 .map_or(&rest[rest.len()..], |i| &rest[i + 4..]);
         } else {
-            break;
+            return rest;
         }
     }
-    let end = rest
-        .find(|c: char| !c.is_ascii_alphabetic())
-        .unwrap_or(rest.len());
-    &rest[..end]
 }
 
 /// Whether `sql`'s leading MySQL keyword is SET or USE, read as written or with every
@@ -249,29 +254,14 @@ pub(crate) fn mysql_changes_settings(sql: &str) -> bool {
     set(sql) || mysql_readings(&mysql_lexemes(sql, true), false).is_some_and(|[code, _]| set(&code))
 }
 
-/// The ASCII letters that open `sql` past whitespace, `--` and `/* */` comments, parsable or not.
-/// Always a slice of `sql` in its own case; empty when no letter opens the text, or when a block
-/// comment never ends.
-pub fn leading_keyword(sql: &str) -> &str {
-    let mut rest = sql;
-    loop {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = after
-                .find('\n')
-                .map_or(&after[after.len()..], |i| &after[i..]);
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after
-                .find("*/")
-                .map_or(&after[after.len()..], |i| &after[i + 2..]);
-        } else {
-            break;
-        }
+/// The ASCII letters that open `sql` past the whitespace and comments `engine` skips, parsable or
+/// not. Always a slice of `sql` in its own case; empty when no letter opens the text, or when a
+/// block comment never ends.
+pub fn leading_keyword(engine: Engine, sql: &str) -> &str {
+    if engine == Engine::Mysql {
+        return mysql_leading_keyword(sql);
     }
-    let end = rest
-        .find(|c: char| !c.is_ascii_alphabetic())
-        .unwrap_or(rest.len());
-    &rest[..end]
+    opening_letters(past_comments(engine, sql, line_comment_ends(engine)))
 }
 
 /// Classifies one MySQL statement (or a mis-split text of several) with sqlparser's MySqlDialect.
@@ -1141,7 +1131,8 @@ fn mysql_lexemes_with(sql: &str, backslash_escapes: bool, mode: Versioned) -> Ve
                     || (sql[i..].starts_with("--")
                         && crate::ranges::mysql_dashes_comment(b.get(i + 2))) =>
             {
-                let end = sql[i..].find('\n').map_or(b.len(), |k| i + k);
+                let ends = line_comment_ends(Engine::Mysql);
+                let end = sql[i..].find(ends).map_or(b.len(), |k| i + k);
                 (end, Lexeme::Comment(&sql[i..end]))
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
@@ -1345,7 +1336,8 @@ pub(crate) fn parser_text(sql: &str) -> Cow<'_, str> {
         let end =
             |close: &str, from: usize| rest[from..].find(close).map(|p| from + p + close.len());
         let len = match first {
-            b'-' if rest.starts_with("--") => end("\n", 2),
+            // The line end itself is copied by the next turn.
+            b'-' if rest.starts_with("--") => rest.find(line_comment_ends(Engine::Sqlite)),
             b'/' if rest.starts_with("/*") => match end("*/", 2) {
                 Some(len) => Some(len),
                 None => break,
@@ -1558,7 +1550,7 @@ fn pg_tree_classification(parsed: &pg_query::ParseResult) -> PgClass {
 pub(crate) fn cancel_saves_nothing(engine: Engine, sql: &str) -> bool {
     match engine {
         Engine::Postgres => with_pg_tree(sql, pg_is_atomic).unwrap_or(false),
-        Engine::Sqlite => keyword_in(sql, SQLITE_ATOMIC),
+        Engine::Sqlite => keyword_in(engine, sql, SQLITE_ATOMIC),
         #[cfg(feature = "duckdb")]
         Engine::Duckdb => crate::duckdb::stop_undoes(sql),
         #[cfg(not(feature = "duckdb"))]
@@ -1713,7 +1705,7 @@ mod tests {
             "insert into t values (1)",
             "/* x */ With d AS (DELETE FROM t) SELECT 1",
         ] {
-            assert!(counts_rows(sql), "{sql}");
+            assert!(counts_rows(Engine::Postgres, sql), "{sql}");
         }
         for sql in [
             "CREATE TABLE t(a)",
@@ -1722,7 +1714,7 @@ mod tests {
             "PRAGMA foo",
             "",
         ] {
-            assert!(!counts_rows(sql), "{sql}");
+            assert!(!counts_rows(Engine::Postgres, sql), "{sql}");
         }
     }
 

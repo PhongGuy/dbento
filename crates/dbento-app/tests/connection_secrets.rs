@@ -1,11 +1,12 @@
 use crate::support;
 
 use crate::support::{click_id, fill, form, opened, present, wait_real};
-use dbento_app::connection_dialog::Field;
+use dbento_app::connection_dialog::{ConnectionForm, Field, JumpHosts, JumpSecret};
 use dbento_app::launch::Target;
 use dbento_core::{SecretKey, SecretStore};
+use gpui_kit::component::input::InputState;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use std::sync::Arc;
 
 fn store(cx: &mut TestAppContext, o: &support::Opened) -> Arc<dyn SecretStore> {
@@ -197,4 +198,181 @@ fn test_connection_during_a_rename_finds_the_passphrase_under_the_old_name(
     // A found passphrase gets as far as decoding the stub key.
     assert!(!failed.contains("no passphrase was found"), "{failed}");
     assert!(failed.contains("not an encrypted PKCS#8 key"), "{failed}");
+}
+
+/// A tunnelled connection with two jump hosts, so its form shows every kind of secret.
+const TUNNELLED: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\njump = [\"ops@bastion\", \"dev@inner:2222\"]\n";
+
+type Secrets = Vec<Entity<InputState>>;
+
+/// Opens Edit on `tun`, types into every masked input and returns them all.
+fn all_typed(
+    cx: &mut TestAppContext,
+    win: AnyWindowHandle,
+    shell: &Entity<dbento_app::shell::Shell>,
+) -> (Entity<ConnectionForm>, Secrets) {
+    support::gear(cx, win, "tun");
+    wait_real(cx, "the jump hosts", |cx| {
+        present(cx, win, "conn-jump-hosts")
+    });
+    let f = shell.read_with(cx, |s, _| s.connection_form().cloned().unwrap());
+    let inputs = f.read_with(cx, |f, _| {
+        let own = [
+            Field::Password,
+            Field::KeyPassphrase,
+            Field::SshPassword,
+            Field::SshKeyPassphrase,
+            Field::ProxyPassword,
+        ]
+        .map(|field| f.input(field).clone());
+        let hops = [1, 2].into_iter().flat_map(|n| {
+            [JumpSecret::Password, JumpSecret::KeyPassphrase]
+                .map(|which| f.jump_input(n, which).unwrap())
+        });
+        own.into_iter().chain(hops).collect::<Secrets>()
+    });
+    assert_eq!(inputs.len(), 9, "five of the form and two for each hop");
+    for (ix, input) in inputs.iter().enumerate() {
+        // The proxy's row is not drawn while its tick is off, so no key reaches that one.
+        if ix == 4 {
+            cx.update_window(win, |_, w, cx| {
+                input.update(cx, |s, cx| s.set_value("Q9z", w, cx))
+            })
+            .unwrap();
+        } else {
+            type_into(cx, win, input);
+        }
+    }
+    assert_eq!(texts(cx, &inputs), vec!["Q9z"; 9], "typed into each");
+    (f, inputs)
+}
+
+/// Types as a keyboard does, so the input's own undo knows the text.
+fn type_into(cx: &mut TestAppContext, win: AnyWindowHandle, input: &Entity<InputState>) {
+    cx.update_window(win, |_, w, cx| {
+        input.update(cx, |s, cx| s.focus(w, cx));
+        w.render_frame(cx);
+        w.input("Q9z", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn texts(cx: &mut TestAppContext, inputs: &Secrets) -> Vec<String> {
+    let text = |i: &Entity<InputState>| i.read_with(cx, |s, _| s.value().to_string());
+    inputs.iter().map(text).collect()
+}
+
+fn assert_empty(cx: &mut TestAppContext, inputs: &Secrets, when: &str) {
+    assert_eq!(texts(cx, inputs), vec![""; inputs.len()], "{when}");
+}
+
+#[gpui_kit::test]
+fn cancel_save_and_delete_forget_every_secret(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNNELLED, 0);
+    let (_, inputs) = all_typed(cx, o.win, &o.shell);
+    click_id(cx, o.win, "conn-cancel");
+    click_id(cx, o.win, "discard-close");
+    assert_empty(cx, &inputs, "after Cancel");
+
+    let (_, inputs) = all_typed(cx, o.win, &o.shell);
+    click_id(cx, o.win, "conn-save");
+    wait_real(cx, "the dialog closes", |cx| {
+        !present(cx, o.win, "conn-dialog")
+    });
+    assert_empty(cx, &inputs, "after Save");
+
+    let (_, inputs) = all_typed(cx, o.win, &o.shell);
+    click_id(cx, o.win, "conn-delete");
+    click_id(cx, o.win, "delete-ok");
+    wait_real(cx, "the dialog closes", |cx| {
+        !present(cx, o.win, "conn-dialog")
+    });
+    assert_empty(cx, &inputs, "after Delete");
+}
+
+#[gpui_kit::test]
+fn a_window_that_closes_at_once_forgets_every_secret(cx: &mut TestAppContext) {
+    let s = support::started(cx, &format!("dbento = 1\n{TUNNELLED}"));
+    let (_, inputs) = all_typed(cx, s.win, &s.shell);
+    let closes = cx
+        .update_window(s.win, |_, w, cx| {
+            s.shell.update(cx, |sh, cx| sh.request_close(w, cx))
+        })
+        .unwrap();
+    assert!(closes, "nothing is left to wait for");
+    assert_empty(cx, &inputs, "after the close");
+}
+
+#[gpui_kit::test]
+fn a_window_that_waits_for_a_session_takes_the_dialog_away(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNNELLED, 0);
+    let (_, inputs) = all_typed(cx, o.win, &o.shell);
+    // One update throughout, so the session cannot end and take the window away in between.
+    let after = cx
+        .update_window(o.win, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("conn-dialog").is_some(), "open before the close");
+            let closes = o.shell.update(cx, |sh, cx| sh.request_close(w, cx));
+            assert!(!closes, "the open tab's session closes first");
+            w.render_frame(cx);
+            assert!(w.try_find("conn-dialog").is_none(), "gone while it waits");
+            // Nothing typed now may land in a form that nobody clears any more.
+            inputs
+                .iter()
+                .map(|input| {
+                    input.update(cx, |s, cx| s.focus(w, cx));
+                    w.input("Q9z", cx);
+                    input.read(cx).value().to_string()
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert_eq!(after, vec![""; inputs.len()]);
+}
+
+#[gpui_kit::test]
+fn a_question_over_the_dialog_goes_with_it(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNNELLED, 0);
+    let (_, inputs) = all_typed(cx, o.win, &o.shell);
+    click_id(cx, o.win, "conn-delete");
+    assert!(present(cx, o.win, "delete-ok"), "Delete tun?");
+    cx.update_window(o.win, |_, w, cx| {
+        let closes = o.shell.update(cx, |sh, cx| sh.request_close(w, cx));
+        assert!(!closes, "the open tab's session closes first");
+        w.render_frame(cx);
+        assert!(w.try_find("delete-ok").is_none(), "the question is gone");
+        assert!(w.try_find("conn-dialog").is_none(), "and so is the form");
+    })
+    .unwrap();
+    assert_empty(cx, &inputs, "after the close");
+}
+
+#[gpui_kit::test]
+fn a_typed_jump_secret_alone_is_a_change_to_discard(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNNELLED, 0);
+    support::gear(cx, o.win, "tun");
+    wait_real(cx, "the jump hosts", |cx| {
+        present(cx, o.win, "conn-jump-hosts")
+    });
+    let f = form(cx, &o);
+    assert!(!f.read_with(cx, |f, cx| f.unsaved(cx)), "nothing typed yet");
+    let hop = f.read_with(cx, |f, _| f.jump_input(2, JumpSecret::Password).unwrap());
+    type_into(cx, o.win, &hop);
+    assert_eq!(texts(cx, &vec![hop.clone()]), ["Q9z"], "typed");
+    click_id(cx, o.win, "conn-cancel");
+    assert!(present(cx, o.win, "discard-close"), "Discard changes?");
+    assert_eq!(texts(cx, &vec![hop]), ["Q9z"], "and nothing is lost yet");
+}
+
+#[gpui_kit::test]
+fn replaced_jump_hosts_leave_no_secret_behind(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNNELLED, 0);
+    let (f, inputs) = all_typed(cx, o.win, &o.shell);
+    cx.update_window(o.win, |_, w, cx| {
+        f.update(cx, |f, cx| f.set_jump_hosts(JumpHosts::Loading, w, cx))
+    })
+    .unwrap();
+    assert_empty(cx, &inputs[5..].to_vec(), "after new jump hosts");
+    assert_eq!(texts(cx, &inputs[..5].to_vec()), ["Q9z"; 5]);
 }

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use dbento_core::{Engine, QueryLanguage};
+use dbento_core::{Engine, QueryLanguage, line_comment_ends};
 use gpui_kit::base::ObservedElement;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
@@ -17,7 +17,6 @@ use crate::results_pane::{
     MORE_ROWS, MORE_ROWS_RELEASED, format_rows, kept_rows, row_count, stopped,
 };
 use crate::row_color::tag_mark;
-use crate::run_target::line_ends;
 use crate::runner::{StatementEnd, StopReason};
 use crate::sidebar::color_name;
 use crate::tab_model::{Aftermath, CapView, StatementResult, TabModel};
@@ -60,7 +59,7 @@ pub fn statement_label(sql: &str, engine: Option<Engine>) -> String {
         rest = rest.trim_start();
         if let Some(m) = marker.filter(|m| rest.starts_with(m)) {
             rest = rest[m.len()..]
-                .split_once(line_ends(engine))
+                .split_once(line_comment_ends(engine))
                 .map_or("", |(_, after)| after);
         } else if blocks && let Some(body) = rest.strip_prefix("/*") {
             rest = body.split_once("*/").map_or("", |(_, after)| after);

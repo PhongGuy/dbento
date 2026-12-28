@@ -1,6 +1,6 @@
 //! DuckDB text through the formatter, held against DuckDB's own tokens.
 
-use super::{FormatOptions, format_sql};
+use super::{FormatOptions, format_sql, format_text};
 use crate::Engine::{self, Duckdb, Postgres};
 use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
 
@@ -80,7 +80,8 @@ fn formatting_keeps_every_token_duckdb_reads() {
 #[test]
 fn text_the_two_lexers_read_apart_comes_back_unchanged() {
     let sql = "select  1e'\\' From  x, \\'  b'";
-    assert_ne!(format(Postgres, sql), sql, "the layout would change it");
+    let layout = format_text(Duckdb, sql, &FormatOptions::default());
+    assert_ne!(layout, sql, "the layout would change it");
     assert_eq!(format(Duckdb, sql), sql);
 }
 
@@ -89,7 +90,8 @@ fn text_the_two_lexers_read_apart_comes_back_unchanged() {
 #[test]
 fn a_comment_only_duckdb_reads_comes_back_unchanged() {
     let sql = "select 1e--a  b\nfrom t";
-    assert_ne!(format(Postgres, sql), sql, "the layout would change it");
+    let layout = format_text(Duckdb, sql, &FormatOptions::default());
+    assert_ne!(layout, sql, "the layout would change it");
     assert_eq!(format(Duckdb, sql), sql);
 }
 

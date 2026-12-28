@@ -1,6 +1,6 @@
 use crate::support::{Opened, open_connection_row, opened, present, started};
 use dbento_app::format::format_edit;
-use dbento_core::Engine::{Postgres, Sqlite};
+use dbento_core::Engine::{Duckdb, Mysql, Postgres, Sqlite};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -48,6 +48,35 @@ fn nothing_to_format_or_already_formatted_is_no_edit() {
     assert_eq!(format_edit(Sqlite, "", 0..0), None);
     assert_eq!(format_edit(Sqlite, "  -- c", 3..3), None);
     assert_eq!(format_edit(Sqlite, "SELECT 1;", 3..3), None);
+}
+
+/// A selection is laid out alone, but the text around it says which of its words are names.
+#[test]
+fn a_selected_name_keeps_its_case() {
+    let edit = |engine, sql: &str, part: &str| {
+        let at = sql.rfind(part).unwrap();
+        format_edit(engine, sql, at..at + part.len()).map(|(_, new)| new)
+    };
+    for (engine, sql, part) in [
+        (Mysql, "select * from begin", "begin"),
+        (Mysql, "select * from db.order", "order"),
+        (
+            Sqlite,
+            "create table t (a text default after, b int)",
+            "after, b int)",
+        ),
+        (Sqlite, "select 1 as filter, 2 as b", "filter"),
+        (Duckdb, "select {select: 1}", "select"),
+        // What follows is half typed, so the last word selected may be anything.
+        (Duckdb, "select {select: 'x", "select"),
+    ] {
+        assert_eq!(edit(engine, sql, part), None, "{sql}");
+    }
+    let sql = "select 1 as filter, 2 as b from t order by 1 desc limit 1";
+    assert_eq!(
+        edit(Sqlite, sql, "filter, 2 as b from t order by 1 desc"),
+        Some("filter, 2 AS b FROM t ORDER BY 1 DESC".to_owned())
+    );
 }
 
 #[gpui_kit::test]

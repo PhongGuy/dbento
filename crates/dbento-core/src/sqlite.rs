@@ -1049,7 +1049,12 @@ fn serve_script(
                                     let keeps_failure =
                                         !readonly || classification.transaction_control;
                                     let kind = kind(&stmt, body);
-                                    current = Some((stmt, counts_rows(body), keeps_failure, kind));
+                                    current = Some((
+                                        stmt,
+                                        counts_rows(Engine::Sqlite, body),
+                                        keeps_failure,
+                                        kind,
+                                    ));
                                     Some(Ok(Prepared {
                                         sql,
                                         classification,
@@ -1126,7 +1131,7 @@ fn serve_script(
 /// What `stmt` may read behind its back as it runs; `body` is its text past any filler. An
 /// EXPLAIN runs nothing.
 fn kind(stmt: &Statement<'_>, body: &str) -> Kind {
-    let keyword = leading_keyword(body);
+    let keyword = leading_keyword(Engine::Sqlite, body);
     if stmt.is_explain() != 0 {
         Kind::Other
     } else if keyword.eq_ignore_ascii_case("ANALYZE") {

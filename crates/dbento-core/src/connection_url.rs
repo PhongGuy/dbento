@@ -1,7 +1,10 @@
-//! Reads a pasted connection URL into a [`ConnectionSpec`], its password kept apart.
+//! Reads a pasted connection URL, connection string or login into a [`ConnectionSpec`], its
+//! password kept apart.
 //!
-//! Notes and errors hold only fixed words and counts, so text from the URL cannot reach them.
+//! Notes and errors hold only fixed words and counts, so pasted text cannot reach them.
 
+mod keywords;
+mod login;
 mod other;
 mod split;
 mod sql;
@@ -183,6 +186,36 @@ pub enum ConnectionUrlError {
         /// The kind, in fixed words.
         what: &'static str,
     },
+    /// A connection string that fits SQL Server and other databases alike.
+    #[error(
+        "This connection string does not say which database it is for. If it is for SQL Server, choose SQL Server and paste it again. Otherwise type the fields by hand."
+    )]
+    UnclearEngine,
+    /// A connection string of a kind that fills no form.
+    #[error(
+        "Dbento cannot fill the form from this kind of connection string. Type the fields by hand."
+    )]
+    OtherString,
+    /// A connection string whose values do not end in one certain place.
+    #[error(
+        "The connection string can be read in more than one way. Copy it without quotes around it and with single backslashes, put a value that holds ; or a quote in double quotes, or type the fields by hand."
+    )]
+    UnclearString,
+    /// A login without a scheme, on an engine or with hosts that need one.
+    #[error(
+        "The text holds a login but does not say which database it is for. Put the scheme in front, such as postgres://, or type the fields by hand."
+    )]
+    NoEngine,
+    /// A login without a scheme that leaves unclear where the password ends.
+    #[error(
+        "The login can be read in more than one way. Put the scheme in front, such as postgres://, and in the password write @ as %40, / as %2F, ? as %3F, # as %23 and % as %25."
+    )]
+    UnclearLogin,
+    /// A file URL whose path holds what looks like options.
+    #[error(
+        "Options in a file URL start with ?. Write & in the path as %26 and ; as %3B, or type the path by hand."
+    )]
+    UnclearFile,
 }
 
 /// Every scheme with its engine. A SQL scheme may also carry a driver, as in `mysql+pymysql`.
@@ -207,10 +240,42 @@ const SCHEMES: &[(&str, Engine)] = &[
     ("duckdb", Engine::Duckdb),
 ];
 
+/// Where a text is pasted, which decides how much of it may be read as a connection.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteInto {
+    /// A field that names a server, or the form as a whole.
+    Server,
+    /// A field that names a file, where `a:b@c.db` and `x;password=1.db` are legal names.
+    /// `//a:b@c` is none.
+    File,
+}
+
+/// Reads `text`, pasted into a form that stands on `form`. None is ordinary text that may land
+/// in the field. An error means the text must stay out of the field, and says why; neither it
+/// nor a note holds any of the text. The secret is only in [`UrlConnection::password`].
+pub fn read_pasted_connection(
+    text: &str,
+    form: Engine,
+    into: PasteInto,
+) -> Option<Result<UrlConnection, ConnectionUrlError>> {
+    // Keywords come first: the URL reader would take a leading `Server=` for a variable's name.
+    keywords::read(text, form, into)
+        .or_else(|| is_connection_url(text).then(|| parse_connection_url(text)))
+        .or_else(|| match into {
+            // A login's reader would take the end of `h,password=a@b` for the host.
+            PasteInto::Server if keywords::names_password(text) => {
+                Some(Err(ConnectionUrlError::OtherString))
+            }
+            PasteInto::Server => login::read(text, form),
+            PasteInto::File => login::read_for_file(text),
+        })
+}
+
 /// Whether pasted `text` must be kept out of a visible field: a known `scheme://` or a `jdbc:`
 /// anywhere in it, a line that starts with `sqlite:`, `duckdb:` or `file:`, or any `scheme://`
 /// with a userinfo, a `password` or an `authToken`.
-pub fn is_connection_url(text: &str) -> bool {
+fn is_connection_url(text: &str) -> bool {
     if holds_jdbc(text) || text.lines().any(starts_with_file_url) {
         return true;
     }
@@ -250,8 +315,8 @@ fn starts_with_file_url(line: &str) -> bool {
 
 /// Reads one pasted connection URL, also out of a `NAME="url"` line. The secret is only in
 /// `password`; a text that leaves unclear where the password ends is refused.
-pub fn parse_connection_url(text: &str) -> Result<UrlConnection, ConnectionUrlError> {
-    let text = unwrap(text)?;
+fn parse_connection_url(text: &str) -> Result<UrlConnection, ConnectionUrlError> {
+    let text = unquoted(value_of(one_line(text)?));
     if text.contains(char::is_whitespace) {
         return Err(ConnectionUrlError::NotAUrl);
     }
@@ -283,8 +348,8 @@ pub fn parse_connection_url(text: &str) -> Result<UrlConnection, ConnectionUrlEr
     }
 }
 
-/// The one line that holds the URL, without `export`, a `NAME=` and its quotes.
-fn unwrap(text: &str) -> Result<&str, ConnectionUrlError> {
+/// The one line of `text` that is neither blank nor a comment.
+fn one_line(text: &str) -> Result<&str, ConnectionUrlError> {
     let mut lines = text
         .lines()
         .map(str::trim)
@@ -293,11 +358,14 @@ fn unwrap(text: &str) -> Result<&str, ConnectionUrlError> {
     if lines.next().is_some() {
         return Err(ConnectionUrlError::SeveralLines);
     }
-    let value = value_of(line);
-    let unquoted = QUOTES
-        .into_iter()
-        .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote));
-    Ok(unquoted.unwrap_or(value))
+    Ok(line)
+}
+
+/// `text` without a pair of quotes around the whole.
+fn unquoted(text: &str) -> &str {
+    let mut quotes = QUOTES.into_iter();
+    let inner = quotes.find_map(|quote| text.strip_prefix(quote)?.strip_suffix(quote));
+    inner.unwrap_or(text)
 }
 
 const QUOTES: [char; 3] = ['\'', '"', '`'];
@@ -315,6 +383,13 @@ fn is_variable(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with(|c: char| c.is_ascii_digit())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `text` starts with `scheme://`, whatever the scheme.
+fn starts_with_scheme(text: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-');
+    text.split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.is_empty() && scheme.chars().all(allowed))
 }
 
 /// What follows `jdbc:`, or None without one.

@@ -1,7 +1,7 @@
 //! Pasted URLs of SQL Server, Redis, MongoDB, libSQL, SQLite and DuckDB, and the loader's word
 //! on every engine's result.
-use crate::connection_url::{check, encoded, leaks, passwords, secret, show};
-use dbento_core::{Edit, parse_connection_url, plan_edit};
+use crate::connection_url::{check, encoded, leaks, passwords, read, secret, show, shown};
+use dbento_core::{Edit, Engine, PasteInto, plan_edit, read_pasted_connection};
 
 #[test]
 fn sql_server() {
@@ -243,7 +243,7 @@ fn libsql() {
 
 #[test]
 fn files() {
-    check(&[
+    let rows = [
         ("sqlite:///x/a.db", "sqlite /x/a.db pw=-"),
         ("sqlite:////x/a.db", "sqlite /x/a.db pw=-"),
         ("sqlite:///a@b/c.db", "sqlite /a@b/c.db pw=-"),
@@ -270,7 +270,12 @@ fn files() {
             "Unsupported { what: \"MotherDuck databases\" }",
         ),
         ("sqlite:///x%zz", "BadEncoding { part: \"path\" }"),
-    ]);
+    ];
+    check(&rows);
+    for (url, want) in rows {
+        let read = read_pasted_connection(url, Engine::Sqlite, PasteInto::File);
+        assert_eq!(shown(read), want, "into a file field: {url}");
+    }
 }
 
 #[test]
@@ -332,7 +337,7 @@ fn names_and_places() {
         ("libsql://app-acme.turso.io", Some("app-acme")),
         ("sqlite:///x/my%20notes.db", Some("my-notes")),
     ] {
-        let c = parse_connection_url(url).unwrap();
+        let c = read(url).unwrap().unwrap();
         assert_eq!(c.suggested_name.as_deref(), name, "{url}");
     }
     for (url, here) in [
@@ -342,7 +347,7 @@ fn names_and_places() {
         ("redis:///1", true),
         ("sqlite:a.db", true),
     ] {
-        let c = parse_connection_url(url).unwrap();
+        let c = read(url).unwrap().unwrap();
         assert_eq!(c.on_this_machine(), here, "{url}");
     }
 }
@@ -362,7 +367,7 @@ fn a_complete_url_is_written_and_read_back_unchanged() {
         "file:./dev.db?mode=ro",
         "duckdb:x.duckdb",
     ] {
-        let spec = parse_connection_url(url).unwrap().spec;
+        let spec = read(url).unwrap().unwrap().spec;
         let edit = Edit::PutConnection {
             previous: None,
             name: "new".into(),
