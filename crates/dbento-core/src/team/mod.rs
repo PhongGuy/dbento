@@ -8,6 +8,7 @@ mod flows;
 mod machine;
 mod notice;
 mod team_file;
+mod told;
 mod toml_merge;
 
 use std::collections::HashSet;
@@ -230,9 +231,9 @@ pub(crate) fn sync_steps(
                 why = e;
                 continue;
             }
-            Err(e) => {
             // The next sync would not say where the copy is, but it still has the conflicts.
             Err(e @ SyncError::PutBack { .. }) => return Err(e),
+            Err(e) => {
                 why = e;
                 break;
             }
