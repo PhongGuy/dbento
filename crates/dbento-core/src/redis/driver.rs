@@ -28,6 +28,7 @@ use super::shape::{ShapeError, reply_to_rows};
 use super::stream::RedisStream;
 use super::table::CommandTable;
 use super::unanswered::Unanswered;
+use super::unsaved::saved_nothing;
 use crate::Secret;
 use crate::ca::CaPem;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
@@ -721,7 +722,15 @@ impl Driver for RedisSession {
             OnTruncate::Park => None,
             OnTruncate::Drain | OnTruncate::Close => limits.max_rows,
         };
-        let shaped = reply_to_rows(reply, cap).map_err(shape_failure)?;
+        let unsaved = saved_nothing(&shared.table, &statement.args, &reply);
+        let shaped = reply_to_rows(reply, cap).map_err(|e| {
+            let failure = shape_failure(e);
+            if unsaved {
+                failure.saving_nothing()
+            } else {
+                failure
+            }
+        })?;
         let (columns, stream) = RedisStream::new(shaped, limits, affected);
         if limits.on_truncate == OnTruncate::Close && stream.truncated() {
             shared.end("the result was cut short and on_truncate is Close".to_owned());

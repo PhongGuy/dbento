@@ -626,16 +626,23 @@ impl Served {
         let may_save = saves != Saves::Never && self.rpc.ended().is_none();
         self.unsettled.store(may_save, Ordering::Relaxed);
         let mut frames = self.rpc.stream(id, sql, fence);
+        // Only a refusal that is the server's first word proves that no statement ran.
+        let mut silent = true;
         let opened = loop {
             let frame = tokio::time::timeout(self.rpc.call_bound(), frames.next()).await;
             match frame {
                 Ok(Frame::Begin { statements }) => break Ok(statements),
                 Ok(Frame::Refused(e)) => {
-                    break Err(self.heard(call_error(&e, sql, self.rules.reading())));
+                    let error = self.heard(call_error(&e, sql, self.rules.reading()));
+                    break Err(if silent && e.never_ran() {
+                        error.saving_nothing()
+                    } else {
+                        error
+                    });
                 }
                 Ok(Frame::Unreadable { message }) => break Err(unreadable(&message)),
                 Ok(Frame::Closed(why)) => break Err(self.closed(why)),
-                Ok(_) => {}
+                Ok(_) => silent = false,
                 Err(_) => break Err(self.closed(self.rpc.unanswered("query_stream"))),
             }
         };

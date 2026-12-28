@@ -486,6 +486,12 @@ pub async fn redis_db() -> RedisDb {
     }
 }
 
+/// `redis_db` on a container of its own, whatever `DBENTO_REDIS_URL` names, for a test that changes
+/// settings of the whole server.
+pub async fn private_redis_db() -> RedisDb {
+    container().await
+}
+
 /// Two Valkey containers at a time in this process.
 fn slots() -> Arc<Semaphore> {
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();

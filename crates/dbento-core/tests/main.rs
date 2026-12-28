@@ -194,6 +194,7 @@ mod query_language;
 mod redis_catalog;
 mod redis_crate;
 mod redis_engine;
+mod redis_fate;
 mod redis_limits;
 mod redis_messages;
 mod redis_probe;
