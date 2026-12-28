@@ -1,5 +1,6 @@
-//! An index made by keys alone in a small window: the explorer's menu, the dialog, the run,
-//! and the explorer showing it without a refresh. Set DBENTO_SHOTS_DIR to keep the shots.
+//! One click focuses the explorer; the rest is keys, in a small window: the selected table's
+//! menu, New index, the dialog, the run, and the explorer showing the index without a refresh.
+//! Set DBENTO_SHOTS_DIR to keep the shots.
 mod common;
 
 use std::time::{Duration, Instant};
@@ -91,25 +92,16 @@ async fn an_index_is_made_by_keys_in_a_small_window() {
     })
     .await;
 
-    // The menu opens for the selected row; the palette then opens the dialog.
     key(&pilot, "shift-f10").await;
     until(&pilot, "the row's menu", |t| {
         find_node(t, "tree-menu-new-index").is_some()
     })
     .await;
     shot(&pilot, "new-index-menu.png").await;
-    key(&pilot, "escape").await;
-    until(&pilot, "the menu closed", |t| {
-        find_node(t, "tree-menu-new-index").is_none()
-    })
-    .await;
-    key(&pilot, "ctrl-shift-p").await;
-    until(&pilot, "the palette", |t| find_node(t, "palette").is_some()).await;
-    pilot.ok("type", json!({ "text": "New index" })).await;
-    until(&pilot, "the command", |t| {
-        named(t, "palette-row-0").is_some_and(|n| n.starts_with("New index"))
-    })
-    .await;
+    // The ninth item: open, query, two copies, count, two generates, import, then New index.
+    for _ in 0..9 {
+        key(&pilot, "down").await;
+    }
     key(&pilot, "enter").await;
     until(&pilot, "the form", |t| {
         named(t, "new-index-preview").as_deref() == Some("Give the index a name")
