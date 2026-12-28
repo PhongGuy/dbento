@@ -1,10 +1,15 @@
 //! Closing results in the pane: the X, the middle click and the menu, which result shows next,
 //! what is kept and said, and what the last close leaves.
+use dbento_app::app::{AppPaths, SavedState};
+use dbento_app::persist::load_json;
 use dbento_app::results_pane::ResultsPane;
+use dbento_app::runner::Event;
 use dbento_app::staged::GridRow;
 use dbento_core::{CellRef, EditValue, RelationKind};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use gpui_kit::{
+    AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext, px, size,
+};
 
 use crate::support::{
     LONG, MANY, Opened, click_id, label_of, launched, middle_click, opened, present, wait_real,
@@ -250,4 +255,167 @@ fn a_value_panel_draft_keeps_its_result(cx: &mut TestAppContext) {
     );
     assert_eq!(tabs(cx, &o), [0]);
     assert!(panel.read_with(cx, |p, _| p.pinned().is_some()));
+}
+
+/// The editor's height and the results body's, 0 while the pane is hidden.
+fn heights(cx: &mut TestAppContext, o: &Opened) -> (f32, f32) {
+    // A split settles over a few frames after a panel is hidden, shown or resized.
+    for _ in 0..4 {
+        cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    cx.update_window(o.win, |_, w, _| {
+        let high = |id: &'static str| {
+            w.try_find(id)
+                .map_or(0., |e| f32::from(e.bounds().size.height))
+        };
+        (high("editor"), high("result-grid"))
+    })
+    .unwrap()
+}
+/// `ran`, with the editor dragged to 200 px.
+fn split(cx: &mut TestAppContext, sql: &str) -> Opened {
+    let o = ran(cx, sql);
+    let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    let split = tab.read_with(cx, |t, _| t.split_state().clone());
+    cx.update_window(o.win, |_, w, cx| {
+        split.update(cx, |s, cx| s.resize_panel(0, px(200.), w, cx))
+    })
+    .unwrap();
+    let (editor, results) = heights(cx, &o);
+    assert!((editor - 200.).abs() < 1. && results > 100., "{editor}");
+    o
+}
+fn editor_focused(cx: &mut TestAppContext, o: &Opened) -> bool {
+    let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    let editor = tab.read_with(cx, |t, _| t.editor().clone());
+    cx.update_window(o.win, |_, w, cx| {
+        editor.read(cx).focus_handle(cx).is_focused(w)
+    })
+    .unwrap()
+}
+fn saved_height(o: &Opened) -> Option<f32> {
+    let path = AppPaths::in_dir(o.files.path()).state;
+    load_json::<SavedState>(&path).value.editor_height
+}
+fn close_window(cx: &mut TestAppContext, o: &Opened) {
+    let mut v = VisualTestContext::from_window(o.win, cx);
+    v.simulate_close();
+    wait_real(cx, "the window to close", |cx| cx.windows().is_empty());
+}
+
+#[gpui_kit::test]
+fn the_last_close_gives_the_editor_the_page_and_the_keys(cx: &mut TestAppContext) {
+    let o = split(cx, "SELECT 1; SELECT 2");
+    let (editor, results) = heights(cx, &o);
+    click_id(cx, o.win, ("result-close", 0usize));
+    assert_eq!(heights(cx, &o), (editor, results), "one is still open");
+    let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+    cx.update_window(o.win, |_, w, cx| {
+        table.read(cx).focus_handle(cx).focus(w, cx)
+    })
+    .unwrap();
+    click_id(cx, o.win, ("result-close", 1usize));
+    let (full, hidden) = heights(cx, &o);
+    assert_eq!(hidden, 0.);
+    assert!(full > editor + results, "{full}");
+    assert!(editor_focused(cx, &o));
+}
+
+#[gpui_kit::test]
+fn the_next_result_or_error_opens_the_pane_at_its_old_height(cx: &mut TestAppContext) {
+    let o = split(cx, "SELECT 1");
+    for next in [
+        "SELECT 2",
+        "SELEC 1",
+        "UPDATE t SET name = 'z' WHERE id = 1",
+    ] {
+        click_id(cx, o.win, ("result-close", 0usize));
+        assert_eq!(heights(cx, &o).1, 0.);
+        o.run(cx, next);
+        o.idle(cx);
+        let (editor, results) = heights(cx, &o);
+        assert!((editor - 200.).abs() < 1. && results > 100., "{next}");
+    }
+    click_id(cx, o.win, ("result-close", 0usize));
+    assert_eq!(heights(cx, &o).1, 0.);
+    o.model(cx).update(cx, |m, cx| {
+        m.apply(Event::ConnectFailed {
+            message: "refused".into(),
+            fix: None,
+            retarget: Vec::new(),
+        });
+        cx.notify();
+    });
+    assert!((heights(cx, &o).0 - 200.).abs() < 1.);
+    assert!(present(cx, o.win, "connect-error"), "the pane says why");
+}
+
+#[gpui_kit::test]
+fn a_hidden_pane_leaves_the_saved_height_alone(cx: &mut TestAppContext) {
+    let o = split(cx, "SELECT 1");
+    click_id(cx, o.win, ("result-close", 0usize));
+    assert_eq!(heights(cx, &o).1, 0.);
+    let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    assert_eq!(tab.read_with(cx, |t, cx| t.editor_height(cx)), Some(200.));
+    click_id(cx, o.win, "tab-new");
+    click_id(cx, o.win, ("tab", 0usize));
+    assert_eq!(heights(cx, &o).1, 0., "still hidden on the way back");
+    close_window(cx, &o);
+    assert_eq!(saved_height(&o), Some(200.));
+}
+
+#[gpui_kit::test]
+fn a_pane_shown_after_a_smaller_window_fits_as_an_open_one_does(cx: &mut TestAppContext) {
+    let [open, hidden] = [false, true].map(|hide| {
+        let o = split(cx, "SELECT 1");
+        cx.simulate_window_resize(o.win, size(px(1200.), px(900.)));
+        heights(cx, &o);
+        if hide {
+            click_id(cx, o.win, ("result-close", 0usize));
+        }
+        cx.simulate_window_resize(o.win, size(px(700.), px(420.)));
+        assert_eq!(heights(cx, &o).1 == 0., hide, "hidden until the next run");
+        o.run(cx, "SELECT 2");
+        o.idle(cx);
+        heights(cx, &o)
+    });
+    assert!(open.0 >= 60. && open.1 >= 60., "both have room: {open:?}");
+    let off = (open.0 - hidden.0).abs().max((open.1 - hidden.1).abs());
+    assert!(off < 2., "{open:?} open, {hidden:?} back from hidden");
+}
+
+#[gpui_kit::test]
+fn discarding_the_last_result_focuses_the_editor_and_keep_moves_nothing(cx: &mut TestAppContext) {
+    let o = edited(cx);
+    let before = heights(cx, &o);
+    for (answer, hides) in [("discard-keep", false), ("discard-edits", true)] {
+        click_id(cx, o.win, ("result-close", 0usize));
+        wait_real(cx, "the question", |cx| {
+            present(cx, o.win, "confirm-dialog")
+        });
+        click_id(cx, o.win, answer);
+        let now = heights(cx, &o);
+        assert_eq!(now == before, !hides, "{answer}");
+        assert_eq!(now.1 == 0., hides, "{answer}");
+    }
+    assert!(editor_focused(cx, &o));
+}
+
+#[gpui_kit::test]
+fn a_late_failure_of_no_statement_shows_while_the_pane_is_closed(cx: &mut TestAppContext) {
+    let o = split(cx, "SELECT 1");
+    click_id(cx, o.win, ("result-close", 0usize));
+    o.model(cx).update(cx, |m, cx| {
+        m.apply(Event::SettleFailed {
+            run_id: Some(m.run_id()),
+            stmt: None,
+            message: "deferred constraint failed".into(),
+        });
+        cx.notify();
+    });
+    assert_eq!(heights(cx, &o).1, 0.);
+    let says = label_of(cx, o.win, "status-session").unwrap_or_default();
+    assert!(says.contains("deferred constraint failed"), "{says:?}");
 }
