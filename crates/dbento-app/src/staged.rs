@@ -570,8 +570,8 @@ pub fn rejection_text(outcomes: &[ChangeOutcome]) -> String {
     format!("Nothing was committed: {reason}")
 }
 
-/// The banner for a COMMIT that failed: a server refusal, or a lost connection whose
-/// outcome is unknown.
+/// The banner for a COMMIT that failed: a refusal by the database, an error that leaves the save in
+/// doubt, or a lost connection whose outcome is unknown.
 pub fn commit_error_text(error: &ApplyError) -> String {
     match error {
         // SQLITE_BUSY and its extended codes: a lock the commit's release could not reach.
@@ -586,6 +586,10 @@ pub fn commit_error_text(error: &ApplyError) -> String {
             format!("Commit failed: {message}. Nothing was committed.")
         }
         ApplyError::CommitFailed(e) => format!("Commit failed: {e}. Nothing was committed."),
+        // The database answered, and its message tells the doubt.
+        ApplyError::CommitUnknown(ExecuteError::Database { message, .. }) => {
+            format!("Commit failed: {message}. Run the table query again to see what was saved.")
+        }
         ApplyError::ReadOnly
         | ApplyError::Connect(_)
         | ApplyError::Session(_)

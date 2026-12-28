@@ -234,7 +234,7 @@ pub(crate) struct SqliteDriver {
     unreported: Unreported,
     status: TxnCell,
     watch: Watch,
-    /// Raised by the commit hook; see `commit`.
+    /// Raised by the commit hook; see `send_job`.
     committed: Committed,
     /// The identity of the file the connection opened; `None` when it is not known.
     file: Option<FileId>,
@@ -741,7 +741,8 @@ impl SqliteDriver {
     }
 
     /// Queues `job` over `text` behind every earlier request; the worker publishes the
-    /// transaction state and then hands the result to `tell`.
+    /// transaction state and then hands the result to `tell`. The error of a commit that broke off
+    /// after SQLite began it says that part of it may have been saved.
     fn send_job<T: 'static>(
         &self,
         text: &str,
@@ -750,10 +751,18 @@ impl SqliteDriver {
     ) -> Result<(), ExecuteError> {
         let status = self.status.clone();
         let watch = self.watch.clone();
+        let committed = Arc::clone(&self.committed);
         let job = Box::new(move |conn: Option<&Connection>| {
             let result = match conn {
                 Some(c) => {
-                    let result = job(c).map_err(|e| error_behind(e, &watch));
+                    committed.store(false, Ordering::SeqCst);
+                    let result = job(c).map_err(|e| {
+                        let error = error_behind(e, &watch);
+                        match committed.load(Ordering::SeqCst) {
+                            true => error.doubting(COMMIT_BROKE),
+                            false => error,
+                        }
+                    });
                     status.publish(conn_state(c));
                     result
                 }
@@ -786,8 +795,7 @@ impl SqliteDriver {
 
     /// Commits the open transaction; `NotOpen` when none is. SQLite never leaves a transaction
     /// failed, so the `Failed` refusal is there only to match the other engines. Sets `sent` in the
-    /// poll that sends the COMMIT; dropped after it, a refusal is kept for `settle` or `close`. A
-    /// COMMIT that broke off after SQLite began it says that part of it may have been saved.
+    /// poll that sends the COMMIT; dropped after it, a refusal is kept for `settle` or `close`.
     pub(crate) async fn commit(&mut self, sent: &Arc<AtomicBool>) -> Result<(), TxnError> {
         self.settle_worker().await?;
         match self.transaction_state() {
@@ -797,18 +805,7 @@ impl SqliteDriver {
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
         let (reply, answer) = commit_answer(&self.unreported, sent);
-        let (lowered, raised) = (Arc::clone(&self.committed), Arc::clone(&self.committed));
-        let queued = self.send_job(
-            "",
-            move |c| {
-                lowered.store(false, Ordering::SeqCst);
-                c.execute_batch("COMMIT")
-            },
-            move |r| {
-                let broke = raised.load(Ordering::SeqCst);
-                reply.tell(r.map_err(|e| if broke { e.doubting(COMMIT_BROKE) } else { e }));
-            },
-        );
+        let queued = self.send_job("", |c| c.execute_batch("COMMIT"), move |r| reply.tell(r));
         if let Err(e) = queued {
             // The worker is gone, so no COMMIT went out.
             sent.store(false, Ordering::SeqCst);

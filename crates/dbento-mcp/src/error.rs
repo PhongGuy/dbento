@@ -928,23 +928,6 @@ mod tests {
         Engine::Libsql,
     ];
 
-    /// What the AI's approval records and what the app and the CLI tell must not differ.
-    #[test]
-    fn a_bare_database_error_is_unproven_here_exactly_where_the_other_surfaces_doubt_it() {
-        let db = ExecuteError::database("1", "refused");
-        let insert = "INSERT INTO t VALUES (1)";
-        let disagree: Vec<Engine> = EVERY_ENGINE
-            .into_iter()
-            .filter(|&engine| {
-                let unproven = ToolError::from_write(&db, engine, insert)
-                    .run_class()
-                    .is_none();
-                unproven != db.unsure_write(engine, insert).is_some()
-            })
-            .collect();
-        assert!(disagree.is_empty(), "{disagree:?}");
-    }
-
     /// A database error whose driver proved that nothing was saved, or told a doubt.
     fn marked(proved: bool, doubted: bool) -> ExecuteError {
         let mut e = ExecuteError::database("1", "refused");
@@ -1001,6 +984,7 @@ mod tests {
         assert_eq!(told.run_class(), None);
     }
 
+    /// What the AI's approval records and what the app and the CLI tell must not differ.
     #[test]
     fn the_run_class_and_the_told_doubt_follow_the_cores_verdict() {
         let insert = "INSERT INTO t VALUES (1)";

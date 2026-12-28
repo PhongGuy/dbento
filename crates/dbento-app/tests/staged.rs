@@ -245,6 +245,23 @@ fn a_refused_commit_and_a_lost_one_read_differently() {
     );
 }
 
+/// The database answered, so the connection did not close, and its error tells the doubt itself.
+#[test]
+fn a_commit_that_broke_off_tells_its_own_doubt_and_blames_no_connection() {
+    let mut error = ExecuteError::database(
+        "778",
+        "disk I/O error; part of it may have been saved; check before running it again",
+    );
+    if let ExecuteError::Database { unconfirmed, .. } = &mut error {
+        *unconfirmed = true;
+    }
+    assert_eq!(
+        commit_error_text(&ApplyError::CommitUnknown(error)),
+        "Commit failed: disk I/O error; part of it may have been saved; check before running it \
+         again. Run the table query again to see what was saved."
+    );
+}
+
 #[test]
 fn a_commit_refused_for_a_lock_names_who_may_hold_it() {
     let locked = "Commit failed: another connection still holds the database file (a query or \

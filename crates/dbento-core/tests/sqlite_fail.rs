@@ -5,10 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::support::{Fixture, run, sqlite_fixture};
-use dbento_core::{Engine, ExecuteError, Limits, OnTruncate, Session, SessionOptions, WriteFate};
+use crate::support::{Fixture, pairs, run, sqlite_fixture, val};
+use dbento_core::{
+    ApplyError, Change, Engine, ExecuteError, Limits, OnTruncate, Session, SessionOptions,
+    WriteFate,
+};
 #[cfg(unix)]
-use dbento_core::{TxnError, Workspace, connect};
+use dbento_core::{EditBatch, RelationRef, TxnError, Workspace, apply, connect};
 
 /// The driver's words for a write that a FAIL rule may have cut short.
 const DOUBT: &str = "a FAIL rule keeps the rows changed before the error, so part of it may have \
@@ -476,22 +479,28 @@ fn a_commit_that_fails_in_the_second_of_two_files_is_in_doubt() {
              INSERT INTO u VALUES (0, zeroblob(1000000))",
         )
         .unwrap();
-        // Ignored, the signal of the limit becomes an error of the write.
-        let out = std::process::Command::new("sh")
-            .args(["-c", "trap '' XFSZ; ulimit -f 512; exec \"$0\" \"$@\""])
-            .arg(std::env::current_exe().unwrap())
-            .args(["sqlite_fail::child_fails_to_commit_across_files"])
-            .args(["--exact", "--nocapture", "--test-threads=1"])
-            .env(TORN.0, fx.dir.path())
-            .env(TORN.1, way)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        let told = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{way}: {told}");
+        limited_child("child_fails_to_commit_across_files", &fx, way);
         assert_eq!(fx.count(COUNT), 1, "{way}: the first file keeps its row");
         assert_eq!(count(&other, "SELECT count(*) FROM u"), 1, "{way}");
     }
+}
+
+/// Runs the test `child` of this file on `fx` in a process that may not write past 256 KB of a file.
+#[cfg(unix)]
+fn limited_child(child: &str, fx: &Fixture, way: &str) {
+    // Ignored, the signal of the limit becomes an error of the write.
+    let out = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 512; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .arg(format!("sqlite_fail::{child}"))
+        .args(["--exact", "--nocapture", "--test-threads=1"])
+        .env(TORN.0, fx.dir.path())
+        .env(TORN.1, way)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let told = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{way}: {told}");
 }
 
 #[cfg(unix)]
@@ -548,4 +557,73 @@ async fn child_fails_to_commit_across_files() {
     tokio::time::timeout(Duration::from_secs(60), test)
         .await
         .expect("it ends in time");
+}
+
+/// Staged edits commit on a session of their own, and must tell the same doubt as a tab's Commit.
+#[cfg(unix)]
+#[test]
+fn a_commit_of_staged_edits_that_breaks_off_is_unknown() {
+    let fx = sqlite_fixture("PRAGMA journal_mode = WAL; CREATE TABLE t(a INTEGER)", "");
+    // Kept open, or closing it would empty the log, which must be longer than the child may write.
+    let log = rusqlite::Connection::open(fx.db_path()).unwrap();
+    log.execute_batch(
+        "PRAGMA wal_autocheckpoint = 0; CREATE TABLE u(b); INSERT INTO u VALUES (zeroblob(1000000))",
+    )
+    .unwrap();
+    limited_child("child_fails_to_commit_staged_edits", &fx, "staged");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_fails_to_commit_staged_edits() {
+    let Some(dir) = std::env::var_os(TORN.0) else {
+        return;
+    };
+    let test = async {
+        let ws = Workspace::open(Path::new(&dir)).unwrap();
+        let lite = ws.declared("lite").unwrap();
+        let mut s = connect(&ws, lite, None, SessionOptions::default())
+            .await
+            .unwrap();
+        let target = s.edit_target(&RelationRef::new("main", "t")).await.unwrap();
+        s.close().await.unwrap();
+        let values = pairs(&[("a", val("1"))]);
+        let batch = EditBatch::new(target, vec![Change::Insert { values }]).unwrap();
+        let applied = apply(&ws, lite, None, batch).await.unwrap();
+        let e = applied.commit().await.expect_err("the commit fails");
+        let ApplyError::CommitUnknown(cause) = &e else {
+            panic!("{e:?}");
+        };
+        assert!(
+            matches!(cause, ExecuteError::Database { code, .. } if code == "778"),
+            "{cause:?}"
+        );
+        assert!(cause.write_unconfirmed(), "{cause:?}");
+        let said = e.to_string();
+        assert!(!said.contains("no answer"), "SQLite did answer: {said}");
+        assert!(said.contains("part of it may have been saved"), "{said}");
+    };
+    tokio::time::timeout(Duration::from_secs(60), test)
+        .await
+        .expect("it ends in time");
+}
+
+/// SQLite refuses this COMMIT before it begins to write, so nothing of it can be saved.
+#[tokio::test]
+async fn a_refused_commit_of_staged_edits_says_that_nothing_was_committed() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE p(a INTEGER PRIMARY KEY);
+         CREATE TABLE t(a INTEGER REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+        "",
+    );
+    let target = fx.target("t").await;
+    let values = pairs(&[("a", val("1"))]);
+    let changes = vec![Change::Insert { values }];
+    let applied = fx.apply_changes(&target, changes).await.unwrap();
+    let e = applied.commit().await.expect_err("the key check fails");
+    let ApplyError::CommitFailed(cause) = &e else {
+        panic!("{e:?}");
+    };
+    assert!(!cause.write_unconfirmed(), "{cause:?}");
+    assert_eq!(fx.count(COUNT), 0);
 }

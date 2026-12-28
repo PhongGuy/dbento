@@ -44,8 +44,9 @@ pub enum ApplyError {
     #[error("the commit failed, so nothing was committed: {0}")]
     CommitFailed(ExecuteError),
     /// COMMIT got no answer from the database (the connection ended, or the commit timed
-    /// out or was cancelled), so whether the changes were saved is unknown.
-    #[error("the commit got no answer, so whether the changes were saved is unknown: {0}")]
+    /// out or was cancelled), or an error that may have followed the save, so whether the
+    /// changes were saved is unknown.
+    #[error("the commit did not finish, so whether the changes were saved is unknown: {0}")]
     CommitUnknown(ExecuteError),
     /// Not every change touched exactly one row; nothing was committed.
     #[error("the changes were rolled back")]
@@ -97,11 +98,13 @@ impl Applied {
     }
 
     /// Commits the transaction, then closes the session. A refusal by the database is
-    /// [`ApplyError::CommitFailed`]; any other failure is [`ApplyError::CommitUnknown`].
+    /// [`ApplyError::CommitFailed`]; any other failure, and a database error that leaves the save
+    /// in doubt, is [`ApplyError::CommitUnknown`].
     pub async fn commit(self) -> Result<(), ApplyError> {
         self.finish("COMMIT").await.map_err(|e| match e {
-            ExecuteError::Database { .. } => ApplyError::CommitFailed(e),
-            other @ (ExecuteError::Timeout
+            ExecuteError::Database { .. } if !e.write_unconfirmed() => ApplyError::CommitFailed(e),
+            other @ (ExecuteError::Database { .. }
+            | ExecuteError::Timeout
             | ExecuteError::Cancelled
             | ExecuteError::ReadOnlyViolation { .. }
             | ExecuteError::Unsupported { .. }

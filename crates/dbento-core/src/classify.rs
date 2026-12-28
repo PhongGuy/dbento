@@ -1614,19 +1614,13 @@ fn pg_detaches_partition(cmd: &pg_query::protobuf::Node) -> bool {
     )
 }
 
-/// Whether an error that `engine` answered `sql` with leaves open what it saved, outside a
-/// transaction. Only Postgres commits as it goes and is still sure to undo every other statement;
-/// a text whose tree cannot be read counts as one that may. `sql` must be one statement's text.
-pub(crate) fn error_may_follow_a_commit(engine: Engine, sql: &str) -> bool {
-    engine == Engine::Postgres && with_pg_tree(sql, pg_commits_as_it_goes).unwrap_or(true)
-}
-
 /// Whether an error that `engine` answered the write `sql` with surely undid it, outside a
-/// transaction. A new engine says false until it is measured. The rules of
-/// `error_may_follow_a_commit` hold for `sql`.
+/// transaction. Postgres does, but for a kind that commits as it goes; a text whose tree cannot be
+/// read counts as one. A new engine says false until it is measured. `sql` must be one statement's
+/// text.
 pub(crate) fn error_undoes_write(engine: Engine, sql: &str) -> bool {
     match engine {
-        Engine::Postgres => !error_may_follow_a_commit(engine, sql),
+        Engine::Postgres => with_pg_tree(sql, |tree| !pg_commits_as_it_goes(tree)).unwrap_or(false),
         Engine::Sqlite | Engine::Duckdb => true,
         Engine::Mysql
         | Engine::Mssql
@@ -2144,7 +2138,7 @@ mod pg_tests {
 
 #[cfg(test)]
 mod cancel_tests {
-    use super::{cancel_saves_nothing, error_may_follow_a_commit, error_undoes_write};
+    use super::{cancel_saves_nothing, error_undoes_write};
     use crate::{Engine, parse_stack::fail_next_reads};
 
     fn check(engine: Engine, atomic: bool, statements: &[&str]) {
@@ -2212,7 +2206,7 @@ mod cancel_tests {
     }
 
     #[test]
-    fn a_postgres_error_leaves_open_what_only_a_kind_that_commits_as_it_goes_saved() {
+    fn a_postgres_error_undoes_every_write_but_a_kind_that_commits_as_it_goes() {
         for sql in [
             "CALL p()",
             "/* c */ call p(1);",
@@ -2228,10 +2222,7 @@ mod cancel_tests {
             "DROP INDEX CONCURRENTLY i",
             "ALTER TABLE t DETACH PARTITION p CONCURRENTLY",
         ] {
-            assert!(error_may_follow_a_commit(Engine::Postgres, sql), "{sql}");
-            for engine in [Engine::Sqlite, Engine::Duckdb, Engine::Mysql] {
-                assert!(!error_may_follow_a_commit(engine, sql), "{engine:?}: {sql}");
-            }
+            assert!(!error_undoes_write(Engine::Postgres, sql), "{sql}");
         }
         for sql in [
             "INSERT INTO t VALUES (1)",
@@ -2247,13 +2238,8 @@ mod cancel_tests {
             "COPY t FROM '/tmp/x'",
             "COMMIT",
         ] {
-            assert!(!error_may_follow_a_commit(Engine::Postgres, sql), "{sql}");
+            assert!(error_undoes_write(Engine::Postgres, sql), "{sql}");
         }
-        fail_next_reads(1);
-        assert!(error_may_follow_a_commit(
-            Engine::Postgres,
-            "INSERT INTO t VALUES (1)"
-        ));
     }
 
     #[test]
@@ -2274,14 +2260,6 @@ mod cancel_tests {
             ] {
                 assert!(!error_undoes_write(engine, sql), "{engine:?}: {sql}");
             }
-        }
-        for (sql, undone) in [
-            ("INSERT INTO t VALUES (1)", true),
-            ("GRANT SELECT ON t TO u", true),
-            ("CALL p()", false),
-            ("VACUUM t", false),
-        ] {
-            assert_eq!(error_undoes_write(Engine::Postgres, sql), undone, "{sql}");
         }
         fail_next_reads(1);
         assert!(!error_undoes_write(

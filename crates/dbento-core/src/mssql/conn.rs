@@ -2418,7 +2418,7 @@ mod tests {
             );
             assert_eq!(said.matches("may have committed").count(), 1, "{said}");
             assert_eq!(said.matches("check before").count(), 1, "{said}");
-            // The app looks for the advice at the end to mark the statement as unsure.
+            // The app looks for this advice to mark the statement as unsure.
             assert!(said.ends_with("check before running it again"), "{said}");
             // Batch 0 of two ran, and asking for batch 1 answered with the verdict.
             let mut trail = crate::RunTrail::default();

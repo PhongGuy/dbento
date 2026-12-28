@@ -1479,7 +1479,7 @@ enum Cut {
     Over(After),
 }
 
-// The statement was sent, but a value in its reply cannot be read. `unsure_write` knows its code.
+// The statement was sent, but a value in its reply cannot be read, so nothing proves what it saved.
 fn unreadable(message: &str) -> ExecuteError {
     ExecuteError::Database {
         code: "reply".to_owned(),

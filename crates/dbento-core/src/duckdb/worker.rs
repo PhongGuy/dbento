@@ -422,6 +422,9 @@ fn stop_undid_transaction() -> ExecuteError {
     )
 }
 
+/// What the error of a write that Dbento panicked on adds.
+const PANICKED: &str = "it may have been saved; check before running it again";
+
 /// Runs one statement under a panic guard. The columns reply lives outside the guarded
 /// closure, so a failure before it goes out answers `Execute` and one after is an event.
 /// A write's failure before it applied is kept for the session when its caller is gone.
@@ -545,7 +548,14 @@ fn run_statement(
             return closing;
         }
         Ok(Err(e)) => e,
-        Err(panic) => ExecuteError::database("panic", panic_text(panic.as_ref())),
+        Err(panic) => {
+            let error = ExecuteError::database("panic", panic_text(panic.as_ref()));
+            // DuckDB itself did not fail, so it may have saved the write before the panic.
+            match commit || (before != TxnState::Open && may_write()) {
+                true => error.doubting(PANICKED),
+                false => error,
+            }
+        }
     };
     let failure = Failure {
         step: failed(failure, &answer),
