@@ -1261,3 +1261,20 @@ fn a_paused_footer_keeps_its_level_while_other_results_grow(cx: &mut TestAppCont
         "the sentence names what all results hold now"
     );
 }
+
+#[gpui_kit::test]
+fn a_failed_statements_time_moves_to_its_notes_tooltip(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    o.run(cx, "SELECT * FROM nope");
+    o.idle(cx);
+    resize(cx, &o, 2_400.);
+    let time = label_of(cx, o.win, "footer-elapsed").expect("a failure shows its time");
+    let note = label_of(cx, o.win, "footer-note").unwrap();
+    resize(cx, &o, 480.);
+    assert!(
+        !present(cx, o.win, "footer-elapsed"),
+        "no room for the time"
+    );
+    let want = format!("{note}\n{time}");
+    assert_eq!(note_tooltip(cx, &o).as_deref(), Some(want.as_str()));
+}

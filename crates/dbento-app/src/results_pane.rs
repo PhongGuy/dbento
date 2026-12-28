@@ -4436,7 +4436,7 @@ impl Render for ResultsPane {
             let capacity_words = capacity_text(r.store.end());
             let elapsed_words =
                 elapsed_text(m, r.stmt, Instant::now()).filter(|_| running.is_none());
-            let rows_tip = compact
+            let moved = compact
                 .then(|| {
                     let words: Vec<_> = elapsed_words
                         .iter()
@@ -4524,7 +4524,7 @@ impl Render for ResultsPane {
                                                     .aria_label(rows.clone())
                                                     .test_support()
                                                     .whitespace_nowrap()
-                                                    .when_some(rows_tip, |d, tip| {
+                                                    .when_some(moved.clone(), |d, tip| {
                                                         d.tooltip(move |window, cx| {
                                                             theme::tooltip(tip.clone(), window, cx)
                                                         })
@@ -4549,6 +4549,12 @@ impl Render for ResultsPane {
                                     let short = short.filter(|_| level >= 1);
                                     let cut = last || short.is_some();
                                     let tip = note_tip(&text, remedy.as_deref(), cut);
+                                    // Without a row count the note's tooltip carries the time.
+                                    let time = moved.filter(|_| last && !counts_rows);
+                                    let tip = match (tip, time) {
+                                        (Some(tip), Some(time)) => Some(format!("{tip}\n{time}")),
+                                        (tip, _) => tip,
+                                    };
                                     div()
                                         .id("footer-note")
                                         .role(Role::Label)
