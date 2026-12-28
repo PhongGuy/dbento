@@ -615,3 +615,23 @@ fn a_workspace_closed_during_the_pick_is_not_used(cx: &mut TestAppContext) {
     assert_eq!(picked(cx, &o), None, "no dialog on a closed workspace");
     assert!(!present(cx, o.win, "import-dialog"));
 }
+
+#[gpui_kit::test]
+fn a_connection_removed_during_the_pick_says_so(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    let path = csv(&o, "id,name\n1,a\n");
+    menu(cx, &o);
+    std::fs::write(
+        o.fx.dir.path().join("dbento.toml"),
+        "dbento = 1\n[connections.other]\nengine = \"sqlite\"\npath = \"data/app.db\"\n",
+    )
+    .unwrap();
+    crate::support::files_changed(cx, &o);
+    cx.simulate_path_prompt_response(move |_| Some(vec![path.clone()]));
+    cx.run_until_parked();
+    assert_eq!(
+        label_of(cx, o.win, "notice").as_deref(),
+        Some("lite is no longer in this workspace, so nothing was opened.")
+    );
+    assert!(!present(cx, o.win, "import-dialog"));
+}

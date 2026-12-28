@@ -20,7 +20,7 @@ fn s3_window(cx: &mut TestAppContext, s3: &S3Moto) -> Started {
 fn open(cx: &mut TestAppContext, s: &Started, bucket: &str, key: &str) {
     let (shell, bucket, key) = (s.shell.clone(), bucket.to_owned(), key.to_owned());
     cx.update_window(s.win, |_, w, cx| {
-        shell.update(cx, |sh, cx| sh.open_object(0, bucket, key, w, cx))
+        shell.update(cx, |sh, cx| sh.open_object("s3", bucket, key, w, cx))
     })
     .unwrap();
 }

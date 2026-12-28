@@ -1,6 +1,6 @@
 //! New tab with no tab open and nothing selected in the explorer: it asks which connection
 //! to open on, or offers to make one when the workspace has none.
-use crate::derived_tabs::tab_conns;
+use crate::derived_tabs::{assert_says_gone, install, tab_conns};
 use crate::support::{Started, click_id, label_of, present, started, wait_real};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Focusable as _, TestAppContext};
@@ -77,4 +77,17 @@ fn new_tab_in_a_workspace_without_connections_opens_the_new_connection_dialog(
     ctrl_t(cx, &s);
     wait_real(cx, "the dialog", |cx| present(cx, s.win, "conn-name"));
     assert!(!present(cx, s.win, "pick-connection-dialog"));
+}
+
+// TWO after `lite` was removed.
+const NO_LITE: &str = "dbento = 1\n[connections.rw]\nengine = \"sqlite\"\npath = \"app.db\"\n";
+
+#[gpui_kit::test]
+fn a_pick_removed_while_the_picker_is_open_opens_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, TWO);
+    ctrl_t(cx, &s);
+    install(cx, &s, NO_LITE);
+    click_id(cx, s.win, ("pick-connection", 0usize));
+    assert!(tab_conns(cx, &s).is_empty());
+    assert_says_gone(cx, &s, "lite");
 }

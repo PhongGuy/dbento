@@ -963,7 +963,7 @@ impl Shell {
                     this.view_definition(connection, object.clone(), window, cx)
                 }
                 DefinitionPanelEvent::OpenInTab { connection, sql } => {
-                    this.open_sql(connection, sql, window, cx)
+                    this.open_sql(connection, sql, window, cx);
                 }
                 DefinitionPanelEvent::Close => this.set_dock(Dock::Closed, cx),
             },
@@ -1671,12 +1671,15 @@ impl Shell {
         &mut self,
         connection: &str,
         object: ObjectRef,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(sidebar) = self.sidebar.clone() else {
             return;
         };
+        if !self.may_open_on(connection, window, cx) {
+            return;
+        }
         self.definition_panel
             .update(cx, |p, cx| p.loading(connection, object.clone(), cx));
         self.set_dock(Dock::Definition, cx);
@@ -1759,31 +1762,37 @@ impl Shell {
         self.value_panel.update(cx, |p, cx| p.follow(tab, cx));
     }
 
-    /// A new tab on `connection` (else the active tab's, else the first) holding `sql`, marked
-    /// saved; never runs.
+    /// A new tab on `connection` holding `sql`, marked saved; never runs. A connection that is
+    /// gone opens nothing and says so.
     pub fn open_sql(
         &mut self,
         connection: &str,
         sql: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(ws) = self.workspace.clone() else {
-            return;
-        };
-        let Some(conn) = self.fallback_connection(&ws, Some(connection), cx) else {
-            return;
-        };
-        // The new tab is the one pushed; nothing opens while the window closes.
-        let before = self.tabs.len();
-        self.open_connection_named(&conn, window, cx);
-        let Some(tab) = self.tabs.get(before).cloned() else {
-            return;
-        };
+    ) -> Option<Entity<QueryTab>> {
+        let tab = self.open_unnumbered(connection, window, cx)?;
+        self.number_untitled(&tab, cx);
         tab.update(cx, |t, cx| {
             t.set_sql(sql, window, cx);
             t.mark_saved(cx);
         });
+        Some(tab)
+    }
+
+    // Whether what the user aimed at connection `name` may go on. One that is gone gets a
+    // warning notice instead; a closing window or no workspace refuses quietly.
+    fn may_open_on(&self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ws) = self.workspace.as_ref().filter(|_| !self.closing) else {
+            return false;
+        };
+        if ws.connection(name).is_some() {
+            return true;
+        }
+        let text = HandOverRefused::Gone(name.to_owned()).to_string();
+        let kind = ui::NoticeKind::Warning;
+        ui::notice(window, cx, ui::Notice { text, kind });
+        false
     }
 
     /// Opens `req.sql` in a new tab on exactly the connection it was written for, and runs it when
@@ -1808,7 +1817,6 @@ impl Shell {
             return Err(HandOverRefused::NoTab);
         }
         accepted(window, cx);
-        // Not `open_sql`, which falls back to another connection when the name is gone.
         let Some(tab) = self.open_unnumbered(name, window, cx) else {
             return Err(HandOverRefused::NoTab);
         };
@@ -1905,7 +1913,8 @@ impl Shell {
             return;
         };
         if ws.connection(connection).is_some() {
-            return self.open_sql(connection, sql, window, cx);
+            self.open_sql(connection, sql, window, cx);
+            return;
         }
         let owned = sql.to_owned();
         self.ask_connection(
@@ -1914,12 +1923,14 @@ impl Shell {
             sql,
             window,
             cx,
-            move |shell, name, window, cx| shell.open_sql(name, &owned, window, cx),
+            move |shell, name, window, cx| {
+                shell.open_sql(name, &owned, window, cx);
+            },
         );
     }
 
     // Warns that `gone` no longer exists and asks which declared connection to use instead,
-    // handing the pick to `open`; Cancel opens nothing.
+    // handing the pick to `open`, which must refuse a name gone since; Cancel opens nothing.
     fn ask_connection(
         &mut self,
         ws: &Workspace,
@@ -2105,22 +2116,12 @@ impl Shell {
         Some(ws.connections().get(ix)?.name().to_owned())
     }
 
-    // The connection a tab opens on: `wanted` when it resolves, else the active tab's, else
-    // the first declared one.
-    fn fallback_connection(
-        &self,
-        ws: &Workspace,
-        wanted: Option<&str>,
-        cx: &App,
-    ) -> Option<String> {
-        let active = self
-            .tab()
-            .map(|t| t.read(cx).model().read(cx).spec().connection.clone());
-        let resolves = |name: &&str| ws.connection(name).is_some();
-        wanted
-            .filter(resolves)
-            .map(str::to_owned)
-            .or_else(|| active.filter(|a| resolves(&a.as_str())))
+    // The connection for SQL that names none: the active tab's, else the first declared one.
+    // SQL meant for a named connection never comes here.
+    fn unnamed_connection(&self, ws: &Workspace, cx: &App) -> Option<String> {
+        self.tab()
+            .map(|t| t.read(cx).model().read(cx).spec().connection.clone())
+            .filter(|name| ws.connection(name).is_some())
             .or_else(|| Some(ws.connections().first()?.name().to_owned()))
     }
 
@@ -2187,7 +2188,8 @@ impl Shell {
         }
     }
 
-    /// As `open_connection`, on a declared or derived connection; nothing for an unknown name.
+    /// As `open_connection`, on a declared or derived connection; one that is gone opens nothing
+    /// and says so.
     pub fn open_connection_named(
         &mut self,
         name: &str,
@@ -2200,13 +2202,17 @@ impl Shell {
     }
 
     // Opens and activates a new tab on connection `name` without naming it, for callers that
-    // give it a file or an origin; activating the new tab connects it.
+    // give it a file or an origin; activating the new tab connects it. A connection that is
+    // gone opens nothing and says so.
     fn open_unnumbered(
         &mut self,
         name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<QueryTab>> {
+        if !self.may_open_on(name, window, cx) {
+            return None;
+        }
         let tab = self.push_tab(name, Drafts::new_id(), window, cx)?;
         self.activate(self.tabs.len() - 1, window, cx);
         Some(tab)
@@ -2329,7 +2335,7 @@ impl Shell {
                 this.open_relation_named(&name, rel, RelationKind::Table, window, cx);
             }
             // No session opened, so nothing is lost by reconnecting without asking.
-            QueryTabEvent::Retry => this.reconnect_tab(tab, cx),
+            QueryTabEvent::Retry => this.reconnect_asked(tab, window, cx),
             QueryTabEvent::Retarget(uses) => this.allow_new_targets(tab, uses.clone(), window, cx),
             QueryTabEvent::EditConnection => {
                 let name = tab.read(cx).model().read(cx).spec().connection.clone();
@@ -2406,7 +2412,8 @@ impl Shell {
         }
     }
 
-    /// As `open_relation`, on a declared or derived connection by name.
+    /// As `open_relation`, on a declared or derived connection by name; one that is gone opens
+    /// nothing and says so.
     pub fn open_relation_named(
         &mut self,
         connection: &str,
@@ -2415,15 +2422,15 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_open_on(connection, window, cx) {
+            return;
+        }
         let Some(conn) = (self.workspace.as_ref())
             .and_then(|ws| ws.connection(connection))
             .map(Cow::into_owned)
         else {
             return;
         };
-        if self.closing {
-            return;
-        }
         let recent = TableRef {
             connection: conn.name().to_owned(),
             rel: rel.clone(),
@@ -2458,7 +2465,8 @@ impl Shell {
     /// tab's preview: the active tab when it is a preview, else the preview opened from it,
     /// else a new preview after the other tabs. A preview on another connection, or whose SQL
     /// the user edited, is pinned and a new one opens. The preview is activated, selects a
-    /// single landed row and records the hop for Back. False when no connection has that name.
+    /// single landed row and records the hop for Back. False, with a notice, when no connection
+    /// has that name.
     pub fn open_filtered(
         &mut self,
         connection: &str,
@@ -2467,10 +2475,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !(self.workspace.as_ref()).is_some_and(|ws| ws.connection(connection).is_some()) {
-            return false;
-        }
-        if self.closing {
+        if !self.may_open_on(connection, window, cx) {
             return false;
         }
         let origin = self.tab().cloned();
@@ -2638,16 +2643,13 @@ impl Shell {
     /// reads the value's first page at once.
     pub fn open_key(
         &mut self,
-        connection: usize,
+        connection: &str,
         db: u32,
         key: Vec<u8>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(name) = self.declared_name(connection) else {
-            return;
-        };
-        if let Some(tab) = self.open_unnumbered(&name, window, cx) {
+        if let Some(tab) = self.open_unnumbered(connection, window, cx) {
             tab.update(cx, |t, cx| t.open_key(db, key, cx));
             // Opening selected the bare connection before the tab became the key's.
             if let Some(ix) = self.active.filter(|&ix| self.tabs.get(ix) == Some(&tab)) {
@@ -2661,20 +2663,17 @@ impl Shell {
         }
     }
 
-    /// Opens S3 object `key` in `bucket` of declared connection `connection` in a tab of its
-    /// own, reading its metadata and preview at once.
+    /// Opens S3 object `key` in `bucket` of connection `connection` in a tab of its own,
+    /// reading its metadata and preview at once.
     pub fn open_object(
         &mut self,
-        connection: usize,
+        connection: &str,
         bucket: String,
         key: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(name) = self.declared_name(connection) else {
-            return;
-        };
-        if let Some(tab) = self.open_unnumbered(&name, window, cx) {
+        if let Some(tab) = self.open_unnumbered(connection, window, cx) {
             tab.update(cx, |t, cx| t.open_object(bucket, key, cx));
             // Opening recorded the tab while it still had a draft; it now has none to keep.
             self.save_session(cx);
@@ -2767,7 +2766,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.import_open() || self.import_spec(connection, None).is_none() {
+        if self.import_open() || !self.may_open_on(connection, window, cx) {
             return;
         }
         let Some(dir) = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()) else {
@@ -2792,8 +2791,8 @@ impl Shell {
             // never used. The file's likely format is read off the UI thread beside the table
             // describe; a guess that fails to run leaves the form on CSV.
             let file = path.clone();
-            let Ok(Some(work)) = this.update(cx, |shell, cx| {
-                let spec = shell.import_spec(&connection, Some(&dir))?;
+            let Ok(Some(work)) = this.update_in(cx, |shell, window, cx| {
+                let spec = shell.import_spec(&connection, &dir, window, cx)?;
                 let describe = describe_import(spec, rel);
                 let work = crate::tokio_bridge::spawn(cx, async move {
                     let guess =
@@ -2812,7 +2811,7 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| {
                 // The workspace may have closed or reloaded during the describe, so the dialog
                 // runs on a spec taken from it now.
-                let Some(spec) = shell.import_spec(&connection, Some(&dir)) else {
+                let Some(spec) = shell.import_spec(&connection, &dir, window, cx) else {
                     return;
                 };
                 match described {
@@ -2846,13 +2845,17 @@ impl Shell {
     }
 
     // The runner spec for an import on `connection` of the open workspace; None while closing,
-    // without that connection, or when the open workspace is not the one in folder `dir`.
-    fn import_spec(&self, connection: &str, dir: Option<&Path>) -> Option<RunnerSpec> {
-        let ws = self.workspace.clone()?;
-        if self.closing
-            || ws.connection(connection).is_none()
-            || dir.is_some_and(|dir| ws.dir() != dir)
-        {
+    // when the open workspace is not the one in folder `dir`, or, with a notice, when the
+    // connection is gone.
+    fn import_spec(
+        &self,
+        connection: &str,
+        dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<RunnerSpec> {
+        let ws = self.workspace.clone().filter(|ws| ws.dir() == dir)?;
+        if !self.may_open_on(connection, window, cx) {
             return None;
         }
         Some(RunnerSpec {
@@ -2963,7 +2966,8 @@ impl Shell {
         &self.recent_tables
     }
 
-    // Connections are named in palette rows; a name the workspace no longer has opens nothing.
+    // Connections are named in palette rows; a name the workspace no longer has opens nothing
+    // and says so.
     fn on_palette(&mut self, event: &PaletteEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             PaletteEvent::OpenTable(t) => {
@@ -3036,7 +3040,8 @@ impl Shell {
 
     /// Activates the tab holding `q`, else opens it in a new tab on its folder's connection
     /// (no folder: the active tab's, else the first). A folder whose connection is gone asks
-    /// which to use. A failed read shows "Cannot open".
+    /// which to use, judged by the workspace now, not when `q` was listed. A failed read shows
+    /// "Cannot open".
     pub fn open_saved(&mut self, q: &SavedQuery, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ws) = self.workspace.clone() else {
             return;
@@ -3053,9 +3058,8 @@ impl Shell {
             Err(e) => return show_error("Cannot open", e.to_string(), window, cx),
         };
         // A folder naming a connection that is gone asks rather than landing on another one.
-        if q.connection().is_none()
-            && let Some(gone) = ws.folder_connection(q.path())
-        {
+        let folder = ws.folder_connection(q.path());
+        if let Some(gone) = folder.clone().filter(|name| ws.connection(name).is_none()) {
             let q = q.clone();
             let sql = text.clone();
             return self.ask_connection(
@@ -3067,7 +3071,7 @@ impl Shell {
                 move |shell, name, window, cx| shell.open_saved_on(&q, name, text, window, cx),
             );
         }
-        let Some(conn) = self.fallback_connection(&ws, q.connection(), cx) else {
+        let Some(conn) = folder.or_else(|| self.unnamed_connection(&ws, cx)) else {
             return;
         };
         self.open_saved_on(q, &conn, text, window, cx);
@@ -4565,12 +4569,10 @@ impl Shell {
                 }
                 SidebarEvent::Delete(item) => this.delete_item(item, window, cx),
                 SidebarEvent::NewQuery { connection, sql } => {
-                    this.open_sql(connection, sql, window, cx)
+                    this.open_sql(connection, sql, window, cx);
                 }
                 SidebarEvent::OpenIndex { connection, sql } => {
-                    let before = this.tabs.len();
-                    this.open_sql(connection, sql, window, cx);
-                    if let Some(tab) = this.tabs.get(before).cloned() {
+                    if let Some(tab) = this.open_sql(connection, sql, window, cx) {
                         tab.update(cx, |t, cx| t.run_all(cx));
                     }
                 }
@@ -4606,12 +4608,12 @@ impl Shell {
                     connection,
                     db,
                     key,
-                } => this.open_key(*connection, *db, key.clone(), window, cx),
+                } => this.open_key(connection, *db, key.clone(), window, cx),
                 SidebarEvent::OpenObject {
                     connection,
                     bucket,
                     key,
-                } => this.open_object(*connection, bucket.clone(), key.clone(), window, cx),
+                } => this.open_object(connection, bucket.clone(), key.clone(), window, cx),
                 SidebarEvent::DownloadObject { connection, key } => {
                     this.download_object(connection, key.clone(), window, cx)
                 }
@@ -4739,7 +4741,7 @@ impl Shell {
                 "Reconnecting",
                 window,
                 cx,
-                move |shell, _, cx| shell.reconnect_tab(&tab, cx),
+                move |shell, window, cx| shell.reconnect_asked(&tab, window, cx),
             );
         }
         let name = tab.read(cx).session_conn().name().to_owned();
@@ -4772,9 +4774,9 @@ impl Shell {
             if reply.recv().await != Ok(1) {
                 return;
             }
-            let _ = this.update(cx, |shell, cx| {
+            let _ = this.update_in(cx, |shell, window, cx| {
                 if let Some(tab) = tab.upgrade() {
-                    shell.reconnect_tab(&tab, cx);
+                    shell.reconnect_asked(&tab, window, cx);
                 }
             });
         })
@@ -4953,6 +4955,19 @@ impl Shell {
         .detach();
     }
 
+    // `reconnect_tab` when the user asked for it: a connection gone meanwhile is named.
+    fn reconnect_asked(
+        &mut self,
+        tab: &Entity<QueryTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = tab.read(cx).session_conn().name().to_owned();
+        if self.tabs.contains(tab) && self.may_open_on(&name, window, cx) {
+            self.reconnect_tab(tab, cx);
+        }
+    }
+
     /// Reconnects `tab` on the current dbento.toml; nothing while closing or once the tab
     /// or its connection is gone.
     fn reconnect_tab(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) {
@@ -4984,7 +4999,7 @@ impl Shell {
         let answer = confirm::ask_retarget(uses.clone(), window, cx);
         let targets = Arc::clone(&self.services.ssh.env_targets);
         let tab = tab.downgrade();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if answer.recv().await != Ok(true) {
                 return;
             }
@@ -4994,12 +5009,12 @@ impl Shell {
                     .unwrap_or_else(|e| Err(e.to_string()))
             });
             let outcome = pinned.await.unwrap_or_else(|e| Err(e.to_string()));
-            let _ = this.update(cx, |shell, cx| {
+            let _ = this.update_in(cx, |shell, window, cx| {
                 let Some(tab) = tab.upgrade() else {
                     return;
                 };
                 match outcome {
-                    Ok(()) => shell.reconnect_tab(&tab, cx),
+                    Ok(()) => shell.reconnect_asked(&tab, window, cx),
                     Err(message) => {
                         let model = tab.read(cx).model().clone();
                         model.update(cx, |m, cx| {
@@ -5060,7 +5075,11 @@ impl Shell {
                 ui::notice(window, cx, notice);
                 return;
             }
-            Err(_) => return,
+            Err(SwitchBlocked::Unknown) => {
+                self.may_open_on(name, window, cx);
+                return;
+            }
+            Err(SwitchBlocked::Closed | SwitchBlocked::Same | SwitchBlocked::Browse) => return,
         };
         let settled = self.settle(closing, cx);
         self.keep_closing(settled, cx);

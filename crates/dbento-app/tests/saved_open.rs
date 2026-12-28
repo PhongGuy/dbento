@@ -1,6 +1,6 @@
 //! Opening a saved query: on its folder's connection, or, when that folder names a
 //! connection that no longer resolves, on none until the user picks one.
-use crate::derived_tabs::{tab_conns, with_shell};
+use crate::derived_tabs::{assert_says_gone, install, tab_conns, with_shell};
 use crate::support::{Started, click_id, label_of, present, started};
 use dbento_core::SavedQuery;
 use gpui_kit::TestAppContext;
@@ -120,4 +120,38 @@ fn a_query_outside_any_folder_still_opens_on_the_active_connection(cx: &mut Test
     with_shell(cx, &s, |sh, w, cx| sh.open_saved(&q, w, cx));
     assert_eq!(tab_conns(cx, &s), ["rw", "rw"]);
     assert!(!present(cx, s.win, "pick-connection-dialog"));
+}
+
+// TWO after `lite` was removed.
+const NO_LITE: &str = "dbento = 1\n[connections.rw]\nengine = \"sqlite\"\npath = \"app.db\"\n";
+
+#[gpui_kit::test]
+fn a_query_listed_before_its_connection_left_asks_the_same(cx: &mut TestAppContext) {
+    let s = started(cx, TWO);
+    let q = saved(cx, &s, "queries/lite/a.sql", "SELECT 2");
+    assert_eq!(q.connection(), Some("lite"));
+    install(cx, &s, NO_LITE);
+    assert_asks_instead(cx, &s, &q, "lite");
+}
+
+#[gpui_kit::test]
+fn a_query_listed_before_its_connection_came_back_opens_on_it(cx: &mut TestAppContext) {
+    let s = started(cx, NO_LITE);
+    let q = saved(cx, &s, "queries/lite/a.sql", "SELECT 2");
+    assert_eq!(q.connection(), None);
+    install(cx, &s, TWO);
+    with_shell(cx, &s, |sh, w, cx| sh.open_saved(&q, w, cx));
+    assert!(!present(cx, s.win, "pick-connection-dialog"));
+    assert_eq!(tab_conns(cx, &s), ["lite"]);
+}
+
+#[gpui_kit::test]
+fn a_pick_removed_while_the_picker_is_open_opens_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, TWO);
+    let q = saved(cx, &s, "queries/pg-old/q.sql", "SELECT 1");
+    assert_asks_instead(cx, &s, &q, "pg-old");
+    install(cx, &s, NO_LITE);
+    click_id(cx, s.win, ("pick-connection", 0usize));
+    assert_eq!(tab_conns(cx, &s), ["rw"]);
+    assert_says_gone(cx, &s, "lite");
 }
