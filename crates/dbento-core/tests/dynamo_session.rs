@@ -1,8 +1,8 @@
 //! DynamoDB sessions on Moto: reads, paging, writes, refusals and connect failures.
 #![cfg(feature = "dynamodb")]
 use dbento_core::{
-    ConnectError, ExecuteError, Flavor, Limits, OnTruncate, ReadOnlyEnforcement, Secret,
-    SessionOptions, TruncatedBy, Workspace, connect,
+    ConnectError, Engine, ExecuteError, Flavor, Limits, OnTruncate, ReadOnlyEnforcement, Secret,
+    SessionOptions, TruncatedBy, Workspace, WriteFate, connect,
 };
 use dbento_testkit::{DY_ACCESS_KEY, DY_SECRET, DY_SECRET_VAR, ORDERS};
 
@@ -160,4 +160,28 @@ async fn an_unknown_region_or_a_missing_secret_is_open() {
         Err(other) => panic!("{other}"),
         Ok(_) => panic!("connected without a secret"),
     }
+}
+
+// Moto takes a duplicate INSERT, so the refusals here are those of the key itself.
+#[tokio::test]
+async fn a_write_the_server_refused_saved_nothing_and_says_so() {
+    let fx = dy("").await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    read(&mut s, "INSERT INTO \"h\" VALUE {'id': 'kept', 'v': '1'}").await;
+    for sql in [
+        "INSERT INTO \"h\" VALUE {'id': 1, 'v': '2'}",
+        "INSERT INTO \"h\" VALUE {'v': '2'}",
+    ] {
+        let e = failure(&mut s, sql).await;
+        assert_eq!(
+            e.write_fate(Engine::Dynamodb, sql),
+            WriteFate::NotSaved,
+            "{sql}: {e:?}"
+        );
+        assert_eq!(e.unsure_write(Engine::Dynamodb, sql), None, "{sql}");
+        assert_eq!(code_of(e), "ValidationException", "{sql}");
+    }
+    assert_eq!(fx.db.count("h").await, 1);
+    let kept = read(&mut s, "SELECT v FROM \"h\" WHERE id = 'kept'").await;
+    assert_eq!(kept.rows, [vec![text("1")]]);
 }

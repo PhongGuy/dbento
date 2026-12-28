@@ -29,6 +29,41 @@ const AUTH: [&str; 4] = [
     "ExpiredTokenException",
 ];
 
+/// The codes DynamoDB turns a request down with before it changes an item. Any other code may be
+/// that of something in between, which can answer after it passed the request on.
+const REFUSALS: [&str; 21] = [
+    "AccessDeniedException",
+    "ConditionalCheckFailedException",
+    "DuplicateItemException",
+    "ExpiredTokenException",
+    "IncompleteSignatureException",
+    "InvalidClientTokenId",
+    "InvalidSignatureException",
+    "ItemCollectionSizeLimitExceededException",
+    "LimitExceededException",
+    "MissingAuthenticationTokenException",
+    "ProvisionedThroughputExceededException",
+    "ReplicatedWriteConflictException",
+    "RequestLimitExceeded",
+    "ResourceInUseException",
+    "ResourceNotFoundException",
+    "SerializationException",
+    "ThrottlingException",
+    "TransactionConflictException",
+    "UnknownOperationException",
+    "UnrecognizedClientException",
+    "ValidationException",
+];
+
+/// Whether a request that got no answer had a connection to go out on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    No,
+    Yes,
+    /// It failed without a word from hyper, most likely before it was sent.
+    Unproven,
+}
+
 /// What went wrong, independent of whether a statement or the ping asked.
 enum Failure {
     Refused(DynamoOp),
@@ -46,10 +81,10 @@ enum Failure {
         hint: Option<String>,
     },
     Timeout(String),
-    /// The transport failed; `sent` when the request had a connection to go out on.
+    /// The transport failed.
     Unreachable {
         cause: String,
-        sent: bool,
+        sent: Sent,
     },
     /// The answer broke off after a head that was no refusal.
     Cut {
@@ -59,10 +94,12 @@ enum Failure {
     Service {
         code: String,
         message: String,
-        /// A 4xx: the request was turned down, so nothing ran.
+        /// A 4xx: the request was turned down.
         refused: bool,
     },
     Http(u16),
+    /// The request could not be built, so nothing was sent.
+    Unbuilt(String),
     Other(String),
 }
 
@@ -119,29 +156,76 @@ where
             // The SDK also reports what fails before hyper has the request this way, such as
             // credentials that never came, an endpoint it cannot use or a failed signature.
             let hyper = in_chain::<hyper_util::client::legacy::Error>(&error);
-            let sent = hyper.is_some_and(|e| !e.is_connect());
+            let sent = match hyper {
+                Some(e) if e.is_connect() => Sent::No,
+                Some(_) => Sent::Yes,
+                None => Sent::Unproven,
+            };
             Failure::Unreachable { cause, sent }
         }
-        SdkError::ConstructionFailure(_)
-        | SdkError::ResponseError(_)
-        | SdkError::ServiceError(_) => Failure::Other(cause),
+        SdkError::ConstructionFailure(_) => Failure::Unbuilt(cause),
+        SdkError::ResponseError(_) | SdkError::ServiceError(_) => Failure::Other(cause),
         // SdkError is non-exhaustive; a variant added later is still a transport failure.
         _ => Failure::Other(cause),
     }
 }
 
-/// The failure of a statement. One that may write and may have been sent says that it may have
-/// been saved, unless a 4xx refused it; over HTTP the session goes on, unless its tunnel is gone.
+/// The failure of a statement. A write that was never sent, or that a 4xx refused with one of
+/// `REFUSALS`, carries the proof that it saved nothing. One whose answer was lost, cut or a 5xx
+/// says that it may have been saved; any other 4xx carries neither. Over HTTP the session goes on,
+/// unless its tunnel is gone.
 pub(crate) fn statement_error<E>(error: CallError<E>, kind: Kind) -> ExecuteError
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
     let failure = classify(error);
+    let nothing_saved = saved_nothing(&failure);
+    let error = unproven(failure, kind);
+    if nothing_saved {
+        error.saving_nothing()
+    } else {
+        error
+    }
+}
+
+/// `statement_error` of a page after the first. The statement ran by then, so nothing proves that
+/// it saved nothing, and a ValidationException most likely means that the token went stale.
+pub(crate) fn later_page_error<E>(error: CallError<E>, kind: Kind) -> ExecuteError
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    stale_token(unproven(classify(error), kind))
+}
+
+/// Whether `failure` shows that its request never left, or that DynamoDB turned it down.
+fn saved_nothing(failure: &Failure) -> bool {
+    match failure {
+        Failure::Refused(_)
+        | Failure::TunnelRefused(_)
+        | Failure::Credentials { .. }
+        | Failure::Unbuilt(_) => true,
+        Failure::Unreachable { sent, .. } => *sent == Sent::No,
+        Failure::Service { code, refused, .. } => *refused && REFUSALS.contains(&code.as_str()),
+        Failure::TunnelDown { .. }
+        | Failure::Timeout(_)
+        | Failure::Cut { .. }
+        | Failure::Http(_)
+        | Failure::Other(_) => false,
+    }
+}
+
+/// The failure of a statement of `kind` with its doubt, if it has one, and no proof.
+fn unproven(failure: Failure, kind: Kind) -> ExecuteError {
     if kind != Kind::Select {
         if let Failure::TunnelDown { sent: true, .. } = &failure {
             return ExecuteError::answer_lost(TUNNEL_CLOSED, false);
         }
-        if let Failure::Unreachable { cause, sent: true } | Failure::Cut { cause, .. } = &failure {
+        if let Failure::Unreachable {
+            cause,
+            sent: Sent::Yes,
+        }
+        | Failure::Cut { cause, .. } = &failure
+        {
             return ExecuteError::answer_lost(cause.as_str(), true);
         }
         // DynamoDB may have applied a write it answers with a 5xx, and a body that is not its
@@ -197,7 +281,7 @@ fn plain(failure: Failure) -> ExecuteError {
             format!("HTTP {status}"),
             format!("the endpoint answered HTTP {status} with a body that is not DynamoDB JSON"),
         ),
-        Failure::Unreachable { cause, .. } | Failure::Other(cause) => {
+        Failure::Unreachable { cause, .. } | Failure::Unbuilt(cause) | Failure::Other(cause) => {
             ExecuteError::database("transport", cause)
         }
     }
@@ -212,7 +296,7 @@ fn is_proxy(e: &ConnectError) -> bool {
 }
 
 /// A ValidationException on a request that carried a NextToken gains STALE_TOKEN_HINT.
-pub(crate) fn stale_token(error: ExecuteError) -> ExecuteError {
+fn stale_token(error: ExecuteError) -> ExecuteError {
     if let ExecuteError::Database { code, .. } = &error
         && code == "ValidationException"
     {
@@ -262,7 +346,7 @@ where
             "{target}: the endpoint answered HTTP {status} with a body that is not DynamoDB JSON"
         ),
         Failure::Refused(op) => format!("{target}: {} was refused", op.name()),
-        Failure::Other(cause) => format!("{target}: {cause}"),
+        Failure::Unbuilt(cause) | Failure::Other(cause) => format!("{target}: {cause}"),
     };
     Some(ConnectError::Open { message })
 }

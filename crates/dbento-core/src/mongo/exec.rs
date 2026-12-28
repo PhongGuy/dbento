@@ -9,12 +9,17 @@ use mongodb::error::{Error, ErrorKind};
 use mongodb::options::SelectionCriteria;
 
 use super::parse::{MongoMethod, MongoOp};
+use super::render::decode;
 use crate::session::{ExecuteError, Writes};
 
 const MAX_TIME_EXPIRED: i32 = 50;
 const UNAUTHORIZED: i32 = 13;
-/// Code 9 by number, as a `writeErrors` entry gives it, and by name.
-const FAILED_TO_PARSE: [&str; 2] = ["9", "FailedToParse"];
+const FAILED_TO_PARSE: i32 = 9;
+/// The codes that turn one document down before it changes: BadValue, FailedToParse, TypeMismatch,
+/// DollarPrefixedFieldName, ImmutableField, DocumentValidationFailure and DuplicateKey.
+const DOCUMENT_REFUSED: [i32; 7] = [2, FAILED_TO_PARSE, 14, 52, 66, 121, 11000];
+/// The filter operators that compute something from each document.
+const EVALUATES: [&str; 2] = ["$where", "$expr"];
 
 /// The command as sent: the statement timeout applied and, for `insertOne` and `insertMany`,
 /// a fresh ObjectId at the front of each document without `_id`. `use` sends nothing, so it
@@ -53,7 +58,8 @@ pub(crate) fn sendable(op: &MongoOp, timeout: Option<Duration>) -> Result<Docume
         Err(e) => Err(with_detail(
             ExecuteError::database("driver", e.to_string()),
             "the command could not be encoded, so nothing was sent",
-        )),
+        )
+        .saving_nothing()),
     }
 }
 
@@ -130,28 +136,166 @@ pub(crate) fn reply_failure(reply: &Document) -> Option<ExecuteError> {
     })
 }
 
-/// `reply_failure` for a write method. A multi update can land documents and still reply with no
-/// count, so a failed `updateMany` says so, unless the server could not parse it.
+/// `reply_failure` for a write method, with the proof when the reply shows that nothing was saved.
+/// `updateMany` and `deleteMany` can change documents and still reply with no count, so without
+/// a proof their failure says so.
 pub(crate) fn write_failure(op: &MongoOp, reply: &Document) -> Option<ExecuteError> {
     let failure = reply_failure(reply)?;
-    let many = matches!(
-        op,
-        MongoOp::Method {
-            method: MongoMethod::UpdateMany,
-            ..
-        }
-    );
-    // The server parses the whole update before it changes a document, so that refusal is certain.
-    let open = matches!(&failure, ExecuteError::Database { code, .. }
-        if !FAILED_TO_PARSE.contains(&code.as_str()));
-    Some(if many && open && !failure.write_unconfirmed() {
-        failure.doubting(
-            "the update may or may not have changed some documents before it failed; check the \
-             data before running it again",
-        )
+    if refused_whole(op, reply) {
+        return Some(failure.saving_nothing());
+    }
+    let MongoOp::Method { method, .. } = op else {
+        return Some(failure);
+    };
+    let did = if *method == MongoMethod::UpdateMany {
+        "the update may or may not have changed"
+    } else if *method == MongoMethod::DeleteMany {
+        "the delete may or may not have removed"
     } else {
+        return Some(failure);
+    };
+    Some(if failure.write_unconfirmed() {
         failure
+    } else {
+        failure.doubting(&format!(
+            "{did} some documents before it failed; check the data before running it again"
+        ))
     })
+}
+
+/// Whether `reply`, an `ok: 1` one, proves that `op` saved nothing: it counts nothing written,
+/// has no write concern error, and each of its errors has a code that is certain for `op`.
+fn refused_whole(op: &MongoOp, reply: &Document) -> bool {
+    let MongoOp::Method { method, command } = op else {
+        return false;
+    };
+    if upserts(command) {
+        return false;
+    }
+    let codes: &[i32] = if refuses_by_document(*method) {
+        &DOCUMENT_REFUSED
+    } else if *method == MongoMethod::UpdateMany && !evaluates_documents(command) {
+        // The server parses the whole update before it changes a document.
+        &[FAILED_TO_PARSE]
+    } else {
+        return false;
+    };
+    let none_written = reply.get("n").and_then(number) == Some(0.0) && rows_affected(reply) == 0;
+    if !none_written || reply.contains_key("writeConcernError") {
+        return false;
+    }
+    let Ok(errors) = reply.get_array("writeErrors") else {
+        return false;
+    };
+    let listed = |entry: &Bson| {
+        let code = entry.as_document().and_then(|e| e.get("code"));
+        code.and_then(number)
+            .is_some_and(|code| codes.contains(&(code as i32)))
+    };
+    !errors.is_empty() && errors.iter().all(listed)
+}
+
+/// The methods that change one document, or count each one they insert, so that an error with
+/// nothing counted left nothing behind.
+fn refuses_by_document(method: MongoMethod) -> bool {
+    use MongoMethod::*;
+    matches!(
+        method,
+        InsertOne | InsertMany | UpdateOne | ReplaceOne | DeleteOne
+    )
+}
+
+/// Whether an `update` command computes something from each document, with a pipeline or in its
+/// filter. Such an expression can fail to parse a value it reads after others were changed.
+fn evaluates_documents(command: &Document) -> bool {
+    let Ok(updates) = command.get_array("updates") else {
+        return true;
+    };
+    updates.iter().any(|update| {
+        let pipeline = update
+            .as_document()
+            .is_some_and(|u| u.get_array("u").is_ok());
+        pipeline || holds_key(update, &EVALUATES)
+    })
+}
+
+/// Whether an `update` or `findAndModify` command may upsert. The server then creates a missing
+/// collection before it reads the rest of the update, so a refusal can leave that behind.
+fn upserts(command: &Document) -> bool {
+    let on = |d: &Document| {
+        d.get("upsert")
+            .is_some_and(|value| *value != Bson::Boolean(false))
+    };
+    let updates = command.get_array("updates").into_iter().flatten();
+    on(command) || updates.filter_map(Bson::as_document).any(on)
+}
+
+/// Whether `value` has one of `keys` at any depth.
+fn holds_key(value: &Bson, keys: &[&str]) -> bool {
+    if let Bson::Document(document) = value {
+        document
+            .iter()
+            .any(|(key, value)| keys.contains(&key.as_str()) || holds_key(value, keys))
+    } else if let Bson::Array(items) = value {
+        items.iter().any(|item| holds_key(item, keys))
+    } else {
+        false
+    }
+}
+
+/// Which refusals of a whole command prove that it saved nothing.
+#[derive(Clone, Copy)]
+pub(crate) enum Proving {
+    Nothing,
+    /// That of the user, which the server gives before it runs a command.
+    Unauthorized,
+    /// That of the user, and those of the one document it changes.
+    Document,
+}
+
+impl Proving {
+    fn has(self, code: i32) -> bool {
+        match self {
+            Proving::Nothing => false,
+            Proving::Unauthorized => code == UNAUTHORIZED,
+            Proving::Document => code == UNAUTHORIZED || DOCUMENT_REFUSED.contains(&code),
+        }
+    }
+}
+
+/// The refusals that prove that `op` saved nothing. A `findOneAnd` method computes its projection
+/// after it saved, and an upsert can create the collection first, so with either only the refusal
+/// of the user is certain.
+pub(crate) fn proving_refusals(op: &MongoOp) -> Proving {
+    use MongoMethod::*;
+    let MongoOp::Method { method, command } = op else {
+        return Proving::Nothing;
+    };
+    let returns = matches!(
+        method,
+        FindOneAndUpdate | FindOneAndReplace | FindOneAndDelete
+    );
+    if returns && !command.contains_key("fields") && !upserts(command) {
+        Proving::Document
+    } else if returns || refuses_by_document(*method) {
+        Proving::Unauthorized
+    } else {
+        Proving::Nothing
+    }
+}
+
+/// Whether the server's `ok: 0` reply is a `proving` refusal, with no write concern error.
+fn turned_down(reply: &Document, proving: Proving) -> bool {
+    let code = reply.get("code").and_then(number);
+    code.is_some_and(|code| proving.has(code as i32)) && !reply.contains_key("writeConcernError")
+}
+
+/// `turned_down` for the reply behind `e`; false when `e` is no command error or has none.
+pub(crate) fn refused_with(e: &Error, proving: Proving) -> bool {
+    matches!(&*e.kind, ErrorKind::Command(_))
+        && e.server_response()
+            .and_then(|reply| decode(reply).ok())
+            .is_some_and(|reply| turned_down(&reply, proving))
 }
 
 fn with_detail(mut failure: ExecuteError, text: &str) -> ExecuteError {

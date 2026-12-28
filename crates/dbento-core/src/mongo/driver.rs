@@ -22,7 +22,8 @@ use super::catalog;
 use super::classify::mongo_classification;
 use super::columns::decode;
 use super::exec::{
-    command_error, read_preference, reply_failure, rows_affected, sendable, write_failure,
+    command_error, proving_refusals, read_preference, refused_with, reply_failure, rows_affected,
+    sendable, write_failure,
 };
 use super::parse::{MongoMethod, MongoOp, MongoStatement, SyntaxError, parse_script};
 use super::stream::{MongoStream, counted, is_cursor, with_batch_size};
@@ -632,6 +633,7 @@ fn command_call(
     let shared = Arc::clone(&script.shared);
     let command = sendable(&statement.op, shared.timeout)?;
     let database = script.client.database(&shared.database_of(statement));
+    let proving = proving_refusals(&statement.op);
     Ok(async move {
         database
             .run_command(command)
@@ -640,7 +642,15 @@ fn command_call(
             })
             .into_future()
             .await
-            .map_err(|e| shared.failure(e, writes))
+            .map_err(|e| {
+                let nothing_saved = refused_with(&e, proving);
+                let failure = shared.failure(e, writes);
+                if nothing_saved {
+                    failure.saving_nothing()
+                } else {
+                    failure
+                }
+            })
     })
 }
 

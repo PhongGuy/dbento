@@ -4,7 +4,9 @@ use bson::{Bson, doc};
 use mongodb::error::{CommandError, ErrorKind};
 
 use super::*;
+use crate::Engine;
 use crate::mongo::parse::parse_script;
+use crate::session::WriteFate;
 
 fn op(src: &str) -> MongoOp {
     parse_script(src).remove(0).unwrap().op
@@ -425,4 +427,207 @@ fn any_other_driver_failure_names_the_driver() {
         | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
     }
+}
+
+/// What `src` proves about itself when the server answers it with `reply`, an `ok: 1` one.
+fn fate(src: &str, reply: &Document) -> WriteFate {
+    let e = write_failure(&op(src), reply).unwrap();
+    e.write_fate(Engine::Mongodb, src)
+}
+
+/// A reply with nothing written and one `writeErrors` entry per code.
+fn refusal(codes: &[i32]) -> Document {
+    let errors: Vec<Bson> = codes
+        .iter()
+        .map(|code| Bson::Document(doc! { "index": 0, "code": code, "errmsg": "no" }))
+        .collect();
+    doc! { "n": 0, "ok": 1, "writeErrors": errors }
+}
+
+/// Every method that turns down a document whole or not at all.
+const WHOLE: [&str; 5] = [
+    "db.t.insertOne({a: 1})",
+    "db.t.insertMany([{a: 1}, {a: 2}])",
+    "db.t.updateOne({}, {$set: {a: 1}})",
+    "db.t.replaceOne({}, {a: 1})",
+    "db.t.deleteOne({a: 1})",
+];
+
+#[test]
+fn a_refused_document_proves_that_nothing_was_saved() {
+    for src in WHOLE {
+        for code in [2, 9, 14, 52, 66, 121, 11000] {
+            let got = fate(src, &refusal(&[code]));
+            assert_eq!(got, WriteFate::NotSaved, "{src}: {code}");
+        }
+    }
+}
+
+#[test]
+fn a_code_off_the_list_proves_nothing() {
+    for src in WHOLE {
+        // A step-down, a lost network, a script's own error, one nobody listed.
+        for code in [189, 6, 139, 4242] {
+            let got = fate(src, &refusal(&[code]));
+            assert_eq!(got, WriteFate::Unknown, "{src}: {code}");
+            let got = fate(src, &refusal(&[11000, code]));
+            assert_eq!(got, WriteFate::Unknown, "{src}: 11000 and {code}");
+        }
+    }
+}
+
+#[test]
+fn a_write_concern_error_or_a_written_document_beats_a_listed_code() {
+    for src in WHOLE {
+        let mut lagging = refusal(&[11000]);
+        lagging.insert("writeConcernError", doc! { "code": 64, "errmsg": "wc" });
+        assert_eq!(fate(src, &lagging), WriteFate::Unknown, "{src}");
+        let mut one = refusal(&[11000]);
+        one.insert("n", 1);
+        assert_eq!(fate(src, &one), WriteFate::Unknown, "{src}");
+        let mut uncounted = refusal(&[11000]);
+        uncounted.remove("n");
+        assert_eq!(fate(src, &uncounted), WriteFate::Unknown, "{src}");
+    }
+}
+
+#[test]
+fn only_a_parse_refusal_proves_anything_of_an_update_many() {
+    let src = "db.t.updateMany({}, {$foo: 1})";
+    assert_eq!(fate(src, &refusal(&[9])), WriteFate::NotSaved);
+    for code in [2, 14, 52, 66, 121, 11000] {
+        assert_eq!(fate(src, &refusal(&[code])), WriteFate::Unknown, "{code}");
+    }
+    let mut lagging = refusal(&[9]);
+    lagging.insert("writeConcernError", doc! { "code": 64, "errmsg": "wc" });
+    assert_eq!(fate(src, &lagging), WriteFate::Unknown);
+}
+
+// An expression runs once per document, and a date unit it reads from one is parsed only then.
+#[test]
+fn a_parse_error_of_an_update_many_that_evaluates_documents_proves_nothing() {
+    for src in [
+        "db.t.updateMany({}, [{$set: {a: 1}}])",
+        "db.t.updateMany({$where: 'true'}, {$set: {a: 1}})",
+        "db.t.updateMany({$and: [{b: 1}, {$expr: {$eq: ['$a', 1]}}]}, {$set: {a: 1}})",
+    ] {
+        assert_eq!(fate(src, &refusal(&[9])), WriteFate::Unknown, "{src}");
+    }
+}
+
+#[test]
+fn a_failed_delete_many_may_have_deleted_documents_whatever_it_reports() {
+    let src = "db.t.deleteMany({a: 1})";
+    for code in [2, 9, 139, 11000] {
+        let e = write_failure(&op(src), &refusal(&[code])).unwrap();
+        assert!(e.write_unconfirmed(), "{code}: {e:?}");
+        let text = e.to_string();
+        assert!(
+            text.starts_with("no; the delete may or may not have removed some documents"),
+            "{text}"
+        );
+        assert_eq!(text.matches("check the data").count(), 1, "{text}");
+    }
+}
+
+/// Whether the refusal `code`, as the whole of the reply, proves that `src` saved nothing.
+fn proves(src: &str, code: i32) -> bool {
+    let reply = doc! { "ok": 0, "code": code, "errmsg": "no" };
+    turned_down(&reply, proving_refusals(&op(src)))
+}
+
+#[test]
+fn a_refused_command_proves_that_a_find_and_modify_saved_nothing() {
+    for src in [
+        "db.t.findOneAndUpdate({}, {$set: {a: 1}})",
+        "db.t.findOneAndReplace({}, {a: 1})",
+        "db.t.findOneAndDelete({a: 1})",
+    ] {
+        for code in [2, 9, 13, 14, 52, 66, 121, 11000] {
+            assert!(proves(src, code), "{src}: {code}");
+        }
+        for code in [189, 6, 139, 4242] {
+            assert!(!proves(src, code), "{src}: {code}");
+        }
+        let lagging = doc! {
+            "ok": 0, "code": 11000, "errmsg": "no",
+            "writeConcernError": { "code": 64, "errmsg": "wc" },
+        };
+        assert!(!turned_down(&lagging, proving_refusals(&op(src))), "{src}");
+    }
+}
+
+// The server saves the document before it computes what it returns, and that can fail as well.
+#[test]
+fn a_find_and_modify_with_a_projection_is_proven_only_unauthorized() {
+    let src = "db.t.findOneAndUpdate({}, {$set: {a: 1}}, {projection: {b: 1}})";
+    assert!(proves(src, 13));
+    for code in [2, 9, 14, 11000] {
+        assert!(!proves(src, code), "{code}");
+    }
+}
+
+#[test]
+fn an_unauthorized_command_proves_only_a_write_method() {
+    for src in WHOLE {
+        assert!(proves(src, 13), "{src}");
+        assert!(!proves(src, 11000), "{src}");
+    }
+    for src in [
+        "db.t.updateMany({}, {$set: {a: 1}})",
+        "db.t.deleteMany({a: 1})",
+        "db.t.createIndex({a: 1})",
+        "db.t.drop()",
+        "db.t.aggregate([{$out: 'u'}])",
+        "db.runCommand({insert: 't', documents: [{a: 1}]})",
+    ] {
+        for code in [2, 9, 13, 11000] {
+            assert!(!proves(src, code), "{src}: {code}");
+        }
+    }
+}
+
+#[test]
+fn a_command_that_cannot_be_encoded_saved_nothing() {
+    let src = "db.t.insertOne({'a\\u0000b': 1})";
+    let e = sendable(&op(src), None).unwrap_err();
+    assert_eq!(e.write_fate(Engine::Mongodb, src), WriteFate::NotSaved);
+}
+
+// An upsert creates a missing collection before the server reads the rest of the update.
+#[test]
+fn a_refused_upsert_proves_nothing_but_an_unauthorized_one_does() {
+    for src in [
+        "db.t.updateOne({_id: 1}, {$set: {_id: 2}}, {upsert: true})",
+        "db.t.replaceOne({_id: 1}, {_id: 2}, {upsert: true})",
+        "db.t.updateMany({}, {$foo: 1}, {upsert: true})",
+    ] {
+        for code in [2, 9, 66, 11000] {
+            let got = fate(src, &refusal(&[code]));
+            assert_eq!(got, WriteFate::Unknown, "{src}: {code}");
+        }
+    }
+    for src in [
+        "db.t.findOneAndUpdate({_id: 1}, {$set: {_id: 2}}, {upsert: true})",
+        "db.t.findOneAndReplace({_id: 1}, {_id: 2}, {upsert: true})",
+    ] {
+        for code in [2, 9, 66, 11000] {
+            assert!(!proves(src, code), "{src}: {code}");
+        }
+        assert!(proves(src, 13), "{src}");
+    }
+    assert!(proves(
+        "db.t.updateOne({}, {$set: {a: 1}}, {upsert: true})",
+        13
+    ));
+}
+
+#[test]
+fn an_upsert_turned_off_keeps_the_proof() {
+    let update = "db.t.updateOne({}, {$set: {a: 1}}, {upsert: false})";
+    assert_eq!(fate(update, &refusal(&[11000])), WriteFate::NotSaved);
+    let many = "db.t.updateMany({}, {$foo: 1}, {upsert: false})";
+    assert_eq!(fate(many, &refusal(&[9])), WriteFate::NotSaved);
+    let modify = "db.t.findOneAndUpdate({}, {$set: {a: 1}}, {upsert: false})";
+    assert!(proves(modify, 11000));
 }

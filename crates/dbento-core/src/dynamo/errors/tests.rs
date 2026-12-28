@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::*;
+use crate::Engine;
 use crate::aws::identity::{STATIC_SOURCE, auth_hint};
 use crate::aws::tunnel::fake_server::{Dials, FakeServer, alive, up};
 use crate::aws::tunnel::{AliveFn, tunnelled_client_with};
@@ -10,7 +11,7 @@ use crate::dynamo::client::{CallError, DynamoClient, StatementRequest};
 use crate::dynamo::ops::DynamoOp;
 use crate::dynamo::replay::{Replay, Reply, SECRET, TARGET, aws_error, page, test_settings};
 use crate::dynamo::statement::Kind;
-use crate::session::{ConnectError, ExecuteError};
+use crate::session::{ConnectError, ExecuteError, WriteFate};
 
 fn insert() -> StatementRequest<'static> {
     StatementRequest {
@@ -29,6 +30,18 @@ async fn failed(client: &DynamoClient) -> ExecuteError {
 
 async fn failed_with(reply: Reply) -> ExecuteError {
     failed(&Replay::new(vec![reply]).client(false)).await
+}
+
+/// What `e` proves about the write that failed with it.
+fn fate(e: &ExecuteError) -> WriteFate {
+    e.write_fate(Engine::Dynamodb, "INSERT INTO \"t\" VALUE {'pk': 'a'}")
+}
+
+/// `e` must be a transport failure that proves the write never left; its message.
+#[track_caller]
+fn never_sent(e: ExecuteError) -> String {
+    assert_eq!(fate(&e), WriteFate::NotSaved, "{e:?}");
+    transport(e)
 }
 
 fn database(e: ExecuteError) -> (String, String, Option<String>) {
@@ -116,21 +129,63 @@ async fn a_write_answered_by_a_server_error_or_no_dynamodb_answer_is_in_doubt() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_statement_the_server_refused_is_not_in_doubt() {
+async fn a_dynamodb_refusal_proves_that_the_write_saved_nothing() {
+    for code in [
+        "ValidationException",
+        "ConditionalCheckFailedException",
+        "DuplicateItemException",
+        "ResourceNotFoundException",
+        "AccessDeniedException",
+        "ProvisionedThroughputExceededException",
+        "RequestLimitExceeded",
+        "ThrottlingException",
+    ] {
+        let reply = Reply::error(400, aws_error(code, "no"));
+        for kind in WRITES {
+            let e = answered(kind, &reply).await;
+            assert_eq!(fate(&e), WriteFate::NotSaved, "{code}: {e:?}");
+            assert_eq!(database(e).0, code);
+        }
+        let read = answered(Kind::Select, &reply).await;
+        assert!(!read.write_unconfirmed(), "{code}: {read:?}");
+        assert_eq!(database(read).0, code);
+    }
+}
+
+// A proxy can answer for a request it already passed on, and the SDK reads a `code` out of any
+// JSON body.
+#[tokio::test(start_paused = true)]
+async fn a_4xx_that_is_not_dynamodbs_own_proves_nothing() {
     let cases = [
-        (
-            Reply::error(400, aws_error("ValidationException", "bad")),
-            "ValidationException",
-        ),
         (Reply::error(403, "<html>denied</html>"), "HTTP 403"),
+        (Reply::error(408, "<html>late</html>"), "HTTP 408"),
+        (
+            Reply::error(408, r#"{"code": "upstream_timeout", "message": "late"}"#),
+            "upstream_timeout",
+        ),
+        (
+            Reply::error(400, aws_error("NobodyKnowsThisException", "no")),
+            "NobodyKnowsThisException",
+        ),
     ];
     for (reply, named) in &cases {
-        for kind in WRITES.into_iter().chain([Kind::Select]) {
+        for kind in WRITES {
             let e = answered(kind, reply).await;
-            assert!(!e.write_unconfirmed(), "{named}: {e:?}");
+            assert_eq!(fate(&e), WriteFate::Unknown, "{named}: {e:?}");
             assert_eq!(&database(e).0, named);
         }
+        let read = answered(Kind::Select, reply).await;
+        assert!(!read.write_unconfirmed(), "{named}: {read:?}");
+        assert_eq!(&database(read).0, named);
     }
+}
+
+// The scripted client fails here without a hyper error, so nothing says whether it had sent.
+#[tokio::test]
+async fn a_transport_failure_that_does_not_say_where_it_happened_proves_nothing() {
+    let e = failed(&Replay::new(vec![]).client(false)).await;
+    assert_eq!(fate(&e), WriteFate::Unknown, "{e:?}");
+    transport(e);
 }
 
 #[tokio::test(start_paused = true)]
@@ -274,8 +329,8 @@ async fn a_ping_that_times_out_in_dispatch_reports_the_timeout() {
     }
 }
 
-#[tokio::test]
-async fn a_failed_refresh_is_pinned_and_reads_as_a_credentials_error() {
+/// A client on `replay` whose expired credentials cannot be refreshed.
+fn expired(replay: &Replay) -> DynamoClient {
     use aws_sdk_dynamodb::config::{Credentials, SharedCredentialsProvider};
     use std::time::{Duration, SystemTime};
     let (fake, _) = crate::aws::fake::Fake::new(crate::aws::fake::Outcome::Fail(
@@ -288,12 +343,26 @@ async fn a_failed_refresh_is_pinned_and_reads_as_a_credentials_error() {
         "profile `dev`".into(),
         Some("dev".into()),
     );
-    let replay = Replay::new(vec![]);
-    let client = replay.client_with(crate::dynamo::client::ClientSettings {
+    replay.client_with(crate::dynamo::client::ClientSettings {
         credentials: SharedCredentialsProvider::new(seeded),
         credential_source: "profile `dev`".into(),
         ..test_settings(false, None)
-    });
+    })
+}
+
+#[tokio::test]
+async fn a_write_whose_credentials_cannot_be_refreshed_saved_nothing() {
+    let replay = Replay::new(vec![]);
+    let e = failed(&expired(&replay)).await;
+    assert!(replay.seen().is_empty(), "nothing goes out unsigned");
+    assert_eq!(fate(&e), WriteFate::NotSaved, "{e:?}");
+    assert_eq!(database(e).0, "credentials");
+}
+
+#[tokio::test]
+async fn a_failed_refresh_is_pinned_and_reads_as_a_credentials_error() {
+    let replay = Replay::new(vec![]);
+    let client = expired(&replay);
     let err = client.list_tables(None, Some(1)).await.unwrap_err();
     // Q5: the SdkError variant an identity failure arrives as. Measured by this test; if it
     // fails here, pin the observed variant and say so in the commit body.
@@ -405,6 +474,7 @@ async fn a_refused_channel_is_ssh_at_connect_and_on_statements_and_only_reads_re
         matches!(&e, ExecuteError::Database { code, .. } if code == "ssh"),
         "{e:?}"
     );
+    assert_eq!(fate(&e), WriteFate::NotSaved, "{e:?}");
     assert_eq!(
         dials.dialled().len(),
         before + 1,
@@ -486,7 +556,9 @@ async fn a_proxy_refusal_stays_a_proxy_error_at_connect_and_on_statements() {
         Some(ConnectError::ProxyAuth { address: a }) => assert_eq!(a, address),
         other => panic!("{other:?}"),
     }
-    match failed(&client).await {
+    let e = failed(&client).await;
+    assert_eq!(fate(&e), WriteFate::NotSaved, "{e:?}");
+    match e {
         ExecuteError::Database { code, message, .. } => {
             assert_eq!(code, "proxy");
             assert!(message.contains(&address), "{message}");
@@ -503,6 +575,7 @@ fn answer_lost(e: &ExecuteError, reason: &str, open: bool) {
             if why.contains(reason) && *session_open == open),
         "{e:?}"
     );
+    assert_eq!(fate(e), WriteFate::Unknown, "{e:?}");
 }
 
 /// `e` must be a plain transport failure; its message.
@@ -565,16 +638,16 @@ async fn a_write_that_never_found_its_server_is_not_in_doubt() {
             // A certificate no root vouches for, so the handshake fails.
             format!("https://localhost:{}", server.port),
         ] {
-            transport(failed(&direct(endpoint)).await);
+            never_sent(failed(&direct(endpoint)).await);
         }
         let mut settings = test_settings(false, None);
         settings.endpoint = Some("https://localhost:8000".to_owned());
         let dials = Dials::default();
         let http = tunnelled_client_with(dials.to(server.port), up(), Vec::new());
-        transport(failed(&DynamoClient::new(settings, http)).await);
+        never_sent(failed(&DynamoClient::new(settings, http)).await);
         assert_eq!(dials.dialled().len(), 1);
         let to_closed = tunnelled(&Dials::default(), closed, up());
-        transport(failed(&to_closed).await);
+        never_sent(failed(&to_closed).await);
         assert!(server.seen().is_empty(), "a request went out after all");
     })
     .await;
@@ -584,7 +657,7 @@ async fn a_write_that_never_found_its_server_is_not_in_doubt() {
 fn a_request_that_could_not_be_built_is_not_in_doubt() {
     let e: CallError<aws_sdk_dynamodb::operation::execute_statement::ExecuteStatementError> =
         SdkError::construction_failure("the request could not be built").into();
-    transport(statement_error(e, Kind::Insert));
+    never_sent(statement_error(e, Kind::Insert));
 }
 
 #[tokio::test]
@@ -607,7 +680,7 @@ async fn a_write_whose_connection_drops_before_its_answer_is_in_doubt() {
 }
 
 #[tokio::test]
-async fn a_write_whose_answer_was_cut_in_its_body_is_in_doubt_unless_refused() {
+async fn a_write_whose_answer_was_cut_in_its_body_is_in_doubt_whatever_its_status() {
     within(async {
         for status in [200, 500] {
             let port = answering(status, 100, "{\"It").await;
@@ -619,6 +692,7 @@ async fn a_write_whose_answer_was_cut_in_its_body_is_in_doubt_unless_refused() {
         }
         let port = answering(400, 100, "{\"__ty").await;
         let e = failed(&direct(format!("http://127.0.0.1:{port}"))).await;
+        assert_eq!(fate(&e), WriteFate::Unknown, "{e:?}");
         assert_eq!(database(e).0, "HTTP 400");
     })
     .await;
