@@ -68,19 +68,28 @@ pub(super) fn refusal(
     Ok(())
 }
 
-/// The files of `from` among `changes` that are something else on disk. Git skips those the user
-/// flagged assume-unchanged or skip-worktree, so this looks through an index without the flags.
-/// A missing one is left out: a sparse checkout has none.
+/// The files of `from` among `changes` that the user flagged assume-unchanged or skip-worktree and
+/// that are something else on disk. Git skips those, so this looks through an index without the
+/// flags. Only at those: a fresh index also takes line ends git would change for an edit. A
+/// missing one is left out: a sparse checkout has none.
 fn flagged(
     dir: &Path,
     from: &str,
     changes: &[Change],
     opts: &GitOptions,
 ) -> Result<Vec<String>, SyncError> {
+    let listed = local(&["ls-files", "-v", "-z"], dir, opts)?;
+    // Each is a letter, a space and the path: `S` for skip-worktree, a small letter for
+    // assume-unchanged.
+    let flagged: HashSet<&[u8]> = paths(&listed)
+        .filter(|entry| entry[0] == b'S' || entry[0].is_ascii_lowercase())
+        .filter_map(|entry| entry.get(2..))
+        .collect();
     let mine: Vec<&[u8]> = changes
         .iter()
         .filter(|c| c.old.is_some())
         .map(|c| c.path.as_slice())
+        .filter(|path| flagged.contains(path))
         .collect();
     // An empty list would mean every path.
     if mine.is_empty() {

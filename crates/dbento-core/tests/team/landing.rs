@@ -332,6 +332,45 @@ fn an_edit_git_was_told_to_ignore_is_named_and_kept() {
 }
 
 #[test]
+fn line_ends_git_would_change_are_no_edit_of_mine() {
+    // Both sides hold a file with line ends the team's new attributes no longer allow.
+    for role in [Role::Write, Role::Read] {
+        for (rel, rule) in [
+            ("queries/b.sql", "*.sql text eol=crlf\n"),
+            ("queries/b.sql", "*.sql text\n"),
+            ("README.md", "*.md text\n"),
+            ("queries/b.sql", "* text=auto\n"),
+        ] {
+            let sb = Sandbox::new();
+            let (mate, w) = both_hold(&sb, &[(rel, "one\r\ntwo\r\n")]);
+            // Older than the index, so that git trusts it to be unchanged.
+            let file = fs::File::options().write(true).open(w.join(rel)).unwrap();
+            let hour = std::time::Duration::from_secs(3600);
+            file.set_modified(std::time::SystemTime::now() - hour)
+                .unwrap();
+            sb.git(&w, &["update-index", "--refresh"]);
+            write(&mate, ".gitattributes", rule);
+            sb.git(&mate, &["add", ".gitattributes"]);
+            sb.git(&mate, &["commit", "-qm", "attributes"]);
+            sb.git(&mate, &["push", "-q", "origin", "main"]);
+            sync(&sb, &w, &sb.options(), role).unwrap();
+            assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{rule}");
+            write(&mate, rel, "one\r\ntwo\r\nthree\r\n");
+            push_all(&sb, &mate);
+            let got = sync(&sb, &w, &sb.options(), role).unwrap();
+            let want = match role {
+                Role::Read => SyncOutcome::ReadOnly,
+                _ => SyncOutcome::Synced,
+            };
+            assert_eq!(got, want, "{rule}");
+            let text = read(&w, rel).unwrap();
+            assert!(text.lines().eq(["one", "two", "three"]), "{rule}: {text:?}");
+            at_rest(&sb, &w);
+        }
+    }
+}
+
+#[test]
 fn a_file_a_sparse_checkout_leaves_out_stops_nothing() {
     let sb = Sandbox::new();
     let (mate, w) = both_hold(&sb, &[("README.md", "one\n")]);
