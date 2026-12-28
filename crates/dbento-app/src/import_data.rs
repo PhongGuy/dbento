@@ -312,7 +312,7 @@ pub fn preview_cells(row: &[EditValue]) -> Vec<PreviewCell> {
 /// `text` shown escaped on one line: hidden characters as [`display_sql`] shows them, and line
 /// breaks and tabs, which it keeps as layout, in the same `\u{hex}` form. A backslash run right
 /// before one of those is doubled, as `display_sql` does before its own escapes.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(['\n', '\r', '\t']) {

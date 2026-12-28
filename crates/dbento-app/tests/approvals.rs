@@ -1,10 +1,10 @@
 //! The approvals dialog: what it shows, what its buttons write, and that no key answers it.
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::support::{Started, click_id, label_of, present, started, wait_real};
+use crate::support::{Started, answer_id, click_id, label_of, present, started, wait_real};
 use dbento_app::app::AppPaths;
 use dbento_app::approvals::{
-    AGAIN_NOTE, APPROVAL_POLL, CHANGED_NOTE, Countdown, answered_elsewhere_notice,
+    AGAIN_NOTE, ANSWER_HOLD, APPROVAL_POLL, CHANGED_NOTE, Countdown, answered_elsewhere_notice,
     approve_is_danger, approved_notice, class_label, countdown, countdown_line, denied_notice,
     headline, next_pending, pending_count, too_late_notice,
 };
@@ -17,7 +17,10 @@ use dbento_core::{
 use dbento_testkit::SSH_PASSWORD;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Hsla, ParentElement as _, TestAppContext, px};
+use gpui_kit::{
+    AppContext as _, Hsla, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseUpEvent, ParentElement as _, TestAppContext, VisualTestContext, px,
+};
 
 // `lite` is production through its red tag; `calm` is untagged.
 const TOML: &str = "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"l.db\"\ncolor = \"red\"\n\n[connections.calm]\nengine = \"sqlite\"\npath = \"c.db\"\n";
@@ -97,7 +100,7 @@ fn approve_writes_a_grant_and_closes(cx: &mut TestAppContext) {
         !present(cx, s.win, "approval-production"),
         "calm is not production"
     );
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     assert!(!present(cx, s.win, "approval-dialog"));
     assert!(store(&s).pending().is_empty());
     assert_eq!(store(&s).claim(r.id()).unwrap(), Claim::Granted);
@@ -108,7 +111,7 @@ fn deny_writes_a_denial_and_closes(cx: &mut TestAppContext) {
     let s = started(cx, TOML);
     let r = file(&s, "calm", "INSERT INTO t VALUES (1)", vec![], 1);
     tick(cx);
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     assert!(!present(cx, s.win, "approval-dialog"));
     assert_eq!(store(&s).claim(r.id()).unwrap(), Claim::Denied);
 }
@@ -131,7 +134,7 @@ fn deny_sends_the_typed_reason_with_the_denial(cx: &mut TestAppContext) {
         present(cx, s.win, "approval-dialog"),
         "enter closed the dialog"
     );
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     assert!(!present(cx, s.win, "approval-dialog"));
     assert_eq!(
         store(&s).claim_with_reason(r.id()).unwrap(),
@@ -148,7 +151,7 @@ fn approve_ignores_a_typed_reason(cx: &mut TestAppContext) {
     cx.update_window(s.win, |_, w, cx| w.input("changed my mind", cx))
         .unwrap();
     cx.run_until_parked();
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     assert_eq!(
         store(&s).claim_with_reason(r.id()).unwrap(),
         (Claim::Granted, None)
@@ -190,13 +193,13 @@ fn requests_queue_oldest_first_and_show_one_at_a_time(cx: &mut TestAppContext) {
         label_of(cx, s.win, "approval-sql").as_deref(),
         Some("INSERT INTO t VALUES (1)")
     );
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     tick(cx);
     assert_eq!(
         label_of(cx, s.win, "approval-sql").as_deref(),
         Some("INSERT INTO t VALUES (2)")
     );
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     assert_eq!(store(&s).claim(older.id()).unwrap(), Claim::Granted);
     assert_eq!(store(&s).claim(newer.id()).unwrap(), Claim::Denied);
 }
@@ -313,7 +316,7 @@ fn approving_shows_what_to_do_next(cx: &mut TestAppContext) {
     file(&s, "calm", "INSERT INTO t VALUES (1)", vec![], 1);
     tick(cx);
     assert!(!present(cx, s.win, "notice"));
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     wait_real(cx, "the approved notice", |cx| {
         label_of(cx, s.win, "notice").as_deref()
             == Some(
@@ -342,7 +345,7 @@ fn denying_without_a_reason_says_the_ai_is_told_no(cx: &mut TestAppContext) {
     let r = file(&s, "calm", "INSERT INTO t VALUES (1)", vec![], 1);
     tick(cx);
     assert!(!present(cx, s.win, "notice"));
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     wait_real(cx, "the denied notice", |cx| {
         label_of(cx, s.win, "notice").as_deref()
             == Some("Denied. Your AI is told no now, or on its next try.")
@@ -359,7 +362,7 @@ fn denying_with_a_reason_says_the_ai_sees_it(cx: &mut TestAppContext) {
     cx.update_window(s.win, |_, w, cx| w.input("use staging", cx))
         .unwrap();
     cx.run_until_parked();
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     wait_real(cx, "the denied notice", |cx| {
         label_of(cx, s.win, "notice").as_deref()
             == Some("Denied. Your AI gets your reason now, or on its next try.")
@@ -375,7 +378,7 @@ fn a_blank_reason_counts_as_none_in_the_denied_notice(cx: &mut TestAppContext) {
     cx.update_window(s.win, |_, w, cx| w.input("   ", cx))
         .unwrap();
     cx.run_until_parked();
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     wait_real(cx, "the denied notice", |cx| {
         label_of(cx, s.win, "notice").as_deref()
             == Some("Denied. Your AI is told no now, or on its next try.")
@@ -442,7 +445,7 @@ fn several_waiting_requests_show_one_of_n(cx: &mut TestAppContext) {
         !present(cx, s.win, "approval-queue"),
         "a lone request has no count"
     );
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     file(&s, "calm", "INSERT INTO t VALUES (2)", vec![], 3);
     file(&s, "calm", "INSERT INTO t VALUES (3)", vec![], 2);
     tick(cx);
@@ -459,14 +462,14 @@ fn an_answer_opens_the_next_request_at_once(cx: &mut TestAppContext) {
     file(&s, "calm", "INSERT INTO t VALUES (2)", vec![], 2);
     file(&s, "calm", "INSERT INTO t VALUES (3)", vec![], 1);
     tick(cx);
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     // No poll interval passes: the queue moves on as soon as the answer is recorded.
     cx.run_until_parked();
     assert_eq!(
         label_of(cx, s.win, "approval-sql").as_deref(),
         Some("INSERT INTO t VALUES (2)")
     );
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     cx.run_until_parked();
     assert_eq!(
         label_of(cx, s.win, "approval-sql").as_deref(),
@@ -491,7 +494,7 @@ fn the_count_follows_the_badge_while_the_dialog_waits(cx: &mut TestAppContext) {
         label_of(cx, s.win, "approval-queue").as_deref(),
         Some("1 of 3")
     );
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     cx.run_until_parked();
     assert_eq!(
         label_of(cx, s.win, "rail-approvals-badge").as_deref(),
@@ -501,7 +504,7 @@ fn the_count_follows_the_badge_while_the_dialog_waits(cx: &mut TestAppContext) {
         label_of(cx, s.win, "approval-queue").as_deref(),
         Some("1 of 2")
     );
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     cx.run_until_parked();
     assert_eq!(
         label_of(cx, s.win, "rail-approvals-badge").as_deref(),
@@ -574,13 +577,13 @@ fn the_rail_badge_counts_pending_requests(cx: &mut TestAppContext) {
         label_of(cx, s.win, "rail-approvals-badge").as_deref(),
         Some("2")
     );
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     tick(cx);
     assert_eq!(
         label_of(cx, s.win, "rail-approvals-badge").as_deref(),
         Some("1")
     );
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     tick(cx);
     assert!(!present(cx, s.win, "rail-approvals-badge"));
 }
@@ -660,7 +663,7 @@ fn lose_with(
         .unwrap()
         .decide(r.id(), winner)
         .unwrap();
-    click_id(cx, s.win, click);
+    answer_id(cx, s.win, click);
     (s, r)
 }
 
@@ -699,7 +702,7 @@ fn an_answer_with_no_readable_verdict_claims_neither(cx: &mut TestAppContext) {
     // The request vanishes without a verdict, as when it is taken but not yet recorded.
     let inbox = AppPaths::in_dir(s.files.path()).approvals.join("inbox");
     std::fs::remove_file(inbox.join(format!("{}.json", r.id()))).unwrap();
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     wait_real(cx, "the answered-elsewhere notice", |cx| {
         label_of(cx, s.win, "notice").as_deref() == Some(ANSWERED_ELSEWHERE)
     });
@@ -1006,7 +1009,7 @@ fn approve_stays_enabled_on_a_changed_connection(cx: &mut TestAppContext) {
     swap_calm(&s);
     tick(cx);
     assert!(present(cx, s.win, "approval-changed"));
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     assert!(!present(cx, s.win, "approval-dialog"));
     assert_eq!(store(&s).claim(r.id()).unwrap(), Claim::Granted);
     let now = crate::support::approval_target(s.dir.path(), "calm");
@@ -1030,7 +1033,7 @@ fn a_reading_that_changes_keeps_the_typed_reason_and_the_focus(cx: &mut TestAppC
     cx.update_window(s.win, |_, w, cx| w.input(" copy", cx))
         .unwrap();
     cx.run_until_parked();
-    click_id(cx, s.win, "approval-deny");
+    answer_id(cx, s.win, "approval-deny");
     assert_eq!(
         store(&s).claim_with_reason(r.id()).unwrap(),
         (Claim::Denied, Some("use the copy".to_owned()))
@@ -1118,6 +1121,407 @@ fn the_smallest_window_keeps_the_buttons_and_scrolls_the_rest(cx: &mut TestAppCo
     crate::scroll_areas::reachable(cx, s.win, &["approval-deny", "approval-approve"]);
     let moved = crate::scroll_areas::wheeled(cx, s.win, "approval-body", "approval-reason");
     assert_eq!(moved, px(-40.));
+}
+
+/// Files a request on `calm` and opens its dialog with the changed note, settled; then takes the
+/// change back, so the note clears and the buttons move up.
+fn note_cleared(cx: &mut TestAppContext, s: &Started) -> ApprovalRequest {
+    let r = file(s, "calm", DELETE1, vec![], 1);
+    write_toml(s, &moved());
+    open_dialog(cx, s);
+    assert!(present(cx, s.win, "approval-changed"), "no note to clear");
+    let top = |cx: &mut TestAppContext| {
+        cx.update_window(s.win, |_, w, cx| {
+            w.render_frame(cx);
+            w.find("approval-approve").bounds().top()
+        })
+        .unwrap()
+    };
+    let before = top(cx);
+    write_toml(s, TOML);
+    tick(cx);
+    assert!(top(cx) < before, "Approve did not move");
+    r
+}
+
+fn unanswered(cx: &mut TestAppContext, s: &Started, r: &ApprovalRequest, when: &str) {
+    cx.run_until_parked();
+    assert!(present(cx, s.win, "approval-dialog"), "closed {when}");
+    assert!(!store(s).answered(r.id()).unwrap(), "answered {when}");
+}
+
+fn holds_after_a_move(cx: &mut TestAppContext, id: &'static str) {
+    let s = started(cx, TOML);
+    let r = note_cleared(cx, &s);
+    click_id(cx, s.win, id);
+    unanswered(cx, &s, &r, "at once");
+    let last = Duration::from_millis(1);
+    cx.executor().advance_clock(ANSWER_HOLD - last);
+    click_id(cx, s.win, id);
+    unanswered(cx, &s, &r, "just before the hold ends");
+    cx.executor().advance_clock(last);
+    click_id(cx, s.win, id);
+    assert!(store(&s).answered(r.id()).unwrap(), "after the hold");
+}
+
+#[gpui_kit::test]
+fn approve_answers_nothing_right_after_it_moved(cx: &mut TestAppContext) {
+    holds_after_a_move(cx, "approval-approve");
+}
+
+#[gpui_kit::test]
+fn deny_answers_nothing_right_after_it_moved(cx: &mut TestAppContext) {
+    holds_after_a_move(cx, "approval-deny");
+}
+
+#[gpui_kit::test]
+fn a_press_begun_right_after_the_buttons_moved_answers_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = note_cleared(cx, &s);
+    send(cx, &s, Half::MouseDown);
+    cx.executor().advance_clock(ANSWER_HOLD);
+    send(cx, &s, Half::MouseUp);
+    unanswered(cx, &s, &r, "by a press begun too early");
+    click_id(cx, s.win, "approval-approve");
+    assert!(store(&s).answered(r.id()).unwrap(), "a fresh click answers");
+}
+
+/// Tabs from inside the open dialog until Approve has the focus.
+fn focus_approve(cx: &mut TestAppContext, s: &Started) {
+    let focused = (0..10).any(|_| {
+        cx.update_window(s.win, |_, w, cx| {
+            w.press("tab", cx);
+            w.render_frame(cx);
+            w.find("approval-approve").focused() == Some(true)
+        })
+        .unwrap()
+    });
+    assert!(focused, "Tab reaches Approve");
+}
+
+#[gpui_kit::test]
+fn a_key_on_a_focused_button_waits_like_a_click(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", DELETE1, vec![], 1);
+    write_toml(&s, &moved());
+    open_dialog(cx, &s);
+    focus_approve(cx, &s);
+    write_toml(&s, TOML);
+    tick(cx);
+    assert!(!present(cx, s.win, "approval-changed"));
+    cx.update_window(s.win, |_, w, cx| w.press("enter", cx))
+        .unwrap();
+    unanswered(cx, &s, &r, "by Enter at once");
+    cx.executor().advance_clock(ANSWER_HOLD);
+    cx.update_window(s.win, |_, w, cx| w.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(store(&s).answered(r.id()).unwrap(), "Enter after the hold");
+}
+
+/// One half of a click on Approve.
+#[derive(Clone, Copy)]
+enum Half {
+    MouseDown,
+    MouseUp,
+    /// Never marked as held, as on X11, where a repeat looks like a first press.
+    KeyDown(&'static str),
+    KeyUp(&'static str),
+}
+
+fn send(cx: &mut TestAppContext, s: &Started, half: Half) {
+    let stroke = |key| Keystroke::parse(key).unwrap();
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        let position = w.find("approval-approve").bounds().center();
+        let input = match half {
+            Half::MouseDown => MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            Half::MouseUp => MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            Half::KeyDown(key) => KeyDownEvent {
+                keystroke: stroke(key),
+                is_held: false,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            Half::KeyUp(key) => KeyUpEvent {
+                keystroke: stroke(key),
+            }
+            .to_platform_input(),
+        };
+        w.dispatch_event(input, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Opens the dialog in the smallest window, where Approve stays put, with the hold over and the
+/// focus on Approve.
+fn settled(cx: &mut TestAppContext, s: &Started) -> ApprovalRequest {
+    let (w, h) = dbento_app::app::MIN_WINDOW;
+    cx.simulate_window_resize(s.win, gpui_kit::size(px(w), px(h)));
+    let r = file(s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, s);
+    focus_approve(cx, s);
+    cx.executor().advance_clock(ANSWER_HOLD);
+    r
+}
+
+/// A press that `down` starts before a warning appears, let go once the hold is over.
+fn a_warning_voids(cx: &mut TestAppContext, down: Half, up: Half) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    send(cx, &s, down);
+    swap_calm(&s);
+    tick(cx);
+    assert!(present(cx, s.win, "approval-changed"), "no warning");
+    cx.executor().advance_clock(ANSWER_HOLD);
+    send(cx, &s, up);
+    unanswered(cx, &s, &r, "by a press from before the warning");
+    send(cx, &s, down);
+    send(cx, &s, up);
+    assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+#[gpui_kit::test]
+fn a_warning_voids_a_mouse_press_in_progress(cx: &mut TestAppContext) {
+    a_warning_voids(cx, Half::MouseDown, Half::MouseUp);
+}
+
+#[gpui_kit::test]
+fn a_warning_voids_a_key_press_in_progress(cx: &mut TestAppContext) {
+    a_warning_voids(cx, Half::KeyDown("enter"), Half::KeyUp("enter"));
+}
+
+/// `key` goes down during the hold and repeats past its end.
+fn a_held_key_never_answers(cx: &mut TestAppContext, key: &'static str) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    // Back in step with the poll, so the warning, and with it the hold, comes as the tick ends.
+    cx.executor().advance_clock(APPROVAL_POLL - ANSWER_HOLD);
+    swap_calm(&s);
+    tick(cx);
+    click_id(cx, s.win, "approval-approve");
+    unanswered(cx, &s, &r, "during the hold");
+    for _ in 0..4 {
+        send(cx, &s, Half::KeyDown(key));
+        cx.executor().advance_clock(ANSWER_HOLD / 2);
+    }
+    send(cx, &s, Half::KeyUp(key));
+    unanswered(cx, &s, &r, "by a key held since the hold");
+    send(cx, &s, Half::KeyDown(key));
+    send(cx, &s, Half::KeyUp(key));
+    assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+#[gpui_kit::test]
+fn enter_held_since_the_hold_never_answers(cx: &mut TestAppContext) {
+    a_held_key_never_answers(cx, "enter");
+}
+
+#[gpui_kit::test]
+fn space_held_since_the_hold_never_answers(cx: &mut TestAppContext) {
+    a_held_key_never_answers(cx, "space");
+}
+
+#[gpui_kit::test]
+fn a_held_key_whose_focus_moved_answers_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    send(cx, &s, Half::KeyDown("enter"));
+    cx.update_window(s.win, |_, w, cx| {
+        w.press("shift-tab", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("approval-deny").focused(), Some(true), "on Deny");
+    })
+    .unwrap();
+    focus_approve(cx, &s);
+    send(cx, &s, Half::KeyDown("enter"));
+    send(cx, &s, Half::KeyUp("enter"));
+    unanswered(cx, &s, &r, "by a key held while the focus moved");
+    send(cx, &s, Half::KeyDown("enter"));
+    send(cx, &s, Half::KeyUp("enter"));
+    assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+/// The window goes inactive and back while `down` is held; a held key then repeats.
+fn an_inactive_window_voids(cx: &mut TestAppContext, down: Half, up: Half) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    let activate = |cx: &mut TestAppContext| {
+        cx.update_window(s.win, |_, w, _| w.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(s.win, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.is_window_active(), "the window is active");
+        })
+        .unwrap();
+    };
+    activate(cx);
+    send(cx, &s, down);
+    VisualTestContext::from_window(s.win, cx).deactivate_window();
+    cx.update_window(s.win, |_, w, cx| {
+        assert!(!w.is_window_active(), "the window is inactive");
+        w.render_frame(cx);
+    })
+    .unwrap();
+    activate(cx);
+    if matches!(down, Half::KeyDown(_)) {
+        send(cx, &s, down);
+    }
+    send(cx, &s, up);
+    unanswered(
+        cx,
+        &s,
+        &r,
+        "by a press from before the window went inactive",
+    );
+    send(cx, &s, down);
+    send(cx, &s, up);
+    assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+#[gpui_kit::test]
+fn an_inactive_window_voids_a_mouse_press(cx: &mut TestAppContext) {
+    an_inactive_window_voids(cx, Half::MouseDown, Half::MouseUp);
+}
+
+#[gpui_kit::test]
+fn an_inactive_window_voids_a_key_press(cx: &mut TestAppContext) {
+    an_inactive_window_voids(cx, Half::KeyDown("enter"), Half::KeyUp("enter"));
+}
+
+#[gpui_kit::test]
+fn the_next_request_takes_no_answer_at_once(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    file(&s, "calm", "INSERT INTO t VALUES (1)", vec![], 20);
+    let next = file(&s, "calm", "INSERT INTO t VALUES (2)", vec![], 10);
+    tick(cx);
+    answer_id(cx, s.win, "approval-approve");
+    // No poll passes: the next request opens at once, under the same pointer.
+    assert_eq!(
+        label_of(cx, s.win, "approval-sql").as_deref(),
+        Some("INSERT INTO t VALUES (2)")
+    );
+    click_id(cx, s.win, "approval-approve");
+    unanswered(cx, &s, &next, "as it opened");
+    answer_id(cx, s.win, "approval-approve");
+    assert_eq!(store(&s).claim(next.id()).unwrap(), Claim::Granted);
+}
+
+/// Whether a scrollbar thumb is painted along the right edge of the dialog's body.
+fn body_bar(cx: &mut TestAppContext, s: &Started) -> bool {
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        let scale = w.scale_factor();
+        let body = w.find("approval-body").bounds().scale(scale);
+        w.painted_quads().into_iter().any(|q| {
+            q.bounds.size.width.0 <= 8. * scale
+                && q.bounds.size.height.0 >= 20. * scale
+                && q.bounds.left().0 >= body.right().0 - 12. * scale
+                && q.bounds.right().0 <= body.right().0
+                && q.bounds.top().0 >= body.top().0
+                && q.bounds.bottom().0 <= body.bottom().0
+                && q.background.as_solid().is_some_and(|c| c.a > 0.)
+        })
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn the_body_shows_its_bar_whenever_it_overflows(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    assert!(!body_bar(cx, &s), "a bar with nothing to scroll");
+    let (w, h) = dbento_app::app::MIN_WINDOW;
+    cx.simulate_window_resize(s.win, gpui_kit::size(px(w), px(h)));
+    for _ in 0..5 {
+        tick(cx);
+    }
+    assert!(body_bar(cx, &s), "no bar, though nothing was scrolled yet");
+}
+
+#[gpui_kit::test]
+fn a_note_that_appears_scrolls_into_view(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let (w, h) = dbento_app::app::MIN_WINDOW;
+    cx.simulate_window_resize(s.win, gpui_kit::size(px(w), px(h)));
+    let r = file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    let moved = crate::scroll_areas::wheeled(cx, s.win, "approval-body", "approval-reason");
+    assert_eq!(moved, px(-40.));
+    swap_calm(&s);
+    tick(cx);
+    let (note, body) = cx
+        .update_window(s.win, |_, w, cx| {
+            w.render_frame(cx);
+            let bounds = |id: &'static str| w.find(id).bounds();
+            (bounds("approval-changed"), bounds("approval-body"))
+        })
+        .unwrap();
+    assert!(
+        note.top() >= body.top() && note.bottom() <= body.bottom(),
+        "{note:?} is not inside {body:?}"
+    );
+    // The buttons stayed put, but what they answer now reads differently.
+    click_id(cx, s.win, "approval-approve");
+    unanswered(cx, &s, &r, "as the note appeared");
+    // A note already read does not pull the body back up.
+    let moved = crate::scroll_areas::wheeled(cx, s.win, "approval-body", "approval-reason");
+    tick(cx);
+    assert_eq!(moved, px(-40.));
+    assert_eq!(
+        crate::scroll_areas::wheeled(cx, s.win, "approval-body", "approval-reason"),
+        px(-40.)
+    );
+}
+
+#[gpui_kit::test]
+fn a_line_break_in_the_target_shows_as_an_escape(cx: &mut TestAppContext) {
+    let s = started(cx, &TOML.replace("c.db", "c\\nd.db"));
+    click_id(cx, s.win, "rail-approvals");
+    file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    assert_eq!(
+        label_of(cx, s.win, "approval-target").as_deref(),
+        Some("c\\u{a}d.db")
+    );
+    assert_eq!(
+        label_of(cx, s.win, ("approvals-pending", 0usize)).as_deref(),
+        Some("calm \u{B7} c\\u{a}d.db \u{B7} DELETE FROM t WHERE a = 1")
+    );
+}
+
+// Windows allows no line break in a folder name.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn hidden_characters_in_the_folder_name_show_as_escapes(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let parent = tempfile::tempdir().unwrap();
+    let ws = parent.path().join("we\u{202e}ird\nx");
+    std::fs::create_dir(&ws).unwrap();
+    std::fs::write(ws.join("dbento.toml"), TOML).unwrap();
+    let target = crate::support::approval_target(&ws, "calm");
+    let r = ApprovalRequest::new(&ws, "calm", target, DELETE1, Writes::Yes, vec![]);
+    store(&s).request(&r).unwrap();
+    open_dialog(cx, &s);
+    assert_eq!(
+        label_of(cx, s.win, "approval-workspace").as_deref(),
+        Some("we\\u{202e}ird\\u{a}x")
+    );
 }
 
 #[test]
@@ -1255,7 +1659,7 @@ fn approving_escaped_sql_grants_the_raw_statement(cx: &mut TestAppContext) {
     let s = started(cx, TOML);
     let r = file(&s, "calm", RLO_SQL, vec![], 1);
     tick(cx);
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     let raw_id = dbento_core::approval_id(s.dir.path(), "calm", RLO_SQL, r.target());
     assert_eq!(raw_id, r.id(), "the request is bound to the raw SQL");
     assert_eq!(store(&s).claim(&raw_id).unwrap(), Claim::Granted);
@@ -1356,7 +1760,7 @@ fn a_click_after_the_ai_stopped_waiting_says_too_late(cx: &mut TestAppContext) {
     let r = file(&s, "calm", SQL1, vec![], 1);
     tick(cx);
     store(&s).withdraw(r.id(), r.time()).unwrap();
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     wait_real(cx, "the too-late notice", |cx| {
         label_of(cx, s.win, "notice").as_deref() == Some(TOO_LATE)
     });
@@ -1375,7 +1779,7 @@ fn an_answer_binds_to_the_filing_on_screen(cx: &mut TestAppContext) {
     assert!(present(cx, s.win, "approval-dialog"));
     store(&s).withdraw(shown.id(), shown.time()).unwrap();
     let refiled = file(&s, "calm", SQL1, vec![], 0);
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     wait_real(cx, "the too-late notice", |cx| {
         label_of(cx, s.win, "notice").as_deref() == Some(TOO_LATE)
     });
@@ -1404,7 +1808,7 @@ fn a_refiling_within_one_poll_replaces_the_dialog(cx: &mut TestAppContext) {
         tick(cx);
         present(cx, s.win, "approval-dialog")
     });
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     assert_eq!(
         store(&s).claim(shown.id()).unwrap(),
         Claim::Granted,
@@ -1460,7 +1864,7 @@ fn at_zero_the_answers_wait_and_a_later_deadline_frees_them(cx: &mut TestAppCont
         present(cx, s.win, "approval-countdown-done"),
         "a passed marker keeps the line"
     );
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     assert!(
         present(cx, s.win, "approval-dialog"),
         "a click at zero answers nothing"
@@ -1475,7 +1879,7 @@ fn at_zero_the_answers_wait_and_a_later_deadline_frees_them(cx: &mut TestAppCont
         present(cx, s.win, "approval-countdown"),
         "a later deadline shows again"
     );
-    click_id(cx, s.win, "approval-approve");
+    answer_id(cx, s.win, "approval-approve");
     assert!(
         store(&s).answered(r.id()).unwrap(),
         "the answers work again"

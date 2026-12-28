@@ -84,6 +84,8 @@ async fn a_bidi_statement_shows_its_escapes_and_a_warning() {
         "the warning names the escapes"
     );
     shot(&pilot, "approval-hidden.png").await;
+    // The answers wait a moment after the dialog opens or its buttons move.
+    pilot.ok("wait", json!({ "ms": 1000 })).await;
     pilot
         .ok("click", json!({ "target": { "id": ["approval-deny"] } }))
         .await;
@@ -165,6 +167,8 @@ async fn a_long_statement_scrolls_within_a_capped_box() {
         );
     }
     shot(&pilot, "approval-long-bottom.png").await;
+    // The answers wait a moment after the dialog opens or its buttons move.
+    pilot.ok("wait", json!({ "ms": 1000 })).await;
     pilot
         .ok("click", json!({ "target": { "id": ["approval-deny"] } }))
         .await;

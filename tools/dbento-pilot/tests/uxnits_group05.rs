@@ -227,6 +227,8 @@ async fn amber_note_sql_wells_and_secondary_buttons_in_light() {
     let edge = edge_ratio(&approval, bounds(&tree, "approval-sql-scroll"));
     eprintln!("approval well edge {edge:.2}");
     assert!(edge >= 3.0, "the approval well's edge reads {edge:.2}");
+    // The answers wait a moment after the dialog opens or its buttons move.
+    pilot.ok("wait", json!({ "ms": 1000 })).await;
     click(&pilot, "approval-deny", 1).await;
     assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
 
