@@ -70,7 +70,7 @@ pub(crate) fn send(
     }
 }
 
-/// How often a squash starts over because another program moved the branch meanwhile.
+/// How often a squash starts over because another program moved a branch meanwhile.
 const SQUASH_TRIES: u32 = 4;
 
 /// The commits a pull went by, each by id: another program may move any ref at any time, so the
@@ -93,19 +93,25 @@ pub(crate) struct Tips {
 /// error the branch holds everything it did.
 pub fn squash_unpushed(binding: &Binding, opts: &GitOptions) -> Result<bool, SyncError> {
     let dir = binding.dir.as_path();
-    let tip = rev(dir, &format!("refs/heads/{}", binding.branch), opts)?;
-    let onto = rev(
-        dir,
-        &format!("refs/remotes/origin/{}", binding.branch),
-        opts,
-    )?;
-    let tips = Tips {
-        base: onto.clone(),
-        mine: tip.clone(),
-        onto,
-        tip,
-    };
-    Ok(squash(binding, &tips, opts)?.moved)
+    for _ in 0..SQUASH_TRIES {
+        let tip = rev(dir, &format!("refs/heads/{}", binding.branch), opts)?;
+        let onto = rev(
+            dir,
+            &format!("refs/remotes/origin/{}", binding.branch),
+            opts,
+        )?;
+        let tips = Tips {
+            base: onto.clone(),
+            mine: tip.clone(),
+            onto,
+            tip,
+        };
+        match squash(binding, &tips, opts) {
+            Err(SyncError::Moving) => {}
+            done => return Ok(done?.moved),
+        }
+    }
+    Err(SyncError::Moving)
 }
 
 /// What [`squash`] did.
@@ -116,8 +122,8 @@ pub(crate) struct Squashed {
 }
 
 /// Makes all commits the branch has beyond `tips.onto` one commit on it, as [`squash_unpushed`]
-/// says. `WouldUndo`, with the branch left alone, when that commit would take something of the
-/// team's away, and `KeptMoving` when another program moved the branch on every try.
+/// says. The branch is left alone after `WouldUndo`, when that commit would take something of the
+/// team's away, and after `Moving` or `Diverged`, when another program moved a branch: pull again.
 pub(crate) fn squash(
     binding: &Binding,
     tips: &Tips,
@@ -128,37 +134,40 @@ pub(crate) fn squash(
     // A landing is told from its commit, which this may take off the branch.
     undo_landing(dir, opts)?;
     let branch = format!("refs/heads/{}", binding.branch);
-    for _ in 0..SQUASH_TRIES {
-        let old = rev(dir, &branch, opts)?;
-        let Some(new) = squashed(binding, &old, &tips.onto, opts)? else {
-            return Ok(Squashed {
-                send: None,
-                moved: false,
-            });
-        };
-        let send = (new != tips.onto).then(|| new.clone());
-        if send.is_some() {
-            undoes_nothing(dir, tips, &old, &new, opts)?;
-        }
-        if new == old {
-            return Ok(Squashed { send, moved: false });
-        }
-        // Git moves the branch only while it is still at `old`.
-        let why = "dbento: join unsent saves";
-        let moved = local(&["update-ref", "-m", why, &branch, &new, &old], dir, opts);
-        match moved {
-            Ok(_) => return Ok(Squashed { send, moved: true }),
-            Err(e @ SyncError::Git(GitError::Failed { .. })) => {
-                if [old, new].contains(&rev(dir, &branch, opts)?) {
-                    return Err(e);
-                }
-            }
-            Err(e) => return Err(e),
-        }
+    let remote = format!("refs/remotes/origin/{}", binding.branch);
+    let old = rev(dir, &branch, opts)?;
+    let Some(new) = squashed(binding, &old, &tips.onto, opts)? else {
+        return Ok(Squashed {
+            send: None,
+            moved: false,
+        });
+    };
+    let send = (new != tips.onto).then(|| new.clone());
+    if send.is_some() {
+        undoes_nothing(dir, tips, &old, &new, opts)?;
     }
-    Err(SyncError::KeptMoving {
-        branch: binding.branch.clone(),
-    })
+    if new == old {
+        return Ok(Squashed { send, moved: false });
+    }
+    // Commits pushed by hand meanwhile must not be joined into a second copy of themselves, and a
+    // rebase begun by hand holds the branch.
+    ensure_on_branch(binding, opts)?;
+    if rev(dir, &remote, opts)? != tips.onto {
+        return Err(SyncError::Moving);
+    }
+    // Git moves the branch only while it is still at `old`.
+    let why = "dbento: join unsent saves";
+    match local(&["update-ref", "-m", why, &branch, &new, &old], dir, opts) {
+        Ok(_) => Ok(Squashed { send, moved: true }),
+        Err(e @ SyncError::Git(GitError::Failed { .. })) => {
+            if [old, new].contains(&rev(dir, &branch, opts)?) {
+                Err(e)
+            } else {
+                Err(SyncError::Moving)
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The commit that stands for all commits of `old` that `onto` lacks: the only one itself, and

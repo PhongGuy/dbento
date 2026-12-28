@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use dbento_core::{
-    GitOptions, StatePaths, SyncOutcome, push, squash_unpushed, sync_once, unpushed,
+    GitOptions, StatePaths, SyncError, SyncOutcome, push, squash_unpushed, sync_once, unpushed,
 };
 
 use crate::support::{Sandbox, binding, read, real_git, write};
@@ -128,12 +128,46 @@ fn a_commit_made_during_the_squash_stays_and_is_sent() {
     at_every_call(COMMIT);
 }
 
+/// The first look at a tree is in the middle of the squash.
+const MIDWAY: &str = "case \" $* \" in *' rev-parse '*'{tree}'*) [ ! -e \"$P/which\" ];; \
+                      *) false;; esac";
+
+#[test]
+fn a_sync_goes_round_again_when_a_teammate_s_commit_is_fetched_during_the_squash() {
+    for cancel_out in [false, true] {
+        let (sb, w) = two_saves(cancel_out);
+        let paths = StatePaths::in_dir(&sb.path().join("state"));
+        let opts = acting(&sb, MIDWAY, FETCH);
+        let got = sync_once(&binding(&w), "plk_testtoken123", &paths, &opts);
+        assert!(matches!(got, Ok(SyncOutcome::Synced)), "{got:?}");
+        assert_eq!(read(&w, "queries/late.sql").as_deref(), Some("late\n"));
+        let mine = sb.origin_show("queries/mine.sql");
+        assert_eq!(mine.is_some(), !cancel_out, "my saves went out");
+        assert!(sb.origin_show("queries/late.sql").is_some());
+    }
+}
+
+/// Had the sync gone on from the older tip and then stopped, my saves would stand twice: once
+/// with the team and once here, to be sent again after a teammate took them back.
+#[test]
+fn saves_pushed_by_hand_during_the_squash_are_not_joined_again() {
+    for cancel_out in [false, true] {
+        let (sb, w) = two_saves(cancel_out);
+        let old = sb.rev(&w, "main");
+        let push = "\"$real\" push -q origin main >&2";
+        let squashed = squash_unpushed(&binding(&w), &acting(&sb, MIDWAY, push));
+        assert!(!squashed.unwrap(), "nothing is left to join");
+        assert_eq!(sb.rev(&w, "origin/main"), old, "the push went out");
+        assert_eq!(sb.rev(&w, "main"), old, "cancel out {cancel_out}");
+    }
+}
+
 #[test]
 fn a_branch_that_keeps_moving_ends_the_squash_with_nothing_changed() {
     let (sb, w) = two_saves(false);
     let moves = "case \" $* \" in *' update-ref '*) true;; *) false;; esac";
     let got = squash_unpushed(&binding(&w), &acting(&sb, moves, COMMIT));
-    assert!(got.is_err(), "{got:?}");
+    assert!(matches!(got, Err(SyncError::Moving)), "{got:?}");
     let hand = sb.git(&w, &["show", "main:queries/hand.sql"]);
     let tries = hand.lines().count();
     assert!((2..=5).contains(&tries), "{tries} tries");

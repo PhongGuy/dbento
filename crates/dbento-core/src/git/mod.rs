@@ -348,20 +348,15 @@ pub enum SyncError {
         /// when it is not a matter of deleted files.
         paths: Vec<String>,
     },
-    /// Another program moved the local branch each time the sync was about to; nothing was pushed
-    /// and every commit is still there.
+    /// Another program changed the repository each time a sync joined the unsent saves.
     #[error(
-        "Another program keeps changing this folder's git branch. Nothing was sent. Sync again in \
-         a minute."
+        "another program keeps changing this folder's git history; your saves are kept, sync again"
     )]
-    KeptMoving {
-        /// The bound branch.
-        branch: String,
-    },
+    Moving,
     /// The server's branch moved on every push attempt.
-    #[error("the server kept moving; gave up after {pushes} pushes")]
+    #[error("the server kept moving, so your saves were not sent yet; sync again")]
     Raced {
-        /// How many pushes were tried.
+        /// How many pushes the server turned down.
         pushes: u32,
     },
     /// The server no longer has the bound branch; nothing was pushed, so it is not recreated.

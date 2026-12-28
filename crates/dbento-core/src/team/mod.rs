@@ -37,8 +37,8 @@ use crate::git::{
 };
 use crate::paths::StatePaths;
 
-/// The first push plus three retries after the server's branch moved.
-const MAX_PUSHES: u32 = 4;
+/// The first round of pull and push plus three more, for when something moved meanwhile.
+const MAX_ROUNDS: u32 = 4;
 
 /// Which workspace folder syncs with which server, team, workspace and branch, as whom.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,19 +196,29 @@ pub(crate) fn sync_steps(
     }
     let store = ConflictStore::for_workspace(paths, &binding.dir)?;
     let mut conflicts = Vec::new();
-    for _ in 0..MAX_PUSHES {
+    let mut pushes = 0;
+    let mut why = SyncError::Moving;
+    for _ in 0..MAX_ROUNDS {
         step(SyncState::Pulling);
-        let (pulled, tips) = pull(binding, &store, &opts)?;
-        match pulled {
-            Pulled::Conflicted(files) => conflicts.extend(files),
-            Pulled::UpToDate | Pulled::FastForwarded | Pulled::Rebased => {}
-        }
         // Squash before every push so a refused blob is never offered again.
-        let commit = match squash(binding, &tips, &opts) {
+        let squashed = pull(binding, &store, &opts).and_then(|(pulled, tips)| {
+            if let Pulled::Conflicted(files) = pulled {
+                conflicts.retain(|c: &ConflictFile| files.iter().all(|f| f.path != c.path));
+                conflicts.extend(files);
+            }
+            squash(binding, &tips, &opts)
+        });
+        let commit = match squashed {
             Ok(done) => done.send,
-            // What the team's side already replaced here has to be told; the next sync pushes.
-            Err(_) if !conflicts.is_empty() => return Ok(settled(conflicts)),
-            Err(e) => return Err(e),
+            // Another program was at work since the pull; pull what it brought too.
+            Err(e @ (SyncError::Moving | SyncError::Diverged { .. })) => {
+                why = e;
+                continue;
+            }
+            Err(e) => {
+                why = e;
+                break;
+            }
         };
         let Some(commit) = commit else {
             return Ok(settled(conflicts));
@@ -216,11 +226,19 @@ pub(crate) fn sync_steps(
         step(SyncState::Pushing);
         match send(binding, &commit, &opts)? {
             PushOutcome::Pushed => return Ok(settled(conflicts)),
-            PushOutcome::NonFastForward => {}
+            PushOutcome::NonFastForward => {
+                pushes += 1;
+                why = SyncError::Raced { pushes };
+            }
             PushOutcome::Refused(refusal) => return Ok(SyncOutcome::Refused(refusal)),
         }
     }
-    Err(SyncError::Raced { pushes: MAX_PUSHES })
+    // What the team's side already replaced here has to be told; the next sync goes on.
+    if conflicts.is_empty() {
+        Err(why)
+    } else {
+        Ok(settled(conflicts))
+    }
 }
 
 /// A reader's cycle: never commit or push, only fast-forward to the server, and hold back

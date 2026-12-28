@@ -683,9 +683,7 @@ impl Driver {
 fn ended_by(e: SyncError) -> Ended {
     match e {
         SyncError::Git(GitError::Missing) => Ended::GitMissing,
-        SyncError::Busy { .. } | SyncError::Raced { .. } | SyncError::KeptMoving { .. } => {
-            Ended::Busy
-        }
+        SyncError::Busy { .. } | SyncError::Raced { .. } | SyncError::Moving => Ended::Busy,
         other @ (SyncError::Git(_)
         | SyncError::WrongBranch { .. }
         | SyncError::UnusableFolder { .. }

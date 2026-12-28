@@ -147,6 +147,44 @@ fn a_ref_moved_while_two_commits_are_sent_loses_nothing() {
     at_every_call(Pull::UpToDate);
 }
 
+#[test]
+fn a_conflict_is_still_told_when_a_later_round_of_the_same_sync_ends_it() {
+    // The teammate's next commit is fetched while mine are joined, once or over and over.
+    let next = "(cd ../mate; echo $$ > queries/more.sql; \"$real\" add -A; \"$real\" -c \
+                user.name=T -c user.email=t@x commit -qm more; \"$real\" push -q origin main) >&2; \
+                \"$real\" fetch -q origin";
+    for once in [true, false] {
+        let sb = Sandbox::new();
+        sb.origin();
+        let (mate, w) = (sb.clone_as("mate"), sb.clone_as("w"));
+        sb.teammate(&mate, "queries/a.sql", Some("theirs\n"));
+        write(&w, "queries/a.sql", "MINE\n");
+        write(&w, "queries/mine.sql", "mine\n");
+        let again = if once { "[ -e ../done ] ||" } else { "" };
+        let body = format!(
+            "case \" $* \" in *' rev-parse '*'{{tree}} '*) {again} {{ : > ../done; {next}; }};; \
+             esac\nexec \"$real\" \"$@\""
+        );
+        let got = sync(&sb, &w, &sb.wrapped(&body)).unwrap();
+        let SyncOutcome::Conflicted(files) = &got else {
+            panic!("{once}: {got:?}")
+        };
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].path, "queries/a.sql");
+        let sent = sb.origin_show("queries/mine.sql").is_some();
+        assert_eq!(sent, once, "my other save");
+        sync(&sb, &w, &sb.options()).unwrap();
+        for (rel, text) in [
+            ("queries/a.sql", "theirs\n"),
+            ("queries/mine.sql", "mine\n"),
+        ] {
+            assert_eq!(sb.origin_show(rel).as_deref(), Some(text), "{rel}");
+        }
+        let more = read(&mate, "queries/more.sql");
+        assert_eq!(read(&w, "queries/more.sql"), more, "the teammate's");
+    }
+}
+
 /// A sandbox where a pull merges, and its clone `w`.
 fn merging() -> (Sandbox, PathBuf) {
     let sb = ready(Pull::Merges);
@@ -242,16 +280,16 @@ fn what_i_delete_or_rename_is_still_sent_beside_the_team_s_changes() {
 }
 
 #[test]
-fn a_branch_that_keeps_moving_is_told_in_plain_words() {
+fn a_branch_that_keeps_moving_is_told_with_every_commit_kept() {
     let (sb, w) = merging();
     let body = "case \" $* \" in *' update-ref '*'refs/heads/'*) echo x >> queries/hand.sql; \
                 \"$real\" add queries/hand.sql; \"$real\" -c user.name=T -c user.email=t@x commit \
                 -qm hand;; esac\nexec \"$real\" \"$@\"";
-    let got = sync(&sb, &w, &sb.wrapped(body)).unwrap_err();
+    let got = sync(&sb, &w, &sb.wrapped(body));
+    assert!(matches!(got, Err(SyncError::Moving)), "{got:?}");
     assert_eq!(
-        got.to_string(),
-        "Another program keeps changing this folder's git branch. Nothing was sent. Sync again \
-         in a minute."
+        read(&w, "queries/hand.sql").as_deref(),
+        Some("x\nx\nx\nx\n")
     );
     assert_eq!(sync(&sb, &w, &sb.options()).unwrap(), SyncOutcome::Synced);
     let hand = sb.origin_show("queries/hand.sql");
