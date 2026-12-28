@@ -2984,6 +2984,9 @@ impl Shell {
                     self.close_tab_at(ix, window, cx);
                 }
             }
+            C::CloseResult | C::CloseAllResults => {
+                self.close_active_results(cmd == C::CloseAllResults, window, cx)
+            }
             C::CloseOtherResults => self.drop_other_results(self.active, window, cx),
             C::SaveQuery => self.save_active(window, cx),
             C::NewConnection => self.new_connection(window, cx),
@@ -3613,6 +3616,21 @@ impl Shell {
         let drafts = self.value_panel.read(cx).drafts_for(tab.entity_id()) > 0;
         let pane = tab.read(cx).results_pane().clone();
         pane.update(cx, |p, cx| p.close_results(which, drafts, window, cx));
+    }
+
+    // Closes the active tab's shown result, or `all` its results. Without a tab or a result it
+    // does nothing.
+    fn close_active_results(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active.map(|ix| self.tabs[ix].clone()) else {
+            return;
+        };
+        let which: Vec<usize> = if all {
+            (0..tab.read(cx).model().read(cx).results().len()).collect()
+        } else {
+            let pane = tab.read(cx).results_pane().read(cx);
+            pane.displayed(cx).into_iter().collect()
+        };
+        self.close_results(&tab, &which, window, cx);
     }
 
     // Removes the tabs `ids` still open with nothing active, so no closing tab is activated
@@ -9739,7 +9757,7 @@ fn tab_menu(menu: PopupMenu, weak: &WeakEntity<Shell>, cx: &mut App) -> PopupMen
             row(
                 "tab-menu-close-other-results",
                 None,
-                "Close other results",
+                "Close results in other tabs",
                 None,
             )
             .on_click(act(|s, ix, w, cx| s.drop_other_results(Some(ix), w, cx))),
@@ -9902,7 +9920,7 @@ fn running_detail(action: &str, titles: &[String]) -> Option<String> {
     ))
 }
 
-// Why Close other results keeps a tab's results, if it does: an open transaction first, then
+// Why Close results in other tabs keeps a tab's results, if it does: an open transaction first, then
 // the model's own refusal, then an apply dialog or value panel drafts still on screen.
 fn kept_reason(
     txn: bool,

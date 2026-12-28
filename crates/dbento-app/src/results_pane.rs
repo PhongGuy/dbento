@@ -544,7 +544,7 @@ pub fn memory_tip(stop: MemoryStop, room: bool) -> Option<String> {
     Some(match room {
         true => format!("There is room again. Run the {what} again to load more."),
         false => format!(
-            "Loading does not resume by itself. Close other results or raise the limit, \
+            "Loading does not resume by itself. Close results in other tabs or raise the limit, \
              then run the {what} again."
         ),
     })
@@ -589,7 +589,7 @@ pub fn auto_pause_text(p: AutoPause) -> String {
         AutoPause::LocalSort => "Auto-load paused while sorted locally".into(),
         AutoPause::Total { held, cap } => format!(
             "Auto-load paused: open results hold {} of the {} limit for all results. \
-             Close other results or raise the limit.",
+             Close results in other tabs or raise the limit.",
             crate::objects::size_words(held),
             crate::objects::size_words(cap)
         ),
@@ -4020,19 +4020,12 @@ impl Render for ResultsPane {
             };
             let group = SharedString::from(format!("statement-result-{ix}"));
             let close = closes.then(|| {
-                ui::tab_close(
-                    "result-close",
-                    ix,
-                    "Close result",
-                    group.clone(),
-                    active,
-                    cx,
-                )
-                .tooltip(|window, cx| theme::tooltip("Close result", window, cx))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.stop_propagation();
-                    cx.emit(CloseResults(vec![ix]));
-                }))
+                ui::tab_close("result-close", ix, "Close result", group.clone(), true, cx)
+                    .tooltip(|window, cx| theme::tooltip("Close result", window, cx))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(CloseResults(vec![ix]));
+                    }))
             });
             div()
                 .id(("statement-result", ix))

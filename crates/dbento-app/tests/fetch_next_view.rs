@@ -371,7 +371,7 @@ fn the_total_pause_names_what_is_held_and_the_limit() {
             cap: 2 << 30
         }),
         "Auto-load paused: open results hold 1.5 GiB of the 2.0 GiB limit for all results. \
-         Close other results or raise the limit."
+         Close results in other tabs or raise the limit."
     );
 }
 
@@ -391,7 +391,7 @@ fn the_total_pause_offers_raise_limit_which_opens_the_results_settings(cx: &mut 
     );
     assert!(
         label.ends_with(
-            " of the 1 byte limit for all results. Close other results or raise the limit."
+            " of the 1 byte limit for all results. Close results in other tabs or raise the limit."
         ),
         "{label}"
     );

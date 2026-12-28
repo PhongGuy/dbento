@@ -711,7 +711,8 @@ fn a_closed_continuation_stays_closed(cx: &mut TestAppContext) {
     until(cx, &m, "its end", |m| m.results()[0].store.end().is_some());
     m.update(cx, |m, cx| {
         assert!(m.pane_closed() && m.results()[0].store.rows() == 0);
-        assert_eq!(m.results()[0].store.received(), 1_000);
+        // The page may land before the close's cancel; its rows are counted, never kept.
+        assert!(m.results()[0].store.received() >= 1_000);
         assert!(!m.continue_browse(cx) && !m.load_on_scroll(0, cx));
         assert!(!m.sort_loaded(0, 0, Some(true), cx));
     });
