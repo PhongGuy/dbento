@@ -243,72 +243,77 @@ fn take_theirs(sb: &Sandbox, w: &Path, rel: &str) {
     team_resolve(&tokens, &paths, w, rel, theirs, &sb.options()).unwrap();
 }
 
+/// The team replaces `one`, which is in conflict, by `two`, and that conflicts as well.
+fn across_file_and_folder(one: &str, two: &str, first_deleted: bool, then_deleted: bool) {
+    let what = format!("{one} {first_deleted}, {two} {then_deleted}");
+    let sb = Sandbox::new();
+    let (mate, w) = both_hold(&sb, &[(one, "old\n")]);
+    let clash = |rel: &str, deleted: bool| {
+        write(&mate, rel, "theirs\n");
+        push_all(&sb, &mate);
+        if deleted {
+            fs::remove_file(w.join(rel)).unwrap();
+        } else {
+            write(&w, rel, &format!("mine {rel}\n"));
+        }
+    };
+    clash(one, first_deleted);
+    assert_eq!(conflicts(&synced(&sb, &w)), [one], "{what}");
+    // The team swaps the file for a folder, or back.
+    fs::remove_file(mate.join(one)).unwrap();
+    let _ = fs::remove_dir(mate.join("queries/d"));
+    write(&mate, two, "new\n");
+    push_all(&sb, &mate);
+    assert_eq!(synced(&sb, &w), SyncOutcome::Synced, "{what}");
+    clash(two, then_deleted);
+    write(&w, "queries/more.sql", "more\n");
+    if first_deleted == then_deleted {
+        let copy = store(&sb, &w).copy_path(one);
+        let yours = if first_deleted {
+            String::new()
+        } else {
+            format!("; your version is at {}", copy.display())
+        };
+        for _ in 0..2 {
+            let got = sync(&sb, &w, &sb.options(), Role::Write).unwrap_err();
+            assert_eq!(
+                got.to_string(),
+                format!(
+                    "an earlier conflict on {one} has to be settled first{yours}; run \
+                     dbento team resolve {one} --take-theirs to drop it, or \
+                     --keep-mine, then sync again"
+                )
+            );
+        }
+        if !first_deleted {
+            let mine = fs::read_to_string(copy).unwrap();
+            assert_eq!(mine, format!("mine {one}\n"));
+        }
+        assert_eq!(sb.origin_show("queries/more.sql"), None, "{what}");
+        assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{what}");
+        at_rest(&sb, &w);
+        take_theirs(&sb, &w, one);
+    }
+    assert_eq!(conflicts(&synced(&sb, &w)), [two], "{what}");
+    let more = sb.origin_show("queries/more.sql");
+    assert_eq!(more.as_deref(), Some("more\n"), "{what}");
+    if first_deleted != then_deleted {
+        take_theirs(&sb, &w, one);
+    }
+    take_theirs(&sb, &w, two);
+    let (copies, marks) = (store(&sb, &w).copies(), store(&sb, &w).deleted());
+    assert!(copies.unwrap().is_empty() && marks.unwrap().is_empty());
+}
+
 #[test]
 fn an_unsettled_conflict_is_never_replaced_across_file_and_folder() {
-    for (one, two) in [("queries/d", "queries/d/x"), ("queries/d/x", "queries/d")] {
-        for (first_deleted, then_deleted) in
-            [(false, false), (true, true), (false, true), (true, false)]
-        {
-            let what = format!("{one} {first_deleted}, {two} {then_deleted}");
-            let sb = Sandbox::new();
-            let (mate, w) = both_hold(&sb, &[(one, "old\n")]);
-            let clash = |rel: &str, deleted: bool| {
-                write(&mate, rel, "theirs\n");
-                push_all(&sb, &mate);
-                if deleted {
-                    fs::remove_file(w.join(rel)).unwrap();
-                } else {
-                    write(&w, rel, &format!("mine {rel}\n"));
-                }
-            };
-            clash(one, first_deleted);
-            assert_eq!(conflicts(&synced(&sb, &w)), [one], "{what}");
-            // The team swaps the file for a folder, or back.
-            fs::remove_file(mate.join(one)).unwrap();
-            let _ = fs::remove_dir(mate.join("queries/d"));
-            write(&mate, two, "new\n");
-            push_all(&sb, &mate);
-            assert_eq!(synced(&sb, &w), SyncOutcome::Synced, "{what}");
-            clash(two, then_deleted);
-            write(&w, "queries/more.sql", "more\n");
-            if first_deleted == then_deleted {
-                let copy = store(&sb, &w).copy_path(one);
-                let yours = if first_deleted {
-                    String::new()
-                } else {
-                    format!("; your version is at {}", copy.display())
-                };
-                for _ in 0..2 {
-                    let got = sync(&sb, &w, &sb.options(), Role::Write).unwrap_err();
-                    assert_eq!(
-                        got.to_string(),
-                        format!(
-                            "an earlier conflict on {one} has to be settled first{yours}; run \
-                             dbento team resolve {one} --take-theirs to drop it, or \
-                             --keep-mine, then sync again"
-                        )
-                    );
-                }
-                if !first_deleted {
-                    let mine = fs::read_to_string(copy).unwrap();
-                    assert_eq!(mine, format!("mine {one}\n"));
-                }
-                assert_eq!(sb.origin_show("queries/more.sql"), None, "{what}");
-                assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{what}");
-                at_rest(&sb, &w);
-                take_theirs(&sb, &w, one);
+    std::thread::scope(|s| {
+        for (one, two) in [("queries/d", "queries/d/x"), ("queries/d/x", "queries/d")] {
+            for (first, then) in [(false, false), (true, true), (false, true), (true, false)] {
+                s.spawn(move || across_file_and_folder(one, two, first, then));
             }
-            assert_eq!(conflicts(&synced(&sb, &w)), [two], "{what}");
-            let more = sb.origin_show("queries/more.sql");
-            assert_eq!(more.as_deref(), Some("more\n"), "{what}");
-            if first_deleted != then_deleted {
-                take_theirs(&sb, &w, one);
-            }
-            take_theirs(&sb, &w, two);
-            let (copies, marks) = (store(&sb, &w).copies(), store(&sb, &w).deleted());
-            assert!(copies.unwrap().is_empty() && marks.unwrap().is_empty());
         }
-    }
+    });
 }
 
 #[test]
@@ -389,6 +394,7 @@ fn a_file_a_sparse_checkout_leaves_out_stops_nothing() {
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -480,40 +486,60 @@ mod unix {
         }
     }
 
-    /// What goes wrong with one git call. A stopped call is cancelled, or times out where the
-    /// sync does not listen to a cancel.
-    const FAULTS: [(&str, &str); 6] = [
-        ("failed before", ": > \"$P/mark\"; echo broken >&2; exit 77"),
-        (
-            "failed after",
-            "\"$real\" \"$@\"; : > \"$P/mark\"; echo broken >&2; exit 77",
-        ),
-        ("cancelled before", ": > \"$P/mark\"; exec sleep 60"),
-        (
-            "cancelled after",
-            "\"$real\" \"$@\"; : > \"$P/mark\"; exec sleep 60",
-        ),
-        ("timed out before", ": > \"$P/mark\"; exec sleep 60"),
-        (
-            "timed out after",
-            "\"$real\" \"$@\"; : > \"$P/mark\"; exec sleep 60",
-        ),
+    /// Git commands that only read, which `calls_of` proves for each call. `diff-cached` stands for
+    /// `diff --cached`: any other `diff` may write the file times it saw to the index.
+    const READS: [&str; 11] = [
+        "cat-file",
+        "config",
+        "diff-cached",
+        "diff-tree",
+        "for-each-ref",
+        "ls-files",
+        "ls-tree",
+        "merge-base",
+        "rev-list",
+        "rev-parse",
+        "symbolic-ref",
     ];
 
-    /// One sync of a copy of `ready` whose call number `at` meets `fault`, then a sound one.
-    /// Returns how many calls there were.
-    fn one_fault(ready: &Sandbox, route: Route, at: usize, (name, act): (&str, &str)) -> usize {
+    /// What goes wrong with one git call.
+    #[derive(Debug, Clone, Copy)]
+    enum Fault {
+        Failed,
+        /// Cancelled. A call that does not listen goes on for a second, leaves `survived` and
+        /// fails.
+        Cancelled,
+        TimedOut,
+    }
+
+    /// How a sync with a faulted call went.
+    struct Met {
+        /// How many git calls the sync made.
+        calls: usize,
+        /// Whether the faulted call was still there a second after the cancel.
+        survived: bool,
+    }
+
+    /// One sync of a copy of `ready` whose call number `at` meets `fault` before or after it did
+    /// its work, then a sound sync.
+    fn one_fault(ready: &Sandbox, route: Route, at: usize, fault: Fault, after: bool) -> Met {
         let sb = ready.copy(&["w", "mate"]);
         let w = sb.path().join("w");
+        let work = if after { "\"$real\" \"$@\";" } else { "" };
+        let act = match fault {
+            Fault::Failed => "echo broken >&2; exit 77",
+            Fault::Cancelled => "sleep 1; : > \"$P/survived\"; exit 143",
+            Fault::TimedOut => "exec sleep 60",
+        };
         let body = format!(
-            "P='{}'\nn=$(cat \"$P/n\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$P/n\"\n\
-             if [ $n = {at} ]; then echo \"$*\" > \"$P/which\"; {act}; fi\n\
+            "P='{}'\nn=0; [ -e \"$P/n\" ] && read -r n < \"$P/n\"; n=$((n+1)); echo $n > \"$P/n\"\n\
+             if [ $n = {at} ]; then echo \"$*\" > \"$P/which\"; {work} : > \"$P/mark\"; {act}; fi\n\
              exec \"$real\" \"$@\"",
             sb.path().display()
         );
         let flag = CancelFlag::new();
         let mut opts = sb.wrapped(&body).cancel(flag.clone());
-        if !name.starts_with("failed") {
+        if matches!(fault, Fault::TimedOut) {
             let limit = Duration::from_millis(700);
             opts = opts.timeout(limit).network_timeout(limit);
         }
@@ -522,7 +548,7 @@ mod unix {
             let run = s.spawn(|| sync(&sb, &w, &opts, route.role()));
             let until = Instant::now() + Duration::from_secs(60);
             while !run.is_finished() && Instant::now() < until {
-                if name.starts_with("cancelled") && mark.exists() {
+                if matches!(fault, Fault::Cancelled) && mark.exists() {
                     flag.cancel();
                 }
                 std::thread::sleep(Duration::from_millis(3));
@@ -531,35 +557,153 @@ mod unix {
         });
         let which = read(sb.path(), "which").unwrap_or_default();
         let which = which.split("dbento-no-hooks").last().unwrap_or_default();
-        let what = format!("{route:?}, call {at} {name}: {} got {got:?}", which.trim());
+        let when = if after { "after" } else { "before" };
+        let what = format!(
+            "{route:?}, call {at} {fault:?} {when}: {} got {got:?}",
+            which.trim()
+        );
+        assert!(mark.exists(), "{what}: there was no such call");
         let head = sb.git(&w, &["rev-parse", "--symbolic-full-name", "HEAD"]);
         assert_eq!(head.trim(), "refs/heads/main", "{what}");
         let next = sync(&sb, &w, &sb.options(), route.role());
         assert!(next.is_ok(), "{what}, then {next:?}");
         route.check(&sb, &w, &what);
         let calls = read(sb.path(), "n").unwrap_or_default();
-        calls.trim().parse().unwrap_or_default()
+        Met {
+            // Empty when a later call was stopped while it counted itself.
+            calls: calls.trim().parse().unwrap_or(usize::MAX),
+            survived: sb.path().join("survived").exists(),
+        }
     }
 
-    /// Runs `one_fault` for every call of the route and every fault.
+    /// One git call of a sound sync.
+    struct Call {
+        /// Its arguments, with the names of temporary files left out.
+        args: String,
+        /// Whether it only reads.
+        reads: bool,
+    }
+
+    /// The calls of a sound sync of a copy of `ready`, once it is shown that those of `READS`
+    /// leave every file as it was.
+    fn calls_of(ready: &Sandbox, route: Route) -> Vec<Call> {
+        let sb = ready.copy(&["w", "mate"]);
+        let w = sb.path().join("w");
+        let seen = tempfile::TempDir::new().unwrap();
+        let body = format!(
+            "L='{}'; P='{}'\nsub=; skip=\n\
+             for a; do if [ \"$skip\" ]; then skip=; continue; fi\n\
+             case $a in -c) skip=1;; -*) ;; *) sub=$a; break;; esac; done\n\
+             case \"$sub $* \" in 'diff '*' --cached '*) sub=diff-cached;; esac\n\
+             printf '%s\\t%s\\n' \"$sub\" \"$*\" >> \"$L/calls\"\n\
+             case ' {} ' in *\" $sub \"*) ;; *) exec \"$real\" \"$@\";; esac\n\
+             all() {{ (cd \"$P\" && find . -exec ls -ld {{}} + && find . -type f -exec cksum {{}} +); }}\n\
+             all > \"$L/old\"; \"$real\" \"$@\"; code=$?; all > \"$L/new\"\n\
+             cmp -s \"$L/old\" \"$L/new\" || {{ echo \"$*\"; diff \"$L/old\" \"$L/new\"; }} >> \"$L/wrote\"\nexit $code",
+            seen.path().display(),
+            sb.path().display(),
+            READS.join(" "),
+        );
+        sync(&sb, &w, &sb.wrapped(&body), route.role()).unwrap();
+        route.check(&sb, &w, "every call sound");
+        assert_eq!(read(seen.path(), "wrote"), None, "a read changed the disk");
+        let calls = read(seen.path(), "calls").unwrap();
+        let calls = calls.lines().filter_map(|line| line.split_once('\t'));
+        calls
+            .map(|(sub, args)| {
+                let args = args.split(' ').map(|arg| match arg.split_once("/.tmp") {
+                    Some((start, _)) => start,
+                    None => arg,
+                });
+                Call {
+                    args: args.collect::<Vec<_>>().join(" "),
+                    reads: READS.contains(&sub),
+                }
+            })
+            .collect()
+    }
+
+    /// The files of a workspace, git's own left out.
+    fn files(w: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        let mut folders = vec![w.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if !path.is_dir() {
+                    let rel = path.strip_prefix(w).unwrap().to_owned();
+                    found.insert(rel, fs::read(&path).unwrap());
+                } else if !path.ends_with(".git") {
+                    folders.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    /// How many calls, up to the fetch, the conflicting pull shares with the clean one. They act
+    /// on the same files but for one saved query, so the clean pull's faults stand for both.
+    fn shared(ready: &Sandbox, calls: &[Call]) -> usize {
+        let clean = Route::Clean.set_up();
+        let mut mine = files(&ready.path().join("w"));
+        let mut theirs = files(&clean.path().join("w"));
+        let query = Path::new("queries/a.sql");
+        assert_ne!(mine.remove(query), theirs.remove(query));
+        assert_eq!(mine, theirs);
+        let clean = calls_of(&clean, Route::Clean);
+        let fetch = |calls: &[Call]| calls.iter().position(|c| c.args.contains(" fetch "));
+        let fetch = (fetch(calls).unwrap(), fetch(&clean).unwrap());
+        let same = calls.iter().zip(&clean).take(fetch.0.min(fetch.1));
+        same.take_while(|(a, b)| a.args == b.args).count()
+    }
+
+    /// Runs `one_fault` for every call of the route and every fault that is not another one's
+    /// repeat:
+    /// - a call that only reads leaves the same disk before and after its work;
+    /// - nothing tells a time-out from a cancel but the calls that follow, so a call that listens
+    ///   to the cancel and ends the sync needs the cancel only.
     fn every_call(route: Route) {
         let ready = route.set_up();
-        let calls = one_fault(&ready, route, 0, FAULTS[0]);
-        assert!(calls >= 10, "{calls} calls");
-        let next = AtomicUsize::new(0);
+        let calls = calls_of(&ready, route);
+        assert!(calls.len() >= 10, "{} calls", calls.len());
+        let skipped = match route {
+            Route::Conflict => shared(&ready, &calls),
+            Route::FastForward | Route::Clean | Route::Reader => 0,
+        };
+        let (next, runs) = (AtomicUsize::new(skipped), AtomicUsize::new(0));
+        let run = |at, fault, after| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            one_fault(&ready, route, at, fault, after)
+        };
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {
                     loop {
                         let n = next.fetch_add(1, Ordering::SeqCst);
-                        let Some(fault) = FAULTS.get(n / calls) else {
+                        let Some(call) = calls.get(n) else {
                             break;
                         };
-                        one_fault(&ready, route, n % calls + 1, *fault);
+                        let at = n + 1;
+                        for after in [false, true] {
+                            if after && call.reads {
+                                continue;
+                            }
+                            let failed = run(at, Fault::Failed, after);
+                            let cancelled = run(at, Fault::Cancelled, after);
+                            let goes_on = failed.calls > at || cancelled.calls > at;
+                            if cancelled.survived || goes_on {
+                                run(at, Fault::TimedOut, after);
+                            }
+                        }
                     }
                 });
             }
         });
+        let runs = runs.into_inner();
+        println!(
+            "{route:?}: {runs} runs for {} calls, {skipped} shared",
+            calls.len()
+        );
     }
 
     #[test]
