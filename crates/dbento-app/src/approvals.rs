@@ -1,6 +1,7 @@
 //! The approvals dialog: one MCP write at a time, shown in full, answered only by its buttons.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
@@ -17,9 +18,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Placement, WindowExt, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Bounds, Div, FocusHandle, InteractiveElement, ParentElement, Pixels,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window, div,
-    point, px,
+    App, AppContext as _, Bounds, ClickEvent, Div, FocusHandle, InteractiveElement, ParentElement,
+    Pixels, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
+    div, point, px,
 };
 
 use crate::confirm::{DIALOG_WIDTH, HIDDEN_NOTE, capped, capped_top, footer, frame, title_row};
@@ -387,17 +388,34 @@ impl Asked {
 }
 
 // Holds the answers back for ANSWER_HOLD after anything that could put a button, or a new
-// meaning, under a press already on its way.
+// meaning, under a press already on its way. Only a press begun and ended outside a hold answers.
 #[derive(Default)]
 struct Hold {
     buttons: Cell<Option<Bounds<Pixels>>>,
     since: Cell<Option<Instant>>,
-    early: Cell<bool>,
+    // Whether the mouse press in progress may answer.
+    mouse: Cell<bool>,
+    // The same for Enter and Space while down, each from its first key down to its key up. Not
+    // every platform marks a repeat, so a key already in here is one.
+    keys: RefCell<HashMap<String, bool>>,
+    // What the key just let go may do, for the click that follows its key up.
+    released: Cell<bool>,
+    focus: RefCell<Option<FocusHandle>>,
+    active: Cell<bool>,
 }
 
 impl Hold {
     fn restart(&self, now: Instant) {
         self.since.set(Some(now));
+        self.mouse.set(false);
+        self.void_keys();
+    }
+
+    // A void key stays void until it is let go, so its next repeat starts nothing.
+    fn void_keys(&self) {
+        for live in self.keys.borrow_mut().values_mut() {
+            *live = false;
+        }
     }
 
     // Takes where the buttons were just laid out; the first layout counts as a move.
@@ -407,19 +425,48 @@ impl Hold {
         }
     }
 
+    // Takes the focus and the window's state at each paint; both changes repaint. A mouse press
+    // moves the focus itself, so only a window gone inactive voids that one.
+    fn watch(&self, focus: Option<FocusHandle>, active: bool) {
+        let left = self.active.replace(active) && !active;
+        if left {
+            self.mouse.set(false);
+        }
+        if left || *self.focus.borrow() != focus {
+            self.void_keys();
+        }
+        self.focus.replace(focus);
+    }
+
     fn over(&self, now: Instant) -> bool {
         self.since
             .get()
             .is_some_and(|since| now.duration_since(since) >= ANSWER_HOLD)
     }
 
-    // A press begun during the hold answers nothing, however late it is let go.
-    fn pressed(&self, now: Instant) {
-        self.early.set(!self.over(now));
+    fn mouse_down(&self, now: Instant) {
+        self.mouse.set(self.over(now));
     }
 
-    fn lets_answer(&self, now: Instant) -> bool {
-        !self.early.take() && self.over(now)
+    fn key_down(&self, key: &str, now: Instant) {
+        if matches!(key, "enter" | "space") {
+            let live = self.over(now);
+            self.keys.borrow_mut().entry(key.to_owned()).or_insert(live);
+        }
+    }
+
+    fn key_up(&self, key: &str) {
+        let live = self.keys.borrow_mut().remove(key);
+        self.released.set(live.unwrap_or(false));
+    }
+
+    fn lets_answer(&self, click: &ClickEvent, now: Instant) -> bool {
+        let live = match click {
+            ClickEvent::Mouse(_) => self.mouse.take(),
+            ClickEvent::Keyboard(_) => self.released.take(),
+            ClickEvent::Touch(_) => true,
+        };
+        live && self.over(now)
     }
 }
 
@@ -472,6 +519,7 @@ pub fn ask_approval(
             // The connection's name comes from the request, so it can carry hidden characters too.
             let connection: SharedString = one_line(&now.headline).into();
             drop(now);
+            hold.watch(window.focused(cx), window.is_window_active());
             // A warning that appears must be seen before the next answer, so it comes into view.
             let warned = [production, changed || unknown, again];
             let before = warned_before.replace(warned);
@@ -502,8 +550,8 @@ pub fn ask_approval(
                     .accessibility_id(id)
                     .h(px(32.))
                     .disabled(done)
-                    .on_click(move |_, window, cx| {
-                        if !hold.lets_answer(cx.background_executor().now()) {
+                    .on_click(move |click, window, cx| {
+                        if !hold.lets_answer(click, cx.background_executor().now()) {
                             return;
                         }
                         let now = SystemTime::now();
@@ -520,7 +568,7 @@ pub fn ask_approval(
                         window.close_dialog(cx);
                     })
             };
-            let [mouse, keys, layout] = [(); 3].map(|()| Rc::clone(&hold));
+            let [mouse, key_down, key_up, layout] = [(); 4].map(|()| Rc::clone(&hold));
             let queued = queued(cx);
             let queue: Option<SharedString> = (queued > 1).then(|| format!("1 of {queued}").into());
             let theme = cx.theme();
@@ -566,6 +614,13 @@ pub fn ask_approval(
                     .id("approval-dialog")
                     .test_support()
                     .track_focus(&content_focus)
+                    // Over the whole dialog, so a key held before the focus reached a button is
+                    // known when it repeats there.
+                    .capture_key_down(move |event, _, cx| {
+                        let now = cx.background_executor().now();
+                        key_down.key_down(&event.keystroke.key, now);
+                    })
+                    .capture_key_up(move |event, _, _| key_up.key_up(&event.keystroke.key))
                     .flex_1()
                     .min_h_0()
                     .child(
@@ -692,10 +747,7 @@ pub fn ask_approval(
                                     .flex_none()
                                     .gap_2()
                                     .capture_any_mouse_down(move |_, _, cx| {
-                                        mouse.pressed(cx.background_executor().now());
-                                    })
-                                    .capture_key_down(move |_, _, cx| {
-                                        keys.pressed(cx.background_executor().now());
+                                        mouse.mouse_down(cx.background_executor().now());
                                     })
                                     .child(
                                         ui::secondary(answer("approval-deny", Decision::Deny))

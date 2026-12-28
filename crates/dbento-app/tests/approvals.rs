@@ -18,8 +18,8 @@ use dbento_testkit::SSH_PASSWORD;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, Hsla, InputEvent as _, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement as _, TestAppContext, px,
+    AppContext as _, Hsla, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseUpEvent, ParentElement as _, TestAppContext, VisualTestContext, px,
 };
 
 // `lite` is production through its red tag; `calm` is untagged.
@@ -1178,41 +1178,16 @@ fn deny_answers_nothing_right_after_it_moved(cx: &mut TestAppContext) {
 fn a_press_begun_right_after_the_buttons_moved_answers_nothing(cx: &mut TestAppContext) {
     let s = started(cx, TOML);
     let r = note_cleared(cx, &s);
-    let position = cx
-        .update_window(s.win, |_, w, cx| {
-            let position = w.find("approval-approve").bounds().center();
-            let down = MouseDownEvent {
-                button: MouseButton::Left,
-                position,
-                click_count: 1,
-                ..Default::default()
-            };
-            w.dispatch_event(down.to_platform_input(), cx);
-            position
-        })
-        .unwrap();
+    send(cx, &s, Half::MouseDown);
     cx.executor().advance_clock(ANSWER_HOLD);
-    cx.update_window(s.win, |_, w, cx| {
-        let up = MouseUpEvent {
-            button: MouseButton::Left,
-            position,
-            click_count: 1,
-            ..Default::default()
-        };
-        w.dispatch_event(up.to_platform_input(), cx);
-    })
-    .unwrap();
+    send(cx, &s, Half::MouseUp);
     unanswered(cx, &s, &r, "by a press begun too early");
     click_id(cx, s.win, "approval-approve");
     assert!(store(&s).answered(r.id()).unwrap(), "a fresh click answers");
 }
 
-#[gpui_kit::test]
-fn a_key_on_a_focused_button_waits_like_a_click(cx: &mut TestAppContext) {
-    let s = started(cx, TOML);
-    let r = file(&s, "calm", DELETE1, vec![], 1);
-    write_toml(&s, &moved());
-    open_dialog(cx, &s);
+/// Tabs from inside the open dialog until Approve has the focus.
+fn focus_approve(cx: &mut TestAppContext, s: &Started) {
     let focused = (0..10).any(|_| {
         cx.update_window(s.win, |_, w, cx| {
             w.press("tab", cx);
@@ -1222,6 +1197,15 @@ fn a_key_on_a_focused_button_waits_like_a_click(cx: &mut TestAppContext) {
         .unwrap()
     });
     assert!(focused, "Tab reaches Approve");
+}
+
+#[gpui_kit::test]
+fn a_key_on_a_focused_button_waits_like_a_click(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", DELETE1, vec![], 1);
+    write_toml(&s, &moved());
+    open_dialog(cx, &s);
+    focus_approve(cx, &s);
     write_toml(&s, TOML);
     tick(cx);
     assert!(!present(cx, s.win, "approval-changed"));
@@ -1233,6 +1217,190 @@ fn a_key_on_a_focused_button_waits_like_a_click(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     assert!(store(&s).answered(r.id()).unwrap(), "Enter after the hold");
+}
+
+/// One half of a click on Approve.
+#[derive(Clone, Copy)]
+enum Half {
+    MouseDown,
+    MouseUp,
+    /// Never marked as held, as on X11, where a repeat looks like a first press.
+    KeyDown(&'static str),
+    KeyUp(&'static str),
+}
+
+fn send(cx: &mut TestAppContext, s: &Started, half: Half) {
+    let stroke = |key| Keystroke::parse(key).unwrap();
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        let position = w.find("approval-approve").bounds().center();
+        let input = match half {
+            Half::MouseDown => MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            Half::MouseUp => MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            Half::KeyDown(key) => KeyDownEvent {
+                keystroke: stroke(key),
+                is_held: false,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            Half::KeyUp(key) => KeyUpEvent {
+                keystroke: stroke(key),
+            }
+            .to_platform_input(),
+        };
+        w.dispatch_event(input, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Opens the dialog in the smallest window, where Approve stays put, with the hold over and the
+/// focus on Approve.
+fn settled(cx: &mut TestAppContext, s: &Started) -> ApprovalRequest {
+    let (w, h) = dbento_app::app::MIN_WINDOW;
+    cx.simulate_window_resize(s.win, gpui_kit::size(px(w), px(h)));
+    let r = file(s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, s);
+    focus_approve(cx, s);
+    cx.executor().advance_clock(ANSWER_HOLD);
+    r
+}
+
+/// A press that `down` starts before a warning appears, let go once the hold is over.
+fn a_warning_voids(cx: &mut TestAppContext, down: Half, up: Half) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    send(cx, &s, down);
+    swap_calm(&s);
+    tick(cx);
+    assert!(present(cx, s.win, "approval-changed"), "no warning");
+    cx.executor().advance_clock(ANSWER_HOLD);
+    send(cx, &s, up);
+    unanswered(cx, &s, &r, "by a press from before the warning");
+    send(cx, &s, down);
+    send(cx, &s, up);
+    assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+#[gpui_kit::test]
+fn a_warning_voids_a_mouse_press_in_progress(cx: &mut TestAppContext) {
+    a_warning_voids(cx, Half::MouseDown, Half::MouseUp);
+}
+
+#[gpui_kit::test]
+fn a_warning_voids_a_key_press_in_progress(cx: &mut TestAppContext) {
+    a_warning_voids(cx, Half::KeyDown("enter"), Half::KeyUp("enter"));
+}
+
+/// `key` goes down during the hold and repeats past its end.
+fn a_held_key_never_answers(cx: &mut TestAppContext, key: &'static str) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    // Back in step with the poll, so the warning, and with it the hold, comes as the tick ends.
+    cx.executor().advance_clock(APPROVAL_POLL - ANSWER_HOLD);
+    swap_calm(&s);
+    tick(cx);
+    click_id(cx, s.win, "approval-approve");
+    unanswered(cx, &s, &r, "during the hold");
+    for _ in 0..4 {
+        send(cx, &s, Half::KeyDown(key));
+        cx.executor().advance_clock(ANSWER_HOLD / 2);
+    }
+    send(cx, &s, Half::KeyUp(key));
+    unanswered(cx, &s, &r, "by a key held since the hold");
+    send(cx, &s, Half::KeyDown(key));
+    send(cx, &s, Half::KeyUp(key));
+    assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+#[gpui_kit::test]
+fn enter_held_since_the_hold_never_answers(cx: &mut TestAppContext) {
+    a_held_key_never_answers(cx, "enter");
+}
+
+#[gpui_kit::test]
+fn space_held_since_the_hold_never_answers(cx: &mut TestAppContext) {
+    a_held_key_never_answers(cx, "space");
+}
+
+#[gpui_kit::test]
+fn a_held_key_whose_focus_moved_answers_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    send(cx, &s, Half::KeyDown("enter"));
+    cx.update_window(s.win, |_, w, cx| {
+        w.press("shift-tab", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("approval-deny").focused(), Some(true), "on Deny");
+    })
+    .unwrap();
+    focus_approve(cx, &s);
+    send(cx, &s, Half::KeyDown("enter"));
+    send(cx, &s, Half::KeyUp("enter"));
+    unanswered(cx, &s, &r, "by a key held while the focus moved");
+    send(cx, &s, Half::KeyDown("enter"));
+    send(cx, &s, Half::KeyUp("enter"));
+    assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+/// The window goes inactive and back while `down` is held; a held key then repeats.
+fn an_inactive_window_voids(cx: &mut TestAppContext, down: Half, up: Half) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    let activate = |cx: &mut TestAppContext| {
+        cx.update_window(s.win, |_, w, _| w.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(s.win, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.is_window_active(), "the window is active");
+        })
+        .unwrap();
+    };
+    activate(cx);
+    send(cx, &s, down);
+    VisualTestContext::from_window(s.win, cx).deactivate_window();
+    cx.update_window(s.win, |_, w, cx| {
+        assert!(!w.is_window_active(), "the window is inactive");
+        w.render_frame(cx);
+    })
+    .unwrap();
+    activate(cx);
+    if matches!(down, Half::KeyDown(_)) {
+        send(cx, &s, down);
+    }
+    send(cx, &s, up);
+    unanswered(
+        cx,
+        &s,
+        &r,
+        "by a press from before the window went inactive",
+    );
+    send(cx, &s, down);
+    send(cx, &s, up);
+    assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+#[gpui_kit::test]
+fn an_inactive_window_voids_a_mouse_press(cx: &mut TestAppContext) {
+    an_inactive_window_voids(cx, Half::MouseDown, Half::MouseUp);
+}
+
+#[gpui_kit::test]
+fn an_inactive_window_voids_a_key_press(cx: &mut TestAppContext) {
+    an_inactive_window_voids(cx, Half::KeyDown("enter"), Half::KeyUp("enter"));
 }
 
 #[gpui_kit::test]

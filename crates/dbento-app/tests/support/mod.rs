@@ -846,7 +846,6 @@ pub fn fill(
     .unwrap();
     cx.run_until_parked();
 }
-/// Clicks `id` in the window and lets the app settle.
 /// Waits until the approval dialog takes answers, then clicks `id`. All of it stays inside one
 /// poll: first the entrance animation ends, then the hold that its last move started.
 pub fn answer_id(cx: &mut TestAppContext, win: AnyWindowHandle, id: impl Into<ElementId>) {
@@ -862,6 +861,7 @@ pub fn answer_id(cx: &mut TestAppContext, win: AnyWindowHandle, id: impl Into<El
     click_id(cx, win, id);
 }
 
+/// Clicks `id` in the window and lets the app settle.
 pub fn click_id(cx: &mut TestAppContext, win: AnyWindowHandle, id: impl Into<ElementId>) {
     let id = id.into();
     cx.update_window(win, |_, w, cx| w.click(id, cx)).unwrap();
