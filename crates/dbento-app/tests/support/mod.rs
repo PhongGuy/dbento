@@ -846,6 +846,21 @@ pub fn fill(
     .unwrap();
     cx.run_until_parked();
 }
+/// Waits until the approval dialog takes answers, then clicks `id`. All of it stays inside one
+/// poll: first the entrance animation ends, then the hold that its last move started.
+pub fn answer_id(cx: &mut TestAppContext, win: AnyWindowHandle, id: impl Into<ElementId>) {
+    for step in [
+        std::time::Duration::from_millis(300),
+        dbento_app::approvals::ANSWER_HOLD,
+    ] {
+        cx.update_window(win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.executor().advance_clock(step);
+        cx.run_until_parked();
+    }
+    click_id(cx, win, id);
+}
+
 /// Clicks `id` in the window and lets the app settle.
 pub fn click_id(cx: &mut TestAppContext, win: AnyWindowHandle, id: impl Into<ElementId>) {
     let id = id.into();

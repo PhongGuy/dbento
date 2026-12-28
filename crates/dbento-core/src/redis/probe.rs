@@ -149,9 +149,12 @@ pub(crate) fn gate(
             "Dbento cannot tell whether this command writes, and this connection's user can write"
         }
     };
-    Some(ExecuteError::ReadOnlyViolation {
-        message: message.to_owned(),
-    })
+    Some(refused(message))
+}
+
+/// The refusal of a command that was not sent.
+pub(super) fn refused(message: &str) -> ExecuteError {
+    ExecuteError::read_only(message).saving_nothing()
 }
 
 #[cfg(test)]

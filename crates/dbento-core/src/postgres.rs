@@ -3263,9 +3263,7 @@ fn execute_error(e: tokio_postgres::Error, cancel: &PgCancel, sql: Option<&str>)
                 ExecuteError::Timeout
             }
         }
-        Some(db) if db.code().code() == "25006" => ExecuteError::ReadOnlyViolation {
-            message: db.message().to_owned(),
-        },
+        Some(db) if db.code().code() == "25006" => ExecuteError::read_only(db.message()),
         Some(db) => {
             let position = match (db.position(), sql) {
                 (Some(ErrorPosition::Original(p)), Some(sql)) => Some(
@@ -3285,7 +3283,7 @@ fn execute_error(e: tokio_postgres::Error, cancel: &PgCancel, sql: Option<&str>)
                 hint: db.hint().map(str::to_owned),
                 position,
                 unconfirmed: false,
-                ran_nothing: false,
+                saved_nothing: false,
             }
         }
         None => ExecuteError::SessionClosed,
@@ -3311,7 +3309,7 @@ mod tests {
             hint: None,
             position: None,
             unconfirmed: false,
-            ran_nothing: false,
+            saved_nothing: false,
         }
     }
 

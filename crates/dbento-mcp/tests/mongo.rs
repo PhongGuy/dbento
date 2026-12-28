@@ -82,6 +82,36 @@ async fn a_partial_insert_tells_its_count_and_is_not_recorded_as_failed() {
     }
 }
 
+/// Approves and runs `sql`, which must fail: the call's message and what became of the grant.
+async fn failed(server: &TestServer, sql: &str) -> (String, GrantState) {
+    let id = server.decided("mg", sql, Decision::Approve).await;
+    let e = server.err("execute", q(sql)).await;
+    assert_eq!(e["code"], "database", "{e}");
+    let message = e["message"].as_str().unwrap().to_owned();
+    (message, server.approvals().grant_state(&id))
+}
+
+#[tokio::test]
+async fn a_refused_insert_is_recorded_as_failed_and_a_broken_delete_many_is_not() {
+    let db = mongo_db().await;
+    let server = TestServer::mongo(&db, MgUser::Writer, "").await;
+    let (message, state) = failed(&server, "db.many.insertOne({_id: 1})").await;
+    assert_eq!(state, GrantState::Failed, "{message}");
+    assert!(!message.contains("check"), "{message}");
+    // The server deletes in batches, so the script fails well past the first one.
+    let delete = "db.many.deleteMany({$where: 'function() { if (this._id == 9000) \
+                  { throw new Error(\"stop\"); } return true; }'})";
+    let (message, state) = failed(&server, delete).await;
+    assert!(db.count("many").await < 10_000, "{message}");
+    assert_eq!(state, GrantState::Started, "{message}");
+    assert_eq!(message.matches("check the data").count(), 1, "{message}");
+    assert_eq!(
+        message.matches("before running it again").count(),
+        1,
+        "{message}"
+    );
+}
+
 #[tokio::test]
 async fn sql_results_carry_no_documents() {
     let server = TestServer::sqlite("CREATE TABLE t(x)", "").await;

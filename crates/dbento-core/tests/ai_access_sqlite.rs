@@ -286,7 +286,7 @@ async fn a_read_only_ai_session_refuses_analyze_and_vacuum_as_read_only() {
     ] {
         let e = end(&mut s, sql).await.unwrap_err();
         assert!(
-            matches!(&e, ExecuteError::ReadOnlyViolation { message } if message.contains(word)),
+            matches!(&e, ExecuteError::ReadOnlyViolation { message, .. } if message.contains(word)),
             "{sql}: {e}"
         );
         hides_all(&mut s, fx.dir.path(), sql).await;

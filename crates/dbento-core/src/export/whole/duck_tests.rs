@@ -221,11 +221,11 @@ async fn refusals(
     sql: &str,
 ) -> Result<[String; 2], String> {
     let exported = match export(s, dir, sql).await {
-        Err(ExportError::Execute(ExecuteError::ReadOnlyViolation { message })) => message,
+        Err(ExportError::Execute(ExecuteError::ReadOnlyViolation { message, .. })) => message,
         other => return Err(format!("export of {sql}: {other:?}")),
     };
     let counted = match count(s, sql).await {
-        Err(CountError::Execute(ExecuteError::ReadOnlyViolation { message })) => message,
+        Err(CountError::Execute(ExecuteError::ReadOnlyViolation { message, .. })) => message,
         other => return Err(format!("count of {sql}: {other:?}")),
     };
     Ok([exported, counted])
@@ -493,7 +493,7 @@ async fn a_failing_statement_reports_its_own_error() {
     exec(&mut s, "CREATE SEQUENCE s").await;
     let r = export(&mut s, &dir, "SELECT nextval('s')").await;
     assert!(
-        matches!(&r, Err(ExportError::Execute(ExecuteError::ReadOnlyViolation { message }))
+        matches!(&r, Err(ExportError::Execute(ExecuteError::ReadOnlyViolation { message, .. }))
             if message.contains("read-only mode")),
         "{r:?}"
     );

@@ -6,14 +6,12 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime};
 
-use dbento_core::{
-    ApprovalError, ApprovalStore, Engine, Fate, GrantState, Verdict, WaitGuard, Withdraw,
-};
+use dbento_core::{ApprovalError, ApprovalStore, Engine, Fate, GrantState, WaitGuard, Withdraw};
 use rmcp::RoleServer;
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use rmcp::service::RequestContext;
 
-use crate::claim::{Asked, Claimed, claim_now, recheck, store_failed, with_store};
+use crate::claim::{Asked, Claimed, Denial, claim_now, recheck, store_failed, with_store};
 use crate::error::ToolError;
 use crate::execute::{ExecuteArgs, ExecuteResult, Grant, check_token, denied, run_granted};
 use crate::server::{DbentoServer, Found};
@@ -277,7 +275,7 @@ async fn settle(call: &Call<'_>, notes: &mut Notes<'_>, claim_by: Instant) -> Re
         Claimed::Late => Err(Exit::Deadline),
         Claimed::Cancelled => Err(Exit::Cancelled),
         Claimed::Run(found, grant) => Ok(Answer::Run(found, grant)),
-        Claimed::Denied(reason) => Ok(Answer::Denied(denied(id, reason))),
+        Claimed::Denied(denial) => Ok(Answer::Denied(denied(id, denial))),
         Claimed::Unanswered => Err(Exit::Closed),
     }
 }
@@ -291,10 +289,11 @@ async fn usable(
     claim_by: Instant,
 ) -> Result<bool, Exit> {
     let asked = call.asked.request.clone();
-    let verdict = blocking(call.dir, move |store| Ok(store.verdict(&asked)))
+    // The fate knows a live denial even when its verdict could not be stored.
+    let fate = blocking(call.dir, move |store| Ok(store.fate(&asked)))
         .await
         .map_err(Exit::Failed)?;
-    if verdict == Verdict::Denied {
+    if fate == Fate::Denied {
         return Ok(false);
     }
     let id = call.asked.request.id();
@@ -312,14 +311,20 @@ async fn usable(
 }
 
 /// `e`, met before `call` used its approval, as its answer. An identical call can have used the
-/// approval meanwhile, and then the answer tells that instead of advising a retry.
+/// approval meanwhile, and then the answer tells that instead of advising a retry. A denial given
+/// meanwhile is the answer itself.
 async fn unspent(call: &Call<'_>, e: ToolError) -> ToolError {
     let id = call.asked.request.id();
     let asked = call.asked.request.clone();
-    let fate = blocking(call.dir, move |store| Ok(store.fate(&asked)))
-        .await
-        .unwrap_or(Fate::Unknown);
-    if maybe_used(fate) {
+    let (fate, denial) = blocking(call.dir, move |store| {
+        Ok((store.fate(&asked), Denial::of(store, &asked, true)))
+    })
+    .await
+    .unwrap_or((Fate::Unknown, Denial::default()));
+    if fate == Fate::Denied {
+        call.server.reset_no_response(id);
+        denied(id, denial)
+    } else if maybe_used(fate) {
         e.after(&became(id, fate, 0)).with_request_id(id)
     } else {
         e.into_unspent(id)
@@ -408,23 +413,33 @@ async fn leave(
     };
     // Read last, so the answer tells what became of the approval and not only of this call.
     let asked = call.asked.request.clone();
-    let (fate, others) = blocking(dir, move |store| {
-        Ok((store.fate(&asked), store.live_waiters(asked.id())))
+    let (fate, others, denial) = blocking(dir, move |store| {
+        let fate = store.fate(&asked);
+        let denial = Denial::of(store, &asked, true);
+        Ok((fate, store.live_waiters(asked.id()), denial))
     })
     .await
-    .unwrap_or((Fate::Unknown, 0));
-    Err(unused(server, id, gave_up, fate, others))
+    .unwrap_or((Fate::Unknown, 0, Denial::default()));
+    Err(unused(server, id, gave_up, fate, others, denial))
 }
 
 /// The answer of a call that used no approval of request `id`, whose `fate` it tells: `cancelled`
-/// when the client `gave_up`, else `no_response`, and `denied` when the user refused the call.
-fn unused(server: &DbentoServer, id: &str, gave_up: bool, fate: Fate, others: usize) -> ToolError {
+/// when the client `gave_up`, else `no_response`, and `denied`, as `denial` tells it, when the user
+/// refused the call.
+fn unused(
+    server: &DbentoServer,
+    id: &str,
+    gave_up: bool,
+    fate: Fate,
+    others: usize,
+    denial: Denial,
+) -> ToolError {
     let unanswered = matches!(fate, Fate::Open | Fate::Closed);
     if !unanswered && fate != Fate::Unknown {
         server.reset_no_response(id);
     }
     if fate == Fate::Denied {
-        return denied(id, None);
+        return denied(id, denial);
     }
     if gave_up {
         return ToolError::new("cancelled", became(id, fate, others)).with_request_id(id);
@@ -591,7 +606,7 @@ mod tests {
             ),
             (Fate::Closed, 0, format!("Request {ID} closed unanswered.")),
         ] {
-            let e = unused(&server(), ID, true, fate, others);
+            let e = unused(&server(), ID, true, fate, others, Denial::default());
             assert_eq!(e.code(), "cancelled", "{fate:?}");
             assert_eq!(e.message(), format!("This call ran nothing. {what}"));
         }
@@ -599,18 +614,26 @@ mod tests {
 
     #[test]
     fn a_call_whose_twin_was_told_of_a_denial_is_denied_too() {
+        let plain = format!("the user denied request {ID}: not now; do not retry it unchanged");
+        let doubt = ". This call ran nothing, but an identical call was approved before that \
+                     denial and may have run the statement: check the data.";
         for gave_up in [false, true] {
-            assert_eq!(
-                unused(&server(), ID, gave_up, Fate::Denied, 0).code(),
-                "denied"
-            );
+            for (maybe_ran, says) in [(false, plain.clone()), (true, format!("{plain}{doubt}"))] {
+                let denial = Denial {
+                    reason: Some("not now".to_owned()),
+                    maybe_ran,
+                };
+                let e = unused(&server(), ID, gave_up, Fate::Denied, 0, denial);
+                assert_eq!(e.code(), "denied");
+                assert_eq!(e.message(), says);
+            }
         }
     }
 
     #[test]
     fn only_a_request_left_unanswered_counts_as_no_response() {
         let server = server();
-        let miss = |fate| unused(&server, ID, false, fate, 1);
+        let miss = |fate| unused(&server, ID, false, fate, 1, Denial::default());
         let open = miss(Fate::Open);
         assert_eq!(open.code(), "no_response");
         assert!(

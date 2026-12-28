@@ -1,0 +1,109 @@
+# Command lines a server refuses, for every command whose own error proves that it changed nothing.
+# The keys: str, max, hash, list, set, zset and stream hold their types, and gone does not exist.
+SET str v EX 0
+SET str v EX nope
+SET str v BOGUS
+SET gone v EX -1
+SET list v GET
+SETNX gone
+SETEX str 0 v
+SETEX gone nope v
+PSETEX str 0 v
+PSETEX gone nope v
+GETSET list v
+GETDEL list
+GETEX str EX 0
+GETEX str BOGUS
+GETEX list EX 10
+APPEND list v
+SETRANGE str -1 v
+SETRANGE gone 536870912 v
+SETRANGE list 0 v
+INCR str
+INCR max
+INCR list
+INCRBY gone nope
+INCRBY max 1
+INCRBY list 1
+INCRBYFLOAT str 1
+INCRBYFLOAT gone inf
+INCRBYFLOAT gone nope
+INCRBYFLOAT list 1
+DECR str
+DECR list
+DECRBY gone nope
+DECRBY gone -9223372036854775808
+DECRBY list 1
+HSET hash f v g
+HSET gone f v g
+HSET list f v
+HSETNX list f v
+HMSET hash f v g
+HMSET list f v
+HDEL list f
+HINCRBY hash f 1
+HINCRBY hash max 1
+HINCRBY gone f nope
+HINCRBY list f 1
+LPUSH str v
+RPUSH str v
+LPUSHX str v
+RPUSHX str v
+LPOP list -1
+LPOP list nope
+LPOP str
+RPOP list -1
+RPOP list nope
+RPOP str
+LSET gone 0 v
+LSET list 99 v
+LSET list nope v
+LSET str 0 v
+LINSERT list BESIDE a v
+LINSERT str BEFORE a v
+LREM list nope a
+LREM str 0 a
+LTRIM list nope 1
+LTRIM list 0 nope
+LTRIM str 0 1
+SADD str m
+SREM str m
+ZADD zset 9 a nope b
+ZADD gone 1 a nope b
+ZADD zset NX XX 9 a
+ZADD zset INCR 1 a 2 b
+ZADD zset INCR -inf top
+ZADD str 1 a
+ZINCRBY zset nope a
+ZINCRBY zset -inf top
+ZINCRBY str 1 a
+ZREM str a
+EXPIRE str nope
+EXPIRE str 9223372036854775807
+EXPIRE str 10 BOGUS
+EXPIRE str 10 NX XX
+PEXPIRE str nope
+PEXPIRE str 9223372036854775807
+PEXPIRE str 10 BOGUS
+EXPIREAT str nope
+EXPIREAT str 9223372036854775807
+EXPIREAT str 10 BOGUS
+PEXPIREAT str nope
+PEXPIREAT str 10 BOGUS
+PERSIST str more
+XADD stream 0-0 f v
+XADD stream 1-1 f v
+XADD stream * f v g
+XADD gone 0-0 f v
+XADD gone nope f v
+XADD gone MAXLEN nope * f v
+XADD str * f v
+XDEL stream 1-1 nope
+XDEL str 1-1
+XTRIM stream MAXLEN nope
+XTRIM stream BOGUS 1
+XTRIM str MAXLEN 0
+XACK stream g 1-1 nope
+XACK str g 1-1
+DEL
+UNLINK

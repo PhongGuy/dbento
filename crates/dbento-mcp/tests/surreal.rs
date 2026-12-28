@@ -1,6 +1,7 @@
 //! SurrealDB through the MCP tools: the one-statement gate, the read-only level and
 //! rolled_back on query results, and inferred columns.
 use crate::common::TestServer;
+use dbento_core::{Decision, GrantState};
 use dbento_testkit::surreal_db;
 use serde_json::json;
 
@@ -109,4 +110,25 @@ async fn other_engines_report_their_level_and_no_rollback() {
         (&json!(false), &json!("database")),
         "{r}"
     );
+}
+
+#[tokio::test]
+async fn an_approved_write_is_recorded_as_failed_only_when_the_server_never_ran_it() {
+    let db = surreal_db().await;
+    db.admin("CREATE fate:1").await;
+    let server = TestServer::surreal(&db, ("root", "root"), "").await;
+    for (sql, want, checks) in [
+        ("CREATE fate:2 SET", GrantState::Failed, 0),
+        // The record exists, which the server finds only while it runs the statement.
+        ("CREATE fate:1 SET x = 1", GrantState::Started, 1),
+    ] {
+        let id = server.decided("sr", sql, Decision::Approve).await;
+        let args = json!({"connection": "sr", "sql": sql});
+        let e = server.err("execute", args).await;
+        assert_eq!(e["code"], "database", "{e}");
+        let message = e["message"].as_str().unwrap();
+        assert_eq!(message.matches("check before").count(), checks, "{message}");
+        assert_eq!(server.approvals().grant_state(&id), want, "{message}");
+    }
+    assert_eq!(db.count("fate").await, 1);
 }

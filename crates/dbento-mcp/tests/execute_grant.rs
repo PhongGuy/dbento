@@ -190,6 +190,19 @@ async fn an_approved_write_that_fails_is_not_shown_as_ran() {
 }
 
 #[tokio::test]
+async fn an_approved_write_that_a_fail_rule_cut_short_is_not_recorded_as_failed() {
+    let server = TestServer::sqlite("CREATE TABLE t(a INTEGER PRIMARY KEY);", "").await;
+    let sql = "INSERT OR FAIL INTO t VALUES (1), (2), (1)";
+    let id = server.decided("lite", sql, Decision::Approve).await;
+    let e = server.err("execute", call(sql)).await;
+    assert_eq!(e["code"], "database", "{e}");
+    let message = e["message"].as_str().unwrap_or_default();
+    assert_eq!(message.matches("check before").count(), 1, "{message}");
+    assert_eq!(server.count("SELECT count(*) FROM t"), 2, "two rows stay");
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Started);
+}
+
+#[tokio::test]
 async fn a_denial_returns_the_users_reason_beside_denied() {
     let server = TestServer::sqlite(SETUP, "").await;
     let e = server.err("execute", call("DELETE FROM t")).await;

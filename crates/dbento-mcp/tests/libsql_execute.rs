@@ -4,17 +4,18 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::common::{TestServer, text, unfence};
 use crate::execute_wait::{Recorder, filed_in, piped, running, until};
 use crate::query::assert_dead_end;
 use dbento_core::{
-    ApprovalStore, Decision, GrantState, HistoryOutcome, RunOutcome, Unguarded, Writes,
+    ApprovalStore, Claim, Decision, GrantState, HistoryOutcome, RunOutcome, Unguarded, Writes,
 };
 use dbento_mcp::McpOptions;
 use dbento_testkit::{
-    LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, libsql_server, private_libsql_server,
+    LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, blockable_libsql_server, libsql_server,
+    private_libsql_server,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResult, ProgressNotificationParam, ServerResult};
 use rmcp::service::RequestHandle;
@@ -441,6 +442,43 @@ async fn a_statement_the_server_refused_to_run_is_recorded_as_failed() {
     }
 }
 
+/// Runs the approved `sql`, which must fail in the database: the call's message and what became of
+/// the grant.
+async fn failed_run(mcp: &TestServer, sql: &str) -> (String, GrantState) {
+    let id = decided(mcp, sql, Decision::Approve).await;
+    let e = refused(mcp, "execute", sql).await;
+    assert_eq!(e["code"], "database", "{sql}: {e}");
+    let message = e["message"].as_str().unwrap().to_owned();
+    (message, mcp.approvals().grant_state(&id))
+}
+
+#[tokio::test]
+async fn an_approved_write_that_a_fail_rule_cut_short_stays_unknown() {
+    let server = libsql_server().await;
+    server
+        .run(&["CREATE TABLE ex_or_fail(a INTEGER PRIMARY KEY)"])
+        .await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    let sql = "INSERT OR FAIL INTO ex_or_fail VALUES (1), (2), (1)";
+    let (message, state) = failed_run(&mcp, sql).await;
+    assert_eq!(state, GrantState::Started, "{message}");
+    assert_eq!(message.matches("check before").count(), 1, "{message}");
+    assert_eq!(rows(&mcp, "ex_or_fail").await, "2", "two rows stay");
+}
+
+/// The server describes the write as usual and refuses it only when asked to run it.
+#[tokio::test]
+async fn an_approved_write_the_server_blocks_is_recorded_as_failed() {
+    let server = blockable_libsql_server().await;
+    seed(&server, "ex_blocked").await;
+    server.block_writes().await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    let (message, state) = failed_run(&mcp, "INSERT INTO ex_blocked VALUES (3)").await;
+    assert_eq!(state, GrantState::Failed, "{message}");
+    assert!(!message.contains("check before"), "{message}");
+    assert_eq!(rows(&mcp, "ex_blocked").await, "2");
+}
+
 #[tokio::test]
 async fn a_gateway_error_still_leaves_the_write_unknown() {
     let server = libsql_server().await;
@@ -463,6 +501,65 @@ async fn a_gateway_error_still_leaves_the_write_unknown() {
     assert_eq!(message.matches("may or may not").count(), 1, "{message}");
     assert_eq!(message.matches("check before").count(), 1, "{message}");
     assert_eq!(mcp.approvals().grant_state(&id), GrantState::Started);
+}
+
+/// Runs an approved insert whose cursor request gets a 429 with `error`: the call's message and
+/// what became of the grant.
+async fn throttled(table: &str, error: &str) -> (String, GrantState) {
+    let server = libsql_server().await;
+    seed(&server, table).await;
+    let sql = format!("INSERT INTO {table} VALUES (3)");
+    let body = json!({"error": error}).to_string();
+    let refusal = format!(
+        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let front = {
+        let sql = sql.clone();
+        LibsqlFront::start(&server, move |mut call| {
+            let refusal = call.runs(&sql).then(|| refusal.clone());
+            async move {
+                match refusal {
+                    Some(refusal) => call.send(refusal.as_bytes()).await,
+                    None => call.pass().await,
+                }
+            }
+        })
+        .await
+    };
+    let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+    let mcp = through(&server, &front, &token, |o| o).await;
+    let id = decided(&mcp, &sql, Decision::Approve).await;
+    let e = refused(&mcp, "execute", &sql).await;
+    assert_eq!(e["code"], "database", "{e}");
+    assert_eq!(e["sqlstate"], "HTTP 429", "{e}");
+    assert_eq!(rows_on(&server, table).await, "2", "nothing ran");
+    let message = e["message"].as_str().unwrap().to_owned();
+    (message, mcp.approvals().grant_state(&id))
+}
+
+#[tokio::test]
+async fn a_write_the_server_had_no_connection_for_is_recorded_as_failed() {
+    for (table, error) in [
+        (
+            "ex_busy_open",
+            "Timed out while opening database connection",
+        ),
+        ("ex_busy_many", "Too many concurrent requests"),
+    ] {
+        let (message, state) = throttled(table, error).await;
+        assert_eq!(state, GrantState::Failed, "{message}");
+        assert!(message.contains(error), "{message}");
+        assert!(!message.contains("check before"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_a_proxy_throttled_stays_unknown() {
+    let (message, state) = throttled("ex_busy_proxy", "slow down").await;
+    assert_eq!(state, GrantState::Started, "{message}");
+    assert_eq!(message.matches("check before").count(), 1, "{message}");
 }
 
 // The token is read at each connect, so one swapped while a call waits is the one its approval
@@ -890,6 +987,74 @@ async fn a_changed_connection_tells_of_an_approval_used_meanwhile() {
     }
 }
 
+/// While the token check is held, an identical call uses the approval and the call is denied when
+/// asked again. The check then fails, but the user's answer is the denial.
+#[tokio::test]
+async fn a_failed_check_tells_of_a_denial_given_meanwhile() {
+    let server = libsql_server().await;
+    for (table, told) in [("ex_twin_denied", false), ("ex_twin_denied_told", true)] {
+        seed(&server, table).await;
+        let (front, holding, mut held) = holding_front(&server).await;
+        let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+        let wait = Duration::from_secs(4);
+        let mcp = through(&server, &front, &token, waiting(wait)).await;
+        let (call, id) = filed(&mcp, &format!("DELETE FROM {table} WHERE a = 1")).await;
+        let store = mcp.approvals();
+        let request = store.pending().remove(0);
+        holding.send_replace(true);
+        store.decide(&id, Decision::Approve).unwrap();
+        within("the check", held.wait_for(|n| *n > 0))
+            .await
+            .unwrap();
+        let (claim, _) = store.claim_with_reason(&id).unwrap();
+        assert_eq!(claim, Claim::Granted, "the test used the approval");
+        store
+            .request(&request.with_time(SystemTime::now()))
+            .unwrap();
+        store
+            .decide_with_reason(&id, Decision::Deny, Some("keep them"))
+            .unwrap();
+        if told {
+            assert_eq!(store.claim(&id).unwrap(), Claim::Denied);
+        }
+        let e = failed(call).await;
+        assert_eq!(e["code"], "denied", "told {told}: {e}");
+        assert_eq!(e["reason"], "keep them", "told {told}: {e}");
+        assert_eq!(e["request_id"], id.as_str(), "told {told}: {e}");
+        let says = format!(
+            "the user denied request {id}: keep them; do not retry it unchanged. This call ran \
+             nothing, but an identical call was approved before that denial and may have run the \
+             statement: check the data."
+        );
+        assert_eq!(e["message"], says, "told {told}");
+        assert!(store.pending().is_empty(), "filed: {e}");
+    }
+}
+
+/// The record of a denial can fail to be written. The denial itself is still there, so the token
+/// is not asked about first.
+#[tokio::test]
+async fn a_denial_without_its_record_is_told_with_no_token_check() {
+    let server = libsql_server().await;
+    seed(&server, "ex_deny_bare").await;
+    let (front, holding, held) = holding_front(&server).await;
+    let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+    let wait = Duration::from_secs(4);
+    let mcp = through(&server, &front, &token, waiting(wait)).await;
+    let (call, id) = filed(&mcp, "DELETE FROM ex_deny_bare").await;
+    holding.send_replace(true);
+    // A folder in its place makes writing the record fail.
+    let record = mcp.approvals_dir().join("decided");
+    std::fs::create_dir(record.join(format!("{id}.json"))).unwrap();
+    mcp.approvals()
+        .decide_with_reason(&id, Decision::Deny, Some("keep them"))
+        .unwrap();
+    let e = failed(call).await;
+    assert_eq!(e["code"], "denied", "{e}");
+    assert_eq!(e["reason"], "keep them", "{e}");
+    assert_eq!(*held.borrow(), 0, "the server was asked: {e}");
+}
+
 /// Calls a DELETE of one of `table`'s two rows, answered with `decision` beforehand, and edits the
 /// workspace while the server is asked what the statement does. Gives the call's error and the
 /// request answered before, if any.
@@ -1152,4 +1317,22 @@ async fn what_neither_tool_runs_is_not_sent_in_a_circle() {
         assert_dead_end(&e, "execute", attaches);
     }
     assert!(mcp.approvals().pending().is_empty());
+}
+
+#[tokio::test]
+async fn a_temporary_object_is_refused_and_one_that_a_query_fills_is_asked_for() {
+    let server = libsql_server().await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    for (sql, what) in [
+        ("CREATE TEMP TABLE ex_temp(a)", "CREATE TEMP TABLE"),
+        ("CREATE TEMP VIEW ex_temp AS SELECT 1", "CREATE TEMP VIEW"),
+        ("CREATE VIEW temp.ex_temp AS SELECT 1", "CREATE TEMP VIEW"),
+    ] {
+        let refused = crate::query::assert_only_temporary(&mcp, "lq", sql, what);
+        within(sql, refused).await;
+    }
+    let sql = "CREATE TEMP TABLE ex_temp AS SELECT 1 AS a";
+    let e = refused(&mcp, "execute", sql).await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    assert_eq!(mcp.approvals().pending().len(), 1);
 }

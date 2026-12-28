@@ -1,9 +1,9 @@
-//! What a stopped SQLite write says of its changes: with the rollback journal off nothing can undo
-//! them, with any other journal SQLite does.
+//! What a stopped or failed SQLite write says of its changes: with the rollback journal off nothing
+//! can undo them, with any other journal SQLite does.
 use std::time::Duration;
 
 use crate::support::{Fixture, run, sqlite_fixture, text};
-use dbento_core::{ExecuteError, Limits, Session, SessionOptions};
+use dbento_core::{Engine, ExecuteError, Limits, Session, SessionOptions, WriteFate};
 
 const SETUP: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER);
     INSERT INTO t WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 20001)
@@ -171,4 +171,111 @@ async fn a_read_stopped_with_the_journal_off_leaves_no_doubt() {
                    SELECT count(*) FROM r";
     let e = stopped(&mut s, Stop::Timeout, endless).await;
     assert!(matches!(e, ExecuteError::Timeout), "{e:?}");
+}
+
+/// Two errors on the last of 20,001 rows: a constraint's, and one of the expression.
+const FAILS_LAST: [(&str, &str); 2] = [
+    (
+        "CREATE TRIGGER tr BEFORE UPDATE ON t WHEN new.b = 2 BEGIN SELECT RAISE(ABORT, 'no'); END",
+        "2",
+    ),
+    ("SELECT 1", "abs(-9223372036854775807 - 1)"),
+];
+
+/// Runs an UPDATE of every row that fails on the last one, in the schema `on`: its error.
+async fn fails_last(s: &mut Session, on: &str, value: &str) -> ExecuteError {
+    let sql = format!("UPDATE {on}.t SET b = CASE WHEN a <= 20000 THEN 1 ELSE {value} END");
+    let e = bounded(run(s, &sql, Limits::default()))
+        .await
+        .pop()
+        .unwrap()
+        .err()
+        .expect("it fails on the last row");
+    assert!(matches!(e, ExecuteError::Database { .. }), "{sql}: {e:?}");
+    let fate = if e.write_unconfirmed() {
+        WriteFate::Unknown
+    } else {
+        WriteFate::NotSaved
+    };
+    assert_eq!(e.write_fate(Engine::Sqlite, &sql), fate, "{sql}: {e:?}");
+    e
+}
+
+fn assert_no_journal_doubt(e: &ExecuteError, what: &str) {
+    let said = e.to_string();
+    assert!(e.write_unconfirmed(), "{what}: {e:?}");
+    for part in ["rollback journal off", "may have been saved", "check"] {
+        assert_eq!(said.matches(part).count(), 1, "{what}: {said}");
+    }
+}
+
+/// Not even a ROLLBACK undoes it, so an open transaction changes nothing.
+#[tokio::test]
+async fn a_write_that_fails_with_the_journal_off_says_that_part_may_have_been_saved() {
+    for (rule, value) in FAILS_LAST {
+        for block in [false, true] {
+            let what = format!("{value}, in a transaction {block}");
+            let fx = sqlite_fixture(&format!("{SETUP}; {rule}"), "");
+            let mut s = session(&fx, Stop::Cancel, "PRAGMA journal_mode = OFF").await;
+            if block {
+                all(&mut s, "BEGIN").await;
+            }
+            let e = fails_last(&mut s, "main", value).await;
+            assert_no_journal_doubt(&e, &what);
+            drop(bounded(s.close()).await);
+            let kept = fx.count("SELECT count(*) FROM t WHERE b = 1");
+            assert!(kept > 0, "{what}: the doubt is real");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_fails_in_an_attached_database_with_the_journal_off_is_in_doubt() {
+    let (rule, value) = FAILS_LAST[0];
+    let fx = sqlite_fixture("", "");
+    let other = fx.db_path().with_file_name("other.db");
+    let c = rusqlite::Connection::open(&other).unwrap();
+    c.execute_batch(&format!("{SETUP}; {rule}")).unwrap();
+    let attach = format!(
+        "ATTACH '{}' AS o; PRAGMA o.journal_mode = OFF",
+        other.display()
+    );
+    let mut s = session(&fx, Stop::Cancel, &attach).await;
+    let e = fails_last(&mut s, "o", value).await;
+    assert_no_journal_doubt(&e, "attached");
+}
+
+#[tokio::test]
+async fn a_write_that_fails_under_any_other_journal_is_undone_and_leaves_no_doubt() {
+    for mode in ["WAL", "DELETE", "MEMORY"] {
+        for (rule, value) in FAILS_LAST {
+            for block in [false, true] {
+                let what = format!("{mode}, {value}, in a transaction {block}");
+                let fx = sqlite_fixture(&format!("{SETUP}; {rule}"), "");
+                let mode = format!("PRAGMA journal_mode = {mode}");
+                let mut s = session(&fx, Stop::Cancel, &mode).await;
+                if block {
+                    all(&mut s, "BEGIN").await;
+                }
+                let e = fails_last(&mut s, "main", value).await;
+                assert!(!e.write_unconfirmed(), "{what}: {e}");
+                if block {
+                    all(&mut s, "COMMIT").await;
+                }
+                bounded(s.close()).await.unwrap();
+                let kept = fx.count("SELECT count(*) FROM t WHERE b = 1");
+                assert_eq!(kept, 0, "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_read_that_fails_with_the_journal_off_leaves_no_doubt() {
+    let fx = sqlite_fixture(SETUP, "");
+    let mut s = session(&fx, Stop::Cancel, "PRAGMA journal_mode = OFF").await;
+    let sql = "SELECT abs(-9223372036854775807 - 1) FROM t";
+    let e = bounded(run(&mut s, sql, Limits::default())).await.remove(0);
+    let e = e.err().expect("it overflows");
+    assert!(!e.write_unconfirmed(), "{e}");
 }

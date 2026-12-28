@@ -121,6 +121,8 @@ async fn answering_one_request_opens_the_next_with_a_live_count() {
     .await;
 
     // Nothing but the answer: the next request opens on its own.
+    // The answers wait a moment after the dialog opens or its buttons move.
+    pilot.ok("wait", json!({ "ms": 1000 })).await;
     pilot
         .ok("click", json!({ "target": { "id": ["approval-approve"] } }))
         .await;
@@ -130,6 +132,8 @@ async fn answering_one_request_opens_the_next_with_a_live_count() {
             && badge(t) == Some("2")
     })
     .await;
+    // The answers wait a moment after the dialog opens or its buttons move.
+    pilot.ok("wait", json!({ "ms": 1000 })).await;
     pilot
         .ok("click", json!({ "target": { "id": ["approval-deny"] } }))
         .await;

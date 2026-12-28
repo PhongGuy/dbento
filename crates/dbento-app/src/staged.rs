@@ -570,8 +570,8 @@ pub fn rejection_text(outcomes: &[ChangeOutcome]) -> String {
     format!("Nothing was committed: {reason}")
 }
 
-/// The banner for a COMMIT that failed: a server refusal, or a lost connection whose
-/// outcome is unknown.
+/// The banner for a COMMIT that failed: a refusal by the database, an error that leaves the save in
+/// doubt, or a lost connection whose outcome is unknown.
 pub fn commit_error_text(error: &ApplyError) -> String {
     match error {
         // SQLITE_BUSY and its extended codes: a lock the commit's release could not reach.
@@ -582,10 +582,20 @@ pub fn commit_error_text(error: &ApplyError) -> String {
              transaction open in another tab, or another program). Nothing was committed."
                 .to_owned()
         }
-        ApplyError::CommitFailed(ExecuteError::Database { message, .. }) => {
-            format!("Commit failed: {message}. Nothing was committed.")
+        ApplyError::CommitFailed(e) => {
+            format!("Commit failed: {}. Nothing was committed.", said(e))
         }
-        ApplyError::CommitFailed(e) => format!("Commit failed: {e}. Nothing was committed."),
+        ApplyError::CommitUnknown(e) if !e.closes_session() => {
+            // An error marked as unconfirmed tells the doubt itself.
+            let unknown = match e.write_unconfirmed() {
+                true => "",
+                false => " Whether the changes were saved is unknown.",
+            };
+            format!(
+                "Commit failed: {}.{unknown} Run the table query again to see what was saved.",
+                said(e)
+            )
+        }
         ApplyError::ReadOnly
         | ApplyError::Connect(_)
         | ApplyError::Session(_)
@@ -595,6 +605,16 @@ pub fn commit_error_text(error: &ApplyError) -> String {
               unknown. Run the table query again to check."
             .to_owned(),
     }
+}
+
+/// The database's own words when it refused, without its code; any other error's text.
+fn said(e: &ExecuteError) -> String {
+    if let ExecuteError::Database { message, .. }
+    | ExecuteError::ReadOnlyViolation { message, .. } = e
+    {
+        return message.clone();
+    }
+    e.to_string()
 }
 
 /// Kept rows the band lists before it counts the rest.
