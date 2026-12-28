@@ -2,12 +2,11 @@
 //! streaming every row to a temp file beside the destination, renamed over it only on success.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tempfile::NamedTempFile;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -15,8 +14,8 @@ use super::RowWritten;
 use super::{ExportError, ExportFormat, ExportOptions, ExportRefusal, ExportSummary, ExportWriter};
 use crate::session::ReadOnlyMode;
 use crate::{
-    CancelHandle, CellRef, Classification, ColumnInfo, Engine, ExecuteError, Limits, ParamValues,
-    ReadOnlyEnforcement, ResultBatch, Session, Writes,
+    CancelHandle, CellRef, Classification, ColumnInfo, Engine, ExecuteError, Landing, Limits, Over,
+    ParamValues, ReadOnlyEnforcement, ResultBatch, Session, Writes,
 };
 
 mod count;
@@ -195,7 +194,7 @@ impl ExportJob {
         self
     }
 
-    /// Never replaces an existing file: a destination already taken is `Io(AlreadyExists)`.
+    /// Never replaces an existing file: a destination already taken is `LandError::Exists`.
     pub fn no_clobber(mut self) -> Self {
         self.no_clobber = true;
         self
@@ -260,7 +259,9 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 /// Re-runs `job`'s one statement read-only on `session` and streams every row to its file,
 /// which appears only once every row is written; any other end leaves the destination as it
-/// was. The session is settled and its read-only mode undone before the file is committed.
+/// was. A destination that may not be replaced is refused before the statement runs, a
+/// `cut_to` path only once the rows are written. The session is settled and its read-only mode
+/// undone before the file is committed.
 pub async fn export_statement(
     session: &mut Session,
     job: ExportJob,
@@ -564,6 +565,12 @@ async fn pump(
     if !binds && !params.is_empty() {
         return Err(ExportError::Refused(ExportRefusal::ParamsUnsupported));
     }
+    // The file comes before the run, so nobody waits for rows that have nowhere to go.
+    let scalar = matches!(want, Want::Count { scalar: true });
+    let file = match want {
+        Want::File(job) => Some((job, begin_file(job).await?)),
+        Want::Count { .. } => None,
+    };
     if cancel.is_cancelled() {
         return Err(ExportError::Cancelled { rows: 0 });
     }
@@ -577,8 +584,8 @@ async fn pump(
     if columns.is_empty() {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
-    let mut sink = match want {
-        Want::File(job) => {
+    let mut sink = match file {
+        Some((job, landing)) => {
             if let (ExportFormat::Insert(_), Some(expect)) = (&job.format, &job.expect)
                 && !columns
                     .iter()
@@ -594,10 +601,8 @@ async fn pump(
                 format: job.format.clone(),
                 columns,
                 options: job.options.clone(),
-                dest: job.path.clone(),
+                landing,
                 cut: job.cut.clone(),
-                no_clobber: job.no_clobber,
-                private: job.private,
                 full: Arc::clone(&full),
                 #[cfg(test)]
                 sheet_rows: job.sheet_rows,
@@ -607,8 +612,8 @@ async fn pump(
             let writer = tokio::task::spawn_blocking(move || file.run(rx));
             Sink::File { tx, writer, full }
         }
-        Want::Count { scalar: false } => Sink::Count,
-        Want::Count { scalar: true } => Sink::Scalar(Scalar::Empty),
+        None if scalar => Sink::Scalar(Scalar::Empty),
+        None => Sink::Count,
     };
     // A scalar count's tally is one row, so it has no progress worth reporting.
     let reports = !matches!(sink, Sink::Scalar(_));
@@ -645,6 +650,21 @@ async fn pump(
         server.cancel();
     }
     Ok(Pumped { sink, rows, end })
+}
+
+/// Checks `job`'s destination and makes its temp file, off the async threads.
+async fn begin_file(job: &ExportJob) -> Result<Landing, ExportError> {
+    let (path, private) = (job.path.clone(), job.private);
+    let over = if job.no_clobber {
+        Over::Nothing
+    } else {
+        Over::Writable
+    };
+    match tokio::task::spawn_blocking(move || Landing::begin(&path, over, private)).await {
+        Ok(begun) => begun.map_err(ExportError::Destination),
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => Err(ExportError::Cancelled { rows: 0 }),
+    }
 }
 
 /// Whether `sql` holds the word PRAGMA anywhere: any statement of the script is prepared
@@ -830,11 +850,9 @@ struct WriteFile {
     format: ExportFormat,
     columns: Vec<ColumnInfo>,
     options: ExportOptions,
-    dest: PathBuf,
-    /// Where a result cut by a cap commits instead of `dest`.
+    landing: Landing,
+    /// Where a result cut by a cap commits instead of the landing's own path.
     cut: Option<PathBuf>,
-    no_clobber: bool,
-    private: bool,
     full: Arc<AtomicBool>,
     #[cfg(test)]
     sheet_rows: Option<(u32, u32)>,
@@ -843,17 +861,16 @@ struct WriteFile {
 }
 
 impl WriteFile {
-    /// Encodes batches into a temp file beside the destination and renames it over the
-    /// destination on `Commit`; a hang-up without `Commit` deletes the temp file.
+    /// Encodes batches into the landing's temp file and lands it on `Commit`; a hang-up
+    /// without `Commit` deletes it.
     fn run(self, mut rx: mpsc::Receiver<ToWriter>) -> Result<ExportSummary, ExportError> {
-        let tmp = temp_beside(&self.dest, self.private)?;
         let out = TempOut {
-            file: tmp.as_file().try_clone()?,
+            file: self.landing.file().try_clone()?,
             #[cfg(test)]
             room: self.room,
         };
         // XLSX scratch files sit beside the destination, never in a tmpfs /tmp.
-        let options = self.options.with_temp_dir(folder_of(&self.dest));
+        let options = self.options.with_temp_dir(self.landing.folder());
         let mut writer = ExportWriter::new(&self.format, &self.columns, options, out)?;
         #[cfg(test)]
         if let Some((rows, sheets)) = self.sheet_rows {
@@ -871,22 +888,16 @@ impl WriteFile {
                 }
                 ToWriter::Commit => {
                     let summary = writer.finish()?;
-                    tmp.as_file().sync_all()?;
-                    let target = match (&self.cut, summary.truncated) {
-                        (Some(cut), Some(_)) => cut,
-                        _ => &self.dest,
-                    };
-                    // A failed persist hands the temp back, which deletes it as it drops.
-                    if self.no_clobber {
-                        tmp.persist_noclobber(target).map_err(|e| e.error)?;
-                    } else {
-                        tmp.persist(target).map_err(|e| e.error)?;
+                    match (&self.cut, summary.truncated) {
+                        (Some(cut), Some(_)) => self.landing.land_at(cut),
+                        _ => self.landing.land(),
                     }
+                    .map_err(ExportError::Destination)?;
                     return Ok(summary);
                 }
             }
         }
-        // Hung up without Commit: `tmp` drops here and deletes the file; nobody reads this.
+        // Hung up without Commit: the landing drops here and deletes the file; nobody reads this.
         Err(ExportError::Cancelled { rows: 0 })
     }
 }
@@ -914,37 +925,6 @@ impl Write for TempOut {
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()
     }
-}
-
-/// The folder a destination sits in; `.` for a bare file name.
-fn folder_of(dest: &Path) -> &Path {
-    match dest.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    }
-}
-
-/// A `.dbento-export-` temp file beside `dest`. Its mode follows the umask as a new file's
-/// would, or copies the file it will replace, since the rename carries it over; a `private`
-/// one is owner-only and copies nothing.
-fn temp_beside(dest: &Path, private: bool) -> std::io::Result<NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".dbento-export-");
-    // Off Unix there is no mode to set: the file takes its folder's access list.
-    #[cfg(not(unix))]
-    let _ = private;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = if private { 0o600 } else { 0o666 };
-        builder.permissions(std::fs::Permissions::from_mode(mode));
-    }
-    let tmp = builder.tempfile_in(folder_of(dest))?;
-    #[cfg(unix)]
-    if !private && let Ok(meta) = std::fs::metadata(dest) {
-        tmp.as_file().set_permissions(meta.permissions())?;
-    }
-    Ok(tmp)
 }
 
 /// The first of `refuse` among the command's server ACL categories.

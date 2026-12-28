@@ -352,6 +352,9 @@ pub enum DownloadError {
     /// The destination already exists, as a file, directory or link.
     #[error("the destination already exists")]
     Exists,
+    /// The destination may not be replaced, or its folder takes no file.
+    #[error("{0}")]
+    Refused(crate::LandError),
     /// The destination could not be written.
     #[error("cannot write the destination: {0}")]
     Destination(std::io::ErrorKind),

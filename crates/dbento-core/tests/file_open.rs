@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use crate::support::{run, text};
+use dbento_core::file_look::{Header, header};
 use dbento_core::{
     ASSOCIATED_EXTENSIONS, ExecuteError, FileKind, FileOpenError, Limits, Session, SessionOptions,
-    Workspace, connect, file_session_dir, file_workspace, holds_database, probe_writable, sniff,
+    Workspace, connect, file_session_dir, file_workspace, probe_writable, sniff,
 };
 
 fn sqlite_file(path: &Path, setup: &str) {
@@ -334,22 +335,20 @@ fn a_database_header_is_found_whatever_the_name() {
     let d = tempfile::tempdir().unwrap();
     let lite = d.path().join("looks.sql");
     sqlite_file(&lite, "CREATE TABLE t(a)");
-    assert!(holds_database(&lite));
+    assert_eq!(header(&lite).unwrap(), Some(Header::Sqlite));
     let duck = d.path().join("duck.sql");
     let mut bytes = vec![0u8; 8];
     bytes.extend_from_slice(b"DUCK");
     bytes.resize(64, 0);
     std::fs::write(&duck, bytes).unwrap();
-    assert!(holds_database(&duck));
+    assert_eq!(header(&duck).unwrap(), Some(Header::Duckdb));
     let text = d.path().join("q.sql");
     std::fs::write(&text, "SELECT 1").unwrap();
-    assert!(!holds_database(&text));
+    assert_eq!(header(&text).unwrap(), None);
     std::fs::write(d.path().join("empty.db"), b"").unwrap();
-    assert!(
-        !holds_database(&d.path().join("empty.db")),
-        "an empty file holds nothing"
-    );
-    assert!(!holds_database(&d.path().join("gone.db")));
+    let empty = header(&d.path().join("empty.db")).unwrap();
+    assert_eq!(empty, None, "an empty file holds nothing");
+    assert!(header(&d.path().join("gone.db")).is_err());
 }
 
 const SCHEMA_WRITE: &str =

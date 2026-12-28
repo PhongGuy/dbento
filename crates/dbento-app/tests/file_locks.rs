@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use dbento_app::value_view::{REPLACE_FILE_CAP, read_capped};
-use dbento_core::file_look::EngineHold;
-use dbento_core::holds_database;
+use dbento_core::file_look::{EngineHold, header};
 
 pub(crate) const FULL: &str =
     "too many database files are in use; close all file connections, then try again";
@@ -23,6 +22,28 @@ pub(crate) fn is_child() -> bool {
 pub(crate) fn in_a_child(name: &str, told: &Path) {
     let child = Command::new(std::env::current_exe().unwrap())
         .args([name, "--exact", "--nocapture"])
+        .env(CHILD, told)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(said.contains("1 passed"), "{name}: {child:?}");
+}
+
+/// The path [`in_a_child_with_small_files`] told this process of, when it is such a child.
+#[cfg(unix)]
+pub(crate) fn told() -> Option<PathBuf> {
+    std::env::var_os(CHILD).map(PathBuf::from)
+}
+
+/// As [`in_a_child`], in a process that can write no file past a few dozen kilobytes: a longer
+/// write fails partway, as on a full disk.
+#[cfg(unix)]
+pub(crate) fn in_a_child_with_small_files(name: &str, told: &Path) {
+    let child = Command::new("sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 64 && exec \"$0\" \"$1\" --exact --nocapture")
+        .arg(std::env::current_exe().unwrap())
+        .arg(name)
         .env(CHILD, told)
         .output()
         .unwrap();
@@ -76,7 +97,10 @@ pub(crate) fn fill_the_table(dir: &Path) -> EngineHold {
     for n in 0..64 {
         let file = dir.join(format!("kept-{n}.db"));
         std::fs::write(&file, b"SQLite format 3\0 and the rest").unwrap();
-        assert!(holds_database(&file), "{n} is looked at and kept");
+        assert!(
+            header(&file).unwrap().is_some(),
+            "{n} is looked at and kept"
+        );
     }
     hold
 }

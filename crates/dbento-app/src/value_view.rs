@@ -2,11 +2,11 @@
 //! it a view shows. No gpui here, so every rule is testable on its own.
 
 use std::borrow::Cow;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::Path;
 
 use dbento_core::file_look::Look;
-use dbento_core::{CellRef, ColumnInfo};
+use dbento_core::{CellRef, ColumnInfo, LandError, Landing, Over};
 
 use crate::object_view::{HEX_ROW, MAX_HEX_ROWS, hex_line, hidden, safe_text};
 use crate::objects::size_words;
@@ -827,6 +827,20 @@ pub fn file_bytes(copy: CellCopy, declared: &Declared) -> Option<Vec<u8>> {
         CellCopy::Bytes(bytes) => Some(bytes),
         CellCopy::Null | CellCopy::Unsupported => None,
     }
+}
+
+/// Writes `bytes` to the file at `path` whole or not at all. A database file, one of its working
+/// files and a read-only file are refused; any other old file is replaced.
+pub fn save_bytes(path: &Path, bytes: &[u8]) -> Result<(), LandError> {
+    let landing = Landing::begin(path, Over::Writable, false)?;
+    landing
+        .file()
+        .write_all(bytes)
+        .map_err(|source| LandError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+    landing.land()
 }
 
 /// Why Replace from file read nothing.

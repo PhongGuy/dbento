@@ -32,7 +32,7 @@ pub(crate) struct ExecArgs {
     /// Write the output to this file instead of stdout, only once the run succeeds.
     #[arg(short, long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub output: Option<PathBuf>,
-    /// Replace the `--output` file when it already exists.
+    /// Replace the `--output` file when it already exists; a database file never is.
     #[arg(long)]
     pub force: bool,
     /// Stop collecting a result after N rows and mark it truncated.
@@ -161,7 +161,8 @@ pub(crate) trait Sink {
 
 /// Runs `sql` on `conn`, statement by statement, writing the chosen format to stdout or to
 /// `--output`. A usage or connect failure is an `Err` (exit 3); an existing `--output` without
-/// `--force` is exit 2; a statement or output failure is exit 1.
+/// `--force`, or one that may never be replaced (a database, a broken link, a pipe or device), is
+/// exit 2; a statement or output failure is exit 1.
 pub(crate) async fn execute(
     ws: &Workspace,
     conn: &ConnectionConfig,
@@ -188,7 +189,7 @@ pub(crate) async fn execute(
     {
         Ok(file) => file,
         Err(Unwritable::Usage(why)) => anyhow::bail!(why),
-        Err(Unwritable::Exists(why)) => {
+        Err(Unwritable::Refused(why)) => {
             eprintln!("error: {why}");
             return Ok(Exit::Refused);
         }

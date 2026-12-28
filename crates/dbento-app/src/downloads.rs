@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use dbento_core::{
     CancelHandle, DEFAULT_MAX_DOWNLOAD, DownloadError, DownloadOptions, DownloadProgress,
-    ObjectKey, SessionOptions,
+    ObjectKey, SessionOptions, busy_hint,
 };
 use futures_util::future::{Either, select};
 use gpui_kit::component::button::Button;
@@ -43,6 +43,8 @@ pub enum DownloadState {
     },
     /// It stopped, for the reason shown.
     Failed(String),
+    /// The file may not be replaced, or its folder takes none; the reason names it.
+    Refused(String),
     /// The user or the window close stopped it.
     Cancelled,
     /// The object is over the size cap; "Download anyway" retries at its size.
@@ -354,6 +356,7 @@ async fn download(
         },
         Err(DownloadError::Cancelled) => DownloadState::Cancelled,
         Err(DownloadError::TooLarge { size, limit }) => DownloadState::TooLarge { size, limit },
+        Err(e @ DownloadError::Refused(_)) => DownloadState::Refused(download_error_text(&e)),
         Err(e) => DownloadState::Failed(download_error_text(&e)),
     }
 }
@@ -374,8 +377,9 @@ pub fn download_error_text(e: &DownloadError) -> String {
             size_words(*size),
             size_words(*limit)
         ),
+        DownloadError::Destination(kind) => format!("{e}{}", busy_hint(&(*kind).into())),
         DownloadError::Exists
-        | DownloadError::Destination(_)
+        | DownloadError::Refused(_)
         | DownloadError::Truncated
         | DownloadError::Cancelled
         | DownloadError::Timeout
@@ -422,6 +426,7 @@ fn state_words(state: &DownloadState, written: u64, total: Option<u64>) -> Strin
         DownloadState::Running => progress_text(written, total),
         DownloadState::Done { bytes } => format!("done, {}", size_words(*bytes)),
         DownloadState::Failed(why) => format!("failed: {why}"),
+        DownloadState::Refused(why) => why.clone(),
         DownloadState::Cancelled => "cancelled".to_owned(),
         DownloadState::TooLarge { size, limit } => download_error_text(&DownloadError::TooLarge {
             size: *size,
@@ -468,13 +473,20 @@ fn download_row(
     let (written, total) = (item.progress.written(), item.progress.total());
     let words = state_words(&item.state, written, total);
     let color = match item.state {
-        DownloadState::Failed(_) | DownloadState::TooLarge { .. } => cx.theme().danger,
+        DownloadState::Failed(_) | DownloadState::Refused(_) | DownloadState::TooLarge { .. } => {
+            cx.theme().danger
+        }
         DownloadState::Connecting
         | DownloadState::Running
         | DownloadState::Done { .. }
         | DownloadState::Cancelled => cx.theme().foreground,
     };
-    let says = format!("{} · {words}", file_name(&item.req.dest));
+    // A refusal's reason names the file or its folder already.
+    let says = if matches!(item.state, DownloadState::Refused(_)) {
+        format!("Not downloaded: {words}")
+    } else {
+        format!("{} · {words}", file_name(&item.req.dest))
+    };
     let mut row = h_flex().gap_2().child(label(("download", id), says, color));
     if item.state == DownloadState::Running {
         let percent = total
