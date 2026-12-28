@@ -4,9 +4,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::support::{Started, click_id, label_of, present, started, wait_real};
 use dbento_app::app::AppPaths;
 use dbento_app::approvals::{
-    APPROVAL_POLL, CHANGED_NOTE, Countdown, answered_elsewhere_notice, approve_is_danger,
-    approved_notice, class_label, countdown, countdown_line, denied_notice, headline, next_pending,
-    pending_count, too_late_notice,
+    AGAIN_NOTE, APPROVAL_POLL, CHANGED_NOTE, Countdown, answered_elsewhere_notice,
+    approve_is_danger, approved_notice, class_label, countdown, countdown_line, denied_notice,
+    headline, next_pending, pending_count, too_late_notice,
 };
 use dbento_app::confirm::DIALOG_TOP;
 use dbento_app::ui::NoticeKind;
@@ -15,9 +15,9 @@ use dbento_core::{
     SshHome, StatePaths, Unguarded, Verdict, Withdraw, Workspace, Writes, connect,
 };
 use dbento_testkit::SSH_PASSWORD;
-use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ParentElement as _, TestAppContext, px};
+use gpui_kit::{AppContext as _, Hsla, ParentElement as _, TestAppContext, px};
 
 // `lite` is production through its red tag; `calm` is untagged.
 const TOML: &str = "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"l.db\"\ncolor = \"red\"\n\n[connections.calm]\nengine = \"sqlite\"\npath = \"c.db\"\n";
@@ -877,6 +877,247 @@ fn a_connection_changed_since_filing_shows_production_and_says_so(cx: &mut TestA
         Some("c.db")
     );
     assert!(!present(cx, s.win, "approval-unknown"));
+}
+
+const DELETE1: &str = "DELETE FROM t WHERE a = 1";
+
+/// Waits for the poll that opens the dialog, then one more, which reads the same state again and
+/// lets the entrance animation end.
+fn open_dialog(cx: &mut TestAppContext, s: &Started) {
+    for poll in ["the first poll", "the poll after it"] {
+        tick(cx);
+        assert!(present(cx, s.win, "approval-dialog"), "no dialog on {poll}");
+    }
+}
+
+/// Puts another file at the path of `calm`. The old one stays under a new name, so its identity
+/// is not given to the new file.
+fn swap_calm(s: &Started) {
+    let path = s.dir.path().join("c.db");
+    std::fs::rename(&path, s.dir.path().join("c.old.db")).unwrap();
+    std::fs::write(&path, "").unwrap();
+}
+
+fn write_toml(s: &Started, text: &str) {
+    std::fs::write(s.dir.path().join("dbento.toml"), text).unwrap();
+}
+
+/// `TOML` with `calm` on another file.
+fn moved() -> String {
+    TOML.replace("path = \"c.db\"", "path = \"other.db\"")
+}
+
+/// Approve's fill as painted, its opacity left out.
+fn approve_fill(cx: &mut TestAppContext, s: &Started) -> Option<Hsla> {
+    cx.run_until_parked();
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        let button = w.find("approval-approve").bounds().scale(w.scale_factor());
+        let near = |a: f32, b: f32| (a - b).abs() <= 1.;
+        w.painted_quads()
+            .into_iter()
+            .filter(|q| {
+                near(q.bounds.origin.x.0, button.origin.x.0)
+                    && near(q.bounds.origin.y.0, button.origin.y.0)
+                    && near(q.bounds.size.width.0, button.size.width.0)
+                    && near(q.bounds.size.height.0, button.size.height.0)
+            })
+            .filter_map(|q| q.background.as_solid())
+            .find(|c| c.a > 0.)
+            .map(|c| c.alpha(1.))
+    })
+    .unwrap()
+}
+
+fn primary_fill(cx: &mut TestAppContext) -> Option<Hsla> {
+    cx.update(|cx| Some(cx.theme().button_primary))
+}
+
+fn danger_fill(cx: &mut TestAppContext) -> Option<Hsla> {
+    cx.update(|cx| Some(cx.theme().button_danger))
+}
+
+#[gpui_kit::test]
+fn a_file_swapped_under_an_open_dialog_shows_at_the_next_poll(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    assert!(!present(cx, s.win, "approval-changed"));
+    assert!(!present(cx, s.win, "approval-production"));
+    assert_eq!(approve_fill(cx, &s), primary_fill(cx));
+    swap_calm(&s);
+    tick(cx);
+    assert_eq!(
+        label_of(cx, s.win, "approval-changed").as_deref(),
+        Some(CHANGED_NOTE)
+    );
+    assert!(present(cx, s.win, "approval-production"));
+    assert!(!present(cx, s.win, "approval-unknown"));
+    assert_eq!(
+        label_of(cx, s.win, "approval-connection").as_deref(),
+        Some("calm \u{B7} statement")
+    );
+    assert_eq!(approve_fill(cx, &s), danger_fill(cx));
+}
+
+#[gpui_kit::test]
+fn a_change_taken_back_under_an_open_dialog_clears_its_note(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    write_toml(&s, &moved());
+    tick(cx);
+    assert!(present(cx, s.win, "approval-changed"));
+    assert!(present(cx, s.win, "approval-production"));
+    write_toml(&s, TOML);
+    tick(cx);
+    assert!(!present(cx, s.win, "approval-changed"));
+    assert!(!present(cx, s.win, "approval-production"));
+    assert_eq!(
+        label_of(cx, s.win, "approval-connection").as_deref(),
+        Some("calm \u{B7} DELETE")
+    );
+    assert_eq!(approve_fill(cx, &s), primary_fill(cx));
+}
+
+#[gpui_kit::test]
+fn a_connection_removed_under_an_open_dialog_reads_as_unknown(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    write_toml(
+        &s,
+        &TOML.replace("[connections.calm]", "[connections.other]"),
+    );
+    tick(cx);
+    assert!(present(cx, s.win, "approval-unknown"));
+    assert!(present(cx, s.win, "approval-production"));
+    assert!(!present(cx, s.win, "approval-changed"));
+    assert_eq!(approve_fill(cx, &s), danger_fill(cx));
+}
+
+/// Only an answer makes the server ask again about the connection as it is now, so Approve
+/// must keep working; the grant covers the target asked for and no other.
+#[gpui_kit::test]
+fn approve_stays_enabled_on_a_changed_connection(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    swap_calm(&s);
+    tick(cx);
+    assert!(present(cx, s.win, "approval-changed"));
+    click_id(cx, s.win, "approval-approve");
+    assert!(!present(cx, s.win, "approval-dialog"));
+    assert_eq!(store(&s).claim(r.id()).unwrap(), Claim::Granted);
+    let now = crate::support::approval_target(s.dir.path(), "calm");
+    let other = dbento_core::approval_id(s.dir.path(), "calm", DELETE1, &now);
+    assert_ne!(other, r.id());
+    assert_eq!(store(&s).claim(&other).unwrap(), Claim::None);
+}
+
+#[gpui_kit::test]
+fn a_reading_that_changes_keeps_the_typed_reason_and_the_focus(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    click_id(cx, s.win, "approval-reason");
+    cx.update_window(s.win, |_, w, cx| w.input("use the", cx))
+        .unwrap();
+    swap_calm(&s);
+    tick(cx);
+    assert!(present(cx, s.win, "approval-changed"));
+    // Typed without a click, so it lands only if the field kept the focus.
+    cx.update_window(s.win, |_, w, cx| w.input(" copy", cx))
+        .unwrap();
+    cx.run_until_parked();
+    click_id(cx, s.win, "approval-deny");
+    assert_eq!(
+        store(&s).claim_with_reason(r.id()).unwrap(),
+        (Claim::Denied, Some("use the copy".to_owned()))
+    );
+}
+
+/// `DELETE1` on `calm` as it resolves now, not filed.
+fn unfiled(s: &Started) -> ApprovalRequest {
+    let target = crate::support::approval_target(s.dir.path(), "calm");
+    ApprovalRequest::new(s.dir.path(), "calm", target, DELETE1, Writes::Yes, vec![])
+}
+
+fn approve(s: &Started, r: &ApprovalRequest) {
+    store(s).request(r).unwrap();
+    store(s).decide(r.id(), Decision::Approve).unwrap();
+}
+
+#[test]
+fn the_again_note_says_what_the_earlier_approval_was_for() {
+    assert_eq!(
+        AGAIN_NOTE,
+        "The same statement was approved earlier, but for another target or other settings of this connection, even if the target below looks the same. That approval does not cover this request."
+    );
+}
+
+#[gpui_kit::test]
+fn an_approval_for_another_target_shows_on_a_request_already_waiting(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let earlier = unfiled(&s);
+    swap_calm(&s);
+    file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    assert!(!present(cx, s.win, "approval-again"));
+    approve(&s, &earlier);
+    tick(cx);
+    assert_eq!(
+        label_of(cx, s.win, "approval-again").as_deref(),
+        Some(AGAIN_NOTE)
+    );
+    // The connection is the one asked for, so neither the change note nor the red applies.
+    assert!(!present(cx, s.win, "approval-changed"));
+    assert!(!present(cx, s.win, "approval-production"));
+    assert_eq!(approve_fill(cx, &s), primary_fill(cx));
+    assert_eq!(store(&s).claim(earlier.id()).unwrap(), Claim::Granted);
+    tick(cx);
+    assert!(present(cx, s.win, "approval-again"), "a used approval");
+}
+
+#[gpui_kit::test]
+fn both_notes_show_when_the_connection_changes_back(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    approve(&s, &unfiled(&s));
+    write_toml(&s, &moved());
+    file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    assert!(present(cx, s.win, "approval-again"), "from the first look");
+    assert!(!present(cx, s.win, "approval-changed"));
+    write_toml(&s, TOML);
+    tick(cx);
+    let (changed, again) = cx
+        .update_window(s.win, |_, w, cx| {
+            w.render_frame(cx);
+            let bounds = |id: &'static str| w.find(id).bounds();
+            (bounds("approval-changed"), bounds("approval-again"))
+        })
+        .unwrap();
+    assert!(
+        again.top() >= changed.bottom(),
+        "{again:?} is not under {changed:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn the_smallest_window_keeps_the_buttons_and_scrolls_the_rest(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let (w, h) = dbento_app::app::MIN_WINDOW;
+    cx.simulate_window_resize(s.win, gpui_kit::size(px(w), px(h)));
+    approve(&s, &unfiled(&s));
+    swap_calm(&s);
+    file(&s, "calm", DELETE1, vec![], 1);
+    write_toml(&s, &moved());
+    open_dialog(cx, &s);
+    assert!(present(cx, s.win, "approval-changed"));
+    assert!(present(cx, s.win, "approval-again"));
+    crate::scroll_areas::reachable(cx, s.win, &["approval-deny", "approval-approve"]);
+    let moved = crate::scroll_areas::wheeled(cx, s.win, "approval-body", "approval-reason");
+    assert_eq!(moved, px(-40.));
 }
 
 #[test]

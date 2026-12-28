@@ -1,5 +1,6 @@
 //! The approval dialog and panel name each request's target, and a target changed since the
-//! AI asked reads as production with a note. Set DBENTO_SHOTS_DIR to keep the shots.
+//! AI asked reads as production with a note, also under an open dialog; the request that follows
+//! says that the same statement was approved before. Set DBENTO_SHOTS_DIR to keep the shots.
 mod common;
 
 use std::path::Path;
@@ -123,6 +124,53 @@ async fn a_target_changed_before_launch_reads_as_production_with_a_note() {
     assert!(find_node(&tree, "approval-production").is_some());
     assert_eq!(name(&tree, "approval-target"), Some("app.db"));
     shot(&pilot, "approval-target-changed.png").await;
+    pilot
+        .ok("click", json!({ "target": { "id": ["approval-deny"] } }))
+        .await;
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+    pilot.assert_bus_untouched();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_swapped_under_an_open_dialog_shows_and_the_next_request_says_why() {
+    let ws = sqlite_workspace();
+    let state = tempfile::tempdir().unwrap();
+    let sql = "DELETE FROM t WHERE a = 3";
+    file(state.path(), ws.path(), sql);
+    let pilot = Pilot::start().await;
+    launch(&pilot, ws.path(), state.path()).await;
+    let tree = until(&pilot, "the dialog", |t| {
+        find_node(t, "approval-dialog").is_some()
+    })
+    .await;
+    assert!(find_node(&tree, "approval-changed").is_none());
+    // The old file stays, so its identity is not given to the new one.
+    let db = ws.path().join("app.db");
+    std::fs::rename(&db, ws.path().join("old.db")).unwrap();
+    std::fs::write(&db, b"").unwrap();
+    let tree = until(&pilot, "the changed note", |t| {
+        find_node(t, "approval-changed").is_some()
+    })
+    .await;
+    assert!(find_node(&tree, "approval-production").is_some());
+    shot(&pilot, "approval-target-swapped.png").await;
+    pilot
+        .ok("click", json!({ "target": { "id": ["approval-approve"] } }))
+        .await;
+    until(&pilot, "the dialog to close", |t| {
+        find_node(t, "approval-dialog").is_none()
+    })
+    .await;
+    file(state.path(), ws.path(), sql);
+    let tree = until(&pilot, "the second dialog", |t| {
+        find_node(t, "approval-again").is_some()
+    })
+    .await;
+    assert!(find_node(&tree, "approval-changed").is_none());
+    assert_eq!(name(&tree, "approval-target"), Some("app.db"));
+    // The dialog has just opened; let its entrance end before the shot.
+    pilot.ok("wait", json!({ "ms": 400 })).await;
+    shot(&pilot, "approval-target-again.png").await;
     pilot
         .ok("click", json!({ "target": { "id": ["approval-deny"] } }))
         .await;
