@@ -280,6 +280,13 @@ test_a_published_body_keeps_its_issue_lists() {
     || fail "v0.2.0: $(jq -c '.releases[1].groups' <<<"$out")"
 }
 
+test_an_issue_line_without_its_change_is_passed_over() {
+  rel v0.2.0 2026-11-20 $'## What\'s Changed\n### Fixes\n  - left #3\n* x by @a in https://github.com/PhongGuy/dbento/pull/1\n* []()\n  - gone #4\n### Performance\n  - left #5\n\n## Downloads\n' | listing
+  local out
+  out=$(run_json v0.3.0 "$GENERATED") || { fail "json failed"; return 0; }
+  [[ $(jq -c '[.releases[1].groups[].items[]]' <<<"$out") == '[{"text":"x","pr":1}]' ]] || fail "v0.2.0: $(jq -c '.releases[1].groups' <<<"$out")"
+}
+
 test_an_oversize_newest_release_loses_its_issue_lists_before_its_items() {
   rm -f "$WORK/releases"
   local n body="## What's Changed"$'\n'"### Fixes"$'\n'

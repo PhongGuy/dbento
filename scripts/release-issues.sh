@@ -6,7 +6,8 @@
 # A failed or incomplete lookup prints nothing and fails, so notes never ship with a list missing.
 set -euo pipefail
 
-BATCH=50
+# GitHub refuses a query that could return 500,000 nodes, and each pull request here counts as 10,100.
+BATCH=25
 body=$(cat)
 # The pull request each generated bullet ends in; New Contributors names some again.
 numbers=$(awk '
@@ -36,14 +37,15 @@ while [[ -n $numbers ]]; do
 done
 
 # A name is a stranger's text: controls and line breaks go, every punctuation character outside plain `code` is
-# escaped, and a word joiner after @ and # keeps GitHub from linking them, which a backslash alone does not.
+# escaped, and a word joiner keeps GitHub from reading @name, #1, GH-1, :emoji: and $math$, which a backslash alone does not.
 jq -Rrs --slurpfile found "$found" '
   def safe:
     gsub("[\\p{Cc}\\p{Zl}\\p{Zp}]"; " ") | gsub("\\p{Cf}"; "") | gsub(" +"; " ") | ltrimstr(" ") | rtrimstr(" ")
     | gsub("(?<code>`[^`\\\\]+`(?!`))|(?<c>[!-/:-@\\[-`{-~])";
-        .code // "\\\(.c)\(if .c == "@" or .c == "#" then "\u2060" else "" end)");
-  # The headings that name one issue, in order: {number, name}.
-  def headings: [gsub("\r"; "") | split("\n")[] | capture("^##+ +(?<name>.*[^ ]) +\\(#(?<n>[0-9]+)\\) *$") | {number: (.n | tonumber), name}];
+        .code // "\(if .c == "$" then "\u2060" else "" end)\\\(.c)\(if .c | IN("@", "#", "-", ":", "$") then "\u2060" else "" end)");
+  # The headings that name one issue, in order: {number, name}. No name is as long as 500 characters, and a line
+  # of endless spaces would exhaust the matcher.
+  def headings: [gsub("\r"; "") | split("\n")[] | select(length < 500) | capture("^##+ +(?<name>.*[^ ]) +\\(#(?<n>[0-9]+)\\) *$") | {number: (.n | tonumber), name}];
   # The labels .github/release.yml keeps out of the notes.
   def housekeeping: any(.labels.nodes[].name; IN("chore", "ci", "dependencies", "skip-changelog"));
   ($found | from_entries) as $closed

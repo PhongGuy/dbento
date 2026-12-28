@@ -17,6 +17,10 @@ cat >"$WORK/bin/gh" <<'STUB'
 echo "$1 $2" >>"$FAKE_GH_LOG"
 [[ -z ${FAKE_GH_FAIL:-} ]] || { echo "gh: HTTP 502" >&2; exit 1; }
 query=$(printf '%s\n' "$@" | sed -n 's/^query=//p')
+# GitHub refuses a query that could return more than 500,000 nodes.
+read -r issues labels < <(grep -oE 'first: ?[0-9]+' <<<"$query" | grep -oE '[0-9]+' | tr '\n' ' '; echo)
+asked=$(grep -o 'pullRequest(number:' <<<"$query" | wc -l)
+((asked * issues * (labels + 1) <= 500000)) || { echo "gh: exceeds the maximum limit of 500,000" >&2; exit 1; }
 jq -n --arg q "$query" --argjson short "${FAKE_SHORT:-0}" --slurpfile prs "$FAKE_PRS" --arg body "${FAKE_BODY:-}" '
   [$q | scan("pullRequest\\(number:([0-9]+)\\)")[0]] as $asked
   | {data: {repository: ([$asked[] as $n | $prs[0][$n] as $i
@@ -53,6 +57,8 @@ test_the_heading_in_the_pull_request_names_the_issue() {
   { issue 7 'No heading'; issue 9 'It may break'; issue 12 'It hangs'; issue 3 'Not alone in its heading'; } | pr 41
   local body
   body=$(printf '%s\r\n' 'Closes #9' '## `COPY` never hangs (#12)' 'text (#7)' '### It works (#9)  ' '## Half of it (first half of #3)' '## Tests')
+  # A line far too long to be a name is passed over, not matched for minutes.
+  body+=$'\n## '$(printf '%60000s' '')
   [[ $(line x 41 | FAKE_BODY=$body filter | tail -n +2) == $'  - `COPY` never hangs #12\n  - It works #9\n  - Not alone in its heading #3\n  - No heading #7' ]] \
     || fail "named: $(line x 41 | FAKE_BODY=$body filter)"
 }
@@ -82,11 +88,11 @@ test_the_labels_release_yml_leaves_out_are_left_out() {
 
 test_a_title_cannot_mention_link_or_break_the_line() {
   prs
-  { issue 1 $'a\nb\u2028c\u202e @octocat #7 <b>x</b> [l](https://e.example) ![i](u) `code @x` ` ``y` **b** \\ <!-- c'; issue 2 Plain; } | pr 41
+  { issue 1 $'a\nb\u2028c\u202e @octocat #7 <b>x</b> [l](https://e.example) ![i](u) `code @x` ` ``y` **b** \\ <!-- c GH-7 :tada: $x$'; issue 2 Plain; } | pr 41
   local out
   out=$(line x 41 | filter)
   [[ $(wc -l <<<"$out") == 3 ]] || fail "the title broke its line: $out"
-  [[ $(sed -n 2p <<<"$out") == $'  - a b c \\@\u2060octocat \\#\u20607 \\<b\\>x\\<\\/b\\> \\[l\\]\\(https\\:\\/\\/e\\.example\\) \\!\\[i\\]\\(u\\) `code @x` \\` \\``y` \\*\\*b\\*\\* \\\\ \\<\\!\\-\\- c #1' ]] \
+  [[ $(sed -n 2p <<<"$out") == $'  - a b c \\@\u2060octocat \\#\u20607 \\<b\\>x\\<\\/b\\> \\[l\\]\\(https\\:\u2060\\/\\/e\\.example\\) \\!\\[i\\]\\(u\\) `code @x` \\` \\``y` \\*\\*b\\*\\* \\\\ \\<\\!\\-\u2060\\-\u2060 c GH\\-\u20607 \\:\u2060tada\\:\u2060 \u2060\\$\u2060x\u2060\\$\u2060 #1' ]] \
     || fail "escaped as: $(sed -n 2p <<<"$out")"
 }
 
@@ -104,7 +110,7 @@ test_many_pull_requests_with_long_descriptions_are_asked_in_batches() {
   body=$(printf '%03000d' 0)
   jq -n '[range(1; 121) | {key: tostring, value: []}] | from_entries | .["120"] = $i' --slurpfile i <({ issue 1 A; issue 2 B; }) >"$WORK/prs"
   [[ $(for ((n = 1; n <= 120; n++)); do line x "$n"; done | FAKE_BODY=$body filter | tail -2) == $'  - A #1\n  - B #2' ]] || fail "the last batch is missing"
-  [[ $(wc -l <"$WORK/gh-log") == 3 ]] || fail "$(wc -l <"$WORK/gh-log") calls"
+  [[ $(wc -l <"$WORK/gh-log") == 5 ]] || fail "$(wc -l <"$WORK/gh-log") calls"
 }
 
 test_a_lookup_that_fails_or_is_incomplete_prints_nothing() {
