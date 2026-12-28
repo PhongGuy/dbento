@@ -12,7 +12,7 @@ use std::path::Path;
 use super::commit::{commit_pending, ensure_on_branch, failed, local, rev, unexpected};
 use super::commit::{with_identity, with_paths};
 use super::land::{Entry, changes, land};
-use super::push::{remote_tip, squash_unpushed};
+use super::push::{Tips, remote_tip, squash, undoes_nothing};
 use super::shape::{paths, pathspec_file};
 use super::way::{Spots, refusal};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError, run};
@@ -83,29 +83,51 @@ pub fn pull_rebase(
     store: &ConflictStore,
     opts: &GitOptions,
 ) -> Result<Pulled, SyncError> {
+    let (pulled, tips) = pull(binding, store, opts)?;
+    match pulled {
+        Pulled::UpToDate | Pulled::FastForwarded => {}
+        Pulled::Rebased => drop(squash(binding, &tips, opts)?),
+        // The conflicts have happened, so they are told even if the next sync has to squash.
+        Pulled::Conflicted(_) => drop(squash(binding, &tips, opts)),
+    }
+    Ok(pulled)
+}
+
+/// [`pull_rebase`] up to the landing: a merged branch still has all of its commits, to be squashed
+/// next. Everything after the fetch goes by the commits returned.
+pub(crate) fn pull(
+    binding: &Binding,
+    store: &ConflictStore,
+    opts: &GitOptions,
+) -> Result<(Pulled, Tips), SyncError> {
     let dir = binding.dir.as_path();
     ensure_on_branch(binding, opts)?;
     commit_pending(binding, SAVE_MESSAGE, opts)?;
-    fetch(binding, opts)?;
-    let branch = &binding.branch;
-    let (local_ref, remote_ref) = (
-        format!("refs/heads/{branch}"),
-        format!("refs/remotes/origin/{branch}"),
-    );
-    let (ahead, behind) = counts(dir, &local_ref, &remote_ref, opts)?;
-    if behind == 0 {
-        return Ok(Pulled::UpToDate);
+    let fetched = fetch_tips(binding, opts)?;
+    let Fetched { mine, theirs, .. } = fetched;
+    let tips = |base: &str, tip: &str| Tips {
+        base: base.to_owned(),
+        mine: mine.clone(),
+        onto: theirs.clone(),
+        tip: tip.to_owned(),
+    };
+    if fetched.behind == 0 {
+        return Ok((Pulled::UpToDate, tips(&theirs, &mine)));
     }
-    // Pin both tips by id, so every step below means the same commits.
-    let mine = rev(dir, &local_ref, opts)?.ok_or_else(|| unexpected("no local branch"))?;
-    let theirs = rev(dir, &remote_ref, opts)?.ok_or_else(|| unexpected("no remote branch"))?;
-    if ahead == 0 {
-        land(dir, &mine, &theirs, opts)?;
-        return Ok(Pulled::FastForwarded);
+    if fetched.ahead == 0 {
+        land(binding, &mine, &theirs, opts)?;
+        return Ok((Pulled::FastForwarded, tips(&mine, &theirs)));
     }
     let base = merge_base(dir, &mine, &theirs, opts)?;
-    let sides = Sides { base, mine, theirs };
+    let sides = Sides {
+        base,
+        mine: mine.clone(),
+        theirs: theirs.clone(),
+    };
     let (built, conflicts) = build(binding, &sides, opts)?;
+    let tips = tips(&sides.base, &built);
+    // Once it is on the branch, a wrong merge would pass for the user's own work.
+    undoes_nothing(dir, &tips, &built, &built, opts)?;
     if !conflicts.is_empty() {
         // A pull that is refused must not leave copies of conflicts that never happened.
         refusal(dir, &sides.mine, &built, opts)?;
@@ -117,15 +139,39 @@ pub fn pull_rebase(
             }
         }
     }
-    land(dir, &sides.mine, &built, opts)?;
-    let squashed = squash_unpushed(binding, opts);
+    land(binding, &sides.mine, &built, opts)?;
     if conflicts.is_empty() {
-        squashed?;
-        return Ok(Pulled::Rebased);
+        return Ok((Pulled::Rebased, tips));
     }
-    // The conflicts have happened, so they are told even if the next sync has to squash.
     let files = conflicts.into_iter().map(|(file, _)| file).collect();
-    Ok(Pulled::Conflicted(files))
+    Ok((Pulled::Conflicted(files), tips))
+}
+
+/// Both sides right after a fetch, each tip read once.
+pub(crate) struct Fetched {
+    pub(crate) mine: String,
+    pub(crate) theirs: String,
+    /// How many commits only `mine` has.
+    pub(crate) ahead: u32,
+    /// How many only `theirs` has.
+    pub(crate) behind: u32,
+}
+
+/// Fetches the bound branch and reads both of its tips.
+pub(crate) fn fetch_tips(binding: &Binding, opts: &GitOptions) -> Result<Fetched, SyncError> {
+    fetch(binding, opts)?;
+    let (dir, branch) = (binding.dir.as_path(), &binding.branch);
+    let mine = rev(dir, &format!("refs/heads/{branch}"), opts)?;
+    let mine = mine.ok_or_else(|| unexpected("no local branch"))?;
+    let theirs = rev(dir, &format!("refs/remotes/origin/{branch}"), opts)?;
+    let theirs = theirs.ok_or_else(|| unexpected("no remote branch"))?;
+    let (ahead, behind) = counts(dir, &mine, &theirs, opts)?;
+    Ok(Fetched {
+        mine,
+        theirs,
+        ahead,
+        behind,
+    })
 }
 
 /// The commits a pull brings together, by id.
@@ -151,7 +197,10 @@ fn build(
     // Git puts a lock beside an index, so the throwaway one gets a folder of its own.
     let scratch = tempfile::tempdir()?;
     let aside = &opts.aside(scratch.path().join("index"));
+    // A file the team adds stays where they put it, though I renamed the folder.
     let merge = [
+        "-c",
+        "merge.directoryRenames=conflict",
         "merge-tree",
         "--write-tree",
         "--name-only",
@@ -314,7 +363,7 @@ fn settled_before(store: &ConflictStore, new: &[Conflict]) -> Result<(), SyncErr
 
 /// Fetch the bound branch from `origin` into its remote-tracking ref. A fetch that fails
 /// because the server has no such branch is `BranchGone`, so no caller goes on to push it.
-pub(crate) fn fetch(binding: &Binding, opts: &GitOptions) -> Result<(), SyncError> {
+fn fetch(binding: &Binding, opts: &GitOptions) -> Result<(), SyncError> {
     let spec = format!("+refs/heads/{0}:refs/remotes/origin/{0}", binding.branch);
     let args = ["fetch", "-q", "--no-tags", "origin", spec.as_str()];
     match run::git_ok(&args, &binding.dir, run::Reach::Network, opts) {
@@ -387,16 +436,11 @@ fn by_path(
 }
 
 /// Commits only on `left` and only on `right`.
-fn counts(
-    dir: &Path,
-    left: &str,
-    right: &str,
-    opts: &GitOptions,
-) -> Result<(usize, usize), SyncError> {
+fn counts(dir: &Path, left: &str, right: &str, opts: &GitOptions) -> Result<(u32, u32), SyncError> {
     let range = format!("{left}...{right}");
     let out = local(&["rev-list", "--left-right", "--count", &range], dir, opts)?;
     let text = String::from_utf8_lossy(&out);
-    let mut parts = text.split_whitespace().map(str::parse::<usize>);
+    let mut parts = text.split_whitespace().map(str::parse::<u32>);
     match (parts.next(), parts.next(), parts.next()) {
         (Some(Ok(ahead)), Some(Ok(behind)), None) => Ok((ahead, behind)),
         _ => Err(unexpected(&format!("rev-list counts: {}", text.trim()))),

@@ -114,12 +114,20 @@ fn commit_staged(
     // keep an edited file a link when the team holds it as one, and with whole folders named it
     // would turn the untouched ones into files.
     let list = pathspec_file(named)?;
-    let commit = ["-c", "core.symlinks=true", "commit", "-q", "-m", message];
-    local(
-        &with_paths(&commit, &list),
-        dir,
-        &with_identity(binding, opts)?,
-    )?;
+    // Nobody is there to sign it.
+    let commit = [
+        "-c",
+        "core.symlinks=true",
+        "commit",
+        "-q",
+        "--no-gpg-sign",
+        "-m",
+        message,
+    ];
+    let opts = &with_identity(binding, opts)?;
+    // The branch may have been switched since the save began.
+    ensure_on_branch(binding, opts)?;
+    local(&with_paths(&commit, &list), dir, opts)?;
     Ok(true)
 }
 

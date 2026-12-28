@@ -26,8 +26,9 @@ pub(crate) use commit::ensure_on_branch;
 pub(crate) use land::{land, undo_landing};
 pub use lock::{RepoLock, repo_lock};
 pub use push::{PushOutcome, push, remote_tip, squash_unpushed, unpushed};
-pub(crate) use rebase::fetch;
+pub(crate) use push::{send, squash};
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
+pub(crate) use rebase::{Fetched, fetch_tips, pull};
 pub use refusal::{Finding, Refusal, parse_refusal, redact_token, rule_text};
 pub(crate) use way::{Spots, few};
 
@@ -339,6 +340,24 @@ pub enum SyncError {
         /// The bound branch.
         branch: String,
     },
+    /// What was about to be pushed lacks something of the team's that the user did not delete, or
+    /// does not stand on the server's tip; nothing was pushed.
+    #[error("{} Nothing was sent. Sync again.", undoing(paths))]
+    WouldUndo {
+        /// The files the team would lose, relative to the workspace, `/`-separated and sorted; empty
+        /// when it is not a matter of deleted files.
+        paths: Vec<String>,
+    },
+    /// Another program moved the local branch each time the sync was about to; nothing was pushed
+    /// and every commit is still there.
+    #[error(
+        "Another program keeps changing this folder's git branch. Nothing was sent. Sync again in \
+         a minute."
+    )]
+    KeptMoving {
+        /// The bound branch.
+        branch: String,
+    },
     /// The server's branch moved on every push attempt.
     #[error("the server kept moving; gave up after {pushes} pushes")]
     Raced {
@@ -354,6 +373,15 @@ pub enum SyncError {
     /// Reading or writing a file failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+fn undoing(paths: &[String]) -> String {
+    if paths.is_empty() {
+        "Sending this would undo the team's changes.".to_owned()
+    } else {
+        let paths = few(paths);
+        format!("Sending this would delete {paths}, which you did not delete.")
+    }
 }
 
 fn your_version(copy: Option<&std::path::Path>) -> String {

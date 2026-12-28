@@ -12,6 +12,8 @@ mod in_the_way;
 mod landing;
 mod live;
 mod merge;
+#[cfg(unix)]
+mod pinned;
 mod potluck;
 mod pull;
 mod push;

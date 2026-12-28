@@ -55,7 +55,7 @@ pub(super) fn refusal(
     let mut unsaved = BTreeSet::new();
     // On disk and in the index apart: a staged change can be undone on disk again.
     for at in [&["diff"][..], &["diff", "--cached"]] {
-        let list = [at, &["--name-only", "--no-renames", "-z", "HEAD"]].concat();
+        let list = [at, &["--name-only", "--no-renames", "-z", from]].concat();
         let list = local(&list, dir, opts)?;
         unsaved.extend(paths_in(&list, &changed));
     }

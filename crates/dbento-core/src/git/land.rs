@@ -9,12 +9,13 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
-use super::commit::{failed, local, rev, unexpected, with_paths};
+use super::commit::{ensure_on_branch, failed, local, rev, unexpected, with_paths};
 use super::lock::git_dir;
 use super::shape::{Spot, folders_of, on_disk, paths, pathspec_file, spot, under};
 use super::way::{Spots, refusal};
 use super::{GitError, GitOptions, SyncError, run};
 use crate::file_look::Look;
+use crate::team::Binding;
 
 /// Names the record of a landing, gone once that is over: a commit whose parents are the
 /// landing's start and its target, in this order.
@@ -80,13 +81,21 @@ pub(super) fn changes(
 /// (`InTheWay`) where the two commits differ. After any other error the folder is back at `from`,
 /// with `PutBack` when that replaced something, or [`undo_landing`] still has to put it there. A
 /// cancel does not stop it.
-pub(crate) fn land(dir: &Path, from: &str, to: &str, opts: &GitOptions) -> Result<(), SyncError> {
+pub(crate) fn land(
+    binding: &Binding,
+    from: &str,
+    to: &str,
+    opts: &GitOptions,
+) -> Result<(), SyncError> {
+    let dir = binding.dir.as_path();
     // Looked at before the journal exists: an undo could not tell an empty file of the user's
     // from one git had only begun to write.
     refusal(dir, from, to, opts)?;
     let steady = &steady(opts);
     let record = record(dir, from, to, steady)?;
-    if let Err(e) = local(&["update-ref", JOURNAL, &record], dir, steady) {
+    let ready = local(&["update-ref", JOURNAL, &record], dir, steady)
+        .and_then(|_| ensure_on_branch(binding, steady));
+    if let Err(e) = ready {
         // Git may have failed after it wrote the ref, and nothing has begun yet.
         let _ = forget(dir, steady);
         return Err(e);

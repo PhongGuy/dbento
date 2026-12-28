@@ -1112,7 +1112,7 @@ mod unix {
     fn a_conflict_is_told_even_when_the_squash_after_it_fails() {
         let sb = Sandbox::new();
         let w = half_landed(&sb);
-        let body = "case \" $* \" in *' --soft '*) exit 1;; esac\nexec \"$real\" \"$@\"";
+        let body = "case \" $* \" in *' update-ref '*' refs/heads/'*) exit 1;; esac\nexec \"$real\" \"$@\"";
         let got = sync(&sb, &w, &sb.wrapped(body), Role::Write).unwrap();
         assert_eq!(conflicts(&got), ["queries/a.sql"]);
         synced(&sb, &w);

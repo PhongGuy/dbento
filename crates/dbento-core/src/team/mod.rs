@@ -32,8 +32,8 @@ pub(crate) use toml_merge::merge_workspace_text;
 
 use crate::git::run::{self, Reach};
 use crate::git::{
-    ConflictFile, GitOptions, Pulled, PushOutcome, Refusal, Spots, SyncError, ensure_on_branch,
-    fetch, few, land, pull_rebase, push, repo_lock, squash_unpushed, undo_landing, unpushed,
+    ConflictFile, Fetched, GitOptions, Pulled, PushOutcome, Refusal, Spots, SyncError,
+    ensure_on_branch, fetch_tips, few, land, pull, repo_lock, send, squash, undo_landing,
 };
 use crate::paths::StatePaths;
 
@@ -198,24 +198,23 @@ pub(crate) fn sync_steps(
     let mut conflicts = Vec::new();
     for _ in 0..MAX_PUSHES {
         step(SyncState::Pulling);
-        match pull_rebase(binding, &store, &opts)? {
+        let (pulled, tips) = pull(binding, &store, &opts)?;
+        match pulled {
             Pulled::Conflicted(files) => conflicts.extend(files),
             Pulled::UpToDate | Pulled::FastForwarded | Pulled::Rebased => {}
         }
         // Squash before every push so a refused blob is never offered again.
-        if let Err(e) = squash_unpushed(binding, &opts) {
+        let commit = match squash(binding, &tips, &opts) {
+            Ok(done) => done.send,
             // What the team's side already replaced here has to be told; the next sync pushes.
-            return if conflicts.is_empty() {
-                Err(e)
-            } else {
-                Ok(settled(conflicts))
-            };
-        }
-        if unpushed(binding, &opts)? == 0 {
+            Err(_) if !conflicts.is_empty() => return Ok(settled(conflicts)),
+            Err(e) => return Err(e),
+        };
+        let Some(commit) = commit else {
             return Ok(settled(conflicts));
-        }
+        };
         step(SyncState::Pushing);
-        match push(binding, &opts)? {
+        match send(binding, &commit, &opts)? {
             PushOutcome::Pushed => return Ok(settled(conflicts)),
             PushOutcome::NonFastForward => {}
             PushOutcome::Refused(refusal) => return Ok(SyncOutcome::Refused(refusal)),
@@ -228,34 +227,28 @@ pub(crate) fn sync_steps(
 /// whenever that would bury commits from before a demotion or overwrite a local edit.
 fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError> {
     undo_landing(&binding.dir, opts)?;
-    fetch(binding, opts)?;
-    let target = format!("refs/remotes/origin/{}", binding.branch);
-    let behind = format!("HEAD..{target}");
-    let count = git_text(&["rev-list", "--count", behind.as_str()], binding, opts)?;
-    if count.trim() == "0" {
+    let Fetched {
+        mine,
+        theirs,
+        ahead,
+        behind,
+    } = fetch_tips(binding, opts)?;
+    if behind == 0 {
         return Ok(SyncOutcome::ReadOnly);
     }
-    let commits = unpushed(binding, opts)?;
-    if commits > 0 {
-        return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Commits(commits)));
+    if ahead > 0 {
+        return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Commits(ahead)));
     }
     // Tracked changes and untracked files both stand in the way of a path the server changed.
     let mut dirty = paths_of(
-        &["diff", "--no-renames", "--name-only", "-z", "HEAD"],
+        &["diff", "--no-renames", "--name-only", "-z", &mine],
         binding,
         opts,
     )?;
     let untracked = ["ls-files", "--others", "--exclude-standard", "-z"];
     dirty.extend(paths_of(&untracked, binding, opts)?);
     let incoming = paths_of(
-        &[
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            "HEAD",
-            target.as_str(),
-        ],
+        &["diff", "--no-renames", "--name-only", "-z", &mine, &theirs],
         binding,
         opts,
     )?;
@@ -266,7 +259,7 @@ fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError
         return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Edits(blocked)));
     }
     // The landing also looks for what the lists above leave out: ignored and staged files.
-    match land(&binding.dir, "HEAD", &target, opts) {
+    match land(binding, &mine, &theirs, opts) {
         Ok(()) => Ok(SyncOutcome::ReadOnly),
         Err(SyncError::Unsaved { paths }) => {
             Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Edits(paths)))
