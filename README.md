@@ -49,6 +49,8 @@ SQL highlighting, formatting, and completion of schemas, tables, columns and key
 
 The schema tree shows tables, views, materialized views and foreign tables, and under each one its columns, keys, indexes, checks and triggers, plus types and routines on Postgres and SQL Server and routines on MySQL. Open an object to read its definition, where the engine gives one, copy it, or open it in a query tab.
 
+On Postgres and SQLite, New index... in a table's menu, on its Indexes folder or in the command palette opens a form that writes the `CREATE INDEX` statement. You see the whole statement, then run it in a query tab, with that tab's usual prompts, or only open it there. After a tab runs `CREATE`, `ALTER` or `DROP` on Postgres, SQLite, MySQL or MariaDB, the explorer refreshes itself. Shift+F10 opens the menu of the selected row.
+
 ![The orders table expanded in the explorer, with its index's CREATE INDEX statement in the definition dock](assets/screenshots/explorer.png)
 
 ### Documents, keys, items and objects
