@@ -34,6 +34,7 @@ mod browse_unsorted;
 mod byte_limit;
 mod client_cert;
 mod column_source;
+mod comment_ends;
 mod connect_refused;
 mod connection_form;
 mod connection_string;

@@ -3,7 +3,9 @@
 use pg_query::protobuf::Token;
 
 use super::lex::{self, Lead, rerun};
-use crate::classify::{leading_keyword, pg_class_or_unread};
+use crate::Engine;
+use crate::classify::pg_class_or_unread;
+use crate::comments::leading_words;
 use crate::parse_stack::NoTree;
 use crate::session::{Classification, Unguarded, Writes};
 
@@ -31,12 +33,15 @@ pub(crate) fn duckdb_classification(sql: &str) -> Result<Classification, NoTree>
 /// pg_query when it parses the text; else the leading-keyword rules. Both miss what DuckDB
 /// alone reads as code, so this is never the whole answer.
 fn postgres_reading(sql: &str) -> Result<Classification, NoTree> {
-    let keyword = leading_keyword(sql);
-    let is = |words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(keyword));
+    // Any reading may add something to ask about; only all of them together say what the text does.
+    let read = leading_words(Engine::Duckdb, sql, false);
+    let one_of = |word: &str, words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(word));
+    let may_be = |words: &[&str]| read.iter().any(|word| one_of(word, words));
+    let is = |words: &[&str]| read.iter().all(|word| one_of(word, words));
     // Unknown means the parser rejects the text; DuckDB's own syntax lands there.
     let mut class = pg_class_or_unread(sql)?.classification;
     if class.writes != Writes::Unknown {
-        class.transaction_control |= is(&["BEGIN", "COMMIT", "END", "ROLLBACK", "ABORT"]);
+        class.transaction_control |= may_be(&["BEGIN", "COMMIT", "END", "ROLLBACK", "ABORT"]);
         return Ok(class);
     }
     // The fallback reads lexer tokens, so a keyword inside a string or comment never counts.
@@ -97,11 +102,13 @@ fn postgres_reading(sql: &str) -> Result<Classification, NoTree> {
     } else {
         Writes::Unknown
     };
-    if is(&["DROP"]) {
+    if may_be(&["DROP"]) {
         class.unguarded.push(Unguarded::Drop);
-    } else if is(&["TRUNCATE"]) {
+    }
+    if may_be(&["TRUNCATE"]) {
         class.unguarded.push(Unguarded::Truncate);
-    } else if let Some(found) = dml_without_where(&scanned.tokens, is(&["WITH"])) {
+    }
+    if let Some(found) = dml_without_where(&scanned.tokens, may_be(&["WITH"])) {
         class.unguarded.push(found);
     }
     Ok(class)
@@ -145,10 +152,13 @@ fn dml_without_where(tokens: &[pg_query::protobuf::ScanToken], with: bool) -> Op
 
 /// SET, RESET or USE as the leading keyword, or as DuckDB's first word.
 pub(crate) fn duckdb_sets_session(sql: &str) -> bool {
-    let keyword = leading_keyword(sql);
-    ["SET", "RESET", "USE"]
-        .iter()
-        .any(|w| w.eq_ignore_ascii_case(keyword))
+    let sets = |word: &str| {
+        let settings = ["SET", "RESET", "USE"];
+        settings.iter().any(|w| w.eq_ignore_ascii_case(word))
+    };
+    leading_words(Engine::Duckdb, sql, false)
+        .into_iter()
+        .any(sets)
         || lex::sets_session(sql)
 }
 

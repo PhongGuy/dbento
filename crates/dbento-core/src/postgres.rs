@@ -2174,9 +2174,9 @@ impl Driver for PgDriver {
                     }
                     stream.settle().await?;
                     // A tag without a count reads as 0, so only DML-shaped text keeps a 0.
-                    let counted = stream
-                        .completed
-                        .filter(|n| *n > 0 || crate::classify::counts_rows(&stream.sql));
+                    let counted = stream.completed.filter(|n| {
+                        *n > 0 || crate::classify::counts_rows(Engine::Postgres, &stream.sql)
+                    });
                     stream.done = Some(outcome(0, None, counted, 0));
                     return Ok((Vec::new(), stream));
                 }

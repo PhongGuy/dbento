@@ -3,6 +3,9 @@
 
 use std::ops::Range;
 
+use crate::Engine;
+use crate::comments::line_comment_ends;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TsqlKind {
     Word,
@@ -99,7 +102,7 @@ pub(crate) fn tsql_tokens(sql: &str) -> Vec<TsqlToken> {
             b'"' => (TsqlKind::Ident, quote_end(b, i, b'"')),
             b'-' if b.get(i + 1) == Some(&b'-') => (
                 TsqlKind::LineComment,
-                run(sql, i, |c| !matches!(c, '\n' | '\r')),
+                run(sql, i, |c| !line_comment_ends(Engine::Mssql).contains(&c)),
             ),
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 (TsqlKind::BlockComment, block_comment_end(b, i))

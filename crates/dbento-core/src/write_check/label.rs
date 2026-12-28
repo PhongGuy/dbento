@@ -60,18 +60,18 @@ fn label(engine: Engine, sql: &str) -> Option<String> {
     match engine {
         // The plain scan and the engine's own tokens must agree: where they differ, a comment
         // was written to be read in two ways.
-        Engine::Postgres => keyword_label(sql, leading_keyword)
+        Engine::Postgres => keyword_label(engine, sql)
             .filter(|l| code_label(pg_code(sql)) == Some(l.clone()) && !pg_nests_write(sql)),
         Engine::Duckdb => {
             let text = strip_unicode_spaces(sql);
-            keyword_label(sql, leading_keyword).filter(|l| {
+            keyword_label(engine, sql).filter(|l| {
                 code_label(duck_code(&text)) == Some(l.clone())
                     && !code_nests_write(duck_code(&text))
             })
         }
         Engine::Mysql => mysql_label(sql),
         Engine::Mssql => mssql_lone_verb(sql).as_deref().and_then(upper),
-        Engine::Sqlite | Engine::Libsql => keyword_label(sql, leading_keyword),
+        Engine::Sqlite | Engine::Libsql => keyword_label(engine, sql),
         Engine::Surrealdb => surreal_label(sql),
         Engine::Dynamodb => dynamo_label(sql),
         Engine::Mongodb => mongo_label(sql).map(str::to_owned),
@@ -98,11 +98,11 @@ fn command_name(word: &[u8]) -> Option<String> {
     plain.then(|| String::from_utf8_lossy(word).to_ascii_uppercase())
 }
 
-/// The keyword `lead` finds, or behind an EXPLAIN the statement it wraps, since it can run it.
-fn keyword_label(sql: &str, lead: fn(&str) -> &str) -> Option<String> {
-    let keyword = lead(sql);
+/// The leading keyword, or behind an EXPLAIN the statement it wraps, since it can run it.
+fn keyword_label(engine: Engine, sql: &str) -> Option<String> {
+    let keyword = leading_keyword(engine, sql);
     if keyword.eq_ignore_ascii_case("EXPLAIN") {
-        upper(explained(lead, after(sql, keyword)).unwrap_or(keyword))
+        upper(explained(engine, after(sql, keyword)).unwrap_or(keyword))
     } else {
         upper(keyword)
     }
@@ -116,7 +116,7 @@ fn mysql_label(sql: &str) -> Option<String> {
         let keyword = mysql_leading_keyword(text);
         if keyword.eq_ignore_ascii_case("ANALYZE") {
             // ANALYZE TABLE is the statistics command, not a wrapper around the TABLE statement.
-            let wrapped = explained(mysql_leading_keyword, after(text, keyword))
+            let wrapped = explained(Engine::Mysql, after(text, keyword))
                 .filter(|word| !word.eq_ignore_ascii_case("TABLE"));
             return upper(wrapped.unwrap_or(keyword));
         }
@@ -125,7 +125,7 @@ fn mysql_label(sql: &str) -> Option<String> {
         if wraps {
             return None;
         }
-        keyword_label(text, mysql_leading_keyword)
+        keyword_label(Engine::Mysql, text)
     };
     let label = read(sql)?;
     crate::classify::mysql_versioned_readings(sql)
@@ -341,9 +341,9 @@ const EXPLAINED: &[&str] = &[
 
 /// The statement keyword after an EXPLAIN's options in `rest`: a parenthesised option list,
 /// `=` and the words of [`EXPLAIN_OPTIONS`] are skipped. None unless one of [`EXPLAINED`] follows.
-fn explained(lead: fn(&str) -> &str, mut rest: &str) -> Option<&str> {
+fn explained(engine: Engine, mut rest: &str) -> Option<&str> {
     loop {
-        let word = lead(rest);
+        let word = leading_keyword(engine, rest);
         let tail = after(rest, word);
         if word.is_empty() {
             rest = match tail.as_bytes().first() {

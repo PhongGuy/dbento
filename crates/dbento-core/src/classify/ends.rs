@@ -14,9 +14,10 @@ pub fn ends_with_session(engine: Engine, sql: &str) -> Option<&'static str> {
         words.iter().find(is).copied()
     };
     match engine {
-        Engine::Sqlite | Engine::Libsql => {
-            named(&["ATTACH", "DETACH"], leading_keyword(sql).as_bytes())
-        }
+        Engine::Sqlite | Engine::Libsql => named(
+            &["ATTACH", "DETACH"],
+            leading_keyword(engine, sql).as_bytes(),
+        ),
         Engine::Duckdb => {
             let text = strip_unicode_spaces(sql);
             match Tokens::new(&text).find(|t| *t != Token::Symbol(b';')) {

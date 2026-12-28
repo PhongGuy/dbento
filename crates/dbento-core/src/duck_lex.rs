@@ -7,6 +7,9 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::Engine;
+use crate::comments::ends_line_comment;
+
 /// How much of a text with Unicode in it is stripped at first to find one statement's end.
 const WINDOW: usize = 256;
 
@@ -207,7 +210,7 @@ impl<'a> Tokens<'a> {
     }
 
     fn line_comment(&mut self) {
-        self.pos = self.find_from(self.pos, |c| matches!(c, b'\n' | b'\r'));
+        self.pos = self.find_from(self.pos, |c| ends_line_comment(Engine::Duckdb, c));
     }
 
     fn block_comment(&mut self) {
@@ -357,7 +360,7 @@ pub(crate) fn strip_unicode_spaces(text: &str) -> Cow<'_, [u8]> {
             b'$' if b == b'$' || (is_tag(b) && !b.is_ascii_digit()) => after_dollar(text, pos + 1),
             b'-' if b == b'-' => text[pos..]
                 .iter()
-                .position(|c| matches!(c, b'\n' | b'\r'))
+                .position(|&c| ends_line_comment(Engine::Duckdb, c))
                 .map_or(text.len(), |at| pos + at),
             _ => pos + 1,
         };
