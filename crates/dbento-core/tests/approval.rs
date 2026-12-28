@@ -1446,6 +1446,180 @@ fn what_cannot_be_read_is_an_unknown_fate() {
     assert_eq!(store.fate(&r), Fate::Unknown, "no store");
 }
 
+/// The JSON of the store file `sub/<id>.json`.
+fn stored(store: &ApprovalStore, sub: &str, id: &str) -> serde_json::Value {
+    let path = store.dir().join(sub).join(format!("{id}.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn put(store: &ApprovalStore, sub: &str, id: &str, body: &serde_json::Value) {
+    let path = store.dir().join(sub).join(format!("{id}.json"));
+    std::fs::write(path, body.to_string()).unwrap();
+}
+
+/// Approves `first`, uses that approval, then files the same call again and denies it with a
+/// reason. Without `marked` the marker of the use is lost in between. Gives the stored approval.
+fn used_then_denied(
+    store: &ApprovalStore,
+    first: &ApprovalRequest,
+    marked: bool,
+) -> serde_json::Value {
+    let _ticket = claimed(store, first);
+    let approval = stored(store, "decided", first.id());
+    if !marked {
+        let marker = format!("{}.json", first.id());
+        std::fs::remove_file(store.dir().join("used").join(marker)).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    store.request(&insert()).unwrap();
+    store
+        .decide_with_reason(first.id(), Decision::Deny, Some(" use staging "))
+        .unwrap();
+    approval
+}
+
+/// The denial stays the answer, and the approval before it and its reason stay readable for every
+/// call that hears of it, not only for the one that takes the denial.
+#[test]
+fn a_denial_after_a_used_approval_keeps_both_facts() {
+    for marked in [false, true] {
+        let (_d, store) = store();
+        let first = insert();
+        let approval = used_then_denied(&store, &first, marked);
+        let told = |when: &str| {
+            assert_eq!(store.fate(&first), Fate::Denied, "{when}, {marked}");
+            let at = store.last_approval(first.id()).map(ms);
+            assert_eq!(at, approval["at_ms"].as_u64(), "{when}, {marked}");
+            let reason = store.denial_reason(&first);
+            assert_eq!(reason.as_deref(), Some("use staging"), "{when}, {marked}");
+        };
+        told("before the claim");
+        assert_eq!(store.claim(first.id()).unwrap(), Claim::Denied);
+        told("after the claim");
+        assert_eq!(store.claim(first.id()).unwrap(), Claim::None, "{marked}");
+    }
+}
+
+/// Storing the verdict of a denial can fail, which leaves the approval's own in place.
+#[test]
+fn a_denial_whose_verdict_was_not_stored_still_tells_of_the_approval() {
+    let (_d, store) = store();
+    let first = insert();
+    let approval = used_then_denied(&store, &first, true);
+    put(&store, "decided", first.id(), &approval);
+    assert_eq!(store.fate(&first), Fate::Denied);
+    assert_eq!(store.claim(first.id()).unwrap(), Claim::Denied);
+    let at = store.last_approval(first.id()).map(ms);
+    assert_eq!(at, approval["at_ms"].as_u64());
+}
+
+#[test]
+fn an_approval_older_than_an_hour_is_not_told() {
+    let (_d, store) = store();
+    let r = insert();
+    let now = ms(SystemTime::now());
+    let old = now - 3_601_000;
+    assert_eq!(store.last_approval(r.id()), None, "never answered");
+    assert_eq!(store.last_approval("../decided"), None, "a malformed id");
+    let mut verdict = json!({"v": FORMAT, "id": r.id(), "at_ms": old, "verdict": "approved"});
+    put(&store, "decided", r.id(), &verdict);
+    assert_eq!(store.last_approval(r.id()), None, "an old approval");
+    verdict["verdict"] = json!("denied");
+    verdict["at_ms"] = json!(now);
+    verdict["approved_ms"] = json!(old);
+    put(&store, "decided", r.id(), &verdict);
+    assert_eq!(store.last_approval(r.id()), None, "a fresh denial of it");
+    verdict["approved_ms"] = json!(now - 60_000);
+    put(&store, "decided", r.id(), &verdict);
+    let at = store.last_approval(r.id()).map(ms);
+    assert_eq!(at, Some(now - 60_000), "within the hour");
+}
+
+/// A verdict from before either field still loads as a plain denial.
+#[test]
+fn a_denied_verdict_without_the_newer_fields_tells_neither() {
+    let (_d, store) = store();
+    let r = insert();
+    let old = json!({"v": FORMAT, "id": r.id(), "at_ms": ms(SystemTime::now()),
+                     "verdict": "denied"});
+    put(&store, "decided", r.id(), &old);
+    assert_eq!(store.fate(&r), Fate::Denied);
+    assert_eq!(store.last_approval(r.id()), None);
+    assert_eq!(store.denial_reason(&r), None);
+}
+
+#[test]
+fn a_reason_is_told_only_for_the_denial_that_answered_the_request() {
+    let (_d, store) = store();
+    let r = insert();
+    store.request(&r).unwrap();
+    store
+        .decide_with_reason(r.id(), Decision::Deny, Some("not today"))
+        .unwrap();
+    store.claim(r.id()).unwrap();
+    assert_eq!(store.denial_reason(&r).as_deref(), Some("not today"));
+    let later = insert().with_time(SystemTime::now() + Duration::from_secs(5));
+    assert_eq!(store.denial_reason(&later), None, "asked after that denial");
+    // A newer denial that gave no reason must not borrow the one before it.
+    forge(store.dir(), "denied", r.id(), SystemTime::now());
+    assert_eq!(store.denial_reason(&r), None, "a live one without a reason");
+    store.claim(r.id()).unwrap();
+    let mut old = stored(&store, "decided", r.id());
+    old["at_ms"] = json!(ms(SystemTime::now()) - 3_601_000);
+    put(&store, "decided", r.id(), &old);
+    let first = r.clone().with_time(UNIX_EPOCH);
+    assert_eq!(store.denial_reason(&first), None, "an hour later");
+}
+
+#[test]
+fn approved_elsewhere_finds_an_approval_for_another_target_used_or_not() {
+    let (_d, store) = store();
+    let (x, y) = (delete_at("a.db"), delete_at("b.db"));
+    assert!(!store.approved_elsewhere(&y), "nothing was approved");
+    answered_now(&store, &x, Decision::Approve);
+    assert!(store.approved_elsewhere(&y), "a live grant");
+    assert!(!store.approved_elsewhere(&x), "its own grant");
+    let (_, _, ticket) = store.claim_run(x.id()).unwrap();
+    assert!(store.approved_elsewhere(&y), "a used one");
+    assert!(!store.approved_elsewhere(&x), "its own marker");
+    store
+        .record_run(&ticket.unwrap(), RunOutcome::NotRun)
+        .unwrap();
+    assert!(store.approved_elsewhere(&y), "its outcome recorded");
+    assert_eq!(store.changed_grant(&y), None, "only a live grant is named");
+    for (connection, sql) in [("lite", "DELETE FROM u"), ("lite2", "DELETE FROM t")] {
+        let target = lite_at("b.db", "");
+        let other =
+            ApprovalRequest::new(Path::new(W), connection, target, sql, Writes::Yes, vec![]);
+        assert!(!store.approved_elsewhere(&other), "{connection}: {sql}");
+    }
+}
+
+#[test]
+fn approved_elsewhere_ignores_denials_and_expired_or_callless_approvals() {
+    let (_d, store) = store();
+    let (x, y) = (delete_at("a.db"), delete_at("b.db"));
+    answered_now(&store, &x, Decision::Deny);
+    assert!(!store.approved_elsewhere(&y), "a denial");
+    store.claim(x.id()).unwrap();
+    for sub in ["grants", "used"] {
+        answered_now(&store, &x, Decision::Approve);
+        if sub == "used" {
+            store.claim(x.id()).unwrap();
+        }
+        assert!(store.approved_elsewhere(&y), "{sub}");
+        let mut old = stored(&store, sub, x.id());
+        old["at_ms"] = json!(ms(SystemTime::now()) - 3_601_000);
+        put(&store, sub, x.id(), &old);
+        assert!(!store.approved_elsewhere(&y), "expired in {sub}");
+        forge(store.dir(), sub, x.id(), SystemTime::now());
+        assert!(!store.approved_elsewhere(&y), "no call in {sub}");
+        store.claim(x.id()).unwrap();
+    }
+    std::fs::remove_dir_all(store.dir()).unwrap();
+    assert!(!store.approved_elsewhere(&y), "no store");
+}
+
 /// Connection `lite` with the lines of its `ai` table, or without one.
 fn with_ai(ai: Option<&str>) -> ConnectionConfig {
     let table = ai.map_or(String::new(), |ai| format!("[connections.lite.ai]\n{ai}"));

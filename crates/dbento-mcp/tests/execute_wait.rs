@@ -1038,3 +1038,122 @@ async fn a_used_approval_does_not_count_as_no_answer() {
         "the first miss: {message}"
     );
 }
+
+/// What a `denied` answer about request `id` says, with the reason `use staging`.
+fn denied_text(id: &str, maybe_ran: bool) -> String {
+    let plain = format!("the user denied request {id}: use staging; do not retry it unchanged");
+    if maybe_ran {
+        format!(
+            "{plain}. This call ran nothing, but an identical call was approved before that \
+             denial and may have run the statement: check the data."
+        )
+    } else {
+        plain
+    }
+}
+
+/// Uses an approval of the waiting `request` as an identical call would, then files the call again
+/// and denies it. With `told`, that identical call takes the denial too.
+fn used_then_denied(server: &TestServer, request: &ApprovalRequest, told: bool) {
+    let store = server.approvals();
+    let id = request.id();
+    store.decide(id, Decision::Approve).unwrap();
+    let (claim, _, ticket) = store.claim_run(id).unwrap();
+    assert_eq!(claim, Claim::Granted, "the test used the approval");
+    store.record_run(&ticket.unwrap(), RunOutcome::Ran).unwrap();
+    let again = request.clone().with_time(std::time::SystemTime::now());
+    store.request(&again).unwrap();
+    store
+        .decide_with_reason(id, Decision::Deny, Some("use staging"))
+        .unwrap();
+    if told {
+        let claim = store.claim(id).unwrap();
+        assert_eq!(claim, Claim::Denied, "the test took the denial");
+    }
+}
+
+/// The denial is final for the waiting call, and it must not read as if nothing had run.
+#[tokio::test]
+async fn a_waiter_denied_after_a_twin_used_an_approval_hears_that_it_may_have_run() {
+    let case = async |told: bool| {
+        let server = slow_to_look(Duration::from_secs(20)).await;
+        let handle = server.start_call("execute", call(DELETE)).await;
+        let request = filed(&server).await;
+        used_then_denied(&server, &request, told);
+        let e = error_of(&finish(handle).await);
+        assert_eq!(e["code"], "denied", "told {told}: {e}");
+        assert_eq!(e["reason"], "use staging", "told {told}: {e}");
+        assert_eq!(e["request_id"], request.id(), "told {told}: {e}");
+        assert_eq!(e["message"], denied_text(request.id(), true), "told {told}");
+        assert_eq!(server.count("SELECT count(*) FROM t"), 2);
+    };
+    tokio::join!(case(true), case(false));
+}
+
+/// The run before this call was no answer to it, so its denial leaves no doubt.
+#[tokio::test]
+async fn a_call_made_after_a_finished_run_hears_a_plain_denial() {
+    let server = waiting(Duration::from_secs(10)).await;
+    let first = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    let store = server.approvals();
+    store.decide(request.id(), Decision::Approve).unwrap();
+    body_of(&finish(first).await);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let second = server.start_call("execute", call(DELETE)).await;
+    let again = filed(&server).await;
+    assert_eq!(again.id(), request.id());
+    store
+        .decide_with_reason(again.id(), Decision::Deny, Some("use staging"))
+        .unwrap();
+    let e = error_of(&finish(second).await);
+    assert_eq!(e["code"], "denied", "{e}");
+    assert_eq!(e["message"], denied_text(request.id(), false), "{e}");
+}
+
+/// A retry is newer than any answer, so it is told whenever an approval is on record.
+#[tokio::test]
+async fn a_retry_that_never_waits_hears_that_the_denied_call_may_have_run() {
+    let server = TestServer::sqlite(SETUP, "").await;
+    server.decided("lite", DELETE, Decision::Approve).await;
+    server.ok("execute", call(DELETE)).await;
+    let e = server.err("execute", call(DELETE)).await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    let id = e["request_id"].as_str().unwrap();
+    server
+        .approvals()
+        .decide_with_reason(id, Decision::Deny, Some("use staging"))
+        .unwrap();
+    let e = server.err("execute", call(DELETE)).await;
+    assert_eq!(e["code"], "denied", "{e}");
+    assert_eq!(e["reason"], "use staging", "{e}");
+    assert_eq!(e["message"], denied_text(id, true), "{e}");
+}
+
+#[tokio::test]
+async fn a_denial_on_a_changed_target_tells_its_reason_and_the_approval_before_it() {
+    let server = slow_to_look(Duration::from_secs(20)).await;
+    rusqlite::Connection::open(server.root().join("data/other.db"))
+        .unwrap()
+        .execute_batch(SETUP)
+        .unwrap();
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    edit_toml(&server, APP, "path = \"data/other.db\"");
+    used_then_denied(&server, &request, false);
+    let e = error_of(&finish(handle).await);
+    assert_eq!(e["code"], "connection_changed", "{e}");
+    assert_eq!(e["reason"], "use staging", "{e}");
+    assert_eq!(e["request_id"], request.id(), "{e}");
+    let message = e["message"].as_str().unwrap();
+    let start = format!(
+        "the user denied request {} for connection \"lite\": use staging, and the connection has \
+         since changed (it now points at ",
+        request.id()
+    );
+    assert!(message.starts_with(&start), "{message}");
+    let end = "; this call ran nothing. Do not retry it unchanged. An identical call was approved \
+               before that denial and may have run the statement: check the data.";
+    assert!(message.ends_with(end), "{message}");
+    assert!(server.approvals().pending().is_empty(), "filed: {e}");
+}

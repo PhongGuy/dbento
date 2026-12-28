@@ -4,13 +4,13 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::common::{TestServer, text, unfence};
 use crate::execute_wait::{Recorder, filed_in, piped, running, until};
 use crate::query::assert_dead_end;
 use dbento_core::{
-    ApprovalStore, Decision, GrantState, HistoryOutcome, RunOutcome, Unguarded, Writes,
+    ApprovalStore, Claim, Decision, GrantState, HistoryOutcome, RunOutcome, Unguarded, Writes,
 };
 use dbento_mcp::McpOptions;
 use dbento_testkit::{
@@ -888,6 +888,74 @@ async fn a_changed_connection_tells_of_an_approval_used_meanwhile() {
         assert_eq!(e["code"], "connection_changed", "{e}");
         assert!(e["message"].as_str().unwrap().contains(says), "{e}");
     }
+}
+
+/// While the token check is held, an identical call uses the approval and the call is denied when
+/// asked again. The check then fails, but the user's answer is the denial.
+#[tokio::test]
+async fn a_failed_check_tells_of_a_denial_given_meanwhile() {
+    let server = libsql_server().await;
+    for (table, told) in [("ex_twin_denied", false), ("ex_twin_denied_told", true)] {
+        seed(&server, table).await;
+        let (front, holding, mut held) = holding_front(&server).await;
+        let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+        let wait = Duration::from_secs(4);
+        let mcp = through(&server, &front, &token, waiting(wait)).await;
+        let (call, id) = filed(&mcp, &format!("DELETE FROM {table} WHERE a = 1")).await;
+        let store = mcp.approvals();
+        let request = store.pending().remove(0);
+        holding.send_replace(true);
+        store.decide(&id, Decision::Approve).unwrap();
+        within("the check", held.wait_for(|n| *n > 0))
+            .await
+            .unwrap();
+        let (claim, _) = store.claim_with_reason(&id).unwrap();
+        assert_eq!(claim, Claim::Granted, "the test used the approval");
+        store
+            .request(&request.with_time(SystemTime::now()))
+            .unwrap();
+        store
+            .decide_with_reason(&id, Decision::Deny, Some("keep them"))
+            .unwrap();
+        if told {
+            assert_eq!(store.claim(&id).unwrap(), Claim::Denied);
+        }
+        let e = failed(call).await;
+        assert_eq!(e["code"], "denied", "told {told}: {e}");
+        assert_eq!(e["reason"], "keep them", "told {told}: {e}");
+        assert_eq!(e["request_id"], id.as_str(), "told {told}: {e}");
+        let says = format!(
+            "the user denied request {id}: keep them; do not retry it unchanged. This call ran \
+             nothing, but an identical call was approved before that denial and may have run the \
+             statement: check the data."
+        );
+        assert_eq!(e["message"], says, "told {told}");
+        assert!(store.pending().is_empty(), "filed: {e}");
+    }
+}
+
+/// The record of a denial can fail to be written. The denial itself is still there, so the token
+/// is not asked about first.
+#[tokio::test]
+async fn a_denial_without_its_record_is_told_with_no_token_check() {
+    let server = libsql_server().await;
+    seed(&server, "ex_deny_bare").await;
+    let (front, holding, held) = holding_front(&server).await;
+    let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+    let wait = Duration::from_secs(4);
+    let mcp = through(&server, &front, &token, waiting(wait)).await;
+    let (call, id) = filed(&mcp, "DELETE FROM ex_deny_bare").await;
+    holding.send_replace(true);
+    // A folder in its place makes writing the record fail.
+    let record = mcp.approvals_dir().join("decided");
+    std::fs::create_dir(record.join(format!("{id}.json"))).unwrap();
+    mcp.approvals()
+        .decide_with_reason(&id, Decision::Deny, Some("keep them"))
+        .unwrap();
+    let e = failed(call).await;
+    assert_eq!(e["code"], "denied", "{e}");
+    assert_eq!(e["reason"], "keep them", "{e}");
+    assert_eq!(*held.borrow(), 0, "the server was asked: {e}");
 }
 
 /// Calls a DELETE of one of `table`'s two rows, answered with `decision` beforehand, and edits the

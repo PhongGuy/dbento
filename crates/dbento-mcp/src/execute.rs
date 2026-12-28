@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ApprovedStep;
 use crate::claim::{
-    Asked, Claimed, claim_now, filed_target, reached_approved, still_claimed, store_failed,
+    Asked, Claimed, Denial, claim_now, filed_target, reached_approved, still_claimed, store_failed,
     with_store,
 };
 use crate::error::{RunClass, ToolError};
@@ -146,7 +146,7 @@ pub(crate) async fn run(
             let mut notes = Notes::new(context, arrival, wait, server.approval_progress());
             run_granted(server, &found, &args, context, &mut notes, grant).await
         }
-        (Claimed::Denied(reason), _) => Err(denied(&id, reason)),
+        (Claimed::Denied(denial), _) => Err(denied(&id, denial)),
         (Claimed::Late | Claimed::Cancelled, _) => Err(ToolError::new(
             "cancelled",
             format!(
@@ -256,12 +256,25 @@ pub(crate) fn connection_changed(name: &str, old: &str, display: &str, id: &str)
     .with_request_id(id)
 }
 
-/// The `denied` answer for request `id`, with the user's reason when they gave one.
-pub(crate) fn denied(id: &str, reason: Option<String>) -> ToolError {
-    let because = reason.as_ref().map_or(String::new(), |r| format!(": {r}"));
+/// The user's `reason` for a denial, as it follows the words that tell of the denial.
+pub(crate) fn reason_text(reason: Option<&str>) -> String {
+    reason.map_or(String::new(), |r| format!(": {r}"))
+}
+
+/// The `denied` answer for request `id`, with the user's reason when they gave one and the doubt
+/// that an approval before the denial leaves.
+pub(crate) fn denied(id: &str, denial: Denial) -> ToolError {
+    let Denial { reason, maybe_ran } = denial;
+    let because = reason_text(reason.as_deref());
+    let doubt = if maybe_ran {
+        ". This call ran nothing, but an identical call was approved before that denial and may \
+         have run the statement: check the data."
+    } else {
+        ""
+    };
     ToolError::new(
         "denied",
-        format!("the user denied request {id}{because}; do not retry it unchanged"),
+        format!("the user denied request {id}{because}; do not retry it unchanged{doubt}"),
     )
     .with_request_id(id)
     .with_reason(reason)
