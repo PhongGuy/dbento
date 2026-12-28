@@ -16,8 +16,6 @@ const PG_NAME_BYTES: usize = 63;
 pub struct DdlSupport {
     /// The index methods to choose from; empty when the engine has only one kind of index.
     pub index_methods: &'static [IndexMethod],
-    /// Whether a column can be an identity column.
-    pub identity: bool,
     /// Whether an index can be built without blocking writes.
     pub concurrently: bool,
 }
@@ -34,12 +32,10 @@ pub fn support(engine: Engine) -> Option<DdlSupport> {
                 IndexMethod::Spgist,
                 IndexMethod::Brin,
             ],
-            identity: true,
             concurrently: true,
         }),
         Engine::Sqlite => Some(DdlSupport {
             index_methods: &[],
-            identity: false,
             concurrently: false,
         }),
         Engine::Mysql

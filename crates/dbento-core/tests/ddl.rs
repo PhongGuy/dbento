@@ -65,9 +65,9 @@ fn problems(engine: Engine, d: &IndexDraft) -> Vec<(DdlField, DdlProblemKind)> {
 fn only_postgres_and_sqlite_have_a_dialog() {
     let pg = support(Engine::Postgres).unwrap();
     assert_eq!(pg.index_methods.len(), 6);
-    assert!(pg.identity && pg.concurrently);
+    assert!(pg.concurrently);
     let lite = support(Engine::Sqlite).unwrap();
-    assert!(lite.index_methods.is_empty() && !lite.identity && !lite.concurrently);
+    assert!(lite.index_methods.is_empty() && !lite.concurrently);
     for e in [
         Engine::Mysql,
         Engine::Mssql,
