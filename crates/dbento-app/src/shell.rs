@@ -8260,7 +8260,7 @@ impl Shell {
     }
 
     // The status bar over the open tab's connection and model, when there is a tab.
-    fn foot(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn foot(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A file session never has a team, so its badge takes the team chip's place.
         let team = match self.team() {
             Some(t) => Some(team_view::chip(&cx.entity(), t, cx)),
@@ -8281,6 +8281,7 @@ impl Shell {
             idle,
             self.closing,
             team,
+            content_size(window).width,
             cx,
         )
     }
@@ -8896,7 +8897,7 @@ impl Render for Shell {
                 ),
             )
             .children(downloads_strip(&self.downloads, cx))
-            .child(self.foot(cx))
+            .child(self.foot(window, cx))
     }
 }
 

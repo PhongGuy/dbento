@@ -341,3 +341,54 @@ fn a_pick_from_an_earlier_run_does_not_steer_the_bar(cx: &mut TestAppContext) {
         "the new run shows its last result, not the old pick"
     );
 }
+
+/// The bounds of `id` at `width`, None while the bar leaves it out.
+fn at_width(
+    cx: &mut TestAppContext,
+    win: gpui_kit::AnyWindowHandle,
+    id: &'static str,
+    width: f32,
+) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
+    cx.simulate_window_resize(win, gpui_kit::size(px(width), px(600.)));
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.try_find(id).map(|e| e.bounds())
+    })
+    .unwrap()
+}
+#[gpui_kit::test]
+fn the_version_ends_a_wide_bar_with_and_without_a_tab(cx: &mut TestAppContext) {
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let check = |cx: &mut TestAppContext, win, before: &'static str| {
+        let shown = at_width(cx, win, "status-version", 1280.).expect("the version shows");
+        assert_eq!(
+            label_of(cx, win, "status-version").as_deref(),
+            Some(version)
+        );
+        let bar = at_width(cx, win, "status-bar", 1280.).unwrap();
+        let left = at_width(cx, win, before, 1280.).unwrap();
+        assert!(left.right() <= shown.left(), "{before} comes first");
+        assert!(
+            shown.right() <= bar.right() && bar.right() - shown.right() < px(12.),
+            "{shown:?} ends {bar:?}"
+        );
+        assert_eq!(at_width(cx, win, "status-version", 480.), None);
+    };
+    let s = support::started(cx, support::TREE);
+    check(cx, s.win, "status-session");
+    let o = opened(cx, "", "color = \"red\"", 0);
+    check(cx, o.win, "status-production");
+}
+#[gpui_kit::test]
+fn the_versions_tooltip_names_the_app(cx: &mut TestAppContext) {
+    let s = support::started(cx, support::TREE);
+    at_width(cx, s.win, "status-version", 1280.);
+    support::hover(cx, s.win, "status-version");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(
+        label_of(cx, s.win, "tooltip-text").as_deref(),
+        Some(concat!("Dbento ", env!("CARGO_PKG_VERSION")))
+    );
+}
