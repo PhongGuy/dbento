@@ -262,6 +262,36 @@ fn a_commit_that_broke_off_tells_its_own_doubt_and_blames_no_connection() {
     );
 }
 
+/// These errors say nothing of what was saved and leave the connection open, so the banner tells
+/// the first and does not claim that the connection closed.
+#[test]
+fn an_unproven_commit_error_says_that_the_outcome_is_unknown() {
+    let mut wrong = Vec::new();
+    for (error, said) in [
+        (
+            ExecuteError::database("1180", "Got error 28"),
+            "Got error 28",
+        ),
+        (ExecuteError::read_only("no writes now"), "no writes now"),
+        (ExecuteError::Timeout, "the statement timed out"),
+    ] {
+        let told = commit_error_text(&ApplyError::CommitUnknown(error));
+        let want = format!(
+            "Commit failed: {said}. Whether the changes were saved is unknown. Run the table \
+             query again to see what was saved."
+        );
+        if told != want {
+            wrong.push(told);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let refused = ApplyError::CommitFailed(ExecuteError::read_only("no writes now"));
+    assert_eq!(
+        commit_error_text(&refused),
+        "Commit failed: no writes now. Nothing was committed."
+    );
+}
+
 #[test]
 fn a_commit_refused_for_a_lock_names_who_may_hold_it() {
     let locked = "Commit failed: another connection still holds the database file (a query or \
