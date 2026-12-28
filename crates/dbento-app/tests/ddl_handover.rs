@@ -86,6 +86,20 @@ fn a_production_connection_still_asks(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_connection_turned_red_since_still_asks(cx: &mut TestAppContext) {
+    let o = launched(cx, "", "");
+    let req = request(&o, true);
+    rewrite(&o.fx, "color = \"red\"", "");
+    files_changed(cx, &o);
+    assert_eq!(send(cx, &o, req).0, Ok(()));
+    let model = o.model(cx);
+    wait_real(cx, "the question", |cx| {
+        model.read_with(cx, |m, _| m.confirm().is_some())
+    });
+    assert!(!made(&o));
+}
+
+#[gpui_kit::test]
 fn a_removed_connection_opens_nothing(cx: &mut TestAppContext) {
     let o = launched(cx, "", "");
     let req = request(&o, true);

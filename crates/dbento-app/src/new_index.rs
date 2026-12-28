@@ -3,20 +3,21 @@
 
 use std::rc::Rc;
 
-use dbento_core::ddl::{self, DdlProblem, DdlText, IndexColumn, IndexDraft};
-use dbento_core::{ConnectionConfig, Engine, RelationRef, display_sql};
+use dbento_core::ddl::{self, DdlProblem, DdlText, IndexColumn, IndexDraft, IndexMethod};
+use dbento_core::{ConnectionConfig, Engine, RelationRef, TransactionMode, display_sql};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarAxis;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Hsla,
+    AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::catalog::CatalogQuery;
@@ -24,6 +25,7 @@ use crate::confirm::{ChoiceStyle, capped, capped_top, footer, frame, title_row, 
 use crate::ddl_handover::{HandOver, HandOverRefused};
 use crate::import_data::ImportForm;
 use crate::keymap::chip_keys;
+use crate::schema_tree::NodeKey;
 use crate::scroll::ScrollArea as _;
 use crate::shell::Shell;
 use crate::sidebar::Sidebar;
@@ -38,8 +40,14 @@ const PREVIEW_HEIGHT: f32 = 120.;
 /// The width a picked column's button may take, so the orders line up from row to row.
 const COLUMN_WIDTH: f32 = 200.;
 
-/// The room the kit's focus ring takes outside a button.
-const RING: f32 = 3.;
+/// The widest a column's tooltip grows before its text wraps, as the app's own tooltips.
+const TIP_WIDTH: f32 = 344.;
+
+/// The gap between the form's lines.
+const LINE_GAP: f32 = 12.;
+
+/// The gap between two column rows, which belong together.
+const ROW_GAP: f32 = 4.;
 
 /// The keys that run the statement from anywhere in the dialog.
 const RUN_KEYS: &str = "secondary-enter";
@@ -72,6 +80,11 @@ pub struct NewIndexDialog {
     name: Entity<InputState>,
     rows: Vec<Row>,
     unique: bool,
+    // The engine's default method unless another is chosen.
+    method: Option<IndexMethod>,
+    concurrently: bool,
+    // The form's scroll position, moved when focus goes to a row that may be out of view.
+    scroll: ScrollHandle,
     // The table's column names, copied once so a later refresh cannot empty the form.
     columns: Option<Rc<[String]>>,
     // The statement for the form as it stands, or everything wrong with it.
@@ -108,6 +121,9 @@ impl NewIndexDialog {
                 name,
                 rows: vec![Row::new(cx)],
                 unique: false,
+                method: None,
+                concurrently: false,
+                scroll: ScrollHandle::new(),
                 columns: None,
                 built: Err(Vec::new()),
                 given: false,
@@ -140,16 +156,16 @@ impl NewIndexDialog {
 
     // Copies the table's columns once they are loaded. Until then every change of the explorer
     // asks again, since a refresh may have dropped the load this waits for; asking does nothing
-    // while a load is out or has failed.
+    // while a load is out or has failed, and a failure shows with its retry button.
     fn take_columns(&mut self, cx: &mut Context<Self>) {
         if self.columns.is_some() {
             return;
         }
+        cx.notify();
         let conn = self.config.name();
         let tree = self.sidebar.read(cx).tree();
         if let Some(columns) = tree.columns(conn, &self.table) {
             self.columns = Some(columns.iter().map(|c| c.name().to_owned()).collect());
-            cx.notify();
             return;
         }
         let query = CatalogQuery::Columns {
@@ -157,6 +173,40 @@ impl NewIndexDialog {
         };
         self.sidebar
             .update(cx, |s, cx| s.ensure_loaded(conn, &[query], cx));
+    }
+
+    // Asks for the columns again after a failure. The button that was pressed goes away, so
+    // focus moves to the name to keep the dialog's keys working.
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.name.read(cx).focus_handle(cx).focus(window, cx);
+        let key = NodeKey::Relation {
+            conn: self.config.name().to_owned(),
+            rel: self.table.clone(),
+        };
+        self.sidebar.update(cx, |s, cx| s.retry(key, cx));
+    }
+
+    fn manual(&self) -> bool {
+        self.config.transaction_mode() == TransactionMode::Manual
+    }
+
+    // Whether the chosen method sorts, which unique and the row orders need.
+    fn orders(&self) -> bool {
+        self.method.is_none_or(IndexMethod::orders)
+    }
+
+    // Chooses a method and clears what it cannot do. Extra columns stay, since they are work to
+    // pick again; the statement says what is wrong until they are removed.
+    fn choose_method(&mut self, method: IndexMethod, cx: &mut Context<Self>) {
+        // btree is what the server picks by itself, so the common statement stays short.
+        self.method = (method != IndexMethod::Btree).then_some(method);
+        if !method.orders() {
+            self.unique = false;
+            for row in &mut self.rows {
+                row.descending = false;
+            }
+        }
+        self.changed(cx);
     }
 
     // Builds the statement again after an edit; an earlier refusal no longer speaks of it.
@@ -168,6 +218,8 @@ impl NewIndexDialog {
         let name = self.name.read(cx).value().to_string();
         let mut draft = IndexDraft::new(self.table.clone(), name, columns.collect());
         draft.unique = self.unique;
+        draft.method = self.method;
+        draft.concurrently = self.concurrently;
         self.built = ddl::create_index(self.config.engine(), &draft);
         self.refused = None;
         cx.notify();
@@ -185,6 +237,7 @@ impl NewIndexDialog {
         let row = Row::new(cx);
         row.focus.focus(window, cx);
         self.rows.push(row);
+        self.reveal_row(self.rows.len() - 1);
         self.changed(cx);
     }
 
@@ -194,10 +247,19 @@ impl NewIndexDialog {
             return;
         }
         self.rows.remove(n);
-        if let Some(next) = self.rows.get(n).or(self.rows.last()) {
-            next.focus.focus(window, cx);
+        let next = n.min(self.rows.len() - 1);
+        if let Some(row) = self.rows.get(next) {
+            row.focus.focus(window, cx);
         }
+        self.reveal_row(next);
         self.changed(cx);
+    }
+
+    // Scrolls row `n` into view at the next layout. The handle counts the form's direct
+    // children: the name, then the load state while it shows, then the rows.
+    fn reveal_row(&self, n: usize) {
+        let above = 1 + usize::from(self.columns.is_none());
+        self.scroll.scroll_to_item(above + n);
     }
 
     /// Hands the statement over, to run or only to open; nothing while blocked or once given.
@@ -216,17 +278,39 @@ impl NewIndexDialog {
             run,
         };
         // Closing first lets the dialog give focus back before the new tab takes it.
+        let mut closed = false;
+        let accepted = |window: &mut Window, cx: &mut Context<Shell>| {
+            closed = true;
+            window.close_dialog(cx);
+        };
         let answer = self
             .shell
-            .update(cx, |shell, cx| {
-                shell.hand_over(req, |window, cx| window.close_dialog(cx), window, cx)
-            })
+            .update(cx, |shell, cx| shell.hand_over(req, accepted, window, cx))
             .unwrap_or(Err(HandOverRefused::NoTab));
-        if let Err(why) = answer {
-            self.given = false;
-            self.refused = Some(why);
-            cx.notify();
+        self.answered(answer, closed, window, cx);
+    }
+
+    /// Takes the shell's answer; `closed` is whether the dialog had closed before it came. A
+    /// refusal shows in the form, or as a notice once the form is gone.
+    #[doc(hidden)]
+    pub fn answered(
+        &mut self,
+        answer: Result<(), HandOverRefused>,
+        closed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Err(why) = answer else {
+            return;
+        };
+        if closed {
+            let (text, kind) = (why.to_string(), ui::NoticeKind::Warning);
+            ui::notice(window, cx, ui::Notice { text, kind });
+            return;
         }
+        self.given = false;
+        self.refused = Some(why);
+        cx.notify();
     }
 }
 
@@ -245,11 +329,23 @@ impl Render for NewIndexDialog {
             .small()
             .label("Unique")
             .checked(self.unique)
+            .disabled(!self.orders())
             .on_click(cx.listener(|dialog, &on: &bool, _, cx| {
                 dialog.unique = on;
                 dialog.changed(cx);
             }));
+        let state = self
+            .columns
+            .is_none()
+            .then(|| field_row("Columns", self.load_state(cx)).items_start());
         let columns = self.column_rows(window, cx);
+        let method = self.method_row(window, cx);
+        let concurrently = self.concurrently_row(cx);
+        let manual = self.manual().then(|| {
+            let text = "This connection uses manual transaction mode, so the tab leaves the \
+                        index uncommitted until you press Commit.";
+            note("new-index-manual", Role::Label, text, dim)
+        });
         let refused = self.refused.as_ref().map(|why| {
             let why = why.to_string();
             note("new-index-refused", Role::Alert, why, danger)
@@ -287,13 +383,16 @@ impl Render for NewIndexDialog {
                     .test_support()
                     .flex_1()
                     .min_h_0()
-                    .gap_3()
+                    .gap(px(LINE_GAP))
                     .px_4()
                     .pt_2()
                     .pb_4()
                     .child(field_row("Name", name))
-                    .child(field_row("Columns", columns).items_start())
+                    .children(state)
+                    .children(columns)
+                    .children(method)
                     .child(field_row("", unique))
+                    .children(concurrently)
                     .child(note(
                         "new-index-left-out",
                         Role::Label,
@@ -301,35 +400,158 @@ impl Render for NewIndexDialog {
                         dim,
                     ))
                     .child(self.statement(cx))
-                    .children(refused)
-                    .scrolls(ScrollbarAxis::Vertical),
+                    .children(manual)
+                    .scrolls_with(ScrollbarAxis::Vertical, &self.scroll),
             )
+            // Outside the scroll area, so a short window never hides why nothing happened.
+            .children(refused.map(|why| div().flex_none().px_4().pb_3().child(why)))
             .child(self.buttons(cx))
     }
 }
 
 impl NewIndexDialog {
-    // One line per indexed column, in key order: the column, its order, and a way to remove it.
-    fn column_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let loading = self.columns.is_none().then(|| {
-            let text = "Loading columns...";
-            note("new-index-state", Role::Status, text, theme::dim(cx))
+    // That the columns are loading, or why they did not load and a way to ask again.
+    fn load_state(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tree = self.sidebar.read(cx).tree();
+        let failed = tree
+            .columns_error(self.config.name(), &self.table)
+            .map(str::to_owned);
+        let retry = failed.is_some().then(|| {
+            ui::secondary(Button::new("new-index-retry"))
+                .accessibility_id("new-index-retry")
+                .xsmall()
+                .label("Retry")
+                .on_click(cx.listener(|dialog, _, window, cx| dialog.retry(window, cx)))
         });
-        let rows: Vec<_> = (0..self.rows.len())
-            .map(|n| self.column_row(n, window, cx))
-            .collect();
-        let add = Button::new("new-index-add")
-            .accessibility_id("new-index-add")
-            .ghost()
-            .xsmall()
-            .icon(ui::Icons::Plus)
-            .label("Add column")
-            .on_click(cx.listener(|dialog, _, window, cx| dialog.add_row(window, cx)));
-        v_flex()
+        let (text, role, color) = match failed {
+            Some(why) => (why, Role::Alert, cx.theme().danger),
+            None => (
+                "Loading columns...".to_owned(),
+                Role::Status,
+                theme::dim(cx),
+            ),
+        };
+        h_flex()
+            .gap_3()
+            .items_start()
+            .child(
+                div()
+                    .min_w_0()
+                    .child(note("new-index-state", role, text, color)),
+            )
+            .children(retry.map(|retry| div().flex_none().child(retry)))
+    }
+
+    // One line per indexed column, in key order. Each is a direct child of the form, so it can
+    // be scrolled to; the add button shares the last one's, so both come into view together.
+    fn column_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let last = self.rows.len().saturating_sub(1);
+        let full = self.method.is_some_and(IndexMethod::one_column) && !self.rows.is_empty();
+        let mut add = Some(
+            Button::new("new-index-add")
+                .accessibility_id("new-index-add")
+                .ghost()
+                .xsmall()
+                .icon(ui::Icons::Plus)
+                .label("Add column")
+                .disabled(full)
+                .on_click(cx.listener(|dialog, _, window, cx| dialog.add_row(window, cx))),
+        );
+        (0..self.rows.len())
+            .map(|n| {
+                let label = if n == 0 && self.columns.is_some() {
+                    "Columns"
+                } else {
+                    ""
+                };
+                let add = if n == last { add.take() } else { None };
+                v_flex()
+                    .flex_none()
+                    .gap(px(ROW_GAP))
+                    // Takes back most of the form's gap, so the rows read as one group.
+                    .when(n > 0, |row| row.mt(px(ROW_GAP - LINE_GAP)))
+                    .child(field_row(label, self.column_row(n, window, cx)))
+                    .children(add.map(|add| field_row("", h_flex().child(add))))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    // The index methods, on an engine that has a choice, and what the chosen one cannot do.
+    fn method_row(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let methods = ddl::support(self.config.engine())?.index_methods;
+        if methods.is_empty() {
+            return None;
+        }
+        let chosen = self.method.unwrap_or(IndexMethod::Btree);
+        let options = methods.iter().map(|m| {
+            let id = SharedString::from(format!("new-index-method-{}", m.name()));
+            (id.into(), m.name().into())
+        });
+        let this = cx.entity().downgrade();
+        let picker = ui::segmented_owned(
+            "new-index-method",
+            options.collect(),
+            methods.iter().position(|&m| m == chosen).unwrap_or(0),
+            move |&ix, _, cx| {
+                if let Some(&method) = methods.get(ix) {
+                    let _ = this.update(cx, |dialog, cx| dialog.choose_method(method, cx));
+                }
+            },
+            window,
+            cx,
+        )
+        .role(Role::Group)
+        .aria_label("Index method");
+        let limits = (!chosen.orders()).then(|| {
+            let name = chosen.name();
+            let text = if chosen.one_column() {
+                format!("A {name} index takes one column, and cannot be unique or sorted.")
+            } else {
+                format!("A {name} index cannot be unique or sorted.")
+            };
+            note("new-index-method-note", Role::Status, text, theme::dim(cx))
+        });
+        let control = v_flex()
             .gap_1()
-            .children(loading)
-            .children(rows)
-            .child(h_flex().child(add))
+            .child(h_flex().child(picker))
+            .children(limits);
+        Some(field_row("Method", control).items_start())
+    }
+
+    // The switch to build without blocking writes, on an engine that has it, with its price.
+    fn concurrently_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !ddl::support(self.config.engine())?.concurrently {
+            return None;
+        }
+        let manual = self.manual();
+        let switch = Checkbox::new("new-index-concurrently")
+            .accessibility_id("new-index-concurrently")
+            .small()
+            .label("Concurrently")
+            .checked(self.concurrently)
+            .disabled(manual)
+            .on_click(cx.listener(|dialog, &on: &bool, _, cx| {
+                dialog.concurrently = on;
+                dialog.changed(cx);
+            }));
+        let text = if manual {
+            "Not available in manual transaction mode: it cannot run inside a transaction."
+        } else {
+            "Does not block writes. If it fails it leaves an invalid index to drop first. \
+             Postgres refuses it on a partitioned table."
+        };
+        let price = note(
+            "new-index-concurrently-note",
+            Role::Label,
+            text,
+            theme::dim(cx),
+        );
+        Some(field_row("", v_flex().gap_1().child(switch).child(price)))
     }
 
     fn column_row(&self, n: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -342,6 +564,8 @@ impl NewIndexDialog {
             .as_deref()
             .map_or_else(|| "Pick a column".into(), ImportForm::table_column_label)
             .into();
+        // The button cuts a long name, so a picked one is whole in its tooltip.
+        let tip = picked.is_some().then(|| label.clone());
         let columns = self.columns.clone().unwrap_or_default();
         let picker = this.clone();
         let column = ui::MenuButton::new(
@@ -351,6 +575,7 @@ impl NewIndexDialog {
                 .xsmall()
                 .label(label)
                 .dropdown_caret(true)
+                .max_w(px(COLUMN_WIDTH))
                 .track_focus(&row.focus)
                 .disabled(self.columns.is_none()),
         )
@@ -360,22 +585,24 @@ impl NewIndexDialog {
             let menu = menu.max_h(fit).scrollable(true);
             column_menu(menu, &picker, n, &columns, picked.as_deref())
         });
-        let order = ui::segmented_owned(
-            ("new-index-order", n),
-            vec![
-                (("new-index-asc", n).into(), "ASC".into()),
-                (("new-index-desc", n).into(), "DESC".into()),
-            ],
-            usize::from(row.descending),
-            move |&ix, _, cx| {
-                let edit = |row: &mut Row| row.descending = ix == 1;
-                let _ = this.update(cx, |dialog, cx| dialog.edit_row(n, edit, cx));
-            },
-            window,
-            cx,
-        )
-        .role(Role::Group)
-        .aria_label(format!("Order of column {}", n + 1));
+        let order = self.orders().then(|| {
+            ui::segmented_owned(
+                ("new-index-order", n),
+                vec![
+                    (("new-index-asc", n).into(), "ASC".into()),
+                    (("new-index-desc", n).into(), "DESC".into()),
+                ],
+                usize::from(row.descending),
+                move |&ix, _, cx| {
+                    let edit = |row: &mut Row| row.descending = ix == 1;
+                    let _ = this.update(cx, |dialog, cx| dialog.edit_row(n, edit, cx));
+                },
+                window,
+                cx,
+            )
+            .role(Role::Group)
+            .aria_label(format!("Order of column {}", n + 1))
+        });
         let remove = (self.rows.len() > 1).then(|| {
             Button::new(("new-index-remove", n))
                 .accessibility_id(format!("new-index-remove-{n}"))
@@ -390,17 +617,17 @@ impl NewIndexDialog {
         });
         h_flex()
             .gap_3()
-            // A long name is cut at the column's edge; the padding leaves the focus ring whole.
             .child(
                 h_flex()
+                    .id(("new-index-column-cell", n))
                     .flex_none()
                     .w(px(COLUMN_WIDTH))
-                    .p(px(RING))
-                    .m(px(-RING))
-                    .overflow_hidden()
+                    .when_some(tip, |cell, tip| {
+                        cell.tooltip(move |window, cx| column_tip(tip.clone(), window, cx))
+                    })
                     .child(column),
             )
-            .child(order)
+            .children(order)
             .children(remove)
             .into_any_element()
     }
@@ -502,6 +729,21 @@ fn field_row(label: &'static str, control: impl IntoElement) -> gpui_kit::Div {
         .gap_3()
         .child(div().w(px(96.)).flex_none().text_sm().child(label))
         .child(div().flex_1().min_w_0().child(control))
+}
+
+// A picked column's whole name. The kit's own tooltip, since the app's hides under a dialog.
+fn column_tip(name: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
+    Tooltip::element(move |_, _| {
+        div()
+            .id("new-index-column-tip")
+            .role(Role::Label)
+            .accessibility_id("new-index-column-tip")
+            .aria_label(name.clone())
+            .test_support()
+            .max_w(px(TIP_WIDTH))
+            .child(name.clone())
+    })
+    .build(window, cx)
 }
 
 // A line of text that carries its own name for the pilot and for screen readers.

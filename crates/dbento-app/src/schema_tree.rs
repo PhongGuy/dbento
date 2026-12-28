@@ -1500,7 +1500,8 @@ impl CatalogTree {
         put_over_loading(&mut self.columns, kept.columns);
         put_over_loading(&mut self.relation_objects, kept.relation_objects);
         put_over_loading(&mut self.schema_objects, kept.schema_objects);
-        // A sampling reason only ever accompanies loaded columns, and those are back.
+        // A retry keeps the reason while its columns load, so one can come back here without
+        // rows; the reply still out replaces or drops it.
         self.sample_errors.extend(kept.sample_errors);
     }
 
@@ -1659,6 +1660,14 @@ impl CatalogTree {
     pub fn columns(&self, conn: &str, rel: &RelationRef) -> Option<&[ColumnMeta]> {
         match self.columns.get(&(conn.to_owned(), rel.clone())) {
             Some(Load::Ready(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Why loading `rel`'s columns failed, when it did.
+    pub fn columns_error(&self, conn: &str, rel: &RelationRef) -> Option<&str> {
+        match self.columns.get(&(conn.to_owned(), rel.clone())) {
+            Some(Load::Failed(message)) => Some(message),
             _ => None,
         }
     }

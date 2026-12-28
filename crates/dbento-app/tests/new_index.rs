@@ -1,12 +1,19 @@
 //! The New index dialog: its statement, its reasons, its keys and its hand-over.
+use std::time::Duration;
+
+use crate::scroll_layout::{bounds, wheel};
 use crate::support::{
-    Opened, click_id, files_changed, label_of, launched, present, rewrite, tab_sql, wait_real,
+    Opened, click_id, files_changed, hover, label_of, launched, opened, present, rewrite, tab_sql,
+    wait_real,
 };
-use dbento_core::RelationRef;
+use dbento_app::catalog::{CatalogData, CatalogQuery, CatalogReply};
+use dbento_app::ddl_handover::HandOverRefused;
+use dbento_core::{ColumnMeta, RelationRef};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, ElementId, InputEvent as _, MouseButton, MouseDownEvent, MouseUpEvent,
-    TestAppContext, point, px,
+    AppContext as _, ElementId, Focusable as _, InputEvent as _, MouseButton, MouseDownEvent,
+    MouseUpEvent, Role, TestAppContext, point, px, size,
 };
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, \"odd col\" TEXT);";
@@ -320,4 +327,339 @@ fn a_name_with_outer_spaces_warns_and_still_runs(cx: &mut TestAppContext) {
     assert_eq!(preview(cx, &o), "CREATE INDEX main.\"ix \" ON t (id)");
     click_id(cx, o.win, "new-index-open");
     assert_eq!(tabs(cx, &o), 1);
+}
+
+/// Answers `nopg`'s column load for `public.t`, which no server ever will.
+fn pg_columns(cx: &mut TestAppContext, o: &Opened) {
+    let sidebar = o.shell.read_with(cx, |s, _| s.sidebar().cloned().unwrap());
+    sidebar.update(cx, |s, cx| {
+        let reply = CatalogReply {
+            generation: s.tree().generation(),
+            query: CatalogQuery::Columns {
+                rel: RelationRef::new("public", "t"),
+            },
+            result: Ok(CatalogData::Columns(vec![
+                ColumnMeta::new("qty", "integer", true, None, None),
+                ColumnMeta::new("note", "text", true, None, None),
+            ])),
+        };
+        s.apply_replies("nopg", vec![reply], cx);
+    });
+    ready(cx, o);
+}
+fn pg_form(cx: &mut TestAppContext) -> Opened {
+    let o = launched(cx, "", "");
+    open_on(cx, &o, "nopg", "public");
+    pg_columns(cx, &o);
+    o
+}
+#[gpui_kit::test]
+fn postgres_methods_turn_off_what_they_cannot_do(cx: &mut TestAppContext) {
+    let o = pg_form(cx);
+    type_text(cx, &o, "ix");
+    pick(cx, &o, 0, 0);
+    click_id(cx, o.win, ("new-index-desc", 0usize));
+    click_id(cx, o.win, "new-index-unique");
+    assert_eq!(
+        preview(cx, &o),
+        "CREATE UNIQUE INDEX ix ON public.t (qty DESC)"
+    );
+    assert!(!present(cx, o.win, "new-index-method-note"));
+    click_id(cx, o.win, "new-index-method-hash");
+    let hash = "CREATE INDEX ix ON public.t USING hash (qty)";
+    assert_eq!(preview(cx, &o), hash, "unique and DESC are cleared");
+    assert!(!present(cx, o.win, ("new-index-order", 0usize)));
+    assert_eq!(
+        label_of(cx, o.win, "new-index-method-note").as_deref(),
+        Some("A hash index takes one column, and cannot be unique or sorted.")
+    );
+    click_id(cx, o.win, "new-index-unique");
+    click_id(cx, o.win, "new-index-add");
+    assert_eq!(preview(cx, &o), hash, "neither does anything");
+    click_id(cx, o.win, "new-index-method-gin");
+    assert_eq!(
+        label_of(cx, o.win, "new-index-method-note").as_deref(),
+        Some("A gin index cannot be unique or sorted.")
+    );
+    click_id(cx, o.win, "new-index-method-btree");
+    click_id(cx, o.win, "new-index-concurrently");
+    assert_eq!(
+        preview(cx, &o),
+        "CREATE INDEX CONCURRENTLY ix ON public.t (qty)"
+    );
+}
+
+#[gpui_kit::test]
+fn manual_mode_says_so_and_turns_concurrently_off(cx: &mut TestAppContext) {
+    let o = launched(cx, "", "");
+    rewrite(&o.fx, "", "transaction_mode = \"manual\"");
+    files_changed(cx, &o);
+    open_on(cx, &o, "nopg", "public");
+    pg_columns(cx, &o);
+    assert!(present(cx, o.win, "new-index-manual"));
+    type_text(cx, &o, "ix");
+    pick(cx, &o, 0, 0);
+    click_id(cx, o.win, "new-index-concurrently");
+    assert_eq!(preview(cx, &o), "CREATE INDEX ix ON public.t (qty)");
+    assert!(
+        label_of(cx, o.win, "new-index-concurrently-note")
+            .is_some_and(|t| t.starts_with("Not available in manual transaction mode"))
+    );
+}
+
+#[gpui_kit::test]
+fn a_failed_column_load_shows_and_retries(cx: &mut TestAppContext) {
+    let o = launched(cx, "", "");
+    open_on(cx, &o, "nopg", "public");
+    wait_real(cx, "the failure", |cx| {
+        present(cx, o.win, "new-index-retry")
+    });
+    type_text(cx, &o, "ix");
+    click_id(cx, o.win, "new-index-run");
+    assert_eq!(tabs(cx, &o), 0);
+    click_id(cx, o.win, "new-index-retry");
+    pg_columns(cx, &o);
+    pick(cx, &o, 0, 1);
+    assert_eq!(preview(cx, &o), "CREATE INDEX ix ON public.t (note)");
+}
+
+#[gpui_kit::test]
+fn manual_mode_is_named_on_sqlite_too(cx: &mut TestAppContext) {
+    let o = form(cx, "transaction_mode = \"manual\"");
+    assert!(present(cx, o.win, "new-index-manual"));
+    assert!(!present(cx, o.win, "new-index-concurrently"));
+}
+
+#[gpui_kit::test]
+fn the_postgres_controls_carry_roles(cx: &mut TestAppContext) {
+    let o = pg_form(cx);
+    click_id(cx, o.win, "new-index-method-hash");
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        for id in [
+            "new-index-method-btree",
+            "new-index-method-note",
+            "new-index-concurrently",
+            "new-index-concurrently-note",
+        ] {
+            let role = w.find(id).role();
+            assert!(
+                role.is_some_and(|r| r != Role::GenericContainer),
+                "{id}: {role:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_short_window_keeps_the_footer_in_view(cx: &mut TestAppContext) {
+    let o = pg_form(cx);
+    for _ in 0..3 {
+        click_id(cx, o.win, "new-index-add");
+    }
+    cx.simulate_window_resize(o.win, size(px(900.), px(480.)));
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        for id in ["new-index-close", "new-index-open", "new-index-run"] {
+            let b = w.find(id).bounds();
+            assert!(b.bottom() <= px(480.), "{id} ends at {b:?}");
+        }
+        let body = w.find("new-index-body").bounds();
+        assert!(body.size.height > px(60.), "{body:?}");
+    })
+    .unwrap();
+}
+
+/// Whether row `n`'s column button lies wholly inside the visible part of the form.
+fn row_in_view(cx: &mut TestAppContext, o: &Opened, n: usize) -> bool {
+    let row = bounds(cx, o.win, ("new-index-column", n));
+    let body = bounds(cx, o.win, "new-index-body");
+    row.top() >= body.top() && row.bottom() <= body.bottom()
+}
+
+#[gpui_kit::test]
+fn a_new_row_scrolls_into_view_in_a_short_window(cx: &mut TestAppContext) {
+    let o = form(cx, "");
+    for _ in 0..9 {
+        click_id(cx, o.win, "new-index-add");
+    }
+    cx.simulate_window_resize(o.win, size(px(900.), px(480.)));
+    assert!(!row_in_view(cx, &o, 9), "the window is short enough");
+    press(cx, &o, "tab");
+    press(cx, &o, "tab");
+    press(cx, &o, "tab");
+    press(cx, &o, "enter");
+    assert!(
+        focused(cx, &o, ("new-index-column", 10usize)),
+        "the add button took Enter"
+    );
+    assert!(row_in_view(cx, &o, 10));
+}
+
+#[gpui_kit::test]
+fn the_row_that_takes_focus_scrolls_into_view(cx: &mut TestAppContext) {
+    // The Postgres form has enough below its rows to scroll the last one to the top.
+    let o = pg_form(cx);
+    for _ in 0..5 {
+        click_id(cx, o.win, "new-index-add");
+    }
+    cx.simulate_window_resize(o.win, size(px(900.), px(480.)));
+    // The last row goes to the top edge, which hides the one before it.
+    let down = bounds(cx, o.win, ("new-index-remove", 5usize)).top()
+        - bounds(cx, o.win, "new-index-body").top();
+    wheel(cx, o.win, "new-index-body", 0., -f32::from(down));
+    assert!(!row_in_view(cx, &o, 4), "the row before is hidden");
+    click_id(cx, o.win, ("new-index-remove", 5usize));
+    assert!(focused(cx, &o, ("new-index-column", 4usize)));
+    assert!(row_in_view(cx, &o, 4));
+}
+
+#[gpui_kit::test]
+fn a_long_column_name_is_cut_and_stays_readable(cx: &mut TestAppContext) {
+    let long = "a_column_name_that_is_far_too_long_for_its_button_in_the_form";
+    let o = launched(cx, &format!("CREATE TABLE t({long} TEXT);"), "");
+    open_on(cx, &o, "lite", "main");
+    ready(cx, &o);
+    pick(cx, &o, 0, 0);
+    let (button, order) = (
+        bounds(cx, o.win, ("new-index-column", 0usize)),
+        bounds(cx, o.win, ("new-index-order", 0usize)),
+    );
+    assert!(button.right() <= order.left(), "{button:?} {order:?}");
+    assert_eq!(
+        label_of(cx, o.win, ("new-index-column", 0usize)).as_deref(),
+        Some(long)
+    );
+    hover(cx, o.win, ("new-index-column", 0usize));
+    // Tooltips show after a hover delay.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    assert_eq!(
+        label_of(cx, o.win, "new-index-column-tip").as_deref(),
+        Some(long)
+    );
+}
+
+#[gpui_kit::test]
+fn retry_leaves_focus_in_the_dialog(cx: &mut TestAppContext) {
+    let o = launched(cx, "", "");
+    open_on(cx, &o, "nopg", "public");
+    wait_real(cx, "the failure", |cx| {
+        present(cx, o.win, "new-index-retry")
+    });
+    assert!(
+        label_of(cx, o.win, "new-index-state").is_some_and(|t| t != "Loading columns..."),
+        "the reason is shown"
+    );
+    click_id(cx, o.win, "new-index-retry");
+    assert!(focused(cx, &o, "new-index-name"));
+    press(cx, &o, "escape");
+    wait_real(cx, "the close", |cx| {
+        !present(cx, o.win, "new-index-dialog")
+    });
+}
+
+#[gpui_kit::test]
+fn a_refusal_after_the_dialog_closed_is_a_notice(cx: &mut TestAppContext) {
+    let o = form(cx, "");
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        let dialog = shell.read(cx).new_index_dialog().expect("it is open");
+        dialog.update(cx, |d, cx| {
+            d.answered(Err(HandOverRefused::NoTab), true, w, cx);
+        });
+    })
+    .unwrap();
+    assert_eq!(
+        label_of(cx, o.win, "notice").as_deref(),
+        Some("No tab could be opened.")
+    );
+    assert!(!present(cx, o.win, "new-index-refused"));
+}
+
+#[gpui_kit::test]
+fn a_refusal_shows_in_a_short_window(cx: &mut TestAppContext) {
+    let o = form(cx, "");
+    type_text(cx, &o, "ix");
+    pick(cx, &o, 0, 0);
+    cx.simulate_window_resize(o.win, size(px(900.), px(480.)));
+    rewrite(&o.fx, "read_only = true", "");
+    files_changed(cx, &o);
+    click_id(cx, o.win, "new-index-run");
+    let (why, close) = (
+        bounds(cx, o.win, "new-index-refused"),
+        bounds(cx, o.win, "new-index-close"),
+    );
+    assert!(why.bottom() <= close.top(), "{why:?} above {close:?}");
+    assert!(close.bottom() <= px(480.), "{close:?}");
+}
+
+/// Whether the shown tab's SQL editor has focus.
+fn editor_focused(cx: &mut TestAppContext, o: &Opened) -> bool {
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        let editor = shell.read(cx).tab().unwrap().read(cx).editor().clone();
+        editor.read(cx).focus_handle(cx).is_focused(w)
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn closing_gives_focus_back_and_the_dialog_opens_again(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    assert!(editor_focused(cx, &o), "the tab starts with focus");
+    for key in ["escape", "new-index-close"] {
+        open_on(cx, &o, "lite", "main");
+        ready(cx, &o);
+        assert_eq!(preview(cx, &o), "Give the index a name", "a new form");
+        type_text(cx, &o, "ix");
+        if key == "escape" {
+            press(cx, &o, key);
+        } else {
+            click_id(cx, o.win, key);
+        }
+        wait_real(cx, "the close", |cx| {
+            !present(cx, o.win, "new-index-dialog")
+        });
+        assert!(editor_focused(cx, &o), "{key}");
+    }
+}
+
+#[gpui_kit::test]
+fn run_and_open_leave_focus_in_the_new_tab(cx: &mut TestAppContext) {
+    let o = form(cx, "");
+    for (n, id) in ["new-index-open", "new-index-run"].into_iter().enumerate() {
+        if n > 0 {
+            open_on(cx, &o, "lite", "main");
+            ready(cx, &o);
+        }
+        type_text(cx, &o, "ix");
+        pick(cx, &o, 0, 0);
+        click_id(cx, o.win, id);
+        assert_eq!(tabs(cx, &o), n + 1, "{id}");
+        assert!(editor_focused(cx, &o), "{id}");
+    }
+    wait_real(cx, "the index", |_| made(&o));
+}
+
+#[gpui_kit::test]
+fn a_dialog_on_its_way_out_does_not_block_a_new_one(cx: &mut TestAppContext) {
+    let o = launched(cx, T, "");
+    // With motion on, a closed dialog stays mounted until its exit has played.
+    cx.update(|cx| cx.set_reduce_motion(false));
+    open_on(cx, &o, "lite", "main");
+    ready(cx, &o);
+    let open = |cx: &mut TestAppContext| {
+        let dialog = o.shell.read_with(cx, |s, _| s.new_index_dialog());
+        dialog.expect("it is open").entity_id()
+    };
+    let first = open(cx);
+    let (shell, rel) = (o.shell.clone(), RelationRef::new("main", "t"));
+    cx.update_window(o.win, |_, w, cx| {
+        w.close_dialog(cx);
+        shell.update(cx, |s, cx| s.new_index("lite", rel, w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_ne!(open(cx), first);
 }

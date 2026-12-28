@@ -1749,8 +1749,9 @@ impl Shell {
     }
 
     /// Opens `req.sql` in a new tab on exactly the connection it was written for, and runs it when
-    /// asked. `accepted` runs once nothing can refuse any more and before the tab opens, so a
-    /// dialog can close first. On a refusal nothing opens and `accepted` is not called.
+    /// asked. `accepted` runs once every check has passed and before the tab opens, so a dialog
+    /// can close first. A refusal before that opens nothing. Should the tab itself then fail to
+    /// open, the error comes after `accepted`, and the caller must show it another way.
     pub fn hand_over(
         &mut self,
         req: HandOver,
@@ -1796,7 +1797,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.closing || self.new_index_dialog().is_some() {
+        // A closed dialog stays mounted while it leaves, which must not block a new one.
+        let open = self.new_index_dialog().is_some() && window.has_active_dialog(cx);
+        if self.closing || open {
             return;
         }
         let (Some(ws), Some(sidebar)) = (&self.workspace, &self.sidebar) else {
