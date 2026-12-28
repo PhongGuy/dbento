@@ -663,17 +663,17 @@ pub fn result_mark(r: &StatementResult, asking: Option<usize>, more: bool) -> Re
     } else if matches!(r.store.end(), Some(StatementEnd::Skipped)) {
         ResultMark::Skipped
     } else if stopped(r) {
-        ResultMark::Stopped((!r.store.columns().is_empty()).then(|| r.store.rows()))
+        ResultMark::Stopped((!r.store.columns().is_empty()).then(|| r.store.received()))
     } else if let Some(kept) = kept_rows(r) {
         ResultMark::Kept(kept)
     } else if more {
-        ResultMark::More(r.store.rows())
+        ResultMark::More(r.store.received())
     } else if let Some(StatementEnd::Complete(o)) = r.store.end()
         && r.store.columns().is_empty()
     {
         ResultMark::Changed(dml_text(r.engine, &r.sql, o.rows_affected))
     } else {
-        ResultMark::Rows(r.store.rows())
+        ResultMark::Rows(r.store.received())
     }
 }
 
@@ -702,8 +702,8 @@ fn reported_text(r: &StatementResult) -> String {
             dml_text(r.engine, &r.sql, o.rows_affected)
         }
         Some(StatementEnd::Stopped { .. }) if r.store.columns().is_empty() => "stopped".into(),
-        Some(StatementEnd::Complete(_)) => row_count(r.store.rows(), false),
-        _ => row_count(r.store.rows(), true),
+        Some(StatementEnd::Complete(_)) => row_count(r.store.received(), false),
+        _ => row_count(r.store.received(), true),
     }
 }
 
@@ -845,17 +845,20 @@ pub fn summary(r: &StatementResult) -> String {
     }
 }
 
-/// The index of the last result that has columns, which is the one the grid shows.
+/// The index of the last open result that has columns, which is the one the grid shows.
 pub fn shown(results: &[StatementResult]) -> Option<usize> {
-    results.iter().rposition(|r| !r.store.columns().is_empty())
+    results
+        .iter()
+        .rposition(|r| !r.closed && !r.store.columns().is_empty())
 }
 
-/// The result the grid shows: `selected` when it indexes `results`, else the first failed
+/// The result the grid shows: `selected` when it indexes an open one, else the first open failed
 /// one, so a script that stopped on an error opens on it, else [`shown`].
 pub fn displayed(results: &[StatementResult], selected: Option<usize>) -> Option<usize> {
-    let failed = |r: &StatementResult| matches!(r.store.end(), Some(StatementEnd::Failed(_)));
+    let failed =
+        |r: &StatementResult| !r.closed && matches!(r.store.end(), Some(StatementEnd::Failed(_)));
     selected
-        .filter(|&ix| ix < results.len())
+        .filter(|&ix| results.get(ix).is_some_and(|r| !r.closed))
         .or_else(|| results.iter().position(failed))
         .or_else(|| shown(results))
 }
@@ -1309,7 +1312,7 @@ impl ResultsPane {
         };
         let col = data_col(col)?;
         let m = self.model.read(cx);
-        let store = &m.results().get(stmt)?.store;
+        let store = &m.open_result(stmt)?.store;
         let row = record_at(m, stmt, row);
         let exists = match row {
             GridRow::Loaded(r) => r < store.rows(),
@@ -2036,7 +2039,7 @@ impl ResultsPane {
         let stmt = self.table.read(cx).delegate().stmt;
         let m = self.model.read(cx);
         let inserted = if stmt == 0 { m.edits().inserted() } else { 0 };
-        let store = &m.results().get(stmt)?.store;
+        let store = &m.open_result(stmt)?.store;
         Some((store, loaded_selection(self.selection(cx), inserted)?))
     }
 
@@ -2084,7 +2087,7 @@ impl ResultsPane {
         let Some((engine, table)) = insert_table(m, stmt) else {
             return;
         };
-        let Some(result) = m.results().get(stmt) else {
+        let Some(result) = m.open_result(stmt) else {
             return;
         };
         let columns: Arc<[ColumnInfo]> = result.store.columns().into();
@@ -2112,7 +2115,8 @@ impl ResultsPane {
             let named =
                 (answer.recv().await).unwrap_or_else(|_| Err("wait for the run to finish".into()));
             let _ = this.update_in(cx, |p, window, cx| {
-                if p.model.read(cx).run_id() != run {
+                let m = p.model.read(cx);
+                if m.run_id() != run || m.open_result(stmt).is_none() {
                     return;
                 }
                 match named {
@@ -2174,7 +2178,7 @@ impl ResultsPane {
         let stmt = self.table.read(cx).delegate().stmt;
         let m = self.model.read(cx);
         let inserted = if stmt == 0 { m.edits().inserted() } else { 0 };
-        let store = &m.results().get(stmt)?.store;
+        let store = &m.open_result(stmt)?.store;
         Some((
             store,
             range_block(store, range, self.column_view(cx), inserted)?,
@@ -2189,8 +2193,7 @@ impl ResultsPane {
     fn export_result(&mut self, stmt: usize, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
         let Some(loaded_rows) = m
-            .results()
-            .get(stmt)
+            .open_result(stmt)
             .filter(|r| !r.store.columns().is_empty())
             .map(|r| r.store.rows())
         else {
@@ -2211,7 +2214,8 @@ impl ResultsPane {
                 return;
             };
             let _ = this.update_in(cx, |p, window, cx| {
-                if p.model.read(cx).run_id() != run {
+                let m = p.model.read(cx);
+                if m.run_id() != run || m.open_result(stmt).is_none() {
                     return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
                 }
                 if choice.kind != ExportFormatKind::Insert {
@@ -2307,7 +2311,7 @@ impl ResultsPane {
         cx: &mut Context<Self>,
     ) {
         let m = self.model.read(cx);
-        if m.run_id() != run {
+        if m.run_id() != run || m.open_result(stmt).is_none() {
             return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
         }
         let file = file_label(&path);
@@ -2360,7 +2364,7 @@ impl ResultsPane {
     ) {
         let file = file_label(&path);
         let m = self.model.read(cx);
-        if m.run_id() != run {
+        if m.run_id() != run || m.open_result(stmt).is_none() {
             return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
         }
         let engine = m.whole_export(stmt).map(|w| w.engine);
@@ -2395,8 +2399,7 @@ impl ResultsPane {
         // A parked stream can Fetch all; a cut-short end or rows still arriving leave rows out too.
         let m = self.model.read(cx);
         let Some(store) = m
-            .results()
-            .get(stmt)
+            .open_result(stmt)
             .filter(|_| m.run_id() == run)
             .map(|r| &r.store)
         else {
@@ -3491,7 +3494,7 @@ impl ResultsPane {
             }
         };
         let mut words = count_footer(&CountFacts {
-            loaded: r.store.rows(),
+            loaded: r.store.received(),
             more: m.more_rows(r.stmt) || stopped(r),
             count: &r.count,
             elapsed,
@@ -3902,7 +3905,8 @@ impl Render for ResultsPane {
         let link = cx.theme().link;
         // Each tab is named by today's one-line summary; it shows only its number and
         // its mark (`result_mark`), and the tooltip carries the summary and the SQL.
-        let tabs = results.iter().enumerate().map(|(ix, r)| {
+        let open = results.iter().enumerate().filter(|(_, r)| !r.closed);
+        let tabs = open.map(|(ix, r)| {
             let mark = result_mark(r, asking, m.more_rows(r.stmt));
             // Until its first rows land, a running statement counts its time, not its rows.
             let running = m.awaiting_rows(r.stmt).map(running_label);
@@ -4023,7 +4027,7 @@ impl Render for ResultsPane {
         let plan_shown = self.plan.as_ref().map(|(_, v)| v.clone());
         let header_shown = body_subject(results, self.selected)
             .is_some_and(|ix| !results[ix].store.columns().is_empty());
-        let clearable = !results.is_empty() && filter.is_some_and(|f| !f.is_empty());
+        let clearable = m.any_open() && filter.is_some_and(|f| !f.is_empty());
         // A timeout names the connection's configured limit, read as it stands now.
         let spec = m.spec();
         let timeout = spec
@@ -4616,7 +4620,7 @@ impl Render for ResultsPane {
         // the line above the results is left for a session lost under them.
         let failure = m
             .connect_failure()
-            .filter(|_| results.is_empty() && !busy)
+            .filter(|_| !m.any_open() && !busy)
             .cloned();
         let message = m.error().filter(|_| failure.is_none()).map(|e| {
             div()
@@ -4693,7 +4697,7 @@ impl Render for ResultsPane {
                 }
             }))
             .children(message)
-            .when(!results.is_empty(), |d| {
+            .when(m.any_open(), |d| {
                 d.child(
                     div()
                         .id("statement-list")
@@ -4774,7 +4778,7 @@ impl Render for ResultsPane {
                             // Before any run there are no columns, and the table would draw
                             // only its empty header band, so the hint stands alone.
                             (None, None, None) => d
-                                .when(!results.is_empty(), |d| {
+                                .when(m.any_open(), |d| {
                                     d.child(smooth_scroll::layer(
                                         self.scroll_handle.clone(),
                                         Rc::clone(&self.wheel),

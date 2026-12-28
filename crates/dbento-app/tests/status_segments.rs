@@ -20,6 +20,7 @@ fn result(sql: &str) -> StatementResult {
         session_gen: 0,
         count: CountState::Idle,
         after: Default::default(),
+        closed: false,
     }
 }
 #[test]

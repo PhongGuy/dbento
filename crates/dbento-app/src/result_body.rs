@@ -26,9 +26,9 @@ pub enum ResultBody {
 }
 
 /// The statement the body and footer describe: the selected one when valid, else the last
-/// with columns, else the last.
+/// with columns, else the last. A closed result is none of them.
 pub fn body_subject(results: &[StatementResult], selected: Option<usize>) -> Option<usize> {
-    displayed(results, selected).or(results.len().checked_sub(1))
+    displayed(results, selected).or_else(|| results.iter().rposition(|r| !r.closed))
 }
 
 /// The body for `body_subject`; Grid without one.
@@ -104,10 +104,7 @@ pub fn changed_rows(engine: Option<Engine>, sql: &str, n: u64) -> String {
 /// The past tense of the DML keyword `sql` opens with, past the comments as `engine` ends them; an
 /// unknown engine ends them at a line feed only.
 fn dml_verb(engine: Option<Engine>, sql: &str) -> Option<&'static str> {
-    // DuckDB runs a text that opens with a byte order mark, which is no whitespace to Rust.
-    let sql = sql.trim_start_matches('\u{feff}');
-    let body = body_start(engine.unwrap_or(Engine::Sqlite), sql, &(0..sql.len()));
-    let keyword = leading_keyword(&sql[body..]);
+    let keyword = opening_keyword(engine, sql);
     [
         ("UPDATE", "updated"),
         ("INSERT", "inserted"),
@@ -117,11 +114,37 @@ fn dml_verb(engine: Option<Engine>, sql: &str) -> Option<&'static str> {
     .find_map(|(k, verb)| k.eq_ignore_ascii_case(keyword).then_some(verb))
 }
 
-/// No results and not `busy` (a running or loading table tab stays quiet): "Run a statement
+/// The keyword `sql` opens with, past the comments as `engine` ends them.
+fn opening_keyword(engine: Option<Engine>, sql: &str) -> &str {
+    // DuckDB runs a text that opens with a byte order mark, which is no whitespace to Rust.
+    let sql = sql.trim_start_matches('\u{feff}');
+    let body = body_start(engine.unwrap_or(Engine::Sqlite), sql, &(0..sql.len()));
+    leading_keyword(&sql[body..])
+}
+
+/// Whether `sql` surely leaves the session's settings alone: a read, a row change or a
+/// transaction's start or end, by its first keyword. A SQL Server batch holds more than that
+/// keyword tells, and Redis selects its database with SELECT, so neither is ever sure.
+pub(crate) fn keeps_settings(engine: Option<Engine>, sql: &str) -> bool {
+    const PLAIN: [&str; 15] = [
+        "SELECT", "WITH", "VALUES", "TABLE", "SHOW", "DESCRIBE", "EXPLAIN", "INSERT", "UPDATE",
+        "DELETE", "BEGIN", "START", "COMMIT", "END", "ROLLBACK",
+    ];
+    match engine {
+        Some(Engine::Mongodb | Engine::Dynamodb | Engine::S3) => true,
+        Some(Engine::Mssql | Engine::Redis) => false,
+        _ => {
+            let keyword = opening_keyword(engine, sql);
+            PLAIN.iter().any(|k| k.eq_ignore_ascii_case(keyword))
+        }
+    }
+}
+
+/// No open results and not `busy` (a running or loading table tab stays quiet): "Run a statement
 /// with <run_keys>", or "Run to load rows with <run_keys>" for a `deferred` browse (without
 /// " with ..." when unbound); an ended result with columns and no rows "No rows", "No rows
-/// match <filter>" with a filter, or that it failed late or was stopped before any arrived; else
-/// None.
+/// match <filter>" with a filter, or that it failed late, was stopped before any arrived or had
+/// its rows freed by a close; else None.
 pub fn empty_text(
     results: &[StatementResult],
     selected: Option<usize>,
@@ -130,7 +153,7 @@ pub fn empty_text(
     filter: Option<&str>,
     run_keys: Option<&str>,
 ) -> Option<String> {
-    if results.is_empty() {
+    if results.iter().all(|r| r.closed) {
         let prompt = if deferred {
             "Run to load rows"
         } else {
@@ -146,7 +169,11 @@ pub fn empty_text(
     let stopped = matches!(r.store.end(), Some(StatementEnd::Stopped { reason, .. })
         if cut_on_purpose(*reason));
     let late = matches!(r.after, Aftermath::Failed(_));
+    let freed = r.store.received();
     empty.then(|| match filter.filter(|f| !f.is_empty()) {
+        // It had rows until it was closed, and opened again for what came after.
+        _ if freed > 0 && late => failed_late(&format_rows(freed), r),
+        _ if freed > 0 => "Its rows were freed when it was closed".to_owned(),
         _ if late => failed_late(if stopped { "Stopped" } else { "0 rows" }, r),
         _ if stopped => "Stopped before any rows arrived".to_owned(),
         Some(f) => format!("No rows match {f}"),

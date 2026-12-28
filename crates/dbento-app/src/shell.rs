@@ -10159,10 +10159,13 @@ fn ai_guidance_ask(
 fn paused_by_total(m: &TabModel, before: u64) -> bool {
     m.total_cap().is_some_and(|cap| before >= cap)
         && (0..m.results().len()).any(|ix| {
+            let Some(r) = m.open_result(ix) else {
+                return false;
+            };
             m.scroll_load(ix).is_some()
                 || matches!(m.auto_load_paused(ix), Some(AutoPause::Total { .. }))
                 || matches!(
-                    m.cap_view(m.results()[ix].stmt),
+                    m.cap_view(r.stmt),
                     Some(CapView::Ended {
                         expired: Some(Expiry::Memory)
                     })

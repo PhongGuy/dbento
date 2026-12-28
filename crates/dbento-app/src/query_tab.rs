@@ -2441,7 +2441,7 @@ impl Render for QueryTab {
         });
         // The summary appears once a statement has ended; its timing lives in the result footer.
         let summary = run_elapsed(m.results()).map(|_| {
-            let n = m.results().len();
+            let n = m.results().iter().filter(|r| !r.closed).count();
             let s = if n == 1 { "" } else { "s" };
             format!("{n} statement{s}")
         });
