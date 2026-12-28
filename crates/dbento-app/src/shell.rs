@@ -1134,6 +1134,8 @@ impl Shell {
         self.flush_saved();
         // The window waits for the sync's last push like it waits for the sessions.
         self.stop_team(cx);
+        // The window goes without closing its dialogs, so what was typed there goes here.
+        self.drop_connection_form(window, cx);
         let catalogs = self
             .sidebar
             .as_ref()
@@ -6896,17 +6898,7 @@ impl Shell {
         let Some((form, _)) = self.connection_form.take() else {
             return false;
         };
-        form.update(cx, |f, _| f.forget_url_fills());
-        for field in [
-            Field::Password,
-            Field::KeyPassphrase,
-            Field::SshPassword,
-            Field::SshKeyPassphrase,
-            Field::ProxyPassword,
-        ] {
-            let typed = form.read(cx).input(field).clone();
-            typed.update(cx, |s, cx| s.set_value("", window, cx));
-        }
+        form.update(cx, |f, cx| f.forget_secrets(window, cx));
         true
     }
 
