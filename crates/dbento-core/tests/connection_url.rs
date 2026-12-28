@@ -550,6 +550,90 @@ fn a_login_is_seen_behind_a_user_name_that_holds_an_at_sign() {
     }
 }
 
+const EVERY_ENGINE: [Engine; 11] = [
+    Engine::Postgres,
+    Engine::Mysql,
+    Engine::Mssql,
+    Engine::Sqlite,
+    Engine::Duckdb,
+    Engine::Redis,
+    Engine::Mongodb,
+    Engine::Libsql,
+    Engine::Surrealdb,
+    Engine::Dynamodb,
+    Engine::S3,
+];
+
+// A URL copied from behind its scheme reads as the same login without the slashes.
+#[test]
+fn a_login_copied_with_its_slashes_is_read_as_the_one_without() {
+    for form in EVERY_ENGINE {
+        for (text, bare) in [
+            ("//app:Q9z@db.co/shop", "app:Q9z@db.co/shop"),
+            ("//app:Q9z@db.co", "app:Q9z@db.co"),
+            ("'//app:Q9z@db.co'", "'app:Q9z@db.co'"),
+            ("///app:Q9z@db.co", "app:Q9z@db.co"),
+            ("//app:Q9/z@db.co", "app:Q9/z@db.co"),
+            ("//ada@corp.com:Q9z@db.co", "ada@corp.com:Q9z@db.co"),
+            ("# db\n //app:Q9z@db.co/shop \n", "app:Q9z@db.co/shop"),
+            ("db.co\n//app:Q9z@db.co", "db.co\napp:Q9z@db.co"),
+        ] {
+            let read = |text| shown(read_pasted_connection(text, form, PasteInto::Server));
+            assert_ne!(read(text), "None", "{form:?} {text}");
+            assert_eq!(read(text), read(bare), "{form:?} {text}");
+        }
+    }
+    let shop = shown(read("//app:Q9z@db.co/shop"));
+    assert_eq!(shop, "postgres app@db.co:/shop pw=Q9z");
+}
+
+#[test]
+fn a_login_copied_with_its_slashes_is_no_file() {
+    for form in EVERY_ENGINE {
+        for text in [
+            "//app:Q9z@db.co/shop",
+            "//app:Q9z@db.co",
+            "'//app:Q9z@db.co'",
+            "///app:Q9z@db.co",
+            "//app:Q9/z@db.co/shop",
+            "//ada@corp.com:Q9z@db.co",
+            "x.db\n  //app:Q9z@db.co/shop",
+        ] {
+            let read = read_pasted_connection(text, form, PasteInto::File);
+            let error = read.expect(text).expect_err("no engine is named");
+            assert_eq!(error, E::NoEngine, "{form:?} {text}");
+        }
+    }
+}
+
+#[test]
+fn a_share_and_a_socket_folder_are_no_login() {
+    for form in EVERY_ENGINE {
+        for text in [
+            "//server/share",
+            "//server/share/a.db",
+            "//ops@server/share/a.db",
+            "/var/run/postgresql",
+            "/run/x:y@z",
+        ] {
+            for into in [PasteInto::Server, PasteInto::File] {
+                let read = read_pasted_connection(text, form, into);
+                assert!(read.is_none(), "{form:?} {into:?} {text}");
+            }
+        }
+        for text in [
+            "//server/share/a:b@c.db",
+            "'//server/share/a:b@c.db'",
+            "///tmp/a:b@c.db",
+            "/a:b@c.db",
+            "a:b@c.db",
+        ] {
+            let read = read_pasted_connection(text, form, PasteInto::File);
+            assert!(read.is_none(), "{form:?} {text}");
+        }
+    }
+}
+
 #[test]
 fn a_password_option_of_an_unknown_scheme_stays_out_of_a_visible_field() {
     for text in [

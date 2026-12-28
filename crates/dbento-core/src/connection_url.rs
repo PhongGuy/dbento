@@ -247,6 +247,7 @@ pub enum PasteInto {
     /// A field that names a server, or the form as a whole.
     Server,
     /// A field that names a file, where `a:b@c.db` and `x;password=1.db` are legal names.
+    /// `//a:b@c` is none.
     File,
 }
 
@@ -267,7 +268,7 @@ pub fn read_pasted_connection(
                 Some(Err(ConnectionUrlError::OtherString))
             }
             PasteInto::Server => login::read(text, form),
-            PasteInto::File => None,
+            PasteInto::File => login::read_for_file(text),
         })
 }
 

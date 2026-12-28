@@ -625,6 +625,7 @@ fn no_part_of_a_password_shows() {
             format!("app:{pw}@db.co:5432/shop"),
             format!("app:{pw}@db.co"),
             format!("app:{pw}@h1,h2/shop"),
+            format!("//app:{pw}@db.co/shop"),
             format!("app:{}@db.co/shop", encoded(&pw)),
             format!("sqlite:///x.db&key={pw}"),
             format!("duckdb:x.duckdb;key={pw}"),

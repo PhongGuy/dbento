@@ -14,6 +14,11 @@ const UNDO: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-z"
 };
+const REDO: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-z"
+} else {
+    "ctrl-y"
+};
 
 fn new_form(cx: &mut TestAppContext) -> Opened {
     let o = opened(cx, "", "", 0);
@@ -462,6 +467,8 @@ fn plain_servers_and_files_still_land(cx: &mut TestAppContext) {
             1,
             Field::Path,
             &[
+                "//server/share/a:b@c.db",
+                "///tmp/a:b@c.db",
                 "/a/b@c.db",
                 "a:b@c.db",
                 "/R&D=1/x.db",
@@ -552,6 +559,178 @@ fn save_and_test_refuse_a_login_typed_as_a_server_or_file(cx: &mut TestAppContex
         let at = form(cx, &o).read_with(cx, |f, _| f.error_field());
         assert_eq!(at, Some(field), "{text}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        discard(cx, &o);
+    }
+}
+
+/// Every field but Password, which is masked.
+const IN_SIGHT: [Field; 30] = [
+    Field::Name,
+    Field::Path,
+    Field::Host,
+    Field::Port,
+    Field::Uri,
+    Field::Url,
+    Field::Namespace,
+    Field::Database,
+    Field::User,
+    Field::EnvVar,
+    Field::TlsCa,
+    Field::TlsCert,
+    Field::TlsKey,
+    Field::KeyPassphrase,
+    Field::ReadOnlyUser,
+    Field::AuthLevel,
+    Field::Region,
+    Field::Endpoint,
+    Field::Profile,
+    Field::AccessKeyId,
+    Field::Buckets,
+    Field::Timeout,
+    Field::Folder,
+    Field::SshHost,
+    Field::SshPort,
+    Field::SshUser,
+    Field::SshIdentity,
+    Field::ProxyHost,
+    Field::ProxyPort,
+    Field::ProxyUser,
+];
+
+/// The fields and messages that show a piece of the invented password.
+fn showing(cx: &mut TestAppContext, o: &Opened) -> Vec<String> {
+    let mut found = Vec::new();
+    for field in IN_SIGHT {
+        if value(cx, o, field).contains("Q9") {
+            found.push(format!("{field:?}"));
+        }
+    }
+    for id in [
+        "conn-error",
+        "conn-url-error",
+        "conn-url-notes",
+        "conn-test-result",
+    ] {
+        if label_of(cx, o.win, id).is_some_and(|says| says.contains("Q9")) {
+            found.push(id.to_owned());
+        }
+    }
+    found
+}
+
+/// Where a login may be put: the engine card, the field, and a plain value for it.
+const LOGIN_PLACES: [(usize, Field, &str); 8] = [
+    (0, Field::Host, "127.0.0.1"),
+    (5, Field::Host, "127.0.0.1"),
+    (0, Field::SshHost, "127.0.0.1"),
+    (0, Field::ProxyHost, "127.0.0.1"),
+    (8, Field::Endpoint, "http://127.0.0.1:9"),
+    (9, Field::Endpoint, "http://127.0.0.1:9"),
+    (1, Field::Path, "kept.db"),
+    (3, Field::Path, "kept.duckdb"),
+];
+
+/// A form that Save would take, with `kept` in `field`.
+fn ready_form(cx: &mut TestAppContext, o: &Opened, ix: usize, field: Field, kept: &str) {
+    show_form(cx, o, ix);
+    if field == Field::SshHost {
+        click_id(cx, o.win, "conn-ssh");
+    }
+    if field == Field::ProxyHost {
+        form(cx, o).update(cx, |f, cx| f.set_proxy_on(true, cx));
+        fill(cx, o, Field::ProxyPort, "9");
+    }
+    let mut rows = vec![(Field::Name, format!("typed-{ix}-{field:?}"))];
+    if matches!(ix, 0 | 5) {
+        rows.push((Field::Host, "127.0.0.1".to_owned()));
+        rows.push((Field::Port, "9".to_owned()));
+        rows.push((Field::Database, "d".to_owned()));
+        rows.push((Field::User, "u".to_owned()));
+    }
+    if ix == 5 {
+        rows.push((Field::Namespace, "n".to_owned()));
+        rows.push((Field::AuthLevel, "database".to_owned()));
+    }
+    if field == Field::Endpoint {
+        rows.push((Field::Region, "eu-north-1".to_owned()));
+    }
+    rows.push((field, kept.to_owned()));
+    for (field, text) in rows {
+        fill(cx, o, field, &text);
+    }
+}
+
+#[gpui_kit::test]
+fn a_login_pasted_with_its_slashes_never_shows_or_reaches_the_file(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    cx.simulate_window_resize(
+        o.win,
+        gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(1600.)),
+    );
+    let file = o.fx.dir.path().join("dbento.toml");
+    for (ix, field, kept) in LOGIN_PLACES {
+        ready_form(cx, &o, ix, field, kept);
+        copy(cx, "//app:Q9z-one@127.0.0.1:9/shop");
+        keys(cx, &o, field, &[PASTE]);
+        let nothing = Vec::<String>::new();
+        assert_eq!(showing(cx, &o), nothing, "{ix} {field:?}");
+        assert_eq!(value(cx, &o, field), kept, "{ix}");
+        // Postgres is the one engine here that such a login can fill.
+        let fills = (ix, field) == (0, Field::Host);
+        let password = if fills { "Q9z-one" } else { "" };
+        assert_eq!(value(cx, &o, Field::Password), password, "{ix} {field:?}");
+        assert_eq!(present(cx, o.win, "conn-url-filled"), fills);
+        let own = matches!(field, Field::Host | Field::Path);
+        assert_eq!(present(cx, o.win, "conn-url-error"), own && !fills);
+        assert_eq!(present(cx, o.win, "conn-error"), !own);
+        for key in [UNDO, UNDO, REDO, REDO] {
+            keys(cx, &o, field, &[key]);
+            assert_eq!(showing(cx, &o), nothing, "{ix} {field:?} after {key}");
+        }
+        fill(cx, &o, field, kept);
+        click_id(cx, o.win, "conn-save");
+        let refused = label_of(cx, o.win, "conn-error");
+        assert_eq!(refused, None, "{ix} {field:?}");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(&format!("typed-{ix}-{field:?}")), "{text}");
+        assert!(!text.contains("Q9"), "{text}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_login_typed_with_its_slashes_is_refused_by_save_and_test(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    cx.simulate_window_resize(
+        o.win,
+        gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(1600.)),
+    );
+    let file = o.fx.dir.path().join("dbento.toml");
+    let before = std::fs::read_to_string(&file).unwrap();
+    for (ix, field, _) in LOGIN_PLACES {
+        ready_form(cx, &o, ix, field, "");
+        let input = form(cx, &o).read_with(cx, |f, _| f.input(field).clone());
+        cx.update_window(o.win, |_, w, cx| {
+            input.update(cx, |s, cx| s.focus(w, cx));
+            w.input("//app:Q9z-one@127.0.0.1:9/shop", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for step in ["typed", "undone and redone"] {
+            click_id(cx, o.win, "conn-test");
+            let failed = label_of(cx, o.win, "conn-test-result").unwrap();
+            assert!(failed.contains("may hold a password"), "{step}: {failed}");
+            click_id(cx, o.win, "conn-save");
+            let says = label_of(cx, o.win, "conn-error").unwrap();
+            assert!(says.contains("may hold a password"), "{step}: {says}");
+            let at = form(cx, &o).read_with(cx, |f, _| f.error_field());
+            assert_eq!(at, Some(field), "{ix}");
+            // Only the field it was typed into shows it.
+            assert_eq!(showing(cx, &o), [format!("{field:?}")], "{ix} {step}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+            keys(cx, &o, field, &[UNDO]);
+            assert_eq!(showing(cx, &o), Vec::<String>::new(), "{ix} {field:?}");
+            keys(cx, &o, field, &[REDO]);
+        }
         discard(cx, &o);
     }
 }

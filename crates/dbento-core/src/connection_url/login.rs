@@ -19,8 +19,24 @@ pub(super) fn read(text: &str, form: Engine) -> Option<Result<UrlConnection, Con
     Some(read)
 }
 
+/// Refuses a login copied with its slashes, as `//user:password@host`, where `text` names a file.
+/// A share, `//server/folder/a:b@c.db`, passes: its server's name never holds a `:`.
+pub(super) fn read_for_file(text: &str) -> Option<Result<UrlConnection, ConnectionUrlError>> {
+    let is_login = |line: &str| {
+        let line = unquoted(line.trim());
+        let rest = line.trim_start_matches('/');
+        // A `/` may also stand in the password, so the `@` counts wherever it is.
+        line.starts_with("//")
+            && rest
+                .split_once(':')
+                .is_some_and(|(server, after)| !server.contains('/') && after.contains('@'))
+    };
+    text.lines().any(is_login).then_some(Err(NoEngine))
+}
+
 /// Whether a `:` stands before the last `@`, in what is no path and no URL. A user's name can
-/// hold an `@` of its own. `git@host:path` holds no login.
+/// hold an `@` of its own. `git@host:path` holds no login. One leading `/` starts a socket's
+/// folder, and more are what is left of a URL without its scheme.
 fn is_login(line: &str) -> bool {
     if starts_with_scheme(value_of(line.trim()).trim_start_matches(QUOTES)) {
         return false;
@@ -30,11 +46,12 @@ fn is_login(line: &str) -> bool {
     let login = line
         .rsplit_once('@')
         .is_some_and(|(login, _)| login.contains(':'));
-    login && !drive && !line.starts_with('/')
+    let folder = line.starts_with('/') && !line.starts_with("//");
+    login && !drive && !folder
 }
 
 fn fill(line: &str, form: Engine) -> Result<UrlConnection, ConnectionUrlError> {
-    let rest = unquoted(line);
+    let rest = unquoted(line).trim_start_matches('/');
     let (login, server) = rest.split_once('@').ok_or(NotAUrl)?;
     // `NAME=user` may also be a user's name. An escape may be a password's own characters.
     let named = value_of(line).len() != line.len();
