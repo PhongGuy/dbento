@@ -9,9 +9,12 @@ use dbento_testkit::{MyDb, PgDb};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
 // probe_t is far larger than the socket buffers, so the server is still sending when it parks.
-const PG_PROBE: &str = "CREATE TABLE probe_t(id int PRIMARY KEY, pad text); \
+// Autovacuum stays off here: its lock gives way only after a second, as long as `pg_try` waits.
+const PG_PROBE: &str = "CREATE TABLE probe_t(id int PRIMARY KEY, pad text) \
+    WITH (autovacuum_enabled = off); \
     INSERT INTO probe_t SELECT x, repeat('x', 200) FROM generate_series(1, 200000) x; \
-    CREATE TABLE probe_small(id int PRIMARY KEY, pad text); \
+    CREATE TABLE probe_small(id int PRIMARY KEY, pad text) \
+    WITH (autovacuum_enabled = off); \
     INSERT INTO probe_small SELECT x, 'x' FROM generate_series(1, 2500) x;";
 const MY_PROBE: [&str; 3] = [
     dbento_testkit::NUMS_SQL,
