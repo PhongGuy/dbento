@@ -52,7 +52,7 @@ pub fn push(binding: &Binding, opts: &GitOptions) -> Result<PushOutcome, SyncErr
     }
 }
 
-/// How often a squash starts over because another program moved the branch meanwhile.
+/// How often a squash starts over because another program moved a branch meanwhile.
 const SQUASH_TRIES: u32 = 4;
 
 /// With more than one unpushed commit, replace them with one `SAVE_MESSAGE` commit of the same
@@ -65,8 +65,7 @@ pub fn squash_unpushed(binding: &Binding, opts: &GitOptions) -> Result<bool, Syn
     ensure_on_branch(binding, opts)?;
     let branch = format!("refs/heads/{}", binding.branch);
     let remote = format!("refs/remotes/origin/{}", binding.branch);
-    let mut tries = 1;
-    loop {
+    for _ in 0..SQUASH_TRIES {
         // Another program may move either ref at any time, so each is read once, and every step
         // below goes by these ids.
         let old = rev(dir, &branch, opts)?;
@@ -74,20 +73,25 @@ pub fn squash_unpushed(binding: &Binding, opts: &GitOptions) -> Result<bool, Syn
         let Some(new) = squashed(binding, &old, &onto, opts)? else {
             return Ok(false);
         };
+        // Commits pushed by hand meanwhile must not be joined into a second copy of themselves,
+        // and a rebase begun by hand holds the branch.
+        ensure_on_branch(binding, opts)?;
+        if rev(dir, &remote, opts)? != onto {
+            continue;
+        }
         // Git moves the branch only while it is still at `old`.
         let why = "dbento: join unsent saves";
-        let moved = local(&["update-ref", "-m", why, &branch, &new, &old], dir, opts);
-        match moved {
+        match local(&["update-ref", "-m", why, &branch, &new, &old], dir, opts) {
             Ok(_) => return Ok(true),
-            Err(e @ SyncError::Git(GitError::Failed { .. })) if tries < SQUASH_TRIES => {
+            Err(e @ SyncError::Git(GitError::Failed { .. })) => {
                 if [old, new].contains(&rev(dir, &branch, opts)?) {
                     return Err(e);
                 }
-                tries += 1;
             }
             Err(e) => return Err(e),
         }
     }
+    Err(SyncError::Moving)
 }
 
 /// The commit that stands for all commits of `old` that `onto` lacks, `onto` itself when they
