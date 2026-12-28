@@ -217,11 +217,7 @@ impl TabModel {
     fn run_engine(&self) -> Option<Engine> {
         match &self.run_text {
             Some((engine, _)) => Some(*engine),
-            None => self
-                .spec
-                .workspace
-                .connection(&self.spec.connection)
-                .map(|c| c.engine()),
+            None => self.spec_engine(),
         }
     }
 

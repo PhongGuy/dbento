@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::Receiver;
+use dbento_core::ddl::may_change_schema;
 use dbento_core::export::{
     Availability, ExportError, ExportFormat, ExportOptions, whole_result_export,
 };
@@ -451,15 +452,47 @@ pub struct PendingDiscard {
 }
 
 /// Resolves once the runner has closed its session and ended.
-pub struct Closing(Option<Receiver<Event>>);
+pub struct Closing {
+    events: Option<Receiver<Event>>,
+    connection: String,
+    engine: Option<Engine>,
+    /// The session's tab owed a refresh when it let the session go.
+    schema_owed: bool,
+}
 
 impl Closing {
     /// Reads and discards the runner's events until its channel closes: the channel is
     /// bounded, so a runner blocked on a full one could otherwise never reach its close.
-    pub async fn wait(self) {
-        if let Some(events) = self.0 {
-            while events.recv().await.is_ok() {}
+    /// Yields the connection to refresh when the session may have changed its schema unpaid.
+    pub async fn wait(self) -> Option<String> {
+        let mut owed = self.schema_owed;
+        if let Some(events) = self.events {
+            while let Ok(event) = events.recv().await {
+                owed |= starts_schema_change(self.engine, &event);
+            }
         }
+        owed.then_some(self.connection)
+    }
+}
+
+/// The tab ran something that may have changed its connection's schema, and is now idle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaChanged {
+    connection: String,
+}
+
+impl SchemaChanged {
+    /// The connection whose schema may have changed.
+    pub fn connection(&self) -> &str {
+        &self.connection
+    }
+}
+
+// Whether `event` tells of a statement starting that may change the schema on `engine`.
+fn starts_schema_change(engine: Option<Engine>, event: &Event) -> bool {
+    match (engine, event) {
+        (Some(engine), Event::Executing { sql, .. }) => may_change_schema(engine, sql),
+        _ => false,
     }
 }
 
@@ -852,6 +885,8 @@ pub struct TabModel {
     count_scalar: bool,
     /// The running count's id and its result's count before it, restored if the runner refuses it.
     count_before: Option<(u64, CountState)>,
+    /// A statement that may have changed the schema started, and nobody was told yet.
+    schema_owed: bool,
 }
 
 /// The conflicting rows as a reload read them, by loaded row.
@@ -914,6 +949,7 @@ pub struct ApplyPrompt {
 type ApplyResult = Result<Result<Applied, Result<ApplyError, String>>, tokio_bridge::JoinError>;
 
 impl EventEmitter<BrowseEvent> for TabModel {}
+impl EventEmitter<SchemaChanged> for TabModel {}
 
 impl TabModel {
     /// A tab over `spec`; no runner starts until the first connect or run.
@@ -1042,6 +1078,7 @@ impl TabModel {
             count_ids: 0,
             count_scalar: false,
             count_before: None,
+            schema_owed: false,
         }
     }
 
@@ -1518,7 +1555,12 @@ impl TabModel {
     /// A closed model stays closed and returns an already resolved `Closing`.
     pub fn reconnect(&mut self, workspace: Arc<Workspace>, cx: &mut Context<Self>) -> Closing {
         if self.closed {
-            return Closing(None);
+            return Closing {
+                events: None,
+                connection: self.spec.connection.clone(),
+                engine: None,
+                schema_owed: false,
+            };
         }
         let closing = self.retire_runner(cx);
         self.lost_settings |= std::mem::take(&mut self.settings_changed);
@@ -1831,12 +1873,22 @@ impl TabModel {
         self.txn_gone();
         self.flush_history(cx);
         cx.notify();
-        Closing(events)
+        // The debt goes with the session that made it, so a session opened next never pays early.
+        Closing {
+            events,
+            connection: self.spec.connection.clone(),
+            engine: self.spec_engine(),
+            schema_owed: std::mem::take(&mut self.schema_owed),
+        }
     }
 
     /// Applies one runner event; events from an earlier run are dropped, except `Settling`,
     /// whose drain belongs to whichever run left rows behind.
     pub fn apply(&mut self, event: Event) {
+        // Noted before any filter: a replaced run's statement changed the schema all the same.
+        if matches!(event, Event::Executing { .. }) {
+            self.schema_owed |= starts_schema_change(self.spec_engine(), &event);
+        }
         self.settling = matches!(event, Event::Settling { .. });
         match event {
             Event::Connected {
@@ -4512,6 +4564,27 @@ impl TabModel {
         }
     }
 
+    /// Emits `SchemaChanged` once if one is owed, the tab is idle and no transaction is open,
+    /// since an open one hides its changes from every other session. The event pump calls it
+    /// after every burst and when the stream ends.
+    #[doc(hidden)]
+    pub fn flush_schema(&mut self, cx: &mut Context<Self>) {
+        if self.schema_owed && !self.running() && !self.txn.open() {
+            self.schema_owed = false;
+            cx.emit(SchemaChanged {
+                connection: self.spec.connection.clone(),
+            });
+        }
+    }
+
+    // The engine of the connection the tab is on.
+    fn spec_engine(&self) -> Option<Engine> {
+        self.spec
+            .workspace
+            .connection(&self.spec.connection)
+            .map(|c| c.engine())
+    }
+
     /// The live runner's event stream, for tests.
     pub fn events(&self) -> Option<Receiver<Event>> {
         self.runner.as_ref().map(Runner::events)
@@ -5636,6 +5709,7 @@ impl TabModel {
                     m.flush_browse(cx);
                     m.flush_save(cx);
                     m.flush_txn(cx);
+                    m.flush_schema(cx);
                     m.flush_stale(cx);
                     m.flush_target();
                     m.flush_follow(cx);
@@ -5657,6 +5731,7 @@ impl TabModel {
                     m.flush_save(cx);
                     cx.notify();
                 }
+                m.flush_schema(cx);
             });
         }));
         // A retired runner's answer died with its pump, so the new one is asked again.
