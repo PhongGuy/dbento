@@ -519,6 +519,12 @@ fn duck(sql: &str) -> Vec<String> {
 }
 
 #[test]
+fn completion_works_behind_an_escape_string_and_stays_out_of_one() {
+    assert_eq!(duck(r"SELECT E'it\'s' FROM Al"), ["Album"]);
+    assert_eq!(duck(r"SELECT E'it\' FROM Al"), [""; 0]);
+}
+
+#[test]
 fn duckdb_reads_strings_and_comments_as_postgres_does() {
     for inside in [
         "SELECT 'Al",

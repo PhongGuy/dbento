@@ -279,7 +279,9 @@ fn poll_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) ->
 fn ask_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) -> Task<()> {
     cx.spawn_in(window, async move |this, cx| {
         let free = |cx: &mut gpui_kit::AsyncWindowContext| {
-            this.update_in(cx, |_, window, cx| !window.has_active_dialog(cx))
+            this.update_in(cx, |s, window, cx| {
+                !s.closing && !window.has_active_dialog(cx)
+            })
         };
         loop {
             match free(cx) {
@@ -1171,6 +1173,12 @@ impl Shell {
         self.flush_saved();
         // The window waits for the sync's last push like it waits for the sessions.
         self.stop_team(cx);
+        // What was typed goes with its dialog, and so does all above it: the window may still be
+        // drawn for a while, and nobody would clear what is typed into it then.
+        let form = self.drop_connection_form(window, cx);
+        if self.drop_team_dialog(window, cx) || form {
+            window.close_all_dialogs(cx);
+        }
         let catalogs = self
             .sidebar
             .as_ref()
@@ -7090,17 +7098,7 @@ impl Shell {
         let Some((form, _)) = self.connection_form.take() else {
             return false;
         };
-        form.update(cx, |f, _| f.forget_url_fills());
-        for field in [
-            Field::Password,
-            Field::KeyPassphrase,
-            Field::SshPassword,
-            Field::SshKeyPassphrase,
-            Field::ProxyPassword,
-        ] {
-            let typed = form.read(cx).input(field).clone();
-            typed.update(cx, |s, cx| s.set_value("", window, cx));
-        }
+        form.update(cx, |f, cx| f.forget_secrets(window, cx));
         true
     }
 

@@ -607,7 +607,7 @@ fn execute(
     // `Next` already refused text it could not check, so a failure here only loses detail.
     let writes = duckdb_classification(text).map_or(Writes::Unknown, |c| c.writes);
     let leads = |words: &[&str]| {
-        let word = leading_keyword(text);
+        let word = leading_keyword(Engine::Duckdb, text);
         words.iter().any(|w| w.eq_ignore_ascii_case(word))
     };
     let late = Late::of(text, hold, shared.txn.get());

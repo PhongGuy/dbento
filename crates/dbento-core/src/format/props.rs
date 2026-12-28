@@ -4,6 +4,7 @@
 use super::lex::{Kind, lex};
 use super::{FormatOptions, KeywordCase, format_sql};
 use crate::Engine::{self, Mysql, Postgres, Sqlite};
+use crate::comments::line_comment_ends;
 
 const CORPUS: &[(Engine, &str)] = &[
     (
@@ -93,6 +94,20 @@ const CORPUS: &[(Engine, &str)] = &[
         Postgres,
         "create table begin (a int); select -- c\n if(a, 1, 2), row(1, 2), '\u{6f22}\u{5b57}' from t\n-- d\nwhere x = 1",
     ),
+    // A lone carriage return ends the comment on Postgres, so what follows it is code.
+    (Postgres, "select a -- c\r, 'x  from y' -- it's\rfrom t"),
+    (
+        Postgres,
+        "select $$a  from b$$ -- $$ \r, $t$ c  , d $t$ /* e  f */ from t -- /*\rwhere x = 1 -- */",
+    ),
+    (
+        Postgres,
+        "select 'a' -- it's\r'b  from' as s, 1 -- \"\r+ \"c  d\" from t",
+    ),
+    (
+        Postgres,
+        "select a from t where b like '%!_' escape '\\' and c = 1; select 'C:\\dir', d from t",
+    ),
     (
         Sqlite,
         "select `a b`, [c d], x from `t` where x = ? and y = ?1 and z = :name and w = @v and q = $p",
@@ -160,8 +175,8 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
-/// `sql` with each whitespace run replaced by a random run; a run holding a newline keeps one,
-/// so a line comment never swallows the next token.
+/// `sql` with each whitespace run replaced by a random run; a run that can end a line comment
+/// still does, so the comment never swallows the next token.
 fn respace(engine: Engine, sql: &str, seed: u64) -> String {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut out = String::new();
@@ -171,10 +186,12 @@ fn respace(engine: Engine, sql: &str, seed: u64) -> String {
             out.push_str(text);
             continue;
         }
-        let with_nl = ["\n", "\n\t  ", " \r\n", "\n\n"];
+        let ends = line_comment_ends(engine);
+        let with_nl = ["\n", "\n\t  ", " \r\n", "\n\n", "\r", "\r  "];
+        let with_nl = &with_nl[..if ends.contains(&'\r') { 6 } else { 4 }];
         let any = [" ", "  ", "\t", "\n", "\n    "];
         let pick = next(&mut state) as usize;
-        out.push_str(if text.contains('\n') {
+        out.push_str(if text.contains(ends) {
             with_nl[pick % with_nl.len()]
         } else {
             any[pick % any.len()]
@@ -323,7 +340,11 @@ fn comments_at_any_gap_keep_every_token_and_comment() {
             " -- trailing\n",
             "\n/* own */\n",
             " /* inline */ ",
+            " -- it's\r",
         ] {
+            if with.ends_with('\r') && !line_comment_ends(engine).contains(&'\r') {
+                continue;
+            }
             for nth in 0.. {
                 let Some(input) = inject(engine, sql, nth, with) else {
                     break;

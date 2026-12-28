@@ -53,7 +53,7 @@ pub use form::{ConnectionForm, FieldKind, FormField, FormSection, connection_for
 
 mod connection_url;
 pub use connection_url::{
-    ConnectionUrlError, UrlConnection, UrlNote, is_connection_url, parse_connection_url,
+    ConnectionUrlError, PasteInto, UrlConnection, UrlNote, read_pasted_connection,
 };
 
 mod edit;
@@ -176,6 +176,8 @@ pub use introspect::{
 mod classify;
 mod parse_stack;
 pub use classify::{ends_with_session, leading_keyword, makes_only_temporary};
+mod comments;
+pub use comments::line_comment_ends;
 mod write_check;
 pub use write_check::{WriteQuestion, statement_label, unasked_note, write_question};
 mod explain;
@@ -186,7 +188,9 @@ pub use explain::{
 mod fkeys;
 pub use fkeys::{FkDirection, ForeignKey};
 mod format;
-pub use format::{FormatOptions, KeywordCase, format_sql, line_comment_starts, splits_token};
+pub use format::{
+    FormatOptions, KeywordCase, format_range, format_sql, line_comment_starts, splits_token,
+};
 mod objects;
 pub use objects::{
     ConstraintInfo, ConstraintKind, DEFINITION_CAP, Definition, DefinitionError, DefinitionKind,

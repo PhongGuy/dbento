@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use crate::Engine;
+use crate::comments::line_comment_ends;
 use crate::split::split;
 use crate::tsql::{TsqlKind, TsqlToken, tsql_tokens};
 
@@ -242,7 +243,8 @@ fn sqlite_ranges(sql: &str) -> Vec<Range<usize>> {
                 (Tk::Ws, find(i + 2, b"*/").map_or(b.len(), |e| e + 2))
             }
             b'-' if b.get(i + 1) == Some(&b'-') => {
-                (Tk::Ws, find(i + 2, b"\n").map_or(b.len(), |e| e + 1))
+                let ends = line_comment_ends(Engine::Sqlite);
+                (Tk::Ws, sql[i..].find(ends).map_or(b.len(), |e| i + e + 1))
             }
             // A doubled quote reads as two adjacent strings, which classifies the same.
             q @ (b'\'' | b'"' | b'`' | b'[') => {
@@ -296,6 +298,10 @@ fn mysql_ranges(sql: &str) -> Vec<Range<usize>> {
             .map(|p| from + p)
     };
     let line_end = |from: usize| find(from, b"\n").unwrap_or(b.len());
+    let comment_end = |from: usize| {
+        let ends = line_comment_ends(Engine::Mysql);
+        sql[from..].find(ends).map_or(b.len(), |n| from + n)
+    };
     let mut delim: &[u8] = b";";
     let (mut out, mut start, mut code, mut i) = (Vec::new(), 0, false, 0);
     while i < b.len() {
@@ -324,9 +330,9 @@ fn mysql_ranges(sql: &str) -> Vec<Range<usize>> {
             continue;
         }
         i = match b[i] {
-            b'#' => line_end(i),
+            b'#' => comment_end(i),
             b'-' if b.get(i + 1) == Some(&b'-') && mysql_dashes_comment(b.get(i + 2)) => {
-                line_end(i)
+                comment_end(i)
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 // Executable and hint comments are code; an unterminated comment runs to the end.

@@ -3,7 +3,7 @@
 use super::{first_doubt, statements};
 use crate::session::Writes;
 use crate::surreal::classify::{doubt_hides_write, surreal_classification};
-use crate::surreal::lex::{alternate, lex};
+use crate::surreal::lex::{alternates, dispute, lex};
 
 /// How much of a unit's answer must be read before its writes are known to be saved or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,8 +21,9 @@ pub(crate) fn saves(text: &str) -> Saves {
     let writes = |text: &str| surreal_classification(text).writes != Writes::No;
     let (toks, error) = lex(text);
     let doubtful = error.is_some()
-        || first_doubt(text, &toks, alternate(text).as_deref()).is_some()
-        || doubt_hides_write(text).is_some();
+        || dispute(text).is_some()
+        || first_doubt(text, &toks, &alternates(text)).is_some()
+        || doubt_hides_write(text);
     if doubtful {
         return if writes(text) {
             Saves::AtEnd
@@ -93,6 +94,9 @@ mod tests {
             "SELECT * FROM vt ORDER value / 2; CREATE o1:1; RETURN 4 / 2",
             // Here neither reading shows the CREATE.
             "RETURN 1.. / ->x.?; RETURN /\"/ && a:..; CREATE zz; RETURN /\"/",
+            // One version saves the second record, another reads it as a comment.
+            "CREATE a; SELECT 1 -- c\r, 2",
+            "-- c\rCREATE a; CREATE b\n",
         ] {
             assert_eq!(saves(src), Saves::AtEnd, "{src}");
         }

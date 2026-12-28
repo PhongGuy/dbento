@@ -244,3 +244,22 @@ fn the_refusal_names_the_engine_list() {
         "{postgres}"
     );
 }
+
+#[test]
+fn a_statement_behind_a_carriage_return_is_explained_only_where_that_ends_the_comment() {
+    let sql = "-- c\rSELECT 1";
+    assert_eq!(
+        explain_text(Engine::Postgres, sql).unwrap(),
+        format!("EXPLAIN {sql}")
+    );
+    for engine in [Engine::Sqlite, Engine::Libsql, Engine::Mysql] {
+        assert!(explain_text(engine, sql).is_err(), "{engine:?}");
+        // The database reads the last line only.
+        let sql = "-- c\rSELECT 1\nDROP TABLE t";
+        assert_eq!(
+            explain_text(engine, sql),
+            Err(ExplainError::NotExplainable { engine }),
+            "{engine:?}"
+        );
+    }
+}

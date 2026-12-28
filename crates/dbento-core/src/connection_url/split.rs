@@ -143,7 +143,7 @@ pub(super) fn is_host_port(text: &str) -> bool {
 }
 
 /// Whether `text` holds `name=` right after a `?`, `&` or `;`.
-fn names_option(text: &str) -> bool {
+pub(super) fn names_option(text: &str) -> bool {
     text.split(['?', '&', ';']).skip(1).any(|part| {
         let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
         part.split_once('=')

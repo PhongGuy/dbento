@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use dbento_testkit::{SrDb, surreal_db};
+use dbento_testkit::{SURREAL_BETA_TAG, SrDb, surreal_db, surreal_server};
 
 use super::super::surreal_classification;
 use crate::session::{Unguarded, Writes};
@@ -11,6 +11,8 @@ use crate::surreal::units::{UnitKind, units};
 
 /// How many texts a run compares, unless `DBENTO_SURREAL_TEXTS` says otherwise.
 const TEXTS: usize = 1500;
+/// The same for the commented texts, each of which takes three calls on every server.
+const COMMENTED_TEXTS: usize = 120;
 /// Fewer accepted texts than one in this many and the comparison proves little.
 const ACCEPTED_ONE_IN: usize = 6;
 /// The longest one request may take.
@@ -68,6 +70,24 @@ const WRITES: [&str; 12] = [
     "USE DB other; RETURN session::db()",
 ];
 
+/// Writes that take no part in what a comment opens or closes.
+const COMMENTED_WRITES: [&str; 5] = [
+    "CREATE zz",
+    "RETURN fn::w()",
+    "UPDATE zz SET n = 2",
+    "DELETE zz RETURN BEFORE",
+    "INSERT INTO zz { n: 1 }",
+];
+
+/// What may stand between two statements: cuts, comments and marks that one reading of a comment
+/// takes for its text and another for code.
+#[rustfmt::skip]
+const GAPS: [&str; 20] = [
+    ";", "; ", ";\n", "\n", " -- c\r", " // c\u{85}", " # c\u{2028}", " -- c\u{2029};\n", " -- c\r;",
+    " -- c\r/*\n", " # c\r/*\n;", " */ ", " -- */", " -- */\n;", " -- c\r;'\n;", " -- '\n", ";--'\n",
+    " WHERE n = 1", " /* c */ ", "\r\n",
+];
+
 /// A small multiplicative generator, so every run compares the same texts.
 struct Rng(u64);
 
@@ -121,6 +141,23 @@ impl Rng {
         }
     }
 
+    /// Statements and marks around one write, with comments that not all versions end alike.
+    fn commented(&mut self) -> String {
+        let write = self.below(COMMENTED_WRITES.len());
+        let mut text = String::new();
+        for part in 0..3 {
+            if part == 1 {
+                text += COMMENTED_WRITES[write];
+            } else if self.below(3) > 0 {
+                text += self.pick(&["RETURN 1", "SELECT * FROM zz", "RETURN 'a'"]);
+            }
+            for _ in 0..1 + self.below(3) {
+                text += self.pick(&GAPS);
+            }
+        }
+        text
+    }
+
     /// Two to five statements, one of them a write.
     fn text(&mut self) -> (String, &'static str) {
         let write = self.pick(&WRITES);
@@ -130,8 +167,15 @@ impl Rng {
     }
 }
 
+fn asked_texts() -> Option<usize> {
+    std::env::var("DBENTO_SURREAL_TEXTS").ok()?.parse().ok()
+}
+
 async fn seeded() -> SrDb {
-    let db = surreal_db().await;
+    seed(surreal_db().await).await
+}
+
+async fn seed(db: SrDb) -> SrDb {
     db.admin(
         "CREATE zz:seed; DEFINE FUNCTION fn::w() { RETURN CREATE zz; }; DEFINE DATABASE other",
     )
@@ -144,10 +188,7 @@ async fn whatever_the_server_wrote_was_worth_a_question() {
     let db = tokio::time::timeout(Duration::from_secs(120), seeded())
         .await
         .expect("a server within its bound");
-    let texts = std::env::var("DBENTO_SURREAL_TEXTS")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(TEXTS);
+    let texts = asked_texts().unwrap_or(TEXTS);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let (mut accepted, mut wrote, mut more) = (0, 0, 0);
     let mut missed = Vec::new();
@@ -197,4 +238,61 @@ async fn whatever_the_server_wrote_was_worth_a_question() {
     assert!(missed.is_empty(), "{:#?}", &missed[..missed.len().min(20)]);
     assert!(accepted >= texts / ACCEPTED_ONE_IN, "{accepted} accepted");
     assert!(wrote >= accepted / 2, "{wrote} wrote");
+}
+
+/// Runs commented texts whole on `db` and gives the ones whose write no unit would ask about, or
+/// asks about without the kind that changes the whole table.
+async fn unasked(db: &SrDb) -> Vec<String> {
+    let texts = asked_texts().unwrap_or(COMMENTED_TEXTS);
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let (mut accepted, mut wrote) = (0, 0);
+    let mut missed = Vec::new();
+    for _ in 0..texts {
+        let text = rng.commented();
+        db.admin("UPSERT zz:seed SET n = 1; UPSERT zz:other SET n = 3")
+            .await;
+        let ran = tokio::time::timeout(BOUND, db.answers(&text))
+            .await
+            .unwrap_or_else(|_| panic!("no answer within {BOUND:?}: {text:?}"));
+        let Ok(results) = ran else { continue };
+        accepted += 1;
+        let answered = |mark: &str| results.iter().any(|r| r.to_string().contains(mark));
+        let left = db.admin("SELECT VALUE n FROM [zz:seed, zz:other]").await;
+        let whole_table = left.iter().any(|r| *r == serde_json::json!([2, 2]));
+        let gone = left.iter().any(|r| *r == serde_json::json!([]));
+        let read = text.contains("SELECT");
+        let ran_it = whole_table || gone || (!read && answered("\"id\":\"zz:"));
+        wrote += usize::from(ran_it);
+        let classes: Vec<_> = units(&text)
+            .iter()
+            .map(|unit| surreal_classification(&text[unit.range.clone()]))
+            .collect();
+        let named = |kind| classes.iter().any(|class| class.unguarded.contains(&kind));
+        if (ran_it && classes.iter().all(|class| class.writes == Writes::No))
+            || (whole_table && !named(Unguarded::UpdateWithoutWhere))
+            || (gone && !named(Unguarded::DeleteWithoutWhere))
+        {
+            missed.push(text);
+        }
+    }
+    println!(
+        "texts {texts}, accepted {accepted}, wrote {wrote}, missed {}",
+        missed.len()
+    );
+    assert!(accepted >= texts / ACCEPTED_ONE_IN, "{accepted} accepted");
+    assert!(wrote >= accepted / 4, "{wrote} wrote");
+    missed
+}
+
+#[tokio::test]
+async fn a_write_past_a_comment_is_worth_a_question_on_each_version() {
+    for beta in [false, true] {
+        let db = match beta {
+            true => seed(surreal_server(SURREAL_BETA_TAG, &[]).await).await,
+            false => seeded().await,
+        };
+        let missed = unasked(&db).await;
+        let few = &missed[..missed.len().min(20)];
+        assert!(missed.is_empty(), "beta {beta}: {few:#?}");
+    }
 }
