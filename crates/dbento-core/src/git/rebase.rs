@@ -4,11 +4,11 @@
 //! store before that step.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
+use super::base::{base, store_text};
 use super::commit::{commit_pending, ensure_on_branch, failed, local, rev, unexpected};
 use super::commit::{with_identity, with_paths};
 use super::land::{Entry, changes, land};
@@ -118,7 +118,7 @@ pub(crate) fn pull(
         land(binding, &mine, &theirs, opts)?;
         return Ok((Pulled::FastForwarded, tips(&mine, &theirs)));
     }
-    let base = merge_base(dir, &mine, &theirs, opts)?;
+    let base = base(binding, &mine, &theirs, opts)?;
     let sides = Sides {
         base,
         mine: mine.clone(),
@@ -180,6 +180,7 @@ struct Sides {
     mine: String,
     theirs: String,
 }
+    /// What both had, as [`base()`] tells it.
 
 /// A conflicted path and the blob of its local side, `None` when that side deleted it.
 type Conflict = (ConflictFile, Option<String>);
@@ -224,17 +225,9 @@ fn build(
         _ => return Err(failed(&merge, out.stderr)),
     };
     if let TomlPlan::Merged(text) = plan {
-        let mut file = tempfile::NamedTempFile::new_in(scratch.path())?;
-        file.write_all(text.as_bytes())?;
-        file.flush()?;
-        let write = ["hash-object", "-w", "--no-filters", "--"].map(OsStr::new);
-        let id = local(
-            &[&write[..], &[file.path().as_os_str()]].concat(),
-            dir,
-            opts,
-        )?;
+        let id = store_text(dir, scratch.path(), &text, opts)?;
         // A plain file, even when the team holds a link there.
-        let entry = format!("100644,{},{TOML}", String::from_utf8_lossy(&id).trim());
+        let entry = format!("100644,{id},{TOML}");
         local(
             &["update-index", "--add", "--cacheinfo", &entry],
             dir,
@@ -268,22 +261,6 @@ fn theirs_toml(dir: &Path, sides: &Sides, aside: &GitOptions) -> Result<Conflict
         kind: ConflictKind::BothChanged,
     };
     Ok((file, Some(mine)))
-}
-
-/// The merge-base of `mine` and `theirs`; `Unrelated` when they share no commit.
-fn merge_base(
-    dir: &Path,
-    mine: &str,
-    theirs: &str,
-    opts: &GitOptions,
-) -> Result<String, SyncError> {
-    let args = ["merge-base", mine, theirs];
-    let out = run::git(&args, dir, run::Reach::Local, opts)?;
-    match out.status.code() {
-        Some(0) => Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
-        Some(1) => Err(SyncError::Unrelated),
-        _ => Err(failed(&args, out.stderr)),
-    }
 }
 
 /// Decide dbento.toml from objects alone: merge it per entry when both sides changed it

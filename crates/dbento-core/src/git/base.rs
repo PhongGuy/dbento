@@ -1,0 +1,132 @@
+//! What both sides of a pull last had in common, told as one commit even when they merged the same
+//! branches by hand and so share several.
+
+use std::ffi::OsString;
+use std::io::Write as _;
+use std::path::Path;
+
+use super::commit::{failed, local, unexpected, with_identity};
+use super::shape::paths;
+use super::way::Spots;
+use super::{GitOptions, SyncError, run};
+use crate::team::Binding;
+
+/// Stands in the base for a file its branches disagree on. No side holds this text, so both count
+/// as having changed the file; nor does it open as a workspace.
+const DISPUTED: &str = "dbento: the branches both sides merged disagree on this file\n";
+
+/// How many paths one git call is given.
+const AT_ONCE: usize = 200;
+
+/// The commit both sides' changes are measured from: their last common one, or a new commit on no
+/// branch that merges all of them. `Unrelated` when `mine` and `theirs` share no commit.
+pub(super) fn base(
+    binding: &Binding,
+    mine: &str,
+    theirs: &str,
+    opts: &GitOptions,
+) -> Result<String, SyncError> {
+    let dir = binding.dir.as_path();
+    let args = ["merge-base", "--all", mine, theirs];
+    let out = run::git(&args, dir, run::Reach::Local, opts)?;
+    match out.status.code() {
+        Some(0) => {}
+        Some(1) => return Err(SyncError::Unrelated),
+        _ => return Err(failed(&args, out.stderr)),
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut bases = text.lines();
+    let first = bases.next().ok_or_else(|| unexpected("no merge base"))?;
+    let mut all = first.to_owned();
+    for next in bases {
+        let tree = merged(dir, &all, next, opts)?;
+        let commit = ["commit-tree", &tree, "-p", &all, "-p", next, "-m", "base"];
+        let made = local(&commit, dir, &with_identity(binding, opts)?)?;
+        all = String::from_utf8_lossy(&made).trim().to_owned();
+    }
+    Ok(all)
+}
+
+/// The tree that merges two commits, with [`DISPUTED`] wherever they conflict.
+fn merged(dir: &Path, one: &str, two: &str, opts: &GitOptions) -> Result<String, SyncError> {
+    // Where a file goes is not in question here, only what the two of them brought.
+    let args = [
+        "-c",
+        "merge.directoryRenames=false",
+        "merge-tree",
+        "--write-tree",
+        "--allow-unrelated-histories",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        one,
+        two,
+    ];
+    let out = run::git(&args, dir, run::Reach::Local, opts)?;
+    let mut parts = paths(&out.stdout);
+    let tree = parts.next().unwrap_or_default();
+    let tree = String::from_utf8_lossy(tree).trim().to_owned();
+    match out.status.code() {
+        Some(0) => Ok(tree),
+        Some(1) => disputed(dir, &tree, parts, opts),
+        _ => Err(failed(&args, out.stderr)),
+    }
+}
+
+/// `tree` with [`DISPUTED`] at each path that is, or lies above or below, one of `conflicts`.
+fn disputed<'a>(
+    dir: &Path,
+    tree: &str,
+    conflicts: impl Iterator<Item = &'a [u8]>,
+    opts: &GitOptions,
+) -> Result<String, SyncError> {
+    // Where a file met a folder or a link, git lists the one it moved aside as `<path>~<commit>`.
+    let moved = |path: &'a [u8]| {
+        let at = path.iter().rposition(|&b| b == b'~')?;
+        let (from, commit) = path.split_at(at);
+        (!commit.contains(&b'/')).then_some(from)
+    };
+    let spots = Spots::new(
+        conflicts
+            .flat_map(|path| [Some(path), moved(path)])
+            .flatten(),
+    );
+    let held = local(&["ls-tree", "-r", "-z", "--name-only", tree], dir, opts)?;
+    let held: Vec<&[u8]> = paths(&held).filter(|path| spots.meet(path)).collect();
+
+    let scratch = tempfile::tempdir()?;
+    let aside = &opts.aside(scratch.path().join("index"));
+    local(&["read-tree", tree], dir, aside)?;
+    let id = store_text(dir, scratch.path(), DISPUTED, opts)?;
+    for some in held.chunks(AT_ONCE) {
+        let mut args: Vec<OsString> = vec!["update-index".into()];
+        for path in some {
+            let path = std::str::from_utf8(path).map_err(|_| {
+                let path = String::from_utf8_lossy(path);
+                unexpected(&format!("path is not UTF-8: {path}"))
+            })?;
+            args.extend(["--cacheinfo".into(), format!("100644,{id},{path}").into()]);
+        }
+        local(&args, dir, aside)?;
+    }
+    let tree = local(&["write-tree"], dir, aside)?;
+    Ok(String::from_utf8_lossy(&tree).trim().to_owned())
+}
+
+/// Stores `text` as a blob by way of a file in `scratch`, and returns its id.
+pub(super) fn store_text(
+    dir: &Path,
+    scratch: &Path,
+    text: &str,
+    opts: &GitOptions,
+) -> Result<String, SyncError> {
+    let mut file = tempfile::NamedTempFile::new_in(scratch)?;
+    file.write_all(text.as_bytes())?;
+    file.flush()?;
+    let mut write: Vec<OsString> = ["hash-object", "-w", "--no-filters", "--"]
+        .map(OsString::from)
+        .to_vec();
+    write.push(file.path().into());
+    let id = local(&write, dir, opts)?;
+    Ok(String::from_utf8_lossy(&id).trim().to_owned())
+}

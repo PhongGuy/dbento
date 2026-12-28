@@ -76,7 +76,7 @@ const SQUASH_TRIES: u32 = 4;
 /// The commits a pull went by, each by id: another program may move any ref at any time, so the
 /// steps after the pull take them from here.
 pub(crate) struct Tips {
-    /// The last commit both sides had.
+    /// What both sides had, as one commit.
     pub(super) base: String,
     /// The branch's tip before the pull.
     pub(super) mine: String,
