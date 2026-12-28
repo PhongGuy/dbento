@@ -235,10 +235,10 @@ pub enum SyncError {
         path: String,
     },
     /// The team has a regular file at this path, but here it is a link, a pipe, a device or a
-    /// repository, or a folder in place of a root file or with nothing to sync; nothing was
-    /// committed.
+    /// repository, or a folder in place of `dbento.toml` or `.gitignore` or with nothing to sync;
+    /// nothing was committed.
     #[error(
-        "{} must be a regular file and not a link; nothing was synced",
+        "{} must be a regular file, not a link or a folder; nothing was synced",
         crate::display_key(path)
     )]
     LinkedFile {

@@ -1,7 +1,7 @@
 //! Whether the workspace paths on disk are still the plain folders and files git holds. Git
 //! itself reads through a link and takes a folder replaced by a file for a delete.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -10,58 +10,48 @@ use tempfile::TempPath;
 use super::commit::local;
 use super::{GitOptions, SyncError};
 
-/// One file git holds, or is about to.
+/// The root files, whose place no folder may take.
+const ROOT_FILES: [&[u8]; 2] = [b"dbento.toml", b".gitignore"];
+
+/// What a commit holds a path as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    File,
+    Link,
+    /// The commit id of a repository in that folder.
+    Repository,
+}
+
+/// One path `HEAD` holds.
 pub(super) struct Held {
     /// The path relative to the workspace, `/`-separated, as git's bytes.
-    pub(super) path: Vec<u8>,
-    /// Whether git holds it as a file, and not as a link or a repository.
-    regular: bool,
+    path: Vec<u8>,
+    kind: Kind,
 }
 
-impl Held {
-    /// A regular file at `path`.
-    pub(super) fn file(path: Vec<u8>) -> Held {
-        Held {
-            path,
-            regular: true,
-        }
-    }
-
-    /// Whether this is `root` itself or lies below it.
-    pub(super) fn is_at(&self, root: &str) -> bool {
-        self.path
-            .strip_prefix(root.as_bytes())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
-    }
-}
-
-/// The files of `roots` that `HEAD` holds, or the index before the first commit.
-pub(super) fn held(
-    dir: &Path,
-    roots: &[&str],
-    has_head: bool,
-    opts: &GitOptions,
-) -> Result<Vec<Held>, SyncError> {
-    let list: &[&str] = if has_head {
-        &["ls-tree", "-r", "-z", "HEAD", "--"]
-    } else {
-        &["ls-files", "-s", "-z", "--"]
-    };
-    // Both print the mode first and the path after a tab.
-    Ok(paths(&local(&[list, roots].concat(), dir, opts)?)
+/// What `HEAD` holds at or below `roots`.
+pub(super) fn held(dir: &Path, roots: &[&str], opts: &GitOptions) -> Result<Vec<Held>, SyncError> {
+    let list = ["ls-tree", "-r", "-z", "HEAD", "--"];
+    // Each entry is the mode, more fields, a tab and the path.
+    Ok(paths(&local(&[&list, roots].concat(), dir, opts)?)
         .filter_map(|entry| {
             let tab = entry.iter().position(|&b| b == b'\t')?;
+            let kind = match entry.get(..3)? {
+                b"120" => Kind::Link,
+                b"160" => Kind::Repository,
+                _ => Kind::File,
+            };
             Some(Held {
                 path: entry[tab + 1..].to_vec(),
-                regular: entry.starts_with(b"100"),
+                kind,
             })
         })
         .collect())
 }
 
 /// Refuses when a folder above one of `held` is a link, a file or unreadable, naming the
-/// shallowest, or when a regular file of `held` is neither that now nor, below a root, a folder
-/// that took its place. What is gone is fine.
+/// shallowest, or when a file of `held` is neither that now nor, except for a root file, a
+/// folder that took its place. A repository may take no other path's place. What is gone is fine.
 pub(super) fn check_shapes(dir: &Path, held: &[Held]) -> Result<(), SyncError> {
     let folders: BTreeSet<(usize, &[u8])> = held.iter().flat_map(|h| folders_of(&h.path)).collect();
     for (_, folder) in folders {
@@ -71,33 +61,65 @@ pub(super) fn check_shapes(dir: &Path, held: &[Held]) -> Result<(), SyncError> {
             });
         }
     }
-    for file in held.iter().filter(|h| h.regular) {
-        let at = on_disk(dir, &file.path);
-        // Git would take a repository in the file's place for a submodule.
-        let folder_of_files = || {
-            file.path.contains(&b'/') && at.is_dir() && at.join(".git").symlink_metadata().is_err()
+    for Held { path, kind } in held {
+        let at = on_disk(dir, path);
+        let Ok(meta) = at.symlink_metadata() else {
+            continue;
         };
-        let linked = at
-            .symlink_metadata()
-            .is_ok_and(|meta| !meta.is_file() && (meta.is_symlink() || !folder_of_files()));
-        if linked {
-            return Err(linked_file(&file.path));
+        let fits = match kind {
+            Kind::Repository => true,
+            Kind::File | Kind::Link if meta.is_dir() => {
+                !ROOT_FILES.contains(&path.as_slice()) && !is_repository(&at)
+            }
+            Kind::File => meta.is_file(),
+            Kind::Link => true,
+        };
+        if !fits {
+            return Err(linked_file(path));
         }
     }
     Ok(())
 }
 
-/// The paths of `changed` a commit has to name. It cannot name a file whose place a folder took,
-/// but naming a file in that folder replaces it; with none there, the folder is refused.
-pub(super) fn to_name<'a>(dir: &Path, changed: &'a [u8]) -> Result<Vec<&'a [u8]>, SyncError> {
-    let mut named = Vec::new();
-    for path in paths(changed) {
-        let folder = on_disk(dir, path)
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.is_dir());
-        if !folder {
+/// Whether git takes the folder at `path` for a repository of its own.
+fn is_repository(path: &Path) -> bool {
+    path.join(".git").symlink_metadata().is_ok()
+}
+
+/// Whether something git can commit in its own name is at `path`: anything but a plain folder.
+pub(super) fn is_committable(dir: &Path, path: &[u8]) -> bool {
+    let at = on_disk(dir, path);
+    at.symlink_metadata()
+        .is_ok_and(|meta| !meta.is_dir() || is_repository(&at))
+}
+
+/// The paths of `changed`, which differ between `HEAD` and the index, that a commit has to name.
+/// One `HEAD` does not hold is left out unless it is a regular file, though staged by hand. Git
+/// cannot name a file whose place a folder took, but naming a file in that folder replaces it;
+/// with none there, the folder is refused.
+pub(super) fn to_name<'a>(
+    dir: &Path,
+    held: &[Held],
+    changed: &'a [u8],
+) -> Result<Vec<&'a [u8]>, SyncError> {
+    let held: HashMap<&[u8], Kind> = held.iter().map(|h| (h.path.as_slice(), h.kind)).collect();
+    let (old, new): (Vec<&[u8]>, Vec<&[u8]>) = paths(changed).partition(|p| held.contains_key(p));
+    let mut named: Vec<&[u8]> = new.into_iter().filter(|p| is_plain_file(dir, p)).collect();
+    let filled: HashSet<&[u8]> = named
+        .iter()
+        .flat_map(|p| folders_of(p))
+        .map(|(_, folder)| folder)
+        .collect();
+    for path in old {
+        let found = on_disk(dir, path).symlink_metadata();
+        // A link would tell the team its target, but a repository never stops a save.
+        if held.get(path) == Some(&Kind::Repository) && found.as_ref().is_ok_and(|m| m.is_symlink())
+        {
+            continue;
+        }
+        if found.is_err() || is_committable(dir, path) {
             named.push(path);
-        } else if !paths(changed).any(|p| folders_of(p).any(|(_, above)| above == path)) {
+        } else if !filled.contains(path) {
             return Err(linked_file(path));
         }
     }

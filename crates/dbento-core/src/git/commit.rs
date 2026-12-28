@@ -4,7 +4,8 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use super::shape::{
-    Held, check_shapes, held, is_plain_file, missing_or_readable, paths, pathspec_file, to_name,
+    check_shapes, held, is_committable, is_plain_file, missing_or_readable, paths, pathspec_file,
+    to_name,
 };
 use super::{GitError, GitOptions, SyncError, run};
 use crate::team::Binding;
@@ -22,7 +23,7 @@ pub(super) const ALWAYS_LOCAL: [&str; 3] = [".dbento-export-*", "*.wal", "*.db3"
 /// files git holds is not a readable folder, and with `LinkedFile` when such a file is a link or
 /// the like. A folder of new files may take a query's or snippet's place, but not a root file's.
 /// New files that are ignored, that are not regular files or that match [`ALWAYS_LOCAL`] stay
-/// local.
+/// local, and a new link or repository staged by hand stays staged.
 pub fn commit_pending(
     binding: &Binding,
     message: &str,
@@ -36,13 +37,14 @@ pub fn commit_pending(
         run::Reach::Local,
         opts,
     )?;
-    let has_head = head.status.success();
-    let mut held = held(dir, &WORKSPACE_PATHS, has_head, opts)?;
+    let held = if head.status.success() {
+        held(dir, &WORKSPACE_PATHS, opts)?
+    } else {
+        Vec::new()
+    };
     check_shapes(dir, &held)?;
-    // A save that failed halfway in an older version may have left deletes in the index.
-    if has_head {
-        let reset = [&["reset", "-q", "--"], WORKSPACE_PATHS.as_slice()].concat();
-        local(&reset, dir, opts)?;
+    if !held.is_empty() {
+        undo_deletes(dir, opts)?;
     }
     // After the check, a root of the wrong shape can only be one git holds nothing below. It is
     // left alone, so that a pull can bring the folder back.
@@ -56,12 +58,13 @@ pub fn commit_pending(
     if usable.is_empty() {
         return Ok(false);
     }
-    // Git fails on a path it holds nothing of.
-    let known: Vec<&str> = usable
-        .iter()
-        .copied()
-        .filter(|root| held.iter().any(|h| h.is_at(root)))
-        .collect();
+    // Git fails on a root the index holds nothing of.
+    let mut known = Vec::new();
+    for root in &usable {
+        if !local(&["ls-files", "-z", "--", root], dir, opts)?.is_empty() {
+            known.push(*root);
+        }
+    }
     if !known.is_empty() {
         let update = [&["add", "-u", "--"], known.as_slice()].concat();
         local(&update, dir, opts)?;
@@ -80,16 +83,16 @@ pub fn commit_pending(
         "--",
     ];
     let changed = local(&[&diff, usable.as_slice()].concat(), dir, opts)?;
-    if changed.is_empty() {
+    // The commit reads every path from disk once more, so the shapes must still hold.
+    check_shapes(dir, &held)?;
+    let named = to_name(dir, &held, &changed)?;
+    if named.is_empty() {
         return Ok(false);
     }
-    // The commit reads every path from disk once more, so the shapes must still hold.
-    held.extend(new.into_iter().map(Held::file));
-    check_shapes(dir, &held)?;
     // Naming the paths keeps a file staged by hand out of the commit. Without links git would
     // keep an edited file a link when the team holds it as one, and with whole folders named it
     // would turn the untouched ones into files.
-    let list = pathspec_file(to_name(dir, &changed)?)?;
+    let list = pathspec_file(named)?;
     let commit = ["-c", "core.symlinks=true", "commit", "-q", "-m", message];
     local(
         &with_paths(&commit, &list),
@@ -97,6 +100,29 @@ pub fn commit_pending(
         &with_identity(binding, opts)?,
     )?;
     Ok(true)
+}
+
+/// Takes back a staged delete of a path that is still on disk, as an older version left behind
+/// when a save failed halfway. Anything else staged stays: a query may be added by force.
+fn undo_deletes(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
+    let deleted = [
+        "diff",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "--diff-filter=D",
+        "-z",
+        "--",
+    ];
+    let deleted = local(&[&deleted, WORKSPACE_PATHS.as_slice()].concat(), dir, opts)?;
+    let there: Vec<&[u8]> = paths(&deleted)
+        .filter(|path| is_committable(dir, path))
+        .collect();
+    if !there.is_empty() {
+        let list = pathspec_file(there)?;
+        local(&with_paths(&["reset", "-q"], &list), dir, opts)?;
+    }
+    Ok(())
 }
 
 /// The regular files below `roots` that git neither holds nor ignores and that may leave this

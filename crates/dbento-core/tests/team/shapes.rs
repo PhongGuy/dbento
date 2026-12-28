@@ -73,7 +73,7 @@ fn a_file_in_place_of_a_team_folder_is_refused() {
 }
 
 fn file(path: &str) -> String {
-    format!("{path} must be a regular file and not a link; nothing was synced")
+    format!("{path} must be a regular file, not a link or a folder; nothing was synced")
 }
 
 #[test]
@@ -136,6 +136,183 @@ fn an_empty_folder_in_place_of_a_query_waits_for_its_first_file() {
         sb.origin_show("queries/a.sql/b.sql").as_deref(),
         Some("select 2;\n")
     );
+}
+
+/// Makes a repository of its own at `at` with one commit.
+fn nest(sb: &Sandbox, at: &Path) {
+    write(at, "z.sql", "own\n");
+    sb.git(at, &["init", "-q"]);
+    sb.git(at, &["add", "-A"]);
+    sb.git(at, &["commit", "-qm", "own"]);
+}
+
+// Older versions committed such a repository as the id of its commit.
+#[test]
+fn a_repository_the_team_holds_follows_and_never_stops_a_save() {
+    let sb = Sandbox::new();
+    let w = team(&sb);
+    let nested = w.join("queries/nested");
+    nest(&sb, &nested);
+    sb.git(&w, &["add", "-A"]);
+    sb.git(&w, &["commit", "-qm", "as an older version"]);
+    sb.git(&w, &["push", "-q", "origin", "main"]);
+    sb.git(&nested, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    write(&w, "dbento.toml", "name = \"two\"\n");
+    synced(&sb, &w);
+    let args = [
+        "--git-dir",
+        "origin.git",
+        "rev-parse",
+        "main:queries/nested",
+    ];
+    let pushed = sb.git(sb.path(), &args);
+    assert_eq!(pushed.trim(), sb.rev(&nested, "HEAD"));
+    let toml = sb.origin_show("dbento.toml");
+    assert_eq!(toml.as_deref(), Some("name = \"two\"\n"));
+
+    // Taken out of the index by hand, it is still there and still the team's.
+    sb.git(&w, &["rm", "-q", "--cached", "queries/nested"]);
+    write(&w, "dbento.toml", "name = \"three\"\n");
+    synced(&sb, &w);
+    assert_eq!(sb.git(sb.path(), &args), pushed);
+}
+
+// Older versions pushed whatever stood at a root, and deleted the files below it.
+#[test]
+fn a_root_folder_the_team_holds_as_a_file_or_a_link_can_be_put_back() {
+    for root in ["queries", "snippets"] {
+        for link in [false, true] {
+            let what = format!("{root}, link {link}");
+            let sb = Sandbox::new();
+            let w = team(&sb);
+            fs::remove_dir_all(w.join(root)).unwrap();
+            write(&w, root, "../away");
+            sb.git(&w, &["add", "-A"]);
+            sb.git(&w, &["commit", "-qm", "damage"]);
+            sb.git(&w, &["push", "-q", "origin", "main"]);
+            if link {
+                commit_as_link(&sb, &w, &[root]);
+            }
+            let held = if link { "120000" } else { "100644" };
+            assert!(origin(&sb).contains(&format!("{held} {root}")), "{what}");
+            fs::remove_file(w.join(root)).unwrap();
+            write(&w, &format!("{root}/a.sql"), "back\n");
+            synced(&sb, &w);
+            let back = sb.origin_show(&format!("{root}/a.sql"));
+            assert_eq!(back.as_deref(), Some("back\n"), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_repository_in_place_of_a_link_the_team_holds_is_refused() {
+    let sb = Sandbox::new();
+    let w = team(&sb);
+    write(&w, "queries/l.sql", "../../x");
+    commit_as_link(&sb, &w, &["queries/l.sql"]);
+    fs::remove_file(w.join("queries/l.sql")).unwrap();
+    nest(&sb, &w.join("queries/l.sql"));
+    refused(&sb, &w, &file("queries/l.sql"));
+}
+
+#[test]
+fn an_ignored_query_added_by_force_syncs() {
+    let sb = Sandbox::new();
+    let w = team(&sb);
+    write(&w, ".gitignore", "queries/own*\n");
+    write(&w, "queries/own.sql", "forced\n");
+    write(&w, "queries/own2.sql", "local\n");
+    sb.git(&w, &["add", "-f", "queries/own.sql"]);
+    synced(&sb, &w);
+    let forced = sb.origin_show("queries/own.sql");
+    assert_eq!(forced.as_deref(), Some("forced\n"));
+    assert_eq!(sb.origin_show("queries/own2.sql"), None);
+}
+
+#[test]
+fn a_query_only_announced_to_git_syncs() {
+    let sb = Sandbox::new();
+    let w = team(&sb);
+    write(&w, "queries/n.sql", "new\n");
+    sb.git(&w, &["add", "-N", "queries/n.sql"]);
+    synced(&sb, &w);
+    assert_eq!(sb.origin_show("queries/n.sql").as_deref(), Some("new\n"));
+}
+
+#[test]
+fn an_index_an_older_version_left_half_staged_syncs_what_is_on_disk() {
+    // The edits staged, then every query as deleted with a link in the folder's place.
+    for linked in [false, true] {
+        let sb = Sandbox::new();
+        let w = team(&sb);
+        write(&w, ".gitignore", "queries\n");
+        write(&w, "queries/a.sql", "select 2;\n");
+        if linked {
+            sb.git(&w, &["rm", "-rq", "--cached", "queries"]);
+            write(&w, "t", "/away");
+            let id = sb.git(&w, &["hash-object", "-w", "t"]);
+            fs::remove_file(w.join("t")).unwrap();
+            let entry = format!("120000,{},queries", id.trim());
+            sb.git(&w, &["update-index", "--add", "--cacheinfo", &entry]);
+        }
+        let paths: &[&str] = if linked {
+            &["add", ".gitignore", "dbento.toml"]
+        } else {
+            &["add", ".gitignore", "dbento.toml", "queries/a.sql"]
+        };
+        sb.git(&w, &[paths, &["-f"]].concat());
+        let mut want = origin(&sb);
+        want.push("100644 .gitignore".to_owned());
+        want.sort();
+        synced(&sb, &w);
+        let mut got = origin(&sb);
+        got.sort();
+        assert_eq!(got, want, "linked {linked}");
+        let edited = sb.origin_show("queries/a.sql");
+        assert_eq!(edited.as_deref(), Some("select 2;\n"), "linked {linked}");
+        assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{linked}");
+    }
+}
+
+#[test]
+fn queries_taken_out_of_the_index_and_the_folder_are_deleted() {
+    let sb = Sandbox::new();
+    let w = team(&sb);
+    sb.git(&w, &["rm", "-rq", "queries"]);
+    synced(&sb, &w);
+    assert!(origin(&sb).iter().all(|l| !l.contains("queries")));
+}
+
+/// Stages a link and a repository by hand in `w` and asserts that a save takes neither, leaves
+/// both staged and still takes a new query.
+fn stays_staged(sb: &Sandbox, w: &Path) {
+    write(w, "queries/new.sql", "new\n");
+    nest(sb, &w.join("queries/nested"));
+    let mut staged = vec!["queries/nested"];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/private/path", w.join("queries/l.sql")).unwrap();
+        staged.insert(0, "queries/l.sql");
+    }
+    sb.git(w, &[&["add", "--"], staged.as_slice()].concat());
+    let saved = commit_pending(&binding(w), SAVE_MESSAGE, &sb.options()).unwrap();
+    assert!(saved, "the new query is saved");
+    let tree = sb.git(w, &["ls-tree", "-r", "--name-only", "HEAD", "queries"]);
+    assert!(tree.contains("queries/new.sql"), "{tree}");
+    assert!(staged.iter().all(|p| !tree.contains(p)), "{tree}");
+    let still = sb.git(w, &["diff", "--cached", "--name-only"]);
+    assert_eq!(still.lines().collect::<Vec<_>>(), staged, "still staged");
+    let again = commit_pending(&binding(w), SAVE_MESSAGE, &sb.options()).unwrap();
+    assert!(!again, "nothing is left to save");
+}
+
+#[test]
+fn a_link_or_repository_staged_by_hand_stays_out_of_a_save_and_staged() {
+    let sb = Sandbox::new();
+    stays_staged(&sb, &team(&sb));
+    let sb = Sandbox::new();
+    sb.git(sb.path(), &["init", "-q", "-b", "main", "w"]);
+    stays_staged(&sb, &sb.path().join("w"));
 }
 
 #[test]
@@ -327,9 +504,27 @@ mod unix {
             write(&w, ".gitignore", "*.db\n");
             synced(&sb, &w);
             link_away(&sb, &w, at);
-            let why = format!("{at} must be a regular file and not a link; nothing was synced");
-            refused(&sb, &w, &why);
+            refused(&sb, &w, &file(at));
         }
+    }
+
+    #[test]
+    fn a_link_in_place_of_a_repository_the_team_holds_is_left_out_of_a_save() {
+        let sb = Sandbox::new();
+        let w = team(&sb);
+        let nested = w.join("queries/nested");
+        nest(&sb, &nested);
+        sb.git(&w, &["add", "-A"]);
+        sb.git(&w, &["commit", "-qm", "as an older version"]);
+        sb.git(&w, &["push", "-q", "origin", "main"]);
+        let before = origin(&sb);
+        fs::remove_dir_all(&nested).unwrap();
+        symlink("/private/path", &nested).unwrap();
+        write(&w, "dbento.toml", "name = \"two\"\n");
+        synced(&sb, &w);
+        assert_eq!(origin(&sb), before);
+        let toml = sb.origin_show("dbento.toml");
+        assert_eq!(toml.as_deref(), Some("name = \"two\"\n"));
     }
 
     #[test]
