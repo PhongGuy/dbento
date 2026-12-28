@@ -48,9 +48,9 @@ pub(crate) struct Unconfirmed {
     /// A statement that may have committed ran in that block, such as a CALL, so nobody can say
     /// that a loss rolls it back.
     may_have_committed: bool,
-    /// A SurrealDB unit and whether it could save changes. Each of its results asks again, and a
-    /// long text takes long to read.
-    unit: OnceLock<(String, bool)>,
+    /// A SurrealDB unit, its class's `writes` and whether it could save changes. Each of its
+    /// results asks again, and a long text takes long to read.
+    unit: OnceLock<(String, Writes, bool)>,
     /// The caller has heard what the lost block, or a write nobody confirmed, left behind.
     loss_told: bool,
 }
@@ -176,8 +176,14 @@ impl Unconfirmed {
         if self.engine != Engine::Surrealdb {
             return ask();
         }
-        let (unit, persists) = self.unit.get_or_init(|| (sql.to_owned(), ask()));
-        if unit == sql { *persists } else { ask() }
+        let (unit, writes, persists) = self.unit.get_or_init(|| (sql.to_owned(), c.writes, ask()));
+        // A later result's class may be raised. Only `Writes::No` needs the text read, so asking
+        // again for a raised one costs nothing.
+        if *writes == c.writes && unit == sql {
+            *persists
+        } else {
+            ask()
+        }
     }
 
     /// `seen` for the `execute` of a statement that `sending` called `persists`.
@@ -762,6 +768,28 @@ mod tests {
         // The next unit has an answer of its own.
         let (can, _) = asked(&mut flag, "SELECT 1 -- commit\r, 2", false);
         assert!(!can);
+    }
+
+    /// The server may count more statements than the lexer saw, which raises the later results.
+    #[test]
+    fn a_later_surrealdb_result_is_judged_by_its_own_class() {
+        let class = |writes| Classification {
+            writes,
+            ..steering()
+        };
+        let unit = "LET $x = 1; RETURN true || 1.. / 2; SELECT * FROM bare; RETURN 7 / 2";
+        let mut flag = Unconfirmed::new(Engine::Surrealdb, false);
+        for (writes, want) in [
+            (Writes::No, false),
+            (Writes::Unknown, true),
+            (Writes::Unknown, true),
+            (Writes::No, false),
+        ] {
+            let c = class(writes);
+            assert_eq!(flag.can_persist(unit, &c, TxnState::Unknown), want);
+            assert_eq!(flag.sending(unit, &c, TxnState::Unknown), want);
+            flag.next(Some(Ok(())), true);
+        }
     }
 
     /// The COMMIT was a text of its own before the disputed comment joined it to what is ahead.
