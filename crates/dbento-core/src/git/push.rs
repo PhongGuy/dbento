@@ -52,18 +52,57 @@ pub fn push(binding: &Binding, opts: &GitOptions) -> Result<PushOutcome, SyncErr
     }
 }
 
+/// How often a squash starts over because another program moved the branch meanwhile.
+const SQUASH_TRIES: u32 = 4;
+
 /// With more than one unpushed commit, replace them with one `SAVE_MESSAGE` commit of the same
 /// tree on `origin/<branch>`, so blobs only the dropped commits held are never pushed. The index
-/// is left alone. Returns whether `HEAD` moved; commits that cancel out leave the branch at
-/// `origin/<branch>`.
+/// is left alone. Returns whether the branch moved; commits that cancel out leave it at
+/// `origin/<branch>`. Whatever another program commits or fetches meanwhile is kept, and after an
+/// error the branch holds everything it did.
 pub fn squash_unpushed(binding: &Binding, opts: &GitOptions) -> Result<bool, SyncError> {
     let dir = binding.dir.as_path();
     ensure_on_branch(binding, opts)?;
-    if unpushed(binding, opts)? <= 1 {
-        return Ok(false);
-    }
+    let branch = format!("refs/heads/{}", binding.branch);
     let remote = format!("refs/remotes/origin/{}", binding.branch);
-    let ancestor = ["merge-base", "--is-ancestor", remote.as_str(), "HEAD"];
+    let mut tries = 1;
+    loop {
+        // Another program may move either ref at any time, so each is read once, and every step
+        // below goes by these ids.
+        let old = rev(dir, &branch, opts)?;
+        let onto = rev(dir, &remote, opts)?;
+        let Some(new) = squashed(binding, &old, &onto, opts)? else {
+            return Ok(false);
+        };
+        // Git moves the branch only while it is still at `old`.
+        let why = "dbento: join unsent saves";
+        let moved = local(&["update-ref", "-m", why, &branch, &new, &old], dir, opts);
+        match moved {
+            Ok(_) => return Ok(true),
+            Err(e @ SyncError::Git(GitError::Failed { .. })) if tries < SQUASH_TRIES => {
+                if [old, new].contains(&rev(dir, &branch, opts)?) {
+                    return Err(e);
+                }
+                tries += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The commit that stands for all commits of `old` that `onto` lacks, `onto` itself when they
+/// cancel out; `None` when there is at most one. Moves nothing.
+fn squashed(
+    binding: &Binding,
+    old: &str,
+    onto: &str,
+    opts: &GitOptions,
+) -> Result<Option<String>, SyncError> {
+    let dir = binding.dir.as_path();
+    if count(dir, &format!("{onto}..{old}"), opts)? <= 1 {
+        return Ok(None);
+    }
+    let ancestor = ["merge-base", "--is-ancestor", onto, old];
     let out = run::git(&ancestor, dir, run::Reach::Local, opts)?;
     match out.status.code() {
         Some(0) => {}
@@ -75,29 +114,14 @@ pub fn squash_unpushed(binding: &Binding, opts: &GitOptions) -> Result<bool, Syn
         _ => return Err(failed(&ancestor, out.stderr)),
     }
     // Build the squash from the saved tree rather than the index, so anything staged by hand
-    // stays staged and out of the commit. Saves that cancel out leave the remote tip itself.
-    let old = rev(dir, "HEAD", opts)?;
-    let old_tree = rev(dir, &format!("{old}^{{tree}}"), opts)?;
-    let target = if old_tree == rev(dir, &format!("{remote}^{{tree}}"), opts)? {
-        remote
-    } else {
-        let commit = [
-            "commit-tree",
-            old_tree.as_str(),
-            "-p",
-            remote.as_str(),
-            "-m",
-            SAVE_MESSAGE,
-        ];
-        let made = local(&commit, dir, &with_identity(binding, opts)?)?;
-        String::from_utf8_lossy(&made).trim().to_owned()
-    };
-    // A failed move puts the branch back where it was, so nothing is left half squashed.
-    if let Err(e) = local(&["reset", "-q", "--soft", target.as_str()], dir, opts) {
-        local(&["reset", "-q", "--soft", old.as_str()], dir, opts)?;
-        return Err(e);
+    // stays staged and out of the commit.
+    let tree = rev(dir, &format!("{old}^{{tree}}"), opts)?;
+    if tree == rev(dir, &format!("{onto}^{{tree}}"), opts)? {
+        return Ok(Some(onto.to_owned()));
     }
-    Ok(true)
+    let commit = ["commit-tree", &tree, "-p", onto, "-m", SAVE_MESSAGE];
+    let made = local(&commit, dir, &with_identity(binding, opts)?)?;
+    Ok(Some(String::from_utf8_lossy(&made).trim().to_owned()))
 }
 
 /// The full id `spec` names; it must name something.
@@ -109,7 +133,12 @@ fn rev(dir: &std::path::Path, spec: &str, opts: &GitOptions) -> Result<String, S
 /// How many commits of the bound branch `origin/<branch>` lacks, as the last fetch left it.
 pub fn unpushed(binding: &Binding, opts: &GitOptions) -> Result<u32, SyncError> {
     let range = format!("refs/remotes/origin/{0}..refs/heads/{0}", binding.branch);
-    let out = local(&["rev-list", "--count", range.as_str()], &binding.dir, opts)?;
+    count(&binding.dir, &range, opts)
+}
+
+/// How many commits `range` holds.
+fn count(dir: &std::path::Path, range: &str, opts: &GitOptions) -> Result<u32, SyncError> {
+    let out = local(&["rev-list", "--count", range], dir, opts)?;
     let text = String::from_utf8_lossy(&out);
     text.trim()
         .parse()
