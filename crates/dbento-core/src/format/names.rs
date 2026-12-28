@@ -520,13 +520,15 @@ impl Reader {
             }
             // Only MySQL gets here, which has no RETURNING and takes the word for an alias in a
             // select list or behind a table. What may follow an alias differs by version, so only
-            // the places where none can stand are sure.
+            // the places where none can stand are sure. `INSERT IGNORE returning VALUE (1)` names
+            // a table.
             "returning" => {
                 (f.insert || f.update || s.verb == "delete")
                     && operand
                     && !f.selects
                     && (f.insert || f.clause != Clause::Tables)
                     && next != "("
+                    && !(next == "value" && next2 == "(")
                     && (next == "*" || self.opens_operand(k + 1))
             }
             "returns" => s.verb == "create" && s.object == "function" && prev == ")",

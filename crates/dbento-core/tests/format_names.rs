@@ -449,6 +449,35 @@ fn a_mysql_alias_named_returning_is_kept_before_any_word() {
     }
 }
 
+/// INSERT may leave out INTO, so the word can be the table, with the rows right behind it.
+#[tokio::test]
+async fn a_mysql_table_named_returning_is_kept_before_its_rows() {
+    for (label, fx) in my_fixtures("").await {
+        let mut s = fx.session(SessionOptions::default()).await;
+        let create = "create table returning (a int)";
+        if answer(&mut s, create).await.is_none() {
+            assert!(label.contains("maria"), "{label} refuses the name");
+            continue;
+        }
+        for sql in [
+            "insert ignore returning value (1)",
+            "insert ignore returning value(1), (2)",
+            "insert low_priority returning value (1)",
+            "insert high_priority returning value ()",
+            "replace low_priority returning value (1)",
+            "insert ignore returning values (1)",
+            "insert ignore returning set a = 1",
+            "insert ignore returning (a) value (1)",
+        ] {
+            assert!(answer(&mut s, sql).await.is_some(), "{label}: {sql}");
+            for case in CASES {
+                let out = fmt(Mysql, sql, case);
+                assert!(answer(&mut s, &out).await.is_some(), "{label}: {out}");
+            }
+        }
+    }
+}
+
 /// Ordinary statements with every keyword of the house style in capitals and nothing else.
 const ORDINARY: &[&str] = &[
     "SELECT a, b FROM t WHERE a = 1 AND b IS NOT NULL OR a IN (1, 2) ORDER BY a DESC, b ASC LIMIT 10 OFFSET 5",
