@@ -470,6 +470,34 @@ fn a_short_window_keeps_the_footer_in_view(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn nothing_is_cut_at_the_side_in_the_smallest_window(cx: &mut TestAppContext) {
+    let o = pg_form(cx);
+    click_id(cx, o.win, "new-index-add");
+    let (width, height) = dbento_app::app::MIN_WINDOW;
+    cx.simulate_window_resize(o.win, size(px(width), px(height)));
+    let edge = bounds(cx, o.win, "new-index-name").right();
+    assert!(edge < bounds(cx, o.win, "new-index-body").right());
+    for id in [
+        ("new-index-order", 0usize).into(),
+        ("new-index-remove", 0usize).into(),
+        "new-index-method".into(),
+        ElementId::from("new-index-preview"),
+    ] {
+        let right = bounds(cx, o.win, id.clone()).right();
+        assert!(right <= edge, "{id:?} ends at {right:?}, past {edge:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_checkbox_is_no_wider_than_its_label(cx: &mut TestAppContext) {
+    let o = pg_form(cx);
+    for id in ["new-index-unique", "new-index-concurrently"] {
+        let width = bounds(cx, o.win, id).size.width;
+        assert!(width < px(160.), "{id} is {width:?} wide");
+    }
+}
+
 /// Whether row `n`'s column button lies wholly inside the visible part of the form.
 fn row_in_view(cx: &mut TestAppContext, o: &Opened, n: usize) -> bool {
     let row = bounds(cx, o.win, ("new-index-column", n));
@@ -521,11 +549,20 @@ fn a_long_column_name_is_cut_and_stays_readable(cx: &mut TestAppContext) {
     open_on(cx, &o, "lite", "main");
     ready(cx, &o);
     pick(cx, &o, 0, 0);
-    let (button, order) = (
-        bounds(cx, o.win, ("new-index-column", 0usize)),
-        bounds(cx, o.win, ("new-index-order", 0usize)),
-    );
-    assert!(button.right() <= order.left(), "{button:?} {order:?}");
+    let (width, height) = dbento_app::app::MIN_WINDOW;
+    for window in [None, Some(size(px(width), px(height)))] {
+        if let Some(window) = window {
+            cx.simulate_window_resize(o.win, window);
+        }
+        let (button, order) = (
+            bounds(cx, o.win, ("new-index-column", 0usize)),
+            bounds(cx, o.win, ("new-index-order", 0usize)),
+        );
+        assert!(
+            button.right() <= order.left(),
+            "{window:?}: {button:?} {order:?}"
+        );
+    }
     assert_eq!(
         label_of(cx, o.win, ("new-index-column", 0usize)).as_deref(),
         Some(long)

@@ -392,7 +392,8 @@ impl Render for NewIndexDialog {
                     .children(state)
                     .children(columns)
                     .children(method)
-                    .child(field_row("", unique))
+                    // In a row of its own, so its focus ring hugs the label.
+                    .child(field_row("", h_flex().child(unique)))
                     .children(concurrently)
                     .child(note(
                         "new-index-left-out",
@@ -520,11 +521,14 @@ impl NewIndexDialog {
             };
             note("new-index-method-note", Role::Status, text, theme::dim(cx))
         });
-        let control = v_flex()
-            .gap_1()
-            .child(h_flex().child(picker))
-            .children(limits);
-        Some(field_row("Method", control).items_start())
+        // The note has a row of its own, so the label stays level with the picker.
+        Some(
+            v_flex()
+                .flex_none()
+                .gap_1()
+                .child(field_row("Method", h_flex().child(picker)))
+                .children(limits.map(|limits| field_row("", limits))),
+        )
     }
 
     // The switch to build without blocking writes, on an engine that has it, with its price.
@@ -555,7 +559,10 @@ impl NewIndexDialog {
             text,
             theme::dim(cx),
         );
-        Some(field_row("", v_flex().gap_1().child(switch).child(price)))
+        Some(field_row(
+            "",
+            v_flex().gap_1().child(h_flex().child(switch)).child(price),
+        ))
     }
 
     fn column_row(&self, n: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -624,15 +631,16 @@ impl NewIndexDialog {
             .child(
                 h_flex()
                     .id(("new-index-column-cell", n))
-                    .flex_none()
+                    // Gives way in a narrow window, so the row's other controls stay in view.
                     .w(px(COLUMN_WIDTH))
+                    .min_w_0()
                     .when_some(tip, |cell, tip| {
                         cell.tooltip(move |window, cx| column_tip(tip.clone(), window, cx))
                     })
                     .child(column),
             )
-            .children(order)
-            .children(remove)
+            .children(order.map(|order| div().flex_none().child(order)))
+            .children(remove.map(|remove| div().flex_none().child(remove)))
             .into_any_element()
     }
 
