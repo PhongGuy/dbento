@@ -173,7 +173,7 @@ pub use introspect::{
 
 mod classify;
 mod parse_stack;
-pub use classify::{ends_with_session, leading_keyword};
+pub use classify::{ends_with_session, leading_keyword, makes_only_temporary};
 mod write_check;
 pub use write_check::{WriteQuestion, statement_label, unasked_note, write_question};
 mod explain;

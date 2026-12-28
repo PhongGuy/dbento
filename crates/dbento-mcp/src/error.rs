@@ -37,6 +37,9 @@ pub(crate) struct ToolError {
 /// How a read-only refusal ends.
 const USE_EXECUTE: &str = "; writes and DDL go through the `execute` tool";
 
+/// The end of a refusal of what no tool runs but the user can.
+const IN_THE_APP: &str = " The user can run it in the Dbento app.";
+
 /// What a failed call proves about its write; no class means it is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunClass {
@@ -456,12 +459,32 @@ impl ToolError {
 
     /// This failure of a statement that `execute` refuses too, as a read or as one that ends with
     /// the call: a read-only refusal then says that no tool runs it instead of pointing there.
-    pub(crate) fn not_for_execute(mut self) -> Self {
+    pub(crate) fn not_for_execute(self) -> Self {
+        self.refused_by_both(
+            "`execute` takes only writes, so it refuses this too",
+            IN_THE_APP,
+        )
+    }
+
+    /// `not_for_execute` for a statement that makes only a temporary object. A libSQL server
+    /// refuses most of those itself, so there the app is not named as a way out.
+    pub(crate) fn temporary_for_execute(self, engine: Engine) -> Self {
+        let way_out = if engine == Engine::Libsql {
+            ""
+        } else {
+            IN_THE_APP
+        };
+        self.refused_by_both(
+            "`execute` refuses this too, since a temporary object is gone when the call ends",
+            way_out,
+        )
+    }
+
+    /// Puts `why` in place of the pointer to `execute`, where a read-only refusal has one, and
+    /// ends with `way_out`.
+    fn refused_by_both(mut self, why: &str, way_out: &str) -> Self {
         if let Some(refusal) = self.message.strip_suffix(USE_EXECUTE) {
-            self.message = format!(
-                "{refusal}; `execute` takes only writes, so it refuses this too: this server \
-                 cannot run it. The user can run it in the Dbento app."
-            );
+            self.message = format!("{refusal}; {why}: this server cannot run it.{way_out}");
         }
         self
     }
