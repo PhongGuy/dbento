@@ -543,10 +543,15 @@ impl Served {
     // session also refuses a sure write, and transaction control, which the fence owns.
     fn refusal(&self, unit: &Unit, class: &Classification) -> Option<ExecuteError> {
         if unit.refused_use {
+            let reason = if unit.use_past_script {
+                "USE must be a statement of its own, and the script before it cannot be read for \
+                 sure; send the USE alone"
+            } else {
+                "USE must be a statement of its own with literal names, before any LET and \
+                 outside a transaction"
+            };
             return Some(ExecuteError::Unsupported {
-                reason: "USE must be a statement of its own with literal names, before any LET \
-                         and outside a transaction"
-                    .to_owned(),
+                reason: reason.to_owned(),
             });
         }
         self.rules.read_only?;

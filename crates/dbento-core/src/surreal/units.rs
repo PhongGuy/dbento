@@ -40,6 +40,8 @@ pub(crate) struct Unit {
     /// The unit holds a `USE` that `execute` must refuse: inside a multi-statement unit, nested,
     /// or with a target the literal grammar does not wholly consume.
     pub(crate) refused_use: bool,
+    /// The refusal is for a `USE` past a script that cannot be read for sure.
+    pub(crate) use_past_script: bool,
     /// The unit starts with `BEGIN`, so a failure ends what follows it.
     pub(crate) transaction: bool,
     /// An unterminated token ended the unit.
@@ -97,7 +99,8 @@ pub(crate) fn units(src: &str) -> Vec<Unit> {
             last = statements.len() - 1;
         }
         let mut unit = unit(src, &toks, &others, &statements[first..=last]);
-        unit.refused_use |= hides_use(&unit.range);
+        unit.use_past_script = hides_use(&unit.range);
+        unit.refused_use |= unit.use_past_script;
         out.push(unit);
         first = last + 1;
     }
@@ -343,6 +346,7 @@ fn unit(src: &str, toks: &[Tok], others: &[Vec<Tok>], held: &[Statement]) -> Uni
         range,
         statements,
         refused_use,
+        use_past_script: false,
         transaction: begins(toks) && others.iter().all(|toks| begins(toks)),
         kind: target.map_or(UnitKind::Text, UnitKind::Use),
         lex_error,

@@ -740,7 +740,6 @@ mod tests {
         }
     }
 
-    /// The COMMIT was a text of its own before the disputed comment joined it to what is ahead.
     #[test]
     fn a_surrealdb_unit_is_read_once_for_all_its_results() {
         use crate::surreal::lex::SCANS;
@@ -765,6 +764,7 @@ mod tests {
         assert!(!can);
     }
 
+    /// The COMMIT was a text of its own before the disputed comment joined it to what is ahead.
     #[test]
     fn a_commit_behind_a_disputed_comment_may_persist() {
         let engine = Engine::Surrealdb;
