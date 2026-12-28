@@ -688,6 +688,7 @@ fn ended_by(e: SyncError) -> Ended {
         | SyncError::WrongBranch { .. }
         | SyncError::UnusableFolder { .. }
         | SyncError::LinkedFile { .. }
+        | SyncError::InTheWay { .. }
         | SyncError::Diverged { .. }
         | SyncError::BranchGone { .. }
         | SyncError::Io(_)) => Ended::Failed(other.to_string()),

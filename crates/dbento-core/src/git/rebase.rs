@@ -10,9 +10,10 @@ use std::path::Path;
 
 use super::commit::{commit_pending, ensure_on_branch, failed, local, with_identity};
 use super::push::remote_tip;
-use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError, run};
+use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError, explained, run};
 use crate::team::{Binding, ConflictStore, merge_workspace_text};
 use crate::workspace::Workspace;
+use crate::{Landing, Over};
 
 /// The message of the commit that re-applies the local changes after a conflict.
 const FALLBACK_MESSAGE: &str = "Keep local changes";
@@ -20,6 +21,8 @@ const FALLBACK_MESSAGE: &str = "Keep local changes";
 const MERGE_MESSAGE: &str = "Merge dbento.toml";
 /// The workspace file merged per entry instead of by line.
 const TOML: &str = "dbento.toml";
+/// Makes a merge or checkout refuse to write over an ignored file, as it does for any other.
+pub(crate) const KEEP_IGNORED: &str = "--no-overwrite-ignore";
 
 /// What a pull does with dbento.toml once the rebase is over, decided before it starts.
 enum TomlPlan {
@@ -73,7 +76,8 @@ pub enum ConflictKind {
 /// Save pending workspace changes, fetch the bound branch from `origin` and bring the local
 /// branch onto it: a fast-forward when nothing is unpushed, otherwise a rebase. A rebase that
 /// stops on a conflict falls back to the remote tip, keeping each conflicted path's local side
-/// in `store`; one git refuses before starting is an error and changes nothing.
+/// in `store`; one git refuses before starting is an error and changes nothing, `InTheWay` when
+/// files git does not hold are why. An error leaves the folder on its branch.
 pub fn pull_rebase(
     binding: &Binding,
     store: &ConflictStore,
@@ -94,10 +98,11 @@ pub fn pull_rebase(
     }
     if ahead == 0 {
         local(
-            &["merge", "-q", "--ff-only", remote_ref.as_str()],
+            &["merge", "-q", "--ff-only", KEEP_IGNORED, &remote_ref],
             dir,
             opts,
-        )?;
+        )
+        .map_err(|e| explained(e, dir, &local_ref, &remote_ref, opts))?;
         return Ok(Pulled::FastForwarded);
     }
     // Pin both tips by id, so the fallback compares exactly what the rebase saw.
@@ -110,24 +115,47 @@ pub fn pull_rebase(
         Some(base) => plan_toml(dir, base, &mine, &theirs, opts)?,
         None => TomlPlan::Untouched,
     };
-    let args = [
+    let rebase = [
         "rebase",
         "--no-autostash",
         "--no-autosquash",
         "--no-update-refs",
         theirs.as_str(),
+        branch.as_str(),
     ];
-    let out = run::git(
-        &args,
-        dir,
-        run::Reach::Local,
-        &with_identity(binding, opts)?,
-    )?;
-    if out.status.success() {
-        return settle_rebased(binding, &mine, &theirs, plan, store, opts);
-    }
+    let who = with_identity(binding, opts)?;
+    // A rebase writes over ignored files and has no flag against it, so a checkout that has one
+    // goes to the server's tip first. From there the rebase only replays files git holds.
+    let go = ["checkout", "-q", KEEP_IGNORED, "--detach", theirs.as_str()];
+    let gone = local(&go, dir, opts).map_err(|e| explained(e, dir, &mine, &theirs, opts));
+    let out = match gone.and_then(|_| Ok(run::git(&rebase, dir, run::Reach::Local, &who)?)) {
+        Ok(out) if out.status.success() => {
+            return settle_rebased(binding, &mine, &theirs, plan, store, opts);
+        }
+        Ok(out) => out,
+        Err(e) => {
+            back_to_branch(binding, opts)?;
+            return Err(e);
+        }
+    };
     // Only a rebase that left its state folder stopped on a conflict; one refused before it
-    // began, such as over a dirty tree, changed nothing and is reported as git said.
+    // began, such as over a dirty tree, is reported as git said.
+    let stopped = rebase_under_way(dir, opts);
+    back_to_branch(binding, opts)?;
+    if !stopped? {
+        return Err(failed(&rebase, out.stderr));
+    }
+    let base = match base {
+        Some(base) => base,
+        None => String::from_utf8_lossy(&local(&["merge-base", &mine, &theirs], dir, opts)?)
+            .trim()
+            .to_owned(),
+    };
+    fall_back(binding, &mine, &theirs, &base, plan, store, opts)
+}
+
+/// Whether a rebase has its state on disk.
+fn rebase_under_way(dir: &Path, opts: &GitOptions) -> Result<bool, SyncError> {
     let state = local(
         &[
             "rev-parse",
@@ -139,20 +167,40 @@ pub fn pull_rebase(
         dir,
         opts,
     )?;
-    let stopped = String::from_utf8_lossy(&state)
+    Ok(String::from_utf8_lossy(&state)
         .lines()
-        .any(|p| dir.join(p).symlink_metadata().is_ok());
-    if !stopped {
-        return Err(failed(&args, out.stderr));
-    }
-    local(&["rebase", "--abort"], dir, opts)?;
-    let base = match base {
-        Some(base) => base,
-        None => String::from_utf8_lossy(&local(&["merge-base", &mine, &theirs], dir, opts)?)
-            .trim()
-            .to_owned(),
+        .any(|p| dir.join(p).symlink_metadata().is_ok()))
+}
+
+/// Puts the folder back on its branch after a rebase that did not finish, even one that was
+/// cancelled: left between commits, no later sync would run.
+fn back_to_branch(binding: &Binding, opts: &GitOptions) -> Result<(), SyncError> {
+    let dir = binding.dir.as_path();
+    let opts = &GitOptions {
+        cancel: None,
+        ..opts.clone()
     };
-    fall_back(binding, &mine, &theirs, &base, plan, store, opts)
+    let stopped = rebase_under_way(dir, opts)?;
+    if stopped && local(&["rebase", "--abort"], dir, opts).is_ok() {
+        return Ok(());
+    }
+    local(&["checkout", "-q", &binding.branch, "--"], dir, opts)?;
+    // A rebase stopped while it wrote its state cannot be aborted, only forgotten.
+    if stopped {
+        local(&["rebase", "--quit"], dir, opts)?;
+    }
+    Ok(())
+}
+
+/// Writes the merged dbento.toml over whatever is there, a link itself and never its target,
+/// and stages it as a file even when the team holds it as a link.
+fn write_merged(dir: &Path, text: &str, opts: &GitOptions) -> Result<(), SyncError> {
+    let landing =
+        Landing::begin_unfollowed(&dir.join(TOML), Over::Anything).map_err(io::Error::other)?;
+    landing.file().write_all(text.as_bytes())?;
+    landing.land().map_err(io::Error::other)?;
+    local(&["-c", "core.symlinks=true", "add", "--", TOML], dir, opts)?;
+    Ok(())
 }
 
 /// The merge-base of `mine` and `theirs`, `None` when git names none.
@@ -224,10 +272,7 @@ fn settle_rebased(
     let mut files = Vec::new();
     match plan {
         TomlPlan::Untouched => return Ok(Pulled::Rebased),
-        TomlPlan::Merged(text) => {
-            fs::write(dir.join(TOML), text)?;
-            local(&["add", "--", TOML], dir, opts)?;
-        }
+        TomlPlan::Merged(text) => write_merged(dir, &text, opts)?,
         TomlPlan::Failed => {
             let id =
                 blob(dir, mine, TOML, opts)?.ok_or_else(|| unexpected("no local dbento.toml"))?;
@@ -306,8 +351,8 @@ pub(crate) fn fetch(binding: &Binding, opts: &GitOptions) -> Result<(), SyncErro
 }
 
 /// After an aborted rebase: keep each conflicted path's local side in the store, and only
-/// once all of them are on disk reset to `theirs` and commit every other local change again.
-/// A merged dbento.toml is no conflict: its text is written over theirs and committed too.
+/// once all of them are on disk move the branch to `theirs` and commit every other local change
+/// again. A merged dbento.toml is no conflict: its text is written over theirs and committed too.
 fn fall_back(
     binding: &Binding,
     mine: &str,
@@ -345,7 +390,14 @@ fn fall_back(
             kind,
         });
     }
-    local(&["reset", "-q", "--hard", theirs], dir, opts)?;
+    // A refused checkout moves nothing, where a hard reset would write over ignored files.
+    let branch = binding.branch.as_str();
+    local(
+        &["checkout", "-q", KEEP_IGNORED, "-B", branch, theirs],
+        dir,
+        opts,
+    )
+    .map_err(|e| explained(e, dir, mine, theirs, opts))?;
 
     // Every local change outside the conflicts goes back on top of the remote tip.
     let (mut restore, mut remove) = (vec![], vec![]);
@@ -372,8 +424,7 @@ fn fall_back(
     }
     // Written last, so no restore can overwrite the merge.
     if let Some(text) = merged {
-        fs::write(dir.join(TOML), text)?;
-        local(&["add", "--", TOML], dir, opts)?;
+        write_merged(dir, &text, opts)?;
     }
     commit_if_staged(binding, FALLBACK_MESSAGE, opts)?;
     Ok(if files.is_empty() {

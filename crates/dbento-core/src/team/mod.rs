@@ -31,8 +31,9 @@ pub(crate) use toml_merge::merge_workspace_text;
 
 use crate::git::run::{self, Reach};
 use crate::git::{
-    ConflictFile, GitOptions, Pulled, PushOutcome, Refusal, SyncError, ensure_on_branch, fetch,
-    pull_rebase, push, repo_lock, squash_unpushed, unpushed,
+    ConflictFile, GitOptions, KEEP_IGNORED, Pulled, PushOutcome, Refusal, SyncError, clashes,
+    ensure_on_branch, explained, fetch, few, pull_rebase, push, repo_lock, squash_unpushed,
+    unpushed,
 };
 use crate::paths::StatePaths;
 
@@ -142,6 +143,8 @@ pub enum ReadBlock {
     Edits(Vec<String>),
     /// Commits made before the demotion.
     Commits(u32),
+    /// Files git ignores that stand where the server has files, sorted.
+    InTheWay(Vec<String>),
 }
 
 impl std::fmt::Display for ReadBlock {
@@ -152,6 +155,11 @@ impl std::fmt::Display for ReadBlock {
             }
             ReadBlock::Commits(1) => f.write_str("1 local commit blocks updates"),
             ReadBlock::Commits(n) => write!(f, "{n} local commits block updates"),
+            ReadBlock::InTheWay(paths) => write!(
+                f,
+                "your own files are in the way of updates ({}); move or rename them",
+                few(paths)
+            ),
         }
     }
 }
@@ -250,24 +258,16 @@ fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError
     if !blocked.is_empty() {
         return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Edits(blocked)));
     }
-    run::git_ok(
-        &["merge", "-q", "--ff-only", target.as_str()],
-        &binding.dir,
-        Reach::Local,
-        opts,
-    )?;
-    Ok(SyncOutcome::ReadOnly)
-}
-
-/// Whether two paths stand on the same spot: equal, or one is a directory holding the other,
-/// as a local file `x` does against an incoming `x/y`.
-fn clashes(a: &str, b: &str) -> bool {
-    let under = |inner: &str, outer: &str| {
-        inner
-            .strip_prefix(outer)
-            .is_some_and(|rest| rest.starts_with('/'))
-    };
-    a == b || under(a, b) || under(b, a)
+    // Ignored files are not looked for above, so git itself has to hold back for them.
+    let merge = ["merge", "-q", "--ff-only", KEEP_IGNORED, target.as_str()];
+    let merged = run::git_ok(&merge, &binding.dir, Reach::Local, opts);
+    match merged.map_err(|e| explained(e.into(), &binding.dir, "HEAD", &target, opts)) {
+        Ok(_) => Ok(SyncOutcome::ReadOnly),
+        Err(SyncError::InTheWay { paths }) => {
+            Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::InTheWay(paths)))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The stdout of a local git call in the folder, lossily decoded.

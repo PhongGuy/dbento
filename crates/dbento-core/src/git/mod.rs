@@ -9,6 +9,7 @@ mod rebase;
 mod refusal;
 pub(crate) mod run;
 mod shape;
+mod way;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -23,9 +24,10 @@ pub use commit::commit_pending;
 pub(crate) use commit::ensure_on_branch;
 pub use lock::{RepoLock, repo_lock};
 pub use push::{PushOutcome, push, remote_tip, squash_unpushed, unpushed};
-pub(crate) use rebase::fetch;
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
+pub(crate) use rebase::{KEEP_IGNORED, fetch};
 pub use refusal::{Finding, Refusal, parse_refusal, redact_token, rule_text};
+pub(crate) use way::{clashes, explained, few};
 
 /// How a team sync calls git: extra environment, time limits and an optional cancel flag.
 #[derive(Clone)]
@@ -242,6 +244,17 @@ pub enum SyncError {
     LinkedFile {
         /// The path relative to the workspace, `/`-separated.
         path: String,
+    },
+    /// Files git does not hold, ignored ones included, stand where the server's commits have
+    /// some; none was overwritten, and a save made before the pull stays a local commit.
+    #[error(
+        "the team has files where you have your own: {}; move or rename yours, then sync again; \
+         nothing was overwritten",
+        few(paths)
+    )]
+    InTheWay {
+        /// The user's files relative to the workspace, `/`-separated and sorted.
+        paths: Vec<String>,
     },
     /// Another sync held the repository lock for the whole wait.
     #[error("another Dbento is syncing this workspace; try again")]

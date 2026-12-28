@@ -12,12 +12,17 @@ use crate::team::Binding;
 /// The paths a team workspace syncs; everything else stays local.
 const WORKSPACE_PATHS: [&str; 4] = ["dbento.toml", "queries", "snippets", ".gitignore"];
 
+/// New files a save leaves out whatever `.gitignore` says: the temporary files Dbento writes
+/// beside a file it replaces, and databases an older join `.gitignore` does not name.
+pub(super) const ALWAYS_LOCAL: [&str; 3] = [".dbento-export-*", "*.wal", "*.db3"];
+
 /// Commit every change to the workspace paths with `message`, leaving other files, staged or
 /// not, alone. Returns whether a commit was made. Refuses without a commit: with `WrongBranch`
 /// when the folder is not cleanly on the bound branch, with `UnusableFolder` when a folder of
 /// files git holds is not a readable folder, and with `LinkedFile` when such a file is a link or
 /// the like. A folder of new files may take a query's or snippet's place, but not a root file's.
-/// New files that are ignored, or that are not regular files, stay local.
+/// New files that are ignored, that are not regular files or that match [`ALWAYS_LOCAL`] stay
+/// local.
 pub fn commit_pending(
     binding: &Binding,
     message: &str,
@@ -94,10 +99,16 @@ pub fn commit_pending(
     Ok(true)
 }
 
-/// The regular files below `roots` that git neither holds nor ignores.
+/// The regular files below `roots` that git neither holds nor ignores and that may leave this
+/// machine.
 fn new_files(dir: &Path, roots: &[&str], opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
-    let list = ["ls-files", "-z", "--others", "--exclude-standard", "--"];
-    let out = local(&[&list, roots].concat(), dir, opts)?;
+    let mut list = vec!["ls-files", "-z", "--others", "--exclude-standard"];
+    for pattern in ALWAYS_LOCAL {
+        list.extend(["-x", pattern]);
+    }
+    list.push("--");
+    list.extend(roots);
+    let out = local(&list, dir, opts)?;
     Ok(paths(&out)
         .filter(|path| is_plain_file(dir, path))
         .map(<[u8]>::to_vec)

@@ -8,6 +8,7 @@ mod folder;
 #[cfg(unix)]
 #[path = "../holder.rs"]
 mod holder;
+mod in_the_way;
 mod live;
 mod merge;
 mod potluck;
