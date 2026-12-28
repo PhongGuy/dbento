@@ -6,7 +6,7 @@ use super::ConnectionUrlError::{self, BadHost, BadPort, NotAUrl};
 use super::ConnectionUrlError::{OtherString, UnclearEngine, UnclearString};
 use super::{
     Names, PasteInto, QUOTES, Url, UrlConnection, is_connection_url, is_variable, one_line, sql,
-    starts_with_file_url, strip_jdbc, unquoted, value_of,
+    starts_with_file_url, starts_with_scheme, strip_jdbc, unquoted, value_of,
 };
 use crate::Engine;
 use std::net::Ipv6Addr;
@@ -159,7 +159,7 @@ pub(super) fn read(
     }
     match one_line(text) {
         Err(why) => Some(Err(why)),
-        Ok(line) if is_string(line, into) => Some(fill(body(line), form)),
+        Ok(line) if is_string(line, into) => Some(fill(&body(line), form)),
         // Only a comment held the keywords. A URL below it is still a URL.
         Ok(_) => (!is_connection_url(text)).then_some(Err(NotAUrl)),
     }
@@ -169,7 +169,7 @@ pub(super) fn read(
 /// server a password is enough, since no server's name holds `password=`.
 fn is_string(line: &str, into: PasteInto) -> bool {
     let line = line.trim();
-    let body = body(line);
+    let body = body(line).text;
     let first = first_key(body);
     if first != Some(Key::Password) {
         if first.is_none() && starts_as_url(value_of(line).trim_start_matches(QUOTES)) {
@@ -184,22 +184,34 @@ fn is_string(line: &str, into: PasteInto) -> bool {
             return false;
         }
     }
-    let named = first.is_some() && assigned(body).nth(1).is_some();
-    named || (into == PasteInto::Server && assigned(body).any(|key| key == Key::Password))
+    let named = first.is_some() && assigned(body, ANY).nth(1).is_some();
+    let password = |key| key == Key::Password;
+    named || (into == PasteInto::Server && assigned(body, PAIRS).any(password))
+}
+
+struct Body<'a> {
+    text: &'a str,
+    /// Double quotes around the whole were taken off, so a backslash may start an escape.
+    double_quoted: bool,
 }
 
 /// `line` without `export`, quotes around the whole and a `NAME=` that is no keyword. A name is
 /// taken off only before a keyword, so that an unknown option in front stays one.
-fn body(line: &str) -> &str {
+fn body(line: &str) -> Body<'_> {
     let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+    let mut whole = line;
     if let Some((name, value)) = line.split_once('=')
         && is_variable(name)
         && lookup(name).is_none()
         && first_key(value.trim_start().trim_start_matches(QUOTES)).is_some()
     {
-        return unquoted(value.trim_start());
+        whole = value.trim_start();
     }
-    unquoted(line)
+    let text = unquoted(whole);
+    Body {
+        text,
+        double_quoted: text.len() < whole.len() && whole.starts_with('"'),
+    }
 }
 
 fn first_key(text: &str) -> Option<Key> {
@@ -207,20 +219,20 @@ fn first_key(text: &str) -> Option<Key> {
 }
 
 fn starts_as_url(text: &str) -> bool {
-    let scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-');
-    let named = text
-        .split_once("://")
-        .is_some_and(|(s, _)| s.chars().all(scheme));
-    named || strip_jdbc(text).is_some() || starts_with_file_url(text)
+    starts_with_scheme(text) || strip_jdbc(text).is_some() || starts_with_file_url(text)
 }
 
-/// Every known keyword that stands before a `=` at the start of `text` or after a `;`, a quote
-/// or whitespace. Loose on purpose: it finds keywords also where the string has no one reading.
-fn assigned(text: &str) -> impl Iterator<Item = Key> + '_ {
+/// What parts one pair from the next in a string this module reads.
+const PAIRS: &[char] = &[';', '\'', '"', '`'];
+/// The same, with what parts them in other texts.
+const ANY: &[char] = &[';', '\'', '"', '`', ',', '&', '|', '?'];
+
+/// Every known keyword that stands before a `=` at the start of `text` or after one of `ends` or
+/// whitespace. Loose on purpose: it finds keywords also where the string has no one reading.
+fn assigned<'a>(text: &'a str, ends: &'a [char]) -> impl Iterator<Item = Key> + 'a {
     let mut from = 0;
     text.match_indices('=').filter_map(move |(at, _)| {
         let before = &text[from..at];
-        let ends = |c: char| c == ';' || QUOTES.contains(&c);
         let cut = before.rfind(ends).map(|i| i + 1);
         let name = &before[cut.unwrap_or(0)..];
         let whole = from == 0 || cut.is_some() || name.starts_with(char::is_whitespace);
@@ -230,6 +242,43 @@ fn assigned(text: &str) -> impl Iterator<Item = Key> + '_ {
         let first = usize::from(!whole).max(words.len().saturating_sub(5));
         (first..words.len()).find_map(|i| lookup(&words[i..].concat()))
     })
+}
+
+/// Whether a line of `text` gives a value to a name that ends in `password`, `passwd` or `pwd`,
+/// as `DB_PASSWORD=...` and `"password": "..."` do.
+pub(super) fn names_password(text: &str) -> bool {
+    // Without a `=` a line that starts with `/` is a path, such as Cloud SQL's socket folder
+    // `/cloudsql/project:region:instance`, whose parts may end in any word.
+    let path = |line: &str| line.trim_start().starts_with('/') && !line.contains('=');
+    text.lines()
+        .any(|line| !path(line) && assigns_password(line))
+}
+
+/// As [`names_password`] for one line or value, a path included.
+fn assigns_password(line: &str) -> bool {
+    let mut marks = line.match_indices(['=', ':']);
+    marks.any(|(at, mark)| {
+        let (before, after) = (&line[..at], &line[at + 1..]);
+        let name = before.trim_end().trim_end_matches(QUOTES);
+        let bare = mark == ":" && before.len() == name.len();
+        let name = name.to_lowercase();
+        let ends = ["password", "passwd", "pwd"];
+        let named = ends.iter().any(|end| name.ends_with(end));
+        let value = after.trim_matches(|c: char| QUOTES.contains(&c) || c.is_whitespace());
+        // `password:5432` is a host with its port, and `pwd:x@h` a login.
+        let place = bare && (starts_with_port(after) || is_login_tail(after));
+        named && !value.is_empty() && !place
+    })
+}
+
+fn starts_with_port(text: &str) -> bool {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let ends = |c: char| c.is_whitespace() || matches!(c, '/' | ',');
+    (1..=5).contains(&digits) && (digits == text.len() || text[digits..].starts_with(ends))
+}
+
+fn is_login_tail(text: &str) -> bool {
+    text.contains('@') && !text.starts_with(|c: char| c.is_whitespace() || QUOTES.contains(&c))
 }
 
 struct Pair<'a> {
@@ -261,7 +310,7 @@ fn pairs(text: &str, quoting: Quoting) -> Option<Vec<Pair<'_>>> {
         let key = lookup(name);
         let unclear = name.trim().is_empty() || name.contains(';') || name.contains(QUOTES);
         // `x Password=` may be an unknown word before a keyword.
-        if unclear || (key.is_none() && assigned(&rest[..=name.len()]).next().is_some()) {
+        if unclear || (key.is_none() && assigned(&rest[..=name.len()], ANY).next().is_some()) {
             return None;
         }
         let after = after.trim_start();
@@ -275,7 +324,8 @@ fn pairs(text: &str, quoting: Quoting) -> Option<Vec<Pair<'_>>> {
             None => {
                 let raw = &after[..after.find(';').unwrap_or(after.len())];
                 // `==` writes a `=` into the name, and a keyword in here may start a new pair.
-                if raw.starts_with('=') || assigned(raw).next().is_some() {
+                let another = assigned(raw, ANY).next().is_some() || assigns_password(raw);
+                if raw.starts_with('=') || another {
                     return None;
                 }
                 (raw, raw.trim().to_owned())
@@ -323,9 +373,14 @@ fn read_pairs(text: &str) -> Option<Vec<Pair<'_>>> {
     }
 }
 
-fn fill(text: &str, form: Engine) -> Result<UrlConnection, ConnectionUrlError> {
+fn fill(body: &Body<'_>, form: Engine) -> Result<UrlConnection, ConnectionUrlError> {
+    let text = body.text;
+    // JSON would write a backslash as two, a shell as one or two.
+    if body.double_quoted && text.contains('\\') {
+        return Err(UnclearString);
+    }
     let Some(pairs) = read_pairs(text) else {
-        let foreign = assigned(text).any(|key| key == Key::Foreign);
+        let foreign = assigned(text, ANY).any(|key| key == Key::Foreign);
         return Err(if foreign { OtherString } else { UnclearString });
     };
     let mut server = "";
@@ -346,7 +401,14 @@ fn fill(text: &str, form: Engine) -> Result<UrlConnection, ConnectionUrlError> {
         }
     }
     if !certain && form != Engine::Mssql {
-        return Err(UnclearEngine);
+        // On a file engine's form a backslash is a folder's, not an instance's.
+        let file = matches!(form, Engine::Sqlite | Engine::Duckdb);
+        if file && server.contains('\\') {
+            return Err(OtherString);
+        }
+        if !names_instance(server) {
+            return Err(UnclearEngine);
+        }
     }
 
     let (mut rest, instance) = place(server)?;
@@ -383,16 +445,26 @@ fn push(rest: &mut String, name: &str, value: &str) {
     rest.extend([name, "={", &value, "};"]);
 }
 
-/// Whether only SQL Server writes a server this way.
+/// Whether only SQL Server writes a server this way. An instance's name is weighed apart, since
+/// it may also be a file's path.
 fn names_sql_server(server: &str) -> bool {
     let lower = server.to_lowercase();
     let port = lower.rsplit_once(',').map_or("", |(_, port)| port.trim());
     ["tcp:", "np:", "lpc:", "(local)", "(localdb)"]
         .iter()
         .any(|start| lower.starts_with(start))
-        || lower.contains('\\')
         || (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
         || without_port(&lower).ends_with(".database.windows.net")
+}
+
+/// Whether `server` is a `host\INSTANCE`, with or without a port.
+fn names_instance(server: &str) -> bool {
+    let allowed = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#');
+    without_port(server)
+        .split_once('\\')
+        .is_some_and(|(host, name)| {
+            !host.is_empty() && !name.is_empty() && name.chars().all(allowed)
+        })
 }
 
 fn without_port(server: &str) -> &str {
@@ -414,6 +486,7 @@ fn place(server: &str) -> Result<(String, bool), ConnectionUrlError> {
     let server = &server[if lower.starts_with("tcp:") { 4 } else { 0 }..];
     let (server, port) = server.split_once(',').unwrap_or((server, ""));
     let (host, instance) = match server.split_once('\\') {
+        Some(_) if !names_instance(server) => return Err(BadHost),
         Some((host, _)) => (host.trim(), true),
         None => (server.trim(), false),
     };

@@ -61,9 +61,10 @@ use crate::results_pane::{
     EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, ShownChanged, clock_hm,
     format_rows, skip_notice,
 };
+use crate::row_color::tag_mark;
 use crate::run_target::run_range;
 use crate::scroll::{ScrollArea as _, scroll_list};
-use crate::sidebar::{Sidebar, color_name, tag_color};
+use crate::sidebar::{Sidebar, color_name};
 use crate::snippet_store::SnippetStore;
 use crate::status_bar::run_elapsed;
 use crate::tab_model::{
@@ -1629,13 +1630,10 @@ impl QueryTab {
     /// marker, else uncomments them; one undo step. A language without one does nothing.
     pub fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_completion(cx);
-        let language = self.session_conn.engine().capabilities().language;
-        let Some(marker) = language.line_comment() else {
-            return;
-        };
+        let engine = self.session_conn.engine();
         let e = self.editor.read(cx);
         let (pre_text, pre_selection) = (e.value().to_string(), e.selected_range());
-        let Some(edit) = toggle_line_comments(&pre_text, pre_selection.clone(), marker) else {
+        let Some(edit) = toggle_line_comments(&pre_text, pre_selection.clone(), engine) else {
             return;
         };
         self.editor.update(cx, |e, cx| {
@@ -2303,13 +2301,7 @@ impl QueryTab {
     // connections, except on a browsing or closed tab, which cannot switch.
     fn connection_chip(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let text: SharedString = connection_chip_text(&self.conn).into();
-        let dot = self.conn.effective_color().map(|c| {
-            div()
-                .size(px(8.))
-                .flex_none()
-                .rounded_full()
-                .bg(tag_color(c))
-        });
+        let dot = self.conn.effective_color().map(|c| tag_mark(Some(c)));
         // Only a toolbar collapsed to its last level squeezes the chip; then its name truncates.
         let label = div().min_w_0().truncate().child(text.clone());
         let m = self.model.read(cx);

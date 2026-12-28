@@ -198,7 +198,7 @@ pub enum ConnectionUrlError {
     OtherString,
     /// A connection string whose values do not end in one certain place.
     #[error(
-        "The connection string can be read in more than one way. Put a value that holds ; or a quote in double quotes, or type the fields by hand."
+        "The connection string can be read in more than one way. Copy it without quotes around it and with single backslashes, put a value that holds ; or a quote in double quotes, or type the fields by hand."
     )]
     UnclearString,
     /// A login without a scheme, on an engine or with hosts that need one.
@@ -262,6 +262,10 @@ pub fn read_pasted_connection(
     keywords::read(text, form, into)
         .or_else(|| is_connection_url(text).then(|| parse_connection_url(text)))
         .or_else(|| match into {
+            // A login's reader would take the end of `h,password=a@b` for the host.
+            PasteInto::Server if keywords::names_password(text) => {
+                Some(Err(ConnectionUrlError::OtherString))
+            }
             PasteInto::Server => login::read(text, form),
             PasteInto::File => None,
         })
@@ -378,6 +382,13 @@ fn is_variable(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with(|c: char| c.is_ascii_digit())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `text` starts with `scheme://`, whatever the scheme.
+fn starts_with_scheme(text: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-');
+    text.split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.is_empty() && scheme.chars().all(allowed))
 }
 
 /// What follows `jdbc:`, or None without one.

@@ -98,6 +98,31 @@ fn a_wrong_password_says_so_and_keeps_the_first_step(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_closing_window_forgets_the_team_password_and_the_dialog(cx: &mut TestAppContext) {
+    let fx = team_fx_with("write", false);
+    let s = start_on(cx, &fx.ws, Some(fx.hooks()));
+    open(cx, &s);
+    fill(cx, &s, TeamField::Password, "Q9z-team");
+    let dialog = s
+        .shell
+        .read_with(cx, |sh, _| sh.team_dialog().cloned())
+        .unwrap();
+    let input = dialog.read_with(cx, |d, _| d.input(TeamField::Password).clone());
+    cx.update_window(s.win, |_, w, cx| {
+        assert_eq!(input.read(cx).value(), "Q9z-team");
+        s.shell.update(cx, |sh, cx| sh.request_close(w, cx));
+        assert_eq!(input.read(cx).value(), "", "the password is emptied");
+        assert!(s.shell.read(cx).team_dialog().is_none());
+        w.render_frame(cx);
+        assert!(
+            w.try_find("team-server").is_none(),
+            "nothing left to type into"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn remote_plain_http_holds_sign_in_until_ticked(cx: &mut TestAppContext) {
     let fx = team_fx_with("write", false);
     let s = start_on(cx, &fx.ws, Some(fx.hooks()));

@@ -274,7 +274,9 @@ fn poll_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) ->
 fn ask_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) -> Task<()> {
     cx.spawn_in(window, async move |this, cx| {
         let free = |cx: &mut gpui_kit::AsyncWindowContext| {
-            this.update_in(cx, |_, window, cx| !window.has_active_dialog(cx))
+            this.update_in(cx, |s, window, cx| {
+                !s.closing && !window.has_active_dialog(cx)
+            })
         };
         loop {
             match free(cx) {
@@ -1134,6 +1136,12 @@ impl Shell {
         self.flush_saved();
         // The window waits for the sync's last push like it waits for the sessions.
         self.stop_team(cx);
+        // What was typed goes with its dialog, and so does all above it: the window may still be
+        // drawn for a while, and nobody would clear what is typed into it then.
+        let form = self.drop_connection_form(window, cx);
+        if self.drop_team_dialog(window, cx) || form {
+            window.close_all_dialogs(cx);
+        }
         let catalogs = self
             .sidebar
             .as_ref()
@@ -6896,17 +6904,7 @@ impl Shell {
         let Some((form, _)) = self.connection_form.take() else {
             return false;
         };
-        form.update(cx, |f, _| f.forget_url_fills());
-        for field in [
-            Field::Password,
-            Field::KeyPassphrase,
-            Field::SshPassword,
-            Field::SshKeyPassphrase,
-            Field::ProxyPassword,
-        ] {
-            let typed = form.read(cx).input(field).clone();
-            typed.update(cx, |s, cx| s.set_value("", window, cx));
-        }
+        form.update(cx, |f, cx| f.forget_secrets(window, cx));
         true
     }
 
@@ -7830,8 +7828,8 @@ impl Shell {
     }
 
     // The strip, Zed-style: the active tab sits on the editor surface and joins it, inactive
-    // tabs sit on the chrome behind the hairline. Each tagged tab wears its connection's dot
-    // and top line, and its close button shows on hover, always on the active tab.
+    // tabs sit on the chrome behind the hairline. Each tagged tab wears its connection's
+    // colour as a top line, and its close button shows on hover, always on the active tab.
     fn tab_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let area = panel_box(cx)
             .id("tab-area")
@@ -7955,10 +7953,11 @@ impl Shell {
     }
 
     // One tab handle: `("tab", ix)` labelled with its strip label `title`, holding the kind glyph
-    // `("tab-connection", ix)` named after the connection, the name (truncated), the tag dot
-    // and `("tab-close", ix)`, holding `("tab-dirty", ix)` while the SQL is edited. Only the
-    // active tab's top line is `tab-accent`. A clash suffix is its own `("tab-suffix", ix)` so
-    // the title truncates and the connection stays readable.
+    // `("tab-connection", ix)` named after the connection, the name (truncated) and
+    // `("tab-close", ix)`, holding `("tab-dirty", ix)` while the SQL is edited. Its connection's
+    // colour is the top line alone, so the one dot on a tab means unsaved. Only the active
+    // tab's is `tab-accent`. A clash suffix is its own `("tab-suffix", ix)` so the title
+    // truncates and the connection stays readable.
     fn tab_handle(
         &self,
         ix: usize,
@@ -8005,16 +8004,6 @@ impl Shell {
                 )
         });
         let color = tab.conn().effective_color();
-        let dot = color.map(|color| {
-            div()
-                .id(("tab-color", ix))
-                .aria_label(color_name(color))
-                .test_support()
-                .size(px(8.))
-                .flex_none()
-                .rounded_full()
-                .bg(tag_color(color))
-        });
         // A tagged tab carries a top line; only the active tab's is `tab-accent`.
         let strength = tab_line_strength(active, tab.conn().is_production());
         let line = color.map(|color| {
@@ -8141,7 +8130,6 @@ impl Shell {
             .child(kind)
             .child(name)
             .children(running)
-            .children(dot)
             .child(close)
             .when(!self.tab_menu_open, |h| {
                 h.tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
@@ -8270,7 +8258,7 @@ impl Shell {
     }
 
     // The status bar over the open tab's connection and model, when there is a tab.
-    fn foot(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn foot(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A file session never has a team, so its badge takes the team chip's place.
         let team = match self.team() {
             Some(t) => Some(team_view::chip(&cx.entity(), t, cx)),
@@ -8291,6 +8279,7 @@ impl Shell {
             idle,
             self.closing,
             team,
+            content_size(window).width,
             cx,
         )
     }
@@ -8906,7 +8895,7 @@ impl Render for Shell {
                 ),
             )
             .children(downloads_strip(&self.downloads, cx))
-            .child(self.foot(cx))
+            .child(self.foot(window, cx))
     }
 }
 

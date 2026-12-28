@@ -6,6 +6,8 @@ mod duck_tests;
 mod lex;
 mod names;
 #[cfg(test)]
+mod names_tests;
+#[cfg(test)]
 mod props;
 
 use crate::Engine;
@@ -125,21 +127,105 @@ fn cuts(toks: &[Tok], at: usize) -> bool {
         .any(|t| t.kind != Kind::Space && t.range.start < at && at < t.range.end)
 }
 
+/// `range` of `sql` in Dbento's house style, laid out alone but read where it stands, so a name
+/// next to the selection is known for one. None when `range` cuts a token (see [`splits_token`])
+/// or its text reads another way without what is around it.
+pub fn format_range(
+    engine: Engine,
+    sql: &str,
+    range: std::ops::Range<usize>,
+    options: &FormatOptions,
+) -> Option<String> {
+    if splits_token(engine, sql, range.clone()) {
+        return None;
+    }
+    // The text past the range may be half typed; then the last word's place is not known.
+    let (toks, complete) = match lex::lex(engine, sql) {
+        Some(toks) => (toks, true),
+        None => (lex::lex_to(engine, sql, range.end)?, false),
+    };
+    let part = sql.get(range.clone())?;
+    let alone = lex::lex(engine, part)?;
+    let within = |t: &Tok| range.start <= t.range.start && t.range.end <= range.end;
+    let code = |t: &&Tok| t.kind != Kind::Space;
+    let same = toks
+        .iter()
+        .filter(code)
+        .filter(|t| within(t))
+        .map(|t| {
+            (
+                t.kind,
+                t.range.start - range.start,
+                t.range.end - range.start,
+            )
+        })
+        .eq(alone
+            .iter()
+            .filter(code)
+            .map(|t| (t.kind, t.range.start, t.range.end)));
+    if !same {
+        return None;
+    }
+    if !names::keeps_case(engine) {
+        return Some(format_sql(engine, part, options));
+    }
+    let keywords = names::keywords(engine, sql, &toks, complete);
+    let mut words = toks
+        .iter()
+        .zip(keywords)
+        .filter(|(t, _)| t.kind != Kind::Space && within(t))
+        .map(|(_, keyword)| keyword);
+    let keywords: Vec<bool> = alone
+        .iter()
+        .map(|t| t.kind != Kind::Space && words.next().unwrap_or(false))
+        .collect();
+    Some(checked(engine, part, options, &alone, &keywords))
+}
+
 /// `sql` in Dbento's house style: one clause per line, list items and `AND`/`OR` aligned
 /// under the clause's first item, keywords recased per `options` and function names as
 /// written. Comments, literals and quoted identifiers are untouched, no token boundary
 /// moves, and input that does not lex comes back unchanged. So does text that the engine could
 /// read as other tokens or comments after the layout, or whose reading depends on the server's
-/// version or the session in a way the text cannot settle. A keyword that may be a name stays as
-/// written where the engine keeps a name's case. On SQL Server each GO batch is laid out alone,
+/// version or the session in a way the text cannot settle. Where the engine keeps the case of a
+/// name, a word that could be one stays as written. A heading the engine derives from the text
+/// of an expression, as SQLite does for ``select max( a )``, follows the layout; give the
+/// expression an alias where something refers to it. On SQL Server each GO batch is laid out alone,
 /// GO lines and the text between batches are kept, and so are the batches and their GO counts.
 pub fn format_sql(engine: Engine, sql: &str, options: &FormatOptions) -> String {
+    if names::keeps_case(engine) {
+        let Some(toks) = lex::lex(engine, sql) else {
+            return sql.to_owned();
+        };
+        let keywords = names::keywords(engine, sql, &toks, true);
+        return checked(engine, sql, options, &toks, &keywords);
+    }
     let out = if engine == Engine::Mssql {
         format_batches(sql, options)
     } else {
         format_text(engine, sql, options)
     };
     if out == sql || same_code(engine, sql, &out) {
+        out
+    } else {
+        sql.to_owned()
+    }
+}
+
+/// The layout of `sql` on an engine that keeps the case of a name, or `sql` itself when the engine
+/// would read the result as other code or a word that may be a name changed. `keywords` says of
+/// each of `toks` whether it is surely a keyword.
+fn checked(
+    engine: Engine,
+    sql: &str,
+    options: &FormatOptions,
+    toks: &[Tok],
+    keywords: &[bool],
+) -> String {
+    let out = lay_out(engine, sql, options, toks, keywords);
+    if out == sql
+        || (same_code(engine, sql, &out) && check::same_names(engine, sql, toks, keywords, &out))
+    {
         out
     } else {
         sql.to_owned()
@@ -238,7 +324,23 @@ fn format_text(engine: Engine, sql: &str, options: &FormatOptions) -> String {
     let Some(toks) = lex::lex(engine, sql) else {
         return sql.to_owned();
     };
-    if !check::reads_one_way(engine, sql, &toks) {
+    let keywords = if names::keeps_case(engine) {
+        names::keywords(engine, sql, &toks, true)
+    } else {
+        Vec::new()
+    };
+    lay_out(engine, sql, options, &toks, &keywords)
+}
+
+/// The layout of `sql`, whose tokens are `toks`. `keywords` is empty where a name has no case.
+fn lay_out(
+    engine: Engine,
+    sql: &str,
+    options: &FormatOptions,
+    toks: &[Tok],
+    keywords: &[bool],
+) -> String {
+    if !check::reads_one_way(engine, sql, toks) {
         return sql.to_owned();
     }
     let lead = toks.iter().take_while(|t| t.kind == Kind::Space).count();
@@ -256,6 +358,7 @@ fn format_text(engine: Engine, sql: &str, options: &FormatOptions) -> String {
         engine,
         sql,
         toks: body,
+        keywords: keywords.get(lead..).unwrap_or_default(),
         case: options.keyword_case,
         out: String::new(),
         frames: Vec::new(),
@@ -358,6 +461,8 @@ struct Layout<'a> {
     engine: Engine,
     sql: &'a str,
     toks: &'a [Tok],
+    /// Whether each token is surely a keyword, or empty where a name has no case.
+    keywords: &'a [bool],
     case: KeywordCase,
     out: String,
     frames: Vec<Frame>,
@@ -757,14 +862,15 @@ impl<'a> Layout<'a> {
         if self.engine == Engine::Mssql && !tsql_reserved(&w) {
             return false;
         }
-        if recasable(&w) && self.may_be_name(i, &w) {
-            return false;
-        }
-        let prev_word = self.prev_word(i);
         let paren_next = self
             .toks
             .get(i + 1)
             .is_some_and(|t| &self.sql[t.range.clone()] == "(");
+        if !self.keywords.is_empty() {
+            let call = matches!(w.as_str(), "left" | "right" | "replace" | "if" | "row");
+            return self.keywords.get(i) == Some(&true) && !(call && paren_next);
+        }
+        let prev_word = self.prev_word(i);
         match w.as_str() {
             "key" => matches!(prev_word.as_deref(), Some("primary" | "foreign")),
             "first" | "last" => matches!(prev_word.as_deref(), Some("nulls" | "fetch")),

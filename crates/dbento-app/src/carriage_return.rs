@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use dbento_core::{Engine, QueryLanguage, display_sql};
+use dbento_core::{Engine, QueryLanguage, display_sql, line_comment_ends};
 use gpui_kit::component::highlighter::SyntaxHighlighter;
 use gpui_kit::component::input::{
     EditorState, InlayHintProvider, Rope, TextDecoration, TextDecorationCollection,
@@ -16,7 +16,6 @@ use gpui_kit::{App, Entity, FontStyle, FontWeight, HighlightStyle, Task, WeakEnt
 use lsp_types::{InlayHint, InlayHintLabel, Position};
 
 use crate::completion::{TokKind, lex};
-use crate::run_target::line_ends;
 
 /// The most code parsed for its colours on one edit; past either cap it takes the plain one.
 const PARSED_BYTES: usize = 256 * 1024;
@@ -32,7 +31,7 @@ fn is_lone(text: &str, at: usize) -> bool {
 /// apart; empty for an engine that ends comments at a line feed only or speaks no SQL.
 pub fn code_ranges(engine: Option<Engine>, text: &str) -> Vec<Range<usize>> {
     let Some(engine) = engine.filter(|e| {
-        e.capabilities().language == QueryLanguage::Sql && line_ends(*e).contains(&'\r')
+        e.capabilities().language == QueryLanguage::Sql && line_comment_ends(*e).contains(&'\r')
     }) else {
         return Vec::new();
     };

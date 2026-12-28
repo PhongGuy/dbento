@@ -65,6 +65,33 @@ fn ends_at_first_close(comment: &str) -> bool {
         })
 }
 
+/// Whether every word that differs between `before`, whose tokens are `toks`, and `after` is one
+/// that `keywords` calls a sure keyword. Nothing else may have changed. `keywords` comes from the
+/// same pass as the layout's, so a name which that pass takes for a keyword is not caught.
+pub(super) fn same_names(
+    engine: Engine,
+    before: &str,
+    toks: &[Tok],
+    keywords: &[bool],
+    after: &str,
+) -> bool {
+    let Some(new) = lex(engine, after) else {
+        return false;
+    };
+    let mut new = new.iter().filter(|t| t.kind != Kind::Space);
+    let kept = toks
+        .iter()
+        .zip(keywords)
+        .filter(|(t, _)| t.kind != Kind::Space)
+        .all(|(t, keyword)| {
+            new.next().is_some_and(|n| {
+                let (old, new) = (&before[t.range.clone()], &after[n.range.clone()]);
+                t.kind == n.kind && (old == new || (*keyword && old.eq_ignore_ascii_case(new)))
+            })
+        });
+    kept && new.next().is_none()
+}
+
 /// Whether both lists hold the same tokens, where only a word the layout recases may differ, and
 /// only in its case.
 fn same<K: PartialEq>(old: &[(K, &str)], new: &[(K, &str)]) -> bool {

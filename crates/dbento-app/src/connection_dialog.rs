@@ -279,6 +279,37 @@ struct JumpInputs {
     passphrase: Entity<InputState>,
 }
 
+/// The masked inputs of one group. Only [`Self::add`] makes one, so none is ever missed when
+/// they are emptied, asked for typed text or given an eye.
+#[derive(Default)]
+struct SecretInputs(Vec<Entity<InputState>>);
+
+impl SecretInputs {
+    /// A new masked, empty input showing `hint`.
+    fn add(&mut self, hint: &'static str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+        let input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(hint));
+        self.0.push(input.clone());
+        input
+    }
+
+    fn holds(&self, input: &Entity<InputState>) -> bool {
+        self.0.contains(input)
+    }
+
+    fn any_typed(&self, cx: &App) -> bool {
+        self.0
+            .iter()
+            .any(|input| !input.read(cx).value().is_empty())
+    }
+
+    /// Empties every input and its undo history.
+    fn clear(&self, window: &mut Window, cx: &mut App) {
+        for input in &self.0 {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+}
+
 /// Where Test connection stands, shown in `conn-test-result`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TestState {
@@ -347,6 +378,9 @@ pub struct ConnectionForm {
     // The saved route's hops and, parallel to them, their typed secrets.
     jump_hosts: JumpHosts,
     jump_inputs: Vec<JumpInputs>,
+    // Every masked input: the form's own, and those of the shown hops.
+    secrets: SecretInputs,
+    jump_secrets: SecretInputs,
     _jump_changes: Vec<Subscription>,
     secret: SecretChoice,
     tls: TlsChoice,
@@ -426,6 +460,25 @@ const URL_FIELDS: [Field; 22] = [
     Field::Buckets,
 ];
 
+/// Shown under a field that takes no connection when a pasted text looks like one.
+const PASTE_LEFT_OUT: &str =
+    "The pasted text may hold a password, so it was left out. Type the fields by hand.";
+
+/// Shown under `field`, which names a server or file, when Save or Test finds what looks like a
+/// connection typed there. Paste URL fills the database's own server, so only its fields name it.
+fn login_in(field: Field) -> &'static str {
+    if field == Field::SshHost {
+        // Its password row shows for some sign-in choices only, so just the user is sure.
+        "This looks like a login and may hold a password. Type only the host here; the user has its own field."
+    } else if field == Field::ProxyHost {
+        "This looks like a login and may hold a password. Type only the host here; the user and password have their own fields."
+    } else if field == Field::Endpoint {
+        "This looks like a login and may hold a password. Type the address alone."
+    } else {
+        "This looks like a whole connection and may hold a password. Type the fields by hand, or copy it and use Paste URL."
+    }
+}
+
 const TLS_BACK_TO_DEFAULT: &str = "TLS was off and is now the default for the new server.";
 
 /// The most folder suggestions offered, and the database rows shown before the list scrolls.
@@ -494,10 +547,8 @@ impl ConnectionForm {
         let proxy_port = text(Field::ProxyPort, &shown.proxy.port);
         let proxy_user = text(Field::ProxyUser, &shown.proxy.user);
         // Secrets are masked and never prefilled: the file holds none to show.
-        let mut masked = |field: Field| {
-            let hint = placeholder(field).unwrap_or("");
-            cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(hint))
-        };
+        let mut secrets = SecretInputs::default();
+        let mut masked = |field: Field| secrets.add(placeholder(field).unwrap_or(""), window, cx);
         let password = masked(Field::Password);
         let key_passphrase = masked(Field::KeyPassphrase);
         let ssh_password = masked(Field::SshPassword);
@@ -613,6 +664,8 @@ impl ConnectionForm {
             proxy_kind: shown.proxy.kind,
             jump_hosts: JumpHosts::Hops(crate::ssh::SshRoute::default()),
             jump_inputs: Vec::new(),
+            secrets,
+            jump_secrets: SecretInputs::default(),
             _jump_changes: Vec::new(),
             secret: shown.secret,
             tls: shown.tls,
@@ -976,7 +1029,7 @@ impl ConnectionForm {
         (!typed.is_empty()).then(|| Secret::new(typed.to_string()))
     }
 
-    /// Replaces the shown hops; each hop gets two fresh masked, empty inputs.
+    /// Replaces the shown hops, emptying their inputs; each new hop gets two fresh masked ones.
     pub fn set_jump_hosts(
         &mut self,
         hosts: JumpHosts,
@@ -987,15 +1040,15 @@ impl ConnectionForm {
             JumpHosts::Hops(r) => r.hops.len(),
             JumpHosts::Loading | JumpHosts::Failed(_) => 0,
         };
-        let mut masked = |hint: &'static str| {
-            cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(hint))
-        };
+        self.jump_secrets.clear(window, cx);
+        let mut secrets = SecretInputs::default();
         self.jump_inputs = (0..count)
             .map(|_| JumpInputs {
-                password: masked(""),
-                passphrase: masked("only for an encrypted key"),
+                password: secrets.add("", window, cx),
+                passphrase: secrets.add("only for an encrypted key", window, cx),
             })
             .collect();
+        self.jump_secrets = secrets;
         // A typed hop secret changes the login Test tries, as the SSH password does.
         self._jump_changes = self
             .jump_inputs
@@ -1275,15 +1328,7 @@ impl ConnectionForm {
     /// Whether closing the form now would lose something the user typed: a secret, a new
     /// name, a field Save cannot read, or any key that differs from the loaded connection.
     pub fn unsaved(&self, cx: &App) -> bool {
-        let typed = [
-            Field::Password,
-            Field::KeyPassphrase,
-            Field::SshPassword,
-            Field::SshKeyPassphrase,
-            Field::ProxyPassword,
-        ]
-        .into_iter()
-        .any(|f| !self.input(f).read(cx).value().is_empty());
+        let typed = self.secrets.any_typed(cx) || self.jump_secrets.any_typed(cx);
         let renamed = self.name.read(cx).value().trim() != self.first_name;
         typed
             || renamed
@@ -1343,6 +1388,16 @@ impl ConnectionForm {
         let changed = |field: Field, was: &str| {
             let now = text(field);
             (now != was.trim()).then(|| (!now.is_empty()).then_some(now))
+        };
+        // Typed text passes no paste check. The file would show a password in it, and a Test
+        // would send it to a name server as the host.
+        let no_login = |field: Field, typed: &str| match read_pasted_connection(
+            typed,
+            self.engine,
+            paste_into(field),
+        ) {
+            Some(_) => Err(at(field)(login_in(field).to_owned())),
+            None => Ok(()),
         };
         for f in descriptor_fields(self.engine) {
             match f.kind {
@@ -1493,6 +1548,11 @@ impl ConnectionForm {
                         | Field::ProxyPassword => continue,
                     };
                     if let Some(v) = changed(field, was) {
+                        if matches!(field, Field::Host | Field::Path | Field::Endpoint)
+                            && let Some(typed) = &v
+                        {
+                            no_login(field, typed)?;
+                        }
                         *key = v;
                     }
                 }
@@ -1501,10 +1561,22 @@ impl ConnectionForm {
         if takes_ssh(self.engine) {
             spec.ssh = ssh_spec(self.loaded.ssh.as_ref(), &self.ssh_typed(cx))
                 .map_err(|(f, says)| at(ssh_field(f))(says))?;
+            let was = self.loaded.ssh.as_ref().map(|s| s.host.trim());
+            if let Some(ssh) = &spec.ssh
+                && was != Some(ssh.host.trim())
+            {
+                no_login(Field::SshHost, &ssh.host)?;
+            }
         }
         // Every engine carries the table; the loader refuses it where no proxy applies.
         spec.proxy = proxy_spec(self.loaded.proxy.as_ref(), &self.proxy_typed(cx))
             .map_err(|(f, says)| at(proxy_field(f))(says))?;
+        let was = self.loaded.proxy.as_ref().map(|p| p.host.trim());
+        if let Some(proxy) = &spec.proxy
+            && was != Some(proxy.host.trim())
+        {
+            no_login(Field::ProxyHost, &proxy.host)?;
+        }
         // A proxy password is keyed by the proxy login, so without a user it has nowhere to go.
         let no_user = spec.proxy.as_ref().is_some_and(|p| p.user.is_none());
         if no_user && self.proxy_password(cx).is_some() {
@@ -1603,6 +1675,10 @@ impl ConnectionForm {
         let old = std::mem::replace(&mut self.engine, engine);
         self.error_room = None;
         self.show_placeholders(window, cx);
+        // The TLS rows both engines show own the passphrase, but this engine has no row for it.
+        if !client_cert(engine) {
+            self.write(Field::KeyPassphrase, "", window, cx);
+        }
         let (was, now) = (descriptor_fields(old), descriptor_fields(engine));
         let port_default = |fields: &[FormField]| {
             fields.iter().find_map(|f| match f.kind {
@@ -1843,8 +1919,16 @@ impl ConnectionForm {
         self.url_error.as_deref()
     }
 
-    /// Drops every snapshot, note and error, so no typed secret outlives the dialog.
-    pub(crate) fn forget_url_fills(&mut self) {
+    /// Empties every masked input, jump hosts included, and drops the URL fills, so no typed
+    /// secret outlives the dialog.
+    pub(crate) fn forget_secrets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.secrets.clear(window, cx);
+        self.jump_secrets.clear(window, cx);
+        self.forget_url_fills();
+    }
+
+    // Drops every snapshot, note and error; a snapshot holds the secrets typed before a fill.
+    fn forget_url_fills(&mut self) {
         self.url_fills.clear();
         self.url_notes.clear();
         self.url_error = None;
@@ -1892,15 +1976,8 @@ impl ConnectionForm {
         cx: &Context<Self>,
     ) -> AnyElement {
         let input = Self::styled(Input::new(self.input(field)), field != Field::Name, cx);
-        let input = Self::takes_url(self.marked(input, field, cx), field, cx);
-        let input = if matches!(
-            field,
-            Field::Password
-                | Field::KeyPassphrase
-                | Field::SshPassword
-                | Field::SshKeyPassphrase
-                | Field::ProxyPassword
-        ) {
+        let input = Self::guards_paste(self.marked(input, field, cx), field, cx);
+        let input = if self.secrets.holds(self.input(field)) {
             input.mask_toggle()
         } else {
             input
@@ -1908,20 +1985,31 @@ impl ConnectionForm {
         Self::row(label, div().id(id).test_support().child(input), cx)
     }
 
-    // A URL pasted into a field that names the server fills the form instead. A refused one
-    // stays out of the field too, since it may hold a password that would then be in sight.
-    fn takes_url(input: Input, field: Field, cx: &Context<Self>) -> Input {
-        if !matches!(field, Field::Host | Field::Uri | Field::Url) {
+    // A connection pasted into a field that names the server or the file fills the form instead.
+    // A refused one stays out of the field too, since it may hold a password that would then be
+    // in sight. The SSH, proxy and endpoint fields name another server, so there it fills nothing.
+    fn guards_paste(input: Input, field: Field, cx: &Context<Self>) -> Input {
+        let fills = matches!(field, Field::Host | Field::Uri | Field::Url | Field::Path);
+        if !(fills || matches!(field, Field::SshHost | Field::ProxyHost | Field::Endpoint)) {
             return input;
         }
+        let into = paste_into(field);
         let form = cx.weak_entity();
         input.on_paste(move |item, window, cx| {
             let text = item.text().unwrap_or_default();
-            let fill = form.update(cx, |form, cx| {
-                let read = read_pasted_connection(&text, form.engine, PasteInto::Server);
-                read.map(|read| form.fill_from(read, window, cx)).is_some()
+            let kept_out = form.update(cx, |form, cx| {
+                let Some(read) = read_pasted_connection(&text, form.engine, into) else {
+                    return false;
+                };
+                if fills {
+                    form.fill_from(read, window, cx);
+                } else {
+                    let at = Some(ErrorAt::Field(field));
+                    form.set_error_at(at, Some(PASTE_LEFT_OUT.to_owned()), false, cx);
+                }
+                true
             });
-            fill.unwrap_or(true)
+            kept_out.unwrap_or(true)
         })
     }
 
@@ -1999,20 +2087,11 @@ impl ConnectionForm {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.pick_file(field, prompt, window, cx)),
             );
+        let input = Self::styled(Input::new(self.input(field)), true, cx);
+        let input = Self::guards_paste(self.marked(input, field, cx), field, cx);
         let file = h_flex()
             .gap_1()
-            .child(
-                div()
-                    .id(id)
-                    .test_support()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.marked(
-                        Self::styled(Input::new(self.input(field)), true, cx),
-                        field,
-                        cx,
-                    )),
-            )
+            .child(div().id(id).test_support().flex_1().min_w_0().child(input))
             .child(pick);
         Self::row(label, file, cx)
     }
@@ -2031,7 +2110,7 @@ impl ConnectionForm {
             field,
             cx,
         );
-        let host = Self::takes_url(host, field, cx);
+        let host = Self::guards_paste(host, field, cx);
         let port = Self::styled(Input::new(self.input(port_field)), true, cx).w(px(PORT_WIDTH));
         let port = self.marked(port, port_field, cx);
         let line = h_flex()
@@ -3362,6 +3441,15 @@ fn descriptor_fields(engine: Engine) -> Vec<FormField> {
         .into_iter()
         .flat_map(|s| s.fields)
         .collect()
+}
+
+// How `field` reads a connection: a file's name may hold what no server's name does.
+fn paste_into(field: Field) -> PasteInto {
+    if field == Field::Path {
+        PasteInto::File
+    } else {
+        PasteInto::Server
+    }
 }
 
 // The text field and element id behind a plain descriptor key.

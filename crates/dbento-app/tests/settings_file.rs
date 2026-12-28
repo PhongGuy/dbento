@@ -27,6 +27,7 @@ fn the_defaults_are_the_bundled_fonts_and_system() {
     assert_eq!(s.editor_font, font("JetBrains Mono", 12));
     assert_eq!(s.grid_font, font("JetBrains Mono", 12));
     assert_eq!(s.density, Density::Default);
+    assert!(s.color_backgrounds);
     assert!(s.load_on_scroll);
     assert!(s.extra().is_empty());
     assert_eq!(
@@ -37,6 +38,7 @@ fn the_defaults_are_the_bundled_fonts_and_system() {
             "editor_font": { "family": "JetBrains Mono", "size": 12 },
             "grid_font": { "family": "JetBrains Mono", "size": 12 },
             "density": "default",
+            "color_backgrounds": true,
             "check_for_updates": true,
             "load_on_scroll": true,
             "stream_lifetime_minutes": 2,
@@ -272,4 +274,19 @@ fn the_results_memory_choices_add_a_hand_edited_value() {
     assert_eq!(results_memory_choices(64), [1, 2, 4, 8, 16, 64, 0]);
     assert_eq!(results_memory_label(0), "Off");
     assert_eq!(results_memory_label(2), "2 GiB");
+}
+
+#[test]
+fn color_backgrounds_are_on_unless_the_file_turns_them_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = load(&file(dir.path(), "{}"), Appearance::System).settings;
+    assert!(missing.color_backgrounds);
+    let off = load(
+        &file(dir.path(), r#"{"color_backgrounds":false}"#),
+        Appearance::System,
+    )
+    .settings;
+    assert!(!off.color_backgrounds);
+    let back = serde_json::to_value(&off).unwrap();
+    assert_eq!(back["color_backgrounds"], json!(false));
 }

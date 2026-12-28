@@ -1,12 +1,14 @@
 //! A login without a scheme, `user:password@host[:port][/database]`, for the form's engine.
 
 use super::ConnectionUrlError::{self, NoEngine, NotAUrl, UnclearLogin, Unencoded};
-use super::{Url, UrlConnection, one_line, other, sql, unquoted, value_of};
+use super::{
+    QUOTES, Url, UrlConnection, one_line, other, sql, starts_with_scheme, unquoted, value_of,
+};
 use crate::Engine;
 
 /// Reads such a login, or gives None when `text` holds none.
 pub(super) fn read(text: &str, form: Engine) -> Option<Result<UrlConnection, ConnectionUrlError>> {
-    if text.contains("://") || !text.lines().any(is_login) {
+    if !text.lines().any(is_login) {
         return None;
     }
     let read = one_line(text).and_then(|line| match is_login(line) {
@@ -17,12 +19,16 @@ pub(super) fn read(text: &str, form: Engine) -> Option<Result<UrlConnection, Con
     Some(read)
 }
 
-/// Whether a `:` stands before the first `@`, in what is no path.
+/// Whether a `:` stands before the last `@`, in what is no path and no URL. A user's name can
+/// hold an `@` of its own. `git@host:path` holds no login.
 fn is_login(line: &str) -> bool {
+    if starts_with_scheme(value_of(line.trim()).trim_start_matches(QUOTES)) {
+        return false;
+    }
     let line = unquoted(line.trim());
     let drive = matches!(line.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
     let login = line
-        .split_once('@')
+        .rsplit_once('@')
         .is_some_and(|(login, _)| login.contains(':'));
     login && !drive && !line.starts_with('/')
 }
