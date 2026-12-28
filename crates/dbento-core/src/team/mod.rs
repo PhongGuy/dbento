@@ -31,9 +31,8 @@ pub(crate) use toml_merge::merge_workspace_text;
 
 use crate::git::run::{self, Reach};
 use crate::git::{
-    ConflictFile, GitOptions, KEEP_IGNORED, Pulled, PushOutcome, Refusal, SyncError, clashes,
-    ensure_on_branch, explained, fetch, few, pull_rebase, push, repo_lock, squash_unpushed,
-    unpushed,
+    ConflictFile, GitOptions, Pulled, PushOutcome, Refusal, Spots, SyncError, ensure_on_branch,
+    fetch, few, land, pull_rebase, push, repo_lock, squash_unpushed, undo_landing, unpushed,
 };
 use crate::paths::StatePaths;
 
@@ -164,9 +163,9 @@ impl std::fmt::Display for ReadBlock {
     }
 }
 
-/// One locked cycle on `binding.dir`: commit pending changes, pull with rebase, squash the
-/// unpushed saves and push, retrying when the server moved meanwhile. `base` carries the
-/// caller's options and environment; the token is added here and sent to `public_url` only.
+/// One locked cycle on `binding.dir`: commit pending changes, pull, squash the unpushed saves and
+/// push, retrying when the server moved meanwhile. `base` carries the caller's options and
+/// environment; the token is added here and sent to `public_url` only.
 pub fn sync_once(
     binding: &Binding,
     token: &str,
@@ -203,7 +202,14 @@ pub(crate) fn sync_steps(
             Pulled::UpToDate | Pulled::FastForwarded | Pulled::Rebased => {}
         }
         // Squash before every push so a refused blob is never offered again.
-        squash_unpushed(binding, &opts)?;
+        if let Err(e) = squash_unpushed(binding, &opts) {
+            // What the team's side already replaced here has to be told; the next sync pushes.
+            return if conflicts.is_empty() {
+                Err(e)
+            } else {
+                Ok(settled(conflicts))
+            };
+        }
         if unpushed(binding, &opts)? == 0 {
             return Ok(settled(conflicts));
         }
@@ -220,6 +226,7 @@ pub(crate) fn sync_steps(
 /// A reader's cycle: never commit or push, only fast-forward to the server, and hold back
 /// whenever that would bury commits from before a demotion or overwrite a local edit.
 fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError> {
+    undo_landing(&binding.dir, opts)?;
     fetch(binding, opts)?;
     let target = format!("refs/remotes/origin/{}", binding.branch);
     let behind = format!("HEAD..{target}");
@@ -251,18 +258,18 @@ fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError
         binding,
         opts,
     )?;
-    let blocked: Vec<String> = dirty
-        .into_iter()
-        .filter(|mine| incoming.iter().any(|theirs| clashes(mine, theirs)))
-        .collect();
-    if !blocked.is_empty() {
+    let incoming = Spots::new(incoming.iter().map(String::as_bytes));
+    dirty.retain(|mine| incoming.meet(mine.as_bytes()));
+    if !dirty.is_empty() {
+        let blocked = dirty.into_iter().collect();
         return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Edits(blocked)));
     }
-    // Ignored files are not looked for above, so git itself has to hold back for them.
-    let merge = ["merge", "-q", "--ff-only", KEEP_IGNORED, target.as_str()];
-    let merged = run::git_ok(&merge, &binding.dir, Reach::Local, opts);
-    match merged.map_err(|e| explained(e.into(), &binding.dir, "HEAD", &target, opts)) {
-        Ok(_) => Ok(SyncOutcome::ReadOnly),
+    // The landing also looks for what the lists above leave out: ignored and staged files.
+    match land(&binding.dir, "HEAD", &target, opts) {
+        Ok(()) => Ok(SyncOutcome::ReadOnly),
+        Err(SyncError::Unsaved { paths }) => {
+            Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Edits(paths)))
+        }
         Err(SyncError::InTheWay { paths }) => {
             Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::InTheWay(paths)))
         }

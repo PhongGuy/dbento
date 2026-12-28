@@ -3,6 +3,7 @@
 
 mod clone;
 mod commit;
+mod land;
 mod lock;
 mod push;
 mod rebase;
@@ -22,12 +23,13 @@ pub(crate) use clone::set_up;
 pub use clone::{CloneError, clone};
 pub use commit::commit_pending;
 pub(crate) use commit::ensure_on_branch;
+pub(crate) use land::{land, undo_landing};
 pub use lock::{RepoLock, repo_lock};
 pub use push::{PushOutcome, push, remote_tip, squash_unpushed, unpushed};
+pub(crate) use rebase::fetch;
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
-pub(crate) use rebase::{KEEP_IGNORED, fetch};
 pub use refusal::{Finding, Refusal, parse_refusal, redact_token, rule_text};
-pub(crate) use way::{clashes, explained, few};
+pub(crate) use way::{Spots, few};
 
 /// How a team sync calls git: extra environment, time limits and an optional cancel flag.
 #[derive(Clone)]
@@ -38,6 +40,8 @@ pub struct GitOptions {
     network_timeout: Duration,
     lock_wait: Duration,
     cancel: Option<CancelFlag>,
+    /// The index file a call uses in place of the repository's.
+    index: Option<PathBuf>,
 }
 
 // The env may carry a team token in an injected config value, so the debug form hides every
@@ -65,6 +69,7 @@ impl fmt::Debug for GitOptions {
             .field("network_timeout", &self.network_timeout)
             .field("lock_wait", &self.lock_wait)
             .field("cancel", &self.cancel)
+            .field("index", &self.index)
             .finish()
     }
 }
@@ -77,6 +82,7 @@ impl Default for GitOptions {
             network_timeout: Duration::from_secs(60),
             lock_wait: Duration::from_secs(10),
             cancel: None,
+            index: None,
         }
     }
 }
@@ -256,6 +262,24 @@ pub enum SyncError {
         /// The user's files relative to the workspace, `/`-separated and sorted.
         paths: Vec<String>,
     },
+    /// The server's commits change files that have a change of the user's own not yet committed;
+    /// nothing was overwritten.
+    #[error(
+        "you and the team both changed {}, and your change is not saved yet; sync again, or \
+         commit or undo it in git",
+        few(paths)
+    )]
+    Unsaved {
+        /// Those files relative to the workspace, `/`-separated and sorted.
+        paths: Vec<String>,
+    },
+    /// The server's branch and the local one share no commit; a save made before the pull stays
+    /// a local commit.
+    #[error(
+        "the team's history was replaced; join again in a new folder and copy your files over; \
+         nothing was synced"
+    )]
+    Unrelated,
     /// Another sync held the repository lock for the whole wait.
     #[error("another Dbento is syncing this workspace; try again")]
     Busy {

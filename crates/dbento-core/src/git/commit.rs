@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
+use super::land::undo_landing;
 use super::shape::{
     check_shapes, held, is_committable, is_plain_file, missing_or_readable, paths, pathspec_file,
     to_name,
@@ -18,12 +19,13 @@ const WORKSPACE_PATHS: [&str; 4] = ["dbento.toml", "queries", "snippets", ".giti
 pub(super) const ALWAYS_LOCAL: [&str; 3] = [".dbento-export-*", "*.wal", "*.db3"];
 
 /// Commit every change to the workspace paths with `message`, leaving other files, staged or
-/// not, alone. Returns whether a commit was made. Refuses without a commit: with `WrongBranch`
-/// when the folder is not cleanly on the bound branch, with `UnusableFolder` when a folder of
-/// files git holds is not a readable folder, and with `LinkedFile` when such a file is a link or
-/// the like. A folder of new files may take a query's or snippet's place, but not a root file's.
-/// New files that are ignored, that are not regular files or that match [`ALWAYS_LOCAL`] stay
-/// local, and a new link or repository staged by hand stays staged.
+/// not, alone. Returns whether a commit was made. A pull that stopped halfway is undone first.
+/// Refuses without a commit: with `WrongBranch` when the folder is not cleanly on the bound
+/// branch, with `UnusableFolder` when a folder of files git holds is not a readable folder, and
+/// with `LinkedFile` when such a file is a link or the like. A folder of new files may take a
+/// query's or snippet's place, but not a root file's. New files that are ignored, that are not
+/// regular files or that match [`ALWAYS_LOCAL`] stay local, and a new link or repository staged
+/// by hand stays staged.
 pub fn commit_pending(
     binding: &Binding,
     message: &str,
@@ -31,13 +33,9 @@ pub fn commit_pending(
 ) -> Result<bool, SyncError> {
     let dir = binding.dir.as_path();
     ensure_on_branch(binding, opts)?;
-    let head = run::git(
-        &["rev-parse", "-q", "--verify", "HEAD"],
-        dir,
-        run::Reach::Local,
-        opts,
-    )?;
-    let held = if head.status.success() {
+    // What a stopped pull left on disk is not the user's, so it must never be saved as theirs.
+    undo_landing(dir, opts)?;
+    let held = if rev(dir, "HEAD", opts)?.is_some() {
         held(dir, &WORKSPACE_PATHS, opts)?
     } else {
         Vec::new()
@@ -142,7 +140,7 @@ fn new_files(dir: &Path, roots: &[&str], opts: &GitOptions) -> Result<Vec<Vec<u8
 }
 
 /// `args` limited to the paths in the file `list`.
-fn with_paths(args: &[&str], list: &Path) -> Vec<OsString> {
+pub(super) fn with_paths(args: &[&str], list: &Path) -> Vec<OsString> {
     let mut from = OsString::from("--pathspec-from-file=");
     from.push(list);
     let mut all: Vec<OsString> = args.iter().map(OsString::from).collect();
@@ -230,4 +228,19 @@ pub(super) fn local<S: AsRef<std::ffi::OsStr>>(
     opts: &GitOptions,
 ) -> Result<Vec<u8>, SyncError> {
     Ok(run::git_ok(args, dir, run::Reach::Local, opts)?.stdout)
+}
+
+/// The full id `spec` names, `None` when it names nothing.
+pub(super) fn rev(dir: &Path, spec: &str, opts: &GitOptions) -> Result<Option<String>, SyncError> {
+    let args = ["rev-parse", "-q", "--verify", spec];
+    let out = run::git(&args, dir, run::Reach::Local, opts)?;
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+        Some(1) => Ok(None),
+        _ => Err(failed(&args, out.stderr)),
+    }
+}
+
+pub(super) fn unexpected(what: &str) -> SyncError {
+    GitError::Unexpected(what.to_owned()).into()
 }

@@ -83,8 +83,8 @@ const ALLOWED: [(&str, usize, &str); 44] = [
     ("dbento-core/src/git/lock.rs", 1, LOCK),
     (
         "dbento-core/src/git/rebase.rs",
-        3,
-        "dbento.toml and Dbento's own mark of a delete",
+        1,
+        "Dbento's own mark of a delete",
     ),
     ("dbento-core/src/history.rs", 1, STATE),
     ("dbento-core/src/import/beekeeper/crypto.rs", 1, SOURCE),

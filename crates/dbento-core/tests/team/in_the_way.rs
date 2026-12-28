@@ -137,7 +137,7 @@ fn many_files_in_the_way_are_counted_and_shown_safely() {
 }
 
 #[test]
-fn an_edited_file_dbento_does_not_sync_stops_a_pull_with_git_s_own_words() {
+fn an_edited_file_dbento_does_not_sync_stops_a_pull_only_when_the_team_changed_it() {
     // Once where the team changed that file too, once where it did not.
     for theirs in ["README.md", "queries/new.sql"] {
         for saves in [false, true] {
@@ -151,8 +151,11 @@ fn an_edited_file_dbento_does_not_sync_stops_a_pull_with_git_s_own_words() {
                 write(&w, "queries/mine.sql", "mine\n");
             }
             let got = sync(&sb, &w, &sb.options(), Role::Write);
-            if saves || theirs == "README.md" {
-                assert!(matches!(got, Err(SyncError::Git(_))), "{theirs}: {got:?}");
+            if theirs == "README.md" {
+                let Err(SyncError::Unsaved { paths }) = got else {
+                    panic!("{theirs}: {got:?}")
+                };
+                assert_eq!(paths, ["README.md"]);
             } else {
                 assert_eq!(got.unwrap(), SyncOutcome::Synced);
             }
@@ -250,13 +253,6 @@ mod unix {
 
     use dbento_core::CancelFlag;
 
-    /// Options whose `git` runs `body` with `$real` as the real one.
-    fn wrapped(sb: &Sandbox, body: &str) -> GitOptions {
-        let real = crate::support::real_git();
-        let body = format!("real='{}'\n{body}", real.display());
-        sb.options().env("PATH", sb.fake_git("fake", &body))
-    }
-
     /// A clone with one save the team's new commit conflicts with.
     fn conflicting(sb: &Sandbox) -> PathBuf {
         let (mate, w) = pair(sb);
@@ -279,20 +275,20 @@ mod unix {
     }
 
     #[test]
-    fn a_rebase_that_never_starts_leaves_the_folder_on_its_branch() {
+    fn a_landing_that_never_starts_leaves_the_folder_on_its_branch() {
         let sb = Sandbox::new();
         let w = conflicting(&sb);
         let body = "case \" $* \" in *' --no-autostash '*) echo broken >&2; exit 128;; esac\n\
                     exec \"$real\" \"$@\"";
-        let got = sync(&sb, &w, &wrapped(&sb, body), Role::Write);
+        let got = sync(&sb, &w, &sb.wrapped(body), Role::Write);
         assert!(got.unwrap_err().to_string().ends_with("failed: broken"));
         recovers(&sb, &w);
     }
 
     #[test]
-    fn a_cancelled_rebase_leaves_the_folder_on_its_branch() {
-        // Before git has begun, and once it has stopped halfway with its state on disk.
-        for begun in ["", "\"$real\" \"$@\"; "] {
+    fn a_landing_is_not_cancelled_and_one_that_hangs_is_undone() {
+        // Hanging before git has begun, and once it is done.
+        for (begun, lands) in [("", false), ("\"$real\" \"$@\"; ", true)] {
             let sb = Sandbox::new();
             let w = conflicting(&sb);
             let mark = sb.path().join("mark");
@@ -302,9 +298,11 @@ mod unix {
                 mark.display()
             );
             let flag = CancelFlag::new();
-            let opts = wrapped(&sb, &body)
+            let limit = Duration::from_secs(5);
+            let opts = sb
+                .wrapped(&body)
                 .cancel(flag.clone())
-                .timeout(Duration::from_secs(50));
+                .network_timeout(limit);
             let got = std::thread::scope(|s| {
                 let run = s.spawn(|| sync(&sb, &w, &opts, Role::Write));
                 let until = Instant::now() + Duration::from_secs(40);
@@ -314,8 +312,14 @@ mod unix {
                 flag.cancel();
                 run.join().unwrap()
             });
-            assert_eq!(got.unwrap_err().to_string(), "git was cancelled");
-            recovers(&sb, &w);
+            if lands {
+                // What the team's side replaced is told, though the push was cancelled.
+                assert!(matches!(got, Ok(SyncOutcome::Conflicted(_))), "{got:?}");
+                on_main(&sb, &w);
+            } else {
+                assert_eq!(got.unwrap_err().to_string(), "git took longer than 5s");
+                recovers(&sb, &w);
+            }
         }
     }
 
@@ -327,52 +331,12 @@ mod unix {
         team_adds(&sb, &mate, &["x.db"]);
         write(&w, "queries/a.sql", "mine\n");
         let body = "\"$real\" \"$@\"; rc=$?\n\
-                    case \" $* \" in *' rebase --abort '*) printf PRECIOUS > x.db;; esac\nexit $rc";
-        let got = said(sync(&sb, &w, &wrapped(&sb, body), Role::Write));
+                    case \" $* \" in *' commit-tree '*) printf PRECIOUS > x.db;; esac\nexit $rc";
+        let got = said(sync(&sb, &w, &sb.wrapped(body), Role::Write));
         assert_eq!(read(&w, "x.db").as_deref(), Some("PRECIOUS"), "{got}");
         assert_eq!(got, format!("{}x.db{}", WRITER.0, WRITER.1));
         fs::remove_file(w.join("x.db")).unwrap();
         recovers(&sb, &w);
-    }
-
-    #[test]
-    fn a_link_put_at_the_workspace_file_during_a_sync_is_never_written_through() {
-        // After a clean rebase, and after the fallback for a conflict in another file.
-        for other in [false, true] {
-            let sb = Sandbox::new();
-            sb.origin();
-            let mate = sb.clone_as("mate");
-            sb.teammate(&mate, "dbento.toml", Some(BASE));
-            let w = sb.clone_as("w");
-            if other {
-                sb.teammate(&mate, "queries/a.sql", Some("theirs\n"));
-                write(&w, "queries/a.sql", "mine\n");
-            }
-            // Added above and below, so git merges the lines itself.
-            let above = plus("b").replace(BASE, "dbento = 1\n") + &BASE["dbento = 1\n".len()..];
-            sb.teammate(&mate, "dbento.toml", Some(&above));
-            write(&w, "dbento.toml", &plus("c"));
-            let outside = sb.path().join("outside.toml");
-            fs::write(&outside, "PRECIOUS").unwrap();
-            let swapped = sb.path().join("swapped");
-            // Swapped once git is done with the file: after the rebase, or the fallback's switch.
-            let body = format!(
-                "\"$real\" \"$@\"; rc=$?\ncase \"$rc $* \" in\n\
-                 '0 '*' --no-autostash '*|'0 '*' --hard '*|'0 '*' -B '*)\n\
-                 rm -f dbento.toml; ln -s '{}' dbento.toml; : > '{}';;\nesac\nexit $rc",
-                outside.display(),
-                swapped.display()
-            );
-            let got = sync(&sb, &w, &wrapped(&sb, &body), Role::Write);
-            assert!(swapped.exists(), "{got:?}");
-            assert_eq!(fs::read_to_string(&outside).unwrap(), "PRECIOUS", "{other}");
-            match got.unwrap() {
-                SyncOutcome::Conflicted(files) => assert!(other && files.len() == 1),
-                got => assert!(!other && got == SyncOutcome::Synced, "{got:?}"),
-            }
-            assert_eq!(merged_mode(&sb), "100644");
-            assert!(!w.join("dbento.toml").is_symlink());
-        }
     }
 
     // Git writes a link the team commits as a plain file here, so this never went outside.

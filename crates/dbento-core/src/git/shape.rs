@@ -133,7 +133,7 @@ fn linked_file(path: &[u8]) -> SyncError {
 }
 
 /// Every folder above `path` within the workspace, with its depth.
-fn folders_of(path: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+pub(super) fn folders_of(path: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
     let slashes = path.iter().enumerate().filter(|&(_, &b)| b == b'/');
     slashes
         .enumerate()
@@ -162,6 +162,45 @@ pub(super) fn is_plain_file(dir: &Path, path: &[u8]) -> bool {
         && folders_of(path).all(|(_, folder)| is(folder, std::fs::Metadata::is_dir))
 }
 
+/// Whether `inner` is in the folder `outer`.
+pub(super) fn under(inner: &[u8], outer: &[u8]) -> bool {
+    inner
+        .strip_prefix(outer)
+        .is_some_and(|rest| rest.first() == Some(&b'/'))
+}
+
+/// What stands at a path on disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Spot {
+    /// Nothing, or no folder to hold it.
+    Missing,
+    /// A regular file.
+    File,
+    /// A folder.
+    Folder,
+    /// A link, a device or the like, or a path that leads through something not a folder.
+    Other,
+}
+
+/// What stands at git's `path`, no link followed.
+pub(super) fn spot(dir: &Path, path: &[u8]) -> std::io::Result<Spot> {
+    let look = |path: &[u8]| match on_disk(dir, path).symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(Spot::File),
+        Ok(meta) if meta.is_dir() => Ok(Spot::Folder),
+        Ok(_) => Ok(Spot::Other),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Spot::Missing),
+        Err(e) => Err(e),
+    };
+    for (_, folder) in folders_of(path) {
+        match look(folder)? {
+            Spot::Folder => {}
+            Spot::Missing => return Ok(Spot::Missing),
+            Spot::File | Spot::Other => return Ok(Spot::Other),
+        }
+    }
+    look(path)
+}
+
 /// The NUL-ended paths in `out`.
 pub(super) fn paths(out: &[u8]) -> impl Iterator<Item = &[u8]> {
     out.split(|&b| b == 0).filter(|p| !p.is_empty())
@@ -182,7 +221,7 @@ pub(super) fn pathspec_file<'a>(
 }
 
 /// Where git's `path` is on disk.
-fn on_disk(dir: &Path, path: &[u8]) -> PathBuf {
+pub(super) fn on_disk(dir: &Path, path: &[u8]) -> PathBuf {
     #[cfg(unix)]
     let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path);
     #[cfg(not(unix))]

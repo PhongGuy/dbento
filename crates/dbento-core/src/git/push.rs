@@ -2,6 +2,7 @@
 //! counters a sync reads to decide whether a push is due.
 
 use super::commit::{ensure_on_branch, failed, local, with_identity};
+use super::land::undo_landing;
 use super::{GitError, GitOptions, Refusal, SAVE_MESSAGE, SyncError, parse_refusal, run};
 use crate::team::Binding;
 
@@ -59,6 +60,8 @@ pub fn push(binding: &Binding, opts: &GitOptions) -> Result<PushOutcome, SyncErr
 pub fn squash_unpushed(binding: &Binding, opts: &GitOptions) -> Result<bool, SyncError> {
     let dir = binding.dir.as_path();
     ensure_on_branch(binding, opts)?;
+    // A landing is told from its commit, which this may take off the branch.
+    undo_landing(dir, opts)?;
     if unpushed(binding, opts)? <= 1 {
         return Ok(false);
     }
