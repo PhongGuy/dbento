@@ -79,6 +79,7 @@ mod edit_copy;
 mod edit_folders;
 mod edit_proxy;
 mod edit_ssh;
+mod edit_target_labels;
 mod env_pins;
 mod error_fields;
 mod explain_mariadb_json;
