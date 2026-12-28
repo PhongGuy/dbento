@@ -25,8 +25,8 @@ use gpui_kit::{
 
 use crate::confirm::{DIALOG_WIDTH, HIDDEN_NOTE, capped, capped_top, footer, frame, title_row};
 use crate::import_data::one_line;
+use crate::row_color::tag_mark;
 use crate::scroll::ScrollArea as _;
-use crate::sidebar::tag_color;
 use crate::ui::{Notice, NoticeKind};
 use crate::{theme, ui};
 
@@ -601,13 +601,7 @@ pub fn ask_approval(
                             .child("Unknown connection")
                     }))
             });
-            let dot = color.map(|c| {
-                div()
-                    .flex_none()
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(tag_color(c))
-            });
+            let dot = color.map(|c| tag_mark(Some(c)));
             // The title and the buttons stay put; what lies between scrolls in a short window.
             column.child(
                 v_flex()
