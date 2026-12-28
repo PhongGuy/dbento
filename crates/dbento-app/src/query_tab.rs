@@ -61,9 +61,10 @@ use crate::results_pane::{
     EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, ShownChanged, clock_hm,
     format_rows, skip_notice,
 };
+use crate::row_color::tag_mark;
 use crate::run_target::run_range;
 use crate::scroll::{ScrollArea as _, scroll_list};
-use crate::sidebar::{Sidebar, color_name, tag_color};
+use crate::sidebar::{Sidebar, color_name};
 use crate::snippet_store::SnippetStore;
 use crate::status_bar::run_elapsed;
 use crate::tab_model::{
@@ -2300,13 +2301,7 @@ impl QueryTab {
     // connections, except on a browsing or closed tab, which cannot switch.
     fn connection_chip(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let text: SharedString = connection_chip_text(&self.conn).into();
-        let dot = self.conn.effective_color().map(|c| {
-            div()
-                .size(px(8.))
-                .flex_none()
-                .rounded_full()
-                .bg(tag_color(c))
-        });
+        let dot = self.conn.effective_color().map(|c| tag_mark(Some(c)));
         // Only a toolbar collapsed to its last level squeezes the chip; then its name truncates.
         let label = div().min_w_0().truncate().child(text.clone());
         let m = self.model.read(cx);

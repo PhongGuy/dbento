@@ -26,9 +26,10 @@ use crate::completion::{Tok, TokKind, lex};
 use crate::history::HistoryLog;
 use crate::pick_row::{ConnectionPick, dot_slot, pick_row, pickable_connections};
 use crate::results_pane::format_rows;
+use crate::row_color::tag_mark;
 use crate::run_target::ends_inside_a_line;
 use crate::scroll::scroll_list;
-use crate::sidebar::{Sidebar, color_name, tag_color};
+use crate::sidebar::{Sidebar, color_name};
 use crate::status_bar::{first_line, format_elapsed};
 use crate::theme;
 use crate::ui::{self, Icons};
@@ -420,16 +421,15 @@ enum Tag {
 
 // The connection's tag before the SQL; an untagged row keeps the 8 px slot so the SQL aligns.
 fn tag_dot(ix: usize, tag: Tag) -> AnyElement {
-    let dot = div().size(px(8.)).flex_none().rounded_full();
     let (label, color) = match tag {
         Tag::Color(c) => (color_name(c), c),
         Tag::Unknown => ("unknown", Color::Red),
-        Tag::None => return dot.into_any_element(),
+        Tag::None => return tag_mark(None).into_any_element(),
     };
-    dot.id(("history-dot", ix))
+    tag_mark(Some(color))
+        .id(("history-dot", ix))
         .aria_label(label)
         .test_support()
-        .bg(tag_color(color))
         .into_any_element()
 }
 

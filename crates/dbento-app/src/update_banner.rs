@@ -205,7 +205,7 @@ fn whats_new_dialog(updates: Entity<Updates>, window: &mut Window, cx: &mut App)
 }
 
 // The releases newer than this build, newest first, each with its intro and grouped items;
-// items show their pull request number as text, never as a link.
+// items and the issues under them show their number as text, never as a link.
 fn notes_body(notes: &ReleaseNotes, cx: &App) -> Vec<AnyElement> {
     let between = notes.between(env!("CARGO_PKG_VERSION"));
     let mut body: Vec<AnyElement> = between
@@ -239,15 +239,21 @@ fn release(r: usize, entry: &ReleaseEntry, cx: &App) -> AnyElement {
     });
     let groups = entry.groups().iter().enumerate().map(|(g, group)| {
         let items = group.items().iter().enumerate().map(|(i, item)| {
-            let says = match item.pr() {
-                Some(pr) => format!("\u{2022} {} (#{pr})", shown(item.text())),
-                None => format!("\u{2022} {}", shown(item.text())),
-            };
-            label(
-                SharedString::from(format!("update-notes-item-{r}-{g}-{i}")),
-                says,
-                fg,
-            )
+            let issues = item.issues().iter().enumerate().map(|(n, issue)| {
+                h_flex().pl_4().child(label(
+                    SharedString::from(format!("update-notes-issue-{r}-{g}-{i}-{n}")),
+                    bullet(issue.text(), issue.number()),
+                    theme::dim(cx),
+                ))
+            });
+            v_flex()
+                .gap_1()
+                .child(label(
+                    SharedString::from(format!("update-notes-item-{r}-{g}-{i}")),
+                    bullet(item.text(), item.pr()),
+                    fg,
+                ))
+                .children(issues)
         });
         v_flex()
             .gap_1()
@@ -269,6 +275,12 @@ fn release(r: usize, entry: &ReleaseEntry, cx: &App) -> AnyElement {
         .children(intro)
         .children(groups)
         .into_any_element()
+}
+
+// One line of the list, with its pull request or issue number when it has one.
+fn bullet(text: &str, number: Option<u64>) -> String {
+    let number = number.map(|n| format!(" (#{n})")).unwrap_or_default();
+    format!("\u{2022} {}{number}", shown(text))
 }
 
 // Plain text on one line: line and paragraph separators would break it like a newline.

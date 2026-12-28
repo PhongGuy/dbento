@@ -1,5 +1,5 @@
-//! The user's settings file: appearance, the three font choices and density, kept in
-//! `settings.json` beside the app state.
+//! The user's settings file: appearance, the three font choices, density, row colours and how
+//! results load, kept in `settings.json` beside the app state.
 
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -48,6 +48,8 @@ pub struct Settings {
     pub grid_font: FontChoice,
     /// How tightly rows are packed.
     pub density: Density,
+    /// Whether explorer and search rows are tinted with their folder's or connection's color.
+    pub color_backgrounds: bool,
     /// Whether the app checks for a newer release once a day.
     pub check_for_updates: bool,
     /// Whether reaching the end of a result's loaded rows loads more by itself.
@@ -68,6 +70,7 @@ impl Default for Settings {
             editor_font: FontChoice::new(MONO_FAMILY, 12),
             grid_font: FontChoice::new(MONO_FAMILY, 12),
             density: Density::Default,
+            color_backgrounds: true,
             check_for_updates: true,
             load_on_scroll: true,
             stream_lifetime_minutes: 2,
@@ -210,6 +213,7 @@ struct RawSettings {
     editor_font: Option<RawFont>,
     grid_font: Option<RawFont>,
     density: Option<Density>,
+    color_backgrounds: Option<bool>,
     check_for_updates: Option<bool>,
     load_on_scroll: Option<bool>,
     stream_lifetime_minutes: Option<Whole>,
@@ -264,6 +268,7 @@ impl From<RawSettings> for Settings {
             editor_font: font(raw.editor_font, d.editor_font),
             grid_font: font(raw.grid_font, d.grid_font),
             density: raw.density.unwrap_or(d.density),
+            color_backgrounds: raw.color_backgrounds.unwrap_or(d.color_backgrounds),
             check_for_updates: raw.check_for_updates.unwrap_or(d.check_for_updates),
             load_on_scroll: raw.load_on_scroll.unwrap_or(d.load_on_scroll),
             stream_lifetime_minutes: raw
@@ -350,6 +355,12 @@ pub fn reapply(cx: &mut App) {
 pub fn active_metrics(cx: &App) -> Metrics {
     cx.try_global::<Applied>()
         .map_or_else(Metrics::default, |a| a.0.metrics())
+}
+
+/// Whether rows take their folder's or connection's tint; on before any apply.
+pub fn color_backgrounds(cx: &App) -> bool {
+    cx.try_global::<Applied>()
+        .is_none_or(|a| a.0.color_backgrounds)
 }
 
 /// The applied grid font, or the theme mono font before any apply.

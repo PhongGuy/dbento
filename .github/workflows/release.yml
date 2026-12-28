@@ -113,6 +113,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write # generate-notes is a Contents write endpoint; it saves nothing
+      issues: read # the titles of the issues each pull request closed
+      pull-requests: read # which issues those are
     steps:
       # Full history and tags, so the notes can find the previous tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

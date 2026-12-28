@@ -67,9 +67,10 @@ fn confirm_run_executes_it(cx: &mut TestAppContext) {
 fn red_shows_the_band_the_tab_tag_and_read_only_the_badge(cx: &mut TestAppContext) {
     let o = opened(cx, T, "color = \"red\"\nread_only = true", 0);
     assert!(present(cx, o.win, "production-band"));
-    assert_eq!(
-        label_of(cx, o.win, ("tab-color", 0usize)).as_deref(),
-        Some("red")
+    assert_eq!(label_of(cx, o.win, "tab-accent").as_deref(), Some("red"));
+    assert!(
+        !present(cx, o.win, ("tab-color", 0usize)),
+        "only the top line carries the color, so a dot on a tab means unsaved"
     );
     assert_eq!(
         label_of(cx, o.win, "read-only-badge").as_deref(),
@@ -197,10 +198,6 @@ fn a_red_folder_makes_its_connection_production_and_tints_tab_and_toolbar(cx: &m
         0,
     );
     assert!(present(cx, o.win, "production-band"));
-    assert_eq!(
-        label_of(cx, o.win, ("tab-color", 0usize)).as_deref(),
-        Some("red")
-    );
     assert_eq!(label_of(cx, o.win, "query-toolbar").as_deref(), Some("red"));
     assert_eq!(label_of(cx, o.win, "tab-accent").as_deref(), Some("red"));
 }

@@ -13,6 +13,11 @@ fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
 mkdir -p "$WORK/bin"
 cat >"$WORK/bin/gh" <<'EOF'
 #!/usr/bin/env bash
+# No pull request here closed an issue; release-issues-test.sh covers the lists.
+if [[ $1 == api && $2 == graphql ]]; then
+  jq -n --arg q "$*" '{data: {repository: ([$q | scan("p[0-9]+(?=: pullRequest)") | {key: ., value: {body: "", closingIssuesReferences: {totalCount: 0, nodes: []}}}] | from_entries)}}'
+  exit 0
+fi
 printf '%s\n' "$@" >"$FAKE_GH_LOG"
 [[ -z ${FAKE_GH_FAIL:-} ]] || { echo "gh: HTTP 403" >&2; exit 1; }
 cat "$FAKE_GH_BODY"
