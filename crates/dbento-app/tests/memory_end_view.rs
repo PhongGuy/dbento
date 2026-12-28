@@ -980,7 +980,7 @@ fn a_narrowing_memory_footer_gives_up_the_note_then_the_time_then_the_label(
                 ],
             );
             let (footer, items) = (footer.unwrap(), items.unwrap());
-            assert_eq!(footer.size.height, px(28.), "{at}");
+            assert_eq!(footer.size.height, px(32.), "{at}");
             let rows = rows.expect("the row count");
             assert!(
                 rows.left() >= items.left() - px(0.5) && rows.right() <= items.right() + px(0.5),

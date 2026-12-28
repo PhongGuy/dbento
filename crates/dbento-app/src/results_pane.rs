@@ -23,7 +23,7 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::table::{
     DataTable, TableDelegate as _, TableEvent, TableSelection, TableState,
 };
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable as _,
@@ -256,6 +256,14 @@ pub fn more_label(rows: u64) -> String {
 /// notes move to tooltips and icons, then the buttons lose their words and the group clips.
 pub const FOOTER_LEVELS: usize = 3;
 
+/// How far the strip beside the result tabs has collapsed to fit: Save's keys go first, then
+/// the edit buttons' words, then the icons close up.
+const STRIP_LEVELS: usize = 3;
+/// The room the strip leaves the result tabs until its last level: one tab and its row count.
+const TABS_ROOM: Pixels = px(150.);
+/// An icon-only button's width at the last level of the footer or the strip.
+const NARROW_BUTTON: Pixels = px(22.);
+
 /// The `fetch-next` button's shorter text from the first footer level: "Next 1,000".
 pub fn fetch_next_short(limit: u64) -> String {
     format!("Next {}", group_digits(limit))
@@ -327,14 +335,15 @@ fn fetch_button(
     let button = ui::accessibility_id(Button::new(id), id)
         .link()
         .xsmall()
+        .h(ui::TOOL_HEIGHT)
         .gap_1()
         .disabled(disabled)
-        .accessibility_label(label.clone())
-        .child(ui::icon(icon, px(14.), color));
+        .accessibility_label(label.clone());
+    let glyph = |size: f32| ui::icon(icon, px(size), color);
     match level {
-        0 => button.child(label),
-        l if l < FOOTER_LEVELS => button.child(short).tooltip(label),
-        _ => button.tooltip(label),
+        0 => button.child(glyph(14.)).child(label),
+        l if l < FOOTER_LEVELS => button.child(glyph(14.)).child(short).tooltip(label),
+        _ => button.w(NARROW_BUTTON).child(glyph(16.)).tooltip(label),
     }
 }
 
@@ -345,14 +354,81 @@ fn footer_text_button(
     icon: gpui_kit::assets::IconName,
     label: String,
     icon_only: bool,
+    cx: &App,
 ) -> Button {
-    let button = ui::accessibility_id(Button::new(id), id)
-        .ghost()
-        .xsmall()
-        .accessibility_label(label.clone());
-    match icon_only {
-        false => button.label(label),
-        true => button.icon(icon).tooltip(label),
+    let button = match icon_only {
+        false => Button::new(id)
+            .ghost()
+            .xsmall()
+            .h(ui::TOOL_HEIGHT)
+            .accessibility_label(label.clone())
+            .label(label),
+        true => icon_button(id, icon, label.clone(), true, cx)
+            .w(NARROW_BUTTON)
+            .tooltip(label),
+    };
+    ui::accessibility_id(button, id)
+}
+
+/// The toolbar's icon button in this pane, its glyph faded while it is not `on`.
+fn icon_button(
+    id: &'static str,
+    icon: gpui_kit::assets::IconName,
+    label: impl Into<SharedString>,
+    on: bool,
+    cx: &App,
+) -> Button {
+    let color = theme::affordance(cx);
+    let color = if on { color } else { color.opacity(0.5) };
+    ui::tool_button(id, icon, label, color).disabled(!on)
+}
+
+/// `button` under a tooltip of `tip` and its `keys`, which the kit button's own cannot show.
+fn keyed_tip(
+    id: &'static str,
+    tip: &'static str,
+    keys: Option<SharedString>,
+    button: Button,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("{id}-tip")))
+        .tooltip(move |window, cx| theme::tooltip_keys(tip, keys.clone(), window, cx))
+        .child(button)
+        .into_any_element()
+}
+
+/// How far a one-line bar has collapsed to fit, out of `N` levels, with the widths that made
+/// it collapse and a hash of the contents they were measured with.
+struct Collapse<const N: usize> {
+    level: usize,
+    needed: [Option<Pixels>; N],
+    contents: u64,
+}
+
+impl<const N: usize> Collapse<N> {
+    fn new() -> Self {
+        Self {
+            level: 0,
+            needed: [None; N],
+            contents: 0,
+        }
+    }
+
+    /// The level to draw `contents` at: the one held, or the top again for new contents.
+    fn level_for(&mut self, contents: u64) -> usize {
+        if contents != self.contents {
+            *self = Self {
+                contents,
+                ..Self::new()
+            };
+        }
+        self.level
+    }
+
+    /// Takes the frame drawn at `level`, `row` wide in `width`; whether the level changed.
+    fn fit(&mut self, level: usize, row: Pixels, width: Pixels) -> bool {
+        let next = toolbar_level(level, &mut self.needed, row, width);
+        std::mem::replace(&mut self.level, next) != next
     }
 }
 
@@ -849,6 +925,7 @@ pub fn strip_tip(id: &str, cx: &App) -> Option<(&'static str, Option<SharedStrin
         "edit-strip-delete" => Some(("Delete row", keys_for(&DeleteRow, cx))),
         "undo-edits" => Some(("Undo", keys_for(&UndoEdit, cx))),
         "redo-edits" => Some(("Redo", keys_for(&RedoEdit, cx))),
+        "save-edits" => Some(("Save", keys_for(&SaveEdits, cx))),
         _ => None,
     }
 }
@@ -967,11 +1044,8 @@ pub struct ResultsPane {
     editor: Option<(WeakEntity<EditorState>, Subscription)>,
     /// Repaints the footer's time while a Fetch or continuation is loading.
     tick: Option<Task<()>>,
-    // The footer's collapse level, the widths that made it collapse, and the contents they
-    // were measured with: a new shown result or footer shape measures again from the top.
-    footer_level: usize,
-    footer_needed: [Option<Pixels>; FOOTER_LEVELS],
-    footer_contents: u64,
+    footer: Collapse<FOOTER_LEVELS>,
+    strip: Collapse<STRIP_LEVELS>,
     _observe: Subscription,
     _mirror: Subscription,
     _filter: [Subscription; 2],
@@ -1102,9 +1176,8 @@ impl ResultsPane {
             catalog: None,
             editor: None,
             tick: None,
-            footer_level: 0,
-            footer_needed: [None; FOOTER_LEVELS],
-            footer_contents: 0,
+            footer: Collapse::new(),
+            strip: Collapse::new(),
             _observe: observe,
             _mirror: mirror,
             _filter: [enter, applied],
@@ -2966,6 +3039,7 @@ impl ResultsPane {
             Button::new("result-clear-filter")
                 .ghost()
                 .xsmall()
+                .h(ui::TOOL_HEIGHT)
                 .label("Clear filter")
                 .on_click(cx.listener(|this, _, window, cx| this.clear_filter(window, cx)))
         });
@@ -3014,6 +3088,7 @@ impl ResultsPane {
             ui::accessibility_id(Button::new(id), id)
                 .outline()
                 .xsmall()
+                .h(ui::TOOL_HEIGHT)
                 .icon(icon)
                 .label(text)
         };
@@ -3102,6 +3177,7 @@ impl ResultsPane {
             ui::accessibility_id(Button::new("result-error-jump"), "result-error-jump")
                 .ghost()
                 .xsmall()
+                .h(ui::TOOL_HEIGHT)
                 .label("Jump to error")
                 .disabled(self.jump_offset(cx).is_none())
                 .on_click(cx.listener(|this, _, window, cx| this.jump_to_error(window, cx)))
@@ -3136,6 +3212,7 @@ impl ResultsPane {
                         ui::accessibility_id(Button::new("result-error-copy"), "result-error-copy")
                             .ghost()
                             .xsmall()
+                            .h(ui::TOOL_HEIGHT)
                             .icon(ui::Icons::Copy)
                             .label("Copy")
                             .on_click(move |_, _, cx| {
@@ -3163,8 +3240,9 @@ impl ResultsPane {
     /// The edit strip at the statement list's right end on a browse tab: why editing is
     /// blocked, or Row, Duplicate, Delete, Undo, Redo, the staged count, Revert and Save,
     /// each disabled by `strip_actions` when it does not apply. A table tab on an engine
-    /// that cannot edit rows shows only its read-only chip.
-    fn edit_strip(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    /// that cannot edit rows shows only its read-only chip. A higher strip `level` gives up
+    /// words for icons with tooltips.
+    fn edit_strip(&self, level: usize, cx: &Context<Self>) -> Option<AnyElement> {
         let m = self.model.read(cx);
         let strip = div()
             .id("edit-strip")
@@ -3189,165 +3267,191 @@ impl ResultsPane {
         }
         let can = self.strip_actions(cx);
         let (n, state) = (m.edits().len(), m.save_state());
-        let pending = theme::edit_pending(cx);
-        // A disabled Save fades its fill, so its keys take the neutral chip colours menus use.
-        let chip_style = if can.save {
-            ChoiceStyle::Primary
-        } else {
-            ChoiceStyle::Neutral
-        };
-        let (key_text, key_edge) = confirm::chip_colours(chip_style, cx);
+        let (bare, narrow) = (level >= 2, level >= STRIP_LEVELS);
         let revert_model = self.model.clone();
         // Row edits run the grid menu's own actions on the selected row.
-        let row_button =
-            |id: &'static str, menu: &'static str, icon, tip: &'static str, on: bool| {
-                Button::new(id)
-                    .ghost()
-                    .xsmall()
-                    .icon(icon)
-                    .accessibility_label(tip)
-                    .disabled(!on)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let target = MenuTarget {
-                            grid: this
-                                .strip_cell(cx)
-                                .map_or(GridTarget::Below, |(r, c)| GridTarget::Cell(r, c)),
-                            layout: this.row_layout(cx),
-                        };
-                        this.menu_action(menu, target, window, cx);
-                    }))
-            };
-        // The kit button takes only a text tooltip, so a keyed one sits on a wrapper.
+        let row_action = |menu: &'static str| {
+            cx.listener(move |this, _: &gpui_kit::ClickEvent, window, cx| {
+                let target = MenuTarget {
+                    grid: this
+                        .strip_cell(cx)
+                        .map_or(GridTarget::Below, |(r, c)| GridTarget::Cell(r, c)),
+                    layout: this.row_layout(cx),
+                };
+                this.menu_action(menu, target, window, cx);
+            })
+        };
+        let tool = |id: &'static str, icon, label, on: bool| {
+            icon_button(id, icon, label, on, cx).when(narrow, |b| b.w(NARROW_BUTTON))
+        };
         let tipped = |id: &'static str, button: Button| {
             let (tip, keys) = strip_tip(id, cx).unwrap_or(("", None));
-            div()
-                .id(SharedString::from(format!("{id}-tip")))
-                .tooltip(move |window, cx| theme::tooltip_keys(tip, keys.clone(), window, cx))
-                .child(button)
+            keyed_tip(id, tip, keys, button)
         };
+        let add = match bare {
+            true => tool("edit-strip-add", ui::Icons::Plus, "Add row", can.add),
+            false => Button::new("edit-strip-add")
+                .ghost()
+                .xsmall()
+                .h(ui::TOOL_HEIGHT)
+                .icon(ui::Icons::Plus)
+                .label("Row")
+                .accessibility_label("Add row")
+                .disabled(!can.add),
+        };
+        let revert = match bare {
+            true => {
+                tool("revert-edits", ui::Icons::RotateCcw, "Revert", can.revert).tooltip("Revert")
+            }
+            false => Button::new("revert-edits")
+                .ghost()
+                .xsmall()
+                .h(ui::TOOL_HEIGHT)
+                .label("Revert")
+                .disabled(!can.revert),
+        };
+        // Like Ctrl+S, an open editor's text is staged before the save starts.
+        let save = Button::new("save-edits")
+            .primary()
+            .xsmall()
+            .h(ui::TOOL_HEIGHT)
+            .accessibility_label(save_label(state))
+            .disabled(!can.save)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.stage_open_editors(window, cx);
+                this.model.update(cx, |m, cx| m.save(cx));
+            }));
+        let save = match level {
+            0 => {
+                // A disabled Save fades its fill, so its keys take the neutral chip colours
+                // menus use.
+                let style = if can.save {
+                    ChoiceStyle::Primary
+                } else {
+                    ChoiceStyle::Neutral
+                };
+                let (text, edge) = confirm::chip_colours(style, cx);
+                let keys = keys_for(&SaveEdits, cx);
+                save.px_2()
+                    .icon(ui::Icons::Save)
+                    .label(save_label(state))
+                    .children(keys.map(|k| ui::key_chip_colored(chip_keys(&k), text, edge, cx)))
+                    .into_any_element()
+            }
+            1 => {
+                let save = save.px_2().icon(ui::Icons::Save).label(save_label(state));
+                tipped("save-edits", save)
+            }
+            _ => {
+                let width = if narrow {
+                    NARROW_BUTTON
+                } else {
+                    ui::TOOL_HEIGHT
+                };
+                // Without a color of its own the glyph takes the button's text color.
+                let glyph = Icon::new(ui::Icons::Save).with_size(px(16.));
+                tipped("save-edits", save.p_0().w(width).child(glyph))
+            }
+        };
+        let pending = (n > 0).then(|| {
+            let (look, text) = (theme::edit_pending(cx), pending_label(n));
+            let tip = SharedString::from(text.clone());
+            ui::chip_base(cx)
+                .id("pending-changes")
+                .aria_label(text.clone())
+                .test_support()
+                .when(narrow, |d| d.px_0p5())
+                .bg(look.fill)
+                .border_color(look.border)
+                .text_color(look.chip_text)
+                .when(bare, |d| {
+                    d.tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
+                })
+                .child(if bare { n.to_string() } else { text })
+        });
         Some(
             strip
+                .when(narrow, |d| d.gap_0().px_0())
                 .child(
-                    row_button(
-                        "edit-strip-add",
-                        "grid-menu-add-row",
-                        ui::Icons::Plus,
-                        "Add row",
-                        can.add,
-                    )
-                    .tooltip("Add row")
-                    .label("Row"),
+                    add.tooltip("Add row")
+                        .on_click(row_action("grid-menu-add-row")),
                 )
                 .child(tipped(
                     "edit-strip-duplicate",
-                    row_button(
+                    tool(
                         "edit-strip-duplicate",
-                        "grid-menu-duplicate-row",
                         ui::Icons::CopyPlus,
                         "Duplicate row",
                         can.duplicate,
-                    ),
+                    )
+                    .on_click(row_action("grid-menu-duplicate-row")),
                 ))
                 .child(tipped(
                     "edit-strip-delete",
-                    row_button(
+                    tool(
                         "edit-strip-delete",
-                        "grid-menu-delete-row",
                         ui::Icons::Trash,
                         "Delete row",
                         can.delete,
-                    ),
-                ))
-                .child(self.history_button(false, can.undo, cx))
-                .child(self.history_button(true, can.redo, cx))
-                .when(n > 0, |d| {
-                    d.child(
-                        ui::chip("pending-changes", pending_label(n), cx)
-                            .bg(pending.fill)
-                            .border_color(pending.border)
-                            .text_color(pending.chip_text),
                     )
-                })
+                    .on_click(row_action("grid-menu-delete-row")),
+                ))
+                .child(self.history_button(false, can.undo, narrow, cx))
+                .child(self.history_button(true, can.redo, narrow, cx))
+                .children(pending)
                 .child(
-                    Button::new("revert-edits")
-                        .ghost()
-                        .xsmall()
-                        .label("Revert")
-                        .disabled(!can.revert)
-                        .on_click(move |_, _, cx| {
-                            revert_model.update(cx, |m, cx| m.revert_edits(cx))
-                        }),
+                    revert.on_click(move |_, _, cx| {
+                        revert_model.update(cx, |m, cx| m.revert_edits(cx))
+                    }),
                 )
-                .child(
-                    // Sized like the pending chip beside it, so the 18 px key boxes fit inside.
-                    Button::new("save-edits")
-                        .primary()
-                        .xsmall()
-                        .h(px(22.))
-                        .px_2()
-                        .icon(ui::Icons::Save)
-                        .label(save_label(state))
-                        .children(
-                            keys_for(&SaveEdits, cx).map(|k| {
-                                ui::key_chip_colored(chip_keys(&k), key_text, key_edge, cx)
-                            }),
-                        )
-                        .disabled(!can.save)
-                        // Like Ctrl+S, an open editor's text is staged before the save starts.
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.stage_open_editors(window, cx);
-                            this.model.update(cx, |m, cx| m.save(cx));
-                        })),
-                )
+                .child(save)
                 .into_any_element(),
         )
     }
 
     /// The ghost `undo-edits` or (`redo`) `redo-edits` icon button with its keys in the
     /// tooltip; disabled unless `enabled` (`strip_actions`, which waits for open editors).
-    fn history_button(&self, redo: bool, enabled: bool, cx: &Context<Self>) -> AnyElement {
+    fn history_button(
+        &self,
+        redo: bool,
+        enabled: bool,
+        narrow: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let (id, icon) = if redo {
             ("redo-edits", ui::Icons::Redo2)
         } else {
             ("undo-edits", ui::Icons::Undo2)
         };
         let (tip, keys) = strip_tip(id, cx).unwrap_or(("", None));
-        // The icon is a 14 px child in the affordance colour; disabled, it fades like the
-        // kit's own disabled text.
-        let color = theme::affordance(cx);
-        let color = if enabled { color } else { color.opacity(0.5) };
-        let glyph = div()
-            .id(SharedString::from(format!("{id}-icon")))
-            .test_support()
-            .size(px(14.))
-            .child(ui::icon(icon, px(14.), color));
-        // The kit button takes only a text tooltip, so the keyed one sits on a wrapper.
-        div()
-            .id(SharedString::from(format!("{id}-tip")))
-            .tooltip(move |window, cx| theme::tooltip_keys(tip, keys.clone(), window, cx))
-            .child(
-                Button::new(id)
-                    .ghost()
-                    .xsmall()
-                    .accessibility_label(tip)
-                    .child(glyph)
-                    .disabled(!enabled)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.any_editor_open(cx) {
-                            this.model
-                                .update(cx, |m, cx| if redo { m.redo(cx) } else { m.undo(cx) });
-                        }
-                    })),
-            )
-            .into_any_element()
+        let button = icon_button(id, icon, tip, enabled, cx)
+            .when(narrow, |b| b.w(NARROW_BUTTON))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.any_editor_open(cx) {
+                    this.model
+                        .update(cx, |m, cx| if redo { m.redo(cx) } else { m.undo(cx) });
+                }
+            }));
+        keyed_tip(id, tip, keys, button)
     }
 
-    /// While a whole-result export runs: its row count so far and a Cancel that leaves the file
-    /// unchanged.
-    fn export_progress(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    /// While a whole-result export runs: its row count so far, only an icon with it as tooltip
+    /// when `bare`, and a Cancel that leaves the file unchanged.
+    fn export_progress(&self, bare: bool, cx: &Context<Self>) -> Option<AnyElement> {
         let rows = self.model.read(cx).exporting()?;
         let text = format!("Exporting: {}", format_rows(rows));
-        let model = self.model.clone();
+        let (model, dim) = (self.model.clone(), theme::dim(cx));
+        let progress = match bare {
+            true => footer_glyph("export-progress", ui::Icons::Download, text, dim),
+            false => div()
+                .id("export-progress")
+                .aria_label(text.clone())
+                .test_support()
+                .text_xs()
+                .text_color(dim)
+                .child(text)
+                .into_any_element(),
+        };
         Some(
             div()
                 .flex()
@@ -3355,19 +3459,12 @@ impl ResultsPane {
                 .items_center()
                 .gap_1()
                 .px_2()
-                .child(
-                    div()
-                        .id("export-progress")
-                        .aria_label(text.clone())
-                        .test_support()
-                        .text_xs()
-                        .text_color(theme::dim(cx))
-                        .child(text),
-                )
+                .child(progress)
                 .child(
                     Button::new("export-cancel")
                         .ghost()
                         .xsmall()
+                        .h(ui::TOOL_HEIGHT)
                         .label("Cancel")
                         .on_click(move |_, _, cx| model.update(cx, |m, _| m.cancel_export())),
                 )
@@ -3419,14 +3516,8 @@ impl ResultsPane {
                     .child(text)
                     .into_any_element(),
             };
-            let cancel = Button::new("result-count-cancel").ghost().xsmall();
-            let cancel = match last {
-                true => cancel
-                    .icon(ui::Icons::X)
-                    .accessibility_label("Cancel")
-                    .tooltip("Cancel"),
-                false => cancel.label("Cancel"),
-            };
+            let id = "result-count-cancel";
+            let cancel = footer_text_button(id, ui::Icons::X, "Cancel".to_owned(), last, cx);
             Some(
                 div()
                     .flex()
@@ -3460,17 +3551,14 @@ impl ResultsPane {
 
     /// The strip's Export button over the displayed result; disabled, like the menu's Export,
     /// while it has no rows.
-    fn export_button(&self, cx: &Context<Self>) -> AnyElement {
+    fn export_button(&self, narrow: bool, cx: &Context<Self>) -> AnyElement {
         let stmt = self.displayed(cx);
         let rows = stmt
             .and_then(|ix| self.model.read(cx).results().get(ix))
             .is_some_and(|r| r.store.rows() > 0);
-        Button::new("result-export")
-            .ghost()
-            .xsmall()
-            .icon(ui::Icons::Download)
+        icon_button("result-export", ui::Icons::Download, "Export", rows, cx)
+            .when(narrow, |b| b.w(NARROW_BUTTON))
             .tooltip("Export")
-            .disabled(!rows)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(stmt) = stmt {
                     this.export_result(stmt, window, cx);
@@ -3481,7 +3569,7 @@ impl ResultsPane {
 
     /// The strip's value panel toggle: it dispatches the shortcut's action, so the two never
     /// disagree, and its keyed tooltip sits on a wrapper because the kit button takes only text.
-    fn value_panel_button(&self) -> AnyElement {
+    fn value_panel_button(&self, narrow: bool, cx: &App) -> AnyElement {
         div()
             .id("result-value-panel-tip")
             .tooltip(|window, cx| {
@@ -3489,22 +3577,23 @@ impl ResultsPane {
                 theme::tooltip_keys(VALUE_PANEL_LABEL, keys, window, cx)
             })
             .child(
-                Button::new("result-value-panel")
-                    .ghost()
-                    .xsmall()
-                    .icon(ui::Icons::FileCode)
-                    .accessibility_label(VALUE_PANEL_LABEL)
-                    .toggled(self.value_panel_open)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(ToggleValuePanel), cx)
-                    }),
+                icon_button(
+                    "result-value-panel",
+                    ui::Icons::FileCode,
+                    VALUE_PANEL_LABEL,
+                    true,
+                    cx,
+                )
+                .when(narrow, |b| b.w(NARROW_BUTTON))
+                .toggled(self.value_panel_open)
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleValuePanel), cx)),
             )
             .into_any_element()
     }
 
     /// The record view's footer group: its position, then previous and next; None without
-    /// a row to show.
-    fn record_nav(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    /// a row to show. At the `last` footer level the position is only its numbers.
+    fn record_nav(&self, last: bool, cx: &Context<Self>) -> Option<AnyElement> {
         let (stmt, row) = self.record.read(cx).shown();
         let rows = self.record_rows(stmt, cx);
         if row >= rows {
@@ -3512,14 +3601,16 @@ impl ResultsPane {
         }
         let m = self.model.read(cx);
         let loaded = m.results().get(stmt).map_or(0, |r| r.store.rows());
-        let text = record_position(record_at(m, stmt, row), loaded);
+        let at = record_at(m, stmt, row);
+        let text = record_position(at, loaded);
+        let shown = match (last, at) {
+            (true, GridRow::Loaded(row)) => format!("{}/{loaded}", row + 1),
+            (true, GridRow::Inserted(_)) | (false, _) => text.clone(),
+        };
         let dim = theme::dim(cx);
-        let step = |id: &'static str, icon, delta: isize, can: bool| {
-            Button::new(id)
-                .ghost()
-                .xsmall()
-                .icon(icon)
-                .disabled(!can)
+        let step = |id: &'static str, icon, label, delta: isize, can: bool| {
+            icon_button(id, icon, label, can, cx)
+                .when(last, |b| b.w(NARROW_BUTTON))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.step_record(delta, window, cx);
                     this.record.read(cx).focus_handle(cx).focus(window, cx);
@@ -3530,7 +3621,7 @@ impl ResultsPane {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap_1()
+                .when(!last, |d| d.gap_1())
                 .child(
                     div()
                         .id("record-position")
@@ -3539,12 +3630,19 @@ impl ResultsPane {
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_size(cx.theme().mono_font_size)
                         .text_color(dim)
-                        .child(text),
+                        .child(shown),
                 )
-                .child(step("record-prev", ui::Icons::ChevronLeft, -1, row > 0))
+                .child(step(
+                    "record-prev",
+                    ui::Icons::ChevronLeft,
+                    "Previous row",
+                    -1,
+                    row > 0,
+                ))
                 .child(step(
                     "record-next",
                     ui::Icons::ChevronRight,
+                    "Next row",
                     1,
                     row + 1 < rows,
                 ))
@@ -3555,14 +3653,12 @@ impl ResultsPane {
     /// The footer's row-view pair: `inspector-toggle` opens the shell's dock (keys in its
     /// tooltip), `row-view-expand` swaps the grid for the record view; each is accented while
     /// on.
-    fn row_view_buttons(&self, cx: &Context<Self>) -> AnyElement {
+    fn row_view_buttons(&self, last: bool, cx: &Context<Self>) -> AnyElement {
         let (accent, idle) = (cx.theme().primary, theme::affordance(cx));
-        let glyph = |id: &'static str, icon, on: bool| {
-            div().id(id).test_support().size(px(14.)).child(ui::icon(
-                icon,
-                px(14.),
-                if on { accent } else { idle },
-            ))
+        let button = |id: &'static str, icon, label, on: bool| {
+            ui::tool_button(id, icon, label, if on { accent } else { idle })
+                .when(last, |b| b.w(NARROW_BUTTON))
+                .toggled(on)
         };
         let expanded = self.view == ResultView::Record;
         // The kit button takes only a text tooltip, so the keyed one sits on a wrapper.
@@ -3573,44 +3669,38 @@ impl ResultsPane {
                 theme::tooltip_keys("Row inspector", keys, window, cx)
             })
             .child(
-                Button::new("inspector-toggle")
-                    .ghost()
-                    .xsmall()
-                    .accessibility_label("Row inspector")
-                    .toggled(self.inspector_open)
-                    .child(glyph(
-                        "inspector-toggle-icon",
-                        ui::Icons::PanelRight,
-                        self.inspector_open,
-                    ))
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(ToggleRowInspector), cx)
-                    }),
+                button(
+                    "inspector-toggle",
+                    ui::Icons::PanelRight,
+                    "Row inspector",
+                    self.inspector_open,
+                )
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleRowInspector), cx)),
             );
-        let expand = Button::new("row-view-expand")
-            .ghost()
-            .xsmall()
-            .accessibility_label("Expand row")
-            .tooltip(if expanded {
-                "Back to grid"
+        let expand = button(
+            "row-view-expand",
+            ui::Icons::FileText,
+            "Expand row",
+            expanded,
+        )
+        .tooltip(if expanded {
+            "Back to grid"
+        } else {
+            "Expand row"
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            let view = if expanded {
+                ResultView::Grid
             } else {
-                "Expand row"
-            })
-            .toggled(expanded)
-            .child(glyph("row-view-expand-icon", ui::Icons::FileText, expanded))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                let view = if expanded {
-                    ResultView::Grid
-                } else {
-                    ResultView::Record
-                };
-                this.set_view(view, window, cx);
-            }));
+                ResultView::Record
+            };
+            this.set_view(view, window, cx);
+        }));
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap_1()
+            .when(!last, |d| d.gap_1())
             .child(toggle)
             .child(expand)
             .into_any_element()
@@ -3626,6 +3716,7 @@ impl ResultsPane {
             Button::new("readonly-open")
                 .ghost()
                 .xsmall()
+                .h(ui::TOOL_HEIGHT)
                 .label(format!("Open {} to edit", rel.name()))
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenTable(rel.clone()))))
         });
@@ -3640,7 +3731,7 @@ impl ResultsPane {
                 .items_center()
                 .gap_2()
                 .px_3()
-                .py_1()
+                .py_0p5()
                 .border_b_1()
                 .border_color(border)
                 .text_xs()
@@ -3667,6 +3758,7 @@ impl ResultsPane {
             Button::new("edit-banner-drop")
                 .outline()
                 .xsmall()
+                .h(ui::TOOL_HEIGHT)
                 .label("Save the rest, drop conflicting rows")
                 .on_click(move |_, _, cx| {
                     drop_model.update(cx, |m, cx| m.drop_conflicts(cx));
@@ -3676,6 +3768,7 @@ impl ResultsPane {
             Button::new("edit-banner-reload")
                 .outline()
                 .xsmall()
+                .h(ui::TOOL_HEIGHT)
                 .label("Reload these rows")
                 .disabled(reload_disabled)
                 .on_click(move |_, _, cx| {
@@ -3694,7 +3787,7 @@ impl ResultsPane {
                 .items_center()
                 .gap_2()
                 .px_3()
-                .py_1()
+                .py_0p5()
                 .border_b_1()
                 .border_color(border)
                 .child(ui::icon(ui::Icons::CircleX, px(12.), danger))
@@ -3776,11 +3869,29 @@ impl Render for ResultsPane {
             m.browse().is_some() || m.deferred_target().is_some()
         };
         let filter_row = shows_filter.then(|| self.filter_row(cx));
-        let (edit_strip, banner) = (self.edit_strip(cx), self.edit_banner(cx));
+        // The staged count matters only by its digits, so staging one more edit does not make
+        // the strip start over.
+        let strip_contents = {
+            let m = self.model.read(cx);
+            let mut h = DefaultHasher::new();
+            (
+                m.browse().is_some(),
+                m.not_editable(),
+                m.edit_block().map(|b| b.reason()),
+                m.edits().len().checked_ilog10(),
+                save_label(m.save_state()),
+                m.exporting().is_some(),
+            )
+                .hash(&mut h);
+            h.finish()
+        };
+        let strip_level = self.strip.level_for(strip_contents);
+        let strip_narrow = strip_level >= STRIP_LEVELS;
+        let (edit_strip, banner) = (self.edit_strip(strip_level, cx), self.edit_banner(cx));
         let kept = self.kept_band(cx);
-        let export = self.export_button(cx);
-        let value_panel = self.value_panel_button();
-        let progress = self.export_progress(cx);
+        let export = self.export_button(strip_narrow, cx);
+        let value_panel = self.value_panel_button(strip_narrow, cx);
+        let progress = self.export_progress(strip_level >= 2, cx);
         let readonly = self.readonly_note(cx);
         let m = self.model.read(cx);
         let pending =
@@ -3940,14 +4051,12 @@ impl Render for ResultsPane {
             (self.view == ResultView::Record, plan_shown.is_some()).hash(&mut h);
             h.finish()
         });
-        if footer_contents != self.footer_contents {
-            self.footer_contents = footer_contents;
-            self.footer_level = 0;
-            self.footer_needed = [None; FOOTER_LEVELS];
-        }
-        let level = self.footer_level;
+        let level = self.footer.level_for(footer_contents);
         let (compact, last) = (level >= 2, level >= FOOTER_LEVELS);
         let pane = cx.entity().downgrade();
+        let strip_pane = pane.clone();
+        let strip_width = Rc::new(Cell::new(None));
+        let strip_measured = Rc::clone(&strip_width);
         let footer = body_subject(results, self.selected).map(|ix| {
             let r = &results[ix];
             let cap = m.cap_view(r.stmt);
@@ -4072,6 +4181,7 @@ impl Render for ResultsPane {
                         ui::Icons::Settings,
                         "Raise limit".to_owned(),
                         last,
+                        cx,
                     )
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(OpenResultsSettings), cx)
@@ -4160,6 +4270,7 @@ impl Render for ResultsPane {
                     })
                 })
             });
+            let record_shown = self.view() == ResultView::Record;
             let fetch = at_cap.map(|fetching| {
                 let next = m.run_limits().max_rows.map(|limit| {
                     let model = model.clone();
@@ -4200,7 +4311,13 @@ impl Render for ResultsPane {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap_1()
+                    // The last level keeps the pair clear of the icons beside it, except in the
+                    // record view, whose own buttons need that room.
+                    .map(|d| match (last, record_shown) {
+                        (false, _) => d.gap_1(),
+                        (true, false) => d.mx(px(4.)),
+                        (true, true) => d,
+                    })
                     .children(next)
                     .child(all)
             });
@@ -4230,6 +4347,7 @@ impl Render for ResultsPane {
                     ui::Icons::RotateCw,
                     "Run again".to_owned(),
                     last,
+                    cx,
                 )
                 .on_click(move |_, _, cx| {
                     model.update(cx, |m, cx| {
@@ -4251,14 +4369,20 @@ impl Render for ResultsPane {
                             (Some(limit), Some(all)) if limit >= all => run_again_all_label(all),
                             (limit, _) => run_again_label(limit.unwrap_or(t)),
                         };
-                        return footer_text_button("run-again", ui::Icons::RotateCw, label, last)
-                            .on_click(move |_, _, cx| {
-                                model.update(cx, |m, cx| {
-                                    m.run_again(cx);
-                                })
-                            });
+                        return footer_text_button(
+                            "run-again",
+                            ui::Icons::RotateCw,
+                            label,
+                            last,
+                            cx,
+                        )
+                        .on_click(move |_, _, cx| {
+                            model.update(cx, |m, cx| {
+                                m.run_again(cx);
+                            })
+                        });
                     }
-                    footer_text_button("raise-limit", ui::Icons::ArrowUp, raise_label(t), last)
+                    footer_text_button("raise-limit", ui::Icons::ArrowUp, raise_label(t), last, cx)
                         .on_click(move |_, _, cx| {
                             model.update(cx, |m, cx| {
                                 m.set_max_rows(Some(t));
@@ -4266,9 +4390,7 @@ impl Render for ResultsPane {
                             })
                         })
                 });
-            let record_nav = (self.view() == ResultView::Record)
-                .then(|| self.record_nav(cx))
-                .flatten();
+            let record_nav = record_shown.then(|| self.record_nav(last, cx)).flatten();
             let local_sort = r.store.local_sort().and_then(|(col, descending)| {
                 let name = r.store.columns().get(col)?.name();
                 let way = if descending {
@@ -4353,7 +4475,7 @@ impl Render for ResultsPane {
                 .h_full()
                 .map(|d| match last {
                     false => d.gap_3().px_3().flex_grow(1.).flex_shrink_0(),
-                    true => d.gap_1p5().px_2().flex_1().min_w_0(),
+                    true => d.gap_0p5().px_1().flex_1().min_w_0(),
                 })
                 .child(
                     div()
@@ -4363,7 +4485,7 @@ impl Render for ResultsPane {
                         .items_center()
                         .map(|d| match last {
                             false => d.gap_3().flex_grow(1.).flex_shrink_0(),
-                            true => d.gap_1p5().flex_1().min_w_0(),
+                            true => d.gap_0p5().flex_1().min_w_0(),
                         })
                         .child(
                             div()
@@ -4373,7 +4495,7 @@ impl Render for ResultsPane {
                                 .items_center()
                                 .map(|d| match last {
                                     false => d.gap_3().flex_none(),
-                                    true => d.gap_1p5().flex_initial().min_w_0().overflow_hidden(),
+                                    true => d.gap_1().flex_initial().min_w_0().overflow_hidden(),
                                 })
                                 .when(counts_rows, |d| {
                                     d.child(
@@ -4382,7 +4504,10 @@ impl Render for ResultsPane {
                                             .flex_none()
                                             .items_center()
                                             .gap_1()
-                                            .child(ui::icon(ui::Icons::Rows3, px(12.), dim))
+                                            // The last level needs the icon's room for buttons.
+                                            .when(!last, |d| {
+                                                d.child(ui::icon(ui::Icons::Rows3, px(12.), dim))
+                                            })
                                             .child(
                                                 div()
                                                     .id("footer-rows")
@@ -4404,7 +4529,8 @@ impl Render for ResultsPane {
                                 })
                                 .children(count)
                                 .children(local_sort)
-                                .children(pending.map(|text| {
+                                // At the last level the edit strip's own count has to do.
+                                .children(pending.filter(|_| !last).map(|text| {
                                     div()
                                         .id("footer-pending")
                                         .aria_label(text.clone())
@@ -4446,7 +4572,9 @@ impl Render for ResultsPane {
                         .children(read_only),
                 )
                 .children(record_nav)
-                .when(plan_shown.is_none(), |d| d.child(self.row_view_buttons(cx)))
+                .when(plan_shown.is_none(), |d| {
+                    d.child(self.row_view_buttons(last, cx))
+                })
                 .children(capacity)
                 .children(elapsed)
                 .on_prepaint(move |bounds, _, _| measured.set(Some(bounds.size.width)));
@@ -4456,7 +4584,7 @@ impl Render for ResultsPane {
                 .test_support()
                 .flex()
                 .flex_none()
-                .h(px(28.))
+                .h(px(32.))
                 .overflow_hidden()
                 .border_t_1()
                 .border_color(border)
@@ -4466,10 +4594,7 @@ impl Render for ResultsPane {
                 .on_prepaint(move |bounds, _, cx| {
                     let Some(row) = fits.get() else { return };
                     let _ = pane.update(cx, |p, cx| {
-                        let next =
-                            toolbar_level(level, &mut p.footer_needed, row, bounds.size.width);
-                        if next != p.footer_level {
-                            p.footer_level = next;
+                        if p.footer.fit(level, row, bounds.size.width) {
                             notify_after_frame(cx.entity().downgrade(), cx);
                         }
                     });
@@ -4577,11 +4702,34 @@ impl Render for ResultsPane {
                                 .overflow_x_scroll()
                                 .children(tabs),
                         )
-                        // A plan has no rows to export, so the button goes with the grid.
-                        .children(progress)
-                        .when(plan_shown.is_none(), |d| d.child(export))
-                        .child(value_panel)
-                        .children(edit_strip),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .when(!strip_narrow, |d| d.gap_1())
+                                .children(progress)
+                                // A plan has no rows to export, so the button goes with the grid.
+                                .when(plan_shown.is_none(), |d| d.child(export))
+                                .child(value_panel)
+                                .children(edit_strip)
+                                .on_prepaint(move |bounds, _, _| {
+                                    strip_measured.set(Some(bounds.size.width))
+                                }),
+                        )
+                        // The buttons prepaint first, so their width is known when the row's is.
+                        .on_prepaint(move |bounds, _, cx| {
+                            let Some(strip) = strip_width.get() else {
+                                return;
+                            };
+                            let _ = strip_pane.update(cx, |p, cx| {
+                                if p.strip
+                                    .fit(strip_level, strip + TABS_ROOM, bounds.size.width)
+                                {
+                                    notify_after_frame(cx.entity().downgrade(), cx);
+                                }
+                            });
+                        }),
                 )
             })
             .children(banner)

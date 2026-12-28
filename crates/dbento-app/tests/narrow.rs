@@ -334,7 +334,7 @@ fn the_results_footer_stays_one_line_in_the_smallest_window(cx: &mut TestAppCont
     for (w, h) in [(1440., 900.), (900., 600.), (700., 600.)] {
         resize(cx, o.win, w, h);
         let footer = bounds(cx, o.win, "result-footer").unwrap();
-        assert_eq!(footer.size.height, px(28.), "at {w}x{h}");
+        assert_eq!(footer.size.height, px(32.), "at {w}x{h}");
         // `inspector-toggle-tip` has no test_support; the kit button inside it does.
         let end = bounds(cx, o.win, "inspector-toggle").unwrap();
         let shown: Vec<_> = FOOTER
@@ -378,7 +378,7 @@ fn the_results_footer_stays_one_line_in_the_smallest_window(cx: &mut TestAppCont
     // nothing it shows reaches the right-hand buttons.
     resize(cx, o.win, min_w, min_h);
     let footer = bounds(cx, o.win, "result-footer").unwrap();
-    assert_eq!(footer.size.height, px(28.), "at the smallest window");
+    assert_eq!(footer.size.height, px(32.), "at the smallest window");
     let end = bounds(cx, o.win, "inspector-toggle").unwrap();
     let left = bounds(cx, o.win, "footer-left").unwrap();
     assert!(
