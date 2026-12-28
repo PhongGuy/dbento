@@ -212,3 +212,34 @@ fn the_tab_strip_carries_roles_and_names(cx: &mut gpui_kit::TestAppContext) {
         .unwrap();
     assert_eq!(role, Some(Role::Tab));
 }
+
+#[gpui_kit::test]
+fn the_new_index_dialog_ids_carry_roles(cx: &mut gpui_kit::TestAppContext) {
+    let o = support::launched(cx, "CREATE TABLE t(a, b);", "");
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| {
+            s.new_index("lite", RelationRef::new("main", "t"), w, cx)
+        })
+    })
+    .unwrap();
+    support::wait_real(cx, "the columns", |cx| {
+        support::present(cx, o.win, "new-index-dialog")
+            && !support::present(cx, o.win, "new-index-state")
+    });
+    assert_roles(
+        cx,
+        o.win,
+        &[
+            "new-index-dialog",
+            "new-index-name",
+            "new-index-add",
+            "new-index-unique",
+            "new-index-preview",
+            "new-index-left-out",
+            "new-index-close",
+            "new-index-open",
+            "new-index-run",
+        ],
+    );
+}

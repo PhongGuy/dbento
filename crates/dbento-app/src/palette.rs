@@ -253,6 +253,8 @@ pub enum PaletteCommand {
     CloseOtherResults,
     /// Opens the new connection dialog.
     NewConnection,
+    /// Opens the New index dialog on the table selected in the explorer.
+    NewIndex,
     /// Re-reads `dbento.toml`.
     ReloadWorkspace,
     /// Asks for a folder and switches to its workspace.
@@ -285,7 +287,7 @@ pub enum PaletteCommand {
 
 impl PaletteCommand {
     /// Every command, in the order the Commands group lists them.
-    pub const ALL: [PaletteCommand; 27] = [
+    pub const ALL: [PaletteCommand; 28] = [
         Self::NewTab,
         Self::CloseTab,
         Self::SaveQuery,
@@ -299,6 +301,7 @@ impl PaletteCommand {
         Self::CountRows,
         Self::CloseOtherResults,
         Self::NewConnection,
+        Self::NewIndex,
         Self::ReloadWorkspace,
         Self::OpenWorkspace,
         Self::CloseWorkspace,
@@ -336,6 +339,7 @@ impl PaletteCommand {
             Self::CountRows => "Count rows",
             Self::CloseOtherResults => "Close other results",
             Self::NewConnection => "New connection",
+            Self::NewIndex => "New index\u{2026}",
             Self::ReloadWorkspace => "Reload dbento.toml",
             Self::OpenWorkspace => "Open workspace\u{2026}",
             Self::CloseWorkspace => "Close workspace",
@@ -354,7 +358,7 @@ impl PaletteCommand {
     }
 
     /// The keymap action it stands for; None for `KeyboardShortcuts`, `CloseOtherResults`,
-    /// the team commands and the two shell command ones.
+    /// `NewIndex`, the team commands and the two shell command ones.
     pub fn action(self) -> Option<Box<dyn Action>> {
         Some(match self {
             Self::NewTab => Box::new(keymap::NewTab),
@@ -380,6 +384,7 @@ impl PaletteCommand {
             Self::CheckForUpdates => Box::new(keymap::CheckForUpdates),
             Self::KeyboardShortcuts
             | Self::CloseOtherResults
+            | Self::NewIndex
             | Self::JoinTeamWorkspace
             | Self::TeamSignOut
             | Self::InstallShellCommand

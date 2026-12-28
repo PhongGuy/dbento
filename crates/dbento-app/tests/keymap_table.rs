@@ -222,7 +222,7 @@ fn chips_spell_the_vertical_arrows_and_home_and_end() {
     assert_eq!(keymap::chip_keys("end"), "End");
 }
 
-const IDS: [&str; 66] = [
+const IDS: [&str; 67] = [
     "view.cycle_appearance",
     "app.open_settings",
     "app.check_for_updates",
@@ -254,6 +254,7 @@ const IDS: [&str; 66] = [
     "explorer.expand",
     "explorer.collapse",
     "connection.save",
+    "index.run",
     "grid.edit_cell",
     "grid.delete_row",
     "grid.extend_up",
