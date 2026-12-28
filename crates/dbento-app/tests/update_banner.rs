@@ -308,7 +308,7 @@ fn a_narrow_window_wraps_the_banner_and_a_wide_one_keeps_one_row(cx: &mut TestAp
     }
 }
 
-const NOTES: &str = r#"{"schema":1,"releases":[{"version":"99.0.0","previous":"98.0.0","date":"2026-12-01","intro":"Big one.","groups":[{"kind":"features","title":"New features","items":[{"text":"Search fast","pr":12}]}]}]}"#;
+const NOTES: &str = r#"{"schema":1,"releases":[{"version":"99.0.0","previous":"98.0.0","date":"2026-12-01","intro":"Big one.","groups":[{"kind":"features","title":"New features","items":[{"text":"Search fast","pr":12,"issues":[{"text":"Search hangs","issue":7},{"text":"Search misses a row","issue":9}]}]}]}]}"#;
 
 fn notes_hook(result: Result<Option<&'static str>, &'static str>) -> Notes {
     Rc::new(move |_: &mut App, _version: String| {
@@ -347,6 +347,8 @@ fn whats_new_opens_the_grouped_notes(cx: &mut TestAppContext) {
         ("update-notes-intro-0", "Big one."),
         ("update-notes-group-0-0", "New features"),
         ("update-notes-item-0-0-0", "• Search fast (#12)"),
+        ("update-notes-issue-0-0-0-0", "• Search hangs (#7)"),
+        ("update-notes-issue-0-0-0-1", "• Search misses a row (#9)"),
         (
             "update-notes-older",
             "Older changes are on the release page",

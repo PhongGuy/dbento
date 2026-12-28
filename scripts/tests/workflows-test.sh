@@ -467,6 +467,13 @@ test_release_notes_checkout_has_full_history() {
   [[ -f $RELEASE ]] || return 0
   grep -q 'fetch-depth: 0' <<<"$(job_body "$RELEASE" notes)" || fail "the notes job checks out without fetch-depth: 0"
 }
+# Without these two the lookup of a private copy answers with empty lists and no error.
+test_release_notes_job_may_read_issues_and_pull_requests() {
+  local perms
+  perms=$(awk '/^    permissions:$/ { on = 1; next } on && /^      [a-z-]+: [a-z]+( #.*)?$/ { sub(/ #.*/, ""); print $0; next } { on = 0 }' <<<"$(job_body "$RELEASE" notes)" | LC_ALL=C sort | tr -s ' ' | tr '\n' '|')
+  [[ $perms == " contents: write| issues: read| pull-requests: read|" ]] || fail "notes permissions: $perms"
+}
+
 # The notes job never compiles, holds no secret, and gates its steps rather than itself, so a dry run still reaches checksums.
 test_release_notes_job_is_secret_free_and_never_skips_checksums() {
   [[ -f $RELEASE ]] || return 0

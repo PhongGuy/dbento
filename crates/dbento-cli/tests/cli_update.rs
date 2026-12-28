@@ -187,7 +187,7 @@ async fn a_manifest_signed_by_another_key_fails_with_code_1() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(text(&out.stderr).contains("unknown key"), "{out:?}");
 }
-const NOTES: &str = r#"{"schema":1,"releases":[{"version":"99.0.0","previous":"98.0.0","date":"2026-12-01","intro":"Big one.","groups":[{"kind":"features","title":"New features","items":[{"text":"Search \u001b[31mfast","pr":12}]}]}]}"#;
+const NOTES: &str = r#"{"schema":1,"releases":[{"version":"99.0.0","previous":"98.0.0","date":"2026-12-01","intro":"Big one.","groups":[{"kind":"features","title":"New features","items":[{"text":"Search \u001b[31mfast","pr":12,"issues":[{"text":"Search \u001b[31mhangs","issue":7},{"text":"Rows go missing","issue":9}]}]}]}]}"#;
 
 fn sha_hex(data: &[u8]) -> String {
     sha2::Sha256::digest(data)
@@ -246,7 +246,7 @@ async fn the_notes_print_grouped_before_the_install_step() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(!out.stdout.contains(&0x1b), "an ESC reached stdout");
     let stdout = text(&out.stdout);
-    let want = "What's new in 99.0.0 (2026-12-01)\n  Big one.\n  New features\n    - Search [31mfast (#12)\n";
+    let want = "What's new in 99.0.0 (2026-12-01)\n  Big one.\n  New features\n    - Search [31mfast (#12)\n      - Search [31mhangs (#7)\n      - Rows go missing (#9)\n";
     assert!(stdout.contains(want), "{stdout}");
     assert!(
         stdout.contains(
