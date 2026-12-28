@@ -4033,26 +4033,9 @@ impl Render for ResultsPane {
         let error = body_subject(results, self.selected)
             .filter(|_| failed)
             .and_then(|ix| Some((error_view_timed(&results[ix], timeout)?, results[ix].engine)));
-        // The footer's level holds while its shape does; a new shape measures from the top.
-        let footer_contents = body_subject(results, self.selected).map_or(0, |ix| {
-            let r = &results[ix];
-            let mut h = DefaultHasher::new();
-            (
-                ix,
-                r.stmt,
-                std::mem::discriminant(&r.count),
-                r.store.local_sort(),
-            )
-                .hash(&mut h);
-            format!("{:?}{:?}", m.auto_load_paused(ix), m.cap_view(r.stmt)).hash(&mut h);
-            m.ledger().is_full().hash(&mut h);
-            r.after.hash(&mut h);
-            m.stop_stage(r.stmt).hash(&mut h);
-            (self.view == ResultView::Record, plan_shown.is_some()).hash(&mut h);
-            h.finish()
-        });
-        let level = self.footer.level_for(footer_contents);
-        let (compact, last) = (level >= 2, level >= FOOTER_LEVELS);
+        if body_subject(results, self.selected).is_none() {
+            self.footer.level_for(0);
+        }
         let pane = cx.entity().downgrade();
         let strip_pane = pane.clone();
         let strip_width = Rc::new(Cell::new(None));
@@ -4160,6 +4143,23 @@ impl Render for ResultsPane {
                 }
                 _ => None,
             };
+            // The footer's level holds while its shape does; a new shape measures from the top.
+            let mut h = DefaultHasher::new();
+            (
+                ix,
+                r.stmt,
+                std::mem::discriminant(&r.count),
+                r.store.local_sort(),
+            )
+                .hash(&mut h);
+            format!("{:?}{:?}", m.auto_load_paused(ix), m.cap_view(r.stmt)).hash(&mut h);
+            m.ledger().is_full().hash(&mut h);
+            r.after.hash(&mut h);
+            stage.hash(&mut h);
+            note.as_ref().map(|(text, ..)| text).hash(&mut h);
+            (self.view == ResultView::Record, plan_shown.is_some()).hash(&mut h);
+            let level = self.footer.level_for(h.finish());
+            let (compact, last) = (level >= 2, level >= FOOTER_LEVELS);
             // A pause for the reason the end already names would repeat the note, so only the
             // note shows: a total pause after a memory end, or an own pause after its auto-load end.
             let pause = m.auto_load_paused(ix).filter(|p| {

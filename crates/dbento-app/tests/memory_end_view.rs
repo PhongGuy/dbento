@@ -7,9 +7,9 @@ use dbento_app::results_pane::{
     MORE_ROWS_RELEASED, MemoryStop, auto_pause_compact, auto_pause_short, auto_pause_text,
     expiry_note, expiry_note_short, expiry_tip, expiry_warns, memory_tip, note_tip,
 };
-use dbento_app::runner::{Event, ParkEnd};
+use dbento_app::runner::{Event, ParkEnd, StatementEnd};
 use dbento_app::tab_model::{AutoPause, Expiry};
-use dbento_core::RelationKind;
+use dbento_core::{ExecuteError, RelationKind};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, Pixels, TestAppContext, px, size};
 use std::time::Duration;
@@ -1215,4 +1215,28 @@ fn a_late_failure_outranks_the_memory_note(cx: &mut TestAppContext) {
         label_of(cx, o.win, "footer-note").as_deref(),
         Some("failed afterwards: boom")
     );
+}
+
+// Two runs can end within one frame, so the footer never draws empty between them.
+#[gpui_kit::test]
+fn a_short_error_after_a_long_one_starts_from_the_full_footer(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    o.run(cx, &format!("SELECT * FROM {}", "n".repeat(300)));
+    o.idle(cx);
+    resize(cx, &o, 900.);
+    let lock = |cx: &mut TestAppContext| width_of(cx, &o, "footer-read-only");
+    assert!(lock(cx) <= 14., "the long error collapses the footer");
+    let m = o.model(cx);
+    m.update(cx, |m, cx| {
+        m.run("SELECT * FROM nope".into(), cx);
+        m.apply(Event::StatementDone {
+            run_id: m.run_id(),
+            stmt: 0,
+            end: StatementEnd::Failed(ExecuteError::database("1", "no such table: nope")),
+            elapsed: Duration::from_millis(1),
+        });
+    });
+    o.idle(cx);
+    resize(cx, &o, 900.);
+    assert!(lock(cx) > 14., "the short error leaves room for the words");
 }
