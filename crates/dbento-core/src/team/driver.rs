@@ -686,7 +686,8 @@ fn ended_by(e: SyncError) -> Ended {
         SyncError::Busy { .. } | SyncError::Raced { .. } => Ended::Busy,
         other @ (SyncError::Git(_)
         | SyncError::WrongBranch { .. }
-        | SyncError::UnusableSnippets
+        | SyncError::UnusableFolder { .. }
+        | SyncError::LinkedFile { .. }
         | SyncError::Diverged { .. }
         | SyncError::BranchGone { .. }
         | SyncError::Io(_)) => Ended::Failed(other.to_string()),

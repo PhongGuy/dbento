@@ -638,8 +638,10 @@ In a team workspace the folder is synced like `queries/`. If `.gitignore` exclud
 it stay out of the sync, while files the team already tracks still follow. That does not protect
 your files: when a teammate pushes a file with the same name, the sync overwrites yours. Keep
 private files outside `snippets/`. Nothing looks for secrets in snippets, so never write one there.
-Once the team has snippets, the sync stops with an error while `snippets` is a link, a file or a
-folder that cannot be read.
+The sync stops with an error while `queries/`, `snippets/` or a folder in them that holds files of
+the team is a link, a file or a folder that cannot be read. It also stops while a link stands where
+the team has a file. A folder may take the place of a query or snippet, once it holds a file that
+syncs, but not that of `dbento.toml`. A new link inside these folders stays on your machine.
 
 Versions of Dbento from before this folder existed ignore it and never commit it. A snippet
 changed by hand there can stop that version's sync until the change is committed or undone.

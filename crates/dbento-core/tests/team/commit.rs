@@ -275,7 +275,10 @@ fn refused_untouched(sb: &Sandbox, w: &Path, what: &str) {
     let staged = || sb.git(w, &["diff", "--cached", "--name-status"]);
     let before = (sb.rev(w, "HEAD"), staged());
     let err = commit(sb, w).unwrap_err();
-    assert!(matches!(err, SyncError::UnusableSnippets), "{what}: {err}");
+    assert!(
+        matches!(&err, SyncError::UnusableFolder { path } if path == "snippets"),
+        "{what}: {err}"
+    );
     assert_eq!(
         err.to_string(),
         "snippets must be a readable folder and not a link; nothing was synced",

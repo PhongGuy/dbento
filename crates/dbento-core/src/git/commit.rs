@@ -1,21 +1,23 @@
 //! Saving a workspace's own files as one commit on the bound branch, as the right person.
 
-use std::io::ErrorKind;
+use std::ffi::OsString;
 use std::path::Path;
 
+use super::shape::{
+    Held, check_shapes, held, is_plain_file, missing_or_readable, paths, pathspec_file, to_name,
+};
 use super::{GitError, GitOptions, SyncError, run};
 use crate::team::Binding;
 
-/// The paths a team workspace syncs beside [`SNIPPETS`]; everything else stays local.
-const WORKSPACE_PATHS: [&str; 3] = ["dbento.toml", "queries", ".gitignore"];
-
-/// The snippets folder, which syncs too but is judged and staged on its own.
-const SNIPPETS: &str = "snippets";
+/// The paths a team workspace syncs; everything else stays local.
+const WORKSPACE_PATHS: [&str; 4] = ["dbento.toml", "queries", "snippets", ".gitignore"];
 
 /// Commit every change to the workspace paths with `message`, leaving other files, staged or
-/// not, alone. Returns whether a commit was made. Refuses before any write: with `WrongBranch`
-/// when the folder is not cleanly on the bound branch, and with `UnusableSnippets` when git holds
-/// files below `snippets` but it is not a readable folder.
+/// not, alone. Returns whether a commit was made. Refuses without a commit: with `WrongBranch`
+/// when the folder is not cleanly on the bound branch, with `UnusableFolder` when a folder of
+/// files git holds is not a readable folder, and with `LinkedFile` when such a file is a link or
+/// the like. A folder of new files may take a query's or snippet's place, but not a root file's.
+/// New files that are ignored, or that are not regular files, stay local.
 pub fn commit_pending(
     binding: &Binding,
     message: &str,
@@ -30,95 +32,85 @@ pub fn commit_pending(
         opts,
     )?;
     let has_head = head.status.success();
-    // Whether HEAD or the index holds `path` or anything below it.
-    let known = |path: &str| -> Result<bool, SyncError> {
-        let tree = ["ls-tree", "-z", "--name-only", "HEAD", "--", path];
-        Ok((has_head && listed(&tree, dir, opts)?)
-            || listed(&["ls-files", "-z", "--", path], dir, opts)?)
-    };
-    // Git would commit what a link leads to, and take files it cannot see for deleted. A link or
-    // file that git knows as such is left alone, so that a pull can bring the folder back.
-    let snippets = missing_or_readable(&dir.join(SNIPPETS));
-    if !snippets && known("snippets/")? {
-        return Err(SyncError::UnusableSnippets);
+    let mut held = held(dir, &WORKSPACE_PATHS, has_head, opts)?;
+    check_shapes(dir, &held)?;
+    // A save that failed halfway in an older version may have left deletes in the index.
+    if has_head {
+        let reset = [&["reset", "-q", "--"], WORKSPACE_PATHS.as_slice()].concat();
+        local(&reset, dir, opts)?;
     }
-    // Stage what is on disk or in the index, so a deleted folder still stages as deletes.
-    let mut staged = Vec::new();
-    for path in WORKSPACE_PATHS {
-        let on_disk = dir.join(path).symlink_metadata().is_ok();
-        if on_disk || listed(&["ls-files", "-z", "--", path], dir, opts)? {
-            staged.push(path);
-        }
-    }
-    if !staged.is_empty() {
-        local(
-            &[&["add", "-A", "--"], staged.as_slice()].concat(),
-            dir,
-            opts,
-        )?;
-    }
-    if snippets {
-        stage_snippets(dir, opts)?;
-    }
-    // Commit only paths the index or HEAD knows: an empty folder matches neither and would
-    // fail the pathspec, while a folder removed by hand with `git rm` is known to HEAD alone.
-    let mut paths = Vec::new();
-    let synced = WORKSPACE_PATHS
+    // After the check, a root of the wrong shape can only be one git holds nothing below. It is
+    // left alone, so that a pull can bring the folder back.
+    let usable: Vec<&str> = WORKSPACE_PATHS
         .into_iter()
-        .chain(snippets.then_some(SNIPPETS));
-    for path in synced {
-        if known(path)? {
-            paths.push(path);
-        }
-    }
-    if paths.is_empty() {
+        .filter(|root| match *root {
+            "queries" | "snippets" => missing_or_readable(&dir.join(root)),
+            _ => !dir.join(root).is_dir(),
+        })
+        .collect();
+    if usable.is_empty() {
         return Ok(false);
     }
-    // Exit 1 from a quiet cached diff is the only sign that something is staged.
-    let diff = [&["diff", "--cached", "--quiet", "--"], paths.as_slice()].concat();
-    let out = run::git(&diff, dir, run::Reach::Local, opts)?;
-    match out.status.code() {
-        Some(0) => return Ok(false),
-        Some(1) => {}
-        _ => return Err(failed(&diff, out.stderr)),
+    // Git fails on a path it holds nothing of.
+    let known: Vec<&str> = usable
+        .iter()
+        .copied()
+        .filter(|root| held.iter().any(|h| h.is_at(root)))
+        .collect();
+    if !known.is_empty() {
+        let update = [&["add", "-u", "--"], known.as_slice()].concat();
+        local(&update, dir, opts)?;
     }
-    // The pathspec limits the commit to these paths, so a file staged by hand stays staged.
-    let commit = [&["commit", "-q", "-m", message, "--"], paths.as_slice()].concat();
-    local(&commit, dir, &with_identity(binding, opts)?)?;
+    let new = new_files(dir, &usable, opts)?;
+    if !new.is_empty() {
+        let list = pathspec_file(new.iter().map(Vec::as_slice))?;
+        local(&with_paths(&["add"], &list), dir, opts)?;
+    }
+    let diff = [
+        "diff",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "--",
+    ];
+    let changed = local(&[&diff, usable.as_slice()].concat(), dir, opts)?;
+    if changed.is_empty() {
+        return Ok(false);
+    }
+    // The commit reads every path from disk once more, so the shapes must still hold.
+    held.extend(new.into_iter().map(Held::file));
+    check_shapes(dir, &held)?;
+    // Naming the paths keeps a file staged by hand out of the commit. Without links git would
+    // keep an edited file a link when the team holds it as one, and with whole folders named it
+    // would turn the untouched ones into files.
+    let list = pathspec_file(to_name(dir, &changed)?)?;
+    let commit = ["-c", "core.symlinks=true", "commit", "-q", "-m", message];
+    local(
+        &with_paths(&commit, &list),
+        dir,
+        &with_identity(binding, opts)?,
+    )?;
     Ok(true)
 }
 
-/// Whether nothing is at `path`, or a folder, not a link, whose files can be listed and seen.
-fn missing_or_readable(path: &Path) -> bool {
-    match path.symlink_metadata() {
-        // Listing needs one permission and seeing the files another, which `.` needs too.
-        Ok(meta) => {
-            meta.is_dir() && path.read_dir().is_ok() && path.join(".").symlink_metadata().is_ok()
-        }
-        Err(e) => e.kind() == ErrorKind::NotFound,
-    }
+/// The regular files below `roots` that git neither holds nor ignores.
+fn new_files(dir: &Path, roots: &[&str], opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
+    let list = ["ls-files", "-z", "--others", "--exclude-standard", "--"];
+    let out = local(&[&list, roots].concat(), dir, opts)?;
+    Ok(paths(&out)
+        .filter(|path| is_plain_file(dir, path))
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
-/// Stages `snippets/`. Named plainly, a folder that `.gitignore` excludes would fail the whole
-/// save, so new files are added only when git would take one, and else only tracked ones follow.
-fn stage_snippets(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
-    let new = [
-        "ls-files",
-        "-z",
-        "--others",
-        "--exclude-standard",
-        "--",
-        SNIPPETS,
-    ];
-    let how = if listed(&new, dir, opts)? {
-        "-A"
-    } else if listed(&["ls-files", "-z", "--", SNIPPETS], dir, opts)? {
-        "-u"
-    } else {
-        return Ok(());
-    };
-    local(&["add", how, "--", SNIPPETS], dir, opts)?;
-    Ok(())
+/// `args` limited to the paths in the file `list`.
+fn with_paths(args: &[&str], list: &Path) -> Vec<OsString> {
+    let mut from = OsString::from("--pathspec-from-file=");
+    from.push(list);
+    let mut all: Vec<OsString> = args.iter().map(OsString::from).collect();
+    all.extend([from, "--pathspec-file-nul".into()]);
+    all
 }
 
 /// Refuse unless `HEAD` is the bound branch and no rebase, merge or cherry-pick is under way.
@@ -192,11 +184,6 @@ pub(super) fn failed<S: AsRef<std::ffi::OsStr>>(args: &[S], stderr: String) -> S
         stderr,
     }
     .into()
-}
-
-/// Whether a local git call that must succeed printed anything.
-fn listed(args: &[&str], dir: &Path, opts: &GitOptions) -> Result<bool, SyncError> {
-    Ok(!local(args, dir, opts)?.is_empty())
 }
 
 /// Run a local git call that must succeed and return its stdout.

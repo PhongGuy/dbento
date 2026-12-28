@@ -8,6 +8,7 @@ mod push;
 mod rebase;
 mod refusal;
 pub(crate) mod run;
+mod shape;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -221,10 +222,27 @@ pub enum SyncError {
         /// cherry-pick is under way.
         found: Option<String>,
     },
-    /// The team has snippets, but `snippets` here is a link, a file or a folder that cannot be
-    /// read; nothing was written.
-    #[error("snippets must be a readable folder and not a link; nothing was synced")]
-    UnusableSnippets,
+    /// The team has files below this folder, but here it is a link, a file or a folder that
+    /// cannot be read; nothing was written.
+    #[error(
+        "{} must be a readable folder and not a link; nothing was synced",
+        crate::display_key(path)
+    )]
+    UnusableFolder {
+        /// The folder relative to the workspace, `/`-separated.
+        path: String,
+    },
+    /// The team has a regular file at this path, but here it is a link, a pipe, a device or a
+    /// repository, or a folder in place of a root file or with nothing to sync; nothing was
+    /// committed.
+    #[error(
+        "{} must be a regular file and not a link; nothing was synced",
+        crate::display_key(path)
+    )]
+    LinkedFile {
+        /// The path relative to the workspace, `/`-separated.
+        path: String,
+    },
     /// Another sync held the repository lock for the whole wait.
     #[error("another Dbento is syncing this workspace; try again")]
     Busy {

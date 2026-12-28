@@ -16,6 +16,7 @@ mod push;
 mod refusal;
 mod runner;
 mod session;
+mod shapes;
 mod stub;
 mod support;
 mod sync;

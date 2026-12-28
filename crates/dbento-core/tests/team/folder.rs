@@ -742,6 +742,31 @@ async fn a_new_query_and_a_snippet_kept_as_mine_reach_the_team() {
     assert!(!pushed.contains(".dbento-export-"), "{pushed}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn my_text_kept_over_a_link_the_team_pushed_is_a_file_again() {
+    let e = joined().await;
+    let rel = "queries/q.sql";
+    e.sb.git(&e.mate, &["pull", "-q", "--rebase"]);
+    std::os::unix::fs::symlink("/nowhere", e.mate.join(rel)).unwrap();
+    e.sb.git(&e.mate, &["add", "-A"]);
+    e.sb.git(&e.mate, &["commit", "-qm", "link"]);
+    e.sb.git(&e.mate, &["push", "-q", "origin", "main"]);
+    write(&e.ws, rel, "select 'mine';\n");
+    let done = e.sync().await.unwrap();
+    assert!(
+        matches!(done.outcome, SyncOutcome::Conflicted(_)),
+        "{:?}",
+        done.outcome
+    );
+    e.resolve(rel, Resolution::KeepMine).await.unwrap().unwrap();
+    assert_eq!(e.origin_show(rel), "select 'mine';\n");
+    let bare = e.bare.to_str().unwrap();
+    let args = ["--git-dir", bare, "ls-tree", "main", rel];
+    let entry = e.sb.git(e.sb.path(), &args);
+    assert!(entry.starts_with("100644 "), "{entry}");
+}
+
 #[tokio::test]
 async fn keeping_mine_twice_at_once_writes_it_once_and_whole() {
     let e = joined().await;
