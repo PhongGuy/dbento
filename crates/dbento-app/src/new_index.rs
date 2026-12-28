@@ -15,16 +15,16 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, Wind
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::catalog::CatalogQuery;
 use crate::confirm::{ChoiceStyle, capped, capped_top, footer, frame, title_row, with_keys};
 use crate::ddl_handover::{HandOver, HandOverRefused};
 use crate::import_data::ImportForm;
-use crate::keymap::chip_keys;
+use crate::keymap::{RunNewIndex, chip_keys, keys_for};
 use crate::schema_tree::NodeKey;
 use crate::scroll::ScrollArea as _;
 use crate::shell::Shell;
@@ -52,9 +52,6 @@ const LINE_GAP: f32 = 12.;
 /// The gap between two column rows, which belong together.
 const ROW_GAP: f32 = 4.;
 
-/// The keys that run the statement from anywhere in the dialog.
-const RUN_KEYS: &str = "secondary-enter";
-
 // One indexed column. Its focus handle belongs to the row, so focus stays with the row when
 // another one is removed.
 struct Row {
@@ -81,6 +78,8 @@ pub struct NewIndexDialog {
     sidebar: Entity<Sidebar>,
     shell: WeakEntity<Shell>,
     name: Entity<InputState>,
+    // Whether the window has the dialog yet; it opens after the update that asked for it.
+    shown: bool,
     rows: Vec<Row>,
     unique: bool,
     // The engine's default method unless another is chosen.
@@ -122,6 +121,7 @@ impl NewIndexDialog {
                 sidebar,
                 shell,
                 name,
+                shown: false,
                 rows: vec![Row::new(cx)],
                 unique: false,
                 method: None,
@@ -139,7 +139,10 @@ impl NewIndexDialog {
         });
         let weak = view.downgrade();
         window.defer(cx, move |window, cx| {
-            let first = view.read(cx).name.focus_handle(cx);
+            let first = view.update(cx, |dialog, cx| {
+                dialog.shown = true;
+                dialog.name.focus_handle(cx)
+            });
             window.open_dialog(cx, move |dialog, window, cx| {
                 let view = view.clone();
                 // A plain Enter that reaches the dialog answers nothing, and a stray click
@@ -155,6 +158,11 @@ impl NewIndexDialog {
             first.focus(window, cx);
         });
         weak
+    }
+
+    /// Whether the dialog is still about to appear, so the window does not know of it yet.
+    pub(crate) fn opening(&self) -> bool {
+        !self.shown
     }
 
     // Copies the table's columns once they are loaded. Until then every change of the explorer
@@ -293,10 +301,9 @@ impl NewIndexDialog {
         self.answered(answer, closed, window, cx);
     }
 
-    /// Takes the shell's answer; `closed` is whether the dialog had closed before it came. A
-    /// refusal shows in the form, or as a notice once the form is gone.
-    #[doc(hidden)]
-    pub fn answered(
+    // Takes the shell's answer; `closed` is whether the dialog had closed before it came. A
+    // refusal shows in the form, or as a notice once the form is gone.
+    fn answered(
         &mut self,
         answer: Result<(), HandOverRefused>,
         closed: bool,
@@ -359,22 +366,13 @@ impl Render for NewIndexDialog {
             .accessibility_id("new-index-dialog")
             .aria_label(title.clone())
             .test_support()
+            .key_context("NewIndex")
             .flex_1()
             .min_h_0()
             // Stops here, or a plain Enter in the name would reach the dialog as its OK.
-            .on_action(cx.listener(|dialog, enter: &Enter, window, cx| {
-                if enter.secondary {
-                    dialog.submit(true, window, cx);
-                }
-            }))
-            // A focused button turns no key into the input's action. Actions run first, so one
-            // press never submits through both.
-            .on_key_down(cx.listener(|dialog, event: &KeyDownEvent, window, cx| {
-                let stroke = &event.keystroke;
-                if stroke.key == "enter" && stroke.modifiers.secondary(cx) {
-                    cx.stop_propagation();
-                    dialog.submit(true, window, cx);
-                }
+            .on_action(|_: &Enter, _, _| {})
+            .on_action(cx.listener(|dialog, _: &RunNewIndex, window, cx| {
+                dialog.submit(true, window, cx);
             }))
             .child(title_row(None, title, cx).flex_none())
             .child(
@@ -449,7 +447,7 @@ impl NewIndexDialog {
     // be scrolled to; the add button shares the last one's, so both come into view together.
     fn column_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let last = self.rows.len().saturating_sub(1);
-        let full = self.method.is_some_and(IndexMethod::one_column) && !self.rows.is_empty();
+        let full = self.method.filter(|method| method.one_column());
         let mut add = Some(
             Button::new("new-index-add")
                 .accessibility_id("new-index-add")
@@ -457,7 +455,10 @@ impl NewIndexDialog {
                 .xsmall()
                 .icon(ui::Icons::Plus)
                 .label("Add column")
-                .disabled(full)
+                .disabled(full.is_some())
+                .when_some(full, |add, method| {
+                    add.tooltip(format!("A {} index takes only one column", method.name()))
+                })
                 .on_click(cx.listener(|dialog, _, window, cx| dialog.add_row(window, cx))),
         );
         (0..self.rows.len())
@@ -705,12 +706,12 @@ impl NewIndexDialog {
             .h(px(32.))
             .disabled(blocked)
             .on_click(cx.listener(|dialog, _, window, cx| dialog.submit(true, window, cx)));
-        let keys = chip_keys(RUN_KEYS);
+        let keys = keys_for(&RunNewIndex, cx).map(|keys| chip_keys(&keys));
         footer(cx)
             .child(div().flex_1())
             .child(with_keys(close, Some("Esc"), ChoiceStyle::Neutral, cx))
             .child(open)
-            .child(with_keys(run, Some(&keys), ChoiceStyle::Primary, cx))
+            .child(with_keys(run, keys.as_deref(), ChoiceStyle::Primary, cx))
     }
 }
 

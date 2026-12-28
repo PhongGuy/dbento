@@ -1797,8 +1797,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A closed dialog stays mounted while it leaves, which must not block a new one.
-        let open = self.new_index_dialog().is_some() && window.has_active_dialog(cx);
+        // A closed dialog stays mounted while it leaves, which must not block a new one; one
+        // asked for in this same update is not on the window yet, and must.
+        let open = self
+            .new_index_dialog()
+            .is_some_and(|dialog| dialog.read(cx).opening() || window.has_active_dialog(cx));
         if self.closing || open {
             return;
         }

@@ -504,6 +504,8 @@ impl Sidebar {
         let Some(Selection::Node(key)) = &self.selection else {
             return Err(nothing());
         };
+        // A filter or a closed parent may hide the selection, and nobody means a row unseen.
+        self.selected_row().ok_or_else(nothing)?;
         let rel = index_relation(key).ok_or_else(nothing)?;
         match self.relation_kind(&conn, rel).is_some_and(takes_index) {
             true => Ok((conn, rel.clone())),

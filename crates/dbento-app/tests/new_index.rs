@@ -7,7 +7,6 @@ use crate::support::{
     wait_real,
 };
 use dbento_app::catalog::{CatalogData, CatalogQuery, CatalogReply};
-use dbento_app::ddl_handover::HandOverRefused;
 use dbento_core::{ColumnMeta, RelationRef};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -560,21 +559,113 @@ fn retry_leaves_focus_in_the_dialog(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_refusal_after_the_dialog_closed_is_a_notice(cx: &mut TestAppContext) {
-    let o = form(cx, "");
+fn retry_asks_for_the_columns_again(cx: &mut TestAppContext) {
+    let o = launched(cx, "", "");
+    open_on(cx, &o, "nopg", "public");
+    wait_real(cx, "the failure", |cx| {
+        present(cx, o.win, "new-index-retry")
+    });
+    let (shell, rel) = (o.shell.clone(), RelationRef::new("public", "t"));
+    let failed = |cx: &gpui_kit::App| {
+        let sidebar = shell.read(cx).sidebar().unwrap().read(cx);
+        sidebar.tree().columns_error("nopg", &rel).is_some()
+    };
+    // Read in the click's own update, before a second failure can arrive.
+    let (before, after) = cx
+        .update_window(o.win, |_, w, cx| {
+            let before = failed(cx);
+            w.click("new-index-retry", cx);
+            (before, failed(cx))
+        })
+        .unwrap();
+    assert!(before && !after, "{before} {after}");
+}
+
+#[gpui_kit::test]
+fn a_one_column_method_keeps_the_rows_and_blocks_until_one_is_left(cx: &mut TestAppContext) {
+    let o = pg_form(cx);
+    type_text(cx, &o, "ix");
+    pick(cx, &o, 0, 0);
+    click_id(cx, o.win, "new-index-add");
+    pick(cx, &o, 1, 1);
+    click_id(cx, o.win, "new-index-method-hash");
+    assert_eq!(preview(cx, &o), "This index method takes one column");
+    for (n, name) in ["qty", "note"].into_iter().enumerate() {
+        let label = label_of(cx, o.win, ("new-index-column", n));
+        assert_eq!(label.as_deref(), Some(name));
+    }
+    click_id(cx, o.win, "new-index-run");
+    assert_eq!(tabs(cx, &o), 0);
+    click_id(cx, o.win, ("new-index-remove", 0usize));
+    assert_eq!(
+        preview(cx, &o),
+        "CREATE INDEX ix ON public.t USING hash (note)"
+    );
+    click_id(cx, o.win, "new-index-open");
+    assert_eq!(tabs(cx, &o), 1);
+}
+
+#[gpui_kit::test]
+fn the_add_button_says_why_it_is_off(cx: &mut TestAppContext) {
+    let o = pg_form(cx);
+    let why = |cx: &mut TestAppContext| {
+        cx.update_window(o.win, |_, w, cx| {
+            w.render_frame(cx);
+            w.find("new-index-add").description().map(str::to_owned)
+        })
+        .unwrap()
+    };
+    assert_eq!(why(cx), None);
+    click_id(cx, o.win, "new-index-method-hash");
+    assert_eq!(
+        why(cx).as_deref(),
+        Some("A hash index takes only one column")
+    );
+}
+
+#[gpui_kit::test]
+fn two_calls_in_one_update_open_one_dialog(cx: &mut TestAppContext) {
+    let o = launched(cx, T, "");
     let shell = o.shell.clone();
     cx.update_window(o.win, |_, w, cx| {
-        let dialog = shell.read(cx).new_index_dialog().expect("it is open");
-        dialog.update(cx, |d, cx| {
-            d.answered(Err(HandOverRefused::NoTab), true, w, cx);
+        shell.update(cx, |s, cx| {
+            for _ in 0..2 {
+                s.new_index("lite", RelationRef::new("main", "t"), w, cx);
+            }
         });
     })
     .unwrap();
-    assert_eq!(
-        label_of(cx, o.win, "notice").as_deref(),
-        Some("No tab could be opened.")
-    );
-    assert!(!present(cx, o.win, "new-index-refused"));
+    cx.run_until_parked();
+    ready(cx, &o);
+    press(cx, &o, "escape");
+    wait_real(cx, "the close", |cx| {
+        !present(cx, o.win, "new-index-dialog")
+    });
+}
+
+#[gpui_kit::test]
+fn the_run_keys_follow_the_users_keymap(cx: &mut TestAppContext) {
+    let o = form(cx, "");
+    let keymap = o.files.path().join("keymap.json");
+    std::fs::write(keymap, r#"{"index.run": ["f8"]}"#).unwrap();
+    cx.update(dbento_app::keymap::reload);
+    type_text(cx, &o, "ix");
+    pick(cx, &o, 0, 0);
+    click_id(cx, o.win, "new-index-name");
+    press(cx, &o, "secondary-enter");
+    assert_eq!(tabs(cx, &o), 0, "the default is unbound");
+    press(cx, &o, "f8");
+    assert_eq!(tabs(cx, &o), 1);
+}
+
+#[gpui_kit::test]
+fn the_run_keys_work_after_a_click_on_plain_text(cx: &mut TestAppContext) {
+    let o = form(cx, "");
+    type_text(cx, &o, "ix");
+    pick(cx, &o, 0, 0);
+    click_id(cx, o.win, "new-index-left-out");
+    press(cx, &o, "secondary-enter");
+    assert_eq!(tabs(cx, &o), 1);
 }
 
 #[gpui_kit::test]

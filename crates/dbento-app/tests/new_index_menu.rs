@@ -172,3 +172,31 @@ fn the_keyboard_menu_ignores_an_earlier_right_click(cx: &mut TestAppContext) {
     click_id(cx, o.win, "tree-menu-new-index");
     assert_eq!(dialog(cx, &o).as_deref(), Some("New index on main.b"));
 }
+
+#[gpui_kit::test]
+fn a_selected_table_that_is_filtered_out_is_not_the_target(cx: &mut TestAppContext) {
+    let o = expanded(cx, "");
+    click_id(cx, o.win, ("tree-row", B));
+    let sidebar = o.shell.read_with(cx, |s, _| s.sidebar().cloned().unwrap());
+    let filter = |cx: &mut TestAppContext, text: &'static str| {
+        let input = sidebar.read_with(cx, |s, _| s.filter_state().clone());
+        cx.update_window(o.win, |_, w, cx| {
+            input.update(cx, |input, cx| input.set_value(text, w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    filter(cx, "v");
+    wait_real(cx, "the filter", |cx| {
+        !tree(cx, &o).iter().any(|r| r == "lite.main.b")
+    });
+    palette(cx, &o);
+    assert_eq!(dialog(cx, &o), None);
+    assert!(notice(cx, &o).contains("Select a table in the explorer first"));
+    filter(cx, "");
+    wait_real(cx, "the row", |cx| {
+        tree(cx, &o).iter().any(|r| r == "lite.main.b")
+    });
+    palette(cx, &o);
+    assert_eq!(dialog(cx, &o).as_deref(), Some("New index on main.b"));
+}
