@@ -20,14 +20,9 @@ pub(crate) fn closes_unopened(engine: Engine, sql: &str) -> bool {
             .iter()
             .any(|&quotes| mysql_closes(sql, quotes)),
         Engine::Sqlite | Engine::Libsql => toks_close(sql, lex_sqlite(sql).as_deref()),
-        // DuckDB parses with a fork of the Postgres parser after its own tokenizer has split the
-        // text. The Postgres scanner takes a backtick for code, so it is asked only where a
-        // backslash can make a continued string end elsewhere.
-        Engine::Duckdb => {
-            toks_close(sql, lex(engine, sql).as_deref())
-                || duckdb_closes(sql)
-                || (sql.contains('\\') && postgres_closes(sql))
-        }
+        // DuckDB's own tokenizer splits the text before its parser reads it, so both are asked. The
+        // Postgres scanner is not: a string on the next line does not keep the escapes on DuckDB.
+        Engine::Duckdb => toks_close(sql, lex(engine, sql).as_deref()) || duckdb_closes(sql),
         // Past SQL Server these are languages that do not lex here, and none of them is browsed
         // with a WHERE text.
         Engine::Mssql
@@ -37,6 +32,13 @@ pub(crate) fn closes_unopened(engine: Engine, sql: &str) -> bool {
         | Engine::Dynamodb
         | Engine::S3 => toks_close(sql, lex(engine, sql).as_deref()),
     }
+}
+
+/// Whether the server may stop reading inside `sql`, so that whatever follows it is dropped or read
+/// apart: at a NUL, or on SQLite and libSQL at a token that never ends.
+pub(crate) fn stops_short(engine: Engine, sql: &str) -> bool {
+    sql.contains('\0')
+        || (matches!(engine, Engine::Sqlite | Engine::Libsql) && lex_sqlite(sql).is_none())
 }
 
 /// How many parentheses `tokens` leave open; None when one closes that they did not open.

@@ -312,3 +312,12 @@ fn sqlite_reads_a_named_parameter_and_its_suffix_as_one_token() {
         assert_eq!(c.prepare(sql).unwrap().parameter_count(), 1, "{sql}");
     }
 }
+
+#[cfg(feature = "duckdb")]
+#[test]
+fn duckdb_does_not_keep_the_escapes_of_a_string_on_the_next_line() {
+    let c = duckdb::Connection::open_in_memory().unwrap();
+    let read = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0));
+    // Were they kept, the backslash would hide the last quote and the string would never end.
+    assert_eq!(read("SELECT E'a'\n'\\'").unwrap(), "a\\");
+}

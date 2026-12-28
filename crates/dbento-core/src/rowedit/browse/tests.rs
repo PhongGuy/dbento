@@ -1621,7 +1621,9 @@ fn duckdb_and_sqlite_texts_are_read_by_their_own_rules() {
             ("a = $$)$$", false),
             (r"a = E'it\'s )'", false),
             ("a = 'x\\' ) OR (b = 'y'", true),
-            ("a = E'a'\n'\\'' ) OR (b = E'\\''", true),
+            // Unlike on Postgres, a string on the next line does not keep the escapes.
+            ("a = E'a'\n'\\'' ) OR (b = E'\\''", false),
+            ("a = E'a'\n'\\') OR (b", true),
         ],
     );
     for engine in [Engine::Sqlite, Engine::Libsql] {
@@ -1640,5 +1642,69 @@ fn duckdb_and_sqlite_texts_are_read_by_their_own_rules() {
                 ("a = ?1 AND (b)", false),
             ],
         );
+    }
+}
+
+#[test]
+fn a_filter_is_refused_when_only_its_next_copy_closes_what_it_opens() {
+    // The wrapped union writes the filter twice, so a quote one copy opens ends in the other.
+    let t = lite_desc_key();
+    let next = after("k", true, num("5"), &[("k", num("5"))]);
+    assert_eq!(sql(&t, &next).matches("UNION ALL").count(), 1);
+    for filter in [
+        "k > 5) OR (v = '",
+        "k > 5) OR (v = \"",
+        "k > 5) OR (v = `",
+        "k > 5) OR ('*/' /*'",
+        "k > 5) OR (\"*/\" /*\"",
+        "k > 5) OR (v = ']' + ['",
+    ] {
+        let browse = Browse {
+            filter: Some(filter.to_owned()),
+            ..next.clone()
+        };
+        assert_eq!(
+            browse_sql(&t, &browse),
+            Err(BrowseError::Unterminated),
+            "{filter}"
+        );
+    }
+}
+
+#[test]
+fn a_filter_the_engine_would_stop_reading_is_refused() {
+    let refused = |t: &EditTarget, filter: &str| {
+        let engine = t.engine();
+        let browse = Browse::new(Some(filter.to_owned()), None);
+        let want = Err(BrowseError::Unterminated);
+        assert_eq!(check_filter(engine, filter), want, "{engine:?} {filter:?}");
+        assert_eq!(
+            browse_sql(t, &browse).map(drop),
+            want,
+            "{engine:?} {filter:?}"
+        );
+        assert_eq!(
+            browse_count_sql(t, &browse).map(drop),
+            want,
+            "{engine:?} {filter:?}"
+        );
+    };
+    let on = |engine| target(engine, "main", vec![col("id", "int", false)], &["id"], &[]);
+    for engine in [
+        Engine::Postgres,
+        Engine::Mysql,
+        Engine::Sqlite,
+        Engine::Libsql,
+        Engine::Duckdb,
+    ] {
+        for filter in ["id > 5) \0 (", "id > 5 -- \0", "id = 'a\0b'"] {
+            refused(&on(engine), filter);
+        }
+    }
+    // SQLite cannot read a parameter whose suffix never ends, and neither can the check.
+    for engine in [Engine::Sqlite, Engine::Libsql] {
+        for filter in ["id > 5) \0 $a(", "id > $a(", "id > $a(b c)"] {
+            refused(&on(engine), filter);
+        }
     }
 }
