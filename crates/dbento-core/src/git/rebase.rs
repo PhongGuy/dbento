@@ -84,13 +84,13 @@ pub fn pull_rebase(
     opts: &GitOptions,
 ) -> Result<Pulled, SyncError> {
     let (pulled, tips) = pull(binding, store, opts)?;
-    match pulled {
+    match &pulled {
         Pulled::UpToDate | Pulled::FastForwarded => {}
         Pulled::Rebased => drop(squash(binding, &tips, opts)?),
         // The conflicts have happened, so they are told even if the next sync has to squash.
-        Pulled::Conflicted(_) => {
+        Pulled::Conflicted(files) => {
             if let Err(e @ SyncError::PutBack { .. }) = squash(binding, &tips, opts) {
-                return Err(e);
+                return Err(e.after(files));
             }
         }
     }

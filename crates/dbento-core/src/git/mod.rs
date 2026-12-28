@@ -323,16 +323,19 @@ pub enum SyncError {
     /// meanwhile, have their last saved version back. The next sync goes on as usual.
     #[error(
         "The last sync was interrupted. {} {} back to your last saved version, and a copy of what \
-         was there is in {}. Sync again.",
+         was there is in {}. Sync again.{}",
         few(paths),
         if paths.len() == 1 { "is" } else { "are" },
-        kept.display()
+        kept.display(),
+        met_before(conflicts)
     )]
     PutBack {
         /// Those files relative to the workspace, `/`-separated and sorted.
         paths: Vec<String>,
         /// The folder that holds what was there, each file at its own path.
         kept: PathBuf,
+        /// The paths on which the same sync had met a conflict before that, still to be settled.
+        conflicts: Vec<String>,
     },
     /// The record of a stopped pull is damaged, so what it wrote cannot be told from the user's
     /// own files; nothing was touched.
@@ -399,6 +402,16 @@ pub enum SyncError {
     /// Reading or writing a file failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl SyncError {
+    /// This error of a sync that had met `met` before, which a `PutBack` has to tell as well.
+    pub(crate) fn after(mut self, met: &[ConflictFile]) -> SyncError {
+        if let SyncError::PutBack { conflicts, .. } = &mut self {
+            *conflicts = met.iter().map(|f| f.path.clone()).collect();
+        }
+        self
+    }
 }
 
 impl From<GitError> for SyncError {
@@ -482,6 +495,19 @@ pub(crate) fn in_the_way(paths: &[String]) -> String {
         format!("The team added files where you have your own: {both}.")
     };
     format!("{what} Rename or move yours, then sync again. Nothing was overwritten")
+}
+
+fn met_before(conflicts: &[String]) -> String {
+    let path = match conflicts {
+        [] => return String::new(),
+        [path] => crate::display_key(path).to_string(),
+        _ => "<path>".to_owned(),
+    };
+    format!(
+        " You and the team also both changed {}: the team's is in place and yours is saved. Settle \
+         that with dbento team resolve {path} --keep-mine or --take-theirs.",
+        few(conflicts)
+    )
 }
 
 /// `reads` for a member who may only read: a commit of theirs would block every later update.

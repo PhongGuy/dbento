@@ -296,6 +296,7 @@ fn put_back(
         .map(|kept| SyncError::PutBack {
             paths: replaced,
             kept: kept.keep(),
+            conflicts: Vec::new(),
         });
     match (stopped, told) {
         (None, told) => Ok(told),

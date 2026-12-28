@@ -62,7 +62,7 @@ fn push_all(sb: &Sandbox, mate: &Path) {
 #[track_caller]
 fn put_back(got: Result<SyncOutcome, SyncError>) -> (Vec<String>, PathBuf) {
     match got {
-        Err(SyncError::PutBack { paths, kept }) => (paths, kept),
+        Err(SyncError::PutBack { paths, kept, .. }) => (paths, kept),
         got => panic!("nothing was put back: {got:?}"),
     }
 }
@@ -923,9 +923,19 @@ mod unix {
              \"$real\" push -q origin main) >&2; }};; {LAND}) [ -e ../pushed ] && \
              printf 'one;\\n' > queries/q.sql;; esac\nexec \"$real\" \"$@\""
         );
-        let (paths, kept) = put_back(sync(&sb, &w, &sb.wrapped(&body), Role::Write));
+        let got = sync(&sb, &w, &sb.wrapped(&body), Role::Write);
+        let said = got
+            .as_ref()
+            .map_err(ToString::to_string)
+            .unwrap_err()
+            .clone();
+        let (paths, kept) = put_back(got);
         assert_eq!(paths, ["queries/q.sql"]);
         assert_eq!(read(&kept, "queries/q.sql").as_deref(), Some("one;\n"));
+        let conflict = " Sync again. You and the team also both changed queries/a.sql: the team's is \
+                        in place and yours is saved. Settle that with dbento team resolve \
+                        queries/a.sql --keep-mine or --take-theirs.";
+        assert!(said.ends_with(conflict), "{said}");
         assert_eq!(read(&w, "queries/q.sql").as_deref(), Some(old));
         assert_eq!(store(&sb, &w).copies().unwrap(), ["queries/a.sql"]);
         let copy = fs::read_to_string(store(&sb, &w).copy_path("queries/a.sql"));

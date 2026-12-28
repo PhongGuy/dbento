@@ -231,8 +231,8 @@ pub(crate) fn sync_steps(
                 why = e;
                 continue;
             }
-            // The next sync would not say where the copy is, but it still has the conflicts.
-            Err(e @ SyncError::PutBack { .. }) => return Err(e),
+            // No later sync would say where the copy is.
+            Err(e @ SyncError::PutBack { .. }) => return Err(e.after(&conflicts)),
             Err(e) => {
                 why = e;
                 break;
