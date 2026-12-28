@@ -118,10 +118,14 @@ fn mssql_toks(sql: &str, upto: usize) -> Option<Vec<Tok>> {
 // statement boundaries, so text holding one is not SQL the formatter can lay out.
 fn delimiter_line(sql: &str, i: usize, end: usize) -> bool {
     let b = sql.as_bytes();
-    let line_start = sql[..i].rfind('\n').map_or(0, |n| n + 1);
+    // The word is asked first, so a long line is not searched again for each of its words.
     sql[i..end].eq_ignore_ascii_case("delimiter")
         && b.get(end).is_none_or(u8::is_ascii_whitespace)
-        && b[line_start..i].iter().all(u8::is_ascii_whitespace)
+        && b[..i]
+            .iter()
+            .rev()
+            .take_while(|&&c| c != b'\n')
+            .all(u8::is_ascii_whitespace)
 }
 
 // DuckDB text is read by the Postgres rules, but for its backtick names. Its own tokenizer
