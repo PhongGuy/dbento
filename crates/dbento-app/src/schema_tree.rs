@@ -9,7 +9,7 @@ use dbento_core::{
     AiColumnState, ColumnMeta, ConnectionConfig, ConstraintInfo, ConstraintKind, Databases,
     DefinitionKind, Engine, FormatOptions, IndexInfo, ObjectCursor, ObjectRef, QueryLanguage,
     RELATION_CAP, RelationKind, RelationList, RelationObjects, RelationRef, RoutineKind,
-    SchemaInfo, SchemaObjects, TriggerState, TypeKind, Workspace,
+    SchemaInfo, SchemaObjects, TriggerState, TypeKind, Workspace, ddl,
     display_key as display_object_key, format_sql, quote_ident,
 };
 use gpui_kit::App;
@@ -2707,6 +2707,7 @@ pub fn catalog_entries(kind: &RowKind, engine: Engine, cx: &App) -> Vec<MenuEntr
         "Generate SELECT"
     };
     let copy_qualified = sql.then_some(copy_qualified);
+    let new_index = ddl::support(engine).map(|_| entry("tree-menu-new-index", "New index..."));
     match kind {
         RowKind::Relation(kind) => vec![
             MenuEntry {
@@ -2736,6 +2737,7 @@ pub fn catalog_entries(kind: &RowKind, engine: Engine, cx: &App) -> Vec<MenuEntr
             (*kind == RelationKind::Table && engine.capabilities().edit_rows)
                 .then(|| entry("tree-menu-import", "Import data...")),
         )
+        .chain(new_index.filter(|_| takes_index(*kind)))
         // Offered only where the engine can answer for this kind of relation.
         .chain(
             match kind {
@@ -2769,6 +2771,7 @@ pub fn catalog_entries(kind: &RowKind, engine: Engine, cx: &App) -> Vec<MenuEntr
             entry("tree-menu-retry", "Retry"),
             entry("tree-menu-copy-error", "Copy error"),
         ],
+        RowKind::Group(ObjectGroup::Indexes) => new_index.into_iter().chain([refresh]).collect(),
         RowKind::Group(_) => vec![refresh],
         // A DynamoDB index keeps no definition but reads as its own PartiQL target.
         RowKind::SchemaObject {
@@ -2812,6 +2815,11 @@ pub fn catalog_entries(kind: &RowKind, engine: Engine, cx: &App) -> Vec<MenuEntr
             copy_url,
         ],
     }
+}
+
+/// Whether an index can be made on a relation of this kind: a table or a materialized view.
+pub fn takes_index(kind: RelationKind) -> bool {
+    matches!(kind, RelationKind::Table | RelationKind::MaterializedView)
 }
 
 /// A column's AI item: `tree-menu-hide-ai` "Hide from AI" for Hideable, `tree-menu-unhide-ai`

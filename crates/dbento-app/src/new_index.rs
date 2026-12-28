@@ -31,6 +31,9 @@ use crate::shell::Shell;
 use crate::sidebar::Sidebar;
 use crate::{theme, ui};
 
+/// Why a connection on another engine gets no dialog.
+pub(crate) const NEW_INDEX_ENGINES: &str = "New index works on Postgres and SQLite so far";
+
 /// The dialog's width, the import dialog's: a column row fits its name, order and remove button.
 const WIDTH: f32 = 560.;
 

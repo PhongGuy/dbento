@@ -9,12 +9,12 @@ use std::sync::Arc;
 use dbento_core::{
     AiColumnState, Color, ConnectionConfig, Databases, Definition, Engine, FolderPath,
     HiddenColumn, KeyKind, ObjectKey, ObjectRef, RelationKind, RelationRef, Workspace,
-    WorkspaceItem, ai_column_state, quote_ident, quote_literal,
+    WorkspaceItem, ai_column_state, ddl, quote_ident, quote_literal,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem, ShowContextMenu};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -43,13 +43,14 @@ use crate::keys::{
     KeyFilter, display_key, filter_text, folder_count_text, parse_key_filter, ttl_text, type_name,
 };
 use crate::link::{LinkNews, LinkState, merged, shows_read_only};
+use crate::new_index::NEW_INDEX_ENGINES;
 use crate::objects::{s3_url, size_words};
 use crate::runner::RunnerSpec;
 use crate::schema_tree::{
     CatalogRow, CatalogTree, INFERRED_COLUMN_TOOLTIP, LoadRequest, NodeKey, ObjectGroup,
     RevealStep, RowKind, ai_entry, catalog_entries, column_detail, count_text, db_index,
     group_title, index_select_sql, insert_sql, node_connection, object_group_title,
-    offers_definition, qualified_name, select_text,
+    offers_definition, qualified_name, select_text, takes_index,
 };
 use crate::scroll::scroll_list;
 use crate::ui::{self, Icons, Notice, NoticeKind};
@@ -177,6 +178,13 @@ pub enum SidebarEvent {
         /// The connection's name, declared or derived.
         connection: String,
         /// The table to fill.
+        rel: RelationRef,
+    },
+    /// Open the New index dialog on `rel` of the named connection.
+    NewIndex {
+        /// The connection's name, declared or derived.
+        connection: String,
+        /// The table or materialized view to index.
         rel: RelationRef,
     },
     /// Ask where to save S3 object `key`, then download it.
@@ -480,6 +488,36 @@ impl Sidebar {
             .connections()
             .iter()
             .position(|c| c.name() == name)
+    }
+
+    /// The table a New index would be for, from the selection, or why there is none.
+    pub fn new_index_target(&self) -> Result<(String, RelationRef), String> {
+        let nothing = || "Select a table in the explorer first".to_owned();
+        let conn = self.selected_name().ok_or_else(nothing)?;
+        let config = self.workspace.connection(&conn).ok_or_else(nothing)?;
+        if ddl::support(config.engine()).is_none() {
+            return Err(NEW_INDEX_ENGINES.to_owned());
+        }
+        if self.shows_lock(&config) {
+            return Err(format!("{conn} is read-only"));
+        }
+        let Some(Selection::Node(key)) = &self.selection else {
+            return Err(nothing());
+        };
+        let rel = index_relation(key).ok_or_else(nothing)?;
+        match self.relation_kind(&conn, rel).is_some_and(takes_index) {
+            true => Ok((conn, rel.clone())),
+            false => Err(nothing()),
+        }
+    }
+
+    // The kind of `rel` as the tree has it loaded.
+    fn relation_kind(&self, conn: &str, rel: &RelationRef) -> Option<RelationKind> {
+        let listed = self.tree.relations(conn, rel.schema())?.items();
+        listed
+            .iter()
+            .find(|r| r.name() == rel.name())
+            .map(|r| r.kind())
     }
 
     /// The name of the connection that owns the selection, a derived child too, while it
@@ -1716,6 +1754,12 @@ impl Sidebar {
         }
     }
 
+    // Shift+F10 opens the menu on the selected row, whatever an earlier right-click landed on.
+    fn target_selected(&mut self, _: &ShowContextMenu, _: &mut Window, _: &mut Context<Self>) {
+        let row = self.selected_row().and_then(|ix| self.rows.get(ix));
+        self.menu_target = row.map(ExplorerTarget::from);
+    }
+
     fn explorer_row(&mut self, row: &ExplorerRow, cx: &mut Context<Self>) -> AnyElement {
         let dim = theme::dim(cx);
         let theme = cx.theme();
@@ -1790,7 +1834,7 @@ impl Sidebar {
                             .when_some(color, |dot, c| dot.bg(tag_color(c))),
                     )
                     .child(div().min_w_0().truncate().child(path.name().to_owned()));
-                let target = ExplorerTarget::Workspace(row.item.clone());
+                let target = ExplorerTarget::from(row);
                 let row_el = Self::menu_target(row_el, target, cx);
                 let row_el = Self::draggable(row_el, row.item.clone());
                 Self::drop_target(row_el, Some(path.clone()), selected, cx).into_any_element()
@@ -1932,7 +1976,7 @@ impl Sidebar {
                     })
                     .children(new_query)
                     .children(edit);
-                let target = ExplorerTarget::Workspace(row.item.clone());
+                let target = ExplorerTarget::from(row);
                 let row_el = Self::menu_target(row_el, target, cx);
                 let row_el = Self::draggable(row_el, row.item.clone());
                 Self::drop_target(row_el, c.folder().cloned(), selected, cx).into_any_element()
@@ -2070,12 +2114,7 @@ impl Sidebar {
         // A drop on a catalog row lands in its connection's folder; a right-click opens the
         // row's own menu, never the connection's.
         let base = Self::drop_target(base, owner.folder.clone(), selected, cx);
-        let target = ExplorerTarget::Catalog(Box::new(CatalogTarget {
-            connection: conn_name.clone(),
-            node: row.key.clone(),
-            kind: row.kind.clone(),
-            label: row.label.clone(),
-        }));
+        let target = ExplorerTarget::from(row);
         let base = Self::menu_target(base, target, cx);
         let base = if expandable {
             let key = row.key.clone();
@@ -2642,6 +2681,8 @@ impl Render for Sidebar {
         let body = div()
             .id("explorer-body")
             .test_support()
+            // Focus sits here rather than on the whole panel, so Shift+F10 reaches this menu.
+            .track_focus(&self.focus)
             .flex_1()
             .min_h_0()
             .on_drop(cx.listener(|_, d: &DraggedItem, _, cx| {
@@ -2683,8 +2724,9 @@ impl Render for Sidebar {
         div()
             .id("schema-tree")
             .test_support()
-            .track_focus(&self.focus)
             .key_context("Explorer")
+            // Captured, so the target is set before the body's menu builds.
+            .capture_action(cx.listener(Self::target_selected))
             .on_action(cx.listener(Self::open_selected))
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::select_next))
@@ -2738,7 +2780,7 @@ impl Render for DragPreview {
 /// The glyph an explorer menu item leads with, by its id; items without one give `None`.
 pub fn menu_icon(id: &str) -> Option<IconName> {
     Some(match id {
-        "menu-new-connection" => Icons::Plus,
+        "menu-new-connection" | "tree-menu-new-index" => Icons::Plus,
         "menu-new-folder" => Icons::FolderPlus,
         "menu-reload" => Icons::FolderSync,
         "menu-rename" => Icons::Pencil,
@@ -2943,11 +2985,58 @@ fn session_items(
     )
 }
 
-/// What a right-click landed on: a workspace row, or a catalog row with what its menu needs.
+// The relation an index would be made on from this node: its own, or its Indexes folder's.
+fn index_relation(key: &NodeKey) -> Option<&RelationRef> {
+    match key {
+        NodeKey::Relation { rel, .. }
+        | NodeKey::RelationGroup {
+            rel,
+            group: ObjectGroup::Indexes,
+            ..
+        } => Some(rel),
+        NodeKey::Connection(_)
+        | NodeKey::Schema { .. }
+        | NodeKey::Kind { .. }
+        | NodeKey::RelationGroup { .. }
+        | NodeKey::SchemaGroup { .. }
+        | NodeKey::Objects(_)
+        | NodeKey::KeyFolder { .. }
+        | NodeKey::Prefix { .. } => None,
+    }
+}
+
+/// What the menu opens on, by a right-click or Shift+F10: a workspace row, or a catalog row
+/// with what its menu needs.
 #[derive(Debug, Clone)]
 enum ExplorerTarget {
     Workspace(WorkspaceItem),
     Catalog(Box<CatalogTarget>),
+}
+
+impl From<&ExplorerRow> for ExplorerTarget {
+    fn from(row: &ExplorerRow) -> Self {
+        Self::Workspace(row.item.clone())
+    }
+}
+
+impl From<&CatalogRow> for ExplorerTarget {
+    fn from(row: &CatalogRow) -> Self {
+        Self::Catalog(Box::new(CatalogTarget {
+            connection: node_connection(&row.key).to_owned(),
+            node: row.key.clone(),
+            kind: row.kind.clone(),
+            label: row.label.clone(),
+        }))
+    }
+}
+
+impl From<&SidebarRow> for ExplorerTarget {
+    fn from(row: &SidebarRow) -> Self {
+        match row {
+            SidebarRow::Explorer(r) => r.into(),
+            SidebarRow::Catalog(r, ..) => r.as_ref().into(),
+        }
+    }
 }
 
 // A catalog row as it was right-clicked, so a rebuild before the menu opens cannot retarget it.
@@ -3155,6 +3244,37 @@ fn catalog_menu(
                     })
                 }))
             }
+            // The Indexes folder stands for its relation. One listed as neither a table nor a
+            // materialized view takes no index; read-only greys the item out.
+            "tree-menu-new-index" => {
+                let Some(rel) = index_relation(&t.node).cloned() else {
+                    continue;
+                };
+                let Some(sidebar) = weak.upgrade() else {
+                    continue;
+                };
+                let s = sidebar.read(cx);
+                if s.relation_kind(&conn, &rel)
+                    .is_some_and(|k| !takes_index(k))
+                {
+                    continue;
+                }
+                let locked = s.shows_lock(config);
+                ui::menu_item_if(
+                    entry.id,
+                    menu_icon(entry.id),
+                    entry.label,
+                    None,
+                    !locked,
+                    cx,
+                )
+                .on_click(on_sidebar(weak, move |_, cx| {
+                    cx.emit(SidebarEvent::NewIndex {
+                        connection: conn.clone(),
+                        rel: rel.clone(),
+                    })
+                }))
+            }
             "tree-menu-count" => match rel.clone() {
                 Some(rel) => {
                     item.on_click(on_sidebar(weak, move |s, cx| s.count_rows(&conn, &rel, cx)))
@@ -3259,13 +3379,7 @@ fn ai_menu_item(
         if s.file_mode {
             return None;
         }
-        let kind = s
-            .tree
-            .relations(&t.connection, rel.schema())?
-            .items()
-            .iter()
-            .find(|r| r.name() == rel.name())?
-            .kind();
+        let kind = s.relation_kind(&t.connection, rel)?;
         let columns: Vec<String> = s
             .tree
             .columns(&t.connection, rel)?

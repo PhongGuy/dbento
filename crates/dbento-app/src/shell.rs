@@ -90,7 +90,7 @@ use crate::launch::Target;
 use crate::link::{ConnectFailure, LinkNews, pin_retarget, secret_failure};
 use crate::memory_trim::Trimmer;
 use crate::nav::{Hop, NavHistory};
-use crate::new_index::NewIndexDialog;
+use crate::new_index::{NEW_INDEX_ENGINES, NewIndexDialog};
 use crate::palette::{self, Mode, PaletteCommand, PaletteEvent, PaletteInit, TableRef};
 use crate::param_memory::ParamMemory;
 use crate::password_follow::{
@@ -1808,9 +1808,7 @@ impl Shell {
         let config = ws.connection(connection);
         let refused = match config.as_deref() {
             None => Some(HandOverRefused::Gone(connection.to_owned()).to_string()),
-            Some(c) if ddl::support(c.engine()).is_none() => {
-                Some("New index works on Postgres and SQLite so far".to_owned())
-            }
+            Some(c) if ddl::support(c.engine()).is_none() => Some(NEW_INDEX_ENGINES.to_owned()),
             Some(c) if c.read_only() || sidebar.read(cx).shows_lock(c) => {
                 Some(format!("{connection} is read-only"))
             }
@@ -1828,6 +1826,22 @@ impl Shell {
         let shell = cx.weak_entity();
         let dialog = NewIndexDialog::open(config, rel, sidebar, shell, window, cx);
         self.new_index_dialog = Some(dialog);
+    }
+
+    // Opens New index on the explorer's selected table, or says why it cannot. Without a
+    // workspace there is no explorer, and nothing happens.
+    fn new_index_on_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sidebar) = &self.sidebar else {
+            return;
+        };
+        let target = sidebar.read(cx).new_index_target();
+        match target {
+            Ok((connection, rel)) => self.new_index(&connection, rel, window, cx),
+            Err(text) => {
+                let kind = ui::NoticeKind::Warning;
+                ui::notice(window, cx, ui::Notice { text, kind });
+            }
+        }
     }
 
     /// The open New index dialog; a test seam.
@@ -2939,6 +2953,7 @@ impl Shell {
             C::CloseOtherResults => self.drop_other_results(self.active, window, cx),
             C::SaveQuery => self.save_active(window, cx),
             C::NewConnection => self.new_connection(window, cx),
+            C::NewIndex => self.new_index_on_selection(window, cx),
             C::ReloadWorkspace => self.reload_workspace(window, cx),
             C::OpenWorkspace => self.prompt_open(window, cx),
             C::CloseWorkspace => self.close_workspace(window, cx),
@@ -4528,6 +4543,9 @@ impl Shell {
                 }
                 SidebarEvent::ImportData { connection, rel } => {
                     this.import_data(connection, rel.clone(), window, cx)
+                }
+                SidebarEvent::NewIndex { connection, rel } => {
+                    this.new_index(connection, rel.clone(), window, cx)
                 }
                 SidebarEvent::Definition {
                     connection,
