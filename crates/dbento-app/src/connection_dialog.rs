@@ -464,7 +464,8 @@ const URL_FIELDS: [Field; 22] = [
 const PASTE_LEFT_OUT: &str =
     "The pasted text may hold a password, so it was left out. Type the fields by hand.";
 
-/// Shown under Host or File when Save or Test finds what looks like a connection typed there.
+/// Shown under a field naming a server or file when Save or Test finds what looks like a
+/// connection typed there.
 const LOGIN_IN_FIELD: &str = "This looks like a whole connection and may hold a password. Type the fields by hand, or copy it and use Paste URL.";
 
 const TLS_BACK_TO_DEFAULT: &str = "TLS was off and is now the default for the new server.";
@@ -1377,6 +1378,16 @@ impl ConnectionForm {
             let now = text(field);
             (now != was.trim()).then(|| (!now.is_empty()).then_some(now))
         };
+        // Typed text passes no paste check. The file would show a password in it, and a Test
+        // would send it to a name server as the host.
+        let no_login = |field: Field, typed: &str| match read_pasted_connection(
+            typed,
+            self.engine,
+            paste_into(field),
+        ) {
+            Some(_) => Err(at(field)(LOGIN_IN_FIELD.to_owned())),
+            None => Ok(()),
+        };
         for f in descriptor_fields(self.engine) {
             match f.kind {
                 FieldKind::Port { .. } => {
@@ -1526,14 +1537,10 @@ impl ConnectionForm {
                         | Field::ProxyPassword => continue,
                     };
                     if let Some(v) = changed(field, was) {
-                        // Typed text passes no paste check. The file would show a password in
-                        // it, and a Test would send it to a name server as the host.
-                        if matches!(field, Field::Host | Field::Path)
+                        if matches!(field, Field::Host | Field::Path | Field::Endpoint)
                             && let Some(typed) = &v
-                            && read_pasted_connection(typed, self.engine, paste_into(field))
-                                .is_some()
                         {
-                            return Err(at(field)(LOGIN_IN_FIELD.to_owned()));
+                            no_login(field, typed)?;
                         }
                         *key = v;
                     }
@@ -1543,10 +1550,22 @@ impl ConnectionForm {
         if takes_ssh(self.engine) {
             spec.ssh = ssh_spec(self.loaded.ssh.as_ref(), &self.ssh_typed(cx))
                 .map_err(|(f, says)| at(ssh_field(f))(says))?;
+            let was = self.loaded.ssh.as_ref().map(|s| s.host.trim());
+            if let Some(ssh) = &spec.ssh
+                && was != Some(ssh.host.trim())
+            {
+                no_login(Field::SshHost, &ssh.host)?;
+            }
         }
         // Every engine carries the table; the loader refuses it where no proxy applies.
         spec.proxy = proxy_spec(self.loaded.proxy.as_ref(), &self.proxy_typed(cx))
             .map_err(|(f, says)| at(proxy_field(f))(says))?;
+        let was = self.loaded.proxy.as_ref().map(|p| p.host.trim());
+        if let Some(proxy) = &spec.proxy
+            && was != Some(proxy.host.trim())
+        {
+            no_login(Field::ProxyHost, &proxy.host)?;
+        }
         // A proxy password is keyed by the proxy login, so without a user it has nowhere to go.
         let no_user = spec.proxy.as_ref().is_some_and(|p| p.user.is_none());
         if no_user && self.proxy_password(cx).is_some() {

@@ -457,18 +457,37 @@ fn plain_servers_and_files_still_land(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn save_and_test_refuse_a_login_typed_as_a_host_or_file(cx: &mut TestAppContext) {
+fn save_and_test_refuse_a_login_typed_as_a_server_or_file(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
+    cx.simulate_window_resize(
+        o.win,
+        gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(1600.)),
+    );
     let file = o.fx.dir.path().join("dbento.toml");
     let before = std::fs::read_to_string(&file).unwrap();
     for (ix, field, text) in [
         (0, Field::Host, "app:Q9z@db.co"),
         (0, Field::Host, "postgres://app:Q9z@db.co/shop"),
         (1, Field::Path, "Filename=x.db;Password=Q9z"),
+        (0, Field::SshHost, "ops:Q9z@jump"),
+        (0, Field::SshHost, "ssh://ops:Q9z@jump:22"),
+        (0, Field::ProxyHost, "ada:Q9z@proxy.corp"),
+        (0, Field::ProxyHost, "socks5://ada:Q9z@proxy.corp"),
+        (8, Field::Endpoint, "https://key:Q9z@db.co"),
+        (9, Field::Endpoint, "https://key:Q9z@s3.co"),
+        (9, Field::Endpoint, "key:Q9z@s3.co"),
     ] {
         show_form(cx, &o, ix);
+        if field == Field::SshHost {
+            click_id(cx, o.win, "conn-ssh");
+        }
+        if field == Field::ProxyHost {
+            form(cx, &o).update(cx, |f, cx| f.set_proxy_on(true, cx));
+            fill(cx, &o, Field::ProxyPort, "1080");
+        }
         fill(cx, &o, Field::Name, "typed");
         if ix == 0 {
+            fill(cx, &o, Field::Host, "db.co");
             fill(cx, &o, Field::Database, "d");
             fill(cx, &o, Field::User, "u");
         }

@@ -1,7 +1,9 @@
 //! Filling the connection form from a URL: what changes, what stays, and Undo.
 use crate::support::{self, click_id, fill, form, label_of, opened};
 use dbento_app::connection_dialog::{ConnectionForm, Field, PIN_NOTE};
-use dbento_core::{ConnectionSpec, Engine, SecretKey, SecretSource, TlsMode};
+use dbento_core::{
+    ConnectionSpec, Engine, ProxyKind, ProxySpec, SecretKey, SecretSource, SshSpec, TlsMode,
+};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
@@ -317,12 +319,57 @@ fn a_stored_host_or_file_that_reads_as_a_login_blocks_no_save(cx: &mut TestAppCo
     lite.path = Some("Filename=x.db;Password=Q9z".into());
     let mut server = pg();
     server.host = Some("app:Q9z@db.co".into());
+    server.ssh = Some(SshSpec::new("ops:Q9z@jump"));
+    server.proxy = Some(ProxySpec::new(ProxyKind::Socks5, "ada:Q9z@proxy", 1080));
+    let mut dynamo = ConnectionSpec::new(Engine::Dynamodb);
+    dynamo.endpoint = Some("https://key:Q9z@db.co".into());
     support::init(cx);
-    for mut stored in [server, lite] {
+    for mut stored in [server, lite, dynamo] {
         let form = window(cx, Some(stored.clone()));
         set(cx, &form, Field::Timeout, "30s");
         stored.statement_timeout = Some("30s".into());
         assert_eq!(spec(cx, &form.1), stored);
+    }
+}
+
+#[gpui_kit::test]
+fn real_ssh_proxy_and_endpoint_values_are_saved(cx: &mut TestAppContext) {
+    support::init(cx);
+    let mut stored = pg();
+    stored.ssh = Some(SshSpec::new("old"));
+    stored.proxy = Some(ProxySpec::new(ProxyKind::HttpConnect, "old", 3128));
+    let form = window(cx, Some(stored));
+    for host in [
+        "jump",
+        "jump.corp.example",
+        "prod_db-bastion",
+        "ops@jump",
+        "10.0.0.7",
+        "::1",
+        "[::1]",
+        "2001:db8::7",
+        "fe80::1%eth0",
+    ] {
+        set(cx, &form, Field::SshHost, host);
+        set(cx, &form, Field::ProxyHost, host);
+        let saved = spec(cx, &form.1);
+        assert_eq!(saved.ssh.unwrap().host, host);
+        assert_eq!(saved.proxy.unwrap().host, host);
+    }
+    for engine in [Engine::Dynamodb, Engine::S3] {
+        let form = window(cx, Some(ConnectionSpec::new(engine)));
+        for endpoint in [
+            "http://localhost:8000",
+            "http://127.0.0.1:9000",
+            "http://[::1]:8000",
+            "https://dynamodb.eu-north-1.amazonaws.com",
+            "https://s3.eu-north-1.amazonaws.com",
+            "https://bucket.vpce-0a1b-2c3d.s3.eu-north-1.vpce.amazonaws.com",
+            "https://0123abcd.r2.cloudflarestorage.com",
+        ] {
+            set(cx, &form, Field::Endpoint, endpoint);
+            assert_eq!(spec(cx, &form.1).endpoint.as_deref(), Some(endpoint));
+        }
     }
 }
 
