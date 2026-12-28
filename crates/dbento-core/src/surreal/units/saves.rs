@@ -23,7 +23,7 @@ pub(crate) fn saves(text: &str) -> Saves {
     let doubtful = error.is_some()
         || dispute(text).is_some()
         || first_doubt(text, &toks, &alternates(text)).is_some()
-        || doubt_hides_write(text).is_some();
+        || doubt_hides_write(text);
     if doubtful {
         return if writes(text) {
             Saves::AtEnd

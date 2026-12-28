@@ -118,7 +118,12 @@ pub(crate) fn disputed_commit(src: &str) -> bool {
         let statements = statements(src, toks, None);
         statements.iter().any(|s| s.headed(toks, "commit"))
     };
-    dispute(src).is_some()
+    let named = src
+        .as_bytes()
+        .windows(b"commit".len())
+        .any(|word| word.eq_ignore_ascii_case(b"commit"));
+    named
+        && dispute(src).is_some()
         && (commits(&lex(src).0) || alternates(src).iter().any(|toks| commits(toks)))
 }
 

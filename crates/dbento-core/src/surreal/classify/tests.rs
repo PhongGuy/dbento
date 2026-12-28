@@ -705,5 +705,22 @@ fn a_doubtful_slash_beside_a_disputed_comment_always_asks() {
     assert_eq!(writes(src), Writes::Unknown);
 }
 
+// A long unit is read once per way it could be read, and no way is tried without a reason.
+#[test]
+fn a_plain_text_is_scanned_no_more_than_its_doubts_ask_for() {
+    use crate::surreal::lex::SCANS;
+    for (src, most) in [
+        ("SELECT * FROM t WHERE a = 1 -- c\n", 5),
+        ("RETURN function() { return 1 }; DELETE t", 5),
+        ("RETURN 4 / 2", 5),
+        ("RETURN a.? / 2 / 3", 6),
+    ] {
+        let before = SCANS.get();
+        surreal_classification(src);
+        let scans = SCANS.get() - before;
+        assert!(scans <= most, "{scans} scans of {src:?}");
+    }
+}
+
 #[cfg(feature = "surrealdb")]
 mod server;

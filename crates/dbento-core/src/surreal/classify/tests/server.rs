@@ -11,6 +11,8 @@ use crate::surreal::units::{UnitKind, units};
 
 /// How many texts a run compares, unless `DBENTO_SURREAL_TEXTS` says otherwise.
 const TEXTS: usize = 1500;
+/// The same for the commented texts, each of which takes three calls on every server.
+const COMMENTED_TEXTS: usize = 120;
 /// Fewer accepted texts than one in this many and the comparison proves little.
 const ACCEPTED_ONE_IN: usize = 6;
 /// The longest one request may take.
@@ -165,6 +167,10 @@ impl Rng {
     }
 }
 
+fn asked_texts() -> Option<usize> {
+    std::env::var("DBENTO_SURREAL_TEXTS").ok()?.parse().ok()
+}
+
 async fn seeded() -> SrDb {
     seed(surreal_db().await).await
 }
@@ -182,10 +188,7 @@ async fn whatever_the_server_wrote_was_worth_a_question() {
     let db = tokio::time::timeout(Duration::from_secs(120), seeded())
         .await
         .expect("a server within its bound");
-    let texts = std::env::var("DBENTO_SURREAL_TEXTS")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(TEXTS);
+    let texts = asked_texts().unwrap_or(TEXTS);
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let (mut accepted, mut wrote, mut more) = (0, 0, 0);
     let mut missed = Vec::new();
@@ -240,10 +243,11 @@ async fn whatever_the_server_wrote_was_worth_a_question() {
 /// Runs commented texts whole on `db` and gives the ones whose write no unit would ask about, or
 /// asks about without the kind that changes the whole table.
 async fn unasked(db: &SrDb) -> Vec<String> {
+    let texts = asked_texts().unwrap_or(COMMENTED_TEXTS);
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let (mut accepted, mut wrote) = (0, 0);
     let mut missed = Vec::new();
-    for _ in 0..TEXTS {
+    for _ in 0..texts {
         let text = rng.commented();
         db.admin("UPSERT zz:seed SET n = 1; UPSERT zz:other SET n = 3")
             .await;
@@ -272,10 +276,10 @@ async fn unasked(db: &SrDb) -> Vec<String> {
         }
     }
     println!(
-        "accepted {accepted}, wrote {wrote}, missed {}",
+        "texts {texts}, accepted {accepted}, wrote {wrote}, missed {}",
         missed.len()
     );
-    assert!(accepted >= TEXTS / ACCEPTED_ONE_IN, "{accepted} accepted");
+    assert!(accepted >= texts / ACCEPTED_ONE_IN, "{accepted} accepted");
     assert!(wrote >= accepted / 4, "{wrote} wrote");
     missed
 }

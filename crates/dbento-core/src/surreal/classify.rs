@@ -65,11 +65,12 @@ pub(crate) fn surreal_classification(text: &str) -> Classification {
     if stricts(text).iter().any(|(_, error)| error.is_some()) {
         class.writes = higher(class.writes, Writes::Unknown);
     }
+    let doubts = doubts(text);
     // Two kinds of doubt mix in more ways than there are readings.
-    if doubts(text).len() > 1 {
+    if doubts.len() > 1 {
         class.writes = higher(class.writes, Writes::Unknown);
     }
-    if let Some(hidden) = doubt_hides_write(text) {
+    if let Some(hidden) = hidden_writes(text, &doubts) {
         class.writes = higher(class.writes, Writes::Unknown);
         for kind in hidden {
             add_kind(&mut class.unguarded, kind);
@@ -78,13 +79,17 @@ pub(crate) fn surreal_classification(text: &str) -> Classification {
     class
 }
 
-/// Whether the raw text past one of its [`doubts`] holds a word that could write, whatever
+/// Whether the raw text past a doubtful `/` or a disputed comment holds a word that could write.
+pub(crate) fn doubt_hides_write(text: &str) -> bool {
+    hidden_writes(text, &doubts(text)).is_some()
+}
+
+/// Whether the raw text past one of its `doubts` holds a word that could write, whatever
 /// quote, comment or name it seems to stand in, or a `USE`, which moves the writes after it. The
 /// list has the unguarded kind of each `UPDATE`, `DELETE` and `REMOVE` that none of the readings
 /// that judged it shows as a word.
-pub(crate) fn doubt_hides_write(text: &str) -> Option<Vec<Unguarded>> {
-    let hidden = doubts(text);
-    hidden
+fn hidden_writes(text: &str, doubts: &[Doubt]) -> Option<Vec<Unguarded>> {
+    doubts
         .iter()
         .filter_map(|doubt| hides_write(text, doubt))
         .reduce(|mut kinds, more| {

@@ -398,31 +398,35 @@ pub(crate) struct Doubt {
 pub(crate) fn doubts(text: &str) -> Vec<Doubt> {
     let by = |ends| {
         let guess = scan(text, Reading::Guess, ends);
-        let mut judged = Vec::new();
-        let flipped = scan(text, Reading::Flipped, ends).toks;
-        if flipped != guess.toks {
-            judged.push(flipped);
-        }
+        // With no doubtful `/` there is nothing to flip.
+        let flipped = guess.doubt.map(|_| scan(text, Reading::Flipped, ends).toks);
+        let mut judged: Vec<_> = flipped
+            .into_iter()
+            .filter(|toks| *toks != guess.toks)
+            .collect();
         if guess.error.is_none() {
             judged.push(guess.toks);
         }
         (guess.doubt, judged)
     };
-    let slash = |ends| {
-        let (from, judged) = by(ends);
+    let slash = |(from, judged): (Option<usize>, Vec<Vec<Tok>>), ends| {
         from.map(|from| Doubt { from, judged, ends })
     };
-    let mut out: Vec<Doubt> = slash(some_ends()).into_iter().collect();
-    if let Some(from) = dispute(text) {
-        out.extend(slash(certain_ends()));
-        let judged = [some_ends(), certain_ends()].map(|ends| by(ends).1);
-        out.push(Doubt {
-            from,
-            judged: judged.into_iter().flatten().collect(),
-            ends: some_ends(),
-        });
-    }
-    out
+    let some = by(some_ends());
+    let Some(from) = dispute(text) else {
+        return slash(some, some_ends()).into_iter().collect();
+    };
+    let certain = by(certain_ends());
+    let disputed = Doubt {
+        from,
+        judged: [some.1.clone(), certain.1.clone()].concat(),
+        ends: some_ends(),
+    };
+    slash(some, some_ends())
+        .into_iter()
+        .chain(slash(certain, certain_ends()))
+        .chain([disputed])
+        .collect()
 }
 
 /// The strictest reading by each way to end comments that `text` needs: each `?` wants a value,
@@ -477,7 +481,15 @@ pub(crate) fn lex_by(src: &str, certain: bool) -> (Vec<Tok>, Option<LexError>) {
     (lexed.toks, lexed.error)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many readings this thread has made, for tests that bound what one call costs.
+    pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn scan(src: &str, reading: Reading, line_ends: &[char]) -> Lexed {
+    #[cfg(test)]
+    SCANS.set(SCANS.get() + 1);
     let bytes = src.as_bytes();
     let mut toks: Vec<Tok> = Vec::new();
     let mut head = Head::Idle;

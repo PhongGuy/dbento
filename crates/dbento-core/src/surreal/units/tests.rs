@@ -2,7 +2,7 @@ use super::{
     Unit, UnitKind, UseTarget, disputed_commit, span_end, statement_count, statement_ranges,
     statements, units,
 };
-use crate::surreal::lex::{Tok, lex_by};
+use crate::surreal::lex::{SCANS, Tok, lex_by};
 
 fn texts(src: &str) -> Vec<&str> {
     statement_ranges(src).into_iter().map(|r| &src[r]).collect()
@@ -517,6 +517,14 @@ fn a_commit_is_found_wherever_a_disputed_text_heads_a_statement_with_it() {
     ] {
         assert_eq!(disputed_commit(src), want, "{src:?}");
     }
+}
+
+// Asked again at each result of a long unit, so a text without the word is not read at all.
+#[test]
+fn a_text_without_the_word_commits_nowhere_and_costs_no_scan() {
+    let before = SCANS.get();
+    assert!(!disputed_commit("RETURN 1 -- c\r;\nRETURN 2"));
+    assert_eq!(SCANS.get(), before);
 }
 
 // Whichever way a version ends its comments, its reading of the units one by one must be its
