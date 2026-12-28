@@ -1,8 +1,9 @@
 //! A loopback proxy in front of a MySQL or MariaDB test server that can make it look like one
 //! without XA transactions, cut its connections, and let a test's statement name its own lock.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -24,7 +25,8 @@ const COM_QUERY: u8 = 3;
 pub struct MyProxy {
     port: u16,
     refuse: Arc<AtomicBool>,
-    cuts: watch::Sender<u64>,
+    /// The connections open since the last cut, each holding a receiver until its sockets are gone.
+    open: Arc<Mutex<watch::Sender<()>>>,
     task: AbortHandle,
 }
 
@@ -39,14 +41,17 @@ impl MyProxy {
         let port = listener.local_addr().expect("the proxy's address").port();
         let (host, server) = (db.host().to_owned(), db.port());
         let refuse = Arc::new(AtomicBool::new(false));
-        let cuts = watch::Sender::new(0);
-        let (refusing, cutting) = (Arc::clone(&refuse), cuts.clone());
+        let open = Arc::new(Mutex::new(watch::Sender::new(())));
+        let (refusing, opened) = (Arc::clone(&refuse), Arc::clone(&open));
         let task = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let Ok(server) = TcpStream::connect((host.as_str(), server)).await else {
                     continue;
                 };
-                let cut = cutting.subscribe();
+                let cut = opened
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .subscribe();
                 tokio::spawn(carry(client, server, Arc::clone(&refusing), cut));
             }
         })
@@ -54,7 +59,7 @@ impl MyProxy {
         MyProxy {
             port,
             refuse,
-            cuts,
+            open,
             task,
         }
     }
@@ -69,9 +74,19 @@ impl MyProxy {
         self.refuse.store(on, Ordering::SeqCst);
     }
 
-    /// Drops every connection open now, both ways.
+    /// Drops every connection open now, both ways, and returns once they are gone, so a query sent
+    /// afterwards cannot slip through. Blocks the calling thread: the runtime needs another one.
+    ///
+    /// # Panics
+    /// When a connection is still there after 10 seconds.
     pub fn cut(&self) {
-        self.cuts.send_modify(|n| *n += 1);
+        let cut = std::mem::take(&mut *self.open.lock().unwrap_or_else(PoisonError::into_inner));
+        cut.send_replace(());
+        let end = Instant::now() + Duration::from_secs(10);
+        while cut.receiver_count() > 0 {
+            assert!(Instant::now() < end, "a cut connection is still open");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -81,12 +96,13 @@ impl Drop for MyProxy {
     }
 }
 
-/// Carries one connection both ways until either side ends or it is cut.
+/// Carries one connection both ways until either side ends or it is cut. `cut` is a parameter, so
+/// it outlives the sockets.
 async fn carry(
     client: TcpStream,
     server: TcpStream,
     refuse: Arc<AtomicBool>,
-    mut cut: watch::Receiver<u64>,
+    mut cut: watch::Receiver<()>,
 ) {
     let (from_client, mut to_client) = client.into_split();
     let (mut from_server, to_server) = server.into_split();
