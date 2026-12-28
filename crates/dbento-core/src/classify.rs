@@ -1332,7 +1332,8 @@ pub(crate) fn parser_text(sql: &str) -> Cow<'_, str> {
         let end =
             |close: &str, from: usize| rest[from..].find(close).map(|p| from + p + close.len());
         let len = match first {
-            b'-' if rest.starts_with("--") => end("\n", 2),
+            // The line end itself is copied by the next turn.
+            b'-' if rest.starts_with("--") => rest.find(line_comment_ends(Engine::Sqlite)),
             b'/' if rest.starts_with("/*") => match end("*/", 2) {
                 Some(len) => Some(len),
                 None => break,

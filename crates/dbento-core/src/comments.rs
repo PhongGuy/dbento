@@ -44,7 +44,8 @@ pub(crate) fn ends_line_comment(engine: Engine, byte: u8) -> bool {
 }
 
 /// `sql` past the blanks and comments that open it, by the comment rules of `engine`, with a line
-/// comment ended at any of `ends`. Empty when a comment never ends.
+/// comment ended at any of `ends`; MySQL's reader knows its own end and ignores them. Empty when a
+/// comment never ends.
 pub(crate) fn past_comments<'a>(engine: Engine, sql: &'a str, ends: &[char]) -> &'a str {
     match engine {
         Engine::Mysql => past_mysql_comments(sql),

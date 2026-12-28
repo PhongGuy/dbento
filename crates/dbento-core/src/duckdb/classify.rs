@@ -37,7 +37,6 @@ fn postgres_reading(sql: &str) -> Result<Classification, NoTree> {
     let read = leading_words(Engine::Duckdb, sql, false);
     let one_of = |word: &str, words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(word));
     let may_be = |words: &[&str]| read.iter().any(|word| one_of(word, words));
-    let is = |words: &[&str]| read.iter().all(|word| one_of(word, words));
     // Unknown means the parser rejects the text; DuckDB's own syntax lands there.
     let mut class = pg_class_or_unread(sql)?.classification;
     if class.writes != Writes::Unknown {
@@ -54,51 +53,60 @@ fn postgres_reading(sql: &str) -> Result<Classification, NoTree> {
             .iter()
             .any(|t| Token::try_from(t.token).is_ok_and(|k| wanted.contains(&k)))
     };
-    class.writes = if is(&[
-        "SELECT",
-        "FROM",
-        "VALUES",
-        "TABLE",
-        "SHOW",
-        "DESCRIBE",
-        "SUMMARIZE",
-        "PIVOT",
-        "UNPIVOT",
-    ]) || (is(&["EXPLAIN"]) && !has(&[Token::Analyze, Token::Analyse]))
-    {
-        Writes::No
-    } else if is(&["WITH"]) {
-        let dml = [
-            Token::Insert,
-            Token::Update,
-            Token::DeleteP,
-            Token::Merge,
-            Token::Copy,
-        ];
-        if has(&dml) { Writes::Yes } else { Writes::No }
-    } else if is(&[
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-        "MERGE",
-        "CREATE",
-        "ALTER",
-        "DROP",
-        "TRUNCATE",
-        "COPY",
-        "EXPORT",
-        "IMPORT",
-        "ATTACH",
-        "DETACH",
-        "INSTALL",
-        "LOAD",
-        "SET",
-        "RESET",
-        "CHECKPOINT",
-        "VACUUM",
-        "CALL",
-    ]) {
-        Writes::Yes
+    let writes = |word: &str| {
+        let is = |words: &[&str]| one_of(word, words);
+        if is(&[
+            "SELECT",
+            "FROM",
+            "VALUES",
+            "TABLE",
+            "SHOW",
+            "DESCRIBE",
+            "SUMMARIZE",
+            "PIVOT",
+            "UNPIVOT",
+        ]) || (is(&["EXPLAIN"]) && !has(&[Token::Analyze, Token::Analyse]))
+        {
+            Writes::No
+        } else if is(&["WITH"]) {
+            let dml = [
+                Token::Insert,
+                Token::Update,
+                Token::DeleteP,
+                Token::Merge,
+                Token::Copy,
+            ];
+            if has(&dml) { Writes::Yes } else { Writes::No }
+        } else if is(&[
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "MERGE",
+            "CREATE",
+            "ALTER",
+            "DROP",
+            "TRUNCATE",
+            "COPY",
+            "EXPORT",
+            "IMPORT",
+            "ATTACH",
+            "DETACH",
+            "INSTALL",
+            "LOAD",
+            "SET",
+            "RESET",
+            "CHECKPOINT",
+            "VACUUM",
+            "CALL",
+        ]) {
+            Writes::Yes
+        } else {
+            Writes::Unknown
+        }
+    };
+    let [first, others @ ..] = read.map(writes);
+    class.writes = if others.iter().all(|other| *other == first) {
+        first
     } else {
         Writes::Unknown
     };
