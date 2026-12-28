@@ -76,7 +76,7 @@ use crate::{staged, theme, ui, update_banner};
 
 // A restored editor height leaves this much of the window for the results and the chrome
 // around them, so a height saved on a taller screen never squeezes the results shut.
-const RESULTS_ROOM: Pixels = px(312.);
+const RESULTS_ROOM: Pixels = px(316.);
 const EDITOR_MIN: Pixels = px(100.);
 // The narrowest a toolbar chip truncates to, which still shows the start of its text.
 const CHIP_MIN: Pixels = px(64.);
@@ -2370,22 +2370,6 @@ fn count_tip_now(model: &Entity<TabModel>, results: &Entity<ResultsPane>, cx: &A
     count_tool_tip(&tool, m.results().len(), elapsed, clock_hm)
 }
 
-// A 28 px square ghost toolbar button holding a 16 px `glyph` in `muted`, named `label`;
-// it matches the split Run's height.
-fn tool_button(
-    id: &'static str,
-    glyph: gpui_kit::assets::IconName,
-    label: &'static str,
-    muted: Hsla,
-) -> Button {
-    Button::new(id)
-        .ghost()
-        .size(px(28.))
-        .p_0()
-        .child(ui::icon(glyph, px(16.), muted))
-        .accessibility_label(label)
-}
-
 // One row per connection, checked on the tab's own; picking another asks the shell to switch.
 fn connection_menu(
     menu: PopupMenu,
@@ -2626,7 +2610,7 @@ impl Render for QueryTab {
                             }
                         })
                         .child(
-                            tool_button("count", ui::Icons::Hash, "Count rows", muted)
+                            ui::tool_button("count", ui::Icons::Hash, "Count rows", muted)
                                 .toggled(counting)
                                 .disabled(count_off)
                                 .on_click(cx.listener(|this, _, _, cx| this.count_rows(cx))),
@@ -2648,7 +2632,7 @@ impl Render for QueryTab {
                             )
                         })
                         .child(
-                            tool_button("format", ui::Icons::WandSparkles, "Format SQL", muted)
+                            ui::tool_button("format", ui::Icons::WandSparkles, "Format SQL", muted)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.format_sql(window, cx)),
                                 ),
@@ -2664,7 +2648,7 @@ impl Render for QueryTab {
                             theme::tooltip_keys("Explain plan", keys_for(&Explain, cx), window, cx)
                         })
                         .child(
-                            tool_button("explain", ui::Icons::ListTree, "Explain plan", muted)
+                            ui::tool_button("explain", ui::Icons::ListTree, "Explain plan", muted)
                                 .disabled(closed)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.explain(ExplainMode::Plan, window, cx)
@@ -2676,7 +2660,7 @@ impl Render for QueryTab {
             // a disabled twin holds its place, so Save and the row limit never shift.
             .when(!cancellable, |d| {
                 d.child(
-                    tool_button("cancel-idle", ui::Icons::CircleStop, "Cancel", muted)
+                    ui::tool_button("cancel-idle", ui::Icons::CircleStop, "Cancel", muted)
                         .disabled(true),
                 )
             })
@@ -2689,7 +2673,7 @@ impl Render for QueryTab {
                             theme::tooltip_keys("Cancel", keys_for(&CancelQuery, cx), window, cx)
                         })
                         .child(
-                            tool_button("cancel", ui::Icons::CircleStop, "Cancel", muted)
+                            ui::tool_button("cancel", ui::Icons::CircleStop, "Cancel", muted)
                                 .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                         ),
                 )
@@ -2706,7 +2690,7 @@ impl Render for QueryTab {
                             theme::tooltip_keys(save_tooltip(staged, cx), keys, window, cx)
                         })
                         .child(
-                            tool_button("query-save", ui::Icons::Save, "Save", muted).on_click(
+                            ui::tool_button("query-save", ui::Icons::Save, "Save", muted).on_click(
                                 cx.listener(|this, _, window, cx| {
                                     if !this.save_edits(window, cx) {
                                         this.editor.update(cx, |e, cx| e.focus(window, cx));

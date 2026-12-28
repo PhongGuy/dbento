@@ -6,10 +6,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use dbento_core::{Engine, ExplainMode, ExplainOutput, Plan};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::scroll::ScrollbarAxis;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement,
@@ -600,10 +599,8 @@ impl Render for PlanView {
             )
         });
         let raw_text = output.raw.clone();
-        let copy = Button::new("plan-copy")
-            .ghost()
-            .xsmall()
-            .icon(ui::Icons::Copy)
+        let color = theme::affordance(cx);
+        let copy = ui::tool_button("plan-copy", ui::Icons::Copy, "Copy raw output", color)
             .tooltip("Copy raw output")
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(raw_text.clone()));

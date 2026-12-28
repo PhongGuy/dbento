@@ -4,7 +4,7 @@ use dbento_app::plan_view::{HOT_SHARE, PlanTree, PlanView, TreeKey, header_text,
 use dbento_app::tab_model::PlanResult;
 use dbento_core::{Engine, ExplainMode, ExplainOutput, Plan, explain_request};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AppContext as _, TestAppContext, px};
 use std::sync::Arc;
 
 const ANALYZE: &str =
@@ -102,7 +102,12 @@ fn a_plan_result_shows_the_tree_then_raw_and_a_run_shows_the_grid(cx: &mut TestA
     cx.update_window(o.win, |_, w, cx| w.click("plan-toggle-raw", cx))
         .unwrap();
     assert!(present(cx, o.win, "plan-raw") && !present(cx, o.win, "plan-tree"));
-    assert!(present(cx, o.win, "plan-copy"));
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        let copy = w.find("plan-copy").bounds().size;
+        assert_eq!((copy.width, copy.height), (px(28.), px(28.)));
+    })
+    .unwrap();
     o.run(cx, "SELECT 1");
     o.idle(cx);
     assert!(present(cx, o.win, "result-grid") && !present(cx, o.win, "plan-view"));

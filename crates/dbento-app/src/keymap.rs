@@ -49,6 +49,8 @@ gpui_kit::actions!(
         NewConnection,
         /// Saves the connection dialog's form.
         SaveConnection,
+        /// Runs the New index dialog's statement in a query tab.
+        RunNewIndex,
         /// Opens the in-cell editor on the grid's selected cell.
         EditCell,
         /// Stages the in-cell editor's text and closes it.
@@ -627,6 +629,21 @@ pub fn bindings() -> Vec<Binding> {
             || Box::new(SaveConnection),
             Some("ConnectionForm"),
             None,
+        ),
+        // The `Input` copy outranks the kit's own use of these keys while a field has focus.
+        row(
+            "index.run",
+            RUN_STATEMENT_KEYS,
+            || Box::new(RunNewIndex),
+            Some("NewIndex"),
+            Some("Run new index"),
+        ),
+        row(
+            "index.run",
+            RUN_STATEMENT_KEYS,
+            || Box::new(RunNewIndex),
+            Some("NewIndex > Input"),
+            Some("Run new index"),
         ),
         row(
             "grid.edit_cell",

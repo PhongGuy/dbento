@@ -144,7 +144,7 @@ fn the_footer_names_rows_and_time(cx: &mut TestAppContext) {
     assert!(t.ends_with(" ms") || t.ends_with(" s"), "{t}");
     cx.update_window(o.win, |_, w, cx| {
         w.render_frame(cx);
-        assert_eq!(w.find("result-footer").bounds().size.height, px(28.));
+        assert_eq!(w.find("result-footer").bounds().size.height, px(32.));
     })
     .unwrap();
 }

@@ -2,13 +2,14 @@
 //! flat rows the sidebar draws. Pure data with no GPUI types, so it is tested directly.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::Arc;
 
 use dbento_core::{
     AiColumnState, ColumnMeta, ConnectionConfig, ConstraintInfo, ConstraintKind, Databases,
     DefinitionKind, Engine, FormatOptions, IndexInfo, ObjectCursor, ObjectRef, QueryLanguage,
     RELATION_CAP, RelationKind, RelationList, RelationObjects, RelationRef, RoutineKind,
-    SchemaInfo, SchemaObjects, TriggerState, TypeKind, Workspace,
+    SchemaInfo, SchemaObjects, TriggerState, TypeKind, Workspace, ddl,
     display_key as display_object_key, format_sql, quote_ident,
 };
 use gpui_kit::App;
@@ -292,6 +293,13 @@ pub(crate) fn node_connection(key: &NodeKey) -> &str {
     }
 }
 
+/// Whether a tab on `tab_connection` runs on `connection` or one of its children.
+pub fn runs_on(tab_connection: &str, connection: &str) -> bool {
+    tab_connection
+        .strip_prefix(connection)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Expansion state, cached levels and the generation that guards against stale replies.
 #[derive(Default)]
 pub struct CatalogTree {
@@ -324,6 +332,21 @@ pub struct CatalogTree {
     floor: u64,
     floors: HashMap<String, u64>,
 }
+
+/// The loaded levels of expanded nodes, out of the tree while a quiet refresh restarts them.
+#[derive(Default)]
+struct Shown {
+    schemas: Kept<String, Vec<SchemaInfo>>,
+    databases: Kept<String, Vec<String>>,
+    relations: Kept<(String, String), RelationList>,
+    columns: Kept<(String, RelationRef), Vec<ColumnMeta>>,
+    sample_errors: Vec<((String, RelationRef), String)>,
+    relation_objects: Kept<(String, RelationRef), RelationObjects>,
+    schema_objects: Kept<(String, String), SchemaObjects>,
+}
+
+/// Levels moved out of one cache, each with its key there.
+type Kept<K, T> = Vec<(K, Load<T>)>;
 
 const KINDS: [RelationKind; 5] = [
     RelationKind::Table,
@@ -1391,10 +1414,7 @@ impl CatalogTree {
     /// Drops the cached levels of `conn` and its derived children and returns a load for each
     /// of their expanded levels. Only their loads in flight go stale; others' still land.
     pub fn refresh_connection(&mut self, conn: &str) -> Vec<LoadRequest> {
-        let ours = |c: &str| {
-            c.strip_prefix(conn)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
+        let ours = |c: &str| runs_on(c, conn);
         self.generation += 1;
         self.floors.insert(conn.to_owned(), self.generation);
         self.schemas.retain(|c, _| !ours(c));
@@ -1424,6 +1444,71 @@ impl CatalogTree {
         let mut loads: Vec<_> = keys.iter().filter_map(|k| self.start(k)).collect();
         loads.extend(self.restart_objects(rels, schemas));
         loads
+    }
+
+    /// Asks again for every expanded level of `conn` and its derived children. A loaded level
+    /// keeps its rows until its reply lands; one that was loading or failed starts again; a
+    /// cached level that is not expanded is dropped. Earlier replies for `conn` go stale.
+    pub fn refresh_quietly(&mut self, conn: &str) -> Vec<LoadRequest> {
+        // Set the shown levels aside, refresh as a click would, then put each back over its
+        // Loading mark: the requests are out, and the old rows stand until the replies land.
+        let kept = self.take_shown(conn);
+        let mut loads = self.refresh_connection(conn);
+        // The refresh cannot see the objects levels set aside, so they restart by key.
+        let rels = kept.relation_objects.iter().map(|(k, _)| k.clone());
+        let schemas = kept.schema_objects.iter().map(|(k, _)| k.clone());
+        loads.extend(self.restart_objects(rels.collect(), schemas.collect()));
+        self.put_back(kept);
+        loads
+    }
+
+    /// Moves out the loaded levels under every expanded node of `conn` and its derived
+    /// children. Key, object and command-doc levels stay for the refresh to drop.
+    fn take_shown(&mut self, conn: &str) -> Shown {
+        let mut kept = Shown::default();
+        for key in &self.expanded {
+            if !runs_on(node_connection(key), conn) {
+                continue;
+            }
+            match key {
+                NodeKey::Connection(c) => {
+                    take_ready(&mut self.schemas, c, &mut kept.schemas);
+                    take_ready(&mut self.databases, c, &mut kept.databases);
+                }
+                NodeKey::Schema { conn, schema } => {
+                    let k = (conn.clone(), schema.clone());
+                    take_ready(&mut self.relations, &k, &mut kept.relations);
+                    take_ready(&mut self.schema_objects, &k, &mut kept.schema_objects);
+                }
+                NodeKey::Relation { conn, rel } => {
+                    let k = (conn.clone(), rel.clone());
+                    take_ready(&mut self.columns, &k, &mut kept.columns);
+                    take_ready(&mut self.relation_objects, &k, &mut kept.relation_objects);
+                    kept.sample_errors
+                        .extend(self.sample_errors.remove_entry(&k));
+                }
+                NodeKey::Kind { .. }
+                | NodeKey::RelationGroup { .. }
+                | NodeKey::SchemaGroup { .. }
+                | NodeKey::Objects(_)
+                | NodeKey::KeyFolder { .. }
+                | NodeKey::Prefix { .. } => {}
+            }
+        }
+        kept
+    }
+
+    /// Returns each level of `kept` that was asked again to its cache.
+    fn put_back(&mut self, kept: Shown) {
+        put_over_loading(&mut self.schemas, kept.schemas);
+        put_over_loading(&mut self.databases, kept.databases);
+        put_over_loading(&mut self.relations, kept.relations);
+        put_over_loading(&mut self.columns, kept.columns);
+        put_over_loading(&mut self.relation_objects, kept.relation_objects);
+        put_over_loading(&mut self.schema_objects, kept.schema_objects);
+        // A retry keeps the reason while its columns load, so one can come back here without
+        // rows; the reply still out replaces or drops it.
+        self.sample_errors.extend(kept.sample_errors);
     }
 
     /// Reloads the dropped objects levels whose relation or schema is still expanded; ones
@@ -1581,6 +1666,14 @@ impl CatalogTree {
     pub fn columns(&self, conn: &str, rel: &RelationRef) -> Option<&[ColumnMeta]> {
         match self.columns.get(&(conn.to_owned(), rel.clone())) {
             Some(Load::Ready(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Why loading `rel`'s columns failed, when it did.
+    pub fn columns_error(&self, conn: &str, rel: &RelationRef) -> Option<&str> {
+        match self.columns.get(&(conn.to_owned(), rel.clone())) {
+            Some(Load::Failed(message)) => Some(message),
             _ => None,
         }
     }
@@ -2620,6 +2713,7 @@ pub fn catalog_entries(kind: &RowKind, engine: Engine, cx: &App) -> Vec<MenuEntr
         "Generate SELECT"
     };
     let copy_qualified = sql.then_some(copy_qualified);
+    let new_index = ddl::support(engine).map(|_| entry("tree-menu-new-index", "New index..."));
     match kind {
         RowKind::Relation(kind) => vec![
             MenuEntry {
@@ -2649,6 +2743,7 @@ pub fn catalog_entries(kind: &RowKind, engine: Engine, cx: &App) -> Vec<MenuEntr
             (*kind == RelationKind::Table && engine.capabilities().edit_rows)
                 .then(|| entry("tree-menu-import", "Import data...")),
         )
+        .chain(new_index.filter(|_| takes_index(*kind)))
         // Offered only where the engine can answer for this kind of relation.
         .chain(
             match kind {
@@ -2682,6 +2777,7 @@ pub fn catalog_entries(kind: &RowKind, engine: Engine, cx: &App) -> Vec<MenuEntr
             entry("tree-menu-retry", "Retry"),
             entry("tree-menu-copy-error", "Copy error"),
         ],
+        RowKind::Group(ObjectGroup::Indexes) => new_index.into_iter().chain([refresh]).collect(),
         RowKind::Group(_) => vec![refresh],
         // A DynamoDB index keeps no definition but reads as its own PartiQL target.
         RowKind::SchemaObject {
@@ -2725,6 +2821,11 @@ pub fn catalog_entries(kind: &RowKind, engine: Engine, cx: &App) -> Vec<MenuEntr
             copy_url,
         ],
     }
+}
+
+/// Whether an index can be made on a relation of this kind: a table or a materialized view.
+pub fn takes_index(kind: RelationKind) -> bool {
+    matches!(kind, RelationKind::Table | RelationKind::MaterializedView)
 }
 
 /// A column's AI item: `tree-menu-hide-ai` "Hide from AI" for Hideable, `tree-menu-unhide-ai`
@@ -2849,6 +2950,22 @@ fn level_status<T>(load: Option<&Load<T>>) -> Option<(RowKind, String, &'static 
         None | Some(Load::Loading) => Some((RowKind::Loading, "loading…".to_owned(), "loading")),
         Some(Load::Failed(m)) => Some((RowKind::Failed { message: m.clone() }, m.clone(), "error")),
         Some(Load::Ready(_)) => None,
+    }
+}
+
+/// Moves `cache`'s level at `key` to `kept` when it is loaded.
+fn take_ready<K: Eq + Hash, T>(cache: &mut HashMap<K, Load<T>>, key: &K, kept: &mut Kept<K, T>) {
+    if matches!(cache.get(key), Some(Load::Ready(_))) {
+        kept.extend(cache.remove_entry(key));
+    }
+}
+
+/// Puts each of `kept` back where `cache` now waits for its reply; the rest are dropped.
+fn put_over_loading<K: Eq + Hash, T>(cache: &mut HashMap<K, Load<T>>, kept: Kept<K, T>) {
+    for (key, level) in kept {
+        if let Some(slot @ Load::Loading) = cache.get_mut(&key) {
+            *slot = level;
+        }
     }
 }
 
