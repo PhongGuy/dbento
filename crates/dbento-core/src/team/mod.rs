@@ -195,7 +195,11 @@ pub(crate) fn sync_steps(
             Pulled::UpToDate | Pulled::FastForwarded | Pulled::Rebased => {}
         }
         // Squash before every push so a refused blob is never offered again.
-        squash_unpushed(binding, &opts)?;
+        match squash_unpushed(binding, &opts) {
+            // Another program fetched a teammate's commit since the pull; pull that one too.
+            Err(SyncError::Diverged { .. }) => continue,
+            squashed => squashed?,
+        };
         if unpushed(binding, &opts)? == 0 {
             return Ok(settled(conflicts));
         }
