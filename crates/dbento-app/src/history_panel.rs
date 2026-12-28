@@ -389,8 +389,8 @@ fn comment_starts(engine: Engine, sql: &str) -> Option<Vec<usize>> {
     if !ends_inside_a_line(engine, sql) {
         return line_comment_starts(engine, sql);
     }
-    // The formatter's lexer ends comments at a line feed, so it would miss what opens or
-    // closes behind an earlier end; completion's follows the engine.
+    // The formatter's lexer knows no SurrealQL, whose comments can end inside a line;
+    // completion's does.
     let toks = lex(engine, sql);
     let line_comment =
         |t: &Tok| t.kind == TokKind::Comment && !sql[t.range.clone()].starts_with("/*");

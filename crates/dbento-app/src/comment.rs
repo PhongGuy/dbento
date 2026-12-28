@@ -41,13 +41,19 @@ pub fn toggle_line_comments(
     };
     let end = text[last..].find('\n').map_or(text.len(), |n| last + n);
 
-    // Each non-blank line as its absolute start and its indentation width in bytes. Only ASCII
-    // blanks count: some engines read a no-break space as code.
+    // Each non-blank line as its absolute start and its indentation width in bytes. Only the
+    // engine's own blanks count: Postgres reads a no-break space as code and mongosh skips it.
+    let blank = |c: char| {
+        let skips_vt = matches!(engine, Engine::Postgres | Engine::Duckdb | Engine::Mysql);
+        c.is_ascii_whitespace()
+            || (skips_vt && c == '\u{b}')
+            || (engine == Engine::Mongodb && c.is_whitespace())
+    };
     let mut lines = Vec::new();
     let mut start = first;
     let ends = line_comment_ends(engine);
     for piece in text[first..end].split_inclusive(ends) {
-        if !piece.trim_end_matches(ends).trim_ascii().is_empty() {
+        if !piece.trim_end_matches(ends).chars().all(blank) {
             let indent = piece.len() - piece.trim_start_matches([' ', '\t']).len();
             lines.push((start, indent));
         }

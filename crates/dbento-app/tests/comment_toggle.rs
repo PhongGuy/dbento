@@ -181,6 +181,24 @@ fn a_line_of_blanks_no_engine_skips_is_commented_out() {
     assert_eq!(toggled_on(Postgres, "\u{a0}", 0..0).0, "-- \u{a0}");
 }
 
+#[test]
+fn a_line_of_blanks_the_engine_skips_is_left_alone() {
+    for engine in [Postgres, Duckdb, Mysql] {
+        assert_eq!(
+            toggled_on(engine, "a\n\u{b}\nb", 0..5).0,
+            "-- a\n\u{b}\n-- b"
+        );
+    }
+    // SQLite reads a vertical tab as a stray character, so the line would fail if left alone.
+    assert_eq!(toggled_on(Sqlite, "\u{b}", 0..0).0, "-- \u{b}");
+    for blank in ["\u{b}", "\u{a0}", "\u{2003}"] {
+        assert_eq!(
+            toggled_on(Mongodb, &format!("a\n{blank}\nb"), 0..4 + blank.len()).0,
+            format!("// a\n{blank}\n// b")
+        );
+    }
+}
+
 /// Each engine with its marker and every set of comment ends one of its versions has, written
 /// out here so that the toggle is not checked against the table it reads.
 const READINGS: [(Engine, &str, &[&[char]]); 11] = [
@@ -205,11 +223,14 @@ const READINGS: [(Engine, &str, &[&[char]]); 11] = [
 /// comment ends at each of `ends`.
 fn runs(engine: Engine, marker: &str, ends: &[char], text: &str) -> bool {
     text.split(ends).any(|piece| {
-        // SurrealDB skips every Unicode blank, the others the ASCII ones.
-        let code = if engine == Surrealdb {
-            piece.trim_start()
-        } else {
-            piece.trim_ascii_start()
+        // SurrealDB and mongosh skip every Unicode blank, some others the vertical tab with the
+        // rest of the ASCII ones.
+        let code = match engine {
+            Surrealdb | Mongodb => piece.trim_start(),
+            Postgres | Duckdb | Mysql => {
+                piece.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}')
+            }
+            Sqlite | Libsql | Mssql | Dynamodb | Redis | S3 => piece.trim_ascii_start(),
         };
         let comment = code.strip_prefix(marker).is_some_and(|after| {
             engine != Mysql || after.is_empty() || after.starts_with(char::is_whitespace)
