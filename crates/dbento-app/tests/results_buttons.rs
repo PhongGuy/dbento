@@ -326,6 +326,68 @@ fn the_edit_strip_stays_whole_in_the_smallest_window(cx: &mut TestAppContext) {
     );
 }
 
+/// Starts a save and draws `frames` frames before any effect or event can run, returning each
+/// frame's right edges of the strip, Revert and Save, and Save's width.
+fn frames_of_a_save(cx: &mut TestAppContext, o: &Opened, frames: usize) -> Vec<[Pixels; 4]> {
+    let m = o.model(cx);
+    cx.update_window(o.win, |_, w, cx| {
+        assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
+        (0..frames)
+            .map(|_| {
+                w.render_frame(cx);
+                let at = |id| {
+                    w.try_find(id)
+                        .expect("the strip shows its buttons")
+                        .bounds()
+                };
+                let save = at("save-edits");
+                [
+                    at("statement-list").right(),
+                    at("revert-edits").right(),
+                    save.right(),
+                    save.size.width,
+                ]
+            })
+            .collect()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn a_save_leaves_a_collapsed_edit_strip_whole(cx: &mut TestAppContext) {
+    let o = staged(cx);
+    resize(cx, &o, 480., 600.);
+    let before = bounds(cx, &o, "save-edits").unwrap().size.width;
+    let [edge, revert, save, width] = frames_of_a_save(cx, &o, 1)[0];
+    assert!(
+        revert <= edge + px(0.5) && save <= edge + px(0.5),
+        "Revert ends at {revert:?} and Save at {save:?}, past {edge:?}"
+    );
+    assert_eq!(width, before, "Save kept its size");
+}
+
+// At the narrowest window that still shows the word Save, only "Saving..." is too long.
+#[gpui_kit::test]
+fn a_longer_save_label_still_collapses_the_edit_strip(cx: &mut TestAppContext) {
+    let o = staged(cx);
+    let worded = |cx: &mut TestAppContext, w: f32| {
+        resize(cx, &o, w, 600.);
+        bounds(cx, &o, "save-edits").unwrap().size.width > px(28.)
+    };
+    let mut w = 1_200.;
+    assert!(worded(cx, w), "the word shows at {w}");
+    while worded(cx, w - 2.) {
+        w -= 2.;
+    }
+    assert!(worded(cx, w), "the word comes back at {w}");
+    let last = *frames_of_a_save(cx, &o, 4).last().unwrap();
+    let [edge, revert, save, width] = last;
+    assert!(
+        revert <= edge + px(0.5) && save <= edge + px(0.5) && width <= px(28.),
+        "at {w} the strip settles at {last:?}"
+    );
+}
+
 #[gpui_kit::test]
 fn the_busiest_footer_stays_whole_in_the_smallest_window(cx: &mut TestAppContext) {
     let o = parked(cx, "read_only = true", MANY);

@@ -3869,8 +3869,8 @@ impl Render for ResultsPane {
             m.browse().is_some() || m.deferred_target().is_some()
         };
         let filter_row = shows_filter.then(|| self.filter_row(cx));
-        // The staged count matters only by its digits, so staging one more edit does not make
-        // the strip start over.
+        // The staged count matters only by its digits, and a save's changing label not at all, so
+        // neither one more edit nor a save makes the strip start over.
         let strip_contents = {
             let m = self.model.read(cx);
             let mut h = DefaultHasher::new();
@@ -3879,7 +3879,6 @@ impl Render for ResultsPane {
                 m.not_editable(),
                 m.edit_block().map(|b| b.reason()),
                 m.edits().len().checked_ilog10(),
-                save_label(m.save_state()),
                 m.exporting().is_some(),
             )
                 .hash(&mut h);
