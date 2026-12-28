@@ -100,9 +100,13 @@ async fn failure(s: &mut Session, sql: &str, limits: Limits) -> ExecuteError {
     ran.err().unwrap_or_else(|| panic!("{sql} ran"))
 }
 
-fn timeout_of(ms: u64) -> SessionOptions {
+/// The limit of a session whose endless statement must time out. It covers the session's short
+/// statements too, so it leaves them room on a busy machine; the endless one outlasts any limit.
+const STATEMENT_LIMIT: Duration = Duration::from_secs(3);
+
+fn with_timeout() -> SessionOptions {
     let mut o = SessionOptions::default();
-    o.statement_timeout = Some(Duration::from_millis(ms));
+    o.statement_timeout = Some(STATEMENT_LIMIT);
     o
 }
 
@@ -452,7 +456,7 @@ async fn a_stop_or_a_timeout_while_the_rest_is_read_loses_the_write_and_says_so(
             let options = if cancels {
                 SessionOptions::default()
             } else {
-                timeout_of(400)
+                with_timeout()
             };
             let fx = duckdb_fixture(SETUP, "");
             let mut s = session_with(&fx, txn, options).await;
@@ -551,7 +555,7 @@ async fn a_stop_or_a_timeout_of_a_dropped_result_says_that_it_undid_the_transact
             let options = if cancels {
                 SessionOptions::default()
             } else {
-                timeout_of(400)
+                with_timeout()
             };
             let fx = duckdb_fixture(SETUP, "");
             let mut s = session_with(&fx, true, options).await;
@@ -713,7 +717,7 @@ async fn a_typed_commit_of_a_failed_transaction_says_that_nothing_was_saved() {
             for end in ["COMMIT", "END TRANSACTION", "; /* c */ commit;"] {
                 let what = format!("unprobed {unprobed}, {how:?}, {end}");
                 let mut options = match how {
-                    Broken::Timeout => timeout_of(400),
+                    Broken::Timeout => with_timeout(),
                     Broken::Cut | Broken::Stop | Broken::Error => SessionOptions::default(),
                 };
                 options.bounds.no_txn_probe = unprobed;
