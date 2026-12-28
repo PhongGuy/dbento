@@ -82,7 +82,7 @@ fn feed() -> (u16, String) {
     (port, STANDARD.encode(key.pk.to_box().unwrap().to_string()))
 }
 
-const NOTES: &str = r#"{"schema":1,"releases":[{"version":"99.0.0","previous":null,"date":"2026-12-01","groups":[{"kind":"fixes","title":"Fixes","items":[{"text":"Keep NULLs","pr":42}]}]}]}"#;
+const NOTES: &str = r#"{"schema":1,"releases":[{"version":"99.0.0","previous":null,"date":"2026-12-01","groups":[{"kind":"fixes","title":"Fixes","items":[{"text":"Keep NULLs, and a second fix","pr":42,"issues":[{"text":"An empty cell is exported as text","issue":40},{"text":"A long title of an issue that has to wrap onto a second line in the dialog, because the person who wrote it had a lot to say about what went wrong","issue":41}]}]}]}]}"#;
 
 /// SHA-256 hex through the system tool, so the pilot crate needs no hashing dependency.
 fn sha256_hex(data: &[u8]) -> String {
@@ -264,7 +264,11 @@ async fn whats_new_shows_the_signed_notes() {
     );
     assert_eq!(
         name(&tree, "update-notes-item-0-0-0"),
-        Some("• Keep NULLs (#42)")
+        Some("• Keep NULLs, and a second fix (#42)")
+    );
+    assert_eq!(
+        name(&tree, "update-notes-issue-0-0-0-0"),
+        Some("• An empty cell is exported as text (#40)")
     );
     assert!(
         find_node(&tree, "update-notes-older").is_none(),

@@ -5,8 +5,9 @@
 #        release-notes.sh json <tag> <generated-file>
 #        release-notes.sh files <tag> <outdir>
 # The old form prints the draft release notes for <tag>: the template with {version} filled in and {changes}
-# replaced by GitHub's generated notes since the previous v* tag, grouped by PR label through .github/release.yml.
-# `generate` prints only GitHub's body, `markdown` splices a saved body into the template, and `json` prints
+# replaced by GitHub's generated notes since the previous v* tag, grouped by PR label through .github/release.yml,
+# with the issues a PR closed under it (release-issues.sh).
+# `generate` prints only that body, `markdown` splices a saved body into the template, and `json` prints
 # notes.json (at most 20 releases, capped at $NOTES_CAP bytes) from that draft plus the published releases.
 # `files` writes notes.md and notes.json into <outdir> from one generate call. Needs gh with a token that can
 # read the repo's contents.
@@ -21,7 +22,7 @@ generate() {
   prev=$(git describe --tags --abbrev=0 --match 'v*' "$tag^" 2>/dev/null || true)
   local args=(-f "tag_name=$tag")
   [[ -z $prev ]] || args+=(-f "previous_tag_name=$prev")
-  gh api 'repos/{owner}/{repo}/releases/generate-notes' "${args[@]}" --jq .body
+  gh api 'repos/{owner}/{repo}/releases/generate-notes' "${args[@]}" --jq .body | "$ROOT/scripts/release-issues.sh"
 }
 
 # markdown_of <tag> <generated body> <template>: the draft body.
@@ -68,9 +69,10 @@ json_of() {
   # candidate <keep> <cut> prints that cut of the document; size_of is its exact byte count, newline included.
   candidate() { jq_notes 'shrink($keep; $cut)' --argjson keep "$1" --argjson cut "$2" <<<"$full"; }
   size_of() { candidate "$1" "$2" | wc -c; }
-  # Drop the oldest entries first; only a newest entry that is too big on its own loses items.
+  # Drop the oldest entries first; only a newest entry that is too big on its own loses its issue lists, then items.
   keep=$(jq '.releases | length' <<<"$full")
   while ((keep > 1)) && (($(size_of "$keep" 0) > cap)); do keep=$((keep - 1)); done
+  if (($(size_of "$keep" 0) > cap)); then full=$(jq -c 'del(.releases[0].groups[].items[].issues)' <<<"$full"); fi
   cut=0
   if (($(size_of "$keep" 0) > cap)); then
     # Binary-search the fewest items to cut, since a large release has too many to try one at a time.
