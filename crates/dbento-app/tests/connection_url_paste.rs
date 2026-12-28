@@ -183,6 +183,42 @@ fn a_refusal_takes_the_place_of_the_fill_line_and_leaves_its_undo(cx: &mut TestA
     }
 }
 
+// Without the "Filled" line the notes would read as being about the refused text.
+#[gpui_kit::test]
+fn a_refusal_hides_the_notes_of_the_fill_before_it(cx: &mut TestAppContext) {
+    let o = new_form(cx);
+    copy(
+        cx,
+        "postgres://app:Q9z-one@db.co/shop?sslmode=require&options=x",
+    );
+    click_id(cx, o.win, "conn-paste-url");
+    let notes = label_of(cx, o.win, "conn-url-notes").unwrap();
+    copy(cx, "shopping list");
+    click_id(cx, o.win, "conn-paste-url");
+    assert!(present(cx, o.win, "conn-url-error"));
+    assert!(!present(cx, o.win, "conn-url-notes"));
+    keys(cx, &o, Field::Database, &["x"]);
+    assert!(present(cx, o.win, "conn-url-filled"));
+    assert_eq!(label_of(cx, o.win, "conn-url-notes"), Some(notes));
+}
+
+#[gpui_kit::test]
+fn a_refused_paste_replaces_the_message_of_the_one_before(cx: &mut TestAppContext) {
+    let o = new_form(cx);
+    click_id(cx, o.win, "conn-ssh");
+    copy(cx, "u:Q9@z@h/db");
+    for _ in 0..2 {
+        keys(cx, &o, Field::SshHost, &[PASTE]);
+        assert!(present(cx, o.win, "conn-error"));
+        assert!(!present(cx, o.win, "conn-url-error"));
+        keys(cx, &o, Field::Host, &[PASTE]);
+        assert!(present(cx, o.win, "conn-url-error"));
+        assert!(!present(cx, o.win, "conn-error"));
+        let at = form(cx, &o).read_with(cx, |f, _| f.error_field());
+        assert_eq!(at, None);
+    }
+}
+
 #[gpui_kit::test]
 fn the_help_stands_beside_the_button(cx: &mut TestAppContext) {
     let o = new_form(cx);

@@ -1647,6 +1647,9 @@ impl ConnectionForm {
         cx: &mut Context<Self>,
     ) {
         self.error_at = error.is_some().then_some(at).flatten();
+        if self.error_at.is_some() {
+            self.url_error = None;
+        }
         self.error_room = at.zip(error.clone());
         self.error = error;
         self.stale = stale;
@@ -1778,6 +1781,11 @@ impl ConnectionForm {
         let url = match read {
             Ok(url) => url,
             Err(why) => {
+                // The newest refusal is the one to read; an error about no field stays.
+                if self.error_at.is_some() {
+                    self.error = None;
+                    self.error_at = None;
+                }
                 self.url_error = Some(why.to_string());
                 cx.notify();
                 return;
@@ -2060,7 +2068,8 @@ impl ConnectionForm {
         } else if let Some(refused) = refused {
             rows.push(below.child(refused).into_any_element());
         }
-        if !self.url_notes.is_empty() {
+        // Below a refusal they would read as being about the refused text.
+        if self.url_error.is_none() && !self.url_notes.is_empty() {
             let lines = self.url_notes.iter().enumerate().map(|(ix, says)| {
                 Self::dim_line(("conn-url-note", ix).into(), says.clone().into(), cx)
             });
