@@ -1,8 +1,8 @@
 //! The results footer at the total memory cap: its words at every width, and after a memory end.
 use crate::support::{
-    MANY, Opened, click_id, hover, label_of, launched, opened, present, wait_real,
+    MANY, Opened, batches, click_id, hover, label_of, launched, opened, present, wait_real,
 };
-use dbento_app::results::{OwnLimit, own_pause};
+use dbento_app::results::{OwnLimit, ResultStore, own_pause};
 use dbento_app::results_pane::{
     MORE_ROWS_RELEASED, MemoryStop, auto_pause_compact, auto_pause_short, auto_pause_text,
     expiry_note, expiry_note_short, expiry_tip, expiry_warns, memory_tip, note_tip,
@@ -1239,4 +1239,25 @@ fn a_short_error_after_a_long_one_starts_from_the_full_footer(cx: &mut TestAppCo
     o.idle(cx);
     resize(cx, &o, 900.);
     assert!(lock(cx) > 14., "the short error leaves room for the words");
+}
+
+// Another tab's rows change what all results hold, which this footer's shape does not turn on.
+#[gpui_kit::test]
+fn a_paused_footer_keeps_its_level_while_other_results_grow(cx: &mut TestAppContext) {
+    let o = total_paused(cx);
+    resize(cx, &o, 900.);
+    let ids = ["auto-load-paused", "fetch-next", "footer-left"];
+    let before = frame_of(cx, &o, ids);
+    let sentence = label_of(cx, o.win, "auto-load-paused").unwrap();
+    let ledger = o.shell.read_with(cx, |s, _| s.result_ledger().clone());
+    let (columns, batches) = batches(MANY);
+    let mut other = ResultStore::with_ledger(columns, &ledger);
+    batches.into_iter().for_each(|b| other.push(b));
+    // Only the first frame after the change shows whether the footer started over.
+    assert_eq!(frame_of(cx, &o, ids), before, "the footer jumped");
+    assert_ne!(
+        label_of(cx, o.win, "auto-load-paused").unwrap(),
+        sentence,
+        "the sentence names what all results hold now"
+    );
 }

@@ -4152,7 +4152,13 @@ impl Render for ResultsPane {
                 r.store.local_sort(),
             )
                 .hash(&mut h);
-            format!("{:?}{:?}", m.auto_load_paused(ix), m.cap_view(r.stmt)).hash(&mut h);
+            // What all results hold changes with every batch of any tab, so it is no part of the
+            // shape.
+            let pause_kind = m.auto_load_paused(ix).map(|p| match p {
+                AutoPause::Total { cap, .. } => AutoPause::Total { held: 0, cap },
+                AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => p,
+            });
+            format!("{pause_kind:?}{cap:?}").hash(&mut h);
             m.ledger().is_full().hash(&mut h);
             r.after.hash(&mut h);
             stage.hash(&mut h);
