@@ -66,6 +66,7 @@ use crate::confirm::{self, Ask, Choice, TextAsk, ask, ask_text};
 use crate::connection_dialog::{
     ConnectionForm, ConnectionFormEvent, ErrorAt, FORM_WIDTH, Field, JumpHosts, TestState,
 };
+use crate::ddl_handover::{self, HandOver, HandOverRefused};
 use crate::definition_panel::{DefinitionPanel, DefinitionPanelEvent};
 use crate::downloads::{
     DownloadRequest, Downloads, download_dir, downloads_strip, replace_existing,
@@ -1740,6 +1741,45 @@ impl Shell {
             t.set_sql(sql, window, cx);
             t.mark_saved(cx);
         });
+    }
+
+    /// Opens `req.sql` in a new tab on exactly the connection it was written for, and runs it when
+    /// asked. `accepted` runs once nothing can refuse any more and before the tab opens, so a
+    /// dialog can close first. On a refusal nothing opens and `accepted` is not called.
+    pub fn hand_over(
+        &mut self,
+        req: HandOver,
+        accepted: impl FnOnce(&mut Window, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), HandOverRefused> {
+        let name = req.config.name();
+        let now = self.workspace.as_ref().and_then(|ws| ws.connection(name));
+        let locked = now.as_deref().is_some_and(|c| {
+            let sidebar = self.sidebar.as_ref();
+            sidebar.is_some_and(|s| s.read(cx).shows_lock(c))
+        });
+        ddl_handover::check(&req.config, now.as_deref(), locked)?;
+        if self.closing {
+            return Err(HandOverRefused::NoTab);
+        }
+        accepted(window, cx);
+        // Not `open_sql`, which falls back to another connection when the name is gone.
+        let Some(tab) = self.open_unnumbered(name, window, cx) else {
+            return Err(HandOverRefused::NoTab);
+        };
+        self.number_untitled(&tab, cx);
+        if tab.read(cx).model().read(cx).spec().connection != name {
+            return Err(HandOverRefused::NoTab);
+        }
+        // Left unsaved, so closing the tab asks before the SQL is lost.
+        tab.update(cx, |t, cx| {
+            t.set_sql(&req.sql, window, cx);
+            if req.run {
+                t.run_all(cx);
+            }
+        });
+        Ok(())
     }
 
     /// A history row's `sql` in a new tab on `connection` when that name still resolves.

@@ -21,6 +21,7 @@ pub mod completion_popup;
 pub mod confirm;
 pub mod connection_dialog;
 pub mod copy;
+pub mod ddl_handover;
 pub mod definition_panel;
 pub mod downloads;
 pub mod drafts;

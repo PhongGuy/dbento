@@ -61,6 +61,7 @@ mod connection_url_paste;
 mod copy;
 mod count_footer;
 mod count_toolbar;
+mod ddl_handover;
 mod definition_dock;
 mod definition_panel;
 mod definition_probe;
