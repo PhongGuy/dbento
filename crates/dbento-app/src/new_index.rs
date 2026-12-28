@@ -27,7 +27,7 @@ use crate::import_data::ImportForm;
 use crate::keymap::{RunNewIndex, chip_keys, keys_for};
 use crate::schema_tree::NodeKey;
 use crate::scroll::ScrollArea as _;
-use crate::shell::Shell;
+use crate::shell::{Shell, content_size};
 use crate::sidebar::Sidebar;
 use crate::{theme, ui};
 
@@ -42,6 +42,10 @@ const PREVIEW_HEIGHT: f32 = 120.;
 
 /// The width a picked column's button may take, so the orders line up from row to row.
 const COLUMN_WIDTH: f32 = 200.;
+
+/// What a row needs beside its column button: the dialog's margins, the label, the order and the
+/// remove button. In a narrow window the button gets the rest.
+const BESIDE_COLUMN: f32 = 314.;
 
 /// The widest a column's tooltip grows before its text wraps, as the app's own tooltips.
 const TIP_WIDTH: f32 = 344.;
@@ -579,6 +583,8 @@ impl NewIndexDialog {
         let tip = picked.is_some().then(|| label.clone());
         let columns = self.columns.clone().unwrap_or_default();
         let picker = this.clone();
+        // The kit's menu wrapper ignores the cell's width, so the button is given its own.
+        let room = content_size(window).width - px(BESIDE_COLUMN);
         let column = ui::MenuButton::new(
             Button::new(("new-index-column", n))
                 .accessibility_id(format!("new-index-column-{n}"))
@@ -586,7 +592,7 @@ impl NewIndexDialog {
                 .xsmall()
                 .label(label)
                 .dropdown_caret(true)
-                .max_w(px(COLUMN_WIDTH))
+                .max_w(room.min(px(COLUMN_WIDTH)))
                 .track_focus(&row.focus)
                 .disabled(self.columns.is_none()),
         )

@@ -549,8 +549,9 @@ fn a_long_column_name_is_cut_and_stays_readable(cx: &mut TestAppContext) {
     open_on(cx, &o, "lite", "main");
     ready(cx, &o);
     pick(cx, &o, 0, 0);
-    let (width, height) = dbento_app::app::MIN_WINDOW;
-    for window in [None, Some(size(px(width), px(height)))] {
+    // Narrower than the app allows, since the test font leaves more room than the real one.
+    let narrow = size(px(400.), px(dbento_app::app::MIN_WINDOW.1));
+    for window in [None, Some(narrow)] {
         if let Some(window) = window {
             cx.simulate_window_resize(o.win, window);
         }
