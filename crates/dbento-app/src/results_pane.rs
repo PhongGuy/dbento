@@ -19,17 +19,17 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::table::{
     DataTable, TableDelegate as _, TableEvent, TableSelection, TableState,
 };
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable as _,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Pixels,
-    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, TestSupportExt, WeakEntity, Window, div, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter,
+    Focusable as _, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
+    ParentElement, Pixels, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, TestSupportExt, WeakEntity, Window, div, px,
 };
 use gpui_kit::{DismissEvent, FocusHandle, MouseButton, MouseDownEvent, Point, anchored, deferred};
 
@@ -883,6 +883,9 @@ pub struct RetryConnect;
 /// The pane switched which result it shows, so the toolbar's Count re-reads its target.
 pub struct ShownChanged;
 
+/// Asks the owner to close these results, by index, since only it knows what else holds them.
+pub struct CloseResults(pub Vec<usize>);
+
 /// A request from the connect error to edit the tab's connection.
 pub struct EditConnection;
 
@@ -1024,6 +1027,8 @@ pub struct ResultsPane {
     menu_target: Rc<Cell<GridTarget>>,
     /// The open grid menu, where it opened, and its dismiss subscription.
     grid_popup: Option<GridPopup>,
+    // The run and result whose tab the last right-click landed on.
+    tab_menu_target: Option<(u64, usize)>,
     /// Grid or record view of the displayed result; never Plan, which follows the result.
     view: ResultView,
     /// The plan view of the displayed plan result, keyed by run, result and whether it has output.
@@ -1167,6 +1172,7 @@ impl ResultsPane {
             editing: None,
             inserted: 0,
             menu_target,
+            tab_menu_target: None,
             grid_popup: None,
             view: ResultView::Grid,
             plan: None,
@@ -2816,6 +2822,42 @@ impl ResultsPane {
         cx.emit(ShownChanged);
     }
 
+    /// Closes the results `which`. One that may not close stays and is named in a notice with the
+    /// reason; one holding staged edits asks first. `drafts` says that the value panel holds an
+    /// unapplied draft, which can only sit on the first result.
+    pub fn close_results(
+        &mut self,
+        which: &[usize],
+        drafts: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // What is still being typed belongs to the first result's edits, so the question counts
+        // it. A field that will not stage keeps its text and its result.
+        let mut typing = false;
+        if which.contains(&0) && !drafts && self.model.read(cx).close_refusal(0).is_none() {
+            self.stage_open_editors(window, cx);
+            typing = self.any_editor_open(cx);
+        }
+        let mut kept = Vec::new();
+        for &ix in which {
+            let m = self.model.read(cx);
+            let Some(r) = m.open_result(ix) else { continue };
+            let draft = (ix == 0 && (drafts || typing)).then_some("unsaved value edits");
+            match draft.or_else(|| m.close_refusal(ix)) {
+                Some(why) => kept.push(format!("{} ({why})", result_name(ix, r))),
+                None => {
+                    self.model.update(cx, |m, cx| m.close_result(ix, cx));
+                }
+            }
+        }
+        if let Some(kept) = ui::and_list(&kept) {
+            let kind = ui::NoticeKind::Info;
+            let text = format!("Kept {kept}.");
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
+    }
+
     /// Closes the record form's field editor unstaged: after rows shift or a new result
     /// lands, its row would address different data.
     fn drop_record_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2874,6 +2916,15 @@ impl ResultsPane {
         if self.built.is_some_and(|(run, ..)| run != m.run_id()) {
             self.selected = None;
         }
+        // A picked result that was closed gives way to the next open one, else the one before it.
+        let closed = |ix: &usize| m.results().get(*ix).is_some_and(|r| r.closed);
+        if let Some(ix) = self.selected.filter(closed) {
+            let open = |ix: &usize| m.open_result(*ix).is_some();
+            let right = (ix..m.results().len()).find(open);
+            self.selected = right.or_else(|| (0..ix).rev().find(open));
+            cx.emit(ShownChanged);
+        }
+        let m = self.model.read(cx);
         // Rows arriving flips the last field once, which re-sizes columns from the first batch.
         let key = displayed(m.results(), self.selected).map(|ix| {
             let store = &m.results()[ix].store;
@@ -3902,6 +3953,10 @@ impl Render for ResultsPane {
         let current = displayed(results, self.selected);
         let asking = m.confirm().map(|p| p.stmt);
         let link = cx.theme().link;
+        // Key, object and message tabs hold one result that is the tab, so it has no X.
+        let closes =
+            m.key_view().is_none() && m.object_view().is_none() && m.message_view().is_none();
+        let run = m.run_id();
         // Each tab is named by today's one-line summary; it shows only its number and
         // its mark (`result_mark`), and the tooltip carries the summary and the SQL.
         let open = results.iter().enumerate().filter(|(_, r)| !r.closed);
@@ -3963,8 +4018,25 @@ impl Render for ResultsPane {
                     })
                     .into_any_element(),
             };
+            let group = SharedString::from(format!("statement-result-{ix}"));
+            let close = closes.then(|| {
+                ui::tab_close(
+                    "result-close",
+                    ix,
+                    "Close result",
+                    group.clone(),
+                    active,
+                    cx,
+                )
+                .tooltip(|window, cx| theme::tooltip("Close result", window, cx))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(CloseResults(vec![ix]));
+                }))
+            });
             div()
                 .id(("statement-result", ix))
+                .group(group)
                 .aria_label(text)
                 .test_support()
                 .relative()
@@ -3973,19 +4045,33 @@ impl Render for ResultsPane {
                 .items_center()
                 .gap_2()
                 .h_full()
-                .px_3()
+                .pl_3()
+                .map(|d| if closes { d.pr_1() } else { d.pr_3() })
                 .text_sm()
                 .when(active, |d| {
                     d.bg(fill).text_color(fg).font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(!active, |d| d.text_color(muted).hover(|s| s.bg(hover)))
                 .on_click(cx.listener(move |this, _, window, cx| this.select(ix, window, cx)))
-                .tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
-                .child(match r.plan {
-                    Some(_) => "Plan".to_owned(),
-                    None => format!("Result {}", ix + 1),
+                .when(closes, |d| {
+                    d.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, _| this.tab_menu_target = Some((run, ix))),
+                    )
+                    // A middle click closes as the X does, without showing the result.
+                    .on_aux_click(cx.listener(
+                        move |_, e: &ClickEvent, _, cx| {
+                            if e.is_middle_click() {
+                                cx.stop_propagation();
+                                cx.emit(CloseResults(vec![ix]));
+                            }
+                        },
+                    ))
                 })
+                .tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
+                .child(result_name(ix, r))
                 .children(shows_mark.then_some(mark))
+                .children(close)
                 .when(active, |d| {
                     d.child(
                         div()
@@ -4715,7 +4801,15 @@ impl Render for ResultsPane {
                                 .min_w_0()
                                 .h_full()
                                 .overflow_x_scroll()
-                                .children(tabs),
+                                // The tab under a right-click aims the menu after this.
+                                .capture_any_mouse_down(
+                                    cx.listener(|this, _, _, _| this.tab_menu_target = None),
+                                )
+                                .children(tabs)
+                                .context_menu({
+                                    let weak = cx.entity().downgrade();
+                                    move |menu, _, cx| result_menu(menu, &weak, cx)
+                                }),
                         )
                         .child(
                             div()
@@ -4811,6 +4905,7 @@ impl Render for ResultsPane {
 impl EventEmitter<OpenTable> for ResultsPane {}
 impl EventEmitter<RetryConnect> for ResultsPane {}
 impl EventEmitter<ShownChanged> for ResultsPane {}
+impl EventEmitter<CloseResults> for ResultsPane {}
 impl EventEmitter<EditConnection> for ResultsPane {}
 impl EventEmitter<RetargetEnv> for ResultsPane {}
 
@@ -4945,6 +5040,53 @@ fn grid_menu(
         }
     }
     menu
+}
+
+/// The name on result `ix`'s tab.
+fn result_name(ix: usize, r: &StatementResult) -> String {
+    match r.plan {
+        Some(_) => "Plan".to_owned(),
+        None => format!("Result {}", ix + 1),
+    }
+}
+
+/// The menu of the right-clicked result tab. A new run may replace the results while it is open,
+/// and then no row closes anything.
+fn result_menu(menu: PopupMenu, weak: &WeakEntity<ResultsPane>, cx: &mut App) -> PopupMenu {
+    let Some(pane) = weak.upgrade() else {
+        return menu;
+    };
+    let p = pane.read(cx);
+    let m = p.model.read(cx);
+    let target = p.tab_menu_target.filter(|&(run, _)| run == m.run_id());
+    let Some((run, ix)) = target.filter(|&(_, ix)| m.open_result(ix).is_some()) else {
+        return menu;
+    };
+    let others = m.results().iter().filter(|r| !r.closed).count() > 1;
+    let act = |picks: fn(usize, usize) -> bool| {
+        let weak = weak.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |p, cx| {
+                let m = p.model.read(cx);
+                if m.run_id() == run {
+                    let open = (0..m.results().len()).filter(|&at| m.open_result(at).is_some());
+                    let which = open.filter(|&at| picks(at, ix)).collect();
+                    cx.emit(CloseResults(which));
+                }
+            });
+        }
+    };
+    let row = |id, icon, text, on| ui::menu_item_if(id, icon, text, None, on, cx);
+    menu.min_w(px(160.))
+        .item(
+            row("result-menu-close", Some(ui::Icons::X), "Close", true)
+                .on_click(act(|at, ix| at == ix)),
+        )
+        .item(
+            row("result-menu-close-others", None, "Close others", others)
+                .on_click(act(|at, ix| at != ix)),
+        )
+        .item(row("result-menu-close-all", None, "Close all", true).on_click(act(|_, _| true)))
 }
 
 /// The notice for an export whose result a new run replaced while the save dialog was open.

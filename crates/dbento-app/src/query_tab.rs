@@ -58,8 +58,8 @@ use crate::param_memory::{MemoryKey, ParamMemory};
 use crate::params_dialog::{ParamRow, ask_params};
 use crate::pick_row::{ConnectionPick, pick_row, pickable_connections};
 use crate::results_pane::{
-    EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, ShownChanged, clock_hm,
-    format_rows, skip_notice,
+    CloseResults, EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, ShownChanged,
+    clock_hm, format_rows, skip_notice,
 };
 use crate::row_color::tag_mark;
 use crate::run_target::run_range;
@@ -750,6 +750,8 @@ pub enum QueryTabEvent {
     DiskCompare,
     /// The disk banner asked to close the tab whose file is gone.
     DiskClose,
+    /// The results pane asked to close these results, by index.
+    CloseResults(Vec<usize>),
     /// The object tab asked to download its object to a file the user picks.
     DownloadObject(ObjectKey),
 }
@@ -839,7 +841,7 @@ pub struct QueryTab {
     _browse: Subscription,
     _open_table: Subscription,
     _catalog: Option<Subscription>,
-    _results_events: [Subscription; 4],
+    _results_events: [Subscription; 5],
     _expand_snippet: Subscription,
 }
 
@@ -968,6 +970,9 @@ impl QueryTab {
             }),
             cx.subscribe(&results, |_, _, e: &RetargetEnv, cx| {
                 cx.emit(QueryTabEvent::Retarget(e.0.clone()))
+            }),
+            cx.subscribe(&results, |_, _, e: &CloseResults, cx| {
+                cx.emit(QueryTabEvent::CloseResults(e.0.clone()))
             }),
             // The model does not notify when another result is picked; Count follows the pick.
             cx.subscribe(&results, |_, _, _: &ShownChanged, cx| cx.notify()),

@@ -36,8 +36,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, ResizableState, Sizable as _, TITLE_BAR_HEIGHT, TitleBar,
-    WindowExt as _, h_flex, h_resizable, resizable_panel, resize_handle_appearance, v_flex,
+    ActiveTheme as _, ResizableState, Sizable as _, TITLE_BAR_HEIGHT, TitleBar, WindowExt as _,
+    h_flex, h_resizable, resizable_panel, resize_handle_appearance, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -2327,6 +2327,7 @@ impl Shell {
                 let name = tab.read(cx).model().read(cx).spec().connection.clone();
                 this.edit_connection(&name, window, cx);
             }
+            QueryTabEvent::CloseResults(which) => this.close_results(tab, which, window, cx),
             QueryTabEvent::DiskReload => this.take_disk_text(tab, window, cx),
             QueryTabEvent::DiskKeep => tab.update(cx, |t, cx| t.keep_mine(cx)),
             QueryTabEvent::DiskClose => {
@@ -3598,6 +3599,20 @@ impl Shell {
             let kind = ui::NoticeKind::Info;
             ui::notice(window, cx, ui::Notice { text, kind });
         }
+    }
+
+    // Closes the results `which` of `tab`. The pane cannot tell that the value panel holds a draft
+    // on one of them, so its closes come through here.
+    fn close_results(
+        &mut self,
+        tab: &Entity<QueryTab>,
+        which: &[usize],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let drafts = self.value_panel.read(cx).drafts_for(tab.entity_id()) > 0;
+        let pane = tab.read(cx).results_pane().clone();
+        pane.update(cx, |p, cx| p.close_results(which, drafts, window, cx));
     }
 
     // Removes the tabs `ids` still open with nothing active, so no closing tab is activated
@@ -8168,7 +8183,7 @@ impl Shell {
         } else {
             (theme.tab_bar, theme.tab_foreground)
         };
-        let (muted, hover) = (theme.muted_foreground, theme.secondary_hover);
+        let muted = theme.muted_foreground;
         let (wash, bar) = (theme.drop_target, theme.drag_border);
         let tab = self.tabs[ix].read(cx);
         let conn = SharedString::from(tab.conn().name().to_owned());
@@ -8269,28 +8284,8 @@ impl Shell {
                 .bg(fg)
                 .group_hover(group.clone(), |s| s.bg(transparent_black()))
         });
-        // Transparent rather than hidden while idle, so the button keeps its place and hitbox.
-        let close = div()
-            .id(("tab-close", ix))
-            .role(Role::Button)
-            .accessibility_id(format!("tab-close-{ix}"))
-            .aria_label("Close tab")
-            .test_support()
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(16.))
-            .rounded(px(3.))
-            .text_color(if active && !dirty {
-                muted
-            } else {
-                transparent_black()
-            })
-            .group_hover(group.clone(), |s| s.text_color(muted))
-            .hover(|s| s.bg(hover).text_color(fg))
-            .child(Icon::new(Icons::X).size_3())
+        let shown = active && !dirty;
+        let close = ui::tab_close("tab-close", ix, "Close tab", group.clone(), shown, cx)
             .children(unsaved)
             .tooltip(|window, cx| {
                 theme::tooltip_keys("Close tab", keys_for(&CloseTab, cx), window, cx)
@@ -9926,14 +9921,9 @@ fn kept_reason(
 // The notice naming each tab whose results were kept with its reason, then each tab whose
 // open result was ended, since its session reconnects; None when there is neither.
 fn kept_results_notice(kept: &[(String, &str)], ended: &[String]) -> Option<String> {
-    let list = |names: &[String]| match names {
-        [] => None,
-        [one] => Some(one.clone()),
-        [rest @ .., last] => Some(format!("{} and {last}", rest.join(", "))),
-    };
     let named: Vec<String> = kept.iter().map(|(t, why)| format!("{t} ({why})")).collect();
-    let kept = list(&named).map(|l| format!("Kept the results of {l}."));
-    let ended = list(ended).map(|l| match ended.len() {
+    let kept = ui::and_list(&named).map(|l| format!("Kept the results of {l}."));
+    let ended = ui::and_list(ended).map(|l| match ended.len() {
         1 => format!("Ended the open result of {l}; it reconnects on its next run."),
         _ => format!("Ended the open results of {l}; they reconnect on their next run."),
     });
