@@ -75,9 +75,9 @@ pub enum ConflictKind {
 /// branch onto it: a fast-forward when nothing is unpushed, otherwise the unpushed changes as one
 /// commit on the server's tip. Where both sides changed a path differently the server's wins and
 /// the local side goes to `store`. `Unsaved`, `NotSynced`, `HeldInGit`, `InUse` and `InTheWay` name
-/// what of the user's own stops the pull, `SettleFirst` an earlier conflict that does, and `Unrelated` is a replaced history. An
-/// error leaves the folder on its branch with every save, or a stopped step that the next call
-/// undoes first.
+/// what of the user's own stops the pull, `SettleFirst` an earlier conflict that does, and
+/// `Unrelated` is a replaced history. An error leaves the folder on its branch with every save, or
+/// a stopped step that the next call undoes first.
 pub fn pull_rebase(
     binding: &Binding,
     store: &ConflictStore,

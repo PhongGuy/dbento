@@ -282,12 +282,13 @@ fn across_file_and_folder(one: &str, two: &str, first_deleted: bool, then_delete
                     "an earlier conflict on {one} has to be settled first{yours}; run \
                      dbento team resolve {one} --take-theirs to drop it, or \
                      --keep-mine, then sync again"
-                )
+                ),
+                "{what}"
             );
         }
         if !first_deleted {
             let mine = fs::read_to_string(copy).unwrap();
-            assert_eq!(mine, format!("mine {one}\n"));
+            assert_eq!(mine, format!("mine {one}\n"), "{what}");
         }
         assert_eq!(sb.origin_show("queries/more.sql"), None, "{what}");
         assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{what}");
@@ -302,7 +303,10 @@ fn across_file_and_folder(one: &str, two: &str, first_deleted: bool, then_delete
     }
     take_theirs(&sb, &w, two);
     let (copies, marks) = (store(&sb, &w).copies(), store(&sb, &w).deleted());
-    assert!(copies.unwrap().is_empty() && marks.unwrap().is_empty());
+    assert!(
+        copies.unwrap().is_empty() && marks.unwrap().is_empty(),
+        "{what}: nothing is left"
+    );
 }
 
 #[test]
@@ -509,11 +513,14 @@ mod unix {
         /// Cancelled. A call that does not listen goes on for a second, leaves `survived` and
         /// fails.
         Cancelled,
-        TimedOut,
+        /// Stopped once this long has passed, which holds for every call of the sync.
+        TimedOut(Duration),
     }
 
     /// How a sync with a faulted call went.
     struct Met {
+        /// Whether the sync got to the faulted call.
+        hit: bool,
         /// How many git calls the sync made.
         calls: usize,
         /// Whether the faulted call was still there a second after the cancel.
@@ -529,7 +536,7 @@ mod unix {
         let act = match fault {
             Fault::Failed => "echo broken >&2; exit 77",
             Fault::Cancelled => "sleep 1; : > \"$P/survived\"; exit 143",
-            Fault::TimedOut => "exec sleep 60",
+            Fault::TimedOut(_) => "exec sleep 60",
         };
         let body = format!(
             "P='{}'\nn=0; [ -e \"$P/n\" ] && read -r n < \"$P/n\"; n=$((n+1)); echo $n > \"$P/n\"\n\
@@ -539,8 +546,7 @@ mod unix {
         );
         let flag = CancelFlag::new();
         let mut opts = sb.wrapped(&body).cancel(flag.clone());
-        if matches!(fault, Fault::TimedOut) {
-            let limit = Duration::from_millis(700);
+        if let Fault::TimedOut(limit) = fault {
             opts = opts.timeout(limit).network_timeout(limit);
         }
         let mark = sb.path().join("mark");
@@ -562,14 +568,17 @@ mod unix {
             "{route:?}, call {at} {fault:?} {when}: {} got {got:?}",
             which.trim()
         );
-        assert!(mark.exists(), "{what}: there was no such call");
         let head = sb.git(&w, &["rev-parse", "--symbolic-full-name", "HEAD"]);
         assert_eq!(head.trim(), "refs/heads/main", "{what}");
         let next = sync(&sb, &w, &sb.options(), route.role());
         assert!(next.is_ok(), "{what}, then {next:?}");
         route.check(&sb, &w, &what);
         let calls = read(sb.path(), "n").unwrap_or_default();
+        let hit = mark.exists();
+        let timed = matches!(fault, Fault::TimedOut(_));
+        assert!(hit || timed, "{what}: there was no such call");
         Met {
+            hit,
             // Empty when a later call was stopped while it counted itself.
             calls: calls.trim().parse().unwrap_or(usize::MAX),
             survived: sb.path().join("survived").exists(),
@@ -648,8 +657,9 @@ mod unix {
         let mut mine = files(&ready.path().join("w"));
         let mut theirs = files(&clean.path().join("w"));
         let query = Path::new("queries/a.sql");
-        assert_ne!(mine.remove(query), theirs.remove(query));
-        assert_eq!(mine, theirs);
+        let (my, other) = (mine.remove(query), theirs.remove(query));
+        assert_ne!(my, other, "the one saved query");
+        assert_eq!(mine, theirs, "the other files");
         let clean = calls_of(&clean, Route::Clean);
         let fetch = |calls: &[Call]| calls.iter().position(|c| c.args.contains(" fetch "));
         let fetch = (fetch(calls).unwrap(), fetch(&clean).unwrap());
@@ -692,7 +702,12 @@ mod unix {
                             let cancelled = run(at, Fault::Cancelled, after);
                             let goes_on = failed.calls > at || cancelled.calls > at;
                             if cancelled.survived || goes_on {
-                                run(at, Fault::TimedOut, after);
+                                // On a busy machine a short limit stops an earlier call.
+                                let mut limit = Duration::from_millis(700);
+                                while !run(at, Fault::TimedOut(limit), after).hit {
+                                    limit *= 2;
+                                    assert!(limit.as_secs() < 60, "call {at} is never reached");
+                                }
                             }
                         }
                     }
