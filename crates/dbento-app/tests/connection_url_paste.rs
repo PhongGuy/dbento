@@ -142,6 +142,42 @@ fn the_button_says_why_a_text_is_no_url(cx: &mut TestAppContext) {
     assert!(!present(cx, o.win, "conn-url-error"), "an edit clears it");
 }
 
+// The refused text changed nothing, so the fill before it is still there to undo.
+#[gpui_kit::test]
+fn a_refusal_takes_the_place_of_the_fill_line_and_leaves_its_undo(cx: &mut TestAppContext) {
+    let o = new_form(cx);
+    copy(cx, "postgres://app:Q9z-one@db.co/shop");
+    click_id(cx, o.win, "conn-paste-url");
+    assert!(present(cx, o.win, "conn-url-filled"));
+    copy(cx, "shopping list");
+    click_id(cx, o.win, "conn-paste-url");
+    assert!(present(cx, o.win, "conn-url-error"));
+    assert!(!present(cx, o.win, "conn-url-filled"), "it filled nothing");
+    let beside = cx.update_window(o.win, |_, w, _| {
+        let (says, undo) = (
+            w.find("conn-url-error").bounds(),
+            w.find("conn-url-undo").bounds(),
+        );
+        says.right() <= undo.left() && says.top() < undo.bottom() && undo.top() < says.bottom()
+    });
+    assert!(beside.unwrap(), "the refusal shares the line with Undo");
+
+    keys(cx, &o, Field::Database, &["x"]);
+    assert!(!present(cx, o.win, "conn-url-error"));
+    assert!(
+        present(cx, o.win, "conn-url-filled"),
+        "the fill still holds"
+    );
+
+    click_id(cx, o.win, "conn-paste-url");
+    click_id(cx, o.win, "conn-url-undo");
+    assert_eq!(value(cx, &o, Field::Host), "");
+    assert_eq!(value(cx, &o, Field::Password), "");
+    for id in ["conn-url-error", "conn-url-filled", "conn-url-undo"] {
+        assert!(!present(cx, o.win, id), "{id}");
+    }
+}
+
 #[gpui_kit::test]
 fn the_help_stands_beside_the_button(cx: &mut TestAppContext) {
     let o = new_form(cx);
@@ -503,9 +539,14 @@ fn save_and_test_refuse_a_login_typed_as_a_server_or_file(cx: &mut TestAppContex
         let says = label_of(cx, o.win, "conn-error").unwrap();
         assert!(says.contains("may hold a password"), "{says}");
         assert!(!says.contains("Q9z"), "{says}");
-        // Paste URL fills the database's own server, so it is no way in for another one.
-        let fills = matches!(field, Field::Host | Field::Path);
-        assert_eq!(says.contains("Paste URL"), fills, "{field:?}: {says}");
+        // Paste URL refuses some of these texts too, so no message may send the user there.
+        assert!(!says.contains("Paste URL"), "{field:?}: {says}");
+        let alone = match field {
+            Field::Path => "Type only the file's path here.",
+            Field::Endpoint => "Type the address alone.",
+            _ => "Type only the host here;",
+        };
+        assert!(says.contains(alone), "{field:?}: {says}");
         let at = form(cx, &o).read_with(cx, |f, _| f.error_field());
         assert_eq!(at, Some(field), "{text}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);

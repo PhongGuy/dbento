@@ -465,17 +465,17 @@ const PASTE_LEFT_OUT: &str =
     "The pasted text may hold a password, so it was left out. Type the fields by hand.";
 
 /// Shown under `field`, which names a server or file, when Save or Test finds what looks like a
-/// connection typed there. Paste URL fills the database's own server, so only its fields name it.
+/// connection typed there. It never advises Paste URL, which can refuse the same text.
 fn login_in(field: Field) -> &'static str {
     if field == Field::SshHost {
         // Its password row shows for some sign-in choices only, so just the user is sure.
         "This looks like a login and may hold a password. Type only the host here; the user has its own field."
-    } else if field == Field::ProxyHost {
+    } else if matches!(field, Field::Host | Field::ProxyHost) {
         "This looks like a login and may hold a password. Type only the host here; the user and password have their own fields."
     } else if field == Field::Endpoint {
         "This looks like a login and may hold a password. Type the address alone."
     } else {
-        "This looks like a whole connection and may hold a password. Type the fields by hand, or copy it and use Paste URL."
+        "This looks like a whole connection and may hold a password. Type only the file's path here."
     }
 }
 
@@ -2030,18 +2030,35 @@ impl ConnectionForm {
         );
         let line = h_flex().flex_wrap().gap_2().child(paste).child(help);
         let mut rows = vec![Self::row("URL", line, cx)];
+        let refused = self.url_error.clone().map(|says| {
+            div()
+                .id("conn-url-error")
+                .aria_label(SharedString::from(says.clone()))
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(says)
+        });
+        let below = h_flex().gap_2().pl(px(LABEL_WIDTH + 12.));
+        // A refused paste changed nothing, so an earlier fill can still be undone beside it.
         if self.filled_from_url() {
             let undo = ui::secondary(Button::new("conn-url-undo"))
                 .small()
                 .label("Undo")
                 .on_click(cx.listener(|this, _, window, cx| this.undo_url_fill(window, cx)));
-            let says = Self::dim_line("conn-url-filled".into(), "Filled from the URL.".into(), cx);
-            let line = h_flex()
-                .gap_2()
-                .pl(px(LABEL_WIDTH + 12.))
-                .child(says.flex_1().min_w_0())
-                .child(undo);
-            rows.push(line.into_any_element());
+            let line = match refused {
+                Some(refused) => below.child(refused),
+                None => {
+                    let says = "Filled from the URL.".into();
+                    let says = Self::dim_line("conn-url-filled".into(), says, cx);
+                    below.child(says.flex_1().min_w_0())
+                }
+            };
+            rows.push(line.child(undo).into_any_element());
+        } else if let Some(refused) = refused {
+            rows.push(below.child(refused).into_any_element());
         }
         if !self.url_notes.is_empty() {
             let lines = self.url_notes.iter().enumerate().map(|(ix, says)| {
@@ -2055,17 +2072,6 @@ impl ConnectionForm {
                 .pl(px(LABEL_WIDTH + 12.))
                 .children(lines);
             rows.push(block.into_any_element());
-        }
-        if let Some(says) = self.url_error.clone() {
-            let line = div()
-                .id("conn-url-error")
-                .aria_label(SharedString::from(says.clone()))
-                .test_support()
-                .pl(px(LABEL_WIDTH + 12.))
-                .text_sm()
-                .text_color(cx.theme().danger)
-                .child(says);
-            rows.push(line.into_any_element());
         }
         rows
     }
