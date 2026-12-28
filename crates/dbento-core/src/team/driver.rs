@@ -691,6 +691,9 @@ fn ended_by(e: SyncError) -> Ended {
         | SyncError::InTheWay { .. }
         | SyncError::Unsaved { .. }
         | SyncError::Unrelated
+        | SyncError::PutBack { .. }
+        | SyncError::BrokenRecord { .. }
+        | SyncError::SettleFirst { .. }
         | SyncError::Diverged { .. }
         | SyncError::BranchGone { .. }
         | SyncError::Io(_)) => Ended::Failed(other.to_string()),

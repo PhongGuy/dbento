@@ -5,8 +5,8 @@ use std::path::Path;
 
 use super::land::undo_landing;
 use super::shape::{
-    check_shapes, held, is_committable, is_plain_file, missing_or_readable, paths, pathspec_file,
-    to_name,
+    Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, paths,
+    pathspec_file, to_name,
 };
 use super::{GitError, GitOptions, SyncError, run};
 use crate::team::Binding;
@@ -25,7 +25,7 @@ pub(super) const ALWAYS_LOCAL: [&str; 3] = [".dbento-export-*", "*.wal", "*.db3"
 /// with `LinkedFile` when such a file is a link or the like. A folder of new files may take a
 /// query's or snippet's place, but not a root file's. New files that are ignored, that are not
 /// regular files or that match [`ALWAYS_LOCAL`] stay local, and a new link or repository staged
-/// by hand stays staged.
+/// by hand stays staged. After an error the new files are unstaged again, as far as git can.
 pub fn commit_pending(
     binding: &Binding,
     message: &str,
@@ -68,10 +68,33 @@ pub fn commit_pending(
         local(&update, dir, opts)?;
     }
     let new = new_files(dir, &usable, opts)?;
-    if !new.is_empty() {
-        let list = pathspec_file(new.iter().map(Vec::as_slice))?;
-        local(&with_paths(&["add"], &list), dir, opts)?;
+    if new.is_empty() {
+        return commit_staged(binding, message, &held, &usable, opts);
     }
+    let list = pathspec_file(new.iter().map(Vec::as_slice))?;
+    let saved = local(&with_paths(&["add"], &list), dir, opts)
+        .and_then(|_| commit_staged(binding, message, &held, &usable, opts));
+    if saved.is_err() {
+        // Left staged, a file the user ignores from now on would still go to the team. A cancel
+        // must not stop this, and the first error is the one to tell.
+        let opts = &GitOptions {
+            cancel: None,
+            ..opts.clone()
+        };
+        let _ = local(&with_paths(&["reset", "-q"], &list), dir, opts);
+    }
+    saved
+}
+
+/// Commits what is staged at or below `roots` with `message`, as far as it may be committed.
+fn commit_staged(
+    binding: &Binding,
+    message: &str,
+    held: &[Held],
+    roots: &[&str],
+    opts: &GitOptions,
+) -> Result<bool, SyncError> {
+    let dir = binding.dir.as_path();
     let diff = [
         "diff",
         "--cached",
@@ -80,10 +103,10 @@ pub fn commit_pending(
         "-z",
         "--",
     ];
-    let changed = local(&[&diff, usable.as_slice()].concat(), dir, opts)?;
+    let changed = local(&[&diff, roots].concat(), dir, opts)?;
     // The commit reads every path from disk once more, so the shapes must still hold.
-    check_shapes(dir, &held)?;
-    let named = to_name(dir, &held, &changed)?;
+    check_shapes(dir, held)?;
+    let named = to_name(dir, held, &changed)?;
     if named.is_empty() {
         return Ok(false);
     }

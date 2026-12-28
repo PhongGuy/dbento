@@ -42,7 +42,7 @@ const UPDATE: &str = "an update's own file";
 const HELD: &str = "the engine's own open, under a hold";
 
 /// Each file with direct opens, how many, and why none of them can cost a session its locks.
-const ALLOWED: [(&str, usize, &str); 44] = [
+const ALLOWED: [(&str, usize, &str); 45] = [
     (
         "dbento-app/src/bench.rs",
         2,
@@ -79,6 +79,11 @@ const ALLOWED: [(&str, usize, &str); 44] = [
         "dbento-core/src/git/clone.rs",
         3,
         "a new clone's .gitignore and git exclude file",
+    ),
+    (
+        "dbento-core/src/git/land.rs",
+        1,
+        "a new copy in a new folder of the git dir",
     ),
     ("dbento-core/src/git/lock.rs", 1, LOCK),
     (

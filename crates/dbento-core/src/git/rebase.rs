@@ -16,7 +16,7 @@ use super::push::{remote_tip, squash_unpushed};
 use super::shape::{paths, pathspec_file};
 use super::way::{Spots, refusal};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError, run};
-use crate::team::{Binding, ConflictStore, merge_workspace_text};
+use crate::team::{Binding, ConflictStore, drop_kept, merge_workspace_text};
 use crate::workspace::Workspace;
 
 /// The workspace file merged per entry instead of by line.
@@ -75,8 +75,9 @@ pub enum ConflictKind {
 /// branch onto it: a fast-forward when nothing is unpushed, otherwise the unpushed changes as one
 /// commit on the server's tip. Where both sides changed a path differently the server's wins and
 /// the local side goes to `store`. `Unsaved` and `InTheWay` name what of the user's own stops the
-/// pull, and `Unrelated` is a replaced history. An error leaves the folder on its branch with
-/// every save, or a stopped step that the next call undoes first.
+/// pull, `SettleFirst` an earlier conflict that does, and `Unrelated` is a replaced history. An
+/// error leaves the folder on its branch with every save, or a stopped step that the next call
+/// undoes first.
 pub fn pull_rebase(
     binding: &Binding,
     store: &ConflictStore,
@@ -108,6 +109,7 @@ pub fn pull_rebase(
     if !conflicts.is_empty() {
         // A pull that is refused must not leave copies of conflicts that never happened.
         refusal(dir, &sides.mine, &built, opts)?;
+        settled_before(store, &conflicts)?;
         for (file, copy) in &conflicts {
             match copy {
                 Some(id) => keep_local(dir, id, store, &file.path, opts)?,
@@ -148,10 +150,7 @@ fn build(
     let plan = plan_toml(dir, base, mine, theirs, opts)?;
     // Git puts a lock beside an index, so the throwaway one gets a folder of its own.
     let scratch = tempfile::tempdir()?;
-    let aside = &GitOptions {
-        index: Some(scratch.path().join("index")),
-        ..opts.clone()
-    };
+    let aside = &opts.aside(scratch.path().join("index"));
     let merge = [
         "merge-tree",
         "--write-tree",
@@ -291,10 +290,26 @@ fn keep_local(
     opts: &GitOptions,
 ) -> Result<(), SyncError> {
     keep_copy(dir, id, &store.copy_path(path), opts)?;
-    match fs::remove_file(store.mark_path(path)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+    Ok(drop_kept(&store.mark_path(path))?)
+}
+
+/// Refuses with `SettleFirst` when an earlier conflict in `store` stands where one of `new`
+/// needs a folder, or the other way round. Copies and marks have a tree each, so they never meet.
+fn settled_before(store: &ConflictStore, new: &[Conflict]) -> Result<(), SyncError> {
+    let spots = |copied: bool| {
+        let new = new.iter().filter(move |(_, copy)| copy.is_some() == copied);
+        Spots::new(new.map(|(file, _)| file.path.as_bytes()))
+    };
+    for (kept, copied) in [(store.copies()?, true), (store.deleted()?, false)] {
+        let new = spots(copied);
+        if let Some(path) = kept.into_iter().find(|path| new.cross(path.as_bytes())) {
+            return Err(SyncError::SettleFirst {
+                copy: copied.then(|| store.copy_path(&path)),
+                path,
+            });
+        }
     }
+    Ok(())
 }
 
 /// Fetch the bound branch from `origin` into its remote-tracking ref. A fetch that fails

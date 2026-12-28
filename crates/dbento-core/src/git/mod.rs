@@ -126,6 +126,14 @@ impl GitOptions {
         self
     }
 
+    /// The same options for calls that work on the index file `index` and leave the real one be.
+    fn aside(&self, index: PathBuf) -> GitOptions {
+        GitOptions {
+            index: Some(index),
+            ..self.clone()
+        }
+    }
+
     /// Send `token` as a bearer header to `public_url` only, with stored credentials and
     /// redirects off and git's traces redacted. The token goes through the environment, never
     /// the argv, where other users could read it.
@@ -280,6 +288,45 @@ pub enum SyncError {
          nothing was synced"
     )]
     Unrelated,
+    /// A stopped pull was undone, and files git may have cut short, or the user shortened
+    /// meanwhile, have their last saved version back. The next sync goes on as usual.
+    #[error(
+        "a stopped sync may have cut {} short, so the last saved version is back; what was \
+         there is in {}; sync again",
+        few(paths),
+        kept.display()
+    )]
+    PutBack {
+        /// Those files relative to the workspace, `/`-separated and sorted.
+        paths: Vec<String>,
+        /// The folder that holds what was there, each file at its own path.
+        kept: PathBuf,
+    },
+    /// The record of a stopped pull is damaged, so what it wrote cannot be told from the user's
+    /// own files; nothing was touched.
+    #[error(
+        "the record of a stopped sync cannot be read; check your files with git status, delete \
+         {}, then sync again; nothing was synced",
+        path.display()
+    )]
+    BrokenRecord {
+        /// The file to delete.
+        path: PathBuf,
+    },
+    /// An unsettled conflict is kept where a folder for a new one has to be, or the other way
+    /// round; the pull did not happen, and a save made before it stays a local commit.
+    #[error(
+        "an earlier conflict on {0} has to be settled first{1}; run dbento team resolve {0} \
+         --take-theirs to drop it, or --keep-mine, then sync again",
+        crate::display_key(path),
+        your_version(copy.as_deref())
+    )]
+    SettleFirst {
+        /// The earlier conflict's path relative to the workspace, `/`-separated.
+        path: String,
+        /// The kept local version; `None` when the conflict is a local delete.
+        copy: Option<PathBuf>,
+    },
     /// Another sync held the repository lock for the whole wait.
     #[error("another Dbento is syncing this workspace; try again")]
     Busy {
@@ -307,6 +354,12 @@ pub enum SyncError {
     /// Reading or writing a file failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+fn your_version(copy: Option<&std::path::Path>) -> String {
+    copy.map_or_else(String::new, |copy| {
+        format!("; your version is at {}", copy.display())
+    })
 }
 
 /// [`git_available_with`] with [`GitOptions::new`].

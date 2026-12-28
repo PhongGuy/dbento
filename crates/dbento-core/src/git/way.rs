@@ -3,9 +3,9 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
-use super::commit::local;
+use super::commit::{local, with_paths};
 use super::land::{Change, changes};
-use super::shape::{Spot, folders_of, paths, spot};
+use super::shape::{Spot, folders_of, paths, pathspec_file, spot};
 use super::{GitOptions, SyncError};
 
 /// How many paths a message names before it counts the rest.
@@ -59,12 +59,46 @@ pub(super) fn refusal(
         let list = local(&list, dir, opts)?;
         unsaved.extend(paths_in(&list, &changed));
     }
+    unsaved.extend(flagged(dir, from, &changes, opts)?);
     if !unsaved.is_empty() {
         return Err(SyncError::Unsaved {
             paths: unsaved.into_iter().collect(),
         });
     }
     Ok(())
+}
+
+/// The files of `from` among `changes` that are something else on disk. Git skips those the user
+/// flagged assume-unchanged or skip-worktree, so this looks through an index without the flags.
+/// A missing one is left out: a sparse checkout has none.
+fn flagged(
+    dir: &Path,
+    from: &str,
+    changes: &[Change],
+    opts: &GitOptions,
+) -> Result<Vec<String>, SyncError> {
+    let mine: Vec<&[u8]> = changes
+        .iter()
+        .filter(|c| c.old.is_some())
+        .map(|c| c.path.as_slice())
+        .collect();
+    // An empty list would mean every path.
+    if mine.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scratch = tempfile::tempdir()?;
+    let aside = &opts.aside(scratch.path().join("index"));
+    let list = pathspec_file(mine)?;
+    local(&with_paths(&["reset", "-q", from], &list), dir, aside)?;
+    local(&["update-index", "-q", "--refresh"], dir, aside)?;
+    let out = local(&["diff-files", "--name-only", "-z"], dir, aside)?;
+    let mut found = Vec::new();
+    for path in paths(&out) {
+        if spot(dir, path)? != Spot::Missing {
+            found.push(String::from_utf8_lossy(path).into_owned());
+        }
+    }
+    Ok(found)
 }
 
 /// The files git does not hold that stand where `changes` write one, sorted.

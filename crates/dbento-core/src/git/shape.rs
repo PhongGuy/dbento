@@ -112,8 +112,12 @@ pub(super) fn to_name<'a>(
         .collect();
     for path in old {
         let found = on_disk(dir, path).symlink_metadata();
-        // A link would tell the team its target, but a repository never stops a save.
-        if held.get(path) == Some(&Kind::Repository) && found.as_ref().is_ok_and(|m| m.is_symlink())
+        // A link would tell the team its target, and git cannot name a plain folder, but a
+        // repository never stops a save.
+        if held.get(path) == Some(&Kind::Repository)
+            && found.as_ref().is_ok_and(|m| {
+                m.is_symlink() || (m.is_dir() && !is_repository(&on_disk(dir, path)))
+            })
         {
             continue;
         }

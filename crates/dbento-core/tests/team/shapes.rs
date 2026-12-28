@@ -179,6 +179,61 @@ fn a_repository_the_team_holds_follows_and_never_stops_a_save() {
 
 // Older versions pushed whatever stood at a root, and deleted the files below it.
 #[test]
+fn a_repository_taken_out_of_the_index_leaves_its_empty_folder_and_stops_no_save() {
+    let sb = Sandbox::new();
+    let w = team(&sb);
+    nest(&sb, &w.join("queries/nested"));
+    sb.git(&w, &["add", "queries/nested"]);
+    sb.git(&w, &["commit", "-qm", "hold it"]);
+    synced(&sb, &w);
+    // A fresh clone has the folder, empty.
+    let v = sb.clone_as("v");
+    assert!(v.join("queries/nested").is_dir());
+    sb.git(&v, &["rm", "-q", "--cached", "queries/nested"]);
+    write(&v, "queries/more.sql", "select 2;\n");
+    synced(&sb, &v);
+    let more = sb.origin_show("queries/more.sql");
+    assert_eq!(more.as_deref(), Some("select 2;\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_save_leaves_new_files_unstaged_so_they_can_still_be_ignored() {
+    // Git fails at the commit, or at staging once it has staged.
+    for at in ["*' commit '*", "*' add --pathspec-from-file'*"] {
+        for fresh in [false, true] {
+            let sb = Sandbox::new();
+            let w = team(&sb);
+            if fresh {
+                // No commit yet, so there is no HEAD to compare with.
+                sb.git(&w, &["update-ref", "-d", "refs/heads/main"]);
+            }
+            write(&w, "queries/private.sql", "secret\n");
+            write(&w, "queries/forced.sql", "by hand\n");
+            sb.git(&w, &["add", "queries/forced.sql"]);
+            let body = format!(
+                "case \" $* \" in {at}) case \" $* \" in *' add '*) \"$real\" \"$@\";; esac; \
+                 exit 1;; esac\nexec \"$real\" \"$@\""
+            );
+            let opts = sb.wrapped(&body);
+            commit_pending(&binding(&w), SAVE_MESSAGE, &opts).unwrap_err();
+            let staged = sb.git(&w, &["ls-files", "queries"]);
+            assert!(!staged.contains("private"), "{at} {fresh}: {staged}");
+            assert!(staged.contains("forced"), "{at} {fresh}: {staged}");
+            write(
+                &w,
+                ".git/info/exclude",
+                "queries/private.sql\nqueries/forced.sql\n",
+            );
+            assert!(commit_pending(&binding(&w), SAVE_MESSAGE, &sb.options()).unwrap());
+            let held = sb.git(&w, &["ls-tree", "-r", "--name-only", "HEAD"]);
+            assert!(!held.contains("private"), "{at} {fresh}: {held}");
+            assert!(held.contains("queries/forced.sql"), "{at} {fresh}: {held}");
+        }
+    }
+}
+
+#[test]
 fn a_root_folder_the_team_holds_as_a_file_or_a_link_can_be_put_back() {
     for root in ["queries", "snippets"] {
         for link in [false, true] {

@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dbento_core::{
-    ConflictStore, GitOptions, Pulled, Role, StatePaths, SyncError, SyncOutcome, pull_rebase,
-    sync_once,
+    BindingRecord, ConflictStore, GitOptions, MemoryTokenStore, Pulled, ReadBlock, Resolution,
+    Role, StatePaths, SyncError, SyncOutcome, TeamFile, pull_rebase, sync_once, team_resolve,
 };
 
 use crate::support::{Sandbox, binding, read, write};
@@ -56,6 +56,15 @@ fn push_all(sb: &Sandbox, mate: &Path) {
     sb.git(mate, &["add", "-Af"]);
     sb.git(mate, &["commit", "-qm", "team"]);
     sb.git(mate, &["push", "-q", "origin", "main"]);
+}
+
+/// What a sync put back and where it kept the rest.
+#[track_caller]
+fn put_back(got: Result<SyncOutcome, SyncError>) -> (Vec<String>, PathBuf) {
+    match got {
+        Err(SyncError::PutBack { paths, kept }) => (paths, kept),
+        got => panic!("nothing was put back: {got:?}"),
+    }
 }
 
 /// A teammate's clone and mine, both holding `files`.
@@ -216,6 +225,122 @@ fn a_pull_leaves_one_commit_on_the_server_s_tip_and_a_staged_file_staged() {
     assert_eq!(sb.rev(&w, "HEAD^"), sb.rev(&w, "origin/main"));
     let status = sb.git(&w, &["status", "--porcelain"]);
     assert_eq!(status, "A  staged.txt\n");
+}
+
+/// Settles `rel` the way the command does.
+fn take_theirs(sb: &Sandbox, w: &Path, rel: &str) {
+    let paths = StatePaths::in_dir(&sb.path().join("state"));
+    let at = "https://potluck.test";
+    let git = "https://potluck.test/git/t/w.git";
+    let bound = BindingRecord::new(at, git, "ada", "t", "w", "main", "write");
+    let file = TeamFile::new(&paths.team);
+    file.update(|d| d.put_binding(w, bound)).unwrap().unwrap();
+    let (tokens, theirs) = (MemoryTokenStore::new(), Resolution::TakeTheirs);
+    team_resolve(&tokens, &paths, w, rel, theirs, &sb.options()).unwrap();
+}
+
+#[test]
+fn an_unsettled_conflict_is_never_replaced_across_file_and_folder() {
+    for (one, two) in [("queries/d", "queries/d/x"), ("queries/d/x", "queries/d")] {
+        for (first_deleted, then_deleted) in
+            [(false, false), (true, true), (false, true), (true, false)]
+        {
+            let what = format!("{one} {first_deleted}, {two} {then_deleted}");
+            let sb = Sandbox::new();
+            let (mate, w) = both_hold(&sb, &[(one, "old\n")]);
+            let clash = |rel: &str, deleted: bool| {
+                write(&mate, rel, "theirs\n");
+                push_all(&sb, &mate);
+                if deleted {
+                    fs::remove_file(w.join(rel)).unwrap();
+                } else {
+                    write(&w, rel, &format!("mine {rel}\n"));
+                }
+            };
+            clash(one, first_deleted);
+            assert_eq!(conflicts(&synced(&sb, &w)), [one], "{what}");
+            // The team swaps the file for a folder, or back.
+            fs::remove_file(mate.join(one)).unwrap();
+            let _ = fs::remove_dir(mate.join("queries/d"));
+            write(&mate, two, "new\n");
+            push_all(&sb, &mate);
+            assert_eq!(synced(&sb, &w), SyncOutcome::Synced, "{what}");
+            clash(two, then_deleted);
+            write(&w, "queries/more.sql", "more\n");
+            if first_deleted == then_deleted {
+                let copy = store(&sb, &w).copy_path(one);
+                let yours = if first_deleted {
+                    String::new()
+                } else {
+                    format!("; your version is at {}", copy.display())
+                };
+                for _ in 0..2 {
+                    let got = sync(&sb, &w, &sb.options(), Role::Write).unwrap_err();
+                    assert_eq!(
+                        got.to_string(),
+                        format!(
+                            "an earlier conflict on {one} has to be settled first{yours}; run \
+                             dbento team resolve {one} --take-theirs to drop it, or \
+                             --keep-mine, then sync again"
+                        )
+                    );
+                }
+                if !first_deleted {
+                    let mine = fs::read_to_string(copy).unwrap();
+                    assert_eq!(mine, format!("mine {one}\n"));
+                }
+                assert_eq!(sb.origin_show("queries/more.sql"), None, "{what}");
+                assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{what}");
+                at_rest(&sb, &w);
+                take_theirs(&sb, &w, one);
+            }
+            assert_eq!(conflicts(&synced(&sb, &w)), [two], "{what}");
+            let more = sb.origin_show("queries/more.sql");
+            assert_eq!(more.as_deref(), Some("more\n"), "{what}");
+            if first_deleted != then_deleted {
+                take_theirs(&sb, &w, one);
+            }
+            take_theirs(&sb, &w, two);
+            let (copies, marks) = (store(&sb, &w).copies(), store(&sb, &w).deleted());
+            assert!(copies.unwrap().is_empty() && marks.unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn an_edit_git_was_told_to_ignore_is_named_and_kept() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        for text in ["one\n", "", "other\n"] {
+            for role in [Role::Write, Role::Read] {
+                let sb = Sandbox::new();
+                let (mate, w) = both_hold(&sb, &[("README.md", "one\ntwo\n")]);
+                sb.git(&w, &["update-index", flag, "README.md"]);
+                write(&w, "README.md", text);
+                write(&mate, "README.md", "one\ntwo\nthree\n");
+                push_all(&sb, &mate);
+                let named = match sync(&sb, &w, &sb.options(), role) {
+                    Err(SyncError::Unsaved { paths }) => paths,
+                    Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Edits(paths))) => paths,
+                    got => panic!("{flag} {text:?}: {got:?}"),
+                };
+                assert_eq!(named, ["README.md"]);
+                assert_eq!(read(&w, "README.md").as_deref(), Some(text), "{flag}");
+                at_rest(&sb, &w);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_a_sparse_checkout_leaves_out_stops_nothing() {
+    let sb = Sandbox::new();
+    let (mate, w) = both_hold(&sb, &[("README.md", "one\n")]);
+    sb.git(&w, &["update-index", "--skip-worktree", "README.md"]);
+    fs::remove_file(w.join("README.md")).unwrap();
+    write(&mate, "README.md", "two\n");
+    push_all(&sb, &mate);
+    assert_eq!(synced(&sb, &w), SyncOutcome::Synced);
+    at_rest(&sb, &w);
 }
 
 #[cfg(unix)]
@@ -421,6 +546,9 @@ mod unix {
                         printf 'theirs c' > cut.sql; printf 'TYPED\\n' > mine.sql; \
                         printf 'theirs n' > new.sql; exit 143";
 
+    /// What `HALF` leaves that may as well be a file I shortened.
+    const CUT: [&str; 3] = ["queries/cut.sql", "queries/empty.sql", "queries/new.sql"];
+
     fn half_landed(sb: &Sandbox) -> PathBuf {
         let old = FILES.map(|f| (format!("queries/{f}.sql"), format!("base {f}\n")));
         let old: Vec<(&str, &str)> = old.iter().map(|(p, t)| (&**p, &**t)).collect();
@@ -472,29 +600,272 @@ mod unix {
     fn a_landing_that_stops_midway_is_undone_and_my_typing_kept() {
         let sb = Sandbox::new();
         let w = half_landed(&sb);
-        sync(&sb, &w, &landing(&sb, HALF), Role::Write).unwrap_err();
+        let got = sync(&sb, &w, &landing(&sb, HALF), Role::Write);
+        let (paths, kept) = put_back(got);
+        assert_eq!(paths, CUT);
+        for (rel, text) in CUT.iter().zip(["theirs c", "", "theirs n"]) {
+            assert_eq!(read(&kept, rel).as_deref(), Some(text), "{rel}");
+        }
+        assert!(kept.starts_with(fs::canonicalize(w.join(".git/dbento-kept")).unwrap()));
         undone(&w);
         at_rest(&sb, &w);
         both_edits_conflict(&sb, &w);
     }
 
+    /// A git whose landing runs `half`, and which from then on fails every call like `step`.
+    fn broken(sb: &Sandbox, half: &str, step: &str) -> GitOptions {
+        sb.wrapped(&format!(
+            "begun='{}/begun'\ncase \" $* \" in {LAND}) : > \"$begun\"; {half};; esac\n\
+             [ -e \"$begun\" ] && case \" $* \" in {step} echo broken >&2; exit 1;; esac\n\
+             exec \"$real\" \"$@\"",
+            sb.path().display()
+        ))
+    }
+
     #[test]
     fn while_the_undo_fails_nothing_is_saved_and_the_next_sync_recovers() {
-        // The undo resets the index, writes files, and forgets the landing, in this order.
-        for step in ["' reset '", "' checkout '", "' update-ref -d '"] {
+        // The undo compares, resets the index, writes files and forgets the landing. Once it
+        // writes files, what it kept has to be told whatever fails.
+        let restore = "*' --work-tree='*) ;; *' checkout '*)";
+        for (step, told) in [
+            ("*' --work-tree='*)", false),
+            ("*' reset '*)", false),
+            (restore, true),
+            ("*' update-ref -d '*)", true),
+        ] {
             let sb = Sandbox::new();
             let w = half_landed(&sb);
-            let broken = |half: &str| {
-                sb.wrapped(&format!(
-                    "case \" $* \" in {LAND}) {half};; *{step}*) echo broken >&2; exit 1;; esac\n\
-                     exec \"$real\" \"$@\""
-                ))
-            };
-            sync(&sb, &w, &broken(HALF), Role::Write).unwrap_err();
+            let got = sync(&sb, &w, &broken(&sb, HALF, step), Role::Write);
+            if told {
+                let (paths, kept) = put_back(got);
+                assert_eq!(paths, CUT, "{step}");
+                assert_eq!(read(&kept, CUT[0]).as_deref(), Some("theirs c"), "{step}");
+            } else {
+                assert!(matches!(got, Err(SyncError::Git(_))), "{step}: {got:?}");
+                let kept = fs::read_dir(w.join(".git/dbento-kept"));
+                assert_eq!(
+                    kept.map_or(0, Iterator::count),
+                    0,
+                    "{step}: no copy is left"
+                );
+            }
             let saved = sb.rev(&w, "HEAD");
-            sync(&sb, &w, &broken("exit 1"), Role::Write).unwrap_err();
+            let again = broken(&sb, "exit 1", step);
+            sync(&sb, &w, &again, Role::Write).unwrap_err();
             assert_eq!(sb.rev(&w, "HEAD"), saved, "{step}: nothing is saved");
+            if step != "*' update-ref -d '*)" {
+                put_back(sync(&sb, &w, &sb.options(), Role::Write));
+            }
             both_edits_conflict(&sb, &w);
+        }
+    }
+
+    #[test]
+    fn an_undo_that_cannot_keep_a_copy_changes_nothing() {
+        let sb = Sandbox::new();
+        let w = half_landed(&sb);
+        write(&w, ".git/dbento-kept", "in the way");
+        for _ in 0..2 {
+            sync(&sb, &w, &landing(&sb, HALF), Role::Write).unwrap_err();
+            assert_eq!(read(&w, "queries/a.sql").as_deref(), Some("theirs a\n"));
+            assert_eq!(read(&w, "queries/cut.sql").as_deref(), Some("theirs c"));
+            assert_eq!(read(&w, "queries/missing.sql"), None);
+            let journal = sb.git(&w, &["for-each-ref", "refs/dbento"]);
+            assert!(!journal.is_empty(), "the landing is still known");
+        }
+        fs::remove_file(w.join(".git/dbento-kept")).unwrap();
+        put_back(sync(&sb, &w, &sb.options(), Role::Write));
+        undone(&w);
+        both_edits_conflict(&sb, &w);
+    }
+
+    #[test]
+    fn a_file_shortened_just_before_the_landing_is_kept_beside_the_old_text() {
+        for role in [Role::Write, Role::Read] {
+            for text in ["one;\n", ""] {
+                let sb = Sandbox::new();
+                let (mate, w) = both_hold(&sb, &[("queries/q.sql", "one;\ntwo;\n")]);
+                write(&mate, "queries/q.sql", "zero;\none;\ntwo;\n");
+                push_all(&sb, &mate);
+                let act = format!("printf '{text}' > queries/q.sql; \"$real\" \"$@\"; exit $?");
+                let got = sync(&sb, &w, &landing(&sb, &act), role);
+                let said = format!("{got:?}");
+                let (paths, kept) = put_back(got);
+                assert_eq!(paths, ["queries/q.sql"], "{said}");
+                let copy = kept.join("queries/q.sql");
+                assert_eq!(fs::read_to_string(&copy).unwrap(), text, "{said}");
+                let old = read(&w, "queries/q.sql");
+                assert_eq!(old.as_deref(), Some("one;\ntwo;\n"), "{said}");
+                at_rest(&sb, &w);
+                sync(&sb, &w, &sb.options(), role).unwrap();
+                let new = read(&w, "queries/q.sql");
+                assert_eq!(new.as_deref(), Some("zero;\none;\ntwo;\n"));
+                assert_eq!(fs::read_to_string(&copy).unwrap(), text, "the copy stays");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_file_is_known_by_the_line_ends_of_the_commit_it_came_from() {
+        // The landing brings the attributes, or takes them away.
+        for added in [true, false] {
+            let sb = Sandbox::new();
+            let rule = (".gitattributes", "*.sql text eol=crlf\n");
+            let b = ("queries/b.sql", "one\ntwo\n");
+            let old = if added { vec![b] } else { vec![rule, b] };
+            let (mate, w) = both_hold(&sb, &old);
+            let mine = if added { "MY WORK\n" } else { "MY WORK\r\n" };
+            write(&w, "queries/b.sql", mine);
+            if added {
+                write(&mate, rule.0, rule.1);
+            } else {
+                fs::remove_file(mate.join(rule.0)).unwrap();
+            }
+            write(&mate, "queries/b.sql", &"a longer line\n".repeat(30_000));
+            push_all(&sb, &mate);
+            let act = "trap '' XFSZ; ulimit -f 100; \"$real\" \"$@\"; exit $?";
+            let got = sync(&sb, &w, &landing(&sb, act), Role::Write);
+            let copy = || fs::read_to_string(store(&sb, &w).copy_path("queries/b.sql"));
+            assert_eq!(put_back(got).0, ["queries/b.sql"], "{added}");
+            assert_eq!(read(&w, "queries/b.sql").as_deref(), Some(mine), "{added}");
+            assert_eq!(copy().unwrap(), "MY WORK\n", "{added}");
+            assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{added}");
+            at_rest(&sb, &w);
+            assert_eq!(conflicts(&synced(&sb, &w)), ["queries/b.sql"]);
+            assert_eq!(copy().unwrap(), "MY WORK\n", "{added}");
+        }
+    }
+
+    #[test]
+    fn a_cut_file_larger_than_git_may_print_is_undone() {
+        let sb = Sandbox::new();
+        let (mate, w) = both_hold(&sb, &[]);
+        let big = fs::File::create(mate.join("big.csv")).unwrap();
+        big.set_len(68_000_000).unwrap();
+        push_all(&sb, &mate);
+        let act = "head -c 1000 /dev/zero > big.csv; exit 143";
+        let got = sync(&sb, &w, &landing(&sb, act), Role::Write);
+        assert_eq!(put_back(got).0, ["big.csv"]);
+        assert!(!w.join("big.csv").exists());
+        at_rest(&sb, &w);
+        assert_eq!(synced(&sb, &w), SyncOutcome::Synced);
+        assert_eq!(w.join("big.csv").metadata().unwrap().len(), 68_000_000);
+    }
+
+    /// A git that is gone from the landing on, once that has run `act`.
+    fn dies(sb: &Sandbox, act: &str) -> GitOptions {
+        let dead = format!("{}/dead", sb.path().display());
+        sb.wrapped(&format!(
+            "[ -e '{dead}' ] && exit 1\ncase \" $* \" in {LAND}) : > '{dead}'; {act}; exit 1;; \
+             esac\nexec \"$real\" \"$@\""
+        ))
+    }
+
+    #[test]
+    fn what_i_shorten_after_a_landing_that_did_finish_is_my_edit() {
+        for commit in [false, true] {
+            let sb = Sandbox::new();
+            let w = half_landed(&sb);
+            let _ = sync(&sb, &w, &dies(&sb, "\"$real\" \"$@\""), Role::Write);
+            let journal = sb.git(&w, &["for-each-ref", "refs/dbento"]);
+            assert!(!journal.is_empty(), "the landing is still known");
+            if commit {
+                write(&w, "note.txt", "by hand\n");
+                sb.git(&w, &["add", "note.txt"]);
+                sb.git(&w, &["commit", "-qm", "by hand"]);
+            }
+            write(&w, "queries/cut.sql", "theirs");
+            assert_eq!(synced(&sb, &w), SyncOutcome::Synced);
+            let cut = sb.origin_show("queries/cut.sql");
+            assert_eq!(cut.as_deref(), Some("theirs"));
+            at_rest(&sb, &w);
+        }
+    }
+
+    #[test]
+    fn a_commit_made_after_a_stopped_landing_keeps_its_paths() {
+        let sb = Sandbox::new();
+        let w = half_landed(&sb);
+        let _ = sync(
+            &sb,
+            &w,
+            &dies(&sb, &HALF.replace("; exit 143", "")),
+            Role::Write,
+        );
+        // The start of the old text, so only the commit tells that it is mine.
+        write(&w, "queries/same.sql", "base");
+        write(&w, "queries/mine.sql", "base");
+        sb.git(&w, &["add", "queries/same.sql", "queries/mine.sql"]);
+        sb.git(&w, &["commit", "-qm", "by hand"]);
+        let (paths, _) = put_back(sync(&sb, &w, &sb.options(), Role::Write));
+        assert_eq!(paths, CUT);
+        assert_eq!(read(&w, "queries/a.sql").as_deref(), Some("my a\n"));
+        for name in ["same", "mine"] {
+            let text = read(&w, &format!("queries/{name}.sql"));
+            assert_eq!(text.as_deref(), Some("base"), "{name}");
+        }
+        at_rest(&sb, &w);
+        let got = synced(&sb, &w);
+        assert_eq!(conflicts(&got), ["queries/a.sql", "queries/mine.sql"]);
+        let same = sb.origin_show("queries/same.sql");
+        assert_eq!(same.as_deref(), Some("base"));
+    }
+
+    #[test]
+    fn a_stopped_landing_is_forgotten_once_the_branch_is_elsewhere() {
+        let sb = Sandbox::new();
+        let (mate, w) = both_hold(&sb, &[]);
+        write(&w, "queries/mine.sql", "MINE\n");
+        write(&mate, "queries/t.sql", "team\n");
+        push_all(&sb, &mate);
+        sync(&sb, &w, &dies(&sb, ":"), Role::Write).unwrap_err();
+        // By hand: the team's state, then my query again.
+        sb.git(&w, &["reset", "-q", "--hard", "origin/main"]);
+        write(&w, "queries/mine.sql", "MINE\n");
+        assert_eq!(synced(&sb, &w), SyncOutcome::Synced);
+        assert_eq!(read(&w, "queries/mine.sql").as_deref(), Some("MINE\n"));
+        let mine = sb.origin_show("queries/mine.sql");
+        assert_eq!(mine.as_deref(), Some("MINE\n"));
+        at_rest(&sb, &w);
+    }
+
+    #[test]
+    fn a_damaged_record_of_a_landing_stops_a_sync_before_it_saves() {
+        for damage in ["empty", "garbage", "missing", "one parent"] {
+            let sb = Sandbox::new();
+            let (_, w) = both_hold(&sb, &[]);
+            let head = sb.rev(&w, "HEAD");
+            let text = match damage {
+                "empty" => String::new(),
+                "garbage" => "garbage\n".to_owned(),
+                "missing" => format!("{}\n", "12".repeat(20)),
+                _ => {
+                    let made = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "x"];
+                    sb.git(&w, &made)
+                }
+            };
+            write(&w, ".git/refs/dbento/landing", &text);
+            write(&w, "queries/mine.sql", "mine\n");
+            for role in [Role::Write, Role::Read] {
+                let got = sync(&sb, &w, &sb.options(), role).unwrap_err();
+                let SyncError::BrokenRecord { path } = &got else {
+                    panic!("{damage}: {got:?}")
+                };
+                let why = format!(
+                    "the record of a stopped sync cannot be read; check your files with git \
+                     status, delete {}, then sync again; nothing was synced",
+                    path.display()
+                );
+                assert_eq!(got.to_string(), why);
+                let file = fs::canonicalize(path).unwrap();
+                let made = w.join(".git/refs/dbento/landing");
+                assert_eq!(file, fs::canonicalize(made).unwrap(), "{damage}");
+            }
+            assert_eq!(sb.rev(&w, "HEAD"), head, "{damage}: nothing is saved");
+            fs::remove_file(w.join(".git/refs/dbento/landing")).unwrap();
+            assert_eq!(synced(&sb, &w), SyncOutcome::Synced, "{damage}");
+            let mine = sb.origin_show("queries/mine.sql");
+            assert_eq!(mine.as_deref(), Some("mine\n"));
         }
     }
 
@@ -503,16 +874,14 @@ mod unix {
         let sb = Sandbox::new();
         let w = half_landed(&sb);
         // As when the whole program ended while git was landing.
-        let act = format!("touch '{}/dead'; {HALF}", sb.path().display());
-        let dead = format!(
-            "[ -e '{}/dead' ] && exit 1\ncase \" $* \" in {LAND}) {act};; esac\n\
-             exec \"$real\" \"$@\"",
-            sb.path().display()
-        );
-        sync(&sb, &w, &sb.wrapped(&dead), Role::Write).unwrap_err();
+        let act = HALF.replace("; exit 143", "");
+        sync(&sb, &w, &dies(&sb, &act), Role::Write).unwrap_err();
         assert_eq!(read(&w, "queries/a.sql").as_deref(), Some("theirs a\n"));
-        assert!(commit_pending(&binding(&w), SAVE_MESSAGE, &sb.options()).unwrap());
+        let save = || commit_pending(&binding(&w), SAVE_MESSAGE, &sb.options());
+        let got = save();
+        assert!(matches!(got, Err(SyncError::PutBack { .. })), "{got:?}");
         undone(&w);
+        assert!(save().unwrap(), "my typing is saved");
         let saved = sb.git(&w, &["show", "--name-only", "--format=", "HEAD"]);
         assert_eq!(saved, "queries/mine.sql\n");
         both_edits_conflict(&sb, &w);

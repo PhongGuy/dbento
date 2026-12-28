@@ -1,20 +1,26 @@
 //! The one step of a pull that changes the folder: from the branch's tip to a finished commit.
-//! A ref names that commit while git works, so a landing that stopped halfway can be undone.
+//! A ref names both ends while git works, so a landing that stopped halfway can be undone.
 
 use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read as _};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead as _, BufReader};
+use std::path::Path;
+
+use tempfile::TempDir;
 
 use super::commit::{failed, local, rev, unexpected, with_paths};
+use super::lock::git_dir;
 use super::shape::{Spot, folders_of, on_disk, paths, pathspec_file, spot, under};
-use super::way::refusal;
+use super::way::{Spots, refusal};
 use super::{GitError, GitOptions, SyncError, run};
 use crate::file_look::Look;
 
-/// Names the commit being landed; it is gone once the landing is over.
+/// Names the record of a landing, gone once that is over: a commit whose parents are the
+/// landing's start and its target, in this order.
 const JOURNAL: &str = "refs/dbento/landing";
+/// The folder in the git dir for what an undo replaced.
+const KEPT: &str = "dbento-kept";
 
 /// What a commit holds at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,13 +78,15 @@ pub(super) fn changes(
 /// Moves the branch and the folder from commit `from`, its tip, to `to`, which descends from it.
 /// Refuses, with nothing touched, over an unsaved change (`Unsaved`) or a file git does not hold
 /// (`InTheWay`) where the two commits differ. After any other error the folder is back at `from`,
-/// or [`undo_landing`] still has to put it there. A cancel does not stop it.
+/// with `PutBack` when that replaced something, or [`undo_landing`] still has to put it there. A
+/// cancel does not stop it.
 pub(crate) fn land(dir: &Path, from: &str, to: &str, opts: &GitOptions) -> Result<(), SyncError> {
     // Looked at before the journal exists: an undo could not tell an empty file of the user's
     // from one git had only begun to write.
     refusal(dir, from, to, opts)?;
     let steady = &steady(opts);
-    if let Err(e) = local(&["update-ref", JOURNAL, to], dir, steady) {
+    let record = record(dir, from, to, steady)?;
+    if let Err(e) = local(&["update-ref", JOURNAL, &record], dir, steady) {
         // Git may have failed after it wrote the ref, and nothing has begun yet.
         let _ = forget(dir, steady);
         return Err(e);
@@ -95,6 +103,7 @@ pub(crate) fn land(dir: &Path, from: &str, to: &str, opts: &GitOptions) -> Resul
     let merged = local(&merge, dir, steady);
     // Only the branch tells whether it landed: git can be stopped just after it moved it.
     match (merged, undo_landing(dir, opts)) {
+        (_, Err(e @ SyncError::PutBack { .. })) => Err(e),
         (_, Ok(true)) | (Ok(_), Err(_)) => Ok(()),
         (Ok(_), Ok(false)) => Err(unexpected("merge left the branch where it was")),
         (Err(e @ SyncError::Git(GitError::Failed { .. })), Ok(false)) => {
@@ -108,28 +117,81 @@ pub(crate) fn land(dir: &Path, from: &str, to: &str, opts: &GitOptions) -> Resul
     }
 }
 
-/// Settles a landing that did not finish: every path git had begun to change gets the branch's
-/// version back, and any other content is the user's and stays. Returns whether the last landing
-/// had in fact reached the branch; without one it does nothing. An error leaves it to be called
-/// again, and nothing may be saved before it succeeds. A cancel does not stop it.
+/// Settles a landing that did not finish: every path git had begun to change gets the version
+/// of the landing's start back, and any other content is the user's and stays, as does a path
+/// committed since. Returns whether the last landing had in fact reached the branch; without one,
+/// or on a branch that no longer holds its start, it touches no file. `PutBack` means it is done
+/// but replaced files that may have been the user's, now kept aside, and `BrokenRecord` that
+/// nobody can tell what to undo. Any other error leaves it to be called again, and nothing may be
+/// saved before it succeeds. A cancel does not stop it.
 pub(crate) fn undo_landing(dir: &Path, opts: &GitOptions) -> Result<bool, SyncError> {
     let opts = &steady(opts);
-    let Some(to) = rev(dir, JOURNAL, opts)? else {
+    let Some((from, to)) = recorded(dir, opts)? else {
         return Ok(false);
     };
     let head = rev(dir, "HEAD", opts)?.ok_or_else(|| unexpected("HEAD names no commit"))?;
-    let ancestor = ["merge-base", "--is-ancestor", &to, &head];
-    let out = run::git(&ancestor, dir, run::Reach::Local, opts)?;
-    let landed = match out.status.code() {
-        Some(0) => true,
-        Some(1) => false,
-        _ => return Err(failed(&ancestor, out.stderr)),
-    };
-    if !landed {
-        put_back(dir, &head, &to, opts)?;
+    let landed = holds(dir, &head, &to, opts)?;
+    let mut told = None;
+    if !landed && holds(dir, &head, &from, opts)? {
+        told = put_back(dir, &from, &to, &head, opts)?;
     }
-    forget(dir, opts)?;
-    Ok(landed)
+    let forgotten = forget(dir, opts);
+    match told {
+        Some(told) => Err(told),
+        None => forgotten.map(|()| landed),
+    }
+}
+
+/// Whether commit `tip` is `commit` or descends from it.
+fn holds(dir: &Path, tip: &str, commit: &str, opts: &GitOptions) -> Result<bool, SyncError> {
+    let ancestor = ["merge-base", "--is-ancestor", commit, tip];
+    let out = run::git(&ancestor, dir, run::Reach::Local, opts)?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(failed(&ancestor, out.stderr)),
+    }
+}
+
+/// Makes the record of a landing. It is never pushed, so its author is nobody in particular.
+fn record(dir: &Path, from: &str, to: &str, opts: &GitOptions) -> Result<String, SyncError> {
+    let who = ["AUTHOR", "COMMITTER"]
+        .into_iter()
+        .fold(opts.clone(), |opts, role| {
+            opts.env(format!("GIT_{role}_NAME"), "dbento")
+                .env(format!("GIT_{role}_EMAIL"), "dbento@potluck.invalid")
+        });
+    let tree = format!("{to}^{{tree}}");
+    let commit = ["commit-tree", &tree, "-p", from, "-p", to, "-m", "landing"];
+    let made = local(&commit, dir, &who)?;
+    Ok(String::from_utf8_lossy(&made).trim().to_owned())
+}
+
+/// The start and the target of the recorded landing, `None` without a record.
+fn recorded(dir: &Path, opts: &GitOptions) -> Result<Option<(String, String)>, SyncError> {
+    let path = || {
+        let out = local(&["rev-parse", "--git-path", JOURNAL], dir, opts)?;
+        Ok::<_, SyncError>(on_disk(dir, out.trim_ascii_end()))
+    };
+    if rev(dir, JOURNAL, opts)?.is_none() {
+        // Git finds nothing in a damaged file either.
+        let path = path()?;
+        return match path.symlink_metadata() {
+            Ok(meta) if !meta.is_dir() => Err(SyncError::BrokenRecord { path }),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(None),
+        };
+    }
+    let parents = format!("{JOURNAL}^@");
+    let args = ["rev-parse", &parents];
+    let out = run::git(&args, dir, run::Reach::Local, opts)?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let ends: Vec<&str> = text.lines().collect();
+    match (out.status.code(), &ends[..]) {
+        (Some(0), [from, to]) => Ok(Some(((*from).to_owned(), (*to).to_owned()))),
+        (Some(0 | 128), _) => Err(SyncError::BrokenRecord { path: path()? }),
+        _ => Err(failed(&args, out.stderr)),
+    }
 }
 
 fn forget(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
@@ -145,99 +207,210 @@ fn steady(opts: &GitOptions) -> GitOptions {
     }
 }
 
-/// Undoes what a stopped landing of `to` on `head` did to the index and the files.
-fn put_back(dir: &Path, head: &str, to: &str, opts: &GitOptions) -> Result<(), SyncError> {
-    let changes = changes(dir, head, to, opts)?;
-    if changes.is_empty() {
-        return Ok(());
+/// Undoes what a stopped landing from `from` to `to` did to the index and the files, but for
+/// paths changed between `from` and `head`. Returns `PutBack` when it is done and replaced what
+/// may be the user's. The same as an error means that the files are not all back yet; on any
+/// other error either nothing was touched or nothing was replaced that needs telling.
+fn put_back(
+    dir: &Path,
+    from: &str,
+    to: &str,
+    head: &str,
+    opts: &GitOptions,
+) -> Result<Option<SyncError>, SyncError> {
+    let mut changes = changes(dir, from, to, opts)?;
+    if head != from {
+        let since = self::changes(dir, from, head, opts)?;
+        let since = Spots::new(since.iter().map(|c| c.path.as_slice()));
+        changes.retain(|c| !since.meet(&c.path));
     }
-    // First, because it fails while a landing that outlived its Dbento still holds the index.
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    // Everything is judged before anything changes, attribute files included.
+    let Judged { git_wrote, unsure } = judge(dir, from, to, &changes, opts)?;
+    let kept = if unsure.is_empty() {
+        None
+    } else {
+        Some(keep_aside(dir, &unsure, opts)?)
+    };
+    // This fails while a landing that outlived its Dbento still holds the index. The copies then
+    // go again, as nothing they stand for was replaced.
     let list = pathspec_file(changes.iter().map(|c| c.path.as_slice()))?;
     local(&with_paths(&["reset", "-q", "HEAD"], &list), dir, opts)?;
     if rev(dir, "HEAD", opts)?.as_deref() != Some(head) {
         return Err(unexpected("the branch moved while a pull was undone"));
     }
-    let scratch = tempfile::tempdir()?;
-    let not_theirs = differing(dir, to, scratch.path().join("theirs"), opts)?;
-    let not_mine = differing(dir, head, scratch.path().join("mine"), opts)?;
-    // A file git wrote is the team's text or, cut short, the start of either side's.
-    let git_wrote = |c: &Change| -> Result<bool, SyncError> {
-        if c.new.is_some() && !not_theirs.contains(&c.path) {
-            return Ok(true);
+    let told = kept.map(|kept| SyncError::PutBack {
+        paths: unsure
+            .iter()
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect(),
+        kept: kept.keep(),
+    });
+    match (restore(dir, from, &changes, &git_wrote, opts), told) {
+        (Ok(()), told) => Ok(told),
+        (Err(_), Some(told)) => Err(told),
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// The files on disk that a stopped landing may have written.
+struct Judged<'a> {
+    git_wrote: HashSet<&'a [u8]>,
+    /// Those of `git_wrote` that are only the start of either side's: git was stopped in the
+    /// middle, or the user shortened the file.
+    unsure: Vec<&'a [u8]>,
+}
+
+/// Tells the files of `changes` that a landing from `from` to `to` wrote from the user's own.
+fn judge<'a>(
+    dir: &Path,
+    from: &str,
+    to: &str,
+    changes: &'a [Change],
+    opts: &GitOptions,
+) -> Result<Judged<'a>, SyncError> {
+    let mut files = Vec::new();
+    for c in changes {
+        if spot(dir, &c.path)? == Spot::File {
+            files.push(c);
         }
-        for (commit, entry) in [(to, &c.new), (head, &c.old)] {
-            if entry.as_ref().is_some_and(|e| !e.repository)
-                && is_start_of(dir, &c.path, commit, opts)?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    }
+    let is_file = |entry: &Option<Entry>| entry.as_ref().is_some_and(|e| !e.repository);
+    let theirs = files.iter().filter(|c| is_file(&c.new));
+    let theirs = written(dir, to, theirs.map(|c| c.path.as_slice()).collect(), opts)?;
+    let mine = files.iter().filter(|c| is_file(&c.old));
+    let mine = written(dir, from, mine.map(|c| c.path.as_slice()).collect(), opts)?;
+    let mut judged = Judged {
+        git_wrote: HashSet::new(),
+        unsure: Vec::new(),
     };
+    for c in files {
+        let path = c.path.as_slice();
+        let like = |side: &TempDir| likeness(&on_disk(dir, path), &on_disk(side.path(), path));
+        let theirs = like(&theirs)?;
+        if theirs != Likeness::Whole {
+            let mine = like(&mine)?;
+            if mine == Likeness::Whole || ![theirs, mine].contains(&Likeness::Start) {
+                continue;
+            }
+            judged.unsure.push(path);
+        }
+        judged.git_wrote.insert(path);
+    }
+    Ok(judged)
+}
+
+/// The files `paths` of `commit` as git writes them to disk, in a folder of their own. There git
+/// goes by the commit's own attributes, whatever the workspace holds by now.
+fn written(
+    dir: &Path,
+    commit: &str,
+    paths: Vec<&[u8]>,
+    opts: &GitOptions,
+) -> Result<TempDir, SyncError> {
+    let files = tempfile::tempdir()?;
+    // An empty list would mean every path.
+    if paths.is_empty() {
+        return Ok(files);
+    }
+    let scratch = tempfile::tempdir()?;
+    let aside = &opts.aside(scratch.path().join("index"));
+    local(&["read-tree", commit], dir, aside)?;
+    let mut there = OsString::from("--work-tree=");
+    there.push(files.path());
+    let list = pathspec_file(paths)?;
+    let mut checkout = vec![there];
+    checkout.extend(with_paths(&["checkout", "-q", commit], &list));
+    local(&checkout, dir, aside)?;
+    Ok(files)
+}
+
+/// How a file compares with another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Likeness {
+    Whole,
+    /// Shorter, and the same as far as it goes.
+    Start,
+    Other,
+}
+
+/// How the file at `path` compares with the one at `whole`, which may not be there.
+fn likeness(path: &Path, whole: &Path) -> io::Result<Likeness> {
+    let mut whole = match Look::regular(whole) {
+        Ok(whole) => BufReader::new(whole),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Likeness::Other),
+        Err(e) => return Err(e),
+    };
+    let mut found = BufReader::new(Look::regular(path)?);
+    loop {
+        let (a, b) = (found.fill_buf()?, whole.fill_buf()?);
+        let n = a.len().min(b.len());
+        if n == 0 {
+            return Ok(match (a.is_empty(), b.is_empty()) {
+                (true, true) => Likeness::Whole,
+                (true, false) => Likeness::Start,
+                (false, _) => Likeness::Other,
+            });
+        }
+        if a[..n] != b[..n] {
+            return Ok(Likeness::Other);
+        }
+        found.consume(n);
+        whole.consume(n);
+    }
+}
+
+/// Copies the files `paths` into a new folder in the git dir, each at its own path there. The
+/// folder goes again unless the caller keeps it.
+fn keep_aside(dir: &Path, paths: &[&[u8]], opts: &GitOptions) -> Result<TempDir, SyncError> {
+    let all = git_dir(dir, opts)?.join(KEPT);
+    fs::create_dir_all(&all)?;
+    let kept = tempfile::Builder::new().prefix("pull-").tempdir_in(all)?;
+    for path in paths {
+        let to = on_disk(kept.path(), path);
+        if let Some(folder) = to.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let mut copy = fs::File::create(to)?;
+        io::copy(&mut Look::regular(&on_disk(dir, path))?, &mut copy)?;
+        copy.sync_all()?;
+    }
+    Ok(kept)
+}
+
+/// Gives every path of `changes` that is missing or in `git_wrote` the version of `from` back.
+fn restore(
+    dir: &Path,
+    from: &str,
+    changes: &[Change],
+    git_wrote: &HashSet<&[u8]>,
+    opts: &GitOptions,
+) -> Result<(), SyncError> {
     // What only the team has goes first, since it may stand where a file of mine belongs.
     for c in changes.iter().filter(|c| c.old.is_none()) {
-        if spot(dir, &c.path)? == Spot::File && git_wrote(c)? {
+        if git_wrote.contains(c.path.as_slice()) && spot(dir, &c.path)? == Spot::File {
             fs::remove_file(on_disk(dir, &c.path))?;
         }
     }
     let mut back = Vec::new();
     for c in changes.iter().filter(|c| c.old.is_some()) {
         if spot(dir, &c.path)? == Spot::Folder {
-            drop_empty_folders(dir, &c.path, &changes)?;
+            drop_empty_folders(dir, &c.path, changes)?;
         }
-        let restore = match spot(dir, &c.path)? {
-            Spot::Missing => true,
-            Spot::File => not_mine.contains(&c.path) && git_wrote(c)?,
-            Spot::Folder | Spot::Other => false,
-        };
-        if restore {
-            back.push(c.path.as_slice());
+        let path = c.path.as_slice();
+        match spot(dir, path)? {
+            Spot::Missing => back.push(path),
+            Spot::File if git_wrote.contains(path) => back.push(path),
+            Spot::File | Spot::Folder | Spot::Other => {}
         }
     }
     if !back.is_empty() {
         let list = pathspec_file(back)?;
-        local(&with_paths(&["checkout", "-q", head], &list), dir, opts)?;
+        local(&with_paths(&["checkout", "-q", from], &list), dir, opts)?;
     }
     Ok(())
-}
-
-/// The paths of commit `tree` whose file on disk is missing or another, by way of a throwaway
-/// index at `index`.
-fn differing(
-    dir: &Path,
-    tree: &str,
-    index: PathBuf,
-    opts: &GitOptions,
-) -> Result<HashSet<Vec<u8>>, SyncError> {
-    let opts = &GitOptions {
-        index: Some(index),
-        ..opts.clone()
-    };
-    local(&["read-tree", tree], dir, opts)?;
-    local(&["update-index", "-q", "--refresh"], dir, opts)?;
-    let out = local(&["diff-files", "--name-only", "-z"], dir, opts)?;
-    Ok(paths(&out).map(<[u8]>::to_vec).collect())
-}
-
-/// Whether the file at `path` is `commit`'s, as git writes it to disk, or only its beginning.
-fn is_start_of(
-    dir: &Path,
-    path: &[u8],
-    commit: &str,
-    opts: &GitOptions,
-) -> Result<bool, SyncError> {
-    let mut spec = OsString::from(format!("{commit}:"));
-    spec.push(on_disk(Path::new(""), path));
-    let whole = local(
-        &[OsStr::new("cat-file"), OsStr::new("--filters"), &spec],
-        dir,
-        opts,
-    )?;
-    let mut found = Vec::new();
-    Look::regular(&on_disk(dir, path))?
-        .take(whole.len() as u64 + 1)
-        .read_to_end(&mut found)?;
-    Ok(whole.starts_with(&found))
 }
 
 /// Removes the folder at `path` and those the landing made in it, as far as they are empty.

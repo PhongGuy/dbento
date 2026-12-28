@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
     AccountRecord, ApiError, BindingRecord, ConflictStore, PotluckClient, RemoteWorkspace, Role,
-    ServerUrl, SyncOutcome, TeamAccount, TeamFile, TeamFileError, TeamToken, TokenStore,
+    ServerUrl, SyncOutcome, TeamAccount, TeamFile, TeamFileError, TeamToken, TokenStore, drop_kept,
     public_url_of, sync_once,
 };
 use crate::git::run::{self, Reach};
@@ -899,10 +899,7 @@ fn kept(e: LandError, rel: &str) -> TeamResolveError {
 /// Drops `rel`'s saved copy and delete mark, then the folders they leave empty.
 fn forget(store: &ConflictStore, rel: &str) -> io::Result<()> {
     for path in [store.copy_path(rel), store.mark_path(rel)] {
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        drop_kept(&path)?;
     }
     // Every folder between rel and the store root, deepest first; non-empty ones stay.
     for parent in Path::new(rel).ancestors().skip(1) {
