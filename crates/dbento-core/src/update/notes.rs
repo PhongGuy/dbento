@@ -49,6 +49,16 @@ struct RawItem {
     text: String,
     #[serde(default)]
     pr: Option<u64>,
+    #[serde(default)]
+    issues: Vec<RawIssue>,
+}
+
+#[derive(Deserialize)]
+struct RawIssue {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    issue: Option<u64>,
 }
 
 /// The release notes document: every release it lists, sanitised.
@@ -86,6 +96,15 @@ pub struct Group {
 pub struct Item {
     text: String,
     pr: Option<u64>,
+    issues: Vec<Issue>,
+}
+
+/// One issue a change closed.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    text: String,
+    number: Option<u64>,
 }
 
 /// What kind of change a group lists.
@@ -217,14 +236,7 @@ impl ReleaseEntry {
 impl Group {
     // A group whose items all sanitise to nothing is dropped, as is an empty item.
     fn from_raw(raw: RawGroup) -> Option<Group> {
-        let items: Vec<Item> = raw
-            .items
-            .into_iter()
-            .filter_map(|i| {
-                let text = clean(&i.text);
-                (!text.is_empty()).then_some(Item { text, pr: i.pr })
-            })
-            .collect();
+        let items: Vec<Item> = raw.items.into_iter().filter_map(Item::from_raw).collect();
         if items.is_empty() {
             return None;
         }
@@ -256,6 +268,20 @@ impl Group {
 }
 
 impl Item {
+    fn from_raw(raw: RawItem) -> Option<Item> {
+        let issues = raw.issues.into_iter().filter_map(|i| {
+            Some(Issue {
+                text: non_empty(Some(&i.text))?,
+                number: i.issue,
+            })
+        });
+        Some(Item {
+            text: non_empty(Some(&raw.text))?,
+            pr: raw.pr,
+            issues: issues.collect(),
+        })
+    }
+
     /// The change, as plain text.
     pub fn text(&self) -> &str {
         &self.text
@@ -264,6 +290,23 @@ impl Item {
     /// The pull request number, never meant to be rendered as a link.
     pub fn pr(&self) -> Option<u64> {
         self.pr
+    }
+
+    /// The issues the change closed, none of them empty; no list when it closed fewer than two.
+    pub fn issues(&self) -> &[Issue] {
+        &self.issues
+    }
+}
+
+impl Issue {
+    /// The issue's title, as plain text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The issue number, never meant to be rendered as a link.
+    pub fn number(&self) -> Option<u64> {
+        self.number
     }
 }
 

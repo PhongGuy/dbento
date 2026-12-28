@@ -66,6 +66,28 @@ fn escape_controls_and_bidi_are_stripped_from_every_text() {
 }
 
 #[test]
+fn an_item_lists_the_issues_it_closed() {
+    let n = ReleaseNotes::parse(&doc(&format!(
+        r##"{{"version":"1.0.0","groups":[{{"items":[
+            {{"text":"two fixes","pr":7,"issues":[{{"text":"\u001b[31mred\u202e","issue":4}},{{"text":"\u0007","issue":5}},
+              {{"text":"{}"}}]}},{{"text":"alone","pr":8}}]}}]}}"##,
+        "x".repeat(501)
+    )))
+    .unwrap();
+    let items = n.releases()[0].groups()[0].items();
+    let issues: Vec<_> = items[0]
+        .issues()
+        .iter()
+        .map(|i| (i.text().to_owned(), i.number()))
+        .collect();
+    assert_eq!(
+        issues,
+        [("[31mred".to_owned(), Some(4)), ("x".repeat(500), None)]
+    );
+    assert!(items[1].issues().is_empty());
+}
+
+#[test]
 fn an_item_over_500_chars_is_cut_to_500() {
     let long = "é".repeat(501);
     let n = ReleaseNotes::parse(&doc(&format!(

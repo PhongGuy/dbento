@@ -97,8 +97,14 @@ The platform tokens are `linux`, `windows`, `macos-arm64` and `macos-intel`. The
    gh run watch <id> --exit-status
    ```
 
-3. `git tag v<version>`
-4. `git push origin v<version>`
+3. Read the notes this release will get. Under each pull request that closed two or more issues they list each issue under the name of its heading in the pull request, `## <name> (#<number>)`, or its own title where there is no heading. Once the tag is pushed those names are in the signed notes the app shows. Reword a name that says nothing to a user, and correct a wrong label, on the pull request or issue itself:
+
+   ```sh
+   gh api 'repos/{owner}/{repo}/releases/generate-notes' -f tag_name=v<version> -f target_commitish=master -f previous_tag_name=v<previous> --jq .body | scripts/release-issues.sh
+   ```
+
+4. `git tag v<version>`
+5. `git push origin v<version>`
 
 The guard fails on a tag that does not match the workspace version, before any build starts. A branch can only start a dry run. A run dispatched on a tag ref with `dry_run=false` drafts a release too, exactly as pushing the tag does. One dispatched on a tag ref with `dry_run=true` attests (after approval) but drafts nothing.
 
@@ -117,7 +123,7 @@ The guard fails on a tag that does not match the workspace version, before any b
 4. Check that the Windows installer and CLI zip carry their plain versioned names.
 5. Install the `.deb` on stock Ubuntu 24.04; it installs `/usr/bin/dbento` and `/usr/bin/dbento-app`.
 6. Check that each package and CLI archive holds `THIRD-PARTY-NOTICES.html`, and that the release carries no loose copy.
-7. Edit the notes: replace the intro placeholder with one to three sentences on this release's headline changes, and reword What's Changed where it helps.
+7. Edit the notes: replace the intro placeholder with one to three sentences on this release's headline changes, and reword What's Changed where it helps. An edit here changes this page, and what later releases tell the app about this one, but not the signed notes of this release.
 8. Check the placeholder is gone; this must print `0`:
 
    ```sh
