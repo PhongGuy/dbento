@@ -14,7 +14,8 @@ use dbento_core::{
 };
 use dbento_mcp::McpOptions;
 use dbento_testkit::{
-    LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, libsql_server, private_libsql_server,
+    LIBSQL_SECRET_VAR, LibsqlFront, LibsqlServer, blockable_libsql_server, libsql_server,
+    private_libsql_server,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResult, ProgressNotificationParam, ServerResult};
 use rmcp::service::RequestHandle;
@@ -439,6 +440,43 @@ async fn a_statement_the_server_refused_to_run_is_recorded_as_failed() {
             "{sql}"
         );
     }
+}
+
+/// Runs the approved `sql`, which must fail in the database: the call's message and what became of
+/// the grant.
+async fn failed_run(mcp: &TestServer, sql: &str) -> (String, GrantState) {
+    let id = decided(mcp, sql, Decision::Approve).await;
+    let e = refused(mcp, "execute", sql).await;
+    assert_eq!(e["code"], "database", "{sql}: {e}");
+    let message = e["message"].as_str().unwrap().to_owned();
+    (message, mcp.approvals().grant_state(&id))
+}
+
+#[tokio::test]
+async fn an_approved_write_that_a_fail_rule_cut_short_stays_unknown() {
+    let server = libsql_server().await;
+    server
+        .run(&["CREATE TABLE ex_or_fail(a INTEGER PRIMARY KEY)"])
+        .await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    let sql = "INSERT OR FAIL INTO ex_or_fail VALUES (1), (2), (1)";
+    let (message, state) = failed_run(&mcp, sql).await;
+    assert_eq!(state, GrantState::Started, "{message}");
+    assert_eq!(message.matches("check before").count(), 1, "{message}");
+    assert_eq!(rows(&mcp, "ex_or_fail").await, "2", "two rows stay");
+}
+
+/// The server describes the write as usual and refuses it only when asked to run it.
+#[tokio::test]
+async fn an_approved_write_the_server_blocks_is_recorded_as_failed() {
+    let server = blockable_libsql_server().await;
+    seed(&server, "ex_blocked").await;
+    server.block_writes().await;
+    let mcp = TestServer::libsql(&server, json!({}), "").await;
+    let (message, state) = failed_run(&mcp, "INSERT INTO ex_blocked VALUES (3)").await;
+    assert_eq!(state, GrantState::Failed, "{message}");
+    assert!(!message.contains("check before"), "{message}");
+    assert_eq!(rows(&mcp, "ex_blocked").await, "2");
 }
 
 #[tokio::test]

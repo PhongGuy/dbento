@@ -235,6 +235,7 @@ mod sqlite_busy;
 mod sqlite_classify;
 mod sqlite_exec;
 mod sqlite_explain;
+mod sqlite_fail;
 mod sqlite_followups;
 mod sqlite_introspect;
 mod sqlite_journal;

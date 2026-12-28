@@ -33,6 +33,8 @@ pub(crate) enum Entry {
     Failed {
         code: String,
         message: String,
+        /// Whether the server surely never ran the statement.
+        unrun: bool,
     },
 }
 
@@ -128,6 +130,9 @@ struct WireError {
     code: String,
 }
 
+/// The code of an error a replica passes on from its primary, which says nothing of what ran there.
+const PROXIED: &str = "PROXY_ERROR";
+
 /// The cursor body's first line.
 #[derive(Deserialize)]
 struct Header {
@@ -140,6 +145,8 @@ fn protocol(e: &serde_json::Error) -> Cut {
 }
 
 /// One entry line: `replication_index` is `Ok(None)`; an unknown type is `Cut::Unknown(type)`.
+/// A failure's `unrun` holds as far as the line alone tells; `Cursor` clears it once the statement
+/// began.
 pub(crate) fn entry(line: &[u8]) -> Result<Option<Entry>, Cut> {
     fn parse<'a, T: Deserialize<'a>>(line: &'a [u8]) -> Result<T, Cut> {
         serde_json::from_slice(line).map_err(|e| protocol(&e))
@@ -154,6 +161,7 @@ pub(crate) fn entry(line: &[u8]) -> Result<Option<Entry>, Cut> {
         "step_error" | "error" => {
             let error = parse::<ErrorLine>(line)?.error;
             Entry::Failed {
+                unrun: tag.kind == "step_error" && error.code != PROXIED,
                 code: error.code,
                 message: error.message,
             }
@@ -245,9 +253,16 @@ impl Cursor {
                 // The server's error text is quoted to the user, so it is redacted and cut short.
                 let token = self.token.as_ref().map(Secret::expose);
                 return Ok(Some(match entry {
-                    Entry::Failed { code, message } => Entry::Failed {
+                    // The server names the columns once a statement is prepared and before it
+                    // runs, so the step's own error ahead of them is about one that never ran.
+                    Entry::Failed {
+                        code,
+                        message,
+                        unrun,
+                    } => Entry::Failed {
                         code: quote(&code, token),
                         message: quote(&message, token),
+                        unrun: unrun && !self.began,
                     },
                     other @ (Entry::Begin(_) | Entry::Row(_) | Entry::End { .. }) => other,
                 }));

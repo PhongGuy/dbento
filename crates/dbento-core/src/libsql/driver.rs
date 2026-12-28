@@ -1111,6 +1111,12 @@ impl Drop for Taken<'_> {
     }
 }
 
+/// A statement's own error, with the proof that it saved nothing when the server never ran it.
+fn own_error(code: String, message: String, unrun: bool) -> ExecuteError {
+    let error = ExecuteError::database(code, message);
+    if unrun { error.saving_nothing() } else { error }
+}
+
 /// Reads the cursor in `slot` on to its terminal entry, discarding rows. `Some` holds the
 /// statement's own failure, if it ended in one; `None` is a cut.
 async fn read_to_end(slot: &mut Option<Cursor>) -> Option<Option<ExecuteError>> {
@@ -1119,9 +1125,11 @@ async fn read_to_end(slot: &mut Option<Cursor>) -> Option<Option<ExecuteError>> 
         match cursor.next().await {
             Ok(Some(Entry::Row(_) | Entry::Begin(_))) => {}
             Ok(Some(Entry::End { .. })) => return Some(None),
-            Ok(Some(Entry::Failed { code, message })) => {
-                return Some(Some(ExecuteError::database(code, message)));
-            }
+            Ok(Some(Entry::Failed {
+                code,
+                message,
+                unrun,
+            })) => return Some(Some(own_error(code, message, unrun))),
             Ok(None) | Err(_) => return None,
         }
     }
@@ -1374,9 +1382,11 @@ impl LibsqlStream {
                 self.builder = BatchBuilder::new(self.columns.len());
                 Ok(self.columns.clone())
             }
-            Ok(Some(Entry::Failed { code, message })) => {
-                Err(self.ended_in_error(code, message).await)
-            }
+            Ok(Some(Entry::Failed {
+                code,
+                message,
+                unrun,
+            })) => Err(self.ended_in_error(code, message, unrun).await),
             // A row or an end before the columns is not the Hrana this reader expects.
             Ok(Some(Entry::Row(_) | Entry::End { .. }) | None) | Err(_) => {
                 self.stop();
@@ -1436,8 +1446,8 @@ impl LibsqlStream {
 
     /// `terminal` for a statement that ended in its own error, which stands whatever the check
     /// finds.
-    async fn ended_in_error(&mut self, code: String, message: String) -> ExecuteError {
-        let error = || ExecuteError::database(code.clone(), message.clone());
+    async fn ended_in_error(&mut self, code: String, message: String, unrun: bool) -> ExecuteError {
+        let error = || own_error(code.clone(), message.clone(), unrun);
         self.failed = Some(error());
         let _ = self.terminal().await;
         self.failed = None;
@@ -2142,8 +2152,12 @@ impl Driver for LibsqlDriver {
                     }
                 }
                 Ok(Some(Entry::End { affected })) => return stream.ended(affected).await,
-                Ok(Some(Entry::Failed { code, message })) => {
-                    let error = stream.ended_in_error(code, message).await;
+                Ok(Some(Entry::Failed {
+                    code,
+                    message,
+                    unrun,
+                })) => {
+                    let error = stream.ended_in_error(code, message, unrun).await;
                     let batch = stream.flush();
                     return stream.deliver(batch, Err(error));
                 }

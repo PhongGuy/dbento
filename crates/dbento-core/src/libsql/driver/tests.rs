@@ -4492,6 +4492,57 @@ async fn a_write_a_proxy_answers_with_429_says_it_may_have_committed() {
     }
 }
 
+/// sqld names the columns before it runs a statement, so its own error before that is about one that
+/// never ran. No other order, and no other sender, proves anything.
+#[tokio::test]
+async fn an_error_proves_that_nothing_was_saved_only_as_the_steps_own_before_its_columns() {
+    let failed = |kind: &str, code: &str| {
+        json!({"type": kind, "step": 0, "error": {"message": "no", "code": code}}).to_string()
+    };
+    let unprepared = failed("step_error", "SQLITE_UNKNOWN");
+    let blocked = failed("step_error", "BLOCKED");
+    // A replica passes on what its primary said, and drops what came before it.
+    let proxied = failed("step_error", "PROXY_ERROR");
+    // The batch's own error may come once the statement was handed on.
+    let batch = failed("error", "SQLITE_UNKNOWN");
+    let c1 = head("c1");
+    let cases: [(&str, bool, &[&str]); 9] = [
+        ("unprepared", true, &[&unprepared]),
+        ("blocked", true, &[&blocked]),
+        ("a constraint before the columns", true, &[FAILED]),
+        ("a constraint", false, &[BEGIN_NONE, FAILED]),
+        (
+            "unprepared after the columns",
+            false,
+            &[BEGIN_NONE, &unprepared],
+        ),
+        ("a replica's", false, &[&proxied]),
+        (
+            "a replica's after the columns",
+            false,
+            &[BEGIN_NONE, &proxied],
+        ),
+        ("the batch's", false, &[&batch]),
+        (
+            "the batch's after the columns",
+            false,
+            &[BEGIN_NONE, &batch],
+        ),
+    ];
+    for (name, proved, lines) in cases {
+        for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+            let body = [&[c1.as_str()][..], lines].concat();
+            let end = autocommit_write_answered(caller, chunked(&body, true)).await;
+            let case = format!("{name}, {caller:?}: {end:?}");
+            assert_eq!(proves_unsaved(&end), proved, "{case}");
+            let e = end.expect_err(name);
+            assert!(matches!(e, ExecuteError::Database { .. }), "{case}");
+            let doubt = e.unsure_write(Engine::Libsql, FAILED_WRITE);
+            assert_eq!(doubt.is_some(), !proved, "{case}");
+        }
+    }
+}
+
 /// The proof comes from how the request failed. What the statement was read as only decides
 /// whether a failure that proves nothing says so.
 #[tokio::test]
