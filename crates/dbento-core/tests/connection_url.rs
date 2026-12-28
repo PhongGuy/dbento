@@ -1,6 +1,7 @@
 //! Pasted connection URLs: what each part becomes, and that no part of a password shows.
 use dbento_core::{
-    ConnectionUrlError as E, Engine, TlsMode, UrlNote, is_connection_url, parse_connection_url,
+    ConnectionUrlError as E, Engine, PasteInto, TlsMode, UrlConnection, UrlNote,
+    read_pasted_connection,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
@@ -19,11 +20,20 @@ fn note(n: &UrlNote) -> String {
         UrlNote::ClientFilesDropped | _ => "unexpected".into(),
     }
 }
+/// What a Postgres form reads out of a text pasted into a server field; None is ordinary text.
+pub fn read(text: &str) -> Option<Result<UrlConnection, E>> {
+    read_pasted_connection(text, Engine::Postgres, PasteInto::Server)
+}
 /// `<engine> <user>@<host>:<port>/<database>` or the uri, url or path, then `pw=`, TLS, files, notes.
 pub fn show(url: &str) -> String {
-    let c = match parse_connection_url(url) {
-        Ok(c) => c,
-        Err(e) => return format!("{e:?}"),
+    shown(read(url))
+}
+/// [`show`] for a reading made elsewhere, `None` for ordinary text.
+pub fn shown(read: Option<Result<UrlConnection, E>>) -> String {
+    let c = match read {
+        Some(Ok(c)) => c,
+        Some(Err(e)) => return format!("{e:?}"),
+        None => return "None".into(),
     };
     let s = &c.spec;
     let t = |v: &Option<String>| v.clone().unwrap_or_default();
@@ -88,7 +98,11 @@ pub fn encoded(pw: &str) -> String {
 }
 /// Every three-character run of `pw`, or lettered piece, that anything but the secret shows.
 pub fn leaks(url: &str, pw: &str) -> Vec<String> {
-    let seen = match parse_connection_url(url) {
+    leaked(read(url), pw)
+}
+/// [`leaks`] for a reading made elsewhere. Ordinary text would land in sight, so it fails.
+pub fn leaked(read: Option<Result<UrlConnection, E>>, pw: &str) -> Vec<String> {
+    let seen = match read.expect("a text with a password never lands") {
         Ok(c) => {
             let says: Vec<String> = c.notes.iter().map(ToString::to_string).collect();
             format!("{c:?} {says:?}")
@@ -103,7 +117,7 @@ pub fn leaks(url: &str, pw: &str) -> Vec<String> {
 }
 /// The secret parsed from `url`, or None when the URL is refused.
 pub fn secret(url: &str) -> Option<String> {
-    let c = parse_connection_url(url).ok()?;
+    let c = read(url)?.ok()?;
     Some(
         c.password
             .map(|p| p.expose().to_owned())
@@ -136,7 +150,7 @@ fn edges() {
         ),
         ("postgres://app@h/a\npostgres://app@h/b", "SeveralLines"),
         ("psql postgres://app@h/d", "NotAUrl"),
-        ("hello", "NotAUrl"),
+        ("hello", "None"),
         ("cockroachdb://a:b@h/d", "UnknownScheme"),
         ("mysql+srv://a:b@h/d", "UnknownScheme"),
         (
@@ -434,7 +448,7 @@ fn names_and_places() {
         ("mysql://a@10.0.0.5", None),
         ("mysql://a@[::1]", None),
     ] {
-        let c = parse_connection_url(url).unwrap();
+        let c = read(url).unwrap().unwrap();
         assert_eq!(c.suggested_name.as_deref(), name, "{url}");
     }
     for (url, here) in [
@@ -442,14 +456,10 @@ fn names_and_places() {
         ("postgres://a@/d?host=/run/pg", true),
         ("postgres://a@db.co/d", false),
     ] {
-        assert_eq!(
-            parse_connection_url(url).unwrap().on_this_machine(),
-            here,
-            "{url}"
-        );
+        assert_eq!(read(url).unwrap().unwrap().on_this_machine(), here, "{url}");
     }
     assert_eq!(
-        parse_connection_url("mariadb://a@h").unwrap().spec.engine,
+        read("mariadb://a@h").unwrap().unwrap().spec.engine,
         Engine::Mysql
     );
 }
@@ -483,7 +493,7 @@ fn what_must_stay_out_of_a_visible_field() {
         "DB=\"jdbc:postgresql:shop?password=x\" # shop",
         "shop\nDB='jdbc:postgresql:shop?password=x",
     ] {
-        assert!(is_connection_url(text), "{text}");
+        assert!(read(text).is_some(), "{text}");
     }
     for text in [
         "",
@@ -499,7 +509,128 @@ fn what_must_stay_out_of_a_visible_field() {
         "HOST=redis:6379\nmy-jdbc:x",
         "see sqlite:x",
     ] {
-        assert!(!is_connection_url(text), "{text}");
+        assert!(read(text).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn a_login_is_seen_behind_a_user_name_that_holds_an_at_sign() {
+    for form in [
+        Engine::Postgres,
+        Engine::Mysql,
+        Engine::Mssql,
+        Engine::Redis,
+    ] {
+        for text in [
+            "ada@corp.com:Q9z@proxy",
+            "ops@corp:Q9z@jump",
+            "ops@corp:Q9z@jump:22",
+            "'ada@corp.com:Q9z@db.co/shop'",
+            "app:Q@9z@db.co",
+        ] {
+            let read = read_pasted_connection(text, form, PasteInto::Server);
+            let error = read.expect("kept out").expect_err("read in two ways");
+            assert_eq!(error, E::UnclearLogin, "{text}");
+        }
+        for text in [
+            "git@host:path",
+            "ops@jump",
+            "ops@corp.com@jump",
+            "2001:db8::7",
+            "[::1]:5432",
+            "db.co:5432",
+            r"C:\data\a@b.db",
+            r"C:\a@b\c@d.db",
+            "ada.lovelace@corp.example",
+            "db.corp.example",
+        ] {
+            let read = read_pasted_connection(text, form, PasteInto::Server);
+            assert!(read.is_none(), "{text}");
+        }
+    }
+}
+
+const EVERY_ENGINE: [Engine; 11] = [
+    Engine::Postgres,
+    Engine::Mysql,
+    Engine::Mssql,
+    Engine::Sqlite,
+    Engine::Duckdb,
+    Engine::Redis,
+    Engine::Mongodb,
+    Engine::Libsql,
+    Engine::Surrealdb,
+    Engine::Dynamodb,
+    Engine::S3,
+];
+
+// A URL copied from behind its scheme reads as the same login without the slashes.
+#[test]
+fn a_login_copied_with_its_slashes_is_read_as_the_one_without() {
+    for form in EVERY_ENGINE {
+        for (text, bare) in [
+            ("//app:Q9z@db.co/shop", "app:Q9z@db.co/shop"),
+            ("//app:Q9z@db.co", "app:Q9z@db.co"),
+            ("'//app:Q9z@db.co'", "'app:Q9z@db.co'"),
+            ("///app:Q9z@db.co", "app:Q9z@db.co"),
+            ("//app:Q9/z@db.co", "app:Q9/z@db.co"),
+            ("//ada@corp.com:Q9z@db.co", "ada@corp.com:Q9z@db.co"),
+            ("# db\n //app:Q9z@db.co/shop \n", "app:Q9z@db.co/shop"),
+            ("db.co\n//app:Q9z@db.co", "db.co\napp:Q9z@db.co"),
+        ] {
+            let read = |text| shown(read_pasted_connection(text, form, PasteInto::Server));
+            assert_ne!(read(text), "None", "{form:?} {text}");
+            assert_eq!(read(text), read(bare), "{form:?} {text}");
+        }
+    }
+    let shop = shown(read("//app:Q9z@db.co/shop"));
+    assert_eq!(shop, "postgres app@db.co:/shop pw=Q9z");
+}
+
+#[test]
+fn a_login_copied_with_its_slashes_is_no_file() {
+    for form in EVERY_ENGINE {
+        for text in [
+            "//app:Q9z@db.co/shop",
+            "//app:Q9z@db.co",
+            "'//app:Q9z@db.co'",
+            "///app:Q9z@db.co",
+            "//app:Q9/z@db.co/shop",
+            "//ada@corp.com:Q9z@db.co",
+            "x.db\n  //app:Q9z@db.co/shop",
+        ] {
+            let read = read_pasted_connection(text, form, PasteInto::File);
+            let error = read.expect(text).expect_err("no engine is named");
+            assert_eq!(error, E::NoEngine, "{form:?} {text}");
+        }
+    }
+}
+
+#[test]
+fn a_share_and_a_socket_folder_are_no_login() {
+    for form in EVERY_ENGINE {
+        for text in [
+            "//server/share",
+            "//server/share/a.db",
+            "//ops@server/share/a.db",
+            "/var/run/postgresql",
+            "/run/x:y@z",
+        ] {
+            for into in [PasteInto::Server, PasteInto::File] {
+                let read = read_pasted_connection(text, form, into);
+                assert!(read.is_none(), "{form:?} {into:?} {text}");
+            }
+        }
+        for text in [
+            "//server/share/a:b@c.db",
+            "'//server/share/a:b@c.db'",
+            "///tmp/a:b@c.db",
+            "/a:b@c.db",
+            "a:b@c.db",
+        ] {
+            let read = read_pasted_connection(text, form, PasteInto::File);
+            assert!(read.is_none(), "{form:?} {text}");
+        }
     }
 }
 
@@ -511,7 +642,7 @@ fn a_password_option_of_an_unknown_scheme_stays_out_of_a_visible_field() {
         "redshift://h:5439/shop?PASSWORD=S3cret",
         "https://h:8443/?user=default&password=S3cret",
     ] {
-        assert!(is_connection_url(text), "{text}");
+        assert!(read(text).is_some(), "{text}");
     }
 }
 
@@ -525,7 +656,7 @@ fn a_jdbc_url_stays_out_of_a_visible_field_wherever_it_stands() {
         "my-jdbc:x and jdbc:x",
         "see jdbc:x\nand sqlite:x",
     ] {
-        assert!(is_connection_url(text), "{text}");
+        assert!(read(text).is_some(), "{text}");
     }
     for text in [
         "my-jdbc:x",
@@ -534,17 +665,17 @@ fn a_jdbc_url_stays_out_of_a_visible_field_wherever_it_stands() {
         "1jdbc:x",
         "\u{e9}jdbc:x",
     ] {
-        assert!(!is_connection_url(text), "{text}");
+        assert!(read(text).is_none(), "{text}");
     }
 }
 
 #[test]
 fn a_port_after_a_file_scheme_is_no_url() {
     for text in ["file:8080", "sqlite:8080", "DUCKDB:5432", "a\nfile:8080"] {
-        assert!(!is_connection_url(text), "{text}");
+        assert!(read(text).is_none(), "{text}");
     }
     for text in ["file:8080.db", "file:", "file:8080\nsqlite:a.db"] {
-        assert!(is_connection_url(text), "{text}");
+        assert!(read(text).is_some(), "{text}");
     }
 }
 
@@ -670,6 +801,30 @@ fn wording() {
             },
             "Dbento cannot open MotherDuck databases.",
         ),
+        (
+            E::UnclearEngine,
+            "This connection string does not say which database it is for. If it is for SQL Server, choose SQL Server and paste it again. Otherwise type the fields by hand.",
+        ),
+        (
+            E::OtherString,
+            "Dbento cannot fill the form from this kind of connection string. Type the fields by hand.",
+        ),
+        (
+            E::UnclearString,
+            "The connection string can be read in more than one way. Copy it without quotes around it and with single backslashes, put a value that holds ; or a quote in double quotes, or type the fields by hand.",
+        ),
+        (
+            E::NoEngine,
+            "The text holds a login but does not say which database it is for. Put the scheme in front, such as postgres://, or type the fields by hand.",
+        ),
+        (
+            E::UnclearLogin,
+            "The login can be read in more than one way. Put the scheme in front, such as postgres://, and in the password write @ as %40, / as %2F, ? as %3F, # as %23 and % as %25.",
+        ),
+        (
+            E::UnclearFile,
+            "Options in a file URL start with ?. Write & in the path as %26 and ; as %3B, or type the path by hand.",
+        ),
     ] {
         assert_eq!(error.to_string(), says);
     }
@@ -695,5 +850,5 @@ fn a_socket_folder_keeps_its_colons_and_an_option_host_keeps_the_port() {
             "mysql app@h:/shop pw=- off plaintext",
         ),
     ]);
-    assert!(is_connection_url("jdbc:sqlite:a.db"));
+    assert!(read("jdbc:sqlite:a.db").is_some());
 }

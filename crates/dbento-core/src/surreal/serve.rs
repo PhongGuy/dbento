@@ -245,6 +245,9 @@ struct Run {
     expected: u64,
     /// The server's count.
     statements: u64,
+    /// What the unit's text says it writes.
+    classified: Writes,
+    /// The same, or Unknown where the server counts statements the text did not show.
     writes: Writes,
     fence: Option<[u8; 16]>,
     transaction: bool,
@@ -295,14 +298,15 @@ fn first_result(unit: &str, class: &Classification) -> Handed {
 }
 
 /// A later result of the running `unit`. It asks for no confirmation, since the unit's first
-/// result did, but carries the unit's writes.
-fn later_result(unit: &str) -> Handed {
+/// result did, but carries the unit's `writes`. A unit can have thousands of results, so nothing
+/// here may read its text.
+fn later_result(unit: &str, writes: Writes) -> Handed {
     Handed {
         prepared: Prepared {
             sql: unit.to_owned(),
             column_count: None,
             classification: Classification {
-                writes: surreal_classification(unit).writes,
+                writes,
                 unguarded: Vec::new(),
                 transaction_control: false,
                 categories: Vec::new(),
@@ -450,7 +454,8 @@ impl Served {
                         }
                         if current.index < current.expected && !current.ended {
                             later = true;
-                            let _ = reply.send(Some(Ok(later_result(&current.text))));
+                            let _ = reply
+                                .send(Some(Ok(later_result(&current.text, current.classified))));
                             continue;
                         }
                         if let Some(done) = run.take() {
@@ -538,10 +543,15 @@ impl Served {
     // session also refuses a sure write, and transaction control, which the fence owns.
     fn refusal(&self, unit: &Unit, class: &Classification) -> Option<ExecuteError> {
         if unit.refused_use {
+            let reason = if unit.use_past_script {
+                "USE must be a statement of its own, and the script before it cannot be read for \
+                 sure; send the USE alone"
+            } else {
+                "USE must be a statement of its own with literal names, before any LET and \
+                 outside a transaction"
+            };
             return Some(ExecuteError::Unsupported {
-                reason: "USE must be a statement of its own with literal names, before any LET \
-                         and outside a transaction"
-                    .to_owned(),
+                reason: reason.to_owned(),
             });
         }
         self.rules.read_only?;
@@ -685,6 +695,7 @@ impl Served {
             index: 0,
             expected: statements.min(unit.statements as u64),
             statements,
+            classified: class.writes,
             writes,
             fence,
             transaction: unit.transaction,
@@ -1515,10 +1526,13 @@ mod tests {
         let first = first_result(unit, &surreal_classification(unit));
         assert!(!first.continues);
         assert!(!first.prepared.classification.unguarded.is_empty());
-        let later = later_result(unit);
+        let later = later_result(unit, first.prepared.classification.writes);
         assert!(later.continues);
         assert_eq!(later.prepared.sql, unit);
         assert_eq!(later.prepared.classification.writes, Writes::Yes);
+        // The class is handed on, never read from the text again.
+        let handed_on = later_result("SELECT 1", Writes::Unknown);
+        assert_eq!(handed_on.prepared.classification.writes, Writes::Unknown);
         assert!(later.prepared.classification.unguarded.is_empty());
     }
 

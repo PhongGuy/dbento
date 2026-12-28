@@ -5,9 +5,11 @@ use crate::support::{
     app_sqlite, click_id, files_changed, fixture, label_of, present, rewrite, wait_real,
 };
 use crate::txn_prompts::{asked, open_txn, rows, tabs};
-use dbento_app::app::Services;
+use dbento_app::app::{AppPaths, Services};
+use dbento_app::approvals::APPROVAL_POLL;
 use dbento_app::launch::Target;
 use dbento_app::shell::{QUIT_CAP, Shell, TXN_END_CAP};
+use dbento_core::{ApprovalRequest, ApprovalStore, Writes};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use std::io::{Read as _, Write as _};
@@ -195,7 +197,7 @@ struct PgTxn {
     win: AnyWindowHandle,
     shell: Entity<Shell>,
     silent: Arc<AtomicBool>,
-    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    dirs: (tempfile::TempDir, tempfile::TempDir),
     rt: tokio::runtime::Handle,
     db: Option<dbento_testkit::PgDb>,
 }
@@ -244,12 +246,12 @@ fn pg_txn(cx: &mut TestAppContext) -> PgTxn {
         m.read_with(cx, |m, _| m.txn().open() && !m.running())
     });
     cx.update(|cx| tab.update(cx, |t, cx| t.mark_saved(cx)));
-    let _dirs = (ws, files);
+    let dirs = (ws, files);
     PgTxn {
         win,
         shell,
         silent,
-        _dirs,
+        dirs,
         rt,
         db: Some(db),
     }
@@ -281,6 +283,39 @@ fn a_quit_whose_roll_back_never_answers_closes_within_the_cap(cx: &mut TestAppCo
         "the quit waits for the roll back"
     );
     cx.executor().advance_clock(TXN_END_CAP);
+    wait_real(cx, "the window to close", |cx| {
+        cx.executor().advance_clock(QUIT_CAP);
+        cx.update(|cx| cx.windows().is_empty())
+    });
+}
+
+#[gpui_kit::test]
+fn no_approval_is_asked_while_the_window_waits_to_close(cx: &mut TestAppContext) {
+    let p = pg_txn(cx);
+    p.silent.store(true, Ordering::SeqCst);
+    quit(cx, &p);
+    question(cx, p.win);
+    click_id(cx, p.win, "txn-ask-rollback");
+    cx.executor().advance_clock(TXN_END_CAP);
+    wait_real(cx, "the close to begin", |cx| {
+        label_of(cx, p.win, "status-session").as_deref() == Some("closing sessions")
+    });
+    let (ws, files) = &p.dirs;
+    let request = ApprovalRequest::new(
+        ws.path(),
+        "pg",
+        crate::support::approval_target(ws.path(), "pg"),
+        "CREATE TABLE x (a int)",
+        Writes::Yes,
+        vec![],
+    );
+    let store = ApprovalStore::open(&AppPaths::in_dir(files.path()).approvals).unwrap();
+    store.request(&request).unwrap();
+    // The silent server holds the close open past these polls.
+    for _ in 0..3 {
+        cx.executor().advance_clock(APPROVAL_POLL);
+        assert!(!present(cx, p.win, "approval-dialog"));
+    }
     wait_real(cx, "the window to close", |cx| {
         cx.executor().advance_clock(QUIT_CAP);
         cx.update(|cx| cx.windows().is_empty())

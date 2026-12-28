@@ -385,19 +385,30 @@ fn a_duckdb_statement_is_named_only_by_a_word_duckdb_reads_first() {
         // The keyword is looked for after the first `*/`, where DuckDB nests the comment.
         ("/* /* */ SELECT */ DELETE FROM t", "statement"),
         ("\u{feff}DELETE FROM t", "statement"),
-        ("-- SELECT\rDELETE FROM t\nWHERE true", "statement"),
-        ("-- c\rDELETE FROM t\nSELECT", "statement"),
         ("DELETE\u{a0}FROM t", "DELETE"),
     ] {
         assert_eq!(duck_label(sql), label, "{sql:?}");
     }
-    // Postgres ends a `--` comment at a carriage return too, so the word past it runs nothing.
-    assert_eq!(
-        pg("-- c\rDELETE FROM t WHERE true\nSELECT 1")
-            .map(|q| q.label)
-            .as_deref(),
-        Some("statement")
-    );
+}
+
+/// These engines end a `--` comment at a carriage return, so they read the word behind it first,
+/// also in a text they then refuse.
+#[test]
+fn a_word_behind_a_carriage_return_names_the_statement_where_it_ends_the_comment() {
+    use Engine::*;
+    for (engine, sql) in [
+        (Duckdb, "-- SELECT\rDELETE FROM t\nWHERE true"),
+        (Duckdb, "-- c\rDELETE FROM t\nSELECT"),
+        (Postgres, "-- c\rDELETE FROM t WHERE true\nSELECT 1"),
+        (Postgres, "-- x\rDELETE FROM t WHERE a = 1"),
+        (Postgres, "-- x\rDELETE FROM t WHERE a = 1\nINSERT"),
+    ] {
+        assert_eq!(label(engine, sql), "DELETE", "{engine:?} {sql:?}");
+    }
+    for engine in [Sqlite, Libsql, Mysql] {
+        let sql = "-- x\rINSERT\nDELETE FROM t WHERE a = 1";
+        assert_eq!(label(engine, sql), "DELETE", "{engine:?}");
+    }
 }
 
 /// The label for `sql` on `engine` when it writes.
@@ -449,8 +460,6 @@ fn a_word_that_may_not_be_what_runs_names_nothing() {
     for (engine, sql) in [
         (Postgres, "/* /* */ SELECT */ DELETE FROM t WHERE a = 1"),
         (Postgres, "/* /* */ INSERT */ DELETE FROM t WHERE a = 1"),
-        (Postgres, "-- x\rDELETE FROM t WHERE a = 1"),
-        (Postgres, "-- x\rDELETE FROM t WHERE a = 1\nINSERT"),
         (Postgres, "EXPLAIN ANALYZE /* /* */ INSERT */ DELETE FROM t"),
         (Duckdb, "/* /* */ INSERT */ DELETE FROM t WHERE a = 1"),
         (Mysql, "/*!50000 DELETE*/ FROM t WHERE a = 1"),
@@ -470,6 +479,10 @@ fn a_word_that_may_not_be_what_runs_names_nothing() {
         (Mssql, "frobnicate everything"),
         (Surrealdb, "UPDATE t:1 SET a = <-?/ 2; DELETE t:1 /"),
         (Surrealdb, "RETURN (DELETE t:1)"),
+        // Its versions end the comment in different places.
+        (Surrealdb, "-- x\rDELETE t:1"),
+        (Surrealdb, "-- x\rCREATE t:1\nDELETE t:1"),
+        (Surrealdb, "DELETE t:1 -- x\u{2028}, t:2"),
         (Dynamodb, "/* INSERT */ DELETE FROM t WHERE pk = 'a'"),
         (Dynamodb, "-- INSERT\rx\nDELETE FROM t WHERE pk = 'a'"),
         (Redis, "\"\\xe2\\x80\\xae\" k"),

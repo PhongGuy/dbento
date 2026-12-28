@@ -4,11 +4,11 @@
 use std::ops::Range;
 
 use dbento_core::{
-    Engine, QueryLanguage, RelationKind, RelationRef, quote_ident, statement_ranges,
+    Engine, QueryLanguage, RelationKind, RelationRef, line_comment_ends, quote_ident,
+    statement_ranges,
 };
 
 use crate::catalog::CatalogQuery;
-use crate::run_target::line_ends;
 use crate::schema_tree::{CatalogTree, lone_schema};
 
 /// What a candidate names.
@@ -650,9 +650,10 @@ fn is_word_char(c: char) -> bool {
 }
 
 /// Splits one statement into words, quoted names, strings, comments and punctuation. A line
-/// comment runs to the engine's [`line_ends`].
+/// comment runs to the engine's [`line_comment_ends`].
 /// Dollar quotes and nested comments are Postgres's, which DuckDB shares (a bracket opens its
-/// list); brackets and backticks quote names on SQLite.
+/// list), as is `E'..'` with its backslash escapes, which on Postgres also hold in the strings
+/// that continue it on later lines; brackets and backticks quote names on SQLite.
 /// MySQL is read under the default `sql_mode`: backslash escapes, `"` quotes a string, `#` and
 /// `-- ` start line comments, and only backticks quote names.
 /// SQL Server mirrors core's T-SQL lexer: `[..]` and `"..."` quote names with the close
@@ -670,6 +671,8 @@ pub(crate) fn lex(engine: Engine, s: &str) -> Vec<Tok> {
     let word_char = |c: char| is_word_char(c) || (ms && matches!(c, '@' | '#'));
     let b = s.as_bytes();
     let mut toks = Vec::new();
+    // The end of the last escape string, while a later one may still continue it.
+    let mut escaped: Option<usize> = None;
     let mut i = 0;
     while i < s.len() {
         let c = s[i..].chars().next().unwrap_or(' ');
@@ -685,7 +688,9 @@ pub(crate) fn lex(engine: Engine, s: &str) -> Vec<Tok> {
             i += c.len_utf8();
             continue;
         } else if line_comment {
-            let end = s[i..].find(line_ends(engine)).map_or(s.len(), |n| i + n);
+            let end = s[i..]
+                .find(line_comment_ends(engine))
+                .map_or(s.len(), |n| i + n);
             (TokKind::Comment, end, true)
         } else if s[i..].starts_with("/*") {
             let (end, open) = block_comment(s, i, pg || ms);
@@ -712,7 +717,13 @@ pub(crate) fn lex(engine: Engine, s: &str) -> Vec<Tok> {
                 None => (TokKind::Quoted(s[from..].to_owned()), s.len(), true),
             }
         } else if c == '\'' || (my && c == '"') {
-            let (end, open) = quoted(b, i, c as u8, my, true);
+            let continued = escaped.take().is_some_and(|end| continues(&s[end..i]));
+            let (end, open) = quoted(b, i, c as u8, my || continued, true);
+            escaped = continued.then_some(end);
+            (TokKind::Str, end, open)
+        } else if pg && b.get(i + 1) == Some(&b'\'') && lone_e(engine, s, i) {
+            let (end, open) = quoted(b, i + 1, b'\'', true, true);
+            escaped = (engine == Engine::Postgres).then_some(end);
             (TokKind::Str, end, open)
         } else if ms && c.eq_ignore_ascii_case(&'n') && b.get(i + 1) == Some(&b'\'') {
             // A lone `N` touching a quote is the Unicode string prefix, part of the string.
@@ -763,9 +774,34 @@ pub(crate) fn lex(engine: Engine, s: &str) -> Vec<Tok> {
     toks
 }
 
+/// Whether an `e` starts at `i` of `s`, a token's start, that the engine reads as the start of a
+/// word too: it takes any non-ASCII character into a name, symbols like `€` among them. Postgres
+/// takes a no-break space and its kin as well, which DuckDB reads as blanks.
+fn lone_e(engine: Engine, s: &str, i: usize) -> bool {
+    let named = |c: char| !c.is_ascii() && !(engine == Engine::Duckdb && c.is_whitespace());
+    s[i..].starts_with(['e', 'E']) && !s[..i].ends_with(named)
+}
+
+/// Whether `gap`, the text between two quoted strings, makes them one on Postgres: blanks and
+/// `--` comments with a line end among them.
+fn continues(gap: &str) -> bool {
+    let line_ends = line_comment_ends(Engine::Postgres);
+    let mut rest = gap;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
+        if rest.is_empty() {
+            return gap.contains(line_ends);
+        }
+        let Some(comment) = rest.strip_prefix("--") else {
+            return false;
+        };
+        rest = &comment[comment.find(line_ends).unwrap_or(comment.len())..];
+    }
+}
+
 /// Whether `--` followed by `next` opens a MySQL comment: only whitespace, a control
 /// character or the end of the text may follow the dashes.
-fn mysql_dashes_comment(next: Option<&u8>) -> bool {
+pub(crate) fn mysql_dashes_comment(next: Option<&u8>) -> bool {
     next.is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())
 }
 
@@ -980,4 +1016,124 @@ fn from_items(toks: &[Tok], src: &str, off: usize) -> Vec<FromItem> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tokens of `s`, each as a letter for its kind and its text; `!` marks an open one.
+    fn read(engine: Engine, s: &str) -> Vec<String> {
+        lex(engine, s)
+            .iter()
+            .map(|t| {
+                let kind = match t.kind {
+                    TokKind::Word => "w",
+                    TokKind::Quoted(_) => "q",
+                    TokKind::Str => "s",
+                    TokKind::Comment => "c",
+                    TokKind::Punct(_) => "p",
+                };
+                let open = if t.open && t.kind != TokKind::Comment {
+                    "!"
+                } else {
+                    ""
+                };
+                format!("{kind}{open} {}", &s[t.range.clone()])
+            })
+            .collect()
+    }
+
+    const PG_LIKE: [Engine; 2] = [Engine::Postgres, Engine::Duckdb];
+
+    #[test]
+    fn an_escape_string_is_one_string_with_backslash_and_doubled_quotes() {
+        for engine in PG_LIKE {
+            for (sql, want) in [
+                (r"E'it\'s' -- c", &[r"s E'it\'s'", "c -- c"][..]),
+                (r"e'a''b\\'", &[r"s e'a''b\\'"]),
+                (r"(e'\\')or", &["p (", r"s e'\\'", "p )", "w or"]),
+                (r"'x'e'\''", &["s 'x'", r"s e'\''"]),
+                (r"E'open\'", &[r"s! E'open\'"]),
+            ] {
+                assert_eq!(read(engine, sql), want, "{engine:?} {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_whole_word_e_touching_the_quote_makes_an_escape_string() {
+        for engine in PG_LIKE {
+            for (sql, want) in [
+                ("type'x'", &["w type", "s 'x'"][..]),
+                (r"name'a\' or", &["w name", r"s 'a\'", "w or"]),
+                (r"1e'a\'", &["w 1e", r"s 'a\'"]),
+                (r"a$e'a\'", &["w a$e", r"s 'a\'"]),
+                (r"€e'a\'", &["p €", "w e", r"s 'a\'"]),
+                (r"E 'a\'", &["w E", r"s 'a\'"]),
+            ] {
+                assert_eq!(read(engine, sql), want, "{engine:?} {sql}");
+            }
+        }
+        for engine in [
+            Engine::Sqlite,
+            Engine::Libsql,
+            Engine::Mssql,
+            Engine::Dynamodb,
+        ] {
+            assert_eq!(read(engine, r"e'a\' or"), ["w e", r"s 'a\'", "w or"]);
+        }
+    }
+
+    /// Postgres takes a no-break space into a name; DuckDB reads it as a blank.
+    #[test]
+    fn a_no_break_space_before_e_is_part_of_a_name_on_postgres_only() {
+        let sql = "\u{a0}e'a\\' or";
+        assert_eq!(read(Engine::Postgres, sql), ["w e", r"s 'a\'", "w or"]);
+        assert_eq!(read(Engine::Duckdb, sql), [r"s! e'a\' or"]);
+    }
+
+    #[test]
+    fn a_string_continued_on_a_later_line_keeps_the_escapes_of_its_start() {
+        for (sql, want) in [
+            ("e'a'\n'b\\'' or", &["s e'a'", r"s 'b\''", "w or"][..]),
+            (
+                "e'a' \r\t'b\\''\n'c\\'' or",
+                &["s e'a'", r"s 'b\''", r"s 'c\''", "w or"],
+            ),
+            (
+                "e'a' -- it's\n -- d\n'b\\'' or",
+                &["s e'a'", "c -- it's", "c -- d", r"s 'b\''", "w or"],
+            ),
+            ("e'a' 'b\\' or", &["s e'a'", r"s 'b\'", "w or"]),
+            (
+                "e'a' /* c */\n'b\\' or",
+                &["s e'a'", "c /* c */", r"s 'b\'", "w or"],
+            ),
+            ("e'a'\n, 'b\\' or", &["s e'a'", "p ,", r"s 'b\'", "w or"]),
+            ("'a'\n'b\\' or", &["s 'a'", r"s 'b\'", "w or"]),
+        ] {
+            assert_eq!(read(Engine::Postgres, sql), want, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn other_prefixes_and_dollar_quotes_keep_backslashes_as_text() {
+        for engine in PG_LIKE {
+            for (sql, want) in [
+                (r"'a\' or", &[r"s 'a\'", "w or"][..]),
+                (r"U&'d\0061' x", &["w U", "p &", r"s 'd\0061'", "w x"]),
+                (r"U&'a\' x", &["w U", "p &", r"s 'a\'", "w x"]),
+                (r"B'01\' x", &["w B", r"s '01\'", "w x"]),
+                (r"X'1F\' x", &["w X", r"s '1F\'", "w x"]),
+                (r"N'a\' x", &["w N", r"s 'a\'", "w x"]),
+                (r"_utf8'a\' x", &["w _utf8", r"s 'a\'", "w x"]),
+                (r"$$a'\$$ x", &[r"s $$a'\$$", "w x"]),
+                (r"$e$ ' $$ $e$ x", &["s $e$ ' $$ $e$", "w x"]),
+                ("a$1$ x", &["w a$1$", "w x"]),
+            ] {
+                assert_eq!(read(engine, sql), want, "{engine:?} {sql}");
+            }
+        }
+    }
 }

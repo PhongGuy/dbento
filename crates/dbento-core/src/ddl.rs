@@ -60,7 +60,7 @@ pub fn may_change_schema(engine: Engine, sql: &str) -> bool {
         // SurrealDB's CREATE inserts records, and the others have no DDL text.
         Engine::Surrealdb | Engine::Mongodb | Engine::Redis | Engine::Dynamodb | Engine::S3 => &[],
     };
-    let first = leading_keyword(sql);
+    let first = leading_keyword(engine, sql);
     keywords.iter().any(|k| k.eq_ignore_ascii_case(first))
 }
 

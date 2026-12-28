@@ -95,6 +95,8 @@ fn a_write_the_postgres_reading_takes_for_a_read_counts() {
         "/* /* */ SELECT */ MERGE INTO t USING (SELECT [1] AS x) q ON true WHEN MATCHED THEN DELETE",
         "EXPLAIN\u{a0}ANALYZE DELETE FROM t WHERE true",
         "WITH d AS (TRUNCATE t) SELECT 1",
+        // Each way to end the comment finds another first word, and a write behind it.
+        "-- c\rWITH x AS (FROM t)\nINSERT INTO u FROM x",
     ] {
         assert_eq!(writes(sql), Writes::Yes, "{sql:?}");
     }

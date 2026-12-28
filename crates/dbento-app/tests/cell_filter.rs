@@ -524,3 +524,27 @@ fn and_filter_reads_sql_server_quoting() {
     assert_eq!(and("[x = 1"), None);
     assert_eq!(and("x = N'open"), None);
 }
+
+#[test]
+fn and_filter_reads_postgres_escape_strings() {
+    for engine in [Engine::Postgres, Engine::Duckdb] {
+        let and = |e: &str| and_filter(engine, Some(e), "x = 1");
+        assert_eq!(
+            and(r"a = E'\'' OR b = ''").as_deref(),
+            Some(r"(a = E'\'' OR b = '') AND x = 1"),
+            "{engine:?}"
+        );
+        assert_eq!(
+            and(r"a = e'\' or '").as_deref(),
+            Some(r"a = e'\' or ' AND x = 1"),
+            "{engine:?}"
+        );
+        // The backslash is text in a plain string, so the string is closed.
+        assert_eq!(
+            and(r"a = 'c:\' or b = 1").as_deref(),
+            Some(r"(a = 'c:\' or b = 1) AND x = 1"),
+            "{engine:?}"
+        );
+        assert_eq!(and(r"a = E'\'"), None, "{engine:?}");
+    }
+}

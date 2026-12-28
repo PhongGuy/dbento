@@ -2,6 +2,9 @@
 
 use std::ops::Range;
 
+use crate::Engine;
+use crate::comments::line_comment_ends;
+
 /// What a token is: a bare word, a number, a `'string'`, a `"quoted name"` or one other character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TokKind {
@@ -51,7 +54,9 @@ pub(crate) fn split(text: &str) -> Vec<Result<Piece, SyntaxError>> {
                 continue;
             }
             '-' if next == Some(b'-') => {
-                i = text[i..].find('\n').map_or(text.len(), |n| i + n);
+                i = text[i..]
+                    .find(line_comment_ends(Engine::Dynamodb))
+                    .map_or(text.len(), |n| i + n);
                 continue;
             }
             '/' if next == Some(b'*') => match text[i + 2..].find("*/") {

@@ -6,14 +6,15 @@ use crate::{
         leading_keyword, mssql::mssql_executes, mysql_may_commit, mysql_only_commits,
         mysql_only_dml,
     },
+    comments::leading_words,
     session::{
         Classification, KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN, READ_ONLY_STOPPED, Writes,
     },
-    sqlite::{lead, past_filler},
+    sqlite::lead,
 };
 use dbento_workspace::Engine;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -47,6 +48,9 @@ pub(crate) struct Unconfirmed {
     /// A statement that may have committed ran in that block, such as a CALL, so nobody can say
     /// that a loss rolls it back.
     may_have_committed: bool,
+    /// A SurrealDB unit, its class's `writes` and whether it could save changes. Each of its
+    /// results asks again, and a long text takes long to read.
+    unit: OnceLock<(String, Writes, bool)>,
     /// The caller has heard what the lost block, or a write nobody confirmed, left behind.
     loss_told: bool,
 }
@@ -62,6 +66,7 @@ impl Unconfirmed {
             in_block: BlockWrites::No,
             commits_block: false,
             may_have_committed: false,
+            unit: OnceLock::new(),
             loss_told: false,
         }
     }
@@ -97,7 +102,7 @@ impl Unconfirmed {
     /// dropped future leaves the flag set; one that cannot persist leaves an earlier flag alone.
     /// Returns whether `sql` could persist.
     pub(crate) fn sending(&mut self, sql: &str, c: &Classification, state: TxnState) -> bool {
-        let persists = may_persist(self.engine, self.enforced, sql, c, state);
+        let persists = self.persists(sql, c, state);
         self.open.fetch_or(persists, Ordering::SeqCst);
         self.at_rest(state);
         let tracked = self.engine == Engine::Mysql && !self.enforced;
@@ -162,7 +167,23 @@ impl Unconfirmed {
             && state == TxnState::Open
             && c.writes != Writes::No
             && !c.session_only;
-        kept || may_persist(self.engine, self.enforced, sql, c, state)
+        kept || self.persists(sql, c, state)
+    }
+
+    fn persists(&self, sql: &str, c: &Classification, state: TxnState) -> bool {
+        let ask = || may_persist(self.engine, self.enforced, sql, c, state);
+        // Dbento tracks no transaction there, so only the text decides.
+        if self.engine != Engine::Surrealdb {
+            return ask();
+        }
+        let (unit, writes, persists) = self.unit.get_or_init(|| (sql.to_owned(), c.writes, ask()));
+        // A later result's class may be raised. Only `Writes::No` needs the text read, so asking
+        // again for a raised one costs nothing.
+        if *writes == c.writes && unit == sql {
+            *persists
+        } else {
+            ask()
+        }
     }
 
     /// `seen` for the `execute` of a statement that `sending` called `persists`.
@@ -307,6 +328,9 @@ impl Unconfirmed {
         r: Option<Result<T, ExecuteError>>,
         continues: bool,
     ) -> Option<Result<T, ExecuteError>> {
+        if !continues {
+            self.unit = OnceLock::new();
+        }
         let ended = match &r {
             Some(Err(_)) => false,
             Some(Ok(_)) => !continues && self.next_settles(),
@@ -431,11 +455,13 @@ fn may_persist(
     match state {
         // A tracked state reads unknown only once the session is gone, so nothing is sent.
         TxnState::Unknown if tracked => false,
-        TxnState::Unknown => c.writes != Writes::No || leads_with_sqlite_end(sql),
+        TxnState::Unknown => {
+            c.writes != Writes::No || leads_with_sqlite_end(sql) || joined_commit(engine, sql, c)
+        }
         // With no transaction open, steering one or setting a session option saves nothing.
         // COMMIT stays in, since a form such as COMMIT PREPARED saves without one.
         TxnState::Idle => {
-            c.writes != Writes::No && (!c.session_only || is_any(first_word(sql), &["COMMIT"]))
+            c.writes != Writes::No && (!c.session_only || may_lead_with(engine, sql, &["COMMIT"]))
         }
         // A failed block can only roll back, except on SQL Server, where it may be half open.
         TxnState::Failed if engine != Engine::Mssql => false,
@@ -448,9 +474,10 @@ fn may_persist(
 fn may_commit(engine: Engine, sql: &str, c: &Classification) -> bool {
     match engine {
         // The parser says it steers the transaction and the first word rules the harmless forms
-        // out, so a word hidden by a nested comment counts.
+        // out, if every reading finds one, so a word hidden by a nested comment counts.
         Engine::Postgres | Engine::Duckdb => {
-            c.transaction_control && !is_any(first_word(sql), &KEEPS_OPEN)
+            let words = leading_words(engine, sql, true);
+            c.transaction_control && !words.iter().all(|word| is_any(word, &KEEPS_OPEN))
         }
         Engine::Sqlite | Engine::Libsql => leads_with_sqlite_end(sql),
         // Too many statements commit, or hide one that does, to list, so only plain DML is cleared.
@@ -459,8 +486,10 @@ fn may_commit(engine: Engine, sql: &str, c: &Classification) -> bool {
             mysql_may_commit(sql) || (writes && !mysql_only_dml(sql))
         }
         Engine::Mssql => c.transaction_control || mssql_executes(sql),
-        Engine::Redis => is_any(first_word(sql), &["EXEC"]),
-        Engine::Surrealdb => is_any(first_word(sql), &["COMMIT"]),
+        Engine::Redis => runs_exec(sql),
+        Engine::Surrealdb => {
+            may_lead_with(engine, sql, &["COMMIT"]) || joined_commit(engine, sql, c)
+        }
         // Dbento runs no transaction on these.
         Engine::Mongodb | Engine::Dynamodb | Engine::S3 => false,
     }
@@ -480,12 +509,34 @@ const KEEPS_OPEN: [&str; 7] = [
 /// COMMIT, END, or the RELEASE of an outermost savepoint, which commits as well, past what
 /// SQLite skips at a statement's head.
 fn leads_with_sqlite_end(sql: &str) -> bool {
-    is_any(leading_keyword(lead(sql)), &["COMMIT", "END", "RELEASE"])
+    let word = leading_keyword(Engine::Sqlite, lead(sql));
+    is_any(word, &["COMMIT", "END", "RELEASE"])
 }
 
-/// The leading keyword past any empty `;` pieces the splitter left before it.
-fn first_word(sql: &str) -> &str {
-    leading_keyword(past_filler(sql))
+/// Whether some reading of `sql` leads with one of `words`, past any empty `;` pieces the
+/// splitter left before it.
+fn may_lead_with(engine: Engine, sql: &str, words: &[&str]) -> bool {
+    let read = leading_words(engine, sql, true);
+    read.iter().any(|word| is_any(word, words))
+}
+
+/// Whether `sql` is a SurrealDB text in which a comment that not all versions end alike may have
+/// joined a COMMIT to other statements. In one that writes it may also be a statement that nobody
+/// could read, which alone counts as one that may commit.
+fn joined_commit(engine: Engine, sql: &str, c: &Classification) -> bool {
+    engine == Engine::Surrealdb
+        && match c.writes {
+            Writes::No => crate::surreal::units::disputed_commit(sql),
+            Writes::Yes | Writes::Unknown => crate::surreal::lex::dispute(sql).is_some(),
+        }
+}
+
+/// Whether a command line of `sql` is Redis's EXEC, quoted or not.
+fn runs_exec(sql: &str) -> bool {
+    crate::redis::lex::parse_script(sql).iter().any(|line| {
+        let name = line.as_ref().ok().and_then(|s| s.args.first());
+        name.is_some_and(|name| name.eq_ignore_ascii_case(b"EXEC"))
+    })
 }
 
 fn is_any(word: &str, words: &[&str]) -> bool {
@@ -513,7 +564,7 @@ mod tests {
         } else if engine == Engine::Mssql {
             mssql_classification(sql)
         } else {
-            let writes = ["INSERT", "CREATE"].contains(&leading_keyword(sql));
+            let writes = ["INSERT", "CREATE"].contains(&leading_keyword(engine, sql));
             sqlite_classification(sql, !writes)
         }
     }
@@ -646,6 +697,128 @@ mod tests {
                 want,
                 "{label}: {engine:?} {state:?} {sql:?}"
             );
+        }
+    }
+
+    /// What a parser says of a statement that only steers the transaction.
+    fn steering() -> Classification {
+        Classification {
+            writes: Writes::Yes,
+            session_only: true,
+            transaction_control: true,
+            ..classified(Engine::Postgres, "SELECT 1")
+        }
+    }
+
+    #[test]
+    fn a_commit_counts_wherever_its_engine_may_end_the_comment_before_it() {
+        use Engine::{Duckdb, Mysql, Postgres, Redis, Surrealdb};
+        let class = steering();
+        for (engine, sql, want) in [
+            (Postgres, "-- c\rCOMMIT PREPARED 'x'", true),
+            (Postgres, "; -- c\r; COMMIT PREPARED 'x'", true),
+            (Postgres, "-- c\u{85}COMMIT PREPARED 'x'", false),
+            (Postgres, "-- c\rROLLBACK", false),
+            (Duckdb, "-- c\rCOMMIT", true),
+            (Mysql, "# c\nCOMMIT", true),
+            (Mysql, "-- c\rCOMMIT", false),
+        ] {
+            let persists = may_persist(engine, false, sql, &class, TxnState::Idle);
+            assert_eq!(persists, want, "{engine:?} {sql:?}");
+        }
+        for (engine, sql, want) in [
+            (Surrealdb, "# c\nCOMMIT", true),
+            (Surrealdb, "// c\nCOMMIT", true),
+            (Surrealdb, "-- c\u{2028}COMMIT", true),
+            // Some versions end the comment at the carriage return only, others at the line feed.
+            (Surrealdb, "-- c\rfoo\nCOMMIT", true),
+            (Surrealdb, "-- c\rCOMMIT\nfoo", true),
+            (Surrealdb, "-- COMMIT\nBEGIN", false),
+            // Sent as one text, since the versions cut it in different places.
+            (Surrealdb, "SELECT 1 -- c\r; COMMIT", true),
+            (Surrealdb, "SELECT 1 -- c\r/*\n; COMMIT -- */", true),
+            (Redis, "\"EXEC\"", true),
+            (Redis, "# c\nexec", true),
+            (Redis, "# EXEC", false),
+            (Redis, "GET EXEC", false),
+        ] {
+            assert_eq!(may_commit(engine, sql, &class), want, "{engine:?} {sql:?}");
+        }
+    }
+
+    #[test]
+    fn a_surrealdb_unit_is_read_once_for_all_its_results() {
+        use crate::surreal::lex::SCANS;
+        let read = Classification {
+            writes: Writes::No,
+            ..steering()
+        };
+        let mut flag = Unconfirmed::new(Engine::Surrealdb, false);
+        let asked = |flag: &mut Unconfirmed, sql: &str, continues| {
+            flag.next(Some(Ok(())), continues);
+            let before = SCANS.get();
+            let can = flag.can_persist(sql, &read, TxnState::Unknown);
+            assert_eq!(flag.sending(sql, &read, TxnState::Unknown), can);
+            (can, SCANS.get() - before)
+        };
+        let unit = "SELECT 1 -- c\r; COMMIT";
+        let (can, scans) = asked(&mut flag, unit, false);
+        assert!(can && scans > 0);
+        assert_eq!(asked(&mut flag, unit, true), (true, 0));
+        // The next unit has an answer of its own.
+        let (can, _) = asked(&mut flag, "SELECT 1 -- commit\r, 2", false);
+        assert!(!can);
+    }
+
+    /// The server may count more statements than the lexer saw, which raises the later results.
+    #[test]
+    fn a_later_surrealdb_result_is_judged_by_its_own_class() {
+        let class = |writes| Classification {
+            writes,
+            ..steering()
+        };
+        let unit = "LET $x = 1; RETURN true || 1.. / 2; SELECT * FROM bare; RETURN 7 / 2";
+        let mut flag = Unconfirmed::new(Engine::Surrealdb, false);
+        for (writes, want) in [
+            (Writes::No, false),
+            (Writes::Unknown, true),
+            (Writes::Unknown, true),
+            (Writes::No, false),
+        ] {
+            let c = class(writes);
+            assert_eq!(flag.can_persist(unit, &c, TxnState::Unknown), want);
+            assert_eq!(flag.sending(unit, &c, TxnState::Unknown), want);
+            flag.next(Some(Ok(())), true);
+        }
+    }
+
+    /// The COMMIT was a text of its own before the disputed comment joined it to what is ahead.
+    #[test]
+    fn a_commit_behind_a_disputed_comment_may_persist() {
+        let engine = Engine::Surrealdb;
+        for (sql, writes, want) in [
+            ("SELECT 1 -- c\r; COMMIT", Writes::No, true),
+            ("SELECT 1 -- c\r, commit", Writes::No, false),
+            // One of the joined statements may be one that could not be read.
+            ("RETURN fn::a() -- c\r; CREATE a", Writes::Yes, true),
+        ] {
+            let class = Classification {
+                writes,
+                ..steering()
+            };
+            let persists = may_persist(engine, false, sql, &class, TxnState::Unknown);
+            assert_eq!(persists, want, "{sql:?}");
+            assert_eq!(may_commit(engine, sql, &class), want, "{sql:?}");
+        }
+        assert!(!may_commit(engine, "CREATE a -- c\r\n", &steering()));
+    }
+
+    /// Postgres nests comments, so the harmless word this scan finds stands in one.
+    #[test]
+    fn a_harmless_word_behind_a_carriage_return_clears_no_commit() {
+        for engine in [Engine::Postgres, Engine::Duckdb] {
+            let sql = "-- x\r/* /* */ ROLLBACK */ COMMIT";
+            assert!(may_commit(engine, sql, &steering()), "{engine:?}");
         }
     }
 

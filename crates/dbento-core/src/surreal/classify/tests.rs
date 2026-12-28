@@ -643,5 +643,135 @@ fn a_text_that_was_a_lex_error_still_asks() {
     assert_eq!(unguarded("RETURN 1.. / 2; DELETE x"), [DeleteWithoutWhere]);
 }
 
+/// Each way some version ends a line comment and another does not, behind each marker.
+fn disputed_ends() -> impl Iterator<Item = (&'static str, char)> {
+    ["--", "//", "#"]
+        .into_iter()
+        .flat_map(|marker| ['\r', '\u{85}', '\u{2028}', '\u{2029}'].map(|end| (marker, end)))
+}
+
+// One version reads the condition, another takes it for a comment and changes the whole table.
+#[test]
+fn a_where_that_may_be_a_comment_guards_nothing() {
+    for (marker, end) in disputed_ends() {
+        let src = format!("UPDATE t SET a=1 {marker} c{end} WHERE id=1");
+        assert_eq!(unguarded(&src), [UpdateWithoutWhere], "{src:?}");
+        let src = format!("DELETE t {marker} c{end}\n WHERE id=1");
+        assert_eq!(unguarded(&src), [], "only blanks are disputed: {src:?}");
+    }
+    assert_eq!(unguarded("DELETE t -- c\r\n WHERE id=1"), []);
+}
+
+#[test]
+fn a_write_that_any_version_sees_past_a_comment_asks() {
+    for (marker, end) in disputed_ends() {
+        for src in [
+            format!("{marker} c{end}DELETE t;"),
+            format!("{marker} c{end}/*\nDELETE t; -- */"),
+            format!("{marker} c{end}'\nDELETE t; -- '"),
+            format!("SELECT 1 {marker} c{end}, '\n; DELETE t; -- '"),
+        ] {
+            let class = surreal_classification(&src);
+            let found = (class.writes, class.unguarded);
+            assert_eq!(found, (Writes::Yes, vec![DeleteWithoutWhere]), "{src:?}");
+        }
+    }
+}
+
+// Neither way to end the comment, nor a flip of every slash, shows the write; the raw text does.
+#[test]
+fn a_doubtful_slash_in_one_way_to_end_comments_still_asks() {
+    let src = "SELECT 1 -- c\r/*\n; RETURN true || 1.. / 2; RETURN /\"/ && a:..; CREATE zz; \
+               RETURN /\"/ -- */";
+    assert_ne!(writes(src), Writes::No);
+}
+
+// A text that one version refuses is not known to be a plain read there.
+#[test]
+fn a_text_only_one_version_can_read_asks() {
+    assert_eq!(writes("SELECT 1 -- c\r'open"), Writes::Unknown);
+    assert_eq!(writes("SELECT 1 -- c\r/*\n'open */"), Writes::Unknown);
+    // What stands ahead of the error is still named.
+    let class = surreal_classification("DELETE t -- c\r;\n'open");
+    let found = (class.writes, class.unguarded);
+    assert_eq!(found, (Writes::Yes, vec![DeleteWithoutWhere]));
+}
+
+// Alone, the statement ahead of the last comment holds a regex that nothing closes.
+#[test]
+fn a_doubtful_slash_beside_a_disputed_comment_always_asks() {
+    let src = "-- c\rRETURN a.? / 2 // d";
+    assert_eq!(writes("RETURN a.? / 2"), Writes::Unknown);
+    assert_eq!(writes(src), Writes::Unknown);
+}
+
+// Each version ends the script elsewhere than a wrong reading of it would, and one of them runs
+// the write bare.
+#[test]
+fn a_whole_table_write_past_a_script_is_named() {
+    for (src, kind) in [
+        (
+            "UPDATE t SET a = function() { return 1 // x\r} -- c\r WHERE id=t:1\n-- } WHERE id=t:1",
+            UpdateWithoutWhere,
+        ),
+        (
+            "UPDATE t SET a = function() { return 1 // \u{85}} WHERE id=t:1\n} -- c\r; SELECT * \
+             FROM t\n WHERE id=t:1",
+            UpdateWithoutWhere,
+        ),
+        (
+            "RETURN function() { return /\"/ }; DELETE t -- \" }",
+            DeleteWithoutWhere,
+        ),
+    ] {
+        let class = surreal_classification(src);
+        let found = (class.writes, class.unguarded);
+        assert_eq!(found, (Writes::Yes, vec![kind]), "{src:?}");
+    }
+    let src = "RETURN function() { return 1 // x\r} -- c\r/*\n-- } /* */ ; CREATE t:9";
+    assert_eq!(writes(src), Writes::Yes);
+}
+
+// After a nested `}` nobody can tell a division from a regex, so no reading of what follows counts.
+#[test]
+fn a_whole_table_write_past_an_undecided_slash_is_named() {
+    for src in [
+        "RETURN function() { if (1) {} /\"/.test(1) }; DELETE t",
+        "RETURN function() { if (1) {} /a/.test(1) }; DELETE t -- c\r WHERE a = 5",
+        "RETURN function() { if (1) {} /a/.test(1) }; DELETE t; -- \"/ }",
+    ] {
+        let class = surreal_classification(src);
+        assert_ne!(class.writes, Writes::No, "{src:?}");
+        assert_eq!(class.unguarded, [DeleteWithoutWhere], "{src:?}");
+    }
+    // It asks like any script, and is no write or transaction of its own.
+    for src in [
+        "RETURN function() { return { a: 1 } / 2 }",
+        "RETURN function() { if (1) {} /a/.test(1) }; SELECT * FROM t",
+    ] {
+        let class = surreal_classification(src);
+        assert_eq!(class.writes, Writes::Unknown, "{src:?}");
+        assert!(class.unguarded.is_empty(), "{src:?}");
+        assert!(!class.transaction_control, "{src:?}");
+    }
+}
+
+// A long unit is read once per way it could be read, and no way is tried without a reason.
+#[test]
+fn a_plain_text_is_scanned_no_more_than_its_doubts_ask_for() {
+    use crate::surreal::lex::SCANS;
+    for (src, most) in [
+        ("SELECT * FROM t WHERE a = 1 -- c\n", 5),
+        ("RETURN function() { return 1 }; DELETE t", 5),
+        ("RETURN 4 / 2", 5),
+        ("RETURN a.? / 2 / 3", 6),
+    ] {
+        let before = SCANS.get();
+        surreal_classification(src);
+        let scans = SCANS.get() - before;
+        assert!(scans <= most, "{scans} scans of {src:?}");
+    }
+}
+
 #[cfg(feature = "surrealdb")]
 mod server;

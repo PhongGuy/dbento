@@ -88,7 +88,7 @@ pub(crate) fn abandons_at_once(writes: Writes, baton_held: bool) -> bool {
 /// Text with no keyword to read, such as a statement behind a byte order mark, counts as one.
 /// A false positive only costs the more cautious answer at the drain cap.
 pub(crate) fn ends_transaction(sql: &str) -> bool {
-    let keyword = leading_keyword(past_filler(sql));
+    let keyword = leading_keyword(Engine::Libsql, past_filler(sql));
     ["", "COMMIT", "END", "RELEASE"]
         .iter()
         .any(|k| keyword.eq_ignore_ascii_case(k))
@@ -113,7 +113,7 @@ pub(crate) fn leaves(sql: &str, held: bool, failed: bool) -> Leaves {
     if failed {
         return before;
     }
-    let keyword = leading_keyword(past_filler(sql)).to_ascii_uppercase();
+    let keyword = leading_keyword(Engine::Libsql, past_filler(sql)).to_ascii_uppercase();
     match keyword.as_str() {
         "COMMIT" | "END" => Leaves::Nothing,
         "BEGIN" | "SAVEPOINT" => Leaves::Open,
@@ -183,7 +183,7 @@ fn past_explain(sql: &str) -> &str {
     let mut rest = lead(sql);
     loop {
         // `rest` opens with its keyword, so the keyword's length is where the next word starts.
-        let word = leading_keyword(rest);
+        let word = leading_keyword(Engine::Libsql, rest);
         if !["EXPLAIN", "QUERY", "PLAN"]
             .iter()
             .any(|w| word.eq_ignore_ascii_case(w))
@@ -205,12 +205,12 @@ fn undescribed(read_only: bool, sql: &str) -> Option<Writes> {
             Writes::Unknown
         });
     }
-    (read_only && attaches(leading_keyword(lead(sql)))).then_some(Writes::No)
+    (read_only && attaches(leading_keyword(Engine::Libsql, lead(sql)))).then_some(Writes::No)
 }
 
 /// Whether `sql` is a PRAGMA, or an EXPLAIN of one.
 fn names_pragma(sql: &str) -> bool {
-    leading_keyword(past_explain(sql)).eq_ignore_ascii_case("PRAGMA")
+    leading_keyword(Engine::Libsql, past_explain(sql)).eq_ignore_ascii_case("PRAGMA")
 }
 
 fn attaches(keyword: &str) -> bool {
@@ -223,7 +223,7 @@ fn attaches(keyword: &str) -> bool {
 /// after PRAGMA (and an optional `schema.`) when one follows.
 pub(crate) fn keyword_refusal(sql: &str) -> Option<ExecuteError> {
     let sql = lead(sql);
-    let keyword = leading_keyword(sql);
+    let keyword = leading_keyword(Engine::Libsql, sql);
     let message = if attaches(keyword) {
         format!(
             "{} changes the attached databases, which a read-only session refuses",
@@ -1654,8 +1654,8 @@ impl LibsqlStream {
     /// The statement reached `step_end`: the check, then its outcome, cut short if its grace
     /// discarded rows.
     async fn ended(&mut self, affected: u64) -> Result<StreamItem, ExecuteError> {
-        let counts =
-            self.columns.is_empty() && (counts_rows(past_filler(&self.sql)) || affected > 0);
+        let counts = self.columns.is_empty()
+            && (counts_rows(Engine::Libsql, past_filler(&self.sql)) || affected > 0);
         let outcome = match self.skipping {
             Some(by) => self.truncated(by),
             None => Outcome {

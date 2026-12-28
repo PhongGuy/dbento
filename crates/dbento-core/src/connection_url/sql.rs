@@ -84,6 +84,16 @@ pub(super) fn read(url: &Url<'_>) -> Result<UrlConnection, ConnectionUrlError> {
         (_, true) => &MSSQL,
         _ => &MYSQL,
     };
+    read_named(url, names)
+}
+
+/// Like [`read`], for a text whose ignored options have other `names` than a URL's.
+pub(super) fn read_named(
+    url: &Url<'_>,
+    names: &'static Names,
+) -> Result<UrlConnection, ConnectionUrlError> {
+    let postgres = url.engine == Engine::Postgres;
+    let mssql = url.engine == Engine::Mssql;
     let fields = Fields::new(url, names)?;
     if fields.has(&["socket", "localSocket", "pipe"]) && !postgres && !mssql {
         return Err(ConnectionUrlError::Socket);

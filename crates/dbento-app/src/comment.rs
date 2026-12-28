@@ -3,6 +3,10 @@
 
 use std::ops::Range;
 
+use dbento_core::{Engine, line_comment_ends};
+
+use crate::completion::mysql_dashes_comment;
+
 /// One toggle's edit: replace `range` of the old text with `text`, then select `selection`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -15,16 +19,18 @@ pub struct CommentEdit {
     pub selection: Range<usize>,
 }
 
-/// Toggles `marker` on the lines `selection` touches; a selection that ends at a line's start
-/// leaves that line out. When every non-blank line starts with the marker after its
-/// indentation, the marker and one space after it are removed; otherwise `marker` and a space
-/// go in at the least indentation of the non-blank lines. Blank lines are never changed.
-/// None when the lines are all blank.
+/// Toggles the line-comment marker of `engine`'s language on the lines `selection` touches; a
+/// selection that ends at a line's start leaves that line out. A line the engine ends a comment
+/// inside of, as at a lone carriage return, counts as one line per piece. When every non-blank
+/// line is a comment behind its indentation, the marker and one space after it are removed;
+/// otherwise the marker and a space go in at the least indentation of the non-blank lines.
+/// Nothing else changes. None when the lines are all blank or the language has no marker.
 pub fn toggle_line_comments(
     text: &str,
     selection: Range<usize>,
-    marker: &str,
+    engine: Engine,
 ) -> Option<CommentEdit> {
+    let marker = engine.capabilities().language.line_comment()?;
     let from = selection.start.min(text.len());
     let to = selection.end.clamp(from, text.len());
     let first = text[..from].rfind('\n').map_or(0, |n| n + 1);
@@ -35,22 +41,34 @@ pub fn toggle_line_comments(
     };
     let end = text[last..].find('\n').map_or(text.len(), |n| last + n);
 
-    // Each non-blank line as its absolute start and its indentation width in bytes.
+    // Each non-blank line as its absolute start and its indentation width in bytes. Only the
+    // engine's own blanks count: Postgres reads a no-break space as code and mongosh skips it.
+    let blank = |c: char| {
+        let skips_vt = matches!(engine, Engine::Postgres | Engine::Duckdb | Engine::Mysql);
+        c.is_ascii_whitespace()
+            || (skips_vt && c == '\u{b}')
+            || (engine == Engine::Mongodb && c.is_whitespace())
+    };
     let mut lines = Vec::new();
     let mut start = first;
-    for line in text[first..end].split('\n') {
-        if !line.trim().is_empty() {
-            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let ends = line_comment_ends(engine);
+    for piece in text[first..end].split_inclusive(ends) {
+        if !piece.trim_end_matches(ends).chars().all(blank) {
+            let indent = piece.len() - piece.trim_start_matches([' ', '\t']).len();
             lines.push((start, indent));
         }
-        start += line.len() + 1;
+        start += piece.len();
     }
     let column = lines.iter().map(|&(_, indent)| indent).min()?;
 
     // The edits in text order, as (old range, inserted text); one per non-blank line.
-    let commented = lines
-        .iter()
-        .all(|&(at, indent)| text[at + indent..].starts_with(marker));
+    let commented = lines.iter().all(|&(at, indent)| {
+        text[at + indent..]
+            .strip_prefix(marker)
+            .is_some_and(|after| {
+                engine != Engine::Mysql || mysql_dashes_comment(after.as_bytes().first())
+            })
+    });
     let insert = format!("{marker} ");
     let edits: Vec<(Range<usize>, &str)> = lines
         .iter()
