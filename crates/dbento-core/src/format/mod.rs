@@ -1,12 +1,15 @@
 //! SQL formatting: a lossless lexer and a layout pass over its tokens.
 
+mod check;
 #[cfg(test)]
 mod duck_tests;
 mod lex;
+mod names;
 #[cfg(test)]
 mod props;
 
 use crate::Engine;
+use crate::comments::line_comment_ends;
 use crate::duck_lex::{Lexeme, Token, Tokens, strip_unicode_spaces};
 use crate::ranges::{MssqlBatch, mssql_ranges};
 use crate::tsql::{TsqlKind, tsql_tokens};
@@ -74,10 +77,19 @@ const TSQL_RESERVED: &str = "add all alter and any as asc authorization backup b
     trigger truncate try_convert tsequal union unique unpivot update updatetext use user \
     values varying view waitfor when where while with writetext";
 
-fn tsql_reserved(word: &str) -> bool {
-    TSQL_RESERVED
-        .split_whitespace()
+/// Whether `word` is in `list`, whatever its case.
+fn listed(list: &str, word: &str) -> bool {
+    list.split_ascii_whitespace()
         .any(|k| k.eq_ignore_ascii_case(word))
+}
+
+fn tsql_reserved(word: &str) -> bool {
+    listed(TSQL_RESERVED, word)
+}
+
+/// Whether the layout may write `word` in another case, wherever it stands.
+fn recasable(word: &str) -> bool {
+    listed(KEYWORDS, word) || listed("key first last", word)
 }
 
 /// Byte offsets where each `--` line comment (and on MySQL each `#` one) of `sql` starts,
@@ -94,53 +106,78 @@ pub fn line_comment_starts(engine: Engine, sql: &str) -> Option<Vec<usize>> {
 }
 
 /// True when either end of `range` falls inside a token of `sql` (a word, number, string,
-/// quoted identifier, dollar quote or comment), or `sql` up to `range` does not lex. An end
-/// in whitespace or between two tokens is no split, and text after `range` is not read.
+/// quoted identifier, dollar quote or comment) as some session of the engine may read it, or
+/// `sql` up to `range` does not lex. An end in whitespace or between two tokens is no split, and
+/// text after `range` is not read.
 pub fn splits_token(engine: Engine, sql: &str, range: std::ops::Range<usize>) -> bool {
     let Some(toks) = lex::lex_to(engine, sql, range.end.max(range.start)) else {
         return true;
     };
-    let inside = |at: usize| {
-        toks.iter()
-            .any(|t| t.kind != Kind::Space && t.range.start < at && at < t.range.end)
-    };
-    inside(range.start) || inside(range.end)
+    cuts(&toks, range.start)
+        || cuts(&toks, range.end)
+        || !check::reads_one_way(engine, sql, &toks)
+        || (engine == Engine::Postgres && check::splits_escaped_token(sql, &range))
+}
+
+/// Whether byte `at` is inside one of `toks`.
+fn cuts(toks: &[Tok], at: usize) -> bool {
+    toks.iter()
+        .any(|t| t.kind != Kind::Space && t.range.start < at && at < t.range.end)
 }
 
 /// `sql` in Dbento's house style: one clause per line, list items and `AND`/`OR` aligned
 /// under the clause's first item, keywords recased per `options` and function names as
 /// written. Comments, literals and quoted identifiers are untouched, no token boundary
-/// moves, and input that does not lex comes back unchanged. On SQL Server each GO batch is
-/// laid out alone, GO lines and the text between batches are kept, and text whose layout would
-/// change its batches, their GO counts or their tokens comes back unchanged. So does DuckDB text
-/// whose layout would change a token or a comment as DuckDB itself reads it.
+/// moves, and input that does not lex comes back unchanged. So does text that the engine could
+/// read as other tokens or comments after the layout, or whose reading depends on the server's
+/// version or the session in a way the text cannot settle. A keyword that may be a name stays as
+/// written where the engine keeps a name's case. On SQL Server each GO batch is laid out alone,
+/// GO lines and the text between batches are kept, and so are the batches and their GO counts.
 pub fn format_sql(engine: Engine, sql: &str, options: &FormatOptions) -> String {
-    if engine == Engine::Duckdb {
-        let out = format_text(engine, sql, options);
-        return if same_duckdb_code(sql, &out) {
-            out
-        } else {
-            sql.to_owned()
-        };
+    let out = if engine == Engine::Mssql {
+        format_batches(sql, options)
+    } else {
+        format_text(engine, sql, options)
+    };
+    if out == sql || same_code(engine, sql, &out) {
+        out
+    } else {
+        sql.to_owned()
     }
-    if engine != Engine::Mssql {
-        return format_text(engine, sql, options);
+}
+
+/// Whether `engine` runs the same code from both texts, as far as can be known without a server.
+fn same_code(engine: Engine, before: &str, after: &str) -> bool {
+    match engine {
+        Engine::Postgres => check::same_postgres_code(before, after),
+        Engine::Sqlite | Engine::Libsql => check::same_sqlite_code(before, after),
+        Engine::Mysql => check::same_mysql_code(before, after),
+        Engine::Duckdb => same_duckdb_code(before, after),
+        Engine::Mssql => same_batches(before, after),
+        // The formatter does not know these languages and leaves their text alone.
+        Engine::Mongodb | Engine::Surrealdb | Engine::Redis | Engine::Dynamodb | Engine::S3 => {
+            false
+        }
     }
-    if lex::lex(engine, sql).is_none() {
+}
+
+/// A T-SQL script with each GO batch laid out alone and everything between them kept.
+fn format_batches(sql: &str, options: &FormatOptions) -> String {
+    if lex::lex(Engine::Mssql, sql).is_none() {
         return sql.to_owned();
     }
     let (mut out, mut copied) = (String::new(), 0);
     for batch in mssql_ranges(sql) {
         out.push_str(&sql[copied..batch.range.start]);
-        out.push_str(&format_text(engine, &sql[batch.range.clone()], options));
+        out.push_str(&format_text(
+            Engine::Mssql,
+            &sql[batch.range.clone()],
+            options,
+        ));
         copied = batch.range.end;
     }
     out.push_str(&sql[copied..]);
-    if same_batches(sql, &out) {
-        out
-    } else {
-        sql.to_owned()
-    }
+    out
 }
 
 /// Whether DuckDB reads the same tokens and comments in both texts, where only a bare word's case
@@ -196,11 +233,14 @@ fn batch_code<'a>(sql: &'a str, batch: &MssqlBatch) -> Vec<(TsqlKind, &'a str)> 
     code
 }
 
-/// One piece of text in the house style, with no notion of a batch.
+/// One piece of text in the house style, with no notion of a batch and no check of the result.
 fn format_text(engine: Engine, sql: &str, options: &FormatOptions) -> String {
     let Some(toks) = lex::lex(engine, sql) else {
         return sql.to_owned();
     };
+    if !check::reads_one_way(engine, sql, &toks) {
+        return sql.to_owned();
+    }
     let lead = toks.iter().take_while(|t| t.kind == Kind::Space).count();
     let body = &toks[lead..];
     let trail = body
@@ -237,7 +277,7 @@ fn format_text(engine: Engine, sql: &str, options: &FormatOptions) -> String {
                 // A comment leading the statement trails the previous one and stays put.
                 let code_first =
                     !matches!(body[r.start].kind, Kind::LineComment | Kind::BlockComment);
-                same_line = code_first && !gap.contains('\n');
+                same_line = code_first && !gap.contains(line_comment_ends(engine));
                 l.out.push_str(gap);
             }
         }
@@ -436,7 +476,7 @@ impl<'a> Layout<'a> {
                     gap = self.toks[i].range.start;
                 }
                 space = true;
-                nl |= self.text(i).contains('\n');
+                nl |= self.text(i).contains(line_comment_ends(self.engine));
                 i += 1;
                 continue;
             }
@@ -692,16 +732,19 @@ impl<'a> Layout<'a> {
         }
     }
 
+    /// The token before `i`, past whitespace and comments.
+    fn prev_code(&self, i: usize) -> Option<usize> {
+        (0..i).rev().find(|&j| {
+            !matches!(
+                self.toks[j].kind,
+                Kind::Space | Kind::LineComment | Kind::BlockComment
+            )
+        })
+    }
+
     /// The lowercased word just before `i`, past whitespace and comments.
     fn prev_word(&self, i: usize) -> Option<String> {
-        (0..i)
-            .rev()
-            .find(|&j| {
-                !matches!(
-                    self.toks[j].kind,
-                    Kind::Space | Kind::LineComment | Kind::BlockComment
-                )
-            })
+        self.prev_code(i)
             .filter(|&j| self.toks[j].kind == Kind::Word)
             .map(|j| self.text(j).to_ascii_lowercase())
     }
@@ -714,6 +757,9 @@ impl<'a> Layout<'a> {
         if self.engine == Engine::Mssql && !tsql_reserved(&w) {
             return false;
         }
+        if recasable(&w) && self.may_be_name(i, &w) {
+            return false;
+        }
         let prev_word = self.prev_word(i);
         let paren_next = self
             .toks
@@ -723,7 +769,7 @@ impl<'a> Layout<'a> {
             "key" => matches!(prev_word.as_deref(), Some("primary" | "foreign")),
             "first" | "last" => matches!(prev_word.as_deref(), Some("nulls" | "fetch")),
             "left" | "right" | "replace" | "if" | "row" if paren_next => false,
-            _ => KEYWORDS.split_whitespace().any(|k| k == w),
+            _ => listed(KEYWORDS, &w),
         }
     }
 }

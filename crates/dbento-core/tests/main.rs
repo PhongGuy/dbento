@@ -93,6 +93,7 @@ mod file_open;
 mod fkeys_my;
 mod fkeys_pg;
 mod fkeys_sqlite;
+mod format_meaning;
 mod format_sql;
 mod future_sizes;
 mod history;

@@ -1,6 +1,7 @@
 //! Lossless, engine-aware SQL lexer for the formatter.
 
 use crate::Engine;
+use crate::comments::ends_line_comment;
 use crate::ranges::mysql_dashes_comment;
 use crate::tsql::{TsqlKind, tsql_tokens};
 
@@ -46,10 +47,20 @@ pub(crate) fn lex_to(engine: Engine, sql: &str, upto: usize) -> Option<Vec<Tok>>
         Engine::Libsql => return lex_to(Engine::Sqlite, sql, upto),
         Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Duckdb => {}
     }
+    tokens(engine, sql, upto, false)
+}
+
+/// [`lex_to`] for Postgres in a session with `standard_conforming_strings` off, where a backslash
+/// escapes in plain strings too.
+pub(crate) fn lex_escaped(sql: &str, upto: usize) -> Option<Vec<Tok>> {
+    tokens(Engine::Postgres, sql, upto, true)
+}
+
+fn tokens(engine: Engine, sql: &str, upto: usize, escapes: bool) -> Option<Vec<Tok>> {
     let mut toks = Vec::new();
     let mut i = 0;
     while i < upto.min(sql.len()) {
-        let (kind, end) = next(engine, sql, i)?;
+        let (kind, end) = next(engine, sql, i, escapes)?;
         if engine == Engine::Mysql && kind == Kind::Word && delimiter_line(sql, i, end) {
             return None;
         }
@@ -120,13 +131,19 @@ fn pg_like(engine: Engine) -> bool {
 }
 
 // Every token ends on an ASCII byte or at the end of input, and non-ASCII bytes are
-// always inside a word, quote or comment, so byte offsets stay on char boundaries.
-fn next(engine: Engine, sql: &str, i: usize) -> Option<(Kind, usize)> {
+// always inside a word, number, quote or comment, so byte offsets stay on char boundaries. With
+// `escapes` a backslash escapes in plain strings.
+fn next(engine: Engine, sql: &str, i: usize, escapes: bool) -> Option<(Kind, usize)> {
     let b = sql.as_bytes();
     let pg = pg_like(engine);
     let my = engine == Engine::Mysql;
     let at = |j: usize| b.get(j).copied().unwrap_or(0);
-    let line_end = || sql[i..].find('\n').map_or(b.len(), |n| i + n);
+    // The `\r` of a CRLF stays with the comment, so the layout keeps the line ending as it is.
+    let line_end = || {
+        let ends =
+            |j: usize| ends_line_comment(engine, b[j]) && (b[j], at(j + 1)) != (b'\r', b'\n');
+        (i..b.len()).find(|&j| ends(j)).unwrap_or(b.len())
+    };
     let c = b[i];
     Some(match c {
         _ if c.is_ascii_whitespace() => (Kind::Space, run(b, i, |c| c.is_ascii_whitespace())),
@@ -136,7 +153,7 @@ fn next(engine: Engine, sql: &str, i: usize) -> Option<(Kind, usize)> {
         b'#' if my => (Kind::LineComment, line_end()),
         b'/' if at(i + 1) == b'*' => (Kind::BlockComment, block_comment(b, i, pg)?),
         b'\'' | b'"' if my => (Kind::String, mysql_string(b, i)?),
-        b'\'' => (Kind::String, quoted(b, i, b'\'', false)?),
+        b'\'' => (Kind::String, quoted(b, i, b'\'', escapes)?),
         b'"' => (Kind::QuotedIdent, quoted(b, i, b'"', false)?),
         b'`' if engine != Engine::Postgres => (Kind::QuotedIdent, quoted(b, i, b'`', false)?),
         b'[' if engine == Engine::Sqlite => {
@@ -146,7 +163,7 @@ fn next(engine: Engine, sql: &str, i: usize) -> Option<(Kind, usize)> {
         b'(' | b')' | b',' | b';' => (Kind::Punct, i + 1),
         b'[' | b']' if engine != Engine::Sqlite => (Kind::Punct, i + 1),
         b'.' if !at(i + 1).is_ascii_digit() => (Kind::Punct, i + 1),
-        _ if c.is_ascii_digit() || c == b'.' => (Kind::Number, number(b, i)),
+        _ if c.is_ascii_digit() || c == b'.' => (Kind::Number, number(b, i, engine)),
         b'$' if pg && at(i + 1).is_ascii_digit() => {
             (Kind::Param, run(b, i + 1, |c| c.is_ascii_digit()))
         }
@@ -154,6 +171,8 @@ fn next(engine: Engine, sql: &str, i: usize) -> Option<(Kind, usize)> {
             Some(end) => (Kind::String, end?),
             None => (Kind::Op, i + 1),
         },
+        // MySQL lets a name open with a dollar sign.
+        b'$' if my => (Kind::Word, run(b, i, is_word_char)),
         b'?' if !pg => (Kind::Param, run(b, i + 1, |c| c.is_ascii_digit())),
         b'@' if my && at(i + 1) == b'@' => (Kind::Param, run(b, i + 2, is_word_char)),
         b'@' if my && matches!(at(i + 1), b'\'' | b'"') => (Kind::Param, mysql_string(b, i + 1)?),
@@ -161,7 +180,7 @@ fn next(engine: Engine, sql: &str, i: usize) -> Option<(Kind, usize)> {
         b':' | b'@' | b'$' if !pg && (!my || c == b'@') && is_word_char(at(i + 1)) => {
             (Kind::Param, run(b, i + 1, is_word_char))
         }
-        _ if is_word_start(c) => word_or_prefixed(b, i, engine)?,
+        _ if is_word_start(c) => word_or_prefixed(b, i, engine, escapes)?,
         _ if is_op_byte(c, engine) => (Kind::Op, op_run(b, i, engine)),
         _ => (Kind::Op, i + 1),
     })
@@ -223,12 +242,18 @@ fn block_comment(b: &[u8], i: usize, nest: bool) -> Option<usize> {
     None
 }
 
-// Alphanumerics, `_` and `.` continue a number; a sign continues it only right after an exponent `e`.
-fn number(b: &[u8], i: usize) -> usize {
+// Alphanumerics, `_` and `.` continue a number, and on MySQL whatever a name may hold, since a name
+// can open with a digit there. A sign continues it only between an exponent `e` and a digit, or
+// `1e--` would hide a comment; DuckDB's own rules differ, and `format_sql` checks for those.
+fn number(b: &[u8], i: usize, engine: Engine) -> usize {
     let mut j = i + 1;
     while let Some(&c) = b.get(j) {
-        let sign = matches!(c, b'+' | b'-') && matches!(b[j - 1], b'e' | b'E');
-        if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || sign) {
+        let sign = matches!(c, b'+' | b'-')
+            && matches!(b[j - 1], b'e' | b'E')
+            && (engine == Engine::Duckdb || b.get(j + 1).is_some_and(u8::is_ascii_digit));
+        let name =
+            c.is_ascii_alphanumeric() || c == b'_' || (engine == Engine::Mysql && is_word_char(c));
+        if !(name || c == b'.' || sign) {
             break;
         }
         j += 1;
@@ -252,8 +277,9 @@ fn dollar_quote(sql: &str, i: usize) -> Option<Option<usize>> {
 }
 
 // A Postgres `e`, `b`, `x`, `n` or `U&` prefix (MySQL: `b`, `x`, `n`; SQLite: `x`) touching
-// a quote is part of that literal; splitting them would let the layout insert a space.
-fn word_or_prefixed(b: &[u8], i: usize, engine: Engine) -> Option<(Kind, usize)> {
+// a quote is part of that literal; splitting them would let the layout insert a space. With
+// `escapes` a backslash escapes in an `n` string as in a plain one.
+fn word_or_prefixed(b: &[u8], i: usize, engine: Engine, escapes: bool) -> Option<(Kind, usize)> {
     let pg = pg_like(engine);
     let end = run(b, i, is_word_char);
     let word = b[i..end].to_ascii_lowercase();
@@ -274,7 +300,8 @@ fn word_or_prefixed(b: &[u8], i: usize, engine: Engine) -> Option<(Kind, usize)>
         if engine == Engine::Mysql {
             return Some((Kind::String, mysql_string(b, end)?));
         }
-        return Some((Kind::String, quoted(b, end, b'\'', pg && word == b"e")?));
+        let backslash = pg && (word == b"e" || (escapes && word == b"n"));
+        return Some((Kind::String, quoted(b, end, b'\'', backslash)?));
     }
     if pg && word == b"u" && next == Some(b'&') {
         match b.get(end + 1) {
@@ -558,6 +585,78 @@ mod tests {
             assert_eq!(lex(Mysql, sql), None, "{sql}");
         }
         assert!(lex(Mysql, "select delimiter_x, `delimiter` from t").is_some());
+    }
+
+    #[test]
+    fn a_line_comment_ends_where_the_engine_ends_it() {
+        use Kind::*;
+        for (engine, sql, want) in [
+            (
+                Postgres,
+                "-- a\r'x'",
+                vec![(LineComment, "-- a"), (String, "'x'")],
+            ),
+            (
+                Duckdb,
+                "-- a\r'x'",
+                vec![(LineComment, "-- a"), (String, "'x'")],
+            ),
+            (Sqlite, "-- a\r'x'", vec![(LineComment, "-- a\r'x'")]),
+            (Mysql, "# a\r'x'", vec![(LineComment, "# a\r'x'")]),
+            // A CRLF is one line ending, and its first half stays with the comment.
+            (
+                Postgres,
+                "-- a\r\nx",
+                vec![(LineComment, "-- a\r"), (Word, "x")],
+            ),
+            (
+                Postgres,
+                "-- a\r\r\nx",
+                vec![(LineComment, "-- a"), (Word, "x")],
+            ),
+        ] {
+            assert_eq!(toks(engine, sql), want, "{engine:?} {sql:?}");
+        }
+    }
+
+    #[test]
+    fn a_number_never_swallows_the_dashes_of_a_comment() {
+        use Kind::*;
+        for engine in [Postgres, Sqlite, Mysql] {
+            assert_eq!(
+                toks(engine, "1e-- a"),
+                [(Number, "1e"), (LineComment, "-- a")]
+            );
+            assert_eq!(toks(engine, "1e-3"), [(Number, "1e-3")]);
+        }
+    }
+
+    #[test]
+    fn a_mysql_name_may_open_with_a_digit_or_a_dollar_sign() {
+        use Kind::*;
+        assert_eq!(
+            toks(Mysql, "$from,1$from,1\u{e9}from"),
+            [
+                (Word, "$from"),
+                (Punct, ","),
+                (Number, "1$from"),
+                (Punct, ","),
+                (Number, "1\u{e9}from")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_backslash_escapes_in_plain_strings_only_when_asked() {
+        let sql = r"'a\'b' n'c\'d' b'1\' $$\$$";
+        assert_ne!(lex(Postgres, sql), lex_escaped(sql, sql.len()));
+        let read: Vec<&str> = lex_escaped(sql, sql.len())
+            .expect("lexes")
+            .into_iter()
+            .filter(|t| t.kind == Kind::String)
+            .map(|t| &sql[t.range])
+            .collect();
+        assert_eq!(read, [r"'a\'b'", r"n'c\'d'", r"b'1\'", r"$$\$$"]);
     }
 
     #[test]
