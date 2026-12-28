@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use dbento_core::data_import::{self, ImportError};
+use dbento_core::ddl;
 use dbento_core::snippet::WorkspaceSnippets;
 use dbento_core::{
     AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec,
@@ -89,6 +90,7 @@ use crate::launch::Target;
 use crate::link::{ConnectFailure, LinkNews, pin_retarget, secret_failure};
 use crate::memory_trim::Trimmer;
 use crate::nav::{Hop, NavHistory};
+use crate::new_index::NewIndexDialog;
 use crate::palette::{self, Mode, PaletteCommand, PaletteEvent, PaletteInit, TableRef};
 use crate::param_memory::ParamMemory;
 use crate::password_follow::{
@@ -707,6 +709,8 @@ pub struct Shell {
     _downloads_notify: Subscription,
     // The open import dialog, held weakly: the dialog owns its view, so closing it drops the form.
     import_dialog: Option<WeakEntity<ImportDialog>>,
+    // The open New index dialog, held weakly for the same reason.
+    new_index_dialog: Option<WeakEntity<NewIndexDialog>>,
     // The open workspace's team sync, when the folder is bound and team mode is installed,
     // and the observation that redraws the window when its status changes.
     team: Option<(Entity<TeamSession>, [Subscription; 2])>,
@@ -981,6 +985,7 @@ impl Shell {
             download_folder: None,
             _downloads_notify: downloads_notify,
             import_dialog: None,
+            new_index_dialog: None,
             services,
             history_log,
             dock,
@@ -1780,6 +1785,52 @@ impl Shell {
             }
         });
         Ok(())
+    }
+
+    /// Opens the New index dialog on `rel`. A connection that is gone, read-only or on an engine
+    /// without the dialog gets a warning notice instead; an open New index dialog is kept.
+    pub fn new_index(
+        &mut self,
+        connection: &str,
+        rel: RelationRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing || self.new_index_dialog().is_some() {
+            return;
+        }
+        let (Some(ws), Some(sidebar)) = (&self.workspace, &self.sidebar) else {
+            return;
+        };
+        let config = ws.connection(connection);
+        let refused = match config.as_deref() {
+            None => Some(HandOverRefused::Gone(connection.to_owned()).to_string()),
+            Some(c) if ddl::support(c.engine()).is_none() => {
+                Some("New index works on Postgres and SQLite so far".to_owned())
+            }
+            Some(c) if c.read_only() || sidebar.read(cx).shows_lock(c) => {
+                Some(format!("{connection} is read-only"))
+            }
+            Some(_) => None,
+        };
+        if let Some(text) = refused {
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+            return;
+        }
+        let Some(config) = config else {
+            return;
+        };
+        let (config, sidebar) = (config.into_owned(), sidebar.clone());
+        let shell = cx.weak_entity();
+        let dialog = NewIndexDialog::open(config, rel, sidebar, shell, window, cx);
+        self.new_index_dialog = Some(dialog);
+    }
+
+    /// The open New index dialog; a test seam.
+    #[doc(hidden)]
+    pub fn new_index_dialog(&self) -> Option<Entity<NewIndexDialog>> {
+        self.new_index_dialog.as_ref()?.upgrade()
     }
 
     /// A history row's `sql` in a new tab on `connection` when that name still resolves.

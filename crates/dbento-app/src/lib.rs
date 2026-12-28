@@ -52,6 +52,7 @@ pub mod memory_trim;
 pub mod message_view;
 mod mongo_completion;
 pub mod nav;
+pub mod new_index;
 pub mod object_view;
 pub mod objects;
 pub mod os_open;

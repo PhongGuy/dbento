@@ -183,6 +183,7 @@ mod mongo_documents;
 mod mysql_browse;
 mod narrow;
 mod nav_history;
+mod new_index;
 mod new_tab_pick;
 mod new_tab_rule;
 mod not_editable;
