@@ -1,0 +1,50 @@
+//! The colours that carry a folder's or connection's tag onto its rows: the muted fill, the
+//! guides drawn over it and the ring that keeps a selected row visible among tinted ones.
+
+use dbento_core::Color;
+use gpui_kit::component::Theme;
+use gpui_kit::{App, Hsla};
+
+use crate::sidebar::tag_color;
+
+// The strongest tint every text colour still reads on in both themes.
+const TINT: f32 = 0.12;
+const GUIDE: f32 = 0.12;
+const DROP: f32 = 0.20;
+
+/// How a row shows the colour of its folder or connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowLook {
+    /// No colour: the surface's own fill, or the plain selection.
+    Plain,
+    /// Filled with this colour's tint.
+    Tinted(Color),
+    /// A selected row among tinted ones: the selection fill inside an accent ring.
+    Ringed,
+}
+
+/// The look of a row tagged `color`; `on` is the user's `color_backgrounds` setting.
+pub fn row_look(color: Option<Color>, selected: bool, on: bool) -> RowLook {
+    match color.filter(|_| on) {
+        None => RowLook::Plain,
+        Some(_) if selected => RowLook::Ringed,
+        Some(color) => RowLook::Tinted(color),
+    }
+}
+
+/// The opaque fill of a row tagged `color` on `surface`.
+pub fn tint_on(surface: Hsla, color: Color) -> Hsla {
+    surface.blend(tag_color(color).opacity(TINT))
+}
+
+/// An indent guide on a tinted row, where the theme's border colour would vanish.
+pub fn guide_on(tint: Hsla, cx: &App) -> Hsla {
+    tint.blend(Theme::global(cx).foreground.opacity(GUIDE))
+}
+
+/// The fill of the explorer row a dragged item would drop on, apart from the selection's and
+/// from a green tint.
+pub fn drop_wash(cx: &App) -> Hsla {
+    let theme = Theme::global(cx);
+    theme.sidebar.blend(theme.primary.opacity(DROP))
+}

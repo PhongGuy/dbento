@@ -675,3 +675,13 @@ fn the_results_page_sets_the_memory_for_all_results(cx: &mut TestAppContext) {
     click_id(cx, d.win, "settings-results-memory-off");
     assert_eq!(get(cx, &d).results_memory_gib, 0);
 }
+
+#[gpui_kit::test]
+fn the_backgrounds_checkbox_changes_the_setting(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    assert!(get(cx, &d).color_backgrounds);
+    click_id(cx, d.win, "settings-color-backgrounds");
+    assert!(!get(cx, &d).color_backgrounds);
+    click_id(cx, d.win, "settings-color-backgrounds");
+    assert!(get(cx, &d).color_backgrounds);
+}

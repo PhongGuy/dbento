@@ -50,25 +50,6 @@ pub fn part_a11y_id(part: &str, name: &str) -> String {
     }
 }
 
-/// The left bar a row shows while a dragged item hovers it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DropBar {
-    /// The selection's accent bar.
-    Accent,
-    /// The drop target's bar.
-    Drop,
-}
-
-/// A selected row keeps its accent bar under a drag, so the selection still shows; any other
-/// row takes the drop colour. Both take the drop wash.
-pub fn drop_bar(selected: bool) -> DropBar {
-    if selected {
-        DropBar::Accent
-    } else {
-        DropBar::Drop
-    }
-}
-
 /// The payload of an explorer drag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraggedItem(pub WorkspaceItem);

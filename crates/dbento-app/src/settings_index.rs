@@ -12,7 +12,7 @@ use crate::ui::Icons;
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsPage {
-    /// Theme and density.
+    /// Theme, density and row colors.
     Appearance,
     /// The interface, editor and grid fonts.
     Fonts,
@@ -64,7 +64,7 @@ impl SettingsPage {
     /// One line under the page header.
     pub fn description(self) -> &'static str {
         match self {
-            SettingsPage::Appearance => "How Dbento looks: theme and density.",
+            SettingsPage::Appearance => "How Dbento looks: theme, density and row colors.",
             SettingsPage::Fonts => "Typefaces and sizes for the interface, editor and grids.",
             SettingsPage::Results => "How result grids load their rows.",
             SettingsPage::Keyboard => "Every command and the keys bound to it.",
@@ -119,6 +119,21 @@ pub const ENTRIES: &[SettingEntry] = &[
         label: "Density",
         description: "Row height and spacing in lists and grids.",
         keywords: &["compact", "spacing", "rows", "padding"],
+    },
+    SettingEntry {
+        key: "color-backgrounds",
+        page: SettingsPage::Appearance,
+        label: "Folder and connection backgrounds",
+        description: "Tint rows in the explorer and search with their color. Off: only the marks and names keep it.",
+        keywords: &[
+            "color",
+            "colour",
+            "tint",
+            "production",
+            "folder",
+            "connection",
+            "background",
+        ],
     },
     SettingEntry {
         key: "ui-font",
