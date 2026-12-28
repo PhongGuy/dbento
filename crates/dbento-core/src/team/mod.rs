@@ -241,14 +241,29 @@ fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError
     }
     // Tracked changes and untracked files both stand in the way of a path the server changed.
     let mut dirty = paths_of(
-        &["diff", "--no-renames", "--name-only", "-z", &mine],
+        &[
+            "diff",
+            "--ignore-submodules=all",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &mine,
+        ],
         binding,
         opts,
     )?;
     let untracked = ["ls-files", "--others", "--exclude-standard", "-z"];
     dirty.extend(paths_of(&untracked, binding, opts)?);
     let incoming = paths_of(
-        &["diff", "--no-renames", "--name-only", "-z", &mine, &theirs],
+        &[
+            "diff",
+            "--ignore-submodules=none",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &mine,
+            &theirs,
+        ],
         binding,
         opts,
     )?;

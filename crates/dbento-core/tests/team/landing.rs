@@ -47,7 +47,7 @@ fn at_rest(sb: &Sandbox, w: &Path) {
     for state in ["rebase-merge", "rebase-apply", "index.lock", "MERGE_HEAD"] {
         assert!(!w.join(".git").join(state).exists(), "{state} is left");
     }
-    let landing = sb.git(w, &["for-each-ref", "refs/dbento"]);
+    let landing = sb.git(w, &["for-each-ref", "refs/worktree"]);
     assert_eq!(landing, "", "no landing is left");
 }
 
@@ -709,7 +709,7 @@ mod unix {
             assert_eq!(read(&w, "queries/a.sql").as_deref(), Some("theirs a\n"));
             assert_eq!(read(&w, "queries/cut.sql").as_deref(), Some("theirs c"));
             assert_eq!(read(&w, "queries/missing.sql"), None);
-            let journal = sb.git(&w, &["for-each-ref", "refs/dbento"]);
+            let journal = sb.git(&w, &["for-each-ref", "refs/worktree"]);
             assert!(!journal.is_empty(), "the landing is still known");
         }
         fs::remove_file(w.join(".git/dbento-kept")).unwrap();
@@ -806,7 +806,7 @@ mod unix {
             let sb = Sandbox::new();
             let w = half_landed(&sb);
             let _ = sync(&sb, &w, &dies(&sb, "\"$real\" \"$@\""), Role::Write);
-            let journal = sb.git(&w, &["for-each-ref", "refs/dbento"]);
+            let journal = sb.git(&w, &["for-each-ref", "refs/worktree"]);
             assert!(!journal.is_empty(), "the landing is still known");
             if commit {
                 write(&w, "note.txt", "by hand\n");
@@ -883,7 +883,7 @@ mod unix {
                     sb.git(&w, &made)
                 }
             };
-            write(&w, ".git/refs/dbento/landing", &text);
+            write(&w, ".git/refs/worktree/dbento-landing", &text);
             write(&w, "queries/mine.sql", "mine\n");
             for role in [Role::Write, Role::Read] {
                 let got = sync(&sb, &w, &sb.options(), role).unwrap_err();
@@ -897,11 +897,11 @@ mod unix {
                 );
                 assert_eq!(got.to_string(), why);
                 let file = fs::canonicalize(path).unwrap();
-                let made = w.join(".git/refs/dbento/landing");
+                let made = w.join(".git/refs/worktree/dbento-landing");
                 assert_eq!(file, fs::canonicalize(made).unwrap(), "{damage}");
             }
             assert_eq!(sb.rev(&w, "HEAD"), head, "{damage}: nothing is saved");
-            fs::remove_file(w.join(".git/refs/dbento/landing")).unwrap();
+            fs::remove_file(w.join(".git/refs/worktree/dbento-landing")).unwrap();
             assert_eq!(synced(&sb, &w), SyncOutcome::Synced, "{damage}");
             let mine = sb.origin_show("queries/mine.sql");
             assert_eq!(mine.as_deref(), Some("mine\n"));
@@ -1119,6 +1119,215 @@ mod unix {
         let log = sb.git(&w, &["log", "--format=%P", "-1", "origin/main"]);
         assert_eq!(log.split_whitespace().count(), 1, "no merge is pushed");
         assert_eq!(unpushed(&binding(&w), &sb.options()).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_submodule_the_team_moves_on_stops_nobody() {
+        for (role, hidden) in [
+            (Role::Write, false),
+            (Role::Write, true),
+            (Role::Read, false),
+            (Role::Read, true),
+        ] {
+            let what = format!("{role:?}, ignored {hidden}");
+            let sb = Sandbox::new();
+            sb.origin();
+            sb.git(sb.path(), &["init", "-q", "-b", "main", "lib"]);
+            let lib = sb.path().join("lib");
+            let moved = |n: u32| {
+                write(&lib, "a", &format!("{n}\n"));
+                sb.git(&lib, &["add", "-A"]);
+                sb.git(&lib, &["commit", "-qm", "next"]);
+            };
+            moved(1);
+            let mate = sb.clone_as("mate");
+            let from = lib.to_str().unwrap();
+            let file = ["-c", "protocol.file.allow=always", "submodule"];
+            sb.git(&mate, &[&file[..], &["add", "-q", from, "vendor"]].concat());
+            if hidden {
+                let ignore = [
+                    "config",
+                    "-f",
+                    ".gitmodules",
+                    "submodule.vendor.ignore",
+                    "all",
+                ];
+                sb.git(&mate, &ignore);
+            }
+            push_all(&sb, &mate);
+            let w = sb.clone_as("w");
+            sb.git(&w, &[&file[..], &["update", "-q", "--init"]].concat());
+            let vendor = mate.join("vendor");
+            let team_moves = |n: u32| {
+                moved(n);
+                sb.git(&mate, &["pull", "-q", "--rebase", "origin", "main"]);
+                sb.git(&vendor, &["pull", "-q", "origin", "main"]);
+                write(&mate, "queries/t.sql", &format!("{n}\n"));
+                // Git's own add may skip a submodule that is ignored.
+                let entry = format!("160000,{},vendor", sb.rev(&lib, "main"));
+                sb.git(&mate, &["update-index", "--cacheinfo", &entry]);
+                push_all(&sb, &mate);
+                let there = sb.rev(&mate, "origin/main:vendor");
+                assert_eq!(there, sb.rev(&lib, "main"), "the team moved it");
+            };
+            for n in 2..4 {
+                team_moves(n);
+                if role == Role::Write {
+                    write(&w, "queries/mine.sql", &format!("mine {n}\n"));
+                }
+                sync(&sb, &w, &sb.options(), role).unwrap();
+                let there = read(&w, "queries/t.sql");
+                assert_eq!(there, Some(format!("{n}\n")), "{what}");
+            }
+            if role == Role::Write {
+                let mine = sb.origin_show("queries/mine.sql");
+                assert_eq!(mine.as_deref(), Some("mine 3\n"), "{what}");
+            }
+            // A pointer I staged by hand is mine, and still in the way.
+            let first = sb.rev(&lib, "main~2");
+            let entry = format!("160000,{first},vendor");
+            sb.git(&w, &["update-index", "--cacheinfo", &entry]);
+            team_moves(4);
+            let got = sync(&sb, &w, &sb.options(), role);
+            let refused = matches!(got, Err(_) | Ok(SyncOutcome::ReadOnlyBlocked(_)));
+            let staged = sb.git(&w, &["ls-files", "-s", "vendor"]);
+            let named = format!("{got:?}").contains("vendor");
+            assert!(refused && named, "{what}: {got:?}, {staged}");
+            assert!(staged.contains(&first), "{what}: {staged}");
+        }
+    }
+
+    #[test]
+    fn a_landing_stopped_in_a_sparse_checkout_is_undone_and_leaves_the_rest_out() {
+        // Stopped with the index as it was, and once git had written the new one.
+        let real = "\"$real\" \"$@\"; \"$real\" update-ref refs/heads/main main@{1};";
+        for half in ["printf 'bb\\n' > queries/b.sql;", "", real] {
+            let sb = Sandbox::new();
+            let old = [
+                ("docs/x.md", "one\n"),
+                ("docs/gone.md", "one\n"),
+                ("queries/b.sql", "b\n"),
+            ];
+            let (mate, w) = both_hold(&sb, &old);
+            sb.git(&w, &["sparse-checkout", "set", "queries"]);
+            write(&mate, "docs/x.md", "two\n");
+            write(&mate, "docs/new.md", "two\n");
+            write(&mate, "queries/b.sql", "bb\n");
+            fs::remove_file(mate.join("docs/gone.md")).unwrap();
+            push_all(&sb, &mate);
+            write(&w, "queries/mine.sql", "mine\n");
+            let act = format!("{half} exit 1");
+            sync(&sb, &w, &landing(&sb, &act), Role::Write).unwrap_err();
+            at_rest(&sb, &w);
+            let look = || (read(&w, "queries/b.sql"), w.join("docs").exists());
+            assert_eq!(look(), (Some("b\n".to_owned()), false), "{half}");
+            assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{half}");
+            assert_eq!(synced(&sb, &w), SyncOutcome::Synced, "{half}");
+            assert_eq!(look(), (Some("bb\n".to_owned()), false), "{half}");
+            assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{half}");
+            let mine = sb.origin_show("queries/mine.sql");
+            assert_eq!(mine.as_deref(), Some("mine\n"), "{half}");
+            let docs = sb.origin_show("docs/x.md");
+            assert_eq!(docs.as_deref(), Some("two\n"), "{half}");
+        }
+    }
+
+    #[test]
+    fn what_i_save_while_a_landing_is_undone_is_kept() {
+        let sb = Sandbox::new();
+        let names = ["b", "cut", "new"].map(|n| format!("queries/{n}.sql"));
+        let old = [
+            ("queries/b.sql", "base b\n"),
+            ("queries/cut.sql", "base cut\n"),
+            ("queries/half.sql", "base half\n"),
+        ];
+        let (mate, w) = both_hold(&sb, &old);
+        for name in ["b", "cut", "half", "new"] {
+            write(
+                &mate,
+                &format!("queries/{name}.sql"),
+                &format!("theirs {name}\n"),
+            );
+        }
+        push_all(&sb, &mate);
+        // Every file is judged by the time the index is reset.
+        let body = format!(
+            "begun='{}/begun'\ncase \" $* \" in\n{LAND}) : > \"$begun\"; cd queries; \
+             echo 'theirs b' > b.sql; echo 'theirs new' > new.sql; printf thei > cut.sql; \
+             printf thei > half.sql; exit 1;;\n\
+             *' reset -q HEAD '*) [ -e \"$begun\" ] && for f in b cut new; do echo TYPED > \
+             queries/$f.sql; done;; esac\nexec \"$real\" \"$@\"",
+            sb.path().display()
+        );
+        let (paths, _) = put_back(sync(&sb, &w, &sb.wrapped(&body), Role::Write));
+        assert_eq!(paths, ["queries/half.sql"], "only that was replaced");
+        for rel in &names {
+            assert_eq!(read(&w, rel).as_deref(), Some("TYPED\n"), "{rel}");
+        }
+        let half = read(&w, "queries/half.sql");
+        assert_eq!(half.as_deref(), Some("base half\n"));
+        at_rest(&sb, &w);
+        assert_eq!(conflicts(&synced(&sb, &w)), names);
+        for rel in &names {
+            let copy = fs::read_to_string(store(&sb, &w).copy_path(rel));
+            assert_eq!(copy.unwrap(), "TYPED\n", "{rel}");
+        }
+    }
+
+    #[test]
+    fn two_worktrees_of_one_repository_keep_their_own_landing() {
+        let sb = Sandbox::new();
+        let (mate, w) = both_hold(&sb, &[("queries/b.sql", "base\n")]);
+        let origin = sb.path().join("origin.git");
+        sb.git(&origin, &["branch", "other", "main"]);
+        sb.git(&w, &["fetch", "-q", "origin"]);
+        let add = [
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            "../w2",
+            "origin/other",
+        ];
+        sb.git(&w, &add);
+        write(&mate, "queries/b.sql", "theirs\n");
+        push_all(&sb, &mate);
+        let stopped = dies(&sb, "rm queries/b.sql");
+        sync(&sb, &w, &stopped, Role::Write).unwrap_err();
+        let paths = StatePaths::in_dir(&sb.path().join("state"));
+        let url = crate::support::PUBLIC_URL;
+        let other = dbento_core::Binding::new(sb.path().join("w2"), url, "other");
+        let other = other.account(url, "ada");
+        let got = sync_once(&other, "plk_testtoken123", &paths, &sb.options());
+        assert_eq!(got.unwrap(), SyncOutcome::Synced);
+        assert_eq!(synced(&sb, &w), SyncOutcome::Synced);
+        assert_eq!(read(&w, "queries/b.sql").as_deref(), Some("theirs\n"));
+        let there = sb.origin_show("queries/b.sql");
+        assert_eq!(there.as_deref(), Some("theirs\n"), "nobody deleted it");
+        at_rest(&sb, &w);
+    }
+
+    #[test]
+    fn merge_options_of_the_branch_do_not_stop_a_landing() {
+        for options in [
+            "--squash",
+            "--no-commit",
+            "--no-ff",
+            "--strategy=ours",
+            "--bogus",
+        ] {
+            let sb = Sandbox::new();
+            let (mate, w) = both_hold(&sb, &[]);
+            sb.git(&w, &["config", "branch.main.mergeOptions", options]);
+            write(&mate, "queries/t.sql", "team\n");
+            push_all(&sb, &mate);
+            write(&w, "queries/mine.sql", "mine\n");
+            let got = sync(&sb, &w, &sb.options(), Role::Write);
+            assert!(matches!(got, Ok(SyncOutcome::Synced)), "{options}: {got:?}");
+            assert_eq!(read(&w, "queries/t.sql").as_deref(), Some("team\n"));
+            at_rest(&sb, &w);
+        }
     }
 
     #[test]

@@ -12,14 +12,14 @@ use tempfile::TempDir;
 use super::commit::{ensure_on_branch, failed, local, rev, unexpected, with_paths};
 use super::lock::git_dir;
 use super::shape::{Spot, folders_of, on_disk, paths, pathspec_file, spot, under};
-use super::way::{Spots, refusal};
+use super::way::{Spots, flags, refusal};
 use super::{GitError, GitOptions, SyncError, run};
 use crate::file_look::Look;
 use crate::team::Binding;
 
 /// Names the record of a landing, gone once that is over: a commit whose parents are the
-/// landing's start and its target, in this order.
-const JOURNAL: &str = "refs/dbento/landing";
+/// landing's start and its target, in this order. Git keeps one for each linked worktree.
+const JOURNAL: &str = "refs/worktree/dbento-landing";
 /// The folder in the git dir for what an undo replaced.
 const KEPT: &str = "dbento-kept";
 
@@ -47,11 +47,16 @@ pub(super) fn changes(
     to: &str,
     opts: &GitOptions,
 ) -> Result<Vec<Change>, SyncError> {
-    let out = local(
-        &["diff-tree", "-r", "-z", "--no-renames", from, to],
-        dir,
-        opts,
-    )?;
+    let diff = [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=none",
+        from,
+        to,
+    ];
+    let out = local(&diff, dir, opts)?;
     let mut parts = paths(&out);
     let mut all = Vec::new();
     // Each is `:<old mode> <new mode> <old id> <new id> <letter>`, then the path.
@@ -97,13 +102,18 @@ pub(crate) fn land(
         .and_then(|_| ensure_on_branch(binding, steady));
     if let Err(e) = ready {
         // Git may have failed after it wrote the ref, and nothing has begun yet.
-        let _ = forget(dir, steady);
+        let _ = forget(dir, &record, steady);
         return Err(e);
     }
+    // The user's options for merges of this branch are for merges of their own.
+    let options = format!("branch.{}.mergeOptions=", binding.branch);
     let merge = [
+        "-c",
+        &options,
         "merge",
         "-q",
         "--ff-only",
+        "--no-squash",
         "--no-autostash",
         "--no-verify-signatures",
         "--no-overwrite-ignore",
@@ -135,7 +145,7 @@ pub(crate) fn land(
 /// saved before it succeeds. A cancel does not stop it.
 pub(crate) fn undo_landing(dir: &Path, opts: &GitOptions) -> Result<bool, SyncError> {
     let opts = &steady(opts);
-    let Some((from, to)) = recorded(dir, opts)? else {
+    let Some(Recorded { record, from, to }) = recorded(dir, opts)? else {
         return Ok(false);
     };
     let head = rev(dir, "HEAD", opts)?.ok_or_else(|| unexpected("HEAD names no commit"))?;
@@ -144,7 +154,7 @@ pub(crate) fn undo_landing(dir: &Path, opts: &GitOptions) -> Result<bool, SyncEr
     if !landed && holds(dir, &head, &from, opts)? {
         told = put_back(dir, &from, &to, &head, opts)?;
     }
-    let forgotten = forget(dir, opts);
+    let forgotten = forget(dir, &record, opts);
     match told {
         Some(told) => Err(told),
         None => forgotten.map(|()| landed),
@@ -176,13 +186,21 @@ fn record(dir: &Path, from: &str, to: &str, opts: &GitOptions) -> Result<String,
     Ok(String::from_utf8_lossy(&made).trim().to_owned())
 }
 
-/// The start and the target of the recorded landing, `None` without a record.
-fn recorded(dir: &Path, opts: &GitOptions) -> Result<Option<(String, String)>, SyncError> {
+/// A landing as its record tells it.
+struct Recorded {
+    /// The commit that is the record.
+    record: String,
+    from: String,
+    to: String,
+}
+
+/// The recorded landing, `None` without a record.
+fn recorded(dir: &Path, opts: &GitOptions) -> Result<Option<Recorded>, SyncError> {
     let path = || {
         let out = local(&["rev-parse", "--git-path", JOURNAL], dir, opts)?;
         Ok::<_, SyncError>(on_disk(dir, out.trim_ascii_end()))
     };
-    if rev(dir, JOURNAL, opts)?.is_none() {
+    let Some(record) = rev(dir, JOURNAL, opts)? else {
         // Git finds nothing in a damaged file either.
         let path = path()?;
         return match path.symlink_metadata() {
@@ -190,21 +208,26 @@ fn recorded(dir: &Path, opts: &GitOptions) -> Result<Option<(String, String)>, S
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(None),
         };
-    }
-    let parents = format!("{JOURNAL}^@");
+    };
+    let parents = format!("{record}^@");
     let args = ["rev-parse", &parents];
     let out = run::git(&args, dir, run::Reach::Local, opts)?;
     let text = String::from_utf8_lossy(&out.stdout);
     let ends: Vec<&str> = text.lines().collect();
     match (out.status.code(), &ends[..]) {
-        (Some(0), [from, to]) => Ok(Some(((*from).to_owned(), (*to).to_owned()))),
+        (Some(0), [from, to]) => Ok(Some(Recorded {
+            from: (*from).to_owned(),
+            to: (*to).to_owned(),
+            record,
+        })),
         (Some(0 | 128), _) => Err(SyncError::BrokenRecord { path: path()? }),
         _ => Err(failed(&args, out.stderr)),
     }
 }
 
-fn forget(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
-    local(&["update-ref", "-d", JOURNAL], dir, opts).map(drop)
+/// Drops `record`, but not one that took its place.
+fn forget(dir: &Path, record: &str, opts: &GitOptions) -> Result<(), SyncError> {
+    local(&["update-ref", "-d", JOURNAL, record], dir, opts).map(drop)
 }
 
 /// `opts` for a step that has to finish: no cancel, and the longer time limit.
@@ -237,36 +260,55 @@ fn put_back(
         return Ok(None);
     }
     // Everything is judged before anything changes, attribute files included.
-    let Judged { git_wrote, unsure } = judge(dir, from, to, &changes, opts)?;
-    let kept = if unsure.is_empty() {
+    let judged = judge(dir, from, to, &changes, opts)?;
+    let kept = if judged.unsure.is_empty() {
         None
     } else {
-        Some(keep_aside(dir, &unsure, opts)?)
+        Some(keep_aside(dir, &judged.unsure, opts)?)
     };
     // This fails while a landing that outlived its Dbento still holds the index. The copies then
     // go again, as nothing they stand for was replaced.
     let list = pathspec_file(changes.iter().map(|c| c.path.as_slice()))?;
+    let mut sparse = flags(dir, opts)?.sparse;
     local(&with_paths(&["reset", "-q", "HEAD"], &list), dir, opts)?;
+    // The reset flags what the landing had taken out of the index.
+    sparse.extend(flags(dir, opts)?.sparse);
     if rev(dir, "HEAD", opts)?.as_deref() != Some(head) {
         return Err(unexpected("the branch moved while a pull was undone"));
     }
-    let told = kept.map(|kept| SyncError::PutBack {
-        paths: unsure
-            .iter()
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect(),
-        kept: kept.keep(),
-    });
-    match (restore(dir, from, &changes, &git_wrote, opts), told) {
-        (Ok(()), told) => Ok(told),
-        (Err(_), Some(told)) => Err(told),
-        (Err(e), None) => Err(e),
+    let way = WayBack {
+        judged: &judged,
+        kept: kept.as_ref().map(TempDir::path),
+        sparse: &sparse,
+    };
+    let (edited, stopped) = match restore(dir, from, &changes, &way, opts) {
+        Ok(edited) => (edited, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let replaced: Vec<String> = judged
+        .unsure
+        .iter()
+        .filter(|path| !edited.contains(path))
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect();
+    let told = kept
+        .filter(|_| !replaced.is_empty())
+        .map(|kept| SyncError::PutBack {
+            paths: replaced,
+            kept: kept.keep(),
+        });
+    match (stopped, told) {
+        (None, told) => Ok(told),
+        (Some(_), Some(told)) => Err(told),
+        (Some(e), None) => Err(e),
     }
 }
 
 /// The files on disk that a stopped landing may have written.
 struct Judged<'a> {
     git_wrote: HashSet<&'a [u8]>,
+    /// The files as the landing's target has them, each at its own path in this folder.
+    theirs: TempDir,
     /// Those of `git_wrote` that are only the start of either side's: git was stopped in the
     /// middle, or the user shortened the file.
     unsure: Vec<&'a [u8]>,
@@ -291,24 +333,25 @@ fn judge<'a>(
     let theirs = written(dir, to, theirs.map(|c| c.path.as_slice()).collect(), opts)?;
     let mine = files.iter().filter(|c| is_file(&c.old));
     let mine = written(dir, from, mine.map(|c| c.path.as_slice()).collect(), opts)?;
-    let mut judged = Judged {
-        git_wrote: HashSet::new(),
-        unsure: Vec::new(),
-    };
+    let (mut git_wrote, mut unsure) = (HashSet::new(), Vec::new());
     for c in files {
         let path = c.path.as_slice();
         let like = |side: &TempDir| likeness(&on_disk(dir, path), &on_disk(side.path(), path));
-        let theirs = like(&theirs)?;
-        if theirs != Likeness::Whole {
-            let mine = like(&mine)?;
-            if mine == Likeness::Whole || ![theirs, mine].contains(&Likeness::Start) {
+        let as_theirs = like(&theirs)?;
+        if as_theirs != Likeness::Whole {
+            let as_mine = like(&mine)?;
+            if as_mine == Likeness::Whole || ![as_theirs, as_mine].contains(&Likeness::Start) {
                 continue;
             }
-            judged.unsure.push(path);
+            unsure.push(path);
         }
-        judged.git_wrote.insert(path);
+        git_wrote.insert(path);
     }
-    Ok(judged)
+    Ok(Judged {
+        git_wrote,
+        theirs,
+        unsure,
+    })
 }
 
 /// The files `paths` of `commit` as git writes them to disk, in a folder of their own. There git
@@ -389,17 +432,55 @@ fn keep_aside(dir: &Path, paths: &[&[u8]], opts: &GitOptions) -> Result<TempDir,
     Ok(kept)
 }
 
-/// Gives every path of `changes` that is missing or in `git_wrote` the version of `from` back.
-fn restore(
+/// What [`restore`] goes by besides the changes.
+struct WayBack<'a> {
+    judged: &'a Judged<'a>,
+    /// Where [`keep_aside`] put the copies of the unsure files.
+    kept: Option<&'a Path>,
+    /// The paths a sparse checkout leaves out.
+    sparse: &'a HashSet<Vec<u8>>,
+}
+
+impl WayBack<'_> {
+    /// Whether the file at `path` still holds what git wrote there, as it did when judged.
+    fn untouched(&self, dir: &Path, path: &[u8]) -> io::Result<bool> {
+        let judged = if self.judged.unsure.contains(&path) {
+            self.kept
+        } else {
+            Some(self.judged.theirs.path())
+        };
+        let Some(judged) = judged else {
+            return Ok(false);
+        };
+        Ok(likeness(&on_disk(dir, path), &on_disk(judged, path))? == Likeness::Whole)
+    }
+}
+
+/// Gives every path of `changes` that is missing or that git wrote the version of `from` back.
+/// Returns those the user has edited since they were judged; they stay as they are.
+fn restore<'a>(
     dir: &Path,
     from: &str,
-    changes: &[Change],
-    git_wrote: &HashSet<&[u8]>,
+    changes: &'a [Change],
+    way: &WayBack<'_>,
     opts: &GitOptions,
-) -> Result<(), SyncError> {
+) -> Result<Vec<&'a [u8]>, SyncError> {
+    let mut edited = Vec::new();
+    // Several git calls passed since the files were judged, so each is looked at once more right
+    // before it goes.
+    let mut may_go = |path: &'a [u8]| -> Result<bool, SyncError> {
+        if !way.judged.git_wrote.contains(path) {
+            return Ok(false);
+        }
+        let untouched = way.untouched(dir, path)?;
+        if !untouched {
+            edited.push(path);
+        }
+        Ok(untouched)
+    };
     // What only the team has goes first, since it may stand where a file of mine belongs.
     for c in changes.iter().filter(|c| c.old.is_none()) {
-        if git_wrote.contains(c.path.as_slice()) && spot(dir, &c.path)? == Spot::File {
+        if spot(dir, &c.path)? == Spot::File && may_go(&c.path)? {
             fs::remove_file(on_disk(dir, &c.path))?;
         }
     }
@@ -410,8 +491,10 @@ fn restore(
         }
         let path = c.path.as_slice();
         match spot(dir, path)? {
+            // Git would not put it back, since it is meant to be missing.
+            Spot::Missing if way.sparse.contains(path) => {}
             Spot::Missing => back.push(path),
-            Spot::File if git_wrote.contains(path) => back.push(path),
+            Spot::File if may_go(path)? => back.push(path),
             Spot::File | Spot::Folder | Spot::Other => {}
         }
     }
@@ -419,7 +502,7 @@ fn restore(
         let list = pathspec_file(back)?;
         local(&with_paths(&["checkout", "-q", from], &list), dir, opts)?;
     }
-    Ok(())
+    Ok(edited)
 }
 
 /// Removes the folder at `path` and those the landing made in it, as far as they are empty.

@@ -53,8 +53,12 @@ pub(super) fn refusal(
     }
     let changed = Spots::new(changes.iter().map(|c| c.path.as_slice()));
     let mut unsaved = BTreeSet::new();
-    // On disk and in the index apart: a staged change can be undone on disk again.
-    for at in [&["diff"][..], &["diff", "--cached"]] {
+    // On disk and in the index apart: a staged change can be undone on disk again. A pull moves a
+    // submodule's commit but never its files, so those are always behind.
+    for at in [
+        &["diff", "--ignore-submodules=all"][..],
+        &["diff", "--cached", "--ignore-submodules=none"],
+    ] {
         let list = [at, &["--name-only", "--no-renames", "-z", from]].concat();
         let list = local(&list, dir, opts)?;
         unsaved.extend(paths_in(&list, &changed));
@@ -78,18 +82,12 @@ fn flagged(
     changes: &[Change],
     opts: &GitOptions,
 ) -> Result<Vec<String>, SyncError> {
-    let listed = local(&["ls-files", "-v", "-z"], dir, opts)?;
-    // Each is a letter, a space and the path: `S` for skip-worktree, a small letter for
-    // assume-unchanged.
-    let flagged: HashSet<&[u8]> = paths(&listed)
-        .filter(|entry| entry[0] == b'S' || entry[0].is_ascii_lowercase())
-        .filter_map(|entry| entry.get(2..))
-        .collect();
+    let flagged = flags(dir, opts)?;
     let mine: Vec<&[u8]> = changes
         .iter()
         .filter(|c| c.old.is_some())
         .map(|c| c.path.as_slice())
-        .filter(|path| flagged.contains(path))
+        .filter(|path| flagged.sparse.contains(*path) || flagged.unwatched.contains(*path))
         .collect();
     // An empty list would mean every path.
     if mine.is_empty() {
@@ -108,6 +106,32 @@ fn flagged(
         }
     }
     Ok(found)
+}
+
+/// The paths of the index that carry a flag.
+pub(super) struct Flags {
+    /// Those with skip-worktree, as a sparse checkout sets it.
+    pub(super) sparse: HashSet<Vec<u8>>,
+    /// Those with assume-unchanged alone.
+    unwatched: HashSet<Vec<u8>>,
+}
+
+pub(super) fn flags(dir: &Path, opts: &GitOptions) -> Result<Flags, SyncError> {
+    let mut flags = Flags {
+        sparse: HashSet::new(),
+        unwatched: HashSet::new(),
+    };
+    // Each is a letter, a space and the path: `S` for skip-worktree, a small letter for
+    // assume-unchanged, `s` for both.
+    for entry in paths(&local(&["ls-files", "-v", "-z"], dir, opts)?) {
+        let Some(path) = entry.get(2..) else { continue };
+        if entry[0].eq_ignore_ascii_case(&b'S') {
+            flags.sparse.insert(path.to_vec());
+        } else if entry[0].is_ascii_lowercase() {
+            flags.unwatched.insert(path.to_vec());
+        }
+    }
+    Ok(flags)
 }
 
 /// The files git does not hold that stand where `changes` write one, sorted.
