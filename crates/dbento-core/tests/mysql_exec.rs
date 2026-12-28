@@ -198,6 +198,36 @@ async fn a_syntax_error_from_a_hidden_call_that_kept_a_row_is_doubted() {
     }
 }
 
+/// A procedure can commit and then meet a read-only transaction of its own, so the refusal in
+/// a writable session does not say that nothing was saved.
+#[tokio::test]
+async fn a_read_only_refusal_after_a_procedures_commit_is_in_doubt() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec("CREATE TABLE t (a INT) ENGINE=InnoDB").await;
+        fx.exec(
+            "CREATE PROCEDURE p() BEGIN INSERT INTO t VALUES (1); COMMIT; \
+             START TRANSACTION READ ONLY; INSERT INTO t VALUES (2); END",
+        )
+        .await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let ran = within(&label, run(&mut s, "CALL p()", Limits::default())).await;
+        let e = ran.into_iter().find_map(Result::err);
+        let e = e.unwrap_or_else(|| panic!("{label}: the call ran"));
+        assert!(
+            matches!(e, ExecuteError::ReadOnlyViolation { .. }),
+            "{label}: {e:?}"
+        );
+        let kept = fx.db.scalar("SELECT GROUP_CONCAT(a) FROM t").await;
+        assert_eq!(kept.as_deref(), Some("1"), "{label}: the first row stays");
+        let fate = e.write_fate(Engine::Mysql, "CALL p()");
+        assert_eq!(fate, dbento_core::WriteFate::Unknown, "{label}");
+        let told = e
+            .unsure_write(Engine::Mysql, "CALL p()")
+            .unwrap_or_default();
+        assert!(told.contains("may have kept part"), "{label}: {told}");
+    }
+}
+
 /// Fails a test that hangs.
 async fn within<F: Future>(label: &str, f: F) -> F::Output {
     tokio::time::timeout(std::time::Duration::from_secs(60), f)

@@ -1,14 +1,16 @@
 //! The approvals dialog: one MCP write at a time, shown in full, answered only by its buttons.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::{
     ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, TargetMatch,
     Unguarded, Verdict, Workspace, Writes, display_sql, has_hidden_sql_chars, statement_label,
 };
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollbarAxis;
@@ -16,11 +18,13 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Placement, WindowExt, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, FocusHandle, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
+    App, AppContext as _, Bounds, ClickEvent, Div, FocusHandle, InteractiveElement, ParentElement,
+    Pixels, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
+    div, point, px,
 };
 
-use crate::confirm::{DIALOG_WIDTH, HIDDEN_NOTE, dialog_top, footer, frame, title_row};
+use crate::confirm::{DIALOG_WIDTH, HIDDEN_NOTE, capped, capped_top, footer, frame, title_row};
+use crate::import_data::one_line;
 use crate::row_color::tag_mark;
 use crate::scroll::ScrollArea as _;
 use crate::ui::{Notice, NoticeKind};
@@ -34,14 +38,23 @@ pub const APPROVAL_POLL: Duration = Duration::from_secs(1);
 /// clear of the SQL box, where only its soft shadow tail may reach the top padding.
 pub const FOLDER_TIP_DROP: f32 = 6.;
 
+/// How long the answers wait after the dialog opens, its buttons move or a warning appears, so a
+/// click meant for what was there before answers nothing.
+pub const ANSWER_HOLD: Duration = Duration::from_millis(500);
+
 /// What the dialog says when the connection now resolves to another target than the request's.
 pub const CHANGED_NOTE: &str = "This connection, or what it points at, changed after the AI asked. Approving can only ever run against the target the AI asked for.";
 
+/// What the dialog says when [`Shown::approved_elsewhere`] is true.
+pub const AGAIN_NOTE: &str = "The same statement was approved earlier, but for another target or other settings of this connection, even if the target below looks the same. That approval does not cover this request.";
+
 /// One request as the dialog shows it, with its connection's tag read from its own workspace.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shown {
     /// The request as filed.
     pub request: ApprovalRequest,
+    /// The connection and what the request runs, as [`headline`] reads them. Raw text.
+    pub headline: String,
     /// The connection's engine, which reads the SQL; None when unknown or changed.
     pub engine: Option<Engine>,
     /// The connection's effective tag; None when unknown or changed.
@@ -52,16 +65,27 @@ pub struct Shown {
     pub unknown: bool,
     /// The connection resolves, but to another target than the request's.
     pub changed: bool,
+    /// The same call was approved for another target, with that approval given or used within the
+    /// hour.
+    pub approved_elsewhere: bool,
 }
 
 /// The oldest pending request under `dir` (pruning as `pending()` does), or None when there
 /// is none or the folder cannot be opened. Blocking: call it off the main thread.
 pub fn next_pending(dir: &Path) -> Option<Shown> {
-    let request = ApprovalStore::open(dir)
-        .ok()?
-        .pending()
-        .into_iter()
-        .next()?;
+    let store = ApprovalStore::open(dir).ok()?;
+    let request = store.pending().into_iter().next()?;
+    Some(shown(&store, request))
+}
+
+/// `request` as `next_pending` would show it now, whether or not it still waits; None when the
+/// folder cannot be opened. Blocking: call it off the main thread.
+pub fn read_again(dir: &Path, request: ApprovalRequest) -> Option<Shown> {
+    Some(shown(&ApprovalStore::open(dir).ok()?, request))
+}
+
+// The one reading behind the first look and every later one, so the two cannot disagree.
+fn shown(store: &ApprovalStore, request: ApprovalRequest) -> Shown {
     // The tag comes from the request's own workspace. A name it cannot resolve, a workspace that
     // will not open, or a connection now bound to another target fails closed: its current tag
     // says nothing about the target the request names, so it reads as production.
@@ -80,14 +104,16 @@ pub fn next_pending(dir: &Path) -> Option<Shown> {
         Some(c) if !changed => (Some(c.engine()), c.effective_color(), c.is_production()),
         _ => (None, None, true),
     };
-    Some(Shown {
+    Shown {
+        headline: headline(request.connection(), engine, &request),
+        approved_elsewhere: store.approved_elsewhere(&request),
         request,
         engine,
         color,
         production,
         unknown,
         changed,
-    })
+    }
 }
 
 /// Pending requests under `dir` (pruning as `pending()` does); empty when the folder cannot
@@ -361,12 +387,95 @@ impl Asked {
     }
 }
 
-/// Opens the modal; `answer` yields the user's decision once. `queued` counts the pending
-/// requests, this one included, and is read on every frame so "1 of N" stays live. `deadline`
-/// holds when a waiting AI call gives up; it is read at every paint for the countdown, and once
-/// that reads done the answers are disabled.
+// Holds the answers back for ANSWER_HOLD after anything that could put a button, or a new
+// meaning, under a press already on its way. Only a press begun and ended outside a hold answers.
+#[derive(Default)]
+struct Hold {
+    buttons: Cell<Option<Bounds<Pixels>>>,
+    since: Cell<Option<Instant>>,
+    // Whether the mouse press in progress may answer.
+    mouse: Cell<bool>,
+    // The same for Enter and Space while down, each from its first key down to its key up. Not
+    // every platform marks a repeat, so a key already in here is one.
+    keys: RefCell<HashMap<String, bool>>,
+    // What the key just let go may do, for the click that follows its key up.
+    released: Cell<bool>,
+    focus: RefCell<Option<FocusHandle>>,
+    active: Cell<bool>,
+}
+
+impl Hold {
+    fn restart(&self, now: Instant) {
+        self.since.set(Some(now));
+        self.mouse.set(false);
+        self.void_keys();
+    }
+
+    // A void key stays void until it is let go, so its next repeat starts nothing.
+    fn void_keys(&self) {
+        for live in self.keys.borrow_mut().values_mut() {
+            *live = false;
+        }
+    }
+
+    // Takes where the buttons were just laid out; the first layout counts as a move.
+    fn laid_out(&self, buttons: Bounds<Pixels>, now: Instant) {
+        if self.buttons.replace(Some(buttons)) != Some(buttons) {
+            self.restart(now);
+        }
+    }
+
+    // Takes the focus and the window's state at each paint; both changes repaint. A mouse press
+    // moves the focus itself, so only a window gone inactive voids that one.
+    fn watch(&self, focus: Option<FocusHandle>, active: bool) {
+        let left = self.active.replace(active) && !active;
+        if left {
+            self.mouse.set(false);
+        }
+        if left || *self.focus.borrow() != focus {
+            self.void_keys();
+        }
+        self.focus.replace(focus);
+    }
+
+    fn over(&self, now: Instant) -> bool {
+        self.since
+            .get()
+            .is_some_and(|since| now.duration_since(since) >= ANSWER_HOLD)
+    }
+
+    fn mouse_down(&self, now: Instant) {
+        self.mouse.set(self.over(now));
+    }
+
+    fn key_down(&self, key: &str, now: Instant) {
+        if matches!(key, "enter" | "space") {
+            let live = self.over(now);
+            self.keys.borrow_mut().entry(key.to_owned()).or_insert(live);
+        }
+    }
+
+    fn key_up(&self, key: &str) {
+        let live = self.keys.borrow_mut().remove(key);
+        self.released.set(live.unwrap_or(false));
+    }
+
+    fn lets_answer(&self, click: &ClickEvent, now: Instant) -> bool {
+        let live = match click {
+            ClickEvent::Mouse(_) => self.mouse.take(),
+            ClickEvent::Keyboard(_) => self.released.take(),
+            ClickEvent::Touch(_) => true,
+        };
+        live && self.over(now)
+    }
+}
+
+/// Opens the modal; `answer` yields the user's decision once. `shown`, `queued` (the pending
+/// requests, this one included) and `deadline` (when a waiting AI call gives up) are read at every
+/// paint, so later readings show. Past the deadline the answers are disabled, and for
+/// [`ANSWER_HOLD`] after a move they are ignored.
 pub fn ask_approval(
-    shown: Shown,
+    shown: Rc<RefCell<Shown>>,
     queued: impl Fn(&App) -> usize + 'static,
     deadline: Rc<Cell<Option<SystemTime>>>,
     window: &mut Window,
@@ -384,29 +493,49 @@ pub fn ask_approval(
     // One input for the dialog's life: the builder runs every frame and must not reset it.
     let reason_input =
         cx.new(|cx| InputState::new(window, cx).placeholder("Reason for denying (optional)"));
-    let r = shown.request;
+    let r = shown.borrow().request.clone();
     // Display only: the request keeps the raw SQL its id is bound to and that runs.
     let sql: SharedString = display_sql(r.sql()).into();
     let hidden = has_hidden_sql_chars(r.sql());
-    // The connection's name comes from the request, so it can carry hidden characters too.
-    let connection: SharedString = display_sql(&headline(r.connection(), shown.engine, &r)).into();
     let lines: SharedString = line_caption(&sql).into();
     let class: Option<SharedString> = class_label(r.writes(), r.unguarded()).map(Into::into);
     // The folder name reads at a glance; the full path stays in the tooltip.
-    let path: SharedString = r.workspace().display().to_string().into();
-    let target: SharedString = display_sql(r.target().display()).into();
+    let path: SharedString = one_line(&r.workspace().display().to_string()).into();
+    let target: SharedString = one_line(r.target().display()).into();
     let workspace: SharedString = r
         .workspace()
         .file_name()
-        .map_or(path.clone(), |n| n.to_string_lossy().into_owned().into());
-    let danger = approve_is_danger(shown.production, r.unguarded());
-    let (color, production, unknown, changed) =
-        (shown.color, shown.production, shown.unknown, shown.changed);
-    window.defer(cx, move |window, cx| {
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if !focused.replace(true) {
-                window.focus(&focus, cx);
+        .map_or(path.clone(), |n| one_line(&n.to_string_lossy()).into());
+    let content_focus = focus.clone();
+    let hold = Rc::new(Hold::default());
+    let body = ScrollHandle::new();
+    let warned_before = Cell::new([false; 3]);
+    // Built once and shared, since the frame takes a fresh content builder at every paint.
+    let content = Rc::new(
+        move |column: Div, window: &mut Window, cx: &mut App| -> Div {
+            let now = shown.borrow();
+            let (color, production, unknown) = (now.color, now.production, now.unknown);
+            let (changed, again) = (now.changed, now.approved_elsewhere);
+            // The connection's name comes from the request, so it can carry hidden characters too.
+            let connection: SharedString = one_line(&now.headline).into();
+            drop(now);
+            hold.watch(window.focused(cx), window.is_window_active());
+            // A warning that appears must be seen before the next answer, so it comes into view.
+            let warned = [production, changed || unknown, again];
+            let before = warned_before.replace(warned);
+            if warned != before {
+                hold.restart(cx.background_executor().now());
             }
+            if warned
+                .iter()
+                .zip(before)
+                .any(|(now, before)| *now && !before)
+            {
+                body.set_offset(point(px(0.), px(0.)));
+            }
+            // Red warns but never disables: only an answer makes the AI's server look at the
+            // connection again, and an approval covers no target but the one asked for.
+            let danger = approve_is_danger(production, r.unguarded());
             let left = deadline
                 .get()
                 .map(|until| countdown(until, SystemTime::now()));
@@ -415,13 +544,16 @@ pub fn ask_approval(
             // call's deadline the answers are disabled, and a click the kit still delivers to a
             // disabled button rechecks the deadline and answers nothing.
             let answer = |id: &'static str, decision: Decision| {
-                let (tx, input, deadline) =
-                    (tx.clone(), reason_input.clone(), Rc::clone(&deadline));
+                let (tx, input) = (tx.clone(), reason_input.clone());
+                let (deadline, hold) = (Rc::clone(&deadline), Rc::clone(&hold));
                 Button::new(id)
                     .accessibility_id(id)
                     .h(px(32.))
                     .disabled(done)
-                    .on_click(move |_, window, cx| {
+                    .on_click(move |click, window, cx| {
+                        if !hold.lets_answer(click, cx.background_executor().now()) {
+                            return;
+                        }
                         let now = SystemTime::now();
                         if deadline
                             .get()
@@ -436,6 +568,7 @@ pub fn ask_approval(
                         window.close_dialog(cx);
                     })
             };
+            let [mouse, key_down, key_up, layout] = [(); 4].map(|()| Rc::clone(&hold));
             let queued = queued(cx);
             let queue: Option<SharedString> = (queued > 1).then(|| format!("1 of {queued}").into());
             let theme = cx.theme();
@@ -469,134 +602,187 @@ pub fn ask_approval(
                     }))
             });
             let dot = color.map(|c| tag_mark(Some(c)));
+            // The title and the buttons stay put; what lies between scrolls in a short window.
+            column.child(
+                v_flex()
+                    .id("approval-dialog")
+                    .test_support()
+                    .track_focus(&content_focus)
+                    // Over the whole dialog, so a key held before the focus reached a button is
+                    // known when it repeats there.
+                    .capture_key_down(move |event, _, cx| {
+                        let now = cx.background_executor().now();
+                        key_down.key_down(&event.keystroke.key, now);
+                    })
+                    .capture_key_up(move |event, _, _| key_up.key_up(&event.keystroke.key))
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        title_row(Some((ui::Icons::Bot, warning)), "Approve an AI write?", cx)
+                            .flex_none(),
+                    )
+                    .child(
+                        v_flex()
+                            .id("approval-body")
+                            .test_support()
+                            .flex_1()
+                            .min_h_0()
+                            // One child that keeps its height, so nothing in it is squeezed.
+                            .child(
+                                v_flex()
+                                    .flex_none()
+                                    .gap_2()
+                                    .px_4()
+                                    .pt_2()
+                                    .pb_4()
+                                    .text_sm()
+                                    .text_color(dim)
+                                    .children(chip)
+                                    .children(changed.then(|| {
+                                        text("approval-changed", CHANGED_NOTE.into())
+                                            .text_color(warning)
+                                    }))
+                                    .children(again.then(|| {
+                                        text("approval-again", AGAIN_NOTE.into())
+                                            .text_color(warning)
+                                    }))
+                                    .children(hidden.then(|| {
+                                        text("approval-hidden", HIDDEN_NOTE.into())
+                                            .text_color(warning)
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .children(dot)
+                                            .child(text("approval-connection", connection)),
+                                    )
+                                    // The target wraps rather than truncates: it is what will run.
+                                    .child(text("approval-target", target.clone()))
+                                    .children(class.clone().map(|c| text("approval-class", c)))
+                                    // Muted like the lines around it: a deadline, not an alarm.
+                                    .children(left.map(|left| {
+                                        let id = match left {
+                                            Countdown::Done => "approval-countdown-done",
+                                            Countdown::Left(_) => "approval-countdown",
+                                        };
+                                        text(id, countdown_line(&left).into())
+                                    }))
+                                    // A plain-looking kit button, for the one tooltip that can sit
+                                    // beside its line: below it the path would cover the SQL. Its
+                                    // hover area reaches down into the gap so the tooltip sits lower.
+                                    .child(
+                                        h_flex().child(
+                                            Button::new("approval-workspace")
+                                                .accessibility_id("approval-workspace")
+                                                .custom(
+                                                    ButtonCustomVariant::new(cx)
+                                                        .color(transparent)
+                                                        .foreground(dim)
+                                                        .hover(transparent)
+                                                        .active(transparent),
+                                                )
+                                                .label(workspace.clone())
+                                                .accessibility_label(workspace.clone())
+                                                .tab_stop(false)
+                                                .h_auto()
+                                                .p_0()
+                                                .pb(px(FOLDER_TIP_DROP))
+                                                .mb(px(-FOLDER_TIP_DROP))
+                                                .text_sm()
+                                                .line_height(line_height)
+                                                .tooltip(path.clone())
+                                                .tooltip_placement(Placement::Right),
+                                        ),
+                                    )
+                                    // A long statement scrolls inside a capped box; the text never
+                                    // shrinks, so every line stays reachable.
+                                    .child(
+                                        div()
+                                            .id("approval-sql-scroll")
+                                            .test_support()
+                                            .max_h(px(240.))
+                                            .mt_1()
+                                            .p_2()
+                                            .rounded(radius)
+                                            .border_1()
+                                            .border_color(border)
+                                            .bg(theme::editor_fill(cx))
+                                            .child(
+                                                text("approval-sql", sql.clone())
+                                                    .flex_none()
+                                                    .text_color(cx.theme().foreground)
+                                                    .font_family(mono)
+                                                    .text_size(mono_size),
+                                            )
+                                            .scrolls(ScrollbarAxis::Vertical),
+                                    )
+                                    .child(
+                                        text("approval-sql-lines", lines.clone()).text_color(dim),
+                                    )
+                                    // Enter here reaches the dialog's on_ok, which answers nothing.
+                                    .child(
+                                        div()
+                                            .id("approval-reason")
+                                            .test_support()
+                                            .mt_1()
+                                            .child(Input::new(&reason_input)),
+                                    ),
+                            )
+                            .scrolls_with(ScrollbarAxis::Vertical, &body)
+                            .always_shown(),
+                    )
+                    .child(
+                        footer(cx)
+                            .children(queue.map(|q| text("approval-queue", q)))
+                            .child(div().flex_1())
+                            .child(
+                                h_flex()
+                                    .relative()
+                                    .flex_none()
+                                    .gap_2()
+                                    .capture_any_mouse_down(move |_, _, cx| {
+                                        mouse.mouse_down(cx.background_executor().now());
+                                    })
+                                    .child(
+                                        ui::secondary(answer("approval-deny", Decision::Deny))
+                                            .label("Deny"),
+                                    )
+                                    .child({
+                                        let approve = answer("approval-approve", Decision::Approve);
+                                        if danger {
+                                            approve.danger()
+                                        } else {
+                                            approve.primary()
+                                        }
+                                        .label("Approve")
+                                    })
+                                    .on_prepaint(move |bounds, _, cx| {
+                                        layout.laid_out(bounds, cx.background_executor().now());
+                                    }),
+                            ),
+                    ),
+            )
+        },
+    );
+    window.defer(cx, move |window, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if !focused.replace(true) {
+                window.focus(&focus, cx);
+            }
+            let content = Rc::clone(&content);
             // A warning edge and title mark an AI asking, not the user's own risky write.
-            frame(dialog, DIALOG_WIDTH, Some(warning), cx)
-                .margin_top(dialog_top(window))
+            let edge = cx.theme().warning;
+            let dialog = frame(dialog, DIALOG_WIDTH, Some(edge), cx)
                 .keyboard(false)
                 .overlay_closable(false)
                 .on_ok(|_, _, _| false)
-                .on_cancel(|_, _, _| false)
-                .child(
-                    v_flex()
-                        .id("approval-dialog")
-                        .test_support()
-                        .track_focus(&focus)
-                        .child(title_row(
-                            Some((ui::Icons::Bot, warning)),
-                            "Approve an AI write?",
-                            cx,
-                        ))
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .px_4()
-                                .pt_2()
-                                .pb_4()
-                                .text_sm()
-                                .text_color(dim)
-                                .children(chip)
-                                .children(changed.then(|| {
-                                    text("approval-changed", CHANGED_NOTE.into())
-                                        .text_color(warning)
-                                }))
-                                .children(hidden.then(|| {
-                                    text("approval-hidden", HIDDEN_NOTE.into()).text_color(warning)
-                                }))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .children(dot)
-                                        .child(text("approval-connection", connection.clone())),
-                                )
-                                // The target wraps rather than truncates: it is what will run.
-                                .child(text("approval-target", target.clone()))
-                                .children(class.clone().map(|c| text("approval-class", c)))
-                                // Muted like the lines around it: a deadline, not an alarm.
-                                .children(left.map(|left| {
-                                    let id = match left {
-                                        Countdown::Done => "approval-countdown-done",
-                                        Countdown::Left(_) => "approval-countdown",
-                                    };
-                                    text(id, countdown_line(&left).into())
-                                }))
-                                // A plain-looking kit button, for the one tooltip that can sit
-                                // beside its line: below it the path would cover the SQL. Its
-                                // hover area reaches down into the gap so the tooltip sits lower.
-                                .child(
-                                    h_flex().child(
-                                        Button::new("approval-workspace")
-                                            .accessibility_id("approval-workspace")
-                                            .custom(
-                                                ButtonCustomVariant::new(cx)
-                                                    .color(transparent)
-                                                    .foreground(dim)
-                                                    .hover(transparent)
-                                                    .active(transparent),
-                                            )
-                                            .label(workspace.clone())
-                                            .accessibility_label(workspace.clone())
-                                            .tab_stop(false)
-                                            .h_auto()
-                                            .p_0()
-                                            .pb(px(FOLDER_TIP_DROP))
-                                            .mb(px(-FOLDER_TIP_DROP))
-                                            .text_sm()
-                                            .line_height(line_height)
-                                            .tooltip(path.clone())
-                                            .tooltip_placement(Placement::Right),
-                                    ),
-                                )
-                                // A long statement scrolls inside a capped box; the text never
-                                // shrinks, so every line stays reachable.
-                                .child(
-                                    div()
-                                        .id("approval-sql-scroll")
-                                        .test_support()
-                                        .max_h(px(240.))
-                                        .mt_1()
-                                        .p_2()
-                                        .rounded(radius)
-                                        .border_1()
-                                        .border_color(border)
-                                        .bg(theme::editor_fill(cx))
-                                        .child(
-                                            text("approval-sql", sql.clone())
-                                                .flex_none()
-                                                .text_color(cx.theme().foreground)
-                                                .font_family(mono)
-                                                .text_size(mono_size),
-                                        )
-                                        .scrolls(ScrollbarAxis::Vertical),
-                                )
-                                .child(text("approval-sql-lines", lines.clone()).text_color(dim))
-                                // Enter here reaches the dialog's on_ok, which answers nothing.
-                                .child(
-                                    div()
-                                        .id("approval-reason")
-                                        .test_support()
-                                        .mt_1()
-                                        .child(Input::new(&reason_input)),
-                                ),
-                        )
-                        .child(
-                            footer(cx)
-                                .children(queue.map(|q| text("approval-queue", q)))
-                                .child(div().flex_1())
-                                .child(
-                                    ui::secondary(answer("approval-deny", Decision::Deny))
-                                        .label("Deny"),
-                                )
-                                .child({
-                                    let approve = answer("approval-approve", Decision::Approve);
-                                    if danger {
-                                        approve.danger()
-                                    } else {
-                                        approve.primary()
-                                    }
-                                    .label("Approve")
-                                }),
-                        ),
-                )
+                .on_cancel(|_, _, _| false);
+            capped(
+                dialog,
+                capped_top(window),
+                window,
+                move |column, window, cx| content(column, window, cx),
+            )
         });
     });
     asked

@@ -1335,9 +1335,8 @@ fn refusal(class: &Classification, reader: bool, ai: bool) -> Option<ExecuteErro
         "SQL Server cannot refuse this write without read_only_user, so Dbento refused the \
          batch unsent; set read_only_user to let the database refuse writes"
     };
-    (class.writes == Writes::Yes && !reader).then(|| ExecuteError::ReadOnlyViolation {
-        message: message.to_owned(),
-    })
+    (class.writes == Writes::Yes && !reader)
+        .then(|| ExecuteError::read_only(message).saving_nothing())
 }
 
 /// Leaves `@@TRANCOUNT` at `FENCE_BASELINE` around a read-only send.
@@ -1349,13 +1348,29 @@ const FENCE_CLOSE: &str = "SET NOEXEC OFF; SET FMTONLY OFF; SET PARSEONLY OFF; \
 
 const FENCE_BASELINE: i32 = 2;
 
-const LOW_COUNT: &str = "the batch ended Dbento's transaction, so writes may have committed";
+const LOW_COUNT: &str = "the batch ended Dbento's transaction";
 
 const UNCONFIRMED_CUT: &str = "Dbento could not confirm how the batch ended after cutting its \
-                               result, so the session was closed; writes may have committed";
+                               result, so the session was closed";
 
 const BAD_CLOSE_OUT: &str = "Dbento's close-out of the batch did not answer with its transaction \
                              count, so the session was closed, which rolls back what is open";
+
+/// The error of a batch whose fence did not open, so it was never sent.
+fn not_opened() -> ExecuteError {
+    ExecuteError::read_only(
+        "Dbento could not open its transaction around the batch, so the batch was not sent and \
+         the session was closed",
+    )
+    .saving_nothing()
+}
+
+/// The fence's verdict `text` on a batch that ran. It can answer the request for the next batch,
+/// so it carries the doubt itself, by which it is known to be the earlier one's.
+fn fence_verdict(text: &str) -> ExecuteError {
+    ExecuteError::read_only(text)
+        .doubting("writes of the batch may have committed, so check before running it again")
+}
 
 /// Runs the fence's setup ahead of `guard`'s send. Whatever keeps it from being confirmed loses
 /// the client, because the user's text must never run outside it. A stop lands here too, so
@@ -1376,11 +1391,7 @@ async fn open_fence(client: &mut MsClient, guard: Guard<'_>) -> Result<(), Lost>
     }
     match opened {
         Ok(Ok(false)) => Ok(()),
-        _ => Err(Lost(ExecuteError::ReadOnlyViolation {
-            message: "Dbento could not open its transaction around the batch, so the batch was \
-                      not sent and the session was closed"
-                .to_owned(),
-        })),
+        _ => Err(Lost(not_opened())),
     }
 }
 
@@ -1442,9 +1453,7 @@ async fn close_fence(
             seen,
         } => (seen, !attended),
         After::Cut { drained: None, .. } => {
-            return Err(Lost(ExecuteError::ReadOnlyViolation {
-                message: UNCONFIRMED_CUT.to_owned(),
-            }));
+            return Err(Lost(fence_verdict(UNCONFIRMED_CUT)));
         }
         After::Next(_) | After::Ended | After::Gone => (client.transaction_descriptor(), true),
     };
@@ -1456,9 +1465,7 @@ async fn close_fence(
         Some(_) if clean && (low || seen != opened) => LOW_COUNT,
         Some(_) => return Ok(after),
     };
-    let verdict = ExecuteError::ReadOnlyViolation {
-        message: message.to_owned(),
-    };
+    let verdict = fence_verdict(message);
     let gone = matches!(after, After::Gone);
     let ends = count.is_none() || matches!(after, After::Cut { .. });
     let undelivered = match after {
@@ -2362,7 +2369,14 @@ mod tests {
             session_only: false,
         };
         let message = |ai| match refusal(&write, false, ai) {
-            Some(ExecuteError::ReadOnlyViolation { message }) => message,
+            Some(ExecuteError::ReadOnlyViolation {
+                message,
+                saved_nothing,
+                ..
+            }) => {
+                assert!(saved_nothing, "it was never sent");
+                message
+            }
             other => panic!("not a read-only refusal: {other:?}"),
         };
         assert!(
@@ -2378,6 +2392,45 @@ mod tests {
             refusal(&write, true, true).is_none(),
             "the database refuses it"
         );
+    }
+
+    #[test]
+    fn a_batch_whose_fence_did_not_open_saved_nothing() {
+        let sql = "EXEC('INSERT dbo.t VALUES (1)')";
+        let e = not_opened();
+        assert_eq!(e.write_fate(Engine::Mssql, sql), crate::WriteFate::NotSaved);
+        assert_eq!(e.unsure_write(Engine::Mssql, sql), None);
+    }
+
+    /// A verdict can answer the request for the next batch, which was never sent, so it must
+    /// name the batch that ran and tell its doubt by itself.
+    #[test]
+    fn each_verdict_of_the_fence_is_the_ran_batchs_and_tells_its_doubt_once() {
+        let ran = "EXEC('INSERT dbo.t VALUES (1)')";
+        for text in [LOW_COUNT, UNCONFIRMED_CUT, BAD_CLOSE_OUT] {
+            let e = fence_verdict(text);
+            assert_eq!(e.write_fate(Engine::Mssql, ran), crate::WriteFate::Unknown);
+            assert_eq!(e.unsure_write(Engine::Mssql, ran), None, "no second doubt");
+            let said = e.to_string();
+            assert!(
+                said.starts_with(&format!("read-only session: {text}; ")),
+                "{said}"
+            );
+            assert_eq!(said.matches("may have committed").count(), 1, "{said}");
+            assert_eq!(said.matches("check before").count(), 1, "{said}");
+            // The app looks for this advice to mark the statement as unsure.
+            assert!(said.ends_with("check before running it again"), "{said}");
+            // Batch 0 of two ran, and asking for batch 1 answered with the verdict.
+            let mut trail = crate::RunTrail::default();
+            trail.executed(0);
+            trail.wrote(0, ran);
+            assert_eq!(
+                trail.owns(Engine::Mssql, &e, false),
+                Some(Some(0)),
+                "{said}"
+            );
+            assert_eq!(trail.message(Engine::Mssql, &e), said);
+        }
     }
 
     #[test]
@@ -2431,9 +2484,7 @@ mod tests {
     fn a_fence_verdict_outranks_an_older_unread_error() {
         let mut owed = Owed::default();
         owed.keep(ExecuteError::database("208", "Invalid object name 'x'."));
-        owed.keep(ExecuteError::ReadOnlyViolation {
-            message: LOW_COUNT.to_owned(),
-        });
+        owed.keep(fence_verdict(LOW_COUNT));
         assert!(matches!(
             owed.take(),
             Some(ExecuteError::ReadOnlyViolation { .. })

@@ -20,3 +20,5 @@ pub(crate) mod stream;
 pub(crate) mod table;
 #[cfg(feature = "redis")]
 pub(crate) mod unanswered;
+#[cfg(feature = "redis")]
+pub(crate) mod unsaved;

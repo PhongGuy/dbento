@@ -1,7 +1,7 @@
 //! A batch's result sets and row counts as script results, errors in order, GO counts and is_last.
 
 use crate::support::{Cell, collect, ms_off, run, text};
-use dbento_core::{ExecuteError, Limits, SessionOptions, Writes};
+use dbento_core::{Engine, ExecuteError, Limits, SessionOptions, WriteFate, Writes};
 
 #[tokio::test]
 async fn each_result_set_and_row_count_is_a_result_with_the_batch_text() {
@@ -233,4 +233,51 @@ async fn an_error_nobody_read_surfaces_once_from_settle() {
         "8134",
         "an error in a skipped set's rest is kept"
     );
+}
+
+/// The code of the first error `sql` answers with, and what that error says of its write.
+async fn failed_write(s: &mut dbento_core::Session, sql: &str) -> (String, WriteFate) {
+    let ran = run(s, sql, Limits::default()).await;
+    let e = ran.into_iter().find_map(Result::err).expect("an error");
+    let fate = e.write_fate(Engine::Mssql, sql);
+    let told = e.unsure_write(Engine::Mssql, sql).unwrap_or_default();
+    assert!(told.contains("check before running it again"), "{told}");
+    let ExecuteError::Database { code, .. } = e else {
+        panic!("{e:?}");
+    };
+    (code, fate)
+}
+
+#[tokio::test]
+async fn a_batch_that_fails_at_its_second_insert_keeps_the_first_and_is_in_doubt() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = ms_off().await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    let table = "CREATE TABLE dbo.two (id int PRIMARY KEY)";
+    run(&mut s, table, Limits::default())
+        .await
+        .remove(0)
+        .unwrap();
+    let batch = "INSERT dbo.two VALUES (1); INSERT dbo.two VALUES (1)";
+    let failed = failed_write(&mut s, batch).await;
+    assert_eq!(failed, ("2627".to_owned(), WriteFate::Unknown));
+    let kept = fx.db.scalar("SELECT COUNT(*) FROM dbo.two").await;
+    assert_eq!(kept.as_deref(), Some("1"), "the first row stays");
+}
+
+/// One INSERT can be saved and still fail, so not even a single statement's error is a proof.
+#[tokio::test]
+async fn an_insert_whose_trigger_commits_is_saved_and_answers_an_error() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = ms_off().await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    let setup = "CREATE TABLE dbo.trg (id int)\nGO\n\
+                 CREATE TRIGGER dbo.trg_commits ON dbo.trg AFTER INSERT AS COMMIT";
+    for made in run(&mut s, setup, Limits::default()).await {
+        made.unwrap();
+    }
+    let failed = failed_write(&mut s, "INSERT dbo.trg VALUES (1)").await;
+    assert_eq!(failed, ("3609".to_owned(), WriteFate::Unknown));
+    let kept = fx.db.scalar("SELECT COUNT(*) FROM dbo.trg").await;
+    assert_eq!(kept.as_deref(), Some("1"), "the trigger saved the row");
 }

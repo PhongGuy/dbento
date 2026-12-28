@@ -551,9 +551,8 @@ impl Served {
             "the session is read-only"
         };
         if class.writes == Writes::Yes {
-            return Some(ExecuteError::ReadOnlyViolation {
-                message: format!("{because}; this statement would write"),
-            });
+            let message = format!("{because}; this statement would write");
+            return Some(ExecuteError::read_only(message).saving_nothing());
         }
         class
             .transaction_control
@@ -627,16 +626,23 @@ impl Served {
         let may_save = saves != Saves::Never && self.rpc.ended().is_none();
         self.unsettled.store(may_save, Ordering::Relaxed);
         let mut frames = self.rpc.stream(id, sql, fence);
+        // Only a refusal that is the server's first word proves that no statement ran.
+        let mut silent = true;
         let opened = loop {
             let frame = tokio::time::timeout(self.rpc.call_bound(), frames.next()).await;
             match frame {
                 Ok(Frame::Begin { statements }) => break Ok(statements),
                 Ok(Frame::Refused(e)) => {
-                    break Err(self.heard(call_error(&e, sql, self.rules.reading())));
+                    let error = self.heard(call_error(&e, sql, self.rules.reading()));
+                    break Err(if silent && e.never_ran() {
+                        error.saving_nothing()
+                    } else {
+                        error
+                    });
                 }
                 Ok(Frame::Unreadable { message }) => break Err(unreadable(&message)),
                 Ok(Frame::Closed(why)) => break Err(self.closed(why)),
-                Ok(_) => {}
+                Ok(_) => silent = false,
                 Err(_) => break Err(self.closed(self.rpc.unanswered("query_stream"))),
             }
         };
@@ -1473,7 +1479,7 @@ enum Cut {
     Over(After),
 }
 
-// The statement was sent, but a value in its reply cannot be read. `unsure_write` knows its code.
+// The statement was sent, but a value in its reply cannot be read, so nothing proves what it saved.
 fn unreadable(message: &str) -> ExecuteError {
     ExecuteError::Database {
         code: "reply".to_owned(),
@@ -1485,7 +1491,7 @@ fn unreadable(message: &str) -> ExecuteError {
         hint: Some(STRING_CAST.to_owned()),
         position: None,
         unconfirmed: false,
-        ran_nothing: false,
+        saved_nothing: false,
     }
 }
 

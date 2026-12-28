@@ -7,7 +7,7 @@ use super::sql::{Dialect, Param, bound};
 use super::{EditBatch, RowKey, SortValue};
 use crate::Secret;
 use crate::introspect::quote_literal;
-use crate::session::{ConnectError, ExecuteError, Session, SessionOptions, connect};
+use crate::session::{ConnectError, ExecuteError, Session, SessionOptions, WriteFate, connect};
 use crate::workspace::{ConnectionConfig, Engine, Workspace};
 
 /// What one change did inside the apply transaction.
@@ -40,12 +40,13 @@ pub enum ApplyError {
     /// BEGIN, ROLLBACK or a session setting failed.
     #[error("transaction control failed: {0}")]
     Session(ExecuteError),
-    /// The database refused COMMIT, so nothing was committed.
+    /// COMMIT failed, and the error proves that nothing was committed.
     #[error("the commit failed, so nothing was committed: {0}")]
     CommitFailed(ExecuteError),
     /// COMMIT got no answer from the database (the connection ended, or the commit timed
-    /// out or was cancelled), so whether the changes were saved is unknown.
-    #[error("the commit got no answer, so whether the changes were saved is unknown: {0}")]
+    /// out or was cancelled), or an error that may have followed the save, so whether the
+    /// changes were saved is unknown.
+    #[error("the commit did not finish, so whether the changes were saved is unknown: {0}")]
     CommitUnknown(ExecuteError),
     /// Not every change touched exactly one row; nothing was committed.
     #[error("the changes were rolled back")]
@@ -96,28 +97,12 @@ impl Applied {
         self.keys.get(change)?.as_ref()
     }
 
-    /// Commits the transaction, then closes the session. A refusal by the database is
-    /// [`ApplyError::CommitFailed`]; any other failure is [`ApplyError::CommitUnknown`].
+    /// Commits the transaction, then closes the session. An error that proves that
+    /// nothing was saved is [`ApplyError::CommitFailed`], any other [`ApplyError::CommitUnknown`].
     pub async fn commit(self) -> Result<(), ApplyError> {
-        self.finish("COMMIT").await.map_err(|e| match e {
-            ExecuteError::Database { .. } => ApplyError::CommitFailed(e),
-            other @ (ExecuteError::Timeout
-            | ExecuteError::Cancelled
-            | ExecuteError::ReadOnlyViolation { .. }
-            | ExecuteError::Unsupported { .. }
-            | ExecuteError::Unreadable { .. }
-            | ExecuteError::UnboundParameters { .. }
-            | ExecuteError::TransactionControl { .. }
-            | ExecuteError::SessionClosed
-            | ExecuteError::WriteUnconfirmed
-            | ExecuteError::StoppedAtDrainCap
-            | ExecuteError::ReadOnlyEscaped
-            | ExecuteError::Syntax { .. }
-            | ExecuteError::ResultExpired
-            | ExecuteError::SessionEnded { .. }
-            | ExecuteError::AnswerLost { .. }
-            | ExecuteError::IncompleteResult { .. }) => ApplyError::CommitUnknown(other),
-        })
+        let engine = self.session.engine();
+        let committed = self.finish("COMMIT").await;
+        committed.map_err(|e| commit_error(engine, e))
     }
 
     /// Rolls the transaction back, then closes the session.
@@ -130,6 +115,14 @@ impl Applied {
         // `run_bound` bypasses scripts, so close has no drain to report.
         let _ = self.session.close().await;
         result.map(drop)
+    }
+}
+
+/// The error `e` that `engine` ended the COMMIT with, by what the verdict on it proves.
+pub(super) fn commit_error(engine: Engine, e: ExecuteError) -> ApplyError {
+    match e.write_fate(engine, "COMMIT") {
+        WriteFate::NotSaved => ApplyError::CommitFailed(e),
+        WriteFate::Saved | WriteFate::Unknown => ApplyError::CommitUnknown(e),
     }
 }
 

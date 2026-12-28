@@ -114,8 +114,10 @@ async fn writes_and_transaction_control_are_refused_at_execute_before_sending() 
         .await
         .remove(0)
     {
-        Err(ExecuteError::ReadOnlyViolation { message }) => {
-            assert!(message.contains("read_only_user"), "{message}")
+        Err(e @ ExecuteError::ReadOnlyViolation { .. }) => {
+            assert!(e.to_string().contains("read_only_user"), "{e}");
+            let told = e.unsure_write(dbento_core::Engine::Mssql, "INSERT dbo.t (v) VALUES (1)");
+            assert_eq!(told, None, "it was never sent");
         }
         other => panic!("{:?}", other.err()),
     }
@@ -240,9 +242,15 @@ async fn cut_then_close(mut s: Session, sql: &str) -> Result<(), ExecuteError> {
     s.close().await
 }
 
+/// The fence tells of such a commit in its own words, so no other doubt is added to them.
 fn is_hidden_commit(r: Result<(), ExecuteError>) -> bool {
-    matches!(r, Err(ExecuteError::ReadOnlyViolation { message })
-        if message.contains("may have committed"))
+    let Err(e) = r else { return false };
+    let sql = "EXEC('COMMIT')";
+    let engine = dbento_core::Engine::Mssql;
+    e.write_fate(engine, sql) == dbento_core::WriteFate::Unknown
+        && e.unsure_write(engine, sql).is_none()
+        && matches!(e, ExecuteError::ReadOnlyViolation { message, .. }
+            if message.contains("may have committed"))
 }
 
 #[tokio::test]
@@ -290,7 +298,7 @@ async fn a_commit_that_restores_the_count_is_reported() {
     let sql = "EXEC('INSERT dbo.t (v) VALUES (N''k3'') COMMIT COMMIT BEGIN TRAN') SELECT 1 AS one";
     let r = run(&mut s, sql, Limits::default()).await;
     match r.last() {
-        Some(Err(ExecuteError::ReadOnlyViolation { message })) => {
+        Some(Err(ExecuteError::ReadOnlyViolation { message, .. })) => {
             assert!(message.contains("may have committed"), "{message}")
         }
         other => panic!("{:?}", other.map(|x| x.as_ref().err())),
@@ -308,7 +316,7 @@ async fn a_low_count_is_owed_once_the_script_is_gone() {
         collect(p, Limits::default()).await.unwrap();
     }
     match s.settle().await {
-        Err(ExecuteError::ReadOnlyViolation { message }) => {
+        Err(ExecuteError::ReadOnlyViolation { message, .. }) => {
             assert!(message.contains("may have committed"), "{message}")
         }
         other => panic!("{other:?}"),
@@ -396,7 +404,7 @@ async fn a_batch_that_ends_dbentos_transaction_is_reported() {
     .await;
     assert_eq!(r[0].as_ref().unwrap().outcome.rows_affected, Some(1));
     match r.last() {
-        Some(Err(ExecuteError::ReadOnlyViolation { message })) => {
+        Some(Err(ExecuteError::ReadOnlyViolation { message, .. })) => {
             assert!(message.contains("may have committed"), "{message}")
         }
         other => panic!("{:?}", other.map(|x| x.as_ref().err())),

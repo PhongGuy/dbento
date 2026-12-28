@@ -199,7 +199,7 @@ fn window_bottom(cx: &mut TestAppContext, win: AnyWindowHandle) -> Pixels {
 }
 
 /// Asserts each of `buttons` ends inside both the window and the dialog's surface.
-fn reachable(cx: &mut TestAppContext, win: AnyWindowHandle, buttons: &[&'static str]) {
+pub fn reachable(cx: &mut TestAppContext, win: AnyWindowHandle, buttons: &[&'static str]) {
     let bottom = window_bottom(cx, win);
     let surface = bounds(cx, win, "surface").bottom();
     for id in buttons {
@@ -218,7 +218,7 @@ fn reachable(cx: &mut TestAppContext, win: AnyWindowHandle, buttons: &[&'static 
 }
 
 /// Wheels `area` up 40 px and returns how far `content` moved.
-fn wheeled(
+pub fn wheeled(
     cx: &mut TestAppContext,
     win: AnyWindowHandle,
     area: &'static str,

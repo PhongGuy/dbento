@@ -373,3 +373,23 @@ async fn an_approved_write_that_its_timeout_undoes_is_recorded_as_failed() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn duckdb_refuses_a_temporary_object_and_asks_for_one_that_holds_a_query() {
+    let server = duck_server("CREATE TABLE t(a INTEGER)").await;
+    for (sql, what) in [
+        ("CREATE TEMP TABLE x(a INTEGER)", "CREATE TEMP TABLE"),
+        ("CREATE TEMP SEQUENCE s", "CREATE TEMP SEQUENCE"),
+    ] {
+        crate::query::assert_refused_as_temporary(&server, "duck", sql, what).await;
+    }
+    for sql in [
+        "CREATE TEMP TABLE x AS SELECT a FROM t",
+        "CREATE TEMP VIEW v AS SELECT a FROM t",
+        "CREATE TEMP MACRO m(x) AS x + 1",
+    ] {
+        let e = server.err("execute", q(sql)).await;
+        assert_eq!(e["code"], "approval_required", "{sql}: {e}");
+    }
+    assert_eq!(server.approvals().pending().len(), 3);
+}

@@ -154,3 +154,33 @@ async fn a_cancel_after_the_session_runtime_is_gone_does_nothing() {
     cancel.cancel();
     cancel.cancel();
 }
+
+/// A procedure can commit and then make its next transaction read-only, so the refusal in a
+/// writable session does not say that nothing was saved.
+#[tokio::test]
+async fn a_read_only_refusal_after_a_procedures_commit_is_in_doubt() {
+    let fx = pg_fixture("").await;
+    let admin = fx.db.admin().await;
+    admin
+        .batch_execute(
+            "CREATE TABLE t(a int);
+             CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN
+                 INSERT INTO t VALUES (1); COMMIT;
+                 SET TRANSACTION READ ONLY; INSERT INTO t VALUES (2);
+             END $$",
+        )
+        .await
+        .unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    let ran = run(&mut s, "CALL p()", Limits::default()).await;
+    let e = ran.into_iter().find_map(Result::err).expect("a refusal");
+    assert!(matches!(e, ExecuteError::ReadOnlyViolation { .. }), "{e:?}");
+    let kept = fx.db.scalar("SELECT string_agg(a::text, ',') FROM t").await;
+    assert_eq!(kept.as_deref(), Some("1"), "the first row stays");
+    let fate = e.write_fate(Engine::Postgres, "CALL p()");
+    assert_eq!(fate, dbento_core::WriteFate::Unknown);
+    let told = e
+        .unsure_write(Engine::Postgres, "CALL p()")
+        .unwrap_or_default();
+    assert!(told.contains("may or may not have committed"), "{told}");
+}

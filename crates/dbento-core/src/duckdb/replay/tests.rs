@@ -150,7 +150,14 @@ fn a_listed_name_counts_only_right_before_a_parenthesis() {
 
 fn refusal(ran: Result<(), ExecuteError>) -> Option<String> {
     match ran {
-        Err(ExecuteError::ReadOnlyViolation { message }) => Some(message),
+        Err(ExecuteError::ReadOnlyViolation {
+            message,
+            saved_nothing,
+            ..
+        }) => {
+            assert!(saved_nothing, "it was never run: {message}");
+            Some(message)
+        }
         Ok(()) => None,
         Err(e) => panic!("{e:?}"),
     }

@@ -90,6 +90,37 @@ fn the_panel_the_tab_and_the_history_tell_the_same_doubt() {
             database("-32700", "parse error"),
             Some("-32700"),
         ),
+        (
+            Engine::Surrealdb,
+            "CREATE t",
+            database("0", "refused"),
+            Some("0"),
+        ),
+        (
+            Engine::Mssql,
+            insert,
+            database("2627", "duplicate key"),
+            Some("2627"),
+        ),
+        (
+            Engine::Redis,
+            "SET a 1",
+            database("ERR", "refused"),
+            Some("ERR"),
+        ),
+        // A server can refuse a write as read-only after the statement committed another.
+        (
+            Engine::Mysql,
+            "CALL p()",
+            ExecuteError::read_only("no"),
+            None,
+        ),
+        (
+            Engine::Postgres,
+            "CALL p()",
+            ExecuteError::read_only("no"),
+            None,
+        ),
     ] {
         let label = format!("{engine:?} {e}");
         let want = e.unsure_write(engine, sql).expect("a doubt");
@@ -136,7 +167,11 @@ fn an_error_that_proves_the_outcome_adds_nothing() {
             Engine::Postgres,
             ExecuteError::database("23505", "duplicate key"),
         ),
-        (Engine::Surrealdb, ExecuteError::database("0", "refused")),
+        (
+            Engine::Sqlite,
+            ExecuteError::database("1555", "UNIQUE constraint failed"),
+        ),
+        (Engine::Postgres, ExecuteError::read_only("no")),
     ] {
         let plain = e.message_for(engine);
         let r = failed(engine, insert, e);

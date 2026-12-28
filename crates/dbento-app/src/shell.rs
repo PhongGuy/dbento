@@ -2,7 +2,7 @@
 //! workspace's layout, with the status bar at the foot.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -56,8 +56,9 @@ use crate::app::{
     WindowState, WorkspaceSession, recent_status,
 };
 use crate::approvals::{
-    APPROVAL_POLL, Answer, answered_elsewhere_notice, approved_notice, ask_approval, denied_notice,
-    next_pending, pending_requests, still_pending, too_late_notice, verdict_of, waiting_until,
+    APPROVAL_POLL, Answer, Shown, answered_elsewhere_notice, approved_notice, ask_approval,
+    denied_notice, next_pending, pending_requests, read_again, still_pending, too_late_notice,
+    verdict_of, waiting_until,
 };
 use crate::approvals_panel::{ApprovalsPanel, ApprovalsPanelEvent, Decided, Outcome};
 use crate::browse::BrowseEvent;
@@ -292,6 +293,8 @@ fn ask_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) -> 
                         let request = shown.request.clone();
                         let deadline = Rc::new(Cell::new(None));
                         let shown_deadline = Rc::clone(&deadline);
+                        let shown = Rc::new(RefCell::new(shown));
+                        let on_screen = Rc::clone(&shown);
                         // The count reads the same list as the rail badge, so the two agree.
                         let Ok(asked) = this.update_in(cx, |_, window, cx| {
                             let shell = cx.weak_entity();
@@ -300,10 +303,11 @@ fn ask_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) -> 
                                     .upgrade()
                                     .map_or(0, |s| s.read(cx).approvals_pending())
                             };
-                            ask_approval(shown, queued, shown_deadline, window, cx)
+                            ask_approval(on_screen, queued, shown_deadline, window, cx)
                         }) else {
                             return;
                         };
+                        let rereading = reread_shown(dir.clone(), shown, cx);
                         let bg = cx.background_executor().clone();
                         let answer = std::pin::pin!(asked.answer.recv());
                         let gone = std::pin::pin!(watch_shown(
@@ -326,6 +330,7 @@ fn ask_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) -> 
                                 None
                             }
                         };
+                        drop(rereading);
                         if let Some(answered) = answered {
                             record_answer(&this, &dir, request, answered, cx).await;
                         }
@@ -486,6 +491,31 @@ async fn watch_shown(
             let _ = cx.update(|window, _| window.refresh());
         }
     }
+}
+
+// Reads the request on screen again each APPROVAL_POLL while the task is held; an unreadable
+// folder keeps the last reading. Its own task, since a stat on a hung network path must stop
+// neither the countdown nor the dialog closing on another window's answer.
+fn reread_shown(
+    dir: PathBuf,
+    shown: Rc<RefCell<Shown>>,
+    cx: &gpui_kit::AsyncWindowContext,
+) -> Task<()> {
+    cx.spawn(async move |cx| {
+        let bg = cx.background_executor().clone();
+        loop {
+            bg.timer(APPROVAL_POLL).await;
+            let (dir, request) = (dir.clone(), shown.borrow().request.clone());
+            let read = bg.spawn(async move { read_again(&dir, request) }).await;
+            let Some(read) = read.filter(|read| *read != *shown.borrow()) else {
+                continue;
+            };
+            shown.replace(read);
+            if cx.update(|window, _| window.refresh()).is_err() {
+                return;
+            }
+        }
+    })
 }
 
 // The stored winner of `request`, read off the main thread.

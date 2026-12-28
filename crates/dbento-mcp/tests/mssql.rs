@@ -42,6 +42,8 @@ async fn the_query_tool_reports_a_hidden_commit_it_finds_on_closing() {
             .contains("may have committed"),
         "{e}"
     );
+    let hint = e["message"].as_str().unwrap().contains("`execute` tool");
+    assert!(!hint, "a second run could write twice: {e}");
     let kept = db
         .scalar("SELECT COUNT(*) FROM dbo.t WHERE v = N'm1'")
         .await;
@@ -455,4 +457,18 @@ async fn a_reader_refuses_the_hidden_commits_the_description_says_it_fixes() {
         .err("query", q("SELECT 1 AS one EXEC('COMMIT COMMIT KILL 1')"))
         .await;
     assert_eq!(e["code"], "read_only", "{e}");
+}
+
+#[tokio::test]
+async fn a_local_temporary_table_is_refused_and_a_shared_or_filled_one_is_asked_for() {
+    dbento_testkit::skip_without_mssql!();
+    let db = mssql_db().await;
+    let server = TestServer::mssql(&db, "tls = \"off\"").await;
+    let (sql, what) = ("CREATE TABLE #x (a int)", "CREATE TABLE with a # name");
+    crate::query::assert_refused_as_temporary(&server, "ms", sql, what).await;
+    for sql in ["CREATE TABLE ##x (a int)", "SELECT 1 AS a INTO #x"] {
+        let e = server.err("execute", plain(sql)).await;
+        assert_eq!(e["code"], "approval_required", "{sql}: {e}");
+    }
+    assert_eq!(server.approvals().pending().len(), 2);
 }

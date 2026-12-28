@@ -29,7 +29,7 @@ async fn a_reader_is_refused_every_write_before_it_is_sent() {
     for statement in WRITES {
         // The gate's own words: a server refusal maps to this variant too, with its message.
         match failure(&mut s, statement).await {
-            ExecuteError::ReadOnlyViolation { message } => {
+            ExecuteError::ReadOnlyViolation { message, .. } => {
                 assert_eq!(message, "this statement writes", "{statement}");
             }
             other @ (ExecuteError::Database { .. }
@@ -95,7 +95,7 @@ async fn a_command_the_gate_cannot_read_is_refused_by_the_server_for_a_reader() 
     );
     match failure(&mut s, &bulk).await {
         // The server's 13 carries its own words, unlike either of the gate's refusals.
-        ExecuteError::ReadOnlyViolation { message } => {
+        ExecuteError::ReadOnlyViolation { message, .. } => {
             assert!(message.contains("not authorized"), "{message}");
         }
         other @ (ExecuteError::Database { .. }
