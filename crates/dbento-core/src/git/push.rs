@@ -207,8 +207,9 @@ fn squashed(
 }
 
 /// Fails with `WouldUndo` unless commit `new`, made from the branch at `old`, stands on the
-/// server's tip and lacks nothing of that but what I deleted myself: before the pull, or on the
-/// branch since. The last look before the team gets it, whatever went wrong earlier.
+/// server's tip and lacks no file of that but those I deleted myself: before the pull, or on the
+/// branch since. The last look before the team gets it, for deletes only: a file that is there but
+/// lost an edit of the team's passes.
 pub(super) fn undoes_nothing(
     dir: &Path,
     tips: &Tips,
