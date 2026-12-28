@@ -840,6 +840,41 @@ fn a_new_table_before_a_paused_read_does_not_hold_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn what_an_earlier_run_left_in_the_session_holds_a_paused_read_until_a_reconnect(
+    cx: &mut TestAppContext,
+) {
+    let settings = Some("session settings changed");
+    for (extra, first) in [
+        ("read_only = true", "CREATE TEMP TABLE x AS SELECT 1 AS a"),
+        ("", "CREATE TEMP TABLE x AS SELECT 1 AS a"),
+        ("", "PRAGMA cache_size = 500"),
+    ] {
+        let fx = fixture(T, extra);
+        let m = after(cx, &fx, first);
+        assert!(close(cx, &m, 0), "{first}: it has ended");
+        run(cx, &m, "SELECT 1");
+        ended(cx, &m);
+        assert!(close(cx, &m, 0), "{first}: a finished read costs nothing");
+        paused(cx, &m, MANY);
+        assert_eq!(m.read_with(cx, |m, _| m.close_refusal(0)), settings);
+        assert!(!close(cx, &m, 0), "{first}");
+        // The new session has nothing to lose.
+        drop(m.update(cx, |m, cx| m.reconnect(Arc::clone(&fx.ws), cx)));
+        paused(cx, &m, MANY);
+        assert_eq!(m.read_with(cx, |m, _| m.close_refusal(0)), None, "{first}");
+        assert!(close(cx, &m, 0), "{first}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_harmless_earlier_run_does_not_hold_a_paused_read(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = after(cx, &fx, "PRAGMA table_info(t); CREATE TABLE u(x); SELEC 1");
+    paused(cx, &m, MANY);
+    assert!(close(cx, &m, 0), "nothing of the session is at stake");
+}
+
+#[gpui_kit::test]
 fn the_last_close_keeps_the_pane_while_it_shows_a_session_error(cx: &mut TestAppContext) {
     let fx = fixture(T, "");
     for lost in [

@@ -11,6 +11,7 @@ use super::mssql::{code_tokens, mssql_changes_settings};
 use super::temporary::{Piece, duckdb_pieces, is_any, mysql_pieces, skip, sql_server_pieces};
 use super::{mysql_changes_settings, parser_text};
 use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
+use crate::export::pragma_admitted;
 use crate::redis::lex::parse_script as redis_lines;
 use crate::surreal::units::{UnitKind, units};
 use crate::{Engine, parse_stack::with_pg_tree};
@@ -111,6 +112,10 @@ fn node_keeps(node: &NodeEnum) -> bool {
     reason = "every statement not named may change the session"
 )]
 fn sqlite_keeps(sql: &str) -> bool {
+    // A pragma that only looks something up.
+    if pragma_admitted(sql) {
+        return true;
+    }
     let bump = Bump::new();
     let text = parser_text(sql);
     let mut parser = Parser::new(&bump, text.as_bytes());
@@ -510,7 +515,17 @@ mod tests {
                     "CREATE OR ALTER VIEW v AS SELECT 1 AS a",
                 ],
             ),
-            (Sqlite, &["EXPLAIN QUERY PLAN SELECT 1", "VACUUM", "BEGIN"]),
+            (
+                Sqlite,
+                &[
+                    "EXPLAIN QUERY PLAN SELECT 1",
+                    "VACUUM",
+                    "BEGIN",
+                    "PRAGMA table_info(t)",
+                    "PRAGMA foreign_keys;",
+                ],
+            ),
+            (Libsql, &["PRAGMA main.table_info('t')"]),
             (
                 Duckdb,
                 &[

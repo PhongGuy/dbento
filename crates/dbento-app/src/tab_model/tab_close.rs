@@ -1,7 +1,7 @@
 //! Closing one result: when it may close, what closing does to its stream and edits, and what
 //! opens a closed one again. A child module, so it reads `TabModel`'s private state.
 
-use dbento_core::{Engine, Writes, changes_session};
+use dbento_core::{Engine, Writes};
 use gpui_kit::Context;
 
 use super::{Discard, SaveState, StatementResult, TabModel, result_ranges};
@@ -103,7 +103,7 @@ impl TabModel {
         } else if self.counting().is_some() {
             // Another result's count holds the session, and the cancel would hit it.
             Some(COUNTING)
-        } else if self.settings_changed || self.script_changed_settings(r.stmt) {
+        } else if self.settings_changed || self.session_state {
             Some("session settings changed")
         } else if self.confirm.is_some()
             || r.plan.is_some()
@@ -116,15 +116,6 @@ impl TabModel {
         } else {
             None
         }
-    }
-
-    // Whether a statement before `stmt` in this run changed what a reopened session would lose,
-    // which the runner tells only once the run has ended.
-    fn script_changed_settings(&self, stmt: usize) -> bool {
-        (self.results.iter()).any(|r| {
-            let changes = |engine| changes_session(engine, &r.sql);
-            r.stmt < stmt && r.engine.is_none_or(changes)
-        })
     }
 
     // Whether `r` surely writes nothing. A continuation is no `Executing` of its own, so there

@@ -18,7 +18,8 @@ use dbento_core::{
     ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind, Keyset,
     Outcome, ParamValues, Placeholder, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch,
     RowKey, Sort, SortValue, TxnState, Unguarded, Workspace, WriteQuestion, Writes, browse_sql,
-    keyset_fits, keyset_refusal, render_sql, render_sql_loaded, result_ranges, statement_count,
+    changes_session, keyset_fits, keyset_refusal, render_sql, render_sql_loaded, result_ranges,
+    statement_count,
 };
 use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task};
 
@@ -502,6 +503,15 @@ fn starts_schema_change(engine: Option<Engine>, event: &Event) -> bool {
     }
 }
 
+// Whether `event` tells of a statement starting that may change what only its session keeps.
+fn leaves_state(engine: Option<Engine>, event: &Event) -> bool {
+    if let Event::Executing { sql, .. } = event {
+        engine.is_none_or(|engine| changes_session(engine, sql))
+    } else {
+        false
+    }
+}
+
 /// Why `switch_connection` left the tab where it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchBlocked {
@@ -707,6 +717,9 @@ pub struct TabModel {
     connected: bool,
     /// The open session reported `Event::SettingsChanged`; a new session clears it.
     settings_changed: bool,
+    /// The open session ran a statement whose effect may end with it, such as a temporary table;
+    /// a new session clears it.
+    session_state: bool,
     /// The tab dropped a session whose settings had changed; the next run is refused once.
     lost_settings: bool,
     /// The open session's database label while a USE keeps it off the configured one.
@@ -987,6 +1000,7 @@ impl TabModel {
             read_only_level: None,
             connected: false,
             settings_changed: false,
+            session_state: false,
             lost_settings: false,
             current_database: None,
             results: Vec::new(),
@@ -1919,6 +1933,7 @@ impl TabModel {
         // Noted before any filter: a replaced run's statement changed the schema all the same.
         if matches!(event, Event::Executing { .. }) {
             self.schema_owed |= starts_schema_change(self.spec_engine(), &event);
+            self.session_state = self.session_state || leaves_state(self.spec_engine(), &event);
         }
         self.settling = matches!(event, Event::Settling { .. });
         match event {
@@ -1935,6 +1950,7 @@ impl TabModel {
                 self.connected = true;
                 self.connected_at = Some(stamp());
                 self.settings_changed = false;
+                self.session_state = false;
                 self.current_database = None;
                 self.cancel = Some(cancel);
                 self.error = None;
