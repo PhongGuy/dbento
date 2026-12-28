@@ -10,7 +10,7 @@ use dbento_core::export::{
     ExportRefusal, export_statement,
 };
 use dbento_core::{
-    ExecuteError, Limits, ParamName, ParamValue, ParamValues, Session, SessionOptions,
+    ExecuteError, LandError, Limits, ParamName, ParamValue, ParamValues, Session, SessionOptions,
 };
 
 /// 2,000,000 rows: still streaming when a test cancels or drops the export.
@@ -159,7 +159,13 @@ async fn a_writer_that_cannot_create_its_file_fails_and_keeps_the_session() {
     let mut s = fx.session(SessionOptions::default()).await;
     let out = fx.dir.path().join("missing").join("out.csv");
     let r = export_statement(&mut s, csv(MANY, &out), &ExportCancel::new(), &quiet).await;
-    assert!(matches!(r, Err(ExportError::Io { .. })), "{r:?}");
+    assert!(
+        matches!(
+            &r,
+            Err(ExportError::Destination(LandError::NoFolder { .. }))
+        ),
+        "{r:?}"
+    );
     assert!(!out.exists(), "the file was written");
     writes_again(&mut s).await;
 }
@@ -647,4 +653,195 @@ async fn a_duckdb_query_still_exports_however_it_is_written() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(duck_settings(&mut s).await, before);
     assert!(!leak.exists(), "an explained COPY wrote its file");
+}
+
+/// Fails at its first row, so an export refused for its file proves it never ran.
+const FAILS: &str = "SELECT abs(-9223372036854775807 - 1) AS a";
+
+#[tokio::test]
+async fn a_file_that_may_not_be_replaced_is_refused_before_the_statement_runs() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let database = fx.dir.path().join("other.db");
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("CREATE TABLE t(a)")
+        .unwrap();
+    let before = std::fs::read(&database).unwrap();
+    let r = export_statement(&mut s, csv(FAILS, &database), &ExportCancel::new(), &quiet).await;
+    assert_eq!(
+        r.unwrap_err().to_string(),
+        "other.db is a database file; choose another name"
+    );
+    // A cut result lands under another name, which is checked before it is replaced.
+    let job = csv(MANY, &fx.dir.path().join("whole.csv"))
+        .with_caps(10, u64::MAX)
+        .cut_to(&database);
+    let r = export_statement(&mut s, job, &ExportCancel::new(), &quiet).await;
+    assert!(
+        matches!(
+            &r,
+            Err(ExportError::Destination(LandError::Database { .. }))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+    let r = export_statement(
+        &mut s,
+        csv(FAILS, &fx.dir.path().join("new.csv/")),
+        &ExportCancel::new(),
+        &quiet,
+    )
+    .await;
+    assert!(
+        matches!(
+            &r,
+            Err(ExportError::Destination(LandError::FolderName { .. }))
+        ),
+        "{r:?}"
+    );
+    assert!(temps(fx.dir.path()).is_empty(), "a temp file was left");
+    writes_again(&mut s).await;
+}
+
+/// Two exports to `out` that both have their temp file before either one ends; how each ended.
+fn both(out: &Path, no_clobber: bool) -> [Result<(), ExportError>; 2] {
+    let barrier = std::sync::Barrier::new(2);
+    let run_one = |sql: &'static str| {
+        let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The first batch arrives after the temp file is made and before the file is complete.
+        let met = std::sync::Once::new();
+        let meet = |_: ExportProgress| {
+            met.call_once(|| {
+                barrier.wait();
+            });
+        };
+        rt.block_on(async {
+            let mut s = fx.session(SessionOptions::default()).await;
+            let mut job = csv(sql, out);
+            if no_clobber {
+                job = job.no_clobber();
+            }
+            export_statement(&mut s, job, &ExportCancel::new(), &meet)
+                .await
+                .map(drop)
+        })
+    };
+    std::thread::scope(|s| {
+        ["SELECT 'a' AS x", "SELECT 'b' AS x"]
+            .map(|sql| s.spawn(move || run_one(sql)))
+            .map(|t| t.join().unwrap())
+    })
+}
+
+#[test]
+fn two_exports_to_one_path_at_once_leave_one_whole_file() {
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let (over, new) = (dir.path().join("over.csv"), dir.path().join("new.csv"));
+        std::fs::write(&over, "old").unwrap();
+        // Windows may deny the rename while the other export has the file open.
+        let denied = |e: &ExportError| {
+            cfg!(windows)
+                && matches!(e, ExportError::Destination(LandError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::PermissionDenied)
+        };
+        let ended = both(&over, false);
+        assert!(ended.iter().any(Result::is_ok), "{ended:?}");
+        for lost in ended.iter().filter_map(|r| r.as_ref().err()) {
+            assert!(denied(lost), "{lost:?}");
+        }
+        let ended = both(&new, true);
+        assert_eq!(ended.iter().filter(|r| r.is_ok()).count(), 1, "{ended:?}");
+        let lost = ended.into_iter().find_map(Result::err).unwrap();
+        assert!(
+            matches!(&lost, ExportError::Destination(LandError::Exists { .. })) || denied(&lost),
+            "{lost:?}"
+        );
+        for file in [over, new] {
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(["x\na\n", "x\nb\n"].contains(&text.as_str()), "{text:?}");
+        }
+        assert!(temps(dir.path()).is_empty(), "a temp file was left");
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[tokio::test]
+    async fn an_export_through_a_link_writes_the_file_behind_it() {
+        let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+        let mut s = fx.session(SessionOptions::default()).await;
+        let at = |n: &str| fx.dir.path().join(n);
+        std::fs::create_dir(at("real")).unwrap();
+        std::fs::write(at("real/out.csv"), "old").unwrap();
+        symlink("real/out.csv", at("link.csv")).unwrap();
+        let job = csv("SELECT 1 AS a", &at("link.csv"));
+        export_statement(&mut s, job, &ExportCancel::new(), &quiet)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_link(at("link.csv")).unwrap(),
+            Path::new("real/out.csv")
+        );
+        assert_eq!(std::fs::read(at("real/out.csv")).unwrap(), b"a\n1\n");
+    }
+
+    #[tokio::test]
+    async fn an_export_keeps_the_old_file_s_mode_and_a_new_one_follows_the_umask() {
+        let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+        let mut s = fx.session(SessionOptions::default()).await;
+        let plain = fx.dir.path().join("plain");
+        std::fs::write(&plain, "").unwrap();
+        let out = fx.dir.path().join("out.csv");
+        for old in [None, Some(0o640), Some(0o600)] {
+            if let Some(old) = old {
+                chmod(&out, old);
+            }
+            let job = csv("SELECT 1 AS a", &out);
+            export_statement(&mut s, job, &ExportCancel::new(), &quiet)
+                .await
+                .unwrap();
+            assert_eq!(mode(&out), old.unwrap_or(mode(&plain)), "{old:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_takes_no_file_is_named_before_the_statement_runs() {
+        let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+        let mut s = fx.session(SessionOptions::default()).await;
+        let shut = fx.dir.path().join("shut");
+        let out = shut.join("out.csv");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::write(&out, "old").unwrap();
+        chmod(&shut, 0o555);
+        let probe = std::fs::write(shut.join("probe"), "");
+        let r = export_statement(&mut s, csv(FAILS, &out), &ExportCancel::new(), &quiet).await;
+        chmod(&shut, 0o755);
+        assert!(probe.is_err(), "run this as a user, not root");
+        assert_eq!(
+            r.unwrap_err().to_string(),
+            format!(
+                "no file can be created in {}, so choose another folder: permission denied",
+                shut.display()
+            )
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&shut).unwrap().count(), 1);
+    }
 }

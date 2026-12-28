@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use dbento_core::{
-    ConnectionConfig, DownloadError, DownloadOptions, Engine, ObjectKey, SessionOptions, Workspace,
-    display_key,
+    ConnectionConfig, DownloadError, DownloadOptions, Engine, LandError, ObjectKey, SessionOptions,
+    Workspace, display_key,
 };
 
 use crate::Exit;
@@ -21,7 +21,7 @@ pub(crate) struct DownloadArgs {
     /// The file to write.
     #[arg(short, long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     output: PathBuf,
-    /// Replace the file when it already exists.
+    /// Replace the file when it already exists; a database file never is.
     #[arg(long)]
     force: bool,
     /// Refuse a larger object: bytes, or a KiB, MiB or GiB suffix.
@@ -55,7 +55,9 @@ pub(crate) fn parse_size(text: &str) -> Result<u64, String> {
 }
 
 /// Downloads `args.url` from `conn`. A bad URL or a non-S3 connection is refused before any
-/// connect (exit 3); an existing file or an object over `--max-size` is a refusal (exit 2).
+/// connect, and an output name ending in a slash before any request (exit 3). An existing file
+/// without `--force`, an output that may never be replaced (a database, a broken link, a pipe or
+/// device) and an object over `--max-size` are refusals (exit 2).
 pub(crate) async fn download(
     ws: &Workspace,
     conn: &ConnectionConfig,
@@ -127,6 +129,16 @@ fn failure(e: &DownloadError, shown: &str, dest: &Path) -> (String, Exit) {
         DownloadError::Cancelled => ("interrupted".to_owned(), Exit::Failed),
         DownloadError::Destination(kind) => {
             (format!("error: cannot write {dest}: {kind}"), Exit::Failed)
+        }
+        DownloadError::Refused(e) => {
+            let exit = if matches!(e, LandError::FolderName { .. }) {
+                Exit::Usage
+            } else if matches!(e, LandError::Folder { .. } | LandError::NoFolder { .. }) {
+                Exit::Failed
+            } else {
+                Exit::Refused
+            };
+            (format!("error: {e}"), exit)
         }
         // The store's words and a not-found key can carry raw key bytes, so they are escaped.
         other => (

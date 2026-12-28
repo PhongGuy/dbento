@@ -60,7 +60,10 @@ async fn no_clobber_never_replaces_a_file_and_leaves_no_temp() {
     )
     .await;
     assert!(
-        matches!(&r, Err(ExportError::Io { source }) if source.kind() == std::io::ErrorKind::AlreadyExists),
+        matches!(
+            &r,
+            Err(ExportError::Destination(crate::LandError::Exists { .. }))
+        ),
         "{r:?}"
     );
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "old");

@@ -10,6 +10,7 @@ use crate::jump::JumpSpec;
 use crate::kinds::{
     Capabilities, ConstraintKind, DefinitionKind, QueryLanguage, ReadOnlyEnforcement,
 };
+use crate::landing::{LandError, Landing, Over};
 use crate::spec::{ConnectionSpec, ProxySpec, SshSpec};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -652,6 +653,15 @@ pub enum QueryFileError {
         /// The path as given.
         path: PathBuf,
     },
+    /// The path must not be replaced: it is or may be a database or a database's working file,
+    /// has one beside it, cannot be read to tell, is no regular file, or is a broken link.
+    #[error("{reason}")]
+    Refused {
+        /// The path, relative to the workspace directory for a saved query.
+        path: PathBuf,
+        /// What is in the way and what to do; it names the file without its folder.
+        reason: String,
+    },
     /// The file is not valid UTF-8.
     #[error("{} is not UTF-8 text", path.display())]
     NotUtf8 {
@@ -682,46 +692,64 @@ pub fn read_text_file(path: &Path) -> Result<Option<String>, QueryFileError> {
 }
 
 /// Replaces `path` with `text` through a synced temporary file in its folder, renamed over it,
-/// then syncs the folder. Never creates folders; an existing file keeps its mode.
+/// then syncs the folder. Never creates folders; an existing file keeps its mode, a read-only one
+/// too, and a link keeps leading to it. A database file is `Refused`.
 pub fn write_text_atomic(path: &Path, text: &str) -> Result<(), QueryFileError> {
-    use std::io::Write as _;
-    let io = |at: &Path, e: std::io::Error| QueryFileError::Io {
-        path: at.to_path_buf(),
-        message: e.to_string(),
-    };
-    // A bare file name lives in the current folder.
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    Landing::begin(path, Over::Anything, false)
+        .and_then(|landing| land_text(landing, path, text))
+        .map_err(refused)
+}
 
-    // A temporary file in the target's folder, synced and renamed over it, so a reader
-    // sees the old text or the new one and never a torn file. A new file is created
-    // 0666 through the umask, like any editor's file; a rewrite keeps the file's mode.
-    // Only the unix mode below mutates the builder.
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = tempfile::Builder::new();
+/// Writes `text` through `landing`, begun at `path`, and syncs the folder it lands in.
+fn land_text(landing: Landing, path: &Path, text: &str) -> Result<(), LandError> {
+    use std::io::Write as _;
+    landing
+        .file()
+        .write_all(text.as_bytes())
+        .map_err(|source| LandError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    let mut tmp = builder.tempfile_in(parent).map_err(|e| io(parent, e))?;
-    // The temporary file's random name means nothing to the user; errors name the target.
-    tmp.write_all(text.as_bytes()).map_err(|e| io(path, e))?;
+    let folder = landing.folder().to_path_buf();
+    landing.land()?;
     #[cfg(unix)]
-    if let Ok(meta) = std::fs::metadata(path) {
-        tmp.as_file()
-            .set_permissions(meta.permissions())
-            .map_err(|e| io(path, e))?;
-    }
-    tmp.as_file().sync_all().map_err(|e| io(path, e))?;
-    tmp.persist(path).map_err(|e| io(path, e.error))?;
-    #[cfg(unix)]
-    std::fs::File::open(parent)
+    std::fs::File::open(&folder)
         .and_then(|d| d.sync_all())
-        .map_err(|e| io(parent, e))?;
+        .map_err(|source| LandError::Io {
+            path: folder,
+            source,
+        })?;
     Ok(())
+}
+
+/// `e` as a saved script reports it.
+fn refused(e: LandError) -> QueryFileError {
+    let reason = e.to_string();
+    match e {
+        LandError::Io { path, source } => QueryFileError::Io {
+            path,
+            message: source.to_string(),
+        },
+        LandError::Folder { folder, source } => QueryFileError::Io {
+            path: folder,
+            message: format!("{source}; choose another folder"),
+        },
+        LandError::NoFolder { folder } => QueryFileError::Io {
+            path: folder,
+            message: "the folder does not exist; create it first, or choose another".to_owned(),
+        },
+        LandError::Database { path }
+        | LandError::EmptyDatabase { path }
+        | LandError::InUse { path, .. }
+        | LandError::DatabasePart { path, .. }
+        | LandError::NotAFile { path }
+        | LandError::FolderName { path }
+        | LandError::BrokenLink { path }
+        | LandError::ReadOnly { path }
+        | LandError::Exists { path }
+        | LandError::Unchecked { path, .. } => QueryFileError::Refused { path, reason },
+    }
 }
 
 /// The bytes of the regular file at `path`, at most `MAX_QUERY_FILE_BYTES` of them.
@@ -1443,7 +1471,8 @@ impl Workspace {
 
     /// Writes `text` to `rel` (relative to the workspace directory, below `queries/`),
     /// creating folders, by renaming a temporary file over it; returns it bound the way
-    /// `saved_queries` binds it.
+    /// `saved_queries` binds it. A link inside `queries/` stays and its file is written; a
+    /// database file is `Refused`.
     pub fn write_query(&self, rel: &Path, text: &str) -> Result<SavedQuery, QueryFileError> {
         let file = self.confine(rel, true)?;
         #[allow(clippy::expect_used)] // confine joins `rel` below the workspace directory
@@ -1455,15 +1484,48 @@ impl Workspace {
         std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
         // Re-check after creating: a folder swapped for a symlink meanwhile is refused.
         self.confine(rel, false)?;
-        write_text_atomic(&file, text).map_err(|e| match e {
-            QueryFileError::Io { path, message } => QueryFileError::Io {
-                path: self.shown(&path),
-                message,
-            },
-            other @ (QueryFileError::OutsideQueries { .. } | QueryFileError::NotUtf8 { .. }) => {
-                other
+        // A link inside `queries/` keeps leading to its file, which is what gets written. The
+        // landing follows no link itself, so one swapped in after this check leads nowhere else.
+        let linked = std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_symlink());
+        let target = if linked {
+            let resolve = |p: &Path| std::fs::canonicalize(p).map_err(|e| io(&file, e));
+            let target = resolve(&file)?;
+            if !target.starts_with(resolve(&self.dir.join("queries"))?) {
+                return Err(QueryFileError::OutsideQueries {
+                    path: rel.to_path_buf(),
+                });
             }
-        })?;
+            target
+        } else {
+            file.clone()
+        };
+        // The resolved path may lie outside the workspace folder, so the link's own is shown.
+        let shown = |path: &Path| self.shown(if linked { &file } else { path });
+        Landing::begin_unfollowed(&target, Over::Anything)
+            .and_then(|landing| land_text(landing, &target, text))
+            .map_err(|e| {
+                // A saved query has its folder in the workspace, so no other one is suggested.
+                if let LandError::Folder { folder, source } = e {
+                    QueryFileError::Io {
+                        path: folder,
+                        message: format!("{source}; make the folder writable first"),
+                    }
+                } else {
+                    refused(e)
+                }
+            })
+            .map_err(|e| match e {
+                QueryFileError::Io { path, message } => QueryFileError::Io {
+                    path: shown(&path),
+                    message,
+                },
+                QueryFileError::Refused { path, reason } => QueryFileError::Refused {
+                    path: shown(&path),
+                    reason,
+                },
+                other
+                @ (QueryFileError::OutsideQueries { .. } | QueryFileError::NotUtf8 { .. }) => other,
+            })?;
         Ok(self.bind(rel.components().collect()))
     }
 

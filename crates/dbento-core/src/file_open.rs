@@ -2,10 +2,9 @@
 //! workspace kept in memory over a virtual directory, and a probe for whether the file
 //! would take a writable session.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use dbento_workspace::file_look::{DUCKDB_MAGIC, EngineHold, Look, SQLITE_MAGIC, too_many_files};
+use dbento_workspace::file_look::{EngineHold, Header, header};
 use sha2::{Digest as _, Sha256};
 
 use crate::workspace::{Engine, Workspace};
@@ -102,50 +101,17 @@ pub fn sniff(path: &Path) -> Result<FileKind, FileOpenError> {
     if has_extension(path, &["sql"]) {
         return Ok(FileKind::Script);
     }
-    let head = read_head(path).map_err(|e| io_error(path, &e))?;
-    match header_kind(&head) {
-        Some(kind) => Ok(kind),
-        None if head.is_empty() && has_extension(path, &EMPTY_SQLITE_EXTENSIONS) => {
+    match header(path).map_err(|e| io_error(path, &e))? {
+        Some(Header::Sqlite) => Ok(FileKind::Sqlite),
+        Some(Header::Duckdb) => Ok(FileKind::Duckdb),
+        None if has_extension(path, &EMPTY_SQLITE_EXTENSIONS)
+            && std::fs::metadata(path).is_ok_and(|m| m.len() == 0) =>
+        {
             Ok(FileKind::Sqlite)
         }
-        None => Err(FileOpenError::NotADatabase {
+        Some(_) | None => Err(FileOpenError::NotADatabase {
             path: path.to_owned(),
         }),
-    }
-}
-
-/// Whether the first bytes of `path` are a SQLite or DuckDB header, whatever its name; false
-/// when it cannot be read. True when too many database files are in use to look at it, so a save
-/// never replaces a database unseen.
-pub fn holds_database(path: &Path) -> bool {
-    database_in_the_way(path, "").is_some()
-}
-
-/// Why a save must not replace `path`, which the text calls `name`: [`holds_database`] is true
-/// of it. When it could not be looked at, the text says what to do about that.
-pub fn database_in_the_way(path: &Path, name: &str) -> Option<String> {
-    match read_head(path) {
-        Ok(head) => header_kind(&head).map(|_| format!("{name} is a database file")),
-        Err(e) => too_many_files(&e).then(|| format!("{name} cannot be checked: {e}")),
-    }
-}
-
-/// The first 16 bytes of `path`, fewer for a shorter file.
-fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut head = Vec::with_capacity(16);
-    Look::regular(path)?.take(16).read_to_end(&mut head)?;
-    Ok(head)
-}
-
-/// The database a file header names. SQLite's magic fills the first 16 bytes; DuckDB's sits
-/// after an 8-byte checksum.
-fn header_kind(head: &[u8]) -> Option<FileKind> {
-    if head == SQLITE_MAGIC {
-        Some(FileKind::Sqlite)
-    } else if head.get(8..12) == Some(DUCKDB_MAGIC.as_slice()) {
-        Some(FileKind::Duckdb)
-    } else {
-        None
     }
 }
 

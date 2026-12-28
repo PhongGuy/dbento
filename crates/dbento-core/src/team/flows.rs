@@ -17,7 +17,7 @@ use crate::git::run::{self, Reach};
 use crate::git::{CloneError, GitOptions, SyncError, clone, ensure_on_branch, repo_lock, set_up};
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
-use crate::{SecretRename, Workspace, database_in_the_way, secret_renames};
+use crate::{LandError, Landing, Over, SecretRename, Workspace, refuse_database, secret_renames};
 
 /// How a login proves who the user is.
 #[non_exhaustive]
@@ -467,6 +467,10 @@ pub enum TeamResolveError {
     /// A database is at the path, or it could not be checked for one; nothing was written.
     #[error("{0}")]
     Database(String),
+    /// A folder on the way to the path is a link, so the file may lie outside the workspace;
+    /// nothing was written.
+    #[error("{0} is a link to another folder; put a real folder there, then try again")]
+    LinkedFolder(String),
     /// Reading or writing the files failed.
     #[error("{0}")]
     Io(String),
@@ -793,24 +797,103 @@ pub(crate) fn settle_path(
         return Err(TeamResolveError::NoSavedCopy(rel.to_owned()));
     }
     if let Resolution::KeepMine = choice {
+        no_linked_folder(folder, rel)?;
         let target = folder.join(rel);
         if has_mark {
-            match fs::remove_file(&target) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io(e)),
-                _ => {}
-            }
+            delete(&target, rel)?;
         } else {
-            // Writing over a database would destroy it, and closing it would drop its locks.
-            if let Some(why) = database_in_the_way(&target, rel) {
-                return Err(TeamResolveError::Database(why));
-            }
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(io)?;
             }
-            fs::copy(&copy, &target).map_err(io)?;
+            let landing =
+                Landing::begin_unfollowed(&target, Over::Writable).map_err(|e| kept(e, rel))?;
+            let mut mine = fs::File::open(&copy).map_err(io)?;
+            io::copy(&mut mine, &mut landing.file())
+                .map_err(|e| TeamResolveError::Io(format!("cannot write {rel}: {e}")))?;
+            no_linked_folder(folder, rel)?;
+            landing.land().map_err(|e| kept(e, rel))?;
         }
     }
     forget(&store, rel).map_err(io)
+}
+
+/// Deletes the file at `target`, workspace path `rel`, unless it is a database. A link goes
+/// itself, whatever it leads to; a file already gone is fine.
+fn delete(target: &Path, rel: &str) -> Result<(), TeamResolveError> {
+    let io = |e: io::Error| TeamResolveError::Io(e.to_string());
+    match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io(e)),
+        Ok(meta) if meta.is_symlink() => {}
+        Ok(_) => refuse_database(target).map_err(|e| kept(e, rel))?,
+    }
+    match fs::remove_file(target) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io(e)),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses `rel` when a folder between `folder` and its file is a link: it may lead outside.
+fn no_linked_folder(folder: &Path, rel: &str) -> Result<(), TeamResolveError> {
+    let mut at = folder.to_owned();
+    for part in Path::new(rel)
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+    {
+        at.push(part);
+        match fs::symlink_metadata(&at) {
+            Ok(meta) if meta.is_symlink() => {
+                let shown = at.strip_prefix(folder).unwrap_or(&at).display();
+                return Err(TeamResolveError::LinkedFolder(shown.to_string()));
+            }
+            Ok(_) => {}
+            // Nothing below a missing folder can be a link.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(TeamResolveError::Io(e.to_string())),
+        }
+    }
+    Ok(())
+}
+
+/// Why keeping mine left `rel` alone. The name is git's, so "choose another" is no advice here.
+fn kept(e: LandError, rel: &str) -> TeamResolveError {
+    use TeamResolveError::{Database, Io};
+    match e {
+        LandError::Database { .. } => Database(format!("{rel} is a database file")),
+        LandError::EmptyDatabase { .. } => {
+            Database(format!("{rel} is empty and may be a new database"))
+        }
+        LandError::DatabasePart { database, .. } => {
+            Database(format!("{rel} belongs to the database {database}"))
+        }
+        LandError::InUse { sidecar, .. } => Database(format!(
+            "{rel} has a database's working file beside it ({sidecar}) and may be in use"
+        )),
+        LandError::Unchecked { source, .. } => {
+            Database(format!("{rel} cannot be checked: {source}"))
+        }
+        LandError::NotAFile { .. } => Io(format!("{rel} is not a regular file")),
+        LandError::ReadOnly { .. } => Io(format!(
+            "{rel} is read-only; make it writable, then try again"
+        )),
+        LandError::Folder { source, .. } => {
+            let advice = if source.kind() == io::ErrorKind::PermissionDenied {
+                "; make it writable, then try again"
+            } else {
+                ""
+            };
+            Io(format!(
+                "no file can be created in the folder of {rel}: {source}{advice}"
+            ))
+        }
+        LandError::Io { source, .. } => Io(format!("cannot write {rel}: {source}")),
+        e @ (LandError::Exists { .. }
+        | LandError::BrokenLink { .. }
+        | LandError::FolderName { .. }
+        | LandError::NoFolder { .. }
+        | _) => Io(e.to_string()),
+    }
 }
 
 /// Drops `rel`'s saved copy and delete mark, then the folders they leave empty.
@@ -830,4 +913,21 @@ fn forget(store: &ConflictStore, rel: &str) -> io::Result<()> {
         let _ = fs::remove_dir(store.mark_path(parent));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeping_mine_on_a_full_disk_is_not_told_to_make_the_folder_writable() {
+        let full = LandError::Folder {
+            folder: PathBuf::from("/ws/queries"),
+            source: io::ErrorKind::StorageFull.into(),
+        };
+        assert_eq!(
+            kept(full, "queries/a.sql").to_string(),
+            "no file can be created in the folder of queries/a.sql: no storage space"
+        );
+    }
 }

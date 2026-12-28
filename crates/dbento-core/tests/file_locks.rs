@@ -14,13 +14,15 @@ use dbento_core::data_import::{
     CsvOptions, FileFormat, ImportError, ImportProgress, PreviewError, ReadError, json_layout,
     preview_file,
 };
+use dbento_core::file_look::header;
 use dbento_core::import::datagrip::{DataGripOptions, read_datagrip};
 use dbento_core::import::dbeaver::{DBeaverOptions, read_dbeaver};
 use dbento_core::import::{Action, OnConflict, plan};
 use dbento_core::snippet::{SnippetFileError, WorkspaceSnippets};
 use dbento_core::{
-    Engine, FileKind, Limits, QueryFileError, RelationRef, Session, SessionOptions, connect,
-    file_session_dir, file_workspace, holds_database, probe_writable, read_text_file, sniff,
+    Engine, FileKind, LandError, Limits, QueryFileError, RelationRef, Session, SessionOptions,
+    connect, file_session_dir, file_workspace, probe_writable, read_text_file, refuse_database,
+    sniff,
 };
 
 /// What the child does to the file; unset, the child's test returns at once.
@@ -34,7 +36,8 @@ const HANG: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, Copy)]
 enum Look {
     Sniff,
-    Holds,
+    /// Its first bytes, as before a save replaces it.
+    Head,
     Probe,
     /// The guess at a JSON file's layout.
     Layout,
@@ -49,16 +52,16 @@ enum Look {
     /// A load of the workspace's snippet files, which needs the folder of [`Db::script`].
     Snippets,
 }
-use Look::{DBeaver, DataGrip, Holds, Layout, Plan, Preview, Probe, Script, Sniff, Snippets};
+use Look::{DBeaver, DataGrip, Head, Layout, Plan, Preview, Probe, Script, Sniff, Snippets};
 
 /// The looks that take any file, whatever its folder.
-const READS: [Look; 5] = [Sniff, Holds, Layout, Preview, Script];
+const READS: [Look; 5] = [Sniff, Head, Layout, Preview, Script];
 
 impl Look {
     fn at(self, file: &Path, kind: FileKind) {
         match self {
             Sniff => assert_eq!(sniff(file).unwrap(), kind, "the look reads the file"),
-            Holds => assert!(holds_database(file), "the look reads the file"),
+            Head => assert!(header(file).unwrap().is_some(), "the look reads the file"),
             // Refused for a file open read-only here, which is an answer too.
             Probe => drop(probe_writable(file, kind)),
             // Its answer hides a failed read, and a DuckDB file may start with any byte.
@@ -291,13 +294,19 @@ fn cap_act() -> String {
         .unwrap();
     let s = rt.block_on(db.session(false));
     for n in 0..64 {
-        assert!(!holds_database(&plain), "below the cap, after {n}");
+        let checked = refuse_database(&plain);
+        assert!(checked.is_ok(), "below the cap, after {n}: {checked:?}");
         Sniff.at(&at(n), db.kind);
     }
     let refused = sniff(&db.file).unwrap_err();
     let shown = format!("cannot read {}: {FULL}", db.file.display());
     assert_eq!(refused.to_string(), shown, "the whole advice is shown");
-    assert!(holds_database(&plain), "a save must not replace it unseen");
+    let refused = refuse_database(&plain).unwrap_err();
+    assert!(
+        matches!(refused, LandError::Unchecked { .. }),
+        "a save must not replace it unseen: {refused:?}"
+    );
+    assert!(refused.to_string().ends_with(FULL), "{refused}");
     let refused = preview_file(&plain, &FileFormat::Csv(CsvOptions::default()), 5).unwrap_err();
     let shown = format!("the file could not be read: {FULL}");
     assert_eq!(refused.to_string(), shown, "an import says it too");
@@ -315,12 +324,12 @@ fn cap_act() -> String {
         refused.ends_with(FULL),
         "a DBeaver script says it too: {refused}"
     );
-    for look in [Sniff, Holds] {
+    for look in [Sniff, Head] {
         look.at(&at(3), db.kind);
     }
     rt.block_on(s.close()).unwrap();
     let deadline = Instant::now() + HANG;
-    while holds_database(&plain) {
+    while refuse_database(&plain).is_err() {
         assert!(
             Instant::now() < deadline,
             "the last session drains the table"
@@ -595,7 +604,7 @@ fn fifo(dir: &Path, name: &str) -> PathBuf {
 #[tokio::test]
 async fn a_look_keeps_an_idle_wal_session_on_its_wal() {
     let held = "SELECT * FROM t";
-    let looks = [Sniff, Holds];
+    let looks = [Sniff, Head];
     let open = let_through(|| Db::lite(LITE_WAL), false, held, LITE_LEAVE_WAL, &looks).await;
     assert_eq!(open, NONE);
 }
@@ -603,7 +612,7 @@ async fn a_look_keeps_an_idle_wal_session_on_its_wal() {
 #[tokio::test]
 async fn a_look_keeps_a_wal_transaction_on_its_wal() {
     let held = "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)";
-    let looks = [Sniff, Holds];
+    let looks = [Sniff, Head];
     let open = let_through(|| Db::lite(LITE_WAL), false, held, LITE_LEAVE_WAL, &looks).await;
     assert_eq!(open, NONE);
 }
@@ -621,7 +630,7 @@ async fn a_write_probe_keeps_the_locks_of_a_sqlite_session() {
 /// SQLite spills pages of a new database before its first one, so the file starts with zeros.
 #[tokio::test]
 async fn a_look_keeps_the_lock_on_a_new_database_that_has_no_header_yet() {
-    for look in [Sniff, Holds] {
+    for look in [Sniff, Head] {
         let db = Db::lite("");
         assert_eq!(std::fs::metadata(&db.file).unwrap().len(), 0, "control");
         let mut s = db.session(false).await;
@@ -631,8 +640,8 @@ async fn a_look_keeps_the_lock_on_a_new_database_that_has_no_header_yet() {
         assert_eq!(db.child("head:"), format!("{:?}", [0; 16]), "control");
         let before = db.child("lite:CREATE TABLE theirs(a)");
         assert!(before.starts_with("refused"), "control: {before}");
-        if let Holds = look {
-            assert!(!holds_database(&db.file), "no header");
+        if let Head = look {
+            assert_eq!(header(&db.file).unwrap(), None, "no header");
         } else {
             assert!(sniff(&db.file).is_err(), "no header");
         }
@@ -644,15 +653,15 @@ async fn a_look_keeps_the_lock_on_a_new_database_that_has_no_header_yet() {
 /// A WAL session's write lock is on the -shm file, not on the database.
 #[tokio::test]
 async fn a_look_at_the_shm_file_keeps_the_write_lock_of_a_wal_transaction() {
-    for look in [Sniff, Holds] {
+    for look in [Sniff, Head] {
         let db = Db::lite(LITE_WAL);
         let mut s = db.session(false).await;
         all_ok(&mut s, "BEGIN IMMEDIATE; INSERT INTO t VALUES (2)").await;
         let before = db.child(LITE_INSERT);
         assert!(before.starts_with("refused"), "control: {before}");
         let shm = db.beside("-shm");
-        if let Holds = look {
-            assert!(!holds_database(&shm), "no database");
+        if let Head = look {
+            assert_eq!(header(&shm).unwrap(), None, "no database");
         } else {
             assert!(sniff(&shm).is_err(), "no database");
         }
@@ -675,7 +684,7 @@ fn a_look_at_a_fifo_or_a_directory_fails_at_once() {
     std::thread::spawn(move || {
         for path in [looked, folder] {
             let said = sniff(&path).unwrap_err().to_string();
-            tx.send((said, holds_database(&path))).unwrap();
+            tx.send((said, header(&path).is_ok())).unwrap();
         }
     });
     let next = || rx.recv_timeout(HANG).expect("a look that blocks");
@@ -884,3 +893,8 @@ async fn a_load_of_snippets_keeps_the_lock_of_a_database_named_as_one() {
     let open = let_through(fresh, false, held, LITE_INSERT, &[Snippets]).await;
     assert_eq!(open, NONE);
 }
+
+#[cfg(feature = "duckdb")]
+mod aliases;
+
+mod replace;

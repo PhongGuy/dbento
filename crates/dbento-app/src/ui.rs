@@ -936,8 +936,16 @@ pub struct Notice {
 /// Pushes `notice` onto the window's toast layer, keyed `Notification::id1::<Notice>(text)`
 /// so the same text twice stays one toast. Its content is element `notice` while it is the
 /// newest, `("notice", n)` after, with `Role::Status`, labelled by the text; the kit hides it
-/// after 5 s.
+/// after 5 s. It is up once the current update ends, so it may be asked for at any time, also
+/// while the window is still being built.
 pub fn notice(window: &mut Window, cx: &mut App, notice: Notice) {
+    // The toast layer does not exist until the window's first view is built. Deferred calls run
+    // in the order they were made, so several notices keep theirs.
+    window.defer(cx, move |window, cx| push_notice(window, cx, notice));
+}
+
+// Shows `notice` at once, on a window whose toast layer exists.
+fn push_notice(window: &mut Window, cx: &mut App, notice: Notice) {
     let kind = match notice.kind {
         NoticeKind::Info => NotificationType::Info,
         NoticeKind::Success => NotificationType::Success,

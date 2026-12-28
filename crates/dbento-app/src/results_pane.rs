@@ -2362,7 +2362,7 @@ impl ResultsPane {
                     }
                 }
                 Err(f) => ui::Notice {
-                    text: failed_notice(f.rows, &file, &f.reason),
+                    text: f.notice(&file),
                     kind: ui::NoticeKind::Warning,
                 },
             };
@@ -4794,7 +4794,7 @@ fn warn(text: String, window: &mut Window, cx: &mut App) {
 }
 
 /// `path`'s file name for a notice, else the whole path.
-fn file_label(path: &Path) -> String {
+pub(crate) fn file_label(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |f| f.to_string_lossy().into_owned(),

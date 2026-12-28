@@ -1372,6 +1372,101 @@ fn save_follows_an_inserted_row_by_id_and_refuses_one_that_went(cx: &mut TestApp
     assert!(!gone.exists(), "nothing written");
 }
 
+/// Saves the shown value to `to` through the button and the dialog; the error line, None once
+/// the notice says it was saved.
+fn save_value(cx: &mut TestAppContext, o: &Opened, to: &std::path::Path) -> Option<String> {
+    press(cx, o, "value-panel-save-file");
+    let target = to.to_path_buf();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    let mut error = None;
+    wait_real(cx, "the save to end", |cx| {
+        error = label_of(cx, o.win, "value-panel-error");
+        error.is_some() || label_of(cx, o.win, "notice").is_some()
+    });
+    error
+}
+
+#[gpui_kit::test]
+fn a_value_is_not_saved_over_the_open_database(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 3);
+    let db = o.fx.dir.path().join("data/app.db");
+    let before = std::fs::read(&db).unwrap();
+    assert_eq!(
+        save_value(cx, &o, &db).as_deref(),
+        Some("Could not save the file: app.db is a database file; choose another name")
+    );
+    assert_eq!(std::fs::read(&db).unwrap(), before, "the database is whole");
+    assert_eq!(shown_text(cx, &o).as_deref(), Some("plain"), "still shown");
+    // The line goes when the next save starts, by a notify of its own: a key press redraws less.
+    let (count, _sub) = count_notifies(cx, &o);
+    let p = panel(cx, &o);
+    cx.update_window(o.win, |_, w, cx| {
+        p.update(cx, |p, cx| p.save_to_file(w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(count.get() > 0, "the panel is drawn again");
+    assert_eq!(label_of(cx, o.win, "value-panel-error"), None);
+    cx.simulate_new_path_selection(|_| None);
+    // A name that can be written takes the value.
+    let out = o.files.path().join("value.txt");
+    assert_eq!(save_value(cx, &o, &out), None);
+    assert_eq!(std::fs::read(&out).unwrap(), b"plain");
+}
+
+#[gpui_kit::test]
+fn a_value_is_not_saved_over_an_open_databases_shared_memory(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 3);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("other.db");
+    // Declared first, so it drops after the connection.
+    let _hold = dbento_core::file_look::EngineHold::new();
+    let c = rusqlite::Connection::open(&file).unwrap();
+    c.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(a); INSERT INTO t VALUES (1)")
+        .unwrap();
+    let shm = dir.path().join("other.db-shm");
+    assert!(shm.exists());
+    assert_eq!(
+        save_value(cx, &o, &shm).as_deref(),
+        Some(
+            "Could not save the file: other.db-shm belongs to the database other.db; choose \
+             another name"
+        )
+    );
+    c.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+    let rows = c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0));
+    assert_eq!(rows, Ok(2));
+}
+
+#[gpui_kit::test]
+fn a_value_replaces_an_ordinary_file_without_a_question(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 3);
+    let old = o.files.path().join("old.txt");
+    std::fs::write(&old, "an old text, longer than the value").unwrap();
+    assert_eq!(save_value(cx, &o, &old), None);
+    assert_eq!(std::fs::read(&old).unwrap(), b"plain");
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_value_saved_through_a_link_keeps_the_link(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 3);
+    let at = |n: &str| o.files.path().join(n);
+    std::fs::write(at("real.txt"), "old").unwrap();
+    std::os::unix::fs::symlink(at("real.txt"), at("link.txt")).unwrap();
+    assert_eq!(save_value(cx, &o, &at("link.txt")), None);
+    assert_eq!(std::fs::read(at("real.txt")).unwrap(), b"plain");
+    assert!(
+        std::fs::symlink_metadata(at("link.txt"))
+            .unwrap()
+            .is_symlink()
+    );
+}
+
 #[gpui_kit::test]
 fn a_replace_keeps_a_draft_begun_on_another_cell(cx: &mut TestAppContext) {
     let o = browsing_v(cx, "");

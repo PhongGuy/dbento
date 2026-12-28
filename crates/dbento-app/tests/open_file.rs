@@ -263,3 +263,37 @@ fn a_duckdb_file_opens_read_only_too(cx: &mut TestAppContext) {
         label_of(cx, o.win, "footer-rows").as_deref() == Some("2 rows")
     });
 }
+
+/// One file under two names is one database: the second name says so, and keeps its unlock for
+/// when the first is closed.
+#[cfg(feature = "duckdb")]
+#[gpui_kit::test]
+fn a_second_name_of_an_open_duckdb_file_says_so_and_keeps_its_unlock(cx: &mut TestAppContext) {
+    use dbento_core::{SessionOptions, connect, file_workspace};
+    let d = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(d.path()).unwrap();
+    let (p, link) = (dir.join("a.duckdb"), dir.join("b.duckdb"));
+    dbento_testkit::duckdb_file(&p, "CREATE TABLE t(id INTEGER);");
+    std::fs::hard_link(&p, &link).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ws = file_workspace(&p, FileKind::Duckdb, false, dir.join("held")).unwrap();
+    let conn = &ws.connections()[0];
+    let held = rt
+        .block_on(connect(&ws, conn, None, SessionOptions::default()))
+        .unwrap();
+    let files = tempfile::tempdir().unwrap();
+    seed(
+        files.path(),
+        &[RecentFile::new(link.clone(), FileKind::Duckdb, true)],
+    );
+    let o = file_opened_in(cx, files, &link);
+    let writable =
+        |cx: &mut TestAppContext| (o.shell).read_with(cx, |s, _| s.file().map(|f| f.writable));
+    assert_eq!(writable(cx), Some(false));
+    let notice = label_of(cx, o.win, "notice").expect("a notice says why");
+    let why = "`b.duckdb` is the same file as `a.duckdb`, which is already open here.";
+    assert!(notice.contains(why), "{notice}");
+    rt.block_on(held.close()).unwrap();
+    o.open(cx, &link);
+    assert_eq!(writable(cx), Some(true), "the unlock was remembered");
+}

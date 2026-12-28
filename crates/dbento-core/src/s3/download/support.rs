@@ -14,6 +14,14 @@ pub(crate) struct Stub {
 }
 
 pub(crate) async fn stub(script: Vec<(String, Vec<u8>, bool)>) -> Stub {
+    gated(script, std::sync::Arc::new(tokio::sync::Barrier::new(1))).await
+}
+
+/// Like [`stub`], but holds its first answer until every stub sharing `gate` was asked.
+pub(crate) async fn gated(
+    script: Vec<(String, Vec<u8>, bool)>,
+    gate: std::sync::Arc<tokio::sync::Barrier>,
+) -> Stub {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -33,7 +41,9 @@ pub(crate) async fn stub(script: Vec<(String, Vec<u8>, bool)>) -> Stub {
                 if head.is_empty() {
                     break;
                 }
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    gate.wait().await;
+                }
                 let Some((status_and_headers, body, hold)) = script.pop_front() else {
                     return;
                 };
