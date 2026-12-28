@@ -1,13 +1,11 @@
 //! Closing one result: when it may close, what closing does to its stream and edits, and what
 //! opens a closed one again. A child module, so it reads `TabModel`'s private state.
 
-use dbento_core::{Engine, Writes};
+use dbento_core::{Engine, Writes, changes_session};
 use gpui_kit::Context;
 
 use super::{Discard, SaveState, StatementResult, TabModel, result_ranges};
-use crate::result_body::keeps_settings;
 
-const RUNNING: &str = "running";
 const COUNTING: &str = "count running";
 
 impl TabModel {
@@ -22,7 +20,8 @@ impl TabModel {
     }
 
     /// Whether the last open result was closed, so the editor has the tab to itself. The next
-    /// result ends it, as does an error only the pane can show; a run starting does not.
+    /// result ends it, as does an error only the pane can show, and while such an
+    /// error stands the last close does not set it; a run starting changes nothing.
     pub fn pane_closed(&self) -> bool {
         self.pane_closed
     }
@@ -92,7 +91,8 @@ impl TabModel {
             r.closed = true;
             r.store.release_rows();
         }
-        self.pane_closed = !self.any_open();
+        // An error of the session shows in the pane alone, so it keeps the pane open.
+        self.pane_closed = !self.any_open() && self.error.is_none() && self.failure.is_none();
     }
 
     // Why the stream of unended `r` may not be cut. Every doubt refuses: the runner tells of a
@@ -105,22 +105,26 @@ impl TabModel {
             Some(COUNTING)
         } else if self.settings_changed || self.script_changed_settings(r.stmt) {
             Some("session settings changed")
-        } else if self.confirm.is_none()
-            && r.plan.is_none()
-            && self.only_reads(r)
-            && self.runs_last(r.stmt)
-            && self.no_hidden_txn()
+        } else if self.confirm.is_some()
+            || r.plan.is_some()
+            || !self.only_reads(r)
+            || !self.runs_last(r.stmt)
         {
-            None
+            Some("running")
+        } else if !self.no_hidden_txn() {
+            Some("may hold a transaction")
         } else {
-            Some(RUNNING)
+            None
         }
     }
 
-    // Whether a statement before `stmt` in this run may have changed the session's settings,
-    // which a reopened session would lose. The parser calls some of those reads, so the words decide.
+    // Whether a statement before `stmt` in this run changed what a reopened session would lose,
+    // which the runner tells only once the run has ended.
     fn script_changed_settings(&self, stmt: usize) -> bool {
-        (self.results.iter()).any(|r| r.stmt < stmt && !keeps_settings(r.engine, &r.sql))
+        (self.results.iter()).any(|r| {
+            let changes = |engine| changes_session(engine, &r.sql);
+            r.stmt < stmt && r.engine.is_none_or(changes)
+        })
     }
 
     // Whether `r` surely writes nothing. A continuation is no `Executing` of its own, so there
@@ -151,13 +155,17 @@ impl TabModel {
     }
 
     // Whether the model would know of an open transaction: the engine reports one, the session
-    // cannot write, or the engine has none that outlives a statement.
+    // cannot write, or the engine has none that outlives a statement. SurrealDB sends a BEGIN and
+    // all that follows it as one unit, and only a unit of one statement parks.
     fn no_hidden_txn(&self) -> bool {
         let conn = self.spec.workspace.connection(&self.spec.connection);
         self.read_only == Some(true)
             || self.tracks_txn()
             || conn.is_some_and(|c| {
-                matches!(c.engine(), Engine::Mongodb | Engine::Dynamodb | Engine::S3)
+                matches!(
+                    c.engine(),
+                    Engine::Mongodb | Engine::Surrealdb | Engine::Dynamodb | Engine::S3
+                )
             })
     }
 

@@ -104,7 +104,10 @@ pub fn changed_rows(engine: Option<Engine>, sql: &str, n: u64) -> String {
 /// The past tense of the DML keyword `sql` opens with, past the comments as `engine` ends them; an
 /// unknown engine ends them at a line feed only.
 fn dml_verb(engine: Option<Engine>, sql: &str) -> Option<&'static str> {
-    let keyword = opening_keyword(engine, sql);
+    // DuckDB runs a text that opens with a byte order mark, which is no whitespace to Rust.
+    let sql = sql.trim_start_matches('\u{feff}');
+    let body = body_start(engine.unwrap_or(Engine::Sqlite), sql, &(0..sql.len()));
+    let keyword = leading_keyword(&sql[body..]);
     [
         ("UPDATE", "updated"),
         ("INSERT", "inserted"),
@@ -112,32 +115,6 @@ fn dml_verb(engine: Option<Engine>, sql: &str) -> Option<&'static str> {
     ]
     .into_iter()
     .find_map(|(k, verb)| k.eq_ignore_ascii_case(keyword).then_some(verb))
-}
-
-/// The keyword `sql` opens with, past the comments as `engine` ends them.
-fn opening_keyword(engine: Option<Engine>, sql: &str) -> &str {
-    // DuckDB runs a text that opens with a byte order mark, which is no whitespace to Rust.
-    let sql = sql.trim_start_matches('\u{feff}');
-    let body = body_start(engine.unwrap_or(Engine::Sqlite), sql, &(0..sql.len()));
-    leading_keyword(&sql[body..])
-}
-
-/// Whether `sql` surely leaves the session's settings alone: a read, a row change or a
-/// transaction's start or end, by its first keyword. A SQL Server batch holds more than that
-/// keyword tells, and Redis selects its database with SELECT, so neither is ever sure.
-pub(crate) fn keeps_settings(engine: Option<Engine>, sql: &str) -> bool {
-    const PLAIN: [&str; 15] = [
-        "SELECT", "WITH", "VALUES", "TABLE", "SHOW", "DESCRIBE", "EXPLAIN", "INSERT", "UPDATE",
-        "DELETE", "BEGIN", "START", "COMMIT", "END", "ROLLBACK",
-    ];
-    match engine {
-        Some(Engine::Mongodb | Engine::Dynamodb | Engine::S3) => true,
-        Some(Engine::Mssql | Engine::Redis) => false,
-        _ => {
-            let keyword = opening_keyword(engine, sql);
-            PLAIN.iter().any(|k| k.eq_ignore_ascii_case(keyword))
-        }
-    }
 }
 
 /// No open results and not `busy` (a running or loading table tab stays quiet): "Run a statement

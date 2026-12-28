@@ -1,8 +1,8 @@
 //! Closing one result frees its rows and hides it, keeps the later results' numbers, and never
 //! costs a transaction, a staged edit or an error.
 use crate::support::{
-    Fx, LONG, MANY, batches, fixture, init_tokio, label_of, opened, pg_spec, present, ready, spec,
-    wait_prompt, wait_real,
+    Fx, LONG, MANY, batches, browsing, fixture, init_tokio, label_of, opened, pg_spec, present,
+    ready, spec, wait_prompt, wait_real,
 };
 use dbento_app::export::file_options;
 use dbento_app::result_body::{body_subject, empty_text, result_body};
@@ -681,20 +681,183 @@ fn a_save_begun_before_the_answer_keeps_the_edits(cx: &mut TestAppContext) {
     });
 }
 
+/// 2,500 rows, so a browse parks at its 1,000-row cap.
+const WIDE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
+    INSERT INTO t SELECT x, 'n' || x FROM r;";
+
+/// A browse whose stream expired, now loading its next page.
+fn continuing(cx: &mut TestAppContext, fx: &Fx) -> Entity<TabModel> {
+    let tuning = RunnerTuning {
+        first_rows: 100_000,
+        park_at_cap: Duration::from_millis(100),
+        ..RunnerTuning::default()
+    };
+    let m = browsing(cx, fx, "t", tuning, "");
+    until(cx, &m, "the expiry", |m| m.continuation().is_some());
+    m
+}
+
 #[gpui_kit::test]
-fn a_closed_table_loads_nothing_by_itself(cx: &mut TestAppContext) {
-    let fx = fixture(T, "");
-    let m = ready(cx, &fx, "t");
-    assert!(close(cx, &m, 0));
-    let run = m.read_with(cx, |m, _| m.run_id());
+fn a_closed_continuation_stays_closed(cx: &mut TestAppContext) {
+    let fx = fixture(WIDE, "");
+    let m = continuing(cx, &fx);
     m.update(cx, |m, cx| {
-        m.flush_stale(cx);
-        m.load_on_scroll(0, cx);
-        assert!(!m.continue_browse(cx));
+        assert!(m.continue_browse(cx));
+        assert_eq!(m.close_refusal(0), None);
+        assert!(m.close_result(0, cx) && m.pane_closed());
+    });
+    ended(cx, &m);
+    until(cx, &m, "its end", |m| m.results()[0].store.end().is_some());
+    m.update(cx, |m, cx| {
+        assert!(m.pane_closed() && m.results()[0].store.rows() == 0);
+        assert_eq!(m.results()[0].store.received(), 1_000);
+        assert!(!m.continue_browse(cx) && !m.load_on_scroll(0, cx));
         assert!(!m.sort_loaded(0, 0, Some(true), cx));
     });
-    cx.run_until_parked();
-    m.read_with(cx, |m, _| assert!(m.run_id() == run && m.pane_closed()));
+}
+
+#[gpui_kit::test]
+fn a_closed_table_whose_columns_changed_does_not_reload_itself(cx: &mut TestAppContext) {
+    let fx = fixture(WIDE, "");
+    let m = continuing(cx, &fx);
+    let run = m.update(cx, |m, cx| {
+        assert!(m.continue_browse(cx) && m.close_result(0, cx));
+        let run_id = m.run_id();
+        // The page that was on its way when the close came answers with another shape.
+        m.apply(Event::StatementStarted {
+            run_id,
+            stmt: 0,
+            sql: "SELECT 1".into(),
+            columns: batches("SELECT 1 AS other").0,
+            writes: Writes::No,
+        });
+        m.apply(done(m, 0, StatementEnd::Complete(Outcome::complete(0))));
+        m.apply(Event::RunDone { run_id });
+        m.flush_stale(cx);
+        run_id
+    });
+    // A reload describes the table and runs it again, so give one the time to show.
+    for _ in 0..40 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.run_id(), run, "nothing ran by itself");
+        assert!(m.pane_closed());
+    });
+}
+
+/// A run of `text` on `conn`, whose server does not exist: every statement but the last has
+/// ended, and the last reads, paused at its first rows when `parks`.
+fn reading_on(
+    cx: &mut TestAppContext,
+    conn: &str,
+    text: &str,
+    parks: bool,
+) -> Option<&'static str> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        format!("dbento = 1\n[connections.c]\n{conn}\n"),
+    )
+    .unwrap();
+    let spec = dbento_app::runner::RunnerSpec {
+        workspace: Arc::new(dbento_core::Workspace::open(dir.path()).unwrap()),
+        connection: "c".into(),
+        store: Arc::new(dbento_core::MemoryStore::new()),
+        env: Arc::new(|_| None),
+        ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
+    };
+    let engine = spec.workspace.connection("c").unwrap().engine();
+    let ranges = dbento_core::result_ranges(engine, text);
+    let m = cx.new(|_| TabModel::new(spec));
+    // All in one update, so no word of the failed connection comes between.
+    m.update(cx, |m, cx| {
+        m.run(text.into(), cx);
+        let (run_id, last) = (m.run_id(), ranges.len() - 1);
+        for (stmt, range) in ranges.into_iter().enumerate() {
+            m.apply(Event::Executing {
+                run_id,
+                stmt,
+                sql: text[range].trim().into(),
+                writes: Writes::No,
+                can_persist: false,
+            });
+            if stmt < last {
+                m.apply(done(m, stmt, StatementEnd::Complete(Outcome::complete(0))));
+            } else if parks {
+                m.apply(Event::Paused { run_id, stmt });
+            }
+        }
+        let refusal = m.close_refusal(last);
+        drop(m.close(cx));
+        refusal
+    })
+}
+
+#[gpui_kit::test]
+fn each_engine_refuses_only_what_a_cut_could_cost_there(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let mssql =
+        "engine = \"mssql\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"x\"\nuser = \"x\"";
+    let surreal = "engine = \"surrealdb\"\nhost = \"127.0.0.1\"\nport = 9\nnamespace = \"x\"\ndatabase = \"x\"\ntls = \"off\"";
+    let mongo = "engine = \"mongodb\"\nuri = \"mongodb://127.0.0.1:9/x\"";
+    let redis = "engine = \"redis\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"0\"";
+    let libsql = "engine = \"libsql\"\nurl = \"http://127.0.0.1:9\"";
+    let dynamo = "engine = \"dynamodb\"\nregion = \"eu-west-1\"\nendpoint = \"http://127.0.0.1:9\"\naccess_key_id = \"x\"";
+    let s3 = "engine = \"s3\"\nregion = \"eu-west-1\"\nendpoint = \"http://127.0.0.1:9\"\naccess_key_id = \"x\"";
+    let settings = Some("session settings changed");
+    let hidden = Some("may hold a transaction");
+    for (conn, text, parks, want) in [
+        (mssql, "SELECT 1\nGO\nSELECT 2", true, None),
+        (mssql, "USE other\nGO\nSELECT 2", true, settings),
+        // A GO line can repeat a batch, so only the park tells that nothing follows.
+        (mssql, "SELECT 2", false, Some("running")),
+        (surreal, "SELECT * FROM a; SELECT * FROM b", true, None),
+        (surreal, "USE NS a; SELECT * FROM b", true, settings),
+        (surreal, "SELECT * FROM b", false, Some("running")),
+        (mongo, "db.a.find(); db.b.find()", true, None),
+        (mongo, "use other; db.b.find()", true, settings),
+        (redis, "GET a\nSCAN 0", true, hidden),
+        (redis, "SELECT 2\nSCAN 0", true, settings),
+        (libsql, "SELECT 1; SELECT 2", true, hidden),
+        (dynamo, "SELECT * FROM \"a\"", true, None),
+        (s3, "ls", false, None),
+    ] {
+        assert_eq!(reading_on(cx, conn, text, parks), want, "{text} on {conn}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_new_table_before_a_paused_read_does_not_hold_it(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = model(cx, &fx);
+    paused(cx, &m, &format!("CREATE TABLE u(x); {MANY}"));
+    assert_eq!(m.read_with(cx, |m, _| m.close_refusal(1)), None);
+}
+
+#[gpui_kit::test]
+fn the_last_close_keeps_the_pane_while_it_shows_a_session_error(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    for lost in [
+        Event::Stopped {
+            message: "gone".into(),
+        },
+        Event::ConnectFailed {
+            message: "refused".into(),
+            fix: None,
+            retarget: Vec::new(),
+        },
+    ] {
+        let m = after(cx, &fx, "SELECT 1");
+        m.update(cx, |m, cx| {
+            m.apply(lost);
+            assert!(m.close_result(0, cx) && !m.any_open());
+            assert!(!m.pane_closed(), "{:?} still shows", m.error());
+        });
+    }
 }
 
 #[gpui_kit::test]
