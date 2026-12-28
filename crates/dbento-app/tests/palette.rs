@@ -220,3 +220,70 @@ fn the_footer_lists_the_prefixes_until_one_is_typed(cx: &mut TestAppContext) {
     type_text(cx, &o, ">");
     assert!(!present(cx, o.win, "palette-footer"));
 }
+
+/// The rows carrying a tint, with its colour, and the ringed rows.
+fn looks(cx: &mut TestAppContext, o: &Opened) -> (Vec<(usize, String)>, Vec<usize>) {
+    let count = rows(cx, o).len();
+    let tints = (0..count)
+        .filter_map(|n| Some((n, label_of(cx, o.win, ("palette-tint", n))?)))
+        .collect();
+    let rings = (0..count)
+        .filter(|n| present(cx, o.win, ("palette-ring", *n)))
+        .collect();
+    (tints, rings)
+}
+
+#[gpui_kit::test]
+fn a_coloured_connections_rows_are_tinted_and_the_highlight_is_ringed(cx: &mut TestAppContext) {
+    let o = opened(cx, SETUP, "color = \"red\"", 0);
+    load_lite(cx, &o);
+    in_editor(cx, &o, "ctrl-p");
+    wait_real(cx, "the palette", |cx| present(cx, o.win, "palette"));
+    type_text(cx, &o, "ord");
+    wait_real(cx, "both tables", |cx| {
+        rows(cx, &o).get(1).map(String::as_str) == Some("recent_orders \u{b7} lite")
+    });
+    let red = |n: usize| (n, "red".to_owned());
+    assert_eq!(looks(cx, &o), (vec![red(1)], vec![0]));
+    press(cx, &o, "down");
+    assert_eq!(
+        looks(cx, &o),
+        (vec![red(0)], vec![1]),
+        "the ring follows the arrow keys"
+    );
+    // The fill reaches the edges of the kit's row, past its padding.
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        let (tint, row) = (
+            w.find(("palette-tint", 0usize)).bounds(),
+            w.find(("palette-row", 0usize)).bounds(),
+        );
+        let next = w.find(("palette-ring", 1usize)).bounds();
+        let pad = w.rem_size() * 0.5;
+        assert_eq!(row.left() - tint.left(), pad);
+        assert_eq!(tint.right() - row.right(), pad);
+        assert_eq!(tint.bottom(), next.top(), "no gap between rows");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn turning_backgrounds_off_clears_the_open_palettes_tints(cx: &mut TestAppContext) {
+    let o = opened(cx, SETUP, "color = \"red\"", 0);
+    load_lite(cx, &o);
+    in_editor(cx, &o, "ctrl-p");
+    wait_real(cx, "a tinted row", |cx| {
+        present(cx, o.win, ("palette-tint", 1usize))
+    });
+    let set = |cx: &mut TestAppContext, on: bool| {
+        let store = cx
+            .update(|cx| dbento_app::settings_store::store(cx))
+            .unwrap();
+        store.update(cx, |s, cx| s.change(cx, |v| v.color_backgrounds = on));
+        cx.run_until_parked();
+    };
+    set(cx, false);
+    assert_eq!(looks(cx, &o), (vec![], vec![]));
+    set(cx, true);
+    assert!(present(cx, o.win, ("palette-tint", 1usize)));
+}

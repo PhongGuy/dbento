@@ -11,6 +11,8 @@ use crate::sidebar::tag_color;
 const TINT: f32 = 0.12;
 const GUIDE: f32 = 0.12;
 const DROP: f32 = 0.20;
+// How far a name moves from its tag towards the text colour before it reads in both themes.
+const NAME: f32 = 0.55;
 
 /// How a row shows the colour of its folder or connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,4 +49,10 @@ pub fn guide_on(tint: Hsla, cx: &App) -> Hsla {
 pub fn drop_wash(cx: &App) -> Hsla {
     let theme = Theme::global(cx);
     theme.sidebar.blend(theme.primary.opacity(DROP))
+}
+
+/// The text colour of a name tagged `color`: a muted form of the tag that reads on its tint, on
+/// a plain row and on the highlighted one.
+pub fn name_color(color: Color, cx: &App) -> Hsla {
+    tag_color(color).blend(Theme::global(cx).foreground.opacity(NAME))
 }

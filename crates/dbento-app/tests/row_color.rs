@@ -2,7 +2,7 @@
 //! takes, and which look it gets.
 use crate::support::{Started, click_id, contrast, init, label_of, started, wait_real};
 use dbento_app::explorer::part_id;
-use dbento_app::row_color::{RowLook, drop_wash, guide_on, row_look, tint_on};
+use dbento_app::row_color::{RowLook, drop_wash, guide_on, name_color, row_look, tint_on};
 use dbento_app::settings::{self, Settings};
 use dbento_app::sidebar::MENU_COLORS;
 use dbento_app::{settings_store, theme};
@@ -38,6 +38,29 @@ fn every_text_colour_of_the_explorer_reads_on_every_tint(cx: &mut TestAppContext
             for (name, text) in texts {
                 let got = contrast(text, tint);
                 assert!(got >= 4.5, "{mode:?} {color:?}: {name} is {got:.2}");
+            }
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn the_searchs_text_reads_on_tinted_plain_and_highlighted_rows(cx: &mut TestAppContext) {
+    in_both_themes(cx, |mode, cx| {
+        let t = Theme::global(cx);
+        for color in MENU_COLORS {
+            let tint = tint_on(t.popover, color);
+            let name = name_color(color, cx);
+            let ring = contrast(t.primary, tint);
+            assert!(ring >= 3., "{mode:?} {color:?}: the ring is {ring:.2}");
+            for (what, text, fill) in [
+                ("text", t.popover_foreground, tint),
+                ("muted", t.muted_foreground, tint),
+                ("name", name, tint),
+                ("name on a plain row", name, t.popover),
+                ("name on the highlight", name, t.accent),
+            ] {
+                let got = contrast(text, fill);
+                assert!(got >= 4.5, "{mode:?} {color:?}: {what} is {got:.2}");
             }
         }
     });
