@@ -510,7 +510,14 @@ async fn container() -> RedisDb {
         .await
         .expect("the container semaphore is never closed");
     sweep_orphans().await;
-    let c = start(|r| r).await;
+    let c = start(|r| {
+        // The modifier replaces capped()'s, so it carries the memory cap too.
+        r.with_host_config_modifier(|h| {
+            h.memory = Some(MEMORY_CAP);
+            loopback_only(h, &["6379/tcp"]);
+        })
+    })
+    .await;
     let port = c
         .get_host_port_ipv4(VALKEY_PORT)
         .await
@@ -706,6 +713,13 @@ async fn seeded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_container_publishes_its_port_on_loopback_only() {
+        let db = private_redis_db().await;
+        let id = db.container.as_ref().expect("a container").id();
+        assert_eq!(crate::published_ips(id).await, ["127.0.0.1"]);
+    }
 
     #[test]
     fn a_valkey_start_waits_on_no_log_line() {

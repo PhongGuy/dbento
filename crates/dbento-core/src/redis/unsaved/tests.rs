@@ -51,14 +51,40 @@ fn every_listed_command_has_a_refusal_measured_on_a_server() {
 
 #[test]
 fn a_listed_command_is_proven_by_its_own_errors_and_by_a_refusal_to_start() {
-    for code in NEVER_STARTED.iter().chain(&["ERR", "WRONGTYPE"]) {
-        for line in ["SET a b", "set a b", "LPUSH a b", "DEL a"] {
+    for line in ["SET a b", "set a b", "LPUSH a b", "DEL a"] {
+        for code in NEVER_STARTED.iter().chain(&["WRONGTYPE"]) {
             assert!(proven(line, &format!("{code} no")), "{line}: {code}");
         }
+        assert!(proven(line, "ERR syntax error"), "{line}");
     }
     // A code nobody measured, and words that only start like one.
     for error in ["BUSYKEY no", "EXECABORT no", "NOSCRIPT no", "ERRONEOUS no"] {
         assert!(!proven("SET a b", error), "{error}");
+    }
+}
+
+#[test]
+fn an_err_is_proof_only_with_a_text_of_the_servers_own() {
+    for error in [
+        "ERR value is not an integer or out of range",
+        "ERR wrong number of arguments for 'set' command",
+        "ERR invalid expire time in 'set' command",
+        "ERR Unsupported option BOGUS",
+    ] {
+        assert!(proven("SET a b BOGUS", error), "{error}");
+    }
+    // A proxy's own words, a known text with more behind it, and parts that are not this call's.
+    for error in [
+        "ERR handle response, backend conn reset",
+        "ERR no",
+        "ERR",
+        "ERR syntax error, backend conn reset",
+        "ERR wrong number of arguments for 'get' command",
+        "ERR wrong number of arguments for 'set' command, or not",
+        "ERR invalid expire time in 'get' command",
+        "ERR Unsupported option OTHER",
+    ] {
+        assert!(!proven("SET a b BOGUS", error), "{error}");
     }
 }
 
@@ -82,7 +108,7 @@ fn a_command_that_is_not_listed_proves_nothing_whatever_its_code() {
         "XGROUP NOSUCH s",
     ] {
         for error in [
-            "ERR no",
+            "ERR syntax error",
             "WRONGTYPE no",
             "READONLY no",
             "OOM no",
@@ -98,12 +124,12 @@ fn a_listed_name_counts_only_as_the_servers_own_plain_command() {
     assert!(proven_in(
         &only_set("denyoom", "@string"),
         "SET a b",
-        "ERR no"
+        "ERR syntax error"
     ));
     let scripted = only_set("noscript", "@scripting");
-    assert!(!proven_in(&scripted, "SET a b", "ERR no"));
+    assert!(!proven_in(&scripted, "SET a b", "ERR syntax error"));
     let module = only_set("module", "@string");
-    assert!(!proven_in(&module, "SET a b", "ERR no"));
+    assert!(!proven_in(&module, "SET a b", "ERR syntax error"));
     // Listed here, but the server's table has no such command.
     assert!(!proven_in(&module, "GETSET a b", "WRONGTYPE no"));
 }
