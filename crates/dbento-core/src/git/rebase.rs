@@ -88,7 +88,11 @@ pub fn pull_rebase(
         Pulled::UpToDate | Pulled::FastForwarded => {}
         Pulled::Rebased => drop(squash(binding, &tips, opts)?),
         // The conflicts have happened, so they are told even if the next sync has to squash.
-        Pulled::Conflicted(_) => drop(squash(binding, &tips, opts)),
+        Pulled::Conflicted(_) => {
+            if let Err(e @ SyncError::PutBack { .. }) = squash(binding, &tips, opts) {
+                return Err(e);
+            }
+        }
     }
     Ok(pulled)
 }
@@ -176,11 +180,11 @@ pub(crate) fn fetch_tips(binding: &Binding, opts: &GitOptions) -> Result<Fetched
 
 /// The commits a pull brings together, by id.
 struct Sides {
+    /// What both had, as [`base()`] tells it.
     base: String,
     mine: String,
     theirs: String,
 }
-    /// What both had, as [`base()`] tells it.
 
 /// A conflicted path and the blob of its local side, `None` when that side deleted it.
 type Conflict = (ConflictFile, Option<String>);

@@ -907,6 +907,39 @@ mod unix {
     }
 
     #[test]
+    fn a_file_put_back_after_an_earlier_round_met_a_conflict_is_told() {
+        let sb = Sandbox::new();
+        let old = "one;\ntwo;\n";
+        let (mate, w) = both_hold(&sb, &[("queries/q.sql", old)]);
+        write(&mate, "queries/a.sql", "theirs\n");
+        push_all(&sb, &mate);
+        write(&w, "queries/a.sql", "MINE\n");
+        write(&w, "queries/mine.sql", "mine\n");
+        write(&mate, "queries/q.sql", "zero;\none;\ntwo;\n");
+        sb.git(&mate, &["commit", "-qam", "late"]);
+        // The first round's push comes too late, and I shorten a query as the second one lands.
+        let body = format!(
+            "case \" $* \" in *' push '*) [ -e ../pushed ] || {{ : > ../pushed; (cd ../mate; \
+             \"$real\" push -q origin main) >&2; }};; {LAND}) [ -e ../pushed ] && \
+             printf 'one;\\n' > queries/q.sql;; esac\nexec \"$real\" \"$@\""
+        );
+        let (paths, kept) = put_back(sync(&sb, &w, &sb.wrapped(&body), Role::Write));
+        assert_eq!(paths, ["queries/q.sql"]);
+        assert_eq!(read(&kept, "queries/q.sql").as_deref(), Some("one;\n"));
+        assert_eq!(read(&w, "queries/q.sql").as_deref(), Some(old));
+        assert_eq!(store(&sb, &w).copies().unwrap(), ["queries/a.sql"]);
+        let copy = fs::read_to_string(store(&sb, &w).copy_path("queries/a.sql"));
+        assert_eq!(
+            copy.unwrap(),
+            "MINE\n",
+            "the conflict is still in the store"
+        );
+        synced(&sb, &w);
+        let mine = sb.origin_show("queries/mine.sql");
+        assert_eq!(mine.as_deref(), Some("mine\n"));
+    }
+
+    #[test]
     fn a_cut_file_is_known_by_the_line_ends_of_the_commit_it_came_from() {
         // The landing brings the attributes, or takes them away.
         for added in [true, false] {
