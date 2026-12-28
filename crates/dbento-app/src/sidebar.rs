@@ -794,7 +794,7 @@ impl Sidebar {
         }
         // A waiting Generate INSERT under `conn` reloads its columns, as in `refresh`.
         if let Some((pending, rel, _)) = self.pending_insert.clone()
-            && crate::shell::runs_on(&pending, conn)
+            && crate::schema_tree::runs_on(&pending, conn)
         {
             self.ensure_loaded(&pending, &[CatalogQuery::Columns { rel }], cx);
         }
@@ -804,7 +804,7 @@ impl Sidebar {
     /// Closes the catalog runners of `conn` and of the children it shares credentials with, and
     /// forgets their levels (collapsing them); one closing per runner that was open.
     pub fn disconnect(&mut self, conn: &str) -> Vec<CatalogClosing> {
-        let ours = |c: &str| crate::shell::runs_on(c, conn);
+        let ours = |c: &str| crate::schema_tree::runs_on(c, conn);
         let mut names: Vec<String> = self.catalogs.keys().filter(|c| ours(c)).cloned().collect();
         names.extend(
             self.tree

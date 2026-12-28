@@ -111,7 +111,7 @@ use crate::restore::plan_restore;
 use crate::results::ResultLedger;
 use crate::results_pane::{OpenResultsSettings, ResultView};
 use crate::runner::{self, Event, RunnerSpec};
-use crate::schema_tree::{NodeKey, select_text};
+use crate::schema_tree::{NodeKey, runs_on, select_text};
 use crate::settings::Settings;
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
 use crate::settings_index::SettingsPage;
@@ -8829,13 +8829,6 @@ fn column(title: &'static str, title_id: &'static str, cx: &App) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
-}
-
-/// Whether a tab on `tab_connection` runs on `connection` or one of its children.
-pub fn runs_on(tab_connection: &str, connection: &str) -> bool {
-    tab_connection
-        .strip_prefix(connection)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// The connection a new tab opens on: the explorer's selection when it `moved` since the last

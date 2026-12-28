@@ -21,7 +21,6 @@ use crate::labels::{MenuEntry, group_digits};
 use crate::link::{LinkNews, LinkState, stamp};
 use crate::objects::{ObjectEntry, ObjectItem, segment_label};
 use crate::redis_completion::RedisDoc;
-use crate::shell::runs_on;
 
 /// A group of schema objects under a relation (the first four) or a schema (the last two).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -292,6 +291,13 @@ pub(crate) fn node_connection(key: &NodeKey) -> &str {
         | NodeKey::Prefix { conn, .. } => conn,
         NodeKey::Objects(inner) => node_connection(inner),
     }
+}
+
+/// Whether a tab on `tab_connection` runs on `connection` or one of its children.
+pub fn runs_on(tab_connection: &str, connection: &str) -> bool {
+    tab_connection
+        .strip_prefix(connection)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Expansion state, cached levels and the generation that guards against stale replies.
