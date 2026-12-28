@@ -294,6 +294,14 @@ fn download_texts_name_sizes_and_reasons() {
         download_error_text(&DownloadError::Exists),
         "the destination already exists"
     );
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("app.db");
+    std::fs::write(&db, b"SQLite format 3\0 and the rest").unwrap();
+    let refused = DownloadError::Refused(dbento_core::refuse_database(&db).unwrap_err());
+    assert_eq!(
+        download_error_text(&refused),
+        "app.db is a database file; choose another name"
+    );
     let missing = DownloadError::Remote(ObjectBrowseError::NotFound {
         key: "s3://b/a\u{1b}x".into(),
     });

@@ -16,9 +16,9 @@ use dbento_core::{
     AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec,
     Decision, Edit, EditError, EditPlan, EditTarget, Engine, EnvUse, FileKind, FileOpenError,
     FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey, ObjectRef, OpenError,
-    ProxyFollow, QueryLanguage, RelationKind, RelationRef, RenameMatch, SavedQuery, Secret,
-    SecretError, SecretKey, ServerUrl, SessionOptions, Sort, SyncState, Verdict, WatchEvent,
-    Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, ai_follow, ai_guidance,
+    ProxyFollow, QueryFileError, QueryLanguage, RelationKind, RelationRef, RenameMatch, SavedQuery,
+    Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort, SyncState, Verdict,
+    WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, ai_follow, ai_guidance,
     apply_ai_follow, apply_proxy_follow, bind_ca, bind_key_from_disk, connect, display_key,
     file_session_dir, file_workspace, migrate_legacy_passwords, move_secret, plan_edit,
     probe_writable, proxy_follow, proxy_secret_for, read_ca, read_text_file,
@@ -95,7 +95,7 @@ use crate::password_follow::{
 };
 use crate::persist::ChangeQueue;
 use crate::pick_row::ConnectionPick;
-use crate::query_files::{ask_name, name_problem, not_a_script, query_rel, save_target};
+use crate::query_files::{ask_name, name_problem, query_rel, save_target};
 use crate::query_tab::{
     FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, notify_after_frame, toolbar_level,
 };
@@ -3177,8 +3177,8 @@ impl Shell {
     }
 
     // Writes `tab`'s text to the file `binding` names (a saved query through core, a script
-    // atomically), ties the tab to it and says where it went; a refusal or I/O error shows
-    // "Cannot save" and leaves the tab as it was.
+    // atomically), ties the tab to it and says where it went; a refusal or I/O error is
+    // shown and leaves the tab as it was.
     fn write_tab(
         &mut self,
         tab: &Entity<QueryTab>,
@@ -3196,11 +3196,6 @@ impl Shell {
                     .map(|q| FileBinding::Saved(q.path().to_path_buf()))
             }
             FileBinding::Outside(path) => {
-                // The script may have been replaced by a database since it was bound.
-                if let Some(text) = not_a_script(path) {
-                    let kind = ui::NoticeKind::Warning;
-                    return ui::notice(window, cx, ui::Notice { text, kind });
-                }
                 write_text_atomic(path, &sql).map(|()| FileBinding::Outside(path.clone()))
             }
         };
@@ -3239,6 +3234,13 @@ impl Shell {
                 });
                 let text = format!("Saved {shown}");
                 let kind = ui::NoticeKind::Success;
+                ui::notice(window, cx, ui::Notice { text, kind });
+            }
+            // A script refused for what is at its path, as when a database replaced it.
+            Err(QueryFileError::Refused { reason: text, .. })
+                if matches!(binding, FileBinding::Outside(_)) =>
+            {
+                let kind = ui::NoticeKind::Warning;
                 ui::notice(window, cx, ui::Notice { text, kind });
             }
             Err(e) => show_error("Cannot save", e.to_string(), window, cx),

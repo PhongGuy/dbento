@@ -506,7 +506,9 @@ pub(crate) fn export_failure(
             ToolError::from_execute_on(e, engine)
         }
         ExportError::Cancelled { .. } => ToolError::new("cancelled", e.to_string()),
-        ExportError::Io { .. } => ToolError::new("export_unavailable", e.to_string()),
+        ExportError::Io { .. } | ExportError::Destination(_) => {
+            ToolError::new("export_unavailable", e.to_string())
+        }
         _ => ToolError::new("internal", e.to_string()),
     }
 }
@@ -565,6 +567,7 @@ fn refused(refusal: ExportRefusal, engine: Engine, sql: &str) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbento_core::{Landing, Over};
 
     #[test]
     fn a_stop_names_its_cause_and_a_write_error_names_the_folder() {
@@ -593,6 +596,19 @@ mod tests {
             export_failure(full, None, Engine::Sqlite, "SELECT 1", t).code(),
             "export_unavailable"
         );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("taken.csv");
+        std::fs::write(&file, "").unwrap();
+        let taken = Landing::begin(&file, Over::Nothing, true).unwrap_err();
+        let e = export_failure(
+            ExportError::Destination(taken),
+            None,
+            Engine::Sqlite,
+            "SELECT 1",
+            t,
+        );
+        assert_eq!(e.code(), "export_unavailable");
+        assert!(e.message().contains("taken.csv already exists"));
     }
 
     #[test]

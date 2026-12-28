@@ -30,6 +30,30 @@ pub fn too_many_files(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|e| e.is::<TooManyFiles>())
 }
 
+/// The engine whose database a file is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Header {
+    /// SQLite.
+    Sqlite,
+    /// DuckDB.
+    Duckdb,
+}
+
+/// The database the first bytes of the regular file at `path` name, if any.
+pub fn header(path: &Path) -> io::Result<Option<Header>> {
+    // SQLite's magic fills the first 16 bytes; DuckDB's sits after an 8-byte checksum.
+    let mut head = Vec::with_capacity(16);
+    Look::regular(path)?.take(16).read_to_end(&mut head)?;
+    Ok(if head == SQLITE_MAGIC {
+        Some(Header::Sqlite)
+    } else if head.get(8..12) == Some(DUCKDB_MAGIC.as_slice()) {
+        Some(Header::Duckdb)
+    } else {
+        None
+    })
+}
+
 /// A read of one file, from its start. Dropping it never drops a session's file locks.
 #[derive(Debug)]
 pub struct Look(#[cfg(unix)] table::Look, #[cfg(not(unix))] File);

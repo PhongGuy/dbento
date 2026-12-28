@@ -4,6 +4,8 @@ use std::process::{Child, Command, Stdio};
 
 use ::duckdb::{Config, Connection};
 
+#[cfg(unix)]
+use super::open_by;
 use super::{Mode, lock_message, open};
 use crate::session::ConnectError;
 
@@ -292,8 +294,8 @@ fn the_file_is_closed_when_the_drop_of_its_last_lease_returns() {
     }
 }
 
-/// A new file at the path while the instance is open changes nothing: every lease is on the first
-/// file. A checkpoint keeps the identity, and the next instance reports the new file.
+/// Every lease is on the file of the first open. A checkpoint keeps the identity, and the next
+/// instance reports the new file at the path.
 #[test]
 fn every_lease_reports_the_file_its_instance_opened() {
     let dir = tempfile::tempdir().unwrap();
@@ -310,8 +312,8 @@ fn every_lease_reports_the_file_its_instance_opened() {
     // Windows lets nobody rename over a file DuckDB holds.
     #[cfg(unix)]
     {
-        std::fs::rename(&new, &path).unwrap();
         let b = open(&path, Mode::ReadWrite).unwrap();
+        std::fs::rename(&new, &path).unwrap();
         assert_eq!(b.file(), first.as_ref());
         assert_eq!(count(b.conn()), 2);
         drop((a, b));
@@ -321,4 +323,88 @@ fn every_lease_reports_the_file_its_instance_opened() {
     }
     #[cfg(windows)]
     drop((a, new));
+}
+
+/// The texts reach an AI client, so they hold file names and no folder.
+#[test]
+fn a_second_name_of_an_open_file_is_refused_in_every_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed(dir.path(), "a.duckdb");
+    let link = dir.path().join("b.duckdb");
+    let folder = dir.path().join("other");
+    std::fs::create_dir(&folder).unwrap();
+    let namesake = folder.join("a.duckdb");
+    for to in [&link, &namesake] {
+        std::fs::hard_link(&path, to).unwrap();
+    }
+    for held in [Mode::ReadWrite, Mode::Locked] {
+        let lease = open(&path, held).unwrap();
+        for mode in [Mode::ReadWrite, Mode::Locked] {
+            assert_eq!(
+                open_message(open(&link, mode)),
+                "`b.duckdb` is the same file as `a.duckdb`, which is already open here. Use that connection, or close it first."
+            );
+            assert_eq!(
+                open_message(open(&namesake, mode)),
+                "This `a.duckdb` is the same file as one already open here under another path. Use that connection, or close it first."
+            );
+        }
+        assert_eq!(count(lease.conn()), 1);
+    }
+    assert_eq!(count(open(&link, Mode::ReadWrite).unwrap().conn()), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_file_is_refused_in_every_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed(dir.path(), "a.duckdb");
+    let new = seed(dir.path(), "new.duckdb");
+    let lease = open(&path, Mode::ReadWrite).unwrap();
+    std::fs::rename(&new, &path).unwrap();
+    for mode in [Mode::ReadWrite, Mode::Locked] {
+        assert_eq!(
+            open_message(open(&path, mode)),
+            "`a.duckdb` was replaced by another file while it was open here. Disconnect it, then open it again."
+        );
+    }
+    assert_eq!(count(lease.conn()), 1);
+}
+
+/// A file that changed while DuckDB opened it cannot be told, so only its path is matched.
+#[cfg(unix)]
+#[test]
+fn a_file_swapped_during_the_open_is_shared_by_path_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed(dir.path(), "a.duckdb");
+    let [new, newer] = ["new.duckdb", "newer.duckdb"].map(|n| seed(dir.path(), n));
+    let a = open_by(&path, Mode::ReadWrite, |file, config| {
+        std::fs::rename(&new, file).unwrap();
+        Connection::open_with_flags(file, config)
+    })
+    .unwrap();
+    std::fs::rename(&newer, &path).unwrap();
+    let b = open(&path, Mode::ReadWrite).unwrap();
+    a.conn().execute_batch("INSERT INTO t VALUES (2)").unwrap();
+    assert_eq!(count(b.conn()), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_swapped_for_an_open_one_during_the_open_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed(dir.path(), "a.duckdb");
+    let other = seed(dir.path(), "b.duckdb");
+    let link = dir.path().join("link.duckdb");
+    std::fs::hard_link(&path, &link).unwrap();
+    let lease = open(&path, Mode::ReadWrite).unwrap();
+    let swapped = open_by(&other, Mode::ReadWrite, |file, config| {
+        std::fs::rename(&link, file).unwrap();
+        Connection::open_with_flags(file, config)
+    });
+    assert_eq!(
+        open_message(swapped),
+        "`b.duckdb` is the same file as `a.duckdb`, which is already open here. Use that connection, or close it first."
+    );
+    assert_eq!(count(lease.conn()), 1);
 }

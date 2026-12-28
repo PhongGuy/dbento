@@ -1,4 +1,6 @@
 //! The value panel's pure rules: detection, the JSON check, caps, preparation and image decode.
+#[cfg(unix)]
+use crate::file_locks::{in_a_child_with_small_files, told};
 use crate::support::png;
 use dbento_app::object_view::{MAX_HEX_ROWS, hex_line};
 use dbento_app::record::pretty_json;
@@ -8,9 +10,10 @@ use dbento_app::value_view::{
     ReadCapped, TOO_DEEP_TO_FORMAT, TOO_LARGE_TO_EDIT, VIEW_INPUT_CAP, ValueKind, ValueTab,
     ViewCap, check_draft, check_json, copy_cell, count_label, decode_preview, default_tab, detect,
     edit_offer, file_bytes, format_draft, has_hidden, hex_row, hex_row_count, image_caption,
-    prepare, read_bounded, read_capped, sniff_image, suggested_name, tabs_for, whole_copy,
+    prepare, read_bounded, read_capped, save_bytes, sniff_image, suggested_name, tabs_for,
+    whole_copy,
 };
-use dbento_core::CellRef;
+use dbento_core::{CellRef, LandError};
 
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 const JPEG_MAGIC: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF";
@@ -833,4 +836,94 @@ fn a_fifo_is_refused_without_blocking() {
         matches!(read, Ok(Err(ReadCapped::Io(_)))),
         "refused, not blocked: {read:?}"
     );
+}
+
+/// The modes a saved value leaves: an old file's own, and the umask's for a new one.
+#[cfg(unix)]
+#[test]
+fn a_saved_value_keeps_the_old_files_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let (old, new) = (dir.path().join("old.bin"), dir.path().join("new.bin"));
+    std::fs::write(&old, "old").unwrap();
+    for keeps in [0o640, 0o600] {
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(keeps)).unwrap();
+        save_bytes(&old, b"new").unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"new");
+        assert_eq!(mode(&old), keeps, "{keeps:o}");
+    }
+    save_bytes(&new, b"new").unwrap();
+    let plain = dir.path().join("plain.bin");
+    std::fs::write(&plain, "").unwrap();
+    assert_eq!(mode(&new), mode(&plain), "as any new file");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_value_saved_in_a_folder_that_takes_no_file_names_the_folder() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("value.bin");
+    std::fs::write(&p, "old").unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = std::fs::write(dir.path().join("probe"), "");
+    let saved = save_bytes(&p, b"new");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(probe.is_err(), "run this as a user, not root");
+    let says = saved.unwrap_err().to_string();
+    let starts = format!(
+        "no file can be created in {}, so choose another folder",
+        dir.path().display()
+    );
+    assert!(says.starts_with(&starts), "{says}");
+    assert_eq!(std::fs::read(&p).unwrap(), b"old");
+}
+
+/// A full disk, as a limit on the size of a file in a process of its own.
+#[cfg(unix)]
+#[test]
+fn a_value_that_fails_halfway_leaves_the_old_file_whole() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const NAME: &str = "value_view::a_value_that_fails_halfway_leaves_the_old_file_whole";
+    if let Some(p) = told() {
+        let says = save_bytes(&p, &vec![7; 1 << 20]).unwrap_err().to_string();
+        assert!(says.starts_with("cannot write value.bin: "), "{says}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("value.bin");
+    std::fs::write(&p, "old").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+    in_a_child_with_small_files(NAME, &p);
+    assert_eq!(std::fs::read(&p).unwrap(), b"old");
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640, "got {mode:o}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn two_values_saved_to_one_file_leave_one_of_them_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("value.bin");
+    let values = [vec![1; 1 << 20], vec![2; 1 << 20]];
+    for _ in 0..20 {
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for v in &values {
+                s.spawn(|| {
+                    barrier.wait();
+                    // Windows may deny the rename while the other save has the file open.
+                    match save_bytes(&p, v) {
+                        Err(LandError::Io { source, .. })
+                            if cfg!(windows)
+                                && source.kind() == std::io::ErrorKind::PermissionDenied => {}
+                        ended => ended.unwrap(),
+                    }
+                });
+            }
+        });
+        assert!(values.contains(&std::fs::read(&p).unwrap()), "torn");
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

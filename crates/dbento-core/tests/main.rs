@@ -94,6 +94,8 @@ mod fkeys_sqlite;
 mod format_sql;
 mod future_sizes;
 mod history;
+#[cfg(unix)]
+mod holder;
 mod key_browse_other_engines;
 mod key_collation;
 mod key_null_shapes;

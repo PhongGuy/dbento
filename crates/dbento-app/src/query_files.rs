@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use dbento_core::{Workspace, database_in_the_way};
+use dbento_core::{Workspace, refuse_database};
 use gpui_kit::{App, SharedString, Window};
 
 use crate::confirm::{TextAsk, TextConfirm, ask_text_confirming};
@@ -101,8 +101,8 @@ pub fn ask_name(
 /// Where Save as file writes when the user picked `picked` in a session on `database`
 /// (canonical): `picked` canonicalized (an existing link to its target, else the canonical
 /// parent joined with the name). Err is the notice text for the database itself, a sidecar
-/// name (`-wal`, `-shm`, `-journal`, `.wal`), anything but a regular file, an existing SQLite
-/// or DuckDB file, or a parent that cannot be resolved.
+/// name (`-wal`, `-shm`, `-journal`, `.wal`), a target [`refuse_database`] refuses, or a parent
+/// that cannot be resolved.
 pub fn save_target(picked: &Path, database: &Path) -> Result<PathBuf, String> {
     let target = match std::fs::canonicalize(picked) {
         Ok(target) => target,
@@ -131,23 +131,6 @@ pub fn save_target(picked: &Path, database: &Path) -> Result<PathBuf, String> {
     {
         return Err(format!("{name} belongs to a database"));
     }
-    match not_a_script(&target) {
-        Some(says) => Err(says),
-        None => Ok(target),
-    }
-}
-
-/// Why the existing `path` must not be written as a script: it is not a regular file, or its
-/// header is a SQLite or DuckDB database, or too many of those are in use to look at it. None
-/// when it may be, or does not exist.
-pub fn not_a_script(path: &Path) -> Option<String> {
-    let name = path
-        .file_name()
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    // A header is read only from a regular file: a FIFO would block the read.
-    match std::fs::metadata(path) {
-        Ok(meta) if !meta.is_file() => Some(format!("{name} is not a file")),
-        Ok(_) => database_in_the_way(path, &name),
-        Err(_) => None,
-    }
+    refuse_database(&target).map_err(|e| e.to_string())?;
+    Ok(target)
 }

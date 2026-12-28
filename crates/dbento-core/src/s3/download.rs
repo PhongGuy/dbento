@@ -1,6 +1,5 @@
 //! Downloads one S3 object to disk through a hidden sibling partial file.
 
-use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -13,7 +12,11 @@ use super::client::{S3Client, Sdk};
 use super::driver::S3Session;
 use super::errors::{browse_error, classify};
 use crate::aws::AwsCancel;
+use crate::{LandError, Landing, Over};
 
+#[cfg(test)]
+#[path = "../../tests/holder.rs"]
+mod holder;
 #[cfg(test)]
 mod support;
 #[cfg(test)]
@@ -36,10 +39,11 @@ impl S3Session {
     }
 }
 
-/// Refuses an existing destination before any request, checks the size by HEAD, then streams
-/// the GET into a random hidden sibling and renames it into place only once every expected byte
-/// is on disk. Each response and chunk waits at most `idle_timeout`, and cancel drops the whole
-/// run; either way the partial file is deleted when its `NamedTempFile` drops.
+/// Refuses a destination that may not be replaced before any request, checks the size by HEAD,
+/// then streams the GET into a hidden sibling and lands it only once every expected byte is on
+/// disk. Each response and chunk waits at most `idle_timeout`, and cancel drops the whole run up
+/// to the landing; either way the partial file is deleted when its [`Landing`] drops. A new file
+/// is readable by its owner only, and a replaced one keeps its mode.
 pub(crate) async fn download(
     client: &S3Client,
     cancel: &AwsCancel,
@@ -47,22 +51,25 @@ pub(crate) async fn download(
     dest: &Path,
     opts: &DownloadOptions,
 ) -> Result<DownloadReport, DownloadError> {
-    if !opts.force && dest.symlink_metadata().is_ok() {
-        return Err(DownloadError::Exists);
-    }
-    let name = dest
-        .file_name()
-        .ok_or(DownloadError::Destination(io::ErrorKind::InvalidInput))?;
-    let dir = match dest.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
     let place = |e: io::Error| DownloadError::Destination(e.kind());
     let remote = |e| {
         let at = format!("s3://{}/{}", key.bucket, key.key);
         DownloadError::Remote(browse_error(e, &at, client.auth_hint()))
     };
+    // A refusal names the folder, which a bare file name would leave as ".".
+    let target = std::path::absolute(dest).map_err(place)?;
+    let over = if opts.force {
+        Over::Anything
+    } else {
+        Over::Nothing
+    };
     let run = async {
+        // Objects can be private, so a new file is its owner's alone; a replaced one keeps its mode.
+        let landing = blocking(move || {
+            let private = !target.exists();
+            Landing::begin(&target, over, private)
+        })
+        .await?;
         let meta = idle(opts.idle_timeout, client.head_object(&key.bucket, &key.key))
             .await?
             .map_err(|e| remote(classify(e)))?;
@@ -86,16 +93,7 @@ pub(crate) async fn download(
                 limit: opts.max_size,
             });
         }
-        let mut prefix = OsString::from(".");
-        prefix.push(name);
-        prefix.push(".");
-        let tmp = tempfile::Builder::new()
-            .prefix(&prefix)
-            .suffix(".partial")
-            .rand_bytes(8)
-            .tempfile_in(dir)
-            .map_err(place)?;
-        let mut out = tokio::fs::File::from_std(tmp.reopen().map_err(place)?);
+        let mut out = tokio::fs::File::from_std(landing.file().try_clone().map_err(place)?);
         let mut written = 0u64;
         while let Some(chunk) = idle(opts.idle_timeout, body.stream.next()).await? {
             let chunk = chunk.map_err(|_| DownloadError::Truncated)?;
@@ -115,31 +113,52 @@ pub(crate) async fn download(
         // report a pending write error, so flush first to surface it.
         out.flush().await.map_err(place)?;
         out.sync_all().await.map_err(place)?;
-        drop(out);
-        // No-clobber unless forced; a failed hard link is a destination error with no fallback,
-        // since check-then-rename would reopen the race.
-        let placed = if opts.force {
-            tmp.persist(dest).map(drop)
-        } else {
-            tmp.persist_noclobber(dest).map(drop)
-        };
-        placed.map_err(|e| {
-            let kind = e.error.kind();
-            if kind == io::ErrorKind::AlreadyExists {
-                DownloadError::Exists
-            } else {
-                DownloadError::Destination(kind)
-            }
-        })?;
-        Ok(DownloadReport {
-            bytes: written,
-            path: dest.to_owned(),
-        })
+        Ok((landing, written))
     };
-    cancel
+    let (landing, bytes) = cancel
         .guard(run)
         .await
-        .map_err(|_| DownloadError::Cancelled)?
+        .map_err(|_| DownloadError::Cancelled)??;
+    land(cancel, landing).await?;
+    Ok(DownloadReport {
+        bytes,
+        path: dest.to_owned(),
+    })
+}
+
+/// Lands the file, cancelled or not: this runs to its end on its own thread, so a cancel would be
+/// reported for a file that then appears.
+async fn land(cancel: &AwsCancel, landing: Landing) -> Result<(), DownloadError> {
+    let landed = blocking(move || landing.land()).await;
+    // A cancel that came too late for this download must not stop the session's next call.
+    cancel.spend();
+    landed
+}
+
+/// Runs a step of the landing off the async threads.
+async fn blocking<T: Send + 'static>(
+    step: impl FnOnce() -> Result<T, LandError> + Send + 'static,
+) -> Result<T, DownloadError> {
+    match tokio::task::spawn_blocking(step).await {
+        Ok(done) => done.map_err(|e| match e {
+            LandError::Exists { .. } => DownloadError::Exists,
+            LandError::Io { source, .. } => DownloadError::Destination(source.kind()),
+            e @ (LandError::Database { .. }
+            | LandError::EmptyDatabase { .. }
+            | LandError::InUse { .. }
+            | LandError::DatabasePart { .. }
+            | LandError::NotAFile { .. }
+            | LandError::FolderName { .. }
+            | LandError::NoFolder { .. }
+            | LandError::BrokenLink { .. }
+            | LandError::ReadOnly { .. }
+            | LandError::Unchecked { .. }
+            | LandError::Folder { .. }
+            | _) => DownloadError::Refused(e),
+        }),
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => Err(DownloadError::Cancelled),
+    }
 }
 
 async fn idle<F: Future>(limit: Duration, f: F) -> Result<F::Output, DownloadError> {

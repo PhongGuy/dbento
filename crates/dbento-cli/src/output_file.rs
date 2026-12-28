@@ -2,11 +2,11 @@
 //! destination only once the run succeeded, so a failed run never leaves a partial file.
 
 use std::fs::File;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use tempfile::NamedTempFile;
+use dbento_core::{LandError, Landing, Over, busy_hint};
 
 use crate::Exit;
 
@@ -26,19 +26,19 @@ pub(crate) fn remove_pending() {
 pub(crate) enum Unwritable {
     /// A usage error (exit 3): a folder, a missing parent, or no temp file beside it.
     Usage(String),
-    /// The path exists and `--force` was not given (exit 2).
-    Exists(String),
+    /// The path holds something this run may not replace (exit 2).
+    Refused(String),
 }
 
 /// The temp file a run writes, and where it lands on commit.
 pub(crate) struct OutputFile {
     dest: PathBuf,
-    tmp: NamedTempFile,
+    landing: Landing,
     force: bool,
     _pending: Pending,
 }
 
-/// Unregisters the temp file from [`PENDING`] once it is persisted or dropped.
+/// Unregisters the temp file from [`PENDING`] once it has landed or is dropped.
 struct Pending;
 
 impl Pending {
@@ -56,45 +56,44 @@ impl Drop for Pending {
 
 impl OutputFile {
     /// Checks `dest` and creates the temp file beside it. A symlink counts as existing; with
-    /// `force` the link itself is replaced, not what it points to.
+    /// `force` the file behind it is replaced. A database never is.
     pub(crate) fn create(dest: &Path, force: bool) -> Result<Self, Unwritable> {
-        let shown = dest.display();
-        match std::fs::symlink_metadata(dest) {
-            Ok(meta) if meta.is_dir() => {
-                return Err(Unwritable::Usage(format!("{shown} is a folder")));
-            }
-            Ok(_) if !force => {
-                return Err(Unwritable::Exists(format!(
-                    "{shown} already exists; pass --force to replace it"
-                )));
-            }
-            _ => {}
-        }
-        let folder = folder_of(dest);
-        if !folder.is_dir() {
-            return Err(Unwritable::Usage(format!(
-                "cannot write {shown}: {} is not a folder",
-                folder.display()
-            )));
-        }
-        let tmp = temp_beside(dest, folder)
+        let shown = dest.display().to_string();
+        let over = if force { Over::Anything } else { Over::Nothing };
+        // A refusal names the folder, which a bare file name would leave as ".".
+        let target = std::path::absolute(dest)
             .map_err(|e| Unwritable::Usage(format!("cannot write {shown}: {e}")))?;
+        let landing = Landing::begin(&target, over, false).map_err(|e| {
+            if matches!(e, LandError::NotAFile { .. }) && dest.is_dir() {
+                return Unwritable::Usage(format!("{shown} is a folder"));
+            }
+            if let LandError::Io { source, .. } = &e {
+                return Unwritable::Usage(format!("cannot write {shown}: {source}"));
+            }
+            if matches!(e, LandError::FolderName { .. }) {
+                return Unwritable::Usage(e.to_string());
+            }
+            if matches!(e, LandError::Folder { .. } | LandError::NoFolder { .. }) {
+                return Unwritable::Usage(format!("cannot write {shown}: {e}"));
+            }
+            Unwritable::Refused(refusal(&e, &shown))
+        })?;
         Ok(Self {
             dest: dest.to_owned(),
-            _pending: Pending::register(tmp.path()),
-            tmp,
+            _pending: Pending::register(landing.temp_path()),
+            landing,
             force,
         })
     }
 
     /// The writer the sinks write through.
     pub(crate) fn file(&self) -> &File {
-        self.tmp.as_file()
+        self.landing.file()
     }
 
-    /// The destination's folder, where XLSX keeps its scratch files too.
+    /// The folder the file lands in, where XLSX keeps its scratch files too.
     pub(crate) fn folder(&self) -> &Path {
-        folder_of(&self.dest)
+        self.landing.folder()
     }
 
     /// Lands the run's output when it ended `Exit::Ok`, else drops it; says which on stderr.
@@ -103,21 +102,24 @@ impl OutputFile {
         let shown = self.dest.display().to_string();
         let force = self.force;
         let exit = if exit == Exit::Ok {
-            match self.commit() {
+            let Self {
+                landing, _pending, ..
+            } = self;
+            match landing.land() {
                 Ok(()) => {
                     eprintln!("wrote {shown}");
                     return Exit::Ok;
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    eprintln!("error: {shown} already exists; pass --force to replace it");
-                    Exit::Refused
-                }
-                Err(e) => {
+                Err(LandError::Io { source, .. }) => {
                     eprintln!(
-                        "error: cannot write {shown}: {e}{}",
-                        persist_hint(&e, force)
+                        "error: cannot write {shown}: {source}{}",
+                        persist_hint(&source, force)
                     );
                     Exit::Failed
+                }
+                Err(e) => {
+                    eprintln!("error: {}", refusal(&e, &shown));
+                    Exit::Refused
                 }
             }
         } else {
@@ -127,23 +129,16 @@ impl OutputFile {
         eprintln!("error: {shown} was not written");
         exit
     }
+}
 
-    /// Flushes and syncs the temp file, then moves it over the destination.
-    fn commit(self) -> io::Result<()> {
-        let Self {
-            dest,
-            mut tmp,
-            force,
-            _pending,
-        } = self;
-        tmp.as_file_mut().flush()?;
-        tmp.as_file().sync_all()?;
-        let persisted = if force {
-            tmp.persist(&dest)
-        } else {
-            tmp.persist_noclobber(&dest)
-        };
-        persisted.map(drop).map_err(|e| e.error)
+/// Why the file at `shown` is not replaced, with what to do about it here.
+fn refusal(e: &LandError, shown: &str) -> String {
+    if matches!(e, LandError::Exists { .. }) {
+        format!("{shown} already exists; pass --force to replace it")
+    } else if matches!(e, LandError::NotAFile { .. }) {
+        format!("{shown} is not a regular file; leave out --output to print the result")
+    } else {
+        e.to_string()
     }
 }
 
@@ -159,47 +154,6 @@ fn persist_hint(e: &io::Error, force: bool) -> &'static str {
     } else {
         busy_hint(e)
     }
-}
-
-/// On Windows, a file another program holds open cannot be replaced.
-fn busy_hint(e: &io::Error) -> &'static str {
-    let busy = e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32);
-    if cfg!(windows) && busy {
-        "; close it in other programs"
-    } else {
-        ""
-    }
-}
-
-/// The folder `dest` is in, `.` for a bare name.
-fn folder_of(dest: &Path) -> &Path {
-    match dest.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    }
-}
-
-/// A `.dbento-export-` temp file in `folder`. Its mode follows the umask as a new file's
-/// would, or copies the regular file it will replace, since the rename carries it over; a
-/// replaced symlink lends no mode, as its target is left alone.
-fn temp_beside(dest: &Path, folder: &Path) -> io::Result<NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".dbento-export-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    let tmp = builder.tempfile_in(folder)?;
-    #[cfg(unix)]
-    if let Ok(meta) = std::fs::symlink_metadata(dest)
-        && meta.is_file()
-    {
-        tmp.as_file().set_permissions(meta.permissions())?;
-    }
-    #[cfg(not(unix))]
-    let _ = dest;
-    Ok(tmp)
 }
 
 #[cfg(test)]

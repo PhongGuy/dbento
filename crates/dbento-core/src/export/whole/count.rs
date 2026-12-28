@@ -209,6 +209,7 @@ fn counted(e: ExportError, rows: u64) -> CountError {
         ExportError::Cancelled { rows } => CountError::Cancelled { rows },
         ExportError::SessionLost(e) => CountError::SessionLost(e),
         e @ (ExportError::Io { .. }
+        | ExportError::Destination(_)
         | ExportError::TooManyColumns { .. }
         | ExportError::Xlsx { .. }) => CountError::Execute(ExecuteError::Unsupported {
             reason: e.to_string(),

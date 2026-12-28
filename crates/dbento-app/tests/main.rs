@@ -306,6 +306,7 @@ mod staged_rows;
 mod stalled_stream;
 mod start;
 mod start_card;
+mod start_notices;
 mod state_dir;
 mod state_saves;
 mod statement_states;

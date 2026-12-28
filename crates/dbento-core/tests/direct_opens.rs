@@ -42,7 +42,7 @@ const UPDATE: &str = "an update's own file";
 const HELD: &str = "the engine's own open, under a hold";
 
 /// Each file with direct opens, how many, and why none of them can cost a session its locks.
-const ALLOWED: [(&str, usize, &str); 45] = [
+const ALLOWED: [(&str, usize, &str); 44] = [
     (
         "dbento-app/src/bench.rs",
         2,
@@ -57,11 +57,6 @@ const ALLOWED: [(&str, usize, &str); 45] = [
         "Dbento's own saved copy of a conflict",
     ),
     ("dbento-app/src/user_keymap.rs", 2, STATE),
-    (
-        "dbento-app/src/value_panel.rs",
-        1,
-        "known limit: saves a value over the file the user picks, a live database too",
-    ),
     ("dbento-app/src/workspace_reload.rs", 1, TOML),
     (
         "dbento-cli/src/main.rs",

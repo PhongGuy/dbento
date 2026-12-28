@@ -306,6 +306,10 @@ pub enum ExportError {
         #[from]
         source: std::io::Error,
     },
+    /// The destination may not be replaced, or its folder takes no file. Decided before the
+    /// statement runs, and again before the file is put in place.
+    #[error("{0}")]
+    Destination(crate::LandError),
     /// The statement may not be exported.
     #[error("{0}")]
     Refused(ExportRefusal),
