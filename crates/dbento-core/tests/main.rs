@@ -48,6 +48,7 @@ mod datagrip_folders;
 mod datagrip_queries;
 mod datagrip_read;
 mod dbeaver_read;
+mod ddl;
 mod derived;
 mod derived_sessions;
 mod direct_opens;

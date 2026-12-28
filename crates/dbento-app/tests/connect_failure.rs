@@ -6,7 +6,8 @@ use crate::support::{
 use dbento_app::launch::Target;
 use dbento_app::link::{ConnectCause, fix_hint};
 use dbento_core::{ConnectError, SecretError};
-use gpui_kit::TestAppContext;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, TestAppContext, px};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -110,6 +111,13 @@ fn a_failed_connect_fills_the_result_area_with_the_error_and_its_fix(cx: &mut Te
         present(cx, win, "connect-error-edit"),
         "Edit connection shows"
     );
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        for id in ["connect-error-retry", "connect-error-edit"] {
+            assert_eq!(w.find(id).bounds().size.height, px(28.), "{id}");
+        }
+    })
+    .unwrap();
     assert!(!present(cx, win, "result-empty"), "the run prompt hides");
     assert!(!present(cx, win, "result-message"), "no gutter line");
 }

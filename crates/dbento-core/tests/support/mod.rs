@@ -764,13 +764,6 @@ pub async fn failure(s: &mut Session, text: &str) -> ExecuteError {
 }
 
 /// A `Database` error's code.
-#[cfg(any(
-    feature = "mongodb",
-    feature = "redis",
-    feature = "dynamodb",
-    feature = "s3",
-    feature = "libsql"
-))]
 pub fn code_of(e: ExecuteError) -> String {
     match e {
         ExecuteError::Database { code, .. } => code,

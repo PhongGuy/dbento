@@ -124,7 +124,7 @@ fn the_gear_is_14_px_and_the_rail_shows_the_chosen_theme(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn undo_and_redo_icons_are_14_px(cx: &mut TestAppContext) {
+fn undo_and_redo_icons_are_16_px(cx: &mut TestAppContext) {
     let o = launched(
         cx,
         "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'b');",
@@ -139,7 +139,7 @@ fn undo_and_redo_icons_are_14_px(cx: &mut TestAppContext) {
         w.render_frame(cx);
         for id in ["undo-edits-icon", "redo-edits-icon"] {
             let size = w.find(id).bounds().size;
-            assert_eq!((size.width, size.height), (px(14.), px(14.)), "{id}");
+            assert_eq!((size.width, size.height), (px(16.), px(16.)), "{id}");
         }
     })
     .unwrap();

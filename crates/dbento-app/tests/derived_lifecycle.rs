@@ -9,7 +9,7 @@ use dbento_app::explorer::connection_id;
 use dbento_app::launch::Target;
 use dbento_app::persist::save_json;
 use dbento_app::query_tab::ConnState;
-use dbento_app::shell::runs_on;
+use dbento_app::schema_tree::runs_on;
 use dbento_core::Workspace;
 use gpui_kit::TestAppContext;
 

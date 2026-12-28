@@ -113,6 +113,7 @@ fn each_row_kind_has_its_own_items(cx: &mut TestAppContext) {
                 "tree-menu-generate-select",
                 "tree-menu-generate-insert",
                 "tree-menu-import",
+                "tree-menu-new-index",
                 "tree-menu-refresh",
             ]
         );
@@ -176,6 +177,7 @@ fn each_row_kind_has_its_own_items(cx: &mut TestAppContext) {
                 "Generate SELECT",
                 "Generate INSERT",
                 "Import data...",
+                "New index...",
                 "Refresh",
             ]
         );
@@ -203,6 +205,29 @@ fn each_row_kind_has_its_own_items(cx: &mut TestAppContext) {
         );
         assert_eq!(table[0].keys, Some(EXPLORER_OPEN_KEYS.into()));
         assert!(table[1..].iter().all(|e| e.keys.is_none() && e.enabled));
+        let has = |k: RowKind, e: Engine| {
+            catalog_entries(&k, e, cx)
+                .iter()
+                .any(|e| e.id == "tree-menu-new-index")
+        };
+        for (kind, want) in [
+            (RelationKind::Table, true),
+            (RelationKind::MaterializedView, true),
+            (RelationKind::View, false),
+            (RelationKind::ForeignTable, false),
+        ] {
+            assert_eq!(
+                has(RowKind::Relation(kind), Engine::Postgres),
+                want,
+                "{kind:?}"
+            );
+        }
+        assert!(has(RowKind::Group(ObjectGroup::Indexes), Engine::Sqlite));
+        assert!(!has(RowKind::Group(ObjectGroup::Triggers), Engine::Sqlite));
+        for e in [Engine::Mysql, Engine::Duckdb, Engine::Libsql, Engine::Mssql] {
+            assert!(!has(RowKind::Relation(RelationKind::Table), e), "{e:?}");
+        }
+        assert_eq!(menu_icon("tree-menu-new-index"), Some(Icons::Plus));
     });
 }
 

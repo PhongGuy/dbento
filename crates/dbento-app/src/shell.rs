@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use dbento_core::data_import::{self, ImportError};
+use dbento_core::ddl;
 use dbento_core::snippet::WorkspaceSnippets;
 use dbento_core::{
     AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec,
@@ -67,6 +68,7 @@ use crate::confirm::{self, Ask, Choice, TextAsk, ask, ask_text};
 use crate::connection_dialog::{
     ConnectionForm, ConnectionFormEvent, ErrorAt, FORM_WIDTH, Field, JumpHosts, TestState,
 };
+use crate::ddl_handover::{self, HandOver, HandOverRefused};
 use crate::definition_panel::{DefinitionPanel, DefinitionPanelEvent};
 use crate::downloads::{
     DownloadRequest, Downloads, download_dir, downloads_strip, replace_existing,
@@ -89,6 +91,7 @@ use crate::launch::Target;
 use crate::link::{ConnectFailure, LinkNews, pin_retarget, secret_failure};
 use crate::memory_trim::Trimmer;
 use crate::nav::{Hop, NavHistory};
+use crate::new_index::{NEW_INDEX_ENGINES, NewIndexDialog};
 use crate::palette::{self, Mode, PaletteCommand, PaletteEvent, PaletteInit, TableRef};
 use crate::param_memory::ParamMemory;
 use crate::password_follow::{
@@ -109,7 +112,7 @@ use crate::restore::plan_restore;
 use crate::results::ResultLedger;
 use crate::results_pane::{OpenResultsSettings, ResultView};
 use crate::runner::{self, Event, RunnerSpec};
-use crate::schema_tree::{NodeKey, select_text};
+use crate::schema_tree::{NodeKey, runs_on, select_text};
 use crate::settings::Settings;
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
 use crate::settings_index::SettingsPage;
@@ -121,7 +124,8 @@ use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
 use crate::tab_model::{
-    AutoPause, CapView, Closing, Expiry, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel,
+    AutoPause, CapView, Closing, Expiry, SWITCH_WHILE_RUNNING, SchemaChanged, SwitchBlocked,
+    TabModel,
 };
 use crate::target_pick::{PickGroup, Picked, TargetAsk, pick_target};
 use crate::team::{self, TeamEvent, TeamSession, TeamView};
@@ -705,7 +709,7 @@ pub struct Shell {
     tabs: Vec<Entity<QueryTab>>,
     // Per tab, index for index: the model observation the status bar follows, the tab's own
     // events, and the browse changes that re-save the session.
-    tab_observes: Vec<[Subscription; 3]>,
+    tab_observes: Vec<[Subscription; 4]>,
     // Every tab's results are charged here, and the total last seen, so a fall wakes the tabs
     // paused at the total cap.
     ledger: ResultLedger,
@@ -735,6 +739,8 @@ pub struct Shell {
     _downloads_notify: Subscription,
     // The open import dialog, held weakly: the dialog owns its view, so closing it drops the form.
     import_dialog: Option<WeakEntity<ImportDialog>>,
+    // The open New index dialog, held weakly for the same reason.
+    new_index_dialog: Option<WeakEntity<NewIndexDialog>>,
     // The open workspace's team sync, when the folder is bound and team mode is installed,
     // and the observation that redraws the window when its status changes.
     team: Option<(Entity<TeamSession>, [Subscription; 2])>,
@@ -1009,6 +1015,7 @@ impl Shell {
             download_folder: None,
             _downloads_notify: downloads_notify,
             import_dialog: None,
+            new_index_dialog: None,
             services,
             history_log,
             dock,
@@ -1771,6 +1778,111 @@ impl Shell {
         });
     }
 
+    /// Opens `req.sql` in a new tab on exactly the connection it was written for, and runs it when
+    /// asked. `accepted` runs once every check has passed and before the tab opens, so a dialog
+    /// can close first. A refusal before that opens nothing. Should the tab itself then fail to
+    /// open, the error comes after `accepted`, and the caller must show it another way.
+    pub fn hand_over(
+        &mut self,
+        req: HandOver,
+        accepted: impl FnOnce(&mut Window, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), HandOverRefused> {
+        let name = req.config.name();
+        let now = self.workspace.as_ref().and_then(|ws| ws.connection(name));
+        let locked = now.as_deref().is_some_and(|c| {
+            let sidebar = self.sidebar.as_ref();
+            sidebar.is_some_and(|s| s.read(cx).shows_lock(c))
+        });
+        ddl_handover::check(&req.config, now.as_deref(), locked)?;
+        if self.closing {
+            return Err(HandOverRefused::NoTab);
+        }
+        accepted(window, cx);
+        // Not `open_sql`, which falls back to another connection when the name is gone.
+        let Some(tab) = self.open_unnumbered(name, window, cx) else {
+            return Err(HandOverRefused::NoTab);
+        };
+        self.number_untitled(&tab, cx);
+        if tab.read(cx).model().read(cx).spec().connection != name {
+            return Err(HandOverRefused::NoTab);
+        }
+        // Left unsaved, so closing the tab asks before the SQL is lost.
+        tab.update(cx, |t, cx| {
+            t.set_sql(&req.sql, window, cx);
+            if req.run {
+                t.run_all(cx);
+            }
+        });
+        Ok(())
+    }
+
+    /// Opens the New index dialog on `rel`. A connection that is gone, read-only or on an engine
+    /// without the dialog gets a warning notice instead; an open New index dialog is kept.
+    pub fn new_index(
+        &mut self,
+        connection: &str,
+        rel: RelationRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A closed dialog stays mounted while it leaves, which must not block a new one; one
+        // asked for in this same update is not on the window yet, and must.
+        let open = self
+            .new_index_dialog()
+            .is_some_and(|dialog| dialog.read(cx).opening() || window.has_active_dialog(cx));
+        if self.closing || open {
+            return;
+        }
+        let (Some(ws), Some(sidebar)) = (&self.workspace, &self.sidebar) else {
+            return;
+        };
+        let config = ws.connection(connection);
+        let refused = match config.as_deref() {
+            None => Some(HandOverRefused::Gone(connection.to_owned()).to_string()),
+            Some(c) if ddl::support(c.engine()).is_none() => Some(NEW_INDEX_ENGINES.to_owned()),
+            Some(c) if c.read_only() || sidebar.read(cx).shows_lock(c) => {
+                Some(format!("{connection} is read-only"))
+            }
+            Some(_) => None,
+        };
+        if let Some(text) = refused {
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+            return;
+        }
+        let Some(config) = config else {
+            return;
+        };
+        let (config, sidebar) = (config.into_owned(), sidebar.clone());
+        let shell = cx.weak_entity();
+        let dialog = NewIndexDialog::open(config, rel, sidebar, shell, window, cx);
+        self.new_index_dialog = Some(dialog);
+    }
+
+    // Opens New index on the explorer's selected table, or says why it cannot. Without a
+    // workspace there is no explorer, and nothing happens.
+    fn new_index_on_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sidebar) = &self.sidebar else {
+            return;
+        };
+        let target = sidebar.read(cx).new_index_target();
+        match target {
+            Ok((connection, rel)) => self.new_index(&connection, rel, window, cx),
+            Err(text) => {
+                let kind = ui::NoticeKind::Warning;
+                ui::notice(window, cx, ui::Notice { text, kind });
+            }
+        }
+    }
+
+    /// The open New index dialog; a test seam.
+    #[doc(hidden)]
+    pub fn new_index_dialog(&self) -> Option<Entity<NewIndexDialog>> {
+        self.new_index_dialog.as_ref()?.upgrade()
+    }
+
     /// A history row's `sql` in a new tab on `connection` when that name still resolves.
     /// Else nothing opens: a warning names the missing connection and a picker asks which
     /// connection the SQL opens on, so a row never lands silently on another one.
@@ -2234,13 +2346,16 @@ impl Shell {
                 this.save_session(cx);
             }
         });
+        let schema = cx.subscribe(&model, |this, _, e: &SchemaChanged, cx| {
+            this.schema_changed(e.connection(), cx)
+        });
         let (inspector, value) = (self.dock == Dock::Inspector, self.dock == Dock::Value);
         let pane = tab.read(cx).results_pane().clone();
         pane.update(cx, |p, cx| {
             p.set_inspector_open(inspector, cx);
             p.set_value_panel_open(value, cx);
         });
-        self.tab_observes.push([observe, events, browse]);
+        self.tab_observes.push([observe, events, browse, schema]);
         self.tab_recency.add(tab.entity_id());
         self.tabs.push(tab.clone());
         Some(tab)
@@ -2871,6 +2986,7 @@ impl Shell {
             C::CloseOtherResults => self.drop_other_results(self.active, window, cx),
             C::SaveQuery => self.save_active(window, cx),
             C::NewConnection => self.new_connection(window, cx),
+            C::NewIndex => self.new_index_on_selection(window, cx),
             C::ReloadWorkspace => self.reload_workspace(window, cx),
             C::OpenWorkspace => self.prompt_open(window, cx),
             C::CloseWorkspace => self.close_workspace(window, cx),
@@ -3475,7 +3591,8 @@ impl Shell {
             }
         }
         for closing in closings {
-            self.keep_closing(closing.wait(), cx);
+            let settled = self.settle(closing, cx);
+            self.keep_closing(settled, cx);
         }
         if let Some(text) = kept_results_notice(&kept, &ended) {
             let kind = ui::NoticeKind::Info;
@@ -3593,7 +3710,8 @@ impl Shell {
         drop(self.tab_observes.remove(ix));
         let model = tab.read(cx).model().clone();
         let closing = model.update(cx, |m, cx| m.close(cx));
-        self.keep_closing(closing.wait(), cx);
+        let settled = self.settle(closing, cx);
+        self.keep_closing(settled, cx);
         self.sync_links(cx);
         let next = match self.active {
             _ if self.tabs.is_empty() => None,
@@ -3709,7 +3827,8 @@ impl Shell {
         for tab in std::mem::take(&mut self.tabs) {
             let model = tab.read(cx).model().clone();
             let closing = model.update(cx, |m, cx| m.close(cx));
-            self.keep_closing(closing.wait(), cx);
+            // The workspace leaves with its tabs, so a refresh they owed has no one to go to.
+            self.keep_closing(closing.wait().map(drop), cx);
         }
         self.sync_links(cx);
     }
@@ -3730,6 +3849,46 @@ impl Shell {
             flag.store(true, Ordering::SeqCst);
         });
         self.closings.push((done, Some(task)));
+    }
+
+    // Drains `closing` like any other, then pays what its session owed on the main thread.
+    fn settle(
+        &self,
+        closing: Closing,
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let (tx, rx) = async_channel::bounded::<String>(1);
+        cx.spawn(async move |this, cx| {
+            if let Ok(connection) = rx.recv().await {
+                let _ = this.update(cx, |s, cx| s.schema_changed(&connection, cx));
+            }
+        })
+        .detach();
+        async move {
+            if let Some(connection) = closing.wait().await {
+                let _ = tx.try_send(connection);
+            }
+        }
+    }
+
+    // Reloads what shows `connection`'s schema: the explorer, and the definition dock while it
+    // is open. Only over an open catalog session, so DDL after a disconnect does not reconnect.
+    fn schema_changed(&mut self, connection: &str, cx: &mut Context<Self>) {
+        let Some(sidebar) = self.sidebar.clone() else {
+            return;
+        };
+        let shown = (self.dock == Dock::Definition)
+            .then(|| self.definition_panel.read(cx).reload_target())
+            .flatten()
+            .filter(|(shown, _)| runs_on(shown, connection));
+        sidebar.update(cx, |s, cx| {
+            s.refresh_quietly(connection, cx);
+            if let Some((shown, object)) = shown
+                && s.has_catalog(&shown)
+            {
+                s.load_definition(&shown, &object, cx);
+            }
+        });
     }
 
     // Stops the team sync off the UI thread, keeping its flush for a window close to wait on.
@@ -4418,6 +4577,9 @@ impl Shell {
                 SidebarEvent::ImportData { connection, rel } => {
                     this.import_data(connection, rel.clone(), window, cx)
                 }
+                SidebarEvent::NewIndex { connection, rel } => {
+                    this.new_index(connection, rel.clone(), window, cx)
+                }
                 SidebarEvent::Definition {
                     connection,
                     object,
@@ -4762,7 +4924,8 @@ impl Shell {
         }
         let model = tab.read(cx).model().clone();
         let closing = model.update(cx, |m, cx| m.reconnect(Arc::clone(&ws), cx));
-        self.keep_closing(closing.wait(), cx);
+        let settled = self.settle(closing, cx);
+        self.keep_closing(settled, cx);
         tab.update(cx, |t, cx| t.set_workspace(&ws, cx));
         cx.notify();
     }
@@ -4858,7 +5021,8 @@ impl Shell {
             }
             Err(_) => return,
         };
-        self.keep_closing(closing.wait(), cx);
+        let settled = self.settle(closing, cx);
+        self.keep_closing(settled, cx);
         tab.update(cx, |t, cx| t.follow_connection(cx));
         if let Some(ix) = self.active.filter(|&ix| self.tabs.get(ix) == Some(tab)) {
             self.show_in_explorer(ix, cx);
@@ -6217,7 +6381,7 @@ impl Shell {
                 m.revert_edits(cx);
                 closing
             });
-            closings.push(closing.wait().boxed());
+            closings.push(self.settle(closing, cx).boxed());
         }
         if let Some(sidebar) = self.sidebar.clone() {
             let catalogs = sidebar.update(cx, |s, cx| {
@@ -8686,13 +8850,6 @@ fn column(title: &'static str, title_id: &'static str, cx: &App) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
-}
-
-/// Whether a tab on `tab_connection` runs on `connection` or one of its children.
-pub fn runs_on(tab_connection: &str, connection: &str) -> bool {
-    tab_connection
-        .strip_prefix(connection)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// The connection a new tab opens on: the explorer's selection when it `moved` since the last

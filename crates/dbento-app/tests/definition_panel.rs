@@ -408,3 +408,55 @@ fn an_index_shown_as_its_create_table_says_why(cx: &mut TestAppContext) {
     assert_eq!(source_note(&index, &def(own, false, false)), None);
     assert_eq!(source_note(&v(), &def(table, false, false)), None);
 }
+
+#[gpui_kit::test]
+fn a_quiet_reload_keeps_the_editor_until_the_text_changes(cx: &mut TestAppContext) {
+    let (win, panel) = hosted(cx);
+    assert_eq!(panel.read_with(cx, |p, _| p.reload_target()), None);
+    win.update(cx, |p, _, cx| p.loading("lite", v(), cx))
+        .unwrap();
+    let one = def("CREATE VIEW v AS SELECT 1", false, false);
+    assert!(show(cx, win, "lite", &v(), Ok(one.clone())));
+    let editor =
+        |cx: &mut TestAppContext| panel.read_with(cx, |p, _| p.editor().map(|e| e.entity_id()));
+    let first = editor(cx);
+    let target = panel.read_with(cx, |p, _| p.reload_target());
+    assert_eq!(target, Some(("lite".to_owned(), v())));
+    assert_eq!(editor(cx), first, "the text stays while the reply is out");
+    assert!(show(cx, win, "lite", &v(), Ok(one)));
+    assert_eq!(
+        editor(cx),
+        first,
+        "the same text keeps its scroll and selection"
+    );
+    let two = def("CREATE VIEW v AS SELECT 2", false, false);
+    assert!(show(cx, win, "lite", &v(), Ok(two)));
+    assert_ne!(editor(cx), first);
+    let text = panel.read_with(cx, |p, _| p.text().map(str::to_owned));
+    assert_eq!(text.as_deref(), Some("CREATE VIEW v AS SELECT 2"));
+}
+
+#[gpui_kit::test]
+fn a_quiet_reload_moves_focus_only_from_the_old_editor(cx: &mut TestAppContext) {
+    let (win, panel) = hosted(cx);
+    panel.update(cx, |p, cx| p.loading("lite", v(), cx));
+    for (n, held) in [(1, false), (2, false), (3, true)] {
+        if held {
+            let old = panel.read_with(cx, |p, _| p.editor().cloned()).unwrap();
+            cx.update_window(win.into(), |_, w, cx| {
+                old.read(cx).focus_handle(cx).focus(w, cx)
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        let text = format!("CREATE VIEW v AS SELECT {n}");
+        show(cx, win, "lite", &v(), Ok(def(&text, false, false)));
+        let new = panel.read_with(cx, |p, _| p.editor().cloned()).unwrap();
+        let focused = cx
+            .update_window(win.into(), |_, w, cx| {
+                new.read(cx).focus_handle(cx).is_focused(w)
+            })
+            .unwrap();
+        assert_eq!(focused, held, "reply {n}");
+    }
+}
