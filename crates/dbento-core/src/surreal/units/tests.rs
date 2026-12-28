@@ -533,6 +533,29 @@ fn a_commit_is_found_wherever_a_disputed_text_heads_a_statement_with_it() {
     }
 }
 
+#[test]
+fn a_use_past_an_undecided_slash_is_refused() {
+    for (src, refused) in [
+        (
+            "RETURN function() { if (1) {} /\"/.test(1) }; USE DB other",
+            true,
+        ),
+        (
+            "RETURN function() { {} /a/ }; use/**/db other; RETURN 1",
+            true,
+        ),
+        ("RETURN function() { return { a: 1 } / 2 }; RETURN 1", false),
+    ] {
+        let unit = only(src);
+        assert_eq!(unit.range, 0..src.len(), "{src:?}");
+        assert_eq!(unit.refused_use, refused, "{src:?}");
+    }
+    // What stands ahead of the script keeps its own cut and target.
+    let all = units("USE DB d; RETURN function() { {} / 2 }");
+    assert!(matches!(all[0].kind, UnitKind::Use(_)));
+    assert!(all.iter().all(|unit| !unit.refused_use));
+}
+
 // Asked again at each result of a long unit, so a text without the word is not read at all.
 #[test]
 fn a_text_without_the_word_commits_nowhere_and_costs_no_scan() {

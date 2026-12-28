@@ -3,7 +3,8 @@
 //! probe sections F6 and F7 the evidence.
 
 use super::lex::{
-    Doubt, Kind, Tok, alternates, dispute, doubts, is_word_byte, lex, past_blanks, stricts,
+    Doubt, Kind, Tok, alternates, dispute, doubts, is_word_byte, lex, past_blanks, raw_words,
+    stricts,
 };
 use crate::Engine;
 use crate::comments::line_comment_ends;
@@ -127,18 +128,6 @@ fn hides_write(text: &str, doubt: &Doubt) -> Option<Vec<Unguarded>> {
         }
     }
     hidden
-}
-
-// Every run of word bytes from `from` on.
-fn raw_words(text: &str, from: usize) -> impl Iterator<Item = Range<usize>> {
-    let bytes = text.as_bytes();
-    let mut at = from;
-    std::iter::from_fn(move || {
-        let start = at + bytes[at..].iter().position(|&b| is_word_byte(b))?;
-        let len = bytes[start..].iter().position(|&b| !is_word_byte(b));
-        at = len.map_or(bytes.len(), |len| start + len);
-        Some(start..at)
-    })
 }
 
 // Whether the raw word is a file method or `function` with its argument list after it.

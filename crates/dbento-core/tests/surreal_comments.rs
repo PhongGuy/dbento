@@ -11,6 +11,11 @@ const CANDIDATES: [char; 7] = [
     '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
 ];
 
+/// Version 4 reads a regex after the inner `}`; version 3 leaves the string open.
+const PAST_UNDECIDED: &str = "RETURN function() { if (1) {} /\"/.test(1) }; DELETE t";
+const LOST_PAST_UNDECIDED: &str =
+    "RETURN function() { if (1) {} /a/.test(1) }; DELETE t -- c\r WHERE a = 5";
+
 /// Lets a server of its own run scripts, as the shared one does.
 const SCRIPTS: [(&str, &str); 1] = [("SURREAL_CAPS_ALLOW_ALL", "true")];
 
@@ -102,6 +107,8 @@ async fn same_as_whole(db: &SrDb) -> usize {
         LOST_PAST_NEL,
         "RETURN function() { return /\"/ ? 1 : 0 }; DELETE t -- \" }",
         "RETURN function() { return /}/ ? 1 : 0 }; DELETE t",
+        PAST_UNDECIDED,
+        LOST_PAST_UNDECIDED,
     ] {
         db.admin(SEED).await;
         let refused = db.answers(sql).await.is_err();
@@ -122,15 +129,21 @@ async fn same_as_whole(db: &SrDb) -> usize {
 async fn asks_about_the_lost_condition(db: &SrDb, changed: usize) {
     db.admin(SEED).await;
     let mut s = sr_root(db, "", SessionOptions::default()).await;
-    for sql in [
-        "UPDATE t SET a=1 -- c\r WHERE id=t:1",
-        "UPDATE t SET a = function() { return 1 // x\r} -- c\r WHERE id=t:1\n-- } WHERE id=t:1",
-        LOST_PAST_NEL,
+    let (update, delete) = (Unguarded::UpdateWithoutWhere, Unguarded::DeleteWithoutWhere);
+    for (sql, kind) in [
+        ("UPDATE t SET a=1 -- c\r WHERE id=t:1", update),
+        (
+            "UPDATE t SET a = function() { return 1 // x\r} -- c\r WHERE id=t:1\n-- } WHERE id=t:1",
+            update,
+        ),
+        (LOST_PAST_NEL, update),
+        (PAST_UNDECIDED, delete),
+        (LOST_PAST_UNDECIDED, delete),
     ] {
         let mut script = s.script(sql);
         let pending = script.next().await.unwrap().unwrap();
         let unguarded = &pending.classification().unguarded;
-        assert_eq!(unguarded, &[Unguarded::UpdateWithoutWhere], "{sql:?}");
+        assert_eq!(unguarded, &[kind], "{sql:?}");
     }
     let sql = "UPDATE t SET a=1 -- c\r WHERE id=t:1";
     let ran = run(&mut s, sql, Limits::default()).await;
@@ -147,6 +160,10 @@ async fn the_oldest_supported_version_runs_no_comment_of_its_own() {
 #[tokio::test]
 async fn the_next_major_version_runs_no_comment_of_its_own() {
     let db = surreal_server(SURREAL_BETA_TAG, &SCRIPTS).await;
+    let mut s = sr_root(&db, "", SessionOptions::default()).await;
+    let moved = "RETURN function() { if (1) {} /\"/.test(1) }; USE DB other";
+    let ran = run(&mut s, moved, Limits::default()).await;
+    assert!(ran[0].is_err(), "a USE nobody could read stays refused");
     asks_about_the_lost_condition(&db, 2).await;
     assert!(same_as_whole(&db).await >= 10);
 }

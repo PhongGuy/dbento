@@ -315,6 +315,8 @@ struct Lexed {
     doubt: Option<usize>,
     /// Where the first disputed comment ends on some version only; see [`dispute`].
     dispute: Option<usize>,
+    /// The first `/` in a script that nobody can tell from a regex; see [`undecided`].
+    undecided: Option<usize>,
 }
 
 /// The ends that close a line comment on some version, by which the text is read first.
@@ -364,16 +366,7 @@ pub(crate) fn dispute(text: &str) -> Option<usize> {
 // a comment or not, or a script that could hold a regex. Few texts do, and the others need no
 // reading of their own.
 fn may_dispute(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let script = bytes
-        .windows(b"function".len())
-        .position(|word| word.eq_ignore_ascii_case(b"function"));
-    // A `/` that opens a regex has neither of these after it.
-    let regex = |tail: &[u8]| {
-        tail.windows(2)
-            .any(|pair| pair[0] == b'/' && !matches!(pair[1], b'/' | b'*'))
-    };
-    if script.is_some_and(|at| regex(&bytes[at..])) {
+    if may_hold_script_regex(text) {
         return true;
     }
     let mut open = false;
@@ -384,6 +377,47 @@ fn may_dispute(text: &str) -> bool {
             open = true;
         }
         open && !c.is_whitespace()
+    })
+}
+
+fn may_hold_script_regex(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let script = bytes
+        .windows(b"function".len())
+        .position(|word| word.eq_ignore_ascii_case(b"function"));
+    // A `/` that opens a regex has neither of these after it.
+    let regex = |tail: &[u8]| {
+        tail.windows(2)
+            .any(|pair| pair[0] == b'/' && !matches!(pair[1], b'/' | b'*'))
+    };
+    script.is_some_and(|at| regex(&bytes[at..]))
+}
+
+/// The first `/` in a script body, by any reading, that may divide or open a regex on the versions
+/// that know regexes there. What they run past it no reading shows, so only the raw text counts.
+pub(crate) fn undecided(text: &str) -> Option<usize> {
+    if !may_hold_script_regex(text) {
+        return None;
+    }
+    [some_ends(), certain_ends()]
+        .into_iter()
+        .flat_map(|ends| {
+            [Reading::Guess, Reading::Flipped, Reading::Strict]
+                .map(|reading| scan(text, reading, ends).undecided)
+        })
+        .flatten()
+        .min()
+}
+
+/// Every run of word bytes from `from` on.
+pub(crate) fn raw_words(text: &str, from: usize) -> impl Iterator<Item = Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    std::iter::from_fn(move || {
+        let start = at + bytes[at..].iter().position(|&b| is_word_byte(b))?;
+        let len = bytes[start..].iter().position(|&b| !is_word_byte(b));
+        at = len.map_or(bytes.len(), |len| start + len);
+        Some(start..at)
     })
 }
 
@@ -433,8 +467,8 @@ pub(crate) struct Doubt {
     pub(crate) ends: &'static [char],
 }
 
-/// Every [`Doubt`] of `text`: its first doubtful `/`, by each way to end comments, and its
-/// [`dispute`], which stands for versions that end them in yet another way.
+/// Every [`Doubt`] of `text`: its first doubtful `/`, by each way to end comments, its [`dispute`],
+/// which stands for versions that end them in yet another way, and its [`undecided`] one.
 #[cfg(feature = "surrealdb")]
 pub(crate) fn doubts(text: &str) -> Vec<Doubt> {
     let by = |ends| {
@@ -467,6 +501,12 @@ pub(crate) fn doubts(text: &str) -> Vec<Doubt> {
         .into_iter()
         .chain(slash(certain, certain_ends()))
         .chain([disputed])
+        // Nothing judged what follows, so a condition that some reading shows guards nothing.
+        .chain(undecided(text).map(|from| Doubt {
+            from,
+            judged: Vec::new(),
+            ends: some_ends(),
+        }))
         .collect()
 }
 
@@ -537,6 +577,7 @@ fn scan(src: &str, reading: Reading, line_ends: &[char]) -> Lexed {
     let mut position = Position::ExpectValue;
     let mut doubt = None;
     let mut dispute = None;
+    let mut undecided = None;
     let mut i = 0;
     while let Some(c) = src[i..].chars().next() {
         let start = i;
@@ -562,6 +603,7 @@ fn scan(src: &str, reading: Reading, line_ends: &[char]) -> Lexed {
                     error,
                     doubt,
                     dispute,
+                    undecided,
                 };
             };
             i = end;
@@ -574,13 +616,20 @@ fn scan(src: &str, reading: Reading, line_ends: &[char]) -> Lexed {
             }
             slash(bytes, start, class, position, reading)
         } else if c == '{' && head == Head::Closed {
-            let regexes = |known| script_end(src, start, known);
-            if dispute.is_none() && regexes(false) != regexes(true) {
+            let [plain, regexes] = [false, true].map(|known| script_end(src, start, known));
+            if dispute.is_none() && plain != regexes {
                 dispute = Some(start);
             }
-            regexes(knows_script_regexes(line_ends))
-                .map(|end| (Kind::Script, end))
-                .ok_or("unterminated script")
+            if let Err(Some(at)) = regexes {
+                undecided.get_or_insert(at);
+            }
+            let end = if knows_script_regexes(line_ends) {
+                regexes
+            } else {
+                plain
+            };
+            end.map(|end| (Kind::Script, end))
+                .map_err(|_| "unterminated script")
         } else {
             token(src, start, c)
         };
@@ -602,6 +651,7 @@ fn scan(src: &str, reading: Reading, line_ends: &[char]) -> Lexed {
                     error,
                     doubt,
                     dispute,
+                    undecided,
                 };
             }
         }
@@ -611,6 +661,7 @@ fn scan(src: &str, reading: Reading, line_ends: &[char]) -> Lexed {
         error: None,
         doubt,
         dispute,
+        undecided,
     }
 }
 
@@ -781,8 +832,9 @@ fn block_comment_end(bytes: &[u8], open: usize) -> Option<usize> {
 
 // Balances the braces of a script body at `open`. Strings, templates and `//` and `/* */`
 // comments hide braces on every version, `--` and `#` on none, and a regex only where `regexes`
-// says so. One that may open after a nested `}` is not told from a division: no end is known.
-fn script_end(src: &str, open: usize, regexes: bool) -> Option<usize> {
+// says so. The error of a body with no known end names the `/` after a nested `}`, if one stopped
+// the reading: it may divide or open a regex.
+fn script_end(src: &str, open: usize, regexes: bool) -> Result<usize, Option<usize>> {
     let bytes = src.as_bytes();
     let run = |from: usize, more: &[u8]| {
         let in_run = |b: &u8| is_word_byte(*b) || more.contains(b);
@@ -795,17 +847,17 @@ fn script_end(src: &str, open: usize, regexes: bool) -> Option<usize> {
     while let Some(&b) = bytes.get(i) {
         let rest = &bytes[i..];
         (i, slash) = match b {
-            b'\'' | b'"' | b'`' => (quoted_end(bytes, i)?, Slash::Divide),
+            b'\'' | b'"' | b'`' => (quoted_end(bytes, i).ok_or(None)?, Slash::Divide),
             b'/' if rest.starts_with(b"//") => {
                 let end = line_end(src, i, &SCRIPT_LINE_ENDS);
                 let mark = src[end..].chars().next().map_or(0, char::len_utf8);
                 (end + mark, slash)
             }
-            b'/' if rest.starts_with(b"/*") => (block_comment_end(bytes, i)?, slash),
+            b'/' if rest.starts_with(b"/*") => (block_comment_end(bytes, i).ok_or(None)?, slash),
             b'/' if regexes => match slash {
                 Slash::Divide => (i + 1, Slash::Regex),
-                Slash::Regex => (script_regex_end(bytes, i)?, Slash::Divide),
-                Slash::Doubtful => return None,
+                Slash::Regex => (script_regex_end(bytes, i).ok_or(None)?, Slash::Divide),
+                Slash::Doubtful => return Err(Some(i)),
             },
             b'{' => {
                 depth += 1;
@@ -814,7 +866,7 @@ fn script_end(src: &str, open: usize, regexes: bool) -> Option<usize> {
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i + 1);
+                    return Ok(i + 1);
                 }
                 (i + 1, Slash::Doubtful)
             }
@@ -834,7 +886,7 @@ fn script_end(src: &str, open: usize, regexes: bool) -> Option<usize> {
             _ => (i + 1, Slash::Regex),
         };
     }
-    None
+    Err(None)
 }
 
 // The byte after the JavaScript regex at `open` and its flags; it closes on its own line, at the

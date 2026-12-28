@@ -7,7 +7,10 @@ pub(crate) mod saves;
 
 use std::ops::Range;
 
-use super::lex::{Kind, LexError, Tok, alternates, code_start, dispute, lex, on_path, stricts};
+use super::lex::{
+    Kind, LexError, Tok, alternates, code_start, dispute, lex, on_path, raw_words, stricts,
+    undecided,
+};
 
 /// A top-level `USE` wholly made of literal names; `None` keeps that part of the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +73,16 @@ pub(crate) fn units(src: &str) -> Vec<Unit> {
         let doubt = first_doubt(src, &toks, &others);
         (statements(src, &toks, error), doubt)
     };
+    // A `USE` past a `/` that nobody can decide may be one the server runs.
+    let undecided = undecided(src);
+    let hides_use = |range: &Range<usize>| {
+        undecided.is_some_and(|from| {
+            from < range.end
+                && raw_words(src, from).any(|word| {
+                    range.contains(&word.start) && src[word].eq_ignore_ascii_case("use")
+                })
+        })
+    };
     let mut out = Vec::new();
     let mut first = 0;
     while first < statements.len() {
@@ -83,7 +96,9 @@ pub(crate) fn units(src: &str) -> Vec<Unit> {
         {
             last = statements.len() - 1;
         }
-        out.push(unit(src, &toks, &others, &statements[first..=last]));
+        let mut unit = unit(src, &toks, &others, &statements[first..=last]);
+        unit.refused_use |= hides_use(&unit.range);
+        out.push(unit);
         first = last + 1;
     }
     out

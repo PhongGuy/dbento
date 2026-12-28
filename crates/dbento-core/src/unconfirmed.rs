@@ -14,7 +14,7 @@ use crate::{
 };
 use dbento_workspace::Engine;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -48,6 +48,9 @@ pub(crate) struct Unconfirmed {
     /// A statement that may have committed ran in that block, such as a CALL, so nobody can say
     /// that a loss rolls it back.
     may_have_committed: bool,
+    /// A SurrealDB unit and whether it could save changes. Each of its results asks again, and a
+    /// long text takes long to read.
+    unit: OnceLock<(String, bool)>,
     /// The caller has heard what the lost block, or a write nobody confirmed, left behind.
     loss_told: bool,
 }
@@ -63,6 +66,7 @@ impl Unconfirmed {
             in_block: BlockWrites::No,
             commits_block: false,
             may_have_committed: false,
+            unit: OnceLock::new(),
             loss_told: false,
         }
     }
@@ -98,7 +102,7 @@ impl Unconfirmed {
     /// dropped future leaves the flag set; one that cannot persist leaves an earlier flag alone.
     /// Returns whether `sql` could persist.
     pub(crate) fn sending(&mut self, sql: &str, c: &Classification, state: TxnState) -> bool {
-        let persists = may_persist(self.engine, self.enforced, sql, c, state);
+        let persists = self.persists(sql, c, state);
         self.open.fetch_or(persists, Ordering::SeqCst);
         self.at_rest(state);
         let tracked = self.engine == Engine::Mysql && !self.enforced;
@@ -163,7 +167,17 @@ impl Unconfirmed {
             && state == TxnState::Open
             && c.writes != Writes::No
             && !c.session_only;
-        kept || may_persist(self.engine, self.enforced, sql, c, state)
+        kept || self.persists(sql, c, state)
+    }
+
+    fn persists(&self, sql: &str, c: &Classification, state: TxnState) -> bool {
+        let ask = || may_persist(self.engine, self.enforced, sql, c, state);
+        // Dbento tracks no transaction there, so only the text decides.
+        if self.engine != Engine::Surrealdb {
+            return ask();
+        }
+        let (unit, persists) = self.unit.get_or_init(|| (sql.to_owned(), ask()));
+        if unit == sql { *persists } else { ask() }
     }
 
     /// `seen` for the `execute` of a statement that `sending` called `persists`.
@@ -308,6 +322,9 @@ impl Unconfirmed {
         r: Option<Result<T, ExecuteError>>,
         continues: bool,
     ) -> Option<Result<T, ExecuteError>> {
+        if !continues {
+            self.unit = OnceLock::new();
+        }
         let ended = match &r {
             Some(Err(_)) => false,
             Some(Ok(_)) => !continues && self.next_settles(),
@@ -724,6 +741,30 @@ mod tests {
     }
 
     /// The COMMIT was a text of its own before the disputed comment joined it to what is ahead.
+    #[test]
+    fn a_surrealdb_unit_is_read_once_for_all_its_results() {
+        use crate::surreal::lex::SCANS;
+        let read = Classification {
+            writes: Writes::No,
+            ..steering()
+        };
+        let mut flag = Unconfirmed::new(Engine::Surrealdb, false);
+        let asked = |flag: &mut Unconfirmed, sql: &str, continues| {
+            flag.next(Some(Ok(())), continues);
+            let before = SCANS.get();
+            let can = flag.can_persist(sql, &read, TxnState::Unknown);
+            assert_eq!(flag.sending(sql, &read, TxnState::Unknown), can);
+            (can, SCANS.get() - before)
+        };
+        let unit = "SELECT 1 -- c\r; COMMIT";
+        let (can, scans) = asked(&mut flag, unit, false);
+        assert!(can && scans > 0);
+        assert_eq!(asked(&mut flag, unit, true), (true, 0));
+        // The next unit has an answer of its own.
+        let (can, _) = asked(&mut flag, "SELECT 1 -- commit\r, 2", false);
+        assert!(!can);
+    }
+
     #[test]
     fn a_commit_behind_a_disputed_comment_may_persist() {
         let engine = Engine::Surrealdb;

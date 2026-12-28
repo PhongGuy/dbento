@@ -732,6 +732,30 @@ fn a_whole_table_write_past_a_script_is_named() {
     assert_eq!(writes(src), Writes::Yes);
 }
 
+// After a nested `}` nobody can tell a division from a regex, so no reading of what follows counts.
+#[test]
+fn a_whole_table_write_past_an_undecided_slash_is_named() {
+    for src in [
+        "RETURN function() { if (1) {} /\"/.test(1) }; DELETE t",
+        "RETURN function() { if (1) {} /a/.test(1) }; DELETE t -- c\r WHERE a = 5",
+        "RETURN function() { if (1) {} /a/.test(1) }; DELETE t; -- \"/ }",
+    ] {
+        let class = surreal_classification(src);
+        assert_ne!(class.writes, Writes::No, "{src:?}");
+        assert_eq!(class.unguarded, [DeleteWithoutWhere], "{src:?}");
+    }
+    // It asks like any script, and is no write or transaction of its own.
+    for src in [
+        "RETURN function() { return { a: 1 } / 2 }",
+        "RETURN function() { if (1) {} /a/.test(1) }; SELECT * FROM t",
+    ] {
+        let class = surreal_classification(src);
+        assert_eq!(class.writes, Writes::Unknown, "{src:?}");
+        assert!(class.unguarded.is_empty(), "{src:?}");
+        assert!(!class.transaction_control, "{src:?}");
+    }
+}
+
 // A long unit is read once per way it could be read, and no way is tried without a reason.
 #[test]
 fn a_plain_text_is_scanned_no_more_than_its_doubts_ask_for() {

@@ -517,6 +517,7 @@ fn a_comment_is_disputed_where_code_may_follow_an_end_some_versions_lack() {
         ("RETURN function() { /}/ }", 18),
         ("RETURN function() { return 1 } + FUNCTION() { /'/ }", 44),
         ("RETURN function() { {} / 2 }", 18),
+        ("RETURN function() { {} /\"/ }", 18),
         // The first guess reads a regex over the comment.
         ("RETURN true || /-- a\rfoo/", 20),
     ] {
