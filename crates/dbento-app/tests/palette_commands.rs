@@ -210,6 +210,11 @@ fn the_palette_closes_the_shown_result_or_all_of_them(cx: &mut TestAppContext) {
     support::click_id(cx, o.win, ("statement-result", 1usize));
     assert_eq!(choose(cx, "Close result"), [0, 2]);
     assert!(choose(cx, "Close all results").is_empty());
+    // A write has no columns, so no grid; its tab and message close all the same.
+    o.run(cx, "CREATE TABLE u(x); UPDATE u SET x = 1 WHERE x = 2");
+    o.idle(cx);
+    assert_eq!(choose(cx, "Close result"), [0], "the last one shows");
+    assert!(choose(cx, "Close result").is_empty());
     let hidden = o.model(cx).read_with(cx, |m, _| m.pane_closed());
     assert!(hidden, "the editor has the page");
 }

@@ -1291,6 +1291,14 @@ impl ResultsPane {
         displayed(m.results(), self.selected.filter(|_| current))
     }
 
+    /// The index of the result the body and footer describe, which `displayed` leaves out when it
+    /// has no columns, as a write's.
+    pub fn subject(&self, cx: &App) -> Option<usize> {
+        let m = self.model.read(cx);
+        let current = self.built.is_some_and(|(run, ..)| run == m.run_id());
+        body_subject(m.results(), self.selected.filter(|_| current))
+    }
+
     /// The record view's row, or the grid selection's row.
     pub fn current_row(&self, cx: &App) -> Option<usize> {
         match self.view {
@@ -2923,6 +2931,11 @@ impl ResultsPane {
             let right = (ix..m.results().len()).find(open);
             self.selected = right.or_else(|| (0..ix).rev().find(open));
             cx.emit(ShownChanged);
+        }
+        // The inspector gives way to the record view, so a hidden pane may not stay on it.
+        if self.model.read(cx).pane_closed() && self.view != ResultView::Grid {
+            self.view = ResultView::Grid;
+            cx.notify();
         }
         let m = self.model.read(cx);
         // Rows arriving flips the last field once, which re-sizes columns from the first batch.

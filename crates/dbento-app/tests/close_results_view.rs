@@ -1,8 +1,9 @@
 //! Closing results in the pane: the X, the middle click and the menu, which result shows next,
 //! what is kept and said, and what the last close leaves.
 use dbento_app::app::{AppPaths, SavedState};
+use dbento_app::palette::PaletteCommand;
 use dbento_app::persist::load_json;
-use dbento_app::results_pane::ResultsPane;
+use dbento_app::results_pane::{ResultView, ResultsPane};
 use dbento_app::runner::Event;
 use dbento_app::staged::GridRow;
 use dbento_core::{CellRef, EditValue, RelationKind};
@@ -418,4 +419,29 @@ fn a_late_failure_of_no_statement_shows_while_the_pane_is_closed(cx: &mut TestAp
     assert_eq!(heights(cx, &o).1, 0.);
     let says = label_of(cx, o.win, "status-session").unwrap_or_default();
     assert!(says.contains("deferred constraint failed"), "{says:?}");
+}
+
+#[gpui_kit::test]
+fn the_last_close_gives_the_record_view_up_to_the_inspector(cx: &mut TestAppContext) {
+    let o = ran(cx, "SELECT 1; SELECT 2");
+    let inspect = PaletteCommand::ToggleRowInspector;
+    cx.update_window(o.win, |_, w, cx| {
+        o.shell
+            .update(cx, |s, cx| s.run_palette_command(inspect, w, cx))
+    })
+    .unwrap();
+    click_id(cx, o.win, "row-view-expand");
+    let view = |cx: &mut TestAppContext| pane(cx, &o).read_with(cx, |p, _| p.view());
+    click_id(cx, o.win, ("result-close", 1usize));
+    assert_eq!(view(cx), ResultView::Record, "one is still open");
+    assert!(!present(cx, o.win, "inspector-close"));
+    click_id(cx, o.win, ("result-close", 0usize));
+    assert_eq!(view(cx), ResultView::Grid);
+    assert!(present(cx, o.win, "inspector-close"));
+    o.run(cx, "SELECT 3");
+    o.idle(cx);
+    assert!(
+        present(cx, o.win, "result-grid"),
+        "the next one opens there"
+    );
 }

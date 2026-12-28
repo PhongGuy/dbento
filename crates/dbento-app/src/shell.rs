@@ -3636,7 +3636,7 @@ impl Shell {
             (0..tab.read(cx).model().read(cx).results().len()).collect()
         } else {
             let pane = tab.read(cx).results_pane().read(cx);
-            pane.displayed(cx).into_iter().collect()
+            pane.subject(cx).into_iter().collect()
         };
         self.close_results(&tab, &which, window, cx);
     }
