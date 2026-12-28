@@ -185,7 +185,7 @@ fn key_filter_quotes_columns_and_writes_untyped_literals() {
     ];
     assert_eq!(
         key_filter(Engine::Mysql, &my).as_deref(),
-        Some("`AlbumId` = CONVERT(X'615c62' USING utf8mb4) AND `b` = X'01ab'")
+        Some("`AlbumId` = _utf8mb4 X'615c62' AND `b` = X'01ab'")
     );
     assert_eq!(
         key_filter(Engine::Postgres, &[("id".to_owned(), t("5"))]).as_deref(),

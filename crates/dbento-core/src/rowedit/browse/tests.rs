@@ -614,7 +614,7 @@ fn values_the_engine_would_compare_differently_are_refused() {
     );
     let slash = browse_sql(&m, &after("title", false, txt("a\\b"), &id));
     if MYSQL_CONVERT_KEYABLE {
-        assert!(slash.unwrap().contains("CONVERT(X'615c62' USING utf8mb4)"));
+        assert!(slash.unwrap().contains("_utf8mb4 X'615c62'"));
     } else {
         assert_eq!(slash, Err(unkeyable("title")));
     }

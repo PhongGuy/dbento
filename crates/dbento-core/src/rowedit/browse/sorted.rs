@@ -102,7 +102,7 @@ pub(crate) enum TupleForm {
 /// MySQL's row value comparison uses the composite index, so it keeps the row form.
 pub(crate) const MYSQL_TUPLES: TupleForm = TupleForm::Row;
 
-/// Whether MySQL's text for CONVERT literals (text holding a backslash) round-trips exactly.
+/// Whether MySQL's hex literal for text holding a backslash round-trips exactly.
 pub(crate) const MYSQL_CONVERT_KEYABLE: bool = false;
 /// Whether MySQL renders DOUBLE as text that parses back to the same value.
 pub(crate) const MYSQL_DOUBLE_KEYABLE: bool = true;
@@ -367,11 +367,10 @@ pub(super) fn sort_literal(
         (SortValue::Null, _) => return Ok(None),
         // A TIMESTAMP at a DST fold renders two instants alike; that rare tie is accepted.
         (SortValue::Text(t), Engine::Mysql) => {
-            let literal = quote_literal(engine, t);
-            if literal.starts_with("CONVERT(") && !MYSQL_CONVERT_KEYABLE {
+            if t.contains('\\') && !MYSQL_CONVERT_KEYABLE {
                 return Err(unkeyable());
             }
-            literal
+            quote_literal(engine, t)
         }
         // SQLite reads a statement only up to its first NUL.
         (SortValue::Text(t), Engine::Sqlite) if t.contains('\0') => return Err(unkeyable()),

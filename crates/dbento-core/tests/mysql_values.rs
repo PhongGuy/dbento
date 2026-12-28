@@ -1,4 +1,5 @@
 //! What goes to a MySQL server and what comes back: scripts, literals, values and counts.
+use crate::support::paging::typed_rows;
 use crate::support::{Cell, my_fixtures, run, text};
 use dbento_core::{CellRef, ColumnSource, Engine, Limits, SessionOptions, quote_literal};
 use mysql_async::prelude::*;
@@ -6,10 +7,7 @@ use mysql_async::prelude::*;
 #[test]
 fn mysql_literals_quote_for_either_backslash_mode() {
     assert_eq!(quote_literal(Engine::Mysql, "it's"), "'it''s'");
-    assert_eq!(
-        quote_literal(Engine::Mysql, "a\\b"),
-        "CONVERT(X'615c62' USING utf8mb4)"
-    );
+    assert_eq!(quote_literal(Engine::Mysql, "a\\b"), "_utf8mb4 X'615c62'");
 }
 
 #[tokio::test]
@@ -32,6 +30,34 @@ async fn quoted_literals_read_back_under_both_backslash_modes() {
                     .remove(0)
                     .unwrap();
                 assert_eq!(ran.rows, vec![vec![text(value)]], "{label} {mode:?}: {sql}");
+            }
+        }
+    }
+}
+
+// A backslash text takes the column's collation, as a plain quoted text does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backslash_compares_in_every_collation() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(
+            "CREATE TABLE bs (g VARCHAR(9) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci, \
+             u VARCHAR(9) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci, \
+             b VARCHAR(9) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, \
+             l VARCHAR(9) CHARACTER SET latin1)",
+        )
+        .await;
+        let text = quote_literal(Engine::Mysql, "a\\b");
+        fx.exec(&format!(
+            "INSERT INTO bs VALUES ({text}, {text}, {text}, {text})"
+        ))
+        .await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        for column in ["g", "u", "b", "l"] {
+            for op in ["=", "LIKE"] {
+                let escape = if op == "LIKE" { " ESCAPE '!'" } else { "" };
+                let sql = format!("SELECT {column} FROM bs WHERE {column} {op} {text}{escape}");
+                let rows = typed_rows(&mut s, &sql, None).await;
+                assert_eq!(rows.len(), 1, "{label}: {sql}");
             }
         }
     }
