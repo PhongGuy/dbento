@@ -426,6 +426,10 @@ const URL_FIELDS: [Field; 22] = [
     Field::Buckets,
 ];
 
+/// Shown under a field that takes no connection when a pasted text looks like one.
+const PASTE_LEFT_OUT: &str =
+    "The pasted text may hold a password, so it was left out. Type the fields by hand.";
+
 const TLS_BACK_TO_DEFAULT: &str = "TLS was off and is now the default for the new server.";
 
 /// The most folder suggestions offered, and the database rows shown before the list scrolls.
@@ -1892,7 +1896,7 @@ impl ConnectionForm {
         cx: &Context<Self>,
     ) -> AnyElement {
         let input = Self::styled(Input::new(self.input(field)), field != Field::Name, cx);
-        let input = Self::takes_url(self.marked(input, field, cx), field, cx);
+        let input = Self::guards_paste(self.marked(input, field, cx), field, cx);
         let input = if matches!(
             field,
             Field::Password
@@ -1908,20 +1912,31 @@ impl ConnectionForm {
         Self::row(label, div().id(id).test_support().child(input), cx)
     }
 
-    // A URL pasted into a field that names the server fills the form instead. A refused one
-    // stays out of the field too, since it may hold a password that would then be in sight.
-    fn takes_url(input: Input, field: Field, cx: &Context<Self>) -> Input {
-        if !matches!(field, Field::Host | Field::Uri | Field::Url) {
+    // A connection pasted into a field that names the server or the file fills the form instead.
+    // A refused one stays out of the field too, since it may hold a password that would then be
+    // in sight. The SSH, proxy and endpoint fields name another server, so there it fills nothing.
+    fn guards_paste(input: Input, field: Field, cx: &Context<Self>) -> Input {
+        let fills = matches!(field, Field::Host | Field::Uri | Field::Url | Field::Path);
+        if !(fills || matches!(field, Field::SshHost | Field::ProxyHost | Field::Endpoint)) {
             return input;
         }
+        let into = paste_into(field);
         let form = cx.weak_entity();
         input.on_paste(move |item, window, cx| {
             let text = item.text().unwrap_or_default();
-            let fill = form.update(cx, |form, cx| {
-                let read = read_pasted_connection(&text, form.engine, PasteInto::Server);
-                read.map(|read| form.fill_from(read, window, cx)).is_some()
+            let kept_out = form.update(cx, |form, cx| {
+                let Some(read) = read_pasted_connection(&text, form.engine, into) else {
+                    return false;
+                };
+                if fills {
+                    form.fill_from(read, window, cx);
+                } else {
+                    let at = Some(ErrorAt::Field(field));
+                    form.set_error_at(at, Some(PASTE_LEFT_OUT.to_owned()), false, cx);
+                }
+                true
             });
-            fill.unwrap_or(true)
+            kept_out.unwrap_or(true)
         })
     }
 
@@ -1999,20 +2014,11 @@ impl ConnectionForm {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.pick_file(field, prompt, window, cx)),
             );
+        let input = Self::styled(Input::new(self.input(field)), true, cx);
+        let input = Self::guards_paste(self.marked(input, field, cx), field, cx);
         let file = h_flex()
             .gap_1()
-            .child(
-                div()
-                    .id(id)
-                    .test_support()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.marked(
-                        Self::styled(Input::new(self.input(field)), true, cx),
-                        field,
-                        cx,
-                    )),
-            )
+            .child(div().id(id).test_support().flex_1().min_w_0().child(input))
             .child(pick);
         Self::row(label, file, cx)
     }
@@ -2031,7 +2037,7 @@ impl ConnectionForm {
             field,
             cx,
         );
-        let host = Self::takes_url(host, field, cx);
+        let host = Self::guards_paste(host, field, cx);
         let port = Self::styled(Input::new(self.input(port_field)), true, cx).w(px(PORT_WIDTH));
         let port = self.marked(port, port_field, cx);
         let line = h_flex()
@@ -3362,6 +3368,15 @@ fn descriptor_fields(engine: Engine) -> Vec<FormField> {
         .into_iter()
         .flat_map(|s| s.fields)
         .collect()
+}
+
+// How `field` reads a connection: a file's name may hold what no server's name does.
+fn paste_into(field: Field) -> PasteInto {
+    if field == Field::Path {
+        PasteInto::File
+    } else {
+        PasteInto::Server
+    }
 }
 
 // The text field and element id behind a plain descriptor key.
