@@ -62,11 +62,14 @@ fn not_synced(rel: &str, role: Role) -> String {
     }
 }
 
-fn held(rel: &str) -> String {
-    format!(
-        "{rel} is staged or flagged in git, and the team changed it too. Commit it, or undo that \
-         in git, then sync again."
-    )
+fn held(rel: &str, role: Role) -> String {
+    let start = format!("{rel} is staged or flagged in git, and the team changed it too. ");
+    // A commit of a reader's own would block every later update.
+    start
+        + match role {
+            Role::Read => "You can only read here. Undo that in git, then sync again.",
+            _ => "Commit it, or undo that in git, then sync again.",
+        }
 }
 
 const FLAGS: [&str; 3] = ["", "--assume-unchanged", "--skip-worktree"];
@@ -137,7 +140,7 @@ fn a_file_staged_by_hand_is_told_as_such() {
             let staged = || sb.git(&w, &["diff", "--cached", "HEAD", "--", "README.md"]);
             let before = staged();
             for _ in 0..2 {
-                assert_eq!(said(&sb, &w, role), held("README.md"), "{how}");
+                assert_eq!(said(&sb, &w, role), held("README.md", role), "{how}");
                 assert_eq!(staged(), before, "{how}");
             }
             sb.git(&w, &["reset", "-q", "--", "README.md"]);
@@ -157,7 +160,10 @@ fn a_query_git_was_told_to_ignore_is_told_as_such() {
         sb.git(&w, &["update-index", flag, "queries/a.sql"]);
         write(&w, "queries/a.sql", "by hand\n");
         for _ in 0..2 {
-            assert_eq!(said(&sb, &w, Role::Write), held("queries/a.sql"));
+            assert_eq!(
+                said(&sb, &w, Role::Write),
+                held("queries/a.sql", Role::Write)
+            );
             let mine = read(&w, "queries/a.sql");
             assert_eq!(mine.as_deref(), Some("by hand\n"));
         }

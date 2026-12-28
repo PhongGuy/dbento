@@ -648,7 +648,7 @@ nothing when:
   team's file then takes its place, and what you saved is sent after that. A missing file that Dbento
   does not sync does not stop a sync: the team's version is written;
 - the team changed a file that you staged by hand, or a query that git was told not to look at. Commit
-  it or undo that in git;
+  it or undo that in git; a member who may only read has to undo it;
 - the team changed a SQLite database that has a `-wal` or `-journal` file beside it. Close the
   database and move both files out of the folder;
 - `queries/`, `snippets/` or a folder in them that holds files of the team is a link, a file or a

@@ -298,7 +298,7 @@ pub enum SyncError {
     },
     /// The server's commits change files with a change staged by hand, or queries git was told not
     /// to look at; only git can settle it, and nothing was overwritten.
-    #[error("{}", held_in_git(paths))]
+    #[error("{}", held_in_git(paths, false))]
     HeldInGit {
         /// Those files relative to the workspace, `/`-separated and sorted.
         paths: Vec<String>,
@@ -484,15 +484,20 @@ pub(crate) fn in_the_way(paths: &[String]) -> String {
     format!("{what} Rename or move yours, then sync again. Nothing was overwritten")
 }
 
-pub(crate) fn held_in_git(paths: &[String]) -> String {
+/// `reads` for a member who may only read: a commit of theirs would block every later update.
+pub(crate) fn held_in_git(paths: &[String], reads: bool) -> String {
     let (is, it) = if paths.len() == 1 {
         ("is", "it")
     } else {
         ("are", "them")
     };
+    let help = if reads {
+        "You can only read here. Undo that in git".to_owned()
+    } else {
+        format!("Commit {it}, or undo that in git")
+    };
     format!(
-        "{} {is} staged or flagged in git, and the team changed {it} too. Commit {it}, or undo \
-         that in git, then sync again.",
+        "{} {is} staged or flagged in git, and the team changed {it} too. {help}, then sync again.",
         few(paths)
     )
 }

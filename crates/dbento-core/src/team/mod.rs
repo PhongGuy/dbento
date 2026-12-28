@@ -171,7 +171,7 @@ impl std::fmt::Display for ReadBlock {
             ReadBlock::Commits(1) => f.write_str("1 local commit blocks updates"),
             ReadBlock::Commits(n) => write!(f, "{n} local commits block updates"),
             ReadBlock::InTheWay(paths) => write!(f, "{}.", in_the_way(paths)),
-            ReadBlock::HeldInGit(paths) => f.write_str(&held_in_git(paths)),
+            ReadBlock::HeldInGit(paths) => f.write_str(&held_in_git(paths, true)),
             ReadBlock::InUse { path, log } => f.write_str(&in_use(path, log)),
         }
     }
