@@ -30,6 +30,8 @@ mod catalog;
 mod cell_filter;
 mod chrome;
 mod close_other_results;
+mod close_result;
+mod close_results_view;
 mod close_tab_ask;
 mod column_drift;
 mod column_view;

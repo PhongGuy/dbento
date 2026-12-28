@@ -19,17 +19,17 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::table::{
     DataTable, TableDelegate as _, TableEvent, TableSelection, TableState,
 };
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable as _,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Pixels,
-    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, TestSupportExt, WeakEntity, Window, div, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter,
+    Focusable as _, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
+    ParentElement, Pixels, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, TestSupportExt, WeakEntity, Window, div, px,
 };
 use gpui_kit::{DismissEvent, FocusHandle, MouseButton, MouseDownEvent, Point, anchored, deferred};
 
@@ -544,7 +544,7 @@ pub fn memory_tip(stop: MemoryStop, room: bool) -> Option<String> {
     Some(match room {
         true => format!("There is room again. Run the {what} again to load more."),
         false => format!(
-            "Loading does not resume by itself. Close other results or raise the limit, \
+            "Loading does not resume by itself. Close results in other tabs or raise the limit, \
              then run the {what} again."
         ),
     })
@@ -589,7 +589,7 @@ pub fn auto_pause_text(p: AutoPause) -> String {
         AutoPause::LocalSort => "Auto-load paused while sorted locally".into(),
         AutoPause::Total { held, cap } => format!(
             "Auto-load paused: open results hold {} of the {} limit for all results. \
-             Close other results or raise the limit.",
+             Close results in other tabs or raise the limit.",
             crate::objects::size_words(held),
             crate::objects::size_words(cap)
         ),
@@ -663,17 +663,17 @@ pub fn result_mark(r: &StatementResult, asking: Option<usize>, more: bool) -> Re
     } else if matches!(r.store.end(), Some(StatementEnd::Skipped)) {
         ResultMark::Skipped
     } else if stopped(r) {
-        ResultMark::Stopped((!r.store.columns().is_empty()).then(|| r.store.rows()))
+        ResultMark::Stopped((!r.store.columns().is_empty()).then(|| r.store.received()))
     } else if let Some(kept) = kept_rows(r) {
         ResultMark::Kept(kept)
     } else if more {
-        ResultMark::More(r.store.rows())
+        ResultMark::More(r.store.received())
     } else if let Some(StatementEnd::Complete(o)) = r.store.end()
         && r.store.columns().is_empty()
     {
         ResultMark::Changed(dml_text(r.engine, &r.sql, o.rows_affected))
     } else {
-        ResultMark::Rows(r.store.rows())
+        ResultMark::Rows(r.store.received())
     }
 }
 
@@ -702,8 +702,8 @@ fn reported_text(r: &StatementResult) -> String {
             dml_text(r.engine, &r.sql, o.rows_affected)
         }
         Some(StatementEnd::Stopped { .. }) if r.store.columns().is_empty() => "stopped".into(),
-        Some(StatementEnd::Complete(_)) => row_count(r.store.rows(), false),
-        _ => row_count(r.store.rows(), true),
+        Some(StatementEnd::Complete(_)) => row_count(r.store.received(), false),
+        _ => row_count(r.store.received(), true),
     }
 }
 
@@ -845,17 +845,20 @@ pub fn summary(r: &StatementResult) -> String {
     }
 }
 
-/// The index of the last result that has columns, which is the one the grid shows.
+/// The index of the last open result that has columns, which is the one the grid shows.
 pub fn shown(results: &[StatementResult]) -> Option<usize> {
-    results.iter().rposition(|r| !r.store.columns().is_empty())
+    results
+        .iter()
+        .rposition(|r| !r.closed && !r.store.columns().is_empty())
 }
 
-/// The result the grid shows: `selected` when it indexes `results`, else the first failed
+/// The result the grid shows: `selected` when it indexes an open one, else the first open failed
 /// one, so a script that stopped on an error opens on it, else [`shown`].
 pub fn displayed(results: &[StatementResult], selected: Option<usize>) -> Option<usize> {
-    let failed = |r: &StatementResult| matches!(r.store.end(), Some(StatementEnd::Failed(_)));
+    let failed =
+        |r: &StatementResult| !r.closed && matches!(r.store.end(), Some(StatementEnd::Failed(_)));
     selected
-        .filter(|&ix| ix < results.len())
+        .filter(|&ix| results.get(ix).is_some_and(|r| !r.closed))
         .or_else(|| results.iter().position(failed))
         .or_else(|| shown(results))
 }
@@ -879,6 +882,9 @@ pub struct RetryConnect;
 
 /// The pane switched which result it shows, so the toolbar's Count re-reads its target.
 pub struct ShownChanged;
+
+/// Asks the owner to close these results, by index, since only it knows what else holds them.
+pub struct CloseResults(pub Vec<usize>);
 
 /// A request from the connect error to edit the tab's connection.
 pub struct EditConnection;
@@ -1021,6 +1027,8 @@ pub struct ResultsPane {
     menu_target: Rc<Cell<GridTarget>>,
     /// The open grid menu, where it opened, and its dismiss subscription.
     grid_popup: Option<GridPopup>,
+    // The run and result whose tab the last right-click landed on.
+    tab_menu_target: Option<(u64, usize)>,
     /// Grid or record view of the displayed result; never Plan, which follows the result.
     view: ResultView,
     /// The plan view of the displayed plan result, keyed by run, result and whether it has output.
@@ -1164,6 +1172,7 @@ impl ResultsPane {
             editing: None,
             inserted: 0,
             menu_target,
+            tab_menu_target: None,
             grid_popup: None,
             view: ResultView::Grid,
             plan: None,
@@ -1282,6 +1291,14 @@ impl ResultsPane {
         displayed(m.results(), self.selected.filter(|_| current))
     }
 
+    /// The index of the result the body and footer describe, which `displayed` leaves out when it
+    /// has no columns, as a write's.
+    pub fn subject(&self, cx: &App) -> Option<usize> {
+        let m = self.model.read(cx);
+        let current = self.built.is_some_and(|(run, ..)| run == m.run_id());
+        body_subject(m.results(), self.selected.filter(|_| current))
+    }
+
     /// The record view's row, or the grid selection's row.
     pub fn current_row(&self, cx: &App) -> Option<usize> {
         match self.view {
@@ -1309,7 +1326,7 @@ impl ResultsPane {
         };
         let col = data_col(col)?;
         let m = self.model.read(cx);
-        let store = &m.results().get(stmt)?.store;
+        let store = &m.open_result(stmt)?.store;
         let row = record_at(m, stmt, row);
         let exists = match row {
             GridRow::Loaded(r) => r < store.rows(),
@@ -2036,7 +2053,7 @@ impl ResultsPane {
         let stmt = self.table.read(cx).delegate().stmt;
         let m = self.model.read(cx);
         let inserted = if stmt == 0 { m.edits().inserted() } else { 0 };
-        let store = &m.results().get(stmt)?.store;
+        let store = &m.open_result(stmt)?.store;
         Some((store, loaded_selection(self.selection(cx), inserted)?))
     }
 
@@ -2084,7 +2101,7 @@ impl ResultsPane {
         let Some((engine, table)) = insert_table(m, stmt) else {
             return;
         };
-        let Some(result) = m.results().get(stmt) else {
+        let Some(result) = m.open_result(stmt) else {
             return;
         };
         let columns: Arc<[ColumnInfo]> = result.store.columns().into();
@@ -2112,7 +2129,8 @@ impl ResultsPane {
             let named =
                 (answer.recv().await).unwrap_or_else(|_| Err("wait for the run to finish".into()));
             let _ = this.update_in(cx, |p, window, cx| {
-                if p.model.read(cx).run_id() != run {
+                let m = p.model.read(cx);
+                if m.run_id() != run || m.open_result(stmt).is_none() {
                     return;
                 }
                 match named {
@@ -2174,7 +2192,7 @@ impl ResultsPane {
         let stmt = self.table.read(cx).delegate().stmt;
         let m = self.model.read(cx);
         let inserted = if stmt == 0 { m.edits().inserted() } else { 0 };
-        let store = &m.results().get(stmt)?.store;
+        let store = &m.open_result(stmt)?.store;
         Some((
             store,
             range_block(store, range, self.column_view(cx), inserted)?,
@@ -2189,8 +2207,7 @@ impl ResultsPane {
     fn export_result(&mut self, stmt: usize, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
         let Some(loaded_rows) = m
-            .results()
-            .get(stmt)
+            .open_result(stmt)
             .filter(|r| !r.store.columns().is_empty())
             .map(|r| r.store.rows())
         else {
@@ -2211,7 +2228,8 @@ impl ResultsPane {
                 return;
             };
             let _ = this.update_in(cx, |p, window, cx| {
-                if p.model.read(cx).run_id() != run {
+                let m = p.model.read(cx);
+                if m.run_id() != run || m.open_result(stmt).is_none() {
                     return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
                 }
                 if choice.kind != ExportFormatKind::Insert {
@@ -2307,7 +2325,7 @@ impl ResultsPane {
         cx: &mut Context<Self>,
     ) {
         let m = self.model.read(cx);
-        if m.run_id() != run {
+        if m.run_id() != run || m.open_result(stmt).is_none() {
             return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
         }
         let file = file_label(&path);
@@ -2360,7 +2378,7 @@ impl ResultsPane {
     ) {
         let file = file_label(&path);
         let m = self.model.read(cx);
-        if m.run_id() != run {
+        if m.run_id() != run || m.open_result(stmt).is_none() {
             return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
         }
         let engine = m.whole_export(stmt).map(|w| w.engine);
@@ -2395,8 +2413,7 @@ impl ResultsPane {
         // A parked stream can Fetch all; a cut-short end or rows still arriving leave rows out too.
         let m = self.model.read(cx);
         let Some(store) = m
-            .results()
-            .get(stmt)
+            .open_result(stmt)
             .filter(|_| m.run_id() == run)
             .map(|r| &r.store)
         else {
@@ -2813,6 +2830,42 @@ impl ResultsPane {
         cx.emit(ShownChanged);
     }
 
+    /// Closes the results `which`. One that may not close stays and is named in a notice with the
+    /// reason; one holding staged edits asks first. `drafts` says that the value panel holds an
+    /// unapplied draft, which can only sit on the first result.
+    pub fn close_results(
+        &mut self,
+        which: &[usize],
+        drafts: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // What is still being typed belongs to the first result's edits, so the question counts
+        // it. A field that will not stage keeps its text and its result.
+        let mut typing = false;
+        if which.contains(&0) && !drafts && self.model.read(cx).close_refusal(0).is_none() {
+            self.stage_open_editors(window, cx);
+            typing = self.any_editor_open(cx);
+        }
+        let mut kept = Vec::new();
+        for &ix in which {
+            let m = self.model.read(cx);
+            let Some(r) = m.open_result(ix) else { continue };
+            let draft = (ix == 0 && (drafts || typing)).then_some("unsaved value edits");
+            match draft.or_else(|| m.close_refusal(ix)) {
+                Some(why) => kept.push(format!("{} ({why})", result_name(ix, r))),
+                None => {
+                    self.model.update(cx, |m, cx| m.close_result(ix, cx));
+                }
+            }
+        }
+        if let Some(kept) = ui::and_list(&kept) {
+            let kind = ui::NoticeKind::Info;
+            let text = format!("Kept {kept}.");
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
+    }
+
     /// Closes the record form's field editor unstaged: after rows shift or a new result
     /// lands, its row would address different data.
     fn drop_record_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2871,6 +2924,20 @@ impl ResultsPane {
         if self.built.is_some_and(|(run, ..)| run != m.run_id()) {
             self.selected = None;
         }
+        // A picked result that was closed gives way to the next open one, else the one before it.
+        let closed = |ix: &usize| m.results().get(*ix).is_some_and(|r| r.closed);
+        if let Some(ix) = self.selected.filter(closed) {
+            let open = |ix: &usize| m.open_result(*ix).is_some();
+            let right = (ix..m.results().len()).find(open);
+            self.selected = right.or_else(|| (0..ix).rev().find(open));
+            cx.emit(ShownChanged);
+        }
+        // The inspector gives way to the record view, so a hidden pane may not stay on it.
+        if self.model.read(cx).pane_closed() && self.view != ResultView::Grid {
+            self.view = ResultView::Grid;
+            cx.notify();
+        }
+        let m = self.model.read(cx);
         // Rows arriving flips the last field once, which re-sizes columns from the first batch.
         let key = displayed(m.results(), self.selected).map(|ix| {
             let store = &m.results()[ix].store;
@@ -3491,7 +3558,7 @@ impl ResultsPane {
             }
         };
         let mut words = count_footer(&CountFacts {
-            loaded: r.store.rows(),
+            loaded: r.store.received(),
             more: m.more_rows(r.stmt) || stopped(r),
             count: &r.count,
             elapsed,
@@ -3899,9 +3966,14 @@ impl Render for ResultsPane {
         let current = displayed(results, self.selected);
         let asking = m.confirm().map(|p| p.stmt);
         let link = cx.theme().link;
+        // Key, object and message tabs hold one result that is the tab, so it has no X.
+        let closes =
+            m.key_view().is_none() && m.object_view().is_none() && m.message_view().is_none();
+        let run = m.run_id();
         // Each tab is named by today's one-line summary; it shows only its number and
         // its mark (`result_mark`), and the tooltip carries the summary and the SQL.
-        let tabs = results.iter().enumerate().map(|(ix, r)| {
+        let open = results.iter().enumerate().filter(|(_, r)| !r.closed);
+        let tabs = open.map(|(ix, r)| {
             let mark = result_mark(r, asking, m.more_rows(r.stmt));
             // Until its first rows land, a running statement counts its time, not its rows.
             let running = m.awaiting_rows(r.stmt).map(running_label);
@@ -3959,8 +4031,18 @@ impl Render for ResultsPane {
                     })
                     .into_any_element(),
             };
+            let group = SharedString::from(format!("statement-result-{ix}"));
+            let close = closes.then(|| {
+                ui::tab_close("result-close", ix, "Close result", group.clone(), true, cx)
+                    .tooltip(|window, cx| theme::tooltip("Close result", window, cx))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(CloseResults(vec![ix]));
+                    }))
+            });
             div()
                 .id(("statement-result", ix))
+                .group(group)
                 .aria_label(text)
                 .test_support()
                 .relative()
@@ -3969,19 +4051,33 @@ impl Render for ResultsPane {
                 .items_center()
                 .gap_2()
                 .h_full()
-                .px_3()
+                .pl_3()
+                .map(|d| if closes { d.pr_1() } else { d.pr_3() })
                 .text_sm()
                 .when(active, |d| {
                     d.bg(fill).text_color(fg).font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(!active, |d| d.text_color(muted).hover(|s| s.bg(hover)))
                 .on_click(cx.listener(move |this, _, window, cx| this.select(ix, window, cx)))
-                .tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
-                .child(match r.plan {
-                    Some(_) => "Plan".to_owned(),
-                    None => format!("Result {}", ix + 1),
+                .when(closes, |d| {
+                    d.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, _| this.tab_menu_target = Some((run, ix))),
+                    )
+                    // A middle click closes as the X does, without showing the result.
+                    .on_aux_click(cx.listener(
+                        move |_, e: &ClickEvent, _, cx| {
+                            if e.is_middle_click() {
+                                cx.stop_propagation();
+                                cx.emit(CloseResults(vec![ix]));
+                            }
+                        },
+                    ))
                 })
+                .tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
+                .child(result_name(ix, r))
                 .children(shows_mark.then_some(mark))
+                .children(close)
                 .when(active, |d| {
                     d.child(
                         div()
@@ -4022,7 +4118,7 @@ impl Render for ResultsPane {
         let plan_shown = self.plan.as_ref().map(|(_, v)| v.clone());
         let header_shown = body_subject(results, self.selected)
             .is_some_and(|ix| !results[ix].store.columns().is_empty());
-        let clearable = !results.is_empty() && filter.is_some_and(|f| !f.is_empty());
+        let clearable = m.any_open() && filter.is_some_and(|f| !f.is_empty());
         // A timeout names the connection's configured limit, read as it stands now.
         let spec = m.spec();
         let timeout = spec
@@ -4615,7 +4711,7 @@ impl Render for ResultsPane {
         // the line above the results is left for a session lost under them.
         let failure = m
             .connect_failure()
-            .filter(|_| results.is_empty() && !busy)
+            .filter(|_| !m.any_open() && !busy)
             .cloned();
         let message = m.error().filter(|_| failure.is_none()).map(|e| {
             div()
@@ -4692,7 +4788,7 @@ impl Render for ResultsPane {
                 }
             }))
             .children(message)
-            .when(!results.is_empty(), |d| {
+            .when(m.any_open(), |d| {
                 d.child(
                     div()
                         .id("statement-list")
@@ -4711,7 +4807,15 @@ impl Render for ResultsPane {
                                 .min_w_0()
                                 .h_full()
                                 .overflow_x_scroll()
-                                .children(tabs),
+                                // The tab under a right-click aims the menu after this.
+                                .capture_any_mouse_down(
+                                    cx.listener(|this, _, _, _| this.tab_menu_target = None),
+                                )
+                                .children(tabs)
+                                .context_menu({
+                                    let weak = cx.entity().downgrade();
+                                    move |menu, _, cx| result_menu(menu, &weak, cx)
+                                }),
                         )
                         .child(
                             div()
@@ -4773,7 +4877,7 @@ impl Render for ResultsPane {
                             // Before any run there are no columns, and the table would draw
                             // only its empty header band, so the hint stands alone.
                             (None, None, None) => d
-                                .when(!results.is_empty(), |d| {
+                                .when(m.any_open(), |d| {
                                     d.child(smooth_scroll::layer(
                                         self.scroll_handle.clone(),
                                         Rc::clone(&self.wheel),
@@ -4807,6 +4911,7 @@ impl Render for ResultsPane {
 impl EventEmitter<OpenTable> for ResultsPane {}
 impl EventEmitter<RetryConnect> for ResultsPane {}
 impl EventEmitter<ShownChanged> for ResultsPane {}
+impl EventEmitter<CloseResults> for ResultsPane {}
 impl EventEmitter<EditConnection> for ResultsPane {}
 impl EventEmitter<RetargetEnv> for ResultsPane {}
 
@@ -4941,6 +5046,53 @@ fn grid_menu(
         }
     }
     menu
+}
+
+/// The name on result `ix`'s tab.
+fn result_name(ix: usize, r: &StatementResult) -> String {
+    match r.plan {
+        Some(_) => "Plan".to_owned(),
+        None => format!("Result {}", ix + 1),
+    }
+}
+
+/// The menu of the right-clicked result tab. A new run may replace the results while it is open,
+/// and then no row closes anything.
+fn result_menu(menu: PopupMenu, weak: &WeakEntity<ResultsPane>, cx: &mut App) -> PopupMenu {
+    let Some(pane) = weak.upgrade() else {
+        return menu;
+    };
+    let p = pane.read(cx);
+    let m = p.model.read(cx);
+    let target = p.tab_menu_target.filter(|&(run, _)| run == m.run_id());
+    let Some((run, ix)) = target.filter(|&(_, ix)| m.open_result(ix).is_some()) else {
+        return menu;
+    };
+    let others = m.results().iter().filter(|r| !r.closed).count() > 1;
+    let act = |picks: fn(usize, usize) -> bool| {
+        let weak = weak.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |p, cx| {
+                let m = p.model.read(cx);
+                if m.run_id() == run {
+                    let open = (0..m.results().len()).filter(|&at| m.open_result(at).is_some());
+                    let which = open.filter(|&at| picks(at, ix)).collect();
+                    cx.emit(CloseResults(which));
+                }
+            });
+        }
+    };
+    let row = |id, icon, text, on| ui::menu_item_if(id, icon, text, None, on, cx);
+    menu.min_w(px(160.))
+        .item(
+            row("result-menu-close", Some(ui::Icons::X), "Close", true)
+                .on_click(act(|at, ix| at == ix)),
+        )
+        .item(
+            row("result-menu-close-others", None, "Close others", others)
+                .on_click(act(|at, ix| at != ix)),
+        )
+        .item(row("result-menu-close-all", None, "Close all", true).on_click(act(|_, _| true)))
 }
 
 /// The notice for an export whose result a new run replaced while the save dialog was open.

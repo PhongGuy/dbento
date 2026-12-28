@@ -171,17 +171,56 @@ fn a_shortcut_with_several_chords_is_one_row_with_every_chip(cx: &mut TestAppCon
 }
 
 #[test]
-fn close_other_results_is_a_listed_command_without_keys() {
-    let c = PaletteCommand::CloseOtherResults;
-    assert_eq!(c.label(), "Close other results");
-    assert!(c.action().is_none());
+fn the_close_result_commands_are_listed_without_keys() {
+    let closes = [
+        (PaletteCommand::CloseResult, "Close result"),
+        (PaletteCommand::CloseAllResults, "Close all results"),
+        (
+            PaletteCommand::CloseOtherResults,
+            "Close results in other tabs",
+        ),
+    ];
+    for (c, label) in closes {
+        assert_eq!(c.label(), label);
+        assert!(c.action().is_none(), "{label}");
+    }
     let all = PaletteCommand::ALL;
-    let at = all.iter().position(|x| *x == c).unwrap();
+    let at = all.iter().position(|x| *x == closes[0].0).unwrap();
     assert_eq!(all[at - 1], PaletteCommand::CountRows);
+    assert_eq!(all[at..at + 3], closes.map(|(c, _)| c));
 }
 
 #[gpui_kit::test]
-fn close_other_results_from_the_palette_keeps_the_active_tab(cx: &mut TestAppContext) {
+fn the_palette_closes_the_shown_result_or_all_of_them(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let choose = |cx: &mut TestAppContext, label: &str| {
+        open(cx, &o, Mode::Commands);
+        type_text(cx, &o, label);
+        enter_on(cx, &o, label);
+        o.model(cx).read_with(cx, |m, _| {
+            let open = |ix: &usize| m.open_result(*ix).is_some();
+            (0..m.results().len()).filter(open).collect::<Vec<_>>()
+        })
+    };
+    // With no result there is nothing to close or to tell.
+    assert!(choose(cx, "Close result").is_empty());
+    assert!(!present(cx, o.win, "notice"));
+    o.run(cx, "SELECT 1; SELECT 2; SELECT 3");
+    o.idle(cx);
+    support::click_id(cx, o.win, ("statement-result", 1usize));
+    assert_eq!(choose(cx, "Close result"), [0, 2]);
+    assert!(choose(cx, "Close all results").is_empty());
+    // A write has no columns, so no grid; its tab and message close all the same.
+    o.run(cx, "CREATE TABLE u(x); UPDATE u SET x = 1 WHERE x = 2");
+    o.idle(cx);
+    assert_eq!(choose(cx, "Close result"), [0], "the last one shows");
+    assert!(choose(cx, "Close result").is_empty());
+    let hidden = o.model(cx).read_with(cx, |m, _| m.pane_closed());
+    assert!(hidden, "the editor has the page");
+}
+
+#[gpui_kit::test]
+fn close_results_in_other_tabs_from_the_palette_keeps_the_active_tab(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     let results = |cx: &mut TestAppContext, ix: usize| {
         o.shell.read_with(cx, |s, cx| {
@@ -194,8 +233,8 @@ fn close_other_results_from_the_palette_keeps_the_active_tab(cx: &mut TestAppCon
     o.run(cx, "SELECT 2");
     o.idle(cx);
     open(cx, &o, Mode::Commands);
-    type_text(cx, &o, "close other results");
-    enter_on(cx, &o, "Close other results");
+    type_text(cx, &o, "close results in other tabs");
+    enter_on(cx, &o, "Close results in other tabs");
     assert!(!present(cx, o.win, "palette"));
     assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 2);
     assert_eq!(results(cx, 1), 1, "the active tab keeps its result");

@@ -106,7 +106,7 @@ pub fn menu_sections(m: &TabModel, stmt: usize, target: GridTarget, cx: &App) ->
             entries,
         });
     }
-    let Some(result) = m.results().get(stmt) else {
+    let Some(result) = m.open_result(stmt) else {
         return sections;
     };
     let store = &result.store;
@@ -157,7 +157,7 @@ pub fn menu_sections(m: &TabModel, stmt: usize, target: GridTarget, cx: &App) ->
 /// A header's items for data column `data` of result `stmt`; None past its columns. A browse
 /// sorts the query on the server, any other result sorts its loaded rows in place.
 fn column_entries(m: &TabModel, stmt: usize, data: usize) -> Option<Vec<MenuEntry>> {
-    let store = &m.results().get(stmt)?.store;
+    let store = &m.open_result(stmt)?.store;
     let name = store.columns().get(data)?.name();
     let (labels, sortable, current, sorted) = if stmt == 0 && m.browse_result() {
         let b = m.browse()?;
@@ -307,7 +307,7 @@ pub fn filter_label(clause: &str) -> String {
 /// The engine the statement's result ran on, with the browse target, else `single_source`
 /// of the statement's SQL.
 pub fn insert_table(m: &TabModel, stmt: usize) -> Option<(Engine, RelationRef)> {
-    let result = m.results().get(stmt)?;
+    let result = m.open_result(stmt)?;
     let engine = result.engine?;
     if stmt == 0
         && m.browse_result()
@@ -322,7 +322,7 @@ pub fn insert_table(m: &TabModel, stmt: usize) -> Option<(Engine, RelationRef)> 
 /// connection's `default_schema` while `result.epoch == m.epoch()`, else None. None on SQL
 /// Server.
 pub(crate) fn sql_source(m: &TabModel, stmt: usize) -> Option<(Engine, RelationRef)> {
-    let result = m.results().get(stmt)?;
+    let result = m.open_result(stmt)?;
     let engine = result.engine?;
     // SQL Server rows cannot be edited and its columns carry no source, and a bare name's
     // schema is assumed rather than read from the login, so no free result names a table.

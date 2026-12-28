@@ -18,7 +18,7 @@ use gpui_kit::{
     App, AssetSource, Div, ElementId, Entity, FocusHandle, FontWeight, Global, Hsla,
     InteractiveElement, Interactivity, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Role,
     SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled,
-    TestSupportExt as _, Window, div, px,
+    TestSupportExt as _, Window, div, px, transparent_black,
 };
 
 use crate::keymap::{CHORD_OR, chip_keys};
@@ -867,6 +867,51 @@ pub fn tool_button(
                 .child(icon(glyph, px(16.), color)),
         )
         .accessibility_label(label)
+}
+
+/// The 16 px X that closes the tab it sits in, `(name, ix)`: drawn while `shown`, else once the
+/// pointer is over the tab's `group`. Transparent rather than hidden while idle, so it keeps its
+/// place and hitbox.
+pub fn tab_close(
+    name: &'static str,
+    ix: usize,
+    label: &'static str,
+    group: SharedString,
+    shown: bool,
+    cx: &App,
+) -> ObservedElement<Stateful<Div>> {
+    let theme = cx.theme();
+    let (fg, muted, hover) = (
+        theme.foreground,
+        theme.muted_foreground,
+        theme.secondary_hover,
+    );
+    div()
+        .id((name, ix))
+        .role(Role::Button)
+        .accessibility_id(format!("{name}-{ix}"))
+        .aria_label(label)
+        .test_support()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.))
+        .rounded(px(3.))
+        .text_color(if shown { muted } else { transparent_black() })
+        .group_hover(group, |s| s.text_color(muted))
+        .hover(|s| s.bg(hover).text_color(fg))
+        .child(Icon::new(Icons::X).size_3())
+}
+
+/// `names` as one phrase, such as "a, b and c"; None for none.
+pub fn and_list(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(one.clone()),
+        [rest @ .., last] => Some(format!("{} and {last}", rest.join(", "))),
+    }
 }
 
 /// A dock panel's close X under `id`: a ghost xsmall button with a 12 px X and a "Close" tooltip.

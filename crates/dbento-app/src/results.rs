@@ -120,6 +120,8 @@ pub struct ResultStore {
     ledger: ResultLedger,
     /// What this store has charged to `ledger`; `settle` moves it to `heap_bytes()`.
     charged: usize,
+    /// Once its rows were released: how many it had been sent, late ones included.
+    released: Option<u64>,
 }
 
 /// A batch's shown rows: its first `len` in order, or its last `len` newest first when
@@ -163,6 +165,7 @@ impl ResultStore {
             local: None,
             ledger: ledger.clone(),
             charged: 0,
+            released: None,
         }
     }
 
@@ -183,9 +186,14 @@ impl ResultStore {
         self.charged = now;
     }
 
-    /// Appends `batch`; an empty batch is ignored so every kept batch owns at least one row.
+    /// Appends `batch`; an empty batch is ignored so every kept batch owns at least one row, and
+    /// after `release_rows` one is only counted.
     pub fn push(&mut self, batch: ResultBatch) {
         if batch.is_empty() {
+            return;
+        }
+        if let Some(sent) = &mut self.released {
+            *sent += batch.len() as u64;
             return;
         }
         self.sample_first(&batch);
@@ -496,9 +504,33 @@ impl ResultStore {
             }),
             ledger: ResultLedger::new(),
             charged: 0,
+            released: None,
         };
         copy.settle();
         copy
+    }
+
+    /// Drops every row and the local sort for good, gives their bytes back to the ledger and
+    /// keeps none of the rows still to come; the columns and the end stay.
+    pub fn release_rows(&mut self) {
+        self.released.get_or_insert(self.rows);
+        self.batches = Vec::new();
+        self.windows = Vec::new();
+        self.starts = Vec::new();
+        self.local = None;
+        self.rows = 0;
+        self.heap_bytes = 0;
+        self.settle();
+    }
+
+    /// Whether `release_rows` dropped this store's rows.
+    pub fn released(&self) -> bool {
+        self.released.is_some()
+    }
+
+    /// The rows loaded, or once they were released, the rows it had been sent.
+    pub fn received(&self) -> u64 {
+        self.released.unwrap_or(self.rows)
     }
 
     /// Records how the statement ended.

@@ -171,9 +171,11 @@ pub fn statement_mark(r: &StatementResult, running: bool, paused: bool) -> Statu
     }
 }
 
-/// The run's time: the sum of its ended statements' times; None until one has ended.
+/// The run's time: the sum of its ended, open statements' times; None until one has ended.
 pub fn run_elapsed(results: &[StatementResult]) -> Option<Duration> {
-    let mut times = results.iter().filter_map(|r| r.elapsed).peekable();
+    let mut times = (results.iter().filter(|r| !r.closed))
+        .filter_map(|r| r.elapsed)
+        .peekable();
     times.peek().is_some().then(|| times.sum())
 }
 
@@ -279,7 +281,7 @@ pub fn status_bar(
     let pane = tab.results_pane().read(cx);
     let subject = pane
         .displayed(cx)
-        .or(results.len().checked_sub(1))
+        .or_else(|| results.iter().rposition(|r| !r.closed))
         .map(|ix| &results[ix]);
     if let Some(r) = subject {
         // Once the user ends the wait the write runs on, though its pause still stands.
@@ -321,7 +323,7 @@ pub fn status_bar(
             let rows = match model.awaiting_rows(r.stmt) {
                 Some(_) => "Running\u{2026}".to_owned(),
                 None => kept_rows(r).unwrap_or_else(|| {
-                    row_count(r.store.rows(), model.more_rows(r.stmt) || stopped(r))
+                    row_count(r.store.received(), model.more_rows(r.stmt) || stopped(r))
                 }),
             };
             last = last.child(figure("status-rows", rows));

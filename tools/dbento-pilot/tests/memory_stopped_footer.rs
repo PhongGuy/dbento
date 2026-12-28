@@ -1,5 +1,5 @@
 //! A result stopped at the total memory limit, under gpui-pilot: while the limit is full its
-//! footer says loading does not resume and offers Raise limit; once Close other results frees
+//! footer says loading does not resume and offers Raise limit; once Close results in other tabs frees
 //! the memory it offers Run again, whole at 1280, 900 and 480, and the click loads the rows.
 mod common;
 
@@ -17,7 +17,7 @@ const BIG: &str = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM 
     WHERE n < 15000) SELECT n, printf('%20000d', n) AS pad FROM r";
 const WHOLE: &str = "15,000 rows";
 const NOTE: &str = "Loading stopped: open results reached the memory limit";
-const FULL_TIP: &str = "Loading does not resume by itself. Close other results or raise the limit, \
+const FULL_TIP: &str = "Loading does not resume by itself. Close results in other tabs or raise the limit, \
     then run the query again.";
 const ROOM_TIP: &str = "There is room again. Run the query again to load more.";
 
@@ -184,16 +184,16 @@ async fn a_memory_stopped_result_offers_run_again_once_other_results_close() {
         "full tip {tip:?}"
     );
 
-    // Close other results from the palette, on the stopped tab, frees the other three.
+    // Close results in other tabs, from the palette, on the stopped tab, frees the other three.
     click(&pilot, "title-search").await;
     until(&pilot, "the palette", |t| find_node(t, "palette").is_some()).await;
     pilot
-        .ok("type", json!({ "text": "> close other results" }))
+        .ok("type", json!({ "text": "> close results in other tabs" }))
         .await;
     let row = |t: &Value| {
         (0..40)
             .map(|n| format!("palette-row-{n}"))
-            .find(|id| name(t, id) == Some("Close other results"))
+            .find(|id| name(t, id) == Some("Close results in other tabs"))
     };
     let tree = until(&pilot, "the command row", |t| row(t).is_some()).await;
     click(&pilot, &row(&tree).expect("the row")).await;

@@ -175,7 +175,7 @@ pub use introspect::{
 
 mod classify;
 mod parse_stack;
-pub use classify::{ends_with_session, leading_keyword, makes_only_temporary};
+pub use classify::{changes_session, ends_with_session, leading_keyword, makes_only_temporary};
 mod comments;
 pub use comments::line_comment_ends;
 mod write_check;

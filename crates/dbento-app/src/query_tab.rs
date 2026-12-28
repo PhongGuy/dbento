@@ -58,8 +58,8 @@ use crate::param_memory::{MemoryKey, ParamMemory};
 use crate::params_dialog::{ParamRow, ask_params};
 use crate::pick_row::{ConnectionPick, pick_row, pickable_connections};
 use crate::results_pane::{
-    EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, ShownChanged, clock_hm,
-    format_rows, skip_notice,
+    CloseResults, EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, ShownChanged,
+    clock_hm, format_rows, skip_notice,
 };
 use crate::row_color::tag_mark;
 use crate::run_target::run_range;
@@ -750,6 +750,8 @@ pub enum QueryTabEvent {
     DiskCompare,
     /// The disk banner asked to close the tab whose file is gone.
     DiskClose,
+    /// The results pane asked to close these results, by index.
+    CloseResults(Vec<usize>),
     /// The object tab asked to download its object to a file the user picks.
     DownloadObject(ObjectKey),
 }
@@ -813,6 +815,11 @@ pub struct QueryTab {
     // The editor-over-results split, and the editor height it starts at when set.
     split: Entity<ResizableState>,
     start_height: Option<Pixels>,
+    // The editor's height when the last close hid the results, since the split then stretches the
+    // editor. It counts until the results are drawn again.
+    shown_height: Option<f32>,
+    // Whether `sync_pane` last saw the results hidden.
+    pane_hidden: bool,
     // The "Query N" an untitled tab is named by, and the relation a table tab was opened on.
     number: Option<usize>,
     origin: Option<RelationRef>,
@@ -839,7 +846,7 @@ pub struct QueryTab {
     _browse: Subscription,
     _open_table: Subscription,
     _catalog: Option<Subscription>,
-    _results_events: [Subscription; 4],
+    _results_events: [Subscription; 5],
     _expand_snippet: Subscription,
 }
 
@@ -899,6 +906,7 @@ impl QueryTab {
             this.sync_apply(window, cx);
             this.sync_discard(window, cx);
             this.sync_params(window, cx);
+            this.sync_pane(window, cx);
         });
         // Any user edit leaves the browse SQL behind, so the tab stops browsing for good,
         // once staged edits are discarded.
@@ -969,6 +977,9 @@ impl QueryTab {
             cx.subscribe(&results, |_, _, e: &RetargetEnv, cx| {
                 cx.emit(QueryTabEvent::Retarget(e.0.clone()))
             }),
+            cx.subscribe(&results, |_, _, e: &CloseResults, cx| {
+                cx.emit(QueryTabEvent::CloseResults(e.0.clone()))
+            }),
             // The model does not notify when another result is picked; Count follows the pick.
             cx.subscribe(&results, |_, _, _: &ShownChanged, cx| cx.notify()),
         ];
@@ -1001,6 +1012,8 @@ impl QueryTab {
             draft_task: None,
             split: cx.new(|_| ResizableState::default()),
             start_height: None,
+            shown_height: None,
+            pane_hidden: false,
             number: None,
             origin: None,
             label: None,
@@ -1501,11 +1514,12 @@ impl QueryTab {
         self.start_height = Some(h);
     }
 
-    /// The editor's height as last laid out, else the height it starts at; None when neither
-    /// is known.
+    /// The editor's height beside the results as last laid out, also while they are hidden, else
+    /// the height it starts at; None when neither is known.
     pub fn editor_height(&self, cx: &gpui_kit::App) -> Option<f32> {
         let laid_out = self.split.read(cx).sizes().first().copied();
-        laid_out.or(self.start_height).map(f32::from)
+        self.shown_height
+            .or(laid_out.or(self.start_height).map(f32::from))
     }
 
     /// The model behind this tab.
@@ -1765,6 +1779,17 @@ impl QueryTab {
             }
             CountTool::Off(_) => {}
         }
+    }
+
+    // Follows the last close, which gives the editor the page: its height is kept for the pane's
+    // return, and it takes the keys, which nothing hidden can.
+    fn sync_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hidden = self.model.read(cx).pane_closed();
+        if hidden && !self.pane_hidden {
+            self.shown_height = self.editor_height(cx);
+            self.editor.update(cx, |e, cx| e.focus(window, cx));
+        }
+        self.pane_hidden = hidden;
     }
 
     /// Opens the dialog for a newly pending statement, and closes one whose question went
@@ -2438,7 +2463,7 @@ impl Render for QueryTab {
         });
         // The summary appears once a statement has ended; its timing lives in the result footer.
         let summary = run_elapsed(m.results()).map(|_| {
-            let n = m.results().len();
+            let n = m.results().iter().filter(|r| !r.closed).count();
             let s = if n == 1 { "" } else { "s" };
             format!("{n} statement{s}")
         });
@@ -2740,6 +2765,11 @@ impl Render for QueryTab {
             });
         let editor_max = (crate::shell::content_size(window).height - RESULTS_ROOM).max(EDITOR_MIN);
         let start_height = self.start_height.map(|h| h.min(editor_max));
+        // The split puts the old sizes back as it draws the results again.
+        let results_shown = !self.model.read(cx).pane_closed();
+        if results_shown {
+            self.shown_height = None;
+        }
         // The Editor fills its wrapper, so a click at the wrapper's centre lands in the text.
         // It draws no box of its own: the panel and the toolbar's hairline already frame it.
         let editor = div()
@@ -2847,7 +2877,11 @@ impl Render for QueryTab {
                                     .when_some(start_height, |p, h| p.size(h))
                                     .child(editor),
                             )
-                            .child(resizable_panel().child(self.results.clone())),
+                            .child(
+                                resizable_panel()
+                                    .visible(results_shown)
+                                    .child(self.results.clone()),
+                            ),
                     ),
                 )
             })

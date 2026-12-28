@@ -18,7 +18,8 @@ use dbento_core::{
     ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind, Keyset,
     Outcome, ParamValues, Placeholder, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch,
     RowKey, Sort, SortValue, TxnState, Unguarded, Workspace, WriteQuestion, Writes, browse_sql,
-    keyset_fits, keyset_refusal, render_sql, render_sql_loaded, result_ranges, statement_count,
+    changes_session, keyset_fits, keyset_refusal, render_sql, render_sql_loaded, result_ranges,
+    statement_count,
 };
 use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task};
 
@@ -49,6 +50,7 @@ use crate::tokio_bridge;
 use crate::txn::{self, TabTxn, TxnClock};
 use dbento_core::TransactionMode;
 
+mod tab_close;
 mod tab_count;
 mod tab_txn;
 
@@ -282,6 +284,9 @@ pub struct StatementResult {
     pub count: CountState,
     /// What its end leaves to say: a late failure, or what a stopped write kept.
     pub after: Aftermath,
+    /// The user closed it: its rows are freed and nothing shows it, but its index, text and end
+    /// stay, so later results keep their numbers. A failure told after the close clears this.
+    pub closed: bool,
 }
 
 impl StatementResult {
@@ -427,6 +432,8 @@ pub enum Discard {
     SetSort(Option<Sort>),
     /// Leaving the browse state because the editor's SQL was edited.
     Edit,
+    /// Closing the result at this index, which holds the staged edits.
+    Close(usize),
 }
 
 /// A run waiting on values for its placeholders.
@@ -493,6 +500,15 @@ fn starts_schema_change(engine: Option<Engine>, event: &Event) -> bool {
     match (engine, event) {
         (Some(engine), Event::Executing { sql, .. }) => may_change_schema(engine, sql),
         _ => false,
+    }
+}
+
+// Whether `event` tells of a statement starting that may change what only its session keeps.
+fn leaves_state(engine: Option<Engine>, event: &Event) -> bool {
+    if let Event::Executing { sql, .. } = event {
+        engine.is_none_or(|engine| changes_session(engine, sql))
+    } else {
+        false
     }
 }
 
@@ -701,11 +717,16 @@ pub struct TabModel {
     connected: bool,
     /// The open session reported `Event::SettingsChanged`; a new session clears it.
     settings_changed: bool,
+    /// The open session ran a statement whose effect may end with it, such as a temporary table;
+    /// a new session clears it.
+    session_state: bool,
     /// The tab dropped a session whose settings had changed; the next run is refused once.
     lost_settings: bool,
     /// The open session's database label while a USE keeps it off the configured one.
     current_database: Option<String>,
     results: Vec<StatementResult>,
+    /// The user closed the last open result, and no newer one or pane-only error has come.
+    pane_closed: bool,
     confirm: Option<PendingConfirm>,
     error: Option<String>,
     /// The session's failure to open, with its fix; a session that stopped later has none.
@@ -748,6 +769,8 @@ pub struct TabModel {
     run_start: usize,
     /// The current run's parameter values, so a re-run binds them again.
     run_params: ParamValues,
+    /// The current run was sent as a manual one, whose transaction no report shows at first.
+    manual: bool,
     /// A run waiting on parameter values.
     params_ask: Option<ParamAsk>,
     /// The current run is an explain on this engine in this mode, with `analyze_unavailable`.
@@ -977,9 +1000,11 @@ impl TabModel {
             read_only_level: None,
             connected: false,
             settings_changed: false,
+            session_state: false,
             lost_settings: false,
             current_database: None,
             results: Vec::new(),
+            pane_closed: false,
             confirm: None,
             error: None,
             failure: None,
@@ -1006,6 +1031,7 @@ impl TabModel {
             run_text: None,
             run_start: 0,
             run_params: ParamValues::default(),
+            manual: false,
             params_ask: None,
             explain: None,
             discard_start: 0,
@@ -1116,6 +1142,7 @@ impl TabModel {
             return;
         }
         self.run_params = params.clone();
+        self.manual = self.manual_run();
         if let Some(r) = &self.runner {
             r.send(Command::Run {
                 run_id: self.run_id,
@@ -1123,7 +1150,7 @@ impl TabModel {
                 limits: self.limits,
                 confirm_writes: self.confirms_writes(),
                 params,
-                manual: self.manual_run(),
+                manual: self.manual,
             });
         }
         cx.notify();
@@ -1272,6 +1299,7 @@ impl TabModel {
             .map(|c| (c.engine(), text.to_owned()));
         self.run_start = start;
         self.run_params = ParamValues::default();
+        self.manual = false;
         self.explain = None;
         true
     }
@@ -1373,14 +1401,7 @@ impl TabModel {
     /// A table still being described stops loading instead: its catalog read is interrupted
     /// and its answer dropped. With nothing executing, draining or loading, it does nothing.
     pub fn cancel(&mut self) {
-        if let Some(cap) = self.cap.as_mut().filter(|c| !c.ended) {
-            cap.stopped = true;
-        }
-        // Stopping a load in flight is the user's no to more rows; an idle Stop says nothing.
-        if (self.running && self.append.is_some()) || self.cap.as_ref().is_some_and(|c| c.fetching)
-        {
-            self.auto_blocked = true;
-        }
+        self.refuse_more();
         if self.target_pending.take().is_some() {
             // A target held behind a run has no read yet; the run is already being stopped.
             if !std::mem::take(&mut self.target_queued) {
@@ -1390,8 +1411,26 @@ impl TabModel {
             self.target_sort = None;
             return;
         }
+        self.stop_loading();
+    }
+
+    // `cancel` for the run alone, whatever table waits to load.
+    fn stop_loading(&mut self) {
+        self.refuse_more();
         self.stop_asked |= self.running;
         self.stop_run();
+    }
+
+    // A Stop marks the parked result and keeps rows from loading by themselves.
+    fn refuse_more(&mut self) {
+        if let Some(cap) = self.cap.as_mut().filter(|c| !c.ended) {
+            cap.stopped = true;
+        }
+        // Stopping a load in flight is the user's no to more rows; an idle Stop says nothing.
+        if (self.running && self.append.is_some()) || self.cap.as_ref().is_some_and(|c| c.fetching)
+        {
+            self.auto_blocked = true;
+        }
     }
 
     // The run half of `cancel`.
@@ -1510,7 +1549,13 @@ impl TabModel {
                     *block = DroppedIn::Unclear;
                 }
                 Aftermath::Held if undone => r.after = Aftermath::NotSaved,
-                Aftermath::Held => r.after = cut_write(),
+                Aftermath::Held => {
+                    r.after = cut_write();
+                    // The doubt is news even about a result that was closed.
+                    if std::mem::take(&mut r.closed) {
+                        self.pane_closed = false;
+                    }
+                }
                 Aftermath::Plain
                 | Aftermath::NotSaved
                 | Aftermath::Unsure(_)
@@ -1888,6 +1933,7 @@ impl TabModel {
         // Noted before any filter: a replaced run's statement changed the schema all the same.
         if matches!(event, Event::Executing { .. }) {
             self.schema_owed |= starts_schema_change(self.spec_engine(), &event);
+            self.session_state = self.session_state || leaves_state(self.spec_engine(), &event);
         }
         self.settling = matches!(event, Event::Settling { .. });
         match event {
@@ -1904,6 +1950,7 @@ impl TabModel {
                 self.connected = true;
                 self.connected_at = Some(stamp());
                 self.settings_changed = false;
+                self.session_state = false;
                 self.current_database = None;
                 self.cancel = Some(cancel);
                 self.error = None;
@@ -1922,6 +1969,7 @@ impl TabModel {
                 self.failure =
                     Some(ConnectFailure::new(message.clone(), fix).with_retarget(retarget));
                 self.error = Some(message);
+                self.pane_closed = false;
                 self.failed_at = Some(stamp());
             }
             Event::SettingsChanged { database } => {
@@ -1961,6 +2009,7 @@ impl TabModel {
                 });
                 self.end_count(|_| CountState::Failed(message.clone()));
                 self.error = Some(message);
+                self.pane_closed = false;
                 self.failed_at = Some(stamp());
                 self.failure = None;
                 // No statement of a dead runner ends by itself, so none may stay "running".
@@ -2006,6 +2055,7 @@ impl TabModel {
                     if self.entry(stmt).after == Aftermath::Plain {
                         self.record_settle_failure(Some(stmt), HELD_WRITE);
                         self.entry(stmt).after = Aftermath::Held;
+                        self.open_again(stmt);
                     }
                 }
                 StopNews::Dropped { returned, state } => {
@@ -2046,7 +2096,7 @@ impl TabModel {
                 // A continuation's runner counts only its own rows; result 0 holds them all.
                 let mut outcome = outcome;
                 if let Some(append) = &mut self.append {
-                    outcome.rows = self.results.first().map_or(0, |r| r.store.rows());
+                    outcome.rows = self.results.first().map_or(0, |r| r.store.received());
                     append.outcome = outcome.clone();
                 }
                 // A Fetch that parks after a Stop was sent keeps the Stop for the cut to come.
@@ -2128,6 +2178,10 @@ impl TabModel {
                 let entry = self.entry(stmt);
                 entry.sql = sql;
                 entry.store = ResultStore::with_ledger(columns, &ledger);
+                // Closed before its columns came, it keeps none of its rows either.
+                if entry.closed {
+                    entry.store.release_rows();
+                }
                 entry.writes = Some(writes);
                 entry.session_gen = session_gen;
                 // A result with other column names drops its slot's view for good.
@@ -2276,6 +2330,9 @@ impl TabModel {
                     false => end,
                 };
                 let complete = matches!(end, StatementEnd::Complete(_));
+                // A closed result opens again for a failure or a doubt its user has not seen.
+                let news = matches!(end, StatementEnd::Failed(_))
+                    || after.as_ref().is_some_and(|a| *a != Aftermath::Plain);
                 self.ticking = None;
                 let elapsed = self.browse_elapsed(elapsed);
                 let entry = self.entry(stmt);
@@ -2284,6 +2341,9 @@ impl TabModel {
                 // A continuation adds nothing to say of the browse it continues.
                 if let Some(after) = after {
                     entry.after = after;
+                }
+                if news {
+                    self.open_again(stmt);
                 }
                 if stmt == 0 {
                     self.check_kept(complete);
@@ -2565,6 +2625,7 @@ impl TabModel {
             self.results.clear();
         }
         if self.results.is_empty() {
+            self.pane_closed = false;
             self.results.push(StatementResult {
                 stmt: 0,
                 sql,
@@ -2578,6 +2639,7 @@ impl TabModel {
                 session_gen: 0,
                 count: CountState::Idle,
                 after: Aftermath::Plain,
+                closed: false,
             });
         }
         let store = &mut self.results[0].store;
@@ -2888,6 +2950,7 @@ impl TabModel {
                 .map(KeyView::title)
                 .unwrap_or_default();
             self.results.clear();
+            self.pane_closed = false;
             self.results.push(StatementResult {
                 stmt: 0,
                 sql,
@@ -2901,6 +2964,7 @@ impl TabModel {
                 session_gen: 0,
                 count: CountState::Idle,
                 after: Aftermath::Plain,
+                closed: false,
             });
             self.message_run = self.run_id;
         }
@@ -3133,7 +3197,8 @@ impl TabModel {
         if stmt == 0 && self.browse_result() {
             return false;
         }
-        let Some(store) = self.results.get_mut(stmt).map(|r| &mut r.store) else {
+        let open = self.results.get_mut(stmt).filter(|r| !r.closed);
+        let Some(store) = open.map(|r| &mut r.store) else {
             return false;
         };
         if col >= store.columns().len() || store.local_sort() == sort.map(|d| (col, d)) {
@@ -3278,7 +3343,8 @@ impl TabModel {
 
     /// Answers question `id`. Discard performs the action and, once it took effect, clears
     /// the edits, history and banner; Keep drops the question. Returns the action; None for
-    /// a stale id, or a Discard refused under the fence.
+    /// a stale id, or a Discard refused under the fence. A close needs no session, so the fence
+    /// lets it through.
     pub fn answer_discard(
         &mut self,
         id: u64,
@@ -3289,7 +3355,8 @@ impl TabModel {
             return None;
         }
         // Discard would drop the edits for an action the fence refuses, so the question waits.
-        if discard && self.fence.is_some() {
+        let closes = (self.discard.as_ref()).is_some_and(|q| matches!(q.action, Discard::Close(_)));
+        if discard && self.fence.is_some() && !closes {
             return None;
         }
         let action = self.discard.take()?.action;
@@ -3313,6 +3380,7 @@ impl TabModel {
                 self.explain_at(request.clone(), self.discard_start, cx)
             }
             Discard::Edit => self.clear_browse(cx),
+            Discard::Close(ix) => self.close_discarding(*ix),
             // Recomputed, since the question only held the request. The edits go before
             // `set_browse` emits its run, so that run does not ask again.
             Discard::Filter(_) | Discard::Sort(_) | Discard::SetSort(_) => {
@@ -3349,7 +3417,7 @@ impl TabModel {
     /// state or before the first result of a run has ended.
     pub fn edit_block(&self) -> Option<EditBlock> {
         let state = self.browse.as_ref()?;
-        if !self.results.iter().any(|r| r.store.end().is_some()) {
+        if !(self.results.iter()).any(|r| !r.closed && r.store.end().is_some()) {
             return None;
         }
         let last_run = self.run_text.as_ref().map(|(_, text)| text.as_str());
@@ -3386,6 +3454,9 @@ impl TabModel {
         let last_run = self.run_text.as_ref().map(|(_, text)| text.trim());
         self.results.len() == 1
             && last_run == Some(state.sql().trim())
+            // One opened again after its close has no rows left to edit or continue.
+            && !self.results[0].closed
+            && !self.results[0].store.released()
             && !self.results[0].store.end().is_some_and(failed_or_skipped)
     }
 
@@ -4157,7 +4228,9 @@ impl TabModel {
     /// Ends the run's candidate check: a complete first result keeps those no loaded row has.
     fn check_kept(&mut self, complete: bool) {
         let candidates = std::mem::take(&mut self.kept_check);
-        if !complete || candidates.is_empty() {
+        // Released rows would make every candidate look missing.
+        let gone = (self.results.first()).is_some_and(|r| r.store.released());
+        if !complete || candidates.is_empty() || gone {
             return;
         }
         // One pass over the loaded rows, striking each candidate key found, until none is left.
@@ -4533,6 +4606,8 @@ impl TabModel {
             && !self.running
             && self.save == SaveState::Idle
             && self.target_pending.is_none()
+            // A closed table loads again only when the user runs it.
+            && !self.results.first().is_some_and(|r| r.closed)
         {
             self.fresh_load(cx);
         }
@@ -4626,7 +4701,7 @@ impl TabModel {
 
     /// Whether a parked result has more rows to pull and no pull is in flight.
     pub fn has_more(&self) -> bool {
-        self.paused.is_some() && !self.pulling
+        (self.paused).is_some_and(|stmt| !self.is_closed(stmt)) && !self.pulling
     }
 
     /// Whether the model was closed; it starts nothing new.
@@ -4885,7 +4960,7 @@ impl TabModel {
             && !self.closed
             && !self.stopping
             && self.save == SaveState::Idle;
-        let stmt = self.results.get(ix).filter(|_| idle)?.stmt;
+        let stmt = self.open_result(ix).filter(|_| idle)?.stmt;
         if self.paused == Some(stmt) && !self.pulling {
             Some(ScrollLoad::Pull)
         } else if self.parked_at_cap() == Some(stmt) && self.limits.max_rows.is_some() {
@@ -5056,7 +5131,7 @@ impl TabModel {
     // The gates `can_run_again` and `can_rerun` share. Only read-only statements park, so an
     // expired result needs no write check here.
     fn rerun_ready(&self) -> bool {
-        let Some(last) = self.results.last() else {
+        let Some(last) = self.results.last().filter(|r| !r.closed) else {
             return false;
         };
         let one = self
@@ -5128,7 +5203,7 @@ impl TabModel {
     // as before, with the earlier expiry, so it can be tried again; a failure says why. A
     // memory-budget stop is final.
     fn appended_end(&mut self, stmt: usize, end: StatementEnd) -> StatementEnd {
-        let rows = self.entry(stmt).store.rows();
+        let rows = self.entry(stmt).store.received();
         // A drifted continuation landed nothing however it ended; result 0 stands as before it.
         if let Some(append) = self.append.as_ref().filter(|a| a.drifted) {
             let mut o = append.outcome.clone();
@@ -5187,7 +5262,10 @@ impl TabModel {
     // Only a parked statement is sent a Fetch: one sent while fetching could reach the runner
     // just before it re-parks and extend the stream a second time, and one after a Stop is moot.
     fn fetch(&mut self, more: Option<u64>) {
-        if self.parked_at_cap().is_none() || self.stopping {
+        let open = self
+            .parked_at_cap()
+            .is_some_and(|stmt| !self.is_closed(stmt));
+        if !open || self.stopping {
             return;
         }
         if let (Some(r), Some(cap)) = (&self.runner, &mut self.cap) {
@@ -5508,6 +5586,9 @@ impl TabModel {
                     && !r.store.end().is_some_and(failed_or_skipped)
                 {
                     r.fail_late(&message);
+                    if std::mem::take(&mut r.closed) {
+                        self.pane_closed = false;
+                    }
                 }
                 // Naming the only statement would tell the user nothing.
                 match stmt {
@@ -5591,7 +5672,11 @@ impl TabModel {
         for (ix, end, after) in ends {
             self.results[ix].store.finish(end);
             if self.append.is_none() {
+                let news = after != Aftermath::Plain;
                 self.results[ix].after = after;
+                if news {
+                    self.open_again(self.results[ix].stmt);
+                }
             }
         }
         if cut && let Some(append) = &self.append {
@@ -5605,7 +5690,7 @@ impl TabModel {
     // A statement parked at its cap holds every row it was asked for, so a new run or a close
     // ends it Truncated with the rows it has; anything else is cut by `reason`.
     fn unfinished_end(&self, r: &StatementResult, reason: StopReason) -> StatementEnd {
-        let rows = r.store.rows();
+        let rows = r.store.received();
         if let Some(append) = &self.append {
             let mut t = append.outcome.clone();
             t.rows = rows;
@@ -5631,7 +5716,7 @@ impl TabModel {
             return end;
         }
         StatementEnd::Stopped {
-            rows: self.entry(stmt).store.rows(),
+            rows: self.entry(stmt).store.received(),
             reason: StopReason::User,
         }
     }
@@ -5661,6 +5746,7 @@ impl TabModel {
                         Some((sql.to_owned(), source))
                     })
                     .unwrap_or_default();
+                self.pane_closed = false;
                 self.results.push(StatementResult {
                     stmt,
                     sql,
@@ -5679,6 +5765,7 @@ impl TabModel {
                         CountState::Idle
                     },
                     after: Aftermath::Plain,
+                    closed: false,
                 });
                 self.results.len() - 1
             }

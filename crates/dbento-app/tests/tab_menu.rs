@@ -1,4 +1,4 @@
-//! The tab menu: close, close others, close other results, close all, rename, duplicate and save
+//! The tab menu: close, close others, close results in other tabs, close all, rename, duplicate and save
 //! as query.
 use std::path::PathBuf;
 
@@ -51,6 +51,8 @@ fn the_tab_menu_lists_its_items(cx: &mut TestAppContext) {
     ] {
         assert!(present(cx, o.win, id), "{id}");
     }
+    let others = label_of(cx, o.win, "tab-menu-close-other-results");
+    assert_eq!(others.as_deref(), Some("Close results in other tabs"));
     click_id(cx, o.win, "tab-menu-close");
     assert_eq!(count(cx, &o), 0);
 }

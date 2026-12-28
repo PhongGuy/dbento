@@ -26,9 +26,9 @@ pub enum ResultBody {
 }
 
 /// The statement the body and footer describe: the selected one when valid, else the last
-/// with columns, else the last.
+/// with columns, else the last. A closed result is none of them.
 pub fn body_subject(results: &[StatementResult], selected: Option<usize>) -> Option<usize> {
-    displayed(results, selected).or(results.len().checked_sub(1))
+    displayed(results, selected).or_else(|| results.iter().rposition(|r| !r.closed))
 }
 
 /// The body for `body_subject`; Grid without one.
@@ -118,11 +118,11 @@ fn dml_verb(engine: Option<Engine>, sql: &str) -> Option<&'static str> {
     .find_map(|(k, verb)| k.eq_ignore_ascii_case(keyword).then_some(verb))
 }
 
-/// No results and not `busy` (a running or loading table tab stays quiet): "Run a statement
+/// No open results and not `busy` (a running or loading table tab stays quiet): "Run a statement
 /// with <run_keys>", or "Run to load rows with <run_keys>" for a `deferred` browse (without
 /// " with ..." when unbound); an ended result with columns and no rows "No rows", "No rows
-/// match <filter>" with a filter, or that it failed late or was stopped before any arrived; else
-/// None.
+/// match <filter>" with a filter, or that it failed late, was stopped before any arrived or had
+/// its rows freed by a close; else None.
 pub fn empty_text(
     results: &[StatementResult],
     selected: Option<usize>,
@@ -131,7 +131,7 @@ pub fn empty_text(
     filter: Option<&str>,
     run_keys: Option<&str>,
 ) -> Option<String> {
-    if results.is_empty() {
+    if results.iter().all(|r| r.closed) {
         let prompt = if deferred {
             "Run to load rows"
         } else {
@@ -147,7 +147,11 @@ pub fn empty_text(
     let stopped = matches!(r.store.end(), Some(StatementEnd::Stopped { reason, .. })
         if cut_on_purpose(*reason));
     let late = matches!(r.after, Aftermath::Failed(_));
+    let freed = r.store.received();
     empty.then(|| match filter.filter(|f| !f.is_empty()) {
+        // It had rows until it was closed, and opened again for what came after.
+        _ if freed > 0 && late => failed_late(&format_rows(freed), r),
+        _ if freed > 0 => "Its rows were freed when it was closed".to_owned(),
         _ if late => failed_late(if stopped { "Stopped" } else { "0 rows" }, r),
         _ if stopped => "Stopped before any rows arrived".to_owned(),
         Some(f) => format!("No rows match {f}"),
