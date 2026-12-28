@@ -1,13 +1,17 @@
 //! What goes to a MySQL server and what comes back: scripts, literals, values and counts.
-use crate::support::paging::typed_rows;
+use crate::support::paging::{assert_pages_match, typed_rows};
 use crate::support::{Cell, my_fixtures, run, text};
-use dbento_core::{CellRef, ColumnSource, Engine, Limits, SessionOptions, quote_literal};
+use dbento_core::{
+    Browse, CellRef, ColumnSource, Engine, Limits, SessionOptions, Sort, SortValue, browse_sql,
+    key_filter, quote_literal,
+};
 use mysql_async::prelude::*;
 
 #[test]
 fn mysql_literals_quote_for_either_backslash_mode() {
     assert_eq!(quote_literal(Engine::Mysql, "it's"), "'it''s'");
     assert_eq!(quote_literal(Engine::Mysql, "a\\b"), "_utf8mb4 X'615c62'");
+    assert_eq!(quote_literal(Engine::Mysql, "a\0b"), "_utf8mb4 X'610062'");
 }
 
 #[tokio::test]
@@ -59,6 +63,44 @@ async fn a_backslash_compares_in_every_collation() {
                 let rows = typed_rows(&mut s, &sql, None).await;
                 assert_eq!(rows.len(), 1, "{label}: {sql}");
             }
+        }
+    }
+}
+
+// A filter may hold no NUL, so a text with one is written as hex: the row is found by its key, as a
+// re-read or a foreign key hop asks for it, and a sorted browse pages past it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_with_a_nul_finds_its_row_and_pages() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(
+            "CREATE TABLE nul (k VARCHAR(9) COLLATE utf8mb4_bin PRIMARY KEY, \
+             v VARCHAR(9) COLLATE utf8mb4_bin, g VARCHAR(9)); \
+             INSERT INTO nul VALUES (X'610062', X'610062', X'610062'), \
+             (X'61005c62', X'61005c62', X'780061'), ('ac', X'6100', 'y'), ('b', X'610063', 'z')",
+        )
+        .await;
+        let t = fx.target("nul").await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        for (column, value) in [("k", "a\0b"), ("k", "a\0\\b"), ("g", "a\0b")] {
+            let key = [(column.to_owned(), SortValue::Text(value.to_owned()))];
+            let browse = Browse::new(key_filter(Engine::Mysql, &key), None);
+            let rows = typed_rows(&mut s, &browse_sql(&t, &browse).unwrap(), None).await;
+            let found = rows[0].iter().any(|c| c.cell == text(value));
+            assert_eq!(
+                (rows.len(), found),
+                (1, true),
+                "{label}: {column} {value:?}"
+            );
+        }
+        assert_pages_match(&mut s, &t, &Browse::default(), 1).await;
+        // A sorted cursor still refuses a backslash, so its row stays out of this one.
+        let sort = |descending| Some(Sort::new("v", descending));
+        for descending in [false, true] {
+            let browse = Browse::new(
+                Some("k <> _utf8mb4 X'61005c62'".to_owned()),
+                sort(descending),
+            );
+            assert_pages_match(&mut s, &t, &browse, 1).await;
         }
     }
 }

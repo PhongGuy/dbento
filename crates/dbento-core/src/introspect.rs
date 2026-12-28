@@ -311,8 +311,9 @@ const DUCKDB_EXTRA_KEYWORDS: &[&str] = &[
 
 /// `text` as a quoted string literal for `engine`; on Postgres a backslash switches to `E'..'`
 /// so it reads the same whatever `standard_conforming_strings` says. On MySQL a backslash
-/// switches to a hex literal, which reads the same whatever `NO_BACKSLASH_ESCAPES` says; it is
-/// tagged `_utf8mb4`, since a converted value has a collation that clashes with a column's.
+/// switches to a hex literal, which reads the same whatever `NO_BACKSLASH_ESCAPES` says, and so
+/// does a NUL, which a browse filter may not hold. The literal is tagged `_utf8mb4`, since a
+/// converted value has a collation that clashes with a column's.
 /// SQL Server takes `N'..'`, so non-ASCII text survives, and a backslash is plain text.
 /// MongoDB and Redis have no SQL, so their text comes back unchanged. SurrealDB takes `'..'` with
 /// backslash escapes, and DynamoDB and S3 `'..'` with quotes doubled.
@@ -320,7 +321,7 @@ pub fn quote_literal(engine: Engine, text: &str) -> String {
     if engine == Engine::Mssql {
         return format!("N'{}'", text.replace('\'', "''"));
     }
-    if engine == Engine::Mysql && text.contains('\\') {
+    if engine == Engine::Mysql && text.contains(['\\', '\0']) {
         let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
         return format!("_utf8mb4 X'{hex}'");
     }

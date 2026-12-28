@@ -6,7 +6,7 @@ use super::sorted::{
 };
 use super::{
     Browse, BrowseError, Keyset, Sort, SortValue, browse_count_sql, browse_sql, check_filter,
-    keyset_fits, keyset_refusal,
+    key_filter, keyset_fits, keyset_refusal,
 };
 use crate::CellRef;
 use crate::format::closes_unopened;
@@ -1707,4 +1707,22 @@ fn a_filter_the_engine_would_stop_reading_is_refused() {
             refused(&on(engine), filter);
         }
     }
+}
+
+#[test]
+fn a_mysql_filter_by_a_text_with_a_nul_is_accepted() {
+    for (text, hex) in [("a\0b", "610062"), ("a\0\\b", "61005c62")] {
+        let filter = key_filter(Engine::Mysql, &[("title".to_owned(), txt(text))]).unwrap();
+        assert_eq!(filter, format!("`title` = _utf8mb4 X'{hex}'"));
+        assert_eq!(check_filter(Engine::Mysql, &filter), Ok(()), "{filter}");
+    }
+    // A sorted cursor pages past a NUL, and still refuses a backslash.
+    let next = |value| {
+        browse_sql(
+            &my(),
+            &after("title", false, txt(value), &[("id", num("1"))]),
+        )
+    };
+    assert!(next("a\0b").unwrap().contains("_utf8mb4 X'610062'"));
+    assert_eq!(next("a\0\\b"), Err(unkeyable("title")));
 }

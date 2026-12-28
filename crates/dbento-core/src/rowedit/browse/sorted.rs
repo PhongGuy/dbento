@@ -102,7 +102,8 @@ pub(crate) enum TupleForm {
 /// MySQL's row value comparison uses the composite index, so it keeps the row form.
 pub(crate) const MYSQL_TUPLES: TupleForm = TupleForm::Row;
 
-/// Whether MySQL's hex literal for text holding a backslash round-trips exactly.
+/// Whether a sorted cursor may continue after a MySQL text holding a backslash. A text with a NUL
+/// and no backslash is written as the same hex literal and always may.
 pub(crate) const MYSQL_CONVERT_KEYABLE: bool = false;
 /// Whether MySQL renders DOUBLE as text that parses back to the same value.
 pub(crate) const MYSQL_DOUBLE_KEYABLE: bool = true;
