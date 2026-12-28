@@ -23,7 +23,7 @@ pub use fetch::{check, download};
 pub use install::{InstallKind, RELEASE_BUILD, Reason, install_kind};
 pub use manifest::evaluate;
 pub use notes::{
-    Between, Group, Item, NotesKind, ReleaseEntry, ReleaseNotes, plain_text, release_notes,
+    Between, Group, Issue, Item, NotesKind, ReleaseEntry, ReleaseNotes, plain_text, release_notes,
 };
 pub use sign::verify_manifest;
 

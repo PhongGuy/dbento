@@ -1,10 +1,10 @@
 //! The palette's groups from a sources snapshot and a query.
 use dbento_app::keymap::{self, NEW_TAB_KEYS, RELOAD_WORKSPACE_KEYS};
 use dbento_app::palette::{
-    CatalogStatus, ConnectionSource, Entry, Mode, PaletteCommand, Section, Sources, TableRef,
-    parse_query, prefix_hints, push_recent, sections,
+    CatalogStatus, ConnectionSource, Entry, Mode, PaletteCommand, Part, QuerySource, Section,
+    Sources, TableRef, Tone, parse_query, prefix_hints, push_recent, sections,
 };
-use dbento_core::{RelationKind, RelationRef};
+use dbento_core::{Color, RelationKind, RelationRef};
 use gpui_kit::{SharedString, TestAppContext};
 
 fn t(conn: &str, name: &str) -> TableRef {
@@ -18,12 +18,19 @@ fn conn(name: &str, status: CatalogStatus) -> ConnectionSource {
     ConnectionSource {
         name: name.into(),
         status,
+        color: None,
+    }
+}
+fn query(path: &str, connection: Option<&str>) -> QuerySource {
+    QuerySource {
+        path: path.into(),
+        connection: connection.map(Into::into),
     }
 }
 fn src() -> Sources {
     Sources {
         tables: vec![t("lite", "orders"), t("lite", "customers")],
-        queries: vec!["queries/a.sql".into()],
+        queries: vec![query("queries/a.sql", None)],
         recent: vec![t("lite", "customers")],
         connections: vec![
             conn("lite", CatalogStatus::Ready),
@@ -178,7 +185,9 @@ fn a_connection_not_ready_gets_its_status_row() {
 fn all_mode_caps_tables_and_queries_but_a_single_mode_does_not() {
     let mut s = src();
     s.tables = (0..60).map(|i| t("lite", &format!("t{i}"))).collect();
-    s.queries = (0..30).map(|i| format!("queries/q{i}.sql")).collect();
+    s.queries = (0..30)
+        .map(|i| query(&format!("queries/q{i}.sql"), None))
+        .collect();
     let all = sections(&s, "");
     assert_eq!(all[0].entries.len(), 50);
     assert_eq!(all[1].entries.len(), 20);
@@ -295,9 +304,9 @@ fn recent_tables_move_to_the_front_and_stop_at_twenty() {
 fn a_saved_query_row_drops_the_queries_folder_but_keeps_deeper_ones() {
     let mut s = src();
     s.queries = vec![
-        "queries/reports/monthly.sql".into(),
-        "queries/a.sql".into(),
-        "loose.sql".into(),
+        query("queries/reports/monthly.sql", None),
+        query("queries/a.sql", None),
+        query("loose.sql", None),
     ];
     let labels: Vec<_> = (0..3).map(|i| Entry::Query(i).label(&s)).collect();
     assert_eq!(labels, ["reports/monthly.sql", "a.sql", "loose.sql"]);
@@ -306,7 +315,10 @@ fn a_saved_query_row_drops_the_queries_folder_but_keeps_deeper_ones() {
 #[test]
 fn saved_query_search_still_matches_the_full_path() {
     let mut s = src();
-    s.queries = vec!["queries/reports/monthly.sql".into(), "loose.sql".into()];
+    s.queries = vec![
+        query("queries/reports/monthly.sql", None),
+        query("loose.sql", None),
+    ];
     // "que" only matches inside the hidden "queries/" part.
     assert_eq!(sections(&s, "# que")[0].entries, [Entry::Query(0)]);
 }
@@ -409,4 +421,140 @@ fn the_shell_command_rows_show_only_where_the_app_may_manage_it() {
         sections(&src(), "> keyboard shortcuts")[0].entries,
         [Entry::Command(PaletteCommand::KeyboardShortcuts)]
     );
+}
+
+/// A green `shop`, an uncoloured `lite` and a red connection whose name holds the separator.
+fn coloured() -> Sources {
+    let tagged = |name: &str, color| ConnectionSource {
+        color: Some(color),
+        ..conn(name, CatalogStatus::Ready)
+    };
+    Sources {
+        queries: vec![
+            query("queries/shop/top.sql", Some("shop")),
+            query("queries/lite/top.sql", Some("lite")),
+            query("queries/loose.sql", None),
+            query("queries/gone/top.sql", Some("gone")),
+        ],
+        connections: vec![
+            tagged("shop", Color::Green),
+            conn("lite", CatalogStatus::Ready),
+            tagged("a \u{b7} b", Color::Red),
+        ],
+        ..src()
+    }
+}
+/// An entry, its label and its parts as (text, tone).
+type Labelled = (Entry, &'static str, Vec<(&'static str, Tone)>);
+/// Every kind of entry.
+fn labelled() -> Vec<Labelled> {
+    let sep = (" \u{b7} ", Tone::Gap);
+    vec![
+        (
+            Entry::Table(t("shop", "orders")),
+            "main.orders \u{b7} shop",
+            vec![("main.orders", Tone::Main), sep, ("shop", Tone::Tag)],
+        ),
+        (
+            Entry::Recent(t("a \u{b7} b", "x \u{b7} y")),
+            "main.x \u{b7} y \u{b7} a \u{b7} b",
+            vec![
+                ("main.x \u{b7} y", Tone::Main),
+                sep,
+                ("a \u{b7} b", Tone::Tag),
+            ],
+        ),
+        (
+            Entry::Query(0),
+            "shop/top.sql",
+            vec![("shop/", Tone::Tag), ("top.sql", Tone::Main)],
+        ),
+        (
+            Entry::Query(1),
+            "lite/top.sql",
+            vec![("lite/top.sql", Tone::Main)],
+        ),
+        (
+            Entry::Query(2),
+            "loose.sql",
+            vec![("loose.sql", Tone::Main)],
+        ),
+        (
+            Entry::Query(3),
+            "gone/top.sql",
+            vec![("gone/top.sql", Tone::Main)],
+        ),
+        (
+            Entry::Connection("a \u{b7} b".into()),
+            "a \u{b7} b",
+            vec![("a \u{b7} b", Tone::Main)],
+        ),
+        (
+            Entry::SearchIn("a \u{b7} b".into()),
+            "Search tables in a \u{b7} b",
+            vec![("Search tables in a \u{b7} b", Tone::Main)],
+        ),
+        (
+            Entry::Loading("shop".into()),
+            "Loading tables in shop\u{2026}",
+            vec![("Loading tables in shop\u{2026}", Tone::Main)],
+        ),
+        (
+            Entry::Failed {
+                connection: "shop".into(),
+                message: "no such host".into(),
+            },
+            "Retry shop \u{b7} no such host",
+            vec![("Retry shop", Tone::Main), sep, ("no such host", Tone::Dim)],
+        ),
+        (
+            Entry::Command(PaletteCommand::NewTab),
+            "New tab",
+            vec![("New tab", Tone::Main)],
+        ),
+        (
+            Entry::Shortcut {
+                label: "Copy",
+                keys: Vec::new(),
+            },
+            "Copy",
+            vec![("Copy", Tone::Main)],
+        ),
+        (
+            Entry::NoMatch {
+                connection: "shop".into(),
+                query: "a \u{b7} b".into(),
+            },
+            "No tables in shop match 'a \u{b7} b'",
+            vec![("No tables in shop match 'a \u{b7} b'", Tone::Main)],
+        ),
+    ]
+}
+
+#[test]
+fn a_rows_parts_join_into_its_unchanged_label() {
+    let src = coloured();
+    for (entry, label, parts) in labelled() {
+        let parts: Vec<Part> = parts
+            .into_iter()
+            .map(|(text, tone)| Part {
+                text: text.into(),
+                tone,
+            })
+            .collect();
+        assert_eq!(entry.parts(&src), parts, "{entry:?}");
+        assert_eq!(entry.label(&src), label);
+    }
+}
+
+#[test]
+fn a_row_takes_its_connections_colour() {
+    let src = coloured();
+    let (green, red) = (Some(Color::Green), Some(Color::Red));
+    let expected = [
+        green, red, green, None, None, None, red, red, green, green, None, None, green,
+    ];
+    for ((entry, _, _), color) in labelled().into_iter().zip(expected) {
+        assert_eq!(entry.color(&src), color, "{entry:?}");
+    }
 }

@@ -1,10 +1,11 @@
 //! The command palette: query prefixes, the subsequence ranker, the groups of rows it shows,
 //! and the dialog view that hosts them.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
-use dbento_core::{RelationKind, RelationRef, SavedQuery};
+use dbento_core::{Color, RelationKind, RelationRef, SavedQuery};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::actions::{Cancel, SelectDown, SelectUp};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
@@ -13,16 +14,18 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, TestSupportExt, Window, div, px,
+    StatefulInteractiveElement, Styled, Subscription, TestSupportExt, Window, div, px, rems,
 };
 
 use crate::catalog::CatalogQuery;
 use crate::confirm::frame;
 use crate::keymap::{self, chip_keys};
 use crate::link::LinkState;
+use crate::row_color::{RowLook, name_color, row_look, tint_on};
 use crate::schema_tree::{NodeKey, lone_schema};
+use crate::settings;
 use crate::shell_link;
-use crate::sidebar::Sidebar;
+use crate::sidebar::{Sidebar, color_name};
 use crate::theme::{self, CycleAppearance};
 use crate::ui::{self, Icons};
 
@@ -178,16 +181,27 @@ pub struct ConnectionSource {
     pub name: String,
     /// Its catalog's status.
     pub status: CatalogStatus,
+    /// Its own colour, else its folder's.
+    pub color: Option<Color>,
 }
 
-/// What the palette searches: loaded tables, saved query paths, recent tables (newest first)
+/// One saved query file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuerySource {
+    /// Its path, as the workspace lists it.
+    pub path: String,
+    /// The connection it runs on, if it names one.
+    pub connection: Option<String>,
+}
+
+/// What the palette searches: loaded tables, saved queries, recent tables (newest first)
 /// and every connection in workspace order.
 #[derive(Debug, Clone, Default)]
 pub struct Sources {
     /// Every relation of every Ready catalog.
     pub tables: Vec<TableRef>,
-    /// Saved query paths, as the workspace lists them.
-    pub queries: Vec<String>,
+    /// Saved queries, as the workspace lists them.
+    pub queries: Vec<QuerySource>,
     /// Tables opened this session, newest first.
     pub recent: Vec<TableRef>,
     /// Every connection, in workspace order.
@@ -200,6 +214,14 @@ pub struct Sources {
     pub lone_schemas: BTreeMap<String, String>,
     /// Whether the app may manage the shell command, as [`shell_link::available`] says.
     pub shell_link: bool,
+}
+
+impl Sources {
+    fn color_of(&self, connection: &str) -> Option<Color> {
+        (self.connections.iter())
+            .find(|c| c.name == connection)
+            .and_then(|c| c.color)
+    }
 }
 
 /// A command the palette runs.
@@ -416,6 +438,37 @@ pub enum Entry {
     },
 }
 
+/// How a piece of a row's text is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// In the row's text colour.
+    Main,
+    /// Muted.
+    Dim,
+    /// In a muted form of the connection's colour, or dim when it has none.
+    Tag,
+    /// A separator, drawn as a gap instead of its text.
+    Gap,
+}
+
+/// A piece of a row's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// The text.
+    pub text: String,
+    /// How it is drawn.
+    pub tone: Tone,
+}
+
+impl Part {
+    fn new(text: impl Into<String>, tone: Tone) -> Part {
+        Part {
+            text: text.into(),
+            tone,
+        }
+    }
+}
+
 // Every saved query lives under `queries/`, so the row shows the path below it.
 fn query_label(path: &str) -> String {
     let path = std::path::Path::new(path);
@@ -430,31 +483,62 @@ impl Entry {
     /// lone schema), a query by its path, a connection or status row by name, a command or
     /// shortcut by its label.
     pub fn label(&self, src: &Sources) -> String {
+        self.parts(src).into_iter().map(|p| p.text).collect()
+    }
+
+    /// [`label`](Self::label) in pieces, each with the tone it is drawn in.
+    pub fn parts(&self, src: &Sources) -> Vec<Part> {
+        let main = |text: String| vec![Part::new(text, Tone::Main)];
+        let detailed = |text: String, detail: &str, tone| {
+            vec![
+                Part::new(text, Tone::Main),
+                Part::new(" \u{b7} ", Tone::Gap),
+                Part::new(detail, tone),
+            ]
+        };
         match self {
-            Self::Table(t) | Self::Recent(t) => {
-                format!("{} \u{b7} {}", t.shown(src), t.connection)
+            Self::Table(t) | Self::Recent(t) => detailed(t.shown(src), &t.connection, Tone::Tag),
+            Self::Query(i) => {
+                let path = (src.queries.get(*i)).map_or(String::new(), |q| query_label(&q.path));
+                // Only a coloured connection sets its folder apart from the file's name.
+                let folder = (self.color(src))
+                    .and_then(|_| path.rfind(std::path::is_separator))
+                    .map_or(0, |at| at + 1);
+                if folder == 0 {
+                    return main(path);
+                }
+                let (folder, file) = path.split_at(folder);
+                vec![Part::new(folder, Tone::Tag), Part::new(file, Tone::Main)]
             }
-            Self::Query(i) => src
-                .queries
-                .get(*i)
-                .map(|p| query_label(p))
-                .unwrap_or_default(),
-            Self::Connection(name) => name.clone(),
-            Self::SearchIn(name) => format!("Search tables in {name}"),
-            Self::Loading(name) => format!("Loading tables in {name}\u{2026}"),
+            Self::Connection(name) => main(name.clone()),
+            Self::SearchIn(name) => main(format!("Search tables in {name}")),
+            Self::Loading(name) => main(format!("Loading tables in {name}\u{2026}")),
             Self::Failed {
                 connection,
                 message,
-            } => format!("Retry {connection} \u{b7} {message}"),
-            Self::Command(c) => c.label().to_owned(),
-            Self::Shortcut { label, .. } => (*label).to_owned(),
+            } => detailed(format!("Retry {connection}"), message, Tone::Dim),
+            Self::Command(c) => main(c.label().to_owned()),
+            Self::Shortcut { label, .. } => main((*label).to_owned()),
             Self::NoMatch { connection, query } if query.is_empty() => {
-                format!("No tables in {connection}")
+                main(format!("No tables in {connection}"))
             }
             Self::NoMatch { connection, query } => {
-                format!("No tables in {connection} match '{query}'")
+                main(format!("No tables in {connection} match '{query}'"))
             }
         }
+    }
+
+    /// The colour of the connection the row belongs to; None for a command, a shortcut, a query
+    /// without a connection and a connection the workspace no longer has.
+    pub fn color(&self, src: &Sources) -> Option<Color> {
+        let connection = match self {
+            Self::Table(t) | Self::Recent(t) => &t.connection,
+            Self::Query(i) => src.queries.get(*i)?.connection.as_ref()?,
+            Self::Connection(name) | Self::SearchIn(name) | Self::Loading(name) => name,
+            Self::Failed { connection, .. } | Self::NoMatch { connection, .. } => connection,
+            Self::Command(_) | Self::Shortcut { .. } => return None,
+        };
+        src.color_of(connection)
     }
 
     /// Whether the row can be highlighted and confirmed: every row but a no-match message.
@@ -519,7 +603,10 @@ pub fn sections(src: &Sources, raw: &str) -> Vec<Section> {
         section.entries.extend(no_match(src, query));
         section
     };
-    let queries = |cap| group("Saved queries", src.queries.clone(), cap, &Entry::Query);
+    let queries = |cap| {
+        let texts = src.queries.iter().map(|q| q.path.clone()).collect();
+        group("Saved queries", texts, cap, &Entry::Query)
+    };
     let recent = |cap| {
         let texts = src.recent.iter().map(TableRef::qualified).collect();
         group("Recent tables", texts, cap, &|i| {
@@ -680,6 +767,9 @@ pub struct Palette {
     // The user moved the highlight by key or pointer under the current query; until then
     // changed rows hand the highlight to the first row.
     chose: bool,
+    // The highlighted row's path, for the rows to draw by: they are built while the kit's own
+    // state is being updated, so they can't read it there.
+    lit: Rc<Cell<Option<IndexPath>>>,
     _sidebar: Subscription,
 }
 
@@ -718,12 +808,16 @@ impl Palette {
             connections.push(ConnectionSource {
                 name: name.to_owned(),
                 status,
+                color: conn.effective_color(),
             });
         }
         Sources {
             tables,
             queries: (self.init.queries.iter())
-                .map(|q| q.path().display().to_string())
+                .map(|q| QuerySource {
+                    path: q.path().display().to_string(),
+                    connection: q.connection().map(str::to_owned),
+                })
                 .collect(),
             recent: self.init.recent.clone(),
             connections,
@@ -815,6 +909,15 @@ impl Palette {
         self.shown = shown;
     }
 
+    // Installing new rows can move the kit's highlight without a word, so it is read back once
+    // the frame that installed them is done.
+    fn relight(&mut self, cx: &mut Context<Self>) {
+        let at = self.state.read(cx).selected_index();
+        if self.lit.replace(at) != at {
+            self.state.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     // A highlight the pointer took without moving goes back to the pinned row.
     fn hovered(&mut self, ix: IndexPath, window: &mut Window, cx: &mut Context<Self>) {
         if window.last_input_was_keyboard() {
@@ -888,6 +991,7 @@ impl Render for Palette {
                 .collect()
         });
         self.pin(shown.collect(), query.clone(), window, cx);
+        cx.defer_in(window, |p, _, cx| p.relight(cx));
         let mut command = Command::new(&self.state)
             .bordered(false)
             .filterable(false)
@@ -912,10 +1016,11 @@ impl Render for Palette {
             command = command.footer(move |_, _, cx| footer(&hints, cx));
         }
         let mut n = 0;
-        for section in groups.iter() {
+        for (s, section) in groups.iter().enumerate() {
             let mut group = CommandGroup::new().label(section.title);
-            for entry in &section.entries {
-                let item = row(n, entry.label(&src), entry.keys(cx), entry_icon(entry));
+            for (r, entry) in section.entries.iter().enumerate() {
+                let at = IndexPath::new(r).section(s);
+                let item = row(n, at, entry, &src, Rc::clone(&self.lit), cx);
                 group = group.item(item.disabled(!entry.selectable()));
                 n += 1;
             }
@@ -929,7 +1034,10 @@ impl Render for Palette {
                 let _ = on_query.update(cx, |_, cx| cx.notify());
             })
             .on_select(move |ix, window, cx| {
-                let _ = on_select.update(cx, |p, cx| p.hovered(ix, window, cx));
+                let _ = on_select.update(cx, |p, cx| {
+                    p.lit.set(Some(ix));
+                    p.hovered(ix, window, cx);
+                });
             })
             // With groups only, the path is (group, position in it), as `sections` built them.
             .on_confirm(move |ix, window, cx| {
@@ -998,6 +1106,7 @@ pub fn open(init: PaletteInit, mode: Mode, window: &mut Window, cx: &mut App) ->
         pinned: None,
         under: None,
         chose: false,
+        lit: Rc::default(),
         _sidebar: cx.observe(&sidebar, |p: &mut Palette, _, cx| p.pump(cx)),
     });
     palette.update(cx, |p, cx| p.pump(cx));
@@ -1059,26 +1168,47 @@ fn entry_icon(entry: &Entry) -> IconName {
     }
 }
 
-/// Row `n`: icon, the label with any " · detail" tail muted, and one chip per chord at the
-/// right, grouped as `("palette-keys", n)` labelled with the chords joined by "or".
-fn row(n: usize, label: String, keys: Vec<SharedString>, icon: IconName) -> CommandItem {
+/// Row `n` at path `at`: icon, the label's parts and one chip per chord at the right, grouped as
+/// `("palette-keys", n)` labelled with the chords joined by "or". A coloured connection's row is
+/// filled with its tint, or ringed while `lit` names it.
+fn row(
+    n: usize,
+    at: IndexPath,
+    entry: &Entry,
+    src: &Sources,
+    lit: Rc<Cell<Option<IndexPath>>>,
+    cx: &App,
+) -> CommandItem {
+    let (label, parts) = (entry.label(src), entry.parts(src));
+    let (color, keys, icon) = (entry.color(src), entry.keys(cx), entry_icon(entry));
     CommandItem::new().label(label.clone()).child(move |_, cx| {
-        let (dim, muted) = (theme::dim(cx), cx.theme().muted_foreground);
-        let (main, detail) = match label.split_once(" \u{b7} ") {
-            Some((main, detail)) => (main.to_owned(), Some(detail.to_owned())),
-            None => (label.clone(), None),
-        };
+        let muted = cx.theme().muted_foreground;
+        let tag = color.map_or_else(|| theme::dim(cx), |c| name_color(c, cx));
+        let text = parts.iter().map(|part| {
+            let piece = div().min_w_0().truncate();
+            match part.tone {
+                Tone::Gap => return div().flex_none().w_2(),
+                Tone::Main => piece,
+                Tone::Dim => piece.text_color(muted),
+                Tone::Tag => piece.text_color(tag),
+            }
+            .child(part.text.clone())
+        });
+        let look = row_look(
+            color,
+            lit.get() == Some(at),
+            settings::color_backgrounds(cx),
+        );
         h_flex()
             .id(("palette-row", n))
             .aria_label(label.clone())
             .test_support()
+            .relative()
             .w_full()
             .gap_2()
+            .children(backdrop(n, look, cx))
             .child(ui::icon(icon, px(14.), muted))
-            .child(div().min_w_0().truncate().child(main))
-            .when_some(detail, |el, d| {
-                el.child(div().min_w_0().truncate().text_color(dim).child(d))
-            })
+            .child(h_flex().min_w_0().children(text))
             .child(div().flex_1())
             .when(!keys.is_empty(), |el| {
                 let chips: Vec<String> = keys.iter().map(|k| chip_keys(k)).collect();
@@ -1090,4 +1220,32 @@ fn row(n: usize, label: String, keys: Vec<SharedString>, icon: IconName) -> Comm
                 )
             })
     })
+}
+
+// Row `n`'s tint `("palette-tint", n)` or ring `("palette-ring", n)`, under its content. The kit
+// pads a row by 0.5 by 0.375 rem around ours, so it reaches out that far to fill it.
+fn backdrop(n: usize, look: RowLook, cx: &App) -> Option<impl IntoElement + use<>> {
+    let theme = cx.theme();
+    let area = div()
+        .absolute()
+        .top(rems(-0.375))
+        .bottom(rems(-0.375))
+        .left(rems(-0.5))
+        .right(rems(-0.5))
+        .rounded(theme.radius);
+    match look {
+        RowLook::Plain => None,
+        RowLook::Tinted(color) => Some(
+            area.id(("palette-tint", n))
+                .aria_label(color_name(color))
+                .test_support()
+                .bg(tint_on(theme.popover, color)),
+        ),
+        RowLook::Ringed => Some(
+            area.id(("palette-ring", n))
+                .test_support()
+                .border_1()
+                .border_color(theme.primary),
+        ),
+    }
 }

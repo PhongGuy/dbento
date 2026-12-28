@@ -177,10 +177,3 @@ fn a_drop_into_the_current_folder_writes_nothing(cx: &mut TestAppContext) {
     );
     assert!(!present(cx, s.win, "save-error-ok"));
 }
-
-#[test]
-fn a_selected_row_keeps_its_accent_bar_under_a_drag() {
-    use dbento_app::explorer::{DropBar, drop_bar};
-    assert_eq!(drop_bar(true), DropBar::Accent);
-    assert_eq!(drop_bar(false), DropBar::Drop);
-}

@@ -92,6 +92,13 @@ async fn print_notes(available: &Available) {
             for item in group.items() {
                 let pr = item.pr().map(|n| format!(" (#{n})")).unwrap_or_default();
                 println!("    - {}{pr}", plain_text(item.text()));
+                for issue in item.issues() {
+                    let number = issue
+                        .number()
+                        .map(|n| format!(" (#{n})"))
+                        .unwrap_or_default();
+                    println!("      - {}{number}", plain_text(issue.text()));
+                }
             }
         }
     }

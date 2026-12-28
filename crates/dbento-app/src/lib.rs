@@ -76,6 +76,7 @@ pub mod restore;
 pub mod result_body;
 pub mod results;
 pub mod results_pane;
+pub mod row_color;
 pub mod run_target;
 #[allow(missing_docs)]
 pub mod runner;

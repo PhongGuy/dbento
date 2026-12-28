@@ -21,8 +21,8 @@ use gpui_kit::{
 };
 
 use crate::confirm::{DIALOG_WIDTH, HIDDEN_NOTE, dialog_top, footer, frame, title_row};
+use crate::row_color::tag_mark;
 use crate::scroll::ScrollArea as _;
-use crate::sidebar::tag_color;
 use crate::ui::{Notice, NoticeKind};
 use crate::{theme, ui};
 
@@ -468,13 +468,7 @@ pub fn ask_approval(
                             .child("Unknown connection")
                     }))
             });
-            let dot = color.map(|c| {
-                div()
-                    .flex_none()
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(tag_color(c))
-            });
+            let dot = color.map(|c| tag_mark(Some(c)));
             // A warning edge and title mark an AI asking, not the user's own risky write.
             frame(dialog, DIALOG_WIDTH, Some(warning), cx)
                 .margin_top(dialog_top(window))

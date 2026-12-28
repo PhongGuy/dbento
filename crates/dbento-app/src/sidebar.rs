@@ -32,8 +32,8 @@ use crate::catalog::{
 };
 use crate::confirm::{TextAsk, ask_text};
 use crate::explorer::{
-    DraggedItem, DropBar, ExplorerRow, connection_a11y_id, connection_id, drop_allowed, drop_bar,
-    explorer_rows, folder_id, part_a11y_id, part_id, shown_depth,
+    DraggedItem, ExplorerRow, connection_a11y_id, connection_id, drop_allowed, explorer_rows,
+    folder_id, part_a11y_id, part_id, shown_depth,
 };
 use crate::keymap::{
     NewConnection, OpenSelected, ReloadWorkspace, TreeCollapse, TreeExpand, TreeSelectFirst,
@@ -45,6 +45,7 @@ use crate::keys::{
 use crate::link::{LinkNews, LinkState, merged, shows_read_only};
 use crate::new_index::NEW_INDEX_ENGINES;
 use crate::objects::{s3_url, size_words};
+use crate::row_color::{RowLook, drop_wash, guide_on, row_look, tag_mark, tint_on};
 use crate::runner::RunnerSpec;
 use crate::schema_tree::{
     CatalogRow, CatalogTree, INFERRED_COLUMN_TOOLTIP, LoadRequest, NodeKey, ObjectGroup,
@@ -231,6 +232,14 @@ enum SidebarRow {
 #[derive(Clone)]
 struct CatalogOwner {
     folder: Option<FolderPath>,
+    color: Option<Color>,
+}
+
+/// The colours one row draws with, from its [`RowLook`].
+struct RowPaint {
+    fill: Hsla,
+    guide: Hsla,
+    ring: Option<Hsla>,
 }
 
 /// The explorer's one selected row, keyed by identity so it survives rebuilds and filtering.
@@ -1646,12 +1655,67 @@ impl Sidebar {
             for c in self.tree.rows(conn.name(), depth + 1, &filter) {
                 let owner = CatalogOwner {
                     folder: conn.folder().cloned(),
+                    color: conn.effective_color(),
                 };
                 rows.push(SidebarRow::Catalog(Box::new(c), visible, owner));
                 visible += 1;
             }
         }
         self.rows = Rc::new(rows);
+    }
+
+    /// The colour row `ix` shows: a folder's or connection's own, else the nearest folder's, and
+    /// for a catalog row its connection's. `None` past the last row, `Some(None)` uncoloured.
+    pub fn row_color(&self, ix: usize) -> Option<Option<Color>> {
+        Some(match self.rows.get(ix)? {
+            SidebarRow::Explorer(r) => match &r.item {
+                WorkspaceItem::Folder(_) => self.workspace.folders()[r.index].effective_color(),
+                WorkspaceItem::Connection(_) => {
+                    self.workspace.connections()[r.index].effective_color()
+                }
+            },
+            SidebarRow::Catalog(_, _, owner) => owner.color,
+        })
+    }
+
+    fn row_paint(color: Option<Color>, selected: bool, cx: &App) -> RowPaint {
+        let theme = cx.theme();
+        let plain = RowPaint {
+            fill: if selected {
+                theme.list_active
+            } else {
+                theme.sidebar
+            },
+            guide: theme.border,
+            ring: None,
+        };
+        match row_look(color, selected, settings::color_backgrounds(cx)) {
+            RowLook::Plain => plain,
+            RowLook::Ringed => RowPaint {
+                ring: Some(theme.primary),
+                ..plain
+            },
+            RowLook::Tinted(color) => {
+                let fill = tint_on(theme.sidebar, color);
+                RowPaint {
+                    fill,
+                    guide: guide_on(fill, cx),
+                    ring: None,
+                }
+            }
+        }
+    }
+
+    // The three edges beside the accent bar, which closes the ring on the left. Absolute, so a
+    // selected row keeps its layout.
+    fn ring(color: Hsla) -> gpui_kit::Div {
+        div()
+            .absolute()
+            .inset_0()
+            .border_t_1()
+            .border_r_1()
+            .border_b_1()
+            .border_color(color)
     }
 
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1700,15 +1764,9 @@ impl Sidebar {
     fn drop_target<E: StatefulInteractiveElement>(
         row: E,
         target: Option<FolderPath>,
-        selected: bool,
         cx: &mut Context<Self>,
     ) -> E {
-        let theme = cx.theme();
-        let wash = theme.drop_target;
-        let bar = match drop_bar(selected) {
-            DropBar::Accent => theme.primary,
-            DropBar::Drop => theme.drag_border,
-        };
+        let (wash, bar) = (drop_wash(cx), cx.theme().primary);
         let allowed = target.clone();
         row.can_drop(move |d, _, _| {
             d.downcast_ref::<DraggedItem>()
@@ -1765,23 +1823,16 @@ impl Sidebar {
     fn explorer_row(&mut self, row: &ExplorerRow, cx: &mut Context<Self>) -> AnyElement {
         let dim = theme::dim(cx);
         let theme = cx.theme();
-        let (active, muted, accent, chrome, guide) = (
-            theme.list_active,
-            theme.muted_foreground,
-            theme.primary,
-            theme.sidebar,
-            theme.border,
-        );
+        let (muted, accent) = (theme.muted_foreground, theme.primary);
         let ws = Arc::clone(&self.workspace);
-        let base = Self::row_base(row.depth, guide, settings::active_metrics(cx).tree_row)
-            .cursor_pointer();
+        let height = settings::active_metrics(cx).tree_row;
         let lead = || div().w(px(LEAD)).flex_none().flex().justify_center();
         match &row.item {
             WorkspaceItem::Folder(path) => {
-                // A tagged folder marks itself with a dot and a stripe in its colour; no wash.
+                // A tagged folder marks itself with a square, a stripe and a tint in its colour.
                 let color = ws.folders()[row.index].effective_color();
                 let selected = self.selection.as_ref() == Some(&Selection::Folder(path.clone()));
-                let bg = if selected { active } else { chrome };
+                let paint = Self::row_paint(color, selected, cx);
                 // The row selects; only the chevron collapses, keeping its click to itself.
                 let toggle = lead()
                     .id(part_id("folder-toggle", path.as_str()))
@@ -1796,18 +1847,20 @@ impl Sidebar {
                             }
                         }
                     }));
-                let row_el = base
+                let row_el = Self::row_base(row.depth, paint.guide, height)
+                    .cursor_pointer()
                     .id(folder_id(path))
                     .role(Role::TreeItem)
                     .aria_label(path.as_str().to_owned())
                     .aria_selected(selected)
                     .test_support()
-                    .bg(bg)
+                    .bg(paint.fill)
                     .border_color(if selected {
                         accent
                     } else {
-                        color.map_or(chrome, tag_color)
+                        color.map_or(paint.fill, tag_color)
                     })
+                    .children(paint.ring.map(Self::ring))
                     .on_click(cx.listener({
                         let path = path.clone();
                         move |this, _, window, cx| {
@@ -1824,22 +1877,18 @@ impl Sidebar {
                         }),
                         muted,
                     ))
-                    // The dot's slot is always reserved, as on connection rows.
+                    // The mark's slot is always reserved, as on connection rows.
                     .child(
-                        div()
+                        tag_mark(color)
                             .id(part_id("folder-dot", path.as_str()))
                             .aria_label(color.map_or("none", color_name))
-                            .test_support()
-                            .size(px(8.))
-                            .flex_none()
-                            .rounded_full()
-                            .when_some(color, |dot, c| dot.bg(tag_color(c))),
+                            .test_support(),
                     )
                     .child(div().min_w_0().truncate().child(path.name().to_owned()));
                 let target = ExplorerTarget::from(row);
                 let row_el = Self::menu_target(row_el, target, cx);
                 let row_el = Self::draggable(row_el, row.item.clone());
-                Self::drop_target(row_el, Some(path.clone()), selected, cx).into_any_element()
+                Self::drop_target(row_el, Some(path.clone()), cx).into_any_element()
             }
             WorkspaceItem::Connection(_) => {
                 let (ix, c) = (row.index, &ws.connections()[row.index]);
@@ -1856,20 +1905,19 @@ impl Sidebar {
                             this.toggle_node(key.clone(), cx);
                         }
                     }));
-                // The dot's slot is always reserved, so tagged and untagged names line up.
-                let dot = div().size(px(8.)).flex_none().rounded_full();
-                let dot = match c.effective_color() {
-                    Some(color) => dot
+                // The mark's slot is always reserved, so tagged and untagged names line up.
+                let mark = tag_mark(c.effective_color());
+                let mark = match c.effective_color() {
+                    Some(color) => mark
                         .id(part_id("connection-color", c.name()))
                         .aria_label(color_name(color))
                         .test_support()
-                        .bg(tag_color(color))
                         .into_any_element(),
-                    None => dot.into_any_element(),
+                    None => mark.into_any_element(),
                 };
                 let selected =
                     self.selection.as_ref() == Some(&Selection::Connection(c.name().to_owned()));
-                let bg = if selected { active } else { chrome };
+                let paint = Self::row_paint(c.effective_color(), selected, cx);
                 let tip: SharedString = connection_tooltip(c).into();
                 // The edit button shows only on the hovered or selected row, and keeps its click
                 // to itself so it never opens a tab. Its kinds start outside `connection-`, so
@@ -1923,15 +1971,17 @@ impl Sidebar {
                 let link = self.link(c.name());
                 let listed =
                     link == LinkState::Idle && matches!(c.databases(), Some(Databases::Listed(_)));
-                let row_el = base
+                let row_el = Self::row_base(row.depth, paint.guide, height)
+                    .cursor_pointer()
                     .id(connection_id(c.name()))
                     .role(Role::TreeItem)
                     .accessibility_id(connection_a11y_id(c.name()))
                     .aria_label(c.name().to_owned())
                     .aria_selected(selected)
                     .test_support()
-                    .bg(bg)
-                    .border_color(if selected { accent } else { bg })
+                    .bg(paint.fill)
+                    .border_color(if selected { accent } else { paint.fill })
+                    .children(paint.ring.map(Self::ring))
                     // Every click selects; the second click of a double click toggles, as the
                     // chevron does, so a triple click toggles once. Enter and + open a tab.
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
@@ -1957,7 +2007,7 @@ impl Sidebar {
                     })
                     .child(toggle)
                     .child(Self::glyph(Some(engine_icon(c.engine())), muted))
-                    .child(dot)
+                    .child(mark)
                     .child(div().min_w_0().truncate().child(c.name().to_owned()))
                     .when_some(link_glyph(c.name(), &link, cx), |row, glyph| {
                         row.child(glyph)
@@ -1981,7 +2031,7 @@ impl Sidebar {
                 let target = ExplorerTarget::from(row);
                 let row_el = Self::menu_target(row_el, target, cx);
                 let row_el = Self::draggable(row_el, row.item.clone());
-                Self::drop_target(row_el, c.folder().cloned(), selected, cx).into_any_element()
+                Self::drop_target(row_el, c.folder().cloned(), cx).into_any_element()
             }
         }
     }
@@ -2011,14 +2061,7 @@ impl Sidebar {
     ) -> AnyElement {
         let dim = theme::dim(cx);
         let theme = cx.theme();
-        let (muted, danger, chrome, guide, accent, active) = (
-            theme.muted_foreground,
-            theme.danger,
-            theme.sidebar,
-            theme.border,
-            theme.primary,
-            theme.list_active,
-        );
+        let (muted, danger, accent) = (theme.muted_foreground, theme.danger, theme.primary);
         let (mono, mono_size) = (theme.mono_font_family.clone(), theme.mono_font_size);
         let mono_dim = |text: String| {
             div()
@@ -2102,20 +2145,22 @@ impl Sidebar {
                 expandable && self.selection.as_ref() == Some(&Selection::Node(row.key.clone()))
             }
         };
-        let bg = if selected { active } else { chrome };
-        let base = Self::row_base(row.depth, guide, settings::active_metrics(cx).tree_row)
+        let paint = Self::row_paint(owner.color, selected, cx);
+        let height = settings::active_metrics(cx).tree_row;
+        let base = Self::row_base(row.depth, paint.guide, height)
             .id(("tree-row", visible))
             .role(Role::TreeItem)
             .aria_label(row.aria.clone())
             .aria_selected(selected)
             .test_support()
-            .bg(bg)
-            .border_color(if selected { accent } else { bg })
+            .bg(paint.fill)
+            .border_color(if selected { accent } else { paint.fill })
+            .children(paint.ring.map(Self::ring))
             .child(lead)
             .child(Self::glyph(icon, tint));
         // A drop on a catalog row lands in its connection's folder; a right-click opens the
         // row's own menu, never the connection's.
-        let base = Self::drop_target(base, owner.folder.clone(), selected, cx);
+        let base = Self::drop_target(base, owner.folder.clone(), cx);
         let target = ExplorerTarget::from(row);
         let base = Self::menu_target(base, target, cx);
         let base = if expandable {
@@ -2452,10 +2497,12 @@ fn link_glyph(conn: &str, link: &LinkState, cx: &App) -> Option<AnyElement> {
         ),
         LinkState::Connected => (
             link.word().to_owned(),
+            // Hollow and round, where a colour tag is a filled square.
             div()
-                .size(px(6.))
+                .size(px(8.))
                 .rounded_full()
-                .bg(theme.success)
+                .border_1()
+                .border_color(theme.success)
                 .into_any_element(),
         ),
         LinkState::Failed(e) => (
@@ -2514,7 +2561,7 @@ fn listed_marker(conn: &str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The dot color of a tag: one fixed hue per color, readable on both themes.
+/// The color of a tag's mark: one fixed hue per color, readable on both themes.
 pub fn tag_color(color: Color) -> Hsla {
     let (hue, sat, light) = match color {
         Color::Red => (0., 0.80, 0.55),

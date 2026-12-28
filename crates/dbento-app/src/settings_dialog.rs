@@ -562,6 +562,7 @@ impl SettingsView {
         let control = match entry.key {
             "theme" => self.theme_control(window, cx).into_any_element(),
             "density" => self.density_control(window, cx).into_any_element(),
+            "color-backgrounds" => self.color_backgrounds_control(cx),
             "keymap-file" => self.keymap_file_control(cx),
             "keymap-problems" => Self::keymap_problems_control(cx),
             "load-on-scroll" => self.load_on_scroll_control(cx),
@@ -612,6 +613,19 @@ impl SettingsView {
             window,
             cx,
         )
+    }
+
+    // The switch for the tint behind coloured folders' and connections' rows.
+    fn color_backgrounds_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        let store = self.store.clone();
+        Checkbox::new("settings-color-backgrounds")
+            .accessibility_label("Folder and connection backgrounds")
+            .checked(self.store.read(cx).get().color_backgrounds)
+            .on_click(move |checked: &bool, _, cx| {
+                let on = *checked;
+                store.update(cx, |s, cx| s.change(cx, |v| v.color_backgrounds = on));
+            })
+            .into_any_element()
     }
 
     fn font_line(&self, t: FontTarget, cx: &mut Context<Self>) -> AnyElement {

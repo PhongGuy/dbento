@@ -1,4 +1,4 @@
-//! One connection row as every connection picker draws it: the tag dot, the name, the
+//! One connection row as every connection picker draws it: the color tag, the name, the
 //! engine and the read-only lock, so the query toolbar, history filter and pick dialog agree.
 
 use dbento_core::{Color, ConnectionConfig, Workspace};
@@ -7,7 +7,8 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, TestSupportExt, WeakEntity, div, px,
 };
 
-use crate::sidebar::{Sidebar, color_name, tag_color};
+use crate::row_color::tag_mark;
+use crate::sidebar::{Sidebar, color_name};
 use crate::theme;
 use crate::ui::{self, Icons};
 
@@ -53,7 +54,7 @@ pub fn pickable_connections(
 }
 
 /// An 8 px slot, `"<prefix>-slot"`, that every row keeps so names line up; a tagged row fills
-/// it with the dot `"<prefix>-dot"` labelled by its colour.
+/// it with the mark `"<prefix>-dot"` labelled by its colour.
 pub fn dot_slot(prefix: &str, n: usize, color: Option<Color>) -> impl IntoElement {
     let slot = div()
         .id(ElementId::named_usize(format!("{prefix}-slot"), n))
@@ -61,13 +62,10 @@ pub fn dot_slot(prefix: &str, n: usize, color: Option<Color>) -> impl IntoElemen
         .size(px(8.))
         .flex_none();
     let dot = color.map(|c| {
-        div()
+        tag_mark(Some(c))
             .id(ElementId::named_usize(format!("{prefix}-dot"), n))
             .aria_label(color_name(c))
             .test_support()
-            .size_full()
-            .rounded_full()
-            .bg(tag_color(c))
     });
     slot.children(dot)
 }
