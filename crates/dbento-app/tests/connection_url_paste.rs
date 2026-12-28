@@ -541,10 +541,12 @@ fn save_and_test_refuse_a_login_typed_as_a_server_or_file(cx: &mut TestAppContex
         assert!(!says.contains("Q9z"), "{says}");
         // Paste URL refuses some of these texts too, so no message may send the user there.
         assert!(!says.contains("Paste URL"), "{field:?}: {says}");
-        let alone = match field {
-            Field::Path => "Type only the file's path here.",
-            Field::Endpoint => "Type the address alone.",
-            _ => "Type only the host here;",
+        let alone = if field == Field::Path {
+            "Type only the file's path here."
+        } else if field == Field::Endpoint {
+            "Type the address alone."
+        } else {
+            "Type only the host here;"
         };
         assert!(says.contains(alone), "{field:?}: {says}");
         let at = form(cx, &o).read_with(cx, |f, _| f.error_field());
