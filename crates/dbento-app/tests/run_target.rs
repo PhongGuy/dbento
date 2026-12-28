@@ -100,16 +100,23 @@ fn a_comment_ends_at_a_lone_carriage_return_where_the_engine_ends_it() {
     assert_eq!(runs(Mssql, swapped, "SELECT"), "-- c\rSELECT 1");
 }
 
-// A SurrealDB unit starts at its first token, so no comment ever leads one.
+// A SurrealDB unit starts at its first token, or at a comment before it that only some versions end
+// there: one that reads on must see the comment, not the code behind it alone.
 #[test]
 fn a_surrealdb_comment_ends_at_every_line_end_it_knows() {
     for end in ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+        let lead = match end {
+            '\n' => String::new(),
+            _ => format!("-- c{end}"),
+        };
         let sql = format!("RETURN 1; -- c{end}DELETE t");
         assert_eq!(runs(Surrealdb, &sql, "RETURN"), "RETURN 1;", "{end:?}");
-        assert_eq!(runs(Surrealdb, &sql, "DELETE"), "DELETE t", "{end:?}");
+        let delete = format!("{lead}DELETE t");
+        assert_eq!(runs(Surrealdb, &sql, "DELETE"), delete, "{end:?}");
         let swapped = format!("DELETE t; -- c{end}RETURN 1");
         assert_eq!(runs(Surrealdb, &swapped, "DELETE"), "DELETE t;", "{end:?}");
-        assert_eq!(runs(Surrealdb, &swapped, "RETURN"), "RETURN 1", "{end:?}");
+        let ret = format!("{lead}RETURN 1");
+        assert_eq!(runs(Surrealdb, &swapped, "RETURN"), ret, "{end:?}");
     }
 }
 

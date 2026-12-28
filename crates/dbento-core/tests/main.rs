@@ -288,6 +288,7 @@ mod statement_ranges;
 mod support;
 mod surreal_cancel;
 mod surreal_catalog;
+mod surreal_comments;
 mod surreal_connect;
 mod surreal_crate;
 mod surreal_dispatch;

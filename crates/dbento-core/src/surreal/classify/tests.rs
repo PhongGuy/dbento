@@ -643,5 +643,67 @@ fn a_text_that_was_a_lex_error_still_asks() {
     assert_eq!(unguarded("RETURN 1.. / 2; DELETE x"), [DeleteWithoutWhere]);
 }
 
+/// Each way some version ends a line comment and another does not, behind each marker.
+fn disputed_ends() -> impl Iterator<Item = (&'static str, char)> {
+    ["--", "//", "#"]
+        .into_iter()
+        .flat_map(|marker| ['\r', '\u{85}', '\u{2028}', '\u{2029}'].map(|end| (marker, end)))
+}
+
+// One version reads the condition, another takes it for a comment and changes the whole table.
+#[test]
+fn a_where_that_may_be_a_comment_guards_nothing() {
+    for (marker, end) in disputed_ends() {
+        let src = format!("UPDATE t SET a=1 {marker} c{end} WHERE id=1");
+        assert_eq!(unguarded(&src), [UpdateWithoutWhere], "{src:?}");
+        let src = format!("DELETE t {marker} c{end}\n WHERE id=1");
+        assert_eq!(unguarded(&src), [], "only blanks are disputed: {src:?}");
+    }
+    assert_eq!(unguarded("DELETE t -- c\r\n WHERE id=1"), []);
+}
+
+#[test]
+fn a_write_that_any_version_sees_past_a_comment_asks() {
+    for (marker, end) in disputed_ends() {
+        for src in [
+            format!("{marker} c{end}DELETE t;"),
+            format!("{marker} c{end}/*\nDELETE t; -- */"),
+            format!("{marker} c{end}'\nDELETE t; -- '"),
+            format!("SELECT 1 {marker} c{end}, '\n; DELETE t; -- '"),
+        ] {
+            let class = surreal_classification(&src);
+            let found = (class.writes, class.unguarded);
+            assert_eq!(found, (Writes::Yes, vec![DeleteWithoutWhere]), "{src:?}");
+        }
+    }
+}
+
+// Neither way to end the comment, nor a flip of every slash, shows the write; the raw text does.
+#[test]
+fn a_doubtful_slash_in_one_way_to_end_comments_still_asks() {
+    let src = "SELECT 1 -- c\r/*\n; RETURN true || 1.. / 2; RETURN /\"/ && a:..; CREATE zz; \
+               RETURN /\"/ -- */";
+    assert_ne!(writes(src), Writes::No);
+}
+
+// A text that one version refuses is not known to be a plain read there.
+#[test]
+fn a_text_only_one_version_can_read_asks() {
+    assert_eq!(writes("SELECT 1 -- c\r'open"), Writes::Unknown);
+    assert_eq!(writes("SELECT 1 -- c\r/*\n'open */"), Writes::Unknown);
+    // What stands ahead of the error is still named.
+    let class = surreal_classification("DELETE t -- c\r;\n'open");
+    let found = (class.writes, class.unguarded);
+    assert_eq!(found, (Writes::Yes, vec![DeleteWithoutWhere]));
+}
+
+// Alone, the statement ahead of the last comment holds a regex that nothing closes.
+#[test]
+fn a_doubtful_slash_beside_a_disputed_comment_always_asks() {
+    let src = "-- c\rRETURN a.? / 2 // d";
+    assert_eq!(writes("RETURN a.? / 2"), Writes::Unknown);
+    assert_eq!(writes(src), Writes::Unknown);
+}
+
 #[cfg(feature = "surrealdb")]
 mod server;

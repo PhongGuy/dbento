@@ -133,8 +133,8 @@ fn mysql_label(sql: &str) -> Option<String> {
         .then_some(label)
 }
 
-/// SurrealQL's first word, when no slash before or after it can be read in two ways and no write
-/// stands inside the statement.
+/// SurrealQL's first word, when no slash or comment before or after it can be read in two ways and
+/// no write stands inside the statement.
 fn surreal_label(sql: &str) -> Option<String> {
     use crate::surreal::lex::{doubt, lex};
     let (toks, error) = lex(sql);

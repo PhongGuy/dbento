@@ -432,7 +432,9 @@ fn may_persist(
     match state {
         // A tracked state reads unknown only once the session is gone, so nothing is sent.
         TxnState::Unknown if tracked => false,
-        TxnState::Unknown => c.writes != Writes::No || leads_with_sqlite_end(sql),
+        TxnState::Unknown => {
+            c.writes != Writes::No || leads_with_sqlite_end(sql) || joined_commit(engine, sql, c)
+        }
         // With no transaction open, steering one or setting a session option saves nothing.
         // COMMIT stays in, since a form such as COMMIT PREPARED saves without one.
         TxnState::Idle => {
@@ -462,7 +464,9 @@ fn may_commit(engine: Engine, sql: &str, c: &Classification) -> bool {
         }
         Engine::Mssql => c.transaction_control || mssql_executes(sql),
         Engine::Redis => runs_exec(sql),
-        Engine::Surrealdb => may_lead_with(engine, sql, &["COMMIT"]),
+        Engine::Surrealdb => {
+            may_lead_with(engine, sql, &["COMMIT"]) || joined_commit(engine, sql, c)
+        }
         // Dbento runs no transaction on these.
         Engine::Mongodb | Engine::Dynamodb | Engine::S3 => false,
     }
@@ -491,6 +495,17 @@ fn leads_with_sqlite_end(sql: &str) -> bool {
 fn may_lead_with(engine: Engine, sql: &str, words: &[&str]) -> bool {
     let read = leading_words(engine, sql, true);
     read.iter().any(|word| is_any(word, words))
+}
+
+/// Whether `sql` is a SurrealDB text in which a comment that not all versions end alike may have
+/// joined a COMMIT to other statements. In one that writes it may also be a statement that nobody
+/// could read, which alone counts as one that may commit.
+fn joined_commit(engine: Engine, sql: &str, c: &Classification) -> bool {
+    engine == Engine::Surrealdb
+        && match c.writes {
+            Writes::No => crate::surreal::units::disputed_commit(sql),
+            Writes::Yes | Writes::Unknown => crate::surreal::lex::dispute(sql).is_some(),
+        }
 }
 
 /// Whether a command line of `sql` is Redis's EXEC, quoted or not.
@@ -696,6 +711,9 @@ mod tests {
             (Surrealdb, "-- c\rfoo\nCOMMIT", true),
             (Surrealdb, "-- c\rCOMMIT\nfoo", true),
             (Surrealdb, "-- COMMIT\nBEGIN", false),
+            // Sent as one text, since the versions cut it in different places.
+            (Surrealdb, "SELECT 1 -- c\r; COMMIT", true),
+            (Surrealdb, "SELECT 1 -- c\r/*\n; COMMIT -- */", true),
             (Redis, "\"EXEC\"", true),
             (Redis, "# c\nexec", true),
             (Redis, "# EXEC", false),
@@ -703,6 +721,27 @@ mod tests {
         ] {
             assert_eq!(may_commit(engine, sql, &class), want, "{engine:?} {sql:?}");
         }
+    }
+
+    /// The COMMIT was a text of its own before the disputed comment joined it to what is ahead.
+    #[test]
+    fn a_commit_behind_a_disputed_comment_may_persist() {
+        let engine = Engine::Surrealdb;
+        for (sql, writes, want) in [
+            ("SELECT 1 -- c\r; COMMIT", Writes::No, true),
+            ("SELECT 1 -- c\r, commit", Writes::No, false),
+            // One of the joined statements may be one that could not be read.
+            ("RETURN fn::a() -- c\r; CREATE a", Writes::Yes, true),
+        ] {
+            let class = Classification {
+                writes,
+                ..steering()
+            };
+            let persists = may_persist(engine, false, sql, &class, TxnState::Unknown);
+            assert_eq!(persists, want, "{sql:?}");
+            assert_eq!(may_commit(engine, sql, &class), want, "{sql:?}");
+        }
+        assert!(!may_commit(engine, "CREATE a -- c\r\n", &steering()));
     }
 
     /// Postgres nests comments, so the harmless word this scan finds stands in one.

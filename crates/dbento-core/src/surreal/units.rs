@@ -7,7 +7,7 @@ pub(crate) mod saves;
 
 use std::ops::Range;
 
-use super::lex::{Kind, LexError, Tok, alternate, lex, on_path, strict};
+use super::lex::{Kind, LexError, Tok, alternates, code_start, dispute, lex, on_path, stricts};
 
 /// A top-level `USE` wholly made of literal names; `None` keeps that part of the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,9 +27,11 @@ pub(crate) enum UnitKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unit {
     /// From the first token to the closing `;` or last token; to the end of the text after a
-    /// lex error.
+    /// lex error. A comment that not all versions end alike belongs to it: it starts there at the
+    /// latest and, as the last unit, runs to the end of the text.
     pub(crate) range: Range<usize>,
-    /// Non-empty top-level statements in the unit.
+    /// Non-empty top-level statements in the unit, by the reading that finds most of them where
+    /// a comment is disputed.
     pub(crate) statements: usize,
     pub(crate) kind: UnitKind,
     /// The unit holds a `USE` that `execute` must refuse: inside a multi-statement unit, nested,
@@ -46,6 +48,8 @@ struct Statement {
     toks: Range<usize>,
     range: Range<usize>,
     lex_error: bool,
+    /// More than one only where the readings cannot agree on the cuts.
+    count: usize,
 }
 
 impl Statement {
@@ -59,9 +63,13 @@ impl Statement {
 /// The script's units in order; a script of only comments and `;` has none.
 pub(crate) fn units(src: &str) -> Vec<Unit> {
     let (toks, error) = lex(src);
-    let second = alternate(src);
-    let doubt = first_doubt(src, &toks, second.as_deref());
-    let statements = statements(src, &toks, error);
+    let others = alternates(src);
+    let (statements, doubt) = if dispute(src).is_some() {
+        (disputed_statements(src, &toks, error, &others), None)
+    } else {
+        let doubt = first_doubt(src, &toks, &others);
+        (statements(src, &toks, error), doubt)
+    };
     let mut out = Vec::new();
     let mut first = 0;
     while first < statements.len() {
@@ -75,14 +83,7 @@ pub(crate) fn units(src: &str) -> Vec<Unit> {
         {
             last = statements.len() - 1;
         }
-        out.push(unit(
-            src,
-            &toks,
-            second.as_deref(),
-            &statements[first],
-            &statements[last],
-            last - first + 1,
-        ));
+        out.push(unit(src, &toks, &others, &statements[first..=last]));
         first = last + 1;
     }
     out
@@ -105,17 +106,97 @@ pub(crate) fn result_ranges(src: &str) -> Vec<Range<usize>> {
 /// reading the server took agrees with `statements` in its `begin` frame.
 pub(crate) fn statement_count(src: &str) -> usize {
     let primary = units(src).iter().map(|unit| unit.statements).sum();
-    let second = alternate(src).map_or(0, |second| statements(src, &second, None).len());
-    usize::max(primary, second)
+    let others = alternates(src);
+    let counts = others.iter().map(|toks| statements(src, toks, None).len());
+    counts.fold(primary, usize::max)
 }
 
-// The first byte where another lexer reading, `second` or the strict one, cuts the text
-// differently from `toks`.
-fn first_doubt(src: &str, toks: &[Tok], second: Option<&[Tok]>) -> Option<usize> {
-    let (strict, _) = strict(src);
-    second
+/// Whether some reading of `src` commits at a statement of its own, where a disputed comment may
+/// have joined that statement to the ones ahead of it.
+pub(crate) fn disputed_commit(src: &str) -> bool {
+    let commits = |toks: &[Tok]| {
+        let statements = statements(src, toks, None);
+        statements.iter().any(|s| s.headed(toks, "commit"))
+    };
+    dispute(src).is_some()
+        && (commits(&lex(src).0) || alternates(src).iter().any(|toks| commits(toks)))
+}
+
+// The statements of a text with a disputed comment. Those ahead of the first `;` that some reading
+// does not cut at, or of a statement that only some see steer a unit, stand as they are. All past
+// that is one, since no cut in it holds on every version.
+fn disputed_statements(
+    src: &str,
+    toks: &[Tok],
+    error: Option<LexError>,
+    others: &[Vec<Tok>],
+) -> Vec<Statement> {
+    let stricts = stricts(src);
+    let failed = error.is_some() || stricts.iter().any(|(_, error)| error.is_some());
+    let mut readings = vec![toks];
+    readings.extend(others.iter().map(Vec::as_slice));
+    readings.extend(stricts.iter().map(|(toks, _)| toks.as_slice()));
+    let cuts: Vec<Vec<usize>> = readings
+        .iter()
+        .map(|toks| cuts(toks).iter().map(|&i| toks[i].range.start).collect())
+        .collect();
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (nth, &cut) in cuts[0].iter().enumerate() {
+        let bytes = from..cut;
+        let same_head = |toks: &&[Tok]| steers(toks, &bytes) == steers(readings[0], &bytes);
+        if cuts.iter().any(|cuts| cuts.get(nth) != Some(&cut)) || !readings.iter().all(same_head) {
+            break;
+        }
+        // A reading may leave nothing ahead of the `;` where another has code.
+        if readings.iter().any(|toks| !within(toks, &bytes).is_empty()) {
+            out.push(Statement {
+                toks: span(toks, &(from..cut + 1)),
+                range: code_start(src, from)..cut + 1,
+                lex_error: false,
+                count: 1,
+            });
+        }
+        from = cut + 1;
+    }
+    let rest = from..src.len();
+    let last = span(toks, &rest);
+    let primary = statements(src, &toks[last.clone()], error.clone()).len();
+    let count = |toks: &&[Tok]| statements(src, within(toks, &rest), None).len();
+    let count = readings.iter().map(count).fold(primary, usize::max);
+    if count > 0 || failed {
+        // Past the last token of one reading, another may still close what it opened.
+        let to_the_end = failed || last.is_empty() || dispute(&src[from..]).is_some();
+        let end = if to_the_end {
+            src.len()
+        } else {
+            toks[last.end - 1].range.end
+        };
+        out.push(Statement {
+            toks: last,
+            range: code_start(src, from)..end,
+            lex_error: error.is_some(),
+            count: count.max(1),
+        });
+    }
+    out
+}
+
+// The word at the head of `bytes` that decides which statements share a unit, if one is there.
+fn steers(toks: &[Tok], bytes: &Range<usize>) -> Option<&'static str> {
+    let head = within(toks, bytes).first()?;
+    ["begin", "commit", "cancel", "let"]
         .into_iter()
-        .chain([strict.as_slice()])
+        .find(|word| head.is_word(word))
+}
+
+// The first byte where another lexer reading, one of `others` or the strict one, cuts the text
+// differently from `toks`.
+fn first_doubt(src: &str, toks: &[Tok], others: &[Vec<Tok>]) -> Option<usize> {
+    let stricts = stricts(src);
+    others
+        .iter()
+        .chain(stricts.iter().map(|(toks, _)| toks))
         .filter_map(|other| first_other_cut(toks, other))
         .min()
 }
@@ -167,6 +248,7 @@ fn statements(src: &str, toks: &[Tok], error: Option<LexError>) -> Vec<Statement
         range: toks[at.start].range.start..toks[at.end - 1].range.end,
         toks: at,
         lex_error: false,
+        count: 1,
     };
     let mut out = Vec::new();
     let mut start = 0;
@@ -186,6 +268,7 @@ fn statements(src: &str, toks: &[Tok], error: Option<LexError>) -> Vec<Statement
                 toks: toks.len()..toks.len(),
                 range: error.at..src.len(),
                 lex_error: true,
+                count: 1,
             });
         } else if let Some(last) = out.last_mut() {
             last.range.end = src.len();
@@ -216,38 +299,45 @@ fn span_end(statements: &[Statement], toks: &[Tok], first: usize) -> usize {
     to_the_end
 }
 
-fn unit(
-    src: &str,
-    toks: &[Tok],
-    second: Option<&[Tok]>,
-    first: &Statement,
-    last: &Statement,
-    statements: usize,
-) -> Unit {
+// The unit that the statements `held` make up, at least one.
+fn unit(src: &str, toks: &[Tok], others: &[Vec<Tok>], held: &[Statement]) -> Unit {
+    let (first, last) = (&held[0], &held[held.len() - 1]);
     let range = first.range.start..last.range.end;
     let toks = &toks[first.toks.start..last.toks.end];
-    let target = (statements == 1 && !last.lex_error)
+    let others: Vec<&[Tok]> = others.iter().map(|toks| within(toks, &range)).collect();
+    let statements = held.iter().map(|statement| statement.count).sum();
+    let lex_error = last.lex_error;
+    // Every reading must name the same target, and any refuses: a wrong guess at a `/` or a comment
+    // must neither move the session nor hide a `USE` the server may run.
+    let target = (statements == 1 && !lex_error)
         .then(|| literal_use(src, toks))
-        .flatten();
-    // Either reading refuses: a wrong guess at a `/` must not hide a `USE` the server may run.
+        .flatten()
+        .filter(|target| {
+            let same = |toks: &&[Tok]| literal_use(src, toks).as_ref() == Some(target);
+            others.iter().all(same)
+        });
     let refused_use = target.is_none()
-        && (holds_refused_use(toks)
-            || second.is_some_and(|second| holds_refused_use(within(second, &range))));
+        && (holds_refused_use(toks) || others.iter().any(|toks| holds_refused_use(toks)));
+    let begins = |toks: &[Tok]| toks.first().is_some_and(|tok| tok.is_word("begin"));
     Unit {
         range,
         statements,
         refused_use,
-        transaction: toks.first().is_some_and(|tok| tok.is_word("begin")),
+        transaction: begins(toks) && others.iter().all(|toks| begins(toks)),
         kind: target.map_or(UnitKind::Text, UnitKind::Use),
-        lex_error: last.lex_error,
+        lex_error,
     }
 }
 
 // The tokens of a reading that start inside `range`.
 fn within<'a>(toks: &'a [Tok], range: &Range<usize>) -> &'a [Tok] {
+    &toks[span(toks, range)]
+}
+
+// The indexes of [`within`].
+fn span(toks: &[Tok], range: &Range<usize>) -> Range<usize> {
     let from = toks.partition_point(|tok| tok.range.start < range.start);
-    let to = toks.partition_point(|tok| tok.range.start < range.end);
-    &toks[from..to]
+    from..toks.partition_point(|tok| tok.range.start < range.end)
 }
 
 // `USE [NS name] [DB name]`, with at least one part and no token left over: a parser that

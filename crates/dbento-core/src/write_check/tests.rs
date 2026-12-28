@@ -402,7 +402,6 @@ fn a_word_behind_a_carriage_return_names_the_statement_where_it_ends_the_comment
         (Postgres, "-- c\rDELETE FROM t WHERE true\nSELECT 1"),
         (Postgres, "-- x\rDELETE FROM t WHERE a = 1"),
         (Postgres, "-- x\rDELETE FROM t WHERE a = 1\nINSERT"),
-        (Surrealdb, "-- x\rDELETE t:1"),
     ] {
         assert_eq!(label(engine, sql), "DELETE", "{engine:?} {sql:?}");
     }
@@ -480,6 +479,10 @@ fn a_word_that_may_not_be_what_runs_names_nothing() {
         (Mssql, "frobnicate everything"),
         (Surrealdb, "UPDATE t:1 SET a = <-?/ 2; DELETE t:1 /"),
         (Surrealdb, "RETURN (DELETE t:1)"),
+        // Its versions end the comment in different places.
+        (Surrealdb, "-- x\rDELETE t:1"),
+        (Surrealdb, "-- x\rCREATE t:1\nDELETE t:1"),
+        (Surrealdb, "DELETE t:1 -- x\u{2028}, t:2"),
         (Dynamodb, "/* INSERT */ DELETE FROM t WHERE pk = 'a'"),
         (Dynamodb, "-- INSERT\rx\nDELETE FROM t WHERE pk = 'a'"),
         (Redis, "\"\\xe2\\x80\\xae\" k"),

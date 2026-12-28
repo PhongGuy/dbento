@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::Engine;
-use crate::comments::line_comment_ends;
+use crate::comments::{certain_line_comment_ends, line_comment_ends};
 
 /// The letters that make a following quote a prefixed string.
 const STRING_PREFIXES: &[u8] = b"rdubsf";
@@ -289,8 +289,21 @@ enum Reading {
 struct Lexed {
     toks: Vec<Tok>,
     error: Option<LexError>,
-    /// The first doubtful `/` that a later one could close. All readings agree before it.
+    /// The first doubtful `/` that a later one could close. All readings of the slashes agree
+    /// before it.
     doubt: Option<usize>,
+    /// Where the first disputed comment ends on some version only; see [`dispute`].
+    dispute: Option<usize>,
+}
+
+/// The ends that close a line comment on some version, by which the text is read first.
+fn some_ends() -> &'static [char] {
+    line_comment_ends(Engine::Surrealdb)
+}
+
+/// The ends that close a line comment on every version.
+fn certain_ends() -> &'static [char] {
+    certain_line_comment_ends(Engine::Surrealdb)
 }
 
 // Whether the next word is a path segment or field, which is a name whatever it spells.
@@ -300,39 +313,177 @@ pub(crate) fn on_path(prev: Option<&Tok>) -> bool {
 
 /// Tokens in order, comments and whitespace skipped; on a bad token, those before it and the error.
 pub(crate) fn lex(src: &str) -> (Vec<Tok>, Option<LexError>) {
-    let lexed = scan(src, Reading::Guess);
+    let lexed = scan(src, Reading::Guess, some_ends());
     (lexed.toks, lexed.error)
 }
 
-/// The tokens with every doubtful `/` read the other way, or `None` if that changes nothing.
-/// Whoever judges a text judges both readings and the raw text from [`doubt`] on, since one
-/// right and one wrong guess match neither reading.
-pub(crate) fn alternate(text: &str) -> Option<Vec<Tok>> {
+/// The byte where a line comment ends on some versions only, if code could follow it there: more
+/// than blanks stand between it and the next certain end. All versions agree before it.
+pub(crate) fn dispute(text: &str) -> Option<usize> {
+    if !may_dispute(text) {
+        return None;
+    }
+    let guess = scan(text, Reading::Guess, some_ends());
+    // A wrong guess at a `/` can hide the comment.
+    let others = guess.doubt.map(|_| {
+        [Reading::Flipped, Reading::Strict].map(|reading| scan(text, reading, some_ends()).dispute)
+    });
+    let others = others.into_iter().flatten().flatten();
+    guess.dispute.into_iter().chain(others).min()
+}
+
+// Whether any uncertain end has more than blanks between it and the next certain one, in a comment
+// or not. Hardly any text does, and the others need no reading of their own.
+fn may_dispute(text: &str) -> bool {
+    let mut open = false;
+    text.chars().any(|c| {
+        if certain_ends().contains(&c) {
+            open = false;
+        } else if some_ends().contains(&c) {
+            open = true;
+        }
+        open && !c.is_whitespace()
+    })
+}
+
+// Whether the comment that some version ends at `end` goes on past code on another.
+fn is_disputed(src: &str, end: usize) -> bool {
+    src[end..]
+        .chars()
+        .take_while(|c| !certain_ends().contains(c))
+        .any(|c| !c.is_whitespace())
+}
+
+/// The other readings that differ from [`lex`]'s: every doubtful `/` read the other way and, where
+/// a comment is disputed, both again with comments ended where every version ends them. Whoever
+/// judges a text judges all of them and the raw text past each of [`doubts`], since one right and
+/// one wrong guess match no reading.
+pub(crate) fn alternates(text: &str) -> Vec<Vec<Tok>> {
     let (primary, _) = lex(text);
-    let second = scan(text, Reading::Flipped).toks;
-    (second != primary).then_some(second)
+    let mut readings = vec![scan(text, Reading::Flipped, some_ends()).toks];
+    if dispute(text).is_some() {
+        let certain = |reading| scan(text, reading, certain_ends()).toks;
+        readings.extend([Reading::Guess, Reading::Flipped].map(certain));
+    }
+    let mut out = Vec::new();
+    for toks in readings {
+        if toks != primary && !out.contains(&toks) {
+            out.push(toks);
+        }
+    }
+    out
 }
 
-/// The byte of the first `/` that may be a division or a regex, if any; every reading agrees
-/// up to it. One with no other `/` after it can only divide, since no server takes an open regex.
+/// The first byte past which the readings of `text` may differ, if any: a `/` that may be a
+/// division or a regex, or a [`dispute`]. A `/` with no other after it can only divide, since no
+/// server takes an open regex.
 pub(crate) fn doubt(text: &str) -> Option<usize> {
-    scan(text, Reading::Guess).doubt
+    let slash = scan(text, Reading::Guess, some_ends()).doubt;
+    slash.into_iter().chain(dispute(text)).min()
 }
 
-/// The strictest reading: each `?` wants a value, and a regex left open is an error. A text it
-/// cannot read is never taken for a plain read.
-pub(crate) fn strict(text: &str) -> (Vec<Tok>, Option<LexError>) {
-    let lexed = scan(text, Reading::Strict);
+/// A place past which the raw text counts, and the readings that judged what follows it.
+#[cfg(feature = "surrealdb")]
+pub(crate) struct Doubt {
+    pub(crate) from: usize,
+    /// One that ends in an error is empty: what it shows was never judged.
+    pub(crate) judged: Vec<Vec<Tok>>,
+    /// Where comments end past `from`.
+    pub(crate) ends: &'static [char],
+}
+
+/// Every [`Doubt`] of `text`: its first doubtful `/`, by each way to end comments, and its
+/// [`dispute`], which stands for versions that end them in yet another way.
+#[cfg(feature = "surrealdb")]
+pub(crate) fn doubts(text: &str) -> Vec<Doubt> {
+    let by = |ends| {
+        let guess = scan(text, Reading::Guess, ends);
+        let mut judged = Vec::new();
+        let flipped = scan(text, Reading::Flipped, ends).toks;
+        if flipped != guess.toks {
+            judged.push(flipped);
+        }
+        if guess.error.is_none() {
+            judged.push(guess.toks);
+        }
+        (guess.doubt, judged)
+    };
+    let slash = |ends| {
+        let (from, judged) = by(ends);
+        from.map(|from| Doubt { from, judged, ends })
+    };
+    let mut out: Vec<Doubt> = slash(some_ends()).into_iter().collect();
+    if let Some(from) = dispute(text) {
+        out.extend(slash(certain_ends()));
+        let judged = [some_ends(), certain_ends()].map(|ends| by(ends).1);
+        out.push(Doubt {
+            from,
+            judged: judged.into_iter().flatten().collect(),
+            ends: some_ends(),
+        });
+    }
+    out
+}
+
+/// The strictest reading by each way to end comments that `text` needs: each `?` wants a value,
+/// and a regex left open is an error. A text that one of them cannot read is never taken for a
+/// plain read.
+pub(crate) fn stricts(text: &str) -> Vec<(Vec<Tok>, Option<LexError>)> {
+    let certain = dispute(text).map(|_| certain_ends());
+    std::iter::once(some_ends())
+        .chain(certain)
+        .map(|ends| {
+            let lexed = scan(text, Reading::Strict, ends);
+            (lexed.toks, lexed.error)
+        })
+        .collect()
+}
+
+/// The first byte from `start` on that is no blank and in no comment, unless a disputed comment
+/// comes first: then the byte that opens it. `start` must stand outside every token and comment.
+pub(crate) fn code_start(src: &str, start: usize) -> usize {
+    let mut i = start;
+    while let Some(c) = src[i..].chars().next() {
+        let rest = &src[i..];
+        i = if c.is_whitespace() {
+            i + c.len_utf8()
+        } else if opens_line_comment(rest) {
+            let end = line_end(src, i, some_ends());
+            if is_disputed(src, end) {
+                break;
+            }
+            end
+        } else if rest.starts_with("/*") {
+            let Some(end) = block_comment_end(src.as_bytes(), i) else {
+                break;
+            };
+            end
+        } else {
+            break;
+        };
+    }
+    i
+}
+
+fn opens_line_comment(rest: &str) -> bool {
+    rest.starts_with("--") || rest.starts_with("//") || rest.starts_with('#')
+}
+
+/// The first reading of a text by one way to end comments, for tests that compare the two.
+#[cfg(test)]
+pub(crate) fn lex_by(src: &str, certain: bool) -> (Vec<Tok>, Option<LexError>) {
+    let ends = if certain { certain_ends() } else { some_ends() };
+    let lexed = scan(src, Reading::Guess, ends);
     (lexed.toks, lexed.error)
 }
 
-fn scan(src: &str, reading: Reading) -> Lexed {
-    let line_ends = line_comment_ends(Engine::Surrealdb);
+fn scan(src: &str, reading: Reading, line_ends: &[char]) -> Lexed {
     let bytes = src.as_bytes();
     let mut toks: Vec<Tok> = Vec::new();
     let mut head = Head::Idle;
     let mut position = Position::ExpectValue;
     let mut doubt = None;
+    let mut dispute = None;
     let mut i = 0;
     while let Some(c) = src[i..].chars().next() {
         let start = i;
@@ -342,15 +493,23 @@ fn scan(src: &str, reading: Reading) -> Lexed {
             continue;
         }
         // Comments come before the regex check, so `//` is never an empty regex.
-        if rest.starts_with("--") || rest.starts_with("//") || c == '#' {
+        if opens_line_comment(rest) {
             i = line_end(src, i, line_ends);
+            if dispute.is_none() && is_disputed(src, i) {
+                dispute = Some(i);
+            }
             continue;
         }
         if rest.starts_with("/*") {
             let Some(end) = block_comment_end(bytes, i) else {
                 let message = "unterminated comment";
                 let error = Some(LexError { message, at: start });
-                return Lexed { toks, error, doubt };
+                return Lexed {
+                    toks,
+                    error,
+                    doubt,
+                    dispute,
+                };
             };
             i = end;
             continue;
@@ -361,8 +520,10 @@ fn scan(src: &str, reading: Reading) -> Lexed {
                 doubt.get_or_insert(start);
             }
             slash(bytes, start, class, position, reading)
+        } else if c == '{' && head == Head::Closed {
+            script(src, start, line_ends, &mut dispute)
         } else {
-            token(src, start, c, head)
+            token(src, start, c)
         };
         match next {
             Ok((kind, end)) => {
@@ -377,7 +538,12 @@ fn scan(src: &str, reading: Reading) -> Lexed {
             }
             Err(message) => {
                 let error = Some(LexError { message, at: start });
-                return Lexed { toks, error, doubt };
+                return Lexed {
+                    toks,
+                    error,
+                    doubt,
+                    dispute,
+                };
             }
         }
     }
@@ -385,6 +551,7 @@ fn scan(src: &str, reading: Reading) -> Lexed {
         toks,
         error: None,
         doubt,
+        dispute,
     }
 }
 
@@ -411,8 +578,20 @@ fn quote(text: &str, mark: char) -> String {
     out
 }
 
-// The token starting with `c`, no `/`, at `start`, and the byte after it.
-fn token(src: &str, start: usize, c: char, head: Head) -> Result<(Kind, usize), &'static str> {
+// The script body at `start` and the byte after it; its first disputed comment goes to `dispute`,
+// unless one came before.
+fn script(
+    src: &str,
+    start: usize,
+    line_ends: &[char],
+    dispute: &mut Option<usize>,
+) -> Result<(Kind, usize), &'static str> {
+    let end = script_end(src, start, line_ends, dispute).ok_or("unterminated script")?;
+    Ok((Kind::Script, end))
+}
+
+// The token starting with `c`, neither a `/` nor a script body, at `start`, and the byte after it.
+fn token(src: &str, start: usize, c: char) -> Result<(Kind, usize), &'static str> {
     let bytes = src.as_bytes();
     let rest = &src[start..];
     let string = |prefix, open| {
@@ -420,10 +599,6 @@ fn token(src: &str, start: usize, c: char, head: Head) -> Result<(Kind, usize), 
         Ok((Kind::Str { prefix }, end))
     };
     match c {
-        '{' if head == Head::Closed => {
-            let end = script_end(src, start).ok_or("unterminated script")?;
-            Ok((Kind::Script, end))
-        }
         '\'' | '"' => string(None, start),
         '`' => {
             let end = quoted_end(bytes, start).ok_or("unterminated identifier")?;
@@ -537,9 +712,7 @@ pub(crate) fn past_blanks(src: &str, start: usize, ends: &[char]) -> usize {
         let rest = &src[i..];
         i = match c {
             _ if c.is_whitespace() => i + c.len_utf8(),
-            _ if rest.starts_with("--") || rest.starts_with("//") || c == '#' => {
-                line_end(src, i, ends)
-            }
+            _ if opens_line_comment(rest) => line_end(src, i, ends),
             _ if rest.starts_with("/*") => {
                 block_comment_end(src.as_bytes(), i).unwrap_or(src.len())
             }
@@ -561,7 +734,12 @@ fn block_comment_end(bytes: &[u8], open: usize) -> Option<usize> {
 
 // Balances the braces of a script body at `open`. Strings, templates and `//` and `/* */`
 // comments hide braces; `--` and `#` do not, since a JavaScript `a--;` is no comment.
-fn script_end(src: &str, open: usize) -> Option<usize> {
+fn script_end(
+    src: &str,
+    open: usize,
+    line_ends: &[char],
+    dispute: &mut Option<usize>,
+) -> Option<usize> {
     let bytes = src.as_bytes();
     let mut i = open;
     let mut depth = 0usize;
@@ -570,7 +748,11 @@ fn script_end(src: &str, open: usize) -> Option<usize> {
         i = match b {
             b'\'' | b'"' | b'`' => quoted_end(bytes, i)?,
             b'/' if rest.starts_with(b"//") => {
-                line_end(src, i, line_comment_ends(Engine::Surrealdb))
+                let end = line_end(src, i, line_ends);
+                if dispute.is_none() && is_disputed(src, end) {
+                    *dispute = Some(end);
+                }
+                end
             }
             b'/' if rest.starts_with(b"/*") => block_comment_end(bytes, i)?,
             b'{' => {

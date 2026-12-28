@@ -2,7 +2,9 @@
 //! the fence is what holds. The driver spec's "Write detection" has the rules, and fence
 //! probe sections F6 and F7 the evidence.
 
-use super::lex::{Kind, Tok, alternate, doubt, is_word_byte, lex, past_blanks, strict};
+use super::lex::{
+    Doubt, Kind, Tok, alternates, dispute, doubts, is_word_byte, lex, past_blanks, stricts,
+};
 use crate::Engine;
 use crate::comments::line_comment_ends;
 use crate::session::{Classification, Unguarded, Writes};
@@ -38,27 +40,33 @@ const CLAUSE_WORDS: [&str; 12] = [
     "parallel", "explain", "with",
 ];
 
-/// What the unit `text` does, known before it runs. Both lexer readings count, and so does the
-/// raw text after a doubtful `/`, so a wrong guess there cannot hide a verb.
+/// What the unit `text` does, known before it runs. Every lexer reading counts, and so does the
+/// raw text past a doubtful `/` or a disputed comment, so a wrong guess there cannot hide a verb.
 pub(crate) fn surreal_classification(text: &str) -> Classification {
     let (toks, error) = lex(text);
+    let refused = Classification {
+        writes: Writes::Unknown,
+        unguarded: Vec::new(),
+        transaction_control: false,
+        categories: Vec::new(),
+        implicit_commit: false,
+        session_only: false,
+    };
     let first = match error {
-        // The server refuses the whole call, so nothing in this reading runs.
-        Some(_) => Classification {
-            writes: Writes::Unknown,
-            unguarded: Vec::new(),
-            transaction_control: false,
-            categories: Vec::new(),
-            implicit_commit: false,
-            session_only: false,
-        },
         None => scan(&toks),
+        // The server refuses the whole call, so nothing in this reading runs.
+        Some(_) if dispute(text).is_none() => refused,
+        // Another version may read past the error, and run what stands ahead of it.
+        Some(_) => union(refused, scan(&toks)),
     };
-    let mut class = match alternate(text) {
-        Some(second) => union(first, scan(&second)),
-        None => first,
-    };
-    if strict(text).1.is_some() {
+    let mut class = alternates(text)
+        .iter()
+        .fold(first, |class, toks| union(class, scan(toks)));
+    if stricts(text).iter().any(|(_, error)| error.is_some()) {
+        class.writes = higher(class.writes, Writes::Unknown);
+    }
+    // Two kinds of doubt mix in more ways than there are readings.
+    if doubts(text).len() > 1 {
         class.writes = higher(class.writes, Writes::Unknown);
     }
     if let Some(hidden) = doubt_hides_write(text) {
@@ -70,20 +78,27 @@ pub(crate) fn surreal_classification(text: &str) -> Classification {
     class
 }
 
-/// Whether the raw text after its first doubtful `/` holds a word that could write, whatever
+/// Whether the raw text past one of its [`doubts`] holds a word that could write, whatever
 /// quote, comment or name it seems to stand in, or a `USE`, which moves the writes after it. The
-/// list has the unguarded kind of each
-/// `UPDATE`, `DELETE` and `REMOVE` that no judged reading shows as a word.
+/// list has the unguarded kind of each `UPDATE`, `DELETE` and `REMOVE` that none of the readings
+/// that judged it shows as a word.
 pub(crate) fn doubt_hides_write(text: &str) -> Option<Vec<Unguarded>> {
-    let from = doubt(text)?;
-    // A reading that ends in an error is not scanned, so what it shows was never judged.
-    let judged = match lex(text) {
-        (toks, None) => toks,
-        (_, Some(_)) => Vec::new(),
-    };
-    let readings = [judged, alternate(text).unwrap_or_default()];
+    let hidden = doubts(text);
+    hidden
+        .iter()
+        .filter_map(|doubt| hides_write(text, doubt))
+        .reduce(|mut kinds, more| {
+            for kind in more {
+                add_kind(&mut kinds, kind);
+            }
+            kinds
+        })
+}
+
+fn hides_write(text: &str, doubt: &Doubt) -> Option<Vec<Unguarded>> {
+    let from = doubt.from;
     let shown = |at: usize| {
-        readings.iter().any(|toks| {
+        doubt.judged.iter().any(|toks| {
             toks.binary_search_by_key(&at, |tok| tok.range.start)
                 .is_ok_and(|i| toks[i].word().is_some())
         })
@@ -96,7 +111,7 @@ pub(crate) fn doubt_hides_write(text: &str) -> Option<Vec<Unguarded>> {
             .chain(&STATEMENT_VERBS)
             .chain(&["use"])
             .any(|verb| name.eq_ignore_ascii_case(verb));
-        if !verb && !raw_call_writes(text, &word) {
+        if !verb && !raw_call_writes(text, &word, doubt.ends) {
             continue;
         }
         let kinds = hidden.get_or_insert_default();
@@ -122,7 +137,7 @@ fn raw_words(text: &str, from: usize) -> impl Iterator<Item = Range<usize>> {
 }
 
 // Whether the raw word is a file method or `function` with its argument list after it.
-fn raw_call_writes(text: &str, word: &Range<usize>) -> bool {
+fn raw_call_writes(text: &str, word: &Range<usize>, line_ends: &[char]) -> bool {
     let name = text[word.clone()].to_ascii_lowercase();
     if name != "function" && !is_file_method(&name) {
         return false;
@@ -130,7 +145,7 @@ fn raw_call_writes(text: &str, word: &Range<usize>) -> bool {
     let rest = &text[word.end..];
     let quoted = rest.chars().next().filter(|c| matches!(c, '`' | '⟩'));
     let end = word.end + quoted.map_or(0, char::len_utf8);
-    text[past_blanks(text, end, line_comment_ends(Engine::Surrealdb))..].starts_with('(')
+    text[past_blanks(text, end, line_ends)..].starts_with('(')
 }
 
 // Whether a `::` from `from` on has a head that is not a pure path. A head past a comment is not

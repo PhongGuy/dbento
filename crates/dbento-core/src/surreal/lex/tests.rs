@@ -1,4 +1,7 @@
-use super::{Kind, Tok, alternate, doubt, lex, quote_ident, quote_string, strict};
+use super::{
+    Kind, Tok, alternates, code_start, dispute, doubt, lex, lex_by, quote_ident, quote_string,
+    stricts,
+};
 
 fn toks(src: &str) -> Vec<Tok> {
     let (toks, error) = lex(src);
@@ -199,8 +202,8 @@ fn a_slash_after_an_infix_clause_or_opening_word_is_a_regex() {
 // Whether either reading of the text's doubtful slashes shows `word`.
 fn either_shows(src: &str, word: &str) -> bool {
     let (primary, _) = lex(src);
-    let second = alternate(src).unwrap_or_default();
-    primary.iter().chain(&second).any(|t| t.is_word(word))
+    let others = alternates(src).concat();
+    primary.iter().chain(&others).any(|t| t.is_word(word))
 }
 
 #[test]
@@ -232,18 +235,23 @@ fn a_double_star_is_an_operator_so_a_regex_may_follow() {
 
 #[test]
 fn arithmetic_with_one_slash_has_no_alternate() {
-    assert_eq!(alternate("RETURN total / 2"), None);
-    assert_eq!(alternate("RETURN 1 / 2"), None);
-    assert_eq!(alternate("RETURN 'a'"), None);
-    assert_eq!(alternate("a.value /it's/"), None, "a field is no doubt");
+    for src in [
+        "RETURN total / 2",
+        "RETURN 1 / 2",
+        "RETURN 'a'",
+        // A field is no doubt.
+        "a.value /it's/",
+    ] {
+        assert!(alternates(src).is_empty(), "{src}");
+    }
 }
 
 #[test]
 fn a_flip_across_two_divides_invents_no_statement() {
     let src = "SELECT a / 2, b / 3 FROM t";
     let (primary, _) = lex(src);
-    let second = alternate(src).unwrap_or_default();
-    for tok in primary.iter().chain(&second) {
+    let others = alternates(src).concat();
+    for tok in primary.iter().chain(&others) {
         assert!(!tok.is_punct(';'), "{tok:?}");
         for verb in ["create", "delete", "update", "upsert", "insert"] {
             assert!(!tok.is_word(verb), "{tok:?}");
@@ -268,7 +276,7 @@ fn alternate_survives_text_that_stops_short() {
         "⟨a / b",
         "function() { /",
     ] {
-        let _ = alternate(src);
+        let _ = alternates(src);
     }
 }
 
@@ -410,7 +418,9 @@ fn a_doubtful_slash_nothing_closes_divides() {
         "RETURN |p:3| / 2",
     ] {
         assert!(toks(src).iter().any(|t| t.is_punct('/')), "{src}");
-        assert!(strict(src).1.is_some(), "{src}");
+        let stricts = stricts(src);
+        assert_eq!(stricts.len(), 1, "{src}");
+        assert!(stricts[0].1.is_some(), "{src}");
     }
     let (toks, error) = lex("RETURN 1 = /open; DELETE t");
     assert!(error.is_some() && toks.iter().all(|t| !t.is_word("delete")));
@@ -492,4 +502,64 @@ fn three_dots_are_one_mark_that_makes_no_field() {
             .iter()
             .all(|t| t.kind != Kind::Regex)
     );
+}
+
+#[test]
+fn a_comment_is_disputed_where_code_may_follow_an_end_some_versions_lack() {
+    for (src, at) in [
+        ("-- a\rfoo", 4),
+        ("RETURN 1 // a\u{85} foo\n", 13),
+        ("# a\u{2028}\u{2029}-- b\n", 3),
+        ("-- a\r\n-- b\r'", 10),
+        // Inside a script body, and past an error of the first reading.
+        ("RETURN function() { // a\r }", 24),
+        ("-- a\r'open", 4),
+        // The first guess reads a regex over the comment.
+        ("RETURN true || /-- a\rfoo/", 20),
+    ] {
+        assert_eq!(dispute(src), Some(at), "{src:?}");
+        assert!(doubt(src).is_some_and(|doubt| doubt <= at), "{src:?}");
+        assert_eq!(stricts(src).len(), 2, "{src:?}");
+    }
+    for src in [
+        "-- a\r\nfoo\r\n",
+        "-- a\r \u{85}\u{2028}\n foo",
+        "-- a\r",
+        "-- a\u{b}foo",
+        "RETURN '-- a\rfoo'",
+        "/* -- a\rfoo */ RETURN 1",
+        "RETURN 1\rfoo -- a\nfoo",
+    ] {
+        assert_eq!(dispute(src), None, "{src:?}");
+        assert_eq!(doubt(src), None, "{src:?}");
+        assert!(alternates(src).is_empty(), "{src:?}");
+        assert_eq!(stricts(src).len(), 1, "{src:?}");
+        assert_eq!(lex_by(src, true), lex_by(src, false), "{src:?}");
+    }
+}
+
+#[test]
+fn both_ways_to_end_a_comment_are_read() {
+    let src = "-- a\rCREATE a\nDELETE b";
+    let words = |toks: &[Tok]| -> Vec<String> {
+        toks.iter()
+            .map(|t| src[t.range.clone()].to_owned())
+            .collect()
+    };
+    assert_eq!(words(&lex(src).0), ["CREATE", "a", "DELETE", "b"]);
+    let others = alternates(src);
+    assert_eq!(others.len(), 1, "no slash to flip");
+    assert_eq!(words(&others[0]), ["DELETE", "b"]);
+}
+
+#[test]
+fn code_starts_no_later_than_a_disputed_comment() {
+    for (src, from, at) in [
+        (" /* a */ -- b\r\n foo", 0, 16),
+        ("a; # b\n// c\rd", 2, 7),
+        ("a; /* open", 2, 3),
+        ("  ", 0, 2),
+    ] {
+        assert_eq!(code_start(src, from), at, "{src:?}");
+    }
 }
