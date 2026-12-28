@@ -395,10 +395,21 @@ fn index_sql(engine: Engine, draft: &IndexDraft) -> String {
     let columns: Vec<String> = draft
         .columns
         .iter()
-        .map(|c| quote(&c.name) + if c.descending { " DESC" } else { "" })
+        .map(|c| index_column(engine, &c.name) + if c.descending { " DESC" } else { "" })
         .collect();
     let columns = columns.join(", ");
     format!("CREATE {unique}INDEX {concurrently}{index} ON {on}{using} ({columns})")
+}
+
+// SQLite takes an unknown name in double quotes for text and would index that constant. In
+// backticks a column that has gone since is an error, as it should be.
+fn index_column(engine: Engine, name: &str) -> String {
+    let quoted = quote_ident(engine, name);
+    if engine == Engine::Sqlite && quoted.starts_with('"') {
+        format!("`{}`", name.replace('`', "``"))
+    } else {
+        quoted
+    }
 }
 
 // A name that left a quote or comment open would swallow what follows it, so a statement put

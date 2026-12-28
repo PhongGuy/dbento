@@ -132,7 +132,7 @@ fn names_are_quoted_per_engine() {
     );
     assert_eq!(
         sql(Engine::Sqlite, &d),
-        "CREATE INDEX \"My App\".\"i\"\"; DROP TABLE x; --\" ON \"order\" (\"two\nlines\", \"select\")"
+        "CREATE INDEX \"My App\".\"i\"\"; DROP TABLE x; --\" ON \"order\" (`two\nlines`, `select`)"
     );
 }
 
@@ -280,7 +280,35 @@ async fn an_index_reads_back_from_sqlite() {
     assert_eq!(i.columns(), ["a", "B b"]);
     s.close().await.unwrap();
     let stored = fx.text("SELECT sql FROM sqlite_master WHERE name = 'My Idx'");
-    assert!(stored.ends_with("ON t (a, \"B b\" DESC)"), "{stored}");
+    assert!(stored.ends_with("ON t (a, `B b` DESC)"), "{stored}");
+}
+
+#[tokio::test]
+async fn a_missing_sqlite_column_fails_and_an_odd_name_is_indexed() {
+    // SQLite reads an unknown name in double quotes as text, and would index that constant.
+    let fx = sqlite_fixture(
+        "CREATE TABLE t(\"unit price\" INT, \"back`;tick\" INT, \"dou\"\"ble\" INT)",
+        "",
+    );
+    let mut s = fx.session(SessionOptions::default()).await;
+    let missing = draft("main", "gone", &["net price"]);
+    let ran = run(&mut s, &sql(Engine::Sqlite, &missing), Limits::default()).await;
+    let why = ran.into_iter().next().unwrap().err().map(|e| e.to_string());
+    assert!(
+        why.as_deref().is_some_and(|w| w.contains("no such column")),
+        "{why:?}"
+    );
+    let odd = draft("main", "odd", &["unit price", "back`;tick", "dou\"ble"]);
+    let ran = run(&mut s, &sql(Engine::Sqlite, &odd), Limits::default()).await;
+    assert!(ran.len() == 1 && ran[0].is_ok());
+    s.close().await.unwrap();
+    let indexed =
+        "SELECT group_concat(cid || '=' || name) FROM pragma_index_xinfo('odd') WHERE key";
+    assert_eq!(
+        fx.text(indexed),
+        "0=unit price,1=back`;tick,2=dou\"ble",
+        "real columns, not expressions"
+    );
 }
 
 #[test]

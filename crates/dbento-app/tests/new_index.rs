@@ -76,12 +76,12 @@ fn the_form_writes_the_statement_and_run_runs_it(cx: &mut TestAppContext) {
     type_text(cx, &o, "ix");
     assert_eq!(preview(cx, &o), "Pick a column");
     pick(cx, &o, 0, 2);
-    assert_eq!(preview(cx, &o), "CREATE INDEX main.ix ON t (\"odd col\")");
+    assert_eq!(preview(cx, &o), "CREATE INDEX main.ix ON t (`odd col`)");
     click_id(cx, o.win, "new-index-add");
     pick(cx, &o, 1, 1);
     click_id(cx, o.win, ("new-index-desc", 1usize));
     click_id(cx, o.win, "new-index-unique");
-    let sql = "CREATE UNIQUE INDEX main.ix ON t (\"odd col\", name DESC)";
+    let sql = "CREATE UNIQUE INDEX main.ix ON t (`odd col`, name DESC)";
     assert_eq!(preview(cx, &o), sql);
     assert!(
         !present(cx, o.win, "new-index-method"),
