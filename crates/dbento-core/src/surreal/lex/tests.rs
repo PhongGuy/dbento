@@ -511,9 +511,12 @@ fn a_comment_is_disputed_where_code_may_follow_an_end_some_versions_lack() {
         ("RETURN 1 // a\u{85} foo\n", 13),
         ("# a\u{2028}\u{2029}-- b\n", 3),
         ("-- a\r\n-- b\r'", 10),
-        // Inside a script body, and past an error of the first reading.
-        ("RETURN function() { // a\r }", 24),
+        // Past an error of the first reading.
         ("-- a\r'open", 4),
+        // A regex that only some versions know in a script moves its end.
+        ("RETURN function() { /}/ }", 18),
+        ("RETURN function() { return 1 } + FUNCTION() { /'/ }", 44),
+        ("RETURN function() { {} / 2 }", 18),
         // The first guess reads a regex over the comment.
         ("RETURN true || /-- a\rfoo/", 20),
     ] {
@@ -527,6 +530,10 @@ fn a_comment_is_disputed_where_code_may_follow_an_end_some_versions_lack() {
         "-- a\r",
         "-- a\u{b}foo",
         "RETURN '-- a\rfoo'",
+        // A script ends its comments by its own rules, and most of its slashes hide no brace.
+        "RETURN function() { // a\r }",
+        "RETURN function() { // a\u{85} }\n }",
+        "RETURN function() { return /a/.test('b') / 2 }",
         "/* -- a\rfoo */ RETURN 1",
         "RETURN 1\rfoo -- a\nfoo",
     ] {
@@ -561,5 +568,76 @@ fn code_starts_no_later_than_a_disputed_comment() {
         ("  ", 0, 2),
     ] {
         assert_eq!(code_start(src, from), at, "{src:?}");
+    }
+}
+
+// The end of the first script in `src`, by the versions that know regexes in one or the others.
+fn script_close(src: &str, regexes: bool) -> Option<usize> {
+    let (toks, _) = lex_by(src, regexes);
+    let script = toks.iter().find(|tok| tok.kind == Kind::Script)?;
+    Some(script.range.end)
+}
+
+#[test]
+fn a_script_ends_its_comments_alike_on_every_version() {
+    for (end, ends) in [
+        ('\n', true),
+        ('\r', true),
+        ('\u{2028}', true),
+        ('\u{2029}', true),
+        ('\u{85}', false),
+        ('\u{b}', false),
+        ('\u{c}', false),
+    ] {
+        let src = format!("RETURN function() {{ // c{end}}}; RETURN 2 /*\n}} /* */");
+        let first = src.find('}').map(|at| at + 1);
+        let last = src.rfind('}').map(|at| at + 1);
+        for regexes in [false, true] {
+            let want = if ends { first } else { last };
+            assert_eq!(script_close(&src, regexes), want, "{end:?} {regexes}");
+        }
+        assert_eq!(dispute(&src), None, "{end:?}");
+    }
+}
+
+// What each script holds between its braces, and whether a `/` in it opens a regex.
+#[test]
+fn a_regex_hides_a_brace_in_a_script_only_where_the_version_knows_it() {
+    for body in [
+        "/}/",
+        "return /}/.test(a)",
+        "a = /[/}]/g",
+        "a(/\\/}/)",
+        "a / 2; /}/",
+        "// c\u{2028}/}/",
+        "typeof /* c */ /}/",
+        "\u{e9} /}/",
+    ] {
+        let src = format!("RETURN function() {{ {body} }}");
+        assert_eq!(script_close(&src, true), Some(src.len()), "{src:?}");
+        let brace = src.find('}').map(|at| at + 1);
+        assert_eq!(script_close(&src, false), brace, "{src:?}");
+        assert_eq!(dispute(&src), Some(18), "{src:?}");
+    }
+    for body in [
+        "a / b } / 2",
+        "(a) / b } / 2",
+        "a[0] / b } / 2",
+        "1.5 / b } / 2",
+        "'a' / b } / 2",
+        "a++ / b } / 2",
+        "$ / b } / 2",
+        "a // c\u{2028} / b } / 2",
+    ] {
+        let src = format!("RETURN function() {{ {body}");
+        let brace = src.find('}').map(|at| at + 1);
+        for regexes in [false, true] {
+            assert_eq!(script_close(&src, regexes), brace, "{src:?} {regexes}");
+        }
+    }
+    // One left open on its line is an error, and so is one that may be a division.
+    for body in ["/a", "/a\n/", "{} /a/"] {
+        let src = format!("RETURN function() {{ {body} }}");
+        assert_eq!(script_close(&src, true), None, "{src:?}");
     }
 }

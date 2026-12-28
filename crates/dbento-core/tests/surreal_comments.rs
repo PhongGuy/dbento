@@ -11,15 +11,22 @@ const CANDIDATES: [char; 7] = [
     '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
 ];
 
+/// Lets a server of its own run scripts, as the shared one does.
+const SCRIPTS: [(&str, &str); 1] = [("SURREAL_CAPS_ALLOW_ALL", "true")];
+
 /// Puts the tables back to two records of `t` and one of `u`.
 const SEED: &str = "REMOVE TABLE IF EXISTS t; REMOVE TABLE IF EXISTS u; \
                     CREATE t:1 SET a = 0; CREATE t:2 SET a = 0; CREATE u:1";
+
+/// On version 3 the script ends at the second `}` and the first comment after it at the CR.
+const LOST_PAST_NEL: &str = "UPDATE t SET a = function() { return 1 // \u{85}} WHERE id=t:1\n} \
+                             -- c\r; SELECT * FROM t\n WHERE id=t:1";
 
 /// The `+1` after a comment counts only when the character before it ended that comment.
 #[tokio::test]
 async fn each_version_ends_a_comment_where_the_table_says() {
     for tag in [SURREAL_OLD_TAG, SURREAL_TAG, SURREAL_BETA_TAG] {
-        let db = surreal_server(tag, &[]).await;
+        let db = surreal_server(tag, &SCRIPTS).await;
         // Version 4 keeps only the line feed; the table lists what ends one on any version.
         let ends = match tag {
             SURREAL_BETA_TAG => &['\n'],
@@ -31,6 +38,32 @@ async fn each_version_ends_a_comment_where_the_table_says() {
                 let want = if ends.contains(&end) { 2 } else { 1 };
                 assert_eq!(ran, want, "{tag} {marker} {end:?}");
             }
+        }
+    }
+}
+
+/// The script of the text ends at its first `}` only where the character before it ended the
+/// comment there; else at the last one, and the second statement is never seen.
+#[tokio::test]
+async fn a_script_ends_its_comments_alike_on_every_version() {
+    for tag in [SURREAL_OLD_TAG, SURREAL_TAG, SURREAL_BETA_TAG] {
+        let db = surreal_server(tag, &SCRIPTS).await;
+        for end in CANDIDATES {
+            let sql = format!("RETURN function() {{ return 1 // c{end}}}; RETURN 2 /*\n}} /* */");
+            let ends = matches!(end, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+            let want = if ends { 2 } else { 1 };
+            let seen = db.answers(&sql).await.unwrap().len();
+            assert_eq!(seen, want, "{tag} {end:?}");
+        }
+        // Only version 4 knows a regex there; the others take its quote for a string's.
+        let sql = "RETURN function() { return /\"/ ? 1 : 0 }; RETURN 2 -- \" }";
+        let seen = db.answers(sql).await.unwrap().len();
+        let want = if tag == SURREAL_BETA_TAG { 2 } else { 1 };
+        assert_eq!(seen, want, "{tag}");
+        // Neither mark opens a comment in a script, whatever it does outside one.
+        for mark in ["--", "#"] {
+            let sql = format!("RETURN function() {{ {mark} }}; RETURN 2 -- \n}}");
+            assert!(db.answers(&sql).await.is_err(), "{tag} {mark}");
         }
     }
 }
@@ -64,6 +97,11 @@ async fn same_as_whole(db: &SrDb) -> usize {
         "-- a\rBEGIN;\nDELETE t; THROW 'x'; COMMIT;",
         "-- a\r1;\nLET $a = 7; UPDATE t SET a = $a;",
         "-- a\r\nDELETE t; -- b\r\nCREATE u:6",
+        "RETURN function() { return 1 // x\r} -- c\r/*\n-- } /* */ ; CREATE t:9",
+        "UPDATE t SET a = function() { return 1 // x\r} -- c\r WHERE id=t:1\n-- } WHERE id=t:1",
+        LOST_PAST_NEL,
+        "RETURN function() { return /\"/ ? 1 : 0 }; DELETE t -- \" }",
+        "RETURN function() { return /}/ ? 1 : 0 }; DELETE t",
     ] {
         db.admin(SEED).await;
         let refused = db.answers(sql).await.is_err();
@@ -84,13 +122,17 @@ async fn same_as_whole(db: &SrDb) -> usize {
 async fn asks_about_the_lost_condition(db: &SrDb, changed: usize) {
     db.admin(SEED).await;
     let mut s = sr_root(db, "", SessionOptions::default()).await;
-    let sql = "UPDATE t SET a=1 -- c\r WHERE id=t:1";
-    {
+    for sql in [
+        "UPDATE t SET a=1 -- c\r WHERE id=t:1",
+        "UPDATE t SET a = function() { return 1 // x\r} -- c\r WHERE id=t:1\n-- } WHERE id=t:1",
+        LOST_PAST_NEL,
+    ] {
         let mut script = s.script(sql);
         let pending = script.next().await.unwrap().unwrap();
         let unguarded = &pending.classification().unguarded;
         assert_eq!(unguarded, &[Unguarded::UpdateWithoutWhere], "{sql:?}");
     }
+    let sql = "UPDATE t SET a=1 -- c\r WHERE id=t:1";
     let ran = run(&mut s, sql, Limits::default()).await;
     assert_eq!(ran[0].as_ref().unwrap().rows.len(), changed, "{sql:?}");
 }
@@ -104,7 +146,7 @@ async fn the_oldest_supported_version_runs_no_comment_of_its_own() {
 
 #[tokio::test]
 async fn the_next_major_version_runs_no_comment_of_its_own() {
-    let db = surreal_server(SURREAL_BETA_TAG, &[]).await;
+    let db = surreal_server(SURREAL_BETA_TAG, &SCRIPTS).await;
     asks_about_the_lost_condition(&db, 2).await;
     assert!(same_as_whole(&db).await >= 10);
 }

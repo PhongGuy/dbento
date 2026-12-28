@@ -705,6 +705,33 @@ fn a_doubtful_slash_beside_a_disputed_comment_always_asks() {
     assert_eq!(writes(src), Writes::Unknown);
 }
 
+// Each version ends the script elsewhere than a wrong reading of it would, and one of them runs
+// the write bare.
+#[test]
+fn a_whole_table_write_past_a_script_is_named() {
+    for (src, kind) in [
+        (
+            "UPDATE t SET a = function() { return 1 // x\r} -- c\r WHERE id=t:1\n-- } WHERE id=t:1",
+            UpdateWithoutWhere,
+        ),
+        (
+            "UPDATE t SET a = function() { return 1 // \u{85}} WHERE id=t:1\n} -- c\r; SELECT * \
+             FROM t\n WHERE id=t:1",
+            UpdateWithoutWhere,
+        ),
+        (
+            "RETURN function() { return /\"/ }; DELETE t -- \" }",
+            DeleteWithoutWhere,
+        ),
+    ] {
+        let class = surreal_classification(src);
+        let found = (class.writes, class.unguarded);
+        assert_eq!(found, (Writes::Yes, vec![kind]), "{src:?}");
+    }
+    let src = "RETURN function() { return 1 // x\r} -- c\r/*\n-- } /* */ ; CREATE t:9";
+    assert_eq!(writes(src), Writes::Yes);
+}
+
 // A long unit is read once per way it could be read, and no way is tried without a reason.
 #[test]
 fn a_plain_text_is_scanned_no_more_than_its_doubts_ask_for() {

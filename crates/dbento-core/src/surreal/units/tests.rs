@@ -507,6 +507,20 @@ fn an_undisputed_comment_leaves_the_units_as_they_were() {
     }
 }
 
+// The comment after the script hides the rest from one kind of version, so nothing is cut there.
+#[test]
+fn a_script_with_a_comment_of_its_own_hides_no_disputed_one() {
+    for src in [
+        "RETURN function() { return 1 // x\r} -- c\r/*\n-- } /* */ ; CREATE t:9",
+        "UPDATE t SET a = function() { return 1 // x\r} -- c\r WHERE id=t:1\n-- } WHERE id=t:1",
+        "UPDATE t SET a = function() { return 1 // \u{85}} WHERE id=t:1\n} -- c\r; SELECT * FROM t\n \
+         WHERE id=t:1",
+        "RETURN function() { return /\"/ }; DELETE t -- \" }",
+    ] {
+        assert_eq!(texts(src), [src], "{src:?}");
+    }
+}
+
 #[test]
 fn a_commit_is_found_wherever_a_disputed_text_heads_a_statement_with_it() {
     for (src, want) in [
@@ -532,7 +546,7 @@ fn a_text_without_the_word_commits_nowhere_and_costs_no_scan() {
 // left out, no unit breaks off inside a token, and no transaction or LET is split.
 #[test]
 fn every_version_reads_the_units_as_it_reads_the_whole_text() {
-    const PIECES: [&str; 38] = [
+    const PIECES: [&str; 41] = [
         "-- c\r",
         "// c\u{85}",
         "# c\u{2028}",
@@ -567,6 +581,9 @@ fn every_version_reads_the_units_as_it_reads_the_whole_text() {
         ")",
         ",",
         "function() {",
+        "function() { // c\r }",
+        "// }\u{85}",
+        "function() { return /'/ }",
         " 1 ",
         "RETURN 2",
         " // ",

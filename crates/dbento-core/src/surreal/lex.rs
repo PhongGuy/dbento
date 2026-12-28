@@ -6,6 +6,27 @@ use std::ops::Range;
 use crate::Engine;
 use crate::comments::{certain_line_comment_ends, line_comment_ends};
 
+/// The ends of a `//` comment in a script body: JavaScript's own, the same on every version.
+const SCRIPT_LINE_ENDS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+
+/// The JavaScript words after which a `/` opens a regex.
+const SCRIPT_OPERATORS: [&str; 14] = [
+    "await",
+    "case",
+    "delete",
+    "do",
+    "else",
+    "in",
+    "instanceof",
+    "new",
+    "of",
+    "return",
+    "throw",
+    "typeof",
+    "void",
+    "yield",
+];
+
 /// The letters that make a following quote a prefixed string.
 const STRING_PREFIXES: &[u8] = b"rdubsf";
 
@@ -317,8 +338,15 @@ pub(crate) fn lex(src: &str) -> (Vec<Tok>, Option<LexError>) {
     (lexed.toks, lexed.error)
 }
 
-/// The byte where a line comment ends on some versions only, if code could follow it there: more
-/// than blanks stand between it and the next certain end. All versions agree before it.
+// The versions that end comments at the certain ends only are also the ones that know a regex in
+// a script body, so one choice of ends stands for one kind of version.
+fn knows_script_regexes(line_ends: &[char]) -> bool {
+    line_ends == certain_ends()
+}
+
+/// The first byte that some versions read otherwise: where a line comment ends on some only, if
+/// more than blanks stand between it and the next certain end, or a script body that a regex in it
+/// closes elsewhere on some. All versions agree before it.
 pub(crate) fn dispute(text: &str) -> Option<usize> {
     if !may_dispute(text) {
         return None;
@@ -332,9 +360,22 @@ pub(crate) fn dispute(text: &str) -> Option<usize> {
     guess.dispute.into_iter().chain(others).min()
 }
 
-// Whether any uncertain end has more than blanks between it and the next certain one, in a comment
-// or not. Hardly any text does, and the others need no reading of their own.
+// Whether `text` has an uncertain end with more than blanks between it and the next certain one, in
+// a comment or not, or a script that could hold a regex. Few texts do, and the others need no
+// reading of their own.
 fn may_dispute(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let script = bytes
+        .windows(b"function".len())
+        .position(|word| word.eq_ignore_ascii_case(b"function"));
+    // A `/` that opens a regex has neither of these after it.
+    let regex = |tail: &[u8]| {
+        tail.windows(2)
+            .any(|pair| pair[0] == b'/' && !matches!(pair[1], b'/' | b'*'))
+    };
+    if script.is_some_and(|at| regex(&bytes[at..])) {
+        return true;
+    }
     let mut open = false;
     text.chars().any(|c| {
         if certain_ends().contains(&c) {
@@ -533,7 +574,13 @@ fn scan(src: &str, reading: Reading, line_ends: &[char]) -> Lexed {
             }
             slash(bytes, start, class, position, reading)
         } else if c == '{' && head == Head::Closed {
-            script(src, start, line_ends, &mut dispute)
+            let regexes = |known| script_end(src, start, known);
+            if dispute.is_none() && regexes(false) != regexes(true) {
+                dispute = Some(start);
+            }
+            regexes(knows_script_regexes(line_ends))
+                .map(|end| (Kind::Script, end))
+                .ok_or("unterminated script")
         } else {
             token(src, start, c)
         };
@@ -588,18 +635,6 @@ fn quote(text: &str, mark: char) -> String {
     }
     out.push(mark);
     out
-}
-
-// The script body at `start` and the byte after it; its first disputed comment goes to `dispute`,
-// unless one came before.
-fn script(
-    src: &str,
-    start: usize,
-    line_ends: &[char],
-    dispute: &mut Option<usize>,
-) -> Result<(Kind, usize), &'static str> {
-    let end = script_end(src, start, line_ends, dispute).ok_or("unterminated script")?;
-    Ok((Kind::Script, end))
 }
 
 // The token starting with `c`, neither a `/` nor a script body, at `start`, and the byte after it.
@@ -745,43 +780,85 @@ fn block_comment_end(bytes: &[u8], open: usize) -> Option<usize> {
 }
 
 // Balances the braces of a script body at `open`. Strings, templates and `//` and `/* */`
-// comments hide braces; `--` and `#` do not, since a JavaScript `a--;` is no comment.
-fn script_end(
-    src: &str,
-    open: usize,
-    line_ends: &[char],
-    dispute: &mut Option<usize>,
-) -> Option<usize> {
+// comments hide braces on every version, `--` and `#` on none, and a regex only where `regexes`
+// says so. One that may open after a nested `}` is not told from a division: no end is known.
+fn script_end(src: &str, open: usize, regexes: bool) -> Option<usize> {
     let bytes = src.as_bytes();
+    let run = |from: usize, more: &[u8]| {
+        let in_run = |b: &u8| is_word_byte(*b) || more.contains(b);
+        from + bytes[from..].iter().take_while(|b| in_run(b)).count()
+    };
     let mut i = open;
     let mut depth = 0usize;
+    // What a `/` would be here.
+    let mut slash = Slash::Regex;
     while let Some(&b) = bytes.get(i) {
         let rest = &bytes[i..];
-        i = match b {
-            b'\'' | b'"' | b'`' => quoted_end(bytes, i)?,
+        (i, slash) = match b {
+            b'\'' | b'"' | b'`' => (quoted_end(bytes, i)?, Slash::Divide),
             b'/' if rest.starts_with(b"//") => {
-                let end = line_end(src, i, line_ends);
-                if dispute.is_none() && is_disputed(src, end) {
-                    *dispute = Some(end);
-                }
-                end
+                let end = line_end(src, i, &SCRIPT_LINE_ENDS);
+                let mark = src[end..].chars().next().map_or(0, char::len_utf8);
+                (end + mark, slash)
             }
-            b'/' if rest.starts_with(b"/*") => block_comment_end(bytes, i)?,
+            b'/' if rest.starts_with(b"/*") => (block_comment_end(bytes, i)?, slash),
+            b'/' if regexes => match slash {
+                Slash::Divide => (i + 1, Slash::Regex),
+                Slash::Regex => (script_regex_end(bytes, i)?, Slash::Divide),
+                Slash::Doubtful => return None,
+            },
             b'{' => {
                 depth += 1;
-                i + 1
+                (i + 1, Slash::Regex)
             }
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(i + 1);
                 }
-                i + 1
+                (i + 1, Slash::Doubtful)
             }
-            _ => i + 1,
+            b')' | b']' => (i + 1, Slash::Divide),
+            // `a++` is as much a value as `a`.
+            b'+' | b'-' if rest.get(1) == Some(&b) => (i + 2, slash),
+            b'0'..=b'9' => (run(i, b"."), Slash::Divide),
+            b'$' | b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
+                let end = run(i, b"$");
+                let slash = match SCRIPT_OPERATORS.contains(&&src[i..end]) {
+                    true => Slash::Regex,
+                    false => Slash::Divide,
+                };
+                (end, slash)
+            }
+            b' ' | b'\t'..=b'\r' => (i + 1, slash),
+            _ => (i + 1, Slash::Regex),
         };
     }
     None
+}
+
+// The byte after the JavaScript regex at `open` and its flags; it closes on its own line, at the
+// first `/` outside a `[..]`.
+fn script_regex_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let ends_line = |b: u8| matches!(b, b'\n' | b'\r');
+    let mut class = false;
+    let mut i = open + 1;
+    loop {
+        let b = *bytes.get(i).filter(|&&b| !ends_line(b))?;
+        i += 1;
+        match b {
+            b'\\' => {
+                bytes.get(i).filter(|&&b| !ends_line(b))?;
+                i += 1;
+            }
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => break,
+            _ => {}
+        }
+    }
+    let flags = bytes[i..].iter().take_while(|b| b.is_ascii_alphabetic());
+    Some(i + flags.count())
 }
 
 // Decodes only its own mark and the backslash, which are all a name needs for matching.
