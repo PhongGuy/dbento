@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use dbento_core::{
     Color, Engine, HistoryEntry, HistoryFilter, HistoryOutcome, HistorySource, Workspace,
-    line_comment_starts,
+    line_comment_ends, line_comment_starts,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -26,7 +26,7 @@ use crate::completion::{Tok, TokKind, lex};
 use crate::history::HistoryLog;
 use crate::pick_row::{ConnectionPick, dot_slot, pick_row, pickable_connections};
 use crate::results_pane::format_rows;
-use crate::run_target::{ends_inside_a_line, line_ends};
+use crate::run_target::ends_inside_a_line;
 use crate::scroll::scroll_list;
 use crate::sidebar::{Sidebar, color_name, tag_color};
 use crate::status_bar::{first_line, format_elapsed};
@@ -370,7 +370,7 @@ pub fn one_line(engine: Engine, sql: &str) -> String {
                 kept.push(line);
                 break;
             }
-            let Some(end) = sql[start..stop].find(line_ends(engine)) else {
+            let Some(end) = sql[start..stop].find(line_comment_ends(engine)) else {
                 break;
             };
             from = start + end;

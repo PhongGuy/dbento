@@ -4,11 +4,11 @@
 use std::ops::Range;
 
 use dbento_core::{
-    Engine, QueryLanguage, RelationKind, RelationRef, quote_ident, statement_ranges,
+    Engine, QueryLanguage, RelationKind, RelationRef, line_comment_ends, quote_ident,
+    statement_ranges,
 };
 
 use crate::catalog::CatalogQuery;
-use crate::run_target::line_ends;
 use crate::schema_tree::{CatalogTree, lone_schema};
 
 /// What a candidate names.
@@ -650,7 +650,7 @@ fn is_word_char(c: char) -> bool {
 }
 
 /// Splits one statement into words, quoted names, strings, comments and punctuation. A line
-/// comment runs to the engine's [`line_ends`].
+/// comment runs to the engine's [`line_comment_ends`].
 /// Dollar quotes and nested comments are Postgres's, which DuckDB shares (a bracket opens its
 /// list), as is `E'..'` with its backslash escapes; brackets and backticks quote names on SQLite.
 /// MySQL is read under the default `sql_mode`: backslash escapes, `"` quotes a string, `#` and
@@ -685,7 +685,9 @@ pub(crate) fn lex(engine: Engine, s: &str) -> Vec<Tok> {
             i += c.len_utf8();
             continue;
         } else if line_comment {
-            let end = s[i..].find(line_ends(engine)).map_or(s.len(), |n| i + n);
+            let end = s[i..]
+                .find(line_comment_ends(engine))
+                .map_or(s.len(), |n| i + n);
             (TokKind::Comment, end, true)
         } else if s[i..].starts_with("/*") {
             let (end, open) = block_comment(s, i, pg || ms);
@@ -775,7 +777,7 @@ fn lone_e(s: &str, i: usize) -> bool {
 
 /// Whether `--` followed by `next` opens a MySQL comment: only whitespace, a control
 /// character or the end of the text may follow the dashes.
-fn mysql_dashes_comment(next: Option<&u8>) -> bool {
+pub(crate) fn mysql_dashes_comment(next: Option<&u8>) -> bool {
     next.is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())
 }
 

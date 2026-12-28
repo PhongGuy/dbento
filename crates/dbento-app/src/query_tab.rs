@@ -1629,13 +1629,10 @@ impl QueryTab {
     /// marker, else uncomments them; one undo step. A language without one does nothing.
     pub fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_completion(cx);
-        let language = self.session_conn.engine().capabilities().language;
-        let Some(marker) = language.line_comment() else {
-            return;
-        };
+        let engine = self.session_conn.engine();
         let e = self.editor.read(cx);
         let (pre_text, pre_selection) = (e.value().to_string(), e.selected_range());
-        let Some(edit) = toggle_line_comments(&pre_text, pre_selection.clone(), marker) else {
+        let Some(edit) = toggle_line_comments(&pre_text, pre_selection.clone(), engine) else {
             return;
         };
         self.editor.update(cx, |e, cx| {
