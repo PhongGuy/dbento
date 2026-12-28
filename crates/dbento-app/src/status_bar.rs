@@ -16,9 +16,10 @@ use crate::query_tab::QueryTab;
 use crate::results_pane::{
     MORE_ROWS, MORE_ROWS_RELEASED, format_rows, kept_rows, row_count, stopped,
 };
+use crate::row_color::tag_mark;
 use crate::run_target::line_ends;
 use crate::runner::{StatementEnd, StopReason};
-use crate::sidebar::{color_name, tag_color};
+use crate::sidebar::color_name;
 use crate::tab_model::{Aftermath, CapView, StatementResult, TabModel};
 use crate::{theme, ui};
 
@@ -28,6 +29,8 @@ pub(crate) const STATUS_HEIGHT: Pixels = px(28.);
 const LEFT_MIN: Pixels = px(120.);
 // The width the connection chip keeps: its colour and the start of its name.
 const CONNECTION_MIN: Pixels = px(80.);
+// Below this window width the version leaves its room to the figures.
+const VERSION_FROM: Pixels = px(900.);
 
 /// A duration as people read it: "12 ms" under a second, else "1.25 s".
 pub fn format_elapsed(d: Duration) -> String {
@@ -180,12 +183,14 @@ pub fn run_elapsed(results: &[StatementResult]) -> Option<Duration> {
 /// Without a tab it reads `idle`, the explorer's selected connection, as "name · state" (else
 /// "No connection") and "Ready". The tab's display config gives the colour and its session
 /// config the name and target. `closing` says the window is waiting for the sessions to close.
-/// `team`, the team chip in a bound folder or a file session's badge, leads the right side.
+/// `team`, the team chip in a bound folder or a file session's badge, leads the right side, and the
+/// app's version ends it in a window `width` wide enough to spare the room.
 pub fn status_bar(
     tab: Option<(&QueryTab, &TabModel)>,
     idle: Option<(&str, &LinkState)>,
     closing: bool,
     team: Option<AnyElement>,
+    width: Pixels,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let dim = theme::dim(cx);
@@ -213,6 +218,20 @@ pub fn status_bar(
         .flex_1()
         .min_w(LEFT_MIN)
         .overflow_hidden();
+    let version = (width >= VERSION_FROM).then(|| {
+        let text = concat!("v", env!("CARGO_PKG_VERSION"));
+        div()
+            .id("status-version")
+            .aria_label(text)
+            .test_support()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_color(dim)
+            .tooltip(|window, cx| {
+                theme::tooltip(concat!("Dbento ", env!("CARGO_PKG_VERSION")), window, cx)
+            })
+            .child(text)
+    });
     let mut right = div()
         .flex()
         .min_w_0()
@@ -224,9 +243,11 @@ pub fn status_bar(
             format!("{name} \u{B7} {}", link.word())
         });
         let none = ui::chip("status-connection", text, cx).text_color(dim);
-        return bar(frame)
-            .child(left.child(none))
-            .child(right.child(ui::chip("status-session", "Ready", cx)));
+        return bar(frame).child(left.child(none)).child(
+            right
+                .child(ui::chip("status-session", "Ready", cx))
+                .children(version),
+        );
     };
     let (conn, session) = (tab.conn(), tab.session_conn());
     let label = format!("{} \u{B7} {}", session.name(), session.display_target());
@@ -238,14 +259,10 @@ pub fn status_bar(
     connection.style().flex_shrink = Some(0.01);
     if let Some(color) = conn.effective_color() {
         connection = connection.child(
-            div()
+            tag_mark(Some(color))
                 .id("status-color")
                 .aria_label(color_name(color))
-                .test_support()
-                .size(px(8.))
-                .flex_none()
-                .rounded_full()
-                .bg(tag_color(color)),
+                .test_support(),
         );
     }
     left = left.child(connection.child(div().min_w_0().truncate().child(label)));
@@ -373,7 +390,7 @@ pub fn status_bar(
                 .test_support(),
         );
     }
-    bar(frame).child(left).child(right)
+    bar(frame).child(left).child(right.children(version))
 }
 
 // The 28 px strip on the frame that holds the chips.

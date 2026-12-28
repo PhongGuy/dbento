@@ -235,6 +235,7 @@ mod result_marks;
 mod result_states;
 mod results;
 mod results_memory_setting;
+mod row_color;
 mod row_counts;
 mod row_limit;
 mod row_view;

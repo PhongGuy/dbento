@@ -190,3 +190,16 @@ fn memory_words_find_the_results_memory_row() {
     assert_eq!(e.label, "Memory for all results");
     assert_eq!(e.page, SettingsPage::Results);
 }
+
+#[test]
+fn colour_words_find_the_backgrounds_row() {
+    let row = [setting("color-backgrounds")];
+    for q in ["colour", "tint", "production", "folder", "connection back"] {
+        assert_eq!(hits(q, &[], SettingsPage::Appearance), row, "{q}");
+    }
+    let appearance: Vec<_> = (ENTRIES.iter())
+        .filter(|e| e.page == SettingsPage::Appearance)
+        .map(|e| e.key)
+        .collect();
+    assert_eq!(appearance, ["theme", "density", "color-backgrounds"]);
+}
