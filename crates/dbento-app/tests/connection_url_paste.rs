@@ -469,9 +469,12 @@ fn save_and_test_refuse_a_login_typed_as_a_server_or_file(cx: &mut TestAppContex
         (0, Field::Host, "app:Q9z@db.co"),
         (0, Field::Host, "postgres://app:Q9z@db.co/shop"),
         (1, Field::Path, "Filename=x.db;Password=Q9z"),
+        (0, Field::Host, "ada@corp.com:Q9z@db.co"),
         (0, Field::SshHost, "ops:Q9z@jump"),
+        (0, Field::SshHost, "ops@corp:Q9z@jump"),
         (0, Field::SshHost, "ssh://ops:Q9z@jump:22"),
         (0, Field::ProxyHost, "ada:Q9z@proxy.corp"),
+        (0, Field::ProxyHost, "ada@corp.com:Q9z@proxy"),
         (0, Field::ProxyHost, "socks5://ada:Q9z@proxy.corp"),
         (8, Field::Endpoint, "https://key:Q9z@db.co"),
         (9, Field::Endpoint, "https://key:Q9z@s3.co"),
@@ -500,6 +503,9 @@ fn save_and_test_refuse_a_login_typed_as_a_server_or_file(cx: &mut TestAppContex
         let says = label_of(cx, o.win, "conn-error").unwrap();
         assert!(says.contains("may hold a password"), "{says}");
         assert!(!says.contains("Q9z"), "{says}");
+        // Paste URL fills the database's own server, so it is no way in for another one.
+        let fills = matches!(field, Field::Host | Field::Path);
+        assert_eq!(says.contains("Paste URL"), fills, "{field:?}: {says}");
         let at = form(cx, &o).read_with(cx, |f, _| f.error_field());
         assert_eq!(at, Some(field), "{text}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);

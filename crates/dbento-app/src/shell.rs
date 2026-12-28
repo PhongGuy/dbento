@@ -274,7 +274,9 @@ fn poll_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) ->
 fn ask_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) -> Task<()> {
     cx.spawn_in(window, async move |this, cx| {
         let free = |cx: &mut gpui_kit::AsyncWindowContext| {
-            this.update_in(cx, |_, window, cx| !window.has_active_dialog(cx))
+            this.update_in(cx, |s, window, cx| {
+                !s.closing && !window.has_active_dialog(cx)
+            })
         };
         loop {
             match free(cx) {

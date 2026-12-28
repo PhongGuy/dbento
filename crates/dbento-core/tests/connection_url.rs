@@ -514,6 +514,43 @@ fn what_must_stay_out_of_a_visible_field() {
 }
 
 #[test]
+fn a_login_is_seen_behind_a_user_name_that_holds_an_at_sign() {
+    for form in [
+        Engine::Postgres,
+        Engine::Mysql,
+        Engine::Mssql,
+        Engine::Redis,
+    ] {
+        for text in [
+            "ada@corp.com:Q9z@proxy",
+            "ops@corp:Q9z@jump",
+            "ops@corp:Q9z@jump:22",
+            "'ada@corp.com:Q9z@db.co/shop'",
+            "app:Q@9z@db.co",
+        ] {
+            let read = read_pasted_connection(text, form, PasteInto::Server);
+            let error = read.expect("kept out").expect_err("read in two ways");
+            assert_eq!(error, E::UnclearLogin, "{text}");
+        }
+        for text in [
+            "git@host:path",
+            "ops@jump",
+            "ops@corp.com@jump",
+            "2001:db8::7",
+            "[::1]:5432",
+            "db.co:5432",
+            r"C:\data\a@b.db",
+            r"C:\a@b\c@d.db",
+            "ada.lovelace@corp.example",
+            "db.corp.example",
+        ] {
+            let read = read_pasted_connection(text, form, PasteInto::Server);
+            assert!(read.is_none(), "{text}");
+        }
+    }
+}
+
+#[test]
 fn a_password_option_of_an_unknown_scheme_stays_out_of_a_visible_field() {
     for text in [
         "cockroachdb://h:26257/shop?user=app&password=S3cret",

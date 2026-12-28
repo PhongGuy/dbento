@@ -464,9 +464,20 @@ const URL_FIELDS: [Field; 22] = [
 const PASTE_LEFT_OUT: &str =
     "The pasted text may hold a password, so it was left out. Type the fields by hand.";
 
-/// Shown under a field naming a server or file when Save or Test finds what looks like a
-/// connection typed there.
-const LOGIN_IN_FIELD: &str = "This looks like a whole connection and may hold a password. Type the fields by hand, or copy it and use Paste URL.";
+/// Shown under `field`, which names a server or file, when Save or Test finds what looks like a
+/// connection typed there. Paste URL fills the database's own server, so only its fields name it.
+fn login_in(field: Field) -> &'static str {
+    if field == Field::SshHost {
+        // Its password row shows for some sign-in choices only, so just the user is sure.
+        "This looks like a login and may hold a password. Type only the host here; the user has its own field."
+    } else if field == Field::ProxyHost {
+        "This looks like a login and may hold a password. Type only the host here; the user and password have their own fields."
+    } else if field == Field::Endpoint {
+        "This looks like a login and may hold a password. Type the address alone."
+    } else {
+        "This looks like a whole connection and may hold a password. Type the fields by hand, or copy it and use Paste URL."
+    }
+}
 
 const TLS_BACK_TO_DEFAULT: &str = "TLS was off and is now the default for the new server.";
 
@@ -1385,7 +1396,7 @@ impl ConnectionForm {
             self.engine,
             paste_into(field),
         ) {
-            Some(_) => Err(at(field)(LOGIN_IN_FIELD.to_owned())),
+            Some(_) => Err(at(field)(login_in(field).to_owned())),
             None => Ok(()),
         };
         for f in descriptor_fields(self.engine) {

@@ -19,7 +19,8 @@ pub(super) fn read(text: &str, form: Engine) -> Option<Result<UrlConnection, Con
     Some(read)
 }
 
-/// Whether a `:` stands before the first `@`, in what is no path and no URL.
+/// Whether a `:` stands before the last `@`, in what is no path and no URL. A user's name can
+/// hold an `@` of its own. `git@host:path` holds no login.
 fn is_login(line: &str) -> bool {
     if starts_with_scheme(value_of(line.trim()).trim_start_matches(QUOTES)) {
         return false;
@@ -27,7 +28,7 @@ fn is_login(line: &str) -> bool {
     let line = unquoted(line.trim());
     let drive = matches!(line.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
     let login = line
-        .split_once('@')
+        .rsplit_once('@')
         .is_some_and(|(login, _)| login.contains(':'));
     login && !drive && !line.starts_with('/')
 }
