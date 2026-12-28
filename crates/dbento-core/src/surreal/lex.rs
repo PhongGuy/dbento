@@ -3,6 +3,9 @@
 
 use std::ops::Range;
 
+use crate::Engine;
+use crate::comments::line_comment_ends;
+
 /// The letters that make a following quote a prefixed string.
 const STRING_PREFIXES: &[u8] = b"rdubsf";
 
@@ -57,9 +60,6 @@ const INFIX_WORDS: [&str; 44] = [
 /// Where a value belongs, these open an expression rather than name a field. They are
 /// reserved at an expression start (fence probe F6), so none of them can be a bare name.
 const OPENING_WORDS: [&str; 4] = ["if", "return", "select", "throw"];
-
-/// Every char that ends a line comment; VT and FF do not.
-pub(crate) const LINE_ENDS: [char; 5] = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -327,6 +327,7 @@ pub(crate) fn strict(text: &str) -> (Vec<Tok>, Option<LexError>) {
 }
 
 fn scan(src: &str, reading: Reading) -> Lexed {
+    let line_ends = line_comment_ends(Engine::Surrealdb);
     let bytes = src.as_bytes();
     let mut toks: Vec<Tok> = Vec::new();
     let mut head = Head::Idle;
@@ -342,7 +343,7 @@ fn scan(src: &str, reading: Reading) -> Lexed {
         }
         // Comments come before the regex check, so `//` is never an empty regex.
         if rest.starts_with("--") || rest.starts_with("//") || c == '#' {
-            i = line_end(src, i);
+            i = line_end(src, i, line_ends);
             continue;
         }
         if rest.starts_with("/*") {
@@ -528,15 +529,17 @@ fn quoted_end(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-/// The byte after the blanks and comments at `start`; an unterminated comment runs to the end.
-#[cfg(feature = "surrealdb")]
-pub(crate) fn past_blanks(src: &str, start: usize) -> usize {
+/// The byte after the blanks and comments at `start`, with a line comment ended at any of `ends`;
+/// an unterminated comment runs to the end.
+pub(crate) fn past_blanks(src: &str, start: usize, ends: &[char]) -> usize {
     let mut i = start;
     while let Some(c) = src[i..].chars().next() {
         let rest = &src[i..];
         i = match c {
             _ if c.is_whitespace() => i + c.len_utf8(),
-            _ if rest.starts_with("--") || rest.starts_with("//") || c == '#' => line_end(src, i),
+            _ if rest.starts_with("--") || rest.starts_with("//") || c == '#' => {
+                line_end(src, i, ends)
+            }
             _ if rest.starts_with("/*") => {
                 block_comment_end(src.as_bytes(), i).unwrap_or(src.len())
             }
@@ -546,10 +549,8 @@ pub(crate) fn past_blanks(src: &str, start: usize) -> usize {
     i
 }
 
-fn line_end(src: &str, start: usize) -> usize {
-    src[start..]
-        .find(LINE_ENDS)
-        .map_or(src.len(), |n| start + n)
+fn line_end(src: &str, start: usize, ends: &[char]) -> usize {
+    src[start..].find(ends).map_or(src.len(), |n| start + n)
 }
 
 // Block comments do not nest: the first `*/` closes this one.
@@ -568,7 +569,9 @@ fn script_end(src: &str, open: usize) -> Option<usize> {
         let rest = &bytes[i..];
         i = match b {
             b'\'' | b'"' | b'`' => quoted_end(bytes, i)?,
-            b'/' if rest.starts_with(b"//") => line_end(src, i),
+            b'/' if rest.starts_with(b"//") => {
+                line_end(src, i, line_comment_ends(Engine::Surrealdb))
+            }
             b'/' if rest.starts_with(b"/*") => block_comment_end(bytes, i)?,
             b'{' => {
                 depth += 1;

@@ -40,6 +40,18 @@ fn the_verb_is_read_past_a_comment_the_engine_ends_at_a_carriage_return() {
 }
 
 #[test]
+fn the_verb_is_read_past_every_comment_the_engine_has() {
+    for (engine, sql) in [
+        (Mysql, "# c\nDELETE FROM a"),
+        (Surrealdb, "# c\nDELETE a"),
+        (Surrealdb, "// c\nDELETE a"),
+    ] {
+        assert_eq!(dml_text(Some(engine), sql, Some(2)), "2 rows deleted");
+        assert_eq!(dml_text(Some(Sqlite), sql, Some(2)), "2 rows affected");
+    }
+}
+
+#[test]
 fn the_where_bar_reads_code_behind_a_carriage_return() {
     let filter = "-- c\rid = 1 or id = 2";
     for engine in AT_CR {

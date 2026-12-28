@@ -2834,7 +2834,9 @@ impl Session {
         if !one(&request.sql) {
             return Err(unsupported("an explain runs exactly one statement"));
         }
-        if !crate::classify::leading_keyword(&request.sql).eq_ignore_ascii_case("EXPLAIN") {
+        if !crate::classify::leading_keyword(request.engine, &request.sql)
+            .eq_ignore_ascii_case("EXPLAIN")
+        {
             return Err(unsupported("an explain request must hold an EXPLAIN"));
         }
         if let Some(reason) = explain_param_refusal(request.engine, &request.statement) {

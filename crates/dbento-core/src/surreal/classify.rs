@@ -2,7 +2,9 @@
 //! the fence is what holds. The driver spec's "Write detection" has the rules, and fence
 //! probe sections F6 and F7 the evidence.
 
-use super::lex::{Kind, LINE_ENDS, Tok, alternate, doubt, is_word_byte, lex, past_blanks, strict};
+use super::lex::{Kind, Tok, alternate, doubt, is_word_byte, lex, past_blanks, strict};
+use crate::Engine;
+use crate::comments::line_comment_ends;
 use crate::session::{Classification, Unguarded, Writes};
 use std::ops::Range;
 
@@ -128,7 +130,7 @@ fn raw_call_writes(text: &str, word: &Range<usize>) -> bool {
     let rest = &text[word.end..];
     let quoted = rest.chars().next().filter(|c| matches!(c, '`' | '⟩'));
     let end = word.end + quoted.map_or(0, char::len_utf8);
-    text[past_blanks(text, end)..].starts_with('(')
+    text[past_blanks(text, end, line_comment_ends(Engine::Surrealdb))..].starts_with('(')
 }
 
 // Whether a `::` from `from` on has a head that is not a pure path. A head past a comment is not
@@ -137,7 +139,9 @@ fn raw_path_writes(text: &str, from: usize) -> bool {
     text[from..].match_indices("::").any(|(at, _)| {
         let before = &text[..from + at];
         let head = before.trim_end();
-        if before[head.len()..].contains(LINE_ENDS) || head.ends_with("*/") {
+        if before[head.len()..].contains(line_comment_ends(Engine::Surrealdb))
+            || head.ends_with("*/")
+        {
             return true;
         }
         let bare = head.strip_suffix(['`', '⟩']).unwrap_or(head);

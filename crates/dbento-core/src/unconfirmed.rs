@@ -6,10 +6,11 @@ use crate::{
         leading_keyword, mssql::mssql_executes, mysql_may_commit, mysql_only_commits,
         mysql_only_dml,
     },
+    comments::leading_words,
     session::{
         Classification, KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN, READ_ONLY_STOPPED, Writes,
     },
-    sqlite::{lead, past_filler},
+    sqlite::lead,
 };
 use dbento_workspace::Engine;
 use std::sync::{
@@ -435,7 +436,7 @@ fn may_persist(
         // With no transaction open, steering one or setting a session option saves nothing.
         // COMMIT stays in, since a form such as COMMIT PREPARED saves without one.
         TxnState::Idle => {
-            c.writes != Writes::No && (!c.session_only || is_any(first_word(sql), &["COMMIT"]))
+            c.writes != Writes::No && (!c.session_only || may_lead_with(engine, sql, &["COMMIT"]))
         }
         // A failed block can only roll back, except on SQL Server, where it may be half open.
         TxnState::Failed if engine != Engine::Mssql => false,
@@ -448,9 +449,10 @@ fn may_persist(
 fn may_commit(engine: Engine, sql: &str, c: &Classification) -> bool {
     match engine {
         // The parser says it steers the transaction and the first word rules the harmless forms
-        // out, so a word hidden by a nested comment counts.
+        // out, if every reading finds one, so a word hidden by a nested comment counts.
         Engine::Postgres | Engine::Duckdb => {
-            c.transaction_control && !is_any(first_word(sql), &KEEPS_OPEN)
+            let words = leading_words(engine, sql, true);
+            c.transaction_control && !words.iter().all(|word| is_any(word, &KEEPS_OPEN))
         }
         Engine::Sqlite | Engine::Libsql => leads_with_sqlite_end(sql),
         // Too many statements commit, or hide one that does, to list, so only plain DML is cleared.
@@ -459,8 +461,8 @@ fn may_commit(engine: Engine, sql: &str, c: &Classification) -> bool {
             mysql_may_commit(sql) || (writes && !mysql_only_dml(sql))
         }
         Engine::Mssql => c.transaction_control || mssql_executes(sql),
-        Engine::Redis => is_any(first_word(sql), &["EXEC"]),
-        Engine::Surrealdb => is_any(first_word(sql), &["COMMIT"]),
+        Engine::Redis => runs_exec(sql),
+        Engine::Surrealdb => may_lead_with(engine, sql, &["COMMIT"]),
         // Dbento runs no transaction on these.
         Engine::Mongodb | Engine::Dynamodb | Engine::S3 => false,
     }
@@ -480,12 +482,23 @@ const KEEPS_OPEN: [&str; 7] = [
 /// COMMIT, END, or the RELEASE of an outermost savepoint, which commits as well, past what
 /// SQLite skips at a statement's head.
 fn leads_with_sqlite_end(sql: &str) -> bool {
-    is_any(leading_keyword(lead(sql)), &["COMMIT", "END", "RELEASE"])
+    let word = leading_keyword(Engine::Sqlite, lead(sql));
+    is_any(word, &["COMMIT", "END", "RELEASE"])
 }
 
-/// The leading keyword past any empty `;` pieces the splitter left before it.
-fn first_word(sql: &str) -> &str {
-    leading_keyword(past_filler(sql))
+/// Whether some reading of `sql` leads with one of `words`, past any empty `;` pieces the
+/// splitter left before it.
+fn may_lead_with(engine: Engine, sql: &str, words: &[&str]) -> bool {
+    let read = leading_words(engine, sql, true);
+    read.iter().any(|word| is_any(word, words))
+}
+
+/// Whether a command line of `sql` is Redis's EXEC, quoted or not.
+fn runs_exec(sql: &str) -> bool {
+    crate::redis::lex::parse_script(sql).iter().any(|line| {
+        let name = line.as_ref().ok().and_then(|s| s.args.first());
+        name.is_some_and(|name| name.eq_ignore_ascii_case(b"EXEC"))
+    })
 }
 
 fn is_any(word: &str, words: &[&str]) -> bool {
@@ -513,7 +526,7 @@ mod tests {
         } else if engine == Engine::Mssql {
             mssql_classification(sql)
         } else {
-            let writes = ["INSERT", "CREATE"].contains(&leading_keyword(sql));
+            let writes = ["INSERT", "CREATE"].contains(&leading_keyword(engine, sql));
             sqlite_classification(sql, !writes)
         }
     }
@@ -646,6 +659,58 @@ mod tests {
                 want,
                 "{label}: {engine:?} {state:?} {sql:?}"
             );
+        }
+    }
+
+    /// What a parser says of a statement that only steers the transaction.
+    fn steering() -> Classification {
+        Classification {
+            writes: Writes::Yes,
+            session_only: true,
+            transaction_control: true,
+            ..classified(Engine::Postgres, "SELECT 1")
+        }
+    }
+
+    #[test]
+    fn a_commit_counts_wherever_its_engine_may_end_the_comment_before_it() {
+        use Engine::{Duckdb, Mysql, Postgres, Redis, Surrealdb};
+        let class = steering();
+        for (engine, sql, want) in [
+            (Postgres, "-- c\rCOMMIT PREPARED 'x'", true),
+            (Postgres, "; -- c\r; COMMIT PREPARED 'x'", true),
+            (Postgres, "-- c\u{85}COMMIT PREPARED 'x'", false),
+            (Postgres, "-- c\rROLLBACK", false),
+            (Duckdb, "-- c\rCOMMIT", true),
+            (Mysql, "# c\nCOMMIT", true),
+            (Mysql, "-- c\rCOMMIT", false),
+        ] {
+            let persists = may_persist(engine, false, sql, &class, TxnState::Idle);
+            assert_eq!(persists, want, "{engine:?} {sql:?}");
+        }
+        for (engine, sql, want) in [
+            (Surrealdb, "# c\nCOMMIT", true),
+            (Surrealdb, "// c\nCOMMIT", true),
+            (Surrealdb, "-- c\u{2028}COMMIT", true),
+            // Some versions end the comment at the carriage return only, others at the line feed.
+            (Surrealdb, "-- c\rfoo\nCOMMIT", true),
+            (Surrealdb, "-- c\rCOMMIT\nfoo", true),
+            (Surrealdb, "-- COMMIT\nBEGIN", false),
+            (Redis, "\"EXEC\"", true),
+            (Redis, "# c\nexec", true),
+            (Redis, "# EXEC", false),
+            (Redis, "GET EXEC", false),
+        ] {
+            assert_eq!(may_commit(engine, sql, &class), want, "{engine:?} {sql:?}");
+        }
+    }
+
+    /// Postgres nests comments, so the harmless word this scan finds stands in one.
+    #[test]
+    fn a_harmless_word_behind_a_carriage_return_clears_no_commit() {
+        for engine in [Engine::Postgres, Engine::Duckdb] {
+            let sql = "-- x\r/* /* */ ROLLBACK */ COMMIT";
+            assert!(may_commit(engine, sql, &steering()), "{engine:?}");
         }
     }
 

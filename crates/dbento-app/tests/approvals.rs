@@ -1275,9 +1275,9 @@ fn a_nested_comment_never_names_a_word_the_engine_skips(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn a_comment_ended_by_a_carriage_return_names_nothing(cx: &mut TestAppContext) {
+fn a_comment_ended_by_a_carriage_return_names_the_word_behind_it(cx: &mut TestAppContext) {
     let sql = "-- x\rDELETE FROM t WHERE a = 1\nINSERT";
-    assert_eq!(shown_headline(cx, "pg", sql), "pg \u{B7} statement");
+    assert_eq!(shown_headline(cx, "pg", sql), "pg \u{B7} DELETE");
 }
 
 #[gpui_kit::test]
