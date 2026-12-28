@@ -247,20 +247,27 @@ fn assigned<'a>(text: &'a str, ends: &'a [char]) -> impl Iterator<Item = Key> + 
 /// Whether a line of `text` gives a value to a name that ends in `password`, `passwd` or `pwd`,
 /// as `DB_PASSWORD=...` and `"password": "..."` do.
 pub(super) fn names_password(text: &str) -> bool {
-    text.lines().any(|line| {
-        let mut marks = line.match_indices(['=', ':']);
-        marks.any(|(at, mark)| {
-            let (before, after) = (&line[..at], &line[at + 1..]);
-            let name = before.trim_end().trim_end_matches(QUOTES);
-            let bare = mark == ":" && before.len() == name.len();
-            let name = name.to_lowercase();
-            let ends = ["password", "passwd", "pwd"];
-            let named = ends.iter().any(|end| name.ends_with(end));
-            let value = after.trim_matches(|c: char| QUOTES.contains(&c) || c.is_whitespace());
-            // `password:5432` is a host with its port, and `pwd:x@h` a login.
-            let place = bare && (starts_with_port(after) || is_login_tail(after));
-            named && !value.is_empty() && !place
-        })
+    // Without a `=` a line that starts with `/` is a path, such as Cloud SQL's socket folder
+    // `/cloudsql/project:region:instance`, whose parts may end in any word.
+    let path = |line: &str| line.trim_start().starts_with('/') && !line.contains('=');
+    text.lines()
+        .any(|line| !path(line) && assigns_password(line))
+}
+
+/// As [`names_password`] for one line or value, a path included.
+fn assigns_password(line: &str) -> bool {
+    let mut marks = line.match_indices(['=', ':']);
+    marks.any(|(at, mark)| {
+        let (before, after) = (&line[..at], &line[at + 1..]);
+        let name = before.trim_end().trim_end_matches(QUOTES);
+        let bare = mark == ":" && before.len() == name.len();
+        let name = name.to_lowercase();
+        let ends = ["password", "passwd", "pwd"];
+        let named = ends.iter().any(|end| name.ends_with(end));
+        let value = after.trim_matches(|c: char| QUOTES.contains(&c) || c.is_whitespace());
+        // `password:5432` is a host with its port, and `pwd:x@h` a login.
+        let place = bare && (starts_with_port(after) || is_login_tail(after));
+        named && !value.is_empty() && !place
     })
 }
 
@@ -317,7 +324,7 @@ fn pairs(text: &str, quoting: Quoting) -> Option<Vec<Pair<'_>>> {
             None => {
                 let raw = &after[..after.find(';').unwrap_or(after.len())];
                 // `==` writes a `=` into the name, and a keyword in here may start a new pair.
-                let another = assigned(raw, ANY).next().is_some() || names_password(raw);
+                let another = assigned(raw, ANY).next().is_some() || assigns_password(raw);
                 if raw.starts_with('=') || another {
                     return None;
                 }

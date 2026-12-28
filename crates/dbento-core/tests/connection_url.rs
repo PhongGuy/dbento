@@ -690,7 +690,7 @@ fn wording() {
         ),
         (
             E::UnclearString,
-            "The connection string can be read in more than one way. Put a value that holds ; or a quote in double quotes, or type the fields by hand.",
+            "The connection string can be read in more than one way. Copy it without quotes around it and with single backslashes, put a value that holds ; or a quote in double quotes, or type the fields by hand.",
         ),
         (
             E::NoEngine,

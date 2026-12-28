@@ -272,6 +272,21 @@ fn a_string_with_two_readings_is_refused() {
 }
 
 #[test]
+fn a_string_with_json_quotes_or_a_named_password_is_refused() {
+    on(
+        &[Postgres, Mssql],
+        &[
+            (
+                r#""Server=.\\SQLEXPRESS;Database=shop;User ID=app;Password=Q9z""#,
+                "UnclearString",
+            ),
+            // A path in one value does not hide a password named after it.
+            ("Server=h,1;Database=/x,password: Q9z", "UnclearString"),
+        ],
+    );
+}
+
+#[test]
 fn quoted_values_and_placeholders() {
     everywhere(&[
         (
@@ -541,6 +556,10 @@ fn a_named_password_alone_is_refused() {
             ("password:5432", "None"),
             ("db-password:5432", "None"),
             ("password:5432/shop", "None"),
+            // A socket folder is a path, whatever its parts end in.
+            ("/cloudsql/my-pwd:region:db", "None"),
+            ("/cloudsql/my-pwd:region:db\npassword: Q9z", "OtherString"),
+            ("/run/x,password=Q9z", "OtherString"),
             ("DB_PASSWORD=\nDB_HOST=h", "None"),
             ("\"password\": \"\"", "None"),
         ],

@@ -198,7 +198,7 @@ pub enum ConnectionUrlError {
     OtherString,
     /// A connection string whose values do not end in one certain place.
     #[error(
-        "The connection string can be read in more than one way. Put a value that holds ; or a quote in double quotes, or type the fields by hand."
+        "The connection string can be read in more than one way. Copy it without quotes around it and with single backslashes, put a value that holds ; or a quote in double quotes, or type the fields by hand."
     )]
     UnclearString,
     /// A login without a scheme, on an engine or with hosts that need one.
