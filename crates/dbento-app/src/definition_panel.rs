@@ -114,9 +114,19 @@ impl DefinitionPanel {
         if !named {
             return false;
         }
-        // A fresh editor per reply, so no highlight or scroll from an older text survives;
-        // it takes focus when the editor it replaces held it.
-        let refocus = self.replaced.take().is_some_and(|h| h.is_focused(window));
+        // A quiet reload that finds the same text leaves the editor its scroll and selection.
+        if let (State::Ready { definition, .. }, Ok(new)) = (&self.state, &result)
+            && definition == new
+        {
+            return true;
+        }
+        // Otherwise a fresh editor per reply, so no highlight or scroll from an older text
+        // survives; it takes focus when the editor it replaces held it.
+        let old = match &self.state {
+            State::Ready { editor, .. } => Some(editor.read(cx).focus_handle(cx)),
+            State::Empty | State::Loading | State::Failed(_) => self.replaced.take(),
+        };
+        let refocus = old.is_some_and(|h| h.is_focused(window));
         self.state = match result {
             Ok(definition) => {
                 let editor = sql_preview(definition.text(), window, cx);
@@ -142,6 +152,11 @@ impl DefinitionPanel {
         };
         cx.notify();
         true
+    }
+
+    /// What a quiet reload should ask for; the shown text stays until the reply. None when empty.
+    pub fn reload_target(&self) -> Option<(String, ObjectRef)> {
+        self.target.clone()
     }
 
     /// The shown definition's text.

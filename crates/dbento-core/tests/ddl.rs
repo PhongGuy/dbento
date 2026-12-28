@@ -282,3 +282,91 @@ async fn an_index_reads_back_from_sqlite() {
     let stored = fx.text("SELECT sql FROM sqlite_master WHERE name = 'My Idx'");
     assert!(stored.ends_with("ON t (a, \"B b\" DESC)"), "{stored}");
 }
+
+#[test]
+fn the_leading_keyword_says_whether_a_schema_may_change() {
+    use dbento_core::ddl::may_change_schema as may;
+    let sql = [
+        Engine::Postgres,
+        Engine::Sqlite,
+        Engine::Libsql,
+        Engine::Mssql,
+        Engine::Duckdb,
+        Engine::Mysql,
+    ];
+    for e in sql {
+        for s in [
+            "CREATE TABLE t(x)",
+            "  -- note\n/* x */ alter table t",
+            "Drop index i",
+        ] {
+            assert!(may(e, s), "{e:?} {s}");
+        }
+        for s in [
+            "SELECT 1",
+            "INSERT INTO t VALUES ('CREATE')",
+            "CREATED",
+            "",
+            "-- DROP",
+        ] {
+            assert!(!may(e, s), "{e:?} {s}");
+        }
+        assert_eq!(may(e, "RENAME TABLE a TO b"), e == Engine::Mysql, "{e:?}");
+    }
+    for e in [
+        Engine::Surrealdb,
+        Engine::Mongodb,
+        Engine::Redis,
+        Engine::Dynamodb,
+        Engine::S3,
+    ] {
+        assert!(!may(e, "CREATE person SET name = 'a'"), "{e:?}");
+    }
+}
+
+#[test]
+fn problems_come_in_form_order() {
+    use DdlProblemKind as K;
+    let mut d = draft("app", "", &["a", ""]);
+    d.columns[0].descending = true;
+    d.unique = true;
+    d.method = Some(IndexMethod::Spgist);
+    assert_eq!(
+        problems(Engine::Postgres, &d),
+        [
+            (DdlField::Name, K::NoName),
+            (DdlField::Unique, K::OnlyBtreeUnique),
+            (DdlField::Columns, K::OneColumn),
+            (DdlField::Column(0), K::OnlyBtreeOrders),
+            (DdlField::Column(1), K::Unpicked),
+        ]
+    );
+}
+
+#[test]
+fn spgist_takes_one_column() {
+    let mut d = draft("app", "i", &["a", "b"]);
+    d.method = Some(IndexMethod::Spgist);
+    assert_eq!(
+        problems(Engine::Postgres, &d),
+        [(DdlField::Columns, DdlProblemKind::OneColumn)]
+    );
+}
+
+#[test]
+fn a_trailing_space_alone_warns() {
+    let made = create_index(Engine::Postgres, &draft("main", "i ", &["a"])).unwrap();
+    let got: Vec<_> = made.warnings.into_iter().map(|p| (p.at, p.kind)).collect();
+    assert_eq!(got, [(DdlField::Name, DdlProblemKind::OuterSpace)]);
+}
+
+#[test]
+fn a_column_name_holding_nul_is_refused_at_its_row() {
+    for e in [Engine::Postgres, Engine::Sqlite] {
+        assert_eq!(
+            problems(e, &draft("main", "i", &["a", "b\0c"])),
+            [(DdlField::Column(1), DdlProblemKind::Nul)],
+            "{e:?}"
+        );
+    }
+}

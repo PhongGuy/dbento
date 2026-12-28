@@ -877,6 +877,11 @@ impl Sidebar {
             .collect()
     }
 
+    /// Whether a catalog session of exactly `conn` is open.
+    pub fn has_catalog(&self, conn: &str) -> bool {
+        self.catalogs.contains_key(conn)
+    }
+
     /// How many catalog runners are open.
     pub fn catalog_sessions(&self) -> usize {
         self.catalogs.len()

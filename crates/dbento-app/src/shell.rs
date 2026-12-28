@@ -120,7 +120,8 @@ use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
 use crate::tab_model::{
-    AutoPause, CapView, Closing, Expiry, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel,
+    AutoPause, CapView, Closing, Expiry, SWITCH_WHILE_RUNNING, SchemaChanged, SwitchBlocked,
+    TabModel,
 };
 use crate::target_pick::{PickGroup, Picked, TargetAsk, pick_target};
 use crate::team::{self, TeamEvent, TeamSession, TeamView};
@@ -675,7 +676,7 @@ pub struct Shell {
     tabs: Vec<Entity<QueryTab>>,
     // Per tab, index for index: the model observation the status bar follows, the tab's own
     // events, and the browse changes that re-save the session.
-    tab_observes: Vec<[Subscription; 3]>,
+    tab_observes: Vec<[Subscription; 4]>,
     // Every tab's results are charged here, and the total last seen, so a fall wakes the tabs
     // paused at the total cap.
     ledger: ResultLedger,
@@ -2204,13 +2205,16 @@ impl Shell {
                 this.save_session(cx);
             }
         });
+        let schema = cx.subscribe(&model, |this, _, e: &SchemaChanged, cx| {
+            this.schema_changed(e.connection(), cx)
+        });
         let (inspector, value) = (self.dock == Dock::Inspector, self.dock == Dock::Value);
         let pane = tab.read(cx).results_pane().clone();
         pane.update(cx, |p, cx| {
             p.set_inspector_open(inspector, cx);
             p.set_value_panel_open(value, cx);
         });
-        self.tab_observes.push([observe, events, browse]);
+        self.tab_observes.push([observe, events, browse, schema]);
         self.tab_recency.add(tab.entity_id());
         self.tabs.push(tab.clone());
         Some(tab)
@@ -3443,7 +3447,8 @@ impl Shell {
             }
         }
         for closing in closings {
-            self.keep_closing(closing.wait(), cx);
+            let settled = self.settle(closing, cx);
+            self.keep_closing(settled, cx);
         }
         if let Some(text) = kept_results_notice(&kept, &ended) {
             let kind = ui::NoticeKind::Info;
@@ -3561,7 +3566,8 @@ impl Shell {
         drop(self.tab_observes.remove(ix));
         let model = tab.read(cx).model().clone();
         let closing = model.update(cx, |m, cx| m.close(cx));
-        self.keep_closing(closing.wait(), cx);
+        let settled = self.settle(closing, cx);
+        self.keep_closing(settled, cx);
         self.sync_links(cx);
         let next = match self.active {
             _ if self.tabs.is_empty() => None,
@@ -3677,7 +3683,8 @@ impl Shell {
         for tab in std::mem::take(&mut self.tabs) {
             let model = tab.read(cx).model().clone();
             let closing = model.update(cx, |m, cx| m.close(cx));
-            self.keep_closing(closing.wait(), cx);
+            // The workspace leaves with its tabs, so a refresh they owed has no one to go to.
+            self.keep_closing(closing.wait().map(drop), cx);
         }
         self.sync_links(cx);
     }
@@ -3698,6 +3705,46 @@ impl Shell {
             flag.store(true, Ordering::SeqCst);
         });
         self.closings.push((done, Some(task)));
+    }
+
+    // Drains `closing` like any other, then pays what its session owed on the main thread.
+    fn settle(
+        &self,
+        closing: Closing,
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let (tx, rx) = async_channel::bounded::<String>(1);
+        cx.spawn(async move |this, cx| {
+            if let Ok(connection) = rx.recv().await {
+                let _ = this.update(cx, |s, cx| s.schema_changed(&connection, cx));
+            }
+        })
+        .detach();
+        async move {
+            if let Some(connection) = closing.wait().await {
+                let _ = tx.try_send(connection);
+            }
+        }
+    }
+
+    // Reloads what shows `connection`'s schema: the explorer, and the definition dock while it
+    // is open. Only over an open catalog session, so DDL after a disconnect does not reconnect.
+    fn schema_changed(&mut self, connection: &str, cx: &mut Context<Self>) {
+        let Some(sidebar) = self.sidebar.clone() else {
+            return;
+        };
+        let shown = (self.dock == Dock::Definition)
+            .then(|| self.definition_panel.read(cx).reload_target())
+            .flatten()
+            .filter(|(shown, _)| runs_on(shown, connection));
+        sidebar.update(cx, |s, cx| {
+            s.refresh_quietly(connection, cx);
+            if let Some((shown, object)) = shown
+                && s.has_catalog(&shown)
+            {
+                s.load_definition(&shown, &object, cx);
+            }
+        });
     }
 
     // Stops the team sync off the UI thread, keeping its flush for a window close to wait on.
@@ -4730,7 +4777,8 @@ impl Shell {
         }
         let model = tab.read(cx).model().clone();
         let closing = model.update(cx, |m, cx| m.reconnect(Arc::clone(&ws), cx));
-        self.keep_closing(closing.wait(), cx);
+        let settled = self.settle(closing, cx);
+        self.keep_closing(settled, cx);
         tab.update(cx, |t, cx| t.set_workspace(&ws, cx));
         cx.notify();
     }
@@ -4826,7 +4874,8 @@ impl Shell {
             }
             Err(_) => return,
         };
-        self.keep_closing(closing.wait(), cx);
+        let settled = self.settle(closing, cx);
+        self.keep_closing(settled, cx);
         tab.update(cx, |t, cx| t.follow_connection(cx));
         if let Some(ix) = self.active.filter(|&ix| self.tabs.get(ix) == Some(tab)) {
             self.show_in_explorer(ix, cx);
@@ -6185,7 +6234,7 @@ impl Shell {
                 m.revert_edits(cx);
                 closing
             });
-            closings.push(closing.wait().boxed());
+            closings.push(self.settle(closing, cx).boxed());
         }
         if let Some(sidebar) = self.sidebar.clone() {
             let catalogs = sidebar.update(cx, |s, cx| {

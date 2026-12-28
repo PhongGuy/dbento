@@ -3,6 +3,7 @@
 //! The text is shown to the user and run from a query tab, never from here. Problems name the
 //! form field they belong to, so a form can put each message beside its input.
 
+use crate::classify::leading_keyword;
 use crate::ranges::statement_ranges;
 use crate::{Engine, RelationRef, quote_ident};
 
@@ -51,6 +52,20 @@ pub fn support(engine: Engine) -> Option<DdlSupport> {
         | Engine::S3
         | Engine::Libsql => None,
     }
+}
+
+/// Whether `sql`, by its leading keyword, may change what the catalog lists on `engine`.
+pub fn may_change_schema(engine: Engine, sql: &str) -> bool {
+    let keywords: &[&str] = match engine {
+        Engine::Postgres | Engine::Sqlite | Engine::Libsql | Engine::Mssql | Engine::Duckdb => {
+            &["CREATE", "ALTER", "DROP"]
+        }
+        Engine::Mysql => &["CREATE", "ALTER", "DROP", "RENAME"],
+        // SurrealDB's CREATE inserts records, and the others have no DDL text.
+        Engine::Surrealdb | Engine::Mongodb | Engine::Redis | Engine::Dynamodb | Engine::S3 => &[],
+    };
+    let first = leading_keyword(sql);
+    keywords.iter().any(|k| k.eq_ignore_ascii_case(first))
 }
 
 /// A Postgres index access method.
@@ -341,6 +356,9 @@ fn column_problems(
     };
     for (i, column) in columns.iter().enumerate() {
         let at = DdlField::Column(i);
+        if column.name.contains('\0') {
+            problems.push(DdlProblem::new(at, DdlProblemKind::Nul));
+        }
         if column.name.is_empty() {
             problems.push(DdlProblem::new(at, DdlProblemKind::Unpicked));
         } else if columns[..i].iter().any(|c| same(&c.name, &column.name)) {
