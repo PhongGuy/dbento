@@ -42,6 +42,8 @@ async fn the_query_tool_reports_a_hidden_commit_it_finds_on_closing() {
             .contains("may have committed"),
         "{e}"
     );
+    let hint = e["message"].as_str().unwrap().contains("`execute` tool");
+    assert!(!hint, "a second run could write twice: {e}");
     let kept = db
         .scalar("SELECT COUNT(*) FROM dbo.t WHERE v = N'm1'")
         .await;

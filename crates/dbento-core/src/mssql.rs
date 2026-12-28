@@ -702,9 +702,7 @@ fn refused_write(code: u32, reader: bool) -> bool {
 /// A server's error in Dbento's terms, in a session that has a reader principal or not.
 fn database_error(e: &TokenError, reader: bool) -> ExecuteError {
     if refused_write(e.code(), reader) {
-        return ExecuteError::ReadOnlyViolation {
-            message: e.message().to_owned(),
-        };
+        return ExecuteError::read_only(e.message());
     }
     let mut error = ExecuteError::database(e.code().to_string(), e.message());
     if let ExecuteError::Database { class, state, .. } = &mut error {

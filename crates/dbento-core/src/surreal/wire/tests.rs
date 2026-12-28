@@ -106,7 +106,7 @@ fn an_iam_refusal_is_a_violation_only_in_a_read_only_session() {
         viewer: true,
     };
     match statement_error(&iam, viewer) {
-        ExecuteError::ReadOnlyViolation { message } => {
+        ExecuteError::ReadOnlyViolation { message, .. } => {
             assert!(message.contains("VIEWER"), "{message}");
         }
         other @ (ExecuteError::Database { .. }

@@ -465,6 +465,65 @@ async fn a_gateway_error_still_leaves_the_write_unknown() {
     assert_eq!(mcp.approvals().grant_state(&id), GrantState::Started);
 }
 
+/// Runs an approved insert whose cursor request gets a 429 with `error`: the call's message and
+/// what became of the grant.
+async fn throttled(table: &str, error: &str) -> (String, GrantState) {
+    let server = libsql_server().await;
+    seed(&server, table).await;
+    let sql = format!("INSERT INTO {table} VALUES (3)");
+    let body = json!({"error": error}).to_string();
+    let refusal = format!(
+        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let front = {
+        let sql = sql.clone();
+        LibsqlFront::start(&server, move |mut call| {
+            let refusal = call.runs(&sql).then(|| refusal.clone());
+            async move {
+                match refusal {
+                    Some(refusal) => call.send(refusal.as_bytes()).await,
+                    None => call.pass().await,
+                }
+            }
+        })
+        .await
+    };
+    let token = Arc::new(Mutex::new(server.mint(&json!({}))));
+    let mcp = through(&server, &front, &token, |o| o).await;
+    let id = decided(&mcp, &sql, Decision::Approve).await;
+    let e = refused(&mcp, "execute", &sql).await;
+    assert_eq!(e["code"], "database", "{e}");
+    assert_eq!(e["sqlstate"], "HTTP 429", "{e}");
+    assert_eq!(rows_on(&server, table).await, "2", "nothing ran");
+    let message = e["message"].as_str().unwrap().to_owned();
+    (message, mcp.approvals().grant_state(&id))
+}
+
+#[tokio::test]
+async fn a_write_the_server_had_no_connection_for_is_recorded_as_failed() {
+    for (table, error) in [
+        (
+            "ex_busy_open",
+            "Timed out while opening database connection",
+        ),
+        ("ex_busy_many", "Too many concurrent requests"),
+    ] {
+        let (message, state) = throttled(table, error).await;
+        assert_eq!(state, GrantState::Failed, "{message}");
+        assert!(message.contains(error), "{message}");
+        assert!(!message.contains("check before"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_a_proxy_throttled_stays_unknown() {
+    let (message, state) = throttled("ex_busy_proxy", "slow down").await;
+    assert_eq!(state, GrantState::Started, "{message}");
+    assert_eq!(message.matches("check before").count(), 1, "{message}");
+}
+
 // The token is read at each connect, so one swapped while a call waits is the one its approval
 // would run with.
 

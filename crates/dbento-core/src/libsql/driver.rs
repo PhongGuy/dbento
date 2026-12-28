@@ -21,12 +21,14 @@ use crate::export::pragma_admitted;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    LIBSQL_UNPARSED, Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem,
-    TruncatedBy, Writes,
+    Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem, TruncatedBy, Writes,
 };
 use crate::sqlite::{lead, past_filler};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
 use crate::{Engine, statement_ranges};
+
+/// The code of a statement sqld refused because it could not parse it, before running anything.
+const LIBSQL_UNPARSED: &str = "SQL_PARSE_ERROR";
 
 pub(crate) const EXPIRED: &str =
     "the server ended the session after 10 s idle and rolled back the open transaction";
@@ -241,7 +243,7 @@ pub(crate) fn keyword_refusal(sql: &str) -> Option<ExecuteError> {
     } else {
         return None;
     };
-    Some(ExecuteError::ReadOnlyViolation { message })
+    Some(ExecuteError::read_only(message).saving_nothing())
 }
 
 /// What `execute` refuses before anything is sent: in a read-only session a leading PRAGMA, ATTACH
@@ -256,11 +258,7 @@ fn gate(read_only: bool, sql: &str, writes: Writes) -> Option<ExecuteError> {
         Writes::Unknown => "the server did not say whether this statement writes",
         Writes::No => return keyword_refusal(sql),
     };
-    keyword_refusal(sql).or_else(|| {
-        Some(ExecuteError::ReadOnlyViolation {
-            message: why.to_owned(),
-        })
-    })
+    keyword_refusal(sql).or_else(|| Some(ExecuteError::read_only(why).saving_nothing()))
 }
 
 /// The lowercased pragma name opening `rest`, past an optional `schema.` qualifier.
@@ -539,18 +537,18 @@ impl Shared {
             && refuses_unparsed(*status, error.as_deref())
         {
             let message = error.clone().unwrap_or_default();
-            return ExecuteError::database(LIBSQL_UNPARSED, message);
+            return ExecuteError::database(LIBSQL_UNPARSED, message).saving_nothing();
         }
-        // Past the dial the request may have reached the server, so a write may have committed.
-        let unsure = !matches!(writes, Writes::No)
-            && match &e {
-                HttpError::Status { status, error, .. } => {
-                    !refuses_unrun(*status) && !refuses_unopened(*status, error.as_deref())
-                }
-                HttpError::Io { refused, .. } => !refused,
-                HttpError::Protocol(_) => true,
-                HttpError::Tls(_) => false,
-            };
+        // Past the dial the request may have reached the server, so only a known refusal of it
+        // proves that nothing ran, whatever the statement was read as.
+        let never_ran = match &e {
+            HttpError::Status { status, error, .. } => {
+                refuses_unrun(*status) || refuses_unopened(*status, error.as_deref())
+            }
+            HttpError::Io { refused, .. } => *refused,
+            HttpError::Protocol(_) => false,
+            HttpError::Tls(_) => true,
+        };
         let error = match e {
             HttpError::Status {
                 status,
@@ -562,10 +560,12 @@ impl Shared {
             | HttpError::Tls(message)
             | HttpError::Protocol(message) => ExecuteError::database("", message),
         };
-        if unsure {
-            error.doubting(MAY_HAVE_COMMITTED)
-        } else {
+        if never_ran {
+            error.saving_nothing()
+        } else if matches!(writes, Writes::No) {
             error
+        } else {
+            error.doubting(MAY_HAVE_COMMITTED)
         }
     }
 

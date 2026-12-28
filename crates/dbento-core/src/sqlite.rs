@@ -1284,9 +1284,8 @@ impl Control {
                     Kind::Vacuum => "VACUUM",
                     Kind::Analyze | Kind::Other => "ATTACH",
                 };
-                ExecuteError::ReadOnlyViolation {
-                    message: format!("{refused} is refused on a read-only session"),
-                }
+                ExecuteError::read_only(format!("{refused} is refused on a read-only session"))
+                    .saving_nothing()
             }
             _ => error_behind(e, &self.watch),
         }
@@ -1702,9 +1701,7 @@ fn error_behind(e: rusqlite::Error, watch: &Watch) -> ExecuteError {
 /// A SQLite failure carries its extended result code; anything else has an empty code.
 fn map_error(e: rusqlite::Error) -> ExecuteError {
     if e.sqlite_error_code() == Some(ErrorCode::ReadOnly) {
-        return ExecuteError::ReadOnlyViolation {
-            message: e.to_string(),
-        };
+        return ExecuteError::read_only(e.to_string());
     }
     #[allow(
         clippy::wildcard_enum_match_arm,

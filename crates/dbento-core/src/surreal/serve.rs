@@ -551,9 +551,8 @@ impl Served {
             "the session is read-only"
         };
         if class.writes == Writes::Yes {
-            return Some(ExecuteError::ReadOnlyViolation {
-                message: format!("{because}; this statement would write"),
-            });
+            let message = format!("{because}; this statement would write");
+            return Some(ExecuteError::read_only(message).saving_nothing());
         }
         class
             .transaction_control
@@ -1485,7 +1484,7 @@ fn unreadable(message: &str) -> ExecuteError {
         hint: Some(STRING_CAST.to_owned()),
         position: None,
         unconfirmed: false,
-        ran_nothing: false,
+        saved_nothing: false,
     }
 }
 

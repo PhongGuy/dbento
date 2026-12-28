@@ -33,8 +33,8 @@ mod unparsed;
 pub use ends::ends_with_session;
 pub(crate) use reach::{PgReach, pg_reach};
 pub(crate) use unparsed::{
-    MissingTarget, mysql_broke_before_the_tail, mysql_missing_target,
-    mysql_syntax_error_ran_nothing, mysql_unparsable_text,
+    MissingTarget, mysql_broke_before_the_tail, mysql_missing_target, mysql_refusal_ran_nothing,
+    mysql_unparsable_text,
 };
 
 /// Writes from SQLite's own `sqlite3_stmt_readonly`; unguarded statements from sqlite3-parser.
@@ -1619,6 +1619,24 @@ pub(crate) fn error_may_follow_a_commit(engine: Engine, sql: &str) -> bool {
     engine == Engine::Postgres && with_pg_tree(sql, pg_commits_as_it_goes).unwrap_or(true)
 }
 
+/// Whether an error that `engine` answered the write `sql` with surely undid it, outside a
+/// transaction. A new engine says false until it is measured. The rules of
+/// `error_may_follow_a_commit` hold for `sql`.
+pub(crate) fn error_undoes_write(engine: Engine, sql: &str) -> bool {
+    match engine {
+        Engine::Postgres => !error_may_follow_a_commit(engine, sql),
+        Engine::Sqlite | Engine::Duckdb => true,
+        Engine::Mysql
+        | Engine::Mssql
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3
+        | Engine::Libsql => false,
+    }
+}
+
 /// Whether a script holds a kind that commits on its own before it ends. Unlike `pg_is_atomic`
 /// it lists the kinds that do, so a refused GRANT or CREATE FUNCTION reads as undone.
 fn pg_commits_as_it_goes(parsed: &pg_query::ParseResult) -> bool {
@@ -2124,7 +2142,7 @@ mod pg_tests {
 
 #[cfg(test)]
 mod cancel_tests {
-    use super::{cancel_saves_nothing, error_may_follow_a_commit};
+    use super::{cancel_saves_nothing, error_may_follow_a_commit, error_undoes_write};
     use crate::{Engine, parse_stack::fail_next_reads};
 
     fn check(engine: Engine, atomic: bool, statements: &[&str]) {
@@ -2231,6 +2249,40 @@ mod cancel_tests {
         }
         fail_next_reads(1);
         assert!(error_may_follow_a_commit(
+            Engine::Postgres,
+            "INSERT INTO t VALUES (1)"
+        ));
+    }
+
+    #[test]
+    fn an_error_undoes_a_write_only_on_engines_known_to_roll_it_back() {
+        for sql in ["INSERT INTO t VALUES (1)", "CALL p()", "not a statement"] {
+            for engine in [Engine::Sqlite, Engine::Duckdb] {
+                assert!(error_undoes_write(engine, sql), "{engine:?}: {sql}");
+            }
+            for engine in [
+                Engine::Mysql,
+                Engine::Mssql,
+                Engine::Mongodb,
+                Engine::Surrealdb,
+                Engine::Redis,
+                Engine::Dynamodb,
+                Engine::S3,
+                Engine::Libsql,
+            ] {
+                assert!(!error_undoes_write(engine, sql), "{engine:?}: {sql}");
+            }
+        }
+        for (sql, undone) in [
+            ("INSERT INTO t VALUES (1)", true),
+            ("GRANT SELECT ON t TO u", true),
+            ("CALL p()", false),
+            ("VACUUM t", false),
+        ] {
+            assert_eq!(error_undoes_write(Engine::Postgres, sql), undone, "{sql}");
+        }
+        fail_next_reads(1);
+        assert!(!error_undoes_write(
             Engine::Postgres,
             "INSERT INTO t VALUES (1)"
         ));

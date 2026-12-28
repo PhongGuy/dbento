@@ -173,9 +173,7 @@ pub(crate) fn command_error(e: Error, writes: Writes, read_only: bool) -> Execut
     match &*e.kind {
         ErrorKind::Command(c) if c.code == MAX_TIME_EXPIRED => ExecuteError::Timeout,
         ErrorKind::Command(c) if c.code == UNAUTHORIZED && read_only && writes != Writes::No => {
-            ExecuteError::ReadOnlyViolation {
-                message: c.message.clone(),
-            }
+            ExecuteError::read_only(c.message.clone())
         }
         ErrorKind::Command(c) => {
             ExecuteError::database(code_text(&c.code_name, c.code), c.message.clone())

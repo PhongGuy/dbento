@@ -102,6 +102,9 @@ async fn execute_refuses_a_use_then_a_write_then_transaction_control() {
         "{:?}",
         ran[0].as_ref().err()
     );
+    let refusal = ran[0].as_ref().err().unwrap();
+    let told = refusal.unsure_write(dbento_core::Engine::Surrealdb, "CREATE leak:1");
+    assert_eq!(told, None, "it was never sent");
     let ran = run(&mut s, "BEGIN; CREATE leak:1; COMMIT;", Limits::default()).await;
     assert!(
         matches!(ran[0], Err(ExecuteError::ReadOnlyViolation { .. })),
@@ -138,7 +141,7 @@ async fn a_viewer_without_read_only_refuses_a_write_and_names_its_role() {
         Some(ReadOnlyEnforcement::Database)
     );
     let ran = run(&mut s, "CREATE leak:1", Limits::default()).await;
-    let Err(ExecuteError::ReadOnlyViolation { message }) = &ran[0] else {
+    let Err(ExecuteError::ReadOnlyViolation { message, .. }) = &ran[0] else {
         panic!("{:?}", ran[0].as_ref().err());
     };
     assert!(message.contains("VIEWER"), "{message}");
@@ -154,7 +157,7 @@ async fn an_iam_refusal_in_a_read_only_session_is_a_violation() {
     let db = seeded().await;
     let mut s = read_only(&db, ("dv", "database")).await;
     let ran = run(&mut s, "RETURN fn::rm()", Limits::default()).await;
-    let Err(ExecuteError::ReadOnlyViolation { message }) = &ran[0] else {
+    let Err(ExecuteError::ReadOnlyViolation { message, .. }) = &ran[0] else {
         panic!("{:?}", ran[0].as_ref().err());
     };
     assert!(message.contains("VIEWER"), "{message}");

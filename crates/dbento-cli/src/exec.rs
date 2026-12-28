@@ -945,6 +945,26 @@ mod tests {
         );
     }
 
+    /// The fence judges a batch as the next one is asked for, and that one was never sent.
+    #[test]
+    fn a_fence_verdict_belongs_to_the_batch_that_ran_and_not_to_the_unsent_one() {
+        let mut trail = RunTrail::default();
+        trail.executed(0);
+        let mut verdict = ExecuteError::read_only("writes may have committed");
+        let settles = |e: &ExecuteError| {
+            settles_earlier(&trail, Engine::Mssql, e, Some("SELECT 2"), false, false)
+        };
+        assert_eq!(
+            settles(&verdict),
+            None,
+            "a refusal of the next batch itself"
+        );
+        if let ExecuteError::ReadOnlyViolation { unconfirmed, .. } = &mut verdict {
+            *unconfirmed = true;
+        }
+        assert_eq!(settles(&verdict), Some(Some(0)));
+    }
+
     #[test]
     fn a_stop_answered_to_the_next_batch_belongs_to_the_cut_one_on_sql_server() {
         let mut trail = RunTrail::default();
@@ -963,6 +983,97 @@ mod tests {
         trail.cut(0);
         assert_eq!(settles(&trail, Engine::Mssql), Some(Some(0)));
         assert_eq!(settles(&trail, Engine::Postgres), None);
+    }
+
+    /// The `error` object of a JSON run whose write `sql` failed with `e`.
+    fn failed_write_json(engine: Engine, sql: &str, e: &ExecuteError) -> serde_json::Value {
+        let mut trail = RunTrail::default();
+        trail.executed(0);
+        trail.wrote(0, sql);
+        let fate = WriteFate::of(&trail, 0, engine, e);
+        let mut out = Vec::new();
+        let mut sink = crate::json::JsonSink::new(&mut out, engine, false);
+        sink.begin("c").unwrap();
+        sink.failed(0, Some(sql), e, fate.as_ref(), Duration::ZERO)
+            .unwrap();
+        sink.end(None, None).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        doc["statements"][0]["error"].clone()
+    }
+
+    #[test]
+    fn the_json_mark_of_an_unconfirmed_write_follows_the_cores_verdict() {
+        let sql = "INSERT INTO t VALUES (1)";
+        let proved = || {
+            let mut e = ExecuteError::database("1", "refused");
+            if let ExecuteError::Database { saved_nothing, .. } = &mut e {
+                *saved_nothing = true;
+            }
+            e
+        };
+        let refusal = |proved: bool, doubted: bool| {
+            let mut e = ExecuteError::read_only("no");
+            if let ExecuteError::ReadOnlyViolation {
+                saved_nothing,
+                unconfirmed,
+                ..
+            } = &mut e
+            {
+                *saved_nothing = proved;
+                *unconfirmed = doubted;
+            }
+            e
+        };
+        for engine in [
+            Engine::Postgres,
+            Engine::Sqlite,
+            Engine::Mysql,
+            Engine::Mssql,
+            Engine::Duckdb,
+            Engine::Mongodb,
+            Engine::Surrealdb,
+            Engine::Redis,
+            Engine::Dynamodb,
+            Engine::S3,
+            Engine::Libsql,
+        ] {
+            // Their own words for the cap tell the open outcome, or their driver never raises it.
+            let cap_tells = matches!(
+                engine,
+                Engine::Mssql
+                    | Engine::Surrealdb
+                    | Engine::Mongodb
+                    | Engine::Redis
+                    | Engine::Dynamodb
+                    | Engine::S3
+            );
+            for (e, unmarked) in [
+                (ExecuteError::database("1", "refused"), false),
+                (proved(), false),
+                (refusal(false, false), false),
+                (refusal(true, false), false),
+                (refusal(false, true), false),
+                (ExecuteError::Cancelled, false),
+                (ExecuteError::Timeout, false),
+                (ExecuteError::StoppedAtDrainCap, cap_tells),
+                (ExecuteError::unreadable("not UTF-8", true), false),
+                (ExecuteError::unreadable("not UTF-8", false), false),
+                (ExecuteError::WriteUnconfirmed, false),
+                (ExecuteError::ReadOnlyEscaped, false),
+                (ExecuteError::answer_lost("lost", true), false),
+                (ExecuteError::SessionClosed, true),
+                (ExecuteError::ResultExpired, true),
+            ] {
+                let fate = e.write_fate(engine, sql);
+                let error = failed_write_json(engine, sql, &e);
+                let marked = error["write_unconfirmed"] == true;
+                let want = fate == dbento_core::WriteFate::Unknown && !unmarked;
+                assert_eq!(marked, want, "{engine:?} {fate:?}: {error}");
+                if matches!(e, ExecuteError::ReadOnlyViolation { .. }) {
+                    assert_eq!(error["code"], "read_only", "{error}");
+                }
+            }
+        }
     }
 
     #[test]

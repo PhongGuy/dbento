@@ -292,7 +292,7 @@ fn a_timeout_is_a_timeout_on_any_statement() {
 fn an_unauthorized_write_in_a_read_only_session_is_a_violation() {
     for writes in [Writes::Yes, Writes::Unknown] {
         match command_error(server_error(13, "Unauthorized"), writes, true) {
-            ExecuteError::ReadOnlyViolation { message } => assert_eq!(message, "refused"),
+            ExecuteError::ReadOnlyViolation { message, .. } => assert_eq!(message, "refused"),
             other @ (ExecuteError::Database { .. }
             | ExecuteError::Timeout
             | ExecuteError::Cancelled

@@ -295,9 +295,7 @@ impl Driver for DynamoSession {
                 ),
             };
             if let Some(message) = message {
-                return Err(ExecuteError::ReadOnlyViolation {
-                    message: message.to_owned(),
-                });
+                return Err(ExecuteError::read_only(message).saving_nothing());
             }
         }
         // Without a projection the table's keys lead the columns. The lookup is only a hint:

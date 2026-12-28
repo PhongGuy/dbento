@@ -752,9 +752,7 @@ fn refused(
             "Dbento cannot tell whether this command writes, and this connection's user can write"
         }
     };
-    Some(ExecuteError::ReadOnlyViolation {
-        message: message.to_owned(),
-    })
+    Some(ExecuteError::read_only(message).saving_nothing())
 }
 
 /// Fills the timeouts the URI left unset, whose own values stand, and gives the bound on the

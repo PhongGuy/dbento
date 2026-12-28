@@ -950,7 +950,7 @@ pub(super) fn map_message(text: String, read_only: bool) -> ExecuteError {
     .any(|t| text.contains(t))
         || text.starts_with("Permission Error");
     if read_only && refused {
-        return ExecuteError::ReadOnlyViolation { message: text };
+        return ExecuteError::read_only(text);
     }
     // A class is a few capitalised words ("Catalog", "Invalid Input"), never a sentence.
     match text.split_once(" Error: ") {

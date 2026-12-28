@@ -224,6 +224,31 @@ mod tests {
         assert_eq!(trail.message(my, &cap), cap.message_for(my), "a read");
     }
 
+    /// A closed session gives this text as its reason, so it must promise no more than the
+    /// statement's own report.
+    #[test]
+    fn a_capped_postgres_procedure_is_not_called_rolled_back() {
+        let (cap, pg) = (ExecuteError::StoppedAtDrainCap, Engine::Postgres);
+        let mut trail = RunTrail::default();
+        trail.executed(0);
+        trail.wrote(0, "CALL p()");
+        let said = trail.message(pg, &cap);
+        assert_eq!(
+            said,
+            "the statement was still running when the row limit was hit, so it was stopped; part \
+             of its changes may have been saved"
+        );
+        let unsure = trail.unsure(pg, &cap, false);
+        assert_eq!(
+            unsure,
+            Some(format!("{said}; check before running it again"))
+        );
+        trail.executed(1);
+        trail.wrote(1, "INSERT INTO t VALUES (1)");
+        assert_eq!(trail.message(pg, &cap), cap.message_for(pg));
+        assert_eq!(trail.unsure(pg, &cap, false), None);
+    }
+
     #[test]
     fn an_unconfirmed_write_or_a_drain_cap_stop_never_belongs_to_the_next_statement() {
         for engine in [Engine::Postgres, Engine::Mysql, Engine::Mssql] {
@@ -232,6 +257,7 @@ mod tests {
                 ExecuteError::answer_lost("the connection was lost", false),
                 ExecuteError::answer_lost("dispatch failure", true),
                 ExecuteError::StoppedAtDrainCap,
+                ExecuteError::read_only("no").doubting("it may stand"),
             ] {
                 assert_eq!(trail(3, &[]).owns(engine, &e, false), Some(Some(2)));
                 assert_eq!(trail(3, &[0, 1]).owns(engine, &e, false), Some(Some(2)));

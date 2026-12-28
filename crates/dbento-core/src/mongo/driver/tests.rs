@@ -132,6 +132,10 @@ fn the_gate_refuses_by_level() {
             matches!(got, Some(ExecuteError::ReadOnlyViolation { .. })),
             want
         );
+        if let Some(e) = got {
+            let told = e.unsure_write(crate::Engine::Mongodb, "db.t.insertOne({})");
+            assert_eq!(told, None, "it was never sent");
+        }
     }
 }
 

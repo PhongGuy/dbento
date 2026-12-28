@@ -214,7 +214,7 @@ async fn a_set_statement_around_anything_but_a_read_is_refused_and_changes_nothi
         let before = (rows(&fx).await, tables(&fx).await);
         for sql in WRAPPED_WRITES {
             match one(&mut s, sql).await {
-                Err(ExecuteError::ReadOnlyViolation { message }) => {
+                Err(ExecuteError::ReadOnlyViolation { message, .. }) => {
                     assert!(
                         message.contains("SET STATEMENT"),
                         "{label}: {sql}: {message}"

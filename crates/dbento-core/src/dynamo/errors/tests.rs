@@ -158,8 +158,13 @@ fn a_refused_call_is_a_read_only_violation() {
     let refused: CallError<aws_sdk_dynamodb::operation::execute_statement::ExecuteStatementError> =
         CallError::Refused(DynamoOp::ExecuteStatement(Kind::Delete));
     match execute_error(refused) {
-        ExecuteError::ReadOnlyViolation { message } => {
-            assert!(message.contains("ExecuteStatement"), "{message}")
+        ExecuteError::ReadOnlyViolation {
+            message,
+            saved_nothing,
+            ..
+        } => {
+            assert!(message.contains("ExecuteStatement"), "{message}");
+            assert!(saved_nothing, "it was never sent");
         }
         other => panic!("{other:?}"),
     }

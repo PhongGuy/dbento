@@ -138,7 +138,7 @@ pub(crate) fn statement_error(e: &WireError, reading: Reading) -> ExecuteError {
         } else {
             e.message.clone()
         };
-        return ExecuteError::ReadOnlyViolation { message };
+        return ExecuteError::read_only(message);
     }
     if e.code == UNENCODABLE {
         return ExecuteError::Database {
@@ -151,7 +151,7 @@ pub(crate) fn statement_error(e: &WireError, reading: Reading) -> ExecuteError {
             hint: Some(STRING_CAST.to_owned()),
             position: None,
             unconfirmed: false,
-            ran_nothing: false,
+            saved_nothing: false,
         };
     }
     ExecuteError::Database {
@@ -164,7 +164,7 @@ pub(crate) fn statement_error(e: &WireError, reading: Reading) -> ExecuteError {
         hint: None,
         position: None,
         unconfirmed: false,
-        ran_nothing: false,
+        saved_nothing: false,
     }
 }
 

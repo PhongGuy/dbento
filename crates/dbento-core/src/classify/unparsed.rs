@@ -8,11 +8,12 @@ use super::{
 /// Ends a line comment and then holds a character no statement can go on with.
 const TAIL: &str = "\n]";
 
-/// Whether a syntax error (1064) that MySQL or MariaDB answered `sql` with came before anything
-/// ran. A CALL, an EXECUTE and a MariaDB compound statement can raise it from a text they run
-/// later, and a mis-split text of several statements can have run its first. A text whose reading
-/// depends on the server proves nothing once it may hold one of these anywhere.
-pub(crate) fn mysql_syntax_error_ran_nothing(sql: &str) -> bool {
+/// Whether a syntax error (1064), or the refusal of a write in a read-only transaction (1792),
+/// that MySQL or MariaDB answered `sql` with came before anything ran. A CALL, an EXECUTE and a
+/// MariaDB compound statement can raise it from a text they run later, and a mis-split text of
+/// several statements can have run its first. A text whose reading depends on the server proves
+/// nothing once it may hold one of these anywhere.
+pub(crate) fn mysql_refusal_ran_nothing(sql: &str) -> bool {
     if reads_differently(sql) {
         return !may_hold_a_runner(sql);
     }
@@ -269,7 +270,7 @@ mod tests {
             "SELEC 1",
             "UPDAT t SET a=1;",
         ] {
-            assert!(mysql_syntax_error_ran_nothing(sql), "{sql}");
+            assert!(mysql_refusal_ran_nothing(sql), "{sql}");
         }
         for sql in [
             "CALL p()",
@@ -304,7 +305,7 @@ mod tests {
             "/*!999999 SELECT ' */ /*M!100100 BEGIN NOT ATOMIC DELETE FROM t; PREPARE s FROM 'x'; END */ -- '",
             "/*!999999 SELECT ' */ /*!50003 DELETE FROM t; SELEC 1 */ -- '",
         ] {
-            assert!(!mysql_syntax_error_ran_nothing(sql), "{sql}");
+            assert!(!mysql_refusal_ran_nothing(sql), "{sql}");
         }
     }
 

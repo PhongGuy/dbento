@@ -661,10 +661,11 @@ fn a_stopped_write_leaves_its_doubt_and_a_read_none() {
             ] {
                 assert_eq!(of(&plain, engine, Some(writes)), Aftermath::Plain);
             }
-            // Only a MySQL table without transactions keeps what came before a plain error.
+            // Only these are sure to undo the whole statement on a plain error.
+            let undone = matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Duckdb);
             let refused = ExecuteError::database("1", "no such table");
             let kept = refused.unsure_write(engine, INSERT);
-            assert_eq!(kept.is_some(), engine == Engine::Mysql, "{engine:?}");
+            assert_eq!(kept.is_none(), undone, "{engine:?}");
             let want = kept.map_or(Aftermath::Plain, Aftermath::Unsure);
             let refused = StatementEnd::Failed(refused);
             assert_eq!(of(&refused, engine, Some(writes)), want, "{engine:?}");

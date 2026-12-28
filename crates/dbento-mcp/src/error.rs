@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 
 use dbento_core::{
     ConnectError, Engine, ExecuteError, HostKeyProblem, IntrospectError, OpenError, SecretError,
+    WriteFate,
 };
 use rmcp::ErrorData;
 use rmcp::handler::server::tool::IntoCallToolResult;
@@ -239,15 +240,19 @@ impl ToolError {
     /// and SQL Server, which has none, reports its number there with `class` and `state`.
     pub(crate) fn from_execute(e: &ExecuteError) -> Self {
         let mut error = ToolError::describe_execute(e);
-        // A refusal before the statement is sent proves nothing was written, on any engine;
-        // a database error says so only on the engines `from_execute_on` names.
+        // A refusal before the statement is sent proves nothing was written, on any engine. What
+        // the database answered is judged in `from_write`, which knows the statement.
         if matches!(
             e,
             ExecuteError::Syntax { .. }
                 | ExecuteError::TransactionControl { .. }
                 | ExecuteError::Unsupported { .. }
                 | ExecuteError::UnboundParameters { .. }
-                | ExecuteError::ReadOnlyViolation { .. }
+                | ExecuteError::ReadOnlyViolation {
+                    saved_nothing: true,
+                    unconfirmed: false,
+                    ..
+                }
         ) {
             error.run_class = Some(RunClass::Failed);
         }
@@ -286,6 +291,8 @@ impl ToolError {
                     tells_doubt: false,
                 };
             }
+            // The hint would invite a second run of a write that may have been saved.
+            ExecuteError::ReadOnlyViolation { .. } if e.write_unconfirmed() => "read_only",
             ExecuteError::ReadOnlyViolation { .. } => {
                 return ToolError::new("read_only", format!("{e}{USE_EXECUTE}"));
             }
@@ -329,15 +336,6 @@ impl ToolError {
     /// As `from_execute`, with `engine`'s own words for a stop, which say what the stop kept.
     pub(crate) fn from_execute_on(e: &ExecuteError, engine: Engine) -> Self {
         let mut error = ToolError::from_execute(e);
-        // Only these engines roll the whole statement back on an error; elsewhere, and on any
-        // engine added later, a database error can follow a write that landed. An error that tells
-        // a doubt itself proves nothing.
-        let rolled_back = matches!(e, ExecuteError::Database { .. })
-            && !e.write_unconfirmed()
-            && matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Duckdb);
-        if rolled_back {
-            error.run_class = Some(RunClass::Failed);
-        }
         if matches!(
             e,
             ExecuteError::StoppedAtDrainCap | ExecuteError::Timeout | ExecuteError::Cancelled
@@ -347,21 +345,24 @@ impl ToolError {
         error
     }
 
-    /// As `from_execute_on`, for `sql`, a possible write: it also knows what the error proves
-    /// about the write, and the words for the doubt it leaves otherwise.
+    /// As `from_execute_on`, for `sql`, a possible write: its run class is the core's verdict on
+    /// the write, and it knows the words for the doubt an unknown one leaves.
     pub(crate) fn from_write(e: &ExecuteError, engine: Engine, sql: &str) -> Self {
         let mut error = ToolError::from_execute_on(e, engine);
         error.tells_doubt = e.write_unconfirmed();
         error.unsure = e.unsure_write(engine, sql).map(String::into_boxed_str);
-        if matches!(e, ExecuteError::Unreadable { applied: true, .. }) {
-            error.run_class = Some(RunClass::Ran);
-        } else if error.unsure.is_some() {
-            error.run_class = None;
-        } else if error.stopped() || e.refused_unrun(engine) {
-            error.run_class = Some(RunClass::Failed);
-            if let Some(undone) = e.undone_write(engine, sql) {
-                error.message = undone;
-            }
+        error.run_class = match e.write_fate(engine, sql) {
+            WriteFate::NotSaved => Some(RunClass::Failed),
+            WriteFate::Saved => Some(RunClass::Ran),
+            WriteFate::Unknown | _ => None,
+        };
+        if let Some(undone) = e.undone_write(engine, sql) {
+            error.message = undone;
+        }
+        if error.run_class.is_none()
+            && let Some(refusal) = error.message.strip_suffix(USE_EXECUTE)
+        {
+            error.message = refusal.to_owned();
         }
         error
     }
@@ -532,6 +533,7 @@ impl IntoCallToolResult for ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbento_core::WriteFate;
     use std::time::Duration;
 
     #[test]
@@ -676,9 +678,7 @@ mod tests {
                 "cancelled",
             ),
             (
-                ToolError::from_execute(&ExecuteError::ReadOnlyViolation {
-                    message: "ro".into(),
-                }),
+                ToolError::from_execute(&ExecuteError::read_only("ro")),
                 "read_only",
             ),
             (
@@ -874,9 +874,9 @@ mod tests {
         ));
         assert_eq!(e.sqlstate(), Some("42P01"));
         assert!(e.message().contains("nope"), "{}", e.message());
-        let e = ToolError::from_execute(&ExecuteError::ReadOnlyViolation {
-            message: "cannot execute INSERT in a read-only transaction".into(),
-        });
+        let e = ToolError::from_execute(&ExecuteError::read_only(
+            "cannot execute INSERT in a read-only transaction",
+        ));
         assert_eq!(e.sqlstate(), None);
         assert!(e.message().contains("INSERT"), "{}", e.message());
         assert!(e.message().contains("execute"), "{}", e.message());
@@ -891,36 +891,167 @@ mod tests {
         assert!(v["error"].get("error_number").is_none(), "{v}");
     }
 
+    const EVERY_ENGINE: [Engine; 11] = [
+        Engine::Postgres,
+        Engine::Sqlite,
+        Engine::Mysql,
+        Engine::Mssql,
+        Engine::Duckdb,
+        Engine::Mongodb,
+        Engine::Surrealdb,
+        Engine::Redis,
+        Engine::Dynamodb,
+        Engine::S3,
+        Engine::Libsql,
+    ];
+
+    /// What the AI's approval records and what the app and the CLI tell must not differ.
+    #[test]
+    fn a_bare_database_error_is_unproven_here_exactly_where_the_other_surfaces_doubt_it() {
+        let db = ExecuteError::database("1", "refused");
+        let insert = "INSERT INTO t VALUES (1)";
+        let disagree: Vec<Engine> = EVERY_ENGINE
+            .into_iter()
+            .filter(|&engine| {
+                let unproven = ToolError::from_write(&db, engine, insert)
+                    .run_class()
+                    .is_none();
+                unproven != db.unsure_write(engine, insert).is_some()
+            })
+            .collect();
+        assert!(disagree.is_empty(), "{disagree:?}");
+    }
+
+    /// A database error whose driver proved that nothing was saved, or told a doubt.
+    fn marked(proved: bool, doubted: bool) -> ExecuteError {
+        let mut e = ExecuteError::database("1", "refused");
+        if let ExecuteError::Database {
+            saved_nothing,
+            unconfirmed,
+            ..
+        } = &mut e
+        {
+            *saved_nothing = proved;
+            *unconfirmed = doubted;
+        }
+        e
+    }
+
+    /// As `marked`, for a refusal in the name of a read-only session.
+    fn refusal(proved: bool, doubted: bool) -> ExecuteError {
+        let mut e = ExecuteError::read_only("no");
+        if let ExecuteError::ReadOnlyViolation {
+            saved_nothing,
+            unconfirmed,
+            ..
+        } = &mut e
+        {
+            *saved_nothing = proved;
+            *unconfirmed = doubted;
+        }
+        e
+    }
+
+    /// The hint invites a second run, so it stands only where the first surely saved nothing.
+    #[test]
+    fn a_read_only_refusal_points_at_execute_only_when_nothing_was_saved() {
+        for engine in EVERY_ENGINE {
+            for sql in ["INSERT INTO t VALUES (1)", "CALL p()"] {
+                for (proved, doubted) in [(false, false), (true, false), (false, true)] {
+                    let e = refusal(proved, doubted);
+                    let unsaved = e.write_fate(engine, sql) == WriteFate::NotSaved;
+                    let t = ToolError::from_write(&e, engine, sql);
+                    assert_eq!(t.code(), "read_only");
+                    assert_eq!(t.run_class(), unsaved.then_some(RunClass::Failed));
+                    let told = t.message().ends_with(USE_EXECUTE);
+                    assert_eq!(told, unsaved, "{engine:?} {sql}: {}", t.message());
+                    let t = t.telling_doubt();
+                    let told = t.message().ends_with(USE_EXECUTE);
+                    assert_eq!(told, unsaved, "{engine:?} {sql}: {}", t.message());
+                    assert_eq!(t.tells_doubt(), !unsaved, "{engine:?} {sql}");
+                }
+            }
+        }
+        // Told without its statement, as a catalog read is, only its own doubt counts.
+        let told = ToolError::from_execute(&refusal(false, true));
+        assert!(!told.message().contains(USE_EXECUTE), "{}", told.message());
+        assert_eq!(told.run_class(), None);
+    }
+
+    #[test]
+    fn the_run_class_and_the_told_doubt_follow_the_cores_verdict() {
+        let insert = "INSERT INTO t VALUES (1)";
+        for engine in EVERY_ENGINE {
+            // Their own words for the cap tell the open outcome, or their driver never raises it.
+            let cap_tells = matches!(
+                engine,
+                Engine::Mssql
+                    | Engine::Surrealdb
+                    | Engine::Mongodb
+                    | Engine::Redis
+                    | Engine::Dynamodb
+                    | Engine::S3
+            );
+            for (e, silent) in [
+                (marked(false, false), false),
+                (marked(true, false), false),
+                (marked(true, true), true),
+                (refusal(false, false), false),
+                (refusal(true, false), false),
+                (refusal(true, true), true),
+                (ExecuteError::Cancelled, false),
+                (ExecuteError::Timeout, false),
+                (ExecuteError::StoppedAtDrainCap, cap_tells),
+                (ExecuteError::unreadable("not UTF-8", true), false),
+                (ExecuteError::unreadable("not UTF-8", false), false),
+                (ExecuteError::WriteUnconfirmed, true),
+                (ExecuteError::ReadOnlyEscaped, true),
+                (ExecuteError::answer_lost("lost", true), true),
+                (ExecuteError::SessionClosed, true),
+                (ExecuteError::ResultExpired, true),
+            ] {
+                let case = format!("{engine:?} {e}");
+                let (class, unknown) = match e.write_fate(engine, insert) {
+                    WriteFate::NotSaved => (Some(RunClass::Failed), false),
+                    WriteFate::Saved => (Some(RunClass::Ran), false),
+                    WriteFate::Unknown => (None, true),
+                    other => panic!("{case}: {other:?}"),
+                };
+                let t = ToolError::from_write(&e, engine, insert);
+                assert_eq!(t.run_class(), class, "{case}");
+                let told = e.unsure_write(engine, insert);
+                assert_eq!(told.is_some(), unknown && !silent, "{case}: {told:?}");
+                let t = t.telling_doubt();
+                assert_eq!(t.run_class(), class, "{case}: telling it changes no class");
+                if let Some(told) = told {
+                    assert_eq!(t.message(), told, "{case}");
+                    assert!(t.tells_doubt(), "{case}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_database_error_proves_a_failed_write_only_on_engines_that_roll_back() {
         let db = ExecuteError::database("23505", "duplicate key");
-        for engine in [Engine::Postgres, Engine::Sqlite, Engine::Duckdb] {
-            let e = ToolError::from_execute_on(&db, engine);
-            assert_eq!(e.run_class(), Some(RunClass::Failed), "{engine:?}");
-        }
-        for engine in [
-            Engine::Mongodb,
-            Engine::Mysql,
-            Engine::Mssql,
-            Engine::Libsql,
-        ] {
-            assert_eq!(
-                ToolError::from_execute_on(&db, engine).run_class(),
-                None,
-                "{engine:?}"
-            );
-        }
-        let unrun = ExecuteError::database("SQL_PARSE_ERROR", "unsupported statement");
-        let unproved = ExecuteError::database("1064", "near VALUS");
-        let mut syntax = ExecuteError::database("1064", "near VALUS");
-        if let ExecuteError::Database { ran_nothing, .. } = &mut syntax {
-            *ran_nothing = true;
+        for engine in EVERY_ENGINE {
+            let rolls_back = matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Duckdb);
+            let class = ToolError::from_write(&db, engine, "INSERT INTO t VALUES (1)").run_class();
+            assert_eq!(class, rolls_back.then_some(RunClass::Failed), "{engine:?}");
+            // Without the statement nobody can judge, so this one only words the error.
+            let worded = ToolError::from_execute_on(&db, engine);
+            assert_eq!(worded.run_class(), None, "{engine:?}");
         }
         let insert = "INSERT INTO t VALUS (1)";
+        let unrun = ExecuteError::database("SQL_PARSE_ERROR", "unsupported statement");
+        let unproved = ExecuteError::database("1064", "near VALUS");
+        let proved = marked(true, false);
         for (e, engine, sql, class) in [
-            (&unrun, Engine::Libsql, insert, Some(RunClass::Failed)),
+            // The code alone is no proof; the driver marks its own refusals.
+            (&unrun, Engine::Libsql, insert, None),
             (&unrun, Engine::Mysql, insert, None),
-            (&syntax, Engine::Mysql, insert, Some(RunClass::Failed)),
+            (&proved, Engine::Libsql, insert, Some(RunClass::Failed)),
+            (&proved, Engine::Mysql, insert, Some(RunClass::Failed)),
             (&unproved, Engine::Mysql, insert, None),
             (&unproved, Engine::Mysql, "CALL p()", None),
             (&db, Engine::Mysql, insert, None),

@@ -142,7 +142,10 @@ async fn a_read_only_session_refuses_writes_and_unknown_before_sending() {
             .unwrap();
         assert_eq!(prepared.classification.writes, writes, "{text}");
         match DynamoSession::execute(&mut script, Limits::default()).await {
-            Err(ExecuteError::ReadOnlyViolation { .. }) => {}
+            Err(e @ ExecuteError::ReadOnlyViolation { .. }) => {
+                let told = e.unsure_write(crate::Engine::Dynamodb, text);
+                assert_eq!(told, None, "it was never sent");
+            }
             Err(other) => panic!("{text}: {other}"),
             Ok(_) => panic!("{text} ran"),
         }
@@ -165,7 +168,10 @@ async fn a_gated_script_on_a_writable_session_refuses_writes_before_sending() {
             .unwrap()
             .unwrap();
         match DynamoSession::execute(&mut script, Limits::default()).await {
-            Err(ExecuteError::ReadOnlyViolation { .. }) => {}
+            Err(e @ ExecuteError::ReadOnlyViolation { .. }) => {
+                let told = e.unsure_write(crate::Engine::Dynamodb, text);
+                assert_eq!(told, None, "it was never sent");
+            }
             Err(other) => panic!("{text}: {other}"),
             Ok(_) => panic!("{text} ran"),
         }

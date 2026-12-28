@@ -23,7 +23,7 @@ use tokio_rustls::client::TlsStream;
 use super::browse::KeyBrowseError;
 use super::classify::{changes_session, redis_classification};
 use super::lex::{RedisStatement, SyntaxError, parse_script};
-use super::probe::{gate, probe};
+use super::probe::{gate, probe, refused};
 use super::shape::{ShapeError, reply_to_rows};
 use super::stream::RedisStream;
 use super::table::CommandTable;
@@ -683,9 +683,7 @@ impl Driver for RedisSession {
             return Err(refusal);
         }
         if script.gated && changes_session(entry.map(|e| e.name.as_str()), &statement.args) {
-            return Err(ExecuteError::ReadOnlyViolation {
-                message: "this command changes the session's state".to_owned(),
-            });
+            return Err(refused("this command changes the session's state"));
         }
         let mut cmd = Cmd::new();
         for word in &statement.args {
@@ -706,9 +704,7 @@ impl Driver for RedisSession {
             && shared.enforcement.is_some()
             && matches!(classification.writes, Writes::Yes | Writes::Unknown)
         {
-            return Err(ExecuteError::ReadOnlyViolation {
-                message: e.details().unwrap_or(e.code()).to_owned(),
-            });
+            return Err(ExecuteError::read_only(e.details().unwrap_or(e.code())));
         }
         // A write's integer is also its count, so `DEL` reads as rows affected beside its row.
         let writes = entry.is_some_and(|e| e.has_flag("write"));

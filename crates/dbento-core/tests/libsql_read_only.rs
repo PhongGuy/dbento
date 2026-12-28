@@ -59,7 +59,7 @@ async fn a_read_only_config_on_a_writing_token_refuses_by_keyword_and_by_describ
         Some(ReadOnlyEnforcement::BestEffort)
     );
     let e = failure(&mut s, "PRAGMA user_version = 5").await;
-    let ExecuteError::ReadOnlyViolation { message } = e else {
+    let ExecuteError::ReadOnlyViolation { message, .. } = e else {
         panic!("{e:?}")
     };
     assert!(message.contains("pragma_user_version"), "{message}");
@@ -106,10 +106,11 @@ async fn a_read_write_session_runs_what_describe_cannot_classify() {
     let p = script.next().await.unwrap().unwrap();
     assert_eq!(p.classification().writes, Writes::Unknown);
     let ran = crate::support::collect(p, Limits::default()).await;
-    let refused = ran
+    let fate = ran
         .as_ref()
-        .is_err_and(|e| e.refused_unrun(dbento_core::Engine::Libsql));
-    assert!(refused, "nothing ran");
+        .err()
+        .map(|e| e.write_fate(dbento_core::Engine::Libsql, "SELEC 1"));
+    assert_eq!(fate, Some(dbento_core::WriteFate::NotSaved), "nothing ran");
     match ran {
         // sqld's own parser refuses it on the cursor as an HTTP 500, not a step error.
         Err(ExecuteError::Database { code, message, .. }) => {

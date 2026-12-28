@@ -898,6 +898,27 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_at_the_drain_cap_is_a_failure_only_where_it_undid_the_write() {
+        let cap = || ExecuteError::StoppedAtDrainCap;
+        for (engine, sql, recorded) in [
+            (Engine::Postgres, INSERT, Some(RunOutcome::Failed)),
+            (Engine::Sqlite, INSERT, Some(RunOutcome::Failed)),
+            (Engine::Postgres, "CALL p()", None),
+            (Engine::Duckdb, INSERT, None),
+            (Engine::Mysql, INSERT, None),
+        ] {
+            for (run, closed) in [(Some(cap()), None), (None, Some(cap()))] {
+                let (text, got) = answer(engine, sql, run.as_ref(), closed);
+                assert_eq!(got, recorded, "{engine:?} {sql}: {text}");
+                let checks = text.matches("check before").count();
+                assert_eq!(checks, usize::from(recorded.is_none()), "{text}");
+                let undone = text.contains("any writes it made were rolled back");
+                assert_eq!(undone, recorded.is_some(), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn a_definite_failure_at_close_beats_the_stop() {
         check(Case {
             name: "stopped, and close was refused",

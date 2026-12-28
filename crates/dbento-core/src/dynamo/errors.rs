@@ -166,9 +166,11 @@ where
 /// `failure` of a call that saves nothing.
 fn plain(failure: Failure) -> ExecuteError {
     match failure {
-        Failure::Refused(op) => ExecuteError::ReadOnlyViolation {
-            message: format!("{} is not allowed on a read-only connection", op.name()),
-        },
+        Failure::Refused(op) => ExecuteError::read_only(format!(
+            "{} is not allowed on a read-only connection",
+            op.name()
+        ))
+        .saving_nothing(),
         Failure::TunnelDown { .. } => ExecuteError::SessionEnded {
             reason: format!("{TUNNEL_CLOSED}; reconnect"),
         },
