@@ -105,6 +105,13 @@ The platform tokens are `linux`, `windows`, `macos-arm64` and `macos-intel`. The
 
 4. `git tag v<version>`
 5. `git push origin v<version>`
+6. Before the `release` environment is approved, read the notes this run made, since a title or heading can have changed after step 3. They are what gets signed:
+
+   ```sh
+   gh run download <id> -n notes-<version> -D <empty folder>
+   ```
+
+   If they are wrong, reject the approval, correct the text on GitHub and run the tag's workflow again from the start.
 
 The guard fails on a tag that does not match the workspace version, before any build starts. A branch can only start a dry run. A run dispatched on a tag ref with `dry_run=false` drafts a release too, exactly as pushing the tag does. One dispatched on a tag ref with `dry_run=true` attests (after approval) but drafts nothing.
 

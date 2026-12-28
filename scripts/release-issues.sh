@@ -43,9 +43,11 @@ jq -Rrs --slurpfile found "$found" '
     gsub("[\\p{Cc}\\p{Zl}\\p{Zp}]"; " ") | gsub("\\p{Cf}"; "") | gsub(" +"; " ") | ltrimstr(" ") | rtrimstr(" ")
     | gsub("(?<code>`[^`\\\\]+`(?!`))|(?<c>[!-/:-@\\[-`{-~])";
         .code // "\(if .c == "$" then "\u2060" else "" end)\\\(.c)\(if .c | IN("@", "#", "-", ":", "$") then "\u2060" else "" end)");
+  # Whether anything shows: the listed letters and symbol are drawn as blanks.
+  def visible: gsub("[\u115f\u1160\u2800\u3164\uffa0]"; "") | test("[\\p{L}\\p{N}\\p{P}\\p{S}]");
   # The headings that name one issue, in order: {number, name}. No name is as long as 500 characters, and a line
   # of endless spaces would exhaust the matcher.
-  def headings: [gsub("\r"; "") | split("\n")[] | select(length < 500) | capture("^##+ +(?<name>.*[^ ]) +\\(#(?<n>[0-9]+)\\) *$") | {number: (.n | tonumber), name}];
+  def headings: [gsub("\r"; "") | split("\n")[] | select(length < 500) | capture("^##+ +(?<name>.*[^ ]) +\\(#(?<n>[0-9]+)\\) *$") | select(.name | visible) | {number: (.n | tonumber), name}];
   # The labels .github/release.yml keeps out of the notes.
   def housekeeping: any(.labels.nodes[].name; IN("chore", "ci", "dependencies", "skip-changelog"));
   ($found | from_entries) as $closed

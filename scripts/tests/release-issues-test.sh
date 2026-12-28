@@ -63,6 +63,16 @@ test_the_heading_in_the_pull_request_names_the_issue() {
     || fail "named: $(line x 41 | FAKE_BODY=$body filter)"
 }
 
+test_a_heading_without_a_visible_character_names_nothing() {
+  prs
+  { issue 7 'Its title'; issue 9 Other; } | pr 41
+  local body blank
+  for blank in $'\u200b\u2060' $'\u00a0' $'\u3164' $'\u2800'; do
+    body="## $blank (#7)"$'\n## Named (#9)'
+    [[ $(line x 41 | FAKE_BODY=$body filter | tail -n +2) == $'  - Named #9\n  - Its title #7' ]] || fail "named: $(line x 41 | FAKE_BODY=$body filter)"
+  done
+}
+
 test_only_issues_this_repository_finished_count() {
   local skip
   for skip in "$(issue 2 No bug OPEN '')" "$(issue 2 No bug CLOSED NOT_PLANNED)" "$(issue 2 No bug CLOSED COMPLETED other/repo)"; do
