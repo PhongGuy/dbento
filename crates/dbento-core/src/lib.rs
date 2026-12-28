@@ -175,7 +175,7 @@ pub use introspect::{
 
 mod classify;
 mod parse_stack;
-pub use classify::{ends_with_session, leading_keyword};
+pub use classify::{ends_with_session, leading_keyword, makes_only_temporary};
 mod write_check;
 pub use write_check::{WriteQuestion, statement_label, unasked_note, write_question};
 mod explain;
@@ -229,8 +229,8 @@ pub use session::{
     AiLogin, CancelHandle, Capabilities, Classification, ConnectError, ExecuteError, ExtendError,
     Flavor, KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN, Limits, OnTruncate, Outcome, Pending,
     PendingExplain, QueryLanguage, READ_ONLY_STOPPED, ReadOnlyEnforcement, ResultStream, Script,
-    ServerInfo, Session, SessionOptions, TlsSetting, TruncatedBy, Unguarded, Writes, connect,
-    read_only_residual,
+    ServerInfo, Session, SessionOptions, TlsSetting, TruncatedBy, Unguarded, WriteFate, Writes,
+    connect, read_only_residual,
 };
 
 pub mod snippet;

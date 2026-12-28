@@ -17,7 +17,8 @@ use crate::duckdb::cancel::DuckCancel;
 use crate::duckdb::registry::{self, Mode};
 use crate::first_step::take_unreported;
 use crate::parse_stack::{UNCHECKED, fail_next_reads};
-use crate::session::{ExecuteError, Limits, OnTruncate};
+use crate::session::{ExecuteError, Limits, OnTruncate, WriteFate};
+use crate::workspace::Engine;
 
 /// Runs `sql` through `execute` with a cancel that reached it after `begin` and whose every
 /// fire was cleared by DuckDB, as when prepare and execution start swallow them all.
@@ -573,4 +574,63 @@ fn malformed(sql: &str, finishes: bool) {
         .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
         .unwrap();
     assert_eq!(kept, 1, "{sql}");
+}
+
+/// Panics when the answer it waits for arrives, so the worker panics as it sends the columns.
+struct PanicsOnWake;
+
+impl std::task::Wake for PanicsOnWake {
+    fn wake(self: Arc<Self>) {
+        panic!("the caller broke");
+    }
+}
+
+/// The error that `sql` ends in when the worker panics as it answers.
+fn panicked_on(conn: &Connection, sql: &str) -> ExecuteError {
+    let shared = Shared::new(false, true, true);
+    shared.txn.publish(txn_probe(conn, PROBE));
+    let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+    let generation = cancel.next_generation();
+    let (reply, mut columns) = oneshot::channel();
+    let waker = std::task::Waker::from(Arc::new(PanicsOnWake));
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(std::pin::Pin::new(&mut columns).poll(&mut cx).is_pending());
+    let (events, mut rx) = mpsc::channel(16);
+    let job = StatementJob {
+        text: sql,
+        generation,
+        timeout: None,
+        limits: Limits::default(),
+        resume: None,
+    };
+    let hold = Hold::of(&shared, false);
+    run_statement(conn, &shared, hold, &cancel, job, reply, &events);
+    cancel.shut();
+    let Ok(Event::Failed(failure)) = rx.try_recv() else {
+        panic!("{sql}: no failure was told");
+    };
+    failure.step.error
+}
+
+#[test]
+fn a_panic_puts_only_a_write_that_may_be_saved_in_doubt() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a INTEGER)").unwrap();
+    let insert = "INSERT INTO t VALUES (1)";
+    let e = panicked_on(&conn, insert);
+    assert_eq!(count(&conn, "t"), 1, "the row was saved before the panic");
+    assert_eq!(e.write_fate(Engine::Duckdb, insert), WriteFate::Unknown);
+    assert_eq!(
+        e.to_string(),
+        "the caller broke; it may have been saved; check before running it again (panic)"
+    );
+    let e = panicked_on(&conn, "SELECT a FROM t");
+    assert_eq!(e.to_string(), "the caller broke (panic)");
+    // In an open transaction nothing is saved until its COMMIT.
+    conn.execute_batch("BEGIN TRANSACTION").unwrap();
+    let e = panicked_on(&conn, insert);
+    assert!(!e.write_unconfirmed(), "{e:?}");
+    let e = panicked_on(&conn, "COMMIT");
+    assert!(e.write_unconfirmed(), "{e:?}");
+    assert_eq!(count(&conn, "t"), 2);
 }

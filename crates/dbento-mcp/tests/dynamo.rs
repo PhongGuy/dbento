@@ -2,6 +2,7 @@
 //! documents as plain JSON, and a write refused in the read-only session.
 #![cfg(feature = "dynamodb")]
 use crate::common::TestServer;
+use dbento_core::{Decision, GrantState};
 use dbento_testkit::dynamo_db;
 use serde_json::{Value, json};
 
@@ -88,5 +89,21 @@ async fn the_catalog_and_a_query_answer_and_a_write_is_refused() {
         )
         .await;
     assert_eq!(e["code"], "read_only", "{e}");
+    assert_eq!(db.count("h").await, 0);
+}
+
+#[tokio::test]
+async fn an_approved_insert_the_server_refused_is_recorded_as_failed() {
+    let db = dynamo_db().await;
+    let server = TestServer::dynamo(&db, "").await;
+    let keyless = "INSERT INTO \"h\" VALUE {'v': '1'}";
+    let id = server.decided("dy", keyless, Decision::Approve).await;
+    let e = server
+        .err("execute", json!({"connection": "dy", "sql": keyless}))
+        .await;
+    assert_eq!(e["code"], "database", "{e}");
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Failed);
+    let message = e["message"].as_str().unwrap();
+    assert!(!message.contains("check before"), "{message}");
     assert_eq!(db.count("h").await, 0);
 }

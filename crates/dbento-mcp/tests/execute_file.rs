@@ -145,6 +145,8 @@ async fn a_file_replaced_before_the_run_opens_it_asks_for_the_new_one() {
     let pending = server.approvals().pending();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id(), new);
+    // The app can say why it asks again, though that approval is spent.
+    assert!(server.approvals().approved_elsewhere(&pending[0]));
 }
 
 /// The session holds the approved file here, but the path the user approved now names another.

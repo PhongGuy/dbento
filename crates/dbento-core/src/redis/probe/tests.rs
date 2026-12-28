@@ -88,10 +88,12 @@ fn the_gate_follows_the_spec_table() {
     let read = classified(&t, &["get", "a"]);
     let unknown = classified(&t, &["nosuchcmd"]);
     let refuses = |c: &Classification, unprobeable, level| {
-        matches!(
-            gate(c, unprobeable, level),
-            Some(ExecuteError::ReadOnlyViolation { .. })
-        )
+        let refusal = gate(c, unprobeable, level);
+        if let Some(e) = &refusal {
+            let told = e.unsure_write(crate::Engine::Redis, "SET a b");
+            assert_eq!(told, None, "it was never sent");
+        }
+        matches!(refusal, Some(ExecuteError::ReadOnlyViolation { .. }))
     };
     assert!(gate(&write, false, None).is_none());
     assert!(refuses(&write, false, Some(Database)));

@@ -86,7 +86,7 @@ async fn database_refuses_writes_and_unprobeables_and_lets_the_server_fence_the_
     }
     assert_eq!(sent(&mut s).await, start + 1);
     match failure(&mut s, "CONFIG SET maxmemory 1").await {
-        ExecuteError::ReadOnlyViolation { message } => {
+        ExecuteError::ReadOnlyViolation { message, .. } => {
             assert!(message.contains("no permissions"), "{message}")
         }
         other @ (ExecuteError::Database { .. }

@@ -1631,7 +1631,8 @@ impl Gone {
             let rest = heard.map(|rest| rest.trim_start_matches("; ").to_owned());
             Some(rest.unwrap_or_else(|| message.to_owned()))
         };
-        if e.write_unconfirmed() {
+        // A read-only refusal tells its own doubt, and why the session closed stays true beside it.
+        if e.write_unconfirmed() && !matches!(e, ExecuteError::ReadOnlyViolation { .. }) {
             self.reason = None;
         }
     }
@@ -4318,6 +4319,47 @@ mod tests {
         }
     }
 
+    /// The reason a closed session gives is read apart from the statement's own report, so it
+    /// may not promise a rollback that the report leaves open.
+    #[tokio::test]
+    async fn a_session_closed_at_the_cap_promises_a_rollback_only_where_it_is_sure() {
+        for (sql, want) in [
+            (
+                "VACUUM INTO 'copy.db'",
+                "the statement was still running when the row limit was hit, so it was stopped; \
+                 part of its changes may have been saved",
+            ),
+            (
+                "INSERT INTO t VALUES (1)",
+                "the statement was still running when the row limit was hit, so it was stopped \
+                 and any writes it made were rolled back",
+            ),
+        ] {
+            let (_dir, spec) = lite();
+            let options =
+                |_: &dbento_core::ConnectionConfig| dbento_core::SessionOptions::default();
+            let Ok(opened) = super::open_or_fix(&spec, options).await else {
+                panic!("the SQLite file opens");
+            };
+            let mut session = Some(opened);
+            let mut trail = RunTrail::default();
+            trail.executed(0);
+            trail.wrote(0, sql);
+            let run = SettledRun {
+                id: Some(1),
+                trail,
+                told: Vec::new(),
+            };
+            let (events, _seen) = async_channel::unbounded();
+            let tail = Tail::StoppedAtCap;
+            let end = super::finish(&mut session, &mut false, tail, false, run, &events).await;
+            let super::Settled::Gone(gone) = end else {
+                panic!("the session stays open");
+            };
+            assert_eq!(gone.reason.as_deref(), Some(want), "{sql}");
+        }
+    }
+
     #[test]
     fn an_escape_the_close_tells_replaces_the_reason_and_is_told_once() {
         let e = ExecuteError::ReadOnlyEscaped;
@@ -4337,6 +4379,51 @@ mod tests {
         };
         gone.learn(&e, &text, &[]);
         assert_eq!((gone.reason, gone.also), (None, Some(text)));
+    }
+
+    /// The fence's verdict tells its own doubt, so the notice keeps why the session closed and
+    /// must not call the last write unconfirmed a second time.
+    #[tokio::test]
+    async fn a_fence_verdict_the_close_tells_keeps_the_reason_and_doubts_once() {
+        for text in [
+            "the batch ended Dbento's transaction; writes of the batch may have committed, so \
+             check before running it again",
+            "Dbento could not confirm how the batch ended after cutting its result, so the \
+             session was closed; writes of the batch may have committed, so check before running \
+             it again",
+        ] {
+            let mut e = ExecuteError::read_only(text);
+            if let ExecuteError::ReadOnlyViolation { unconfirmed, .. } = &mut e {
+                *unconfirmed = true;
+            }
+            let mut run = SettledRun {
+                id: Some(1),
+                ..SettledRun::default()
+            };
+            run.trail.executed(0);
+            run.trail.wrote(0, "EXEC p");
+            let Event::SettleFailed { message, stmt, .. } =
+                late(&mut run, Engine::Mssql, &e, false)
+            else {
+                panic!("no late failure");
+            };
+            assert_eq!(stmt, Some(0));
+            let mut gone = Gone {
+                reason: Some(CUT_READ_ONLY.to_owned()),
+                also: None,
+                kept: None,
+            };
+            gone.learn(&e, &message, &[]);
+            let (events, seen) = async_channel::unbounded();
+            gone.report(false, &std::sync::Mutex::default(), &events)
+                .await;
+            let Ok(Event::Disconnected { reason }) = seen.try_recv() else {
+                panic!("no notice");
+            };
+            let want =
+                format!("{CUT_READ_ONLY}. Closing it also reported: read-only session: {text}");
+            assert_eq!(reason, want);
+        }
     }
 
     #[test]

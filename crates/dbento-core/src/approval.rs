@@ -788,6 +788,7 @@ impl ApprovalStore {
             at_ms: millis(now),
             verdict: RawVerdictKind::Withdrawn,
             approved_ms: self.latest_approval(id),
+            reason: None,
         };
         // Bookkeeping only: the request is closed whether or not the app can read why.
         let _ = self.write(DECIDED, &raw, &self.file(DECIDED, id), true);
@@ -828,13 +829,14 @@ impl ApprovalStore {
             remove_quietly(&self.file(GRANTS, id));
             return Ok((Claim::Denied, denial.reason, None));
         }
-        if self.take(GRANTS, id)?.is_some() {
+        if let Some(grant) = self.take(GRANTS, id)? {
             let ticket = RunTicket {
                 id: id.to_owned(),
                 nonce: marker_nonce(),
             };
             let mut marker = RawDecision::now(id);
             marker.claim = Some(ticket.nonce.clone());
+            marker.call = grant.call;
             // Bookkeeping only: a failed marker must never block a write the user approved.
             let _ = self.write(USED, &marker, &self.file(USED, id), true);
             return Ok((Claim::Granted, None, Some(ticket)));
@@ -999,6 +1001,7 @@ impl ApprovalStore {
                 RawVerdictKind::Denied => self.latest_approval(id),
                 RawVerdictKind::Approved | RawVerdictKind::Withdrawn => None,
             },
+            reason: raw_answer.reason.clone(),
             verdict: kind,
         };
         let verdict = self
@@ -1073,10 +1076,7 @@ impl ApprovalStore {
         if live(GRANTS).is_some() {
             return Fate::Unspent;
         }
-        let answered = read_raw_verdict(&self.file(DECIDED, id), id).filter(|raw| {
-            raw.at_ms >= millis(request.at) && !expired(now, to_time(raw.at_ms), DECISION_TTL)
-        });
-        let Some(raw) = answered else {
+        let Some(raw) = self.answer_to(request, now) else {
             let open = self.filed_at_at(id, now).is_some();
             return if open { Fate::Open } else { Fate::Unknown };
         };
@@ -1096,6 +1096,38 @@ impl ApprovalStore {
         }
     }
 
+    /// The stored verdict that answered `request`: recorded no earlier than the request was
+    /// filed, and live at `now`.
+    fn answer_to(&self, request: &ApprovalRequest, now: SystemTime) -> Option<RawVerdict> {
+        read_raw_verdict(&self.file(DECIDED, &request.id), &request.id).filter(|raw| {
+            raw.at_ms >= millis(request.at) && !expired(now, to_time(raw.at_ms), DECISION_TTL)
+        })
+    }
+
+    /// When the call `id` was last approved, if that is under an hour ago; a denial or withdrawal
+    /// since then does not hide it. Read-only and never fails.
+    pub fn last_approval(&self, id: &str) -> Option<SystemTime> {
+        if !valid_id(id) {
+            return None;
+        }
+        self.latest_approval(id)
+            .map(to_time)
+            .filter(|at| !expired(SystemTime::now(), *at, DECISION_TTL))
+    }
+
+    /// The reason of the denial that answered `request`, claimed by a call or not. Read-only and
+    /// never fails.
+    pub fn denial_reason(&self, request: &ApprovalRequest) -> Option<String> {
+        let now = SystemTime::now();
+        // A live denial is the answer even without a reason; an older one's is not its own.
+        if let Some(live) = self.live(DENIED, &request.id, now) {
+            return live.reason;
+        }
+        self.answer_to(request, now)
+            .filter(|raw| matches!(raw.verdict, RawVerdictKind::Denied))
+            .and_then(|raw| raw.reason)
+    }
+
     /// When the call `id` was last approved, as its stored verdict tells, for the verdict that
     /// replaces it.
     fn latest_approval(&self, id: &str) -> Option<u64> {
@@ -1109,11 +1141,30 @@ impl ApprovalStore {
     /// The id of a live grant for the same workspace, connection and SQL as `request` but
     /// another target, else None. Read-only and never fails.
     pub fn changed_grant(&self, request: &ApprovalRequest) -> Option<String> {
+        // Newest grant wins; equal times fall back to the smallest id so the answer is stable.
+        self.for_other_targets(GRANTS, request)
+            .into_iter()
+            .min_by(|(at_a, id_a), (at_b, id_b)| at_b.cmp(at_a).then_with(|| id_a.cmp(id_b)))
+            .map(|(_, id)| id)
+    }
+
+    /// Whether the call of `request` was approved for another target, with that approval given or
+    /// used within the hour. Read-only and never fails.
+    pub fn approved_elsewhere(&self, request: &ApprovalRequest) -> bool {
+        [GRANTS, USED]
+            .into_iter()
+            .any(|sub| !self.for_other_targets(sub, request).is_empty())
+    }
+
+    /// The time and id of each live file in `sub`, grants or used markers, that records the call
+    /// of `request` with another target.
+    fn for_other_targets(&self, sub: &str, request: &ApprovalRequest) -> Vec<(u64, String)> {
         let call = call_id(request);
         let now = SystemTime::now();
-        // Newest grant wins; equal times fall back to the smallest id so the answer is stable.
-        std::fs::read_dir(self.dir.join(GRANTS))
-            .ok()?
+        let Ok(entries) = std::fs::read_dir(self.dir.join(sub)) else {
+            return Vec::new();
+        };
+        entries
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name();
@@ -1126,8 +1177,7 @@ impl ApprovalStore {
                 (live && raw.call.as_deref() == Some(call.as_str()))
                     .then(|| (raw.at_ms, id.to_owned()))
             })
-            .min_by(|(at_a, id_a), (at_b, id_b)| at_b.cmp(at_a).then_with(|| id_a.cmp(id_b)))
-            .map(|(_, id)| id)
+            .collect()
     }
 
     /// Deletes waiter markers that are malformed, passed at `now` or older than an hour. A
@@ -1273,7 +1323,8 @@ struct RawDecision {
     /// Why the user denied the call; absent on grants and on files from before reasons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
-    /// The call an approval answered, target left out; absent on denials and markers.
+    /// The call an approval answered, target left out, also on the marker of its use; absent on
+    /// denials and on older markers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     call: Option<String>,
     /// The nonce of the claim a used marker records; absent elsewhere and on older markers.
@@ -1350,6 +1401,10 @@ struct RawVerdict {
     /// was none, and on files from before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approved_ms: Option<u64>,
+    /// Why the user denied the call, for a call that did not take the denial itself; absent on
+    /// other verdicts and on files from before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

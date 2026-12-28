@@ -474,6 +474,13 @@ test_release_notes_job_may_read_issues_and_pull_requests() {
   [[ $perms == " contents: write| issues: read| pull-requests: read|" ]] || fail "notes permissions: $perms"
 }
 
+# The draft job reads the notes after the approval, which GitHub lets wait up to 30 days.
+test_the_notes_outlive_the_wait_for_approval() {
+  local days
+  days=$(sed -n 's/^          retention-days: //p' <<<"$(job_body "$RELEASE" notes)")
+  ((${days:-90} > 30)) || fail "the notes are gone after $days days"
+}
+
 # The notes job never compiles, holds no secret, and gates its steps rather than itself, so a dry run still reaches checksums.
 test_release_notes_job_is_secret_free_and_never_skips_checksums() {
   [[ -f $RELEASE ]] || return 0

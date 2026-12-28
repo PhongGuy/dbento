@@ -795,6 +795,27 @@ fn a_late_libsql_stop_keeps_its_doubt_in_the_body() {
     );
 }
 
+/// A database error is told with its code, which then follows the advice to check.
+#[test]
+fn a_late_error_with_a_code_keeps_its_doubt_in_the_body() {
+    let sql = "INSERT INTO t VALUES (9)";
+    let e = ExecuteError::database("8134", "Divide by zero error encountered.");
+    let told = e.with_code(e.unsure_write(Engine::Mssql, sql).unwrap());
+    assert!(told.ends_with("(8134)"), "{told}");
+    let mut done = Outcome::complete(0);
+    done.rows_affected = Some(1);
+    let mut r = ended(0, sql, Some(StatementEnd::Complete(done)));
+    r.engine = Some(Engine::Mssql);
+    r.after = Aftermath::Failed(told);
+    assert!(r.unsure());
+    assert_eq!(
+        dbento_app::result_body::result_body(&[r], None),
+        dbento_app::result_body::ResultBody::Dml(
+            "1 row inserted, then failed. The write may or may not have been saved.".into()
+        )
+    );
+}
+
 /// An escape from the read-only transaction words the doubt its own way too.
 #[test]
 fn a_late_escape_keeps_its_doubt_in_the_body() {

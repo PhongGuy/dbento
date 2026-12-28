@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use crate::support::{collect, failure, lq, one, run, text};
 use dbento_core::{
-    CellRef, Engine, ExecuteError, Limits, SessionOptions, Unguarded, Writes, statement_ranges,
+    CellRef, Engine, ExecuteError, Limits, SessionOptions, Unguarded, WriteFate, Writes,
+    statement_ranges,
 };
 use serde_json::json;
 
@@ -129,6 +130,52 @@ async fn server_errors_carry_hrana_codes_and_a_failure_in_autocommit_holds_nothi
         .rows,
         [vec![text("1")]]
     );
+}
+
+/// sqld gives a FAIL rule and a plain duplicate key the same code, so both stay in doubt.
+#[tokio::test]
+async fn a_failed_write_is_proven_unsaved_only_when_sqld_never_ran_it() {
+    let fx = lq("").await;
+    fx.exec("CREATE TABLE lq_exec_fate(x INTEGER PRIMARY KEY)")
+        .await;
+    let mut s = fx.session("rw", rw(), SessionOptions::default()).await;
+    for (sql, fate, left) in [
+        (
+            "INSERT INTO lq_exec_absent VALUES (1)",
+            WriteFate::NotSaved,
+            "0",
+        ),
+        (
+            "INSERT INTO lq_exec_fate(nope) VALUES (1)",
+            WriteFate::NotSaved,
+            "0",
+        ),
+        (
+            "INSERT INTO lq_exec_fate VALUES (1), (1)",
+            WriteFate::Unknown,
+            "0",
+        ),
+        (
+            "INSERT OR FAIL INTO lq_exec_fate VALUES (1), (2), (1)",
+            WriteFate::Unknown,
+            "2",
+        ),
+    ] {
+        let e = failure(&mut s, sql).await;
+        assert!(matches!(e, ExecuteError::Database { .. }), "{sql}: {e:?}");
+        assert_eq!(e.write_fate(Engine::Libsql, sql), fate, "{sql}: {e:?}");
+        let doubt = e.unsure_write(Engine::Libsql, sql);
+        assert_eq!(
+            doubt.is_some(),
+            fate == WriteFate::Unknown,
+            "{sql}: {doubt:?}"
+        );
+        assert_eq!(
+            fx.text("SELECT count(*) FROM lq_exec_fate").await,
+            left,
+            "{sql}"
+        );
+    }
 }
 
 #[tokio::test]

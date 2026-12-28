@@ -67,7 +67,17 @@ async fn force_read_only_blocks_the_query_only_and_attach_escapes() {
     )
     .await;
     assert_eq!(r.len(), 1);
-    assert!(r[0].is_err(), "ATTACH must fail");
+    assert!(
+        matches!(
+            r[0],
+            Err(ExecuteError::ReadOnlyViolation {
+                saved_nothing: true,
+                ..
+            })
+        ),
+        "ATTACH must fail before it does anything: {:?}",
+        r[0].as_ref().err()
+    );
 
     let r = run(
         &mut s,

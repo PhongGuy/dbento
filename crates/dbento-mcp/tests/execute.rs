@@ -1,6 +1,10 @@
 //! `execute` refusals and approval requests on SQLite; nothing runs before an approval.
 use crate::common::TestServer;
-use dbento_core::{Unguarded, Writes, approval_id};
+use crate::query::assert_refused_as_temporary;
+use dbento_core::{
+    ApprovalRequest, ApprovalTarget, Decision, GrantState, Unguarded, Workspace, Writes,
+    approval_id,
+};
 use serde_json::{Value, json};
 
 const SETUP: &str = "CREATE TABLE t(a INTEGER);";
@@ -169,4 +173,53 @@ async fn an_unusable_approvals_folder_is_approvals_unavailable_and_query_still_w
         )
         .await;
     assert_eq!(q["rows"], json!([["0"]]));
+}
+
+#[tokio::test]
+async fn a_statement_that_makes_only_a_temporary_object_is_refused_before_anyone_is_asked() {
+    let server = TestServer::sqlite(SETUP, "").await;
+    for (sql, what) in [
+        ("CREATE TEMP TABLE x(a)", "CREATE TEMP TABLE"),
+        ("CREATE TABLE temp.x(a)", "CREATE TEMP TABLE"),
+        ("CREATE TEMP VIEW v AS SELECT a FROM t", "CREATE TEMP VIEW"),
+        (
+            "CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM t; END",
+            "CREATE TEMP TRIGGER",
+        ),
+    ] {
+        assert_refused_as_temporary(&server, "lite", sql, what).await;
+    }
+    assert!(server.approvals().pending().is_empty());
+}
+
+/// Filling a temporary table runs a query, which can do more than its text shows.
+#[tokio::test]
+async fn a_temporary_table_filled_by_a_query_still_files_a_request() {
+    let server = TestServer::sqlite(SETUP, "").await;
+    for sql in [
+        "CREATE TEMP TABLE x AS SELECT a FROM t",
+        "CREATE TABLE x(a)",
+    ] {
+        let e = exec(&server, sql).await;
+        assert_eq!(e["code"], "approval_required", "{sql}: {e}");
+    }
+    assert_eq!(server.approvals().pending().len(), 2);
+}
+
+/// The refusal is never a way around an approval: one given for the same text stays unused.
+#[tokio::test]
+async fn an_approval_of_a_temporary_object_is_neither_used_nor_run() {
+    let server = TestServer::sqlite(SETUP, "").await;
+    let sql = "CREATE TEMP TABLE x(a)";
+    let root = std::fs::canonicalize(server.root()).unwrap();
+    let ws = Workspace::open(&root).unwrap();
+    let target = ApprovalTarget::of(ws.declared("lite").unwrap());
+    let request = ApprovalRequest::new(&root, "lite", target, sql, Writes::Yes, Vec::new());
+    let store = server.approvals();
+    store.request(&request).unwrap();
+    store.decide(request.id(), Decision::Approve).unwrap();
+    assert_eq!(store.grant_state(request.id()), GrantState::Waiting);
+    assert_refused_as_temporary(&server, "lite", sql, "CREATE TEMP TABLE").await;
+    assert_eq!(store.grant_state(request.id()), GrantState::Waiting);
+    assert!(store.pending().is_empty());
 }

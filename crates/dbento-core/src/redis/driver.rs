@@ -23,11 +23,12 @@ use tokio_rustls::client::TlsStream;
 use super::browse::KeyBrowseError;
 use super::classify::{changes_session, redis_classification};
 use super::lex::{RedisStatement, SyntaxError, parse_script};
-use super::probe::{gate, probe};
+use super::probe::{gate, probe, refused};
 use super::shape::{ShapeError, reply_to_rows};
 use super::stream::RedisStream;
 use super::table::CommandTable;
 use super::unanswered::Unanswered;
+use super::unsaved::saved_nothing;
 use crate::Secret;
 use crate::ca::CaPem;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
@@ -683,9 +684,7 @@ impl Driver for RedisSession {
             return Err(refusal);
         }
         if script.gated && changes_session(entry.map(|e| e.name.as_str()), &statement.args) {
-            return Err(ExecuteError::ReadOnlyViolation {
-                message: "this command changes the session's state".to_owned(),
-            });
+            return Err(refused("this command changes the session's state"));
         }
         let mut cmd = Cmd::new();
         for word in &statement.args {
@@ -706,9 +705,7 @@ impl Driver for RedisSession {
             && shared.enforcement.is_some()
             && matches!(classification.writes, Writes::Yes | Writes::Unknown)
         {
-            return Err(ExecuteError::ReadOnlyViolation {
-                message: e.details().unwrap_or(e.code()).to_owned(),
-            });
+            return Err(ExecuteError::read_only(e.details().unwrap_or(e.code())));
         }
         // A write's integer is also its count, so `DEL` reads as rows affected beside its row.
         let writes = entry.is_some_and(|e| e.has_flag("write"));
@@ -725,7 +722,15 @@ impl Driver for RedisSession {
             OnTruncate::Park => None,
             OnTruncate::Drain | OnTruncate::Close => limits.max_rows,
         };
-        let shaped = reply_to_rows(reply, cap).map_err(shape_failure)?;
+        let unsaved = saved_nothing(&shared.table, &statement.args, &reply);
+        let shaped = reply_to_rows(reply, cap).map_err(|e| {
+            let failure = shape_failure(e);
+            if unsaved {
+                failure.saving_nothing()
+            } else {
+                failure
+            }
+        })?;
         let (columns, stream) = RedisStream::new(shaped, limits, affected);
         if limits.on_truncate == OnTruncate::Close && stream.truncated() {
             shared.end("the result was cut short and on_truncate is Close".to_owned());

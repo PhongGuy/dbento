@@ -254,7 +254,7 @@ async fn a_read_only_database_refuses_as_a_violation_in_any_session() {
         .await
         .remove(0)
     {
-        Err(ExecuteError::ReadOnlyViolation { message }) => {
+        Err(ExecuteError::ReadOnlyViolation { message, .. }) => {
             assert!(message.contains("read-only"), "{message}")
         }
         other => panic!("{:?}", other.err()),

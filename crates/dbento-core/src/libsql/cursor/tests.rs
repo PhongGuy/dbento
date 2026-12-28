@@ -49,7 +49,7 @@ fn entries_parse_and_an_unknown_one_is_a_cut() {
     ));
     let failed = r#"{"type":"step_error","step":0,"error":{"message":"UNIQUE constraint failed: u.x","code":"SQLITE_CONSTRAINT"}}"#;
     assert!(
-        matches!(entry(failed.as_bytes()), Ok(Some(Entry::Failed { code, message }))
+        matches!(entry(failed.as_bytes()), Ok(Some(Entry::Failed { code, message, .. }))
         if code == "SQLITE_CONSTRAINT" && message.contains("UNIQUE"))
     );
     let top = r#"{"type":"error","error":{"message":"bad","code":"X"}}"#;
@@ -261,10 +261,114 @@ async fn a_step_error_quoting_the_token_is_redacted_and_cut_short() {
     let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok")), None).unwrap();
     let mut c = client.cursor(None, "SELECT x FROM t").await.unwrap();
     assert!(matches!(c.next().await, Ok(Some(Entry::Begin(_)))));
-    let Ok(Some(Entry::Failed { code, message })) = c.next().await else {
+    let Ok(Some(Entry::Failed { code, message, .. })) = c.next().await else {
         panic!("a failure entry")
     };
     assert_eq!(code, "SQLITE_<token>");
     assert!(message.starts_with("<token> x"), "{message}");
     assert_eq!(message.chars().count(), 200, "cut to 200 characters");
+}
+
+/// Runs `sql` on `client` to its end: the error's code, whether `step_begin` came before it, and
+/// the rows before it.
+async fn sqld_failure(client: &Client, sql: &str) -> (String, bool, usize) {
+    let mut c = client.cursor(None, sql).await.unwrap();
+    let mut rows = 0;
+    loop {
+        match c.next().await {
+            Ok(Some(Entry::Begin(_))) => {}
+            Ok(Some(Entry::Row(_))) => rows += 1,
+            Ok(Some(Entry::Failed { code, .. })) => return (code, c.began(), rows),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+/// The one number `sql` reads.
+async fn sqld_count(client: &Client, sql: &str) -> Cell {
+    let mut c = client.cursor(None, sql).await.unwrap();
+    assert!(matches!(c.next().await, Ok(Some(Entry::Begin(_)))));
+    match c.next().await {
+        Ok(Some(Entry::Row(row))) => cell(&row[0]).unwrap(),
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+/// The order of the frames is what proves that a statement never ran.
+#[tokio::test]
+async fn sqld_refuses_what_it_cannot_prepare_before_any_step_begin() {
+    let server = dbento_testkit::libsql_server().await;
+    server
+        .run(&[
+            "DROP TABLE IF EXISTS cur_unprepared",
+            "CREATE TABLE cur_unprepared(x)",
+        ])
+        .await;
+    let token = Secret::new(server.mint(&json!({})));
+    let client = Client::new(&conn(server.url()), Some(&token), None).unwrap();
+    for sql in [
+        "INSERT INTO cur_no_such_table VALUES (1)",
+        "INSERT INTO cur_unprepared(nope) VALUES (1)",
+        "INSERT INTO cur_unprepared SELECT nope FROM cur_unprepared",
+    ] {
+        let (code, began, _) = sqld_failure(&client, sql).await;
+        assert!(!began, "{sql}: {code}");
+        assert_ne!(code, "PROXY_ERROR", "{sql}");
+    }
+    let count = sqld_count(&client, "SELECT count(*) FROM cur_unprepared").await;
+    assert_eq!(count, Cell::Number("0".into()));
+}
+
+#[tokio::test]
+async fn sqld_refuses_a_blocked_write_before_any_step_begin() {
+    let server = dbento_testkit::blockable_libsql_server().await;
+    server.run(&["CREATE TABLE cur_blocked(x)"]).await;
+    server.block_writes().await;
+    let token = Secret::new(server.mint(&json!({})));
+    let client = Client::new(&conn(server.url()), Some(&token), None).unwrap();
+    let sql = "INSERT INTO cur_blocked VALUES (1)";
+    let (code, began, _) = sqld_failure(&client, sql).await;
+    assert_eq!((code.as_str(), began), ("BLOCKED", false));
+    let count = sqld_count(&client, "SELECT count(*) FROM cur_blocked").await;
+    assert_eq!(count, Cell::Number("0".into()));
+}
+
+/// The code is the one a plain duplicate key gets, so it says nothing of the rows that stay.
+#[tokio::test]
+async fn sqld_keeps_the_rows_before_a_fail_rule_and_answers_after_step_begin() {
+    let server = dbento_testkit::libsql_server().await;
+    server
+        .run(&[
+            "DROP TABLE IF EXISTS cur_fail_key",
+            "DROP TABLE IF EXISTS cur_fail_rule",
+            "CREATE TABLE cur_fail_key(x INTEGER PRIMARY KEY)",
+            "CREATE TABLE cur_fail_rule(x INTEGER)",
+            "CREATE TRIGGER cur_fail_tr BEFORE INSERT ON cur_fail_rule WHEN new.x = 3 \
+             BEGIN SELECT RAISE(FAIL, 'no such table: t'); END",
+        ])
+        .await;
+    let token = Secret::new(server.mint(&json!({})));
+    let client = Client::new(&conn(server.url()), Some(&token), None).unwrap();
+    for (sql, table, left) in [
+        (
+            "INSERT INTO cur_fail_key VALUES (1), (2), (1)",
+            "cur_fail_key",
+            "0",
+        ),
+        (
+            "INSERT OR FAIL INTO cur_fail_key VALUES (1), (2), (1)",
+            "cur_fail_key",
+            "2",
+        ),
+        (
+            "INSERT INTO cur_fail_rule VALUES (1), (2), (3)",
+            "cur_fail_rule",
+            "2",
+        ),
+    ] {
+        let (code, began, _) = sqld_failure(&client, sql).await;
+        assert_eq!((code.as_str(), began), ("SQLITE_CONSTRAINT", true), "{sql}");
+        let count = sqld_count(&client, &format!("SELECT count(*) FROM {table}")).await;
+        assert_eq!(count, Cell::Number(left.into()), "{sql}");
+    }
 }

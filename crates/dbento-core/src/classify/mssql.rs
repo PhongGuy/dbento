@@ -93,7 +93,7 @@ const DROPPABLE: &str = "TABLE VIEW PROCEDURE PROC FUNCTION TRIGGER DATABASE SCH
 type Code<'a> = (TsqlKind, &'a str, usize);
 
 /// The significant tokens of `batch`; comments and spaces drop out.
-fn code_tokens(batch: &str) -> Vec<Code<'_>> {
+pub(super) fn code_tokens(batch: &str) -> Vec<Code<'_>> {
     let mut depth = 0usize;
     tsql_tokens(batch)
         .into_iter()
