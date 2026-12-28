@@ -19,6 +19,12 @@ def strip_item:
      | ltrimstr(" ") | rtrimstr(" ")) as $text
   | {text: $text} + (if $m.n then {pr: ($m.n | tonumber)} else {} end);
 
+# A nested "  - <name> #<number>" line to {text, issue}. release-issues.sh escaped the name, so only its
+# backslashes, word joiners and the backticks around code go.
+def issue_item:
+  capture("^  - (?<t>.*) #(?<n>[0-9]+)\\s*$")
+  | {text: (.t | gsub("`(?<code>[^`\\\\]+)`|\\\\(?<c>.)|\u2060"; .code // .c // "")), issue: (.n | tonumber)};
+
 def bullet: capture("^[*+-] (?<b>.*)$").b;
 def sentinel: . == "- No pull requests were merged for this release.";
 
@@ -44,6 +50,8 @@ def groups($lines):
             | if $item.text == "" then .
               elif .groups == [] then .groups = [{title: "Changes", items: [$item]}]
               else .groups[-1].items += [$item] end
+          elif (.groups != []) and ($line | test("^  - .* #[0-9]+\\s*$")) then
+            ($line | issue_item) as $issue | .groups[-1].items[-1].issues += [$issue]
           else . end)
         | {bullets, groups: (.groups | map(select(.items != [])))}) as $parsed
       | $parsed.groups as $groups
