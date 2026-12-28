@@ -66,8 +66,8 @@ pub fn squash_unpushed(binding: &Binding, opts: &GitOptions) -> Result<bool, Syn
     let branch = format!("refs/heads/{}", binding.branch);
     let remote = format!("refs/remotes/origin/{}", binding.branch);
     for _ in 0..SQUASH_TRIES {
-        // Another program may move either ref at any time, so each is read once, and every step
-        // below goes by these ids.
+        // Another program may move either ref at any time, so every step below goes by these ids,
+        // not by name.
         let old = rev(dir, &branch, opts)?;
         let onto = rev(dir, &remote, opts)?;
         let Some(new) = squashed(binding, &old, &onto, opts)? else {
