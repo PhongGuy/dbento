@@ -48,6 +48,22 @@ fn field_focused(cx: &mut TestAppContext, o: &Opened) -> bool {
 fn run_id(cx: &mut TestAppContext, o: &Opened) -> u64 {
     o.model(cx).read_with(cx, |m, _| m.run_id())
 }
+/// Runs the table unfiltered with the focus on the grid, where a remembered field would open.
+fn a_later_run_opens_no_field(cx: &mut TestAppContext, o: &Opened, rows: u64) {
+    let (table, model) = (
+        pane(cx, o).read_with(cx, |p, _| p.table().clone()),
+        o.model(cx),
+    );
+    cx.update_window(o.win, |_, w, cx| {
+        table.focus_handle(cx).focus(w, cx);
+        model.update(cx, |m, cx| {
+            assert!(m.apply_filter("", cx), "nothing is staged any more");
+        });
+    })
+    .unwrap();
+    landed(cx, o, rows);
+    assert_eq!(open_field(cx, o), None, "the run was not its own");
+}
 /// Presses Enter with `WHERE` text the server refuses or never ends, from the name field.
 fn enter_from_name(cx: &mut TestAppContext, o: &Opened, filter: &str) {
     type_where(cx, o, filter);
@@ -347,10 +363,7 @@ fn a_running_filter_is_cancelled_by_key_and_leaves_the_keys_in_the_where_bar(
     });
     assert_eq!(open_field(cx, &o), None);
     where_bar_takes_the_keys(cx, &o);
-    // A later run is another one's business.
-    assert!(model.update(cx, |m, cx| m.apply_filter("", cx)));
-    landed(cx, &o, 2);
-    assert_eq!(open_field(cx, &o), None);
+    a_later_run_opens_no_field(cx, &o, 2);
 }
 
 #[gpui_kit::test]
@@ -410,9 +423,7 @@ fn a_run_given_up_at_its_values_opens_no_field_later(cx: &mut TestAppContext) {
     });
     model.update(cx, |m, cx| m.answer_params(None, cx));
     cx.run_until_parked();
-    assert!(model.update(cx, |m, cx| m.apply_filter("", cx)));
-    landed(cx, &o, 2);
-    assert_eq!(open_field(cx, &o), None);
+    a_later_run_opens_no_field(cx, &o, 2);
 }
 
 #[gpui_kit::test]
@@ -434,13 +445,8 @@ fn keeping_the_edits_leaves_the_keys_in_the_field(cx: &mut TestAppContext) {
     assert_eq!(open_field(cx, &o), Some(1));
     cx.simulate_input(o.win, "o");
     assert_eq!(typed(cx, &o), "o");
-    // The next run is not the one that was given up.
-    model.update(cx, |m, cx| {
-        m.undo(cx);
-        assert!(m.apply_filter("id > 1", cx));
-    });
-    landed(cx, &o, 2);
-    assert_eq!(open_field(cx, &o), None);
+    model.update(cx, |m, cx| m.undo(cx));
+    a_later_run_opens_no_field(cx, &o, 3);
 }
 
 // Ctrl+Enter is the tab's Run in every input: it runs the editor's text and no typed filter.
