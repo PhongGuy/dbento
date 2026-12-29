@@ -221,12 +221,20 @@ fn sqlite_conditions_keep_the_columns_affinity() {
             ("BLOB", "5", Ok("c LIKE '%5%' ESCAPE '!'")),
             ("DATE", ">=2026-12", Ok("c >= '2026-12'")),
             ("DATE", ">=2026", Err(Bad::DateTime)),
-            ("DATE", "<=2026-12-28", Ok("c <= '2026-12-28'")),
+            ("DATE", "<2026-12-28", Ok("c < '2026-12-28'")),
+            ("DATE", "<=2026-12", Ok("c <= '2026-12'")),
+            (
+                "DATE",
+                "<=2026-12-28",
+                Ok(
+                    "CASE typeof(c) WHEN 'text' THEN replace(c, 'T', ' ') ELSE c END <= '2026-12-28 00:00:00.000000000'",
+                ),
+            ),
             (
                 "DATETIME",
                 ">2026-12-28T09:30",
                 Ok(
-                    "CASE typeof(c) WHEN 'text' THEN replace(c, 'T', ' ') ELSE c END > '2026-12-28 09:30'",
+                    "CASE typeof(c) WHEN 'text' THEN replace(c, 'T', ' ') ELSE c END > '2026-12-28 09:30:00.000000000'",
                 ),
             ),
             ("DATETIME", ">2026-12-28 9:30", Err(Bad::DateTime)),
@@ -411,10 +419,37 @@ fn sqlite_values_are_written_as_the_column_shows_them() {
                 "DATE",
                 "<=2026-12-28 09:30:05",
                 Ok(
-                    "CASE typeof(c) WHEN 'text' THEN replace(c, 'T', ' ') ELSE c END <= '2026-12-28 09:30:05'",
+                    "CASE typeof(c) WHEN 'text' THEN replace(c, 'T', ' ') ELSE c END <= '2026-12-28 09:30:05.000000000'",
                 ),
             ),
             ("DATE", "=2026-12-28T09:30", Ok("c = '2026-12-28T09:30'")),
+            // Stored spellings of one time all start with the shortest and go on with zeros, so the
+            // shortest is their lower end and the longest their upper one.
+            (
+                "DATE",
+                ">=2026-12-28T09:30:00.0",
+                Ok(
+                    "CASE typeof(c) WHEN 'text' THEN replace(c, 'T', ' ') ELSE c END >= '2026-12-28 09:30'",
+                ),
+            ),
+            (
+                "DATE",
+                "<2026-12-28 09:30:10.250",
+                Ok(
+                    "CASE typeof(c) WHEN 'text' THEN replace(c, 'T', ' ') ELSE c END < '2026-12-28 09:30:10.25'",
+                ),
+            ),
+            (
+                "DATE",
+                ">2026-12-28 09:30:10.250",
+                Ok(
+                    "CASE typeof(c) WHEN 'text' THEN replace(c, 'T', ' ') ELSE c END > '2026-12-28 09:30:10.250000000'",
+                ),
+            ),
+            // Midnight starts as the day alone does, before which the bare column orders rightly.
+            ("DATE", ">=2026-12-28 00:00:00", Ok("c >= '2026-12-28'")),
+            ("TIME", "<00:00:00", Ok("c < '00:00'")),
+            ("TIME", "<=09:30", Ok("c <= '09:30:00.000000000'")),
             // As text a zone orders nothing.
             ("DATE", ">2026-12-28T09:30Z", Err(Bad::DateTime)),
             ("DATE", ">2026-12-28 09:30+01", Err(Bad::DateTime)),
@@ -473,6 +508,19 @@ fn mysql_conditions_refuse_what_the_server_would_answer_wrongly() {
             ("float", ">1e-50", Err(Bad::OutOfRange)),
             ("double", "infinity", Err(Bad::NotANumber)),
             ("double", ">=1e300", Ok("c >= 1e300")),
+            // Without an exponent it is a decimal, which the server cuts to 65 digits.
+            ("double", "-.5", Ok("c = -0.5e0")),
+            (
+                "decimal(65)",
+                &"9".repeat(65),
+                Ok(&format!("c = {}", "9".repeat(65))),
+            ),
+            ("decimal(65)", &"9".repeat(66), Err(Bad::OutOfRange)),
+            (
+                "decimal(65,30)",
+                &format!("0.{}1", "0".repeat(65)),
+                Err(Bad::OutOfRange),
+            ),
             ("bit(4)", "1", Err(Bad::Bytes)),
             ("varbinary(8)", "a", Err(Bad::Bytes)),
             ("date", "=0000-00-00", Ok("c = '0000-00-00'")),

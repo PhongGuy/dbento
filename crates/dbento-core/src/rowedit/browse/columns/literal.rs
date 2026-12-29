@@ -53,6 +53,15 @@ impl Number {
         number_ok(&number).then_some(Number(number))
     }
 
+    /// The same number with an exponent, which MySQL reads as a double and not as a decimal.
+    pub(super) fn double(self) -> Number {
+        if self.0.contains(['e', 'E']) {
+            self
+        } else {
+            Number(format!("{}e0", self.0))
+        }
+    }
+
     pub(super) fn as_str(&self) -> &str {
         &self.0
     }

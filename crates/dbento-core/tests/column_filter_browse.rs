@@ -3,8 +3,8 @@
 use crate::support::paging::{Typed, assert_pages_match, page_all, typed_rows};
 use crate::support::{Cell, MyFixture, my_fixtures, pg_fixture, run, sqlite_fixture};
 use dbento_core::{
-    Browse, BrowseError, ColumnFilter, EditTarget, Limits, Session, SessionOptions, Sort,
-    browse_count_sql, browse_sql,
+    Browse, BrowseError, ColumnFilter, EditTarget, FilterTextError, Limits, Session,
+    SessionOptions, Sort, browse_count_sql, browse_sql,
 };
 
 /// The ids, comma separated and in order, of the rows that pass `text` on `column`.
@@ -93,6 +93,137 @@ async fn sqlite_finds_a_number_stored_as_text_the_way_it_was_typed() {
         ("=5.", "4,5"),
     ] {
         assert_eq!(ids(&mut s, &t, "c", text).await, want, "{text}");
+    }
+}
+
+/// Asserts that every spelling in `held` compares by the instant it names. The spellings of one
+/// instant share a number, later instants have higher ones, and each row's id is its place here.
+async fn check_instants(s: &mut Session, t: &EditTarget, held: &[(u8, &str)]) {
+    for (at, value) in held.iter().filter(|(_, value)| value.contains([':', '-'])) {
+        for (op, passes) in [
+            ("<", (|n, at| n < at) as fn(u8, u8) -> bool),
+            ("<=", |n, at| n <= at),
+            (">", |n, at| n > at),
+            (">=", |n, at| n >= at),
+        ] {
+            let rows = held
+                .iter()
+                .enumerate()
+                .filter(|(_, (n, _))| passes(*n, *at));
+            let want: Vec<String> = rows.map(|(id, _)| id.to_string()).collect();
+            let got = ids(s, t, "c", &format!("{op}{value}")).await;
+            assert_eq!(got, want.join(","), "{op}{value}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqlite_compares_the_spellings_of_one_time_alike() {
+    // SQLite orders the stored number before every text.
+    let dates = [
+        (0, "5"),
+        (1, "2026-12-27T23:59:59.999999"),
+        (2, "2026-12-28"),
+        (2, "2026-12-28 00:00"),
+        (2, "2026-12-28T00:00:00"),
+        (2, "2026-12-28 00:00:00.000"),
+        (3, "2026-12-28 00:00:00.5"),
+        (3, "2026-12-28T00:00:00.500"),
+        (4, "2026-12-28 09:29:59.999"),
+        (5, "2026-12-28 09:30"),
+        (5, "2026-12-28T09:30"),
+        (5, "2026-12-28 09:30:00"),
+        (5, "2026-12-28T09:30:00"),
+        (5, "2026-12-28 09:30:00.0"),
+        (5, "2026-12-28T09:30:00.000"),
+        (6, "2026-12-28 09:30:00.001"),
+        (7, "2026-12-28T09:30:10"),
+        (7, "2026-12-28 09:30:10.0"),
+        (8, "2026-12-28 10:00"),
+        (8, "2026-12-28T10:00:00"),
+        (9, "2026-12-29"),
+        (9, "2026-12-29T00:00"),
+    ];
+    let times = [
+        (0, "5"),
+        (1, "00:00"),
+        (1, "00:00:00"),
+        (2, "09:29:59.999"),
+        (3, "09:30"),
+        (3, "09:30:00"),
+        (3, "09:30:00.0"),
+        (3, "09:30:00.000"),
+        (4, "09:30:00.001"),
+        (5, "09:30:20"),
+        (5, "09:30:20.0"),
+        (6, "20:00"),
+        (6, "20:00:00"),
+    ];
+    for (ty, held) in [
+        ("DATETIME", &dates[..]),
+        ("DATE", &dates[..]),
+        ("TIME", &times[..]),
+    ] {
+        // The column's affinity makes the one text without a mark a number.
+        let rows = held
+            .iter()
+            .enumerate()
+            .map(|(id, (_, v))| format!("({id}, '{v}')"));
+        let setup = format!(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, c {ty}); INSERT INTO t VALUES {}, (99, NULL);",
+            rows.collect::<Vec<_>>().join(", ")
+        );
+        let fx = sqlite_fixture(&setup, "");
+        assert_eq!(fx.text("SELECT typeof(c) FROM t WHERE id = 0"), "integer");
+        let mut s = fx.session(SessionOptions::default()).await;
+        check_instants(&mut s, &fx.target("t").await, held).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_compares_a_long_plain_number_by_its_value() {
+    let zeros = |n: usize| "0".repeat(n);
+    for (label, fx) in my_fixtures("").await {
+        let nines = "9".repeat(65);
+        let setup = format!(
+            "CREATE TABLE t(id INT PRIMARY KEY, d DOUBLE, n DECIMAL(65,0), m DECIMAL(65,30), i INT); \
+             INSERT INTO t VALUES (1, 1e100, {nines}, 0.5, 5), (2, 1e-90, 1, 2, 6), \
+               (3, 0, 0, 0, 0), (4, -1e100, -{nines}, -0.5, -5)"
+        );
+        fx.exec(&setup).await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let t = fx.target("t").await;
+        for (column, text, want) in [
+            ("d", format!("=1{}", zeros(100)), "1"),
+            ("d", format!("1{}", zeros(100)), "1"),
+            ("d", format!("<1{}", zeros(100)), "2,3,4"),
+            ("d", format!("<=-1{}", zeros(100)), "4"),
+            ("d", format!("=0.{}1", zeros(89)), "2"),
+            ("n", format!("={nines}"), "1"),
+            ("n", format!("<=-{nines}"), "4"),
+            ("n", format!("<1{}", zeros(64)), "2,3,4"),
+            ("m", format!("=0.5{}", zeros(63)), "1"),
+            ("m", format!("=0.5{}1", zeros(62)), ""),
+            ("i", format!("={}5", zeros(100)), "1"),
+        ] {
+            let got = ids(&mut s, &t, column, &text).await;
+            assert_eq!(got, want, "{label} {column} {text}");
+        }
+        for (column, text) in [
+            ("n", format!("=1{}", zeros(90))),
+            ("n", format!("<1{}", zeros(65))),
+            ("m", format!("=0.5{}1", zeros(90))),
+        ] {
+            let refused = t.check_column_filter(&ColumnFilter::new(column, &text));
+            let reason = FilterTextError::OutOfRange;
+            let column = column.to_owned();
+            assert_eq!(
+                refused,
+                Err(BrowseError::ColumnFilter { column, reason }),
+                "{label} {text}"
+            );
+        }
+        s.close().await.unwrap();
     }
 }
 

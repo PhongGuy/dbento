@@ -22,6 +22,9 @@ mod literal;
 mod tests;
 use literal::{Number, SqlLiteral, address, bool_word, not_finite, uuid};
 
+/// The most digits MySQL reads in a decimal; it takes a longer literal for another number.
+const MYSQL_DIGITS: usize = 65;
+
 /// What a column holds, as far as a filter needs to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
@@ -204,7 +207,18 @@ impl Kind {
         match self {
             Kind::Integer { min, max } => integer(value, *min, *max).map(numeric),
             Kind::Decimal | Kind::Float { .. } if !mysql && not_finite(value) => Ok(quoted(value)),
-            Kind::Decimal => decimal(value).map(numeric),
+            Kind::Decimal => {
+                let number = decimal(value)?;
+                let digits = number.as_str().bytes().filter(u8::is_ascii_digit).count();
+                if mysql && digits > MYSQL_DIGITS {
+                    return Err(Bad::OutOfRange);
+                }
+                Ok(numeric(number))
+            }
+            // As a double, since a decimal is cut to what a decimal holds.
+            Kind::Float { single: false } if mysql => {
+                float(value, false).map(|number| SqlLiteral::bare(number.double()))
+            }
             Kind::Float { single } => float(value, *single).map(numeric),
             Kind::Bool => bool_word(value).map(quoted).ok_or(Bad::NotABoolean),
             Kind::Date => quoted_if(dates::date(value), Bad::Date),
@@ -423,15 +437,27 @@ fn compare(
             .collect();
         return Ok(format!("{name} {word} ({})", held.join(", ")));
     }
-    // A stored time follows a space or a `T`, which order apart, so both sides are read with a
-    // space. A day alone orders rightly against either and leaves the column to its index.
-    if *kind == Kind::LiteDate && op.orders() && value.contains([' ', 'T']) {
-        let literal = SqlLiteral::quoted(tail, &value.replace('T', " "));
-        // `replace` would turn a stored number into text, which orders among the dates.
-        let spaced = format!(
-            "CASE typeof({name}) WHEN 'text' THEN replace({name}, 'T', ' ') ELSE {name} END"
-        );
-        return Ok(format!("{spaced} {} {literal}", op.sql()));
+    // One time has many spellings, `09:30` and `09:30:00.0` among them, and all lie between the
+    // shortest and the longest.
+    if matches!(kind, Kind::LiteDate | Kind::LiteTime) && op.orders() {
+        let (shortest, longest) = dates::lite_span(value);
+        let bound = if matches!(op, CmpOp::Lt | CmpOp::Ge) {
+            shortest
+        } else {
+            longest
+        };
+        let literal = SqlLiteral::quoted(tail, &bound);
+        // A stored time follows a space or a `T`, which order apart, so both sides are read with a
+        // space. A day alone orders rightly against either and leaves the column to its index.
+        let term = if bound.contains(' ') {
+            // `replace` would turn a stored number into text, which orders among the dates.
+            format!(
+                "CASE typeof({name}) WHEN 'text' THEN replace({name}, 'T', ' ') ELSE {name} END"
+            )
+        } else {
+            name
+        };
+        return Ok(format!("{term} {} {literal}", op.sql()));
     }
     // Postgres has no operator for a domain over an enum, so the column is read as the enum. The
     // cast type is a name the server quoted itself.

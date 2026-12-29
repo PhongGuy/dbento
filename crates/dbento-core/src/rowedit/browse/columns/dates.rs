@@ -39,8 +39,8 @@ pub(super) fn searchable(text: &str) -> bool {
         || ["-infinity", "bc"].iter().any(|word| word.contains(&lower))
 }
 
-/// What orders rightly among dates stored as ISO text: `2026-12`, `2026-12-28`, or that and a
-/// time, each part in full width.
+/// What can be ordered among dates stored as ISO text: `2026-12`, `2026-12-28`, or that and a time,
+/// each part in full width. [`lite_span`] gives the texts to compare with.
 pub(super) fn lite_date(text: &str) -> bool {
     let (date, time) = match text.split_once([' ', 'T']) {
         Some((date, time)) => (date, Some(time)),
@@ -53,9 +53,41 @@ pub(super) fn lite_date(text: &str) -> bool {
     }
 }
 
-/// What orders rightly among times stored as ISO text: `09:30[:05[.25]]`.
+/// What can be ordered among times stored as ISO text: `09:30[:05[.25]]`.
 pub(super) fn lite_time(text: &str) -> bool {
     text.find(':') == Some(2) && clock(text)
+}
+
+/// The shortest and the longest spelling of the date or time `text`, which [`lite_date`] or
+/// [`lite_time`] accepts. Every stored spelling of it starts with the shortest and goes on with zeros
+/// only, so as text it is neither before the shortest nor, to nine digits of a second, after the
+/// longest. A month alone is a mere beginning and stays as it is.
+pub(super) fn lite_span(text: &str) -> (String, String) {
+    let (date, time) = match text.split_once([' ', 'T']) {
+        Some((date, time)) => (Some(date), time),
+        None if text.contains(':') => (None, text),
+        None if text.len() == 10 => (Some(text), "00:00"),
+        None => return (text.to_owned(), text.to_owned()),
+    };
+    let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
+    let (minute, second) = match clock.rsplit_once(':') {
+        Some((minute, second)) if minute.contains(':') => (minute, second),
+        _ => (clock, "00"),
+    };
+    let fraction = fraction.trim_end_matches('0');
+    let short = if !fraction.is_empty() {
+        format!("{minute}:{second}.{fraction}")
+    } else if second != "00" {
+        format!("{minute}:{second}")
+    } else {
+        minute.to_owned()
+    };
+    let long = format!("{minute}:{second}.{fraction:0<9}");
+    match date {
+        Some(date) if short == "00:00" => (date.to_owned(), format!("{date} {long}")),
+        Some(date) => (format!("{date} {short}"), format!("{date} {long}")),
+        None => (short, long),
+    }
 }
 
 fn endless(text: &str) -> bool {
