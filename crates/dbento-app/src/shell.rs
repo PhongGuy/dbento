@@ -427,10 +427,9 @@ fn serve_ssh_prompts(ssh: &SshContext, window: &mut Window, cx: &mut Context<She
     })
 }
 
-// Records this window's answer to the filing on screen. A recorded answer joins the list;
-// one that lost to another window shows the winner, and one that lost to the AI giving up
-// says it came too late and joins the list unanswered; any other failure goes to stderr.
-// `last` is where the dialog last saw the connection stand.
+// Records this window's answer to the filing on screen. One that lost to another window shows the
+// winner, one that lost to the AI giving up says it came too late, and any other failure goes to
+// stderr. `last` is where the dialog last saw the connection stand.
 async fn record_answer(
     this: &WeakEntity<Shell>,
     dir: &Path,

@@ -7,8 +7,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, TargetMatch,
-    Unguarded, Verdict, Workspace, Writes, display_sql, has_hidden_sql_chars, statement_label,
+    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, GrantState,
+    TargetMatch, Unguarded, Verdict, Workspace, Writes, display_sql, has_hidden_sql_chars,
+    statement_label,
 };
 use futures_util::future::{Either, select};
 use gpui_kit::base::ElementExt as _;
@@ -68,6 +69,10 @@ pub struct Shown {
     pub changed: bool,
     /// The settings are the request's, but only a session can tell what they reach now.
     pub needs_session: bool,
+    /// Whether the connection is read-only now, which refuses the call whatever its target.
+    pub read_only: bool,
+    /// Whether a call took the approval and ran the statement, or may have.
+    pub used: bool,
     /// The same call was approved for another target, with that approval given or used within the
     /// hour.
     pub approved_elsewhere: bool,
@@ -82,15 +87,22 @@ pub enum Standing {
     Changed,
     /// It cannot be found, or its workspace cannot be opened.
     Gone,
+    /// It is read-only now, so no write may run on it.
+    ReadOnly,
     /// Its settings are the same, and only a session can tell what it reaches.
     NeedsSession,
 }
 
 impl Shown {
-    /// Where the connection stood at this reading.
+    /// Where the connection stood at this reading. A used approval ran on the target it was for,
+    /// so what the connection became since says nothing about it.
     pub fn standing(&self) -> Standing {
-        if self.unknown {
+        if self.used {
+            Standing::Same
+        } else if self.unknown {
             Standing::Gone
+        } else if self.read_only {
+            Standing::ReadOnly
         } else if self.changed {
             Standing::Changed
         } else if self.needs_session {
@@ -140,6 +152,12 @@ fn shown(store: &ApprovalStore, request: ApprovalRequest) -> Shown {
     let found = (current.as_ref()).map(|c| request.target().compare(&ApprovalTarget::of(c)));
     let needs_session = found == Some(TargetMatch::NeedsSession);
     let changed = found.is_some_and(|m| m != TargetMatch::Same) && !needs_session;
+    let read_only = current.as_ref().is_some_and(|c| c.read_only());
+    // Read after the connection: a grant still unused here was not used on what was read above.
+    let used = matches!(
+        store.grant_state(request.id()),
+        GrantState::Started | GrantState::Ran | GrantState::Failed
+    );
     let (engine, color, production) = match current {
         Some(c) if !changed => (Some(c.engine()), c.effective_color(), c.is_production()),
         _ => (None, None, true),
@@ -154,6 +172,8 @@ fn shown(store: &ApprovalStore, request: ApprovalRequest) -> Shown {
         unknown,
         changed,
         needs_session,
+        read_only,
+        used,
     }
 }
 
@@ -310,6 +330,10 @@ fn approval_notice(lead: &str, standing: Standing) -> Notice {
         Standing::NeedsSession => (
             ". A waiting AI call runs it only if the connection still reaches the target you approved. If no call is waiting, ask your AI to retry the same call.",
             NoticeKind::Success,
+        ),
+        Standing::ReadOnly => (
+            ", but the connection is read-only now, so the AI cannot write to it.",
+            NoticeKind::Warning,
         ),
         Standing::Changed => (
             ", but the connection has changed since the AI asked, and the approval does not cover it as it is now. The AI has to ask again.",
@@ -472,6 +496,9 @@ struct Hold {
     first_void: Cell<bool>,
     focus: RefCell<Option<FocusHandle>>,
     inside: Cell<bool>,
+    // Whether the focus was on something else on screen, as in a dialog on top. When that one
+    // closes it covers nothing more at once, but the focus comes back only a moment later.
+    outside: Cell<bool>,
     active: Cell<bool>,
 }
 
@@ -488,6 +515,7 @@ impl Hold {
             first_void: Cell::default(),
             focus: RefCell::default(),
             inside: Cell::default(),
+            outside: Cell::default(),
             active: Cell::default(),
         }
     }
@@ -513,13 +541,17 @@ impl Hold {
     }
 
     // Takes the focus and the window's state, at each paint and before each press is judged,
-    // since an event does not wait for a paint. The window becoming active, or the focus coming
-    // in from outside, is an arrival: the dialog must be read before anything answers it.
+    // since an event does not wait for a paint. The window becoming active, the focus coming in,
+    // or the focus leaving what was on top is an arrival: the dialog must be read before anything
+    // answers it.
     fn watch(&self, window: &Window, cx: &App) {
         let (focus, active) = (window.focused(cx), window.is_window_active());
         let inside = self.content.contains_focused(window, cx);
         let was_active = self.active.replace(active);
-        let was_inside = self.inside.replace(inside);
+        let entered = !self.inside.replace(inside) && inside;
+        let on_screen = focus.as_ref().is_some_and(|f| f.is_rendered(window));
+        let outside = on_screen && !inside;
+        let uncovered = self.outside.replace(outside) && !outside;
         let moved = *self.focus.borrow() != focus;
         self.focus.replace(focus);
         let left = was_active && !active;
@@ -529,7 +561,7 @@ impl Hold {
         if left || moved {
             self.void_keys();
         }
-        if (active && !was_active) || (inside && !was_inside) {
+        if (active && !was_active) || entered || uncovered {
             self.first_void.set(true);
             self.restart(cx.background_executor().now());
         } else if inside && moved {

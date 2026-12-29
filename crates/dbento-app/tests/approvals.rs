@@ -10,6 +10,7 @@ use dbento_app::approvals::{
     too_late_notice,
 };
 use dbento_app::confirm::DIALOG_TOP;
+use dbento_app::ssh_prompt::ask_ssh_prompt;
 use dbento_app::ui::NoticeKind;
 use dbento_core::{
     ApprovalRequest, ApprovalStore, Claim, Color, Decision, Engine, Secret, SessionOptions, SshEnv,
@@ -314,6 +315,7 @@ fn the_approved_notice_says_what_to_do_next() {
 
 const CHANGED_SINCE: &str = ", but the connection has changed since the AI asked, and the approval does not cover it as it is now. The AI has to ask again.";
 const GONE_SINCE: &str = ", but the connection cannot be found or its workspace cannot be opened, so the AI cannot run this now.";
+const LOCKED_SINCE: &str = ", but the connection is read-only now, so the AI cannot write to it.";
 const ONLY_A_SESSION: &str = ". A waiting AI call runs it only if the connection still reaches the target you approved. If no call is waiting, ask your AI to retry the same call.";
 
 #[test]
@@ -321,6 +323,7 @@ fn both_approved_notices_say_where_the_connection_stands() {
     for (standing, rest, kind) in [
         (Standing::Changed, CHANGED_SINCE, NoticeKind::Warning),
         (Standing::Gone, GONE_SINCE, NoticeKind::Warning),
+        (Standing::ReadOnly, LOCKED_SINCE, NoticeKind::Warning),
         (Standing::NeedsSession, ONLY_A_SESSION, NoticeKind::Success),
     ] {
         let here = approved_notice(standing);
@@ -1102,7 +1105,16 @@ fn a_change_between_the_last_poll_and_the_click_shows_in_the_notice(cx: &mut Tes
 
 #[gpui_kit::test]
 fn a_connection_locked_just_before_the_click_shows_in_the_notice(cx: &mut TestAppContext) {
-    approving_after(cx, lock_calm, false, &format!("Approved{CHANGED_SINCE}"));
+    approving_after(cx, lock_calm, false, &format!("Approved{LOCKED_SINCE}"));
+}
+
+#[gpui_kit::test]
+fn approving_a_connection_locked_and_moved_says_it_is_read_only(cx: &mut TestAppContext) {
+    let lock_and_move = |s: &Started| {
+        let line = "path = \"lite.db\"\nread_only = true";
+        write_toml(s, &TOML.replace("path = \"c.db\"", line));
+    };
+    approving_after(cx, lock_and_move, true, &format!("Approved{LOCKED_SINCE}"));
 }
 
 #[gpui_kit::test]
@@ -1157,6 +1169,39 @@ fn a_dialog_closed_by_an_approval_elsewhere_shows_the_change(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn a_dialog_closed_by_an_approval_elsewhere_shows_the_removal(cx: &mut TestAppContext) {
     approved_elsewhere_after(cx, remove_calm, false, GONE_SINCE);
+}
+
+#[gpui_kit::test]
+fn an_approval_elsewhere_of_a_connection_locked_since_says_so(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, lock_calm, false, LOCKED_SINCE);
+}
+
+const RUNS_NOW: &str =
+    ". A waiting AI call runs it now; otherwise ask your AI to retry the same call.";
+
+/// The AI's call takes the grant, so its write ran on the connection as it was approved.
+fn take(s: &Started) {
+    let id = unfiled(s).id().to_owned();
+    let claim = store(s).claim(&id).unwrap();
+    assert_eq!(claim, Claim::Granted, "the call runs");
+}
+fn take_and_swap(s: &Started) {
+    take(s);
+    swap_calm(s);
+}
+fn take_and_remove(s: &Started) {
+    take(s);
+    remove_calm(s);
+}
+
+#[gpui_kit::test]
+fn a_change_after_the_write_ran_is_not_in_the_notice(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, take_and_swap, false, RUNS_NOW);
+}
+
+#[gpui_kit::test]
+fn a_removal_after_the_write_ran_is_not_in_the_notice(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, take_and_remove, true, RUNS_NOW);
 }
 
 #[gpui_kit::test]
@@ -1652,6 +1697,63 @@ fn a_dialog_closing_on_top_voids_the_first_key(cx: &mut TestAppContext) {
     send(cx, &s, ENTER.1);
     unanswered(cx, &s, &r, "by a key held in the dialog on top");
     answers(cx, &s, &r, ENTER.0, ENTER.1);
+}
+
+/// Enter in the prompt's field closes it with an exit animation: it covers nothing more at once,
+/// but the focus comes back only when the animation ends.
+#[gpui_kit::test]
+fn a_click_while_the_dialog_on_top_is_leaving_answers_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    let asked =
+        dbento_core::SshPromptRequest::new("tun", "me", None, "", "", &[("Code: ", true)]).unwrap();
+    let answer = cx
+        .update_window(s.win, |_, w, cx| ask_ssh_prompt(&asked, w, cx))
+        .unwrap();
+    for _ in 0..4 {
+        cx.run_until_parked();
+        cx.update_window(s.win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(100));
+    }
+    cx.update_window(s.win, |_, w, cx| {
+        assert!(w.try_find("ssh-prompt-login").is_some(), "covered");
+        assert_eq!(w.find("approval-approve").focused(), Some(false), "behind");
+        w.press("enter", cx);
+    })
+    .unwrap();
+    assert!(answer.try_recv().is_ok(), "the prompt is answered");
+    send(cx, &s, Half::MouseDown);
+    send(cx, &s, Half::MouseUp);
+    unanswered(cx, &s, &r, "by a click right after the prompt closed");
+    // The animation ends and the focus comes back, which starts the hold once more.
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(s.win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+/// A press beside the content, on the dialog's edge or the backdrop, costs a later click nothing.
+#[gpui_kit::test]
+fn a_press_beside_the_content_leaves_the_next_click_good(cx: &mut TestAppContext) {
+    for edge in [true, false] {
+        let s = started(cx, TOML);
+        let r = settled(cx, &s);
+        cx.update_window(s.win, |_, w, cx| {
+            let origin = w.find("approval-dialog").bounds().origin;
+            let at = if edge {
+                origin - gpui_kit::point(px(4.), px(-40.))
+            } else {
+                gpui_kit::point(px(2.), px(2.))
+            };
+            w.dispatch_event(mouse_down(MouseButton::Left, at), cx);
+            w.dispatch_event(mouse_up(MouseButton::Left, at), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+    }
 }
 
 /// X11 sends the repeats of a held key as an up and a down, which can arrive apart.
