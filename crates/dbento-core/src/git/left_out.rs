@@ -1,7 +1,7 @@
 //! Which files of the user's a sync leaves on this machine, and why. Only what Dbento itself uses
 //! counts, and a rule the user made for this machine alone is their own choice, never news.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::{Seek as _, Write as _};
 use std::path::Path;
@@ -9,7 +9,7 @@ use std::path::Path;
 use super::ahead::not_ahead;
 use super::commit::{ALWAYS_LOCAL, failed, local};
 use super::rules::is_rules;
-use super::shape::{found, is_plain_file, missing_or_readable, on_disk, paths};
+use super::shape::{found, is_plain_file, missing_or_readable, on_disk, paths, under};
 use super::way::few;
 use super::{Found, GitOptions, SyncError, run};
 use crate::team::{Binding, Role};
@@ -38,14 +38,14 @@ const ORDINARY: [&str; 2] = ["q7f3a9", "zx41kd"];
 pub struct LeftOut {
     /// The reason.
     pub why: LeftOutWhy,
-    /// The files relative to the workspace, `/`-separated and sorted; the folder for
-    /// [`LeftOutWhy::Root`], [`LeftOutWhy::Repository`] and [`LeftOutWhy::Behind`].
+    /// The files relative to the workspace, `/`-separated and sorted; the folders for the reasons
+    /// that are about folders.
     pub paths: Vec<String>,
     /// The other files here that a rule which hides ordinary names hides too, sorted: the team gets
     /// them once it is gone.
-    pub others: Vec<String>,
+    others: Vec<String>,
     /// Where git reads the rules of this machine alone, as a user in the workspace names it.
-    pub exclude: String,
+    exclude: String,
     /// What to add there: the rule itself, or the line that hides the first of `paths` alone.
     line: String,
 }
@@ -65,12 +65,21 @@ pub enum LeftOutWhy {
         /// Whether it leaves files with an ordinary name alone, so that it looks like a choice.
         narrow: bool,
     },
+    /// A name on their path is one that Dbento keeps here, though they are saved queries.
+    Name {
+        /// The names Dbento keeps here, such as `*-journal`.
+        pattern: String,
+    },
     /// They are links.
     Link,
     /// The folders are git repositories of their own.
     Repository,
-    /// `queries` or `snippets` itself is this and not a readable folder.
+    /// `queries` or `snippets` itself is a git repository.
+    RootRepository,
+    /// `queries` or `snippets` itself is this and not a folder.
     Root(Found),
+    /// The folders cannot be read.
+    Unreadable,
     /// They are databases, keys or the like, which only go once they are added by hand.
     Local,
     /// Repositories the team holds, with a commit here that does not build on the team's.
@@ -143,13 +152,32 @@ impl fmt::Display for LeftOut {
                     display_key(pattern),
                 )
             }
+            LeftOutWhy::Name { pattern } => {
+                let (stay, each) = if one {
+                    ("file stays", "it")
+                } else {
+                    ("files stay", "each")
+                };
+                write!(
+                    f,
+                    "{} {stay} on this machine: {named}. Dbento keeps names that match \"{}\" here, as \
+                     databases and keys do. To share {them}, run git add -f on {each}, then sync. To \
+                     avoid this, rename the folder. To keep {them} here without this note, {}.",
+                    self.paths.len(),
+                    display_key(pattern),
+                    silence()
+                )
+            }
             LeftOutWhy::Link => {
                 let (are, copies) = if one {
-                    ("is a link, so it stays", "a copy of the file in its place")
+                    (
+                        "is a link, so it stays",
+                        "a copy of what it points to in its place",
+                    )
                 } else {
                     (
                         "are links, so they stay",
-                        "copies of the files in their place",
+                        "copies of what they point to in their place",
                     )
                 };
                 write!(
@@ -159,23 +187,29 @@ impl fmt::Display for LeftOut {
                     silence()
                 )
             }
-            LeftOutWhy::Repository => {
+            LeftOutWhy::Repository | LeftOutWhy::RootRepository => {
                 let are = if one {
                     "is a git repository of its own"
                 } else {
                     "are git repositories of their own"
                 };
+                let how = match (self.why == LeftOutWhy::RootRepository, one) {
+                    (true, true) => "move its .git folder out of the workspace",
+                    (true, false) => "move their .git folders out of the workspace",
+                    (false, true) => "move the files to share out of it",
+                    (false, false) => "move the files to share out of them",
+                };
                 write!(
                     f,
-                    "{named} {are}, so {their} files stay on this machine. To share them, move them \
-                     out of {them}. To keep them here without this note, {}.",
+                    "{named} {are}, so {their} files stay on this machine. To share them, {how}. To \
+                     keep them here without this note, {}.",
                     silence()
                 )
             }
-            LeftOutWhy::Root(Found::Unreadable) => write!(
+            LeftOutWhy::Unreadable => write!(
                 f,
-                "{named} cannot be read, so nothing in it is synced. Allow access to it, then sync \
-                 again."
+                "{named} cannot be read, so nothing in {them} is synced. Allow access to {them}, \
+                 then sync again."
             ),
             LeftOutWhy::Root(there) => {
                 let is = match there {
@@ -192,13 +226,11 @@ impl fmt::Display for LeftOut {
                     silence()
                 )
             }
-            LeftOutWhy::Local => {
-                let (go, share) = ("never go by themselves", "\"git add -f\" shares");
-                write!(
-                    f,
-                    "kept here by Dbento: {named}, as databases and keys {go}. {share} {them}."
-                )
-            }
+            LeftOutWhy::Local => write!(
+                f,
+                "kept here by Dbento: {named}, as databases and keys never go by themselves. \"git \
+                 add -f\" shares {them}."
+            ),
             LeftOutWhy::Behind => {
                 let (commit, do_) = if one {
                     ("commit", "it does")
@@ -270,6 +302,14 @@ struct Rule {
 }
 
 impl Rule {
+    /// The pattern of Dbento's own that this is, wherever in the workspace it stands: a join writes
+    /// them, so nobody chose it.
+    fn is_ours(&self) -> Option<&'static str> {
+        let ours = ALWAYS_LOCAL.into_iter();
+        let mut ours = ours.filter(|pattern| pattern.as_bytes() == self.pattern);
+        ours.next().filter(|_| self.may_be_shared())
+    }
+
     /// Whether the team may have it: only a `.gitignore` inside the workspace is ever synced.
     fn may_be_shared(&self) -> bool {
         is_rules(&self.file) && !Path::new(&*String::from_utf8_lossy(&self.file)).is_absolute()
@@ -278,7 +318,7 @@ impl Rule {
 
 /// What the files of `binding` that a sync leaves here are, by reason; with `all`, those that look
 /// like a choice too. Nothing for a reader. It writes nothing, takes no lock, and asks git twice
-/// while no rule of the team hides an ordinary name.
+/// while nothing hides an ordinary name.
 pub(crate) fn left_out(
     binding: &Binding,
     opts: &GitOptions,
@@ -307,8 +347,14 @@ pub(crate) fn left_out(
         let names = ORDINARY.map(|name| format!("{SNIPPETS}/{name}.sql").into());
         probes.push((SNIPPETS, names));
     }
+    let mut below = Below::default();
+    if roots.contains(&QUERIES) {
+        below.look(dir, QUERIES.into());
+    }
     let asked = probes.iter().flat_map(|(_, pair)| pair).map(Vec::as_slice);
-    let rules = hidden(dir, asked.chain(odd.iter().map(|r| r.as_bytes())), opts)?;
+    let asked = asked.chain(odd.iter().map(|r| r.as_bytes()));
+    let asked = asked.chain(below.unreadable.iter().map(Vec::as_slice));
+    let rules = hidden(dir, asked, opts)?;
     // One that hides only one of the two names is about names.
     let broad: HashSet<(&str, &Rule)> = probes
         .iter()
@@ -317,29 +363,50 @@ pub(crate) fn left_out(
             (rules.get(other) == Some(rule)).then_some((*kind, rule))
         })
         .collect();
+    // For what is of no kind: whether the rule hides an ordinary name of any.
     let is_loud = |rule: &Rule| broad.iter().any(|(_, loud)| *loud == rule);
     let odd: Vec<&str> = odd
         .into_iter()
         .filter(|root| rules.get(root.as_bytes()).is_none_or(Rule::may_be_shared))
         .collect();
+    below
+        .unreadable
+        .retain(|path| rules.get(path).is_none_or(is_loud));
 
     let mut by_rule: BTreeMap<(bool, Rule), Vec<Vec<u8>>> = BTreeMap::new();
     let mut others: HashMap<Rule, Vec<Vec<u8>>> = HashMap::new();
-    if all || !broad.is_empty() {
+    let mut by_name: BTreeMap<&str, Vec<Vec<u8>>> = BTreeMap::new();
+    // Links and repositories, each with the rule that hides it.
+    let mut odd_ones: Vec<(LeftOutWhy, &[u8], Option<Rule>)> = Vec::new();
+    let ignored = if all || below.has_our_name || !broad.is_empty() {
         let list = ["ls-files", "-z", "-o", "-i", "--exclude-standard", "--"];
-        let ignored = local(&[&list, &roots[..]].concat(), dir, opts)?;
-        let mine: Vec<&[u8]> = paths(&ignored)
-            .filter(|path| kind(path).is_some() || !(broad.is_empty() || is_no_other(path)))
-            .filter(|path| is_plain_file(dir, path))
-            .collect();
-        let mut rules = hidden(dir, mine.iter().copied(), opts)?;
-        for path in mine {
-            let Some(rule) = rules.remove(path).filter(Rule::may_be_shared) else {
-                continue;
-            };
-            let kind = kind(path);
-            let is_news = kind.is_some_and(|kind| broad.contains(&(kind, &rule)));
-            if !is_news && is_loud(&rule) {
+        local(&[&list, &roots[..]].concat(), dir, opts)?
+    } else {
+        Vec::new()
+    };
+    let mut hiding = hidden(dir, paths(&ignored).map(bare), opts)?;
+    for path in paths(&ignored) {
+        let Some(rule) = hiding.remove(bare(path)) else {
+            continue;
+        };
+        if !rule.may_be_shared() {
+            continue;
+        }
+        let kind = kind(path);
+        let is_news = kind.is_some_and(|kind| broad.contains(&(kind, &rule)));
+        if let Some(why) = odd_one(dir, path) {
+            if is_news || rule.is_ours().is_some() || (kind.is_none() && is_loud(&rule)) {
+                odd_ones.push((why, bare(path), Some(rule)));
+            }
+            continue;
+        }
+        if !is_plain_file(dir, path) {
+            continue;
+        }
+        if let (Some(_), Some(ours)) = (kind, rule.is_ours()) {
+            by_name.entry(ours).or_default().push(path.into());
+        } else {
+            if !is_news && is_loud(&rule) && !is_no_other(path) {
                 others.entry(rule.clone()).or_default().push(path.into());
             }
             if is_news || (all && kind.is_some()) {
@@ -367,26 +434,42 @@ pub(crate) fn left_out(
         }
     }
 
-    let files = by_rule.keys().map(|(_, rule)| rule.file.as_slice());
-    let asked = files.chain(odd.iter().map(|r| r.as_bytes()));
-    let shared = in_head(dir, asked.chain(staged.iter().copied()), opts)?;
+    // What the branch holds matters only to these.
+    let is_asked = !(by_rule.is_empty()
+        && odd_ones.is_empty()
+        && staged.is_empty()
+        && odd.is_empty()
+        && below.unreadable.is_empty());
+    let shared = if is_asked {
+        in_head(dir, opts)?
+    } else {
+        HashSet::new()
+    };
     staged.retain(|path| !shared.contains(*path));
+    odd_ones.retain(|(_, _, rule)| {
+        let rule = rule.as_ref();
+        rule.is_none_or(|rule| rule.is_ours().is_some() || shared.contains(&rule.file))
+    });
 
     let mut left: Vec<Kept> = Vec::new();
+    // Where the team has something there, the sync itself stops or takes it as it is.
+    let is_theirs = |at: &[u8]| shared.iter().any(|path| path == at || under(path, at));
+    let mut unreadable: Vec<Vec<u8>> = below.unreadable;
     for root in odd {
-        // Where the team has something there, the sync itself stops or takes it as it is.
-        let at = dir.join(root);
-        let is_theirs = |path: &Vec<u8>| path.split(|&b| b == b'/').next() == Some(root.as_bytes());
-        if !shared.iter().any(is_theirs)
-            && let Ok(meta) = at.symlink_metadata()
-        {
-            let there = match found(meta) {
-                Found::Folder => Found::Unreadable,
-                other @ (Found::Link | Found::File | Found::Unreadable | Found::Other) => other,
-            };
-            left.push(Kept::new(LeftOutWhy::Root(there), vec![root.into()]));
+        let Ok(meta) = dir.join(root).symlink_metadata() else {
+            continue;
+        };
+        match found(meta) {
+            Found::Folder | Found::Unreadable => unreadable.push(root.into()),
+            there @ (Found::Link | Found::File | Found::Other) => {
+                if !is_theirs(root.as_bytes()) {
+                    left.push(Kept::new(LeftOutWhy::Root(there), vec![root.into()]));
+                }
+            }
         }
     }
+    unreadable.retain(|path| !is_theirs(path));
+    left.push(Kept::new(LeftOutWhy::Unreadable, unreadable));
     for ((narrow, rule), files) in by_rule {
         if shared.contains(&rule.file) {
             let why = LeftOutWhy::Rule {
@@ -402,29 +485,35 @@ pub(crate) fn left_out(
             });
         }
     }
-    let is = |path: &[u8], what: fn(&std::fs::Metadata) -> bool| {
-        let meta = on_disk(dir, path).symlink_metadata();
-        meta.is_ok_and(|meta| what(&meta))
-    };
-    let new = visible.iter().chain(&staged).copied();
-    let links = new.filter(|path| kind(path).is_some() && is(path, std::fs::Metadata::is_symlink));
-    left.push(Kept::new(
+    for path in &visible {
+        if let Some(ours) = our_name(path)
+            && kind(path).is_some()
+            && is_plain_file(dir, path)
+        {
+            by_name.entry(ours).or_default().push(path.to_vec());
+        }
+    }
+    for (pattern, files) in by_name {
+        let pattern = pattern.to_owned();
+        left.push(Kept::new(LeftOutWhy::Name { pattern }, files));
+    }
+    for path in visible.iter().chain(&staged) {
+        if let Some(why) = odd_one(dir, path) {
+            odd_ones.push((why, bare(path), None));
+        }
+    }
+    for reason in [
         LeftOutWhy::Link,
-        links.map(<[u8]>::to_vec).collect(),
-    ));
-    // Git lists a repository as a folder and looks no further. Dbento reads no snippet in one,
-    // unless it is the folder of snippets itself.
-    let nested = visible.iter().filter_map(|path| path.strip_suffix(b"/"));
-    let held = staged.iter().copied();
-    let nested = nested
-        .chain(held.filter(|path| is(path, std::fs::Metadata::is_dir)))
-        .filter(|path| path.starts_with(b"queries") || *path == SNIPPETS.as_bytes());
-    left.push(Kept::new(
         LeftOutWhy::Repository,
-        nested.map(<[u8]>::to_vec).collect(),
-    ));
+        LeftOutWhy::RootRepository,
+    ] {
+        let of_it = odd_ones.iter().filter(|(why, ..)| *why == reason);
+        let paths = of_it.map(|(_, path, _)| path.to_vec()).collect();
+        left.push(Kept::new(reason, paths));
+    }
     if all {
-        let kept = always_local(dir, &roots, &visible, opts)?;
+        let mut kept = always_local(dir, &roots, &visible, opts)?;
+        kept.retain(|path| kind(path).is_none());
         left.push(Kept::new(LeftOutWhy::Local, kept));
         let behind = not_ahead(dir, &roots, opts)?;
         left.push(Kept::new(LeftOutWhy::Behind, behind));
@@ -443,6 +532,70 @@ pub(crate) fn left_out(
     left.retain(|found| !found.paths.is_empty());
     let exclude = text(&exclude);
     Ok(left.into_iter().map(|found| found.told(&exclude)).collect())
+}
+
+/// What a walk below `queries` finds that git tells nothing of.
+#[derive(Default)]
+struct Below {
+    /// Whether a folder has a name that Dbento keeps here.
+    has_our_name: bool,
+    unreadable: Vec<Vec<u8>>,
+}
+
+impl Below {
+    /// Looks into the folder `at` and those below it, but into no other repository and behind no
+    /// link.
+    fn look(&mut self, dir: &Path, at: Vec<u8>) {
+        let mut due = vec![at];
+        while let Some(at) = due.pop() {
+            let folder = on_disk(dir, &at);
+            if !missing_or_readable(&folder) {
+                self.unreadable.push(at);
+                continue;
+            }
+            // One that went meanwhile holds nothing.
+            let Ok(entries) = folder.read_dir() else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|is| is.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name();
+                self.has_our_name |= our_name(name.as_encoded_bytes()).is_some();
+                if entry.path().join(".git").symlink_metadata().is_err() {
+                    due.push([&at, b"/".as_slice(), name.as_encoded_bytes()].concat());
+                }
+            }
+        }
+    }
+}
+
+/// The name of `path`, which git lists with a `/` at its end when it is a repository.
+fn bare(path: &[u8]) -> &[u8] {
+    path.strip_suffix(b"/").unwrap_or(path)
+}
+
+/// Which of the things that a save never takes and that hold saved queries is at `path`, as git
+/// lists it.
+fn odd_one(dir: &Path, path: &[u8]) -> Option<LeftOutWhy> {
+    let path = bare(path);
+    let at = on_disk(dir, path);
+    let meta = at.symlink_metadata().ok()?;
+    let in_queries = under(path, QUERIES.as_bytes());
+    if meta.is_symlink() {
+        // A folder of queries for a connection may be a link too.
+        let is_used = kind(path).is_some() || (in_queries && at.is_dir());
+        return is_used.then_some(LeftOutWhy::Link);
+    }
+    if !meta.is_dir() {
+        return None;
+    }
+    // Dbento reads no snippet in a folder, unless it is the folder of snippets itself.
+    if path == QUERIES.as_bytes() || path == SNIPPETS.as_bytes() {
+        return Some(LeftOutWhy::RootRepository);
+    }
+    in_queries.then_some(LeftOutWhy::Repository)
 }
 
 /// [`LeftOut`] with the names as git has them.
@@ -528,20 +681,20 @@ fn is_no_other(path: &[u8]) -> bool {
     let ends = |all: &[&str]| all.iter().any(|end| name.ends_with(end.as_bytes()));
     let is_swap = name.starts_with(b".") && ends(&[".swp", ".swo", ".swx"]);
     let is_ours = name.starts_with(b".dbento-") || name.starts_with(b".dbento.") && ends(&[".tmp"]);
-    stays_anyway(path) || is_swap || is_ours || ends(&["~"])
+    our_name(path).is_some() || is_swap || is_ours || ends(&["~"])
 }
 
-/// Whether a save leaves out a new file at `path` whatever the rules say, as [`ALWAYS_LOCAL`] has it.
-fn stays_anyway(path: &[u8]) -> bool {
-    let matches = |name: &[u8]| {
-        ALWAYS_LOCAL.iter().any(|pattern| {
-            pattern.strip_prefix('*').map_or_else(
-                || name.starts_with(pattern.trim_end_matches('*').as_bytes()),
-                |end| name.ends_with(end.as_bytes()),
-            )
-        })
+/// The pattern of [`ALWAYS_LOCAL`] by which a save leaves out a new file at `path` whatever the rules
+/// say: one that a name on the path matches.
+fn our_name(path: &[u8]) -> Option<&'static str> {
+    let matches = |name: &[u8], pattern: &str| {
+        pattern.strip_prefix('*').map_or_else(
+            || name.starts_with(pattern.trim_end_matches('*').as_bytes()),
+            |end| name.ends_with(end.as_bytes()),
+        )
     };
-    path.split(|&b| b == b'/').any(matches)
+    path.split(|&b| b == b'/')
+        .find_map(|name| ALWAYS_LOCAL.into_iter().find(|p| matches(name, p)))
 }
 
 /// The files of `visible`, which git would take, that a save leaves out all the same.
@@ -611,30 +764,11 @@ fn hidden<'a>(
     Ok(told.collect())
 }
 
-/// What the branch holds at or below `asked`.
-fn in_head<'a>(
-    dir: &Path,
-    asked: impl Iterator<Item = &'a [u8]>,
-    opts: &GitOptions,
-) -> Result<HashSet<Vec<u8>>, SyncError> {
-    let asked: BTreeSet<&[u8]> = asked.collect();
-    if asked.is_empty() {
-        return Ok(HashSet::new());
-    }
-    // One list of the whole tree, as the names may be too many for a command line.
+/// What the branch holds.
+fn in_head(dir: &Path, opts: &GitOptions) -> Result<HashSet<Vec<u8>>, SyncError> {
     let list = ["ls-tree", "-r", "-z", "--name-only", "HEAD"];
     let all = local(&list, dir, opts)?;
-    let below = |path: &[u8]| {
-        asked.contains(path)
-            || path
-                .split(|&b| b == b'/')
-                .next()
-                .is_some_and(|r| asked.contains(r))
-    };
-    Ok(paths(&all)
-        .filter(|p| below(p))
-        .map(<[u8]>::to_vec)
-        .collect())
+    Ok(paths(&all).map(<[u8]>::to_vec).collect())
 }
 
 /// The file with the rules of this machine alone: in a linked work tree it is elsewhere.

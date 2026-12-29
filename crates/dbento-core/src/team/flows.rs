@@ -1000,9 +1000,8 @@ pub fn team_question(
 }
 
 /// The files that syncing the folder bound at or around `dir` leaves on this machine though the user
-/// may not know: what Dbento uses and a rule of the team hides with every ordinary name, links,
-/// repositories, and `queries` or `snippets` as something else than a folder. Empty for a reader,
-/// who sends nothing. It is worked out afresh, without the lock and the server, and changes nothing.
+/// may not know, by [reason](crate::LeftOutWhy). Empty for a reader, who sends nothing. It is worked
+/// out afresh, without the lock and the server, and changes nothing.
 pub fn team_left_out(
     paths: &StatePaths,
     dir: &Path,
