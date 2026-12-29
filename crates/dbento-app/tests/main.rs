@@ -367,6 +367,7 @@ mod txn_runner;
 mod txn_tab;
 mod txn_toolbar;
 mod ui;
+mod undo_held;
 mod update_arm;
 mod update_banner;
 mod update_quit;
