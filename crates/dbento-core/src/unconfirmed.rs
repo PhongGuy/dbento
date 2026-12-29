@@ -39,6 +39,8 @@ pub(crate) struct Unconfirmed {
     /// Shared with the Postgres driver, which clears it once a dropped statement's fate is read
     /// where no caller of the session sees it.
     open: Arc<AtomicBool>,
+    /// What `open` was before the statement sent last, for one that turns out never to have left.
+    was_open: bool,
     /// A `Session::commit` sent its COMMIT and nobody has told how it ended. Apart from `open`, so
     /// a refused commit leaves an earlier statement's flag alone.
     commit_sent: Arc<AtomicBool>,
@@ -62,6 +64,7 @@ impl Unconfirmed {
             engine,
             enforced,
             open: Arc::default(),
+            was_open: false,
             commit_sent: Arc::default(),
             in_block: BlockWrites::No,
             commits_block: false,
@@ -103,7 +106,7 @@ impl Unconfirmed {
     /// Returns whether `sql` could persist.
     pub(crate) fn sending(&mut self, sql: &str, c: &Classification, state: TxnState) -> bool {
         let persists = self.persists(sql, c, state);
-        self.open.fetch_or(persists, Ordering::SeqCst);
+        self.was_open = self.open.fetch_or(persists, Ordering::SeqCst);
         self.at_rest(state);
         let tracked = self.engine == Engine::Mysql && !self.enforced;
         let commits = tracked && c.may_commit(self.engine, sql);
@@ -141,9 +144,9 @@ impl Unconfirmed {
         }
     }
 
-    /// `at_rest` for a statement that failed with `e`, unless it may still run on.
+    /// `at_rest` for a statement that failed with `e`, unless it may still run on or never ran.
     pub(crate) fn failed(&mut self, e: &ExecuteError, state: TxnState) {
-        if !may_run_on(e) {
+        if !may_run_on(e) && !e.is_stop_pending() {
             self.at_rest(state);
         }
     }
@@ -192,6 +195,10 @@ impl Unconfirmed {
         r: Result<T, ExecuteError>,
         persists: bool,
     ) -> Result<T, ExecuteError> {
+        // It never left, so only what an earlier statement left in doubt stays.
+        if matches!(&r, Err(e) if e.is_stop_pending()) && !self.was_open {
+            self.open.store(false, Ordering::SeqCst);
+        }
         // MongoDB waits for an earlier write before it runs the next statement. A loss here may be
         // of either, so one that hits only the later read still warns.
         if r.is_ok() && !persists && self.engine == Engine::Mongodb {
@@ -204,12 +211,16 @@ impl Unconfirmed {
     /// statement into `WriteUnconfirmed`. `StoppedAtDrainCap` says that the writes were rolled back,
     /// so it becomes that too while a COMMIT is unconfirmed. What else a lost MySQL block or a
     /// stopped read-only statement left behind is told as `with_fate` says. An `Ok` changes
-    /// nothing; see `done` and `next`.
+    /// nothing; see `done` and `next`. Nor does a `StopPending`, which tells of no earlier
+    /// statement.
     pub(crate) fn seen<T>(&mut self, r: Result<T, ExecuteError>) -> Result<T, ExecuteError> {
         r.map_err(|e| {
             // A stopped statement may run on, and so may one whose value could not be read or the
             // rest of a batch past an error; only their end or a closed session settles them.
-            if may_run_on(&e) || (self.answers_in_parts() && !e.closes_session()) {
+            if may_run_on(&e)
+                || e.is_stop_pending()
+                || (self.answers_in_parts() && !e.closes_session())
+            {
                 return e;
             }
             let commit = self.take_commit();
@@ -292,7 +303,8 @@ impl Unconfirmed {
         later_lost: bool,
     ) -> Result<T, ExecuteError> {
         r.map_err(|e| {
-            if later_lost && !e.closes_session() && self.take_open() {
+            let tells = !e.closes_session() && !e.is_stop_pending();
+            if later_lost && tells && self.take_open() {
                 ExecuteError::answer_lost(format!("an earlier statement failed: {e}"), false)
             } else {
                 e
@@ -350,7 +362,7 @@ impl Unconfirmed {
         let r = self.before_commit(r);
         let ended = match &r {
             Ok(()) => true,
-            Err(e) => self.engine != Engine::Mssql && !e.closes_session(),
+            Err(e) => self.engine != Engine::Mssql && !e.closes_session() && !e.is_stop_pending(),
         };
         if ended {
             self.ended();
@@ -380,6 +392,20 @@ impl Unconfirmed {
                 Err(e)
             }
         }
+    }
+
+    /// `settled_txn` for `Session::commit`, whose answer tells how its COMMIT ended or that none was
+    /// sent. A `StopPending` came before anything was looked at, so an earlier dropped COMMIT stays
+    /// untold.
+    pub(crate) fn committed(&mut self, r: Result<(), TxnError>) -> Result<(), TxnError> {
+        let held = matches!(&r, Err(TxnError::Session(e)) if e.is_stop_pending());
+        // The driver's settle may have met the loss of an earlier, dropped commit, so that one is
+        // told before the flag goes.
+        let told = self.settled_txn(r);
+        if !held {
+            self.commit_answered();
+        }
+        told
     }
 
     /// The database confirmed the end of everything sent. No error will tell of it any more, so a
@@ -1399,6 +1425,65 @@ mod tests {
                 "{write:?}"
             );
         }
+    }
+
+    /// The session error a transaction command failed with.
+    fn told_by_txn(r: Result<(), TxnError>) -> Result<(), ExecuteError> {
+        let Err(TxnError::Session(e)) = r else {
+            panic!("not a session error: {r:?}");
+        };
+        Err(e)
+    }
+
+    fn held_back<T>() -> Result<T, ExecuteError> {
+        Err(ExecuteError::StopPending { stranded: false })
+    }
+
+    #[test]
+    fn a_statement_held_back_for_a_stop_leaves_an_earlier_doubt_as_it_is() {
+        type Tell = fn(&mut Unconfirmed) -> Result<(), ExecuteError>;
+        let tells: [(&str, Tell); 7] = [
+            ("seen", |f| f.seen(held_back())),
+            ("next", |f| f.next(Some(held_back()), false).unwrap()),
+            ("settled", |f| f.settled(held_back())),
+            ("ran", |f| {
+                let persists =
+                    f.sending(WRITE, &classified(Engine::Postgres, WRITE), TxnState::Idle);
+                f.ran(held_back(), persists)
+            }),
+            ("begin", |f| {
+                told_by_txn(f.settled_txn(held_back().map_err(TxnError::Session)))
+            }),
+            ("commit", |f| {
+                told_by_txn(f.committed(held_back().map_err(TxnError::Session)))
+            }),
+            ("close", |f| f.after_earlier(held_back(), true)),
+        ];
+        for (label, tell) in tells {
+            for (what, mut flag) in [
+                ("a write", after(&[WRITE])),
+                ("a commit", dropped_commit(&[])),
+            ] {
+                let r = tell(&mut flag);
+                assert!(
+                    matches!(r, Err(ExecuteError::StopPending { stranded: false })),
+                    "{label}: {r:?}"
+                );
+                let lost = flag.seen(CLOSED);
+                assert!(unconfirmed(&lost), "{label} after {what}: {lost:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_held_back_for_a_stop_is_in_no_doubt_itself() {
+        let mut flag = Unconfirmed::new(Engine::Postgres, false);
+        let persists = flag.sending(WRITE, &classified(Engine::Postgres, WRITE), TxnState::Idle);
+        assert!(persists && is_open(&flag));
+        let r = flag.ran(held_back::<()>(), persists);
+        assert!(r.is_err() && !is_open(&flag));
+        let lost = flag.seen(CLOSED);
+        assert!(plain(&lost), "{lost:?}");
     }
 
     #[test]

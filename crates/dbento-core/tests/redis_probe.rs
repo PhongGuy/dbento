@@ -99,6 +99,7 @@ async fn database_refuses_writes_and_unprobeables_and_lets_the_server_fence_the_
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
+        | ExecuteError::StopPending { .. }
         | ExecuteError::SessionEnded { .. }
         | _) => panic!("{other:?}"),
     }

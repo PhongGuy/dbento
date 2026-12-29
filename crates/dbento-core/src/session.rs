@@ -768,6 +768,15 @@ pub enum ExecuteError {
     /// A parked result was given up by the server or by its bound; the session stays open.
     #[error("the result expired; run the query again")]
     ResultExpired,
+    /// Nothing was sent, since an earlier cancel is still on its way to the server and could hit
+    /// this statement or the open transaction instead of its own. The session stays open and keeps
+    /// its transaction. It says nothing of an earlier statement. Only Postgres raises it.
+    #[error("{}", stop_pending_text(*stranded))]
+    StopPending {
+        /// Nobody will learn whether that cancel arrives, so waiting does not help: only a commit
+        /// or a rollback of the open transaction still goes through.
+        stranded: bool,
+    },
     /// The session's connection ended for a reason the shell can name.
     #[error("the session is closed: {reason}")]
     SessionEnded {
@@ -808,6 +817,17 @@ pub enum WriteFate {
     Saved,
     /// All, part or none of it may have been saved.
     Unknown,
+}
+
+/// The text of `StopPending`: trying again only helps while the cancel can still be seen to land.
+fn stop_pending_text(stranded: bool) -> &'static str {
+    if stranded {
+        "an earlier stop may still reach the server, so this was not sent; commit or roll back \
+         this transaction"
+    } else {
+        "an earlier stop may still reach the server, so this was not sent; try again in a moment, \
+         or roll back"
+    }
 }
 
 /// The text of `IncompleteResult`: a cut before the columns points at the path to the server, one
@@ -930,7 +950,8 @@ impl ExecuteError {
             ExecuteError::Syntax { .. }
             | ExecuteError::TransactionControl { .. }
             | ExecuteError::Unsupported { .. }
-            | ExecuteError::UnboundParameters { .. } => true,
+            | ExecuteError::UnboundParameters { .. }
+            | ExecuteError::StopPending { .. } => true,
             ExecuteError::Cancelled | ExecuteError::Timeout => {
                 crate::classify::cancel_saves_nothing(engine, sql)
             }
@@ -1030,6 +1051,7 @@ impl ExecuteError {
             | ExecuteError::WriteUnconfirmed
             | ExecuteError::ReadOnlyEscaped
             | ExecuteError::ResultExpired
+            | ExecuteError::StopPending { .. }
             | ExecuteError::SessionEnded { .. }
             | ExecuteError::AnswerLost { .. }
             | ExecuteError::IncompleteResult { .. } => None,
@@ -1081,6 +1103,12 @@ impl ExecuteError {
                     ..
                 }
         )
+    }
+
+    /// Whether the statement was held back for an earlier cancel, so it was never sent and no
+    /// earlier statement is told of.
+    pub(crate) fn is_stop_pending(&self) -> bool {
+        matches!(self, ExecuteError::StopPending { .. })
     }
 
     /// True when a write may or may not have been saved, or was saved only in part, so the data
@@ -2909,7 +2937,8 @@ impl Session {
 
     /// Re-checks `request` as `explain_sql` does and settles the session, which spends every
     /// earlier cancel. A request that fails the check is refused unsent and settles nothing, as
-    /// `ExecuteError::Unsupported`; of the settle's errors only a lost session fails it.
+    /// `ExecuteError::Unsupported`; of the settle's errors only a lost session or, on Postgres, an
+    /// earlier cancel still on its way fails it.
     pub async fn prepare_explain(
         &mut self,
         request: &ExplainRequest,
@@ -3153,7 +3182,9 @@ impl Session {
         self.unconfirmed.settled_txn(begun)
     }
 
-    /// Commits the open transaction block; a failed block is refused without sending anything.
+    /// Commits the open transaction block; a failed block is refused without sending anything. On
+    /// Postgres so is one that an earlier cancel could still hit, with
+    /// [`ExecuteError::StopPending`]; the transaction stays open.
     pub async fn commit(&mut self) -> Result<(), TxnError> {
         let sent = self.unconfirmed.commit_sent();
         let committed = match self.txn_driver().ok_or(TxnError::Unsupported)? {
@@ -3164,11 +3195,7 @@ impl Session {
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.commit(&sent).await,
         };
-        // The opening settle may have met the loss of an earlier, dropped commit, so that one is
-        // told before the flag goes.
-        let told = self.unconfirmed.settled_txn(committed);
-        self.unconfirmed.commit_answered();
-        told
+        self.unconfirmed.committed(committed)
     }
 
     /// Rolls the open transaction block back, failed or not.
@@ -4265,7 +4292,15 @@ mod tests {
             reason: reason.to_owned(),
         };
         for engine in EVERY_ENGINE {
-            for e in [unsupported(), syntax(), control(), unbound()] {
+            let held = |stranded| ExecuteError::StopPending { stranded };
+            for e in [
+                unsupported(),
+                syntax(),
+                control(),
+                unbound(),
+                held(false),
+                held(true),
+            ] {
                 let fate = e.write_fate(engine, INSERT);
                 assert_eq!(fate, WriteFate::NotSaved, "{engine:?} {e}");
             }
@@ -4432,6 +4467,21 @@ mod tests {
         // The error tells its own doubt, so nothing is added.
         let told = ExecuteError::database("1062", "no").doubting("it may stand");
         assert_eq!(told.unsure_write(Engine::Mysql, insert), None);
+    }
+
+    #[test]
+    fn a_statement_held_back_for_a_stop_keeps_the_session_and_says_what_helps() {
+        for (stranded, help) in [
+            (false, "try again in a moment, or roll back"),
+            (true, "commit or roll back this transaction"),
+        ] {
+            let e = ExecuteError::StopPending { stranded };
+            let said = e.message_for(Engine::Postgres);
+            assert!(said.contains("this was not sent"), "{said}");
+            assert!(said.ends_with(help), "{said}");
+            assert!(!e.closes_session() && !e.write_unconfirmed(), "{said}");
+            assert_eq!(e.unsure_write(Engine::Postgres, "CALL p()"), None);
+        }
     }
 
     #[test]

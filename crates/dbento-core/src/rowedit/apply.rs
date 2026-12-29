@@ -464,6 +464,7 @@ fn failure_message(e: ExecuteError) -> String {
         | ExecuteError::ReadOnlyEscaped
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
+        | ExecuteError::StopPending { .. }
         | ExecuteError::SessionEnded { .. }
         | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => other.to_string(),

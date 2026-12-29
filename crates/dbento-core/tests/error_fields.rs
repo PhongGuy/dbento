@@ -28,6 +28,7 @@ fn fields(e: &ExecuteError) -> (String, Option<String>, Option<String>, Option<u
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
+        | ExecuteError::StopPending { .. }
         | ExecuteError::SessionEnded { .. }
         | _) => panic!("not a database error: {other:?}"),
     }

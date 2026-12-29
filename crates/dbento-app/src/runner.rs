@@ -3656,6 +3656,7 @@ fn after_park(e: &ExecuteError) -> AfterPark {
         | ExecuteError::Unreadable { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::Syntax { .. }
+        | ExecuteError::StopPending { .. }
         | _ => AfterPark::Failed,
     }
 }

@@ -143,6 +143,8 @@ pub(crate) fn error_code(e: &ExecuteError, engine: Engine) -> (String, String) {
         ExecuteError::UnboundParameters { .. } => {
             ("unbound_parameters".to_owned(), e.message_for(engine))
         }
+        // Never sent, and the session goes on, so a caller can tell it from a closed one.
+        ExecuteError::StopPending { .. } => ("stop_pending".to_owned(), e.message_for(engine)),
         ExecuteError::SessionClosed
         | ExecuteError::WriteUnconfirmed
         | ExecuteError::SessionEnded { .. }
@@ -336,6 +338,16 @@ mod tests {
         let (code, message) = error_code(&ExecuteError::WriteUnconfirmed, Engine::Postgres);
         assert_eq!(code, "session_closed");
         assert!(message.contains("check the data"), "{message}");
+    }
+
+    #[test]
+    fn a_statement_held_back_for_a_stop_has_its_own_code() {
+        for stranded in [false, true] {
+            let e = ExecuteError::StopPending { stranded };
+            let (code, message) = error_code(&e, Engine::Postgres);
+            assert_eq!(code, "stop_pending");
+            assert_eq!(message, e.to_string());
+        }
     }
 
     #[test]

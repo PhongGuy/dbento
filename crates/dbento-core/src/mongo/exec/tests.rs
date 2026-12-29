@@ -530,6 +530,7 @@ fn an_unauthorized_write_in_a_read_only_session_is_a_violation() {
             | ExecuteError::ReadOnlyEscaped
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
+            | ExecuteError::StopPending { .. }
             | ExecuteError::SessionEnded { .. }
             | ExecuteError::AnswerLost { .. }
             | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
@@ -560,6 +561,7 @@ fn an_unauthorized_read_or_a_session_that_may_write_stays_a_database_error() {
             | ExecuteError::ReadOnlyEscaped
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
+            | ExecuteError::StopPending { .. }
             | ExecuteError::SessionEnded { .. }
             | ExecuteError::AnswerLost { .. }
             | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
@@ -584,6 +586,7 @@ fn a_reply_with_no_code_name_uses_the_number() {
         | ExecuteError::ReadOnlyEscaped
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
+        | ExecuteError::StopPending { .. }
         | ExecuteError::SessionEnded { .. }
         | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
@@ -619,6 +622,7 @@ fn an_unreadable_reply_may_follow_a_write_but_not_a_read() {
         | ExecuteError::ReadOnlyEscaped
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
+        | ExecuteError::StopPending { .. }
         | ExecuteError::SessionEnded { .. }
         | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
@@ -645,6 +649,7 @@ fn any_other_driver_failure_names_the_driver() {
         | ExecuteError::ReadOnlyEscaped
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
+        | ExecuteError::StopPending { .. }
         | ExecuteError::SessionEnded { .. }
         | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => panic!("{other:?}"),
