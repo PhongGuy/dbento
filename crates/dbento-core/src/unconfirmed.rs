@@ -303,12 +303,30 @@ impl Unconfirmed {
         later_lost: bool,
     ) -> Result<T, ExecuteError> {
         r.map_err(|e| {
-            let tells = !e.closes_session() && !e.is_stop_pending();
-            if later_lost && tells && self.take_open() {
-                ExecuteError::answer_lost(format!("an earlier statement failed: {e}"), false)
-            } else {
-                e
+            let doubted = matches!(
+                e,
+                ExecuteError::AnswerLost {
+                    doubt_told: true,
+                    ..
+                }
+            );
+            // One that ended the session or was never sent tells of no failure to add to.
+            let silent = (e.closes_session() && !doubted) || e.is_stop_pending();
+            if !later_lost || silent || !self.take_open() {
+                return e;
             }
+            // One that names the earlier write in doubt lacks only the doubt about the later one.
+            let reason = if let ExecuteError::AnswerLost {
+                reason,
+                doubt_told: true,
+                ..
+            } = e
+            {
+                reason
+            } else {
+                format!("an earlier statement failed: {e}")
+            };
+            ExecuteError::answer_lost(reason, false)
         })
     }
 

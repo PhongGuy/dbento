@@ -846,6 +846,16 @@ fn incomplete_text(began: bool) -> &'static str {
     }
 }
 
+/// Says that an earlier statement failed with `text`, once if `text` already says so of others.
+pub(crate) fn earlier_failed(text: &str) -> String {
+    const SAID: &str = "an earlier statement failed: ";
+    if text.starts_with(SAID) {
+        text.to_owned()
+    } else {
+        format!("{SAID}{text}")
+    }
+}
+
 /// The text of `AnswerLost`: only a closed session is called closed, and the last write is only
 /// doubted where `reason` does not say what is.
 fn answer_lost_text(reason: &str, session_open: bool, doubt_told: bool) -> String {
@@ -1228,7 +1238,7 @@ impl ExecuteError {
         {
             *unconfirmed |= earlier.write_unconfirmed();
             *saved_nothing = false;
-            *message = format!("an earlier statement failed: {earlier}; {message}");
+            *message = format!("{}; {message}", earlier_failed(&earlier.to_string()));
             return self;
         }
         let open = !self.closes_session();
@@ -1239,7 +1249,7 @@ impl ExecuteError {
             self.to_string()
         };
         ExecuteError::answer_lost(
-            format!("an earlier statement failed: {earlier}; {said}"),
+            format!("{}; {said}", earlier_failed(&earlier.to_string())),
             open,
         )
     }

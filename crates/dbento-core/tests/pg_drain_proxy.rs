@@ -665,6 +665,81 @@ async fn closing_after_a_failed_and_a_stopped_write_tells_both_without_a_doubt()
     .await;
 }
 
+/// A session behind a proxy with a drain cap of 2 s and the procedure `boom`, which commits after a
+/// second and then fails, beside a holder whose open insert keeps key 1 of `t`.
+async fn with_a_failing_call() -> (PgFixture, Proxy, tokio_postgres::Client, Session) {
+    let (fx, proxy) = through_a_proxy().await;
+    let holder = fx.db.admin().await;
+    holder
+        .batch_execute(
+            "CREATE TABLE t(k int PRIMARY KEY, v text); \
+             CREATE PROCEDURE boom() LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1); COMMIT; \
+             RAISE EXCEPTION 'boom'; END $$",
+        )
+        .await
+        .unwrap();
+    holder
+        .batch_execute("BEGIN; INSERT INTO t VALUES (1, 'holder')")
+        .await
+        .unwrap();
+    let s = fx.session(two_second_drain()).await;
+    (fx, proxy, holder, s)
+}
+
+/// What a close must say of the failed `boom`, after which the session ended.
+const CALL_IN_DOUBT: &str = "the session is closed: an earlier statement failed: boom; the write \
+     may or may not have committed, so check before running it again (P0001)";
+
+// A write in the user's transaction is rolled back with it, so there only the CALL is in doubt.
+#[tokio::test]
+async fn closing_after_a_failed_call_and_a_lost_write_keeps_the_calls_doubt() {
+    bounded(async {
+        for in_block in [false, true] {
+            let (_fx, proxy, _holder, mut s) = with_a_failing_call().await;
+            abandon(&mut s, "CALL boom()").await;
+            if in_block {
+                s.begin().await.unwrap();
+            }
+            abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+            cut(&proxy, &s).await;
+            let e = closed(s).await.expect_err("the close tells the failure");
+            let last = if in_block {
+                ""
+            } else {
+                "; the database never confirmed the last write, so it may or may not have been \
+                 saved; check the data before running it again"
+            };
+            assert_eq!(e.to_string(), format!("{CALL_IN_DOUBT}{last}"));
+            assert!(e.write_unconfirmed() && e.closes_session(), "{e:?}");
+        }
+    })
+    .await;
+}
+
+// The execute holds the error while it waits for the end of the CALL's answer.
+#[tokio::test]
+async fn a_call_dropped_after_it_read_its_error_stays_in_doubt_beside_a_stop() {
+    bounded(async {
+        let (_fx, proxy, _holder, mut s) = with_a_failing_call().await;
+        {
+            let mut script = s.script("CALL boom()");
+            let pending = script.next().await.unwrap().unwrap();
+            proxy.flow.send_replace(Flow::UpToError { end: false });
+            let execute = pending.execute(Limits::default());
+            let r = tokio::time::timeout(Duration::from_secs(2), execute).await;
+            assert!(r.is_err(), "the call answered through the hold");
+        }
+        assert!(matches!(*proxy.flow.borrow(), Flow::Hold), "no error came");
+        proxy.flow.send_replace(Flow::Open);
+        abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+        let e = closed(s).await.expect_err("the close tells the failure");
+        let stop = ExecuteError::StoppedAtDrainCap;
+        assert_eq!(e.to_string(), format!("{CALL_IN_DOUBT}; {stop}"));
+        assert!(e.write_unconfirmed(), "{e:?}");
+    })
+    .await;
+}
+
 // The second write's error came before the connection was lost, so nothing is unknown.
 #[tokio::test]
 async fn closing_after_two_failed_writes_and_a_lost_connection_warns_of_neither() {
@@ -1385,7 +1460,7 @@ async fn close_a_returning_insert(proxy: &Proxy, s: &mut Session, bound: bool, f
 
 /// Who hears of a session that ended under a write.
 #[derive(Debug, Clone, Copy)]
-enum Told {
+enum ToldBy {
     Next,
     Settle,
     Close,
@@ -1401,18 +1476,18 @@ async fn a_returning_write_closed_after_its_end_was_read_is_in_doubt_only_with_v
             ("done with values", true, complete, true),
             ("not done", false, Flow::UpToRow, true),
         ] {
-            for told in [Told::Next, Told::Settle, Told::Close] {
+            for told in [ToldBy::Next, ToldBy::Settle, ToldBy::Close] {
                 let (fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
                 close_a_returning_insert(&proxy, &mut s, bound, flow).await;
                 assert_eq!(s.transaction_state(), TxnState::Unknown, "{label} {told:?}");
                 let r = match told {
-                    Told::Next => {
+                    ToldBy::Next => {
                         let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
                         assert!(next.is_err(), "{label}: ran on a closed session");
                         next.map(|_| ())
                     }
-                    Told::Settle => settled(&mut s).await,
-                    Told::Close => closed(s).await,
+                    ToldBy::Settle => settled(&mut s).await,
+                    ToldBy::Close => closed(s).await,
                 };
                 if doubted {
                     assert!(unconfirmed(&r), "{label} {told:?}: {r:?}");

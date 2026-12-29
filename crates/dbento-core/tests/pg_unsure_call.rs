@@ -49,8 +49,11 @@ const DRAIN: Duration = Duration::from_secs(2);
 /// word about any other.
 fn ended_in_doubt(r: &Result<(), ExecuteError>, reason: &str) {
     let e = r.as_ref().expect_err("the close tells the failure");
-    let said = e.to_string();
-    assert_eq!(said, format!("the session is closed: {reason}"), "{e:?}");
+    assert_eq!(
+        e.to_string(),
+        format!("the session is closed: {reason}"),
+        "the close's words"
+    );
     assert!(e.write_unconfirmed() && e.closes_session(), "{e:?}");
 }
 
@@ -154,6 +157,78 @@ async fn closing_after_a_settle_told_the_stop_keeps_the_doubt_of_a_failed_call()
             } else {
                 assert!(division_by_zero(&c), "{c:?}");
             }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_call_stays_in_doubt_behind_an_earlier_failed_insert() {
+    bounded(async {
+        for stopped in [true, false] {
+            let (_fx, _holder, mut s) = beside_a_holder(DRAIN).await;
+            abandon(&mut s, FAILING_INSERT).await;
+            abandon(&mut s, FAILING_CALL).await;
+            let both = format!(
+                "an earlier statement failed: division by zero (22012); boom; {IN_DOUBT} (P0001)"
+            );
+            if stopped {
+                abandon(&mut s, WAITING_INSERT).await;
+                let stop = ExecuteError::StoppedAtDrainCap;
+                ended_in_doubt(&closed(s).await, &format!("{both}; {stop}"));
+            } else {
+                let e = settled(&mut s).await.expect_err("both failures are due");
+                assert_eq!(e.to_string(), both);
+                assert!(e.write_unconfirmed() && !e.closes_session(), "{e:?}");
+                settled(&mut s).await.unwrap();
+                closed(s).await.unwrap();
+            }
+        }
+    })
+    .await;
+}
+
+// The server answers a cancelled COMMIT only when it rolled the transaction back.
+#[tokio::test]
+async fn a_commit_stopped_at_the_cap_leaves_no_doubt_beside_a_failed_insert() {
+    bounded(async {
+        for typed in [true, false] {
+            let (fx, holder, mut s) = beside_a_holder(DRAIN).await;
+            fx.db
+                .admin()
+                .await
+                .batch_execute("CREATE TABLE d(k int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+                .await
+                .unwrap();
+            // The session's COMMIT checks the same key and waits for this insert.
+            holder
+                .batch_execute("INSERT INTO d VALUES (1)")
+                .await
+                .unwrap();
+            abandon(&mut s, FAILING_INSERT).await;
+            s.begin().await.unwrap();
+            run(&mut s, "INSERT INTO d VALUES (1)", Limits::default())
+                .await
+                .remove(0)
+                .unwrap();
+            if typed {
+                abandon(&mut s, "COMMIT").await;
+            } else {
+                let commit = tokio::time::timeout(Duration::from_millis(300), s.commit()).await;
+                assert!(commit.is_err(), "the commit answered: {commit:?}");
+            }
+            let c = closed(s).await;
+            let Err(e @ ExecuteError::SessionEnded { reason }) = &c else {
+                panic!("typed {typed}: {c:?}");
+            };
+            assert!(!e.write_unconfirmed(), "typed {typed}: {e}");
+            let stop = ExecuteError::StoppedAtDrainCap;
+            assert_eq!(
+                *reason,
+                format!("an earlier statement failed: division by zero (22012); {stop}")
+            );
+            let saved = fx.db.scalar("SELECT count(*)::text FROM d").await;
+            assert_eq!(saved.as_deref(), Some("0"), "typed {typed}");
         }
     })
     .await;
