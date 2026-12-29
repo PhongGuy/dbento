@@ -4,7 +4,8 @@
 use super::sql::{Affinity, pg_hex, sqlite_affinity};
 use super::{EditTarget, EditValue};
 use crate::Engine;
-use crate::introspect::{quote_ident, quote_literal};
+use crate::format::{closes_unopened, stops_short};
+use crate::introspect::{nuls_fit, quote_ident, quote_literal};
 use crate::ranges::statement_ranges;
 
 mod sorted;
@@ -124,9 +125,14 @@ pub enum BrowseError {
     /// The filter ends the statement or starts another one.
     #[error("the filter must stay inside one statement")]
     MultipleStatements,
-    /// The filter leaves a comment, quoted text or dollar quote open.
+    /// The filter leaves a comment, quoted text or dollar quote open, or the engine may stop reading
+    /// inside it: it holds a NUL or, on SQLite, a token that never ends.
     #[error("the filter leaves a comment or quoted text open")]
     Unterminated,
+    /// The filter closes a parenthesis it did not open, so rows could pass around the conditions
+    /// that follow it.
+    #[error("the filter closes a parenthesis it did not open")]
+    Unbalanced,
     /// The sort column's type has no ordering, so the engine would refuse the browse.
     #[error("column {column} cannot be sorted")]
     Unsortable {
@@ -155,7 +161,8 @@ pub enum BrowseError {
 }
 
 /// The SELECT that browses `target`, one clause per line, refusing a filter that would make
-/// it more than one statement or leave a comment or quote open, as the engine's splitter sees it.
+/// it more than one statement or leave a comment or quote open, as the engine's splitter sees it,
+/// that the engine may stop reading at a NUL, or that closes a parenthesis it did not open.
 /// On a stable-key target the order ends with the key, so pages split at the same rows.
 pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, BrowseError> {
     let engine = target.engine();
@@ -171,7 +178,7 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         // Only a target with a rowid tiebreak continues through a union.
         let alias = target.row_tiebreak().ok_or(BrowseError::Keyset)?;
         let sql = wrapped_union(target, browse, alias, loc, branches, &order);
-        one_statement(engine, &sql)?;
+        contained(engine, &sql, browse)?;
         return Ok(sql);
     }
     let mut sql = String::from("SELECT ");
@@ -193,7 +200,7 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
     if !order.is_empty() {
         sql.push_str(&format!("\nORDER BY {}", order.join(", ")));
     }
-    one_statement(engine, &sql)?;
+    contained(engine, &sql, browse)?;
     Ok(sql)
 }
 
@@ -313,7 +320,7 @@ fn wrapped_union(
 /// way; locators, sort and keyset change no count, so they are left out.
 pub fn browse_count_sql(target: &EditTarget, browse: &Browse) -> Result<String, BrowseError> {
     let sql = format!("SELECT count(*)\n{}", from_where(target, browse));
-    one_statement(target.engine(), &sql)?;
+    contained(target.engine(), &sql, browse)?;
     Ok(sql)
 }
 
@@ -345,14 +352,32 @@ fn from_where(target: &EditTarget, browse: &Browse) -> String {
 }
 
 /// The refusal [`browse_sql`] gives `filter` on an `engine` target, checked before a table is
-/// described, against a stand-in browse. Only the filter is blamed: on an engine whose browse
-/// is refused even unfiltered, every filter passes here and the browse fails on its own.
+/// described, against a stand-in browse: several statements, a comment or quote left open, a NUL, or a
+/// parenthesis closed that the filter did not open. Only the filter is blamed: on an engine whose
+/// browse is refused even unfiltered, every filter passes here and the browse fails on its own.
 pub fn check_filter(engine: Engine, filter: &str) -> Result<(), BrowseError> {
     let base = "SELECT *\nFROM t";
     if filter.trim().is_empty() || one_statement(engine, base).is_err() {
         return Ok(());
     }
-    one_statement(engine, &format!("{base}\nWHERE (\n{filter}\n)"))
+    one_statement(engine, &format!("{base}\nWHERE (\n{filter}\n)"))?;
+    if stops_short(engine, filter) {
+        return Err(BrowseError::Unterminated);
+    }
+    // Rows matching the `a` of `a) OR (b` would skip the conditions after the filter, the cursor of
+    // the next page among them.
+    if closes_unopened(engine, filter) {
+        return Err(BrowseError::Unbalanced);
+    }
+    Ok(())
+}
+
+// Refuses `sql` unless it is one statement and the filter of `browse` stays inside its parentheses.
+// The filter is judged alone too: the wrapped union holds two copies of it, and a quote that one
+// copy opens can end in the other.
+fn contained(engine: Engine, sql: &str, browse: &Browse) -> Result<(), BrowseError> {
+    one_statement(engine, sql)?;
+    filter(browse).map_or(Ok(()), |f| check_filter(engine, f))
 }
 
 // Refuses `sql` unless the engine's splitter reads it as exactly one statement.
@@ -371,7 +396,8 @@ fn one_statement(engine: Engine, sql: &str) -> Result<(), BrowseError> {
 /// `col = literal AND ...` with quoted columns. On SQLite each literal keeps its value's
 /// storage class (a Number bare, a Text quoted), so an untyped column matches exactly what it
 /// holds; elsewhere a Number is quoted like a Text and the server resolves the column's type.
-/// None when `pairs` is empty or holds a Null, or a value SQLite cannot write as its class.
+/// None when `pairs` is empty or holds a Null, a value SQLite cannot write as its class, or text
+/// with more NULs than the engine can read spelled out.
 pub fn key_filter(engine: Engine, pairs: &[(String, SortValue)]) -> Option<String> {
     if pairs.is_empty() {
         return None;
@@ -384,14 +410,13 @@ pub fn key_filter(engine: Engine, pairs: &[(String, SortValue)]) -> Option<Strin
     Some(terms.join(" AND "))
 }
 
-// The literal `key_filter` writes for `value`, None for a Null or one SQLite cannot write.
+// The literal `key_filter` writes for `value`, None for a Null or one the engine cannot read.
 fn filter_literal(engine: Engine, value: &SortValue) -> Option<String> {
     Some(match (value, engine) {
         (SortValue::Number(n), Engine::Sqlite) => {
             (sorted::number_ok(n) && n.len() <= sorted::MAX_LITERAL).then(|| n.clone())?
         }
-        // SQLite stops reading SQL text at a NUL, so no literal can hold one.
-        (SortValue::Text(t), Engine::Sqlite) if t.contains('\0') => return None,
+        (SortValue::Text(t), _) if !nuls_fit(engine, t) => return None,
         (SortValue::Number(t) | SortValue::Text(t), _) => quote_literal(engine, t),
         (SortValue::Bytes(b), _) => literal(engine, &EditValue::Bytes(b.clone()))?,
         (SortValue::Null, _) => return None,
@@ -566,7 +591,9 @@ fn key_literal(
         SortValue::Number(t) | SortValue::Text(t) if exact => {
             (sorted::exact_number_ok(t) && t.len() <= sorted::MAX_LITERAL).then(|| t.clone())
         }
-        SortValue::Number(t) | SortValue::Text(t) => Some(quote_literal(engine, t)),
+        SortValue::Number(t) | SortValue::Text(t) => {
+            nuls_fit(engine, t).then(|| quote_literal(engine, t))
+        }
         SortValue::Bytes(b) if !exact => literal(engine, &EditValue::Bytes(b.clone())),
         SortValue::Bytes(_) | SortValue::Null => None,
     };
