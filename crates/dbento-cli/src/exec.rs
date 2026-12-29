@@ -490,8 +490,9 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
     if let Some(c) = &closed {
         let text = c.text(engine, read_only);
         eprintln!("error: after {}: {text}", place(c.after));
-        // Whether the other statements' work survived depends on the script's transactions.
-        if c.after != trail.last() {
+        // Whether the other statements' work survived depends on the script's transactions, so
+        // the note stays unless all of it surely went with one that was rolled back.
+        if c.after != trail.last() && !trail.rolled_back_whole(engine, &c.error) {
             eprintln!("note: other statements ran; check what was saved");
         }
     }
@@ -632,13 +633,11 @@ async fn run_script(
             break;
         }
         let writes = pending.classification().writes;
-        trail.executed(index);
-        if pending.can_persist() {
-            trail.wrote(index, &text);
-        }
+        trail.sending(index, &pending);
         let mut stream = match pending.execute(limits).await {
             Ok(s) => s,
             Err(e) => {
+                trail.failed(engine, &e);
                 let fate = WriteFate::of(trail, index, engine, &e);
                 sink.failed(index, Some(&text), &e, fate.as_ref(), started.elapsed())?;
                 warn_unasked(engine, writes, script.uncounted(), !ask);
@@ -657,6 +656,7 @@ async fn run_script(
         while let Some(batch) = match stream.next_batch().await {
             Ok(b) => b,
             Err(e) => {
+                trail.failed(engine, &e);
                 let fate = WriteFate::of(trail, index, engine, &e);
                 sink.failed(index, Some(&text), &e, fate.as_ref(), started.elapsed())?;
                 exit = Exit::Failed;

@@ -1,7 +1,7 @@
 //! Which statement of a run a late error belongs to: a cut result is drained after it was
 //! reported, so its failure can surface statements later, or only when the session closes.
 
-use crate::{Engine, ExecuteError};
+use crate::{Engine, ExecuteError, Pending, TxnState};
 
 /// Which statements of one run were executed and cut, to name the one a late error belongs to.
 /// Statements are numbered as the caller numbers them.
@@ -15,6 +15,21 @@ pub struct RunTrail {
     several: bool,
     /// The statements that could save changes, of those cut and the last one executed.
     writes: Vec<Write>,
+    block: OneBlock,
+}
+
+/// Whether everything a run executed belongs to one transaction that its own BEGIN opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum OneBlock {
+    /// Nothing was executed yet.
+    #[default]
+    Unopened,
+    /// All of it does so far; `persists` is whether the last statement could save changes.
+    Inside { persists: bool },
+    /// All of it did, and the last statement failed because that transaction had failed.
+    RolledBack,
+    /// Some statement ran outside it, may have ended it, or was not told of.
+    Broken,
 }
 
 /// A statement of a [`RunTrail`] that could save changes.
@@ -31,6 +46,59 @@ impl RunTrail {
         self.last = Some(stmt);
         // A late error is never about an earlier statement that ran to its end.
         self.writes.retain(|w| w.cut);
+        self.block = OneBlock::Broken;
+    }
+
+    /// Records that `pending` is about to be executed as `stmt`: [`executed`](Self::executed),
+    /// [`wrote`](Self::wrote) if it could save changes, and what
+    /// [`rolled_back_whole`](Self::rolled_back_whole) needs to know of it.
+    pub fn sending(&mut self, stmt: usize, pending: &Pending<'_>) {
+        let persists = pending.can_persist();
+        let steers = pending.classification().transaction_control;
+        self.sent_in(stmt, pending.transaction_state(), steers, persists);
+        if persists {
+            self.wrote(stmt, pending.sql());
+        }
+    }
+
+    /// [`executed`](Self::executed) for a statement sent in transaction `state`, which `steers`
+    /// a transaction or not and `persists` if it could save changes.
+    fn sent_in(&mut self, stmt: usize, state: TxnState, steers: bool, persists: bool) {
+        let block = match (self.block, state) {
+            (OneBlock::Unopened, TxnState::Idle) if steers && !persists => {
+                OneBlock::Inside { persists }
+            }
+            // Only the last statement may be one that could save, so one before this ends it.
+            (OneBlock::Inside { persists: false }, TxnState::Open | TxnState::Failed) => {
+                OneBlock::Inside { persists }
+            }
+            _ => OneBlock::Broken,
+        };
+        self.executed(stmt);
+        self.block = block;
+    }
+
+    /// Records that the statement executed last failed with its own error `e`.
+    pub fn failed(&mut self, engine: Engine, e: &ExecuteError) {
+        let undone = engine == Engine::Postgres
+            && matches!(e, ExecuteError::Database { code, .. } if code == "25P02")
+            && !e.write_unconfirmed();
+        self.block = if undone && matches!(self.block, OneBlock::Inside { .. }) {
+            OneBlock::RolledBack
+        } else {
+            OneBlock::Broken
+        };
+    }
+
+    /// Whether the whole run surely saved nothing, so there is nothing to check after the close
+    /// error `e`: all of it ran in one Postgres transaction that its first statement opened, the
+    /// last one [`failed`](Self::failed) because that had failed, and `e` leaves no doubt. A run
+    /// that a settle error ended has no such failure.
+    pub fn rolled_back_whole(&self, engine: Engine, e: &ExecuteError) -> bool {
+        self.block == OneBlock::RolledBack
+            && !e.write_unconfirmed()
+            && !e.may_keep_writes()
+            && self.unsure(engine, e, true).is_none()
     }
 
     /// Records that `stmt`, just [`executed`](Self::executed) with the text `sql`, could save
@@ -169,6 +237,117 @@ mod tests {
                 assert_eq!(trail.blamed(&e), ran.checked_sub(1), "{ran} {cuts:?} {e}");
             }
         }
+    }
+
+    /// A run of statements given as `(state, steers, persists)`, whose last one failed with `e`.
+    fn run(sent: &[(TxnState, bool, bool)], engine: Engine, e: &ExecuteError) -> RunTrail {
+        let mut trail = RunTrail::default();
+        for (stmt, &(state, steers, persists)) in sent.iter().enumerate() {
+            trail.sent_in(stmt, state, steers, persists);
+        }
+        trail.failed(engine, e);
+        trail
+    }
+
+    const BEGIN: (TxnState, bool, bool) = (TxnState::Idle, true, false);
+    const INSIDE: (TxnState, bool, bool) = (TxnState::Open, false, false);
+    const COMMIT: (TxnState, bool, bool) = (TxnState::Open, true, true);
+
+    fn refused() -> ExecuteError {
+        ExecuteError::commit_rolled_back("25P02", "Postgres")
+    }
+
+    #[test]
+    fn a_run_is_rolled_back_whole_only_inside_the_one_block_it_opened() {
+        let failed_block = (TxnState::Failed, false, false);
+        let unknown = (TxnState::Unknown, false, false);
+        let idle_read = (TxnState::Idle, false, false);
+        let idle_write = (TxnState::Idle, false, true);
+        for (what, sent, want) in [
+            ("one block", &[BEGIN, INSIDE, INSIDE, COMMIT][..], true),
+            ("no commit", &[BEGIN, INSIDE, failed_block], true),
+            ("nothing executed", &[], false),
+            ("a read before it", &[idle_read, BEGIN, COMMIT], false),
+            ("a write before it", &[idle_write, BEGIN, COMMIT], false),
+            ("already open", &[INSIDE, COMMIT], false),
+            (
+                "opened by a write",
+                &[(TxnState::Idle, true, true), COMMIT],
+                false,
+            ),
+            ("a block before it", &[BEGIN, COMMIT, BEGIN, COMMIT], false),
+            ("a chained commit", &[BEGIN, COMMIT, INSIDE, COMMIT], false),
+            (
+                "a rollback before it",
+                &[BEGIN, INSIDE, BEGIN, COMMIT],
+                false,
+            ),
+            ("an unknown state", &[BEGIN, unknown, COMMIT], false),
+            (
+                "an unknown start",
+                &[(TxnState::Unknown, true, false), COMMIT],
+                false,
+            ),
+        ] {
+            let trail = run(sent, Engine::Postgres, &refused());
+            let said = trail.rolled_back_whole(Engine::Postgres, &failed());
+            assert_eq!(said, want, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_run_is_rolled_back_whole_only_if_its_last_statement_failed_for_it() {
+        let sent = [BEGIN, INSIDE, COMMIT];
+        let (pg, late) = (Engine::Postgres, failed());
+        for e in [
+            failed(),
+            refused().doubting("it may stand"),
+            ExecuteError::Cancelled,
+            ExecuteError::WriteUnconfirmed,
+            ExecuteError::SessionClosed,
+        ] {
+            assert!(!run(&sent, pg, &e).rolled_back_whole(pg, &late), "{e}");
+        }
+        for engine in [Engine::Duckdb, Engine::Mysql, Engine::Mssql, Engine::Sqlite] {
+            let trail = run(&sent, engine, &refused());
+            assert!(!trail.rolled_back_whole(engine, &late), "{engine:?}");
+        }
+
+        let mut going = run(&sent, pg, &refused());
+        going.sent_in(3, TxnState::Open, false, false);
+        assert!(!going.rolled_back_whole(pg, &late), "another ran after it");
+        // Without a failure of its own, the commit may have saved.
+        let mut unfailed = RunTrail::default();
+        unfailed.sent_in(0, TxnState::Idle, true, false);
+        unfailed.sent_in(1, TxnState::Open, true, true);
+        assert!(!unfailed.rolled_back_whole(pg, &late));
+        // A caller that never tells the state gets no promise.
+        let mut untold = trail(3, &[1]);
+        untold.failed(pg, &refused());
+        assert!(!untold.rolled_back_whole(pg, &late));
+    }
+
+    #[test]
+    fn a_close_error_that_leaves_a_doubt_keeps_a_run_from_being_rolled_back_whole() {
+        let pg = Engine::Postgres;
+        let trail = run(&[BEGIN, INSIDE, COMMIT], pg, &refused());
+        assert!(trail.rolled_back_whole(pg, &failed()));
+        for e in [
+            ExecuteError::WriteUnconfirmed,
+            ExecuteError::answer_lost("lost", true),
+            failed().doubting("it may stand"),
+            ExecuteError::SessionEnded {
+                reason: crate::session::LOST_BLOCK_UNKNOWN.to_owned(),
+            },
+        ] {
+            assert!(!trail.rolled_back_whole(pg, &e), "{e}");
+        }
+        // An error that carries no doubt itself, but leaves one for the write it is blamed on.
+        let mut wrote = trail;
+        wrote.wrote(2, "CALL p()");
+        let cap = ExecuteError::StoppedAtDrainCap;
+        assert!(wrote.unsure(pg, &cap, true).is_some());
+        assert!(!wrote.rolled_back_whole(pg, &cap));
     }
 
     #[test]
