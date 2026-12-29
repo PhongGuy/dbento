@@ -22,6 +22,9 @@ impl Seen {
     pub fn mark(&self) -> usize {
         self.0.lock().unwrap().len()
     }
+    pub fn last(&self) -> SyncStatus {
+        self.0.lock().unwrap().last().unwrap().clone()
+    }
     /// The first status after `from` that `pred` accepts, waiting up to 15 s.
     pub fn wait(&self, from: usize, pred: impl Fn(&SyncStatus) -> bool) -> SyncStatus {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -540,6 +543,56 @@ fn a_git_401_confirmed_by_me_signs_out_and_saves_stay_local_until_retry() {
 }
 
 #[test]
+fn signed_out_a_conflict_from_git_is_told_and_saved_only_once_settled() {
+    for start in ["revert --no-edit HEAD~1", "stash pop"] {
+        let l = live("write");
+        for text in ["two\n", "three\n"] {
+            l.sb.teammate(&l.mate, "queries/a.sql", Some(text));
+        }
+        l.sb.git(&l.ws, &["fetch", "-q"]);
+        l.sb.git(&l.ws, &["reset", "-q", "--hard", "origin/main~1"]);
+        write(&l.ws, "queries/a.sql", "mine\n");
+        l.sb.git(&l.ws, &["stash", "-q"]);
+        l.sb.git(&l.ws, &["reset", "-q", "--hard", "origin/main"]);
+        let sync = l.start(l.config());
+        l.seen.wait(0, |s| s.state == SyncState::Synced);
+        l.push_to_stub(Reply::Status(401));
+        l.stub.reply("GET", "/api/v1/me", Reply::Status(401));
+        let from = l.seen.mark();
+        write(&l.ws, "queries/b.sql", "select 2;\n");
+        sync.flush();
+        l.seen.wait(from, |s| s.state == SyncState::SignedOut);
+
+        // The save above is one commit more to go back over.
+        let start = start.replace("HEAD~1", "HEAD~2");
+        let alias = format!("alias.stops=!git {start} || true");
+        l.sb.git(&l.ws, &["-c", &alias, "stops"]);
+        let head = l.sb.rev(&l.ws, "HEAD");
+        let from = l.seen.mark();
+        sync.flush();
+        l.seen.wait(
+            from,
+            |s| matches!(&s.state, SyncState::Failed(why) if why.starts_with("queries/a.sql still has a conflict")),
+        );
+        assert_eq!(l.sb.rev(&l.ws, "HEAD"), head, "{start}: nothing was saved");
+        assert_ne!(l.sb.git(&l.ws, &["ls-files", "-u"]), "", "{start}");
+
+        write(&l.ws, "queries/a.sql", "settled\n");
+        l.sb.git(&l.ws, &["add", "queries/a.sql"]);
+        if start.starts_with("revert") {
+            let finish = ["-c", "core.editor=true", "revert", "--continue"];
+            l.sb.git(&l.ws, &finish);
+        }
+        let from = l.seen.mark();
+        sync.flush();
+        l.seen
+            .wait(from, |s| s.state == SyncState::SignedOut && s.unpushed == 2);
+        let saved = l.sb.git(&l.ws, &["show", "HEAD:queries/a.sql"]);
+        assert_eq!(saved, "settled\n", "{start}");
+    }
+}
+
+#[test]
 fn a_push_403_after_a_demotion_lands_read_only_with_the_save_kept() {
     let l = live("write");
     let sync = l.start(l.config());
@@ -599,4 +652,75 @@ fn a_read_folder_whose_fetch_fails_reports_failed_not_read_only() {
         matches!(got.state, SyncState::Failed(_)),
         "the fetch error is shown: {got:?}"
     );
+}
+
+/// Watches the folder for `sync` as the app and `--watch` do, until the result is dropped.
+#[cfg(feature = "watch")]
+fn watched(ws: &std::path::Path, sync: &Arc<TeamSync>) -> dbento_core::WorkspaceWatcher {
+    let target = Arc::downgrade(sync);
+    dbento_core::WorkspaceWatcher::start(ws, move |event| {
+        if let (dbento_core::WatchEvent::Changed, Some(sync)) = (event, target.upgrade()) {
+            sync.changed();
+        }
+    })
+    .unwrap()
+}
+
+/// The same by looking, in a build without the watcher.
+#[cfg(not(feature = "watch"))]
+fn watched(ws: &std::path::Path, sync: &Arc<TeamSync>) -> std::sync::mpsc::Sender<()> {
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let (query, target) = (ws.join("queries/q.sql"), Arc::downgrade(sync));
+    std::thread::spawn(move || {
+        let look = || std::fs::metadata(&query).and_then(|m| m.modified()).ok();
+        let mut last = look();
+        while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = look();
+            if now != last {
+                last = now;
+                if let Some(sync) = target.upgrade() {
+                    sync.changed();
+                }
+            }
+        }
+    });
+    stop
+}
+
+#[test]
+fn a_file_put_back_stays_told_while_the_sync_goes_on_by_itself() {
+    for conflict in [false, true] {
+        let l = live("write");
+        l.sb.teammate(&l.mate, "queries/q.sql", Some("one;\ntwo;\n"));
+        l.sb.git(&l.ws, &["pull", "-q"]);
+        write(&l.mate, "queries/q.sql", "zero;\none;\ntwo;\n");
+        let theirs = if conflict { "theirs\n" } else { "select 1;\n" };
+        l.sb.teammate(&l.mate, "queries/a.sql", Some(theirs));
+        write(&l.ws, "queries/a.sql", "MINE\n");
+        let body = "case \" $* \" in *' --no-overwrite-ignore '*) [ -e ../cut ] || \
+                    { : > ../cut; printf 'one;\\n' > queries/q.sql; };; esac\n\
+                    exec \"$real\" \"$@\"";
+        // No teammate and no poll starts another cycle, only what the undo wrote.
+        let config = l.config().git(l.sb.wrapped(body));
+        let sync = Arc::new(l.start(config));
+        let watching = watched(&l.ws, &sync);
+        let told = |s: &SyncStatus| matches!(&s.state, SyncState::Failed(why) if why.starts_with("The last sync was"));
+        l.seen.wait(0, told);
+        assert!(
+            eventually(|| read(&l.ws, "queries/q.sql").is_some_and(|q| q.starts_with("zero"))),
+            "the sync goes on"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+        let last = l.seen.last();
+        assert!(told(&last), "conflict {conflict}: {last:?}");
+        let next = l.seen.mark();
+        sync.retry();
+        let after = l.seen.wait(next, |s| {
+            matches!(s.state, SyncState::Synced | SyncState::Conflicted(_))
+        });
+        let found = matches!(after.state, SyncState::Conflicted(_));
+        assert_eq!(found, conflict, "{after:?}");
+        drop(watching);
+    }
 }

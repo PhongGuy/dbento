@@ -1,9 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use dbento_core::{
-    ConflictFile, ConflictKind, ConflictStore, Pulled, StatePaths, SyncError, pull_rebase,
-};
+use dbento_core::{ConflictFile, ConflictKind, ConflictStore, Pulled, StatePaths, pull_rebase};
 
 use crate::support::{Sandbox, binding, read, write};
 
@@ -114,7 +112,7 @@ fn both_changed_saves_mine_takes_theirs_and_keeps_the_rest() {
     );
     assert_eq!(
         sb.git(&mine, &["log", "-1", "--format=%s"]).trim(),
-        "Keep local changes"
+        "Save changes"
     );
     assert_eq!(sb.rev(&mine, "HEAD^"), sb.rev(&mine, "origin/main"));
     assert_eq!(sb.git(&mine, &["status", "--porcelain"]), "");
@@ -159,7 +157,7 @@ fn a_remote_delete_of_a_local_edit_saves_mine() {
 }
 
 #[test]
-fn a_dirty_file_outside_the_workspace_paths_fails_without_a_conflict() {
+fn a_dirty_file_outside_the_workspace_paths_is_kept_and_stops_nothing() {
     let sb = Sandbox::new();
     let (mine, mate, store) = setup(&sb);
     sb.teammate(&mate, "README.md", Some("one\n"));
@@ -167,7 +165,10 @@ fn a_dirty_file_outside_the_workspace_paths_fails_without_a_conflict() {
     sb.teammate(&mate, "dbento.toml", Some("name = \"theirs\"\n"));
     write(&mine, "queries/b.sql", "select 5;\n");
     write(&mine, "README.md", "edited by hand\n");
-    let err = pull_rebase(&binding(&mine), &store, &sb.options()).unwrap_err();
-    assert!(matches!(err, SyncError::Git(_)), "{err:?}");
+    assert_eq!(pull(&sb, &mine, &store), Pulled::Rebased);
+    let toml = read(&mine, "dbento.toml");
+    assert_eq!(toml.as_deref(), Some("name = \"theirs\"\n"));
+    let readme = read(&mine, "README.md");
+    assert_eq!(readme.as_deref(), Some("edited by hand\n"));
     assert!(store.copies().unwrap().is_empty() && !mine.join(".git/rebase-merge").exists());
 }

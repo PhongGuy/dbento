@@ -127,9 +127,9 @@ fn a_clean_rebase_whose_merge_differs_from_git_commits_the_merge() {
     assert_eq!(read(&mine, TOML).as_deref(), Some(want.as_str()));
     assert_eq!(
         sb.git(&mine, &["log", "-1", "--format=%s"]).trim(),
-        "Merge dbento.toml"
+        "Save changes"
     );
-    assert_eq!(sb.rev(&mine, "HEAD~2"), sb.rev(&mine, "origin/main"));
+    assert_eq!(sb.rev(&mine, "HEAD^"), sb.rev(&mine, "origin/main"));
     assert_eq!(sb.git(&mine, &["status", "--porcelain"]), "");
 }
 
