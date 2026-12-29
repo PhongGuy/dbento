@@ -1555,6 +1555,34 @@ fn a_backslash_is_read_every_way_a_mysql_session_may_read_it() {
 }
 
 #[test]
+fn a_mysql_reading_left_open_closes_only_where_the_statement_can_end() {
+    assert_closes(
+        Engine::Mysql,
+        &[
+            (r"c <> '\'); '", true),
+            (r"c <> '\')) OR (a; '", true),
+            // The open string makes the server refuse these whole.
+            (r"name = 'it\'s :)'", false),
+            (r"c <> '\'(a); '", false),
+            (r"c <> '\'; ) '", false),
+            (r"c <> '\'/* ); '", false),
+            // So does a comment, even one that a server runs what it holds of.
+            (r"c <> '\'/*! ); '", false),
+            (r"c <> '\')/*M!100100 ; '", false),
+        ],
+    );
+    let browse = Browse::new(Some(r"c <> '\'); '".into()), None);
+    let my = target(
+        Engine::Mysql,
+        "s",
+        vec![col("c", "varchar(20)", true)],
+        &[],
+        &[],
+    );
+    assert_eq!(browse_sql(&my, &browse), Err(BrowseError::Unbalanced));
+}
+
+#[test]
 fn a_mysql_comment_that_may_run_must_be_balanced_by_itself() {
     assert_closes(
         Engine::Mysql,

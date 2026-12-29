@@ -31,6 +31,8 @@ pub(crate) struct MongoStream {
     limits: Limits,
     delivered: u64,
     done: Option<Outcome>,
+    /// What the stream ends with instead of `done`, once its rows are out.
+    failure: Option<ExecuteError>,
     shared: Arc<Shared>,
     cancel: Arc<MongoCancel>,
     writes: Writes,
@@ -172,6 +174,7 @@ impl MongoStream {
             limits: Limits::default(),
             delivered: 0,
             done: Some(outcome(0, None, rows_affected)),
+            failure: None,
             shared,
             cancel,
             writes: Writes::No,
@@ -215,6 +218,12 @@ impl MongoStream {
         Self::buffered(buffer, None, limits, writes, shared, cancel)
     }
 
+    /// This stream, ending with `failure` after its rows, whether or not a limit cut them.
+    pub(crate) fn failing(mut self, failure: ExecuteError) -> Self {
+        self.failure = Some(failure);
+        self
+    }
+
     fn buffered(
         buffer: Vec<RawDocumentBuf>,
         cursor: Option<Cursor<RawDocumentBuf>>,
@@ -233,6 +242,7 @@ impl MongoStream {
             limits,
             delivered: 0,
             done: None,
+            failure: None,
             shared,
             cancel,
             writes,
@@ -282,10 +292,12 @@ impl MongoStream {
                 return Ok(StreamItem::Batch(self.builder.finish()));
             }
         };
-        if self.builder.is_empty() {
-            Ok(StreamItem::Done(done))
-        } else {
-            Ok(StreamItem::Batch(self.builder.finish()))
+        if !self.builder.is_empty() {
+            return Ok(StreamItem::Batch(self.builder.finish()));
+        }
+        match self.failure.take() {
+            Some(failure) => Err(failure),
+            None => Ok(StreamItem::Done(done)),
         }
     }
 
@@ -323,6 +335,15 @@ impl MongoStream {
         self.cursor = None;
         self.peeked = None;
         self.buffer.clear();
+    }
+}
+
+// A failure nobody read is told at the next settle.
+impl Drop for MongoStream {
+    fn drop(&mut self) {
+        if let Some(failure) = self.failure.take() {
+            self.shared.owe(failure);
+        }
     }
 }
 

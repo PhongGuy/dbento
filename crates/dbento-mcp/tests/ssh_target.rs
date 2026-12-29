@@ -7,7 +7,7 @@ use crate::common::{TestServer, text, unfence};
 use dbento_core::{Decision, GrantState, SshEnv, SshHome, StatePaths};
 use dbento_mcp::{ApprovedStep, McpOptions};
 use dbento_testkit::{SECRET_VAR, SSH_KEY_USER, SshNet, ssh_net};
-use rmcp::model::ServerResult;
+use rmcp::model::{CallToolResult, ServerResult};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -124,8 +124,10 @@ async fn an_unrelated_ssh_host_keeps_the_approval() {
     assert_eq!(out["rows_affected"], 1, "{out}");
 }
 
-/// `old`'s waiting call, and what `change` did while it waited: approved, it must fail.
-async fn changed_while_waiting(change: impl FnOnce(&Tunnelled)) -> (Tunnelled, String, Value) {
+/// A waiting call approved once `change` was made, with its request's id and its answer.
+async fn approved_while_waiting(
+    change: impl FnOnce(&Tunnelled),
+) -> (Tunnelled, String, CallToolResult) {
     let t = Tunnelled::start(|o| {
         o.approval_wait(Duration::from_secs(60))
             .approval_poll(Duration::from_millis(20))
@@ -152,11 +154,24 @@ async fn changed_while_waiting(change: impl FnOnce(&Tunnelled)) -> (Tunnelled, S
     let ServerResult::CallToolResult(r) = answer else {
         panic!("not a tool result");
     };
+    (t, old, r)
+}
+
+/// `old`'s waiting call, and what `change` did while it waited: approved, it must fail.
+async fn changed_while_waiting(change: impl FnOnce(&Tunnelled)) -> (Tunnelled, String, Value) {
+    let (t, old, r) = approved_while_waiting(change).await;
     assert_eq!(r.is_error, Some(true), "it ran: {}", text(&r));
     let e = unfence(&text(&r)).1["error"].clone();
     assert_eq!(e["code"], "connection_changed", "{e}");
     assert_eq!(t.rows().await.as_deref(), Some("2"), "the write ran");
     (t, old, e)
+}
+
+#[tokio::test]
+async fn an_unchanged_ssh_route_runs_the_waiting_call() {
+    let (t, _, r) = approved_while_waiting(|_| {}).await;
+    assert_ne!(r.is_error, Some(true), "failed: {}", text(&r));
+    assert_eq!(t.rows().await.as_deref(), Some("1"));
 }
 
 /// Only the run's own session can tell a waiting call that the route changed, so the approval is

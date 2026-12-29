@@ -932,6 +932,26 @@ pub fn right_click_empty_in(cx: &mut TestAppContext, win: AnyWindowHandle) {
     .unwrap();
     cx.run_until_parked();
 }
+/// Writes `rel` under the workspace and returns it as the workspace lists it.
+pub fn saved_query(
+    cx: &mut TestAppContext,
+    s: &Started,
+    rel: &str,
+    text: &str,
+) -> dbento_core::SavedQuery {
+    let path = s.dir.path().join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    let ws = s
+        .shell
+        .read_with(cx, |sh, _| sh.workspace().cloned().unwrap());
+    ws.saved_queries()
+        .unwrap()
+        .into_iter()
+        .find(|q| q.path() == Path::new(rel))
+        .unwrap()
+}
+
 /// Types `text` into the open name dialog and presses its OK button.
 pub fn name(cx: &mut TestAppContext, s: &Started, text: &str) {
     wait_real(cx, "the name dialog", |cx| present(cx, s.win, "save-name"));

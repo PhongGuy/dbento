@@ -158,8 +158,8 @@ pub enum SidebarEvent {
     },
     /// Open Redis key `key` of DB `db` in its own value tab.
     OpenKey {
-        /// The connection's index into `Workspace::connections`.
-        connection: usize,
+        /// The connection's name.
+        connection: String,
         /// The DB index.
         db: u32,
         /// The key's name, which may not be UTF-8.
@@ -167,8 +167,8 @@ pub enum SidebarEvent {
     },
     /// Open S3 object `key` of `bucket` in its own object tab.
     OpenObject {
-        /// The connection's index into `Workspace::connections`.
-        connection: usize,
+        /// The connection's name.
+        connection: String,
         /// The bucket.
         bucket: String,
         /// The object's raw key.
@@ -1293,30 +1293,19 @@ impl Sidebar {
     }
 
     fn open_key(&mut self, conn: &str, db: u32, key: Vec<u8>, cx: &mut Context<Self>) {
-        let Some(connection) = self
-            .workspace
-            .connections()
-            .iter()
-            .position(|c| c.name() == conn)
-        else {
-            return;
-        };
         cx.emit(SidebarEvent::OpenKey {
-            connection,
+            connection: conn.to_owned(),
             db,
             key,
         });
     }
 
     fn open_s3_object(&mut self, conn: &str, bucket: String, key: String, cx: &mut Context<Self>) {
-        let connections = self.workspace.connections();
-        if let Some(connection) = connections.iter().position(|c| c.name() == conn) {
-            cx.emit(SidebarEvent::OpenObject {
-                connection,
-                bucket,
-                key,
-            });
-        }
+        cx.emit(SidebarEvent::OpenObject {
+            connection: conn.to_owned(),
+            bucket,
+            key,
+        });
     }
 
     // Asks the next page of the S3 level `key` lists, if it is one; false otherwise, so a

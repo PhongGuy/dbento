@@ -1,6 +1,6 @@
 //! Opening a history row: on its own connection, or, when that name no longer resolves, on
 //! none until the user picks one.
-use crate::derived_tabs::{tab_conns, with_shell};
+use crate::derived_tabs::{assert_says_gone, install, tab_conns, with_shell};
 use crate::support::{Started, click_id, label_of, present, started};
 use gpui_kit::TestAppContext;
 
@@ -100,4 +100,21 @@ fn the_picker_shows_a_hidden_character_and_opens_the_text_as_written(cx: &mut Te
     );
     click_id(cx, s.win, ("pick-connection", 0usize));
     assert_eq!(tab_sql(cx, &s, 0), sql);
+}
+
+// TWO after `lite` was removed.
+const NO_LITE: &str = "dbento = 1\n[connections.rw]\nengine = \"sqlite\"\npath = \"app.db\"\n";
+
+#[gpui_kit::test]
+fn a_pick_removed_while_the_picker_is_open_opens_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, TWO);
+    assert_asks_instead(cx, &s, "pg-old");
+    install(cx, &s, NO_LITE);
+    click_id(cx, s.win, ("pick-connection", 0usize));
+    assert_eq!(
+        tab_conns(cx, &s),
+        ["rw"],
+        "nothing opens on the active tab's"
+    );
+    assert_says_gone(cx, &s, "lite");
 }

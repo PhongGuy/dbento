@@ -1,8 +1,11 @@
 //! Tabs on derived child connections: every way of opening one keeps the child's name.
-use crate::support::{Started, started};
+use crate::support::{Started, click_id, label_of, started};
+use dbento_app::definition_panel::DefinitionPanelEvent;
+use dbento_app::query_tab::QueryTabEvent;
 use dbento_app::shell::Shell;
 use dbento_app::sidebar::SidebarEvent;
-use dbento_core::{RelationKind, RelationRef};
+use dbento_core::{ObjectRef, RelationKind, RelationRef, Workspace};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, TestAppContext, Window};
 use std::path::Path;
 
@@ -29,6 +32,163 @@ pub(crate) fn tab_conns(cx: &mut TestAppContext, s: &Started) -> Vec<String> {
     })
 }
 
+/// Installs `toml` as the workspace, as a reload of an edited dbento.toml does.
+pub(crate) fn install(cx: &mut TestAppContext, s: &Started, toml: &str) {
+    std::fs::write(s.dir.path().join("dbento.toml"), toml).unwrap();
+    let ws = Workspace::open(s.dir.path()).unwrap();
+    with_shell(cx, s, |sh, w, cx| sh.install_workspace(ws, w, cx));
+}
+/// Fails unless the newest notice says that `gone` left the workspace.
+pub(crate) fn assert_says_gone(cx: &mut TestAppContext, s: &Started, gone: &str) {
+    assert_eq!(
+        label_of(cx, s.win, "notice").as_deref(),
+        Some(format!("{gone} is no longer in this workspace, so nothing was opened.").as_str()),
+        "the notice names the missing connection"
+    );
+}
+// With a tab open on `lite`, `act` aims at a connection the workspace does not have: no tab
+// opens, the open one keeps its connection and runs nothing, and a notice names `gone`.
+fn assert_refused(
+    cx: &mut TestAppContext,
+    gone: &str,
+    act: impl FnOnce(&mut TestAppContext, &Started),
+) {
+    let s = started(cx, PARENT);
+    with_shell(cx, &s, |sh, w, cx| sh.open_connection_named("lite", w, cx));
+    act(cx, &s);
+    cx.run_until_parked();
+    assert_eq!(tab_conns(cx, &s), ["lite"], "nothing opens on another one");
+    let ran = s.shell.read_with(cx, |sh, cx| {
+        let model = sh.tabs()[0].read(cx).model().read(cx);
+        model.running() || !model.results().is_empty()
+    });
+    assert!(!ran, "nothing runs on another one");
+    assert_says_gone(cx, &s, gone);
+}
+
+#[gpui_kit::test]
+fn a_new_query_for_a_gone_connection_opens_nothing(cx: &mut TestAppContext) {
+    assert_refused(cx, "gone", |cx, s| {
+        s.sidebar(cx).update(cx, |_, cx| {
+            cx.emit(SidebarEvent::NewQuery {
+                connection: "gone".into(),
+                sql: "SELECT 1".into(),
+            })
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn an_index_of_a_gone_connection_neither_opens_nor_runs(cx: &mut TestAppContext) {
+    assert_refused(cx, "gone", |cx, s| {
+        s.sidebar(cx).update(cx, |_, cx| {
+            cx.emit(SidebarEvent::OpenIndex {
+                connection: "gone".into(),
+                sql: "SELECT 1".into(),
+            })
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn a_definition_of_a_gone_connection_opens_no_tab(cx: &mut TestAppContext) {
+    assert_refused(cx, "gone", |cx, s| {
+        let panel = (s.shell).read_with(cx, |sh, _| sh.definition_panel().clone());
+        panel.update(cx, |_, cx| {
+            cx.emit(DefinitionPanelEvent::OpenInTab {
+                connection: "gone".into(),
+                sql: "CREATE VIEW v AS SELECT 1".into(),
+            })
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn viewing_a_definition_on_a_gone_connection_says_so(cx: &mut TestAppContext) {
+    assert_refused(cx, "gone", |cx, s| {
+        let object = ObjectRef::relation(RelationRef::new("main", "v"));
+        with_shell(cx, s, |sh, w, cx| sh.view_definition("gone", object, w, cx));
+        assert!(!s.shell.read_with(cx, |sh, _| sh.definition_open()));
+    });
+}
+
+#[gpui_kit::test]
+fn a_table_of_a_gone_child_says_so(cx: &mut TestAppContext) {
+    assert_refused(cx, "srv/nope", |cx, s| {
+        let rel = RelationRef::new("public", "t");
+        with_shell(cx, s, |sh, w, cx| {
+            sh.open_relation_named("srv/nope", &rel, RelationKind::Table, w, cx)
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn following_a_reference_on_a_gone_connection_says_so(cx: &mut TestAppContext) {
+    assert_refused(cx, "gone", |cx, s| {
+        let rel = RelationRef::new("main", "t");
+        assert!(!with_shell(cx, s, |sh, w, cx| {
+            sh.open_filtered("gone", &rel, "x = 1".into(), w, cx)
+        }));
+    });
+}
+
+#[gpui_kit::test]
+fn a_tab_asked_for_on_a_gone_connection_says_so(cx: &mut TestAppContext) {
+    assert_refused(cx, "gone", |cx, s| {
+        with_shell(cx, s, |sh, w, cx| sh.open_connection_named("gone", w, cx));
+    });
+}
+
+#[gpui_kit::test]
+fn importing_into_a_gone_connection_says_so(cx: &mut TestAppContext) {
+    assert_refused(cx, "gone", |cx, s| {
+        let rel = RelationRef::new("main", "t");
+        with_shell(cx, s, |sh, w, cx| sh.import_data("gone", rel, w, cx));
+    });
+}
+
+#[gpui_kit::test]
+fn switching_a_tab_to_a_gone_connection_says_so(cx: &mut TestAppContext) {
+    assert_refused(cx, "gone", |cx, s| {
+        with_shell(cx, s, |sh, w, cx| {
+            let tab = sh.tabs()[0].clone();
+            sh.switch_tab_connection(&tab, "gone", w, cx)
+        });
+    });
+}
+
+// PARENT without `lite`, so the first declared connection is another one.
+const NO_LITE: &str = "dbento = 1\n[connections.other]\nengine = \"sqlite\"\npath = \"app.db\"\n";
+
+#[gpui_kit::test]
+fn a_tab_left_on_a_gone_connection_says_so_when_duplicated_or_retried(cx: &mut TestAppContext) {
+    let duplicate = |cx: &mut TestAppContext, s: &Started| {
+        with_shell(cx, s, |sh, w, cx| sh.duplicate_tab(0, w, cx))
+    };
+    let retry = |cx: &mut TestAppContext, s: &Started| {
+        let tab = s.shell.read_with(cx, |sh, _| sh.tabs()[0].clone());
+        tab.update(cx, |_, cx| cx.emit(QueryTabEvent::Retry));
+    };
+    for act in [&duplicate as &dyn Fn(&mut TestAppContext, &Started), &retry] {
+        assert_refused(cx, "lite", |cx, s| {
+            install(cx, s, NO_LITE);
+            act(cx, s);
+        });
+    }
+}
+
+// The explorer keeps its selection by name through a reload, so Enter can name a gone one.
+#[gpui_kit::test]
+fn a_key_of_a_gone_connection_says_so(cx: &mut TestAppContext) {
+    assert_refused(cx, "lite", |cx, s| {
+        click_id(cx, s.win, dbento_app::explorer::connection_id("lite"));
+        (s.sidebar(cx)).update(cx, |sb, cx| sb.select_key("lite", 0, b"k".to_vec(), cx));
+        install(cx, s, NO_LITE);
+        cx.update_window(s.win, |_, w, cx| w.press("enter", cx))
+            .unwrap();
+    });
+}
+
 #[gpui_kit::test]
 fn a_query_on_a_child_opens_on_the_child(cx: &mut TestAppContext) {
     let s = started(cx, PARENT);
@@ -41,9 +201,10 @@ fn a_query_on_a_child_opens_on_the_child(cx: &mut TestAppContext) {
     });
     assert_eq!(
         tab_conns(cx, &s),
-        ["srv/app", "srv/app"],
-        "an unresolved name falls back to the active tab's"
+        ["srv/app"],
+        "an unresolved name opens nothing, not even on the active tab's"
     );
+    assert_says_gone(cx, &s, "srv/nope");
 }
 
 #[gpui_kit::test]

@@ -82,6 +82,30 @@ async fn a_partial_insert_tells_its_count_and_is_not_recorded_as_failed() {
     }
 }
 
+#[tokio::test]
+async fn a_bulk_write_that_fails_inside_is_an_error_that_tells_what_was_written() {
+    let db = mongo_db().await;
+    let server = TestServer::mongo(&db, MgUser::Writer, "").await;
+    let bulk = format!(
+        "db.getSiblingDB('admin').runCommand({{bulkWrite: 1, ops: [\
+         {{insert: 0, document: {{_id: 1}}}}, {{insert: 0, document: {{_id: 1}}}}], \
+         nsInfo: [{{ns: '{}.w'}}]}})",
+        db.database()
+    );
+    let (message, state) = failed(&server, &bulk).await;
+    assert_eq!(db.count("w").await, 1);
+    assert_eq!(state, GrantState::Started, "{message}");
+    assert!(
+        message.contains("operation 2 of 2 failed: E11000"),
+        "{message}"
+    );
+    assert!(message.contains("reported 1 inserted"), "{message}");
+    let HistoryOutcome::Failed { message } = server.recorded(&bulk).await else {
+        panic!("the bulkWrite is recorded as a success");
+    };
+    assert!(message.contains("reported 1 inserted"), "{message}");
+}
+
 /// Approves and runs `sql`, which must fail: the call's message and what became of the grant.
 async fn failed(server: &TestServer, sql: &str) -> (String, GrantState) {
     let id = server.decided("mg", sql, Decision::Approve).await;
