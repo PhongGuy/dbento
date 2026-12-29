@@ -218,6 +218,8 @@ impl Kind {
             Kind::MyDateTime => quoted_if(dates::my_datetime(value), Bad::DateTime),
             Kind::MyYear => quoted_if(dates::my_year(value), Bad::Year),
             Kind::MyEnum(_) | Kind::MySet(_) if op.orders() => Err(Bad::OnlyEquals),
+            // The server shows a stored value that was invalid as ''.
+            Kind::MyEnum(_) if value.is_empty() => Ok(quoted("")),
             Kind::MyEnum(labels) => {
                 let at = label_at(labels, value).ok_or(Bad::Label)?;
                 Ok(quoted(&labels[at]))

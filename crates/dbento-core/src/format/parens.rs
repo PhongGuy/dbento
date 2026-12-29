@@ -8,7 +8,8 @@ use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
 
 /// Whether some session of `engine` may read a `)` in `sql` that closes no `(` of it, quoted text
 /// and comments aside. On MySQL also when a comment that a server may run or skip does not leave
-/// the parentheses around it alone. False for text that lexes in no reading.
+/// the parentheses around it alone. A reading that MySQL leaves open counts only when the statement
+/// can end inside it.
 pub(crate) fn closes_unopened(engine: Engine, sql: &str) -> bool {
     match engine {
         // Postgres's own scanner knows a string that goes on after a line break; it reads plain
@@ -132,11 +133,34 @@ fn duckdb_closes(sql: &str) -> bool {
 // that runs it may see it end later, and read that text another way.
 fn mysql_closes(sql: &str, quotes: MysqlQuotes) -> bool {
     let (toks, complete) = lex_mysql(sql, quotes);
-    (complete && toks_left_open(sql, &toks).is_none())
+    // What a text leaves open makes the server refuse the whole statement, one of a comment it may
+    // run included, unless a `;` in plain code ends the statement before that.
+    let closes = if complete {
+        toks_left_open(sql, &toks).is_none()
+    } else {
+        ends_early(sql, &toks)
+    };
+    closes
         || toks
             .iter()
             .filter(|t| t.kind == Kind::BlockComment)
             .any(|t| !stands_alone(&sql[t.range.clone()], quotes))
+}
+
+/// Whether a `;` follows a `)` that closes no `(` before it, so that the statement around `sql` can
+/// end there whole.
+fn ends_early(sql: &str, toks: &[Tok]) -> bool {
+    let (mut open, mut closed) = (0usize, false);
+    toks.iter().any(|t| {
+        match &sql[t.range.clone()] {
+            "(" => open += 1,
+            ")" if open == 0 => closed = true,
+            ")" => open -= 1,
+            ";" => return closed,
+            _ => {}
+        }
+        false
+    })
 }
 
 /// Whether `comment` ends at the same place and changes no parenthesis around it, both on a server

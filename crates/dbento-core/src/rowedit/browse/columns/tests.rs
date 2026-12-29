@@ -490,6 +490,7 @@ fn mysql_conditions_refuse_what_the_server_would_answer_wrongly() {
             (en, "=sad", Ok("c = 'Sad'")),
             (en, "=a,b", Ok("c = 'a,b'")),
             (en, "=nope", Err(Bad::Label)),
+            (en, "!=\"\"", Ok("c <> ''")),
             (en, ">Sad", Err(Bad::OnlyEquals)),
             (en, "it's", Ok("c LIKE '%it''s%' ESCAPE '!'")),
             (set, "=z, x", Ok("c = 'x,z'")),

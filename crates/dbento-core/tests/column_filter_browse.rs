@@ -1,7 +1,7 @@
 //! Column filters on browsed tables, run on real databases: they find the rows a reader of the
 //! grid would pick.
 use crate::support::paging::{Typed, assert_pages_match, page_all, typed_rows};
-use crate::support::{Cell, my_fixtures, pg_fixture, run, sqlite_fixture};
+use crate::support::{Cell, MyFixture, my_fixtures, pg_fixture, run, sqlite_fixture};
 use dbento_core::{
     Browse, BrowseError, ColumnFilter, EditTarget, Limits, Session, SessionOptions, Sort,
     browse_count_sql, browse_sql,
@@ -346,27 +346,113 @@ async fn whatever_a_where_text_leaves_open_the_server_refuses_the_browse() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_column_name_never_runs_as_a_statement_of_its_own() {
+    // In this session each text ends inside a backtick, which the name's own would close.
+    let pairs = [
+        (r"'\'' <> '+(SELECT 1 `'", ")); DELETE FROM victim;x"),
+        (r"id = '\' OR @`'", ") ; DELETE FROM victim;"),
+    ];
     for (label, fx) in my_fixtures("").await {
-        let name = ")); DELETE FROM victim;x";
-        let setup = format!(
-            "CREATE TABLE victim(a INT); INSERT INTO victim VALUES (1), (2); \
-             CREATE TABLE t(id INT PRIMARY KEY, `{name}` INT); INSERT INTO t VALUES (1, 1)"
-        );
-        fx.exec(&setup).await;
-        let t = fx.target("t").await;
-        let mut s = fx.session(SessionOptions::default()).await;
-        let set = "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'";
-        run(&mut s, set, Limits::default()).await.remove(0).unwrap();
-        // In this session the text ends inside a backtick, which the name's own would close.
-        let browse = Browse::new(Some(r"'\'' <> '+(SELECT 1 `'".into()), None)
-            .with_columns(vec![ColumnFilter::new(name, "=1")]);
-        let built = browse_sql(&t, &browse);
-        if let Ok(sql) = &built {
-            run(&mut s, sql, Limits::default()).await;
+        let setup = "CREATE TABLE victim(a INT); INSERT INTO victim VALUES (1), (2)";
+        fx.exec(setup).await;
+        for (n, (filter, name)) in pairs.into_iter().enumerate() {
+            let setup = format!(
+                "CREATE TABLE t{n}(id INT PRIMARY KEY, `{name}` INT); INSERT INTO t{n} VALUES (1, 1)"
+            );
+            fx.exec(&setup).await;
+            let t = fx.target(&format!("t{n}")).await;
+            let mut s = fx.session(SessionOptions::default()).await;
+            let set = "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'";
+            run(&mut s, set, Limits::default()).await.remove(0).unwrap();
+            let browse = Browse::new(Some(filter.into()), None)
+                .with_columns(vec![ColumnFilter::new(name, "=1")]);
+            let built = browse_sql(&t, &browse);
+            if let Ok(sql) = &built {
+                run(&mut s, sql, Limits::default()).await;
+            }
+            s.close().await.unwrap();
+            let left = fx.row("SELECT count(*) FROM victim").await;
+            assert_eq!(left, [Cell::Text("2".into())], "{label}: {built:?}");
+            assert_eq!(built, Err(BrowseError::Unterminated), "{label}");
         }
+    }
+}
+
+/// How many rows the server sends for `sql` in a session with `mode`, before an error if one ends
+/// it. Asked past Dbento, which shows only the error.
+async fn rows_sent(fx: &MyFixture, mode: &str, sql: &str) -> usize {
+    use mysql_async::prelude::Queryable;
+    let mut conn = fx.db.admin().await;
+    let set = format!("SET SESSION sql_mode = '{mode}'");
+    conn.query_drop(set).await.unwrap();
+    let mut rows = 0;
+    if let Ok(mut result) = conn.query_iter(sql).await {
+        while let Ok(Some(_)) = result.next().await {
+            rows += 1;
+        }
+    }
+    rows
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_where_text_that_ends_the_statement_in_some_session_is_refused() {
+    for (label, fx) in my_fixtures("").await {
+        let setup = "CREATE TABLE t(id INT PRIMARY KEY, name VARCHAR(20), v VARCHAR(9)); \
+            INSERT INTO t VALUES (1, 'it''s :)', 'a'), (2, 'b', 'b')";
+        fx.exec(setup).await;
+        let t = fx.target("t").await;
+        for mode in ["", "NO_BACKSLASH_ESCAPES"] {
+            let mut s = fx.session(SessionOptions::default()).await;
+            let set = format!("SET SESSION sql_mode = '{mode}'");
+            run(&mut s, &set, Limits::default())
+                .await
+                .remove(0)
+                .unwrap();
+            // Sent all the same, the first text runs without the condition after it. An open
+            // comment keeps the server from ending the statement, even one it runs.
+            for (filter, ends) in [
+                (r"name <> '\'); '", true),
+                (r"name <> '\'/*!) ; '", false),
+                (r"name <> '\') /*! ; '", false),
+                (r"name <> '\') /*! ; */ '", false),
+            ] {
+                let raw = format!("SELECT id FROM t\nWHERE (\n{filter}\n)\nAND v = 'none'");
+                let want = if ends && !mode.is_empty() { 2 } else { 0 };
+                let got = rows_sent(&fx, mode, &raw).await;
+                assert_eq!(got, want, "{label} [{mode}] {filter}");
+                let browse = Browse::new(Some(filter.to_owned()), None)
+                    .with_columns(vec![ColumnFilter::new("v", "=none")]);
+                let built = browse_sql(&t, &browse);
+                if ends {
+                    assert_eq!(built, Err(BrowseError::Unbalanced), "{label} {filter}");
+                } else {
+                    let got = answer(&mut s, &built.unwrap()).await;
+                    assert_eq!(got.is_ok(), mode.is_empty(), "{label} {filter}: {got:?}");
+                }
+            }
+            let smile = Browse::new(Some(r"name = 'it\'s :)'".into()), None)
+                .with_columns(vec![ColumnFilter::new("v", "=a")]);
+            let got = answer(&mut s, &browse_sql(&t, &smile).unwrap()).await;
+            if mode.is_empty() {
+                assert_eq!(got.as_deref(), Ok("1"), "{label}");
+            } else {
+                assert!(got.is_err(), "{label}: {got:?}");
+            }
+            s.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_finds_an_invalid_enum_value_by_the_empty_text_it_shows() {
+    for (label, fx) in my_fixtures("").await {
+        let setup = "SET SESSION sql_mode = ''; \
+            CREATE TABLE t(id INT PRIMARY KEY, e ENUM('a','b')); \
+            INSERT INTO t VALUES (1, 'a'), (2, 'nope'), (3, NULL)";
+        fx.exec(setup).await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let t = fx.target("t").await;
+        assert_eq!(ids(&mut s, &t, "e", "=\"\"").await, "2", "{label}");
+        assert_eq!(ids(&mut s, &t, "e", "!=\"\"").await, "1", "{label}");
         s.close().await.unwrap();
-        let left = fx.row("SELECT count(*) FROM victim").await;
-        assert_eq!(left, [Cell::Text("2".into())], "{label}: {built:?}");
-        assert_eq!(built, Err(BrowseError::Unterminated), "{label}");
     }
 }
