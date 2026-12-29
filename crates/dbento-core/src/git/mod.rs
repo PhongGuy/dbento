@@ -27,7 +27,7 @@ pub use clone::{CloneError, clone};
 pub use commit::commit_pending;
 pub(crate) use commit::ensure_on_branch;
 pub use deletes::TeamDeletes;
-pub(crate) use deletes::{before_push, bring_back};
+pub(crate) use deletes::{before_push, bring_back, open_question};
 pub(crate) use land::{land, undo_landing};
 pub(crate) use lock::git_dir;
 pub use lock::{RepoLock, repo_lock};
@@ -388,6 +388,9 @@ pub enum SyncError {
         /// The paths on which the same sync had met a conflict before that, still to be settled.
         conflicts: Vec<String>,
     },
+    /// The folder is halfway through a sync, so what is missing from it says nothing.
+    #[error("a sync is running or was interrupted; run dbento team sync")]
+    UnderWay,
     /// The record of a stopped pull is damaged, so what it wrote cannot be told from the user's
     /// own files; nothing was touched.
     #[error(
@@ -539,33 +542,16 @@ pub(crate) fn in_the_way(paths: &[String]) -> String {
 }
 
 fn met_before(conflicts: &[String]) -> String {
-    let (there, path) = match conflicts {
+    let (there, it, has) = match conflicts {
         [] => return String::new(),
-        [path] => ("is also a conflict", in_command(path)),
-        _ => ("are also conflicts", "<path>".to_owned()),
-    };
-    let (it, has) = if conflicts.len() == 1 {
-        ("it is", "it")
-    } else {
-        ("they are", "them")
+        [_] => ("is also a conflict", "it is", "it"),
+        _ => ("are also conflicts", "they are", "them"),
     };
     format!(
-        " There {there} on {}: here {it} now as the team has {has}, and your side is kept. Settle \
-         that with dbento team resolve {path} --keep-mine or --take-theirs.",
+        " There {there} on {}: here {it} now as the team has {has}, and your side is kept. dbento \
+         team status says how to settle {has}.",
         few(conflicts)
     )
-}
-
-/// `path` as a shell takes it, or a placeholder for a name that no quotes make safe in every shell.
-fn in_command(path: &str) -> String {
-    let safe = |c: char| c.is_alphanumeric() || "_./-".contains(c);
-    if path.chars().all(safe) {
-        path.to_owned()
-    } else if path.chars().all(|c| c == ' ' || safe(c)) {
-        format!("\"{path}\"")
-    } else {
-        "<path>".to_owned()
-    }
 }
 
 fn unfinished(paths: &[String], started: bool, reads: bool) -> String {
@@ -675,19 +661,15 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn the_command_for_an_earlier_conflict_can_be_pasted_whatever_the_file_is_called() {
-        let cases: [(&[&str], &str); 5] = [
-            (&["queries/a.sql"], "queries/a.sql"),
-            (&["queries/top 10.sql"], "\"queries/top 10.sql\""),
-            // A name from a teammate must not become a command of its own.
-            (&["queries/$(id).sql"], "<path>"),
-            (&["queries/a;id.sql"], "<path>"),
-            (&["queries/a.sql", "queries/b.sql"], "<path>"),
-        ];
-        for (paths, want) in cases {
+    fn an_earlier_conflict_is_told_with_a_command_that_no_file_name_can_change() {
+        for (paths, them) in [
+            (&["queries/top 10.sql"][..], "it"),
+            (&["queries/$(id).sql"], "it"),
+            (&["queries/a.sql", "queries/b.sql"], "them"),
+        ] {
             let paths: Vec<String> = paths.iter().map(|&p| p.to_owned()).collect();
             let said = met_before(&paths);
-            let command = format!("dbento team resolve {want} --keep-mine or --take-theirs.");
+            let command = format!(" dbento team status says how to settle {them}.");
             assert!(said.ends_with(&command), "{said}");
         }
     }

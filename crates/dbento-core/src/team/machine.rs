@@ -31,8 +31,6 @@ pub enum SyncState {
     Busy,
     /// The server refused the push; the saves stay local until they change.
     Refused(Refusal),
-    /// The server's side won these paths; the local sides are kept for review.
-    Conflicted(Vec<OpenConflict>),
     /// The cycle failed for this reason; the next trigger retries.
     Failed(String),
     /// The sync would delete these files for the whole team, so it waits for an answer; nothing is
@@ -58,6 +56,50 @@ pub struct SyncStatus {
     pub last_synced: Option<SystemTime>,
     /// Why a read-only folder is not following the server, when it is not.
     pub note: Option<String>,
+    /// The conflicts that wait for the user's choice, by path and newest first, whatever the state.
+    pub conflicts: Vec<OpenConflict>,
+    /// The last failure, until a sync ends well. Files that were put back are told until the user
+    /// has asked for something or saved a file as well.
+    pub failed: Option<SyncFailure>,
+    /// Whether the folder has changes that no sync has saved yet.
+    pub waiting: bool,
+}
+
+/// Why a sync failed, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SyncFailure {
+    /// When it failed.
+    pub at: SystemTime,
+    /// The reason, for the user.
+    pub text: String,
+    /// What the server refused, when that is the reason and it was in this run.
+    pub refusal: Option<Refusal>,
+}
+
+impl SyncFailure {
+    /// A failure at `at` for the reason `text`.
+    pub fn new(at: SystemTime, text: impl Into<String>) -> SyncFailure {
+        SyncFailure {
+            at,
+            text: text.into(),
+            refusal: None,
+        }
+    }
+
+    /// The server's refusal of a push at `at`.
+    pub fn refused(at: SystemTime, refusal: Refusal) -> SyncFailure {
+        let what = if refusal.is_server_error() {
+            "the server could not take the push"
+        } else {
+            "the server refused the push"
+        };
+        SyncFailure {
+            at,
+            text: format!("{what}: {}", refusal.rows().join("; ")),
+            refusal: Some(refusal),
+        }
+    }
 }
 
 /// The machine's intervals.
@@ -94,8 +136,6 @@ pub(crate) enum Input {
     SignedOut,
     /// The account's role changed.
     Role(Role),
-    /// Conflicts were resolved; these are left.
-    Settled(Vec<OpenConflict>),
     /// The running cycle or poll ended.
     Ended(Ended),
 }
@@ -105,13 +145,16 @@ pub(crate) enum Input {
 pub(crate) enum Ended {
     Synced,
     ReadOnly,
-    Conflicted(Vec<OpenConflict>),
+    /// A reader's folder did not follow the server, for this reason.
+    Blocked(String),
     Refused(Refusal),
     Busy,
     Offline,
     SignedOut,
     GitMissing,
     Failed(String),
+    /// It failed as well, and put files back that the user has to be told of.
+    PutBack(String),
     Unconfirmed(TeamDeletes),
     BackBlocked(Vec<String>),
     /// A poll found the server's branch where it was.
@@ -209,6 +252,11 @@ impl Machine {
         &self.state
     }
 
+    /// Whether the folder has changes no cycle has committed yet.
+    pub(crate) fn waiting(&self) -> bool {
+        self.dirty
+    }
+
     /// Take in one input at `now`.
     pub(crate) fn on(&mut self, input: Input, now: Instant) {
         match input {
@@ -252,15 +300,6 @@ impl Machine {
                 self.state = SyncState::SignedOut;
             }
             Input::Role(role) => self.set_role(role),
-            Input::Settled(rest) => {
-                if matches!(self.state, SyncState::Conflicted(_)) {
-                    self.state = if rest.is_empty() {
-                        self.settled_state()
-                    } else {
-                        SyncState::Conflicted(rest)
-                    };
-                }
-            }
             Input::Ended(ended) => self.end(ended),
         }
     }
@@ -373,14 +412,6 @@ impl Machine {
         )
     }
 
-    /// The state a folder with nothing outstanding is in.
-    fn settled_state(&self) -> SyncState {
-        match self.role {
-            Role::Read => SyncState::ReadOnly,
-            Role::Write => SyncState::Synced,
-        }
-    }
-
     fn end(&mut self, ended: Ended) {
         let was = std::mem::replace(&mut self.running, Running::Idle);
         let keeps_dirty = matches!(
@@ -389,6 +420,7 @@ impl Machine {
                 | Ended::Offline
                 | Ended::GitMissing
                 | Ended::Failed(_)
+                | Ended::PutBack(_)
                 | Ended::Unconfirmed(_)
                 | Ended::BackBlocked(_)
                 | Ended::PollSame
@@ -400,28 +432,28 @@ impl Machine {
         let still_signed_out = self.hold == Hold::SignedOut
             && matches!(
                 ended,
-                Ended::Busy | Ended::Failed(_) | Ended::BackBlocked(_)
+                Ended::Busy | Ended::Failed(_) | Ended::PutBack(_) | Ended::BackBlocked(_)
             );
         let (state, hold) = match ended {
             Ended::PollSame => {
                 if matches!(self.state, SyncState::Busy | SyncState::Offline) {
                     self.due_now = true;
-                } else if self.asking() {
-                    // The files may be back without the folder watcher having told.
+                } else if self.asking() || matches!(self.state, SyncState::Failed(_)) {
+                    // What it failed for may have passed, and the missing files may be back,
+                    // without the folder watcher having told.
                     self.hold = Hold::None;
                     self.due_now = true;
                 }
                 return;
             }
             Ended::Synced => (SyncState::Synced, Hold::None),
-            Ended::ReadOnly => (SyncState::ReadOnly, Hold::None),
-            Ended::Conflicted(files) => (SyncState::Conflicted(files), Hold::None),
+            Ended::ReadOnly | Ended::Blocked(_) => (SyncState::ReadOnly, Hold::None),
             Ended::Busy => (SyncState::Busy, Hold::None),
             Ended::Offline => (SyncState::Offline, Hold::None),
             Ended::SignedOut => (SyncState::SignedOut, Hold::SignedOut),
             Ended::Refused(refusal) => (SyncState::Refused(refusal), Hold::Refused),
             Ended::GitMissing => (SyncState::GitMissing, Hold::GitMissing),
-            Ended::Failed(why) => (SyncState::Failed(why), Hold::Failed),
+            Ended::Failed(why) | Ended::PutBack(why) => (SyncState::Failed(why), Hold::Failed),
             Ended::Unconfirmed(asked) => (SyncState::Unconfirmed(asked), Hold::Failed),
             Ended::BackBlocked(paths) => (SyncState::BackBlocked { paths }, Hold::Failed),
         };
@@ -447,7 +479,7 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::{ConflictKind, parse_refusal};
+    use crate::git::parse_refusal;
 
     fn s(n: u64) -> Duration {
         Duration::from_secs(n)
@@ -458,15 +490,6 @@ mod tests {
             poll_every: s(60),
             silence: s(45),
         }
-    }
-    fn conflict() -> Vec<OpenConflict> {
-        vec![OpenConflict {
-            path: "dbento.toml".into(),
-            kind: ConflictKind::BothChanged,
-            code: "1a2b3c4d".to_owned(),
-            copy: None,
-            changed: false,
-        }]
     }
     /// A machine whose first cycle ran and ended as `end` at `t0`.
     fn after_start(role: Role, end: Ended) -> (Machine, Instant) {
@@ -608,14 +631,34 @@ mod tests {
     }
 
     #[test]
-    fn a_conflict_does_not_hold_and_clears_once_settled() {
-        let (mut m, t0) = after_start(Role::Write, Ended::Conflicted(conflict()));
-        assert_eq!(m.state(), &SyncState::Conflicted(conflict()));
+    fn a_failure_reruns_on_a_poll_that_reaches_the_server() {
+        let (mut m, t0) = after_start(Role::Write, Ended::Failed("off main".into()));
+        assert_eq!(m.next(t0), Action::Wait(Some(t0 + s(60))));
+        assert_eq!(m.next(t0 + s(60)), Action::Poll);
+        m.on(Input::Ended(Ended::Failed("still".into())), t0 + s(60));
+        assert_eq!(m.next(t0 + s(60)), Action::Wait(Some(t0 + s(120))));
+        assert_eq!(m.next(t0 + s(120)), Action::Poll);
+        m.on(Input::Ended(Ended::PollSame), t0 + s(120));
+        assert_eq!(m.next(t0 + s(120)), Action::Run(Cycle::Sync));
+    }
+
+    #[test]
+    fn a_change_waits_until_a_cycle_has_saved_it() {
+        let (mut m, t0) = after_start(Role::Write, Ended::Synced);
+        assert!(!m.waiting());
         m.on(Input::Changed, t0);
+        assert!(m.waiting());
         assert_eq!(m.next(t0 + s(4)), Action::Run(Cycle::Sync));
-        m.on(Input::Ended(Ended::Conflicted(conflict())), t0 + s(4));
-        m.on(Input::Settled(Vec::new()), t0 + s(5));
-        assert_eq!(m.state(), &SyncState::Synced);
+        m.on(Input::Ended(Ended::Offline), t0 + s(4));
+        assert!(m.waiting(), "nothing was saved");
+        m.on(Input::RemoteMoved, t0 + s(5));
+        assert_eq!(m.next(t0 + s(5)), Action::Run(Cycle::Sync));
+        m.on(Input::Changed, t0 + s(5));
+        m.on(Input::Ended(Ended::Synced), t0 + s(6));
+        assert!(m.waiting(), "it came after the save");
+        assert_eq!(m.next(t0 + s(9)), Action::Run(Cycle::Sync));
+        m.on(Input::Ended(Ended::Synced), t0 + s(9));
+        assert!(!m.waiting());
     }
 
     #[test]

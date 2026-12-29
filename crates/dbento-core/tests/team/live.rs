@@ -23,6 +23,10 @@ impl Seen {
     pub fn mark(&self) -> usize {
         self.0.lock().unwrap().len()
     }
+    /// Every status after `from`.
+    pub fn since(&self, from: usize) -> Vec<SyncStatus> {
+        self.0.lock().unwrap()[from..].to_vec()
+    }
     pub fn last(&self) -> SyncStatus {
         self.0.lock().unwrap().last().unwrap().clone()
     }
@@ -204,10 +208,8 @@ fn start_syncs_and_a_change_is_pushed_after_the_debounce() {
     write(&l.ws, "queries/b.sql", "select 2;\n");
     sync.changed();
     l.seen.wait(from, |s| s.state == SyncState::Pushing);
-    assert_eq!(
-        l.seen.wait(from, |s| s.state == SyncState::Synced).unpushed,
-        0
-    );
+    let done = |s: &SyncStatus| s.state == SyncState::Synced && !s.waiting;
+    assert_eq!(l.seen.wait(from, done).unpushed, 0);
     assert_eq!(
         l.origin_show("queries/b.sql").as_deref(),
         Some("select 2;\n")
@@ -242,14 +244,14 @@ impl Live {
             .teammate(&self.mate, "dbento.toml", Some("name = \"theirs\"\n"));
         write(&self.ws, "dbento.toml", "name = \"mine\"\n");
         sync.flush();
-        let got = self
-            .seen
-            .wait(from, |s| matches!(s.state, SyncState::Conflicted(_)));
-        let SyncState::Conflicted(files) = got.state else {
-            unreachable!()
-        };
+        let got = self.seen.wait(from, |s| {
+            !s.conflicts.is_empty() && s.state == SyncState::Synced
+        });
         assert_eq!(
-            files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            got.conflicts
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
             ["dbento.toml"],
             "one conflict"
         );
@@ -320,7 +322,7 @@ fn take_theirs_drops_my_copy_and_settles() {
     l.conflicted(&sync);
     let from = l.seen.mark();
     sync.settle("dbento.toml", Settle::new(Resolution::TakeTheirs));
-    l.seen.wait(from, |s| s.state == SyncState::Synced);
+    l.seen.wait(from, |s| s.conflicts.is_empty());
     assert!(open_conflicts(&l.sb, &l.ws).is_empty());
     assert_eq!(
         l.origin_show("dbento.toml").as_deref(),
@@ -337,10 +339,9 @@ fn a_conflict_outlives_a_restart() {
     drop(sync);
     let from = l.seen.mark();
     let _again = l.start(l.config());
-    l.seen.wait(
-        from,
-        |s| matches!(&s.state, SyncState::Conflicted(f) if f.len() == 1),
-    );
+    l.seen.wait(from, |s| {
+        s.state == SyncState::Synced && s.conflicts.len() == 1
+    });
 }
 
 #[test]
@@ -710,7 +711,10 @@ fn a_file_put_back_stays_told_while_the_sync_goes_on_by_itself() {
         let config = l.config().git(l.sb.wrapped(body));
         let sync = Arc::new(l.start(config));
         let watching = watched(&l.ws, &sync);
-        let told = |s: &SyncStatus| matches!(&s.state, SyncState::Failed(why) if why.starts_with("The last sync was"));
+        let told = |s: &SyncStatus| {
+            let why = s.failed.as_ref().map(|f| f.text.as_str());
+            why.is_some_and(|why| why.starts_with("The last sync was"))
+        };
         l.seen.wait(0, told);
         assert!(
             eventually(|| read(&l.ws, "queries/q.sql").is_some_and(|q| q.starts_with("zero"))),
@@ -721,11 +725,10 @@ fn a_file_put_back_stays_told_while_the_sync_goes_on_by_itself() {
         assert!(told(&last), "conflict {conflict}: {last:?}");
         let next = l.seen.mark();
         sync.retry();
-        let after = l.seen.wait(next, |s| {
-            matches!(s.state, SyncState::Synced | SyncState::Conflicted(_))
-        });
-        let found = matches!(after.state, SyncState::Conflicted(_));
-        assert_eq!(found, conflict, "{after:?}");
+        let after = l
+            .seen
+            .wait(next, |s| s.state == SyncState::Synced && s.failed.is_none());
+        assert_eq!(!after.conflicts.is_empty(), conflict, "{after:?}");
         drop(watching);
     }
 }

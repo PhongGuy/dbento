@@ -22,7 +22,7 @@ fn conflicted(cx: &mut TestAppContext) -> (TeamFx, TeamStarted) {
     fx.teammate(A, "select 3;\n");
     let s = team_started(cx, &fx);
     wait_view(cx, &s, "conflicted", |v| {
-        matches!(v.state, SyncState::Conflicted(_))
+        !v.conflicts.is_empty() && v.state == SyncState::Synced
     });
     (fx, s)
 }
@@ -120,12 +120,9 @@ fn every_version_of_a_file_has_its_own_row_and_is_settled_alone(cx: &mut TestApp
     fx.teammate(A, "select 5;\n");
     s.shell
         .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).retry());
-    wait_view(
-        cx,
-        &s,
-        "two versions",
-        |v| matches!(&v.state, SyncState::Conflicted(open) if open.len() == 2),
-    );
+    wait_view(cx, &s, "two versions", |v| {
+        v.state == SyncState::Synced && v.conflicts.len() == 2
+    });
     let texts = |cx: &mut TestAppContext| -> Vec<(String, String)> {
         s.shell.read_with(cx, |sh, cx| {
             let team = sh.team().unwrap().read(cx);
@@ -145,12 +142,9 @@ fn every_version_of_a_file_has_its_own_row_and_is_settled_alone(cx: &mut TestApp
         Some("Conflict in 1 file")
     );
     click_id(cx, s.win, part_id("team-conflict-reload", &rows[1].0));
-    wait_view(
-        cx,
-        &s,
-        "one version",
-        |v| matches!(&v.state, SyncState::Conflicted(open) if open.len() == 1),
-    );
+    wait_view(cx, &s, "one version", |v| {
+        v.state == SyncState::Synced && v.conflicts.len() == 1
+    });
     assert_eq!(texts(cx), rows[..1]);
     click_id(cx, s.win, part_id("team-conflict-keep", A));
     wait_real(cx, "my newer side on the origin", |_| {
@@ -261,6 +255,8 @@ fn leaving_the_conflict_list_rereads_without_waking_the_sync(cx: &mut TestAppCon
         unpushed: 1,
         last_synced: None,
         note: None,
+        conflicts: Vec::new(),
+        failed: None,
     };
     show(cx, &s, refused.clone());
     let until = std::time::Instant::now() + std::time::Duration::from_millis(500);

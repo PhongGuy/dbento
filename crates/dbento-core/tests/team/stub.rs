@@ -13,6 +13,8 @@ pub enum Reply {
     /// A bodiless status with extra response headers.
     StatusWith(u16, Vec<(&'static str, String)>),
     Stream,
+    /// Nothing at all, as from a server that is gone.
+    HangUp,
 }
 
 #[derive(Default)]
@@ -154,6 +156,7 @@ fn serve(mut conn: TcpStream, inner: &Mutex<Inner>) {
             g.hits.push((verb, path, head, at));
             return;
         }
+        Some(Reply::HangUp) => return,
         Some(Reply::Json(code, body)) => (code, "application/json", body),
         Some(Reply::Status(code)) => (code, "text/plain", String::new()),
         Some(Reply::StatusWith(code, headers)) => {

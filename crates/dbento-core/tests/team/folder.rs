@@ -981,3 +981,41 @@ async fn a_push_answered_403_refreshes_the_role_and_holds_the_save_read_only() {
     );
     assert!(!tree.contains("queries/b.sql"), "{tree}");
 }
+
+#[tokio::test]
+async fn a_failed_sync_is_recorded_until_one_ends_well() {
+    let e = joined().await;
+    let failed = || {
+        let data = TeamFile::new(&e.paths.team).load().unwrap();
+        data.binding_for(&e.ws).unwrap().1.failed
+    };
+    let hook = e.bare.join("hooks/pre-receive");
+    e.sb.script(&hook, "cat >/dev/null\necho 'potluck-reject secret_value refs/heads/main dbento.toml password' >&2\nexit 1");
+    write(&e.ws, "queries/b.sql", "select 2;\n");
+    let done = e.sync().await.unwrap();
+    assert!(matches!(done.outcome, SyncOutcome::Refused(_)));
+    let refused = failed().expect("recorded").text;
+    assert!(refused.contains("dbento.toml"), "{refused}");
+    assert_eq!(done.binding.failed.map(|f| f.text), Some(refused.clone()));
+
+    // Nothing that only puts a sync off takes it back or replaces it.
+    let held = repo_lock(&e.ws, &e.sb.options()).unwrap();
+    let (t, p, w) = (Arc::clone(&e.tokens), e.paths.clone(), e.ws.clone());
+    let short = e.sb.options().lock_wait(Duration::from_millis(100));
+    let busy = blocking(move || team_sync(t.as_ref(), &p, &w, &short)).await;
+    assert!(busy.is_err(), "{busy:?}");
+    assert_eq!(failed().expect("kept").text, refused);
+    drop(held);
+
+    std::fs::remove_file(&hook).unwrap();
+    let away = e.sb.path().join("away.git");
+    std::fs::rename(&e.bare, &away).unwrap();
+    let why = e.sync().await.unwrap_err().to_string();
+    assert_eq!(failed().expect("replaced").text, why);
+    std::fs::rename(&away, &e.bare).unwrap();
+
+    // A sync that meets a conflict has done all it can.
+    e.sb.git(&e.mate, &["pull", "-q", "--rebase"]);
+    e.conflicted().await;
+    assert_eq!(failed(), None);
+}

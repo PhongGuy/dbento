@@ -707,6 +707,7 @@ Each conflict has its own number, and a higher one is newer. A second conflict o
 beside the first and never replaces it. The same text of the same file is kept once.
 
 - The versions move with the folder. A second clone or a git worktree has its own.
+- On Linux and macOS only you can read them. A file you settle has its usual rights again.
 - **Deleting the whole folder, or its `.git`, deletes them too.** Settle the conflicts first, or copy
   the files out.
 - `dbento team unlink` keeps them, and so does joining again in the same folder.

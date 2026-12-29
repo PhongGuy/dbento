@@ -15,7 +15,7 @@ use super::{GitError, GitOptions, SyncError, run};
 use crate::team::{Binding, Role};
 
 /// The paths a team workspace syncs; everything else stays local.
-const WORKSPACE_PATHS: [&str; 4] = ["dbento.toml", "queries", "snippets", ".gitignore"];
+pub(super) const WORKSPACE_PATHS: [&str; 4] = ["dbento.toml", "queries", "snippets", ".gitignore"];
 
 /// Whether a save takes every change of a file git holds at `path`. A root folder the team holds as
 /// a file is never saved.

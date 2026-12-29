@@ -1,27 +1,43 @@
-//! Keeps a text the user has to read in view while the sync goes on by itself.
+//! Keeps the last failure in view while the sync goes on by itself.
 
 use std::time::{Duration, Instant};
 
-use super::machine::SyncState;
-
-/// How long the text stays when the user does nothing.
-const STAYS: Duration = Duration::from_secs(600);
+use super::machine::SyncFailure;
 
 /// How soon after a cycle a change in the folder is taken for the cycle's own writing.
 const OWN: Duration = Duration::from_secs(10);
 
-/// A failure that a later cycle does not take back, such as files that were put back.
+/// The failures the user has to know of.
 #[derive(Debug, Default)]
 pub(crate) struct Told {
-    text: Option<(String, Instant)>,
+    /// The last failure, until a sync ends well.
+    failure: Option<SyncFailure>,
+    /// Files that were put back, which no later sync takes back: only the user, by going on.
+    put_back: Option<SyncFailure>,
     /// When the last cycle ended.
     cycled: Option<Instant>,
 }
 
 impl Told {
-    /// Keeps `text` in view from `now` on, in place of an older one.
-    pub(crate) fn tell(&mut self, text: String, now: Instant) {
-        self.text = Some((text, now + STAYS));
+    /// Starts with what an earlier run left.
+    pub(crate) fn new(failure: Option<SyncFailure>) -> Told {
+        Told {
+            failure,
+            ..Told::default()
+        }
+    }
+
+    /// A sync failed; `put_back` tells that it put files back.
+    pub(crate) fn failed(&mut self, failure: SyncFailure, put_back: bool) {
+        if put_back {
+            self.put_back = Some(failure.clone());
+        }
+        self.failure = Some(failure);
+    }
+
+    /// A sync ended well.
+    pub(crate) fn went_well(&mut self) {
+        self.failure = None;
     }
 
     /// A cycle ended.
@@ -29,9 +45,9 @@ impl Told {
         self.cycled = Some(now);
     }
 
-    /// The user asked for something, so the text was seen.
+    /// The user asked for something, so what was put back was seen.
     pub(crate) fn seen(&mut self) {
-        self.text = None;
+        self.put_back = None;
     }
 
     /// A file changed: by the user, unless a cycle has only just written.
@@ -41,72 +57,75 @@ impl Told {
         }
     }
 
-    /// What to show for `state`: the text for as long as it stays, but never in place of something
-    /// else that keeps the folder from syncing.
-    pub(crate) fn over(&self, state: SyncState, now: Instant) -> SyncState {
-        let passes = matches!(
-            state,
-            SyncState::Synced
-                | SyncState::Committing
-                | SyncState::Pulling
-                | SyncState::Pushing
-                | SyncState::ReadOnly
-                | SyncState::Conflicted(_)
-        );
-        match &self.text {
-            Some((text, until)) if passes && now < *until => SyncState::Failed(text.clone()),
-            _ => state,
-        }
+    /// The failure to show.
+    pub(crate) fn shown(&self) -> Option<&SyncFailure> {
+        self.failure.as_ref().or(self.put_back.as_ref())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
 
-    fn told(t0: Instant) -> Told {
-        let mut told = Told::default();
+    fn why(text: &str) -> SyncFailure {
+        SyncFailure::new(SystemTime::UNIX_EPOCH, text)
+    }
+
+    fn text(told: &Told) -> Option<&str> {
+        told.shown().map(|f| f.text.as_str())
+    }
+
+    #[test]
+    fn a_failure_goes_only_once_a_sync_ends_well() {
+        let t0 = Instant::now();
+        let mut told = Told::new(Some(why("old")));
+        assert_eq!(text(&told), Some("old"));
+        told.failed(why("new"), false);
         told.cycled(t0);
-        told.tell("why".into(), t0);
-        told
+        told.seen();
+        told.changed(t0 + 2 * OWN);
+        assert_eq!(text(&told), Some("new"));
+        told.went_well();
+        assert_eq!(text(&told), None);
     }
 
     #[test]
-    fn a_text_stays_over_what_the_sync_does_by_itself_and_no_longer_than_it_should() {
+    fn files_put_back_are_told_until_the_user_goes_on() {
         let t0 = Instant::now();
-        let mut kept = told(t0);
-        let why = SyncState::Failed("why".into());
-        kept.changed(t0 + OWN);
-        for state in [
-            SyncState::Pulling,
-            SyncState::Synced,
-            SyncState::ReadOnly,
-            SyncState::Conflicted(Vec::new()),
-        ] {
-            assert_eq!(kept.over(state, t0 + OWN), why);
-        }
-        for state in [
-            SyncState::Offline,
-            SyncState::SignedOut,
-            SyncState::Failed("another".into()),
-        ] {
-            assert_eq!(kept.over(state.clone(), t0), state);
-        }
-        assert_eq!(kept.over(SyncState::Synced, t0 + STAYS), SyncState::Synced);
-    }
-
-    #[test]
-    fn a_text_goes_once_the_user_asks_for_something_or_saves_a_file() {
-        let t0 = Instant::now();
-        let mut asked = told(t0);
+        let put_back = || {
+            let mut told = Told::default();
+            told.failed(why("put back"), true);
+            told.cycled(t0);
+            told
+        };
+        let mut asked = put_back();
+        asked.went_well();
+        // The undo and the cycle it set off wrote these.
+        asked.changed(t0 + OWN);
+        assert_eq!(text(&asked), Some("put back"));
         asked.seen();
-        assert_eq!(asked.over(SyncState::Synced, t0), SyncState::Synced);
-        let mut saved = told(t0);
-        // The cycle its undo set off writes as well.
-        saved.cycled(t0 + OWN);
+        assert_eq!(text(&asked), None);
+
+        let mut saved = put_back();
+        saved.went_well();
         saved.changed(t0 + 2 * OWN);
-        assert_ne!(saved.over(SyncState::Synced, t0 + OWN), SyncState::Synced);
-        saved.changed(t0 + 3 * OWN);
-        assert_eq!(saved.over(SyncState::Synced, t0 + OWN), SyncState::Synced);
+        assert_eq!(text(&saved), None);
+
+        let mut early = put_back();
+        early.seen();
+        assert_eq!(text(&early), Some("put back"), "no sync ended well yet");
+        early.went_well();
+        assert_eq!(text(&early), None);
+    }
+
+    #[test]
+    fn a_later_failure_does_not_bury_files_that_were_put_back() {
+        let mut told = Told::default();
+        told.failed(why("put back"), true);
+        told.failed(why("refused"), false);
+        assert_eq!(text(&told), Some("refused"));
+        told.went_well();
+        assert_eq!(text(&told), Some("put back"));
     }
 }

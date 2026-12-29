@@ -20,6 +20,8 @@ fn refused(text: &str) -> TeamView {
         unpushed: 1,
         last_synced: None,
         note: None,
+        conflicts: Vec::new(),
+        failed: None,
     }
 }
 

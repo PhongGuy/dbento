@@ -29,11 +29,19 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
         0 => word.to_owned(),
         n => format!("{word}, {n} not sent"),
     };
+    if view.left_to_tell().is_some() {
+        return "Sync failed".to_owned();
+    }
+    let files: HashSet<&str> = view.conflicts.iter().map(|c| c.path.as_str()).collect();
     #[allow(
         clippy::wildcard_enum_match_arm,
         reason = "SyncState is non_exhaustive; a state added later reads as a plain sync"
     )]
     match &view.state {
+        SyncState::Synced | SyncState::ReadOnly if !files.is_empty() => match files.len() {
+            1 => "Conflict in 1 file".to_owned(),
+            n => format!("Conflicts in {n} files"),
+        },
         SyncState::Synced => "Synced".to_owned(),
         SyncState::Committing => "Saving".to_owned(),
         SyncState::Pulling => "Pulling".to_owned(),
@@ -45,13 +53,6 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
         SyncState::GitMissing => "Git not found".to_owned(),
         SyncState::Busy => "Busy".to_owned(),
         SyncState::Refused(_) => "Push refused".to_owned(),
-        SyncState::Conflicted(open) => {
-            let files: HashSet<&str> = open.iter().map(|c| c.path.as_str()).collect();
-            match files.len() {
-                1 => "Conflict in 1 file".to_owned(),
-                n => format!("Conflicts in {n} files"),
-            }
-        }
         SyncState::Failed(_) => "Sync failed".to_owned(),
         SyncState::Unconfirmed(_) => "Confirm deletes".to_owned(),
         SyncState::BackBlocked { .. } => "Files in the way".to_owned(),
@@ -62,6 +63,9 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
 /// The chip's tooltip: a failure's reason, the open question, or why a read-only folder is not
 /// following.
 pub fn chip_detail(view: &TeamView) -> Option<String> {
+    if let Some(why) = view.left_to_tell() {
+        return Some(why.to_owned());
+    }
     #[allow(
         clippy::wildcard_enum_match_arm,
         reason = "only three states carry a detail; every other one has none"
@@ -102,7 +106,7 @@ pub fn chip(shell: &Entity<Shell>, session: &Entity<TeamSession>, cx: &App) -> A
     let view = session.read(cx).view();
     let says = chip_label(view);
     let detail = chip_tooltip(view, session.read(cx).revoke_note());
-    let retry = view.is_some_and(|v| retry_offered(&v.state));
+    let retry = view.is_some_and(|v| retry_offered(&v.state) || v.left_to_tell().is_some());
     let signed_out = view.is_some_and(|v| v.state == SyncState::SignedOut);
     let mut chip = ui::chip_base(cx)
         .id("team-status")
@@ -270,7 +274,7 @@ pub fn conflict_key(open: &[OpenConflict], at: usize) -> String {
     }
 }
 
-/// One row per open conflict while the state is Conflicted, all keyed by [`conflict_key`] with
+/// One row per open conflict while no sync is running, all keyed by [`conflict_key`] with
 /// `part_id`: row `team-conflict`, text `team-conflict-text`, buttons `team-conflict-reload`,
 /// `team-conflict-keep`, `team-conflict-compare`.
 pub fn conflict_banners(

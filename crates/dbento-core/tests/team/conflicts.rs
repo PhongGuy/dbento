@@ -633,3 +633,46 @@ mod unix {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_saved_copy_is_the_owner_s_alone_and_a_settled_file_is_not() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let t = Two::new();
+    write(&t.w, "notes.txt", "");
+    let plain = mode(&t.w.join("notes.txt"));
+    t.clash(A, Some("mine\n"), Some("theirs\n"));
+    t.clash("queries/b.sql", Some("mine\n"), Some("theirs\n"));
+    t.clash(A, Some("mine 2\n"), Some("theirs 2\n"));
+    t.clash("queries/b.sql", None, Some("theirs 2\n"));
+    let mut look = vec![t.w.join(".git/dbento-conflicts")];
+    let mut files = 0;
+    while let Some(at) = look.pop() {
+        if at.is_dir() {
+            assert_eq!(mode(&at), 0o700, "{}", at.display());
+            look.extend(fs::read_dir(&at).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            assert_eq!(mode(&at), 0o600, "{}", at.display());
+            files += 1;
+        }
+    }
+    assert_eq!(
+        files, 8,
+        "four conflicts with a text or mark and a note each"
+    );
+    let code = |rel: &str, at: usize| {
+        let open = t.open().into_iter().filter(|c| c.path == rel);
+        open.map(|c| c.code).nth(at).unwrap()
+    };
+    fs::set_permissions(t.w.join(A), fs::Permissions::from_mode(0o640)).unwrap();
+    t.settle(A, keep_both().copy(code(A, 1))).unwrap();
+    assert_eq!(mode(&t.w.join("queries/a_mine.sql")), plain);
+    t.settle(A, keep_mine()).unwrap();
+    assert_eq!(mode(&t.w.join(A)), 0o640);
+    let b = "queries/b.sql";
+    let how = keep_mine().copy(code(b, 1));
+    fs::remove_file(t.w.join(b)).unwrap();
+    t.settle(b, how).unwrap();
+    assert_eq!(mode(&t.w.join(b)), plain);
+}

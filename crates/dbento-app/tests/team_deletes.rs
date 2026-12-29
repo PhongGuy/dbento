@@ -143,7 +143,7 @@ fn files_the_team_changed_since_offer_to_sync_anyway(cx: &mut TestAppContext) {
     );
     click_id(cx, s.win, "team-deletes-confirm");
     wait_view(cx, &s, "the team's side", |v| {
-        matches!(v.state, SyncState::Conflicted(_))
+        !v.conflicts.is_empty() && v.state == SyncState::Synced
     });
     assert_eq!(fx.origin_show("queries/a.sql").as_deref(), Some("theirs\n"));
 }
@@ -160,6 +160,8 @@ fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
         unpushed: 0,
         last_synced: None,
         note: None,
+        conflicts: Vec::new(),
+        failed: None,
     };
     show(cx, &s, blocked);
     let texts = ["team-deletes-text".into()];

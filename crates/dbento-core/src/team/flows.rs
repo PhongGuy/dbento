@@ -8,15 +8,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::driver::ended_by;
+use super::machine::Ended;
 use super::settle::{second_name, settle_path};
 use super::{
-    AccountRecord, ApiError, BindingRecord, ConflictStore, OpenConflict, PotluckClient,
-    RemoteWorkspace, Role, ServerUrl, SyncOutcome, TeamAccount, TeamFile, TeamFileError, TeamToken,
-    TokenStore, public_url_of, sync_once,
+    AccountRecord, ApiError, BindingRecord, ConflictStore, FailureRecord, OpenConflict,
+    PotluckClient, RemoteWorkspace, Role, ServerUrl, SyncFailure, SyncOutcome, TeamAccount,
+    TeamFile, TeamFileError, TeamToken, TokenStore, public_url_of, sync_once,
 };
 use crate::git::run::{self, Reach};
 use crate::git::{
-    CloneError, GitError, GitOptions, SyncError, bring_back, clone, ensure_on_branch, set_up,
+    CloneError, GitError, GitOptions, SyncError, TeamDeletes, bring_back, clone, ensure_on_branch,
+    open_question, set_up,
 };
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
@@ -668,12 +671,38 @@ fn is_clone_of(binding: &super::Binding, git_url: &str, opts: &GitOptions) -> bo
 
 /// One sync of the folder bound at or around `dir`: refreshes the role, runs one git cycle
 /// and reports the connections the server's changes renamed. A git failure the server
-/// confirms as a rejected token is `SignedOut`.
+/// confirms as a rejected token is `SignedOut`. A failure is recorded in the team file until a
+/// sync ends well.
 pub fn team_sync(
     tokens: &dyn TokenStore,
     paths: &StatePaths,
     dir: &Path,
     base: &GitOptions,
+) -> Result<FolderSync, FolderSyncError> {
+    let mut offline = false;
+    let done = sync_folder(tokens, paths, dir, base, &mut offline);
+    if let Err(e) = &done
+        && !offline
+        && let Some(why) = lasting(e)
+    {
+        let file = TeamFile::new(&paths.team);
+        if let Some((folder, binding)) = file.load().ok().and_then(|d| d.binding_for(dir)) {
+            let failed = SyncFailure::new(SystemTime::now(), why);
+            // The error itself is what the caller has to hear of.
+            let _ = record_sync(&file, &folder, binding, false, Some(&failed));
+        }
+    }
+    done
+}
+
+/// [`team_sync`] without the record of a failure; `offline` tells that git failed for want of a
+/// server.
+fn sync_folder(
+    tokens: &dyn TokenStore,
+    paths: &StatePaths,
+    dir: &Path,
+    base: &GitOptions,
+    offline: &mut bool,
 ) -> Result<FolderSync, FolderSyncError> {
     let file = TeamFile::new(&paths.team);
     let data = file.load().map_err(FolderSyncError::File)?;
@@ -728,11 +757,12 @@ pub fn team_sync(
                     GitFailure::NoAccess => return Err(FolderSyncError::NoAccess),
                     GitFailure::Demoted(rec) => {
                         match sync_once(&rec.to_binding(&folder), token.expose(), paths, base) {
-                            Ok(outcome) => (rec, outcome),
+                            Ok(outcome) => (*rec, outcome),
                             Err(e) => return Err(FolderSyncError::Sync(e)),
                         }
                     }
-                    GitFailure::Offline | GitFailure::Other => {
+                    unexplained @ (GitFailure::Offline | GitFailure::Other) => {
+                        *offline = matches!(unexplained, GitFailure::Offline);
                         return Err(FolderSyncError::Sync(SyncError::Git(e)));
                     }
                 }
@@ -745,11 +775,20 @@ pub fn team_sync(
         _ => Vec::new(),
     };
 
-    let binding = match outcome {
-        SyncOutcome::Synced | SyncOutcome::ReadOnly => stamp_synced(&file, &folder, binding)?,
-        SyncOutcome::Conflicted(_) | SyncOutcome::Refused(_) | SyncOutcome::ReadOnlyBlocked(_) => {
-            binding
+    let now = SystemTime::now();
+    let (matched, failed) = match &outcome {
+        SyncOutcome::Synced | SyncOutcome::ReadOnly => (true, None),
+        SyncOutcome::Conflicted(_) => (false, None),
+        SyncOutcome::Refused(refusal) => (false, Some(SyncFailure::refused(now, refusal.clone()))),
+        SyncOutcome::ReadOnlyBlocked(block) => {
+            (false, Some(SyncFailure::new(now, block.to_string())))
         }
+    };
+    let recorded = record_sync(&file, &folder, binding.clone(), matched, failed.as_ref());
+    let binding = match recorded {
+        Err(e) if matched => return Err(e),
+        // What the server refused matters more than that it could not be recorded.
+        recorded => recorded.unwrap_or(binding),
     };
     Ok(FolderSync {
         dir: folder,
@@ -782,7 +821,7 @@ pub(crate) enum GitFailure {
     /// The server no longer accepts the token.
     SignedOut,
     /// The account may no longer push; the binding as now recorded.
-    Demoted(BindingRecord),
+    Demoted(Box<BindingRecord>),
     /// The workspace is gone from the account's list.
     NoAccess,
     /// The server cannot be reached.
@@ -806,38 +845,79 @@ pub(crate) fn diagnose(
         Ok(_) | Err(_) => {}
     }
     match refresh_role(tokens, paths, folder) {
-        Ok(rec) if rec.to_binding(folder).role == Role::Read => GitFailure::Demoted(rec),
+        Ok(rec) if rec.to_binding(folder).role == Role::Read => GitFailure::Demoted(Box::new(rec)),
         Err(RefreshError::NoAccess) => GitFailure::NoAccess,
         Ok(_) | Err(_) => GitFailure::Other,
     }
 }
 
-/// Records now as the folder's last sync, unless it was unbound meanwhile.
-pub(crate) fn stamp_synced(
+/// Records how a sync of the folder went, unless it was unbound meanwhile: now as its last sync
+/// when it `matched` the server, and the failure to show from here on.
+pub(crate) fn record_sync(
     file: &TeamFile,
     folder: &Path,
     mut binding: BindingRecord,
+    matched: bool,
+    failed: Option<&SyncFailure>,
 ) -> Result<BindingRecord, FolderSyncError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default();
-    binding.last_synced = Some(now);
+    let failed = failed.map(FailureRecord::of);
+    if !matched && binding.failed == failed {
+        return Ok(binding);
+    }
+    let enter = |binding: &mut BindingRecord| {
+        if matched {
+            binding.last_synced = Some(now);
+        }
+        binding.failed.clone_from(&failed);
+    };
+    enter(&mut binding);
     let key = folder.to_string_lossy().into_owned();
-    let stamped = file
+    let recorded = file
         .update(|d| {
             let mut current = d.bindings().get(&key).cloned()?;
-            current.last_synced = Some(now);
+            enter(&mut current);
             Some(d.put_binding(folder, current.clone()).map(|()| current))
         })
         .map_err(FolderSyncError::File)?;
-    match stamped {
+    match recorded {
         Some(Ok(current)) => Ok(current),
         Some(Err(e)) => Err(FolderSyncError::File(TeamFileError::Io {
             path: file.path().to_owned(),
             message: e.to_string(),
         })),
         None => Ok(binding),
+    }
+}
+
+/// What a sync that ended with `e` leaves to be told; nothing where it only did not get to run.
+fn lasting(e: &FolderSyncError) -> Option<String> {
+    match e {
+        FolderSyncError::Sync(e) => match ended_by(e) {
+            Ended::Failed(why) | Ended::PutBack(why) => Some(why),
+            Ended::Synced
+            | Ended::ReadOnly
+            | Ended::Blocked(_)
+            | Ended::Refused(_)
+            | Ended::Busy
+            | Ended::Offline
+            | Ended::SignedOut
+            | Ended::GitMissing
+            | Ended::Unconfirmed(_)
+            | Ended::BackBlocked(_)
+            | Ended::PollSame => None,
+        },
+        FolderSyncError::Api(ApiError::Offline(_) | ApiError::Unauthenticated)
+        | FolderSyncError::NotBound
+        | FolderSyncError::NotSignedIn { .. }
+        | FolderSyncError::SignedOut { .. }
+        | FolderSyncError::File(_) => None,
+        FolderSyncError::NoAccess | FolderSyncError::Api(_) | FolderSyncError::Tokens(_) => {
+            Some(e.to_string())
+        }
     }
 }
 
@@ -874,6 +954,26 @@ pub fn team_conflicts(
     ConflictStore::open(paths, &folder, opts)
         .and_then(|store| store.list(opts))
         .map_err(FolderSyncError::Sync)
+}
+
+/// The question the next sync of the folder bound at or around `dir` would ask before it deletes
+/// files for the team, as far as the last fetch tells; `None` when it would ask nothing, as for a
+/// reader. Without the lock and the server, and it changes neither the folder, the index nor the
+/// branch. While a sync runs or after one that was cut off it fails with `UnderWay`.
+pub fn team_question(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+) -> Result<Option<TeamDeletes>, FolderSyncError> {
+    let data = TeamFile::new(&paths.team)
+        .load()
+        .map_err(FolderSyncError::File)?;
+    let (folder, record) = data.binding_for(dir).ok_or(FolderSyncError::NotBound)?;
+    let binding = record.to_binding(&folder);
+    match binding.role {
+        Role::Read => Ok(None),
+        Role::Write => open_question(&binding, opts).map_err(FolderSyncError::Sync),
+    }
 }
 
 /// Settles one conflict on `rel` in the folder bound at or around `dir`, as `how` says, and

@@ -26,11 +26,13 @@ pub use driver::{SyncConfig, TeamError, TeamSync};
 pub use flows::{
     Credential, FolderSync, FolderSyncError, JoinError, LoginError, LogoutError, LogoutReport,
     RefreshError, Resolution, Settle, TeamResolveError, WorkspacesError, refresh_role,
-    team_bring_back, team_conflicts, team_join, team_login, team_logout, team_resolve, team_sync,
-    team_workspaces,
+    team_bring_back, team_conflicts, team_join, team_login, team_logout, team_question,
+    team_resolve, team_sync, team_workspaces,
 };
-pub use machine::{SyncState, SyncStatus};
-pub use team_file::{AccountRecord, BindingRecord, TeamData, TeamFile, TeamFileError};
+pub use machine::{SyncFailure, SyncState, SyncStatus};
+pub use team_file::{
+    AccountRecord, BindingRecord, FailureRecord, TeamData, TeamFile, TeamFileError,
+};
 pub(crate) use toml_merge::merge_workspace_text;
 
 use crate::git::run::{self, Reach};

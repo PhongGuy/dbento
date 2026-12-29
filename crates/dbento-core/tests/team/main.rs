@@ -26,6 +26,7 @@ mod session;
 mod shapes;
 #[cfg(unix)]
 mod squash;
+mod status;
 mod stub;
 mod support;
 mod sync;

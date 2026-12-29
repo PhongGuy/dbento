@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use dbento_core::file_look::{Look, too_many_files};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    BindingRecord, GitOptions, OpenConflict, Resolution, Settle, SyncConfig, SyncState, SyncStatus,
-    TeamDeletes, TeamFile, TeamSync, TokenStore,
+    BindingRecord, GitOptions, OpenConflict, Resolution, Settle, SyncConfig, SyncFailure,
+    SyncState, SyncStatus, TeamDeletes, TeamFile, TeamSync, TokenStore,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Subscription, Task};
 
@@ -97,6 +97,29 @@ pub struct TeamView {
     pub last_synced: Option<SystemTime>,
     /// Why a read-only folder is not following the server, when it is not.
     pub note: Option<String>,
+    /// The conflicts that wait for a choice.
+    pub conflicts: Vec<OpenConflict>,
+    /// The last failure, until a sync ends well.
+    pub failed: Option<SyncFailure>,
+}
+
+impl TeamView {
+    /// Whether nothing keeps the folder from syncing and no sync is running.
+    fn at_rest(&self) -> bool {
+        matches!(self.state, SyncState::Synced | SyncState::ReadOnly)
+    }
+
+    /// What went wrong although the sync goes on: the last choice for a conflict, or files that
+    /// were put back.
+    pub fn left_to_tell(&self) -> Option<&str> {
+        if !self.at_rest() {
+            return None;
+        }
+        // The note has its own label.
+        let failed = self.failed.as_ref().filter(|_| self.note.is_none());
+        let choice = self.conflicts.iter().find_map(|c| c.why.as_deref());
+        choice.or(failed.map(|f| f.text.as_str()))
+    }
 }
 
 impl From<SyncStatus> for TeamView {
@@ -106,6 +129,8 @@ impl From<SyncStatus> for TeamView {
             unpushed: s.unpushed,
             last_synced: s.last_synced,
             note: s.note,
+            conflicts: s.conflicts,
+            failed: s.failed,
         }
     }
 }
@@ -157,6 +182,8 @@ impl TeamSession {
                     unpushed: 0,
                     last_synced: None,
                     note: None,
+                    conflicts: Vec::new(),
+                    failed: None,
                 }),
             ),
         };
@@ -327,14 +354,8 @@ pub fn saved_text(conflict: &OpenConflict) -> Option<String> {
 }
 
 fn open_conflicts(view: Option<&TeamView>) -> &[OpenConflict] {
-    #[allow(
-        clippy::wildcard_enum_match_arm,
-        reason = "only Conflicted carries files; every other state has none"
-    )]
-    match view.map(|v| &v.state) {
-        Some(SyncState::Conflicted(open)) => open,
-        _ => &[],
-    }
+    view.filter(|v| v.at_rest())
+        .map_or(&[], |v| v.conflicts.as_slice())
 }
 
 impl Drop for TeamSession {

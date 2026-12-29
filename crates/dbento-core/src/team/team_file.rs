@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Binding, Role, ServerUrl, TeamAccount};
+use super::{Binding, Role, ServerUrl, SyncFailure, TeamAccount};
 
 /// Why the team file could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -233,6 +234,36 @@ pub struct BindingRecord {
     /// When the folder last synced, in unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_synced: Option<u64>,
+    /// How the last sync failed, until one ends well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<FailureRecord>,
+}
+
+/// A failed sync.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureRecord {
+    /// When it failed, in unix seconds.
+    pub at: u64,
+    /// The reason, for the user.
+    pub text: String,
+}
+
+impl FailureRecord {
+    pub(crate) fn of(failure: &SyncFailure) -> FailureRecord {
+        let since = failure.at.duration_since(UNIX_EPOCH);
+        FailureRecord {
+            at: since.map(|d| d.as_secs()).unwrap_or_default(),
+            text: failure.text.clone(),
+        }
+    }
+
+    pub(crate) fn failure(&self) -> SyncFailure {
+        SyncFailure::new(
+            UNIX_EPOCH + Duration::from_secs(self.at),
+            self.text.as_str(),
+        )
+    }
 }
 
 impl BindingRecord {
@@ -255,6 +286,7 @@ impl BindingRecord {
             branch: branch.to_owned(),
             role: role.to_owned(),
             last_synced: None,
+            failed: None,
         }
     }
 
@@ -341,6 +373,23 @@ mod tests {
                 .all(|n| n == "team.json" || n == "team.json.lock"),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn a_failure_is_written_beside_the_last_sync_and_read_back() {
+        let mut bound = binding();
+        bound.failed = Some(FailureRecord {
+            at: 7,
+            text: "why".to_owned(),
+        });
+        let json = serde_json::to_value(&bound).unwrap();
+        assert_eq!(json["failed"], serde_json::json!({"at": 7, "text": "why"}));
+        assert_eq!(
+            serde_json::from_value::<BindingRecord>(json).unwrap(),
+            bound
+        );
+        let without = serde_json::to_value(binding()).unwrap();
+        assert!(without.get("failed").is_none());
     }
 
     #[test]

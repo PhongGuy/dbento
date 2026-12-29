@@ -1,7 +1,7 @@
 //! The status-bar team chip: its label per state, its retry, and its absence outside team mode.
 use dbento_app::team::TeamView;
 use dbento_app::team_view::{chip_detail, chip_label, retry_offered};
-use dbento_core::SyncState;
+use dbento_core::{SyncFailure, SyncState};
 use gpui_kit::TestAppContext;
 
 use crate::support::team::{show, start_on, team_fx, team_fx_with, team_started, wait_view};
@@ -13,6 +13,8 @@ fn v(state: SyncState, unpushed: u32) -> TeamView {
         unpushed,
         last_synced: None,
         note: None,
+        conflicts: Vec::new(),
+        failed: None,
     }
 }
 
@@ -31,13 +33,20 @@ fn each_state_has_its_label() {
         (v(SyncState::SignedOut, 1), "Signed out, 1 not sent"),
         (v(SyncState::GitMissing, 0), "Git not found"),
         (v(SyncState::Busy, 0), "Busy"),
-        (v(SyncState::Conflicted(vec![]), 0), "Conflicts in 0 files"),
         (v(SyncState::Failed("boom".into()), 0), "Sync failed"),
     ];
     for (view, want) in cases {
         assert_eq!(chip_label(Some(&view)), want, "{view:?}");
     }
+    let why = SyncFailure::new(std::time::SystemTime::UNIX_EPOCH, "put back");
+    let mut told = v(SyncState::Synced, 0);
+    told.failed = Some(why.clone());
+    assert_eq!(chip_label(Some(&told)), "Sync failed");
+    assert_eq!(chip_detail(&told).as_deref(), Some("put back"));
+    told.state = SyncState::Pulling;
+    assert_eq!(chip_label(Some(&told)), "Pulling");
     let mut ro = v(SyncState::ReadOnly, 0);
+    ro.failed = Some(why);
     ro.note = Some("local edits overlap the server's".into());
     assert_eq!(chip_label(Some(&ro)), "Read only, not following");
     assert_eq!(

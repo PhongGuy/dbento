@@ -4083,6 +4083,8 @@ impl Shell {
                             unpushed: view.as_ref().map_or(0, |v| v.unpushed),
                             last_synced: view.and_then(|v| v.last_synced),
                             note: None,
+                            conflicts: Vec::new(),
+                            failed: None,
                         },
                         cx,
                     );

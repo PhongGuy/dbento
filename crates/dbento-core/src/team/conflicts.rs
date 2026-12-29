@@ -41,6 +41,8 @@ pub struct OpenConflict {
     /// Whether the folder now holds a text that is neither the one the pull put there nor the
     /// local side, so that keeping mine has to ask.
     pub changed: bool,
+    /// Why the user's last choice for it failed, as far as the running sync knows.
+    pub why: Option<String>,
 }
 
 /// What a pull put at a conflicted path.
@@ -258,6 +260,7 @@ impl ConflictStore {
                     There::Nothing | There::Folder => false,
                     There::File(_) | There::Link(_) | There::Other => !as_put && !as_mine,
                 },
+                why: None,
             }
         });
         Ok(list.collect())
@@ -411,7 +414,7 @@ impl ConflictStore {
         let known = if known { "team" } else { "asked" };
         let about = format!("{agreed}\n{known}\n{}\n", mine.unwrap_or("-"));
         let file = on_disk(&dir.join(OLD), path);
-        fs::create_dir_all(file.parent().unwrap_or(&dir))?;
+        create_private(file.parent().unwrap_or(&dir))?;
         write_synced(&dir.join(ABOUT), about.as_bytes(), &self.root)?;
         Ok(Moving { dir, file })
     }
@@ -605,14 +608,29 @@ fn files_in(dir: &Path) -> io::Result<Vec<(Vec<u8>, PathBuf)>> {
     Ok(found)
 }
 
-/// Writes a new file with the folders above it, and sees them to the disk up to `root`.
+/// Creates `folder` and what is missing above it for the owner alone: somebody who may read the
+/// workspace may not read what was in it once.
+fn create_private(folder: &Path) -> io::Result<()> {
+    let mut all = fs::DirBuilder::new();
+    all.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut all, 0o700);
+    all.create(folder)
+}
+
+/// Writes a new file for the owner alone, with the folders above it, and sees them to the disk up
+/// to `root`.
 fn write_synced(path: &Path, text: &[u8], root: &Path) -> io::Result<()> {
     let folders = path.ancestors().skip(1);
     let folders: Vec<&Path> = folders.take_while(|f| f.starts_with(root)).collect();
     if let Some(folder) = folders.first() {
-        fs::create_dir_all(folder)?;
+        create_private(folder)?;
     }
-    let mut file = fs::File::create(path)?;
+    let mut file = fs::File::options();
+    file.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+    let mut file = file.open(path)?;
     file.write_all(text)?;
     file.sync_all()?;
     for folder in folders {

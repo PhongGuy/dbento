@@ -408,8 +408,14 @@ fn watch_lost(reason: &str) {
     );
 }
 
-/// An end state as `--watch` compares it: the state, its read-only note and, for a sync, when.
-type EndState = (SyncState, Option<String>, Option<SystemTime>);
+/// An end state as `--watch` compares it: the state, its read-only note, for a sync, when, and
+/// the open conflicts.
+type EndState = (
+    SyncState,
+    Option<String>,
+    Option<SystemTime>,
+    Vec<OpenConflict>,
+);
 
 /// Turns `--watch` statuses into lines: one per new end state, none for progress.
 struct Printer {
@@ -426,6 +432,7 @@ impl Printer {
             state,
             note,
             last_synced,
+            conflicts,
             ..
         } = status;
         if matches!(
@@ -438,37 +445,39 @@ impl Printer {
         let stamp = (state == SyncState::Synced)
             .then_some(last_synced)
             .flatten();
-        let end = (state, note, stamp);
+        let end = (state, note, stamp, conflicts);
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_ref() == Some(&end) {
             return;
         }
         let name = &self.name;
         match &end {
-            (SyncState::Synced, _, _) => println!("synced {name}"),
-            (SyncState::ReadOnly, None, _) => println!("read-only: following {name}"),
-            (SyncState::ReadOnly, Some(note), _) => {
+            (SyncState::Synced | SyncState::ReadOnly, _, _, open) if !open.is_empty() => {
+                print_conflicts(&self.dir, open);
+            }
+            (SyncState::Synced, ..) => println!("synced {name}"),
+            (SyncState::ReadOnly, None, ..) => println!("read-only: following {name}"),
+            (SyncState::ReadOnly, Some(note), ..) => {
                 println!("read-only: {name} not updated; {note}");
             }
-            (SyncState::Refused(refusal), _, _) => print_refused(refusal),
-            (SyncState::Conflicted(files), _, _) => print_conflicts(&self.dir, files),
-            (SyncState::Offline, _, _) => println!("offline; retrying"),
-            (SyncState::Busy, _, _) => {
+            (SyncState::Refused(refusal), ..) => print_refused(refusal),
+            (SyncState::Offline, ..) => println!("offline; retrying"),
+            (SyncState::Busy, ..) => {
                 println!("busy: another Dbento is syncing this workspace; retrying");
             }
-            (SyncState::Failed(text), _, _) => println!("error: {text}"),
-            (SyncState::SignedOut, _, _) => {
+            (SyncState::Failed(text), ..) => println!("error: {text}"),
+            (SyncState::SignedOut, ..) => {
                 eprintln!(
                     "error: signed out of {}; run dbento team login",
                     self.server
                 );
                 self.code.store(Exit::SignedOut as i32, Ordering::SeqCst);
             }
-            (SyncState::Unconfirmed(deletes), _, _) => {
+            (SyncState::Unconfirmed(deletes), ..) => {
                 let exit = unanswered(deletes, deletes);
                 self.code.store(exit as i32, Ordering::SeqCst);
             }
-            (SyncState::GitMissing, _, _) => {
+            (SyncState::GitMissing, ..) => {
                 eprintln!("error: git is not installed");
                 self.code.store(Exit::Failed as i32, Ordering::SeqCst);
             }
