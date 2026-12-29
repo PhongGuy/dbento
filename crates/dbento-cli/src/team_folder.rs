@@ -562,7 +562,7 @@ impl Printer {
             *told = unknown;
         }
         let mut last = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
-        if *last != left_out {
+        if !team_left_out::is_same_note(&last, &left_out) {
             // For a reader the files stay all the same: they send nothing.
             if !reads {
                 team_left_out::changed(&left_out);

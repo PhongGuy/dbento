@@ -175,6 +175,32 @@ fn the_other_files_a_rule_hides_are_named_and_adding_one_by_force_sends_it_alone
     assert_eq!(read(&mate, "queries/.env"), None);
 }
 
+#[test]
+fn files_that_come_and_go_beside_an_open_one_are_not_among_the_others() {
+    let sb = Sandbox::new();
+    let (w, _) = with_rules(&sb, RULES, "queries/\n");
+    write(&w, NEW, "mine\n");
+    let before = only(&sb, &w);
+    for name in [
+        ".new.sql.swp",
+        ".new.sql.swo",
+        "deep/.new.sql.swx",
+        "new.sql~",
+        ".dbento-export-1",
+        ".dbento-link-1",
+        ".dbento.toml.edit.tmp",
+    ] {
+        write(&w, &format!("queries/{name}"), "x\n");
+    }
+    assert_eq!(only(&sb, &w), before);
+    let kept = [".env", ".swp.txt", "a.swp", "notes.tmp"];
+    for name in kept {
+        write(&w, &format!("queries/{name}"), "x\n");
+    }
+    let named = kept.map(|name| format!("queries/{name}"));
+    assert_eq!(only(&sb, &w).others, named);
+}
+
 /// Follows what a note of `left` advises for whoever wants no note.
 fn silence(w: &Path, left: &LeftOut) {
     let said = left.to_string();

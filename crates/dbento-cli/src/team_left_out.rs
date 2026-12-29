@@ -46,6 +46,13 @@ pub(crate) fn in_status(paths: &StatePaths, dir: &Path) {
     print(&rest);
 }
 
+/// Whether `now` tells of the same files for the same reasons as `last`. What else a rule hides comes
+/// and goes and is no news by itself.
+pub(crate) fn is_same_note(last: &[LeftOut], now: &[LeftOut]) -> bool {
+    let is_same = |(a, b): (&LeftOut, &LeftOut)| a.why == b.why && a.paths == b.paths;
+    last.len() == now.len() && last.iter().zip(now).all(is_same)
+}
+
 /// For `--watch`: `now` in place of what was told last.
 pub(crate) fn changed(now: &[LeftOut]) {
     if now.is_empty() {

@@ -178,7 +178,8 @@ async fn watch_prints_the_note_once_and_when_it_is_over() {
         let text = std::fs::read_to_string(ws.join("dbento.toml")).unwrap();
         std::fs::write(ws.join("dbento.toml"), format!("{text}\n# more\n")).unwrap();
         let again = until("synced");
-        // Looks go on meanwhile.
+        // Looks go on meanwhile, and another file that the rule hides is not worth a second note.
+        std::fs::write(ws.join("queries/notes.txt"), "x\n").unwrap();
         std::thread::sleep(Duration::from_secs(1));
         std::fs::write(ws.join(".gitignore"), "*.db\n").unwrap();
         let over = until("nothing left to tell");

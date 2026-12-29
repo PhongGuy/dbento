@@ -123,6 +123,7 @@ fn hide_is_for_one_reason_as_long_as_it_stands(cx: &mut TestAppContext) {
     // More files, or the same rule on another line, are no new reason.
     let mut more = other(first, 9, "queries/");
     more.paths.push("queries/d.sql".to_owned());
+    more.others.push("queries/notes.txt".to_owned());
     show(cx, &s, with(&view, SyncState::Pulling, &[&more]));
     assert!(!present(cx, s.win, "team-left-out"));
     let changed = other(first, 1, "queries/*");

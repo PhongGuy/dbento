@@ -329,7 +329,7 @@ pub(crate) fn left_out(
         let list = ["ls-files", "-z", "-o", "-i", "--exclude-standard", "--"];
         let ignored = local(&[&list, &roots[..]].concat(), dir, opts)?;
         let mine: Vec<&[u8]> = paths(&ignored)
-            .filter(|path| kind(path).is_some() || !(broad.is_empty() || stays_anyway(path)))
+            .filter(|path| kind(path).is_some() || !(broad.is_empty() || is_no_other(path)))
             .filter(|path| is_plain_file(dir, path))
             .collect();
         let mut rules = hidden(dir, mine.iter().copied(), opts)?;
@@ -519,6 +519,16 @@ fn kind(path: &[u8]) -> Option<&'static str> {
 /// Whether Dbento writes such a file beside one it replaces.
 fn is_temporary(name: &[u8]) -> bool {
     name.starts_with(b".dbento-export-")
+}
+
+/// Whether nobody needs to hear that a new file at `path` may go to the team: a save leaves it out,
+/// or an editor or Dbento writes it beside an open file and takes it away again.
+fn is_no_other(path: &[u8]) -> bool {
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+    let ends = |all: &[&str]| all.iter().any(|end| name.ends_with(end.as_bytes()));
+    let is_swap = name.starts_with(b".") && ends(&[".swp", ".swo", ".swx"]);
+    let is_ours = name.starts_with(b".dbento-") || name.starts_with(b".dbento.") && ends(&[".tmp"]);
+    stays_anyway(path) || is_swap || is_ours || ends(&["~"])
 }
 
 /// Whether a save leaves out a new file at `path` whatever the rules say, as [`ALWAYS_LOCAL`] has it.
