@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use super::Role;
-use crate::git::{ConflictFile, Refusal};
+use crate::git::{ConflictFile, Refusal, TeamDeletes};
 
 /// Where a bound folder's sync stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +34,15 @@ pub enum SyncState {
     Conflicted(Vec<ConflictFile>),
     /// The cycle failed for this reason; the next trigger retries.
     Failed(String),
+    /// The sync would delete these files for the whole team, so it waits for an answer; nothing is
+    /// sent until then, or until the files are back.
+    Unconfirmed(TeamDeletes),
+    /// The files could not be brought back, as these paths are in the way; the next cycle that has
+    /// to ask is `Unconfirmed` again.
+    BackBlocked {
+        /// What is in the way, relative to the workspace, `/`-separated and sorted.
+        paths: Vec<String>,
+    },
 }
 
 /// What a bound folder's sync reports to its viewer.
@@ -68,6 +77,8 @@ pub(crate) enum Input {
     Changed,
     /// The viewer asked to sync now.
     Flush,
+    /// The viewer answered the question of `Unconfirmed`.
+    Answered,
     /// The viewer asked to retry whatever held the sync.
     Retry,
     /// The server's branch moved.
@@ -100,6 +111,8 @@ pub(crate) enum Ended {
     SignedOut,
     GitMissing,
     Failed(String),
+    Unconfirmed(TeamDeletes),
+    BackBlocked(Vec<String>),
     /// A poll found the server's branch where it was.
     PollSame,
 }
@@ -207,6 +220,13 @@ impl Machine {
             Input::Flush => {
                 self.mark_dirty();
                 if self.trigger(Trigger::Change) {
+                    self.due_now = true;
+                }
+            }
+            Input::Answered => {
+                self.mark_dirty();
+                if self.trigger(Trigger::Change) {
+                    self.state = SyncState::Committing;
                     self.due_now = true;
                 }
             }
@@ -329,6 +349,10 @@ impl Machine {
             Role::Read => {
                 if self.state == SyncState::Synced {
                     self.state = SyncState::ReadOnly;
+                } else if self.asking() && self.trigger(Trigger::Remote) {
+                    // A reader deletes nothing for the team, so there is nothing left to ask.
+                    self.state = SyncState::ReadOnly;
+                    self.due_now = true;
                 }
             }
             Role::Write => {
@@ -338,6 +362,14 @@ impl Machine {
                 }
             }
         }
+    }
+
+    /// Whether missing files wait for the viewer.
+    fn asking(&self) -> bool {
+        matches!(
+            self.state,
+            SyncState::Unconfirmed(_) | SyncState::BackBlocked { .. }
+        )
     }
 
     /// The state a folder with nothing outstanding is in.
@@ -352,17 +384,30 @@ impl Machine {
         let was = std::mem::replace(&mut self.running, Running::Idle);
         let keeps_dirty = matches!(
             ended,
-            Ended::Busy | Ended::Offline | Ended::GitMissing | Ended::Failed(_) | Ended::PollSame
+            Ended::Busy
+                | Ended::Offline
+                | Ended::GitMissing
+                | Ended::Failed(_)
+                | Ended::Unconfirmed(_)
+                | Ended::BackBlocked(_)
+                | Ended::PollSame
         );
         if was == Running::Cycle && !keeps_dirty {
             self.dirty = self.dirtied_while_running;
         }
         // A signed-out commit that fails or meets a lock is still signed out.
-        let still_signed_out =
-            self.hold == Hold::SignedOut && matches!(ended, Ended::Busy | Ended::Failed(_));
+        let still_signed_out = self.hold == Hold::SignedOut
+            && matches!(
+                ended,
+                Ended::Busy | Ended::Failed(_) | Ended::BackBlocked(_)
+            );
         let (state, hold) = match ended {
             Ended::PollSame => {
                 if matches!(self.state, SyncState::Busy | SyncState::Offline) {
+                    self.due_now = true;
+                } else if self.asking() {
+                    // The files may be back without the folder watcher having told.
+                    self.hold = Hold::None;
                     self.due_now = true;
                 }
                 return;
@@ -376,6 +421,8 @@ impl Machine {
             Ended::Refused(refusal) => (SyncState::Refused(refusal), Hold::Refused),
             Ended::GitMissing => (SyncState::GitMissing, Hold::GitMissing),
             Ended::Failed(why) => (SyncState::Failed(why), Hold::Failed),
+            Ended::Unconfirmed(asked) => (SyncState::Unconfirmed(asked), Hold::Failed),
+            Ended::BackBlocked(paths) => (SyncState::BackBlocked { paths }, Hold::Failed),
         };
         // A change made while the cycle ran would have released a refused or failed hold.
         let released = was == Running::Cycle && self.dirtied_while_running;
@@ -620,5 +667,95 @@ mod tests {
                 "{end:?} still only commits"
             );
         }
+    }
+
+    fn asked() -> TeamDeletes {
+        TeamDeletes::for_tests(&["queries/a.sql", "queries/b.sql"], &[])
+    }
+
+    #[test]
+    fn a_question_waits_for_a_trigger_and_a_poll_looks_at_the_files_again() {
+        let question = SyncState::Unconfirmed(asked());
+        let (mut m, t0) = after_start(Role::Write, Ended::Unconfirmed(asked()));
+        assert_eq!(m.state(), &question);
+        assert_eq!(m.next(t0), Action::Wait(Some(t0 + s(60))));
+        assert_eq!(m.next(t0 + s(60)), Action::Poll);
+        m.on(Input::Ended(Ended::PollSame), t0 + s(60));
+        assert_eq!(m.state(), &question);
+        assert_eq!(
+            m.next(t0 + s(60)),
+            Action::Run(Cycle::Sync),
+            "the folder watcher may have missed that they are back"
+        );
+        m.on(Input::Ended(Ended::Unconfirmed(asked())), t0 + s(60));
+        assert_eq!(m.state(), &question);
+        m.on(Input::RemoteMoved, t0 + s(61));
+        assert_eq!(m.next(t0 + s(61)), Action::Run(Cycle::Sync));
+        m.on(Input::Ended(Ended::Synced), t0 + s(61));
+        assert_eq!(m.state(), &SyncState::Synced);
+    }
+
+    #[test]
+    fn an_answer_takes_the_question_away_and_runs_at_once() {
+        let (mut m, t0) = after_start(Role::Write, Ended::Unconfirmed(asked()));
+        m.on(Input::Answered, t0);
+        assert_eq!(m.state(), &SyncState::Committing);
+        assert_eq!(m.next(t0), Action::Run(Cycle::Sync));
+    }
+
+    #[test]
+    fn a_question_goes_when_the_folder_can_no_longer_send_anything() {
+        let (mut m, t0) = after_start(Role::Write, Ended::Unconfirmed(asked()));
+        m.on(Input::Role(Role::Read), t0);
+        assert_eq!(m.state(), &SyncState::ReadOnly);
+        assert_eq!(m.next(t0), Action::Run(Cycle::PullOnly));
+        m.on(Input::Ended(Ended::ReadOnly), t0);
+        m.on(Input::Role(Role::Write), t0);
+        assert_eq!(m.next(t0), Action::Run(Cycle::Sync), "asks a writer again");
+
+        let (mut m, t0) = after_start(Role::Write, Ended::Unconfirmed(asked()));
+        m.on(Input::SignedOut, t0);
+        assert_eq!(m.state(), &SyncState::SignedOut);
+        for (poll, shows) in [
+            (Ended::Offline, SyncState::Offline),
+            (Ended::Failed("why".into()), SyncState::Failed("why".into())),
+        ] {
+            let (mut m, t0) = after_start(Role::Write, Ended::Unconfirmed(asked()));
+            assert_eq!(m.next(t0 + s(60)), Action::Poll);
+            m.on(Input::Ended(poll), t0 + s(60));
+            assert_eq!(m.state(), &shows);
+        }
+    }
+
+    fn blocked() -> Vec<String> {
+        vec!["queries/a.sql".into()]
+    }
+
+    #[test]
+    fn a_blocked_bring_back_is_told_until_a_cycle_asks_again() {
+        let told = SyncState::BackBlocked { paths: blocked() };
+        let (mut m, t0) = after_start(Role::Write, Ended::Unconfirmed(asked()));
+        m.on(Input::Ended(Ended::BackBlocked(blocked())), t0);
+        assert_eq!(m.state(), &told);
+        assert_eq!(m.next(t0), Action::Wait(Some(t0 + s(60))));
+        assert_eq!(m.next(t0 + s(60)), Action::Poll);
+        m.on(Input::Ended(Ended::PollSame), t0 + s(60));
+        assert_eq!(m.state(), &told);
+        assert_eq!(m.next(t0 + s(60)), Action::Run(Cycle::Sync));
+        m.on(Input::Ended(Ended::Unconfirmed(asked())), t0 + s(60));
+        assert_eq!(m.state(), &SyncState::Unconfirmed(asked()));
+
+        m.on(Input::Ended(Ended::BackBlocked(blocked())), t0 + s(61));
+        m.on(Input::Role(Role::Read), t0 + s(61));
+        assert_eq!(m.state(), &SyncState::ReadOnly);
+        assert_eq!(m.next(t0 + s(61)), Action::Run(Cycle::PullOnly));
+    }
+
+    #[test]
+    fn a_blocked_bring_back_keeps_a_signed_out_folder_signed_out() {
+        let (mut m, t0) = after_start(Role::Write, Ended::SignedOut);
+        m.on(Input::Ended(Ended::BackBlocked(blocked())), t0);
+        m.on(Input::Changed, t0);
+        assert_eq!(m.next(t0 + s(4)), Action::Run(Cycle::CommitOnly));
     }
 }

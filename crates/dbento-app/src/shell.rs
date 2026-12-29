@@ -9245,6 +9245,7 @@ impl Render for Shell {
             .child(self.title_bar(window, cx))
             .children(self.workspace_banner(cx))
             .children(self.team().and_then(|t| team_view::refusal_panel(t, cx)))
+            .children(self.team().and_then(|t| team_view::deletes_banner(t, cx)))
             .children(
                 self.team()
                     .map(|t| team_view::conflict_banners(&cx.entity(), t, cx))

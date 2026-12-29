@@ -65,7 +65,7 @@ fn folder(path: &str, is: &str) -> String {
     } else {
         format!(
             "Put the original folder with your {files} back, then sync again. Do not leave it empty \
-             or missing: the next sync would delete the team's {files} in it."
+             or missing: a sync deletes a few missing {files} for the team without asking."
         )
     };
     format!("\"{path}\" {is}. {help} Nothing was synced.")
@@ -345,7 +345,13 @@ fn queries_taken_out_of_the_index_and_the_folder_are_deleted() {
     let sb = Sandbox::new();
     let w = team(&sb);
     sb.git(&w, &["rm", "-rq", "queries"]);
-    synced(&sb, &w);
+    let Err(SyncError::Unconfirmed { deletes, .. }) = sync(&sb, &w) else {
+        panic!("nothing was asked");
+    };
+    let yes = sb.options().delete_for_everyone(deletes);
+    let paths = StatePaths::in_dir(&sb.path().join("state"));
+    let got = sync_once(&binding(&w), "plk_testtoken123", &paths, &yes);
+    assert!(matches!(got, Ok(SyncOutcome::Synced)), "{got:?}");
     assert!(origin(&sb).iter().all(|l| !l.contains("queries")));
 }
 
