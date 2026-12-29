@@ -19,8 +19,8 @@ use super::{
 };
 use crate::git::run::{self, Reach};
 use crate::git::{
-    CloneError, GitError, GitOptions, SyncError, TeamDeletes, bring_back, clone, ensure_on_branch,
-    open_question, set_up,
+    BroughtBack, CloneError, GitError, GitOptions, SyncError, TeamDeletes, bring_back, clone,
+    ensure_on_branch, open_question, set_up,
 };
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
@@ -814,17 +814,18 @@ fn sync_folder(
     })
 }
 
-/// Puts every file of the team's that is missing from the folder bound at or around `dir` back,
-/// deletes already committed but not sent included, without the server. Each comes back as the
-/// branch holds it, or, when an unsent commit deleted it, as the folder and the team last both had
-/// it, so that the next sync merges what the team did since. One the team deleted too stays gone.
-/// Returns their paths; with anything in the way it refuses with `BackBlocked` and overwrites
-/// nothing.
+/// Puts every file of the team's that is missing from the folder bound at or around `dir` back, and
+/// the text of every one that is empty there, those already committed but not sent included, without
+/// the server. Each comes back as the branch holds it, or, when an unsent commit took it away, as
+/// the folder and the team last both had it, so that the next sync merges what the team did since.
+/// One the team deleted too stays gone, but for a `.gitignore` that kept files here. Files that one
+/// hides and that were saved but not sent stay on this machine again. With anything in the way it
+/// refuses with `BackBlocked` and overwrites nothing.
 pub fn team_bring_back(
     paths: &StatePaths,
     dir: &Path,
     base: &GitOptions,
-) -> Result<Vec<String>, FolderSyncError> {
+) -> Result<BroughtBack, FolderSyncError> {
     let data = TeamFile::new(&paths.team)
         .load()
         .map_err(FolderSyncError::File)?;
@@ -978,8 +979,8 @@ pub fn team_conflicts(
         .map_err(FolderSyncError::Sync)
 }
 
-/// The question the next sync of the folder bound at or around `dir` would ask before it deletes
-/// files for the team, as far as the last fetch tells; `None` when it would ask nothing, as for a
+/// The question the next sync of the folder bound at or around `dir` would ask before it deletes or
+/// empties files for the team, as far as the last fetch tells; `None` when it would ask nothing, as for a
 /// reader. Without the lock and the server, and it changes neither the folder, the index nor the
 /// branch. While a sync runs or after one that was cut off it fails with `UnderWay`.
 pub fn team_question(

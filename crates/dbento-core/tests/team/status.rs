@@ -7,7 +7,7 @@ use crate::stub::Reply;
 use crate::support::{open_conflicts, read, write};
 use dbento_core::{
     BindingRecord, Resolution, ServerUrl, Settle, SyncOutcome, SyncState, SyncStatus, TeamAccount,
-    TeamFile, TeamSync, TokenStore, repo_lock, team_resolve, team_sync,
+    TeamDeletes, TeamFile, TeamSync, TokenStore, repo_lock, team_resolve, team_sync,
 };
 use std::time::{Duration, SystemTime};
 
@@ -266,6 +266,192 @@ fn a_question_goes_once_the_files_are_back_while_the_stream_is_alive() {
     assert_eq!(next.state, SyncState::Synced);
     assert!(l.origin_show(A).is_some());
     assert!(l.origin_show("queries/b.sql").is_some());
+}
+
+const B: &str = "queries/b.sql";
+
+/// Some of the files an open question names are back, one of them without its text, which no
+/// folder watcher told. Nothing but an answer may go on from here.
+fn half_back(l: &Live, sync: &TeamSync) -> TeamDeletes {
+    let asked = asked(l, sync);
+    let (from, head) = (l.seen.mark(), l.sb.rev(&l.ws, "HEAD"));
+    l.sb.git(&l.ws, &["checkout", "-q", "HEAD", "--", A]);
+    std::thread::sleep(Duration::from_secs(1));
+    write(&l.ws, B, "");
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::remove_file(l.ws.join(B)).unwrap();
+    assert_eq!(l.seen.since(from), [], "the question stays");
+    assert_eq!(l.sb.rev(&l.ws, "HEAD"), head, "nothing is saved");
+    let theirs = l.origin_show(B);
+    assert_eq!(theirs.as_deref(), Some("select 2;\n"), "nothing is sent");
+    asked
+}
+
+#[test]
+fn a_question_stays_until_all_its_files_are_back_and_can_be_answered_meanwhile() {
+    let often = Duration::from_millis(300);
+    // With the stream alive only looks run, and with one that is silent polls.
+    for alive in [true, false] {
+        for delete in [true, false] {
+            let l = live("write");
+            let sync = if alive {
+                on_a_live_stream(&l)
+            } else {
+                l.start(l.config().poll_every(often).silence(often))
+            };
+            let asked = half_back(&l, &sync);
+            let from = l.seen.mark();
+            if delete {
+                sync.delete_for_everyone(asked);
+            } else {
+                sync.bring_back();
+            }
+            l.seen.wait(from, |s| s.state == SyncState::Synced);
+            assert_eq!(l.origin_show(B).is_some(), !delete, "alive: {alive}");
+            assert_eq!(l.ws.join(B).exists(), !delete, "alive: {alive}");
+            assert!(l.origin_show(A).is_some());
+        }
+    }
+}
+
+#[test]
+fn a_question_that_a_busy_sync_hid_is_back_before_anything_is_deleted() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    let question = asked(&l, &sync);
+    let held = repo_lock(&l.ws, &l.sb.options()).unwrap();
+    let from = l.seen.mark();
+    sync.retry();
+    l.seen.wait(from, |s| s.state == SyncState::Busy);
+    let from = l.seen.mark();
+    l.sb.git(&l.ws, &["checkout", "-q", "HEAD", "--", A]);
+    drop(held);
+    let shown = l.seen.wait(from, |s| s.state != SyncState::Busy);
+    assert_eq!(shown.state, SyncState::Unconfirmed(question));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(l.origin_show(B).is_some(), "nobody said yes");
+    l.sb.git(&l.ws, &["checkout", "-q", "HEAD", "--", B]);
+    l.seen.wait(from, |s| s.state == SyncState::Synced);
+}
+
+#[test]
+fn a_question_another_process_answered_goes_while_the_stream_is_alive() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    let question = asked(&l, &sync);
+    let from = l.seen.mark();
+    let yes = l.sb.options().delete_for_everyone(question);
+    let done = team_sync(l.tokens.as_ref(), &l.paths, &l.ws, &yes).unwrap();
+    assert_eq!(done.outcome, SyncOutcome::Synced);
+    let next = l.seen.wait(from, |s| !unconfirmed(s));
+    assert_eq!(next.state, SyncState::Synced);
+}
+
+#[test]
+fn a_question_that_a_save_got_past_never_returns_when_the_server_was_away() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    asked(&l, &sync);
+    let away = l.sb.path().join("off.git");
+    std::fs::rename(&l.bare, &away).unwrap();
+    let me = ("GET", "/api/v1/me");
+    l.stub.reply(me.0, me.1, Reply::HangUp);
+    // Both files are there under other names, so nothing is lost.
+    let from = l.seen.mark();
+    l.sb.git(&l.ws, &["checkout", "-q", "HEAD", "--", "queries"]);
+    for (old, new) in [(A, "queries/c.sql"), (B, "queries/d.sql")] {
+        std::fs::rename(l.ws.join(old), l.ws.join(new)).unwrap();
+    }
+    sync.changed();
+    l.seen.wait(from, |s| s.state == SyncState::Offline);
+    let from = l.seen.mark();
+    l.stub
+        .reply(me.0, me.1, Reply::Json(200, crate::live::me_json()));
+    std::fs::rename(&away, &l.bare).unwrap();
+    l.seen.wait(from, |s| s.state == SyncState::Synced);
+    assert_eq!(l.seen.count(from, unconfirmed), 0, "it was answered");
+    assert_eq!(l.origin_show(A), None);
+    assert!(l.origin_show("queries/d.sql").is_some(), "it is sent");
+}
+
+#[test]
+fn a_poll_that_finds_the_team_deleted_the_files_too_ends_the_question() {
+    let l = live("write");
+    let often = Duration::from_millis(300);
+    let sync = l.start(l.config().poll_every(often).silence(often));
+    asked(&l, &sync);
+    let from = l.seen.mark();
+    for file in [A, B] {
+        l.sb.teammate(&l.mate, file, None);
+    }
+    let next = l.seen.wait(from, |s| !unconfirmed(s));
+    assert_eq!(next.state, SyncState::Synced);
+    assert!(!l.ws.join(A).exists(), "it stays deleted");
+}
+
+#[test]
+fn a_blocked_bring_back_goes_once_the_files_are_back_and_not_before() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    asked(&l, &sync);
+    let from = l.seen.mark();
+    write(&l.ws, "queries/a.sql/own.db3", "mine\n");
+    sync.bring_back();
+    let blocked = |s: &SyncStatus| matches!(s.state, SyncState::BackBlocked { .. });
+    l.seen.wait(from, blocked);
+    let from = l.seen.mark();
+    write(&l.ws, B, "select 2;\n");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(l.seen.since(from), []);
+    assert!(l.origin_show(A).is_some(), "nobody said yes");
+    std::fs::remove_dir_all(l.ws.join(A)).unwrap();
+    l.sb.git(&l.ws, &["checkout", "-q", "HEAD", "--", A]);
+    let next = l.seen.wait(from, |s| !blocked(s));
+    assert_eq!(next.state, SyncState::Synced);
+}
+
+#[test]
+fn a_question_about_a_file_that_was_always_empty_goes_once_it_is_back() {
+    let l = live("write");
+    l.sb.teammate(&l.mate, "queries/empty.sql", Some(""));
+    let sync = on_a_live_stream(&l);
+    let from = l.seen.mark();
+    std::fs::remove_dir_all(l.ws.join("queries")).unwrap();
+    sync.changed();
+    l.seen.wait(from, unconfirmed);
+    l.sb.git(&l.ws, &["checkout", "-q", "HEAD", "--", "queries"]);
+    let next = l.seen.wait(from, |s| s.state == SyncState::Synced);
+    assert_eq!(next.failed, None);
+    assert!(l.origin_show("queries/empty.sql").is_some(), "kept");
+}
+
+#[test]
+fn a_save_that_meets_the_lock_while_signed_out_is_committed_once_that_is_free() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    l.tokens.delete(&account(&l)).unwrap();
+    let from = l.seen.mark();
+    sync.retry();
+    l.seen.wait(from, |s| s.state == SyncState::SignedOut);
+    let (from, head) = (l.seen.mark(), l.sb.rev(&l.ws, "HEAD"));
+    let held = repo_lock(&l.ws, &l.sb.options()).unwrap();
+    write(&l.ws, A, "select 3;\n");
+    sync.changed();
+    std::thread::sleep(Duration::from_secs(1));
+    let since = l.seen.since(from);
+    assert!(
+        since.iter().all(|s| s.state == SyncState::SignedOut),
+        "{since:?}"
+    );
+    assert!(since.last().is_some_and(|s| s.waiting), "{since:?}");
+    drop(held);
+    assert!(
+        eventually(|| l.sb.rev(&l.ws, "HEAD") != head),
+        "it is committed"
+    );
+    l.seen.wait(from, |s| s.state == SyncState::Committing);
+    l.seen
+        .wait(from, |s| s.state == SyncState::SignedOut && !s.waiting);
 }
 
 #[test]

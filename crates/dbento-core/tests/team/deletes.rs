@@ -5,19 +5,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dbento_core::{
-    BindingRecord, FolderSyncError, GitOptions, Role, StatePaths, SyncError, SyncOutcome,
-    TeamDeletes, TeamFile, sync_once, team_bring_back, team_question,
+    BindingRecord, BroughtBack, FolderSyncError, GitOptions, Role, StatePaths, SyncError,
+    SyncOutcome, TeamDeletes, TeamFile, sync_once, team_bring_back, team_question,
 };
 
 use crate::support::{Sandbox, binding, read, write};
 
-const TOML: &str = "dbento.toml";
-const A: &str = "queries/a.sql";
-const B: &str = "queries/b.sql";
-const C: &str = "queries/c.sql";
-const D: &str = "queries/d.sql";
-const E: &str = "queries/e.sql";
-const FIVE: [&str; 5] = [A, B, C, D, E];
+pub(crate) const TOML: &str = "dbento.toml";
+pub(crate) const A: &str = "queries/a.sql";
+pub(crate) const B: &str = "queries/b.sql";
+pub(crate) const C: &str = "queries/c.sql";
+pub(crate) const D: &str = "queries/d.sql";
+pub(crate) const E: &str = "queries/e.sql";
+pub(crate) const FIVE: [&str; 5] = [A, B, C, D, E];
 
 fn sync_as(
     sb: &Sandbox,
@@ -34,37 +34,37 @@ fn sync_as(
     )
 }
 
-fn sync(sb: &Sandbox, w: &Path, opts: &GitOptions) -> Result<SyncOutcome, SyncError> {
+pub(crate) fn sync(sb: &Sandbox, w: &Path, opts: &GitOptions) -> Result<SyncOutcome, SyncError> {
     sync_as(sb, w, Role::Write, opts)
 }
 
 #[track_caller]
-fn synced(sb: &Sandbox, w: &Path) {
+pub(crate) fn synced(sb: &Sandbox, w: &Path) {
     let got = sync(sb, w, &sb.options());
     assert!(matches!(got, Ok(SyncOutcome::Synced)), "{got:?}");
 }
 
 /// Every file on origin.
-fn origin(sb: &Sandbox) -> Vec<String> {
+pub(crate) fn origin(sb: &Sandbox) -> Vec<String> {
     let args = ["--git-dir", "origin.git", "ls-tree", "-r", "--name-only"];
     let tree = sb.git(sb.path(), &[&args[..], &["main"]].concat());
     tree.lines().map(str::to_owned).collect()
 }
 
-fn has(sb: &Sandbox, paths: &[&str]) -> bool {
+pub(crate) fn has(sb: &Sandbox, paths: &[&str]) -> bool {
     let there = origin(sb);
     paths.iter().all(|p| there.iter().any(|t| t == p))
 }
 
 /// Commits and pushes everything in clone `repo` by hand.
-fn publish(sb: &Sandbox, repo: &Path) {
+pub(crate) fn publish(sb: &Sandbox, repo: &Path) {
     sb.git(repo, &["add", "-A"]);
     sb.git(repo, &["commit", "-qm", "by hand"]);
     sb.git(repo, &["push", "-q", "origin", "main"]);
 }
 
 /// A clone `w` of a team that holds `dbento.toml`, `queries/a.sql` and `more`.
-fn team(sb: &Sandbox, more: &[&str]) -> PathBuf {
+pub(crate) fn team(sb: &Sandbox, more: &[&str]) -> PathBuf {
     sb.origin();
     let w = sb.clone_as("w");
     for rel in more {
@@ -76,15 +76,15 @@ fn team(sb: &Sandbox, more: &[&str]) -> PathBuf {
     w
 }
 
-fn five(sb: &Sandbox) -> PathBuf {
+pub(crate) fn five(sb: &Sandbox) -> PathBuf {
     team(sb, &FIVE[1..])
 }
 
-fn empty(w: &Path, root: &str) {
+pub(crate) fn empty(w: &Path, root: &str) {
     fs::remove_dir_all(w.join(root)).unwrap();
 }
 
-fn remove(w: &Path, paths: &[&str]) {
+pub(crate) fn remove(w: &Path, paths: &[&str]) {
     for path in paths {
         fs::remove_file(w.join(path)).unwrap();
     }
@@ -92,7 +92,7 @@ fn remove(w: &Path, paths: &[&str]) {
 
 /// The question a sync ends with.
 #[track_caller]
-fn question(sb: &Sandbox, w: &Path, opts: &GitOptions, paths: &[&str]) -> TeamDeletes {
+pub(crate) fn question(sb: &Sandbox, w: &Path, opts: &GitOptions, paths: &[&str]) -> TeamDeletes {
     let got = sync(sb, w, opts);
     let Err(SyncError::Unconfirmed { deletes, .. }) = got else {
         panic!("nothing was asked: {got:?}");
@@ -104,7 +104,7 @@ fn question(sb: &Sandbox, w: &Path, opts: &GitOptions, paths: &[&str]) -> TeamDe
 /// [`question`] before anything is saved: the branch, the index file, the folder and origin are
 /// left as they were.
 #[track_caller]
-fn asks(sb: &Sandbox, w: &Path, opts: &GitOptions, paths: &[&str]) -> TeamDeletes {
+pub(crate) fn asks(sb: &Sandbox, w: &Path, opts: &GitOptions, paths: &[&str]) -> TeamDeletes {
     let look = || {
         (
             sb.rev(w, "HEAD"),
@@ -129,7 +129,20 @@ fn asks(sb: &Sandbox, w: &Path, opts: &GitOptions, paths: &[&str]) -> TeamDelete
     asked
 }
 
-fn bring_back(sb: &Sandbox, w: &Path, opts: &GitOptions) -> Result<Vec<String>, SyncError> {
+pub(crate) fn bring_back(
+    sb: &Sandbox,
+    w: &Path,
+    opts: &GitOptions,
+) -> Result<Vec<String>, SyncError> {
+    bring_all_back(sb, w, opts).map(|back| back.paths)
+}
+
+/// All that bringing back tells.
+pub(crate) fn bring_all_back(
+    sb: &Sandbox,
+    w: &Path,
+    opts: &GitOptions,
+) -> Result<BroughtBack, SyncError> {
     let paths = StatePaths::in_dir(&sb.path().join("state"));
     let server = "https://potluck.test";
     let git = "https://potluck.test/git/t/w.git";
@@ -159,7 +172,7 @@ fn open_question(
 
 /// Everything is back, the sync goes on without a question and the team has lost nothing.
 #[track_caller]
-fn all_back(sb: &Sandbox, w: &Path, paths: &[&str]) {
+pub(crate) fn all_back(sb: &Sandbox, w: &Path, paths: &[&str]) {
     for path in paths {
         assert!(
             w.join(path).symlink_metadata().is_ok(),
@@ -196,6 +209,14 @@ fn an_emptied_folder_asks_until_it_is_answered() {
     assert_eq!(origin(&sb), [TOML, "snippets/new.sql"]);
     assert_eq!(sb.origin_show(TOML).as_deref(), Some("name = \"edited\"\n"));
     synced(&sb, &w);
+}
+
+#[test]
+fn the_code_for_deleted_files_stays_what_it_was() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    empty(&w, "queries");
+    assert_eq!(asks(&sb, &w, &sb.options(), &FIVE).code(), "4ba8c7b1");
 }
 
 #[test]
@@ -854,6 +875,31 @@ mod unix {
         assert_eq!(*conflicts, ["snippets/x.sql"]);
         let told = "bring them back? There is also a conflict on snippets/x.sql: ";
         assert!(got.to_string().contains(told), "{got}");
+    }
+
+    #[test]
+    fn an_ordinary_sync_makes_no_more_git_calls_than_before_it_could_ask() {
+        let calls = |change: &dyn Fn(&Path)| {
+            let sb = Sandbox::new();
+            let w = five(&sb);
+            write(&w, ".gitignore", "queries/private/\n");
+            write(&w, "queries/private/own.sql", "mine\n");
+            publish(&sb, &w);
+            change(&w);
+            let log = sb.path().join("calls");
+            let body = format!("echo x >> '{}'\nexec \"$real\" \"$@\"", log.display());
+            let got = sync(&sb, &w, &sb.wrapped(&body));
+            assert!(matches!(got, Ok(SyncOutcome::Synced)), "{got:?}");
+            fs::read_to_string(log).unwrap().lines().count()
+        };
+        assert_eq!(calls(&|_| {}), 42, "nothing to do");
+        let edit = calls(&|w| write(w, A, "edited\n"));
+        assert_eq!(edit, 52, "one edit");
+        assert_eq!(calls(&|w| write(w, A, "")), edit, "one emptied file");
+        // The last look before a push asks git twice who deleted what.
+        assert_eq!(calls(&|w| remove(w, &[A])), edit + 2, "one deleted file");
+        let rules = "queries/private/\n*.tmp\n";
+        assert_eq!(calls(&|w| write(w, ".gitignore", rules)), edit, "the rules");
     }
 
     #[test]

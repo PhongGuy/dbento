@@ -1,6 +1,7 @@
 //! The sync driver: one thread per bound folder that carries out what the state machine
 //! decides (cycles and polls) and reports each change of status to its viewer.
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -214,6 +215,7 @@ impl TeamSync {
             file,
             git: config.git.cancel(cancel.clone()),
             delete: None,
+            asked: None,
             recorded: failed.clone(),
             report: Report {
                 on_status: Box::new(on_status),
@@ -360,6 +362,9 @@ struct Driver {
     git: GitOptions,
     /// The viewer's yes, for the next cycle only.
     delete: Option<TeamDeletes>,
+    /// The question asked last, until it is answered or a cycle gets past it, whatever is shown
+    /// meanwhile.
+    asked: Option<TeamDeletes>,
     /// The failure the team file holds.
     recorded: Option<SyncFailure>,
     report: Report,
@@ -398,6 +403,7 @@ impl Driver {
                 }
                 Action::Poll => {
                     let ended = self.poll();
+                    let ended = self.or_ask_again(ended);
                     self.end(ended);
                     self.look();
                     continue;
@@ -460,10 +466,14 @@ impl Driver {
             Msg::Settle(rel, how) => return self.settle(rel, how),
             Msg::DeleteForEveryone(asked) => {
                 self.delete = Some(asked);
+                self.asked = None;
                 Input::Answered
             }
             Msg::BringBack => match bring_back(&self.binding, &self.git) {
-                Ok(_) => Input::Answered,
+                Ok(_) => {
+                    self.asked = None;
+                    Input::Answered
+                }
                 Err(e) => {
                     self.end(ended_by(&e));
                     self.record_failure();
@@ -505,6 +515,9 @@ impl Driver {
         if let Some(failure) = failure {
             self.report.told.failed(failure, put_back);
         }
+        if let Ended::Unconfirmed(asked) = &ended {
+            self.asked = Some(asked.clone());
+        }
         self.machine.on(Input::Ended(ended), Instant::now());
     }
 
@@ -523,13 +536,70 @@ impl Driver {
         self.show();
     }
 
-    /// Lets a sync run once nothing is left to ask about the missing files, as if the folder
-    /// watcher had told that they are back. While the question stands, or when that cannot be told
-    /// now, everything stays as it is.
+    /// Lets a sync run once the missing files are back, as if the folder watcher had told. While the
+    /// question stands, or when that cannot be told now, everything stays as it is.
     fn look_for_missing(&mut self) {
-        if self.machine.asking() && matches!(open_question(&self.binding, &self.git), Ok(None)) {
-            self.machine.on(Input::Changed, Instant::now());
+        if self.machine.asking() && self.question_stands() == Some(false) {
+            self.machine.on(Input::FilesBack, Instant::now());
         }
+    }
+
+    /// What a poll that ended as `ended` comes to: the open question again rather than a sync while
+    /// that stands, even if the server or the lock was in its place. A sync that a change or a move
+    /// of the server's branch set off runs all the same, as it does without a poll.
+    fn or_ask_again(&self, ended: Ended) -> Ended {
+        let held = ended == Ended::PollSame
+            && self.binding.role == Role::Write
+            && !self.machine.scheduled()
+            && self.question_stands() == Some(true);
+        match &self.asked {
+            Some(asked) if held => Ended::Unconfirmed(asked.clone()),
+            _ => ended,
+        }
+    }
+
+    /// Whether the question asked last still stands; `None` without one, or when that cannot be told
+    /// now. It does until no file it named is missing: with only some of them back the rest can be
+    /// too few to ask about, and no timer may delete those unasked.
+    fn question_stands(&self) -> Option<bool> {
+        let asked = self.asked.as_ref()?;
+        if self.lacks(asked.paths()) {
+            return Some(true);
+        }
+        let now = open_question(&self.binding, &self.git).ok()?;
+        Some(now.as_ref() == Some(asked))
+    }
+
+    /// Whether the folder still lacks one of `paths`, or its text. One that the branch or the team
+    /// has no more, or has empty as well, was settled by a save or by the team.
+    fn lacks(&self, mut paths: Vec<String>) -> bool {
+        let there = |path: &str| {
+            let meta = std::fs::symlink_metadata(self.binding.dir.join(path));
+            meta.ok().filter(std::fs::Metadata::is_file)
+        };
+        paths.retain(|path| there(path).is_none_or(|meta| meta.len() == 0));
+        let team = format!("refs/remotes/origin/{}", self.binding.branch);
+        for rev in ["HEAD", team.as_str()] {
+            if paths.is_empty() {
+                break;
+            }
+            // Without an answer from git the files count as missing.
+            let list = ["ls-tree", "-r", "-l", "-z", rev];
+            let Ok(list) = git_text(&list, &self.binding, &self.git) else {
+                return true;
+            };
+            let sizes: HashMap<&str, &str> = list
+                .split('\0')
+                .filter_map(|entry| entry.split_once('\t'))
+                .map(|(about, path)| (path, about.rsplit(' ').next().unwrap_or_default()))
+                .collect();
+            paths.retain(|path| match sizes.get(path.as_str()) {
+                Some(&"0") => there(path).is_none(),
+                Some(_) => true,
+                None => false,
+            });
+        }
+        !paths.is_empty()
     }
 
     /// Brings the team file up to date with a failure that came or went.
@@ -713,6 +783,9 @@ impl Driver {
     /// how it ended.
     fn cycle(&mut self, cycle: Cycle) {
         let (mut ended, matched) = self.carry_out(cycle);
+        if let Ended::Synced | Ended::ReadOnly | Ended::Blocked(_) | Ended::Refused(_) = &ended {
+            self.asked = None;
+        }
         self.report.told.cycled(Instant::now());
         self.report.note = if let Ended::Blocked(why) = &ended {
             Some(why.clone())
@@ -756,7 +829,6 @@ impl Driver {
         );
         let binding = match cycle {
             Cycle::CommitOnly => {
-                self.report.show(SyncState::Committing);
                 return match self.commit_only() {
                     Ok(()) => (Ended::SignedOut, false),
                     Err(e) => (ended_by(&e), false),
@@ -788,9 +860,11 @@ impl Driver {
     }
 
     /// Signed out, local changes are still committed, under the lock, without the server. A save
-    /// that would have to ask waits for the first sync after the next sign-in.
-    fn commit_only(&self) -> Result<(), SyncError> {
+    /// that would have to ask waits for the first sync after the next sign-in. Nothing is shown
+    /// while another holds the lock.
+    fn commit_only(&mut self) -> Result<(), SyncError> {
         let _lock = repo_lock(&self.binding.dir, &self.git)?;
+        self.report.show(SyncState::Committing);
         ensure_on_branch(&self.binding, &self.git)?;
         match commit_pending(&self.binding, SAVE_MESSAGE, &self.git) {
             Ok(_) | Err(SyncError::Unconfirmed { .. }) => Ok(()),

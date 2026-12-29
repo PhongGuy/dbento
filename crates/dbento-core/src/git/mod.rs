@@ -11,6 +11,7 @@ mod lock;
 mod push;
 mod rebase;
 mod refusal;
+mod rules;
 pub(crate) mod run;
 mod shape;
 mod way;
@@ -27,7 +28,7 @@ pub(crate) use clone::set_up;
 pub use clone::{CloneError, clone};
 pub use commit::commit_pending;
 pub(crate) use commit::{ensure_on_branch, is_synced};
-pub use deletes::TeamDeletes;
+pub use deletes::{BroughtBack, TeamDeletes};
 pub(crate) use deletes::{before_push, bring_back, open_question};
 pub(crate) use land::{land, undo_landing};
 pub(crate) use lock::git_dir;
@@ -51,7 +52,7 @@ pub struct GitOptions {
     cancel: Option<CancelFlag>,
     /// The index file a call uses in place of the repository's.
     index: Option<PathBuf>,
-    /// The files a sync may delete for the whole team.
+    /// The files a sync may delete or empty for the whole team.
     delete: Option<Arc<TeamDeletes>>,
 }
 
@@ -139,8 +140,9 @@ impl GitOptions {
         self
     }
 
-    /// Answer yes to the question `asked`: a sync may delete exactly these files for the whole
-    /// team, and asks anew about any others. For one sync only.
+    /// Answer yes to the question `asked`: a sync may delete or empty exactly these files for the
+    /// whole team and send the private ones it named, and asks anew about any others. For one sync
+    /// only.
     pub fn delete_for_everyone(mut self, asked: TeamDeletes) -> GitOptions {
         self.delete = Some(Arc::new(asked));
         self
@@ -301,8 +303,9 @@ pub enum SyncError {
         /// What is there.
         found: Found,
     },
-    /// Many of the team's files are missing here, and the sync would delete them for everyone.
-    /// Nothing was sent; `GitOptions::delete_for_everyone` and `team_bring_back` answer it.
+    /// Many of the team's files are missing or empty here, or its `.gitignore` is, and the sync would
+    /// take them from everyone. Nothing was sent; `GitOptions::delete_for_everyone` and
+    /// `team_bring_back` answer it.
     #[error("{deletes}{}", met_before(conflicts))]
     Unconfirmed {
         /// The files in question.

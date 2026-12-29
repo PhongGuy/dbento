@@ -103,7 +103,7 @@ pub(crate) fn status(tokens: &dyn TokenStore, paths: &StatePaths, dir: &Path) ->
                 println!("{hint}");
             }
         }
-        Err(e) => println!("cannot tell which files are missing: {e}"),
+        Err(e) => println!("cannot tell which files are missing or empty: {e}"),
     }
     let listed = list(paths, dir, &GitOptions::new());
     print_conflicts(&commands, &listed.open);
@@ -122,7 +122,7 @@ fn ago(at: u64) -> String {
     format!("{}s ago", now.saturating_sub(at))
 }
 
-/// What a sync does about missing files of the team's that it would have to ask about.
+/// What a sync does about files of the team's, missing or empty here, that it has to ask about.
 pub(crate) enum Answer {
     /// Asks at a terminal, and stops elsewhere.
     Ask,
@@ -175,11 +175,17 @@ async fn sync_once(
         Answer::Ask => {}
         Answer::Delete(given) => code = Some(given),
         Answer::BringBack => match team_bring_back(paths, dir, &GitOptions::new()) {
-            Ok(back) => match back.len() {
-                0 => println!("nothing to bring back"),
-                1 => println!("brought back 1 file"),
-                n => println!("brought back {n} files"),
-            },
+            Ok(back) => {
+                match back.paths.len() {
+                    0 => println!("nothing to bring back"),
+                    1 => println!("brought back 1 file"),
+                    n => println!("brought back {n} files"),
+                }
+                for path in &back.kept_here {
+                    let path = display_key(path);
+                    println!("no longer to be sent, as .gitignore is back: {path}");
+                }
+            }
             Err(e) => return Some(sync_failed(&e, commands)),
         },
     }
@@ -216,12 +222,21 @@ async fn sync_once(
             Err(e) => return Some(failed(e)),
         };
         eprintln!("{e}");
-        let files = deletes.paths();
+        // The text above names only the first few, and the yes is for all of them.
+        let (files, emptied) = (deletes.paths(), deletes.emptied());
         for path in &files {
-            eprintln!("  {}", display_key(path));
+            let empty = if emptied.contains(path) {
+                " (empty)"
+            } else {
+                ""
+            };
+            eprintln!("  {}{empty}", display_key(path));
+        }
+        for path in deletes.follows() {
+            eprintln!("  {} (would be sent)", display_key(&path));
         }
         let question = match files.len() {
-            0 => "Sync anyway?".to_owned(),
+            _ if !deletes.only_deletes() => "Sync anyway?".to_owned(),
             1 => "Delete this file for the whole team?".to_owned(),
             n => format!("Delete these {n} files for the whole team?"),
         };
@@ -246,15 +261,16 @@ fn unanswered(e: &dyn std::fmt::Display, deletes: &TeamDeletes, commands: &Comma
 
 /// The commands that answer the question about `deletes`.
 fn how_to_answer(deletes: &TeamDeletes, commands: &Commands) -> String {
-    let (delete, back) = match deletes.paths().len() {
-        0 => ("sync anyway", "them"),
-        1 => ("delete it for everyone", "it"),
-        _ => ("delete them for everyone", "them"),
+    let yes = match deletes.paths().len() {
+        _ if !deletes.only_deletes() => "sync anyway",
+        1 => "delete it for everyone",
+        _ => "delete them for everyone",
     };
+    let back = if deletes.missing() == 1 { "it" } else { "them" };
     let hint = commands.where_to_run("them");
     let hint = hint.map_or_else(String::new, |hint| format!(" {hint}"));
     format!(
-        "Run {} to {delete}, or {} to get {back} back.{hint}",
+        "Run {} to {yes}, or {} to get {back} back.{hint}",
         named(&commands.team(&format!("sync --delete {}", deletes.code()))),
         named(&commands.team("sync --bring-back")),
     )

@@ -635,8 +635,10 @@ folder holds at most 48 `.sql` files and 1,000 entries of any kind; with more, n
 once, the files not read yet are left out until you reload.
 
 In a team workspace the folder is synced like `queries/`. If `.gitignore` excludes it, new files in
-it stay out of the sync, while files the team already tracks still follow. New files named
-`.dbento-export-*`, `*.wal` or `*.db3` stay out whatever `.gitignore` says. Keep private files
+it stay out of the sync, while files the team already tracks still follow. New databases, their side
+files and keys stay out whatever `.gitignore` says: `*.db`, `*.db3`, `*.sqlite`, `*.sqlite3`,
+`*.duckdb`, `*.wal`, `*-wal`, `*-shm`, `*-journal`, `*.pem`, `*.key`, `*.p12`, `*.pfx` and
+`.dbento-export-*`. To share one, add it once with `git add -f` and commit it. Keep private files
 outside `snippets/`. Nothing looks for secrets in snippets, so never write one there. A new link
 inside these folders stays on your machine.
 
@@ -658,29 +660,38 @@ nothing when:
 - a link stands where the team has a file. A folder may take the place of a query or snippet, once
   it holds a file that syncs, but not that of `dbento.toml`.
 
-Anything else that is gone from these folders is deleted for the team as well. Before a sync deletes
-much of what the team has, it stops and asks. It does so when these are missing:
+Anything else that is gone from these folders is deleted for the team as well, and a file that is
+empty here becomes empty for the team. Before a sync takes much of what the team has, it stops and
+asks. It does so when these are missing, or are here with 0 bytes while the team's have text:
 
 - `dbento.toml`; or
+- `.gitignore`, as its rules would go for the whole team; or
 - five or more files of `queries/` and `snippets/` together; or
 - two or more files that are at least half of the team's files in one of the two folders.
+
+Without `.gitignore`, your own files that it kept on this machine would be sent as well. The question
+names them, and nothing of them is saved before you answer. When there are any it asks too if a
+`.gitignore` further down, such as `queries/.gitignore`, is gone or empty, or one that the team does
+not have. A file that you only shortened never counts, nor does one that the team has empty already.
 
 Deletes that an earlier sync saved but could not send count too. A file that only moved or was
 renamed within these folders is not missing, nor is one that git was told not to look at. A file
 that was renamed and edited is, and so is one that moved anywhere else, or whose place a git
 repository took. Of several missing files with the same text, each new file with it stands for one.
 
-Until you answer, nothing is sent. You can delete the files for everyone or bring them back. If the
-team changed or deleted some of them meanwhile, those stay as the team has them. In a script, the
-sync stops with exit code 6 and prints the two commands: `dbento team sync --delete <CODE>`, where
-the code stands for just these files, and `dbento team sync --bring-back`, which puts every missing
-file back, even one that needs no question. One that the team deleted as well stays gone. If
-something stands in the place of a missing file, such as a folder of that name, it says so, and you
-move that away first.
+Until you answer, nothing is sent. You can sync anyway, which deletes or empties the files for
+everyone, or bring them back. If the team changed or deleted some of them meanwhile, those stay as
+the team has them. In a script, the sync stops with exit code 6 and prints the two commands:
+`dbento team sync --delete <CODE>`, where the code stands for just these files, and
+`dbento team sync --bring-back`, which puts every missing file and the text of every emptied one
+back, even one that needs no question. One that the team deleted as well stays gone, but for a
+`.gitignore` that kept files here. If such files were saved for the team but not sent yet, they stay
+on this machine again, and it names them. If something stands in the place of a missing file, such as
+a folder of that name, it says so, and you move that away first.
 
-Fewer files are deleted without a question. That goes for the only file of a folder, for several
-small deletes in a row once each was sent, and for the few files still missing from a folder that
-you partly refilled. So put a folder's files back before you sync.
+Fewer files are deleted or emptied without a question. That goes for the only file of a folder, for
+several small deletes in a row once each was sent, and for the few files still missing from a folder
+that you partly refilled. So put a folder's files back before you sync.
 
 After an interrupted sync, the next one puts the files back first. If something else was in their
 place by then, it keeps a copy and says where. If git was cut off and left a lock file, the sync
