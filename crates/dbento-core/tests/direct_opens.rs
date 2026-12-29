@@ -82,7 +82,7 @@ const ALLOWED: [(&str, usize, &str); 46] = [
     ),
     (
         "dbento-core/src/git/commit.rs",
-        1,
+        2,
         "git's own index file, copied to a new folder",
     ),
     (

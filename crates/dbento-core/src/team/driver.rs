@@ -265,7 +265,7 @@ impl TeamSync {
     }
 
     /// Puts every missing file of the team's back in the folder, then syncs. With anything in the
-    /// way it changes nothing and says so with [`SyncState::BackBlocked`].
+    /// way it overwrites nothing and says so with [`SyncState::BackBlocked`].
     pub fn bring_back(&self) {
         let _ = self.tx.send(Msg::BringBack);
     }

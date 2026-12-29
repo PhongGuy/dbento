@@ -565,6 +565,37 @@ fn files_renamed_first_and_edited_later_come_back_for_good() {
 }
 
 #[test]
+fn an_edit_right_after_the_save_of_a_renamed_file_is_seen() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    sb.git(&w, &["config", "core.trustctime", "false"]);
+    let new = |path: &str| path.replace("queries/", "queries/sub/");
+    fs::create_dir(w.join("queries/sub")).unwrap();
+    for path in FIVE {
+        fs::rename(w.join(path), w.join(new(path))).unwrap();
+    }
+    // Everything happens at one moment, so only the time of the index tells git to look again.
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let set = |path: &str| {
+        let file = fs::OpenOptions::new().write(true).open(w.join(path));
+        file.unwrap().set_modified(at).unwrap();
+    };
+    FIVE.iter().for_each(|path| set(&new(path)));
+    commit(&sb, &w);
+    for path in FIVE {
+        let text = read(&w, &new(path)).unwrap();
+        write(&w, &new(path), &"x".repeat(text.len()));
+        set(&new(path));
+    }
+    set(".git/index");
+    let head = sb.rev(&w, "HEAD");
+    question(&sb, &w, &sb.options(), &FIVE);
+    assert_eq!(sb.rev(&w, "HEAD"), head, "it asks before it saves");
+    assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), FIVE);
+    all_back(&sb, &w, &FIVE);
+}
+
+#[test]
 fn folders_committed_in_place_of_files_are_in_the_way() {
     let sb = Sandbox::new();
     let w = five(&sb);

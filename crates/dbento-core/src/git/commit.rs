@@ -122,7 +122,17 @@ pub(super) fn tree_on_disk(dir: &Path, opts: &GitOptions) -> Result<String, Sync
     let scratch = tempfile::tempdir()?;
     let copy = scratch.path().join("index");
     let index = local(&["rev-parse", "--git-path", "index"], dir, opts)?;
-    match fs::copy(on_disk(dir, index.trim_ascii_end()), &copy) {
+    let index = on_disk(dir, index.trim_ascii_end());
+    // Git looks again at a file no older than its index, or it would miss an edit made right after
+    // a save, so the copy keeps the time it had.
+    let copied = fs::metadata(&index)
+        .and_then(|meta| meta.modified())
+        .and_then(|time| {
+            fs::copy(&index, &copy)?;
+            let file = fs::File::options().write(true).open(&copy)?;
+            file.set_modified(time)
+        });
+    match copied {
         // A repository without an index holds no staged file.
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
