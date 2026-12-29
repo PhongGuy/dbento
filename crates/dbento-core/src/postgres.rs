@@ -53,13 +53,15 @@ use crate::proxy_route::ProxyRoute;
 use crate::rowedit::Param;
 use crate::secrets::{is_encrypted_pem, key_passphrase_env_var};
 use crate::session::{
-    CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    Limits, OnTruncate, Outcome, Prepared, StreamItem, TlsSetting, TruncatedBy, Writes, refused,
+    CancelHandle, Classification, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError,
+    ExtendError, Limits, OnTruncate, Outcome, Prepared, StreamItem, TlsSetting, TruncatedBy,
+    Writes, refused,
 };
 use crate::split::split;
 use crate::ssh::stream::{DbStream, DialError, dial};
 use crate::ssh::{Dialer, SshLink, tunnel_target};
 use crate::txn::{TxnError, TxnState};
+use crate::unconfirmed::may_persist;
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource};
 use crate::workspace::{ConnectionConfig, TlsMode};
 use crate::{Engine, ParamError, ParamValue, ParamValues, Secret};
@@ -697,6 +699,8 @@ struct Owed {
     /// Set once a cut under `OnTruncate::Close`, or the drain of a possible write, has ended the
     /// session.
     cut: Cut,
+    /// What `Cut::Stopped` leaves in doubt, as `Kept::unsure` says it.
+    stop_unsure: Option<String>,
     /// Set by `end_session`: nothing sent from here on is answered.
     ending: bool,
     /// The session's flag that a sent statement's fate is unknown; see `Unread::doubt`.
@@ -735,6 +739,8 @@ enum Cut {
 struct Kept {
     error: ExecuteError,
     standing: Standing,
+    /// The whole text of `error` when it leaves its own statement's write in doubt.
+    unsure: Option<String>,
 }
 
 /// Whose error is kept, which decides what may still take its place.
@@ -753,17 +759,22 @@ enum Standing {
 impl Owed {
     /// Keeps `e` for the next settle or close. A write's error takes the place of a read's; any
     /// other error yields to one kept already. Ignores what a statement of this effect need not
-    /// tell; see `Effect::keeps`.
-    fn keep(&mut self, effect: Effect, mut e: ExecuteError) {
+    /// tell; see `Effect::keeps`. `alone` is as in `Unread`.
+    fn keep(&mut self, effect: Effect, mut e: ExecuteError, alone: Option<&str>) {
         if !effect.keeps(&e) {
             return;
         }
+        let mut unsure = alone.and_then(|sql| doubt_of(&e, sql));
         // Why the transaction failed and that its COMMIT saved nothing are told as one: only one
         // error can wait.
         if effect == Effect::EndsFailedBlock
             && matches!(e, ExecuteError::Database { .. })
             && let Some(kept) = self.unreported.take()
         {
+            // The COMMIT saved nothing, but the earlier statement may still have.
+            unsure = kept
+                .unsure
+                .map(|earlier| format!("an earlier statement failed: {earlier}; {e}"));
             e = e.behind(&kept.error);
         }
         // Being refused by a failed block is no fate of its own: it only tells of that block.
@@ -779,7 +790,11 @@ impl Owed {
         } else {
             Standing::Write
         };
-        self.unreported.get_or_insert(Kept { error: e, standing });
+        self.unreported.get_or_insert(Kept {
+            error: e,
+            standing,
+            unsure,
+        });
     }
 
     /// The user learns that the block failed, or commits it, so a read's error is due whatever
@@ -858,6 +873,9 @@ struct Unread {
     completed: AtomicBool,
     /// The flag that its fate is unknown; `finish` clears it once the fate is read.
     doubt: Option<Arc<AtomicBool>>,
+    /// The text of a statement that could save changes on its own: sent with no block open, or a
+    /// COMMIT.
+    alone: Option<String>,
 }
 
 /// How far the drain of an owed result has come.
@@ -1143,14 +1161,16 @@ async fn settle_owed(
         let end = Box::pin(finish(unread, owed, cancel, abort)).await;
         // No await until the error is kept: a drop from here on finds the result gone.
         if let Some(unread) = lent.ended() {
-            let Unread { kind, error, .. } = *unread;
+            let Unread {
+                kind, error, alone, ..
+            } = *unread;
             match (kind, error) {
                 (Leftover::Truncated(effect), Some(e)) if !effect.keeps(&e) => {
                     drain_error = Some(e);
                 }
                 // Kept before anything else can fail, so `close` still has it when the session
                 // is lost.
-                (kind, error) => finished(owed, kind.effect(), &end, error),
+                (kind, error) => finished(owed, kind.effect(), &end, error, alone.as_deref()),
             }
         }
         match end {
@@ -1189,18 +1209,26 @@ async fn settle_owed(
 
 /// Notes what a dropped statement's end means for the kept error: its own error is kept, a
 /// ROLLBACK that succeeded discards a read's, and so does a write that was stopped or lost. That
-/// one's fate stays untold until a caller that can warn of it answers.
-fn finished(owed: &SharedOwed, effect: Effect, end: &End, error: Option<ExecuteError>) {
+/// one's fate stays untold until a caller that can warn of it answers. `alone` is as in `Unread`.
+fn finished(
+    owed: &SharedOwed,
+    effect: Effect,
+    end: &End,
+    error: Option<ExecuteError>,
+    alone: Option<&str>,
+) {
     let mut owed = lock(owed);
     match (end, error) {
-        (End::Ended | End::Lost | End::LostAfterCommit, Some(e)) => owed.keep(effect, e),
+        (End::Ended | End::Lost | End::LostAfterCommit, Some(e)) => owed.keep(effect, e, alone),
         (End::Ended | End::LostAfterCommit, None) if effect == Effect::EndsFailedBlock => {
-            owed.keep(effect, commit_rolled_back());
+            owed.keep(effect, commit_rolled_back(), None);
         }
         (End::Ended, None) if effect == Effect::RollsBack => owed.rolled_back(),
         (End::Stopped, _) if effect.outranks_reads() => {
             owed.drop_read();
             owed.cut = Cut::Stopped;
+            owed.stop_unsure =
+                alone.and_then(|sql| doubt_of(&ExecuteError::StoppedAtDrainCap, sql));
         }
         (End::Lost, None) if effect.outranks_reads() => {
             owed.drop_read();
@@ -1208,6 +1236,13 @@ fn finished(owed: &SharedOwed, effect: Effect, end: &End, error: Option<ExecuteE
         }
         (End::Ended | End::Stopped | End::Lost | End::LostAfterCommit, _) => {}
     }
+}
+
+/// The whole text of `e`, the end of the statement `sql`, when it leaves that write in doubt. `sql`
+/// is one that could save changes on its own.
+fn doubt_of(e: &ExecuteError, sql: &str) -> Option<String> {
+    let text = e.unsure_write(Engine::Postgres, sql)?;
+    Some(e.with_code(text))
 }
 
 /// The error of a COMMIT, END or PREPARE TRANSACTION that the server answered well although the
@@ -1267,6 +1302,7 @@ async fn read_to_end(
         settles,
         completed,
         doubt: _,
+        alone: _,
     } = u;
     let (settles, completed) = (*settles, &*completed);
     let rows = &mut rows.by_ref().inspect(|item| {
@@ -1641,6 +1677,8 @@ pub(crate) struct PgScript {
     current_effect: Effect,
     /// The prepared statement was not proven a read by its text.
     current_may_write: bool,
+    /// What the prepared statement's text says it does.
+    current_class: Option<Box<Classification>>,
     /// The prepared statement is a top-level SET or RESET, which marks the session once sent.
     current_sets: bool,
     settings_changed: Arc<AtomicBool>,
@@ -1684,6 +1722,8 @@ pub(crate) struct PgStream {
     effect: Effect,
     /// The statement was not proven a read by its text; see `PgScript::current_may_write`.
     may_write: bool,
+    /// It could save changes on its own; see `Unread::alone`.
+    alone: bool,
     /// The statement's text as sent, which an error's position counts into.
     sql: String,
     /// Held until the stream ends, so the server's prepared statement outlives its portal.
@@ -1845,6 +1885,7 @@ impl Driver for PgDriver {
             current_bound: None,
             current_effect: Effect::MayWrite,
             current_may_write: true,
+            current_class: None,
             current_sets: false,
             settings_changed: Arc::clone(&self.settings_changed),
             ended: false,
@@ -1859,6 +1900,7 @@ impl Driver for PgDriver {
     async fn prepare_next(script: &mut PgScript) -> Option<Result<Prepared, ExecuteError>> {
         script.current = None;
         script.current_bound = None;
+        script.current_class = None;
         script.current_sets = false;
         // Unread rows that cannot write are drained only for a next statement: at the end of
         // the script they stay owed for `close` to abort or a later script to settle, unless a
@@ -2008,6 +2050,7 @@ impl Driver for PgDriver {
                 let column_count = Some(statement.columns().len());
                 script.current = Some((sent, statement));
                 script.current_bound = bound;
+                script.current_class = Some(Box::new(classification.clone()));
                 Some(Ok(Prepared {
                     sql,
                     classification,
@@ -2038,6 +2081,7 @@ impl Driver for PgDriver {
     ) -> Result<(Vec<ColumnInfo>, PgStream), ExecuteError> {
         let (sql, statement) = script.current.take().ok_or(ExecuteError::SessionClosed)?;
         let bound = script.current_bound.take();
+        let class = script.current_class.take();
         // The state already reads as gone, so the session does not count this statement as one that
         // may have saved; it must not reach a connection that has yet to notice its abort.
         if lock(&script.owed).ending {
@@ -2056,12 +2100,13 @@ impl Driver for PgDriver {
         }
         // Read before the send, while the state is still the one the statement starts in.
         let wrapped = lock(&script.owed).block == Block::ReadOnly;
-        let idle = block_state(&script.client) == TxnState::Idle;
+        let state = block_state(&script.client);
+        let idle = state == TxnState::Idle;
+        let alone =
+            class.is_some_and(|c| may_persist(Engine::Postgres, script.read_only, &sql, &c, state));
         // Only here is the state surely the one the statement meets: the prepare's answer came
         // behind every earlier one.
-        if script.current_effect == Effect::EndsBlock
-            && block_state(&script.client) == TxnState::Failed
-        {
+        if script.current_effect == Effect::EndsBlock && state == TxnState::Failed {
             script.current_effect = Effect::EndsFailedBlock;
         }
         // With values the commit comes after the "done". The prepare refuses a text of several
@@ -2135,6 +2180,7 @@ impl Driver for PgDriver {
             close_on_truncate: false,
             effect: script.current_effect,
             may_write: script.current_may_write,
+            alone,
             sql,
             _statement: statement.clone(),
             piece,
@@ -2187,6 +2233,7 @@ impl Driver for PgDriver {
                         let held = HeldError {
                             owed: &stream.owed,
                             effect: stream.effect,
+                            alone: None,
                             err: Some(commit_rolled_back()),
                         };
                         let _ = stream.settle().await;
@@ -2329,14 +2376,14 @@ impl Driver for PgDriver {
                 end_session(&owed, &connection.abort_handle());
                 // An error that an earlier, dropped settle had already read is still told.
                 if let Some(e) = lent.ended().and_then(|u| u.error) {
-                    lock(&owed).keep(effect, e);
+                    lock(&owed).keep(effect, e, None);
                 }
             } else {
                 let end = finish(unread, &owed, &cancel, &connection.abort_handle()).await;
-                let error = lent.ended().and_then(|u| u.error);
+                let (error, alone) = lent.ended().map_or((None, None), |u| (u.error, u.alone));
                 // One that gave its own error is no second loss.
                 lost = matches!(end, End::Lost) && error.is_none();
-                finished(&owed, effect, &end, error);
+                finished(&owed, effect, &end, error, alone.as_deref());
                 own = match end {
                     End::Ended | End::LostAfterCommit => None,
                     End::Stopped => Some(ExecuteError::StoppedAtDrainCap),
@@ -2348,13 +2395,38 @@ impl Driver for PgDriver {
         let own = own.or_else(|| lock(&owed).untold());
         // Taken last, since the end of a dropped ROLLBACK may discard it. It goes before a later
         // write's lost answer, which the flag tells of. A stop has no flag, so it is told with it.
-        let failure = match (take_unreported(&owed), own) {
-            (Some(e), Some(stop @ ExecuteError::StoppedAtDrainCap)) => {
-                Some(ExecuteError::SessionEnded {
-                    reason: format!("an earlier statement failed: {e}; {stop}"),
+        let (kept, told, stop_unsure) = {
+            let mut o = lock(&owed);
+            (
+                o.unreported.take(),
+                o.cut == Cut::Told,
+                o.stop_unsure.take(),
+            )
+        };
+        let failure = match (kept, own) {
+            (Some(kept), Some(stop @ ExecuteError::StoppedAtDrainCap)) => {
+                let unsure = kept.unsure.is_some() || stop_unsure.is_some();
+                let earlier = kept.unsure.unwrap_or_else(|| kept.error.to_string());
+                let stop = stop_unsure.unwrap_or_else(|| stop.to_string());
+                let reason = format!("an earlier statement failed: {earlier}; {stop}");
+                Some(if unsure {
+                    ExecuteError::ended_in_doubt(reason)
+                } else {
+                    ExecuteError::SessionEnded { reason }
                 })
             }
-            (kept, own) => kept.or(own),
+            // The session's end was told before. The error alone would pass for the last
+            // statement's, and the doubt about its own would be lost.
+            (
+                Some(Kept {
+                    unsure: Some(unsure),
+                    ..
+                }),
+                None,
+            ) if told => Some(ExecuteError::ended_in_doubt(format!(
+                "an earlier statement failed: {unsure}"
+            ))),
+            (kept, own) => kept.map(|k| k.error).or(own),
         };
         later_lost.store(lost || untold, Ordering::SeqCst);
         drop(client);
@@ -2537,7 +2609,7 @@ impl PgDriver {
         lock(&self.owed).pin();
         // No await comes before the send, so a drop finds both done or neither.
         sent.store(true, Ordering::SeqCst);
-        let Err(e) = self.owing("COMMIT", Effect::EndsBlock, Some(sent)).await else {
+        let Err(e) = self.owing(COMMIT, Effect::EndsBlock, Some(sent)).await else {
             return Ok(());
         };
         let answered = e.as_db_error().is_some();
@@ -2549,6 +2621,7 @@ impl PgDriver {
         let held = HeldError {
             owed: &self.owed,
             effect: Effect::EndsBlock,
+            alone: Some(COMMIT),
             err: Some(err),
         };
         await_ready(&self.client, answered).await;
@@ -2986,6 +3059,7 @@ impl PgStream {
             settles: self.settles,
             completed: AtomicBool::new(self.completed.is_some()),
             doubt,
+            alone: self.alone.then(|| self.sql.clone()),
         }));
     }
 
@@ -3018,6 +3092,7 @@ impl PgStream {
         let held = HeldError {
             owed: &self.owed,
             effect: self.effect,
+            alone: self.alone.then_some(self.sql.as_str()),
             err: Some(err),
         };
         let _ = self.settle().await;
@@ -3025,6 +3100,9 @@ impl PgStream {
         held.release()
     }
 }
+
+/// The one command of the session's own that can save something.
+const COMMIT: &str = "COMMIT";
 
 /// A command of the session's own whose answer is awaited. Dropped before `rows` is cleared, it
 /// leaves the command owed.
@@ -3061,6 +3139,7 @@ impl Drop for Sent<'_> {
                 settles,
                 completed: AtomicBool::new(self.completed),
                 doubt: self.commit.take(),
+                alone: settles.then(|| COMMIT.to_owned()),
             }));
         }
     }
@@ -3071,6 +3150,8 @@ impl Drop for Sent<'_> {
 struct HeldError<'a> {
     owed: &'a SharedOwed,
     effect: Effect,
+    /// See `Unread::alone`; none for a failed prepare, which ran nothing.
+    alone: Option<&'a str>,
     err: Option<ExecuteError>,
 }
 
@@ -3083,7 +3164,7 @@ impl HeldError<'_> {
 impl Drop for HeldError<'_> {
     fn drop(&mut self) {
         if let Some(e) = self.err.take() {
-            lock(self.owed).keep(self.effect, e);
+            lock(self.owed).keep(self.effect, e, self.alone);
         }
     }
 }
@@ -3198,6 +3279,7 @@ async fn fail_script(
     let held = HeldError {
         owed: &script.owed,
         effect,
+        alone: None,
         err: Some(err),
     };
     let _ = settle(&script.client, &script.owed, &script.close, &script.cancel).await;
@@ -3463,10 +3545,10 @@ mod tests {
             let owed = SharedOwed::default();
             for op in ops {
                 match op {
-                    Keep(effect, code) => lock(&owed).keep(effect, failure(code)),
+                    Keep(effect, code) => lock(&owed).keep(effect, failure(code), None),
                     Pin => lock(&owed).pin(),
                     RolledBack => lock(&owed).rolled_back(),
-                    Ends(effect, end) => finished(&owed, effect, &end, None),
+                    Ends(effect, end) => finished(&owed, effect, &end, None, None),
                 }
             }
             let kept = take_unreported(&owed);
@@ -3478,6 +3560,39 @@ mod tests {
             });
             assert_eq!(code, want, "case {i}");
         }
+    }
+
+    #[test]
+    fn a_kept_error_keeps_the_doubt_only_of_a_write_that_commits_as_it_goes() {
+        const CALL: &str = "CALL p()";
+        const INSERT: &str = "INSERT INTO t VALUES (1)";
+        let doubt = |e: &ExecuteError| e.with_code(e.unsure_write(Engine::Postgres, CALL).unwrap());
+        let unsure = |owed: &SharedOwed| lock(owed).unreported.take().and_then(|k| k.unsure);
+        for (e, alone, want) in [
+            (failure("P0001"), Some(CALL), Some(doubt(&failure("P0001")))),
+            (failure("P0001"), None, None),
+            (failure("23505"), Some(INSERT), None),
+            (failure("23505"), Some(COMMIT), None),
+            (
+                ExecuteError::Cancelled,
+                Some(CALL),
+                Some(doubt(&ExecuteError::Cancelled)),
+            ),
+            (ExecuteError::Timeout, Some(INSERT), None),
+        ] {
+            let owed = SharedOwed::default();
+            let text = format!("{alone:?} {e}");
+            lock(&owed).keep(Effect::MayWrite, e, alone);
+            assert_eq!(unsure(&owed), want, "{text}");
+        }
+
+        // The COMMIT of a transaction that failed later takes the kept error's place.
+        let owed = SharedOwed::default();
+        lock(&owed).keep(Effect::MayWrite, failure("P0001"), Some(CALL));
+        finished(&owed, Effect::EndsFailedBlock, &End::Ended, None, None);
+        let both = unsure(&owed).expect("the CALL stays in doubt");
+        assert!(both.contains(&doubt(&failure("P0001"))), "{both}");
+        assert!(both.ends_with(&commit_rolled_back().to_string()), "{both}");
     }
 
     /// A stream that never waits gives the runtime's timer no turn, so the read runs on a thread

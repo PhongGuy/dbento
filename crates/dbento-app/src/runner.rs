@@ -1645,7 +1645,7 @@ impl Gone {
             // The report's own words tell the doubt.
             None
         } else if let ExecuteError::AnswerLost { reason, .. } = e {
-            // Its own text doubts a later write as well, which the report's words do too.
+            // Its own text may doubt a later write as well, which the report's words then do too.
             Some(reason.clone())
         } else {
             // It may repeat how the session ended before it adds the earlier failure.
@@ -1653,8 +1653,17 @@ impl Gone {
             let rest = heard.map(|rest| rest.trim_start_matches("; ").to_owned());
             Some(rest.unwrap_or_else(|| message.to_owned()))
         };
-        // A read-only refusal tells its own doubt, and why the session closed stays true beside it.
-        if e.write_unconfirmed() && !matches!(e, ExecuteError::ReadOnlyViolation { .. }) {
+        // A read-only refusal tells its own doubt, and so does an error that names the write in
+        // doubt; why the session closed stays true beside them.
+        let tells_doubt = matches!(
+            e,
+            ExecuteError::ReadOnlyViolation { .. }
+                | ExecuteError::AnswerLost {
+                    doubt_told: true,
+                    ..
+                }
+        );
+        if e.write_unconfirmed() && !tells_doubt {
             self.reason = None;
         }
     }
@@ -4433,6 +4442,34 @@ mod tests {
         };
         gone.learn(&e, &text, &[]);
         assert_eq!((gone.reason, gone.also), (None, Some(text)));
+    }
+
+    /// The close's error says which write is in doubt, so the notice keeps why the session closed
+    /// and must not call the last write, whose end is known, unconfirmed.
+    #[tokio::test]
+    async fn a_close_that_names_the_write_in_doubt_keeps_the_reason() {
+        let stop = ExecuteError::StoppedAtDrainCap.to_string();
+        let earlier = "an earlier statement failed: boom; it may stand";
+        let mut e = ExecuteError::answer_lost(earlier, false);
+        if let ExecuteError::AnswerLost { doubt_told, .. } = &mut e {
+            *doubt_told = true;
+        }
+        let mut gone = Gone {
+            reason: Some(stop.clone()),
+            also: None,
+            kept: None,
+        };
+        gone.learn(&e, &e.to_string(), &[]);
+        let (events, seen) = async_channel::unbounded();
+        gone.report(false, &std::sync::Mutex::default(), &events)
+            .await;
+        let Ok(Event::Disconnected { reason }) = seen.try_recv() else {
+            panic!("no notice");
+        };
+        assert_eq!(
+            reason,
+            format!("{stop}. Closing it also reported: {earlier}")
+        );
     }
 
     /// The fence's verdict tells its own doubt, so the notice keeps why the session closed and

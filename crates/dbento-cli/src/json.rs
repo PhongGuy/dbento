@@ -540,6 +540,20 @@ mod tests {
     }
 
     #[test]
+    fn a_session_that_ended_in_doubt_is_marked_with_its_own_words() {
+        let mut e = ExecuteError::answer_lost("an earlier statement failed: it may stand", false);
+        if let ExecuteError::AnswerLost { doubt_told, .. } = &mut e {
+            *doubt_told = true;
+        }
+        let want = serde_json::json!({
+            "code": "session_closed",
+            "message": "the session is closed: an earlier statement failed: it may stand",
+            "write_unconfirmed": true,
+        });
+        assert_eq!(failed_json(&e, true)["error"], want);
+    }
+
+    #[test]
     fn an_escape_has_its_own_code_and_is_marked_unconfirmed() {
         let e = &ExecuteError::ReadOnlyEscaped;
         let want = serde_json::json!({

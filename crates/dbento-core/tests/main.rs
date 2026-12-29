@@ -196,6 +196,7 @@ mod pg_settings_changed;
 mod pg_tls;
 mod pg_txn;
 mod pg_txn_block;
+mod pg_unsure_call;
 mod pg_values;
 mod pin_v1;
 mod proxy_docs;

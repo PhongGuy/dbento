@@ -441,7 +441,7 @@ impl Classification {
 
 /// Whether `sql`, sent in transaction `state`, could leave changes behind if the connection
 /// closed before its answer.
-fn may_persist(
+pub(crate) fn may_persist(
     engine: Engine,
     enforced: bool,
     sql: &str,

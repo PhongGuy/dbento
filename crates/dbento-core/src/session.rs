@@ -776,14 +776,17 @@ pub enum ExecuteError {
     },
     /// The connection was lost before the database answered a statement that may have saved
     /// changes. From [`Session::close`] the reason may be an earlier statement's error, so both
-    /// are told. Built with [`ExecuteError::answer_lost`].
-    #[error("{}", answer_lost_text(reason, *session_open))]
+    /// are told. Built with [`ExecuteError::answer_lost`]. With `doubt_told` the session ended
+    /// under statements whose ends are known, and one of those may have saved part of its work.
+    #[error("{}", answer_lost_text(reason, *session_open, *doubt_told))]
     #[non_exhaustive]
     AnswerLost {
         /// Why the answer never came.
         reason: String,
         /// Whether the session can still run statements, as over HTTP.
         session_open: bool,
+        /// `reason` itself says which write is in doubt, and no other is.
+        doubt_told: bool,
     },
     /// The server's answer ended before the statement did; never a success or a truncation.
     #[error("{}", incomplete_text(*began))]
@@ -819,13 +822,17 @@ fn incomplete_text(began: bool) -> &'static str {
     }
 }
 
-/// The text of `AnswerLost`: only a closed session is called closed.
-fn answer_lost_text(reason: &str, session_open: bool) -> String {
+/// The text of `AnswerLost`: only a closed session is called closed, and the last write is only
+/// doubted where `reason` does not say what is.
+fn answer_lost_text(reason: &str, session_open: bool, doubt_told: bool) -> String {
     let closed = if session_open {
         ""
     } else {
         "the session is closed: "
     };
+    if doubt_told {
+        return format!("{closed}{reason}");
+    }
     format!(
         "{closed}{reason}; the database never confirmed the last write, so it may or may not \
          have been saved; check the data before running it again"
@@ -1117,6 +1124,17 @@ impl ExecuteError {
         ExecuteError::AnswerLost {
             reason: reason.into(),
             session_open,
+            doubt_told: false,
+        }
+    }
+
+    /// The error of a session that ended after the statements `reason` tells of, where `reason`
+    /// also says which of their writes is in doubt.
+    pub(crate) fn ended_in_doubt(reason: impl Into<String>) -> Self {
+        ExecuteError::AnswerLost {
+            reason: reason.into(),
+            session_open: false,
+            doubt_told: true,
         }
     }
 
@@ -3209,7 +3227,8 @@ impl Session {
     /// [`ExecuteError::WriteUnconfirmed`]. On Postgres, MySQL and libSQL, when an earlier
     /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. A
     /// stop that Postgres confirmed after such an error is told with it in one
-    /// [`ExecuteError::SessionEnded`]. If
+    /// [`ExecuteError::SessionEnded`], or in one `AnswerLost` when either statement, such as a
+    /// CALL, may have saved part of its work. If
     /// libSQL can name why the session ended, that error stands after the reason, in
     /// [`ExecuteError::SessionEnded`] where no write's fate is unknown.
     pub async fn close(self) -> Result<(), ExecuteError> {
@@ -4487,6 +4506,16 @@ mod tests {
                 assert_eq!(e.message_for(engine), e.to_string());
             }
         }
+    }
+
+    #[test]
+    fn a_session_that_ended_in_doubt_adds_no_other_doubt_to_its_reason() {
+        let e = ExecuteError::ended_in_doubt("a CALL may stand; a stop");
+        assert_eq!(
+            e.to_string(),
+            "the session is closed: a CALL may stand; a stop"
+        );
+        assert!(e.closes_session() && e.write_unconfirmed(), "{e:?}");
     }
 
     #[test]
