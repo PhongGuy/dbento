@@ -47,7 +47,10 @@ fn a_sync_that_fails_says_why_until_a_retry_goes_well(cx: &mut TestAppContext) {
     });
     assert_eq!(
         text(cx, &s).as_deref(),
-        Some("Sync failed: workspace is not on main")
+        Some(
+            "Sync failed: This folder is on branch mine. Switch back to main in git, then sync \
+             again. Nothing was synced."
+        )
     );
     assert_eq!(
         label_of(cx, s.win, "team-status").as_deref(),

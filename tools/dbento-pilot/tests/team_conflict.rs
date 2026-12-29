@@ -152,7 +152,7 @@ async fn failure(theme: &str) {
             && name(tr, "team-status") == Some("Sync failed")
     };
     let tree = until(&pilot, "the reason", |tr| {
-        says(tr, "Sync failed: workspace is not on main")
+        says(tr, "Sync failed: This folder is on branch")
     })
     .await;
     assert!(find_node(&tree, "team-status-retry").is_none());
