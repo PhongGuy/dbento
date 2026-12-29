@@ -565,13 +565,24 @@ pub struct RunnerSpec {
 /// The runner's session, shared with [`guarded`] so a panic can still close it.
 pub type SessionSlot = Arc<tokio::sync::Mutex<Option<Session>>>;
 
+/// The open session's cancel handle, shared with the view.
+type CancelSlot = Arc<Mutex<Option<CancelHandle>>>;
+
 /// The view's end of a runner. Dropping it closes the session, as `Close` does.
 pub struct Runner {
     commands: Sender<Command>,
     events: Receiver<Event>,
+    cancel: CancelSlot,
 }
 
 impl Runner {
+    /// The open session's cancel handle, there before `Connected` is sent and gone before
+    /// `Disconnected` is. The runner reads its inbox after it opens a session and before it
+    /// executes, so a `Stop` sent before a call that finds None keeps that run from starting.
+    pub fn cancel_handle(&self) -> Option<CancelHandle> {
+        lock(&self.cancel).clone()
+    }
+
     /// Queues `command`; the inbox is unbounded, so only a runner that has ended drops it.
     pub fn send(&self, command: Command) {
         let _ = self.commands.try_send(command);
@@ -610,6 +621,7 @@ pub fn spawn_gated(
     let (commands, inbox) = async_channel::unbounded();
     let (outbox, events) = async_channel::bounded(tuning.events_capacity);
     let slot = SessionSlot::default();
+    let cancel = CancelSlot::default();
     let body = run(
         spec,
         tuning,
@@ -617,9 +629,14 @@ pub fn spawn_gated(
         inbox,
         outbox.clone(),
         Arc::clone(&slot),
+        Arc::clone(&cancel),
     );
     handle.spawn(guarded(body, slot, outbox));
-    Runner { commands, events }
+    Runner {
+        commands,
+        events,
+        cancel,
+    }
 }
 
 /// Runs `body`; on a panic, closes whatever session `slot` holds and sends `Stopped`, so the
@@ -746,12 +763,15 @@ async fn run(
     inbox: Receiver<Command>,
     events: Sender<Event>,
     slot: SessionSlot,
+    cancel: CancelSlot,
 ) {
     let inbox = Inbox::from(inbox);
     // Held for the task's whole life; a panic drops it while unwinding, freeing `guarded`.
     let mut session = slot.lock().await;
-    // Set when the runner drops a session whose USE/SET changes a reopen would lose.
-    let mut lost_settings = false;
+    let mut lost_settings = LostSettings {
+        lost: false,
+        cancel: Arc::clone(&cancel),
+    };
     // The last transaction state reported to the tab. Locked only between awaits; a Mutex
     // rather than a RefCell so the task's future stays Send.
     let txn = Mutex::new(TxnTrack::default());
@@ -760,7 +780,7 @@ async fn run(
     let mut next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
     while let Some(command) = next.take() {
         if matches!(command, Command::Connect) {
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &cancel, &events).await;
             next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
             continue;
         }
@@ -822,7 +842,7 @@ async fn run(
         }
         if let Command::Target { rel } = command {
             // Every Target is answered, so a failed connect still ends the tab's wait.
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &cancel, &events).await;
             let (result, foreign_keys) = match session.as_mut() {
                 // An engine core cannot edit yet answers before edit_target, so the tab browses.
                 Some(s) if !s.capabilities().edit_rows => (
@@ -861,7 +881,7 @@ async fn run(
             reply,
         } = command
         {
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &cancel, &events).await;
             let result = match session.as_mut() {
                 Some(s) => s
                     .source_columns(&rel, &columns)
@@ -874,7 +894,7 @@ async fn run(
             continue;
         }
         if let Command::ReadKey { read, reply } = command {
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &cancel, &events).await;
             let result = match session.as_mut() {
                 Some(s) => read_value(s, read).await.map_err(|e| e.to_string()),
                 None => Err("not connected".to_owned()),
@@ -884,7 +904,7 @@ async fn run(
             continue;
         }
         if let Command::ReadObject { key, reply } = command {
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &cancel, &events).await;
             let result = match session.as_mut() {
                 Some(s) => read_preview(s, key).await,
                 None => Err("not connected".to_owned()),
@@ -894,7 +914,7 @@ async fn run(
             continue;
         }
         if let Command::Messages { call, reply } = command {
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &cancel, &events).await;
             let result = match session.as_mut() {
                 Some(s) => message_call(s, call).await,
                 None => Err(MessageError::SessionClosed),
@@ -961,7 +981,7 @@ async fn run(
         // A reopened session would run on the configured database, so the first run after
         // losing a switch is refused once and the next one proceeds.
         // A lost transaction is refused the same way, so the user sees its work is gone.
-        let settings = std::mem::take(&mut lost_settings);
+        let settings = std::mem::take(&mut lost_settings.lost);
         let txn_lost = lock(&txn).take_refusal();
         if settings || txn_lost.is_some() {
             if settings {
@@ -981,7 +1001,7 @@ async fn run(
             continue;
         }
         // A Run connects if no pre-connect did, and again after a failure, so it retries.
-        ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+        ensure_open(&spec, &mut session, &mut session_gen, &cancel, &events).await;
         // In Manual mode an idle session opens Dbento's transaction before the script, since the
         // script borrows the session; a run that executes nothing rolls it back unseen.
         // The state is read before matching: a pattern guard cannot call a `&mut self` method.
@@ -1137,7 +1157,7 @@ async fn run(
 /// needs the session (kept and returned to run next), cancels it; the export is always awaited.
 async fn whole_export(
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     txn: &Mutex<TxnTrack>,
     export_id: u64,
     job: ExportJob,
@@ -1181,7 +1201,7 @@ async fn whole_export(
 /// session as a run would and reports `CountDone`; cancelled and resumed as an export is.
 async fn whole_count(
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     txn: &Mutex<TxnTrack>,
     count_id: u64,
     job: CountJob,
@@ -1322,7 +1342,7 @@ fn keeps_session(after: &After) -> bool {
 async fn idle(
     inbox: &Inbox,
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     txn: &Mutex<TxnTrack>,
     events: &Sender<Event>,
 ) -> Option<Command> {
@@ -1365,6 +1385,7 @@ async fn ensure_open(
     spec: &RunnerSpec,
     session: &mut Option<Session>,
     session_gen: &mut u64,
+    cancel: &CancelSlot,
     events: &Sender<Event>,
 ) {
     if session.is_some() {
@@ -1373,6 +1394,7 @@ async fn ensure_open(
     match open_or_fix(spec, |_| SessionOptions::default()).await {
         Ok(s) => {
             *session_gen = NEXT_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
+            *lock(cancel) = Some(s.cancel_handle());
             let _ = events
                 .send(Event::Connected {
                     read_only: s.is_read_only(),
@@ -1439,7 +1461,7 @@ pub const SETTINGS_LOST: &str = "The connection was reopened and this session's 
 /// session it closed is not reported yet: the caller first learns whether a Commit waits.
 async fn finish(
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     tail: Tail,
     keep_state: bool,
     mut run: SettledRun,
@@ -1558,7 +1580,7 @@ struct Gone {
 /// the end itself is left to [`Gone::report`]. `stopped` says that a cancel is no news.
 async fn close_session(
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     reason: Option<String>,
     mut run: SettledRun,
     stopped: bool,
@@ -1739,7 +1761,7 @@ const IDLE: Event = Event::Transaction {
 async fn end_transaction(
     spec: &RunnerSpec,
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     txn: &Mutex<TxnTrack>,
     commit: bool,
     events: &Sender<Event>,
@@ -1826,10 +1848,26 @@ fn lock<T>(memory: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     memory.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What the runner notes as it drops a session.
+#[derive(Default)]
+struct LostSettings {
+    /// The session carried USE/SET changes that a reopen would lose.
+    lost: bool,
+    /// Emptied with the session, so the view never fires the handle of one that is gone.
+    cancel: CancelSlot,
+}
+
+impl Drop for LostSettings {
+    fn drop(&mut self) {
+        lock(&self.cancel).take();
+    }
+}
+
 /// Takes a session the runner will reopen later, marking `lost` if it carried USE/SET changes.
-fn drop_session(session: &mut Option<Session>, lost: &mut bool) -> Option<Session> {
+fn drop_session(session: &mut Option<Session>, lost: &mut LostSettings) -> Option<Session> {
     let s = session.take();
-    *lost |= s.as_ref().is_some_and(Session::settings_changed);
+    lock(&lost.cancel).take();
+    lost.lost |= s.as_ref().is_some_and(Session::settings_changed);
     s
 }
 
@@ -3681,7 +3719,7 @@ async fn answer(inbox: &Inbox, events: &Sender<Event>, run_id: u64, stmt: usize)
 #[cfg(test)]
 mod tests {
     use super::{
-        After, AfterPark, AppLimits, CUT_READ_ONLY, Command, Ctx, Event, Gone, Inbox,
+        After, AfterPark, AppLimits, CUT_READ_ONLY, Command, Ctx, Event, Gone, Inbox, LostSettings,
         NOT_COMMITTED, RunTrail, RunnerSpec, RunnerTuning, SettledRun, StatementEnd, StopReason,
         Tail, after_park, close_is_news, late, lost_connection, settle_failed, spawn_gated,
         spawn_tuned, sqlite_file,
@@ -4300,7 +4338,15 @@ mod tests {
             trail.executed(0);
             let run = super::SettledRun { id, trail, told };
             let (events, seen) = async_channel::unbounded();
-            super::finish(&mut session, &mut false, Tail::Escaped, false, run, &events).await;
+            super::finish(
+                &mut session,
+                &mut LostSettings::default(),
+                Tail::Escaped,
+                false,
+                run,
+                &events,
+            )
+            .await;
             assert!(session.is_none());
             let mut late = Vec::new();
             while let Ok(event) = seen.try_recv() {
@@ -4352,7 +4398,15 @@ mod tests {
             };
             let (events, _seen) = async_channel::unbounded();
             let tail = Tail::StoppedAtCap;
-            let end = super::finish(&mut session, &mut false, tail, false, run, &events).await;
+            let end = super::finish(
+                &mut session,
+                &mut LostSettings::default(),
+                tail,
+                false,
+                run,
+                &events,
+            )
+            .await;
             let super::Settled::Gone(gone) = end else {
                 panic!("the session stays open");
             };

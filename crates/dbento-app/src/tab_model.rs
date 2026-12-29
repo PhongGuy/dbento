@@ -846,6 +846,9 @@ pub struct TabModel {
     executing: Option<(usize, Instant, Writes, bool)>,
     /// The statement of this run whose write the user last confirmed; it may run unheard of.
     confirmed: Option<usize>,
+    /// The run and statement of the last confirmed write that a new run replaced. It is recorded
+    /// already, so hearing of its start later records nothing.
+    replaced_write: Option<(u64, usize)>,
     /// The result row of each change of the batch in flight, in batch order.
     save_rows: Vec<GridRow>,
     /// The run id when the prompt was answered; a newer run skips the commit's re-run.
@@ -1075,6 +1078,7 @@ impl TabModel {
             ticking: None,
             executing: None,
             confirmed: None,
+            replaced_write: None,
             save_rows: Vec::new(),
             finish_run: 0,
             discard: None,
@@ -1252,7 +1256,7 @@ impl TabModel {
         // A parked stream is not executing either: the new Run itself cuts it. A run stopped
         // at a question executes nothing, so its cancel would hit the new run's statement.
         if self.running() && self.confirm.is_none() && !self.withdrawn {
-            self.fire_cancel();
+            self.cut_replaced();
         }
         if self.runner.is_none() {
             self.start_runner(cx);
@@ -1262,6 +1266,8 @@ impl TabModel {
         self.record_unfinished(StopReason::NewRun);
         self.flush_history(cx);
         self.started.clear();
+        let confirmed = self.confirmed.take().map(|stmt| (self.run_id, stmt));
+        self.replaced_write = confirmed.or(self.replaced_write);
         self.run_id += 1;
         self.fresh_runs += 1;
         self.fresh_keeps = keep_next;
@@ -1271,7 +1277,6 @@ impl TabModel {
         self.auto_blocked = false;
         self.ticking = None;
         self.executing = None;
-        self.confirmed = None;
         self.results.clear();
         self.count_before = None;
         // Only the commit's own re-run checks its candidates; any other run drops them.
@@ -1932,7 +1937,7 @@ impl TabModel {
     // results stay on screen. Shared by `close`, `reconnect` and `switch_connection`.
     fn retire_runner(&mut self, cx: &mut Context<Self>) -> Closing {
         if self.confirm.is_none() {
-            self.fire_cancel();
+            self.cut_replaced();
         }
         let events = self.runner.take().map(|r| {
             r.send(Command::Close);
@@ -2195,6 +2200,20 @@ impl TabModel {
                 if entry.plan.is_none() {
                     entry.sql = sql;
                 }
+            }
+            // A replaced run's write that began before the runner read of its end. No other event
+            // of that run is kept, so its doubt is recorded here or never.
+            Event::Executing {
+                run_id,
+                stmt,
+                sql,
+                can_persist: true,
+                ..
+            } if run_id < self.run_id && self.replaced_write != Some((run_id, stmt)) => {
+                let message = CUT_WRITE.to_owned();
+                let outcome = HistoryOutcome::Failed { message };
+                let entry = self.entry_at(SystemTime::now(), &sql, Duration::ZERO, outcome);
+                self.record(entry);
             }
             // A continuation appends by position, so one whose columns differ lands nothing.
             Event::StatementStarted {
@@ -5605,6 +5624,22 @@ impl TabModel {
         self.cancels_fired
     }
 
+    // Cancels the run about to be replaced or closed, on a session the tab may not have heard of
+    // yet. A runner still connecting shows no handle, so it is sent a Stop first: it reads that
+    // before its first statement, or else has shown its handle by the time it is looked for.
+    fn cut_replaced(&mut self) {
+        let Some(r) = &self.runner else { return };
+        if self.running() && (self.cancel.is_none() || r.cancel_handle().is_none()) {
+            r.send(Command::Stop {
+                run_id: self.run_id,
+            });
+        }
+        if let Some(c) = r.cancel_handle().or_else(|| self.cancel.clone()) {
+            c.cancel();
+            self.cancels_fired += 1;
+        }
+    }
+
     fn fire_cancel(&mut self) {
         if let Some(c) = &self.cancel {
             c.cancel();
@@ -5673,6 +5708,16 @@ impl TabModel {
             .get(&stmt)
             .copied()
             .unwrap_or_else(SystemTime::now);
+        self.entry_at(at, sql, elapsed, outcome)
+    }
+
+    fn entry_at(
+        &self,
+        at: SystemTime,
+        sql: &str,
+        elapsed: Duration,
+        outcome: HistoryOutcome,
+    ) -> HistoryEntry {
         // The statement's terminator is not part of what it ran.
         let sql = sql.trim_end();
         let sql = sql.strip_suffix(';').unwrap_or(sql).trim_end();
