@@ -2,8 +2,9 @@
 //! set: the tab waits, names the column and loads once they fit or are cleared.
 use crate::support::{Fx, exec, fixture, init_tokio, ready, spec, wait_real};
 use dbento_app::browse::BrowseEvent;
-use dbento_app::tab_model::{Fence, TabModel};
-use dbento_core::{Browse, ColumnFilter, RelationRef};
+use dbento_app::runner::Event;
+use dbento_app::tab_model::{Discard, Fence, TabModel};
+use dbento_core::{Browse, ColumnFilter, RelationRef, Sort};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
 const T: &str = "CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT); \
@@ -293,4 +294,160 @@ fn filters_applied_while_the_table_reloads_survive_its_landing(cx: &mut TestAppC
     });
     m.read_with(cx, |m, _| assert_eq!(m.column_filters(), x));
     rows(cx, &m, 1);
+}
+
+/// `model`, whose browse runs ask about staged edits as the tab's do.
+fn asking(cx: &mut TestAppContext, fx: &Fx) -> Entity<TabModel> {
+    init_tokio(cx);
+    let m = cx.new(|_| TabModel::new(spec(fx, "lite")));
+    cx.update(|cx| {
+        cx.subscribe(&m, |m, e: &BrowseEvent, cx| {
+            if let BrowseEvent::Run(sql) = e {
+                let sql = sql.clone();
+                m.update(cx, |m, cx| m.request_run(sql, cx));
+            }
+        })
+        .detach();
+    });
+    m
+}
+
+#[gpui_kit::test]
+fn a_question_asked_on_one_table_is_never_answered_on_another(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    for discard in [true, false] {
+        for change in ["columns", "where", "cycle", "sort"] {
+            let m = asking(cx, &fx);
+            m.update(cx, |m, cx| {
+                m.load_target_browse(rel("a"), Browse::default(), cx)
+            });
+            rows(cx, &m, 2);
+            let on_b = only("a_id", "1");
+            m.update(cx, |m, cx| {
+                m.load_target_browse(rel("b"), on_b.clone(), cx);
+                assert!(m.stage_cell(0, 1, "z", cx), "stages while b loads");
+                let ran = match change {
+                    "columns" => {
+                        m.set_column_draft("id", "2", cx);
+                        m.apply_filters("", cx)
+                    }
+                    "where" => m.apply_filter("id = 2", cx),
+                    "cycle" => m.cycle_sort("id", cx),
+                    _ => m.set_sort(Some(Sort::new("id", true)), cx),
+                };
+                assert!(!ran && m.discard_question().is_some(), "{change}: asks");
+            });
+            wait_real(cx, "b lands", |cx| {
+                m.read_with(cx, |m, _| {
+                    m.browse()
+                        .is_some_and(|b| b.target().relation() == &rel("b"))
+                })
+            });
+            let (q, sql) = m.read_with(cx, |m, _| {
+                let sql = m.browse().unwrap().sql().to_owned();
+                (m.discard_question().cloned().unwrap(), sql)
+            });
+            assert!(
+                matches!(&q.action, Discard::Run(run, _) if *run == sql),
+                "{change}: b's own run asks, not {:?}",
+                q.action
+            );
+            m.update(cx, |m, cx| m.answer_discard(q.id, discard, cx));
+            if discard {
+                rows(cx, &m, 1);
+            }
+            let settings = m.read_with(cx, |m, _| m.browse_settings());
+            assert_eq!(settings.as_ref(), Some(&on_b), "{change} {discard}");
+        }
+    }
+}
+
+/// Answers the pending load of `a` with `target`, as the runner would.
+fn lands(m: &mut TabModel, target: Result<dbento_core::EditTarget, String>) {
+    m.apply(Event::Target {
+        rel: rel("a"),
+        result: target,
+        foreign_keys: Vec::new(),
+    });
+}
+
+/// `a` with enough rows that its unfiltered run pauses on the first of them, reloading while
+/// that run is live.
+fn reloading(cx: &mut TestAppContext, fx: &Fx) -> Entity<TabModel> {
+    let m = model(cx, fx);
+    m.update(cx, |m, cx| {
+        m.load_target_browse(rel("a"), only("id", "1"), cx)
+    });
+    rows(cx, &m, 1);
+    // The run starts as this update ends, before any answer of the runner is heard.
+    m.update(cx, |m, cx| {
+        m.load_target_browse(rel("a"), Browse::default(), cx);
+        assert!(m.replace_filters("", Vec::new(), cx), "runs unfiltered");
+    });
+    m.read_with(cx, |m, _| {
+        assert!(m.running(), "the unfiltered run is live");
+        assert_eq!(m.target_pending(), Some(&rel("a")), "the reload is pending");
+    });
+    m
+}
+const LONG_A: &str = "CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT); \
+                      WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
+                      WHERE x < 5000) INSERT INTO a SELECT x, 'n' || x FROM r;";
+
+#[gpui_kit::test]
+fn a_filter_ends_the_unfiltered_run_a_reload_left_live(cx: &mut TestAppContext) {
+    let fx = fixture(LONG_A, "");
+    for way in ["fails", "stopped", "lands"] {
+        let m = reloading(cx, &fx);
+        let browse = only("name", "n4321");
+        m.update(cx, |m, cx| {
+            assert!(m.replace_filters("", browse.columns.clone(), cx));
+            match way {
+                "fails" => lands(m, Err("the table is gone".into())),
+                "stopped" => m.cancel(),
+                _ => {}
+            }
+            m.flush_browse(cx);
+        });
+        match way {
+            "fails" => held(cx, &m, &browse, "the table is gone"),
+            "stopped" => held(cx, &m, &browse, "stopped before the table loaded"),
+            _ => rows(cx, &m, 1),
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn misfits_found_while_a_run_ends_can_still_be_removed(cx: &mut TestAppContext) {
+    // The same table without its name, as the reload finds it.
+    let other = fixture("CREATE TABLE a(id INTEGER PRIMARY KEY);", "");
+    let changed = ready(cx, &other, "a");
+    let target = changed.read_with(cx, |m, _| m.browse().unwrap().target().clone());
+    let fx = fixture(LONG_A, "");
+    let m = reloading(cx, &fx);
+    let browse = only("name", "n4321");
+    m.update(cx, |m, cx| {
+        assert!(m.replace_filters("", browse.columns.clone(), cx));
+        lands(m, Ok(target));
+        m.flush_browse(cx);
+        assert!(m.running(), "the run still ends");
+        assert_eq!(m.filter_error(), None, "the refusal waits for it");
+    });
+    held(cx, &m, &browse, "no column name to filter (typed: n4321)");
+    assert_eq!(m.read_with(cx, |m, _| m.removable_misfits()), 1);
+}
+
+#[gpui_kit::test]
+fn a_sort_applied_while_the_table_reloads_survives_its_landing(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = ready(cx, &fx, "a");
+    m.update(cx, |m, cx| {
+        m.load_target_browse(rel("a"), Browse::default(), cx);
+        assert!(m.set_sort(Some(Sort::new("id", true)), cx));
+    });
+    wait_real(cx, "the reload", |cx| {
+        m.read_with(cx, |m, _| m.target_pending().is_none() && !m.running())
+    });
+    let want = Browse::new(None, Some(Sort::new("id", true)));
+    assert_eq!(m.read_with(cx, |m, _| m.browse_settings()), Some(want));
 }

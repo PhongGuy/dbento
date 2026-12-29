@@ -252,12 +252,22 @@ impl TabModel {
         typed
     }
 
-    // Keeps the drafts that still have a field when `next` lands: none of another table's, and
-    // none of a column that is gone, which would refuse every later Enter.
-    pub(super) fn keep_drafts_of(&mut self, next: &BrowseState) {
+    // Drops what was typed or asked for the table before when `next` lands. Of the same table only
+    // the draft of a column that is gone goes, since it would refuse every later Enter. A filter or
+    // sort question about another table must not change this one, whose run then asks its own.
+    pub(super) fn leave_other_table(&mut self, next: &BrowseState) {
         let (target, applied) = (next.target(), &next.browse().columns);
         let same =
             (self.browse.as_ref()).is_some_and(|b| b.target().relation() == target.relation());
+        let changes = |a: &Discard| {
+            matches!(
+                a,
+                Discard::Filter(..) | Discard::Sort(_) | Discard::SetSort(_)
+            )
+        };
+        if !same && self.discard.as_ref().is_some_and(|q| changes(&q.action)) {
+            self.discard = None;
+        }
         self.drafts.retain(|column, text| {
             let is_applied = |c: &ColumnFilter| c.column() == column && c.text() == text;
             same && target.column(column).is_some() && !applied.iter().any(is_applied)

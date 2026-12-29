@@ -3236,11 +3236,25 @@ impl TabModel {
     }
 
     // Browses the user's change. A reload of the same table still on its way lands with it, or it
-    // would bring back the filters and sort it was asked with.
+    // would bring back the filters and sort it was asked with. Once filtered it holds the change's
+    // run back, so an unfiltered run still live ends here rather than fill in under the filter.
     fn change_browse(&mut self, next: BrowseState, cx: &mut Context<Self>) {
         let landed = self.target_landed.as_ref().map(|(rel, _)| rel);
         if self.target_pending.as_ref().or(landed) == Some(next.target().relation()) {
+            let held_back = self.loads_filtered();
             self.target_browse = next.browse().clone();
+            // Only a Stop: a cancel could hit the table's description, read before the run. A
+            // queued load has stopped the run already.
+            if !held_back
+                && self.loads_filtered()
+                && self.running
+                && !self.target_queued
+                && let Some(r) = &self.runner
+            {
+                r.send(Command::Stop {
+                    run_id: self.run_id,
+                });
+            }
         }
         self.set_browse(next, cx);
     }
@@ -4607,7 +4621,7 @@ impl TabModel {
         };
         match state {
             Ok(state) => {
-                self.keep_drafts_of(&state);
+                self.leave_other_table(&state);
                 self.set_browse(state, cx)
             }
             // The plain SQL would show every row as if the filters had picked them, so the tab
