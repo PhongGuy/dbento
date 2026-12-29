@@ -38,10 +38,7 @@ impl ResultsPane {
             text_button("column-filters-clear", format!("Clear {}", filters_text(n))).on_click(
                 cx.listener(|this, e, window, cx| {
                     this.leave_button(e, window, cx);
-                    this.model.update(cx, |m, cx| {
-                        let filter = m.browse_settings().and_then(|b| b.filter);
-                        m.replace_filters(&filter.unwrap_or_default(), Vec::new(), cx);
-                    });
+                    this.model.update(cx, |m, cx| m.clear_column_filters(cx));
                 }),
             )
         })

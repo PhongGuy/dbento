@@ -1077,16 +1077,25 @@ impl ResultsDelegate {
         else {
             return base.child(layer).into_any_element();
         };
+        let blank = text.trim().is_empty();
         let mut label = format!("Filter {}", info.name());
-        if !text.is_empty() {
+        if !blank {
             _ = write!(label, ": {text}");
         }
         if let Some(e) = error {
             _ = write!(label, ", {e}");
         }
+        // The open field is still being typed in; a mistake has words of its own.
+        let pending = error.is_none()
+            && filter.open != Some(data)
+            && self.model.read(cx).field_pending(self.stmt, data);
+        if pending {
+            label.push_str(", not applied yet");
+        }
         let theme = cx.theme();
         // A text still being typed is no mistake yet.
         let color = match error {
+            None if pending => dim,
             None => theme.foreground,
             Some(FilterTextError::Unfinished) => dim,
             Some(_) => theme.danger,
@@ -1111,6 +1120,9 @@ impl ResultsDelegate {
             .on_click(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, move |_, _, _| {
                 menu_target.set(GridTarget::Field);
+            })
+            .when(pending, |d| {
+                d.tooltip(|window, cx| theme::tooltip("Press Enter to filter", window, cx))
             })
             .when_some(error, |d, e| {
                 d.tooltip(move |window, cx| theme::tooltip(e.to_string(), window, cx))
@@ -1144,7 +1156,15 @@ impl ResultsDelegate {
                 .truncate()
                 .text_color(color)
                 .when(numeric, |d| d.text_right())
-                .child(SharedString::from(text.to_owned()))
+                .map(|d| {
+                    if pending && blank {
+                        // The rows are still filtered by the text that was here.
+                        let hint = div().id(("column-filter-hint", data)).test_support();
+                        d.child(hint.truncate().child("Enter to clear"))
+                    } else {
+                        d.child(SharedString::from(text.to_owned()))
+                    }
+                })
                 .into_any_element()
         };
         base.id(("column-filter", data))

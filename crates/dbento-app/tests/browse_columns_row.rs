@@ -1,4 +1,5 @@
 //! The filter row over a browsed table: typing asks nothing, Enter asks the database.
+use crate::support::filter::enter_on;
 use crate::support::filter::{
     FIELD, browsed, conditions, grid_focused, landed, open_field, pane, reason, type_where, typed,
     where_text,
@@ -112,7 +113,7 @@ fn a_bad_value_shows_its_reason_and_enter_goes_to_its_field(cx: &mut TestAppCont
     );
     assert_eq!(
         label_of(cx, o.win, (FIELD, 1usize)).as_deref(),
-        Some("Filter name: ann"),
+        Some("Filter name: ann, not applied yet"),
         "what was typed elsewhere stays"
     );
 }
@@ -303,6 +304,69 @@ fn a_reason_shown_in_its_field_replaces_the_one_under_the_where_bar(cx: &mut Tes
         (Some(2), "abc")
     );
     assert!(field_focused(cx, &o));
+}
+
+// The focus is on nothing drawn once the chip is gone, so the grid must take it.
+#[gpui_kit::test]
+fn a_field_left_open_does_not_keep_the_grid_from_its_keys(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    click_id(cx, o.win, (FIELD, 1usize));
+    let pane = pane(cx, &o);
+    cx.update_window(o.win, |_, w, cx| {
+        let table = pane.read(cx).table().clone();
+        table.focus_handle(cx).focus(w, cx);
+    })
+    .unwrap();
+    assert_eq!(open_field(cx, &o), Some(1), "open, without the focus");
+    let model = o.model(cx);
+    model.update(cx, |m, cx| {
+        m.set_column_draft("name", "ann", cx);
+        assert!(m.apply_filters("", cx));
+    });
+    landed(cx, &o, 2);
+    assert!(model.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)));
+    click_id(cx, o.win, (FIELD, 0usize));
+    enter_on(cx, &o, "column-filters-clear");
+    wait_real(cx, "the question", |cx| {
+        present(cx, o.win, "confirm-dialog")
+    });
+    cx.simulate_keystrokes(o.win, "escape");
+    cx.run_until_parked();
+    assert!(grid_focused(cx, &o));
+}
+
+#[gpui_kit::test]
+fn a_tab_that_is_not_shown_takes_no_focus_when_its_rows_come(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    let (first, hidden) = (o.model(cx), pane(cx, &o));
+    o.open_relation(cx, "loose", dbento_core::RelationKind::Table);
+    landed(cx, &o, 1);
+    let shell = o.shell.clone();
+    let show = |cx: &mut TestAppContext, ix| {
+        cx.update_window(o.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.activate(ix, w, cx))
+        })
+        .unwrap();
+    };
+    show(cx, 0);
+    enter_from_name(cx, &o, SLOW);
+    show(cx, 1);
+    cx.update_window(o.win, |_, w, cx| w.blur(cx)).unwrap();
+    assert!(first.read_with(cx, |m, _| m.running()), "still on its way");
+    wait_real(cx, "the hidden run", |cx| {
+        first.read_with(cx, |m, _| m.browse_result() && !m.running())
+    });
+    cx.run_until_parked();
+    let (input, table, open) = hidden.read_with(cx, |p, cx| {
+        let open = p.open_filter_column(cx);
+        (p.column_filter_input().clone(), p.table().clone(), open)
+    });
+    assert_eq!(open, None, "no field opens where nobody sees it");
+    cx.update_window(o.win, |_, w, cx| {
+        assert!(!input.focus_handle(cx).is_focused(w));
+        assert!(!table.focus_handle(cx).is_focused(w));
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -697,4 +761,41 @@ fn the_question_holds_the_where_text_and_the_fields_together(cx: &mut TestAppCon
             assert_eq!(m.edits().len(), edits);
         });
     }
+}
+
+#[gpui_kit::test]
+fn a_text_that_is_not_applied_says_so_once_its_field_is_left(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    let name = |cx: &mut TestAppContext| label_of(cx, o.win, (FIELD, 1usize)).unwrap();
+    let hint = |cx: &mut TestAppContext| present(cx, o.win, ("column-filter-hint", 1usize));
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_input(o.win, "ann");
+    assert_eq!(name(cx), "Filter name: ann", "still being typed");
+    cx.simulate_keystrokes(o.win, "tab");
+    assert_eq!(name(cx), "Filter name: ann, not applied yet");
+    cx.simulate_keystrokes(o.win, "enter");
+    landed(cx, &o, 2);
+    assert_eq!(name(cx), "Filter name: ann", "applied");
+    assert!(!hint(cx));
+    // Emptied over the applied filter, which still picks the rows.
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_keystrokes(o.win, "secondary-a delete tab");
+    assert_eq!(name(cx), "Filter name, not applied yet");
+    assert!(hint(cx), "it tells how to clear the filter");
+    cx.simulate_keystrokes(o.win, "enter");
+    landed(cx, &o, 3);
+    assert_eq!(name(cx), "Filter name");
+    assert!(!hint(cx));
+    // Blank over nothing asks for nothing, and a mistake keeps its own words.
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_input(o.win, " ");
+    cx.simulate_keystrokes(o.win, "tab");
+    cx.simulate_input(o.win, "abc");
+    cx.simulate_keystrokes(o.win, "shift-tab shift-tab");
+    assert!(!name(cx).contains("not applied"), "{}", name(cx));
+    assert!(!hint(cx));
+    assert_eq!(
+        label_of(cx, o.win, (FIELD, 2usize)).as_deref(),
+        Some("Filter n: abc, this column holds numbers")
+    );
 }

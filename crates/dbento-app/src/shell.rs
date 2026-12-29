@@ -1817,12 +1817,16 @@ impl Shell {
     }
 
     // Points the inspector at the active tab, so its subscriptions change with the tab
-    // rather than on every render.
+    // rather than on every render, and tells every pane whether it is the one on screen.
     fn follow_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tab().cloned();
         self.inspector
             .update(cx, |i, cx| i.follow(tab.clone(), window, cx));
         self.value_panel.update(cx, |p, cx| p.follow(tab, cx));
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            let pane = tab.read(cx).results_pane().clone();
+            pane.update(cx, |p, _| p.set_shown(self.active == Some(ix)));
+        }
     }
 
     /// A new tab on `connection` holding `sql`, marked saved; never runs. A connection that is

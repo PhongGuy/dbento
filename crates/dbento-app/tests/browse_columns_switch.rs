@@ -1,8 +1,9 @@
 //! Beside the filter row: the chip that clears every filter and the switch that hides the row.
 use crate::support::filter::{
-    FIELD, browsed, conditions, enter, enter_on, grid_focused, landed, pane, typed, where_text,
+    FIELD, browsed, conditions, enter, enter_on, grid_focused, landed, pane, reason, type_where,
+    typed, where_text,
 };
-use crate::support::{click_id, label_of, present, wait_real};
+use crate::support::{Opened, click_id, label_of, present, wait_real};
 use dbento_app::results_pane::ResultView;
 use dbento_app::settings_store;
 use dbento_core::{Browse, ColumnFilter, RelationRef};
@@ -356,4 +357,77 @@ fn the_chip_asks_before_it_drops_staged_edits(cx: &mut TestAppContext) {
     }
     landed(cx, &o, 3);
     assert_eq!(conditions(cx, &o), [""; 0]);
+}
+
+const UNBALANCED: &str = "id > 0) OR (id < 9";
+const WHY_UNBALANCED: &str = "the filter closes a parenthesis it did not open";
+const WHY_GONE: &str = "no column gone to filter (typed: x)";
+
+/// `t` held by these filters.
+fn held(cx: &mut TestAppContext, filter: Option<&str>, columns: &[(&str, &str)]) -> Opened {
+    let o = browsed(cx, "t");
+    let model = o.model(cx);
+    let columns = columns.iter().map(|(c, text)| ColumnFilter::new(*c, *text));
+    let browse = Browse::new(filter.map(str::to_owned), None).with_columns(columns.collect());
+    model.update(cx, |m, cx| {
+        m.load_target_browse(RelationRef::new("main", "t"), browse, cx)
+    });
+    wait_real(cx, "the refusal", |cx| {
+        model.read_with(cx, |m, _| m.filter_error().is_some())
+    });
+    cx.run_until_parked();
+    o
+}
+
+#[gpui_kit::test]
+fn a_refused_where_text_keeps_the_misfits_of_a_held_tab(cx: &mut TestAppContext) {
+    let o = held(cx, None, &[("gone", "x"), ("name", "ann")]);
+    // The second Enter must not name the column twice.
+    for _ in 0..2 {
+        type_where(cx, &o, UNBALANCED);
+        cx.simulate_keystrokes(o.win, "enter");
+        let both = format!("{WHY_GONE}; {WHY_UNBALANCED}");
+        assert_eq!(reason(cx, &o), Some(both));
+        assert_eq!(
+            label_of(cx, o.win, "browse-filter-remove").as_deref(),
+            Some("Remove filter")
+        );
+    }
+    // The table cannot load beside a refused text, so what is left to correct stays.
+    click_id(cx, o.win, "browse-filter-remove");
+    assert_eq!(reason(cx, &o).as_deref(), Some(WHY_UNBALANCED));
+    assert!(!present(cx, o.win, "browse-filter-remove"));
+    assert_eq!(where_text(cx, &o), UNBALANCED);
+    assert_eq!(conditions(cx, &o), ["name ann"]);
+    type_where(cx, &o, "id < 9");
+    cx.simulate_keystrokes(o.win, "enter");
+    landed(cx, &o, 2);
+    assert_eq!(reason(cx, &o), None);
+}
+
+#[gpui_kit::test]
+fn the_chip_of_a_held_tab_leaves_a_refused_where_text_alone(cx: &mut TestAppContext) {
+    for (saved, column) in [(true, "name"), (true, "gone"), (false, "gone")] {
+        for corrected in [false, true] {
+            let o = held(cx, saved.then_some(UNBALANCED), &[(column, "x")]);
+            if !saved {
+                type_where(cx, &o, UNBALANCED);
+                cx.simulate_keystrokes(o.win, "enter");
+            }
+            let text = if corrected { "id < 9" } else { UNBALANCED };
+            if corrected {
+                type_where(cx, &o, text);
+            }
+            click_id(cx, o.win, "column-filters-clear");
+            let at = format!("saved {saved}, {column}, corrected {corrected}");
+            assert_eq!(conditions(cx, &o), [""; 0], "{at}");
+            assert!(!present(cx, o.win, "column-filters-clear"), "{at}");
+            assert_eq!(where_text(cx, &o), text, "{at}");
+            assert_eq!(reason(cx, &o).as_deref(), Some(WHY_UNBALANCED), "{at}");
+            assert!(!present(cx, o.win, ("result-col", 0usize)), "{at}: no rows");
+            type_where(cx, &o, "id < 9");
+            cx.simulate_keystrokes(o.win, "enter");
+            landed(cx, &o, 3);
+        }
+    }
 }

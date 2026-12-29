@@ -95,11 +95,11 @@ fn tab_escape_and_down(cx: &mut TestAppContext) {
     assert!(grid_focused(cx, &o));
     assert_eq!(
         label_of(cx, o.win, (FIELD, 0usize)).as_deref(),
-        Some("Filter id: <=25")
+        Some("Filter id: <=25, not applied yet")
     );
     assert_eq!(
         label_of(cx, o.win, (FIELD, 1usize)).as_deref(),
-        Some("Filter name: ann")
+        Some("Filter name: ann, not applied yet")
     );
 }
 

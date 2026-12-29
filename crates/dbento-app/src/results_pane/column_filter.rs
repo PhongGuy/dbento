@@ -157,7 +157,8 @@ impl ResultsPane {
         let column = back.column.clone();
         if self.named_field(&column, cx).is_some() {
             self.forget_field();
-            if window.focused(cx).is_none() || self.holds_focus(window, cx) {
+            let free = window.focused(cx).is_none() || self.holds_focus(window, cx);
+            if self.shown && free {
                 self.open_field_named(&column, window, cx);
             }
         } else if !m.running() && !loading {
@@ -172,14 +173,22 @@ impl ResultsPane {
         cx.on_focus_lost(window, Self::settle_focus).detach();
     }
 
+    /// Tells whether the tab of this pane is the one on screen; no other opens a field or takes
+    /// the focus.
+    pub fn set_shown(&mut self, shown: bool) {
+        self.shown = shown;
+    }
+
     /// Keeps the keys on something drawn. The grid's focus, or a closed field's, waits in the
     /// pane while the run has no columns yet, returns to the grid with them, and goes to the
     /// WHERE bar when no grid comes.
     pub(super) fn settle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
-        if m.pane_closed()
+        // An open field without the focus draws no input, so only a focused one is settled.
+        if !self.shown
+            || m.pane_closed()
             || self.view() != ResultView::Grid
-            || self.open_filter_column(cx).is_some()
+            || self.filter_focused(window, cx)
             || !self.holds_focus(window, cx)
         {
             return;

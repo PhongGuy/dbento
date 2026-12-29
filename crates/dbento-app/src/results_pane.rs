@@ -1025,6 +1025,8 @@ pub struct ResultsPane {
     wheel: Rc<RefCell<Animator>>,
     /// The browse tab's WHERE text; it always shows the applied filter after a browse run.
     filter: Entity<InputState>,
+    /// The pane's tab is the one on screen.
+    shown: bool,
     /// What stood in the WHERE bar when a browse run was asked for, and the run before it.
     typed_where: Option<(u64, String)>,
     /// The input every field of the filter row shares; the delegate says which one is open.
@@ -1184,8 +1186,10 @@ impl ResultsPane {
                 }
                 // With no run since, the one asked for was given up: its text is typed again.
                 BrowseEvent::Stayed => {
-                    let run = this.model.read(cx).run_id();
-                    if let Some((_, text)) = this.typed_where.take_if(|(at, _)| *at == run) {
+                    let m = this.model.read(cx);
+                    let (run, browses) = (m.run_id(), m.browse().is_some());
+                    let typed = this.typed_where.take();
+                    if let Some((_, text)) = typed.filter(|(at, _)| *at == run && browses) {
                         this.filter
                             .update(cx, |s, cx| s.set_value(text, window, cx));
                     }
@@ -1219,6 +1223,7 @@ impl ResultsPane {
             scroll_handle,
             wheel: Rc::default(),
             filter,
+            shown: true,
             typed_where: None,
             filter_field,
             field_return: None,

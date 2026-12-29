@@ -12,6 +12,9 @@ use crate::browse::{BrowseEvent, BrowseState, misfits};
 /// whatever clears or replaces the reason takes them along.
 pub(super) struct Refusal {
     why: String,
+    /// What `why` says of the misfits, and of a refused WHERE text.
+    columns: Option<String>,
+    filter: Option<String>,
     misfits: Vec<ColumnFilter>,
     /// The misfits are texts still typed in the fields, so the reason goes when they do.
     typed: bool,
@@ -22,6 +25,8 @@ impl From<String> for Refusal {
     fn from(why: String) -> Self {
         Self {
             why,
+            columns: None,
+            filter: None,
             misfits: Vec::new(),
             typed: false,
         }
@@ -33,6 +38,24 @@ impl Refusal {
         &self.why
     }
 
+    /// Refuses the WHERE text for `reason`, beside the misfits that `before` named.
+    fn of_filter(reason: String, before: Option<Self>) -> Self {
+        let (columns, misfits) = before
+            .filter(|b| !b.misfits.is_empty())
+            .map_or_else(Default::default, |b| (b.columns, b.misfits));
+        let why = match &columns {
+            Some(columns) => format!("{columns}; {reason}"),
+            None => reason.clone(),
+        };
+        Self {
+            why,
+            columns,
+            filter: Some(reason),
+            misfits,
+            typed: false,
+        }
+    }
+
     /// Refuses `columns` when `target` does not take all of them, naming each that it does not.
     pub(super) fn of_misfits(target: &EditTarget, columns: &[ColumnFilter]) -> Result<(), Self> {
         let bad = misfits(target, columns);
@@ -40,8 +63,11 @@ impl Refusal {
             return Ok(());
         }
         let said = |(c, e): &(ColumnFilter, _)| format!("{e} (typed: {})", clip_error(c.text()));
+        let why = bad.iter().map(said).collect::<Vec<_>>().join("; ");
         Err(Self {
-            why: bad.iter().map(said).collect::<Vec<_>>().join("; "),
+            columns: Some(why.clone()),
+            why,
+            filter: None,
             misfits: bad.into_iter().map(|(c, _)| c).collect(),
             typed: false,
         })
@@ -122,11 +148,12 @@ impl TabModel {
         }
         // A refused filter is caught before the table is described, so the deferred tab keeps
         // waiting with the error under its filter bar instead of falling back to its text.
-        let conn = self.spec.workspace.connection(&self.spec.connection);
         if self.deferred_target.is_some()
-            && let Some(Err(e)) = conn.map(|c| check_filter(c.engine(), filter))
+            && let Some(e) = self.filter_refusal(filter)
         {
-            self.refuse_filter(filter, e.to_string().into(), cx);
+            // The columns the table did not take are still in the way, so both reasons stand.
+            let refusal = Refusal::of_filter(e, self.refusal.take());
+            self.refuse_filter(filter, refusal, cx);
             return false;
         }
         if let Some((rel, browse)) = self.deferred_target.take() {
@@ -147,6 +174,13 @@ impl TabModel {
                 false
             }
         }
+    }
+
+    // Why the connection's engine refuses the WHERE text `filter`, told without the table.
+    fn filter_refusal(&self, filter: &str) -> Option<String> {
+        let conn = self.spec.workspace.connection(&self.spec.connection)?;
+        let refused = check_filter(conn.engine(), filter).err()?;
+        Some(refused.to_string())
     }
 
     // Shows why the filters were not applied, with the WHERE text back in its bar to correct.
@@ -172,20 +206,52 @@ impl TabModel {
         held.map_or(0, |r| r.misfits.len())
     }
 
-    /// Takes those filters away and loads the table with the rest, the WHERE text and the sort.
-    /// False, and nothing changes, under a fence or when `removable_misfits` is 0.
+    /// Takes those filters away and loads the table with the rest, the WHERE text and the sort;
+    /// while the WHERE text is refused too, the tab stays held for that alone. False, and nothing
+    /// changes, under a fence or when `removable_misfits` is 0.
     pub fn remove_misfits(&mut self, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() || self.removable_misfits() == 0 {
             return false;
         }
-        let (Some((rel, mut browse)), Some(refusal)) =
-            (self.deferred_target.take(), self.refusal.take())
-        else {
-            return false;
-        };
-        browse.columns.retain(|c| !refusal.misfits.contains(c));
-        self.load_target_browse(rel, browse, cx);
+        let misfits = self
+            .refusal
+            .as_ref()
+            .map_or_else(Vec::new, |r| r.misfits.clone());
+        self.load_keeping(|c| !misfits.contains(c), cx);
         true
+    }
+
+    /// Browses without any column filter, dropping the typed ones too, with the applied WHERE
+    /// text. A held tab whose WHERE text is refused as well stays held for that alone, and its
+    /// bar is not touched.
+    pub fn clear_column_filters(&mut self, cx: &mut Context<Self>) {
+        if self.fence.is_some() {
+            return;
+        }
+        if self.deferred_target.is_some() {
+            return self.load_keeping(|_| false, cx);
+        }
+        let filter = self.browse_settings().and_then(|b| b.filter);
+        self.replace_filters(&filter.unwrap_or_default(), Vec::new(), cx);
+    }
+
+    // Loads the table that waits, with those of its column filters that `keep` picks. A refused
+    // WHERE text keeps it waiting instead, since loading would write over what is being corrected.
+    fn load_keeping(&mut self, keep: impl Fn(&ColumnFilter) -> bool, cx: &mut Context<Self>) {
+        let Some((rel, mut browse)) = self.deferred_target.take() else {
+            return;
+        };
+        browse.columns.retain(keep);
+        let told = self.refusal.take().and_then(|r| r.filter);
+        let refused = told.or_else(|| self.filter_refusal(browse.filter.as_deref()?));
+        let Some(why) = refused else {
+            return self.load_target_browse(rel, browse, cx);
+        };
+        self.deferred_target = Some((rel, browse));
+        self.refusal = Some(Refusal::of_filter(why, None));
+        // Saves the session without the filters just dropped.
+        cx.emit(BrowseEvent::Stayed);
+        cx.notify();
     }
 
     /// The column filters this tab browses with, of the browse, else of the table being loaded,
@@ -280,6 +346,16 @@ impl TabModel {
     pub fn field_at(&self, stmt: usize, col: usize) -> Option<(&str, Option<FilterTextError>)> {
         let column = self.browse_column(stmt, col)?;
         Some(self.column_field(column))
+    }
+
+    /// Whether that field holds a typed text that is not applied: an emptied one over an applied
+    /// filter counts, a blank one over none does not.
+    pub fn field_pending(&self, stmt: usize, col: usize) -> bool {
+        self.browse_column(stmt, col).is_some_and(|column| {
+            let blank_over_none =
+                |t: &String| t.trim().is_empty() && self.applied_text(column).is_empty();
+            self.drafts.get(column).is_some_and(|t| !blank_over_none(t))
+        })
     }
 
     /// Whether plain text in that field asks for equality rather than a search.
