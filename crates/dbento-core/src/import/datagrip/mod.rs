@@ -9,7 +9,8 @@ mod xml;
 pub(crate) use forest::clean_folder;
 pub(crate) use map::{assign_name, base_name};
 
-use crate::import::model::{ImportSet, ImportedConnection, ItemKind, WarningKind};
+use crate::import::model::{ImportField, ImportSet, ImportedConnection, ItemKind, WarningKind};
+use crate::import::screen;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -88,8 +89,13 @@ pub fn read_datagrip(folder: &Path, opts: &DataGripOptions) -> Result<ImportSet,
 
     let mut set = ImportSet::default();
     let (mut used, mut imported, mut skipped) = (HashSet::new(), HashSet::new(), HashSet::new());
-    for src in &project.sources {
+    for (i, src) in project.sources.iter().enumerate() {
         let ok_uuid = usable(&src.uuid);
+        // The one name used from here on: the source's own never leaves this loop unjudged.
+        let label = screen::label(&src.name, i);
+        if label.withheld {
+            set.warn(label.shown.clone(), WarningKind::LeftOut(ImportField::Name));
+        }
         let local = if ok_uuid {
             project.local.get(&src.uuid)
         } else {
@@ -99,7 +105,7 @@ pub fn read_datagrip(folder: &Path, opts: &DataGripOptions) -> Result<ImportSet,
             Ok(mapped) => {
                 let forest_path = project.forest.get(&src.uuid).map(|p| &p[..]);
                 let folder = forest::source_folder(forest_path, src.group.as_deref());
-                let name = map::assign_name(&map::base_name(&src.name), &mut used);
+                let name = map::assign_name(&map::base_name(label.base), &mut used);
                 let mut warnings = mapped.warnings;
                 let raw_color = project.colors.get(&src.uuid).filter(|_| ok_uuid);
                 let color = match raw_color.map(|v| map::color(v)) {
@@ -110,21 +116,23 @@ pub fn read_datagrip(folder: &Path, opts: &DataGripOptions) -> Result<ImportSet,
                     }
                     None => None,
                 };
+                let (draft, left_out) = mapped.draft.with_folder(folder);
+                warnings.extend(left_out);
                 set.add_connection(ImportedConnection::new(
                     src.uuid.clone(),
-                    src.name.clone(),
+                    label.shown.clone(),
                     name,
-                    mapped.draft.with_folder(folder).with_color(color),
+                    draft.with_color(color),
                 ));
                 for w in warnings {
-                    set.warn(src.name.clone(), w);
+                    set.warn(label.shown.clone(), w);
                 }
                 if ok_uuid {
                     imported.insert(src.uuid.clone());
                 }
             }
             Err(reason) => {
-                set.skip(ItemKind::DataSource, src.name.clone(), reason);
+                set.skip(ItemKind::DataSource, label.shown.clone(), reason);
                 if ok_uuid {
                     skipped.insert(src.uuid.clone());
                 }
@@ -223,3 +231,6 @@ pub enum DataGripError {
         message: String,
     },
 }
+
+#[cfg(test)]
+mod secret_tests;

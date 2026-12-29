@@ -279,33 +279,32 @@ fn a_late_ai_login_hides_nothing_in_another_workspace(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_connection_form_deletes_nothing_from_another_workspace(cx: &mut TestAppContext) {
-    changes_nothing(
-        cx,
-        |cx, s| {
-            with_shell(cx, s, |sh, w, cx| sh.edit_connection("app", w, cx));
-            wait_real(cx, "the form", |cx| present(cx, s.win, "conn-name"));
-        },
-        |cx, s| {
-            click_id(cx, s.win, "conn-delete");
-            assert!(!present(cx, s.win, "delete-ok"), "it does not even ask");
-        },
-    );
-}
-
-#[gpui_kit::test]
-fn a_connection_form_is_never_moved_onto_another_workspace(cx: &mut TestAppContext) {
-    changes_nothing(
-        cx,
-        |cx, s| {
-            with_shell(cx, s, |sh, w, cx| sh.edit_connection("app", w, cx));
-            wait_real(cx, "the form", |cx| present(cx, s.win, "conn-name"));
-        },
-        |cx, s| {
-            click_id(cx, s.win, "conn-save");
-            assert!(!present(cx, s.win, "conn-reload"), "no Reload to offer");
-        },
-    );
+fn an_untouched_connection_form_closes_with_its_workspace(cx: &mut TestAppContext) {
+    for file in [false, true] {
+        let s = started(cx, TREE);
+        with_shell(cx, &s, |sh, w, cx| sh.edit_connection("app", w, cx));
+        wait_real(cx, "the form", |cx| present(cx, s.win, "conn-name"));
+        let other = tempfile::tempdir().unwrap();
+        let toml = other.path().join("dbento.toml");
+        std::fs::write(&toml, TREE).unwrap();
+        let (dir, db) = (other.path().to_path_buf(), orders_file(other.path()));
+        with_shell(cx, &s, |sh, w, cx| {
+            if file {
+                sh.open_requested(db, w, cx);
+            } else {
+                sh.switch_workspace(dir, w, cx);
+            }
+        });
+        assert!(!present(cx, s.win, "discard-close"), "it asks nothing");
+        let open = (s.shell).read_with(cx, |sh, _| {
+            (sh.file().is_some(), sh.connection_form().is_some())
+        });
+        assert_eq!(open, (file, false), "the other is open, without the form");
+        for id in ["conn-name", "conn-save", "conn-delete"] {
+            assert!(!present(cx, s.win, id), "{id} is gone");
+        }
+        assert_eq!(std::fs::read_to_string(&toml).unwrap(), TREE, "untouched");
+    }
 }
 
 #[gpui_kit::test]

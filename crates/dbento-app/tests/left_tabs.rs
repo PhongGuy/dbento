@@ -1,0 +1,458 @@
+//! Tabs whose connection is gone when their workspace opens: kept in the saved session, named
+//! once in a notice, and back with their text when the connection is.
+use std::path::{Path, PathBuf};
+
+use crate::support::{click_id, label_of, present, services, settle_reload, start};
+use dbento_app::app::{AppPaths, LeftOutTab, SavedState, TabState, TableState, WorkspaceSession};
+use dbento_app::connection_dialog::Field;
+use dbento_app::drafts::{Draft, Drafts};
+use dbento_app::launch::Target;
+use dbento_app::persist::{load_json, save_json};
+use dbento_app::restore::{left_out, left_out_notice, plan_restore, rename_left_out};
+use dbento_app::shell::Shell;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+
+fn tab(conn: &str, draft: &str, number: Option<usize>) -> TabState {
+    TabState {
+        connection: conn.into(),
+        draft: draft.into(),
+        number,
+        ..Default::default()
+    }
+}
+fn left(conn: &str, draft: &str, told: bool) -> LeftOutTab {
+    LeftOutTab {
+        tab: tab(conn, draft, None),
+        told,
+    }
+}
+fn session(tabs: Vec<TabState>, active: usize, left_out: Vec<LeftOutTab>) -> WorkspaceSession {
+    WorkspaceSession {
+        workspace: "/ws".into(),
+        tabs,
+        active: Some(active),
+        left_out,
+        ..Default::default()
+    }
+}
+fn draft(id: &str, conn: &str, sql: &str) -> Draft {
+    Draft::new(id, Path::new("/ws"), conn, None, sql)
+}
+
+#[test]
+fn left_out_tabs_are_the_carried_ones_then_new_ones_then_orphans() {
+    let s = session(
+        vec![tab("orders", "b", Some(2)), tab("lite", "a", None)],
+        1,
+        vec![left("old", "c", true), left("lite", "d", true)],
+    );
+    let drafts = [
+        draft("b", "orders", "SELECT b"),
+        draft("c", "old", "SELECT c"),
+        draft("e", "gone", "SELECT e"),
+        draft("f", "lite", "SELECT f"),
+    ];
+    let got = left_out(Some(&s), &drafts, &["lite"]);
+    let want = [
+        left("old", "c", true),
+        LeftOutTab {
+            tab: tab("orders", "b", Some(2)),
+            told: false,
+        },
+        left("gone", "e", false),
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_carried_tab_comes_back_once_and_the_active_tab_stays_the_active_one() {
+    let mut carried = left("orders", "c", true);
+    carried.tab.number = Some(5);
+    // The draft of `b` is named by both lists, as after an older Dbento wrote the file.
+    let s = session(
+        vec![
+            tab("gone", "x", None),
+            tab("orders", "b", None),
+            tab("lite", "a", None),
+        ],
+        2,
+        vec![left("orders", "b", true), carried],
+    );
+    let drafts = vec![draft("c", "orders", "SELECT c")];
+    let (tabs, active) = plan_restore(Some(&s), drafts, &["lite", "orders"]);
+    let ids: Vec<_> = tabs.iter().map(|t| t.draft.as_str()).collect();
+    assert_eq!(ids, ["b", "a", "c"]);
+    assert_eq!(tabs[2].sql.as_deref(), Some("SELECT c"));
+    assert_eq!(tabs[2].number, Some(5));
+    assert_eq!(active, Some(1));
+}
+
+#[test]
+fn the_notice_counts_what_is_new_and_names_three_connections() {
+    let says = |conns: &[&str]| {
+        let tabs: Vec<_> = conns.iter().map(|c| left(c, "d", false)).collect();
+        left_out_notice(&tabs)
+    };
+    assert_eq!(says(&[]), None);
+    assert_eq!(left_out_notice(&[left("orders", "a", true)]), None);
+    assert_eq!(
+        says(&["orders"]).as_deref(),
+        Some(
+            "1 tab was left closed because the connection \"orders\" is not in this workspace. \
+             It comes back when the connection does."
+        )
+    );
+    assert_eq!(
+        says(&["orders", "orders"]).as_deref(),
+        Some(
+            "2 tabs were left closed because the connection \"orders\" is not in this workspace. \
+             They come back when it does."
+        )
+    );
+    assert_eq!(
+        says(&["a", "b", "a"]).as_deref(),
+        Some(
+            "3 tabs were left closed because the connections \"a\" and \"b\" are not in this \
+             workspace. They come back when their connections do."
+        )
+    );
+    assert_eq!(
+        says(&["a", "b", "c", "d", "e"]).as_deref(),
+        Some(
+            "5 tabs were left closed because the connections \"a\", \"b\", \"c\" and 2 more are \
+             not in this workspace. They come back when their connections do."
+        )
+    );
+    let odd = says(&["a\n\u{202e}b"]).unwrap();
+    assert!(odd.contains("\"a\\u{a}\\u{202e}b\""), "{odd}");
+}
+
+#[test]
+fn carried_tabs_follow_a_connection_renamed_in_the_app() {
+    let mut tabs = vec![
+        left("orders", "a", true),
+        left("orders/x", "b", true),
+        left("orders2", "c", true),
+    ];
+    tabs[0].tab.file = Some("queries/orders/q.sql".into());
+    rename_left_out(&mut tabs, "orders", "shop", true);
+    let names: Vec<_> = tabs.iter().map(|t| t.tab.connection.as_str()).collect();
+    assert_eq!(names, ["shop", "shop/x", "orders2"]);
+    assert_eq!(
+        tabs[0].tab.file.as_deref(),
+        Some(Path::new("queries/shop/q.sql"))
+    );
+}
+
+#[test]
+fn an_old_session_loads_and_one_with_nothing_left_out_writes_no_new_key() {
+    let old = r#"{"sessions":[{"workspace":"/ws","tabs":[{"connection":"a","draft":"d"}]}]}"#;
+    let s: SavedState = serde_json::from_str(old).unwrap();
+    assert!(s.sessions[0].left_out.is_empty());
+    let text = serde_json::to_string(&s).unwrap();
+    assert!(!text.contains("left_out"), "{text}");
+}
+
+const LITE: &str = "[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\n";
+const ORDERS: &str = "[connections.orders]\nengine = \"sqlite\"\npath = \"orders.db\"\n";
+const ONE: &str = "1 tab was left closed because the connection \"orders\" is not in this \
+                   workspace. It comes back when the connection does.";
+
+struct App {
+    dir: tempfile::TempDir,
+    files: tempfile::TempDir,
+    win: AnyWindowHandle,
+    shell: Entity<Shell>,
+}
+impl App {
+    fn root(&self) -> PathBuf {
+        std::fs::canonicalize(self.dir.path()).unwrap()
+    }
+    fn drafts(&self) -> Drafts {
+        Drafts::new(AppPaths::in_dir(self.files.path()).drafts)
+    }
+    fn saved(&self) -> WorkspaceSession {
+        let s: SavedState = load_json(&AppPaths::in_dir(self.files.path()).state).value;
+        s.session(&self.root()).cloned().unwrap_or_default()
+    }
+    // Leaves this window as a crash would and starts again with these connections.
+    fn restart(&mut self, cx: &mut TestAppContext, conns: &[&str]) {
+        declare(self.dir.path(), conns);
+        (self.win, self.shell) = launch(cx, self.dir.path(), self.files.path());
+    }
+    // Per tab: title, SQL and saved query.
+    fn tabs(&self, cx: &mut TestAppContext) -> Vec<(String, String, Option<PathBuf>)> {
+        self.shell.read_with(cx, |s, cx| {
+            let of = |t: &Entity<_>| {
+                let t: &dbento_app::query_tab::QueryTab = t.read(cx);
+                (t.title(), t.sql(cx), t.file().map(Path::to_path_buf))
+            };
+            s.tabs().iter().map(of).collect()
+        })
+    }
+    fn notice(&self, cx: &mut TestAppContext) -> Option<String> {
+        label_of(cx, self.win, "notice")
+    }
+    fn close_all(&self, cx: &mut TestAppContext) {
+        let shell = self.shell.clone();
+        cx.update_window(self.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.close_tabs_except(None, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        if present(cx, self.win, "discard-close") {
+            click_id(cx, self.win, "discard-close");
+        }
+    }
+    fn switch(&self, cx: &mut TestAppContext, dir: &Path) {
+        let (shell, dir) = (self.shell.clone(), dir.to_path_buf());
+        cx.update_window(self.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.switch_workspace(dir, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+}
+fn declare(dir: &Path, conns: &[&str]) {
+    let text = format!("dbento = 1\n{}", conns.concat());
+    std::fs::write(dir.join("dbento.toml"), text).unwrap();
+}
+fn launch(cx: &mut TestAppContext, dir: &Path, files: &Path) -> (AnyWindowHandle, Entity<Shell>) {
+    let target = Some(Target::Workspace(dir.into()));
+    let (win, shell) = start(cx, services(files), target).unwrap();
+    present(cx, win, "connection-list");
+    (win, shell)
+}
+// The app on a workspace declaring `conns`, over a saved session of `tabs`, `active` the active
+// one, and the drafts `(id, connection, sql, label)`.
+fn app(
+    cx: &mut TestAppContext,
+    conns: &[&str],
+    tabs: Vec<TabState>,
+    active: usize,
+    drafts: &[(&str, &str, &str, Option<&str>)],
+) -> App {
+    crate::support::init(cx);
+    crate::support::init_tokio(cx);
+    let (dir, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let paths = AppPaths::in_dir(files.path());
+    let mut state = SavedState::default();
+    if !tabs.is_empty() {
+        state.put_session(WorkspaceSession {
+            workspace: root.clone(),
+            ..session(tabs, active, Vec::new())
+        });
+    }
+    save_json(&paths.state, &state).unwrap();
+    let store = Drafts::new(paths.drafts);
+    for (id, conn, sql, label) in drafts {
+        let d = Draft::new(id, &root, conn, None, sql).with_label(*label);
+        store.write(&d).unwrap();
+    }
+    declare(dir.path(), conns);
+    let (win, shell) = launch(cx, dir.path(), files.path());
+    App {
+        dir,
+        files,
+        win,
+        shell,
+    }
+}
+
+#[gpui_kit::test]
+fn a_left_out_tab_survives_every_later_save_and_comes_back_whole(cx: &mut TestAppContext) {
+    let mut bound = tab("orders", "d1", None);
+    bound.file = Some("queries/orders/q.sql".into());
+    let mut table = tab("orders", "d3", None);
+    table.table = Some(TableState {
+        schema: "main".into(),
+        name: "t".into(),
+        browse: None,
+    });
+    let tabs = vec![
+        tab("orders", "d0", Some(7)),
+        bound,
+        tab("lite", "d2", Some(1)),
+        table.clone(),
+    ];
+    let mut a = app(
+        cx,
+        &[LITE],
+        tabs,
+        2,
+        &[
+            ("d0", "orders", "SELECT 'zero'", Some("Mine")),
+            ("d1", "orders", "SELECT 'one'", None),
+            ("d2", "lite", "SELECT 'two'", None),
+            ("d3", "orders", "SELECT 'three'", None),
+        ],
+    );
+    let q = a.dir.path().join("queries/orders");
+    std::fs::create_dir_all(&q).unwrap();
+    std::fs::write(q.join("q.sql"), "SELECT 'saved'").unwrap();
+    let texts = |a: &App, cx: &mut TestAppContext| -> Vec<String> {
+        a.tabs(cx).into_iter().map(|t| t.1).collect()
+    };
+    assert_eq!(texts(&a, cx), ["SELECT 'two'"]);
+    assert_eq!(a.shell.read_with(cx, |s, _| s.active()), Some(0));
+
+    // A new tab counts on past the closed one's number.
+    let shell = a.shell.clone();
+    cx.update_window(a.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.open_connection_named("lite", w, cx))
+    })
+    .unwrap();
+    assert_eq!(a.tabs(cx)[1].0, "Query 8");
+
+    a.close_all(cx);
+    assert!(a.tabs(cx).is_empty());
+    let other = tempfile::tempdir().unwrap();
+    declare(other.path(), &[LITE]);
+    a.switch(cx, other.path());
+    let root = a.root();
+    a.switch(cx, &root);
+    a.restart(cx, &[LITE]);
+    assert_eq!(a.saved().left_out.len(), 3);
+    assert_eq!(a.drafts().load(&root).len(), 3, "their drafts are kept");
+
+    a.restart(cx, &[LITE, ORDERS]);
+    let rel = PathBuf::from("queries/orders/q.sql");
+    let back = [
+        ("Mine".to_owned(), "SELECT 'zero'".to_owned(), None),
+        ("q.sql".to_owned(), "SELECT 'one'".to_owned(), Some(rel)),
+        ("main.t".to_owned(), "SELECT 'three'".to_owned(), None),
+    ];
+    assert_eq!(a.tabs(cx), back);
+    let saved = a.saved();
+    assert!(saved.left_out.is_empty(), "no longer carried");
+    assert_eq!(saved.tabs[0].number, Some(7));
+    assert_eq!(saved.tabs[2].table, table.table);
+    a.restart(cx, &[LITE, ORDERS]);
+    assert_eq!(a.tabs(cx), back, "they come back once");
+}
+
+#[gpui_kit::test]
+fn the_notice_tells_of_the_same_tab_once_and_of_a_new_one_again(cx: &mut TestAppContext) {
+    let tabs = vec![tab("orders", "d0", Some(1)), tab("lite", "d1", Some(2))];
+    let mut a = app(cx, &[LITE], tabs, 0, &[("d0", "orders", "SELECT 0", None)]);
+    assert_eq!(a.notice(cx).as_deref(), Some(ONE));
+    a.restart(cx, &[LITE]);
+    assert_eq!(a.notice(cx), None, "told already");
+    a.restart(cx, &[ORDERS]);
+    assert_eq!(a.tabs(cx).len(), 1, "orders is back");
+    let says = a.notice(cx).unwrap_or_default();
+    assert!(says.contains("connection \"lite\""), "{says}");
+    a.restart(cx, &[LITE]);
+    assert_eq!(a.notice(cx).as_deref(), Some(ONE), "left out anew");
+}
+
+#[gpui_kit::test]
+fn every_tab_left_out_leaves_an_empty_strip_that_still_carries_them(cx: &mut TestAppContext) {
+    let tabs = vec![tab("orders", "d0", Some(1)), tab("orders", "d1", Some(2))];
+    let mut a = app(cx, &[LITE], tabs, 1, &[("d0", "orders", "SELECT 0", None)]);
+    assert!(a.tabs(cx).is_empty());
+    assert_eq!(a.shell.read_with(cx, |s, _| s.active()), None);
+    assert!(a.notice(cx).unwrap_or_default().starts_with("2 tabs were"));
+    a.restart(cx, &[LITE, ORDERS]);
+    let titles: Vec<_> = a.tabs(cx).into_iter().map(|t| (t.0, t.1)).collect();
+    assert_eq!(
+        titles,
+        [
+            ("Query 1".to_owned(), "SELECT 0".to_owned()),
+            ("Query 2".to_owned(), String::new())
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn a_draft_no_session_names_is_told_of_once_and_comes_back(cx: &mut TestAppContext) {
+    let gone = [("d0", "orders", "SELECT 0", Some("Mine"))];
+    let mut a = app(cx, &[LITE], Vec::new(), 0, &gone);
+    assert_eq!(a.notice(cx).as_deref(), Some(ONE));
+    a.restart(cx, &[LITE]);
+    assert_eq!(a.notice(cx), None);
+    a.restart(cx, &[LITE, ORDERS]);
+    assert_eq!(
+        a.tabs(cx),
+        [("Mine".to_owned(), "SELECT 0".to_owned(), None)]
+    );
+}
+
+#[gpui_kit::test]
+fn a_rename_in_the_app_takes_the_closed_tabs_along(cx: &mut TestAppContext) {
+    let tabs = vec![tab("orders", "d0", Some(1))];
+    let mut a = app(cx, &[LITE], tabs, 0, &[("d0", "orders", "SELECT 0", None)]);
+    // The connection returns by a hand edit while the workspace is open, then is renamed.
+    declare(a.dir.path(), &[LITE, ORDERS]);
+    let shell = a.shell.clone();
+    cx.update_window(a.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.reload_workspace(w, cx))
+    })
+    .unwrap();
+    settle_reload(cx, &shell);
+    cx.update_window(a.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.edit_connection("orders", w, cx))
+    })
+    .unwrap();
+    let input = shell.read_with(cx, |s, cx| {
+        let form = s.connection_form().expect("the dialog").read(cx);
+        form.input(Field::Name).clone()
+    });
+    cx.update_window(a.win, |_, w, cx| {
+        input.update(cx, |i, cx| i.set_value("shop", w, cx))
+    })
+    .unwrap();
+    click_id(cx, a.win, "conn-save");
+    assert_eq!(a.saved().left_out[0].tab.connection, "shop");
+    a.restart(
+        cx,
+        &[
+            LITE,
+            &ORDERS.replace("connections.orders", "connections.shop"),
+        ],
+    );
+    assert_eq!(a.tabs(cx)[0].1, "SELECT 0");
+}
+
+#[gpui_kit::test]
+fn a_draftless_tab_on_a_database_of_a_connection_comes_back(cx: &mut TestAppContext) {
+    const SRV: &str = "[connections.srv]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\n\
+                       port = 9\ndatabase = \"x\"\nuser = \"x\"\ndatabases = [\"app\"]\n";
+    let rel = PathBuf::from("queries/srv/q.sql");
+    let mut table = tab("srv/app", "d0", None);
+    table.table = Some(TableState {
+        schema: "public".into(),
+        name: "t".into(),
+        browse: None,
+    });
+    let mut bound = tab("srv/app", "d1", None);
+    bound.file = Some(rel.clone());
+    let mut a = app(cx, &[LITE], vec![table, bound], 0, &[]);
+    let q = a.dir.path().join(&rel);
+    std::fs::create_dir_all(q.parent().unwrap()).unwrap();
+    std::fs::write(&q, "SELECT 'saved'").unwrap();
+    assert_eq!(a.saved().left_out.len(), 2, "carried while srv is gone");
+    a.restart(cx, &[LITE, SRV]);
+    let titles: Vec<_> = a.tabs(cx).into_iter().map(|t| (t.0, t.2)).collect();
+    assert_eq!(
+        titles,
+        [
+            ("public.t".to_owned(), None),
+            ("q.sql".to_owned(), Some(rel))
+        ]
+    );
+    assert!(a.saved().left_out.is_empty(), "no longer carried");
+}
+
+#[gpui_kit::test]
+fn another_workspace_carries_none_of_them(cx: &mut TestAppContext) {
+    let a = app(cx, &[LITE], vec![tab("orders", "d0", Some(1))], 0, &[]);
+    let other = tempfile::tempdir().unwrap();
+    declare(other.path(), &[LITE]);
+    a.switch(cx, other.path());
+    let s: SavedState = load_json(&AppPaths::in_dir(a.files.path()).state).value;
+    let there = std::fs::canonicalize(other.path()).unwrap();
+    assert!(s.session(&there).unwrap().left_out.is_empty());
+    assert_eq!(a.saved().left_out.len(), 1);
+}

@@ -40,7 +40,7 @@ fn my_fields() -> MysqlDraft {
 
 #[test]
 fn a_mysql_draft_reads_through_the_shared_accessors_and_drops_the_default_port() {
-    let d = ConnectionDraft::mysql(my_fields(), true);
+    let d = ConnectionDraft::mysql(my_fields(), true).unwrap();
     assert_eq!(d.engine(), Engine::Mysql);
     assert_eq!(
         (d.host(), d.port(), d.database(), d.user()),
@@ -61,7 +61,7 @@ fn a_mysql_draft_reads_through_the_shared_accessors_and_drops_the_default_port()
         database: Some("shop".into()),
         ..my_fields()
     };
-    let other = ConnectionDraft::mysql(other, false);
+    let other = ConnectionDraft::mysql(other, false).unwrap();
     assert_eq!((other.port(), other.database()), (Some(3307), Some("shop")));
 }
 
@@ -124,6 +124,7 @@ fn tunnel(host: &str) -> SshDraft {
 #[test]
 fn a_tunnel_reads_back_through_the_public_view() {
     let (d, warnings) = ConnectionDraft::mysql(my_fields(), false)
+        .unwrap()
         .with_ssh(tunnel("jump.example"))
         .unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -151,9 +152,15 @@ fn a_tunnel_reads_back_through_the_public_view() {
         .map(ToString::to_string)
         .collect();
     assert_eq!(hops, ["hop@bastion.example:22"]);
-    assert!(ConnectionDraft::mysql(my_fields(), false).ssh().is_none());
+    assert!(
+        ConnectionDraft::mysql(my_fields(), false)
+            .unwrap()
+            .ssh()
+            .is_none()
+    );
     assert!(
         ConnectionDraft::postgres(pg_fields(), false)
+            .unwrap()
             .with_ssh(tunnel("fe80::1"))
             .is_ok()
     );
@@ -167,13 +174,15 @@ fn sqlite_and_a_postgres_socket_cannot_take_a_tunnel() {
         host: "/var/run/postgresql".into(),
         ..pg_fields()
     };
-    let socket = ConnectionDraft::postgres(socket, false).with_ssh(tunnel("jump.example"));
+    let socket = ConnectionDraft::postgres(socket, false)
+        .unwrap()
+        .with_ssh(tunnel("jump.example"));
     assert_eq!(socket.err(), Some(SkipReason::UnixSocket));
 }
 
 #[test]
 fn a_bad_host_or_user_or_too_many_hops_skips_and_a_stray_identity_file_is_dropped() {
-    let pg = || ConnectionDraft::postgres(pg_fields(), false);
+    let pg = || ConnectionDraft::postgres(pg_fields(), false).unwrap();
     let bad = Some(SkipReason::SshTunnel(SshGap::BadHost));
     for host in [
         "-oProxyCommand=x",

@@ -507,21 +507,19 @@ fn print_report(report: &Report, format: ReportFormat) -> anyhow::Result<()> {
 
 /// The table report: one block per non-empty section, separated by a blank line.
 fn render_table(report: &Report) -> String {
-    let mut blocks = Vec::new();
-    let mut block = |headers: &[&str], rows: Vec<Vec<String>>| {
-        if !rows.is_empty() {
-            blocks.push(table::render(headers, &rows));
-        }
+    let mut blocks: Vec<String> = Vec::new();
+    let block = |headers: &[&str], rows: Vec<Vec<String>>| {
+        (!rows.is_empty()).then(|| table::render(headers, &rows))
     };
-    block(
+    blocks.extend(block(
         &["name", "from", "action"],
         report
             .connections
             .iter()
             .map(|c| vec![c.name.clone(), c.from.clone(), c.action.to_owned()])
             .collect(),
-    );
-    block(
+    ));
+    blocks.extend(block(
         &["path", "from", "action"],
         report
             .queries
@@ -534,8 +532,8 @@ fn render_table(report: &Report) -> String {
                 ]
             })
             .collect(),
-    );
-    block(
+    ));
+    blocks.extend(block(
         &["kind", "from", "reason", "detail"],
         report
             .skipped
@@ -549,8 +547,14 @@ fn render_table(report: &Report) -> String {
                 ]
             })
             .collect(),
-    );
-    block(
+    ));
+    // The notes belong to the table above them, so they join its block.
+    let notes = held_back_notes(&report.skipped);
+    if let Some(table) = blocks.last_mut().filter(|_| !notes.is_empty()) {
+        table.push('\n');
+        table.push_str(&notes.join("\n"));
+    }
+    blocks.extend(block(
         &["from", "reason", "detail"],
         report
             .warnings
@@ -563,7 +567,16 @@ fn render_table(report: &Report) -> String {
                 ]
             })
             .collect(),
-    );
+    ));
+    // A withheld name always has its own warning, so its note closes that table.
+    let withheld = report
+        .warnings
+        .iter()
+        .any(|w| w.reason == "left_out" && w.detail.as_deref() == Some("name"));
+    if let Some(table) = blocks.last_mut().filter(|_| withheld) {
+        table.push('\n');
+        table.push_str(WITHHELD_NOTE);
+    }
     if let Some(s) = report.secrets.as_ref().filter(|s| !s.stored.is_empty()) {
         blocks.push(format!("stored secrets: {}", s.stored.join(", ")));
     }
@@ -573,6 +586,26 @@ fn render_table(report: &Report) -> String {
         blocks.push(steps.join("\n"));
     }
     blocks.join("\n\n")
+}
+
+/// Says how a connection without its name is found again.
+const WITHHELD_NOTE: &str = "(name withheld #N): the connection's name may hold a password. N is its place in the source file, counted from 1.";
+
+/// What to do about the items held back because a field may hold a password: one line for the
+/// connections and one for the queries, whichever were skipped.
+fn held_back_notes(skipped: &[SkippedEntry]) -> Vec<&'static str> {
+    const CONNECTION: &str = "may_hold_secret: the field may hold a password, so the connection was not imported. Correct it in the other client and import again.";
+    const QUERY: &str = "may_hold_secret: the file or folder name may hold a password, so the query was not imported. Rename it and import again.";
+    let held = |query: bool| {
+        skipped
+            .iter()
+            .any(|s| s.reason == "may_hold_secret" && (s.kind == "query") == query)
+    };
+    let connection = held(false).then_some(CONNECTION);
+    connection
+        .into_iter()
+        .chain(held(true).then_some(QUERY))
+        .collect()
 }
 
 /// Marks every planned write missing from `written` as `not_written`. `dir` is the resolved

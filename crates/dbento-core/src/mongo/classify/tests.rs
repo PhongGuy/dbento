@@ -70,6 +70,12 @@ fn read_commands_match_their_first_key_case_sensitively() {
         "db.runCommand({killOp: 1, op: 5})",
         "db.runCommand({shutdown: 1})",
         "db.runCommand({eval: 'x'})",
+        "db.runCommand({bulkwrite: 1})",
+        "db.runCommand({FindAndModify: 't'})",
+        "db.runCommand({createUser: 'u'})",
+        "db.runCommand({grantRolesToUser: 'u'})",
+        "db.runCommand({shardCollection: 'd.t'})",
+        "db.runCommand({setParameter: 1})",
     ] {
         assert_eq!(writes(src), Writes::Unknown, "{src}");
     }
@@ -123,6 +129,13 @@ fn write_methods_and_commands_write() {
         "renameCollection",
         "collMod",
         "mapReduce",
+        "bulkWrite",
+        "findandmodify",
+        "mapreduce",
+        "deleteIndexes",
+        "convertToCapped",
+        "cloneCollectionAsCapped",
+        "applyOps",
     ] {
         assert_eq!(
             writes(&format!("db.runCommand({{{name}: 't'}})")),
@@ -237,5 +250,82 @@ fn empty_filters_on_many_document_writes_and_drops_are_unguarded() {
         ("db.runCommand({dropDatabase: 1})", vec![Drop]),
     ] {
         assert_eq!(class(src).1, want, "{src}");
+    }
+}
+
+#[test]
+fn a_bulk_write_flags_each_operation_on_a_whole_collection_in_order() {
+    use Unguarded::*;
+    let set = "updateMods: {$set: {a: 1}}";
+    for (ops, want) in [
+        (
+            "[{delete: 0, filter: {}, multi: true}]".to_owned(),
+            vec![DeleteAllDocuments],
+        ),
+        (
+            format!("[{{update: 0, filter: {{}}, {set}, multi: true}}]"),
+            vec![UpdateAllDocuments],
+        ),
+        (
+            "[{delete: 0, multi: true}]".to_owned(),
+            vec![DeleteAllDocuments],
+        ),
+        (
+            format!("[{{update: 0, {set}, multi: true}}]"),
+            vec![UpdateAllDocuments],
+        ),
+        // The operation counts wherever its key stands.
+        (
+            "[{filter: {}, multi: true, delete: 0}]".to_owned(),
+            vec![DeleteAllDocuments],
+        ),
+        (
+            format!(
+                "[{{delete: 0, filter: {{}}, multi: true}}, {{insert: 0, document: {{}}}}, \
+                 {{update: 0, filter: {{a: 1}}, {set}, multi: true}}, \
+                 {{update: 0, filter: {{}}, {set}, multi: true}}, 7, \
+                 {{delete: 0, filter: {{}}, multi: true}}]"
+            ),
+            vec![DeleteAllDocuments, UpdateAllDocuments, DeleteAllDocuments],
+        ),
+        (
+            "[{delete: 0, filter: {a: 1}, multi: true}]".to_owned(),
+            vec![],
+        ),
+        ("[{delete: 0, filter: {}}]".to_owned(), vec![]),
+        ("[{delete: 0, filter: {}, multi: false}]".to_owned(), vec![]),
+        ("[{delete: 0, filter: {}, multi: null}]".to_owned(), vec![]),
+        ("[{delete: 0, filter: {}, multi: 1}]".to_owned(), vec![]),
+        (
+            "[{delete: 0, filter: {}, multi: 'true'}]".to_owned(),
+            vec![],
+        ),
+        (
+            "[{insert: 0, document: {}, multi: true}]".to_owned(),
+            vec![],
+        ),
+        ("['x', null, 7]".to_owned(), vec![]),
+        ("{delete: 0, filter: {}, multi: true}".to_owned(), vec![]),
+        ("null".to_owned(), vec![]),
+    ] {
+        let src = format!("db.runCommand({{bulkWrite: 1, ops: {ops}, nsInfo: [{{ns: 'd.t'}}]}})");
+        assert_eq!(class(&src), (Writes::Yes, want), "{src}");
+    }
+    let bare = "db.runCommand({bulkWrite: 1})";
+    assert_eq!(class(bare), (Writes::Yes, vec![]));
+}
+
+#[test]
+fn a_rename_that_may_drop_its_target_is_a_drop() {
+    let uuid = "UUID('00112233-4455-6677-8899-aabbccddeeff')";
+    for (more, want) in [
+        (", dropTarget: true", vec![Unguarded::Drop]),
+        (&format!(", dropTarget: {uuid}"), vec![Unguarded::Drop]),
+        (", dropTarget: false", vec![]),
+        (", dropTarget: null", vec![]),
+        ("", vec![]),
+    ] {
+        let src = format!("db.runCommand({{renameCollection: 'd.a', to: 'd.b'{more}}})");
+        assert_eq!(class(&src), (Writes::Yes, want), "{src}");
     }
 }

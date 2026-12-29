@@ -233,6 +233,10 @@ pub struct WorkspaceSession {
     pub tabs: Vec<TabState>,
     /// The index of the active tab.
     pub active: Option<usize>,
+    /// Tabs left closed because their connection is gone; they reopen once it resolves again.
+    /// Kept apart from `tabs`, so an older Dbento still reads the open ones.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOutTab>,
     /// Collapsed explorer folder paths.
     pub collapsed: Vec<String>,
     /// The connection list of the last dbento.toml installed for this workspace, without
@@ -265,6 +269,16 @@ pub struct TabState {
     /// The N of an untitled tab's "Query N", so it keeps its title across a restart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number: Option<usize>,
+}
+
+/// A saved tab that could not reopen, since its connection is not in the workspace.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LeftOutTab {
+    /// The tab as it was saved.
+    pub tab: TabState,
+    /// Whether a notice already named it.
+    pub told: bool,
 }
 
 /// A table tab's relation and, while it still browsed, the browse it ran.

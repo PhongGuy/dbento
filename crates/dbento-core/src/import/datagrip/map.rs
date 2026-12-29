@@ -4,10 +4,13 @@
 use super::ssh::{self, RawSshConfig};
 use super::xml::{RawLocal, RawSource};
 use crate::import::color::{ColorMatch, from_rgb};
-use crate::import::model::{ConnectionDraft, SecretSetting, SkipReason, SshGap, WarningKind};
+use crate::import::model::{
+    ConnectionDraft, ImportField, SecretSetting, SkipReason, SshGap, WarningKind,
+};
 use crate::import::mysql::{self, Driver};
 use crate::import::pg;
 use crate::import::plan::is_windows_path;
+use crate::import::screen;
 use crate::import::sqlite::map_path;
 use crate::{Color, Engine};
 use percent_encoding::percent_decode_str;
@@ -68,12 +71,11 @@ pub(crate) fn detect_engine(src: &RawSource) -> Result<Engine, SkipReason> {
             Ok(Engine::Mysql)
         }
         Some("org.sqlite.JDBC") => Ok(Engine::Sqlite),
-        _ => Err(SkipReason::UnsupportedDriver(
-            src.driver_ref
-                .clone()
-                .or_else(|| src.jdbc_driver.clone())
-                .unwrap_or_else(|| "unknown".to_owned()),
-        )),
+        _ => {
+            let driver = src.driver_ref.as_deref().or(src.jdbc_driver.as_deref());
+            let driver = driver.map_or("unknown", screen::word);
+            Err(SkipReason::UnsupportedDriver(driver.to_owned()))
+        }
     }
 }
 
@@ -150,7 +152,10 @@ pub(crate) fn color(value: &str) -> Result<Option<Color>, WarningKind> {
         other => match hex(other).map(|(r, g, b)| from_rgb(r, g, b)) {
             Some(ColorMatch::Tag(c)) => c,
             Some(ColorMatch::Blank) => return Ok(None),
-            _ => return Err(WarningKind::ColorUnknown(value.to_owned())),
+            _ => {
+                let shown = screen::color_word(value).to_owned();
+                return Err(WarningKind::ColorUnknown(shown));
+            }
         },
     };
     Ok(Some(tag))
@@ -238,7 +243,7 @@ fn map_postgres(
         },
     })?;
     Ok(Mapped {
-        draft: ConnectionDraft::postgres(pg, src.read_only),
+        draft: ConnectionDraft::postgres(pg, src.read_only)?,
         warnings,
     })
 }
@@ -293,7 +298,7 @@ fn map_mysql(
         },
     })?;
     Ok(Mapped {
-        draft: ConnectionDraft::mysql(my, src.read_only),
+        draft: ConnectionDraft::mysql(my, src.read_only)?,
         warnings,
     })
 }
@@ -308,11 +313,9 @@ fn map_sqlite(src: &RawSource, url: &str, ctx: &MapContext) -> Result<Mapped, Sk
     };
     let raw_path = raw_path.as_str();
 
-    let url_names = query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|p| p.split_once('=').map_or(p, |(k, _)| k));
-    let names: Vec<&str> = url_names
+    let names: Vec<&str> = screen::query_pairs(query, &[])
+        .into_iter()
+        .map(|(name, _)| name)
         .chain(src.properties.iter().map(|(k, _)| k.as_str()))
         .collect();
 
@@ -329,11 +332,13 @@ fn map_sqlite(src: &RawSource, url: &str, ctx: &MapContext) -> Result<Mapped, Sk
         (raw_path.to_owned(), ctx.root.to_path_buf())
     } else {
         let (expanded, mut unknown) = expand_macros(raw_path, ctx);
+        let mut doubtful = screen::holds_secret(raw_path) || screen::cuts_login(query);
         let base = if Path::new(&expanded).is_absolute() {
             ctx.root.to_path_buf()
         } else {
             match src.working_dir.as_deref().filter(|w| !w.trim().is_empty()) {
                 Some(wd) => {
+                    doubtful |= screen::holds_secret(wd);
                     let (wd, wd_unknown) = expand_macros(wd, ctx);
                     unknown = wd_unknown.or(unknown);
                     ctx.root.join(wd)
@@ -341,15 +346,23 @@ fn map_sqlite(src: &RawSource, url: &str, ctx: &MapContext) -> Result<Mapped, Sk
                 None => ctx.root.to_path_buf(),
             }
         };
-        // A `$NAME$` left unexpanded is a real filename only if that file exists.
-        if let Some(name) = unknown
-            && !base.join(&expanded).exists()
-        {
-            return Err(SkipReason::UnknownMacro(name));
+        // A login's look or a `$NAME$` left unexpanded is a real path only if the file exists. The
+        // login goes first, since what stands between two `$` may be a piece of its password.
+        if !base.join(&expanded).exists() {
+            if doubtful {
+                return Err(SkipReason::MayHoldSecret(ImportField::Path));
+            }
+            if let Some(name) = unknown {
+                return Err(SkipReason::UnknownMacro(name));
+            }
         }
         (expanded, base)
     };
     let (draft, warnings) = map_path(&path, &names, &base, src.read_only)?;
+    // A Windows path skipped the check above.
+    if warnings.contains(&WarningKind::FileMissing) && screen::cuts_login(query) {
+        return Err(SkipReason::MayHoldSecret(ImportField::Path));
+    }
     Ok(Mapped { draft, warnings })
 }
 
@@ -371,7 +384,7 @@ fn file_uri_path(rest: &str) -> String {
 
 /// Replaces `$PROJECT_DIR$`, `$ProjectFileDir$` and `$USER_HOME$`. Any other `$NAME$`, or the
 /// home macro with no home folder, stays as written and the first is returned, since a `$`
-/// may belong to the filename itself.
+/// may belong to the filename itself. It is returned as a bare `$` when it may be a password's.
 fn expand_macros(s: &str, ctx: &MapContext) -> (String, Option<String>) {
     let mut out = String::new();
     let mut unknown = None;
@@ -391,7 +404,13 @@ fn expand_macros(s: &str, ctx: &MapContext) -> (String, Option<String>) {
             ("PROJECT_DIR" | "ProjectFileDir", _) => out.push_str(&ctx.root.to_string_lossy()),
             ("USER_HOME", Some(home)) => out.push_str(&home.to_string_lossy()),
             _ => {
-                unknown.get_or_insert_with(|| format!("${name}$"));
+                unknown.get_or_insert_with(|| {
+                    if screen::may_name_macro(s, s.len() - rest.len() + start) {
+                        format!("${name}$")
+                    } else {
+                        "$".to_owned()
+                    }
+                });
                 out.push_str(&rest[start..start + len + 2]);
             }
         }

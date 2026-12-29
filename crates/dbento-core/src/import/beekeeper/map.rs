@@ -8,6 +8,7 @@ use crate::import::model::{
 };
 use crate::import::mysql::{self, Driver};
 use crate::import::pg;
+use crate::import::screen;
 use crate::import::sqlite::map_path;
 use crate::{Color, Engine, JumpSpec, SshAuth};
 use std::path::Path;
@@ -41,7 +42,7 @@ pub(crate) fn engine(connection_type: Option<&str>) -> Result<Engine, SkipReason
         Some("mysql" | "mariadb") => Ok(Engine::Mysql),
         Some("sqlite") => Ok(Engine::Sqlite),
         other => Err(SkipReason::UnsupportedDriver(
-            other.unwrap_or("unknown").to_owned(),
+            other.map_or("unknown", screen::word).to_owned(),
         )),
     }
 }
@@ -76,7 +77,9 @@ pub(crate) fn map_connection(raw: &RawConnection, ctx: &MapContext) -> Result<Ma
         Engine::S3 => return Err(SkipReason::UnsupportedDriver("s3".to_owned())),
         Engine::Libsql => return Err(SkipReason::UnsupportedDriver("libsql".to_owned())),
     };
-    mapped.draft = mapped.draft.with_folder(raw.folder.clone());
+    let (draft, left_out) = mapped.draft.with_folder(raw.folder.clone());
+    mapped.draft = draft;
+    mapped.warnings.extend(left_out);
     if let Some(t) = tunnel {
         let (draft, warnings) = mapped.draft.with_ssh(t.ssh)?;
         mapped.draft = draft;
@@ -170,6 +173,7 @@ fn ssh_port(port: Option<i64>) -> Result<Option<u16>, SkipReason> {
 /// The bastion as `[user@]host[:port]`, built only through `JumpSpec::parse` so it passes the
 /// jump grammar's checks; anything it refuses is a bad host.
 fn jump_spec(host: &str, port: Option<u16>, user: Option<&str>) -> Result<JumpSpec, SkipReason> {
+    screen::jump_host(host)?;
     let mut entry = user.map_or_else(String::new, |u| format!("{u}@"));
     if host.contains(':') && !host.starts_with('[') {
         entry.push_str(&format!("[{host}]"));
@@ -197,7 +201,10 @@ fn color(label: Option<&str>) -> Result<Option<Color>, WarningKind> {
         "green" => Some(Color::Green),
         "blue" => Some(Color::Blue),
         "purple" => Some(Color::Purple),
-        other => return Err(WarningKind::ColorUnknown(other.to_owned())),
+        other => {
+            let shown = screen::color_word(other).to_owned();
+            return Err(WarningKind::ColorUnknown(shown));
+        }
     };
     Ok(tag)
 }
@@ -272,7 +279,7 @@ fn map_postgres(raw: &RawConnection, ctx: &MapContext) -> Result<Mapped, SkipRea
         warnings.push(WarningKind::AuthModel(a.to_owned()));
     }
     Ok(Mapped {
-        draft: ConnectionDraft::postgres(pg, raw.read_only),
+        draft: ConnectionDraft::postgres(pg, raw.read_only)?,
         warnings,
         keep_secret: auth.is_none(),
     })
@@ -313,7 +320,7 @@ fn map_mysql(raw: &RawConnection, ctx: &MapContext) -> Result<Mapped, SkipReason
         secret: SecretSetting::Keychain,
     })?;
     Ok(Mapped {
-        draft: ConnectionDraft::mysql(my, raw.read_only),
+        draft: ConnectionDraft::mysql(my, raw.read_only)?,
         warnings,
         keep_secret: true,
     })

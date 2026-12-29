@@ -2,8 +2,8 @@
 //! write, and how the connection and the tools describe its language and level.
 #![cfg(feature = "mongodb")]
 use crate::common::TestServer;
-use dbento_core::{Decision, GrantState, HistoryOutcome};
-use dbento_testkit::{MgUser, mongo_db};
+use dbento_core::{Decision, GrantState, HistoryOutcome, Unguarded, Writes};
+use dbento_testkit::{MgUser, mongo_db, mongo_replica_set};
 use serde_json::{Value, json};
 
 const MG: &str = "dbento = 1\n[connections.mg]\nengine = \"mongodb\"\n\
@@ -56,6 +56,28 @@ async fn javascript_is_a_syntax_error_and_a_write_waits_for_approval() {
         .err("execute", q("db.many.deleteOne({_id: 1})"))
         .await;
     assert_eq!(e["code"], "approval_required", "{e}");
+    assert_eq!(
+        db.count("many").await,
+        10_000,
+        "nothing ran before approval"
+    );
+}
+
+#[tokio::test]
+async fn a_bulk_write_on_a_whole_collection_says_so_in_its_request() {
+    let db = mongo_db().await;
+    let server = TestServer::mongo(&db, MgUser::Writer, "").await;
+    let delete = format!(
+        "db.getSiblingDB('admin').runCommand({{bulkWrite: 1, \
+         ops: [{{delete: 0, filter: {{}}, multi: true}}], nsInfo: [{{ns: '{}.many'}}]}})",
+        db.database()
+    );
+    let e = server.err("execute", q(&delete)).await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    let filed = server.approvals().pending();
+    assert_eq!(filed.len(), 1);
+    assert_eq!(filed[0].writes(), Writes::Yes);
+    assert_eq!(filed[0].unguarded(), [Unguarded::DeleteAllDocuments]);
     assert_eq!(
         db.count("many").await,
         10_000,
@@ -181,4 +203,24 @@ async fn the_listing_and_the_tools_speak_of_the_connections_language() {
             .unwrap_or_default();
         assert!(says.contains("query language"), "{name}: {says}");
     }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_merge_is_an_error_and_not_recorded_as_failed() {
+    let set = mongo_replica_set().await;
+    let uri = set.uri("retryReads=false");
+    let server = TestServer::start(&format!(
+        "dbento = 1\n[connections.mg]\nengine = \"mongodb\"\nuri = \"{uri}\"\n"
+    ))
+    .await;
+    let merge = "db.t.aggregate([{$merge: 'm'}], {writeConcern: {w: 5, wtimeout: 100}})";
+    let insert = "db.t.insertOne({_id: 1})";
+    server.decided("mg", insert, Decision::Approve).await;
+    server.ok("execute", q(insert)).await;
+    let (message, state) = failed(&server, merge).await;
+    assert_eq!(state, GrantState::Started, "{message}");
+    assert!(
+        message.contains("the server did not confirm the write concern"),
+        "{message}"
+    );
 }
