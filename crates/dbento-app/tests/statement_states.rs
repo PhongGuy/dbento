@@ -45,6 +45,7 @@ fn ended(stmt: usize, sql: &str, end: Option<StatementEnd>) -> StatementResult {
         session_gen: 0,
         count: CountState::Idle,
         after: Default::default(),
+        closed: false,
     };
     if let Some(end) = end {
         r.store.finish(end);
