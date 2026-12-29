@@ -3019,6 +3019,7 @@ impl ResultsPane {
         if sort != self.built_sort {
             self.built_sort = sort;
             self.drop_editor(window, cx);
+            self.drop_record_edit(window, cx);
             self.table.update(cx, |t, cx| {
                 t.delegate_mut().selection = TableSelection::None;
                 t.delegate_mut().range = None;

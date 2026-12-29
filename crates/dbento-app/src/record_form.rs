@@ -5,7 +5,7 @@ use dbento_core::EditValue;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, RopeExt as _, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollbarAxis;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
@@ -139,12 +139,11 @@ impl RecordForm {
         });
         let focus = cx.focus_handle();
         // Leaving the form stages its open field, so two forms over one tab never both hold
-        // one; the window losing focus (switching apps) leaves the field open, and so does a
-        // dialog over text that cannot be staged, since it may be asking about that text.
+        // one; the window losing focus (switching apps) leaves the field open. Text that cannot
+        // be staged stays in its field, so no click drops it unasked.
         let leave = cx.on_focus_out(&focus, window, |this, _, window, cx| {
             if window.is_window_active() {
-                let keep_bad = window.has_active_dialog(cx);
-                this.end_edit(true, keep_bad, window, cx);
+                this.stage_open(window, cx);
             }
         });
         RecordForm {
@@ -197,12 +196,15 @@ impl RecordForm {
     }
 
     /// Opens the editor on result column `col` (staging an open one first); false when the
-    /// field is not editable.
+    /// field is not editable, or when the open one cannot be staged, which keeps the keys.
     pub fn begin_edit(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(field) = self.field_at(col, cx).filter(|f| f.editable) else {
             return false;
         };
-        self.end_edit(true, false, window, cx);
+        if !self.end_edit(true, true, window, cx) {
+            self.editor.read(cx).focus_handle(cx).focus(window, cx);
+            return false;
+        }
         let text = edit_text(&field.value);
         self.multiline = enter_inserts_newline(&field.type_name, &text);
         self.editor.update(cx, |s, cx| {
@@ -227,9 +229,9 @@ impl RecordForm {
         self.end_edit(stage, true, window, cx)
     }
 
-    /// Stages the open edit, dropping a value that does not parse; for leaving the form.
+    /// Stages the open edit for leaving the form; a value that does not parse stays open.
     pub fn stage_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_edit(true, false, window, cx);
+        self.end_edit(true, true, window, cx);
     }
 
     /// Stages the open edit; text that does not parse stays open with its error and is returned.

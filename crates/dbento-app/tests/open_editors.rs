@@ -4,10 +4,11 @@ use crate::late_open::agreed;
 use crate::support::{
     LONG, Opened, app_sqlite, click_id, fixture, label_of, launched, present, wait_real,
 };
+use dbento_app::record_form::RecordForm;
 use dbento_app::shell::Shell;
 use dbento_core::{EditValue, RelationKind};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Context, TestAppContext, Window};
+use gpui_kit::{AppContext as _, Context, Entity, TestAppContext, Window};
 use std::path::Path;
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, pic BLOB); \
@@ -248,4 +249,198 @@ fn a_window_close_settles_the_transaction_before_the_open_editor(cx: &mut TestAp
     });
     click_id(cx, o.win, "discard-keep");
     assert_eq!(field(cx, &o), Some((2, "zz".into())));
+}
+
+// Focus events reach listeners only in an active window, as the app's is when clicked.
+fn clicked(cx: &mut TestAppContext, extra: &str) -> Opened {
+    let o = browsing(cx, extra);
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    o
+}
+fn inspector_form(cx: &mut TestAppContext, o: &Opened) -> Entity<RecordForm> {
+    (o.shell).read_with(cx, |s, cx| s.inspector().read(cx).form().unwrap().clone())
+}
+// Selects table row 0 and types text that cannot be staged into the inspector's `pic`.
+fn type_in_inspector(cx: &mut TestAppContext, o: &Opened) {
+    click_id(cx, o.win, "inspector-toggle");
+    let table = (o.shell).read_with(cx, |s, cx| {
+        let pane = s.tab().unwrap().read(cx).results_pane().read(cx);
+        pane.table().clone()
+    });
+    table.update(cx, |t, cx| t.set_selected_cell(0, 1, cx));
+    cx.run_until_parked();
+    click_id(cx, o.win, ("inspector-value", 2usize));
+    type_text(cx, o, "zz");
+}
+fn inspected(cx: &mut TestAppContext, o: &Opened) -> Option<(usize, String)> {
+    inspector_form(cx, o).read_with(cx, |f, cx| {
+        let text = f.editor().read(cx).value().to_string();
+        f.editing().map(|col| (col, text))
+    })
+}
+fn staged(cx: &mut TestAppContext, o: &Opened) -> usize {
+    o.model(cx).read_with(cx, |m, _| m.edits().len())
+}
+const BAD: &str = "bytes are written as \\x and hex digits";
+
+// Clicks `way`, which closes the tab whose field holds text that cannot be staged.
+fn asks_on_click(cx: &mut TestAppContext, way: &'static str) {
+    let o = clicked(cx, "");
+    let other = fixture("", "");
+    if way == "title-workspace" {
+        // The other workspace is a recent one once it was open.
+        for dir in [other.ws.dir(), o.fx.ws.dir()] {
+            let dir = dir.to_path_buf();
+            act(cx, &o, |s, w, cx| s.switch_workspace(dir, w, cx));
+        }
+        act(cx, &o, |s, w, cx| {
+            while !s.tabs().is_empty() {
+                s.close_tab_at(0, w, cx);
+            }
+        });
+        o.open_relation(cx, "t", RelationKind::Table);
+        o.wait_browse(cx, T_SQL);
+    }
+    type_in_field(cx, &o, 2, "zz");
+    match way {
+        "tab-close" => click_id(cx, o.win, ("tab-close", 0usize)),
+        "title-workspace" => {
+            click_id(cx, o.win, "title-workspace");
+            click_id(cx, o.win, ("title-workspace-recent", 0usize));
+        }
+        _ => {
+            click_id(cx, o.win, "tab-new");
+            cx.update_window(o.win, |_, w, cx| w.right_click(("tab", 1usize), cx))
+                .unwrap();
+            cx.run_until_parked();
+            click_id(cx, o.win, way);
+        }
+    }
+    assert!(present(cx, o.win, "discard-keep"), "{way} asks");
+    click_id(cx, o.win, "discard-keep");
+    if way == "tab-menu-close-others" {
+        click_id(cx, o.win, ("tab", 0usize));
+    }
+    assert_eq!(field(cx, &o), Some((2, "zz".into())), "{way}");
+    let says = label_of(cx, o.win, "record-error");
+    assert_eq!(says.as_deref(), Some(BAD), "{way}: the field says why");
+}
+
+#[gpui_kit::test]
+fn the_close_button_asks_about_text_that_cannot_be_staged(cx: &mut TestAppContext) {
+    asks_on_click(cx, "tab-close");
+}
+
+#[gpui_kit::test]
+fn close_others_asks_about_text_that_cannot_be_staged(cx: &mut TestAppContext) {
+    asks_on_click(cx, "tab-menu-close-others");
+}
+
+#[gpui_kit::test]
+fn the_title_workspace_menu_asks_about_text_that_cannot_be_staged(cx: &mut TestAppContext) {
+    asks_on_click(cx, "title-workspace");
+}
+
+#[gpui_kit::test]
+fn text_that_cannot_be_staged_waits_through_another_tab_or_view(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    type_in_inspector(cx, &o);
+    let kept = Some((2, "zz".to_owned()));
+    click_id(cx, o.win, "tab-new");
+    // The inspector follows the new tab, and the old one still asks for the text.
+    act(cx, &o, |s, w, cx| s.close_tab_at(0, w, cx));
+    assert!(present(cx, o.win, "discard-keep"), "the hidden text asks");
+    click_id(cx, o.win, "discard-keep");
+    click_id(cx, o.win, ("tab", 0usize));
+    assert_eq!(inspected(cx, &o), kept);
+    assert_eq!(label_of(cx, o.win, "inspector-error").as_deref(), Some(BAD));
+
+    let o = clicked(cx, "");
+    type_in_field(cx, &o, 2, "zz");
+    click_id(cx, o.win, "row-view-expand");
+    click_id(cx, o.win, "row-view-expand");
+    assert_eq!(field(cx, &o), kept, "the grid and back");
+}
+
+#[gpui_kit::test]
+fn a_run_behind_the_inspectors_back_drops_the_text_it_held(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    type_in_inspector(cx, &o);
+    let m = o.model(cx);
+    click_id(cx, o.win, "tab-new");
+    let run = m.read_with(cx, |m, _| m.run_id());
+    m.update(cx, |m, cx| m.run(T_SQL.into(), cx));
+    wait_real(cx, "the run", |cx| {
+        m.read_with(cx, |m, _| m.run_id() != run && !m.running())
+    });
+    click_id(cx, o.win, ("tab", 0usize));
+    assert_eq!(inspected(cx, &o), None);
+    assert_eq!(staged(cx, &o), 0);
+}
+
+#[gpui_kit::test]
+fn a_second_field_opens_only_once_the_first_can_be_staged(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    type_in_field(cx, &o, 2, "zz");
+    click_id(cx, o.win, ("record-value", 1usize));
+    assert_eq!(field(cx, &o), Some((2, "zz".into())), "the first stays");
+    assert_eq!(label_of(cx, o.win, "record-error").as_deref(), Some(BAD));
+    // The keys are back in it, so Escape gives it up and the other field opens.
+    cx.update_window(o.win, |_, w, cx| w.press("escape", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(field(cx, &o), None);
+    click_id(cx, o.win, ("record-value", 1usize));
+    assert_eq!(field(cx, &o), Some((1, "b".into())));
+    assert_eq!(staged(cx, &o), 0, "and nothing landed in either");
+}
+
+#[gpui_kit::test]
+fn another_row_or_run_takes_no_text_over(cx: &mut TestAppContext) {
+    for way in ["row", "sort", "filter"] {
+        for record in [false, true] {
+            let o = clicked(cx, "");
+            if record {
+                type_in_field(cx, &o, 2, "zz");
+            } else {
+                type_in_inspector(cx, &o);
+            }
+            let m = o.model(cx);
+            let run = m.read_with(cx, |m, _| m.run_id());
+            match way {
+                "row" if record => click_id(cx, o.win, "record-next"),
+                "row" => click_id(cx, o.win, "cell-1-0"),
+                "sort" => m.update(cx, |m, cx| {
+                    m.set_sort(Some(dbento_core::Sort::new("name", false)), cx);
+                }),
+                _ => m.update(cx, |m, cx| {
+                    m.apply_filter("id = 2", cx);
+                }),
+            }
+            if way != "row" {
+                wait_real(cx, "the run", |cx| {
+                    m.read_with(cx, |m, _| m.run_id() != run && !m.running())
+                });
+            }
+            let open = (field(cx, &o), inspected(cx, &o));
+            assert_eq!(open, (None, None), "{way}, record: {record}");
+            assert_eq!(staged(cx, &o), 0, "{way}, record: {record}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_save_leaves_text_that_cannot_be_staged_in_its_field(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    type_in_field(cx, &o, 1, "typed");
+    click_id(cx, o.win, ("record-value", 2usize));
+    type_text(cx, &o, "zz");
+    click_id(cx, o.win, "save-edits");
+    wait_real(cx, "the apply prompt", |cx| {
+        present(cx, o.win, "apply-commit")
+    });
+    assert_eq!(field(cx, &o), Some((2, "zz".into())));
+    o.model(cx).update(cx, |m, cx| m.rollback(cx));
 }
