@@ -101,7 +101,16 @@ Exit codes:
     /// drop it.
     ///
     /// `sync` and `status` print the commands for every open conflict and where your version is.
-    #[command(group(clap::ArgGroup::new("choice").required(true)))]
+    /// Afterwards the conflicts that are left are listed.
+    #[command(group(clap::ArgGroup::new("choice").required(true)), after_long_help = "\
+Exit codes:
+  0  the conflict is settled and no other is left
+  1  it failed, or another saved conflict cannot be read
+  2  the server refused the push
+  3  the command line is wrong
+  4  the conflict is settled and another conflict is open
+  5  signed out of the server
+  6  files are missing and the question about them has no answer yet")]
     Resolve {
         /// The path relative to the workspace, as `sync` printed it. A code alone will do as well.
         #[arg(required_unless_present = "copy")]

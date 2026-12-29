@@ -9,6 +9,8 @@ use dbento_core::{
     display_key, team_conflicts,
 };
 
+use crate::Exit;
+
 /// How a command for one folder begins, wherever the user is.
 #[derive(Debug, Clone)]
 pub(crate) struct Commands {
@@ -178,6 +180,16 @@ impl Listed {
         print_conflicts(commands, &self.open);
         for error in &self.errors {
             eprintln!("error: {error}");
+        }
+    }
+
+    /// The exit code of a command that ended as `done` and left these. One that went well exits
+    /// with `Conflicted` when any is open, and with `Failed` when one cannot be read.
+    pub(crate) fn exit(&self, done: Exit) -> Exit {
+        match done {
+            Exit::Ok | Exit::Conflicted if !self.errors.is_empty() => Exit::Failed,
+            Exit::Ok if !self.open.is_empty() => Exit::Conflicted,
+            exit => exit,
         }
     }
 }
