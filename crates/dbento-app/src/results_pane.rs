@@ -54,7 +54,8 @@ use crate::grid_menu::{
 use crate::keymap::{
     CancelCellEdit, CommitCellEdit, CommitCellEditRight, DeleteRow, EditCell, ExtendDown,
     ExtendEnd, ExtendHome, ExtendLeft, ExtendPageDown, ExtendPageUp, ExtendRight, ExtendUp,
-    RedoEdit, RunStatement, SaveEdits, SaveQuery, ToggleRowInspector, ToggleValuePanel, UndoEdit,
+    FilterNext, FilterPrevious, FilterRevert, FilterStay, FilterToGrid, FindInColumn, RedoEdit,
+    RunStatement, SaveEdits, SaveQuery, ToggleRowInspector, ToggleValuePanel, UndoEdit,
     VALUE_PANEL_LABEL, chip_keys, keys_for,
 };
 use crate::link::ConnectFailure;
@@ -4806,6 +4807,22 @@ impl Render for ResultsPane {
             )
             .on_action(cx.listener(|this, _: &ExtendHome, _, cx| this.extend(Extend::Home, cx)))
             .on_action(cx.listener(|this, _: &ExtendEnd, _, cx| this.extend(Extend::End, cx)))
+            .on_action(cx.listener(|this, _: &FindInColumn, window, cx| {
+                this.find_in_column(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilterNext, window, cx| {
+                this.step_filter(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilterPrevious, window, cx| {
+                this.step_filter(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilterRevert, window, cx| {
+                this.revert_filter(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilterToGrid, window, cx| {
+                this.close_filter_field(window, cx);
+            }))
+            .on_action(|_: &FilterStay, _, _| {})
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| {
                 this.save_edits(window, cx);
             }))

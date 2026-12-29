@@ -79,6 +79,18 @@ gpui_kit::actions!(
         ExtendEnd,
         /// Saves the staged edits, else the tab's query.
         SaveEdits,
+        /// Opens the filter field of the grid's current column, showing the filter row.
+        FindInColumn,
+        /// Opens the next column's filter field.
+        FilterNext,
+        /// Opens the previous column's filter field.
+        FilterPrevious,
+        /// Puts the applied filter back into the field; with nothing to undo, closes it.
+        FilterRevert,
+        /// Closes the filter field, keeping its text, and focuses the grid.
+        FilterToGrid,
+        /// Does nothing, so that a key the filter field has no use for stays out of the grid.
+        FilterStay,
         /// Undoes the last change to the staged edits.
         UndoEdit,
         /// Redoes the last undone change to the staged edits.
@@ -172,7 +184,7 @@ pub const CLOSE_TAB_KEYS: &str = "secondary-w";
 pub const SAVE_QUERY_KEYS: &str = "secondary-s";
 /// Keys that always save the query, even with staged edits that Ctrl+S would save instead.
 pub const SAVE_QUERY_ALWAYS_KEYS: &str = "secondary-shift-s";
-/// The keys for `CopyCells`, bound in the "DataTable" context.
+/// The keys for `CopyCells`, bound in the grid outside its inputs.
 pub const COPY_CELLS_KEYS: &str = "secondary-c";
 /// The keys for `CancelQuery`.
 pub const CANCEL_QUERY_KEYS: &str = "secondary-.";
@@ -196,6 +208,17 @@ pub const NEW_CONNECTION_KEYS: &str = "secondary-shift-n";
 pub const EDIT_CELL_KEYS: [&str; 2] = ["enter", "f2"];
 /// The keys for `DeleteRow`.
 pub const DELETE_ROW_KEYS: &str = "delete";
+/// The keys for `FindInColumn`.
+pub const FIND_IN_COLUMN_KEYS: &str = "secondary-f";
+/// The keys for `FilterStay`: those that the kit binds on the grid too, and the field's own.
+pub const FILTER_STAY_KEYS: [&str; 6] = [
+    "up",
+    "pageup",
+    "pagedown",
+    "shift-up",
+    "shift-down",
+    FIND_IN_COLUMN_KEYS,
+];
 /// The keys that grow the grid's range: `ExtendUp`, `ExtendDown`, `ExtendLeft`, `ExtendRight`,
 /// `ExtendPageUp`, `ExtendPageDown`, `ExtendHome` and `ExtendEnd`.
 pub const EXTEND_KEYS: [&str; 8] = [
@@ -313,12 +336,13 @@ pub fn bindings() -> Vec<Binding> {
             None,
             Some("Check for updates"),
         ),
-        // Copies the grid's selection; scoped to the table so editors keep their own copy.
+        // Copies the grid's selection. As in every grid row, `!Input` keeps it from the fields
+        // inside the grid, whose input passes on an empty copy and an undo without history.
         row(
             "grid.copy_cells",
             COPY_CELLS_KEYS,
             || Box::new(CopyCells),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Copy cells"),
         ),
         // The `Input` copies match at the editor's own depth and, registered after the kit's
@@ -649,93 +673,92 @@ pub fn bindings() -> Vec<Binding> {
             "grid.edit_cell",
             EDIT_CELL_KEYS[0],
             || Box::new(EditCell),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Edit cell"),
         ),
         row(
             "grid.edit_cell",
             EDIT_CELL_KEYS[1],
             || Box::new(EditCell),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Edit cell"),
         ),
         row(
             "grid.delete_row",
             DELETE_ROW_KEYS,
             || Box::new(DeleteRow),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Delete row"),
         ),
         row(
             "grid.extend_up",
             EXTEND_KEYS[0],
             || Box::new(ExtendUp),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Extend selection up"),
         ),
         row(
             "grid.extend_down",
             EXTEND_KEYS[1],
             || Box::new(ExtendDown),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Extend selection down"),
         ),
         row(
             "grid.extend_left",
             EXTEND_KEYS[2],
             || Box::new(ExtendLeft),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Extend selection left"),
         ),
         row(
             "grid.extend_right",
             EXTEND_KEYS[3],
             || Box::new(ExtendRight),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Extend selection right"),
         ),
         row(
             "grid.extend_page_up",
             EXTEND_KEYS[4],
             || Box::new(ExtendPageUp),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Extend selection a page up"),
         ),
         row(
             "grid.extend_page_down",
             EXTEND_KEYS[5],
             || Box::new(ExtendPageDown),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Extend selection a page down"),
         ),
         row(
             "grid.extend_home",
             EXTEND_KEYS[6],
             || Box::new(ExtendHome),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Extend selection to the first row"),
         ),
         row(
             "grid.extend_end",
             EXTEND_KEYS[7],
             || Box::new(ExtendEnd),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Extend selection to the last row"),
         ),
-        // The open cell editor's `Input` takes `secondary-z` for its own typing; the pane
-        // ignores a `secondary-shift-z` that reaches it from there.
+        // An open cell editor or filter field undoes its own typing, never a staged edit.
         row(
             "edits.undo",
             UNDO_EDIT_KEYS,
             || Box::new(UndoEdit),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Undo edit"),
         ),
         row(
             "edits.redo",
             REDO_EDIT_KEYS,
             || Box::new(RedoEdit),
-            Some("DataTable"),
+            Some("DataTable && !Input"),
             Some("Redo edit"),
         ),
         row(
@@ -783,6 +806,86 @@ pub fn bindings() -> Vec<Binding> {
             || Box::new(CancelCellEdit),
             Some("CellEditor > Input"),
             Some("Cancel cell edit"),
+        ),
+        row(
+            "grid.filter",
+            FIND_IN_COLUMN_KEYS,
+            || Box::new(FindInColumn),
+            Some("DataTable && !Input"),
+            Some("Filter the column"),
+        ),
+        // Registered after the kit's `Input` bindings and `QueryTab > Input`, so these win the tie.
+        // On macOS the kit's own field keys (ctrl-f, ctrl-b, cmd-up, cmd-down) are other chords.
+        row(
+            "column_filter.next",
+            "tab",
+            || Box::new(FilterNext),
+            Some("ColumnFilter > Input"),
+            Some("Filter the next column"),
+        ),
+        row(
+            "column_filter.previous",
+            "shift-tab",
+            || Box::new(FilterPrevious),
+            Some("ColumnFilter > Input"),
+            Some("Filter the previous column"),
+        ),
+        row(
+            "column_filter.revert",
+            "escape",
+            || Box::new(FilterRevert),
+            Some("ColumnFilter > Input"),
+            Some("Undo typing, then return to the grid"),
+        ),
+        row(
+            "column_filter.to_grid",
+            "down",
+            || Box::new(FilterToGrid),
+            Some("ColumnFilter > Input"),
+            Some("Return to the grid"),
+        ),
+        // The kit binds these on the grid as well, and its one-line input passes them on.
+        row(
+            "column_filter.stay",
+            FILTER_STAY_KEYS[0],
+            || Box::new(FilterStay),
+            Some("ColumnFilter > Input"),
+            Some("Keep the key in the filter field"),
+        ),
+        row(
+            "column_filter.stay",
+            FILTER_STAY_KEYS[1],
+            || Box::new(FilterStay),
+            Some("ColumnFilter > Input"),
+            Some("Keep the key in the filter field"),
+        ),
+        row(
+            "column_filter.stay",
+            FILTER_STAY_KEYS[2],
+            || Box::new(FilterStay),
+            Some("ColumnFilter > Input"),
+            Some("Keep the key in the filter field"),
+        ),
+        row(
+            "column_filter.stay",
+            FILTER_STAY_KEYS[3],
+            || Box::new(FilterStay),
+            Some("ColumnFilter > Input"),
+            Some("Keep the key in the filter field"),
+        ),
+        row(
+            "column_filter.stay",
+            FILTER_STAY_KEYS[4],
+            || Box::new(FilterStay),
+            Some("ColumnFilter > Input"),
+            Some("Keep the key in the filter field"),
+        ),
+        row(
+            "column_filter.stay",
+            FILTER_STAY_KEYS[5],
+            || Box::new(FilterStay),
+            Some("ColumnFilter > Input"),
+            Some("Keep the key in the filter field"),
         ),
         // Also after `QueryTab > Input`, so Ctrl+Enter in a record field stages, not runs.
         row(

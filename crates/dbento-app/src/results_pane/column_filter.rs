@@ -4,10 +4,11 @@
 use std::rc::Rc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::table::{TableDelegate as _, TableSelection};
 use gpui_kit::{App, AppContext as _, Context, Entity, Focusable as _, WeakEntity, Window};
 
 use super::ResultsPane;
-use crate::grid::FieldOpener;
+use crate::grid::{FieldOpener, data_col};
 use crate::settings_store;
 
 impl ResultsPane {
@@ -70,6 +71,96 @@ impl ResultsPane {
             s.set_value(text, window, cx);
             s.focus(window, cx);
         });
+    }
+
+    /// Opens the field of the selected column, else the first one there is, and shows the filter
+    /// row when it is hidden. Nothing on a result without filters.
+    pub(super) fn find_in_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = match self.selection(cx) {
+            TableSelection::Cell(_, col) | TableSelection::Column(col) => data_col(col),
+            TableSelection::None | TableSelection::Row(_) => None,
+        };
+        let fields = self.filter_fields(cx);
+        let Some(&(ix, data)) = fields
+            .iter()
+            .find(|&&(_, data)| Some(data) == selected)
+            .or(fields.first())
+        else {
+            return;
+        };
+        if let Some(store) = settings_store::store(cx)
+            && !store.read(cx).get().column_filters
+        {
+            store.update(cx, |s, cx| s.change(cx, |v| v.column_filters = true));
+        }
+        self.reveal_filter(ix, data, window, cx);
+    }
+
+    /// Opens the field right of the open one, or left of it; at the last one it stays.
+    pub(super) fn step_filter(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fields = self.filter_fields(cx);
+        let open = self.open_filter_column(cx);
+        let Some(at) = fields.iter().position(|&(_, data)| Some(data) == open) else {
+            return;
+        };
+        let to = if forward {
+            Some(at + 1)
+        } else {
+            at.checked_sub(1)
+        };
+        if let Some(&(ix, data)) = to.and_then(|to| fields.get(to)) {
+            self.reveal_filter(ix, data, window, cx);
+        }
+    }
+
+    /// Puts the applied text back into the open field and its draft; a field that holds it
+    /// already closes.
+    pub(super) fn revert_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stmt = self.table.read(cx).delegate().stmt;
+        let model = self.model.read(cx);
+        let Some(column) = self
+            .open_filter_column(cx)
+            .and_then(|col| model.browse_column(stmt, col))
+            .map(str::to_owned)
+        else {
+            return self.close_filter_field(window, cx);
+        };
+        let applied = model.applied_text(&column).to_owned();
+        if self.filter_field.read(cx).value() == applied.as_str() {
+            return self.close_filter_field(window, cx);
+        }
+        // Setting the input's value reports no change, so the draft is put back beside it.
+        self.model
+            .update(cx, |m, cx| m.set_column_draft(&column, &applied, cx));
+        self.filter_field
+            .update(cx, |s, cx| s.set_value(applied, window, cx));
+    }
+
+    /// The shown columns that have a field, left to right, as table and data column.
+    fn filter_fields(&self, cx: &App) -> Vec<(usize, usize)> {
+        let table = self.table.read(cx).delegate();
+        let model = self.model.read(cx);
+        (1..table.columns_count(cx))
+            .filter_map(|ix| Some((ix, table.data(ix, cx)?)))
+            .filter(|&(_, data)| model.browse_column(table.stmt, data).is_some())
+            .collect()
+    }
+
+    // An undrawn field gets no keys, so the column is scrolled into view as its field opens.
+    fn reveal_filter(
+        &mut self,
+        ix: usize,
+        data: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.table.update(cx, |t, cx| t.scroll_to_col(ix, cx));
+        self.open_column_filter(data, window, cx);
     }
 
     /// Whether typing goes to a filter field.

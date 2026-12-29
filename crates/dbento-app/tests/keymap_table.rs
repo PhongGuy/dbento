@@ -222,7 +222,7 @@ fn chips_spell_the_vertical_arrows_and_home_and_end() {
     assert_eq!(keymap::chip_keys("end"), "End");
 }
 
-const IDS: [&str; 67] = [
+const IDS: [&str; 73] = [
     "view.cycle_appearance",
     "app.open_settings",
     "app.check_for_updates",
@@ -271,6 +271,12 @@ const IDS: [&str; 67] = [
     "cell_editor.commit",
     "cell_editor.commit_right",
     "cell_editor.cancel",
+    "grid.filter",
+    "column_filter.next",
+    "column_filter.previous",
+    "column_filter.revert",
+    "column_filter.to_grid",
+    "column_filter.stay",
     "record.commit_field",
     "record.cancel_field",
     "nav.back",

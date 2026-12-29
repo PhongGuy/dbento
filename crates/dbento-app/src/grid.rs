@@ -10,6 +10,7 @@ use std::rc::Rc;
 use dbento_core::{
     CellRef, ColumnInfo, EditValue, Engine, FilterTextError, FkDirection, display_key,
 };
+use gpui_kit::base::actions::{SelectNextColumn, SelectPrevColumn};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::table::{Column, TableDelegate, TableSelection, TableState};
 use gpui_kit::component::{ActiveTheme as _, Size, h_flex};
@@ -585,7 +586,7 @@ impl ResultsDelegate {
     }
 
     /// The data column shown at visible table column `ix`; None for the gutter.
-    fn data(&self, ix: usize, cx: &App) -> Option<usize> {
+    pub(crate) fn data(&self, ix: usize, cx: &App) -> Option<usize> {
         match self.view(cx) {
             Some(view) => view.data_col(ix),
             None => data_col(ix),
@@ -1145,6 +1146,11 @@ impl ResultsDelegate {
                 .into_any_element()
         };
         base.id(("column-filter", data))
+            .key_context("ColumnFilter")
+            // The input passes Left and Right on at the ends of its text; bindings of ours would
+            // take them from the caret, so they stop here before the grid's cursor moves.
+            .on_action(|_: &SelectPrevColumn, _, _| {})
+            .on_action(|_: &SelectNextColumn, _, _| {})
             .role(Role::Group)
             .aria_label(label)
             .test_support()

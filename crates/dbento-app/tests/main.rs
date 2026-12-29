@@ -20,6 +20,7 @@ mod bench_driver;
 mod bridge;
 mod browse_columns_held;
 mod browse_columns_kept;
+mod browse_columns_keys;
 mod browse_columns_model;
 mod browse_columns_view;
 mod browse_continue;
