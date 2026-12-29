@@ -1328,6 +1328,30 @@ fn replace_from_file_refuses_a_file_over_the_cap_and_stages_a_small_one(cx: &mut
 }
 
 #[gpui_kit::test]
+fn a_late_replacement_file_stages_nothing_on_another_tab(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    support::exec(
+        &o.fx,
+        "CREATE TABLE w(id INTEGER PRIMARY KEY, a TEXT, b BLOB); \
+         INSERT INTO w VALUES (1, 'x', x'01'), (2, 'y', x'02');",
+    );
+    select(cx, &o, 1, 2);
+    let dir = tempfile::tempdir().unwrap();
+    let small = dir.path().join("small.bin");
+    std::fs::write(&small, [9u8, 8, 7]).unwrap();
+    press(cx, &o, "value-panel-replace-file");
+    // Both tabs are on their first run, so only the tab tells their cells apart.
+    o.open_relation(cx, "w", RelationKind::Table);
+    o.wait_browse(cx, "SELECT *\nFROM main.w\nORDER BY id ASC");
+    select(cx, &o, 1, 2);
+    cx.simulate_path_prompt_response(move |_| Some(vec![small]));
+    wait_real(cx, "the refusal", |cx| {
+        label_of(cx, o.win, "value-panel-error").is_some()
+    });
+    assert!(nothing_staged(cx, &o));
+}
+
+#[gpui_kit::test]
 fn a_read_only_connection_still_saves_but_never_replaces(cx: &mut TestAppContext) {
     let o = browsing_v(cx, "read_only = true");
     select(cx, &o, 1, 2);

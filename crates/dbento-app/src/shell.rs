@@ -142,6 +142,9 @@ use crate::workspace_reload::{
     labelled_diff,
 };
 
+mod replace;
+use replace::{OPENING, script_text};
+
 /// The database a Postgres Test opens when the form names none: every server has it.
 const TEST_DATABASE_POSTGRES: &str = crate::connection_dialog::POSTGRES_DATABASE;
 /// How long a passed Test waits for the server's database list before offering none.
@@ -4178,7 +4181,19 @@ impl Shell {
         parts.extend(draft_detail(verb, drafts));
         parts.extend((lost > 0).then(|| lost_detail(lost)));
         parts.extend(running_detail(verb, &running));
-        self.ask_once(title, parts.join(" "), "Keep", window, cx, then);
+        let opened = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf());
+        self.ask_once(
+            title,
+            parts.join(" "),
+            "Keep",
+            window,
+            cx,
+            move |s, w, cx| {
+                if opened.is_none_or(|dir| s.still_in(&dir, STALE_DIALOG, w, cx)) {
+                    then(s, w, cx);
+                }
+            },
+        );
     }
 
     /// Opens `path`, handed over by the operating system, without dropping work silently:
@@ -4191,8 +4206,14 @@ impl Shell {
         }
         // With a workspace open a bad file is refused in a dialog; the welcome view instead
         // goes the `open_file` way, which shows its own error.
-        let canonical = match resolve_file(&path) {
-            Ok((canonical, _)) => canonical,
+        let resolved = resolve_file(&path).and_then(|(canonical, kind)| {
+            if kind == FileKind::Script {
+                script_text(&canonical)?;
+            }
+            Ok(canonical)
+        });
+        let canonical = match resolved {
+            Ok(canonical) => canonical,
             Err(e) if self.workspace.is_some() => {
                 return show_error("Cannot open file", e, window, cx);
             }
@@ -4219,18 +4240,14 @@ impl Shell {
         // starts over and asks the rest.
         let open = open_txns(self.tabs.iter(), cx);
         if !open.is_empty() {
-            return self.ask_txn(
-                open,
-                "Opening a file",
-                window,
-                cx,
-                move |shell, window, cx| shell.open_requested(canonical, window, cx),
-            );
+            return self.ask_txn(open, OPENING, window, cx, move |shell, window, cx| {
+                shell.open_requested(canonical, window, cx)
+            });
         }
         // No question is up, so whatever an earlier one left behind (its Keep) is stale.
         self.os_open_question = None;
         self.os_open_pending = Some(canonical);
-        self.guard_discard("Opening a file", window, cx, |shell, window, cx| {
+        self.guard_discard(OPENING, window, cx, |shell, window, cx| {
             shell.os_open_question = None;
             if let Some(p) = shell.os_open_pending.take() {
                 shell.open_file(p, window, cx);
@@ -4424,14 +4441,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = match read_text_file(&script) {
-            Ok(Some(text)) => text,
-            Ok(None) => {
-                let gone = FileOpenError::NotFound { path: script };
-                return self.open_database_failed(&gone.to_string(), window, cx);
+        let text = match script_text(&script) {
+            Ok(text) => text,
+            Err(e) if self.workspace.is_some() => {
+                return show_error("Cannot open file", e, window, cx);
             }
-            Err(e) => return self.open_database_failed(&e.to_string(), window, cx),
+            Err(e) => return self.open_database_failed(&e, window, cx),
         };
+        // Whatever is at risk now was asked about on the way here; the pick may take a while,
+        // so only work that is new by then is asked about again.
+        let agreed = self.at_risk(cx);
         let name = display_name(&script);
         let folders = self.saved.recent_workspaces.clone();
         let files: Vec<PathBuf> = (self.saved.recent_files.iter())
@@ -4499,11 +4518,10 @@ impl Shell {
                 Err(_) => None,
             };
             let _ = this.update_in(cx, |shell, window, cx| match target {
-                Some(ScriptTarget::File(db)) => shell.open_script_on(db, script, text, window, cx),
-                Some(ScriptTarget::Connection { workspace, conn }) => {
-                    shell.open_script_in(workspace, &conn, script, text, window, cx);
+                Some(target) => {
+                    shell.open_script_target(target, script, text, agreed, window, cx);
                 }
-                None if announce_cancel => {
+                None if announce_cancel && shell.workspace.is_none() => {
                     shell.error = Some(crate::labels::sentence(&not_opened(&name)));
                     cx.notify();
                 }
@@ -4525,6 +4543,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.open_workspace(dir, window, cx);
+        self.bind_script_to(conn, script, text, window, cx);
+    }
+
+    // The script in a tab on connection `conn` of the open workspace, or a warning without it.
+    fn bind_script_to(
+        &mut self,
+        conn: &str,
+        script: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ws) = self.workspace.as_ref() else {
             return;
         };
@@ -4555,6 +4585,17 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.open_database(db, window, cx);
+        self.bind_script_to_file(script, text, window, cx);
+    }
+
+    // The script in a tab on the open file session's connection; nothing without a session.
+    fn bind_script_to_file(
+        &mut self,
+        script: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ws = self.file.as_ref().and(self.workspace.as_ref());
         let Some(conn) = ws.and_then(|ws| ws.connections().first().map(|c| c.name().to_owned()))
         else {
@@ -8198,7 +8239,13 @@ impl Shell {
                 return;
             };
             let _ = this.update_in(cx, |shell, window, cx| {
-                shell.open_file_as(path, false, window, cx)
+                // Something may have opened while the prompt was up; its work is asked about
+                // first, as for a file the system hands over.
+                if shell.workspace.is_some() || shell.closing {
+                    shell.open_requested(path, window, cx);
+                } else {
+                    shell.open_file_as(path, false, window, cx);
+                }
             });
         })
         .detach();

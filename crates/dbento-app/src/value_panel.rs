@@ -102,6 +102,7 @@ struct Outside {
 // the row's id, so a late file read finds the row again or stages nothing.
 #[derive(Debug, Clone, Copy)]
 struct Target {
+    model: EntityId,
     at: CursorCell,
     run: u64,
     row_id: Option<u64>,
@@ -530,7 +531,12 @@ impl ValuePanel {
                 (at, self.key?.run, row_id)
             }
         };
-        (m.run_id() == run && model_block(m, &at).is_none()).then_some(Target { at, run, row_id })
+        (m.run_id() == run && model_block(m, &at).is_none()).then_some(Target {
+            model: model.entity_id(),
+            at,
+            run,
+            row_id,
+        })
     }
 
     /// Asks where to save the shown value and writes it whole there, never opening the file;
@@ -654,8 +660,18 @@ impl ValuePanel {
             Ok(bytes) => bytes,
             Err(e) => return self.file_failed(e.to_string(), cx),
         };
-        let Target { at, run, row_id } = target;
-        let staged = self.followed_model(cx).is_some_and(|model| {
+        let Target {
+            model: asked,
+            at,
+            run,
+            row_id,
+        } = target;
+        // Runs count from one on every tab, so the tab followed by now is compared too.
+        let followed = self.followed_model(cx);
+        let staged = followed.is_some_and(|model| {
+            if model.entity_id() != asked {
+                return false;
+            }
             model.update(cx, |m, cx| {
                 let Some(row) = draft_row(m, at.row, row_id) else {
                     return false;

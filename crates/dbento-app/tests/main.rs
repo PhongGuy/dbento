@@ -162,6 +162,7 @@ mod keymap_chips;
 mod keymap_edit;
 mod keymap_rebuild;
 mod keymap_table;
+mod late_open;
 mod launch_args;
 mod layout;
 mod layout_direction;
