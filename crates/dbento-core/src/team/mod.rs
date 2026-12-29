@@ -8,9 +8,10 @@ mod flows;
 mod machine;
 mod notice;
 mod team_file;
+mod told;
 mod toml_merge;
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub use account::{
@@ -19,6 +20,7 @@ pub use account::{
 };
 pub use api::{ApiError, PotluckClient, PotluckInfo, RemoteWorkspace, SignIn, public_url_of};
 pub use conflicts::ConflictStore;
+pub(crate) use conflicts::drop_kept;
 pub use driver::{SyncConfig, TeamError, TeamSync};
 pub use flows::{
     Credential, FolderSync, FolderSyncError, JoinError, LoginError, LogoutError, LogoutReport,
@@ -31,13 +33,14 @@ pub(crate) use toml_merge::merge_workspace_text;
 
 use crate::git::run::{self, Reach};
 use crate::git::{
-    ConflictFile, GitOptions, Pulled, PushOutcome, Refusal, SyncError, ensure_on_branch, fetch,
-    pull_rebase, push, repo_lock, squash_unpushed, unpushed,
+    ConflictFile, Fetched, GitOptions, Pulled, PushOutcome, Refusal, SyncError, ensure_on_branch,
+    fetch_tips, few, held_in_git, in_the_way, in_use, land, pull, repo_lock, send, squash,
+    undo_landing,
 };
 use crate::paths::StatePaths;
 
-/// The first push plus three retries after the server's branch moved.
-const MAX_PUSHES: u32 = 4;
+/// The first round of pull and push plus three more, for when something moved meanwhile.
+const MAX_ROUNDS: u32 = 4;
 
 /// Which workspace folder syncs with which server, team, workspace and branch, as whom.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,23 +145,42 @@ pub enum ReadBlock {
     Edits(Vec<String>),
     /// Commits made before the demotion.
     Commits(u32),
+    /// Files git ignores that stand where the server has files, sorted.
+    InTheWay(Vec<String>),
+    /// Changes staged by hand on paths the server changed, sorted.
+    HeldInGit(Vec<String>),
+    /// A database the server changed, whose log lies beside it.
+    InUse {
+        /// The database.
+        path: String,
+        /// The log.
+        log: String,
+    },
 }
 
 impl std::fmt::Display for ReadBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadBlock::Edits(paths) => {
-                write!(f, "local edits block updates ({})", paths.join(", "))
+                write!(
+                    f,
+                    "You changed {}, and so did the team. You can only read here. Move or rename \
+                     yours, then sync again.",
+                    few(paths)
+                )
             }
             ReadBlock::Commits(1) => f.write_str("1 local commit blocks updates"),
             ReadBlock::Commits(n) => write!(f, "{n} local commits block updates"),
+            ReadBlock::InTheWay(paths) => write!(f, "{}.", in_the_way(paths)),
+            ReadBlock::HeldInGit(paths) => f.write_str(&held_in_git(paths, true)),
+            ReadBlock::InUse { path, log } => f.write_str(&in_use(path, log)),
         }
     }
 }
 
-/// One locked cycle on `binding.dir`: commit pending changes, pull with rebase, squash the
-/// unpushed saves and push, retrying when the server moved meanwhile. `base` carries the
-/// caller's options and environment; the token is added here and sent to `public_url` only.
+/// One locked cycle on `binding.dir`: commit pending changes, pull, squash the unpushed saves and
+/// push, retrying when the server moved meanwhile. `base` carries the caller's options and
+/// environment; the token is added here and sent to `public_url` only.
 pub fn sync_once(
     binding: &Binding,
     token: &str,
@@ -188,110 +210,97 @@ pub(crate) fn sync_steps(
     }
     let store = ConflictStore::for_workspace(paths, &binding.dir)?;
     let mut conflicts = Vec::new();
-    for _ in 0..MAX_PUSHES {
+    let mut pushes = 0;
+    let mut why = SyncError::Moving;
+    for _ in 0..MAX_ROUNDS {
         step(SyncState::Pulling);
-        match pull_rebase(binding, &store, &opts)? {
-            Pulled::Conflicted(files) => conflicts.extend(files),
-            Pulled::UpToDate | Pulled::FastForwarded | Pulled::Rebased => {}
-        }
         // Squash before every push so a refused blob is never offered again.
-        match squash_unpushed(binding, &opts) {
-            // Another program fetched a teammate's commit since the pull; pull that one too.
-            Err(SyncError::Diverged { .. }) => continue,
-            squashed => squashed?,
+        let squashed = pull(binding, &store, &opts).and_then(|(pulled, tips)| {
+            if let Pulled::Conflicted(files) = pulled {
+                conflicts.retain(|c: &ConflictFile| files.iter().all(|f| f.path != c.path));
+                conflicts.extend(files);
+            }
+            squash(binding, &tips, &opts)
+        });
+        let commit = match squashed {
+            Ok(done) => done.send,
+            // Something changed since this round saved and fetched, so the next one takes it in.
+            Err(
+                e @ (SyncError::Moving | SyncError::Diverged { .. } | SyncError::Unsaved { .. }),
+            ) => {
+                why = e;
+                continue;
+            }
+            // No later sync would say where the copy is.
+            Err(e @ SyncError::PutBack { .. }) => return Err(e.after(&conflicts)),
+            Err(e) => {
+                why = e;
+                break;
+            }
         };
-        if unpushed(binding, &opts)? == 0 {
+        let Some(commit) = commit else {
             return Ok(settled(conflicts));
-        }
+        };
         step(SyncState::Pushing);
-        match push(binding, &opts)? {
+        match send(binding, &commit, &opts)? {
             PushOutcome::Pushed => return Ok(settled(conflicts)),
-            PushOutcome::NonFastForward => {}
+            PushOutcome::NonFastForward => {
+                pushes += 1;
+                why = SyncError::Raced { pushes };
+            }
             PushOutcome::Refused(refusal) => return Ok(SyncOutcome::Refused(refusal)),
         }
     }
-    Err(SyncError::Raced { pushes: MAX_PUSHES })
+    // What the team's side already replaced here has to be told; the next sync goes on.
+    if conflicts.is_empty() {
+        Err(why)
+    } else {
+        Ok(settled(conflicts))
+    }
 }
 
 /// A reader's cycle: never commit or push, only fast-forward to the server, and hold back
 /// whenever that would bury commits from before a demotion or overwrite a local edit.
 fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError> {
-    fetch(binding, opts)?;
-    let target = format!("refs/remotes/origin/{}", binding.branch);
-    let behind = format!("HEAD..{target}");
-    let count = git_text(&["rev-list", "--count", behind.as_str()], binding, opts)?;
-    if count.trim() == "0" {
+    undo_landing(&binding.dir, opts)?;
+    let Fetched {
+        mine,
+        theirs,
+        ahead,
+        behind,
+    } = fetch_tips(binding, opts)?;
+    if behind == 0 {
         return Ok(SyncOutcome::ReadOnly);
     }
-    let commits = unpushed(binding, opts)?;
-    if commits > 0 {
-        return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Commits(commits)));
+    if ahead > 0 {
+        return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Commits(ahead)));
     }
-    // Tracked changes and untracked files both stand in the way of a path the server changed.
-    let mut dirty = paths_of(
-        &["diff", "--no-renames", "--name-only", "-z", "HEAD"],
-        binding,
-        opts,
-    )?;
-    let untracked = ["ls-files", "--others", "--exclude-standard", "-z"];
-    dirty.extend(paths_of(&untracked, binding, opts)?);
-    let incoming = paths_of(
-        &[
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            "HEAD",
-            target.as_str(),
-        ],
-        binding,
-        opts,
-    )?;
-    let blocked: Vec<String> = dirty
-        .into_iter()
-        .filter(|mine| incoming.iter().any(|theirs| clashes(mine, theirs)))
-        .collect();
-    if !blocked.is_empty() {
-        return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Edits(blocked)));
-    }
-    run::git_ok(
-        &["merge", "-q", "--ff-only", target.as_str()],
-        &binding.dir,
-        Reach::Local,
-        opts,
-    )?;
-    Ok(SyncOutcome::ReadOnly)
-}
-
-/// Whether two paths stand on the same spot: equal, or one is a directory holding the other,
-/// as a local file `x` does against an incoming `x/y`.
-fn clashes(a: &str, b: &str) -> bool {
-    let under = |inner: &str, outer: &str| {
-        inner
-            .strip_prefix(outer)
-            .is_some_and(|rest| rest.starts_with('/'))
+    let block = match land(binding, &mine, &theirs, opts) {
+        Ok(()) => return Ok(SyncOutcome::ReadOnly),
+        Err(SyncError::NotSynced { paths }) => ReadBlock::Edits(paths),
+        Err(SyncError::HeldInGit { paths }) => ReadBlock::HeldInGit(paths),
+        Err(SyncError::InUse { path, log }) => ReadBlock::InUse { path, log },
+        Err(SyncError::InTheWay { mut paths }) => {
+            // One git would list as new is the reader's own edit.
+            let untracked = ["ls-files", "--others", "--exclude-standard", "-z"];
+            let new = git_text(&untracked, binding, opts)?;
+            let new: HashSet<&str> = new.split('\0').collect();
+            if paths.iter().any(|path| new.contains(path.as_str())) {
+                paths.retain(|path| new.contains(path.as_str()));
+                ReadBlock::Edits(paths)
+            } else {
+                ReadBlock::InTheWay(paths)
+            }
+        }
+        Err(e) => return Err(e),
     };
-    a == b || under(a, b) || under(b, a)
+    Ok(SyncOutcome::ReadOnlyBlocked(block))
 }
 
 /// The stdout of a local git call in the folder, lossily decoded.
 fn git_text(args: &[&str], binding: &Binding, opts: &GitOptions) -> Result<String, SyncError> {
     let out = run::git_ok(args, &binding.dir, Reach::Local, opts)?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// The NUL-separated paths a local git call prints, sorted.
-fn paths_of(
-    args: &[&str],
-    binding: &Binding,
-    opts: &GitOptions,
-) -> Result<BTreeSet<String>, SyncError> {
-    let text = git_text(args, binding, opts)?;
-    Ok(text
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect())
 }
 
 /// `Synced` when no path conflicted, else every conflict the cycle met.

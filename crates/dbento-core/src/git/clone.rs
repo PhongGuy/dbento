@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+use super::commit::ALWAYS_LOCAL;
 use super::lock::git_dir;
 use super::{GitError, GitOptions, SyncError, commit_pending, run};
 use crate::team::{Binding, Role};
@@ -14,6 +15,11 @@ use crate::team::{Binding, Role};
 /// What a joined workspace keeps out of git: local databases, their side files and keys.
 const JOIN_GITIGNORE: &str = "*.db\n*.sqlite\n*.sqlite3\n*.duckdb\n*-wal\n*-shm\n*-journal\n\
                               *.pem\n*.key\n*.p12\n*.pfx\n";
+
+/// [`JOIN_GITIGNORE`] and what a save leaves out anyway, one pattern a line.
+fn join_gitignore() -> String {
+    format!("{JOIN_GITIGNORE}{}\n", ALWAYS_LOCAL.join("\n"))
+}
 
 /// Why a team workspace could not be cloned.
 #[derive(Debug, thiserror::Error)]
@@ -90,7 +96,7 @@ pub(crate) fn set_up(binding: &Binding, opts: &GitOptions) -> Result<(), CloneEr
         Role::Read => exclude_locally(dest, opts),
         Role::Write => {
             if dest.join(".gitignore").symlink_metadata().is_err() {
-                fs::write(dest.join(".gitignore"), JOIN_GITIGNORE)?;
+                fs::write(dest.join(".gitignore"), join_gitignore())?;
                 commit_pending(binding, "Add .gitignore", opts).map_err(CloneError::Setup)?;
             }
             Ok(())
@@ -108,11 +114,12 @@ fn exclude_locally(dest: &Path, opts: &GitOptions) -> Result<(), CloneError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
-    if !text.contains(JOIN_GITIGNORE) {
+    let patterns = join_gitignore();
+    if !text.contains(&patterns) {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(JOIN_GITIGNORE);
+        text.push_str(&patterns);
         fs::write(&exclude, text)?;
     }
     Ok(())

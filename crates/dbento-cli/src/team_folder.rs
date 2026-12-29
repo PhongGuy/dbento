@@ -155,7 +155,7 @@ fn print_sync(paths: &StatePaths, done: &FolderSync) -> Exit {
             Exit::Ok
         }
         SyncOutcome::ReadOnlyBlocked(block) => {
-            println!("read-only: {name} not updated; {block}");
+            println!("read-only: {name} not updated. {block}");
             Exit::Ok
         }
         SyncOutcome::Refused(refusal) => {

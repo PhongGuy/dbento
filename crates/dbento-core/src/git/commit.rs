@@ -1,21 +1,40 @@
 //! Saving a workspace's own files as one commit on the bound branch, as the right person.
 
-use std::io::ErrorKind;
+use std::ffi::OsString;
 use std::path::Path;
 
+use super::land::undo_landing;
+use super::shape::{
+    Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, paths,
+    pathspec_file, to_name, under,
+};
 use super::{GitError, GitOptions, SyncError, run};
-use crate::team::Binding;
+use crate::team::{Binding, Role};
 
-/// The paths a team workspace syncs beside [`SNIPPETS`]; everything else stays local.
-const WORKSPACE_PATHS: [&str; 3] = ["dbento.toml", "queries", ".gitignore"];
+/// The paths a team workspace syncs; everything else stays local.
+const WORKSPACE_PATHS: [&str; 4] = ["dbento.toml", "queries", "snippets", ".gitignore"];
 
-/// The snippets folder, which syncs too but is judged and staged on its own.
-const SNIPPETS: &str = "snippets";
+/// Whether a save takes every change of a file git holds at `path`. A root folder the team holds as
+/// a file is never saved.
+pub(super) fn is_synced(path: &[u8]) -> bool {
+    WORKSPACE_PATHS.iter().any(|root| match *root {
+        "queries" | "snippets" => under(path, root.as_bytes()),
+        _ => path == root.as_bytes(),
+    })
+}
+
+/// New files a save leaves out whatever `.gitignore` says: the temporary files Dbento writes
+/// beside a file it replaces, and databases an older join `.gitignore` does not name.
+pub(super) const ALWAYS_LOCAL: [&str; 3] = [".dbento-export-*", "*.wal", "*.db3"];
 
 /// Commit every change to the workspace paths with `message`, leaving other files, staged or
-/// not, alone. Returns whether a commit was made. Refuses before any write: with `WrongBranch`
-/// when the folder is not cleanly on the bound branch, and with `UnusableSnippets` when git holds
-/// files below `snippets` but it is not a readable folder.
+/// not, alone. Returns whether a commit was made. A pull that stopped halfway is undone first.
+/// Refuses without a commit: with `WrongBranch` when the folder is not cleanly on the bound
+/// branch, with `UnusableFolder` when a folder of files git holds is not a readable folder, and
+/// with `LinkedFile` when such a file is a link or the like. A folder of new files may take a
+/// query's or snippet's place, but not a root file's. New files that are ignored, that are not
+/// regular files or that match [`ALWAYS_LOCAL`] stay local, and a new link or repository staged
+/// by hand stays staged. After an error the new files are unstaged again, as far as git can.
 pub fn commit_pending(
     binding: &Binding,
     message: &str,
@@ -23,105 +42,157 @@ pub fn commit_pending(
 ) -> Result<bool, SyncError> {
     let dir = binding.dir.as_path();
     ensure_on_branch(binding, opts)?;
-    let head = run::git(
-        &["rev-parse", "-q", "--verify", "HEAD"],
-        dir,
-        run::Reach::Local,
-        opts,
-    )?;
-    let has_head = head.status.success();
-    // Whether HEAD or the index holds `path` or anything below it.
-    let known = |path: &str| -> Result<bool, SyncError> {
-        let tree = ["ls-tree", "-z", "--name-only", "HEAD", "--", path];
-        Ok((has_head && listed(&tree, dir, opts)?)
-            || listed(&["ls-files", "-z", "--", path], dir, opts)?)
+    // What a stopped pull left on disk is not the user's, so it must never be saved as theirs.
+    undo_landing(dir, opts)?;
+    let held = if rev(dir, "HEAD", opts)?.is_some() {
+        held(dir, &WORKSPACE_PATHS, opts)?
+    } else {
+        Vec::new()
     };
-    // Git would commit what a link leads to, and take files it cannot see for deleted. A link or
-    // file that git knows as such is left alone, so that a pull can bring the folder back.
-    let snippets = missing_or_readable(&dir.join(SNIPPETS));
-    if !snippets && known("snippets/")? {
-        return Err(SyncError::UnusableSnippets);
+    check_shapes(dir, &held)?;
+    if !held.is_empty() {
+        undo_deletes(dir, opts)?;
     }
-    // Stage what is on disk or in the index, so a deleted folder still stages as deletes.
-    let mut staged = Vec::new();
-    for path in WORKSPACE_PATHS {
-        let on_disk = dir.join(path).symlink_metadata().is_ok();
-        if on_disk || listed(&["ls-files", "-z", "--", path], dir, opts)? {
-            staged.push(path);
-        }
-    }
-    if !staged.is_empty() {
-        local(
-            &[&["add", "-A", "--"], staged.as_slice()].concat(),
-            dir,
-            opts,
-        )?;
-    }
-    if snippets {
-        stage_snippets(dir, opts)?;
-    }
-    // Commit only paths the index or HEAD knows: an empty folder matches neither and would
-    // fail the pathspec, while a folder removed by hand with `git rm` is known to HEAD alone.
-    let mut paths = Vec::new();
-    let synced = WORKSPACE_PATHS
+    // After the check, a root of the wrong shape can only be one git holds nothing below. It is
+    // left alone, so that a pull can bring the folder back.
+    let usable: Vec<&str> = WORKSPACE_PATHS
         .into_iter()
-        .chain(snippets.then_some(SNIPPETS));
-    for path in synced {
-        if known(path)? {
-            paths.push(path);
-        }
-    }
-    if paths.is_empty() {
+        .filter(|root| match *root {
+            "queries" | "snippets" => missing_or_readable(&dir.join(root)),
+            _ => !dir.join(root).is_dir(),
+        })
+        .collect();
+    if usable.is_empty() {
         return Ok(false);
     }
-    // Exit 1 from a quiet cached diff is the only sign that something is staged.
-    let diff = [&["diff", "--cached", "--quiet", "--"], paths.as_slice()].concat();
-    let out = run::git(&diff, dir, run::Reach::Local, opts)?;
-    match out.status.code() {
-        Some(0) => return Ok(false),
-        Some(1) => {}
-        _ => return Err(failed(&diff, out.stderr)),
+    // Git fails on a root the index holds nothing of, or only files marked skip-worktree.
+    let mut known = Vec::new();
+    for root in &usable {
+        let held = local(&["ls-files", "-v", "-z", "--", root], dir, opts)?;
+        if paths(&held).any(|entry| !entry.starts_with(b"S ") && !entry.starts_with(b"s ")) {
+            known.push(*root);
+        }
     }
-    // The pathspec limits the commit to these paths, so a file staged by hand stays staged.
-    let commit = [&["commit", "-q", "-m", message, "--"], paths.as_slice()].concat();
-    local(&commit, dir, &with_identity(binding, opts)?)?;
+    if !known.is_empty() {
+        // The next step marks files with a conflict as settled, so this is the last look at them.
+        ensure_on_branch(binding, opts)?;
+        let update = [&["add", "-u", "--"], known.as_slice()].concat();
+        local(&update, dir, opts)?;
+    }
+    let new = new_files(dir, &usable, opts)?;
+    if new.is_empty() {
+        return commit_staged(binding, message, &held, &usable, opts);
+    }
+    let list = pathspec_file(new.iter().map(Vec::as_slice))?;
+    let saved = local(&with_paths(&["add"], &list), dir, opts)
+        .and_then(|_| commit_staged(binding, message, &held, &usable, opts));
+    if saved.is_err() {
+        // Left staged, a file the user ignores from now on would still go to the team. A cancel
+        // must not stop this, and the first error is the one to tell.
+        let opts = &GitOptions {
+            cancel: None,
+            ..opts.clone()
+        };
+        let _ = local(&with_paths(&["reset", "-q"], &list), dir, opts);
+    }
+    saved
+}
+
+/// Commits what is staged at or below `roots` with `message`, as far as it may be committed.
+fn commit_staged(
+    binding: &Binding,
+    message: &str,
+    held: &[Held],
+    roots: &[&str],
+    opts: &GitOptions,
+) -> Result<bool, SyncError> {
+    let dir = binding.dir.as_path();
+    let diff = [
+        "diff",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "--",
+    ];
+    let changed = local(&[&diff, roots].concat(), dir, opts)?;
+    // The commit reads every path from disk once more, so the shapes must still hold.
+    check_shapes(dir, held)?;
+    let named = to_name(dir, held, &changed)?;
+    if named.is_empty() {
+        return Ok(false);
+    }
+    // Naming the paths keeps a file staged by hand out of the commit. Without links git would
+    // keep an edited file a link when the team holds it as one, and with whole folders named it
+    // would turn the untouched ones into files.
+    let list = pathspec_file(named)?;
+    // Nobody is there to sign it.
+    let commit = [
+        "-c",
+        "core.symlinks=true",
+        "commit",
+        "-q",
+        "--no-gpg-sign",
+        "-m",
+        message,
+    ];
+    let opts = &with_identity(binding, opts)?;
+    // The branch may have been switched since the save began.
+    ensure_on_branch(binding, opts)?;
+    local(&with_paths(&commit, &list), dir, opts)?;
     Ok(true)
 }
 
-/// Whether nothing is at `path`, or a folder, not a link, whose files can be listed and seen.
-fn missing_or_readable(path: &Path) -> bool {
-    match path.symlink_metadata() {
-        // Listing needs one permission and seeing the files another, which `.` needs too.
-        Ok(meta) => {
-            meta.is_dir() && path.read_dir().is_ok() && path.join(".").symlink_metadata().is_ok()
-        }
-        Err(e) => e.kind() == ErrorKind::NotFound,
-    }
-}
-
-/// Stages `snippets/`. Named plainly, a folder that `.gitignore` excludes would fail the whole
-/// save, so new files are added only when git would take one, and else only tracked ones follow.
-fn stage_snippets(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
-    let new = [
-        "ls-files",
+/// Takes back a staged delete of a path that is still on disk, as an older version left behind
+/// when a save failed halfway. Anything else staged stays: a query may be added by force.
+fn undo_deletes(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
+    let deleted = [
+        "diff",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "--diff-filter=D",
         "-z",
-        "--others",
-        "--exclude-standard",
         "--",
-        SNIPPETS,
     ];
-    let how = if listed(&new, dir, opts)? {
-        "-A"
-    } else if listed(&["ls-files", "-z", "--", SNIPPETS], dir, opts)? {
-        "-u"
-    } else {
-        return Ok(());
-    };
-    local(&["add", how, "--", SNIPPETS], dir, opts)?;
+    let deleted = local(&[&deleted, WORKSPACE_PATHS.as_slice()].concat(), dir, opts)?;
+    let there: Vec<&[u8]> = paths(&deleted)
+        .filter(|path| is_committable(dir, path))
+        .collect();
+    if !there.is_empty() {
+        let list = pathspec_file(there)?;
+        local(&with_paths(&["reset", "-q"], &list), dir, opts)?;
+    }
     Ok(())
 }
 
-/// Refuse unless `HEAD` is the bound branch and no rebase, merge or cherry-pick is under way.
+/// The regular files below `roots` that git neither holds nor ignores and that may leave this
+/// machine.
+fn new_files(dir: &Path, roots: &[&str], opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
+    let mut list = vec!["ls-files", "-z", "--others", "--exclude-standard"];
+    for pattern in ALWAYS_LOCAL {
+        list.extend(["-x", pattern]);
+    }
+    list.push("--");
+    list.extend(roots);
+    let out = local(&list, dir, opts)?;
+    Ok(paths(&out)
+        .filter(|path| is_plain_file(dir, path))
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// `args` limited to the paths in the file `list`.
+pub(super) fn with_paths(args: &[&str], list: &Path) -> Vec<OsString> {
+    let mut from = OsString::from("--pathspec-from-file=");
+    from.push(list);
+    let mut all: Vec<OsString> = args.iter().map(OsString::from).collect();
+    all.extend([from, "--pathspec-file-nul".into()]);
+    all
+}
+
+/// Refuse unless `HEAD` is the bound branch, no rebase, merge, cherry-pick or revert is under way
+/// and no file waits in the index with a conflict.
 pub(crate) fn ensure_on_branch(binding: &Binding, opts: &GitOptions) -> Result<(), SyncError> {
     let dir = binding.dir.as_path();
     let wrong = |found: Option<String>| SyncError::WrongBranch {
@@ -140,22 +211,40 @@ pub(crate) fn ensure_on_branch(binding: &Binding, opts: &GitOptions) -> Result<(
         return Err(wrong(Some(name.to_owned())));
     }
     // Mid-operation the folder holds a half-applied state, so no step may build on it.
-    let states = [
+    let under_way = |states: &[&str]| -> Result<bool, SyncError> {
+        let mut args = vec!["rev-parse"];
+        for state in states {
+            args.extend(["--git-path", state]);
+        }
+        let paths = String::from_utf8_lossy(&local(&args, dir, opts)?).into_owned();
+        Ok(paths
+            .lines()
+            .any(|p| dir.join(p).symlink_metadata().is_ok()))
+    };
+    if under_way(&[
         "rebase-merge",
         "rebase-apply",
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
-    ];
-    let mut args = vec!["rev-parse"];
-    for state in states {
-        args.extend(["--git-path", state]);
-    }
-    let paths = String::from_utf8_lossy(&local(&args, dir, opts)?).into_owned();
-    if paths
-        .lines()
-        .any(|p| dir.join(p).symlink_metadata().is_ok())
-    {
+    ])? {
         return Err(wrong(None));
+    }
+    // `sequencer` alone is what a cherry-pick without commits leaves.
+    let started = under_way(&["REVERT_HEAD", "sequencer"])?;
+    // Of a stash that did not apply cleanly, only the index tells.
+    let unmerged = local(&["ls-files", "-u", "-z"], dir, opts)?;
+    let mut files: Vec<String> = String::from_utf8_lossy(&unmerged)
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'))
+        .map(|(_, path)| path.to_owned())
+        .collect();
+    files.dedup();
+    if started || !files.is_empty() {
+        return Err(SyncError::Unfinished {
+            paths: files,
+            started,
+            reads: binding.role == Role::Read,
+        });
     }
     Ok(())
 }
@@ -194,11 +283,6 @@ pub(super) fn failed<S: AsRef<std::ffi::OsStr>>(args: &[S], stderr: String) -> S
     .into()
 }
 
-/// Whether a local git call that must succeed printed anything.
-fn listed(args: &[&str], dir: &Path, opts: &GitOptions) -> Result<bool, SyncError> {
-    Ok(!local(args, dir, opts)?.is_empty())
-}
-
 /// Run a local git call that must succeed and return its stdout.
 pub(super) fn local<S: AsRef<std::ffi::OsStr>>(
     args: &[S],
@@ -206,4 +290,19 @@ pub(super) fn local<S: AsRef<std::ffi::OsStr>>(
     opts: &GitOptions,
 ) -> Result<Vec<u8>, SyncError> {
     Ok(run::git_ok(args, dir, run::Reach::Local, opts)?.stdout)
+}
+
+/// The full id `spec` names, `None` when it names nothing.
+pub(super) fn rev(dir: &Path, spec: &str, opts: &GitOptions) -> Result<Option<String>, SyncError> {
+    let args = ["rev-parse", "-q", "--verify", spec];
+    let out = run::git(&args, dir, run::Reach::Local, opts)?;
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+        Some(1) => Ok(None),
+        _ => Err(failed(&args, out.stderr)),
+    }
+}
+
+pub(super) fn unexpected(what: &str) -> SyncError {
+    GitError::Unexpected(what.to_owned()).into()
 }

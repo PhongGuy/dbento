@@ -2,22 +2,30 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod api;
+mod both_changed;
 mod clone;
 mod commit;
 mod folder;
 #[cfg(unix)]
 #[path = "../holder.rs"]
 mod holder;
+mod in_the_way;
+mod landing;
 mod live;
 mod merge;
+#[cfg(unix)]
+mod pinned;
 mod potluck;
 mod pull;
 mod push;
 mod refusal;
 mod runner;
 mod session;
+mod shapes;
 #[cfg(unix)]
 mod squash;
 mod stub;
 mod support;
 mod sync;
+mod two_bases;
+mod unfinished;

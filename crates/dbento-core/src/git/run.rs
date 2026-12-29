@@ -25,11 +25,14 @@ const PREFIX: [&str; 8] = [
     "core.symlinks=false",
 ];
 
-/// Variables that would point discovery away from the workspace or inject config.
+const INDEX: &str = "GIT_INDEX_FILE";
+
+/// Variables that would point discovery away from the workspace or inject config. [`INDEX`]
+/// comes first, so that a call with an index of its own can leave it out.
 const SCRUBBED: [&str; 9] = [
+    INDEX,
     "GIT_DIR",
     "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
@@ -139,14 +142,19 @@ fn spawn(
 ) -> Result<Output, GitError> {
     let cancelled = || opts.cancel.as_ref().is_some_and(|c| c.is_cancelled());
     let cancel: Option<&dyn Fn() -> bool> = opts.cancel.is_some().then_some(&cancelled);
+    let (mut set, mut remove) = (opts.env.clone(), &SCRUBBED[..]);
+    if let Some(index) = &opts.index {
+        set.push((INDEX.into(), index.into()));
+        remove = &SCRUBBED[1..];
+    }
     let call = outside::Call {
         program: OsStr::new("git"),
         args: argv,
         cwd,
         deadline: Instant::now() + limit,
         env: outside::Env {
-            set: &opts.env,
-            remove: &SCRUBBED,
+            set: &set,
+            remove,
             fixed: &FIXED,
         },
         stdout_cap: STDOUT_CAP,

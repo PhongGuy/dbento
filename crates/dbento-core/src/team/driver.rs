@@ -16,6 +16,7 @@ use super::flows::{
 use super::machine::{Action, Cycle, Ended, Input, Machine, SyncState, SyncStatus, Timing};
 use super::notice::{Notice, ReaderConfig, spawn_reader};
 use super::team_file::TeamFile;
+use super::told::Told;
 use super::{Binding, Role, SyncOutcome, git_text, sync_steps};
 use crate::git::{
     CancelFlag, ConflictFile, ConflictKind, GitError, GitOptions, SAVE_MESSAGE, SyncError,
@@ -208,6 +209,7 @@ impl TeamSync {
                 unpushed: 0,
                 last_synced,
                 note: None,
+                told: Told::default(),
             },
         };
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -269,13 +271,14 @@ struct Report {
     unpushed: u32,
     last_synced: Option<SystemTime>,
     note: Option<String>,
+    told: Told,
 }
 
 impl Report {
     /// Sends the status in `state`, unless it equals the last one sent.
     fn show(&mut self, state: SyncState) {
         let status = SyncStatus {
-            state,
+            state: self.told.over(state, Instant::now()),
             unpushed: self.unpushed,
             last_synced: self.last_synced,
             note: self.note.clone(),
@@ -371,6 +374,11 @@ impl Driver {
     }
 
     fn take(&mut self, msg: Msg) {
+        if let Msg::Changed = msg {
+            self.report.told.changed(Instant::now());
+        } else if !matches!(msg, Msg::Notice(_)) {
+            self.report.told.seen();
+        }
         let input = match msg {
             Msg::Changed => Input::Changed,
             Msg::Flush => Input::Flush,
@@ -552,6 +560,7 @@ impl Driver {
     /// Carries out one cycle, then recounts the unpushed commits and reports how it ended.
     fn cycle(&mut self, cycle: Cycle) {
         let (ended, outcome) = self.carry_out(cycle);
+        self.report.told.cycled(Instant::now());
         self.report.note = if let Some(SyncOutcome::ReadOnlyBlocked(block)) = &outcome {
             Some(block.to_string())
         } else {
@@ -590,7 +599,10 @@ impl Driver {
                 self.report.show(SyncState::Committing);
                 return match self.commit_only() {
                     Ok(()) => (Ended::SignedOut, None),
-                    Err(e) => (ended_by(e), None),
+                    Err(e) => {
+                        self.keep_told(&e);
+                        (ended_by(e), None)
+                    }
                 };
             }
             Cycle::PullOnly => self.binding.clone().with_role(Role::Read),
@@ -620,7 +632,18 @@ impl Driver {
                 };
                 (ended, Some(outcome))
             }
-            Err(e) => (self.diagnosed(e, &token), None),
+            Err(e) => {
+                self.keep_told(&e);
+                (self.diagnosed(e, &token), None)
+            }
+        }
+    }
+
+    /// Files that were put back are told until the user has seen it: what the undo wrote starts the
+    /// next cycle, and that has nothing to say about them.
+    fn keep_told(&mut self, e: &SyncError) {
+        if let SyncError::PutBack { .. } = e {
+            self.report.told.tell(e.to_string(), Instant::now());
         }
     }
 
@@ -686,8 +709,21 @@ fn ended_by(e: SyncError) -> Ended {
         SyncError::Busy { .. } | SyncError::Raced { .. } | SyncError::Moving => Ended::Busy,
         other @ (SyncError::Git(_)
         | SyncError::WrongBranch { .. }
-        | SyncError::UnusableSnippets
+        | SyncError::Unfinished { .. }
+        | SyncError::UnusableFolder { .. }
+        | SyncError::LinkedFile { .. }
+        | SyncError::InTheWay { .. }
+        | SyncError::Unsaved { .. }
+        | SyncError::NotSynced { .. }
+        | SyncError::HeldInGit { .. }
+        | SyncError::InUse { .. }
+        | SyncError::Locked { .. }
+        | SyncError::Unrelated
+        | SyncError::PutBack { .. }
+        | SyncError::BrokenRecord { .. }
+        | SyncError::SettleFirst { .. }
         | SyncError::Diverged { .. }
+        | SyncError::WouldUndo { .. }
         | SyncError::BranchGone { .. }
         | SyncError::Io(_)) => Ended::Failed(other.to_string()),
     }
