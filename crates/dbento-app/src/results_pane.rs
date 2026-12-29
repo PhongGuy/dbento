@@ -1128,7 +1128,8 @@ impl ResultsPane {
             },
         );
         // Enter applies the typed filter; every browse run then writes the applied filter
-        // back, so text typed without Enter never lingers beside rows it did not select.
+        // back, so text typed without Enter never lingers beside rows it did not select. A
+        // refused filter stands in the bar to be corrected, wherever it came from.
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filter rows"));
         let enter = cx.subscribe_in(&filter, window, |this, input, e: &InputEvent, _, cx| {
             match e {
@@ -1142,8 +1143,19 @@ impl ResultsPane {
             }
         });
         let applied = cx.subscribe_in(&model, window, |this, _, e: &BrowseEvent, window, cx| {
-            if matches!(e, BrowseEvent::Run(_)) {
-                this.reset_filter(window, cx);
+            match e {
+                BrowseEvent::Run(_) => this.reset_filter(window, cx),
+                // Typed text already stands there, and writing it again would move the caret.
+                BrowseEvent::Refused(text) if this.filter.read(cx).value() != text.as_str() => {
+                    this.filter
+                        .update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+                }
+                BrowseEvent::Refused(_)
+                | BrowseEvent::Stayed
+                | BrowseEvent::Cleared
+                | BrowseEvent::Unavailable(_)
+                | BrowseEvent::Committed { .. }
+                | BrowseEvent::Skipped { .. } => {}
             }
         });
         let cell_editor = cx.new(|cx| InputState::new(window, cx));

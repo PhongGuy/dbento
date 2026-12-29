@@ -291,6 +291,36 @@ fn enter_on_a_refused_deferred_filter_shows_the_error_and_runs_nothing(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn a_restored_filter_that_is_refused_never_runs_the_plain_select(cx: &mut TestAppContext) {
+    let filter = "AlbumId > 1) OR (1 = 1";
+    let o = launched(cx, T, "");
+    write_session(
+        &o,
+        serde_json::json!([{
+            "connection": "lite",
+            "draft": "d1",
+            "table": { "schema": "main", "name": "Album", "browse": { "filter": filter, "sort": null } }
+        }]),
+    );
+    let (win, shell) = restart(cx, &o);
+    run_all(cx, win);
+    let model = shell.read_with(cx, |s, cx| s.tab().unwrap().read(cx).model().clone());
+    wait_real(cx, "the refusal or a run", |cx| {
+        model.read_with(cx, |m, _| {
+            m.filter_error().is_some() || !m.results().is_empty()
+        })
+    });
+    model.read_with(cx, |m, _| {
+        let want = "the filter closes a parenthesis it did not open";
+        assert_eq!(m.filter_error(), Some(want));
+        assert!(m.results().is_empty(), "no rows show");
+        assert_eq!(m.deferred_target(), Some(&album()), "still deferred");
+    });
+    assert!(present(cx, win, "browse-filter-error"));
+    assert_eq!(filter_text(cx, &shell), filter);
+}
+
+#[gpui_kit::test]
 fn a_session_without_saved_browse_text_restores_the_plain_select(cx: &mut TestAppContext) {
     let o = launched(cx, T, "");
     write_session(

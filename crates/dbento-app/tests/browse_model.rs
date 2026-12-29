@@ -37,6 +37,8 @@ fn record(cx: &mut TestAppContext, m: &Entity<TabModel>) -> Rc<RefCell<Vec<Strin
                 BrowseEvent::Skipped { rows } => format!("skipped:{rows}"),
                 // Leaving the browse is the shell's cue to save the session, not a tab action.
                 BrowseEvent::Cleared => return,
+                // Nothing runs, and `filter_error` tells the rest.
+                BrowseEvent::Refused(_) | BrowseEvent::Stayed => return,
             };
             sink.borrow_mut().push(line);
         })

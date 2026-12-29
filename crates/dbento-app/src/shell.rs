@@ -2351,7 +2351,13 @@ impl Shell {
         });
         // A filter, a sort or leaving the browse changes what the session restores.
         let browse = cx.subscribe(&model, |this, _, e: &BrowseEvent, cx| {
-            if matches!(e, BrowseEvent::Run(_) | BrowseEvent::Cleared) {
+            if matches!(
+                e,
+                BrowseEvent::Run(_)
+                    | BrowseEvent::Cleared
+                    | BrowseEvent::Refused(_)
+                    | BrowseEvent::Stayed
+            ) {
                 this.save_session(cx);
             }
         });
@@ -9574,7 +9580,8 @@ fn point_at(
 
 // Gives a restored tab its table back, with its saved browse text (else the select) when
 // `fresh` (no draft or file text). A tab that still browsed defers its target to the first
-// run, so restoring runs nothing; a table gone by then runs the SQL as a plain query.
+// run, so restoring runs nothing; a table gone by then runs the SQL as a plain query, or with
+// a filter saved waits with the reason.
 fn restore_table(
     tab: &mut QueryTab,
     table: &TableState,

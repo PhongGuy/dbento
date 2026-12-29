@@ -9,7 +9,8 @@ use dbento_core::{Browse, BrowseError, SessionOptions};
 const VALUES: &str = "('abc'), (5), ('5'), (X'6162'), (-3), (0.30000000000000004), (0.3), \
     (1e300), (-1e300), (9007199254740993), (9007199254740992), (9223372036854775807), \
     (-9223372036854775808), ('1e3'), (1000), (''), ('it''s'), (0), (2.5), (X''), (X'35'), \
-    ('10'), ('9'), (10), (9), ('\u{e9}\\z')";
+    ('10'), ('9'), (10), (9), ('\u{e9}\\z'), \
+    ('a' || char(0) || 'b'), ('a' || char(0)), (char(0)), ('a')";
 
 /// The declared key types: no affinity, then each affinity, `STRING` being NUMERIC.
 const TYPES: [&str; 7] = ["", "BLOB", "NUMERIC", "REAL", "INTEGER", "TEXT", "STRING"];
@@ -106,7 +107,8 @@ async fn a_key_that_cannot_be_written_exactly_is_refused() {
         ("CAST(X'ff01' AS TEXT)", unkeyable()),
         ("9e999", unkeyable()),
         ("-9e999", unkeyable()),
-        ("'a' || char(0) || 'b'", unkeyable()),
+        // More NULs than an SQLite expression may join.
+        ("replace(hex(zeroblob(150)), '0', char(0))", unkeyable()),
         ("NULL", BrowseError::Keyset),
     ];
     let mut wrong = Vec::new();

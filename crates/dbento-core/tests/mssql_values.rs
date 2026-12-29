@@ -1,7 +1,7 @@
 //! Every SQL Server type family renders as the Values table says; nothing becomes NULL.
 
 use crate::support::{Cell, Ran, ms_off, run, text};
-use dbento_core::{Limits, Session, SessionOptions};
+use dbento_core::{Engine, Limits, Session, SessionOptions, quote_literal};
 
 /// The one result of `sql`.
 async fn one(s: &mut Session, sql: &str) -> Ran {
@@ -294,4 +294,26 @@ async fn nullable_int_bit_and_float_columns_render_like_their_fixed_width_types(
         ran.rows,
         vec![values.map(text).to_vec(), vec![Cell::Null; 7]]
     );
+}
+
+/// Compared as bytes, since a Windows collation gives a NUL no weight.
+#[tokio::test]
+async fn a_literal_with_a_nul_is_the_text_it_stands_for() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = ms_off().await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    let short = quote_literal(Engine::Mssql, "a\0b");
+    let long = quote_literal(
+        Engine::Mssql,
+        &format!("{}\0{}", "a".repeat(3000), "b".repeat(3000)),
+    );
+    let ran = one(
+        &mut s,
+        &format!(
+            "SELECT CONVERT(varchar(20), CAST({short} AS varbinary(20)), 2) AS h, \
+             DATALENGTH({long}) AS n"
+        ),
+    )
+    .await;
+    assert_eq!(ran.rows, vec![vec![text("610000006200"), text("12002")]]);
 }
