@@ -1,8 +1,7 @@
 //! Opening a browse tab filtered to a key: a new preview tab, a hop inside it, and the origin's
 //! staged edits left alone.
 use crate::support::{Opened, launched, present, wait_real};
-use dbento_app::runner::StatementEnd;
-use dbento_core::{RelationKind, RelationRef};
+use dbento_core::{BrowseError, RelationKind, RelationRef};
 use gpui_kit::{AppContext as _, TestAppContext};
 
 const T: &str = "CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT); \
@@ -101,8 +100,8 @@ fn an_unknown_connection_opens_nothing(cx: &mut TestAppContext) {
     assert_eq!(tabs(cx, &o), 1);
 }
 
-// A NUL inside a text key reaches the server, which rejects the filter; the tab shows that
-// failure instead of an empty result.
+// SQLite would stop reading at a raw NUL inside a text key, so the filter is refused before it
+// runs; the tab shows that failure instead of an empty result or the whole table.
 #[gpui_kit::test]
 fn a_key_the_server_rejects_shows_an_error(cx: &mut TestAppContext) {
     let o = launched(
@@ -114,11 +113,15 @@ fn a_key_the_server_rejects_shows_an_error(cx: &mut TestAppContext) {
     let m = o.model(cx);
     wait_real(cx, "the browse ended", |cx| {
         m.read_with(cx, |m, _| {
-            !m.running() && m.results().first().is_some_and(|r| r.store.end().is_some())
+            !m.running()
+                && (m.filter_error().is_some()
+                    || m.results().first().is_some_and(|r| r.store.end().is_some()))
         })
     });
     m.read_with(cx, |m, _| {
-        let end = m.results()[0].store.end();
-        assert!(matches!(end, Some(StatementEnd::Failed(_))), "{end:?}");
+        let want = BrowseError::Unterminated.to_string();
+        assert_eq!(m.filter_error(), Some(want.as_str()));
+        assert!(m.results().is_empty(), "no rows show");
     });
+    assert!(present(cx, o.win, "browse-filter-error"));
 }
