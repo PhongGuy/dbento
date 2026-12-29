@@ -153,16 +153,9 @@ fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
     let fx = team_fx("write");
     let s = team_started(cx, &fx);
     wait_view(cx, &s, "synced", |v| v.state == SyncState::Synced);
-    let blocked = TeamView {
-        state: SyncState::BackBlocked {
-            paths: vec!["queries".to_owned()],
-        },
-        unpushed: 0,
-        last_synced: None,
-        note: None,
-        conflicts: Vec::new(),
-        failed: None,
-    };
+    let blocked = TeamView::new(SyncState::BackBlocked {
+        paths: vec!["queries".to_owned()],
+    });
     show(cx, &s, blocked);
     let texts = ["team-deletes-text".into()];
     let buttons = ["team-deletes-retry".into()];

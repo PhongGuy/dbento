@@ -1,15 +1,20 @@
-//! The conflict banner: the server's side is on disk, mine is saved; Reload, Keep mine and
-//! Compare each settle the file.
+//! The conflict banner: the server's side is on disk, mine is saved. Every version has a row
+//! under every state; Use theirs, Keep both, Keep mine and Compare each settle that one.
+use std::path::{Path, PathBuf};
+
 use dbento_app::explorer::part_id;
 use dbento_app::team::TeamView;
-use dbento_app::team_view::{conflict_key, conflict_text};
+use dbento_app::team_view::{CONFLICTS_HEIGHT, conflict_key, conflict_text};
 use dbento_app::workspace_reload::{disk_diff, labelled_diff};
 use dbento_core::{ConflictKind, OpenConflict, SyncState, parse_refusal};
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, ElementId, TestAppContext};
 
 #[cfg(unix)]
 use crate::file_locks::{FULL, Locked, fill_the_table, in_a_child, is_child};
-use crate::support::team::{TeamFx, TeamStarted, show, team_fx, team_started, view_of, wait_view};
+use crate::support::team::{
+    TeamFx, TeamStarted, show, team_fx, team_started, touch, view_of, wait_view, write,
+};
 use crate::support::{centred_banner, click_id, label_of, present, wait_real};
 
 const A: &str = "queries/a.sql";
@@ -25,6 +30,52 @@ fn conflicted(cx: &mut TestAppContext) -> (TeamFx, TeamStarted) {
         !v.conflicts.is_empty() && v.state == SyncState::Synced
     });
     (fx, s)
+}
+
+fn conflicts(cx: &mut TestAppContext, s: &TeamStarted) -> Vec<OpenConflict> {
+    view_of(cx, s).map_or_else(Vec::new, |v| v.conflicts)
+}
+
+/// The id of `part` of the row of the `at`th conflict.
+fn id(cx: &mut TestAppContext, s: &TeamStarted, part: &'static str, at: usize) -> ElementId {
+    part_id(part, &conflict_key(&conflicts(cx, s)[at]))
+}
+
+/// The label of `part` of the row of the `at`th conflict.
+fn label(
+    cx: &mut TestAppContext,
+    s: &TeamStarted,
+    part: &'static str,
+    at: usize,
+) -> Option<String> {
+    let id = id(cx, s, part, at);
+    label_of(cx, s.win, id)
+}
+
+fn click(cx: &mut TestAppContext, s: &TeamStarted, part: &'static str, at: usize) {
+    let id = id(cx, s, part, at);
+    click_id(cx, s.win, id);
+}
+
+/// A conflict on `A` whose file has the text `newer` by now, saved and synced.
+fn changed_since(cx: &mut TestAppContext, newer: &str) -> (TeamFx, TeamStarted) {
+    let (fx, s) = conflicted(cx);
+    write(&fx.ws, A, newer);
+    touch(cx, &s);
+    wait_view(cx, &s, "a changed row", |v| {
+        v.state == SyncState::Synced && v.conflicts.iter().any(|c| c.changed)
+    });
+    (fx, s)
+}
+
+fn compare_opens(cx: &mut TestAppContext, s: &TeamStarted) {
+    wait_real(cx, "the compare dialog", |cx| {
+        present(cx, s.win, "confirm-dialog")
+    });
+}
+
+fn on_disk(fx: &TeamFx, rel: &str) -> Option<String> {
+    std::fs::read_to_string(fx.ws.join(rel)).ok()
 }
 
 #[test]
@@ -63,15 +114,16 @@ fn a_conflict_shows_its_banner_with_the_server_side_on_disk(cx: &mut TestAppCont
         "select 3;\n"
     );
     assert_eq!(
-        label_of(cx, s.win, part_id("team-conflict-text", A)).as_deref(),
+        label(cx, &s, "team-conflict-text", 0).as_deref(),
         Some(conflict_text(A, ConflictKind::BothChanged).as_str())
     );
-    for id in [
-        "team-conflict-reload",
-        "team-conflict-keep",
-        "team-conflict-compare",
+    for (part, says) in [
+        ("team-conflict-reload", "Use theirs"),
+        ("team-conflict-compare", "Compare"),
+        ("team-conflict-both", "Keep both"),
+        ("team-conflict-keep", "Keep mine"),
     ] {
-        assert!(present(cx, s.win, part_id(id, A)), "{id}");
+        assert_eq!(label(cx, &s, part, 0).as_deref(), Some(says), "{part}");
     }
     assert_eq!(
         label_of(cx, s.win, "team-status").as_deref(),
@@ -86,21 +138,23 @@ fn a_conflict_shows_its_banner_with_the_server_side_on_disk(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn keep_mine_pushes_my_side_and_clears_the_banner(cx: &mut TestAppContext) {
     let (fx, s) = conflicted(cx);
-    click_id(cx, s.win, part_id("team-conflict-keep", A));
-    wait_view(cx, &s, "synced", |v| v.state == SyncState::Synced);
+    let row = id(cx, &s, "team-conflict", 0);
+    click(cx, &s, "team-conflict-keep", 0);
+    wait_view(cx, &s, "no conflict", |v| v.conflicts.is_empty());
     // Settling reports Synced at once; the push of my side follows in the next cycle.
     wait_real(cx, "my side on the origin", |_| {
         fx.origin_show(A).as_deref() == Some("select 2;\n")
     });
     assert_eq!(fx.origin_show(A).as_deref(), Some("select 2;\n"));
-    assert!(!present(cx, s.win, part_id("team-conflict", A)));
+    assert!(!present(cx, s.win, row));
 }
 
 #[gpui_kit::test]
-fn reload_keeps_the_server_side_and_drops_my_copy(cx: &mut TestAppContext) {
+fn use_theirs_keeps_the_server_side_and_drops_my_copy(cx: &mut TestAppContext) {
     let (fx, s) = conflicted(cx);
-    click_id(cx, s.win, part_id("team-conflict-reload", A));
-    wait_view(cx, &s, "synced", |v| v.state == SyncState::Synced);
+    let row = id(cx, &s, "team-conflict", 0);
+    click(cx, &s, "team-conflict-reload", 0);
+    wait_view(cx, &s, "no conflict", |v| v.conflicts.is_empty());
     assert_eq!(
         std::fs::read_to_string(fx.ws.join(A)).unwrap(),
         "select 3;\n"
@@ -110,12 +164,13 @@ fn reload_keeps_the_server_side_and_drops_my_copy(cx: &mut TestAppContext) {
         .shell
         .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).saved_copy(A));
     assert_eq!(copy, None);
-    assert!(!present(cx, s.win, part_id("team-conflict", A)));
+    assert!(!present(cx, s.win, row));
 }
 
 #[gpui_kit::test]
 fn every_version_of_a_file_has_its_own_row_and_is_settled_alone(cx: &mut TestAppContext) {
     let (fx, s) = conflicted(cx);
+    let first = conflicts(cx, &s);
     fx.local_commit(A, "select 4;\n");
     fx.teammate(A, "select 5;\n");
     s.shell
@@ -123,42 +178,298 @@ fn every_version_of_a_file_has_its_own_row_and_is_settled_alone(cx: &mut TestApp
     wait_view(cx, &s, "two versions", |v| {
         v.state == SyncState::Synced && v.conflicts.len() == 2
     });
-    let texts = |cx: &mut TestAppContext| -> Vec<(String, String)> {
-        s.shell.read_with(cx, |sh, cx| {
-            let team = sh.team().unwrap().read(cx);
-            let open = team.conflicts();
-            let row = |(at, c): (usize, &OpenConflict)| {
-                let copy = std::fs::read_to_string(c.copy.as_ref().unwrap());
-                (conflict_key(open, at), copy.unwrap())
-            };
-            open.iter().enumerate().map(row).collect()
-        })
-    };
-    let rows = texts(cx);
-    assert_eq!(rows[0], (A.to_owned(), "select 4;\n".to_owned()));
-    assert_eq!(rows[1].1, "select 2;\n");
+    let copies: Vec<String> = conflicts(cx, &s)
+        .iter()
+        .map(|c| std::fs::read_to_string(c.copy.as_ref().unwrap()).unwrap())
+        .collect();
+    assert_eq!(copies, ["select 4;\n", "select 2;\n"], "newest first");
+    let says = |cx: &mut TestAppContext, at| label(cx, &s, "team-conflict-text", at).unwrap();
+    assert_eq!(
+        says(cx, 0),
+        "queries/a.sql changed here and on the server. The server's version is open; yours is \
+         saved (your saved version 1 of 2)."
+    );
+    // The team's newer text came after this one.
+    assert_eq!(
+        says(cx, 1),
+        "queries/a.sql changed again after this conflict. The newer text is in the folder; your \
+         earlier version is saved (your saved version 2 of 2)."
+    );
+    let keys: Vec<String> = conflicts(cx, &s).iter().map(conflict_key).collect();
+    assert_eq!(
+        keys[1],
+        conflict_key(&first[0]),
+        "a row that stays has its id"
+    );
+    assert_ne!(keys[0], keys[1]);
     assert_eq!(
         label_of(cx, s.win, "team-status").as_deref(),
         Some("Conflict in 1 file")
     );
-    click_id(cx, s.win, part_id("team-conflict-reload", &rows[1].0));
+    click(cx, &s, "team-conflict-reload", 1);
     wait_view(cx, &s, "one version", |v| {
         v.state == SyncState::Synced && v.conflicts.len() == 1
     });
-    assert_eq!(texts(cx), rows[..1]);
-    click_id(cx, s.win, part_id("team-conflict-keep", A));
+    assert_eq!(conflict_key(&conflicts(cx, &s)[0]), keys[0]);
+    click(cx, &s, "team-conflict-keep", 0);
     wait_real(cx, "my newer side on the origin", |_| {
         fx.origin_show(A).as_deref() == Some("select 4;\n")
     });
 }
 
 #[gpui_kit::test]
+fn the_rows_stay_whatever_the_sync_does_next(cx: &mut TestAppContext) {
+    let (_fx, s) = conflicted(cx);
+    let open = conflicts(cx, &s);
+    let row = id(cx, &s, "team-conflict", 0);
+    for state in [
+        SyncState::Pulling,
+        SyncState::Pushing,
+        SyncState::Offline,
+        SyncState::Busy,
+        SyncState::SignedOut,
+        SyncState::GitMissing,
+        SyncState::Failed("boom".into()),
+        SyncState::Refused(parse_refusal(REFUSAL).unwrap()),
+        SyncState::BackBlocked { paths: vec![] },
+    ] {
+        let view = TeamView {
+            conflicts: open.clone(),
+            ..TeamView::new(state.clone())
+        };
+        show(cx, &s, view);
+        assert!(present(cx, s.win, row.clone()), "{state:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn keep_mine_over_a_newer_text_shows_it_first(cx: &mut TestAppContext) {
+    let (fx, s) = changed_since(cx, "newer\n");
+    assert_eq!(
+        label(cx, &s, "team-conflict-text", 0).as_deref(),
+        Some(
+            "queries/a.sql changed again after this conflict. The newer text is in the folder; \
+             your earlier version is saved."
+        )
+    );
+    assert_eq!(
+        label(cx, &s, "team-conflict-reload", 0).as_deref(),
+        Some("Delete saved version")
+    );
+    click(cx, &s, "team-conflict-keep", 0);
+    compare_opens(cx, &s);
+    assert_eq!(on_disk(&fx, A).as_deref(), Some("newer\n"), "only asked");
+    assert_eq!(
+        label_of(cx, s.win, "team-compare-theirs").as_deref(),
+        Some("Delete saved version")
+    );
+    click_id(cx, s.win, "team-compare-keep");
+    wait_view(cx, &s, "no conflict", |v| v.conflicts.is_empty());
+    wait_real(cx, "my side on the origin", |_| {
+        fx.origin_show(A).as_deref() == Some("select 2;\n")
+    });
+}
+
+#[gpui_kit::test]
+fn a_text_that_was_not_shown_is_not_replaced(cx: &mut TestAppContext) {
+    let (fx, s) = changed_since(cx, "newer\n");
+    click(cx, &s, "team-conflict-compare", 0);
+    compare_opens(cx, &s);
+    write(&fx.ws, A, "newest\n");
+    click_id(cx, s.win, "team-compare-keep");
+    wait_view(cx, &s, "the reason", |v| {
+        v.conflicts.iter().any(|c| c.why.is_some())
+    });
+    assert_eq!(on_disk(&fx, A).as_deref(), Some("newest\n"));
+    assert_eq!(
+        label(cx, &s, "team-conflict-why", 0).as_deref(),
+        Some("queries/a.sql changed again after this conflict. Nothing was replaced.")
+    );
+    assert_eq!(
+        label_of(cx, s.win, "team-status").as_deref(),
+        Some("Conflict in 1 file")
+    );
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_no_text_is_never_shown_as_empty(cx: &mut TestAppContext) {
+    let (fx, s) = conflicted(cx);
+    std::fs::write(fx.ws.join(A), [0xff, 0xfe, 0]).unwrap();
+    let conflict = conflicts(cx, &s).remove(0);
+    let there = s.shell.read_with(cx, |sh, cx| {
+        sh.team().unwrap().read(cx).server_side(&conflict)
+    });
+    assert_eq!(there.unwrap().0, "(this version cannot be shown as text)\n");
+}
+
+#[gpui_kit::test]
+fn keep_both_saves_mine_beside_the_teams_and_syncs_it(cx: &mut TestAppContext) {
+    let (fx, s) = conflicted(cx);
+    click(cx, &s, "team-conflict-both", 0);
+    wait_view(cx, &s, "no conflict", |v| v.conflicts.is_empty());
+    wait_real(cx, "my side on the origin", |_| {
+        fx.origin_show("queries/a_mine.sql").as_deref() == Some("select 2;\n")
+    });
+    assert_eq!(on_disk(&fx, A).as_deref(), Some("select 3;\n"));
+}
+
+#[gpui_kit::test]
+fn compare_offers_to_keep_both_once_both_were_seen(cx: &mut TestAppContext) {
+    let (fx, s) = changed_since(cx, "newer\n");
+    click(cx, &s, "team-conflict-keep", 0);
+    compare_opens(cx, &s);
+    assert_eq!(
+        label_of(cx, s.win, "team-compare-both").as_deref(),
+        Some("Keep both")
+    );
+    click_id(cx, s.win, "team-compare-both");
+    wait_view(cx, &s, "no conflict", |v| v.conflicts.is_empty());
+    wait_real(cx, "my side on the origin", |_| {
+        fx.origin_show("queries/a_mine.sql").as_deref() == Some("select 2;\n")
+    });
+    assert_eq!(on_disk(&fx, A).as_deref(), Some("newer\n"));
+}
+
+#[gpui_kit::test]
+fn a_file_there_can_be_only_one_of_has_no_keep_both(cx: &mut TestAppContext) {
+    let fx = team_fx("write");
+    fx.local_commit(".gitignore", "mine\n");
+    fx.teammate(".gitignore", "theirs\n");
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "conflicted", |v| !v.conflicts.is_empty());
+    assert!(label(cx, &s, "team-conflict-keep", 0).is_some());
+    assert_eq!(label(cx, &s, "team-conflict-both", 0), None);
+    click(cx, &s, "team-conflict-compare", 0);
+    compare_opens(cx, &s);
+    assert!(!present(cx, s.win, "team-compare-both"));
+    click_id(cx, s.win, "team-compare-keep");
+    wait_real(cx, "my side on the origin", |_| {
+        fx.origin_show(".gitignore").as_deref() == Some("mine\n")
+    });
+}
+
+/// Sees that the row of the only conflict tells where `copy` is, copies that path and compares.
+fn tells_where(cx: &mut TestAppContext, s: &TeamStarted, copy: &Path) {
+    let path = copy.display().to_string();
+    assert_eq!(
+        label(cx, s, "team-conflict-copy", 0),
+        Some(format!("Your version: {path}")),
+        "the row names the copy"
+    );
+    assert_eq!(
+        label(cx, s, "team-conflict-copy-path", 0).as_deref(),
+        Some("Copy path"),
+        "the button beside it"
+    );
+    click(cx, s, "team-conflict-copy-path", 0);
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some(path.as_str()), "the whole path");
+    click(cx, s, "team-conflict-compare", 0);
+    compare_opens(cx, s);
+}
+
+#[gpui_kit::test]
+fn the_row_tells_where_my_version_is(cx: &mut TestAppContext) {
+    let (_fx, s) = conflicted(cx);
+    let copy = conflicts(cx, &s)[0].copy.clone().unwrap();
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "select 2;\n");
+    tells_where(cx, &s, &copy);
+}
+
+/// Where a released version kept the copy of `A`.
+fn released_copy(fx: &TeamFx) -> PathBuf {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(fx.ws.as_os_str().as_encoded_bytes());
+    let name: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    fx.paths.team_conflicts.join(name).join(A)
+}
+
+#[gpui_kit::test]
+fn the_row_of_a_copy_a_released_version_kept_tells_where_it_is(cx: &mut TestAppContext) {
+    let fx = team_fx("write");
+    let copy = released_copy(&fx);
+    write(copy.parent().unwrap(), "a.sql", "released\n");
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "the copy", |v| {
+        v.state == SyncState::Synced && !v.conflicts.is_empty()
+    });
+    tells_where(cx, &s, &copy);
+    // Nobody knows which text it was up against, so only an answer to the compare replaces it.
+    click_id(cx, s.win, "team-compare-keep");
+    wait_real(cx, "my side on the origin", |_| {
+        fx.origin_show(A).as_deref() == Some("released\n")
+    });
+}
+
+#[gpui_kit::test]
+fn a_saved_delete_has_no_copy_to_open(cx: &mut TestAppContext) {
+    let fx = team_fx("write");
+    fx.origin.git(&fx.ws, &["rm", "-q", A]);
+    fx.origin.git(&fx.ws, &["commit", "-q", "-m", "gone"]);
+    fx.teammate(A, "select 3;\n");
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "conflicted", |v| {
+        !v.conflicts.is_empty() && v.state == SyncState::Synced
+    });
+    assert_eq!(
+        label(cx, &s, "team-conflict-text", 0).as_deref(),
+        Some(conflict_text(A, ConflictKind::DeletedLocally).as_str())
+    );
+    assert_eq!(label(cx, &s, "team-conflict-copy", 0), None);
+    assert_eq!(label(cx, &s, "team-conflict-both", 0), None);
+    write(&fx.ws, A, "newer\n");
+    touch(cx, &s);
+    wait_view(cx, &s, "a changed row", |v| {
+        v.state == SyncState::Synced && v.conflicts.iter().any(|c| c.changed)
+    });
+    assert_eq!(
+        label(cx, &s, "team-conflict-text", 0).as_deref(),
+        Some(
+            "queries/a.sql changed again after this conflict. The newer text is in the folder; \
+             you deleted it before."
+        )
+    );
+    assert_eq!(
+        label(cx, &s, "team-conflict-reload", 0).as_deref(),
+        Some("Keep the file")
+    );
+    click(cx, &s, "team-conflict-keep", 0);
+    compare_opens(cx, &s);
+    assert!(!present(cx, s.win, "team-compare-both"));
+    click_id(cx, s.win, "team-compare-keep");
+    wait_real(cx, "the delete on the origin", |_| {
+        fx.origin_show(A).is_none()
+    });
+}
+
+#[gpui_kit::test]
+fn many_rows_scroll_and_leave_the_window_its_room(cx: &mut TestAppContext) {
+    let (_fx, s) = conflicted(cx);
+    let one = conflicts(cx, &s).remove(0);
+    let many = (0..40).map(|n| {
+        let mut c = one.clone();
+        c.path = format!("queries/{n}.sql");
+        c
+    });
+    let view = TeamView {
+        conflicts: many.collect(),
+        ..TeamView::new(SyncState::Synced)
+    };
+    show(cx, &s, view);
+    let height = cx
+        .update_window(s.win, |_, w, cx| {
+            w.render_frame(cx);
+            f32::from(w.find("team-conflicts").bounds().size.height)
+        })
+        .unwrap();
+    assert!((height - CONFLICTS_HEIGHT).abs() <= 1., "{height}");
+}
+
+#[gpui_kit::test]
 fn compare_shows_both_sides_and_its_keep_mine_settles(cx: &mut TestAppContext) {
     let (fx, s) = conflicted(cx);
-    click_id(cx, s.win, part_id("team-conflict-compare", A));
-    wait_real(cx, "the compare dialog", |cx| {
-        present(cx, s.win, "confirm-dialog")
-    });
+    click(cx, &s, "team-conflict-compare", 0);
+    compare_opens(cx, &s);
     for id in [
         "team-compare-cancel",
         "team-compare-theirs",
@@ -167,7 +478,7 @@ fn compare_shows_both_sides_and_its_keep_mine_settles(cx: &mut TestAppContext) {
         assert!(present(cx, s.win, id), "{id}");
     }
     click_id(cx, s.win, "team-compare-keep");
-    wait_view(cx, &s, "synced", |v| v.state == SyncState::Synced);
+    wait_view(cx, &s, "no conflict", |v| v.conflicts.is_empty());
     // Settling reports Synced at once; the push of my side follows in the next cycle.
     wait_real(cx, "my side on the origin", |_| {
         fx.origin_show(A).as_deref() == Some("select 2;\n")
@@ -181,10 +492,8 @@ fn comparing_a_path_that_is_a_database_in_use_keeps_its_lock(cx: &mut TestAppCon
     let (fx, s) = conflicted(cx);
     std::fs::remove_file(fx.ws.join(A)).unwrap();
     let db = Locked::at(&fx.ws.join(A));
-    click_id(cx, s.win, part_id("team-conflict-compare", A));
-    wait_real(cx, "the compare dialog", |cx| {
-        present(cx, s.win, "confirm-dialog")
-    });
+    click(cx, &s, "team-conflict-compare", 0);
+    compare_opens(cx, &s);
     db.keeps_others_out();
 }
 
@@ -203,7 +512,7 @@ fn child_compares_at_the_cap(cx: &mut TestAppContext) {
     }
     let (fx, s) = conflicted(cx);
     let _hold = fill_the_table(&fx.root);
-    click_id(cx, s.win, part_id("team-conflict-compare", A));
+    click(cx, &s, "team-conflict-compare", 0);
     assert_eq!(
         label_of(cx, s.win, "notice"),
         Some(format!("{A} cannot be read: {FULL}"))
@@ -237,7 +546,7 @@ fn keep_mine_rereads_an_open_tab_of_the_file(cx: &mut TestAppContext) {
     // Tests never start the watcher, so only the app's own reread can update the tab.
     let (_fx, s) = conflicted(cx);
     assert_eq!(open_a(cx, &s), "select 3;\n");
-    click_id(cx, s.win, part_id("team-conflict-keep", A));
+    click(cx, &s, "team-conflict-keep", 0);
     wait_real(cx, "the tab to show my side", |cx| {
         s.shell
             .read_with(cx, |sh, cx| sh.tab().unwrap().read(cx).sql(cx))
@@ -247,17 +556,10 @@ fn keep_mine_rereads_an_open_tab_of_the_file(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn leaving_the_conflict_list_rereads_without_waking_the_sync(cx: &mut TestAppContext) {
-    // A refusal shown over the conflict empties the list; the reread it causes must not
-    // reach the driver, or its next cycle would report over the held state.
+    // The reread that an emptied list causes must not reach the driver, or its next cycle
+    // would report over the held state.
     let (_fx, s) = conflicted(cx);
-    let refused = TeamView {
-        state: SyncState::Refused(parse_refusal(REFUSAL).unwrap()),
-        unpushed: 1,
-        last_synced: None,
-        note: None,
-        conflicts: Vec::new(),
-        failed: None,
-    };
+    let refused = TeamView::new(SyncState::Refused(parse_refusal(REFUSAL).unwrap()));
     show(cx, &s, refused.clone());
     let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
     while std::time::Instant::now() < until {
@@ -270,29 +572,32 @@ fn leaving_the_conflict_list_rereads_without_waking_the_sync(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
     let (_fx, s) = conflicted(cx);
-    let texts = [part_id("team-conflict-text", A)];
+    let mut view = view_of(cx, &s).unwrap();
+    // A saved delete has no line for its copy.
+    view.conflicts[0].copy = None;
+    show(cx, &s, view.clone());
+    let row = id(cx, &s, "team-conflict", 0);
+    let texts = [id(cx, &s, "team-conflict-text", 0)];
     let buttons = [
         "team-conflict-reload",
         "team-conflict-compare",
         "team-conflict-keep",
     ]
-    .map(|id| part_id(id, A));
-    let wide = centred_banner(
-        cx,
-        s.win,
-        1280.,
-        part_id("team-conflict", A),
-        &texts,
-        &buttons,
-    );
-    assert_eq!(wide, 32., "one line");
-    let narrow = centred_banner(
-        cx,
-        s.win,
-        560.,
-        part_id("team-conflict", A),
-        &texts,
-        &buttons,
-    );
-    assert!(narrow > wide, "it wraps: {narrow}");
+    .map(|part| id(cx, &s, part, 0));
+    let one = centred_banner(cx, s.win, 1280., row.clone(), &texts, &buttons);
+    assert_eq!(one, 32., "one line");
+
+    view.conflicts[0].copy = Some("/w/.git/dbento-conflicts/1/mine/queries/a.sql".into());
+    view.conflicts[0].why = Some("another Dbento is syncing this workspace".into());
+    show(cx, &s, view);
+    let texts = [
+        "team-conflict-text",
+        "team-conflict-copy",
+        "team-conflict-why",
+    ]
+    .map(|part| id(cx, &s, part, 0));
+    let three = centred_banner(cx, s.win, 1280., row.clone(), &texts, &buttons);
+    assert!(three > one, "a line for each: {three}");
+    let narrow = centred_banner(cx, s.win, 560., row, &texts, &buttons);
+    assert!(narrow > three, "it wraps: {narrow}");
 }
