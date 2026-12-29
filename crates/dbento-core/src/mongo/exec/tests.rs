@@ -241,6 +241,226 @@ fn a_failed_update_many_keeps_a_count_and_a_timeout() {
     assert!(write_failure(&many, &doc! { "n": 2, "ok": 1 }).is_none());
 }
 
+/// An insert of `total` documents through `db.runCommand`, `ordered` as given.
+fn inserting(total: usize, ordered: Option<bool>) -> Document {
+    let mut command = doc! { "insert": "t", "documents": vec![doc! {}; total] };
+    if let Some(ordered) = ordered {
+        command.insert("ordered", ordered);
+    }
+    command
+}
+
+fn bulk(total: usize, ordered: bool) -> Document {
+    let ops = vec![doc! { "insert": 0, "document": {} }; total];
+    doc! { "bulkWrite": 1, "ops": ops, "nsInfo": [{ "ns": "d.t" }], "ordered": ordered }
+}
+
+/// A `bulkWrite` reply that counts `failed` failures and lists `batch`.
+fn bulk_reply(failed: i32, batch: Vec<Document>) -> Document {
+    doc! {
+        "ok": 1, "cursor": { "id": 0_i64, "firstBatch": batch, "ns": "admin.$cmd.bulkWrite" },
+        "nErrors": failed, "nInserted": 0, "nMatched": 0, "nModified": 0, "nUpserted": 0,
+        "nDeleted": 0,
+    }
+}
+
+fn refused_op(index: i32, message: &str) -> Document {
+    doc! { "ok": 0.0, "idx": index, "code": 11000, "errmsg": message, "n": 0 }
+}
+
+/// The code, message and detail of the failure in `reply`, and whether it leaves a doubt.
+fn told(command: &Document, reply: &Document) -> (String, String, Option<String>, bool) {
+    let failure = command_failure(command, reply, Writes::Yes);
+    let sql = "db.runCommand({})";
+    if let Some(e) = &failure {
+        let fate = e.write_fate(Engine::Mongodb, sql);
+        assert_eq!(
+            fate,
+            WriteFate::Unknown,
+            "no reply proves that nothing was saved"
+        );
+    }
+    let Some(ExecuteError::Database {
+        code,
+        message,
+        detail,
+        unconfirmed,
+        ..
+    }) = failure
+    else {
+        panic!("{failure:?}");
+    };
+    (code, message, detail, unconfirmed)
+}
+
+fn write_errors(entries: &[(i32, &str)], n: i32) -> Document {
+    let entries: Vec<_> = (entries.iter())
+        .map(|(index, errmsg)| doc! { "index": *index, "code": 11000, "errmsg": *errmsg })
+        .collect();
+    doc! { "n": n, "ok": 1, "writeErrors": entries }
+}
+
+#[test]
+fn an_ordered_command_says_where_it_stopped() {
+    let stopped = |total, index| told(&inserting(total, None), &write_errors(&[(index, "dup")], 0));
+    let (code, message, detail, doubt) = stopped(5, 2);
+    assert_eq!(code, "11000", "the server's code");
+    assert_eq!(
+        message,
+        "operation 3 of 5 failed, so the 2 after it did not run: dup"
+    );
+    assert_eq!(
+        detail.as_deref(),
+        Some("operation 3: dup"),
+        "the failure on its own"
+    );
+    assert!(!doubt, "nothing was counted");
+    let (_, last, ..) = stopped(5, 4);
+    assert_eq!(last, "operation 5 of 5 failed: dup");
+    let explicit = told(&inserting(5, Some(true)), &write_errors(&[(4, "dup")], 0));
+    assert_eq!(explicit.1, last, "ordered is the default");
+}
+
+#[test]
+fn every_write_command_counts_its_own_operations() {
+    let reply = write_errors(&[(0, "no")], 0);
+    for command in [
+        doc! { "update": "t", "updates": [{}, {}] },
+        doc! { "delete": "t", "deletes": [{}, {}] },
+    ] {
+        let (_, message, ..) = told(&command, &reply);
+        assert_eq!(
+            message,
+            "operation 1 of 2 failed, so the 1 after it did not run: no"
+        );
+    }
+}
+
+#[test]
+fn an_unordered_command_counts_its_failures_and_details_five() {
+    let command = inserting(9, Some(false));
+    let (_, message, ..) = told(&command, &write_errors(&[(0, "a"), (3, "b")], 0));
+    assert_eq!(
+        message,
+        "2 of 9 operations failed, the first is operation 1: a"
+    );
+    let long = "é".repeat(1_000);
+    let entries: Vec<_> = (0..7).map(|i| (i, long.as_str())).collect();
+    let (_, _, detail, _) = told(&command, &write_errors(&entries, 0));
+    let detail = detail.unwrap();
+    assert_eq!(detail.lines().count(), 5, "{detail}");
+    assert!(detail.starts_with("operation 1: é"), "{detail}");
+    assert!(detail.chars().count() < 1_500, "each failure is cut short");
+}
+
+#[test]
+fn a_command_that_wrote_something_first_says_how_much() {
+    let (_, message, _, doubt) = told(&inserting(3, None), &write_errors(&[(2, "dup")], 2));
+    assert_eq!(
+        message,
+        "operation 3 of 3 failed: dup; the server reported 2 documents written, which may be \
+         inexact; check the data before running it again"
+    );
+    assert!(doubt, "something was written");
+}
+
+#[test]
+fn a_bulk_write_reads_its_failures_past_the_successes() {
+    let fine = doc! { "ok": 1.0, "idx": 0, "n": 1 };
+    let mut reply = bulk_reply(1, vec![fine, refused_op(1, "dup")]);
+    reply.insert("nInserted", 2);
+    reply.insert("nModified", 1);
+    let (code, message, _, doubt) = told(&bulk(3, true), &reply);
+    assert_eq!(code, "11000", "the failed operation's code");
+    assert_eq!(
+        message,
+        "operation 2 of 3 failed, so the 1 after it did not run: dup; the server reported 2 \
+         inserted, 1 modified, which may be inexact; check the data before running it again"
+    );
+    assert!(doubt, "something was written");
+    reply.insert("nUpserted", 3);
+    reply.insert("nDeleted", 4);
+    let (_, all, ..) = told(&bulk(3, true), &reply);
+    assert!(
+        all.contains("2 inserted, 1 modified, 3 upserted, 4 deleted, which"),
+        "{all}"
+    );
+
+    let two = bulk_reply(2, vec![refused_op(0, "a"), refused_op(2, "b")]);
+    let (_, message, _, doubt) = told(&bulk(5, false), &two);
+    assert_eq!(
+        message,
+        "2 of 5 operations failed, the first is operation 1: a"
+    );
+    assert!(!doubt, "nothing was counted");
+}
+
+#[test]
+fn a_bulk_write_failure_outside_the_first_batch_still_counts() {
+    let fine = doc! { "ok": 1.0, "idx": 0, "n": 1 };
+    let (code, message, detail, _) = told(&bulk(5, true), &bulk_reply(1, vec![fine]));
+    assert_eq!(code, "bulkWrite", "no code came with it");
+    assert_eq!(
+        message,
+        "1 of 5 operations failed; the server did not send the error in its first batch"
+    );
+    assert_eq!(detail, None, "nothing to detail");
+}
+
+#[test]
+fn a_lone_write_concern_error_keeps_its_words() {
+    let concern = doc! { "code": 64, "codeName": "WriteConcernFailed", "errmsg": "late" };
+    let mut reply = doc! { "n": 0, "ok": 1, "writeConcernError": concern.clone() };
+    let (code, message, ..) = told(&inserting(1, None), &reply);
+    assert_eq!(code, "WriteConcernFailed", "the server's name for it");
+    assert!(
+        message.starts_with("late; the server did not confirm the write concern"),
+        "{message}"
+    );
+    reply.insert("n", 1);
+    let (_, message, ..) = told(&inserting(1, None), &reply);
+    assert!(
+        message.starts_with("late; the server reported 1 document written"),
+        "{message}"
+    );
+    let mut reply = bulk_reply(0, vec![]);
+    reply.insert("nDeleted", 2);
+    reply.insert("writeConcernError", concern);
+    let (_, message, ..) = told(&bulk(1, true), &reply);
+    assert!(
+        message.starts_with("late; the server reported 2 deleted, which"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_reply_that_reports_no_failure_is_none() {
+    let failed = write_errors(&[(0, "dup")], 0);
+    let command = inserting(1, None);
+    assert!(
+        command_failure(&command, &failed, Writes::Unknown).is_some(),
+        "it may write"
+    );
+    assert!(
+        command_failure(&command, &failed, Writes::No).is_none(),
+        "it cannot write"
+    );
+    let fine = [
+        (command, doc! { "n": 1, "ok": 1, "writeErrors": [] }),
+        (bulk(1, true), bulk_reply(0, vec![])),
+        // Only `bulkWrite` counts its failures under this name.
+        (doc! { "validate": "t" }, doc! { "ok": 1, "nErrors": 3 }),
+        // A value inside the reply is data.
+        (doc! { "x": 1 }, doc! { "ok": 1, "value": failed }),
+    ];
+    for (command, reply) in fine {
+        assert!(
+            command_failure(&command, &reply, Writes::Yes).is_none(),
+            "{reply}"
+        );
+    }
+}
+
 #[test]
 fn a_network_failure_ends_the_session() {
     let e = mongodb::error::Error::from(std::io::ErrorKind::ConnectionReset);

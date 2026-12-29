@@ -111,29 +111,191 @@ pub(crate) fn reply_failure(reply: &Document) -> Option<ExecuteError> {
         .and_then(Bson::as_document);
     let entry = write_error.or_else(|| reply.get_document("writeConcernError").ok())?;
     let code = entry.get("code").and_then(number).unwrap_or(0.0) as i32;
-    let written = rows_affected(reply);
-    if write_error.is_some() && code == MAX_TIME_EXPIRED && written == 0 {
+    if write_error.is_some() && code == MAX_TIME_EXPIRED && rows_affected(reply) == 0 {
         return Some(ExecuteError::Timeout);
     }
-    let failure = ExecuteError::database(
+    let written = documents_written(reply);
+    if write_error.is_none() {
+        return Some(concern_failure(entry, written));
+    }
+    let failure = entry_failure(entry);
+    Some(match written {
+        Some(written) => after_writing(failure, &written),
+        None => failure,
+    })
+}
+
+/// One `writeErrors` entry, or a write concern error, as it stands.
+fn entry_failure(entry: &Document) -> ExecuteError {
+    let code = entry.get("code").and_then(number).unwrap_or(0.0) as i32;
+    ExecuteError::database(
         code_text(entry.get_str("codeName").unwrap_or_default(), code),
         entry.get_str("errmsg").unwrap_or_default(),
-    );
-    Some(match written {
-        0 if write_error.is_some() => failure,
-        // A write concern fails after the write, and a reply like `create`'s has no count.
-        0 => failure.doubting(
+    )
+}
+
+/// A write concern fails after the write, and a reply like `create`'s has no count.
+fn concern_failure(entry: &Document, written: Option<String>) -> ExecuteError {
+    let failure = entry_failure(entry);
+    match written {
+        Some(written) => after_writing(failure, &written),
+        None => failure.doubting(
             "the server did not confirm the write concern, so the write may or may not have been \
              saved; check the data before running it again",
         ),
-        n => {
-            let documents = if n == 1 { "document" } else { "documents" };
-            failure.doubting(&format!(
-                "the server reported {n} {documents} written, which may be inexact; check the \
-                 data before running it again"
-            ))
-        }
+    }
+}
+
+fn after_writing(failure: ExecuteError, written: &str) -> ExecuteError {
+    failure.doubting(&format!(
+        "the server reported {written}, which may be inexact; check the data before running it \
+         again"
+    ))
+}
+
+/// What `reply` counts as written, in words; `None` for nothing.
+fn documents_written(reply: &Document) -> Option<String> {
+    match rows_affected(reply) {
+        0 => None,
+        1 => Some("1 document written".to_owned()),
+        n => Some(format!("{n} documents written")),
+    }
+}
+
+/// `documents_written` for a `bulkWrite` reply, which counts each kind of write on its own.
+fn bulk_written(reply: &Document) -> Option<String> {
+    let parts = [
+        ("nInserted", "inserted"),
+        ("nModified", "modified"),
+        ("nUpserted", "upserted"),
+        ("nDeleted", "deleted"),
+    ];
+    let counted = parts.iter().filter_map(|(key, word)| {
+        let n = reply.get(key).and_then(number).filter(|n| *n > 0.0)?;
+        Some(format!("{n} {word}"))
+    });
+    let counted = counted.collect::<Vec<_>>().join(", ");
+    (!counted.is_empty()).then_some(counted)
+}
+
+/// How many failures a `db.runCommand` error lists in its detail, and how long each may be.
+const DETAILED: usize = 5;
+const DETAIL_CHARS: usize = 200;
+
+/// The failures inside the `ok: 1` reply to a `db.runCommand` that may write, told by the place of
+/// each operation in `command`; `None` when it reports none. It proves nothing about what was
+/// saved, and says so when the reply counts something written.
+pub(crate) fn command_failure(
+    command: &Document,
+    reply: &Document,
+    writes: Writes,
+) -> Option<ExecuteError> {
+    if writes == Writes::No {
+        return None;
+    }
+    let bulk = command
+        .keys()
+        .next()
+        .is_some_and(|name| name == "bulkWrite");
+    let written = if bulk {
+        bulk_written(reply)
+    } else {
+        documents_written(reply)
+    };
+    let (failed, known) = failures(reply, bulk);
+    if failed == 0 {
+        let concern = reply.get_document("writeConcernError").ok()?;
+        return Some(concern_failure(concern, written));
+    }
+    let message = failed_message(command, failed, known.first().copied());
+    let mut failure = match known.first() {
+        Some((_, entry)) => entry_failure(entry),
+        None => ExecuteError::database("bulkWrite", ""),
+    };
+    if let ExecuteError::Database { message: told, .. } = &mut failure {
+        *told = message;
+    }
+    if !known.is_empty() {
+        let lines = known.iter().take(DETAILED).map(|(index, entry)| {
+            let text = entry.get_str("errmsg").unwrap_or_default();
+            let short = match text.char_indices().nth(DETAIL_CHARS) {
+                Some((end, _)) => format!("{}\u{2026}", &text[..end]),
+                None => text.to_owned(),
+            };
+            match index {
+                Some(index) => format!("operation {}: {short}", index + 1),
+                None => short,
+            }
+        });
+        failure = with_detail(failure, &lines.collect::<Vec<_>>().join("\n"));
+    }
+    Some(match written {
+        Some(written) => after_writing(failure, &written),
+        None => failure,
     })
+}
+
+/// A failed operation: its place in the command, from 0, and what the server says of it.
+type FailedOp<'a> = (Option<usize>, &'a Document);
+
+/// How many operations failed, and those the reply names. `bulkWrite` counts them in `nErrors`
+/// and lists its results in a cursor, whose first batch can hold successes or lack the failure.
+fn failures(reply: &Document, bulk: bool) -> (usize, Vec<FailedOp<'_>>) {
+    let place = |entry: &Document, key: &str| {
+        let index = entry.get(key).and_then(number)?;
+        Some(index as usize)
+    };
+    let listed = reply
+        .get_array("writeErrors")
+        .map_or(&[][..], Vec::as_slice);
+    if !listed.is_empty() {
+        let entries = listed.iter().filter_map(Bson::as_document);
+        let known = entries.map(|e| (place(e, "index"), e)).collect();
+        return (listed.len(), known);
+    }
+    let failed = reply.get("nErrors").and_then(number).unwrap_or(0.0);
+    if !bulk || failed <= 0.0 {
+        return (0, Vec::new());
+    }
+    let batch = reply
+        .get_document("cursor")
+        .and_then(|cursor| cursor.get_array("firstBatch"));
+    let entries = batch.into_iter().flatten().filter_map(Bson::as_document);
+    let known = entries
+        .filter(|e| e.get("ok").and_then(number) == Some(0.0))
+        .map(|e| (place(e, "idx"), e))
+        .collect();
+    (failed as usize, known)
+}
+
+/// The sentence for `failed` failures of `command`, `first` being the first one the reply names.
+/// An ordered command stops at its first failure, so there it tells what never ran.
+fn failed_message(command: &Document, failed: usize, first: Option<FailedOp<'_>>) -> String {
+    let total = ["documents", "updates", "deletes", "ops"]
+        .iter()
+        .find_map(|key| command.get_array(key).ok())
+        .map(Vec::len);
+    let of = total.map_or(String::new(), |total| format!(" of {total}"));
+    let Some((index, entry)) = first else {
+        return format!(
+            "{failed}{of} operations failed; the server did not send the error in its first batch"
+        );
+    };
+    let errmsg = entry.get_str("errmsg").unwrap_or_default();
+    let (Some(index), Some(total)) = (index, total) else {
+        return errmsg.to_owned();
+    };
+    let ordered = command.get("ordered") != Some(&Bson::Boolean(false));
+    let place = index + 1;
+    match total.saturating_sub(place) {
+        _ if !ordered || failed > 1 => {
+            format!("{failed}{of} operations failed, the first is operation {place}: {errmsg}")
+        }
+        0 => format!("operation {place}{of} failed: {errmsg}"),
+        after => {
+            format!("operation {place}{of} failed, so the {after} after it did not run: {errmsg}")
+        }
+    }
 }
 
 /// `reply_failure` for a write method, with the proof when the reply shows that nothing was saved.

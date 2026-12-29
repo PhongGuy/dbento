@@ -343,3 +343,28 @@ fn a_surrealdb_result_maps_to_the_unit_that_holds_it() {
         Some(10..18)
     );
 }
+
+#[cfg(feature = "mongodb")]
+#[gpui_kit::test]
+fn a_mongodb_command_that_fails_inside_shows_its_error(cx: &mut TestAppContext) {
+    support::init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let db = rt.block_on(dbento_testkit::mongo_db());
+    let (_dir, spec) = support::mongo_spec(&db, "");
+    let m = cx.new(|_| TabModel::new(spec));
+    let text = "db.runCommand({insert: 'w', documents: [{_id: 1}, {_id: 1}]});\ndb.w.find()";
+    m.update(cx, |m, cx| m.run(text.into(), cx));
+    ran(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.results().len(), 1, "the find after it never runs");
+        let v = error_view(&m.results()[0]).unwrap();
+        let start = "operation 2 of 2 failed: E11000";
+        assert!(v.message.starts_with(start), "{}", v.message);
+        assert!(
+            v.message.contains("reported 1 document written"),
+            "{}",
+            v.message
+        );
+    });
+}
