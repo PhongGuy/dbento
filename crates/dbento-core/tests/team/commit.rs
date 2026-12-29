@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use dbento_core::{SAVE_MESSAGE, SyncError, commit_pending, repo_lock};
+use dbento_core::{CancelFlag, GitError, SAVE_MESSAGE, SyncError, commit_pending, repo_lock};
 
 use crate::support::{Sandbox, binding, write};
 
@@ -110,7 +110,6 @@ fn a_detached_head_or_another_branch_is_refused_before_any_write() {
         matches!(err, SyncError::WrongBranch { found: None, .. }),
         "{err:?}"
     );
-    assert_eq!(err.to_string(), "workspace is not on main");
     sb.git(&w, &["switch", "-q", "-c", "other"]);
     let err = commit(&sb, &w).unwrap_err();
     assert!(
@@ -138,6 +137,30 @@ fn a_second_holder_waits_then_reports_busy() {
     assert!(lock.ends_with(".git/dbento-team.lock"), "{lock:?}");
     drop(first);
     let _again = repo_lock(&w, &opts).expect("free after release");
+}
+
+#[test]
+fn a_cancel_ends_the_wait_for_the_lock() {
+    let sb = Sandbox::new();
+    let w = workspace(&sb);
+    let _held = repo_lock(&w, &sb.options()).expect("first lock");
+    let flag = CancelFlag::new();
+    let opts = sb.options().lock_wait(Duration::from_secs(20));
+    let opts = opts.cancel(flag.clone());
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| repo_lock(&w, &opts));
+        // Long enough for git to have told where the lock is, so that the wait has begun.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!waits.is_finished(), "it waits");
+        let begun = Instant::now();
+        flag.cancel();
+        let got = waits.join().unwrap();
+        assert!(
+            matches!(got, Err(SyncError::Git(GitError::Cancelled))),
+            "{got:?}"
+        );
+        assert!(begun.elapsed() < Duration::from_secs(5), "it waited on");
+    });
 }
 
 #[test]

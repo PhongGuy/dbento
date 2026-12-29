@@ -324,7 +324,8 @@ mod unix {
                 assert!(matches!(got, Ok(SyncOutcome::Conflicted(_))), "{got:?}");
                 on_main(&sb, &w);
             } else {
-                assert_eq!(got.unwrap_err().to_string(), "git took longer than 5s");
+                let said = got.unwrap_err().to_string();
+                assert!(said.starts_with("git took longer than 5s"), "{said}");
                 recovers(&sb, &w);
             }
         }

@@ -3,8 +3,9 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
+use super::OpenConflict;
 use super::Role;
-use crate::git::{ConflictFile, Refusal, TeamDeletes};
+use crate::git::{Refusal, TeamDeletes};
 
 /// Where a bound folder's sync stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,8 +31,6 @@ pub enum SyncState {
     Busy,
     /// The server refused the push; the saves stay local until they change.
     Refused(Refusal),
-    /// The server's side won these paths; the local sides are kept for review.
-    Conflicted(Vec<ConflictFile>),
     /// The cycle failed for this reason; the next trigger retries.
     Failed(String),
     /// The sync would delete these files for the whole team, so it waits for an answer; nothing is
@@ -57,6 +56,50 @@ pub struct SyncStatus {
     pub last_synced: Option<SystemTime>,
     /// Why a read-only folder is not following the server, when it is not.
     pub note: Option<String>,
+    /// The conflicts that wait for the user's choice, by path and newest first, whatever the state.
+    pub conflicts: Vec<OpenConflict>,
+    /// The last failure, until a sync ends well. Files that were put back are told until the user
+    /// has asked for something or saved a file as well.
+    pub failed: Option<SyncFailure>,
+    /// Whether the folder has changes that no sync has saved yet.
+    pub waiting: bool,
+}
+
+/// Why a sync failed, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SyncFailure {
+    /// When it failed.
+    pub at: SystemTime,
+    /// The reason, for the user.
+    pub text: String,
+    /// What the server refused, when that is the reason and it was in this run.
+    pub refusal: Option<Refusal>,
+}
+
+impl SyncFailure {
+    /// A failure at `at` for the reason `text`.
+    pub fn new(at: SystemTime, text: impl Into<String>) -> SyncFailure {
+        SyncFailure {
+            at,
+            text: text.into(),
+            refusal: None,
+        }
+    }
+
+    /// The server's refusal of a push at `at`.
+    pub fn refused(at: SystemTime, refusal: Refusal) -> SyncFailure {
+        let what = if refusal.is_server_error() {
+            "the server could not take the push"
+        } else {
+            "the server refused the push"
+        };
+        SyncFailure {
+            at,
+            text: format!("{what}: {}", refusal.rows().join("; ")),
+            refusal: Some(refusal),
+        }
+    }
 }
 
 /// The machine's intervals.
@@ -93,8 +136,6 @@ pub(crate) enum Input {
     SignedOut,
     /// The account's role changed.
     Role(Role),
-    /// Conflicts were resolved; these are left.
-    Settled(Vec<ConflictFile>),
     /// The running cycle or poll ended.
     Ended(Ended),
 }
@@ -104,13 +145,16 @@ pub(crate) enum Input {
 pub(crate) enum Ended {
     Synced,
     ReadOnly,
-    Conflicted(Vec<ConflictFile>),
+    /// A reader's folder did not follow the server, for this reason.
+    Blocked(String),
     Refused(Refusal),
     Busy,
     Offline,
     SignedOut,
     GitMissing,
     Failed(String),
+    /// It failed as well, and put files back that the user has to be told of.
+    PutBack(String),
     Unconfirmed(TeamDeletes),
     BackBlocked(Vec<String>),
     /// A poll found the server's branch where it was.
@@ -133,6 +177,8 @@ pub(crate) enum Cycle {
 pub(crate) enum Action {
     Run(Cycle),
     Poll,
+    /// Only list the conflicts, without the server.
+    Look,
     /// Nothing until this time, or until the next input when `None`.
     Wait(Option<Instant>),
 }
@@ -182,6 +228,11 @@ pub(crate) struct Machine {
     stream_up: bool,
     last_alive: Instant,
     next_poll: Instant,
+    /// A conflict is listed.
+    conflicts: bool,
+    /// A failure stands that a retry may end.
+    failing: bool,
+    next_look: Instant,
 }
 
 impl Machine {
@@ -200,12 +251,28 @@ impl Machine {
             stream_up: false,
             last_alive: now,
             next_poll: now + timing.poll_every,
+            conflicts: false,
+            failing: false,
+            next_look: now + timing.poll_every,
         }
     }
 
     /// Where the sync stands.
     pub(crate) fn state(&self) -> &SyncState {
         &self.state
+    }
+
+    /// Whether the folder has changes no cycle has committed yet.
+    pub(crate) fn waiting(&self) -> bool {
+        self.dirty
+    }
+
+    /// Told before each step whether a conflict is listed and whether a failure stands that a retry
+    /// may end. The one is looked at and the other retried at the poll's pace, however alive the
+    /// notice stream is.
+    pub(crate) fn attend(&mut self, conflicts: bool, failing: bool) {
+        self.conflicts = conflicts;
+        self.failing = failing;
     }
 
     /// Take in one input at `now`.
@@ -251,16 +318,17 @@ impl Machine {
                 self.state = SyncState::SignedOut;
             }
             Input::Role(role) => self.set_role(role),
-            Input::Settled(rest) => {
-                if matches!(self.state, SyncState::Conflicted(_)) {
-                    self.state = if rest.is_empty() {
-                        self.settled_state()
-                    } else {
-                        SyncState::Conflicted(rest)
-                    };
+            Input::Ended(ended) => {
+                let failed = matches!(
+                    ended,
+                    Ended::Failed(_) | Ended::PutBack(_) | Ended::Blocked(_)
+                );
+                self.end(ended);
+                if failed {
+                    // A try that took long is not followed by the next one at once.
+                    self.next_poll = self.next_poll.max(now + self.timing.poll_every);
                 }
             }
-            Input::Ended(ended) => self.end(ended),
         }
     }
 
@@ -282,20 +350,24 @@ impl Machine {
             self.debounce_at = None;
             self.running = Running::Cycle;
             self.dirtied_while_running = false;
+            self.next_look = now + self.timing.poll_every;
             return Action::Run(cycle);
         }
         if let Some(at) = poll_at
             && at <= now
         {
             self.next_poll = now + self.timing.poll_every;
+            self.next_look = self.next_poll;
             self.running = Running::Poll;
             return Action::Poll;
         }
-        let wake = match (self.debounce_at, poll_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        Action::Wait(wake)
+        let look_at = self.look_at();
+        if look_at.is_some_and(|at| at <= now) {
+            self.next_look = now + self.timing.poll_every;
+            return Action::Look;
+        }
+        let wake = [self.debounce_at, poll_at, look_at];
+        Action::Wait(wake.into_iter().flatten().min())
     }
 
     fn mark_dirty(&mut self) {
@@ -335,11 +407,16 @@ impl Machine {
     fn poll_at(&self) -> Option<Instant> {
         match self.hold {
             Hold::SignedOut | Hold::GitMissing => None,
-            Hold::None | Hold::Refused | Hold::Failed if self.stream_up => {
+            Hold::None | Hold::Refused | Hold::Failed if self.stream_up && !self.failing => {
                 Some(self.next_poll.max(self.last_alive + self.timing.silence))
             }
             Hold::None | Hold::Refused | Hold::Failed => Some(self.next_poll),
         }
+    }
+
+    /// When the conflicts are looked at next, which needs git but no server.
+    fn look_at(&self) -> Option<Instant> {
+        (self.conflicts && self.hold != Hold::GitMissing).then_some(self.next_look)
     }
 
     fn set_role(&mut self, role: Role) {
@@ -372,14 +449,6 @@ impl Machine {
         )
     }
 
-    /// The state a folder with nothing outstanding is in.
-    fn settled_state(&self) -> SyncState {
-        match self.role {
-            Role::Read => SyncState::ReadOnly,
-            Role::Write => SyncState::Synced,
-        }
-    }
-
     fn end(&mut self, ended: Ended) {
         let was = std::mem::replace(&mut self.running, Running::Idle);
         let keeps_dirty = matches!(
@@ -388,6 +457,7 @@ impl Machine {
                 | Ended::Offline
                 | Ended::GitMissing
                 | Ended::Failed(_)
+                | Ended::PutBack(_)
                 | Ended::Unconfirmed(_)
                 | Ended::BackBlocked(_)
                 | Ended::PollSame
@@ -399,28 +469,31 @@ impl Machine {
         let still_signed_out = self.hold == Hold::SignedOut
             && matches!(
                 ended,
-                Ended::Busy | Ended::Failed(_) | Ended::BackBlocked(_)
+                Ended::Busy | Ended::Failed(_) | Ended::PutBack(_) | Ended::BackBlocked(_)
             );
         let (state, hold) = match ended {
             Ended::PollSame => {
                 if matches!(self.state, SyncState::Busy | SyncState::Offline) {
                     self.due_now = true;
-                } else if self.asking() {
-                    // The files may be back without the folder watcher having told.
+                } else if self.asking()
+                    || self.failing
+                    || matches!(self.state, SyncState::Failed(_))
+                {
+                    // What it failed for may have passed, and the missing files may be back,
+                    // without the folder watcher having told.
                     self.hold = Hold::None;
                     self.due_now = true;
                 }
                 return;
             }
             Ended::Synced => (SyncState::Synced, Hold::None),
-            Ended::ReadOnly => (SyncState::ReadOnly, Hold::None),
-            Ended::Conflicted(files) => (SyncState::Conflicted(files), Hold::None),
+            Ended::ReadOnly | Ended::Blocked(_) => (SyncState::ReadOnly, Hold::None),
             Ended::Busy => (SyncState::Busy, Hold::None),
             Ended::Offline => (SyncState::Offline, Hold::None),
             Ended::SignedOut => (SyncState::SignedOut, Hold::SignedOut),
             Ended::Refused(refusal) => (SyncState::Refused(refusal), Hold::Refused),
             Ended::GitMissing => (SyncState::GitMissing, Hold::GitMissing),
-            Ended::Failed(why) => (SyncState::Failed(why), Hold::Failed),
+            Ended::Failed(why) | Ended::PutBack(why) => (SyncState::Failed(why), Hold::Failed),
             Ended::Unconfirmed(asked) => (SyncState::Unconfirmed(asked), Hold::Failed),
             Ended::BackBlocked(paths) => (SyncState::BackBlocked { paths }, Hold::Failed),
         };
@@ -446,7 +519,7 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::{ConflictKind, parse_refusal};
+    use crate::git::parse_refusal;
 
     fn s(n: u64) -> Duration {
         Duration::from_secs(n)
@@ -457,12 +530,6 @@ mod tests {
             poll_every: s(60),
             silence: s(45),
         }
-    }
-    fn conflict() -> Vec<ConflictFile> {
-        vec![ConflictFile {
-            path: "dbento.toml".into(),
-            kind: ConflictKind::BothChanged,
-        }]
     }
     /// A machine whose first cycle ran and ended as `end` at `t0`.
     fn after_start(role: Role, end: Ended) -> (Machine, Instant) {
@@ -604,14 +671,34 @@ mod tests {
     }
 
     #[test]
-    fn a_conflict_does_not_hold_and_clears_once_settled() {
-        let (mut m, t0) = after_start(Role::Write, Ended::Conflicted(conflict()));
-        assert_eq!(m.state(), &SyncState::Conflicted(conflict()));
+    fn a_failure_reruns_on_a_poll_that_reaches_the_server() {
+        let (mut m, t0) = after_start(Role::Write, Ended::Failed("off main".into()));
+        assert_eq!(m.next(t0), Action::Wait(Some(t0 + s(60))));
+        assert_eq!(m.next(t0 + s(60)), Action::Poll);
+        m.on(Input::Ended(Ended::Failed("still".into())), t0 + s(60));
+        assert_eq!(m.next(t0 + s(60)), Action::Wait(Some(t0 + s(120))));
+        assert_eq!(m.next(t0 + s(120)), Action::Poll);
+        m.on(Input::Ended(Ended::PollSame), t0 + s(120));
+        assert_eq!(m.next(t0 + s(120)), Action::Run(Cycle::Sync));
+    }
+
+    #[test]
+    fn a_change_waits_until_a_cycle_has_saved_it() {
+        let (mut m, t0) = after_start(Role::Write, Ended::Synced);
+        assert!(!m.waiting());
         m.on(Input::Changed, t0);
+        assert!(m.waiting());
         assert_eq!(m.next(t0 + s(4)), Action::Run(Cycle::Sync));
-        m.on(Input::Ended(Ended::Conflicted(conflict())), t0 + s(4));
-        m.on(Input::Settled(Vec::new()), t0 + s(5));
-        assert_eq!(m.state(), &SyncState::Synced);
+        m.on(Input::Ended(Ended::Offline), t0 + s(4));
+        assert!(m.waiting(), "nothing was saved");
+        m.on(Input::RemoteMoved, t0 + s(5));
+        assert_eq!(m.next(t0 + s(5)), Action::Run(Cycle::Sync));
+        m.on(Input::Changed, t0 + s(5));
+        m.on(Input::Ended(Ended::Synced), t0 + s(6));
+        assert!(m.waiting(), "it came after the save");
+        assert_eq!(m.next(t0 + s(9)), Action::Run(Cycle::Sync));
+        m.on(Input::Ended(Ended::Synced), t0 + s(9));
+        assert!(!m.waiting());
     }
 
     #[test]
@@ -666,6 +753,72 @@ mod tests {
                 Action::Run(Cycle::CommitOnly),
                 "{end:?} still only commits"
             );
+        }
+    }
+
+    /// A machine whose stream shows it is alive until `t0 + 1000 s`.
+    fn on_a_live_stream(end: Ended) -> (Machine, Instant) {
+        let (mut m, t0) = after_start(Role::Write, end);
+        m.on(Input::StreamUp, t0);
+        m.on(Input::StreamAlive, t0 + s(1000));
+        (m, t0)
+    }
+
+    #[test]
+    fn listed_conflicts_are_looked_at_at_the_poll_s_pace_on_a_live_stream() {
+        let (mut m, t0) = on_a_live_stream(Ended::Synced);
+        m.attend(false, false);
+        let quiet = Action::Wait(Some(t0 + s(1045)));
+        assert_eq!(m.next(t0 + s(300)), quiet, "nothing extra runs");
+        m.attend(true, false);
+        for n in [300, 360] {
+            assert_eq!(m.next(t0 + s(n)), Action::Look);
+            assert_eq!(m.next(t0 + s(n)), Action::Wait(Some(t0 + s(n + 60))));
+        }
+        m.attend(false, false);
+        assert_eq!(m.next(t0 + s(420)), quiet, "the last one was settled");
+        // Without the server they can still be settled elsewhere.
+        m.on(Input::SignedOut, t0 + s(420));
+        assert_eq!(m.next(t0 + s(500)), Action::Wait(None));
+        m.attend(true, false);
+        assert_eq!(m.next(t0 + s(500)), Action::Look);
+    }
+
+    #[test]
+    fn a_poll_looks_as_well_so_no_look_follows_it() {
+        let (mut m, t0) = after_start(Role::Write, Ended::Synced);
+        m.attend(true, false);
+        assert_eq!(m.next(t0 + s(60)), Action::Poll);
+        m.on(Input::Ended(Ended::PollSame), t0 + s(60));
+        assert_eq!(m.next(t0 + s(60)), Action::Wait(Some(t0 + s(120))));
+    }
+
+    #[test]
+    fn a_failure_is_retried_at_the_poll_s_pace_on_a_live_stream() {
+        for end in [
+            Ended::Failed("off main".into()),
+            Ended::Blocked("why".into()),
+        ] {
+            let (mut m, t0) = on_a_live_stream(end.clone());
+            m.attend(false, true);
+            // A retry that takes longer than the pace is not followed by the next one at once.
+            for (n, ended) in [(60, 60), (120, 200), (260, 260)] {
+                assert_eq!(
+                    m.next(t0 + s(n - 1)),
+                    Action::Wait(Some(t0 + s(n))),
+                    "{end:?}"
+                );
+                assert_eq!(m.next(t0 + s(n)), Action::Poll, "{end:?}");
+                m.on(Input::Ended(Ended::PollSame), t0 + s(n));
+                assert_eq!(m.next(t0 + s(n)), Action::Run(Cycle::Sync), "{end:?}");
+                m.on(Input::Ended(end.clone()), t0 + s(ended));
+                m.attend(false, true);
+            }
+            m.on(Input::RemoteMoved, t0 + s(270));
+            assert_eq!(m.next(t0 + s(270)), Action::Run(Cycle::Sync));
+            m.on(Input::Ended(Ended::Synced), t0 + s(270));
+            m.attend(false, false);
+            assert_eq!(m.next(t0 + s(500)), Action::Wait(Some(t0 + s(1045))));
         }
     }
 

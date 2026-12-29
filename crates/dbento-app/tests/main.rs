@@ -341,6 +341,7 @@ mod team_chip;
 mod team_conflict;
 mod team_deletes;
 mod team_dialog;
+mod team_failure;
 mod team_hooks;
 mod team_refusal;
 mod team_session;

@@ -91,11 +91,6 @@ const ALLOWED: [(&str, usize, &str); 46] = [
         "a new copy in a new folder of the git dir",
     ),
     ("dbento-core/src/git/lock.rs", 1, LOCK),
-    (
-        "dbento-core/src/git/rebase.rs",
-        1,
-        "Dbento's own mark of a delete",
-    ),
     ("dbento-core/src/history.rs", 1, STATE),
     ("dbento-core/src/import/beekeeper/crypto.rs", 1, SOURCE),
     ("dbento-core/src/import/beekeeper/db.rs", 1, HELD),
@@ -120,7 +115,12 @@ const ALLOWED: [(&str, usize, &str); 46] = [
     ("dbento-core/src/ssh/known_hosts.rs", 2, SSH),
     ("dbento-core/src/ssh/link.rs", 1, SSH),
     (
-        "dbento-core/src/team/flows.rs",
+        "dbento-core/src/team/conflicts.rs",
+        6,
+        "Dbento's own files of a saved conflict",
+    ),
+    (
+        "dbento-core/src/team/settle.rs",
         1,
         "a saved copy, over a path checked for a database",
     ),

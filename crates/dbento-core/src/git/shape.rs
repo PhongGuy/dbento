@@ -165,7 +165,7 @@ fn found(meta: std::fs::Metadata) -> Found {
 }
 
 /// Every folder above `path` within the workspace, with its depth.
-pub(super) fn folders_of(path: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+pub(crate) fn folders_of(path: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
     let slashes = path.iter().enumerate().filter(|&(_, &b)| b == b'/');
     slashes
         .enumerate()
@@ -253,7 +253,7 @@ pub(super) fn pathspec_file<'a>(
 }
 
 /// Where git's `path` is on disk.
-pub(super) fn on_disk(dir: &Path, path: &[u8]) -> PathBuf {
+pub(crate) fn on_disk(dir: &Path, path: &[u8]) -> PathBuf {
     #[cfg(unix)]
     let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path);
     #[cfg(not(unix))]

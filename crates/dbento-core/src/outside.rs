@@ -3,6 +3,7 @@
 //! its stdout passes a cap.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
@@ -21,6 +22,8 @@ pub(crate) struct Call<'a> {
     pub(crate) program: &'a OsStr,
     pub(crate) args: &'a [OsString],
     pub(crate) cwd: &'a Path,
+    /// What the program reads from its stdin; nothing when `None`.
+    pub(crate) input: Option<File>,
     pub(crate) deadline: Instant,
     pub(crate) env: Env<'a>,
     /// The most stdout bytes accepted; more stops the program and is refused.
@@ -72,7 +75,7 @@ pub(crate) fn run(call: Call<'_>) -> Result<Finished, OutsideError> {
     let mut cmd = Command::new(call.program);
     cmd.args(call.args)
         .current_dir(call.cwd)
-        .stdin(Stdio::null())
+        .stdin(call.input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Set, then remove, then fixed: setting a key after its removal would undo the removal.
@@ -365,6 +368,7 @@ mod tests {
             program: OsStr::new("/bin/sh"),
             args: &args,
             cwd,
+            input: None,
             deadline: Instant::now() + limit,
             env,
             stdout_cap: 1024,
@@ -398,6 +402,7 @@ mod tests {
             program: OsStr::new("/nonexistent/dbento-no-such-program"),
             args: &args,
             cwd: d.path(),
+            input: None,
             deadline: Instant::now() + Duration::from_secs(10),
             env: Env::default(),
             stdout_cap: 1024,
@@ -646,6 +651,7 @@ mod windows_tests {
             program: OsStr::new("cmd"),
             args: &args,
             cwd: &std::env::temp_dir(),
+            input: None,
             deadline: Instant::now() + limit,
             env: Env::default(),
             stdout_cap: 1024,
@@ -705,6 +711,7 @@ mod windows_tests {
             program: OsStr::new("powershell"),
             args: &args,
             cwd,
+            input: None,
             deadline: Instant::now() + limit,
             env: Env::default(),
             stdout_cap: 1024,

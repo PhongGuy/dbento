@@ -11,9 +11,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, div, px,
+    AnyElement, App, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window, div, px,
 };
 
 use crate::confirm::{DIALOG_WIDTH, dialog_top, footer, frame, title_row};
@@ -29,20 +29,7 @@ pub fn banner(shell: &Entity<Shell>, _window: &mut Window, cx: &mut App) -> Opti
     let updates = updates::global(cx)?;
     let u = updates.read(cx);
     let offer = u.offer()?.clone();
-    let row = h_flex()
-        .id("update-banner")
-        .test_support()
-        // A narrow window wraps the row onto more lines instead of clipping its actions.
-        .min_h(px(32.))
-        .py_1()
-        .flex_wrap()
-        .flex_none()
-        .gap_2()
-        .px_3()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().secondary)
-        .text_sm();
+    let row = banner_row("update-banner", cx).test_support();
     // Armed, the release only waits for the quit, so Cancel is the one thing left to do.
     if u.armed() {
         let says = format!("Dbento {} installs when you quit", offer.version);
@@ -120,6 +107,24 @@ pub fn banner(shell: &Entity<Shell>, _window: &mut Window, cx: &mut App) -> Opti
         )
         .children(install);
     Some(row.into_any_element())
+}
+
+/// An empty banner row with a line under it. It centres what it holds; a narrow window wraps that
+/// onto more lines instead of clipping it, and a `flex_1` child wraps beside the others instead.
+pub(crate) fn banner_row(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .min_h(px(32.))
+        .py_1()
+        .flex_wrap()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().secondary)
+        .text_sm()
 }
 
 /// A banner text with its own id, read out by its text.
