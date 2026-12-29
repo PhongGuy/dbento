@@ -14,25 +14,29 @@ pub(super) struct TabRisk {
     tab: EntityId,
     /// The staged edits' stamp, when there are any.
     edits: Option<u64>,
-    drafts: usize,
+    /// Each unapplied value panel draft: its editor and text.
+    drafts: Vec<(EntityId, SharedString)>,
     /// The run whose statement would be cancelled.
     run: Option<u64>,
-    /// Its SQL could not be written as a draft.
-    unkept: bool,
+    /// Its title and SQL, when they could not be written as a draft.
+    unkept: Option<(String, String)>,
 }
 
 impl TabRisk {
     fn is_nothing(&self) -> bool {
-        self.edits.is_none() && self.drafts == 0 && self.run.is_none() && !self.unkept
+        self.edits.is_none()
+            && self.drafts.is_empty()
+            && self.run.is_none()
+            && self.unkept.is_none()
     }
 
     // Whether agreeing to lose `agreed` covers losing this: the same work, or less of it.
     fn within(&self, agreed: &TabRisk) -> bool {
         self.tab == agreed.tab
             && (self.edits.is_none() || self.edits == agreed.edits)
-            && self.drafts <= agreed.drafts
+            && self.drafts.iter().all(|d| agreed.drafts.contains(d))
             && (self.run.is_none() || self.run == agreed.run)
-            && (!self.unkept || agreed.unkept)
+            && (self.unkept.is_none() || self.unkept == agreed.unkept)
     }
 }
 
@@ -50,19 +54,21 @@ pub(super) fn script_text(script: &Path) -> Result<String, String> {
 
 impl Shell {
     /// The work every open tab would lose if the workspace closed now.
-    pub(super) fn at_risk(&mut self, cx: &mut Context<Self>) -> Vec<TabRisk> {
+    pub(super) fn at_risk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<TabRisk> {
+        self.stage_open_editors(window, cx);
         let panel = self.value_panel.clone();
         self.tabs
             .iter()
             .map(|tab| {
                 let unkept = tab.update(cx, |t, cx| t.flush_draft(cx)).is_err();
-                let m = tab.read(cx).model().read(cx);
+                let t = tab.read(cx);
+                let m = t.model().read(cx);
                 TabRisk {
                     tab: tab.entity_id(),
                     edits: (!m.edits().is_empty()).then(|| m.edits().stamp()),
-                    drafts: panel.read(cx).drafts_for(tab.entity_id()),
+                    drafts: panel.read(cx).draft_texts(tab.entity_id(), cx),
                     run: (m.running() || m.settling()).then(|| m.run_id()),
-                    unkept,
+                    unkept: unkept.then(|| (t.title(), t.sql(cx))),
                 }
             })
             .collect()
@@ -140,8 +146,10 @@ impl Shell {
                 shell.replace_open(agreed, then, window, cx)
             });
         }
-        let now = self.at_risk(cx);
-        if (now.iter()).all(|risk| risk.is_nothing() || agreed.iter().any(|a| risk.within(a))) {
+        // An agreed form is closed by then, so one with changes is always new.
+        let now = self.at_risk(window, cx);
+        let asked = |risk: &TabRisk| risk.is_nothing() || agreed.iter().any(|a| risk.within(a));
+        if !self.form_unsaved(cx) && now.iter().all(asked) {
             return then(self, window, cx);
         }
         self.guard_discard(OPENING, window, cx, then);

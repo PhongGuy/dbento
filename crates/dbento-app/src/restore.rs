@@ -31,13 +31,10 @@ pub struct RestoredTab {
     pub number: Option<usize>,
 }
 
-/// The tabs to reopen and the index to activate. The session's tabs come first in their
-/// order, each with its draft's text, then the ones earlier opens left out; then every draft
-/// neither names, oldest first. A tab or draft whose connection is not in `connections` is
-/// left out, and [`left_out`] gives it. The session's
-/// active tab is activated when kept, else the first when any tab is restored, else None.
-/// An orphan keeps its draft's `file`, which the shell binds when it still reads. An outside
-/// binding is kept only when no saved query is named, so the saved query wins.
+/// The tabs to reopen and the index to activate, the first when the active tab is left out.
+/// The session's tabs come first, then the ones earlier opens left out, then the drafts neither
+/// names, oldest first; [`left_out`] gives those whose connection is not in `connections`.
+/// A tab bound to both a saved query and an outside script keeps only the saved query.
 pub fn plan_restore(
     session: Option<&WorkspaceSession>,
     mut drafts: Vec<Draft>,

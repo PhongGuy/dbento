@@ -11,9 +11,9 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, Hsla, ImageSource,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
-    RenderImage, Role, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window, div, img, px,
-    uniform_list,
+    RenderImage, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window,
+    div, img, px, uniform_list,
 };
 
 use crate::export::land_error_text;
@@ -266,6 +266,17 @@ impl ValuePanel {
     pub fn drafts_for(&self, tab: EntityId) -> usize {
         let live = self.tab.as_ref().map(Entity::entity_id) == Some(tab) && self.pinned().is_some();
         usize::from(live) + self.parked.iter().filter(|(t, _)| *t == tab).count()
+    }
+
+    /// The editor and text of each draft `drafts_for` counts, which tell a changed or replaced
+    /// draft from the one seen before.
+    pub fn draft_texts(&self, tab: EntityId, cx: &App) -> Vec<(EntityId, SharedString)> {
+        let followed = self.tab.as_ref().map(Entity::entity_id) == Some(tab);
+        let live = self.draft.iter().filter(|d| followed && d.dirty);
+        let parked = self.parked.iter().filter(|(t, _)| *t == tab);
+        live.chain(parked.map(|(_, d)| d))
+            .map(|d| (d.editor.entity_id(), d.editor.read(cx).value()))
+            .collect()
     }
 
     /// Unapplied drafts held for every tab, live and parked.

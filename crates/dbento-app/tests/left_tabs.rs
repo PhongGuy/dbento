@@ -416,6 +416,36 @@ fn a_rename_in_the_app_takes_the_closed_tabs_along(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_draftless_tab_on_a_database_of_a_connection_comes_back(cx: &mut TestAppContext) {
+    const SRV: &str = "[connections.srv]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\n\
+                       port = 9\ndatabase = \"x\"\nuser = \"x\"\ndatabases = [\"app\"]\n";
+    let rel = PathBuf::from("queries/srv/q.sql");
+    let mut table = tab("srv/app", "d0", None);
+    table.table = Some(TableState {
+        schema: "public".into(),
+        name: "t".into(),
+        browse: None,
+    });
+    let mut bound = tab("srv/app", "d1", None);
+    bound.file = Some(rel.clone());
+    let mut a = app(cx, &[LITE], vec![table, bound], 0, &[]);
+    let q = a.dir.path().join(&rel);
+    std::fs::create_dir_all(q.parent().unwrap()).unwrap();
+    std::fs::write(&q, "SELECT 'saved'").unwrap();
+    assert_eq!(a.saved().left_out.len(), 2, "carried while srv is gone");
+    a.restart(cx, &[LITE, SRV]);
+    let titles: Vec<_> = a.tabs(cx).into_iter().map(|t| (t.0, t.2)).collect();
+    assert_eq!(
+        titles,
+        [
+            ("public.t".to_owned(), None),
+            ("q.sql".to_owned(), Some(rel))
+        ]
+    );
+    assert!(a.saved().left_out.is_empty(), "no longer carried");
+}
+
+#[gpui_kit::test]
 fn another_workspace_carries_none_of_them(cx: &mut TestAppContext) {
     let a = app(cx, &[LITE], vec![tab("orders", "d0", Some(1))], 0, &[]);
     let other = tempfile::tempdir().unwrap();

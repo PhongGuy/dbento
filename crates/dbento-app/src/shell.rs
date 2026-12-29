@@ -4162,8 +4162,8 @@ impl Shell {
         });
     }
 
-    // Runs `then` at once when no draft, staged edit or running statement is at risk, else
-    // behind the keep-or-discard question that names `verb` as what drops them.
+    // Runs `then` at once when no draft, staged edit, typed connection form or running statement
+    // is at risk, else behind the keep-or-discard question that names `verb` as what drops them.
     fn guard_discard(
         &mut self,
         verb: &'static str,
@@ -4171,11 +4171,13 @@ impl Shell {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        self.stage_open_editors(window, cx);
         let lost = self.flush_drafts(cx);
         let staged = self.staged_total(cx);
         let running = running_titles(self.tabs.iter(), cx);
         let drafts = self.value_panel.read(cx).drafts_total();
-        if staged == 0 && lost == 0 && drafts == 0 && running.is_empty() {
+        let form = self.form_unsaved(cx);
+        if staged == 0 && lost == 0 && drafts == 0 && running.is_empty() && !form {
             return then(self, window, cx);
         }
         let (title, mut parts) = match staged {
@@ -4184,6 +4186,7 @@ impl Shell {
         };
         parts.extend(draft_detail(verb, drafts));
         parts.extend((lost > 0).then(|| lost_detail(lost)));
+        parts.extend(form.then(|| format!("{verb} drops unsaved changes in the connection form.")));
         parts.extend(running_detail(verb, &running));
         let opened = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf());
         self.ask_once(
@@ -4194,10 +4197,29 @@ impl Shell {
             cx,
             move |s, w, cx| {
                 if opened.is_none_or(|dir| s.still_in(&dir, STALE_DIALOG, w, cx)) {
+                    // The form could save nowhere once its workspace is gone; what lies above
+                    // it goes too.
+                    if form && s.drop_connection_form(w, cx) {
+                        w.close_all_dialogs(cx);
+                    }
                     then(s, w, cx);
                 }
             },
         );
+    }
+
+    // Stages what is typed in an open cell or field editor of any tab, so it counts as an edit.
+    fn stage_open_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            let pane = tab.read(cx).results_pane().clone();
+            pane.update(cx, |p, cx| p.stage_open_editors(window, cx));
+        }
+    }
+
+    // Whether the open connection form holds changes that are not saved.
+    fn form_unsaved(&self, cx: &App) -> bool {
+        let form = self.connection_form.as_ref();
+        form.is_some_and(|(f, _)| f.read(cx).unsaved(cx))
     }
 
     /// Opens `path`, handed over by the operating system, without dropping work silently:
@@ -4455,7 +4477,7 @@ impl Shell {
         };
         // Whatever is at risk now was asked about on the way here; the pick may take a while,
         // so only work that is new by then is asked about again.
-        let agreed = self.at_risk(cx);
+        let agreed = self.at_risk(window, cx);
         let name = display_name(&script);
         let folders = self.saved.recent_workspaces.clone();
         let files: Vec<PathBuf> = (self.saved.recent_files.iter())
@@ -8076,17 +8098,19 @@ impl Shell {
             return;
         };
         let drafts = Drafts::new(self.services.paths.drafts.clone()).load(ws.dir());
-        // A child is not declared, so every saved or drafted name that still resolves joins
-        // the declared ones; a child the parent no longer lists stays out.
+        // A child is not declared, so every saved, left-out or drafted name that resolves now
+        // joins the declared ones; a child the parent no longer lists stays out.
         let session = self.saved.session(ws.dir());
         let mut owned: Vec<String> = ws
             .connections()
             .iter()
             .map(|c| c.name().to_owned())
             .collect();
+        let carried = session.into_iter().flat_map(|s| &s.left_out);
         let used = session
             .map_or(&[][..], |s| &s.tabs[..])
             .iter()
+            .chain(carried.map(|l| &l.tab))
             .map(|t| t.connection.as_str())
             .chain(drafts.iter().map(|d| d.connection.as_str()));
         for name in used {

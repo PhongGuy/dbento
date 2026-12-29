@@ -1,17 +1,21 @@
 //! An answer to Open file, Open workspace or a script's target pick that comes after something
 //! else opened: the work open by then is asked about first, never dropped.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::support::{
-    Fx, ScriptLaunch, active_binding, app_sqlite, click_id, fixture, label_of, present,
+    Fx, LONG, ScriptLaunch, active_binding, app_sqlite, click_id, fixture, label_of, present,
     script_file, script_launch, wait_picker, wait_real,
 };
-use dbento_app::app::RecentFile;
+use crate::value_panel::{browsing_v, press, select, type_draft};
+use dbento_app::app::{AppPaths, RecentFile};
+use dbento_app::connection_dialog::{ConnectionForm, Field};
 use dbento_app::shell::{STALE_DIALOG, Shell};
 use dbento_app::tab_model::TabModel;
 use dbento_core::{FileKind, RelationKind, RelationRef};
-use gpui_kit::{AppContext as _, Context, Entity, TestAppContext, Window};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Context, Entity, TestAppContext, Window};
 
+const TWO: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); \
+                   INSERT INTO t VALUES (1, 'a'), (2, 'b');";
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a');";
 
 fn act(
@@ -207,7 +211,7 @@ fn a_late_open_workspace_asks_before_it_drops_a_staged_edit(cx: &mut TestAppCont
 fn script_waiting(
     cx: &mut TestAppContext,
     fx: &Fx,
-    folders: &[&std::path::Path],
+    folders: &[&Path],
     recent: &[RecentFile],
 ) -> (ScriptLaunch, tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
@@ -243,10 +247,7 @@ fn a_late_script_target_asks_before_it_drops_a_staged_edit(cx: &mut TestAppConte
         let want = if row == 0 && !choose {
             other.ws.dir().to_path_buf()
         } else {
-            dbento_core::file_session_dir(
-                &dbento_app::app::AppPaths::in_dir(l.files.path()).files,
-                &db,
-            )
+            dbento_core::file_session_dir(&AppPaths::in_dir(l.files.path()).files, &db)
         };
         assert_eq!(folder(cx, &l), Some(want));
     }
@@ -319,4 +320,270 @@ fn a_late_switch_answer_drops_nothing_of_another_workspace(cx: &mut TestAppConte
     assert_eq!(folder(cx, &l).as_deref(), Some(next.ws.dir()));
     assert_eq!(edits(cx, &l), 1);
     assert_eq!(label_of(cx, l.win, "notice").as_deref(), Some(STALE_DIALOG));
+}
+
+// A script is handed over, Discard is answered and "Choose database file" waits for its answer.
+fn agreed(cx: &mut TestAppContext, win: AnyWindowHandle, shell: &Entity<Shell>, dir: &Path) {
+    let script = script_file(dir, "q.sql", b"SELECT 1");
+    cx.update_window(win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.open_requested(script, w, cx))
+    })
+    .unwrap();
+    click_id(cx, win, "discard-close");
+    wait_picker(cx, win);
+    click_id(cx, win, "target-choose");
+}
+
+#[gpui_kit::test]
+fn an_edit_staged_after_the_discard_asks_again_and_keep_keeps_both(cx: &mut TestAppContext) {
+    let (fx, d) = (fixture(TWO, ""), tempfile::tempdir().unwrap());
+    let l = script_launch(cx, None, &[], &[], &[]);
+    enter(cx, &l, &fx);
+    stage(cx, &l);
+    agreed(cx, l.win, &l.shell, d.path());
+    let m = model(cx, &l);
+    assert!(
+        m.update(cx, |m, cx| m.stage_cell(1, 1, "y", cx)),
+        "the second cell stages"
+    );
+    answer(cx, app_sqlite(d.path()));
+    assert!(present(cx, l.win, "discard-keep"), "the new edit is asked");
+    click_id(cx, l.win, "discard-keep");
+    assert_eq!((edits(cx, &l), file(cx, &l)), (2, None));
+}
+
+// Opens a statement that ends only when cancelled in the open workspace's `lite`.
+fn open_long(cx: &mut TestAppContext, l: &ScriptLaunch) {
+    act(cx, l, |s, w, cx| {
+        s.open_sql("lite", LONG, w, cx).unwrap();
+    });
+}
+// Runs it in the active tab.
+fn run_long(cx: &mut TestAppContext, l: &ScriptLaunch) -> Entity<TabModel> {
+    act(cx, l, |s, _, cx| {
+        s.tab().unwrap().update(cx, |t, cx| t.run_all(cx));
+    });
+    let m = model(cx, l);
+    wait_real(cx, "the running statement", |cx| {
+        m.read_with(cx, |m, _| m.running())
+    });
+    m
+}
+// The question names the running statement, and Keep leaves it running with nothing opened.
+fn keeps_running(cx: &mut TestAppContext, l: &ScriptLaunch, m: &Entity<TabModel>) {
+    let says = label_of(cx, l.win, "confirm-detail").unwrap_or_default();
+    assert!(
+        says.starts_with("Opening a file cancels the statement running in "),
+        "{says}"
+    );
+    click_id(cx, l.win, "discard-keep");
+    let running = m.read_with(cx, |m, _| m.running());
+    m.update(cx, |m, _| m.cancel());
+    assert_eq!((running, file(cx, l)), (true, None), "Keep keeps it");
+    wait_real(cx, "the statement to stop", |cx| {
+        m.read_with(cx, |m, _| !m.running())
+    });
+}
+
+#[gpui_kit::test]
+fn a_late_open_file_asks_before_it_cancels_a_running_statement(cx: &mut TestAppContext) {
+    let (fx, d) = (fixture(T, ""), tempfile::tempdir().unwrap());
+    let l = prompted(cx, &fx);
+    open_long(cx, &l);
+    let m = run_long(cx, &l);
+    answer(cx, app_sqlite(d.path()));
+    keeps_running(cx, &l, &m);
+}
+
+#[gpui_kit::test]
+fn a_statement_started_after_the_discard_asks_again(cx: &mut TestAppContext) {
+    let (fx, d) = (fixture(T, ""), tempfile::tempdir().unwrap());
+    let l = script_launch(cx, None, &[], &[], &[]);
+    enter(cx, &l, &fx);
+    stage(cx, &l);
+    let staged = model(cx, &l);
+    // Its tab is open at the Discard already, so only its run is new.
+    open_long(cx, &l);
+    agreed(cx, l.win, &l.shell, d.path());
+    staged.update(cx, |m, cx| m.revert_edits(cx));
+    let m = run_long(cx, &l);
+    answer(cx, app_sqlite(d.path()));
+    keeps_running(cx, &l, &m);
+}
+
+/// What the user does to a value panel draft between Discard and the target pick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Since {
+    Nothing,
+    Typed,
+    // The same text again, on another cell.
+    Moved,
+}
+
+#[gpui_kit::test]
+fn a_panel_draft_changed_after_the_discard_asks_again(cx: &mut TestAppContext) {
+    for since in [Since::Nothing, Since::Typed, Since::Moved] {
+        let d = tempfile::tempdir().unwrap();
+        let db = app_sqlite(d.path());
+        let o = browsing_v(cx, "");
+        select(cx, &o, 0, 3);
+        type_draft(cx, &o, "one");
+        agreed(cx, o.win, &o.shell, d.path());
+        match since {
+            Since::Nothing => {}
+            Since::Typed => type_draft(cx, &o, "two"),
+            Since::Moved => {
+                press(cx, &o, "value-panel-discard");
+                select(cx, &o, 0, 1);
+                type_draft(cx, &o, "one");
+            }
+        }
+        let drafts = |cx: &mut TestAppContext| {
+            let panel = o.shell.read_with(cx, |s, _| s.value_panel().clone());
+            panel.read_with(cx, |p, _| p.drafts_total())
+        };
+        assert_eq!(drafts(cx), 1, "{since:?}");
+        answer(cx, db.clone());
+        let asks = present(cx, o.win, "discard-keep");
+        assert_eq!(asks, since != Since::Nothing, "{since:?}");
+        if asks {
+            click_id(cx, o.win, "discard-keep");
+            assert_eq!(drafts(cx), 1, "Keep keeps it: {since:?}");
+        }
+        let open = (o.shell).read_with(cx, |s, _| s.file().map(|f| f.path.clone()));
+        assert_eq!(open, (!asks).then_some(db), "{since:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn sql_changed_after_the_discard_asks_again_when_no_draft_can_be_written(cx: &mut TestAppContext) {
+    for typed in [false, true] {
+        let (fx, d) = (fixture(T, ""), tempfile::tempdir().unwrap());
+        let db = app_sqlite(d.path());
+        let l = script_launch(cx, None, &[], &[], &[]);
+        // A file where the drafts folder goes makes every draft write fail.
+        std::fs::write(AppPaths::in_dir(l.files.path()).drafts, "").unwrap();
+        enter(cx, &l, &fx);
+        act(cx, &l, |s, w, cx| s.open_connection_named("lite", w, cx));
+        let tab = l.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+        let set = |cx: &mut TestAppContext, sql: &str| {
+            cx.update_window(l.win, |_, w, cx| {
+                tab.update(cx, |t, cx| t.set_sql(sql, w, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        set(cx, "SELECT 'one'");
+        agreed(cx, l.win, &l.shell, d.path());
+        if typed {
+            set(cx, "SELECT 'two'");
+        }
+        answer(cx, db.clone());
+        assert_eq!(present(cx, l.win, "discard-keep"), typed, "typed: {typed}");
+        if typed {
+            click_id(cx, l.win, "discard-keep");
+            let sql = tab.read_with(cx, |t, cx| t.sql(cx));
+            assert_eq!(sql, "SELECT 'two'", "Keep keeps it");
+        }
+        assert_eq!(file(cx, &l), (!typed).then_some(db), "typed: {typed}");
+    }
+}
+
+// Opens the form of the open workspace's `lite` and types another name into it.
+fn typed_form(cx: &mut TestAppContext, l: &ScriptLaunch) -> Entity<ConnectionForm> {
+    act(cx, l, |s, w, cx| s.edit_connection("lite", w, cx));
+    wait_real(cx, "the form", |cx| present(cx, l.win, "conn-name"));
+    let form = (l.shell).read_with(cx, |s, _| s.connection_form().unwrap().clone());
+    let name = form.read_with(cx, |f, _| f.input(Field::Name).clone());
+    cx.update_window(l.win, |_, w, cx| {
+        name.update(cx, |i, cx| i.set_value("renamed", w, cx))
+    })
+    .unwrap();
+    assert!(form.read_with(cx, |f, cx| f.unsaved(cx)), "typed");
+    form
+}
+const FORM_SAYS: &str = "drops unsaved changes in the connection form.";
+
+#[gpui_kit::test]
+fn a_late_open_file_asks_before_it_drops_a_typed_connection_form(cx: &mut TestAppContext) {
+    let (fx, d) = (fixture(T, ""), tempfile::tempdir().unwrap());
+    let l = prompted(cx, &fx);
+    let form = typed_form(cx, &l);
+    let db = app_sqlite(d.path());
+    answer(cx, db.clone());
+    let says = label_of(cx, l.win, "confirm-detail");
+    assert_eq!(says, Some(format!("Opening a file {FORM_SAYS}")));
+    click_id(cx, l.win, "discard-keep");
+    assert!(form.read_with(cx, |f, cx| f.unsaved(cx)), "Keep keeps it");
+    assert!(present(cx, l.win, "conn-name"), "still on screen");
+    assert_eq!(file(cx, &l), None);
+    act(cx, &l, |s, w, cx| s.open_requested(db.clone(), w, cx));
+    click_id(cx, l.win, "discard-close");
+    assert_eq!(file(cx, &l), Some(db));
+    let form = (l.shell).read_with(cx, |s, _| s.connection_form().is_some());
+    assert!(!form && !present(cx, l.win, "conn-name"), "it went with it");
+}
+
+#[gpui_kit::test]
+fn a_workspace_switch_asks_before_it_drops_a_typed_connection_form(cx: &mut TestAppContext) {
+    let (fx, other) = (fixture(T, ""), fixture("", ""));
+    let l = script_launch(cx, None, &[], &[], &[]);
+    enter(cx, &l, &fx);
+    typed_form(cx, &l);
+    let dir = other.ws.dir().to_path_buf();
+    act(cx, &l, |s, w, cx| s.switch_workspace(dir, w, cx));
+    let says = label_of(cx, l.win, "confirm-detail");
+    assert_eq!(says, Some(format!("Switching workspaces {FORM_SAYS}")));
+    assert_eq!(folder(cx, &l).as_deref(), Some(fx.ws.dir()));
+}
+
+#[gpui_kit::test]
+fn a_connection_form_typed_in_after_the_discard_asks_again(cx: &mut TestAppContext) {
+    let (fx, d) = (fixture(T, ""), tempfile::tempdir().unwrap());
+    let l = script_launch(cx, None, &[], &[], &[]);
+    enter(cx, &l, &fx);
+    stage(cx, &l);
+    agreed(cx, l.win, &l.shell, d.path());
+    typed_form(cx, &l);
+    answer(cx, app_sqlite(d.path()));
+    assert!(present(cx, l.win, "discard-keep"), "the form is asked");
+    assert_eq!((edits(cx, &l), file(cx, &l)), (1, None));
+}
+
+// Opens the cell editor on t's second row and types into it without leaving it.
+fn type_in_cell(cx: &mut TestAppContext, l: &ScriptLaunch) {
+    let pane = (l.shell).read_with(cx, |s, cx| s.tab().unwrap().read(cx).results_pane().clone());
+    cx.update_window(l.win, |_, w, cx| {
+        pane.update(cx, |p, cx| {
+            assert!(p.begin_edit(1, 2, w, cx), "the editor opens");
+            let editor = p.cell_editor().clone();
+            editor.update(cx, |e, cx| e.set_value("typed", w, cx));
+        })
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn text_in_an_open_cell_editor_is_asked_about_and_kept(cx: &mut TestAppContext) {
+    // Before any question, and after one was answered for the edit staged by then.
+    for after_discard in [false, true] {
+        let (fx, d) = (fixture(TWO, ""), tempfile::tempdir().unwrap());
+        let db = app_sqlite(d.path());
+        let l = script_launch(cx, None, &[], &[], &[]);
+        enter(cx, &l, &fx);
+        stage(cx, &l);
+        if after_discard {
+            agreed(cx, l.win, &l.shell, d.path());
+            type_in_cell(cx, &l);
+            answer(cx, db);
+        } else {
+            model(cx, &l).update(cx, |m, cx| m.revert_edits(cx));
+            type_in_cell(cx, &l);
+            act(cx, &l, |s, w, cx| s.open_requested(db, w, cx));
+        }
+        assert!(present(cx, l.win, "discard-keep"), "{after_discard}");
+        click_id(cx, l.win, "discard-keep");
+        let want = 1 + usize::from(after_discard);
+        assert_eq!((edits(cx, &l), file(cx, &l)), (want, None), "it is staged");
+    }
 }
