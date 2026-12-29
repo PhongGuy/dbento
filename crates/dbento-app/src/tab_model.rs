@@ -917,6 +917,8 @@ pub struct TabModel {
     /// The browsed table's columns no longer match result 0's; saving and continuing stay
     /// off until a fresh load clears it.
     stale: bool,
+    /// The user stopped the reload of a stale browse, so only the next run loads it again.
+    reload_stopped: bool,
     /// The next run is the fresh load a column change asked for, so it says so.
     announce_fresh: bool,
     /// The Redis key this tab shows the value of, read page by page into result 0.
@@ -1160,6 +1162,7 @@ impl TabModel {
             fresh: None,
             column_views: HashMap::new(),
             stale: false,
+            reload_stopped: false,
             announce_fresh: false,
             key_view: None,
             key_task: None,
@@ -1491,6 +1494,7 @@ impl TabModel {
             if !std::mem::take(&mut self.target_queued) {
                 self.fire_cancel();
             }
+            self.reload_stopped = true;
             self.drop_target(rel, LOAD_STOPPED);
             return;
         }
@@ -1513,6 +1517,8 @@ impl TabModel {
             self.target_landed = Some((rel, Err(NotLanded::Cut(why))));
         } else {
             self.target_browse = Browse::default();
+            // A browse that was being reloaded for its changed columns still shows the old ones.
+            self.stale |= std::mem::take(&mut self.announce_fresh);
         }
     }
 
@@ -4858,8 +4864,9 @@ impl TabModel {
             // Staged edits keep their table as it was, and so does an unfiltered load the user
             // stopped, whose rows shown are still the browse's.
             Err(refusal) if edited || cut && !filtered(&browse) && self.browse.is_some() => {
-                self.notice = Some(format!("{} did not open: {}", rel.name(), refusal.why()));
+                // Set last, since `stay` may drop a query's rows and their notice with them.
                 self.stay(cx);
+                self.notice = Some(format!("{} did not open: {}", rel.name(), refusal.why()));
             }
             Err(refusal) if filtered(&browse) => {
                 let filter = browse.filter.clone().unwrap_or_default();
@@ -4920,6 +4927,7 @@ impl TabModel {
     /// fresh; staged edits stay, visible but unsaveable, until the user runs it again.
     fn columns_changed(&mut self) {
         self.stale = true;
+        self.reload_stopped = false;
         self.notice = (!self.edits.is_empty()).then(|| COLUMNS_BLOCKED.into());
     }
 
@@ -4946,6 +4954,7 @@ impl TabModel {
     pub fn flush_stale(&mut self, cx: &mut Context<Self>) {
         // Under the fence the browse stays stale, so the session after Reconnect reloads it.
         if self.stale
+            && !self.reload_stopped
             && self.fence.is_none()
             && self.edits.is_empty()
             && !self.running
@@ -4965,6 +4974,7 @@ impl TabModel {
         };
         let rel = state.target().relation().clone();
         self.stale = false;
+        self.reload_stopped = false;
         self.announce_fresh = true;
         self.load_target_browse(rel, browse, cx);
     }
