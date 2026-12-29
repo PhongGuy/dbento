@@ -1,0 +1,302 @@
+//! Column filters over a result store: what is shown, in which order, as rows come and go.
+use crate::support;
+use dbento_app::results::{FilterScan, ResultLedger, ResultStore};
+use dbento_core::{CellRef, Engine, FilterTextError, ResultBatch};
+
+const ROWS: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
+     SELECT x AS id, CASE x % 5 WHEN 0 THEN NULL ELSE 'item ' || (x * 7919 % 5000) END AS name, \
+     x % 10 AS digit FROM r";
+
+fn empty(sql: &str) -> (ResultStore, Vec<ResultBatch>) {
+    let (columns, batches) = support::batches(sql);
+    (ResultStore::new(columns), batches)
+}
+fn full() -> ResultStore {
+    let (mut s, batches) = empty(ROWS);
+    assert!(batches.len() > 2, "the rows come in several batches");
+    for b in batches {
+        s.push(b);
+    }
+    s
+}
+fn ids(s: &ResultStore) -> Vec<i64> {
+    (0..s.shown())
+        .map(|r| match s.cell(r, 0) {
+            Some(CellRef::Text(t)) => t.parse().unwrap(),
+            other => panic!("row {r}: {other:?}"),
+        })
+        .collect()
+}
+fn land(s: &mut ResultStore, scan: Option<FilterScan>) {
+    let mut scan = scan;
+    while let Some(next) = scan {
+        scan = s.land_filter(next.run().expect("nothing stopped it"));
+    }
+}
+/// Types `text` in column `col` and asks for the scan it needs, if any.
+fn ask(s: &mut ResultStore, col: usize, text: &str) -> Option<FilterScan> {
+    s.set_column_text(col, text, Some(Engine::Sqlite));
+    s.filter_scan()
+}
+fn filter(s: &mut ResultStore, col: usize, text: &str) {
+    let scan = ask(s, col, text);
+    land(s, scan);
+}
+
+#[test]
+fn filters_narrow_the_shown_rows_and_keep_the_loaded_ones() {
+    let mut s = full();
+    assert_eq!((s.shown(), s.is_filtered()), (5000, false));
+    filter(&mut s, 0, "<=20");
+    assert_eq!(ids(&s), (1..=20).collect::<Vec<_>>());
+    assert_eq!((s.shown(), s.rows()), (20, 5000));
+    assert!(s.cell(20, 0).is_none(), "nothing past the last match");
+    filter(&mut s, 2, "=3");
+    assert_eq!(ids(&s), [3, 13], "every filter must pass");
+    filter(&mut s, 1, "null");
+    assert_eq!(s.shown(), 0);
+    assert_eq!(
+        s.column_filters().collect::<Vec<_>>(),
+        [(0, "<=20"), (1, "null"), (2, "=3")]
+    );
+    filter(&mut s, 1, " ");
+    assert_eq!(ids(&s), [3, 13]);
+    s.clear_column_filters();
+    assert_eq!((s.shown(), s.is_filtered()), (5000, false));
+    assert!(s.column_field(0).is_none());
+}
+
+#[test]
+fn a_text_that_does_not_read_keeps_the_last_filter() {
+    let mut s = full();
+    filter(&mut s, 0, "<=20");
+    assert!(ask(&mut s, 0, "<=").is_none());
+    let field = s.column_field(0).unwrap();
+    assert_eq!(field.text(), "<=");
+    assert_eq!(field.error(), Some(FilterTextError::Unfinished));
+    assert_eq!(field.applied(), Some("<=20"));
+    assert_eq!(s.shown(), 20);
+    // The same test written another way needs no new scan.
+    assert!(ask(&mut s, 0, "<= 20").is_none());
+    assert_eq!(s.column_field(0).unwrap().error(), None);
+    // An error on a column that never filtered filters nothing.
+    assert!(ask(&mut s, 2, "=").is_none());
+    assert_eq!(s.column_filters().count(), 1);
+}
+
+#[test]
+fn typing_changes_no_row_until_the_scan_is_asked_for() {
+    let mut s = full();
+    filter(&mut s, 0, "<=20");
+    let mark = s.filter_mark();
+    assert!(mark.is_some());
+    s.set_column_text(0, "<=3", Some(Engine::Sqlite));
+    let field = s.column_field(0).unwrap();
+    assert_eq!((field.text(), field.applied()), ("<=3", Some("<=20")));
+    assert_eq!((s.shown(), s.filter_mark()), (20, mark));
+    // The text typed in between is gone, not the filter before it.
+    s.set_column_text(0, "<=", Some(Engine::Sqlite));
+    assert_eq!(s.column_field(0).unwrap().applied(), Some("<=20"));
+    filter(&mut s, 0, "<=3");
+    assert_eq!(s.shown(), 3);
+    assert_ne!(s.filter_mark(), mark, "another filter took over");
+    s.clear_column_filters();
+    assert_eq!((s.filter_mark(), s.holds_filter()), (None, false));
+}
+
+#[test]
+fn columns_of_one_name_filter_apart() {
+    let (mut s, batches) = empty("SELECT 1 AS a, 2 AS a UNION ALL SELECT 2, 9");
+    for b in batches {
+        s.push(b);
+    }
+    filter(&mut s, 1, "=2");
+    assert_eq!(ids(&s), [1]);
+    assert!(s.column_field(0).is_none());
+}
+
+#[test]
+fn a_sort_and_a_filter_combine_in_either_order() {
+    let mut a = full();
+    filter(&mut a, 2, "=3");
+    a.sort_local(1, true);
+    let mut b = full();
+    b.sort_local(1, true);
+    filter(&mut b, 2, "=3");
+    assert_eq!(a.shown(), 500);
+    assert_eq!(ids(&a), ids(&b));
+    let sorted: Vec<i64> = ids(&a);
+    a.clear_column_filters();
+    let kept: Vec<i64> = ids(&a).into_iter().filter(|id| id % 10 == 3).collect();
+    assert_eq!(kept, sorted, "the full order was kept");
+    b.clear_local_sort();
+    assert!(ids(&b).is_sorted() && b.shown() == 500);
+}
+
+#[test]
+fn rows_that_arrive_are_tested() {
+    for sorted in [false, true] {
+        let (mut s, batches) = empty(ROWS);
+        for (n, b) in batches.into_iter().enumerate() {
+            s.push(b);
+            if n == 0 {
+                if sorted {
+                    s.sort_local(1, false);
+                }
+                filter(&mut s, 2, "=3");
+            }
+        }
+        let mut rebuilt = full();
+        if sorted {
+            rebuilt.sort_local(1, false);
+        }
+        filter(&mut rebuilt, 2, "=3");
+        assert_eq!(ids(&s), ids(&rebuilt), "sorted {sorted}");
+    }
+}
+
+#[test]
+fn a_scan_lands_over_rows_that_arrived_meanwhile() {
+    let (mut s, batches) = empty(ROWS);
+    let mut batches = batches.into_iter();
+    s.push(batches.next().unwrap());
+    let scan = ask(&mut s, 2, "=3").unwrap();
+    assert!(s.awaits(&scan) && s.holds_filter() && !s.is_filtered());
+    let done = scan.run().unwrap();
+    for b in batches {
+        s.push(b);
+    }
+    assert!(
+        s.land_filter(done).is_none(),
+        "few rows are tested in place"
+    );
+    assert_eq!(s.shown(), 500);
+}
+
+#[test]
+fn a_batch_arriving_while_another_filter_is_scanned_is_in_both_answers() {
+    for sorted in [false, true] {
+        let (mut s, batches) = empty(ROWS);
+        let mut batches = batches.into_iter();
+        s.push(batches.next().unwrap());
+        if sorted {
+            s.sort_local(1, false);
+        }
+        filter(&mut s, 2, "=3");
+        let done = ask(&mut s, 2, "=4").unwrap().run().unwrap();
+        for b in batches {
+            s.push(b);
+        }
+        assert_eq!(s.shown(), 500, "the filter in force took the new rows");
+        assert!(ids(&s).iter().all(|id| id % 10 == 3));
+        assert!(s.land_filter(done).is_none());
+        let mut rebuilt = full();
+        if sorted {
+            rebuilt.sort_local(1, false);
+        }
+        filter(&mut rebuilt, 2, "=4");
+        assert_eq!(ids(&s), ids(&rebuilt), "sorted {sorted}");
+    }
+}
+
+#[test]
+fn a_few_large_rows_are_scanned_again_too() {
+    let (mut s, batches) = empty(
+        "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 300) \
+         SELECT x, hex(zeroblob(5000)) AS wide FROM r",
+    );
+    let held: usize = batches.iter().map(ResultBatch::heap_bytes).sum();
+    assert!(held > 2 << 20, "300 rows hold {held} bytes");
+    let done = ask(&mut s, 0, "<=2").unwrap().run().unwrap();
+    for b in batches {
+        s.push(b);
+    }
+    let again = s
+        .land_filter(done)
+        .expect("past 2 MiB nothing is tested in place");
+    assert!(s.land_filter(again.run().unwrap()).is_none());
+    assert_eq!(ids(&s), [1, 2]);
+}
+
+#[test]
+fn many_new_rows_are_scanned_again() {
+    let (columns, batches) = support::batches(ROWS);
+    let mut s = ResultStore::new(columns);
+    let scan = ask(&mut s, 2, "=3").unwrap();
+    let done = scan.run().unwrap();
+    for _ in 0..5 {
+        for b in &batches {
+            s.push(b.clone());
+        }
+    }
+    let again = s.land_filter(done).expect("25,000 rows are too many");
+    assert!(!s.is_filtered());
+    assert!(s.land_filter(again.run().unwrap()).is_none());
+    assert_eq!(s.shown(), 2_500);
+}
+
+#[test]
+fn only_the_latest_scan_lands() {
+    let mut s = full();
+    let first = ask(&mut s, 0, "<=20").unwrap();
+    let second = ask(&mut s, 0, "<=2").unwrap();
+    assert!(!s.awaits(&first));
+    assert!(first.run().is_none(), "a replaced scan stops");
+    land(&mut s, Some(second));
+    assert_eq!(ids(&s), [1, 2]);
+    // An answer that finished before it was replaced, or for another run's rows, is dropped.
+    let late = ask(&mut s, 0, "<=9").unwrap().run().unwrap();
+    s.clear_column_filters();
+    assert!(s.land_filter(late).is_none());
+    assert_eq!(s.shown(), 5000);
+    let scan = ask(&mut s, 0, "<=9").unwrap();
+    drop(s);
+    assert!(scan.run().is_none(), "a dropped store stops its scan");
+}
+
+#[test]
+fn a_snapshot_keeps_the_filter_and_the_ledger_pays_for_it() {
+    let (columns, batches) = support::batches(ROWS);
+    let ledger = ResultLedger::new();
+    let mut s = ResultStore::with_ledger(columns, &ledger);
+    for b in batches {
+        s.push(b);
+    }
+    let bare = ledger.total();
+    filter(&mut s, 2, "=3");
+    assert!(ledger.total() > bare);
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
+    let copy = s.snapshot();
+    s.clear_column_filters();
+    assert_eq!(ledger.total(), bare);
+    assert_eq!((copy.shown(), s.shown()), (500, 5000));
+}
+
+#[test]
+fn a_closed_result_gives_its_filter_back() {
+    let (columns, batches) = support::batches(ROWS);
+    let ledger = ResultLedger::new();
+    let mut s = ResultStore::with_ledger(columns, &ledger);
+    for b in batches {
+        s.push(b);
+    }
+    filter(&mut s, 0, "<=20");
+    let scan = ask(&mut s, 0, "<=30").unwrap();
+    s.release_rows();
+    assert_eq!((s.shown(), s.is_filtered(), ledger.total()), (0, false, 0));
+    assert!(!s.awaits(&scan));
+    assert!(scan.run().is_none(), "the scan stopped");
+}
+
+#[test]
+fn rows_shown_newest_first_are_read_in_that_order() {
+    let (mut s, batches) = empty(ROWS);
+    for b in batches {
+        s.push_newest(b);
+    }
+    // The trim cuts into a batch, whose hidden rows must stay hidden.
+    assert_eq!(s.trim_oldest(3_001, usize::MAX), 1_999);
+    filter(&mut s, 2, "=0");
+    let newest_first: Vec<i64> = (2_000..=5_000).rev().step_by(10).collect();
+    assert_eq!(ids(&s), newest_first);
+}

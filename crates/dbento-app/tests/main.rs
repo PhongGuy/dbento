@@ -42,6 +42,7 @@ mod close_result;
 mod close_results_view;
 mod close_tab_ask;
 mod column_drift;
+mod column_filter_store;
 mod column_view;
 mod comment_toggle;
 mod commit_preview;
