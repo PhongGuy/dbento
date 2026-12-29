@@ -144,7 +144,8 @@ pub type FieldOpener = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 pub struct FilterField {
     /// The data column of the open field.
     pub open: Option<usize>,
-    /// The one input every field shares, drawn in the open field while it has the focus.
+    /// The one input every field shares, drawn in the open field while it or its
+    /// right-click menu has the focus.
     pub input: Entity<InputState>,
     /// Opens a data column's field.
     pub opener: FieldOpener,
@@ -1091,8 +1092,9 @@ impl ResultsDelegate {
             Some(_) => theme.danger,
         };
         let numeric = numeric_column(info);
+        // The input's right-click menu takes the focus but acts on a drawn input only.
         let live =
-            filter.open == Some(data) && filter.input.read(cx).focus_handle(cx).is_focused(window);
+            filter.open == Some(data) && filter.input.read(cx).has_selection_focus(window, cx);
         let opener = Rc::clone(&filter.opener);
         let menu_target = Rc::clone(&self.menu_target);
         let layer = layer

@@ -1,5 +1,7 @@
 //! The grid's filter row over a browsed table: where it shows and the mouse.
-use crate::support::filter::{FIELD, browsed, grid_focused, landed, open_field, selection, typed};
+use crate::support::filter::{
+    FIELD, browsed, editing, grid_focused, landed, open_field, selection, typed,
+};
 use crate::support::{click_id, label_of, opened, present};
 use dbento_app::settings::Density;
 use dbento_app::settings_store;
@@ -203,4 +205,77 @@ fn a_locator_has_no_field(cx: &mut TestAppContext) {
     assert_eq!(names, ["rowid", "a", "b"]);
     let shown = [0, 1, 2].map(|col: usize| present(cx, o.win, (FIELD, col)));
     assert_eq!(shown, [false, true, true]);
+}
+
+/// Right-clicks the open field of column 1 and picks its menu's `nth` command by keyboard.
+fn pick_in_field_menu(cx: &mut TestAppContext, o: &crate::support::Opened, nth: usize) {
+    cx.update_window(o.win, |_, w, cx| w.right_click((FIELD, 1usize), cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(present(cx, o.win, "popup-menu"), "the menu is open");
+    for _ in 0..nth {
+        cx.simulate_keystrokes(o.win, "down");
+    }
+    cx.simulate_keystrokes(o.win, "enter");
+    cx.run_until_parked();
+    assert!(!present(cx, o.win, "popup-menu"), "the menu is gone");
+}
+
+#[gpui_kit::test]
+fn the_open_fields_menu_pastes(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("bob".into()));
+    pick_in_field_menu(cx, &o, 3);
+    assert_eq!(typed(cx, &o), "bob");
+    // The keys are back in the field, whose text is the column's draft.
+    cx.simulate_input(o.win, "by");
+    cx.run_until_parked();
+    assert_eq!(
+        label_of(cx, o.win, (FIELD, 1usize)).as_deref(),
+        Some("Filter name: bobby")
+    );
+}
+
+#[gpui_kit::test]
+fn the_open_fields_menu_cuts(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    click_id(cx, o.win, (FIELD, 1usize));
+    // Longer than the field is wide: a click beside the text would drop the selection.
+    let text = "ann".repeat(40);
+    cx.simulate_input(o.win, &text);
+    cx.simulate_keystrokes(o.win, "secondary-a");
+    pick_in_field_menu(cx, &o, 1);
+    let clip = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!((typed(cx, &o).as_str(), clip), ("", Some(text)));
+}
+
+#[gpui_kit::test]
+fn typing_over_the_fields_menu_edits_no_cell(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    click_id(cx, o.win, "cell-0-1");
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.update_window(o.win, |_, w, cx| w.right_click((FIELD, 1usize), cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(present(cx, o.win, "popup-menu"));
+    cx.simulate_keystrokes(o.win, "z");
+    cx.run_until_parked();
+    assert!(!editing(cx, &o));
+    assert_eq!(open_field(cx, &o), Some(1));
+}
+
+#[gpui_kit::test]
+fn a_browse_that_ends_without_a_run_closes_its_field(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    let model = o.model(cx);
+    let run = model.read_with(cx, |m, _| m.run_id());
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_keystrokes(o.win, "secondary-/");
+    cx.run_until_parked();
+    assert!(!present(cx, o.win, (FIELD, 1usize)));
+    assert_eq!(model.read_with(cx, |m, _| m.run_id()), run, "no new run");
+    assert_eq!(open_field(cx, &o), None);
+    assert!(present(cx, o.win, "cell-0-1"), "the rows stay");
+    assert!(grid_focused(cx, &o));
 }

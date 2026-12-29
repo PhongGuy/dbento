@@ -163,10 +163,10 @@ impl ResultsPane {
         self.open_column_filter(data, window, cx);
     }
 
-    /// Whether typing goes to a filter field.
+    /// Whether typing goes to a filter field or to its right-click menu.
     pub(super) fn filter_focused(&self, window: &Window, cx: &App) -> bool {
         self.open_filter_column(cx).is_some()
-            && (self.filter_field.read(cx).focus_handle(cx)).is_focused(window)
+            && (self.filter_field.read(cx)).has_selection_focus(window, cx)
     }
 
     /// Closes the field, whose text stays a draft. The grid takes a focus the field had, unless

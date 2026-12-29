@@ -3001,6 +3001,10 @@ impl ResultsPane {
                 t.refresh(cx);
             });
         }
+        // Editing the SQL can end the browse without a run, and the filter row goes with it.
+        if !self.table.read(cx).delegate().filter_row(cx) {
+            self.close_filter_field(window, cx);
+        }
         // A hidden, shown, fitted or dragged column rebuilds the kit's columns; a changed set of
         // visible columns also moves what each selected index means, so it drops the selection.
         let view = self.column_view(cx).cloned();
