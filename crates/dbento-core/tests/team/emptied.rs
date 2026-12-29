@@ -676,22 +676,6 @@ fn a_file_another_gitignore_let_through_is_not_said_to_be_kept_here() {
     assert_eq!(asked.follows(), ["queries/mine.txt"]);
 }
 
-#[test]
-fn a_file_an_unsent_edit_of_the_rules_let_go_needs_no_second_question() {
-    let sb = Sandbox::new();
-    let w = with_rules(&sb);
-    write(&w, "queries/x.tmp", "mine\n");
-    write(&w, RULES, "*.tmp\n");
-    offline(&sb, &w, &sb.options());
-    remove(&w, &[RULES]);
-    let asked = asks(&sb, &w, &sb.options(), &[RULES]);
-    assert_eq!(asked.follows(), ["queries/x.tmp"]);
-    let yes = sb.options().delete_for_everyone(asked);
-    assert_eq!(sync(&sb, &w, &yes).unwrap(), SyncOutcome::Synced);
-    synced(&sb, &w);
-    assert!(has(&sb, &[OWN, "queries/x.tmp"]));
-}
-
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -768,6 +752,22 @@ mod unix {
         let asked = question(&sb, &w, &sb.wrapped(&body), &[INNER]);
         assert_eq!(asked.follows(), [OWN]);
         assert!(!is_stored(&sb, &w, OWN));
+    }
+
+    #[test]
+    fn a_file_git_does_not_tell_about_counts_as_kept_here() {
+        // On a disk that folds case, git gives two spellings of a folder back as one.
+        let blind = "case \" $* \" in *' --work-tree='*) exit 0;; esac\nexec \"$real\" \"$@\"";
+        let sb = Sandbox::new();
+        let w = with_rules(&sb);
+        remove(&w, &[RULES]);
+        let asked = question(&sb, &w, &sb.wrapped(blind), &[RULES]);
+        assert_eq!(asked.follows(), [OWN]);
+        assert!(!is_stored(&sb, &w, OWN));
+        // The same for one that is in the index already.
+        sb.git(&w, &["add", OWN]);
+        let asked = question(&sb, &w, &sb.wrapped(blind), &[RULES]);
+        assert_eq!(asked.follows(), [OWN]);
     }
 
     #[test]

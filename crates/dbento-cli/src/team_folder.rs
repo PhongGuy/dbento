@@ -231,6 +231,10 @@ async fn sync_once(
             };
             eprintln!("  {}{empty}", display_key(path));
         }
+        let rules = deletes.lost_rules().into_iter();
+        for path in rules.filter(|path| !files.contains(path)) {
+            eprintln!("  {} (gone or empty here)", display_key(&path));
+        }
         for path in deletes.follows() {
             eprintln!("  {} (would be sent)", display_key(&path));
         }
