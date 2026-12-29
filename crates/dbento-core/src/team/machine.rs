@@ -125,7 +125,7 @@ pub(crate) enum Input {
     Flush,
     /// The viewer answered the question of `Unconfirmed`.
     Answered,
-    /// A look found the missing files back in the folder, or that other files stay here than before.
+    /// A look found the missing files back in the folder.
     FilesBack,
     /// The viewer asked to retry whatever held the sync.
     Retry,

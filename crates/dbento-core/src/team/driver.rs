@@ -565,23 +565,16 @@ impl Driver {
         Ok(())
     }
 
-    /// Looks again at what stayed on this machine, if anything did. The folder watcher tells nothing
-    /// of a rule that changed, so a list that did lets a sync run.
+    /// Looks again at what stayed on this machine, if anything did. A user may have hidden it in the
+    /// exclude file, of which the folder watcher tells nothing.
     fn look_for_left_out(&mut self) {
         let well = *self.machine.state() == SyncState::Synced;
         if !well || self.report.left_out.is_empty() {
             return;
         }
-        let before = self.report.left_out.clone();
-        match self.list_left_out() {
-            Err(ended) => {
-                self.end(ended);
-                self.record_failure();
-            }
-            Ok(()) if self.report.left_out != before => {
-                self.machine.on(Input::FilesBack, Instant::now());
-            }
-            Ok(()) => return,
+        if let Err(ended) = self.list_left_out() {
+            self.end(ended);
+            self.record_failure();
         }
         self.show();
     }

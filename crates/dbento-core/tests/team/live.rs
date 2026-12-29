@@ -662,7 +662,7 @@ fn a_read_folder_whose_fetch_fails_reports_failed_not_read_only() {
 
 /// Watches the folder for `sync` as the app and `--watch` do, until the result is dropped.
 #[cfg(feature = "watch")]
-fn watched(ws: &std::path::Path, sync: &Arc<TeamSync>) -> dbento_core::WorkspaceWatcher {
+pub fn watched(ws: &std::path::Path, sync: &Arc<TeamSync>) -> dbento_core::WorkspaceWatcher {
     let target = Arc::downgrade(sync);
     dbento_core::WorkspaceWatcher::start(ws, move |event| {
         if let (dbento_core::WatchEvent::Changed, Some(sync)) = (event, target.upgrade()) {
@@ -674,7 +674,7 @@ fn watched(ws: &std::path::Path, sync: &Arc<TeamSync>) -> dbento_core::Workspace
 
 /// The same by looking, in a build without the watcher.
 #[cfg(not(feature = "watch"))]
-fn watched(ws: &std::path::Path, sync: &Arc<TeamSync>) -> std::sync::mpsc::Sender<()> {
+pub fn watched(ws: &std::path::Path, sync: &Arc<TeamSync>) -> std::sync::mpsc::Sender<()> {
     let (stop, stopped) = std::sync::mpsc::channel();
     let (query, target) = (ws.join("queries/q.sql"), Arc::downgrade(sync));
     std::thread::spawn(move || {

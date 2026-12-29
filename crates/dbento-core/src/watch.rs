@@ -1,9 +1,9 @@
 //! Watching a workspace folder for outside changes.
 //!
-//! `dbento.toml` and `.gitignore` are watched through a non-recursive watch on the folder, `queries/` through a
-//! recursive one and `snippets/` through a non-recursive one of its own. A debounced batch asks
-//! for a reread when it touches any of them; everything else in the folder (temp files, `.git`)
-//! is ignored, and a rescan notice always counts. Only `snippets/` may fail to be watched
+//! `dbento.toml` and `.gitignore` are watched through a non-recursive watch on the folder,
+//! `queries/` through a recursive one and `snippets/` through a non-recursive one of its own. A
+//! debounced batch asks for a reread when it touches any of them; everything else in the folder
+//! (temp files, `.git`) is ignored, and a rescan notice always counts. Only `snippets/` may fail to be watched
 //! without ending the rest.
 
 use notify_debouncer_full::notify::{

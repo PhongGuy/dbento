@@ -12,6 +12,8 @@ use dbento_core::{
 };
 
 use crate::deletes::{publish, question, sync, synced, team};
+#[cfg(feature = "watch")]
+use crate::live::eventually;
 use crate::live::{Live, live};
 use crate::stub::Reply;
 use crate::support::{Sandbox, read, write};
@@ -672,18 +674,43 @@ fn the_status_has_the_files_in_every_later_state_and_after_a_restart() {
     assert_eq!(names(&again), [NEW]);
 }
 
+#[cfg(feature = "watch")]
 #[test]
-fn a_rule_that_goes_is_noticed_without_the_watcher_and_the_file_is_sent() {
+fn a_rule_that_goes_ends_the_note_and_the_file_is_sent_by_itself() {
     let l = live("write");
-    let _sync = running(&l, "*.tmp\nqueries/\n", l.sb.options());
+    let sync = std::sync::Arc::new(running(&l, "*.tmp\nqueries/\n", l.sb.options()));
+    let watching = crate::live::watched(&l.ws, &sync);
     let from = l.seen.mark();
-    // Nothing tells of a change of this file.
     write(&l.ws, RULES, "*.tmp\n");
+    assert!(eventually(|| l.origin_show(NEW).as_deref() == Some("new\n")));
+    assert_eq!(l.origin_show(RULES).as_deref(), Some("*.tmp\n"));
     l.seen.wait(from, |s| {
         s.left_out.is_empty() && s.state == SyncState::Synced && !s.waiting
     });
-    assert_eq!(l.origin_show(NEW).as_deref(), Some("new\n"));
-    assert_eq!(l.origin_show(RULES).as_deref(), Some("*.tmp\n"));
+    drop(watching);
+}
+
+#[test]
+fn a_line_added_to_the_exclude_file_ends_the_note_without_a_sync() {
+    let l = live("write");
+    let sync = running(&l, "*.tmp\n", noted(&l));
+    let link = "queries/link.sql";
+    symlink("/nowhere", l.ws.join(link)).unwrap();
+    let from = l.seen.mark();
+    sync.flush();
+    l.seen
+        .wait(from, |s| s.state == SyncState::Synced && names(s) == [link]);
+    let before = read(l.sb.path(), "calls").unwrap().lines().count();
+    let from = l.seen.mark();
+    write(&l.ws, EXCLUDE, &format!("{link}\n"));
+    l.seen.wait(from, |s| s.left_out.is_empty());
+    std::thread::sleep(3 * OFTEN);
+    let calls = read(l.sb.path(), "calls").unwrap();
+    let mut since = calls.lines().skip(before);
+    assert!(!since.any(|call| call.contains("fetch")), "{calls}");
+    for status in l.seen.since(from) {
+        assert_eq!(status.state, SyncState::Synced);
+    }
 }
 
 /// The options of `l` whose git notes each call.
