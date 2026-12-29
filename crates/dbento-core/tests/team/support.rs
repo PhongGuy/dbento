@@ -194,6 +194,34 @@ impl Sandbox {
         )
     }
 
+    /// Options whose `git` runs `body` with `$real` as the real one.
+    #[cfg(unix)]
+    pub fn wrapped(&self, body: &str) -> GitOptions {
+        let body = format!("real='{}'\n{body}", real_git().display());
+        self.options().env("PATH", self.fake_git("fake", &body))
+    }
+
+    /// A copy of this sandbox whose `clones` have the copy's origin.
+    #[cfg(unix)]
+    pub fn copy(&self, clones: &[&str]) -> Sandbox {
+        let dir = TempDir::new().expect("tempdir");
+        let from = self.path().join(".");
+        let status = Command::new("cp")
+            .arg("-R")
+            .args([&from, &dir.path().to_owned()])
+            .status()
+            .expect("cp runs");
+        assert!(status.success(), "sandbox copied");
+        let (old, new) = (self.path().to_str(), dir.path().to_str());
+        for clone in clones {
+            let config = dir.path().join(clone).join(".git/config");
+            let text = fs::read_to_string(&config).expect("config");
+            let text = text.replace(old.expect("utf-8"), new.expect("utf-8"));
+            fs::write(config, text).expect("config");
+        }
+        Sandbox { dir }
+    }
+
     #[cfg(unix)]
     pub fn hook(&self, name: &str, body: &str) {
         self.script(&self.path().join("origin.git/hooks").join(name), body);

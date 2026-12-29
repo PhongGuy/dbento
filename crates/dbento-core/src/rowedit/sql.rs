@@ -569,7 +569,7 @@ impl<'a> Gen<'a> {
             (Param::Number(n), _) if n == "inf" => "9e999".to_owned(),
             (Param::Number(n), _) if n == "-inf" => "-9e999".to_owned(),
             (Param::Number(n) | Param::Text(n), Dialect::Sqlite) => {
-                format!("'{}'", n.replace('\'', "''"))
+                quote_literal(Engine::Sqlite, n)
             }
             (Param::Bytes(b), _) => {
                 let hex = pg_hex(b);

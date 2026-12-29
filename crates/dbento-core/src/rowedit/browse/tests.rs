@@ -5,9 +5,11 @@ use super::sorted::{
     number_ok, tuple_cmp,
 };
 use super::{
-    Browse, BrowseError, Keyset, Sort, SortValue, browse_sql, keyset_fits, keyset_refusal,
+    Browse, BrowseError, Keyset, Sort, SortValue, browse_count_sql, browse_sql, check_filter,
+    key_filter, keyset_fits, keyset_refusal,
 };
 use crate::CellRef;
+use crate::format::closes_unopened;
 use crate::rowedit::{EditColumn, EditTarget};
 use crate::{ColumnMeta, Engine, RelationRef};
 
@@ -614,7 +616,7 @@ fn values_the_engine_would_compare_differently_are_refused() {
     );
     let slash = browse_sql(&m, &after("title", false, txt("a\\b"), &id));
     if MYSQL_CONVERT_KEYABLE {
-        assert!(slash.unwrap().contains("CONVERT(X'615c62' USING utf8mb4)"));
+        assert!(slash.unwrap().contains("_utf8mb4 X'615c62'"));
     } else {
         assert_eq!(slash, Err(unkeyable("title")));
     }
@@ -783,16 +785,12 @@ fn a_sorted_sqlite_cursor_writes_only_bytes_that_must_be_a_blob() {
 }
 
 #[test]
-fn sqlite_text_holding_a_nul_is_refused() {
+fn sqlite_text_holding_a_nul_is_spelled_out_up_to_a_bound() {
     let l = lite();
-    assert_eq!(
-        browse_sql(&l, &after("title", false, txt("a\0b"), &[("id", num("7"))])),
-        Err(unkeyable("title"))
-    );
-    assert_eq!(
-        browse_sql(&l, &after("title", false, txt("a"), &[("id", txt("\0"))])),
-        Err(unkeyable("id"))
-    );
+    let past = |t: &str| browse_sql(&l, &after("title", false, txt(t), &[("id", num("7"))]));
+    let sql = past("a\0b").unwrap();
+    assert!(sql.contains("('a' || char(0) || 'b')"), "{sql}");
+    assert_eq!(past(&"\0".repeat(201)), Err(unkeyable("title")));
 }
 
 #[test]
@@ -829,7 +827,8 @@ fn keyset_fits_agrees_with_browse_sql_on_unsorted_sqlite_cursors() {
         (num("inf"), Err(unkeyable("b"))),
         (num("-inf"), Err(unkeyable("b"))),
         (num("1 OR 1=1"), Err(unkeyable("b"))),
-        (txt("a\0b"), Err(unkeyable("b"))),
+        (txt("a\0b"), Ok(())),
+        (txt(&"\0".repeat(201)), Err(unkeyable("b"))),
         (txt(&"a".repeat(8_193)), Err(unkeyable("b"))),
         (SortValue::Null, Err(BrowseError::Keyset)),
     ];
@@ -1456,7 +1455,6 @@ fn a_null_key_part_still_refuses_the_wrapped_continuation() {
 
 #[test]
 fn a_duckdb_filter_is_refused_only_when_duckdb_reads_it_as_open_or_as_several() {
-    use super::check_filter;
     for open in ["a = 'x", "a = \"x", "a = `x", "a = $$x", "a = 1 /* x"] {
         let r = check_filter(Engine::Duckdb, open);
         assert_eq!(r, Err(BrowseError::Unterminated), "{open}");
@@ -1469,4 +1467,259 @@ fn a_duckdb_filter_is_refused_only_when_duckdb_reads_it_as_open_or_as_several() 
     for one in ["`a;b` = 1", "a = 'x;' -- c", "a = 1 /* /* ; */ */"] {
         assert_eq!(check_filter(Engine::Duckdb, one), Ok(()), "{one}");
     }
+}
+
+#[test]
+fn a_where_text_cannot_close_the_parentheses_around_it() {
+    for engine in [
+        Engine::Postgres,
+        Engine::Mysql,
+        Engine::Sqlite,
+        Engine::Mssql,
+        Engine::Duckdb,
+        Engine::Libsql,
+    ] {
+        for (filter, closes) in [
+            ("a) OR (b", true),
+            (") OR (b", true),
+            ("a = 1)", true),
+            ("a = ')'", false),
+            ("\"a)b\" = 1", false),
+            ("a = 1 /* ) */", false),
+            ("(a) AND (b OR (c))", false),
+            ("a = 1 -- )", false),
+            ("a = 1 -- )\n) OR (b", true),
+        ] {
+            assert_eq!(
+                closes_unopened(engine, filter),
+                closes,
+                "{engine:?} {filter}"
+            );
+        }
+    }
+    for engine in [Engine::Sqlite, Engine::Libsql, Engine::Mssql] {
+        assert!(!closes_unopened(engine, "[a)b] = 1"), "{engine:?}");
+        assert!(closes_unopened(engine, "[(] = 1) OR (b"), "{engine:?}");
+    }
+    for engine in [
+        Engine::Sqlite,
+        Engine::Libsql,
+        Engine::Mysql,
+        Engine::Duckdb,
+    ] {
+        assert!(!closes_unopened(engine, "`a)b` = 1"), "{engine:?}");
+        assert!(closes_unopened(engine, "`(` = 1) OR (b"), "{engine:?}");
+    }
+    let browse = Browse::new(Some("true) OR (true".into()), None);
+    assert_eq!(browse_sql(&pg(), &browse), Err(BrowseError::Unbalanced));
+    assert_eq!(
+        browse_count_sql(&pg(), &browse),
+        Err(BrowseError::Unbalanced)
+    );
+    let checked = check_filter(Engine::Postgres, "true) OR (true");
+    assert_eq!(checked, Err(BrowseError::Unbalanced));
+}
+
+fn assert_closes(engine: Engine, cases: &[(&str, bool)]) {
+    for (filter, closes) in cases {
+        assert_eq!(
+            closes_unopened(engine, filter),
+            *closes,
+            "{engine:?} {filter}"
+        );
+    }
+}
+
+#[test]
+fn a_backslash_is_read_every_way_a_mysql_session_may_read_it() {
+    assert_closes(
+        Engine::Mysql,
+        &[
+            (r"a = 'it\'s (x)'", false),
+            (r"a = 'x\\') OR (b = 'y'", true),
+            (r"a = 'x\') OR (b = 'y'", true),
+            // A backslash never escapes in a name, whatever it does in the string beside it.
+            (r"`a\` = 'it\'s'", false),
+            (r"`a\` = 'it\'s') OR (b", true),
+            // With ANSI_QUOTES a double quote opens a name, and it ends at the next one.
+            (r#""a\" = 'it\'s') OR (b"#, true),
+            (r#"a = "x\" ) OR (b = "y""#, true),
+            // `delimiter` is a word like any other to the server.
+            ("a = 1 OR\ndelimiter = 2", false),
+            ("a = 1) OR (\ndelimiter = 2", true),
+            // A bracket quotes a name in MariaDB's MSSQL mode, and hides what it holds.
+            ("[(] = 1) OR (b", true),
+            ("[a]](] = 1) OR (b", true),
+        ],
+    );
+}
+
+#[test]
+fn a_mysql_comment_that_may_run_must_be_balanced_by_itself() {
+    assert_closes(
+        Engine::Mysql,
+        &[
+            ("a /*!50000 ) OR (b */", true),
+            ("a /*! AND (b) */", false),
+            ("a /*!50000 AND b = ')' */", false),
+            ("a /* plain */ /*M! ) OR (b */", true),
+            ("a /*M!100100 AND (b) */", false),
+            ("a /*!*/", false),
+            // Skipped by a server older than the version, run by a newer one.
+            ("a /*!99999 ( */ ) OR (b", true),
+            ("(a /*!99999 ) */", true),
+            // A line comment hides the end of the comment that runs.
+            ("a /*! -- */ ( \n */ ) OR (b", true),
+            ("a /*! # */ ( \n */ ) OR (b", true),
+            ("a /*! # note\n AND (b) */", false),
+            // So does a quote.
+            ("a /*! = '*/ ( /*' */ ) OR (b", true),
+            // One comment nested in it is counted by a server that skips it.
+            ("a /*! /* b */ c */", true),
+            ("a /*!99999 '/*' */ ( /* */ ) OR (b", true),
+            ("a /*! + 1 /*/ ( /* */ ) OR (b */", true),
+            // An optimizer hint is read by a scanner of its own.
+            ("a IN (SELECT /*+ BKA(t) */ b FROM t)", false),
+            ("a IN (SELECT /*+ \"*/ ( \" */ 1) ) OR (b /* \" */", true),
+            // Without backslash escapes the comment ends later than it seems to, and only the text
+            // past its seeming end leaves a quote open.
+            ("a /*! + 'x\\'' */ + ' */ ) OR (b = \"\\'\" /* ' */", true),
+            // A plain comment is never code.
+            ("a /* it's ( */", false),
+            ("a /* ( */ ) OR (b", true),
+        ],
+    );
+}
+
+#[test]
+fn a_postgres_text_is_read_with_backslash_escapes_on_and_off() {
+    assert_closes(
+        Engine::Postgres,
+        &[
+            (r"a = E'it\'s )'", false),
+            (r"a = E'it\'s') OR (b", true),
+            ("a = $$)$$ AND b = $q$ ) $$ $q$", false),
+            ("a = $$($$) OR (b", true),
+            (r"a = 'x\' ) OR (b = 'y'", true),
+            (r"a = 'x\\' AND (b)", false),
+            (r"a = 'x\') OR (b = 'y'", true),
+            // A string goes on after a line break, and keeps the escapes it opened with.
+            ("a = E'a'\n'\\'' ) OR (b = E'\\''", true),
+            ("a = E'a'\n'\\')' ", false),
+        ],
+    );
+}
+
+#[test]
+fn duckdb_and_sqlite_texts_are_read_by_their_own_rules() {
+    assert_closes(
+        Engine::Duckdb,
+        &[
+            ("a = $$)$$", false),
+            (r"a = E'it\'s )'", false),
+            ("a = 'x\\' ) OR (b = 'y'", true),
+            // Unlike on Postgres, a string on the next line does not keep the escapes.
+            ("a = E'a'\n'\\'' ) OR (b = E'\\''", false),
+            ("a = E'a'\n'\\') OR (b", true),
+        ],
+    );
+    for engine in [Engine::Sqlite, Engine::Libsql] {
+        assert_closes(
+            engine,
+            &[
+                (r"a = 'x\' AND (b)", false),
+                (r"a = 'x\') OR (b", true),
+                // The parentheses after a named parameter belong to its name, up to the first
+                // closing one.
+                ("a = $p(x)", false),
+                ("a = $p(() ) OR (b", true),
+                ("a = :p::q(() ) OR (b", true),
+                ("a = @p(() ) OR (b", true),
+                ("a = 1+#p(() ) OR (b", true),
+                ("a = ?1 AND (b)", false),
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_filter_is_refused_when_only_its_next_copy_closes_what_it_opens() {
+    // The wrapped union writes the filter twice, so a quote one copy opens ends in the other.
+    let t = lite_desc_key();
+    let next = after("k", true, num("5"), &[("k", num("5"))]);
+    assert_eq!(sql(&t, &next).matches("UNION ALL").count(), 1);
+    for filter in [
+        "k > 5) OR (v = '",
+        "k > 5) OR (v = \"",
+        "k > 5) OR (v = `",
+        "k > 5) OR ('*/' /*'",
+        "k > 5) OR (\"*/\" /*\"",
+        "k > 5) OR (v = ']' + ['",
+    ] {
+        let browse = Browse {
+            filter: Some(filter.to_owned()),
+            ..next.clone()
+        };
+        assert_eq!(
+            browse_sql(&t, &browse),
+            Err(BrowseError::Unterminated),
+            "{filter}"
+        );
+    }
+}
+
+#[test]
+fn a_filter_the_engine_would_stop_reading_is_refused() {
+    let refused = |t: &EditTarget, filter: &str| {
+        let engine = t.engine();
+        let browse = Browse::new(Some(filter.to_owned()), None);
+        let want = Err(BrowseError::Unterminated);
+        assert_eq!(check_filter(engine, filter), want, "{engine:?} {filter:?}");
+        assert_eq!(
+            browse_sql(t, &browse).map(drop),
+            want,
+            "{engine:?} {filter:?}"
+        );
+        assert_eq!(
+            browse_count_sql(t, &browse).map(drop),
+            want,
+            "{engine:?} {filter:?}"
+        );
+    };
+    let on = |engine| target(engine, "main", vec![col("id", "int", false)], &["id"], &[]);
+    for engine in [
+        Engine::Postgres,
+        Engine::Mysql,
+        Engine::Sqlite,
+        Engine::Libsql,
+        Engine::Duckdb,
+    ] {
+        for filter in ["id > 5) \0 (", "id > 5 -- \0", "id = 'a\0b'"] {
+            refused(&on(engine), filter);
+        }
+    }
+    // SQLite cannot read a parameter whose suffix never ends, and neither can the check.
+    for engine in [Engine::Sqlite, Engine::Libsql] {
+        for filter in ["id > 5) \0 $a(", "id > $a(", "id > $a(b c)"] {
+            refused(&on(engine), filter);
+        }
+    }
+}
+
+#[test]
+fn a_mysql_filter_by_a_text_with_a_nul_is_accepted() {
+    for (text, hex) in [("a\0b", "610062"), ("a\0\\b", "61005c62")] {
+        let filter = key_filter(Engine::Mysql, &[("title".to_owned(), txt(text))]).unwrap();
+        assert_eq!(filter, format!("`title` = _utf8mb4 X'{hex}'"));
+        assert_eq!(check_filter(Engine::Mysql, &filter), Ok(()), "{filter}");
+    }
+    // A sorted cursor pages past a NUL, and still refuses a backslash.
+    let next = |value| {
+        browse_sql(
+            &my(),
+            &after("title", false, txt(value), &[("id", num("1"))]),
+        )
+    };
+    assert!(next("a\0b").unwrap().contains("_utf8mb4 X'610062'"));
+    assert_eq!(next("a\0\\b"), Err(unkeyable("title")));
 }

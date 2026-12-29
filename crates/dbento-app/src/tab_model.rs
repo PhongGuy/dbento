@@ -13,8 +13,8 @@ use dbento_core::export::{
 };
 use dbento_core::message::{MessageError, MessageRead, SourceRef};
 use dbento_core::{
-    Applied, ApplyError, Browse, CancelHandle, CellRef, Change, ChangeOutcome, ColumnInfo,
-    ConnectError, EditBatch, EditTarget, EditValue, Engine, ExecuteError, ExplainMode,
+    Applied, ApplyError, Browse, BrowseError, CancelHandle, CellRef, Change, ChangeOutcome,
+    ColumnInfo, ConnectError, EditBatch, EditTarget, EditValue, Engine, ExecuteError, ExplainMode,
     ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind, Keyset,
     Outcome, ParamValues, Placeholder, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch,
     RowKey, Sort, SortValue, TxnState, Unguarded, Workspace, WriteQuestion, Writes, browse_sql,
@@ -114,6 +114,14 @@ pub(crate) const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
 /// How a failed reload's notice begins, so a later successful one can clear it.
 const RELOAD_FAILED: &str = "Could not reload";
+const KEY_UNWRITABLE: &str = "a row's key cannot be written as SQL";
+const STILL_LOADING: &str = "The table is still loading; stop it to run something else";
+const LOAD_DISCONNECTED: &str = "disconnected before the table loaded";
+const LOAD_STOPPED: &str = "stopped before the table loaded";
+const LOAD_FENCED: &str = "the connection changed before the table loaded";
+
+// A described table and its foreign keys, or why there is no description.
+type Landed = Result<(EditTarget, Vec<ForeignKey>), String>;
 
 /// The notice of a browse loaded again because its table's columns changed under it.
 pub const COLUMNS_RELOADED: &str =
@@ -799,7 +807,7 @@ pub struct TabModel {
     /// A restored table whose target the next run loads, with the browse it resumes.
     deferred_target: Option<(RelationRef, Browse)>,
     /// A landed description (or why there is none), waiting for `flush_browse` to act on it.
-    target_landed: Option<Result<(EditTarget, Vec<ForeignKey>), String>>,
+    target_landed: Option<(RelationRef, Landed)>,
     /// Why a table tab on an engine that cannot edit rows runs as a plain query.
     not_editable: Option<String>,
     filter_error: Option<String>,
@@ -1226,6 +1234,12 @@ impl TabModel {
             self.fresh_load(cx);
             return false;
         }
+        // The tab's text would show the table without the filter still being loaded.
+        if self.loads_filtered() {
+            self.notice = Some(STILL_LOADING.into());
+            cx.notify();
+            return false;
+        }
         self.abort_save(cx);
         // The new run replaces the one a queued target was waiting on, and the target with it.
         if std::mem::take(&mut self.target_queued) {
@@ -1399,16 +1413,16 @@ impl TabModel {
     /// a second Cancel fires the handle.
     /// A run still connecting gets a `Stop`, so it starts no statement.
     /// A table still being described stops loading instead: its catalog read is interrupted
-    /// and its answer dropped. With nothing executing, draining or loading, it does nothing.
+    /// and its answer dropped; one with a filter then waits for the next run, once `flush_browse`
+    /// is called. With nothing executing, draining or loading, it does nothing.
     pub fn cancel(&mut self) {
         self.refuse_more();
-        if self.target_pending.take().is_some() {
+        if let Some(rel) = self.target_pending.take() {
             // A target held behind a run has no read yet; the run is already being stopped.
             if !std::mem::take(&mut self.target_queued) {
                 self.fire_cancel();
             }
-            self.target_filter = None;
-            self.target_sort = None;
+            self.drop_target(rel, LOAD_STOPPED);
             return;
         }
         self.stop_loading();
@@ -1419,6 +1433,22 @@ impl TabModel {
         self.refuse_more();
         self.stop_asked |= self.running;
         self.stop_run();
+    }
+
+    // Ends the wait for `rel`. A filtered one lands as a failure, so the next run asks for it
+    // again instead of running the tab's text.
+    fn drop_target(&mut self, rel: RelationRef, why: &str) {
+        if self.target_filter.is_some() {
+            self.target_landed = Some((rel, Err(why.to_owned())));
+        } else {
+            self.target_sort = None;
+        }
+    }
+
+    // Whether a table is on its way whose rows a filter picks.
+    fn loads_filtered(&self) -> bool {
+        self.target_filter.is_some()
+            && (self.target_pending.is_some() || self.target_landed.is_some())
     }
 
     // A Stop marks the parked result and keeps rows from loading by themselves.
@@ -1591,6 +1621,14 @@ impl TabModel {
         self.read_only_level = None;
         self.error = None;
         self.failure = None;
+        // No pump is left to land a filtered table, so it waits for the next run from here.
+        if self.target_filter.is_some()
+            && let Some(rel) = self.target_pending.take()
+        {
+            self.target_queued = false;
+            self.drop_target(rel, LOAD_DISCONNECTED);
+        }
+        self.flush_browse(cx);
         closing
     }
 
@@ -1608,6 +1646,8 @@ impl TabModel {
             };
         }
         let closing = self.retire_runner(cx);
+        // A failure that waited for the retired run's end has nothing left to wait for.
+        self.flush_browse(cx);
         self.lost_settings |= std::mem::take(&mut self.settings_changed);
         self.spec.workspace = workspace;
         self.epoch += 1;
@@ -1735,6 +1775,22 @@ impl TabModel {
         if self.results.is_empty() && self.browse.is_none() && !shown_error {
             return true;
         }
+        self.forget_results(cx);
+        if let Some(browse) = self.browse_settings()
+            && let Some(state) = self.browse.take()
+        {
+            self.deferred_target = Some((state.target().relation().clone(), browse));
+            self.not_editable = None;
+            self.filter_error = None;
+            self.stale = false;
+            self.announce_fresh = false;
+        }
+        cx.notify();
+        true
+    }
+
+    // Leaves an idle tab with no results, as if never run; what it browses is the caller's.
+    fn forget_results(&mut self, cx: &mut Context<Self>) {
         self.flush_history(cx);
         // A new run id and fresh run make the pane drop its pick and start at the top.
         self.run_id += 1;
@@ -1759,17 +1815,6 @@ impl TabModel {
         if self.failure.is_none() {
             self.error = None;
         }
-        if let Some(browse) = self.browse_settings()
-            && let Some(state) = self.browse.take()
-        {
-            self.deferred_target = Some((state.target().relation().clone(), browse));
-            self.not_editable = None;
-            self.filter_error = None;
-            self.stale = false;
-            self.announce_fresh = false;
-        }
-        cx.notify();
-        true
     }
 
     /// Some when result `stmt` came from the tab's SQL in this connection epoch on the open,
@@ -1877,7 +1922,10 @@ impl TabModel {
 
     /// A browse state, or a table tab still loading its target.
     pub fn browses(&self) -> bool {
-        self.browse.is_some() || self.target_pending.is_some() || self.deferred_target.is_some()
+        self.browse.is_some()
+            || self.target_pending.is_some()
+            || self.target_landed.is_some()
+            || self.deferred_target.is_some()
     }
 
     // Asks the runner to close and drops it with its pump, resetting the run's state; the
@@ -1999,8 +2047,8 @@ impl TabModel {
                 self.stopping = false;
                 // A pending target will never be answered; parking the message ends the wait.
                 self.target_queued = false;
-                if self.target_pending.take().is_some() {
-                    self.target_landed = Some(Err(message.clone()));
+                if let Some(rel) = self.target_pending.take() {
+                    self.target_landed = Some((rel, Err(message.clone())));
                 }
                 self.end_export(|file, rows| ExportEnd::Failed {
                     file,
@@ -2381,7 +2429,7 @@ impl TabModel {
                 foreign_keys,
             } if self.target_pending.as_ref() == Some(&rel) => {
                 self.target_pending = None;
-                self.target_landed = Some(result.map(|t| (t, foreign_keys)));
+                self.target_landed = Some((rel, result.map(|t| (t, foreign_keys))));
             }
             Event::ExportProgress { export_id, rows } => {
                 if let Some(e) = self.export.as_mut().filter(|e| e.id == export_id) {
@@ -3025,6 +3073,7 @@ impl TabModel {
         self.target_filter = browse.filter;
         self.target_sort = browse.sort;
         self.deferred_target = None;
+        self.filter_error = None;
         cx.notify();
     }
 
@@ -3047,7 +3096,7 @@ impl TabModel {
             let b = state.browse();
             return Some(Browse::new(b.filter.clone(), b.sort.clone()));
         }
-        if self.target_pending.is_some() {
+        if self.target_pending.is_some() || self.target_landed.is_some() {
             return Some(Browse::new(
                 self.target_filter.clone(),
                 self.target_sort.clone(),
@@ -3130,8 +3179,7 @@ impl TabModel {
         if self.deferred_target.is_some()
             && let Some(Err(e)) = conn.map(|c| dbento_core::check_filter(c.engine(), filter))
         {
-            self.filter_error = Some(e.to_string());
-            cx.notify();
+            self.refuse_filter(filter, e.to_string(), cx);
             return false;
         }
         if let Some((rel, browse)) = self.deferred_target.take() {
@@ -3148,11 +3196,19 @@ impl TabModel {
         match state.with_filter(filter) {
             Ok(next) => self.guard(Discard::Filter(filter.to_owned()), next, cx),
             Err(e) => {
-                self.filter_error = Some(e.to_string());
-                cx.notify();
+                self.refuse_filter(filter, e.to_string(), cx);
                 false
             }
         }
+    }
+
+    // Shows why `filter` was not applied, with its text back in the filter bar to correct.
+    fn refuse_filter(&mut self, filter: &str, why: String, cx: &mut Context<Self>) {
+        self.filter_error = Some(why);
+        // Only the pane shows the reason, so one the last close hid comes back.
+        self.pane_closed = false;
+        cx.emit(BrowseEvent::Refused(filter.to_owned()));
+        cx.notify();
     }
 
     /// `with_next_sort` then `set_browse`; a valid sort with edits staged asks
@@ -3279,10 +3335,14 @@ impl TabModel {
     }
 
     // A run decided before its text matters: a fenced tab runs nothing (Some(false)) and a
-    // restored table tab loads its target (Some(true)). None lets the text run.
+    // restored table tab loads its target (Some(true)), as one already loading a filtered table
+    // goes on doing. None lets the text run.
     fn run_preempted(&mut self, cx: &mut Context<Self>) -> Option<bool> {
         if self.fence.is_some() {
             return Some(false);
+        }
+        if self.loads_filtered() {
+            return Some(true);
         }
         let (rel, browse) = self.deferred_target.take()?;
         self.load_target_browse(rel, browse, cx);
@@ -3385,7 +3445,9 @@ impl TabModel {
             // `set_browse` emits its run, so that run does not ask again.
             Discard::Filter(_) | Discard::Sort(_) | Discard::SetSort(_) => {
                 let next = match (&action, &self.browse) {
-                    (Discard::Filter(f), Some(state)) => state.with_filter(f).map_err(Some),
+                    (Discard::Filter(f), Some(state)) => {
+                        state.with_filter(f).map_err(|e| Some((f.clone(), e)))
+                    }
                     (Discard::Sort(c), Some(state)) => state.with_next_sort(c).map_err(|_| None),
                     (Discard::SetSort(s), Some(state)) => {
                         state.with_sort(s.clone()).map_err(|_| None)
@@ -3399,7 +3461,7 @@ impl TabModel {
                         self.banner = None;
                         self.set_browse(next, cx);
                     }
-                    Err(Some(e)) => self.filter_error = Some(e.to_string()),
+                    Err(Some((filter, e))) => self.refuse_filter(&filter, e.to_string(), cx),
                     Err(None) => {}
                 }
             }
@@ -4019,10 +4081,18 @@ impl TabModel {
                 dbento_core::key_filter(target.engine(), &key.parts()).map(|f| format!("({f})"))
             })
             .collect::<Option<Vec<_>>>()
-            .map(|terms| terms.join("\nOR "));
-        let sql = filter.and_then(|f| browse_sql(&target, &Browse::new(Some(f), None)).ok());
-        let Some(sql) = sql else {
-            return false;
+            .map(|terms| terms.join("\nOR "))
+            .ok_or_else(|| KEY_UNWRITABLE.to_owned());
+        let sql = filter.and_then(|f| {
+            browse_sql(&target, &Browse::new(Some(f), None)).map_err(|e| e.to_string())
+        });
+        let sql = match sql {
+            Ok(sql) => sql,
+            Err(why) => {
+                self.notice = Some(format!("{RELOAD_FAILED}: {why}"));
+                cx.notify();
+                return false;
+            }
         };
         let spec = self.spec.clone();
         let max_rows = keys.len() as u64;
@@ -4545,20 +4615,56 @@ impl TabModel {
     }
 
     /// Turns a landed target and its keys into a `BrowseState` carrying the pending filter (if
-    /// any) and browses it, or emits `BrowseEvent::Unavailable(message)`. The pump calls it
-    /// after applying events.
+    /// any) and browses it. On failure a tab with a filter holds it unrun with the reason, and one
+    /// without emits `BrowseEvent::Unavailable(message)`. The pump calls it after applying events.
     pub fn flush_browse(&mut self, cx: &mut Context<Self>) {
-        let Some(landed) = self.target_landed.take() else {
+        let Some((rel, landed)) = self.target_landed.take() else {
             return;
         };
-        let browse = Browse::new(self.target_filter.take(), self.target_sort.take());
+        let mut browse = Browse::new(self.target_filter.take(), self.target_sort.take());
         let state = landed.and_then(|(t, keys)| {
-            BrowseState::new(t, browse)
+            BrowseState::new(t, browse.clone())
                 .map(|s| s.with_foreign_keys(keys))
-                .map_err(|e| e.to_string())
+                .map_err(|e| {
+                    // A refused sort has no bar to correct it in, so a held tab lets it go.
+                    if matches!(
+                        e,
+                        BrowseError::UnknownSort { .. } | BrowseError::Unsortable { .. }
+                    ) {
+                        browse.sort = None;
+                    }
+                    e.to_string()
+                })
         });
         match state {
             Ok(state) => self.set_browse(state, cx),
+            // The plain SQL would show every row as if the filter had picked them, so the tab
+            // waits for a corrected filter, or an empty one, with no earlier table's rows shown.
+            // A run being stopped lands its end first, which flushes this again.
+            Err(message) if browse.filter.is_some() && self.running => {
+                self.target_filter = browse.filter;
+                self.target_sort = browse.sort;
+                self.target_landed = Some((rel, Err(message)));
+            }
+            // Staged edits keep their table as it was; one that was reloading stays unsaveable.
+            Err(message)
+                if browse.filter.is_some() && self.browse.is_some() && !self.edits.is_empty() =>
+            {
+                self.stale = std::mem::take(&mut self.announce_fresh);
+                self.notice = Some(format!("{} did not open: {message}", rel.name()));
+                cx.emit(BrowseEvent::Stayed);
+                cx.notify();
+            }
+            Err(message) if browse.filter.is_some() => {
+                let filter = browse.filter.clone().unwrap_or_default();
+                self.announce_fresh = false;
+                self.stale = false;
+                self.browse = None;
+                self.edits.clear();
+                self.forget_results(cx);
+                self.deferred_target = Some((rel, browse));
+                self.refuse_filter(&filter, message, cx);
+            }
             Err(message) => {
                 self.announce_fresh = false;
                 // An engine that cannot edit says so on a lasting chip, not the passing notice.
@@ -4580,16 +4686,17 @@ impl TabModel {
     }
 
     // Asks for the target held behind a run once that run has ended.
-    fn flush_target(&mut self) {
+    fn flush_target(&mut self, cx: &mut Context<Self>) {
         if !self.target_queued || self.session_busy() {
             return;
         }
         self.target_queued = false;
         // A fence that landed while the target waited drops it rather than send it.
         if self.fence.is_some() {
-            self.target_pending = None;
-            self.target_filter = None;
-            self.target_sort = None;
+            if let Some(rel) = self.target_pending.take() {
+                self.drop_target(rel, LOAD_FENCED);
+                self.flush_browse(cx);
+            }
             return;
         }
         if let (Some(rel), Some(r)) = (&self.target_pending, &self.runner) {
@@ -5026,7 +5133,8 @@ impl TabModel {
 
     // The body of `continue_browse`, shared with the continuation a scroll starts.
     fn start_continuation(&mut self, origin: Origin, cx: &mut Context<Self>) -> bool {
-        if self.fence.is_some() {
+        // Rows a filtered table is about to replace load no further.
+        if self.fence.is_some() || self.loads_filtered() {
             return false;
         }
         // A continuation implies the browse, the row limit and the expired cap unpacked here.
@@ -5798,7 +5906,7 @@ impl TabModel {
                     m.flush_txn(cx);
                     m.flush_schema(cx);
                     m.flush_stale(cx);
-                    m.flush_target();
+                    m.flush_target(cx);
                     m.flush_follow(cx);
                     cx.notify();
                 });

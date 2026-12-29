@@ -271,15 +271,18 @@ fn with_team_snippets(sb: &Sandbox) -> PathBuf {
 }
 
 /// Asserts that a save is refused for the snippets folder and changes neither HEAD nor the index.
-fn refused_untouched(sb: &Sandbox, w: &Path, what: &str) {
+fn refused_untouched(sb: &Sandbox, w: &Path, is: &str, what: &str) {
     let staged = || sb.git(w, &["diff", "--cached", "--name-status"]);
     let before = (sb.rev(w, "HEAD"), staged());
     let err = commit(sb, w).unwrap_err();
-    assert!(matches!(err, SyncError::UnusableSnippets), "{what}: {err}");
-    assert_eq!(
-        err.to_string(),
-        "snippets must be a readable folder and not a link; nothing was synced",
-        "{what}"
+    assert!(
+        matches!(&err, SyncError::UnusableFolder { path, .. } if path == "snippets"),
+        "{what}: {err}"
+    );
+    let said = err.to_string();
+    assert!(
+        said.starts_with(&format!("\"snippets\" {is}. ")),
+        "{what}: {said}"
     );
     assert_eq!((sb.rev(w, "HEAD"), staged()), before, "{what}");
 }
@@ -299,7 +302,12 @@ fn a_link_in_place_of_team_snippets_is_refused_and_never_read_through() {
             }
             fs::remove_dir_all(w.join("snippets")).unwrap();
             std::os::unix::fs::symlink(&away, w.join("snippets")).unwrap();
-            refused_untouched(&sb, &w, &format!("{rule:?} {names:?}"));
+            refused_untouched(
+                &sb,
+                &w,
+                "is a link, not a folder",
+                &format!("{rule:?} {names:?}"),
+            );
         }
     }
 }
@@ -310,9 +318,14 @@ fn a_file_in_place_of_team_snippets_is_refused() {
     let w = with_team_snippets(&sb);
     fs::remove_dir_all(w.join("snippets")).unwrap();
     write(&w, "snippets", "not a folder\n");
-    refused_untouched(&sb, &w, "known to HEAD and the index");
+    refused_untouched(
+        &sb,
+        &w,
+        "is a file, not a folder",
+        "known to HEAD and the index",
+    );
     sb.git(&w, &["rm", "-rq", "--cached", "snippets"]);
-    refused_untouched(&sb, &w, "known to HEAD alone");
+    refused_untouched(&sb, &w, "is a file, not a folder", "known to HEAD alone");
     // Removing it is a delete like any other.
     fs::remove_file(w.join("snippets")).unwrap();
     assert!(commit(&sb, &w).unwrap());
@@ -334,7 +347,7 @@ fn a_snippets_folder_that_cannot_be_read_is_not_taken_for_empty() {
         if bits == 0 && fs::read_dir(&dir).is_ok() {
             return;
         }
-        refused_untouched(&sb, &w, &format!("{bits:o}"));
+        refused_untouched(&sb, &w, "cannot be read", &format!("{bits:o}"));
     }
     mode(0o755);
     assert!(commit(&sb, &w).unwrap());

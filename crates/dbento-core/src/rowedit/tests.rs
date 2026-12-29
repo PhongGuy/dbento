@@ -830,7 +830,7 @@ fn mysql_binds_question_marks_with_bytes_through_unhex_and_renders_literals() {
     );
     assert_eq!(
         render_sql(&b),
-        "UPDATE `shop`.`t``x` SET `title` = CONVERT(X'69742773205c206f6b' USING utf8mb4), `pic` = X'00ff' WHERE `id` = '7';"
+        "UPDATE `shop`.`t``x` SET `title` = _utf8mb4 X'69742773205c206f6b', `pic` = X'00ff' WHERE `id` = '7';"
     );
 }
 

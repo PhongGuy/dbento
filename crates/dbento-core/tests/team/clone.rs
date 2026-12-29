@@ -4,7 +4,7 @@ use dbento_core::{Binding, CloneError, Role, clone, unpushed};
 
 use crate::support::{PUBLIC_URL, Sandbox, binding, read, write};
 
-const IGNORED: [&str; 11] = [
+const IGNORED: [&str; 14] = [
     "*.db",
     "*.sqlite",
     "*.sqlite3",
@@ -16,6 +16,9 @@ const IGNORED: [&str; 11] = [
     "*.key",
     "*.p12",
     "*.pfx",
+    ".dbento-export-*",
+    "*.wal",
+    "*.db3",
 ];
 
 #[test]

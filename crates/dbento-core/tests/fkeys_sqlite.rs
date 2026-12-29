@@ -185,7 +185,7 @@ fn key_filter_quotes_columns_and_writes_untyped_literals() {
     ];
     assert_eq!(
         key_filter(Engine::Mysql, &my).as_deref(),
-        Some("`AlbumId` = CONVERT(X'615c62' USING utf8mb4) AND `b` = X'01ab'")
+        Some("`AlbumId` = _utf8mb4 X'615c62' AND `b` = X'01ab'")
     );
     assert_eq!(
         key_filter(Engine::Postgres, &[("id".to_owned(), t("5"))]).as_deref(),
@@ -264,7 +264,10 @@ fn a_sqlite_key_filter_writes_numbers_bare_and_refuses_what_it_cannot_write() {
     assert_eq!(one(SortValue::Number("inf".into())), None);
     assert_eq!(one(SortValue::Number("1 OR 1".into())), None);
     assert_eq!(one(SortValue::Number("9".repeat(8193))), None);
-    assert_eq!(one(SortValue::Text("a\0b".into())), None);
+    assert_eq!(
+        one(SortValue::Text("a\0b".into())).as_deref(),
+        Some("id = ('a' || char(0) || 'b')")
+    );
 }
 
 #[test]
@@ -345,7 +348,10 @@ fn a_sqlite_referencing_filter_applies_the_parent_affinity_to_the_child_column()
     assert_eq!(one(SortValue::Null, "INTEGER"), None);
     assert_eq!(one(n("inf"), "INTEGER"), None);
     assert_eq!(one(n("1 OR 1"), "INTEGER"), None);
-    assert_eq!(one(t("a\0b"), "TEXT"), None);
+    assert_eq!(
+        one(t("a\0b"), "BLOB").as_deref(),
+        Some("pid = ('a' || char(0) || 'b') COLLATE BINARY AND typeof(pid) = 'text'")
+    );
     assert_eq!(referencing_filter(Engine::Sqlite, &[]), None);
     let pair = [refs("pa", n("1"), "INTEGER"), refs("p b", t("x"), "TEXT")];
     assert_eq!(

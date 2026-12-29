@@ -27,6 +27,50 @@ pub(crate) struct Tok {
     pub(crate) range: std::ops::Range<usize>,
 }
 
+/// Which quotes of a MySQL text hide what they hold, as the session's `sql_mode` decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MysqlQuotes {
+    /// Whether a backslash escapes in a `'` string.
+    single_escapes: bool,
+    /// Whether a backslash escapes between `"`, which it never does where they quote a name.
+    double_escapes: bool,
+    /// Whether `[` opens a quoted name, as in MariaDB's `MSSQL` mode.
+    brackets: bool,
+}
+
+impl MysqlQuotes {
+    /// Every reading a session can have: the default, `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES`,
+    /// then the last two with brackets, whose mode always sets `ANSI_QUOTES`.
+    pub(crate) const ALL: [Self; 5] = [
+        Self::new(true, true, false),
+        Self::new(true, false, false),
+        Self::new(false, false, false),
+        Self::new(true, false, true),
+        Self::new(false, false, true),
+    ];
+
+    const fn new(single_escapes: bool, double_escapes: bool, brackets: bool) -> Self {
+        Self {
+            single_escapes,
+            double_escapes,
+            brackets,
+        }
+    }
+}
+
+/// What the lexer is told of the session or server that will read the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// What every session reads alike: MySQL text that they read apart does not lex.
+    Any,
+    /// Postgres with a backslash escaping in plain strings too.
+    PostgresEscapes,
+    /// MySQL as the server reads it in a session with these quotes, `DELIMITER` a plain word.
+    Mysql(MysqlQuotes),
+    /// SQLite with the parentheses after a named parameter read as part of its name.
+    SqliteSuffixes,
+}
+
 /// Contiguous tokens covering all of `sql`; None on an unterminated string, quoted
 /// identifier, dollar quote or block comment, and on MySQL text whose token boundaries
 /// depend on the session (a backslash in a string, a `DELIMITER` line).
@@ -47,22 +91,46 @@ pub(crate) fn lex_to(engine: Engine, sql: &str, upto: usize) -> Option<Vec<Tok>>
         Engine::Libsql => return lex_to(Engine::Sqlite, sql, upto),
         Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Duckdb => {}
     }
-    tokens(engine, sql, upto, false)
+    tokens(engine, sql, upto, Reading::Any)
 }
 
 /// [`lex_to`] for Postgres in a session with `standard_conforming_strings` off, where a backslash
 /// escapes in plain strings too.
 pub(crate) fn lex_escaped(sql: &str, upto: usize) -> Option<Vec<Tok>> {
-    tokens(Engine::Postgres, sql, upto, true)
+    tokens(Engine::Postgres, sql, upto, Reading::PostgresEscapes)
 }
 
-fn tokens(engine: Engine, sql: &str, upto: usize, escapes: bool) -> Option<Vec<Tok>> {
+/// The tokens of MySQL text in a session with these `quotes`, and whether they cover all of it.
+/// They stop short only at a quote or comment that is unterminated there.
+pub(crate) fn lex_mysql(sql: &str, quotes: MysqlQuotes) -> (Vec<Tok>, bool) {
+    scan(Engine::Mysql, sql, sql.len(), Reading::Mysql(quotes))
+}
+
+/// [`lex`] for SQLite and libSQL with `$name(suffix)` as the one parameter it is to them; None also
+/// where the suffix does not end.
+pub(crate) fn lex_sqlite(sql: &str) -> Option<Vec<Tok>> {
+    tokens(Engine::Sqlite, sql, sql.len(), Reading::SqliteSuffixes)
+}
+
+fn tokens(engine: Engine, sql: &str, upto: usize, reading: Reading) -> Option<Vec<Tok>> {
+    let (toks, complete) = scan(engine, sql, upto, reading);
+    complete.then_some(toks)
+}
+
+/// The tokens up to the first one that does not lex, and whether there was none.
+fn scan(engine: Engine, sql: &str, upto: usize, reading: Reading) -> (Vec<Tok>, bool) {
     let mut toks = Vec::new();
     let mut i = 0;
     while i < upto.min(sql.len()) {
-        let (kind, end) = next(engine, sql, i, escapes)?;
-        if engine == Engine::Mysql && kind == Kind::Word && delimiter_line(sql, i, end) {
-            return None;
+        let Some((kind, end)) = next(engine, sql, i, reading) else {
+            return (toks, false);
+        };
+        if engine == Engine::Mysql
+            && reading == Reading::Any
+            && kind == Kind::Word
+            && delimiter_line(sql, i, end)
+        {
+            return (toks, false);
         }
         toks.push(Tok {
             kind,
@@ -70,7 +138,7 @@ fn tokens(engine: Engine, sql: &str, upto: usize, escapes: bool) -> Option<Vec<T
         });
         i = end;
     }
-    Some(toks)
+    (toks, true)
 }
 
 // `tsql_tokens` reads T-SQL as the server does and runs an unterminated token to the end, so
@@ -135,12 +203,13 @@ fn pg_like(engine: Engine) -> bool {
 }
 
 // Every token ends on an ASCII byte or at the end of input, and non-ASCII bytes are
-// always inside a word, number, quote or comment, so byte offsets stay on char boundaries. With
-// `escapes` a backslash escapes in plain strings.
-fn next(engine: Engine, sql: &str, i: usize, escapes: bool) -> Option<(Kind, usize)> {
+// always inside a word, number, quote or comment, so byte offsets stay on char boundaries.
+fn next(engine: Engine, sql: &str, i: usize, reading: Reading) -> Option<(Kind, usize)> {
     let b = sql.as_bytes();
     let pg = pg_like(engine);
     let my = engine == Engine::Mysql;
+    let suffixes = reading == Reading::SqliteSuffixes;
+    let brackets = matches!(reading, Reading::Mysql(quotes) if quotes.brackets);
     let at = |j: usize| b.get(j).copied().unwrap_or(0);
     // The `\r` of a CRLF stays with the comment, so the layout keeps the line ending as it is.
     let line_end = || {
@@ -156,14 +225,18 @@ fn next(engine: Engine, sql: &str, i: usize, escapes: bool) -> Option<(Kind, usi
         }
         b'#' if my => (Kind::LineComment, line_end()),
         b'/' if at(i + 1) == b'*' => (Kind::BlockComment, block_comment(b, i, pg)?),
-        b'\'' | b'"' if my => (Kind::String, mysql_string(b, i)?),
-        b'\'' => (Kind::String, quoted(b, i, b'\'', escapes)?),
+        b'\'' | b'"' if my => (Kind::String, mysql_string(b, i, reading)?),
+        b'\'' => {
+            let escapes = reading == Reading::PostgresEscapes;
+            (Kind::String, quoted(b, i, b'\'', escapes)?)
+        }
         b'"' => (Kind::QuotedIdent, quoted(b, i, b'"', false)?),
         b'`' if engine != Engine::Postgres => (Kind::QuotedIdent, quoted(b, i, b'`', false)?),
         b'[' if engine == Engine::Sqlite => {
             let end = b[i..].iter().position(|&c| c == b']')?;
             (Kind::QuotedIdent, i + end + 1)
         }
+        b'[' if brackets => (Kind::QuotedIdent, quoted(b, i, b']', false)?),
         b'(' | b')' | b',' | b';' => (Kind::Punct, i + 1),
         b'[' | b']' if engine != Engine::Sqlite => (Kind::Punct, i + 1),
         b'.' if !at(i + 1).is_ascii_digit() => (Kind::Punct, i + 1),
@@ -179,13 +252,18 @@ fn next(engine: Engine, sql: &str, i: usize, escapes: bool) -> Option<(Kind, usi
         b'$' if my => (Kind::Word, run(b, i, is_word_char)),
         b'?' if !pg => (Kind::Param, run(b, i + 1, |c| c.is_ascii_digit())),
         b'@' if my && at(i + 1) == b'@' => (Kind::Param, run(b, i + 2, is_word_char)),
-        b'@' if my && matches!(at(i + 1), b'\'' | b'"') => (Kind::Param, mysql_string(b, i + 1)?),
+        b'@' if my && matches!(at(i + 1), b'\'' | b'"') => {
+            (Kind::Param, mysql_string(b, i + 1, reading)?)
+        }
         b'@' if my && at(i + 1) == b'`' => (Kind::Param, quoted(b, i + 1, b'`', false)?),
+        b':' | b'@' | b'$' | b'#' if suffixes && is_word_char(at(i + 1)) => {
+            (Kind::Param, sqlite_param(b, i)?)
+        }
         b':' | b'@' | b'$' if !pg && (!my || c == b'@') && is_word_char(at(i + 1)) => {
             (Kind::Param, run(b, i + 1, is_word_char))
         }
-        _ if is_word_start(c) => word_or_prefixed(b, i, engine, escapes)?,
-        _ if is_op_byte(c, engine) => (Kind::Op, op_run(b, i, engine)),
+        _ if is_word_start(c) => word_or_prefixed(b, i, engine, reading)?,
+        _ if is_op_byte(c, engine) => (Kind::Op, op_run(b, i, engine, suffixes)),
         _ => (Kind::Op, i + 1),
     })
 }
@@ -218,11 +296,36 @@ fn quoted(b: &[u8], i: usize, close: u8, backslash: bool) -> Option<usize> {
     None
 }
 
-/// End of a MySQL `'` or `"` string opened at `i`; None when it holds a backslash, since
-/// whether that escapes the quote depends on the session's `sql_mode`.
-fn mysql_string(b: &[u8], i: usize) -> Option<usize> {
+/// End of what a MySQL `'` or `"` opens at `i`. Unless the `reading` knows the session, None when
+/// it holds a backslash, since whether that escapes the quote depends on the `sql_mode`.
+fn mysql_string(b: &[u8], i: usize, reading: Reading) -> Option<usize> {
+    if let Reading::Mysql(quotes) = reading {
+        let escapes = match b[i] {
+            b'"' => quotes.double_escapes,
+            _ => quotes.single_escapes,
+        };
+        return quoted(b, i, b[i], escapes);
+    }
     let end = quoted(b, i, b[i], false)?;
     (!b[i..end].contains(&b'\\')).then_some(end)
+}
+
+/// End of the SQLite parameter opened at `i`, whose name goes on over `::` and ends after one
+/// `(suffix)`; None when a space or the end of the text comes before the `)`.
+fn sqlite_param(b: &[u8], i: usize) -> Option<usize> {
+    let mut j = i + 1;
+    loop {
+        match b.get(j) {
+            Some(&c) if is_word_char(c) => j += 1,
+            Some(b':') if b.get(j + 1) == Some(&b':') => j += 2,
+            Some(b'(') => {
+                let ends = |c: &u8| matches!(c, b')' | b' ' | b'\t'..=b'\r' | 0);
+                let end = j + b[j..].iter().position(ends)?;
+                return (b[end] == b')').then_some(end + 1);
+            }
+            _ => return Some(j),
+        }
+    }
 }
 
 fn block_comment(b: &[u8], i: usize, nest: bool) -> Option<usize> {
@@ -281,9 +384,9 @@ fn dollar_quote(sql: &str, i: usize) -> Option<Option<usize>> {
 }
 
 // A Postgres `e`, `b`, `x`, `n` or `U&` prefix (MySQL: `b`, `x`, `n`; SQLite: `x`) touching
-// a quote is part of that literal; splitting them would let the layout insert a space. With
-// `escapes` a backslash escapes in an `n` string as in a plain one.
-fn word_or_prefixed(b: &[u8], i: usize, engine: Engine, escapes: bool) -> Option<(Kind, usize)> {
+// a quote is part of that literal; splitting them would let the layout insert a space. A
+// backslash escapes in an `n` string where it does in a plain one.
+fn word_or_prefixed(b: &[u8], i: usize, engine: Engine, reading: Reading) -> Option<(Kind, usize)> {
     let pg = pg_like(engine);
     let end = run(b, i, is_word_char);
     let word = b[i..end].to_ascii_lowercase();
@@ -302,9 +405,10 @@ fn word_or_prefixed(b: &[u8], i: usize, engine: Engine, escapes: bool) -> Option
     };
     if next == Some(b'\'') && prefix.contains(&&word[..]) {
         if engine == Engine::Mysql {
-            return Some((Kind::String, mysql_string(b, end)?));
+            return Some((Kind::String, mysql_string(b, end, reading)?));
         }
-        let backslash = pg && (word == b"e" || (escapes && word == b"n"));
+        let backslash =
+            pg && (word == b"e" || (reading == Reading::PostgresEscapes && word == b"n"));
         return Some((Kind::String, quoted(b, end, b'\'', backslash)?));
     }
     if pg && word == b"u" && next == Some(b'&') {
@@ -335,8 +439,9 @@ fn is_op_byte(c: u8, engine: Engine) -> bool {
     c.is_ascii_punctuation() && !claimed.contains(&c)
 }
 
-// An operator run stops where a comment starts, and off Postgres where a parameter starts.
-fn op_run(b: &[u8], i: usize, engine: Engine) -> usize {
+// An operator run stops where a comment starts, and off Postgres where a parameter starts, a `#`
+// one only when parameters are read with their `suffixes`.
+fn op_run(b: &[u8], i: usize, engine: Engine, suffixes: bool) -> usize {
     let my = engine == Engine::Mysql;
     let mut j = i + 1;
     while let Some(&c) = b.get(j) {
@@ -355,7 +460,10 @@ fn op_run(b: &[u8], i: usize, engine: Engine) -> usize {
             | Engine::Redis
             | Engine::Dynamodb
             | Engine::S3
-            | Engine::Libsql => c == b'?' || (matches!(c, b':' | b'@') && is_word_char(next)),
+            | Engine::Libsql => {
+                let named = matches!(c, b':' | b'@') || (suffixes && c == b'#');
+                c == b'?' || (named && is_word_char(next))
+            }
         };
         if !is_op_byte(c, engine) || comment || param {
             break;

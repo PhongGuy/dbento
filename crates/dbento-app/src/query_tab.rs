@@ -948,7 +948,19 @@ impl QueryTab {
                     let kind = ui::NoticeKind::Info;
                     ui::notice(window, cx, ui::Notice { text, kind });
                 }
-                BrowseEvent::Cleared => {}
+                // The hop had already named the tab after the other table and shown its select.
+                BrowseEvent::Stayed => {
+                    let at = this.model.read(cx).browse().map(|b| {
+                        let rel = b.target().relation().clone();
+                        (rel, b.sql().to_owned())
+                    });
+                    if let Some((rel, sql)) = at {
+                        this.set_origin(rel);
+                        this.set_sql(&sql, window, cx);
+                        this.mark_saved(cx);
+                    }
+                }
+                BrowseEvent::Cleared | BrowseEvent::Refused(_) => {}
             },
         );
         let open_table = cx.subscribe(&results, |_, _, e: &OpenTable, cx| {
@@ -1764,6 +1776,8 @@ impl QueryTab {
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| {
             m.cancel();
+            // A filtered table whose load this stopped waits for the next run at once.
+            m.flush_browse(cx);
             cx.notify();
         });
     }
