@@ -88,6 +88,8 @@ fn keep_on_a_running_statement_leaves_the_file_locked(cx: &mut TestAppContext) {
         present(cx, o.win, "confirm-dialog"),
         "the unlock asks first"
     );
+    let button = label_of(cx, o.win, "discard-close");
+    assert_eq!(button.as_deref(), Some("Unlock"));
     click_id(cx, o.win, "discard-keep");
     assert_eq!(badge(cx, &o).as_deref(), Some("Read-only"));
     let running = o.shell.read_with(cx, |s, cx| {

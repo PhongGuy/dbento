@@ -121,7 +121,7 @@ use crate::shell_link::{self, ShellLinkAction};
 use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
 use crate::snippet_store::SnippetStore;
 use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
-use crate::staged::discard_title;
+use crate::staged::{discard_drops, discard_title};
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
 use crate::tab_model::{
     AutoPause, BrowseStarted, CapView, Closing, Expiry, SWITCH_WHILE_RUNNING, SchemaChanged,
@@ -1304,11 +1304,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (title, mut parts) = match staged {
-            0 => ("Close Dbento?".to_owned(), Vec::new()),
+        let (title, go, mut parts) = match staged {
+            0 => ("Close Dbento?".to_owned(), "Close", Vec::new()),
             n => (
                 discard_title(n),
-                vec!["Closing Dbento drops them.".to_owned()],
+                "Discard",
+                vec![discard_drops("Closing Dbento", n)],
             ),
         };
         parts.extend(draft_detail("Closing Dbento", drafts));
@@ -1320,7 +1321,10 @@ impl Shell {
         self.ask_once(
             title,
             detail,
-            "Keep open",
+            Answers {
+                keep: "Keep open",
+                go,
+            },
             window,
             cx,
             |shell, window, cx| shell.close_unasked(window, cx),
@@ -1331,12 +1335,12 @@ impl Shell {
     }
 
     // Asks `ask_discard`'s question unless one is already on screen, running `close` on the
-    // shell when the answer is Close. A question withdrawn meanwhile counts as Keep.
+    // shell when the answer is `answers.go`. A question withdrawn meanwhile counts as Keep.
     fn ask_once(
         &mut self,
         title: impl Into<SharedString>,
         detail: impl Into<SharedString>,
-        keep: &'static str,
+        answers: Answers,
         window: &mut Window,
         cx: &mut Context<Self>,
         close: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -1344,7 +1348,7 @@ impl Shell {
         self.ask_or_save(
             title,
             detail,
-            keep,
+            answers,
             false,
             window,
             cx,
@@ -1359,7 +1363,7 @@ impl Shell {
         &mut self,
         title: impl Into<SharedString>,
         detail: impl Into<SharedString>,
-        keep: &'static str,
+        answers: Answers,
         save: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1370,7 +1374,7 @@ impl Shell {
         }
         self.questions += 1;
         let serial = self.questions;
-        let dialog = ask_discard(title, detail, keep, save, window, cx);
+        let dialog = ask_discard(title, detail, answers, save, window, cx);
         let reply = dialog.answer.clone();
         self.asking = Some(Question {
             serial,
@@ -3604,21 +3608,23 @@ impl Shell {
         if staged == 0 && rest.iter().all(Option::is_none) {
             return self.remove_tab(ix, window, cx);
         }
-        let title = match staged {
-            0 => "Close this tab?".to_owned(),
-            n => discard_title(n),
+        let save = edited && binding.is_some();
+        // Beside Save, the button names what happens to the SQL that Save would write.
+        let (title, go) = match staged {
+            0 if save => ("Close this tab?".to_owned(), "Discard"),
+            0 => ("Close this tab?".to_owned(), "Close"),
+            n => (discard_title(n), "Discard"),
         };
-        let drops = (staged > 0).then(|| "Closing the tab drops them.".to_owned());
+        let drops = (staged > 0).then(|| discard_drops("Closing the tab", staged));
         let detail = (drops.into_iter())
             .chain(rest.into_iter().flatten())
             .collect::<Vec<_>>()
             .join(" ");
-        let save = edited && binding.is_some();
         let id = tab.entity_id();
         self.ask_or_save(
             title,
             detail,
-            "Keep",
+            Answers { keep: "Keep", go },
             save,
             window,
             cx,
@@ -3698,11 +3704,11 @@ impl Shell {
             1 => ("Close this tab?", "Closing the tab"),
             _ => ("Close these tabs?", "Closing the tabs"),
         };
-        let title = match staged {
-            0 => ask.to_owned(),
-            n => discard_title(n),
+        let (title, go) = match staged {
+            0 => (ask.to_owned(), "Close"),
+            n => (discard_title(n), "Discard"),
         };
-        let drops = (staged > 0).then(|| format!("{verb} drops them."));
+        let drops = (staged > 0).then(|| discard_drops(verb, staged));
         let unsaved = match edited {
             0 => None,
             1 => Some("1 closing tab has SQL not saved anywhere.".to_owned()),
@@ -3723,7 +3729,7 @@ impl Shell {
         self.ask_once(
             title,
             detail,
-            "Keep",
+            Answers { keep: "Keep", go },
             window,
             cx,
             move |shell, window, cx| shell.remove_tabs(&ids, keep, window, cx),
@@ -4231,9 +4237,9 @@ impl Shell {
         if staged + lost + drafts + fields == 0 && running.is_empty() && !form {
             return then(self, window, cx);
         }
-        let (title, mut parts) = match staged {
-            0 => ("Close the open tabs?".to_owned(), Vec::new()),
-            n => (discard_title(n), vec![format!("{verb} drops them.")]),
+        let (title, go, mut parts) = match staged {
+            0 => ("Close the open tabs?".to_owned(), "Close", Vec::new()),
+            n => (discard_title(n), "Discard", vec![discard_drops(verb, n)]),
         };
         parts.extend(draft_detail(verb, drafts));
         parts.extend(field_detail(verb, fields));
@@ -4244,7 +4250,7 @@ impl Shell {
         self.ask_once(
             title,
             parts.join(" "),
-            "Keep",
+            Answers { keep: "Keep", go },
             window,
             cx,
             move |s, w, cx| {
@@ -6633,27 +6639,29 @@ impl Shell {
                 }
             });
         }
-        let ask = format!("Disconnect {conn}?");
-        let Some((title, detail)) = self.retire_question(conn, ask, "Disconnecting", cx) else {
+        let ask = (format!("Disconnect {conn}?"), "Disconnect");
+        let Some((title, go, detail)) = self.retire_question(conn, ask, "Disconnecting", cx) else {
             return self.disconnect_now(conn, cx);
         };
         let conn = conn.to_owned();
-        self.ask_once(title, detail, "Keep", window, cx, move |shell, w, cx| {
+        let answers = Answers { keep: "Keep", go };
+        self.ask_once(title, detail, answers, window, cx, move |shell, w, cx| {
             if shell.still_in(&dir, STALE_DIALOG, w, cx) {
                 shell.disconnect_now(&conn, cx);
             }
         });
     }
 
-    // The question before `verb` retires `conn`'s sessions, as title and detail, when a tab on
-    // it holds staged edits or runs a statement; `plain` is the title without staged edits.
+    // The question before `verb` retires `conn`'s sessions, as title, button and detail, when a
+    // tab on it holds staged edits or runs a statement; `plain` is the title and button without
+    // staged edits.
     fn retire_question(
         &self,
         conn: &str,
-        plain: String,
+        plain: (String, &'static str),
         verb: &str,
         cx: &App,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, &'static str, String)> {
         let on_conn: Vec<&Entity<QueryTab>> = self
             .tabs
             .iter()
@@ -6664,12 +6672,12 @@ impl Shell {
         if staged == 0 && running.is_empty() {
             return None;
         }
-        let (title, mut parts) = match staged {
+        let ((title, go), mut parts) = match staged {
             0 => (plain, Vec::new()),
-            n => (discard_title(n), vec![format!("{verb} drops them.")]),
+            n => ((discard_title(n), "Discard"), vec![discard_drops(verb, n)]),
         };
         parts.extend(running_detail(verb, &running));
-        Some((title, parts.join(" ")))
+        Some((title, go, parts.join(" ")))
     }
 
     // Retires every runner on `conn` or its children and their catalog sessions, draining each
@@ -6883,14 +6891,14 @@ impl Shell {
         if self.unlocking || self.closing {
             return;
         }
-        let ask = format!("Unlock {}?", display_name(&file.path));
-        let Some((title, detail)) = self.retire_question(&conn, ask, "Unlocking", cx) else {
+        let ask = (format!("Unlock {}?", display_name(&file.path)), "Unlock");
+        let Some((title, go, detail)) = self.retire_question(&conn, ask, "Unlocking", cx) else {
             return self.unlock_now(&conn, window, cx);
         };
         self.ask_once(
             title,
             detail,
-            "Keep",
+            Answers { keep: "Keep", go },
             window,
             cx,
             move |shell, window, cx| {
@@ -7398,7 +7406,10 @@ impl Shell {
         self.ask_once(
             "Discard changes?",
             detail,
-            "Keep editing",
+            Answers {
+                keep: "Keep editing",
+                go: "Discard",
+            },
             window,
             cx,
             |shell, window, cx| shell.close_connection_form(window, cx),
@@ -10328,12 +10339,20 @@ struct Question {
     dialog: confirm::Asked,
 }
 
-// The Keep-or-Close question before edited SQL is discarded, or Keep, Discard and Save with
-// `save`; Keep is the default and the cancel answer, so neither Enter nor Escape loses SQL.
+// The button labels of a question: `keep` leaves everything as it is, `go` does what the title
+// asks.
+#[derive(Clone, Copy)]
+struct Answers {
+    keep: &'static str,
+    go: &'static str,
+}
+
+// The question before work is lost: `answers`, and Save beside them with `save`. Keep is the
+// default and the cancel answer, so neither Enter nor Escape loses anything.
 fn ask_discard(
     title: impl Into<SharedString>,
     detail: impl Into<SharedString>,
-    keep: &'static str,
+    answers: Answers,
     save: bool,
     window: &mut Window,
     cx: &mut gpui_kit::App,
@@ -10343,24 +10362,18 @@ fn ask_discard(
         label: label.into(),
         danger,
     };
+    let mut choices = vec![
+        choice("discard-keep", answers.keep, false),
+        choice("discard-close", answers.go, true),
+    ];
+    choices.extend(save.then(|| choice("discard-save", "Save", false)));
     confirm::ask_closable(
         Ask {
             title: title.into(),
             detail: Some(detail.into()),
             sql: None,
             language: "sql",
-            choices: if save {
-                vec![
-                    choice("discard-keep", keep, false),
-                    choice("discard-close", "Discard", true),
-                    choice("discard-save", "Save", false),
-                ]
-            } else {
-                vec![
-                    choice("discard-keep", keep, false),
-                    choice("discard-close", "Close", true),
-                ]
-            },
+            choices,
             default: 0,
             cancel: 0,
         },

@@ -1,6 +1,8 @@
 //! Inserted rows, Revert row and the undo history of the staged set.
 use crate::support::{edit_target, fixture};
-use dbento_app::staged::{EditHistory, GridRow, StagedEdits, UNDO_DEPTH, discard_title, grid_row};
+use dbento_app::staged::{
+    EditHistory, GridRow, StagedEdits, UNDO_DEPTH, discard_drops, discard_title, grid_row,
+};
 use dbento_core::{Change, ChangeOutcome, EditBatch, EditValue, RowKey, SortValue};
 
 fn key(id: &str) -> RowKey {
@@ -197,4 +199,7 @@ fn a_staged_insert_makes_a_valid_batch() {
 fn the_discard_question_counts_the_changes() {
     assert_eq!(discard_title(1), "Discard 1 pending change?");
     assert_eq!(discard_title(3), "Discard 3 pending changes?");
+    let drops = |n| discard_drops("Opening a file", n);
+    assert_eq!(drops(1), "Opening a file drops it.");
+    assert_eq!(drops(3), "Opening a file drops them.");
 }

@@ -89,7 +89,7 @@ fn staged_edits_ask_and_keep_leaves_them(cx: &mut TestAppContext) {
     question(cx, o.win);
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("Opening a file drops them.")
+        Some("Opening a file drops it.")
     );
     click_id(cx, o.win, "discard-keep");
     assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 1);
@@ -153,7 +153,7 @@ fn a_request_during_another_question_is_dropped(cx: &mut TestAppContext) {
     request(cx, o.win, &o.shell, app_sqlite(d.path()));
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("Switching workspaces drops them."),
+        Some("Switching workspaces drops it."),
         "the switch's question stays"
     );
     click_id(cx, o.win, "discard-keep");
