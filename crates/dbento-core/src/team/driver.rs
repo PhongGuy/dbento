@@ -183,7 +183,9 @@ impl TeamSync {
             .as_ref()
             .and_then(|record| record.last_synced)
             .map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
-        let failed = record.and_then(|record| Some(record.failed?.failure()));
+        let failed = record
+            .as_ref()
+            .and_then(|record| Some(record.last_failure()?.failure()));
         let insecure_http = data
             .as_ref()
             .and_then(|d| d.account(&account.server, Some(&account.username)))
@@ -379,17 +381,23 @@ impl Driver {
                     Err(TryRecvError::Disconnected) => return,
                 }
             }
+            self.machine.attend(
+                !self.report.conflicts.is_empty(),
+                self.report.told.may_be_over(),
+            );
             let got = match self.machine.next(Instant::now()) {
                 Action::Run(cycle) => {
                     self.cycle(cycle);
                     continue;
                 }
+                Action::Look => {
+                    self.look();
+                    continue;
+                }
                 Action::Poll => {
                     let ended = self.poll();
                     self.end(ended);
-                    let _ = self.list_conflicts();
-                    self.record_failure();
-                    self.show();
+                    self.look();
                     continue;
                 }
                 Action::Wait(Some(at)) => {
@@ -498,18 +506,33 @@ impl Driver {
         self.machine.on(Input::Ended(ended), Instant::now());
     }
 
+    /// Lists the conflicts again, as they are settled from elsewhere too. One that cannot be read
+    /// is a failure, unless the sync has something else to tell.
+    fn look(&mut self) {
+        let listed = self.list_conflicts();
+        let well = matches!(
+            self.machine.state(),
+            SyncState::Synced | SyncState::ReadOnly
+        );
+        if let (Err(why), true) = (listed, well) {
+            self.end(Ended::Failed(why));
+        }
+        self.record_failure();
+        self.show();
+    }
+
     /// Brings the team file up to date with a failure that came or went.
     fn record_failure(&mut self) {
-        if self.report.told.shown() != self.recorded.as_ref() {
+        if self.report.told.failure() != self.recorded.as_ref() {
             self.record(false);
         }
     }
 
-    /// Brings the team file up to date with the failure that is shown, over one another process
-    /// left, and, when the folder `matched` the server, with the time. The status keeps what the
-    /// file cannot take.
+    /// Brings the team file up to date with the failure that stands, over one another process left,
+    /// and, when the folder `matched` the server, with the time. The status keeps what the file
+    /// cannot take, and tells of files that were put back once the sync went on.
     fn record(&mut self, matched: bool) {
-        let failed = self.report.told.shown().cloned();
+        let failed = self.report.told.failure().cloned();
         let data = self.file.load().ok();
         let Some((folder, record)) = data.and_then(|d| d.binding_for(&self.binding.dir)) else {
             return;
@@ -639,7 +662,12 @@ impl Driver {
     /// Settles one conflict under the repo lock. One that cannot be settled now stays as it was,
     /// with the reason beside it; what keeps my side is synced at once.
     fn settle(&mut self, rel: String, how: Settle) {
-        match settle_path(&self.paths, &self.binding.dir, &rel, &how, &self.git) {
+        let settled = settle_path(&self.paths, &self.binding.dir, &rel, &how, &self.git);
+        // Before what keeps my side is synced, as a failure would hold that back.
+        if let Err(why) = self.list_conflicts() {
+            self.end(Ended::Failed(why));
+        }
+        match settled {
             Ok(()) | Err(TeamResolveError::NoSavedCopy(_)) => {
                 if !matches!(how.choice, Resolution::TakeTheirs) {
                     self.machine.on(Input::Flush, Instant::now());
@@ -654,20 +682,20 @@ impl Driver {
                 });
             }
         }
-        if let Err(why) = self.list_conflicts() {
-            self.end(Ended::Failed(why));
-        }
         self.record_failure();
         self.show();
     }
 
     /// Lists the conflicts still waiting in the store, so they outlive the thread. A store that
-    /// cannot be read is an error, never "no conflicts", and leaves the last list.
+    /// cannot be read is an error, never "no conflicts", and leaves the last list; a conflict that
+    /// cannot be read is one as well, beside the others.
     fn list_conflicts(&mut self) -> Result<(), String> {
-        self.report.conflicts = ConflictStore::open(&self.paths, &self.binding.dir, &self.git)
+        let list = ConflictStore::open(&self.paths, &self.binding.dir, &self.git)
             .and_then(|store| store.list(&self.git))
             .map_err(|e| format!("cannot read the saved conflicts: {e}"))?;
-        Ok(())
+        let problem = list.problem();
+        self.report.conflicts = list.open;
+        problem.map_or(Ok(()), Err)
     }
 
     /// Carries out one cycle, then recounts the unpushed commits, lists the conflicts and reports

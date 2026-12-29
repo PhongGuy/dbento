@@ -12,7 +12,7 @@ use super::driver::ended_by;
 use super::machine::Ended;
 use super::settle::{second_name, settle_path};
 use super::{
-    AccountRecord, ApiError, BindingRecord, ConflictStore, FailureRecord, OpenConflict,
+    AccountRecord, ApiError, BindingRecord, ConflictList, ConflictStore, FailureRecord,
     PotluckClient, RemoteWorkspace, Role, ServerUrl, SyncFailure, SyncOutcome, TeamAccount,
     TeamFile, TeamFileError, TeamToken, TokenStore, public_url_of, sync_once,
 };
@@ -873,22 +873,25 @@ pub(crate) fn record_sync(
         .map(|d| d.as_secs())
         .unwrap_or_default();
     let failed = failed.map(FailureRecord::of);
-    if !matched && binding.failed == failed {
-        return Ok(binding);
-    }
     let enter = |binding: &mut BindingRecord| {
         if matched {
             binding.last_synced = Some(now);
         }
         binding.failed.clone_from(&failed);
     };
-    enter(&mut binding);
     let key = folder.to_string_lossy().into_owned();
+    // Another process may have written since the caller read the file.
     let recorded = file
-        .update(|d| {
-            let mut current = d.bindings().get(&key).cloned()?;
+        .update_if(|d| {
+            let Some(mut current) = d.bindings().get(&key).cloned() else {
+                return (None, false);
+            };
+            if !matched && current.failed == failed {
+                return (Some(Ok(current)), false);
+            }
             enter(&mut current);
-            Some(d.put_binding(folder, current.clone()).map(|()| current))
+            let put = d.put_binding(folder, current.clone());
+            (Some(put.map(|()| current)), true)
         })
         .map_err(FolderSyncError::File)?;
     match recorded {
@@ -897,7 +900,10 @@ pub(crate) fn record_sync(
             path: file.path().to_owned(),
             message: e.to_string(),
         })),
-        None => Ok(binding),
+        None => {
+            enter(&mut binding);
+            Ok(binding)
+        }
     }
 }
 
@@ -948,13 +954,13 @@ fn or_both(name: Option<&str>) -> String {
     })
 }
 
-/// The open conflicts of the folder bound at or around `dir`, by path and newest first, without
-/// the lock and without the server.
+/// The open conflicts of the folder bound at or around `dir`, without the lock and without the
+/// server.
 pub fn team_conflicts(
     paths: &StatePaths,
     dir: &Path,
     opts: &GitOptions,
-) -> Result<Vec<OpenConflict>, FolderSyncError> {
+) -> Result<ConflictList, FolderSyncError> {
     let data = TeamFile::new(&paths.team)
         .load()
         .map_err(FolderSyncError::File)?;

@@ -76,6 +76,15 @@ pub(crate) enum TeamCommand {
     /// When many of the team's files, or `dbento.toml`, are missing from the folder, the sync asks
     /// before it deletes them for the whole team. Without a terminal, and with `--watch`, it stops
     /// there with exit code 6 and prints the two commands that answer.
+    #[command(after_long_help = "\
+Exit codes:
+  0  the folder is in sync, or Ctrl-C ended --watch
+  1  the sync failed or was interrupted, or a saved conflict cannot be read
+  2  the server refused the push
+  3  the command line is wrong
+  4  a conflict is open
+  5  signed out of the server
+  6  files are missing and the question about them has no answer yet")]
     Sync {
         /// Keep syncing on every save and server change until Ctrl-C.
         #[arg(long, conflicts_with_all = ["delete", "bring_back"])]
@@ -106,7 +115,8 @@ pub(crate) enum TeamCommand {
         /// Leave the file as it is and delete your saved version.
         #[arg(long, group = "choice")]
         take_theirs: bool,
-        /// Which saved version is meant, when there are several.
+        /// Which saved version is meant. The printed commands always say, so that one pasted later
+        /// never settles another text.
         #[arg(long, value_name = "CODE")]
         copy: Option<String>,
         /// Put yours in place although the file changed after the conflict. The code is the one

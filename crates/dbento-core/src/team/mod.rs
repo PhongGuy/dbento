@@ -20,7 +20,7 @@ pub use account::{
     TokenStore,
 };
 pub use api::{ApiError, PotluckClient, PotluckInfo, RemoteWorkspace, SignIn, public_url_of};
-pub use conflicts::{ConflictStore, OpenConflict};
+pub use conflicts::{ConflictList, ConflictStore, OpenConflict};
 pub(crate) use conflicts::{Put, finish_moves};
 pub use driver::{SyncConfig, TeamError, TeamSync};
 pub use flows::{

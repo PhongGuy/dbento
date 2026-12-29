@@ -57,6 +57,14 @@ impl TeamFile {
     /// on `<name>.lock` throughout so no other process or thread loses its own change. A file
     /// that does not load is left untouched and `change` never runs.
     pub fn update<T>(&self, change: impl FnOnce(&mut TeamData) -> T) -> Result<T, TeamFileError> {
+        self.update_if(|data| (change(data), true))
+    }
+
+    /// [`TeamFile::update`], which writes only when `change` says so.
+    pub(crate) fn update_if<T>(
+        &self,
+        change: impl FnOnce(&mut TeamData) -> (T, bool),
+    ) -> Result<T, TeamFileError> {
         let dir = match self.path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             Some(_) | None => Path::new("."),
@@ -72,7 +80,10 @@ impl TeamFile {
             .map_err(|e| self.failed(e))?;
         lock.lock().map_err(|e| self.failed(e))?;
         let mut data = self.load()?;
-        let out = change(&mut data);
+        let (out, changed) = change(&mut data);
+        if !changed {
+            return Ok(out);
+        }
         let bytes = serde_json::to_vec_pretty(&data).map_err(|e| self.failed(e))?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| self.failed(e))?;
         tmp.write_all(&bytes).map_err(|e| self.failed(e))?;
@@ -267,6 +278,12 @@ impl FailureRecord {
 }
 
 impl BindingRecord {
+    /// How the last sync failed, unless one went well after that.
+    pub fn last_failure(&self) -> Option<&FailureRecord> {
+        let after = |failed: &&FailureRecord| self.last_synced.is_none_or(|at| failed.at >= at);
+        self.failed.as_ref().filter(after)
+    }
+
     /// A binding never synced yet.
     pub fn new(
         server: &str,

@@ -707,6 +707,30 @@ async fn the_first_ctrl_c_after_the_answer_stops_the_sync() {
     );
     assert_eq!(e.origin_files(), FILES, "nothing was deleted");
 
+    // An open conflict is listed even then.
+    let copy = e.ws.join(".git/dbento-conflicts/1/mine/queries/old.sql");
+    write(&copy, "mine\n");
+    let hex: String = "queries/old.sql"
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let about = format!("both_changed\n-\n{}\n", hex);
+    write(&e.ws.join(".git/dbento-conflicts/1/about"), &about);
+    std::fs::remove_file(&pushing).unwrap();
+    let run = Answered::start(&e);
+    while !pushing.exists() {
+        assert!(Instant::now() < until, "it never pushed again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    run.press_ctrl_c();
+    let pressed = Instant::now();
+    let (code, stdout, stderr) = run.ended().await;
+    assert!(pressed.elapsed() < Duration::from_secs(3), "it lingered");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.ends_with("interrupted\n"), "{stderr}");
+    assert!(stdout.starts_with("conflict: queries/old.sql "), "{stdout}");
+    std::fs::remove_dir_all(e.ws.join(".git/dbento-conflicts/1")).unwrap();
+
     // The folder is on its branch with nothing half done, and the next sync finishes the job.
     let on = git(&e.ws, &["symbolic-ref", "HEAD"]);
     assert_eq!(on.trim(), "refs/heads/main");

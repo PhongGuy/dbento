@@ -93,7 +93,7 @@ pub(super) fn settle_steps(
 
 /// `rel` with one `/` between its names and no `.`; `None` when it does not lead to something
 /// inside the folder.
-fn as_git_spells(rel: &str) -> Option<String> {
+pub(super) fn as_git_spells(rel: &str) -> Option<String> {
     let mut names = Vec::new();
     for part in Path::new(rel).components() {
         match part {
@@ -111,11 +111,17 @@ fn io_error(e: io::Error) -> TeamResolveError {
 
 /// The saved version of `rel` that `code` stands for, or the only one.
 fn pick(store: &ConflictStore, rel: &str, code: Option<&str>) -> Result<Saved, TeamResolveError> {
-    let mut all = store.saved().map_err(io_error)?;
+    let (mut all, damaged) = store.saved().map_err(io_error)?;
     all.retain(|saved| String::from_utf8_lossy(&saved.path) == rel);
     let codes: Vec<String> = all.iter().map(Saved::code).collect();
     let at = match code {
-        _ if all.is_empty() => return Err(TeamResolveError::NoSavedCopy(rel.to_owned())),
+        // It may be the one that cannot be read, so nobody can say that there is none.
+        _ if all.is_empty() => {
+            return Err(damaged.into_iter().next().map_or_else(
+                || TeamResolveError::NoSavedCopy(rel.to_owned()),
+                TeamResolveError::Io,
+            ));
+        }
         Some(code) => codes.iter().position(|c| c == code),
         None => (all.len() == 1).then_some(0),
     };

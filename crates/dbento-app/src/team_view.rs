@@ -348,8 +348,15 @@ pub fn take_theirs_label(conflict: &OpenConflict) -> &'static str {
     }
 }
 
-/// What Compare says over the diff of `conflict`.
-pub fn compare_detail(conflict: &OpenConflict) -> String {
+/// What Compare says over the diff of `conflict`, whose place may be `empty`.
+pub fn compare_detail(conflict: &OpenConflict, empty: bool) -> String {
+    if empty {
+        let mine = match conflict.copy {
+            Some(_) => "The lines are those of your version (+).",
+            None => "You deleted it before.",
+        };
+        return format!("Nothing is there now. {mine}");
+    }
     if !conflict.changed {
         return "Lines on the server (-) and yours (+).".to_owned();
     }

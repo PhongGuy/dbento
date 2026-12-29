@@ -154,8 +154,8 @@ mod team;
 pub use keychain::KeychainTokenStore;
 #[cfg(feature = "team")]
 pub use team::{
-    AccountRecord, ApiError, Binding, BindingRecord, ConflictStore, Credential, FailureRecord,
-    FolderSync, FolderSyncError, JoinError, LoginError, LogoutError, LogoutReport,
+    AccountRecord, ApiError, Binding, BindingRecord, ConflictList, ConflictStore, Credential,
+    FailureRecord, FolderSync, FolderSyncError, JoinError, LoginError, LogoutError, LogoutReport,
     MemoryTokenStore, OpenConflict, PotluckClient, PotluckInfo, ReadBlock, RefreshError,
     RemoteWorkspace, Resolution, Role, ServerUrl, ServerUrlError, Settle, SignIn, SyncConfig,
     SyncFailure, SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamData, TeamError, TeamFile,

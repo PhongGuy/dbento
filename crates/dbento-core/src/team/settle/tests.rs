@@ -109,7 +109,7 @@ impl Fx {
 
     fn open(&self) -> Vec<OpenConflict> {
         let store = ConflictStore::open(&self.paths(), &self.w(), &self.opts()).unwrap();
-        store.list(&self.opts()).unwrap()
+        store.list(&self.opts()).unwrap().open
     }
 
     /// Every text of the query that is on disk or saved for a conflict.

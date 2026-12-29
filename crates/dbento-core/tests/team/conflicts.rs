@@ -475,13 +475,40 @@ fn the_team_s_text_is_known_by_its_content_whatever_line_ends_the_disk_has() {
 }
 
 #[test]
-fn a_damaged_entry_is_an_error_that_names_it() {
+fn a_damaged_entry_is_named_and_hides_no_other() {
     let t = Two::new();
-    let entry = t.w.join(".git/dbento-conflicts/7");
-    fs::create_dir_all(&entry).unwrap();
-    let store = crate::support::store(&t.sb, &t.w);
-    let got = store.list(&t.sb.options()).unwrap_err().to_string();
-    assert!(got.contains("dbento-conflicts/7") || cfg!(windows), "{got}");
+    t.clash(A, Some("mine\n"), Some("theirs\n"));
+    fs::create_dir_all(t.w.join(".git/dbento-conflicts/7")).unwrap();
+    let list = || {
+        let store = crate::support::store(&t.sb, &t.w);
+        store.list(&t.sb.options()).unwrap()
+    };
+    let got = list();
+    let [damaged] = &got.damaged[..] else {
+        panic!("{got:?}")
+    };
+    assert!(
+        (damaged.contains("dbento-conflicts/7") || cfg!(windows))
+            && damaged.contains("cannot be read")
+            && damaged.contains("move that folder away"),
+        "{damaged}"
+    );
+    assert_eq!(t.saved(A), texts(&["mine\n"]));
+
+    // A new conflict is kept, and the ones that can be read are settled.
+    t.clash(A, Some("mine 2\n"), Some("theirs 2\n"));
+    assert_eq!(t.saved(A), texts(&["mine 2\n", "mine\n"]));
+    let older = t.open()[1].code.clone();
+    t.settle(A, take_theirs().copy(&older)).unwrap();
+    t.settle(A, keep_mine()).unwrap();
+    assert_eq!(read(&t.w, A).as_deref(), Some("mine 2\n"));
+    // The one that is asked for may be the one that cannot be read.
+    let got = t.settle(A, take_theirs());
+    assert!(
+        matches!(&got, Err(ResolveError::Io(why)) if why.contains("cannot be read")),
+        "{got:?}"
+    );
+    assert_eq!(list().damaged.len(), 1, "it is still there");
 }
 
 #[cfg(unix)]
@@ -728,8 +755,8 @@ fn an_entry_without_its_own_file_is_damaged_whatever_else_is_in_it() {
     let copy = t.open()[0].copy.clone().unwrap();
     fs::rename(&copy, copy.with_file_name("b.sql")).unwrap();
     let store = crate::support::store(&t.sb, &t.w);
-    let got = store.list(&t.sb.options()).unwrap_err().to_string();
-    assert!(got.contains("is incomplete"), "{got}");
+    let got = store.list(&t.sb.options()).unwrap();
+    assert!(got.damaged[0].contains("is incomplete"), "{got:?}");
 }
 
 #[test]
@@ -845,7 +872,7 @@ fn git_is_asked_twice_only_about_a_file_that_differs() {
         if newer.is_some() {
             t.mine(A, newer);
         }
-        assert_eq!(store.list(&opts).unwrap()[0].changed, newer.is_some());
+        assert_eq!(store.list(&opts).unwrap().open[0].changed, newer.is_some());
         let said = fs::read_to_string(&log).unwrap();
         assert_eq!(said.lines().count(), calls, "{newer:?}");
     }

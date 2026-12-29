@@ -177,6 +177,8 @@ pub(crate) enum Cycle {
 pub(crate) enum Action {
     Run(Cycle),
     Poll,
+    /// Only list the conflicts, without the server.
+    Look,
     /// Nothing until this time, or until the next input when `None`.
     Wait(Option<Instant>),
 }
@@ -226,6 +228,11 @@ pub(crate) struct Machine {
     stream_up: bool,
     last_alive: Instant,
     next_poll: Instant,
+    /// A conflict is listed.
+    conflicts: bool,
+    /// A failure stands that a retry may end.
+    failing: bool,
+    next_look: Instant,
 }
 
 impl Machine {
@@ -244,6 +251,9 @@ impl Machine {
             stream_up: false,
             last_alive: now,
             next_poll: now + timing.poll_every,
+            conflicts: false,
+            failing: false,
+            next_look: now + timing.poll_every,
         }
     }
 
@@ -255,6 +265,14 @@ impl Machine {
     /// Whether the folder has changes no cycle has committed yet.
     pub(crate) fn waiting(&self) -> bool {
         self.dirty
+    }
+
+    /// Told before each step whether a conflict is listed and whether a failure stands that a retry
+    /// may end. The one is looked at and the other retried at the poll's pace, however alive the
+    /// notice stream is.
+    pub(crate) fn attend(&mut self, conflicts: bool, failing: bool) {
+        self.conflicts = conflicts;
+        self.failing = failing;
     }
 
     /// Take in one input at `now`.
@@ -300,7 +318,17 @@ impl Machine {
                 self.state = SyncState::SignedOut;
             }
             Input::Role(role) => self.set_role(role),
-            Input::Ended(ended) => self.end(ended),
+            Input::Ended(ended) => {
+                let failed = matches!(
+                    ended,
+                    Ended::Failed(_) | Ended::PutBack(_) | Ended::Blocked(_)
+                );
+                self.end(ended);
+                if failed {
+                    // A try that took long is not followed by the next one at once.
+                    self.next_poll = self.next_poll.max(now + self.timing.poll_every);
+                }
+            }
         }
     }
 
@@ -322,20 +350,24 @@ impl Machine {
             self.debounce_at = None;
             self.running = Running::Cycle;
             self.dirtied_while_running = false;
+            self.next_look = now + self.timing.poll_every;
             return Action::Run(cycle);
         }
         if let Some(at) = poll_at
             && at <= now
         {
             self.next_poll = now + self.timing.poll_every;
+            self.next_look = self.next_poll;
             self.running = Running::Poll;
             return Action::Poll;
         }
-        let wake = match (self.debounce_at, poll_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        Action::Wait(wake)
+        let look_at = self.look_at();
+        if look_at.is_some_and(|at| at <= now) {
+            self.next_look = now + self.timing.poll_every;
+            return Action::Look;
+        }
+        let wake = [self.debounce_at, poll_at, look_at];
+        Action::Wait(wake.into_iter().flatten().min())
     }
 
     fn mark_dirty(&mut self) {
@@ -375,11 +407,16 @@ impl Machine {
     fn poll_at(&self) -> Option<Instant> {
         match self.hold {
             Hold::SignedOut | Hold::GitMissing => None,
-            Hold::None | Hold::Refused | Hold::Failed if self.stream_up => {
+            Hold::None | Hold::Refused | Hold::Failed if self.stream_up && !self.failing => {
                 Some(self.next_poll.max(self.last_alive + self.timing.silence))
             }
             Hold::None | Hold::Refused | Hold::Failed => Some(self.next_poll),
         }
+    }
+
+    /// When the conflicts are looked at next, which needs git but no server.
+    fn look_at(&self) -> Option<Instant> {
+        (self.conflicts && self.hold != Hold::GitMissing).then_some(self.next_look)
     }
 
     fn set_role(&mut self, role: Role) {
@@ -438,7 +475,10 @@ impl Machine {
             Ended::PollSame => {
                 if matches!(self.state, SyncState::Busy | SyncState::Offline) {
                     self.due_now = true;
-                } else if self.asking() || matches!(self.state, SyncState::Failed(_)) {
+                } else if self.asking()
+                    || self.failing
+                    || matches!(self.state, SyncState::Failed(_))
+                {
                     // What it failed for may have passed, and the missing files may be back,
                     // without the folder watcher having told.
                     self.hold = Hold::None;
@@ -713,6 +753,72 @@ mod tests {
                 Action::Run(Cycle::CommitOnly),
                 "{end:?} still only commits"
             );
+        }
+    }
+
+    /// A machine whose stream shows it is alive until `t0 + 1000 s`.
+    fn on_a_live_stream(end: Ended) -> (Machine, Instant) {
+        let (mut m, t0) = after_start(Role::Write, end);
+        m.on(Input::StreamUp, t0);
+        m.on(Input::StreamAlive, t0 + s(1000));
+        (m, t0)
+    }
+
+    #[test]
+    fn listed_conflicts_are_looked_at_at_the_poll_s_pace_on_a_live_stream() {
+        let (mut m, t0) = on_a_live_stream(Ended::Synced);
+        m.attend(false, false);
+        let quiet = Action::Wait(Some(t0 + s(1045)));
+        assert_eq!(m.next(t0 + s(300)), quiet, "nothing extra runs");
+        m.attend(true, false);
+        for n in [300, 360] {
+            assert_eq!(m.next(t0 + s(n)), Action::Look);
+            assert_eq!(m.next(t0 + s(n)), Action::Wait(Some(t0 + s(n + 60))));
+        }
+        m.attend(false, false);
+        assert_eq!(m.next(t0 + s(420)), quiet, "the last one was settled");
+        // Without the server they can still be settled elsewhere.
+        m.on(Input::SignedOut, t0 + s(420));
+        assert_eq!(m.next(t0 + s(500)), Action::Wait(None));
+        m.attend(true, false);
+        assert_eq!(m.next(t0 + s(500)), Action::Look);
+    }
+
+    #[test]
+    fn a_poll_looks_as_well_so_no_look_follows_it() {
+        let (mut m, t0) = after_start(Role::Write, Ended::Synced);
+        m.attend(true, false);
+        assert_eq!(m.next(t0 + s(60)), Action::Poll);
+        m.on(Input::Ended(Ended::PollSame), t0 + s(60));
+        assert_eq!(m.next(t0 + s(60)), Action::Wait(Some(t0 + s(120))));
+    }
+
+    #[test]
+    fn a_failure_is_retried_at_the_poll_s_pace_on_a_live_stream() {
+        for end in [
+            Ended::Failed("off main".into()),
+            Ended::Blocked("why".into()),
+        ] {
+            let (mut m, t0) = on_a_live_stream(end.clone());
+            m.attend(false, true);
+            // A retry that takes longer than the pace is not followed by the next one at once.
+            for (n, ended) in [(60, 60), (120, 200), (260, 260)] {
+                assert_eq!(
+                    m.next(t0 + s(n - 1)),
+                    Action::Wait(Some(t0 + s(n))),
+                    "{end:?}"
+                );
+                assert_eq!(m.next(t0 + s(n)), Action::Poll, "{end:?}");
+                m.on(Input::Ended(Ended::PollSame), t0 + s(n));
+                assert_eq!(m.next(t0 + s(n)), Action::Run(Cycle::Sync), "{end:?}");
+                m.on(Input::Ended(end.clone()), t0 + s(ended));
+                m.attend(false, true);
+            }
+            m.on(Input::RemoteMoved, t0 + s(270));
+            assert_eq!(m.next(t0 + s(270)), Action::Run(Cycle::Sync));
+            m.on(Input::Ended(Ended::Synced), t0 + s(270));
+            m.attend(false, false);
+            assert_eq!(m.next(t0 + s(500)), Action::Wait(Some(t0 + s(1045))));
         }
     }
 

@@ -104,7 +104,7 @@ pub fn store(sb: &Sandbox, w: &Path) -> ConflictStore {
 
 /// The open conflicts of clone `w`.
 pub fn open_conflicts(sb: &Sandbox, w: &Path) -> Vec<OpenConflict> {
-    store(sb, w).list(&sb.options()).expect("list")
+    store(sb, w).list(&sb.options()).expect("list").open
 }
 
 /// What is saved for `rel`, newest first; `None` stands for a delete.

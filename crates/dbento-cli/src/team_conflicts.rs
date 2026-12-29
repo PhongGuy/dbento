@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    ConflictKind, GitOptions, OpenConflict, Resolution, Settle, TeamResolveError, display_key,
-    team_conflicts,
+    ConflictKind, FolderSyncError, GitOptions, OpenConflict, Resolution, Settle, TeamResolveError,
+    display_key, team_conflicts,
 };
 
 /// How a command for one folder begins, wherever the user is.
@@ -14,6 +14,8 @@ use dbento_core::{
 pub(crate) struct Commands {
     folder: PathBuf,
     team: String,
+    /// The folder they have to be run in, where no command can name it.
+    only_in: Option<String>,
 }
 
 impl Commands {
@@ -24,14 +26,23 @@ impl Commands {
         let inside = here
             .zip(canonical(folder))
             .is_some_and(|(here, folder)| here.starts_with(folder));
-        let named = folder.to_str().and_then(quoted).filter(|_| !inside);
+        let plain = "dbento team".to_owned();
+        let (team, only_in) = match folder.to_str().and_then(quoted) {
+            _ if inside => (plain, None),
+            Some(name) => (format!("{plain} --workspace {name}"), None),
+            None => (plain, Some(display_key(&folder.to_string_lossy()))),
+        };
         Commands {
             folder: folder.to_owned(),
-            team: named.map_or_else(
-                || "dbento team".to_owned(),
-                |name| format!("dbento team --workspace {name}"),
-            ),
+            team,
+            only_in,
         }
+    }
+
+    /// Where the commands that `these` stands for have to be run, unless it is anywhere.
+    pub(crate) fn where_to_run(&self, these: &str) -> Option<String> {
+        let folder = self.only_in.as_ref()?;
+        Some(format!("Run {these} in this folder: {folder}"))
     }
 
     /// `dbento team` with `args`.
@@ -39,14 +50,12 @@ impl Commands {
         format!("{} {args}", self.team)
     }
 
-    /// The command that settles `path` with `flags`. The code stands in for a name that no shell
-    /// takes as it is printed, and names the version where there are several.
-    fn resolve(&self, path: &str, code: Option<&str>, several: bool, flags: &str) -> String {
-        let name = quoted(path);
-        let copy = code
-            .filter(|_| several || name.is_none())
-            .map(|code| format!(" --copy {code}"));
-        let name = name.map(|name| format!(" {name}"));
+    /// The command that settles `path` with `flags`. The code of the version keeps a command that
+    /// is pasted later from settling another text, and stands in for a name that no shell takes as
+    /// it is printed.
+    fn resolve(&self, path: &str, code: Option<&str>, flags: &str) -> String {
+        let copy = code.map(|code| format!(" --copy {code}"));
+        let name = quoted(path).map(|name| format!(" {name}"));
         let which = [name, copy].into_iter().flatten().collect::<String>();
         self.team(&format!("resolve{which} {flags}"))
     }
@@ -65,11 +74,6 @@ fn quoted(path: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-/// Whether a command can name `path`.
-pub(crate) fn can_be_pasted(path: &str) -> bool {
-    quoted(path).is_some()
 }
 
 /// Where the user finds `copy`: the file, or the folder it is in when its name cannot be printed
@@ -101,19 +105,22 @@ fn can_be_twice(path: &str, copy: Option<&Path>) -> bool {
 
 /// Prints every conflict in `open` with where the local side is and the commands that settle it.
 pub(crate) fn print_conflicts(commands: &Commands, open: &[OpenConflict]) {
+    let hint = commands.where_to_run("the commands below");
+    if let Some(hint) = hint.filter(|_| !open.is_empty()) {
+        println!("{hint}");
+    }
     for conflict in open {
-        for line in lines(commands, open, conflict) {
+        for line in lines(commands, conflict) {
             println!("{line}");
         }
     }
 }
 
-fn lines(commands: &Commands, open: &[OpenConflict], conflict: &OpenConflict) -> Vec<String> {
+fn lines(commands: &Commands, conflict: &OpenConflict) -> Vec<String> {
     let OpenConflict {
         path, kind, code, ..
     } = conflict;
     let copy = conflict.copy.as_deref();
-    let several = open.iter().filter(|c| c.path == *path).count() > 1;
     let mut lines = vec![
         format!("conflict: {} ({})", display_key(path), kind_text(*kind)),
         format!("  {}", yours(copy)),
@@ -130,26 +137,47 @@ fn lines(commands: &Commands, open: &[OpenConflict], conflict: &OpenConflict) ->
     if let Some((mine, there)) = both {
         lines.push(format!("  compare: git diff --no-index {mine} {there}"));
     }
-    let settle = |flag: &str| commands.resolve(path, Some(code), several, flag);
+    let settle = |flag: &str| commands.resolve(path, Some(code), flag);
     lines.push(format!("  keep yours: {}", settle("--keep-mine")));
     if can_be_twice(path, copy) {
         lines.push(format!("  keep both: {}", settle("--keep-both")));
     }
-    lines.push(format!("  use theirs: {}", settle("--take-theirs")));
+    // What the user saved there since is not theirs.
+    let leave = if conflict.changed {
+        "drop yours"
+    } else {
+        "use theirs"
+    };
+    lines.push(format!("  {leave}: {}", settle("--take-theirs")));
     lines
 }
 
-/// Prints every open conflict of the folder at `dir`. Returns whether there is one; a list that
-/// cannot be read is told and counts as none.
-pub(crate) fn print_open(paths: &StatePaths, dir: &Path, commands: &Commands) -> bool {
-    match team_conflicts(paths, dir, &GitOptions::new()) {
-        Ok(open) => {
-            print_conflicts(commands, &open);
-            !open.is_empty()
-        }
+/// The open conflicts of a folder, and an error for each that cannot be read.
+pub(crate) struct Listed {
+    pub(crate) open: Vec<OpenConflict>,
+    pub(crate) errors: Vec<String>,
+}
+
+/// What is open in the folder at `dir`: nothing where no team workspace is known, which is for the
+/// caller to tell.
+pub(crate) fn list(paths: &StatePaths, dir: &Path, git: &GitOptions) -> Listed {
+    let (open, errors) = match team_conflicts(paths, dir, git) {
+        Ok(list) => (list.open, list.damaged),
+        Err(FolderSyncError::NotBound | FolderSyncError::File(_)) => (Vec::new(), Vec::new()),
         Err(e) => {
-            eprintln!("error: {e}");
-            false
+            let why = format!("cannot read the saved conflicts: {e}");
+            (Vec::new(), vec![why])
+        }
+    };
+    Listed { open, errors }
+}
+
+impl Listed {
+    /// Prints the conflicts, and what cannot be read as errors.
+    pub(crate) fn print(&self, commands: &Commands) {
+        print_conflicts(commands, &self.open);
+        for error in &self.errors {
+            eprintln!("error: {error}");
         }
     }
 }
@@ -163,8 +191,7 @@ pub(crate) fn refused(
 ) -> String {
     let given = how.copy.as_deref();
     let shown = display_key(path);
-    let settle =
-        |code: Option<&str>, flags: &str| commands.resolve(path, code, code.is_some(), flags);
+    let settle = |code: Option<&str>, flags: &str| commands.resolve(path, code, flags);
     let mut lines = Vec::new();
     #[allow(
         clippy::wildcard_enum_match_arm,
@@ -194,15 +221,12 @@ pub(crate) fn refused(
             if twice {
                 lines.push(format!("  keep both: {}", settle(given, "--keep-both")));
             }
-            lines.push(format!("  use theirs: {}", settle(given, "--take-theirs")));
+            lines.push(format!("  drop yours: {}", settle(given, "--take-theirs")));
         }
         TeamResolveError::Several { codes, copies, .. } => {
-            let (versions, codes_are) = match codes.len() {
-                1 => ("1 saved version".to_owned(), "this code"),
-                n => (format!("{n} saved versions"), "one of these codes"),
-            };
             lines.push(format!(
-                "You have {versions} of {shown}. Add --copy with {codes_are}:"
+                "You have {} saved versions of {shown}. Add --copy with one of these codes:",
+                codes.len()
             ));
             let flag = match how.choice {
                 Resolution::KeepBoth => "--keep-both",
@@ -223,7 +247,27 @@ pub(crate) fn refused(
             }
         }
     }
+    if lines.len() > 1
+        && let Some(hint) = commands.where_to_run("the commands below")
+    {
+        lines.insert(1, format!("  {hint}"));
+    }
     lines.join("\n")
+}
+
+/// What to say when the version `code`, of `path` if that was given, is not open any more, for
+/// after "error: ".
+pub(crate) fn gone(code: &str, path: Option<&str>, open: &[OpenConflict]) -> String {
+    let of = path.map_or_else(String::new, |path| format!(" of {}", display_key(path)));
+    let left = if open.is_empty() {
+        "No conflict is open."
+    } else {
+        "These conflicts are open now:"
+    };
+    format!(
+        "the saved version {code}{of} is gone: it was settled, or its text was edited since. \
+         Nothing was changed. {left}"
+    )
 }
 
 fn kind_text(kind: ConflictKind) -> &'static str {
@@ -244,18 +288,19 @@ mod tests {
         let commands = Commands {
             folder: PathBuf::new(),
             team: "dbento team".to_owned(),
+            only_in: None,
         };
-        for (path, several, want) in [
-            ("queries/a.sql", false, "queries/a.sql"),
-            ("queries/a.sql", true, "queries/a.sql --copy 1a2b3c4d"),
-            ("queries/top 10.sql", false, "\"queries/top 10.sql\""),
+        for (path, name) in [
+            ("queries/a.sql", "queries/a.sql "),
+            ("queries/top 10.sql", "\"queries/top 10.sql\" "),
             // A name from a teammate must not become a command of its own.
-            ("queries/$(id).sql", false, "--copy 1a2b3c4d"),
-            ("queries/a;id.sql", true, "--copy 1a2b3c4d"),
-            ("queries/caf\u{fffd}.sql", false, "--copy 1a2b3c4d"),
+            ("queries/$(id).sql", ""),
+            ("queries/a;id.sql", ""),
+            ("queries/caf\u{fffd}.sql", ""),
         ] {
-            let got = commands.resolve(path, Some("1a2b3c4d"), several, "--keep-mine");
-            assert_eq!(got, format!("dbento team resolve {want} --keep-mine"));
+            let got = commands.resolve(path, Some("1a2b3c4d"), "--keep-mine");
+            let want = format!("dbento team resolve {name}--copy 1a2b3c4d --keep-mine");
+            assert_eq!(got, want);
         }
     }
 }

@@ -168,7 +168,12 @@ async fn use_theirs_says_what_it_dropped() {
         &format!(" --workspace {}", e.ws.canonicalize().unwrap().display()),
         "",
     );
-    assert_eq!(inside, format!("dbento team resolve {A} --take-theirs"));
+    let code = inside.split(' ').nth(5).unwrap();
+    assert_eq!(code.len(), 8, "{inside}");
+    assert_eq!(
+        inside,
+        format!("dbento team resolve {A} --copy {code} --take-theirs")
+    );
     let (code, stdout, stderr) = e.paste_in(&e.ws.join("queries"), &inside).await;
     assert_eq!((code, stdout.as_str()), (0, ""), "{stderr}");
     assert_eq!(
@@ -210,6 +215,12 @@ async fn a_file_that_changed_again_and_two_versions_are_settled_with_the_printed
             "To keep both, use --keep-both. To keep the file as it is, use --take-theirs."
         )
     );
+    // It is not theirs any more.
+    let listed = e.status().await;
+    for said in [&stderr, &listed] {
+        assert_eq!(after(said, "drop yours").len(), 1, "{said}");
+    }
+    assert!(!stderr.contains("use theirs:"), "{stderr}");
     assert_eq!(versions(&stderr), ["one\n"]);
     assert_eq!(
         std::fs::read_to_string(e.ws.join(A)).unwrap(),
@@ -221,7 +232,7 @@ async fn a_file_that_changed_again_and_two_versions_are_settled_with_the_printed
     assert_eq!(versions(&left), ["two\n"]);
 
     // The other two ways out of a changed file.
-    for (way, left) in [("keep both", "theirs again\n"), ("use theirs", "newer\n")] {
+    for (way, left) in [("keep both", "theirs again\n"), ("drop yours", "newer\n")] {
         write(&e.ws.join(A), "newer\n");
         let (code, _, stderr) = e.run(Some(&e.tok), &["resolve", A, "--keep-mine"]).await;
         assert_eq!(code, 1, "{stderr}");
@@ -283,6 +294,147 @@ async fn a_saved_delete_is_told_as_one() {
     let (code, _, stderr) = e.paste(after(&stderr, "replace it")[0]).await;
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(e.origin_files(), [""; 0]);
+}
+
+#[tokio::test]
+async fn a_command_that_was_printed_for_one_text_never_settles_another() {
+    let e = joined().await;
+    let said = e.clash(A, Some("first\n"), "theirs 1\n").await;
+    let ways = ["keep yours", "keep both", "use theirs"];
+    let old = ways.map(|way| after(&said, way)[0].to_owned());
+    assert_eq!(e.paste(&old[2]).await.0, 0);
+    // With nothing open there is nothing to list either.
+    let (code, stdout, stderr) = e.paste(&old[2]).await;
+    assert_eq!((code, stdout.as_str()), (1, ""), "{stderr}");
+    assert!(stderr.contains("No conflict is open."), "{stderr}");
+
+    e.clash(A, Some("SECOND\n"), "theirs 2\n").await;
+    for command in &old {
+        let (code, open, stderr) = e.paste(command).await;
+        assert_eq!(code, 1, "{command}: {stderr}");
+        assert!(
+            stderr.contains(" of queries/a.sql is gone") && stderr.contains("Nothing was changed"),
+            "{stderr}"
+        );
+        assert_eq!(versions(&open), ["SECOND\n"], "{open}");
+    }
+    assert_eq!(e.origin_show(A), "theirs 2\n");
+    // Who types it without a code means the only one there is.
+    let typed = ["resolve", "./queries/a.sql", "--keep-mine"];
+    let (code, _, stderr) = e.run(Some(&e.tok), &typed).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(e.origin_show(A), "SECOND\n");
+}
+
+#[tokio::test]
+async fn a_saved_conflict_that_cannot_be_read_is_an_error_beside_the_others() {
+    let e = joined().await;
+    e.clash(A, Some("mine\n"), "theirs\n").await;
+    let store = e.ws.join(".git/dbento-conflicts");
+    write(&store.join("1/about"), "both_changed\n-\n");
+    let named = |said: &str| {
+        let line = said.lines().find(|l| l.starts_with("error: "));
+        let line = line.unwrap_or_else(|| panic!("{said}"));
+        assert!(
+            line.contains("dbento-conflicts/1 cannot be read")
+                && line.contains("move that folder away"),
+            "{line}"
+        );
+    };
+    let (code, stdout, stderr) = e.sync().await;
+    assert_eq!((code, stdout.as_str()), (1, "synced acme/shared\n"));
+    named(&stderr);
+
+    // A pull still keeps a new one, and that is listed beside it.
+    e.team_has(B, Some("theirs 10\n"));
+    write(&e.ws.join(B), "mine 10\n");
+    let (code, stdout, stderr) = e.sync().await;
+    assert_eq!(code, 1, "{stderr}");
+    named(&stderr);
+    assert_eq!(versions(&stdout), ["mine 10\n"]);
+    let status = e.status().await;
+    named(&status);
+    assert_eq!(versions(&status), ["mine 10\n"]);
+    let (code, _, stderr) = e.paste(after(&status, "keep yours")[0]).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(e.origin_show(B), "mine 10\n");
+
+    // The same goes for a store that cannot be read at all.
+    std::fs::remove_dir_all(&store).unwrap();
+    std::fs::write(&store, "").unwrap();
+    let (code, _, stderr) = e.sync().await;
+    assert_eq!(code, 1, "{stderr}");
+    let unread = "error: cannot read the saved conflicts: ";
+    assert!(stderr.contains(unread), "{stderr}");
+    assert!(e.status().await.contains(unread));
+}
+
+#[tokio::test]
+async fn commands_for_a_folder_no_shell_takes_as_printed_say_where_to_run_them() {
+    let mut e = joined().await;
+    e.ws = e.root.path().join("shop+db (work)");
+    let args = ["join", &e.s.uri(), "acme/shared", e.ws.to_str().unwrap()];
+    let (code, _, stderr) = team(&e.state, Some(&e.tok), &args, "").await;
+    assert_eq!(code, 0, "{stderr}");
+    let said = e.clash(A, Some("mine\n"), "theirs\n").await;
+    let hint = format!("in this folder: {}", e.ws.canonicalize().unwrap().display());
+    assert_eq!(said.matches(&hint).count(), 1, "{said}");
+    write(&e.ws.join(A), "newer\n");
+    let command = after(&said, "keep yours")[0];
+    let (code, _, stderr) = e.paste_in(&e.ws, command).await;
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        !stderr.contains(&hint),
+        "who is there needs no hint: {stderr}"
+    );
+    let typed = ["resolve", A, "--keep-mine"];
+    let (_, _, stderr) = e.run(Some(&e.tok), &typed).await;
+    assert_eq!(stderr.matches(&hint).count(), 1, "{stderr}");
+    let (code, _, stderr) = e.paste_in(&e.ws, after(&stderr, "drop yours")[0]).await;
+    assert_eq!(code, 0, "{stderr}");
+
+    std::fs::remove_file(e.ws.join("dbento.toml")).unwrap();
+    let (code, _, stderr) = e.sync().await;
+    assert_eq!(code, 6, "{stderr}");
+    assert!(stderr.contains(&hint), "{stderr}");
+    assert!(e.status().await.contains(&hint));
+}
+
+#[tokio::test]
+async fn status_shows_no_failure_from_before_the_last_good_sync() {
+    let e = joined().await;
+    assert_eq!(e.sync().await.0, 0);
+    let file = e.state.join("team.json");
+    let stored = std::fs::read(&file).unwrap();
+    let mut stored: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    for (at, shown) in [(1, false), (u64::from(u32::MAX), true)] {
+        for binding in stored["bindings"].as_object_mut().unwrap().values_mut() {
+            binding["failed"] = serde_json::json!({"at": at, "text": "boom"});
+        }
+        std::fs::write(&file, stored.to_string()).unwrap();
+        let said = e.status().await;
+        assert_eq!(said.contains("boom"), shown, "{said}");
+    }
+}
+
+#[tokio::test]
+async fn the_help_of_sync_names_every_exit_code() {
+    let e = joined().await;
+    let (code, help, _) = e.run(None, &["sync", "--help"]).await;
+    assert_eq!(code, 0);
+    let codes = help.split("Exit codes:").nth(1).unwrap_or_default();
+    for (code, means) in [
+        ("0", "in sync"),
+        ("1", "failed"),
+        ("2", "refused"),
+        ("3", "command line"),
+        ("4", "conflict"),
+        ("5", "signed out"),
+        ("6", "missing"),
+    ] {
+        let line = codes.lines().find(|l| l.trim().starts_with(code));
+        assert!(line.is_some_and(|l| l.contains(means)), "{code}: {help}");
+    }
 }
 
 // Only Linux file systems take such a name.
@@ -528,7 +680,7 @@ async fn the_ways_to_settle_exclude_each_other() {
     let (code, _, stderr) = e.run(Some(&e.tok), &unknown).await;
     assert_eq!(code, 1, "{stderr}");
     assert!(
-        stderr.contains("no saved version has the code 1a2b3c4d"),
+        stderr.contains("the saved version 1a2b3c4d is gone"),
         "{stderr}"
     );
 }
@@ -545,7 +697,7 @@ async fn watch_lists_the_conflicts_once_and_says_when_they_are_settled() {
     }
     let keep = ["resolve", A, "--take-theirs"];
     assert_eq!(e.run(Some(&e.tok), &keep).await.0, 0);
-    write(&e.ws.join("queries/three.sql"), "new\n");
+    // Nothing else changes, in the folder or on the server.
     watching.until("all conflicts settled");
     let said = watching.stop().join("\n");
     assert_eq!(said.matches("conflict: ").count(), 1, "{said}");
@@ -568,6 +720,7 @@ impl Watching {
             .env("DBENTO_TEST_TEAM_TOKEN", &e.tok)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("DBENTO_TEST_POLL_MS", "500")
             .args(["team", "--workspace", e.ws.to_str().unwrap(), "sync"])
             .arg("--watch")
             .stdin(std::process::Stdio::null())

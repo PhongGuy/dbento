@@ -10,17 +10,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
     ApiError, BindingRecord, CancelFlag, CloneError, FolderSync, FolderSyncError, GitError,
-    GitOptions, JoinError, OpenConflict, Refusal, ServerUrl, Settle, SyncError, SyncOutcome,
-    SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile, TeamResolveError, TeamSync,
-    TokenStore, WatchEvent, WorkspaceWatcher, display_key, secret_env_var, team_bring_back,
-    team_conflicts, team_join, team_question, team_resolve, team_sync, unpushed,
+    GitOptions, JoinError, OpenConflict, Refusal, ServerUrl, Settle, SyncConfig, SyncError,
+    SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile, TeamResolveError,
+    TeamSync, TokenStore, WatchEvent, WorkspaceWatcher, display_key, secret_env_var,
+    team_bring_back, team_conflicts, team_join, team_question, team_resolve, team_sync, unpushed,
 };
 
 use crate::Exit;
 use crate::confirm::{confirm, stdin_is_terminal};
 use crate::interrupt::Interrupt;
 use crate::team::{api_failed, failed};
-use crate::team_conflicts::{Commands, can_be_pasted, print_conflicts, print_open, refused};
+use crate::team_conflicts::{Commands, gone, list, print_conflicts, refused};
 
 const NOT_BOUND: &str = "not a team workspace; join it with `dbento team join`";
 
@@ -83,7 +83,7 @@ pub(crate) fn status(tokens: &dyn TokenStore, paths: &StatePaths, dir: &Path) ->
     for (key, value) in rows {
         println!("{:<11}{}", format!("{key}:"), value);
     }
-    if let Some(failed) = &b.failed {
+    if let Some(failed) = b.last_failure() {
         println!("failed {}: {}", ago(failed.at), failed.text);
     }
     let commands = Commands::for_folder(&folder);
@@ -93,13 +93,22 @@ pub(crate) fn status(tokens: &dyn TokenStore, paths: &StatePaths, dir: &Path) ->
             "As of the last sync with the server: {deletes} {}",
             how_to_answer(&deletes, &commands)
         ),
-        Err(FolderSyncError::Sync(SyncError::UnderWay)) => println!(
-            "a sync is running or was interrupted; run {}",
-            commands.team("sync")
-        ),
+        Err(FolderSyncError::Sync(SyncError::UnderWay)) => {
+            println!(
+                "a sync is running or was interrupted; run {}",
+                commands.team("sync")
+            );
+            if let Some(hint) = commands.where_to_run("it") {
+                println!("{hint}");
+            }
+        }
         Err(e) => println!("cannot tell which files are missing: {e}"),
     }
-    print_open(paths, dir, &commands);
+    let listed = list(paths, dir, &GitOptions::new());
+    print_conflicts(&commands, &listed.open);
+    for error in &listed.errors {
+        println!("error: {error}");
+    }
     Exit::Ok
 }
 
@@ -123,7 +132,7 @@ pub(crate) enum Answer {
 }
 
 /// One sync of the folder bound at or around `dir`, and then every conflict still open. One that
-/// went well exits with `Conflicted` when there is any.
+/// went well exits with `Conflicted` when there is any, and with `Failed` when one cannot be read.
 pub(crate) async fn sync(
     tokens: &dyn TokenStore,
     paths: &StatePaths,
@@ -131,19 +140,20 @@ pub(crate) async fn sync(
     answer: Answer,
 ) -> Exit {
     let commands = commands_for(paths, dir);
-    let Some(exit) = sync_once(tokens, paths, dir, &commands, answer).await else {
+    let done = sync_once(tokens, paths, dir, &commands, answer).await;
+    let mut git = GitOptions::new();
+    if done.is_none() {
         eprintln!("interrupted");
-        return Exit::Failed;
-    };
-    // Outside a team workspace the error has said so.
-    let bound = TeamFile::new(&paths.team)
-        .load()
-        .is_ok_and(|d| d.binding_for(dir).is_some());
-    let open = bound && print_open(paths, dir, &commands);
-    if open && matches!(exit, Exit::Ok) {
-        Exit::Conflicted
-    } else {
-        exit
+        // Whoever stopped it is not kept waiting for the list.
+        git = git.timeout(Duration::from_secs(1));
+    }
+    // Outside a team workspace the error has said so, and nothing is listed.
+    let listed = list(paths, dir, &git);
+    listed.print(&commands);
+    match done.unwrap_or(Exit::Failed) {
+        Exit::Ok | Exit::Conflicted if !listed.errors.is_empty() => Exit::Failed,
+        Exit::Ok if !listed.open.is_empty() => Exit::Conflicted,
+        exit => exit,
     }
 }
 
@@ -244,8 +254,10 @@ fn how_to_answer(deletes: &TeamDeletes, commands: &Commands) -> String {
         1 => ("delete it for everyone", "it"),
         _ => ("delete them for everyone", "them"),
     };
+    let hint = commands.where_to_run("them");
+    let hint = hint.map_or_else(String::new, |hint| format!(" {hint}"));
     format!(
-        "Run {} to {delete}, or {} to get {back} back.",
+        "Run {} to {delete}, or {} to get {back} back.{hint}",
         named(&commands.team(&format!("sync --delete {}", deletes.code()))),
         named(&commands.team("sync --bring-back")),
     )
@@ -270,32 +282,30 @@ pub(crate) fn resolve(
     let commands = commands_for(paths, dir);
     let base = GitOptions::new();
     let open = match team_conflicts(paths, dir, &base) {
-        Ok(open) => open,
+        Ok(list) => list.open,
         Err(e) => return failed(e),
     };
-    let rel = match (rel, &how.copy) {
-        (Some(rel), _) => rel.to_owned(),
-        (None, code) => {
-            let named = |c: &&OpenConflict| code.as_ref() == Some(&c.code);
-            let Some(conflict) = open.iter().find(named) else {
-                return failed(format!(
-                    "no saved version has the code {}. {} lists them.",
-                    code.as_deref().unwrap_or_default(),
-                    commands.team("status")
-                ));
-            };
-            conflict.path.clone()
-        }
-    };
-    // The messages name the version by its code where the path cannot be pasted.
-    if let ([only], None) = (&versions(&open, &rel)[..], &how.copy)
-        && !can_be_pasted(&rel)
-    {
-        how.copy = Some(only.code.clone());
-    }
-    let deleted = versions(&open, &rel)
+    let meant: Vec<&OpenConflict> = open
         .iter()
-        .any(|c| how.copy.as_ref().is_none_or(|code| *code == c.code) && c.copy.is_none());
+        .filter(|c| rel.is_none_or(|rel| c.is_at(rel)))
+        .filter(|c| how.copy.as_ref().is_none_or(|code| *code == c.code))
+        .collect();
+    // It is said here, as a version that is gone must not be taken for the one there is now.
+    let is_gone = |code: &str| {
+        let now = list(paths, dir, &GitOptions::new());
+        let exit = failed(gone(code, rel, &now.open));
+        now.print(&commands);
+        exit
+    };
+    let (rel, deleted) = match (&meant[..], &how.copy, rel) {
+        ([], Some(code), _) => return is_gone(code),
+        ([only], ..) => {
+            // From here on this text is meant, whatever is saved for the path meanwhile.
+            how.copy = Some(only.code.clone());
+            (only.path.clone(), only.copy.is_none())
+        }
+        (_, _, rel) => (rel.unwrap_or_default().to_owned(), false),
+    };
     let exit = match team_resolve(tokens, paths, dir, &rel, &how, &base) {
         Ok(Some(done)) => print_sync(&done),
         Ok(None) => {
@@ -307,14 +317,18 @@ pub(crate) fn resolve(
             Exit::Ok
         }
         Err(TeamResolveError::Sync(e)) => sync_failed(&e, &commands),
-        Err(e) => return failed(refused(&commands, &rel, &how, &e)),
+        Err(e) => {
+            return match (&e, &how.copy) {
+                (
+                    TeamResolveError::Several { .. } | TeamResolveError::NoSavedCopy(_),
+                    Some(code),
+                ) => is_gone(code),
+                _ => failed(refused(&commands, &rel, &how, &e)),
+            };
+        }
     };
-    print_open(paths, dir, &commands);
+    list(paths, dir, &base).print(&commands);
     exit
-}
-
-fn versions<'a>(open: &'a [OpenConflict], rel: &str) -> Vec<&'a OpenConflict> {
-    open.iter().filter(|c| c.path == rel).collect()
 }
 
 /// Forgets the binding of the folder at or around `dir`; the files and history stay.
@@ -409,9 +423,9 @@ pub(crate) fn watch(tokens: Arc<dyn TokenStore>, paths: &StatePaths, dir: &Path)
         last: Mutex::new(None),
         open: Mutex::new(Vec::new()),
     };
-    let sync = match TeamSync::start(rec.to_binding(&folder), tokens, paths, move |status| {
-        printer.show(status);
-    }) {
+    let show = move |status| printer.show(status);
+    let binding = rec.to_binding(&folder);
+    let sync = match TeamSync::start_with(binding, tokens, paths, watch_config(), show) {
         Ok(sync) => Arc::new(sync),
         Err(e) => return failed(e),
     };
@@ -447,6 +461,16 @@ pub(crate) fn watch(tokens: Arc<dyn TokenStore>, paths: &StatePaths, dir: &Path)
         c if c == Exit::Failed as i32 => Exit::Failed,
         c if c == Exit::Unconfirmed as i32 => Exit::Unconfirmed,
         _ => Exit::Ok,
+    }
+}
+
+/// The pace of `--watch`. Debug builds take `DBENTO_TEST_POLL_MS`, so tests need not wait a minute.
+fn watch_config() -> SyncConfig {
+    let config = SyncConfig::new();
+    let poll = std::env::var("DBENTO_TEST_POLL_MS").ok();
+    match poll.and_then(|ms| ms.parse().ok()) {
+        Some(ms) if cfg!(debug_assertions) => config.poll_every(Duration::from_millis(ms)),
+        _ => config,
     }
 }
 

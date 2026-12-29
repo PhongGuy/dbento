@@ -57,6 +57,17 @@ impl Told {
         }
     }
 
+    /// The last failure, until a sync ends well.
+    pub(crate) fn failure(&self) -> Option<&SyncFailure> {
+        self.failure.as_ref()
+    }
+
+    /// Whether a failure stands that may be over by itself. What the server refused is not, until
+    /// somebody changes it.
+    pub(crate) fn may_be_over(&self) -> bool {
+        self.failure.as_ref().is_some_and(|f| f.refusal.is_none())
+    }
+
     /// The failure to show.
     pub(crate) fn shown(&self) -> Option<&SyncFailure> {
         self.failure.as_ref().or(self.put_back.as_ref())

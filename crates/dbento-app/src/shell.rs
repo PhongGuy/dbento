@@ -5574,11 +5574,17 @@ impl Shell {
         };
         let mine = team::my_side(&conflict);
         let both = conflict.can_keep_both();
-        let there = if conflict.changed { "folder" } else { "server" };
+        // Even an empty file has a code.
+        let empty = theirs.is_empty() && code.is_none();
+        let there = match (empty, conflict.changed) {
+            (true, _) => "nothing",
+            (false, true) => "folder",
+            (false, false) => "server",
+        };
         let reply = ask(
             Ask {
                 title: format!("Conflict in {}", conflict.path).into(),
-                detail: Some(team_view::compare_detail(&conflict).into()),
+                detail: Some(team_view::compare_detail(&conflict, empty).into()),
                 sql: Some(labelled_diff(there, &theirs, "mine", &mine).into()),
                 language: "text",
                 choices: [

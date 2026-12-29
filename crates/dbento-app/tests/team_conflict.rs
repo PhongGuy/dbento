@@ -486,6 +486,38 @@ fn compare_shows_both_sides_and_its_keep_mine_settles(cx: &mut TestAppContext) {
     assert_eq!(fx.origin_show(A).as_deref(), Some("select 2;\n"));
 }
 
+#[gpui_kit::test]
+fn compare_says_when_nothing_is_there(cx: &mut TestAppContext) {
+    let (fx, s) = conflicted(cx);
+    std::fs::remove_file(fx.ws.join(A)).unwrap();
+    click(cx, &s, "team-conflict-compare", 0);
+    compare_opens(cx, &s);
+    assert_eq!(
+        label_of(cx, s.win, "confirm-detail").as_deref(),
+        Some("Nothing is there now. The lines are those of your version (+).")
+    );
+}
+
+#[gpui_kit::test]
+fn a_saved_conflict_that_cannot_be_read_is_a_failure_beside_the_rows(cx: &mut TestAppContext) {
+    let fx = team_fx("write");
+    fx.local_commit(A, "select 2;\n");
+    fx.teammate(A, "select 3;\n");
+    std::fs::create_dir_all(fx.ws.join(".git/dbento-conflicts/7")).unwrap();
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "a failure and a row", |v| {
+        v.failed.is_some() && !v.conflicts.is_empty()
+    });
+    let row = id(cx, &s, "team-conflict", 0);
+    assert!(present(cx, s.win, row));
+    let says = label_of(cx, s.win, "team-failure-text").unwrap();
+    assert!(
+        says.starts_with("Sync failed: the saved conflict in ")
+            && says.contains("move that folder away"),
+        "{says}"
+    );
+}
+
 #[cfg(unix)]
 #[gpui_kit::test]
 fn comparing_a_path_that_is_a_database_in_use_keeps_its_lock(cx: &mut TestAppContext) {

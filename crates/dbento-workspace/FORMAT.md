@@ -718,8 +718,13 @@ deletes them: once the conflict is settled they are in `left-*`, which you can d
 - `dbento team unlink` keeps them, and so does joining again in the same folder.
 - `git worktree remove` deletes the versions of that worktree without a warning.
 - `git clean` and switching branches do not touch them. Do not edit `about` or rename anything.
-- If an entry cannot be read, the message names its folder. Update Dbento, or move that folder out of
-  `dbento-conflicts/`.
+- If an entry cannot be read, the sync fails and names its folder, and the other conflicts are listed
+  as ever. Update Dbento, or move that folder out of `dbento-conflicts/`.
+
+`dbento team sync` and `dbento team status` list every open conflict with the commands that settle
+it, and a sync that went well then exits with code 4, or with 1 if an entry cannot be read. The
+commands name the version by its code (`--copy CODE`), so one that you paste later settles that
+version or nothing. `dbento team sync --help` lists every exit code.
 
 Dbento replaces a file in the folder only if it still is what the sync put there, or if you agreed to
 replace that very text. Anything saved there since is kept.

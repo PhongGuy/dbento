@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::settle::second_name;
+use super::settle::{as_git_spells, second_name};
 use crate::file_look::Look;
 use crate::git::{
     ConflictKind, GitOptions, SyncError, folders_of, git_dir, hold_on_disk, is_synced, on_disk,
@@ -51,7 +51,33 @@ pub struct OpenConflict {
     pub why: Option<String>,
 }
 
+/// The open conflicts of a folder, and what is saved there but cannot be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConflictList {
+    /// Those that wait for a choice, by path and newest first.
+    pub open: Vec<OpenConflict>,
+    /// For each saved conflict that cannot be read, where it is and what to do.
+    pub damaged: Vec<String>,
+}
+
+impl ConflictList {
+    /// What a sync that lists the conflicts tells of the damaged ones, if there are any.
+    pub(crate) fn problem(&self) -> Option<String> {
+        let first = self.damaged.first()?;
+        Some(match self.damaged.len() {
+            1 => first.clone(),
+            n => format!("{first} ({} more cannot be read either)", n - 1),
+        })
+    }
+}
+
 impl OpenConflict {
+    /// Whether it is about `path`, however that is spelled.
+    pub fn is_at(&self, path: &str) -> bool {
+        as_git_spells(path).is_some_and(|path| path == self.path)
+    }
+
     /// The code of `text` in the folder at this conflict's path, for
     /// [`Settle::replace`](super::Settle::replace): with it, keeping mine replaces that text and no
     /// other. For a path that is not UTF-8 it matches nothing.
@@ -250,8 +276,8 @@ impl ConflictStore {
 
     /// Every open conflict, by path and newest first. It asks git about the files in the
     /// folder at most twice, and not at all when no conflict is open.
-    pub fn list(&self, opts: &GitOptions) -> Result<Vec<OpenConflict>, SyncError> {
-        let mut all = self.saved()?;
+    pub fn list(&self, opts: &GitOptions) -> Result<ConflictList, SyncError> {
+        let (mut all, damaged) = self.saved()?;
         all.sort_by(|a, b| a.path.cmp(&b.path));
         // Of a file that cannot be read, nobody can say that it is the one the pull put there.
         let there: Vec<There> = all
@@ -283,40 +309,38 @@ impl ConflictStore {
                 why: None,
             }
         });
-        Ok(list.collect())
+        Ok(ConflictList {
+            open: list.collect(),
+            damaged,
+        })
     }
 
-    /// Every saved version, newest first, each text of a path once.
-    pub(crate) fn saved(&self) -> io::Result<Vec<Saved>> {
+    /// Every saved version, newest first, each text of a path once, and what to say of each that
+    /// cannot be read.
+    pub(crate) fn saved(&self) -> io::Result<(Vec<Saved>, Vec<String>)> {
         let mut codes = std::collections::HashSet::new();
-        let mut all = self.all()?;
+        let (mut all, damaged) = self.all()?;
         all.retain(|saved| codes.insert(saved.code()));
-        Ok(all)
+        Ok((all, damaged))
     }
 
-    /// Every entry, newest first, then the marks and the copies of released versions.
-    fn all(&self) -> io::Result<Vec<Saved>> {
+    /// Every entry, newest first, then the marks and the copies of released versions; and what to
+    /// say of each that cannot be read.
+    fn all(&self) -> io::Result<(Vec<Saved>, Vec<String>)> {
         let mut numbers = numbers(&self.root)?;
         numbers.sort_unstable_by(|a, b| b.cmp(a));
-        let mut all = Vec::new();
+        let (mut all, mut damaged) = (Vec::new(), Vec::new());
         for n in numbers {
             let entry = self.root.join(n.to_string());
             match read_entry(&entry) {
                 Ok(saved) => all.push(saved),
                 // Settled by another process since the folder was listed.
                 Err(_) if !entry.exists() => {}
-                Err(e) => {
-                    let text = format!(
-                        "the saved conflict in {} cannot be read ({e}); update Dbento, or move \
-                         that folder away, then try again",
-                        entry.display()
-                    );
-                    return Err(io::Error::new(e.kind(), text));
-                }
+                Err(e) => damaged.push(unreadable(&entry, "folder", &e)),
             }
         }
         let Some((copies, marks)) = &self.released else {
-            return Ok(all);
+            return Ok((all, damaged));
         };
         for (folder, deleted) in [(marks, true), (copies, false)] {
             for (path, file) in files_in(folder)? {
@@ -324,18 +348,26 @@ impl ConflictStore {
                 if !is_synced(&path) || is_an_editor_s(&path) || !file.is_file() {
                     continue;
                 }
+                let sum = match fs::File::open(&file).and_then(|mut text| sum(&mut text)) {
+                    Ok(sum) => sum,
+                    Err(_) if !file.exists() => continue,
+                    Err(e) => {
+                        damaged.push(unreadable(&file, "file", &e));
+                        continue;
+                    }
+                };
                 all.push(Saved {
                     path,
                     kind: kind_of(deleted),
                     put: Put::Unknown,
-                    sum: sum(&mut fs::File::open(&file)?)?,
+                    sum,
                     file,
                     deleted,
                     entry: None,
                 });
             }
         }
-        Ok(all)
+        Ok((all, damaged))
     }
 
     /// Saves `mine`, a delete when `None`, as the newest version of `path`. An older entry with the
@@ -362,8 +394,8 @@ impl ConflictStore {
         let entry = self.root.join(n.to_string());
         fs::rename(&new, &entry)?;
         sync_folder(&self.root);
-        // An entry nobody can read is told when the conflicts are listed; it must not stop a pull.
-        for old in self.all().unwrap_or_default() {
+        // What nobody can read is told when the conflicts are listed; it must not stop a pull.
+        for old in self.all().unwrap_or_default().0 {
             let same = old.path == path && old.deleted == mine.is_none() && old.sum == sum;
             if same && old.entry.as_ref() != Some(&entry) {
                 // Until it can be deleted, the newer one is listed in its place.
@@ -385,7 +417,7 @@ impl ConflictStore {
     /// Drops the version `settled`, wherever the same text of the path is saved. Needs the lock.
     pub(crate) fn forget(&self, settled: &Saved) -> io::Result<()> {
         let code = settled.code();
-        for saved in self.all()? {
+        for saved in self.all()?.0 {
             if saved.code() == code {
                 self.discard(&saved)?;
             }
@@ -576,6 +608,15 @@ pub(crate) fn finish_moves(dir: &Path, git_dir: &Path) -> io::Result<()> {
     }
     store.sweep();
     Ok(())
+}
+
+/// What to say of the saved conflict in the `what` at `at`, which cannot be read.
+fn unreadable(at: &Path, what: &str, e: &io::Error) -> String {
+    format!(
+        "the saved conflict in {} cannot be read ({e}); update Dbento, or move that {what} away, \
+         then try again",
+        at.display()
+    )
 }
 
 fn read_entry(entry: &Path) -> io::Result<Saved> {
