@@ -30,13 +30,20 @@ pub enum SubmoduleThere {
 }
 
 impl SubmoduleMove {
-    /// Whether the branch has the local side again, so that only the entry is left to drop.
+    /// Whether the branch has the local side again.
     pub fn is_yours(&self) -> bool {
         match (&self.yours, &self.there) {
             (Some(yours), SubmoduleThere::Commit(there)) => yours == there,
-            (None, there) => !matches!(there, SubmoduleThere::Commit(_)),
+            (None, there) => *there == SubmoduleThere::Nothing,
             (Some(_), _) => false,
         }
+    }
+
+    /// Whether nothing is left to send, so that only the entry is to be dropped: the local side is
+    /// there again, or the repository it removed is gone with something of the team in its place.
+    pub fn is_settled(&self) -> bool {
+        let moved = matches!(self.there, SubmoduleThere::Commit(_));
+        self.is_yours() || (self.yours.is_none() && !moved)
     }
 
     /// The commands that commit the local side again, in turn. They are for the workspace folder

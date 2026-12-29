@@ -363,10 +363,15 @@ fn submodule_text(moved: &SubmoduleMove) -> String {
     let there = match &yours {
         _ if moved.is_yours() => "Your side is there now".to_owned(),
         Some(yours) => format!("{there}; yours was {yours}"),
+        None if moved.is_settled() => {
+            format!("{there}, and the repository is removed as you had it")
+        }
         None => there,
     };
     let how = if moved.is_yours() {
         "Sync, then press Got it.".to_owned()
+    } else if moved.is_settled() {
+        "Press Got it.".to_owned()
     } else if let Some(steps) = moved.to_use_yours("git") {
         format!(
             "To use yours, run {} in the workspace folder, sync, then press Got it. The commit \
@@ -378,16 +383,21 @@ fn submodule_text(moved: &SubmoduleMove) -> String {
             (None, _) => "commit its removal with git".to_owned(),
             (Some(id), SubmoduleThere::Commit(_)) => format!("commit {id} for it with git"),
             (Some(id), SubmoduleThere::Nothing) => add_again(id),
-            (Some(id), _) => format!("move what is there away, {}", add_again(id)),
+            (Some(id), _) => {
+                format!("move what is there away and commit that, {}", add_again(id))
+            }
         };
         format!("To use yours, {how}, sync, then press Got it.")
     };
     format!("{path} is a git repository inside this one, and {what} {there}. {how}")
 }
 
-/// How to have a repository at commit `id` again where the team has none.
+/// How to have a repository at commit `id` again where the team has none. Without `--force` git
+/// refuses while it still has the history of a checkout that was moved away.
 fn add_again(id: &str) -> String {
-    format!("add the repository again with git submodule add, check out {id} in it, commit that")
+    format!(
+        "add the repository again with git submodule add --force, check out {id} in it, commit that"
+    )
 }
 
 /// The most room, in pixels, that the rows of the conflicts take before they scroll.

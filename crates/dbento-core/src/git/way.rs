@@ -209,15 +209,19 @@ fn in_the_way(dir: &Path, changes: &[Change], opts: &GitOptions) -> Result<Vec<S
             taken.push(String::from_utf8_lossy(&c.path).into_owned());
         }
     }
-    // Nor does git list the files of a repository whose place a file or folder of the team takes.
+    // Git tells nothing of what stands at the path of a repository, and writes over it: neither my
+    // own file there, nor the repository's files where a file or folder of the team takes its place.
     for c in rest {
         let goes = |entry: &Option<Entry>| entry.as_ref().is_some_and(|e| e.repository);
-        if goes(&c.old)
-            && !goes(&c.new)
-            && incoming.meet(&c.path)
-            && spot(dir, &c.path)? == Spot::Folder
-            && on_disk(dir, &c.path).read_dir()?.next().is_some()
-        {
+        if !goes(&c.old) || !incoming.meet(&c.path) {
+            continue;
+        }
+        let lost = match spot(dir, &c.path)? {
+            Spot::File | Spot::Other => true,
+            Spot::Folder => !goes(&c.new) && on_disk(dir, &c.path).read_dir()?.next().is_some(),
+            Spot::Missing => false,
+        };
+        if lost {
             taken.push(String::from_utf8_lossy(&c.path).into_owned());
         }
     }

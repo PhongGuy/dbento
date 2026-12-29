@@ -174,7 +174,9 @@ async fn status_says_what_the_team_has_there_now_and_that_it_changed() {
     let (code, said, _) = e.run(Some(&e.tok), &["sync"]).await;
     assert_eq!(code, 4, "{said}");
     assert!(said.contains("a file"), "{said}");
-    assert!(said.contains("git submodule add"), "{said}");
+    let first = "move what is there away and commit that, add the repository again";
+    assert!(said.contains(first), "{said}");
+    assert!(said.contains("git submodule add --force"), "{said}");
     assert!(said.contains(MINE) && steps(&said).is_empty(), "{said}");
     assert!(said.contains("resolve lib --copy"), "{said}");
 }
@@ -214,4 +216,37 @@ async fn watch_tells_the_conflict_again_when_the_team_moves_on() {
     ));
     let said = watching.stop().join("\n");
     assert_eq!(said.matches("conflict: ").count(), 2, "{said}");
+}
+
+#[tokio::test]
+async fn a_file_of_the_team_where_i_removed_the_repository_is_not_called_mine() {
+    let e = joined().await;
+    let mate = e.root.path().join("mate");
+    let push = ["push", "-q", "origin", "HEAD:refs/heads/main"];
+    point(&mate, "lib", BASE);
+    git(&mate, &push);
+    let (code, said, _) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 0, "{said}");
+    git(&mate, &["pull", "-q", "--ff-only", "origin", "main"]);
+    point(&mate, "lib", THEIRS);
+    git(&mate, &push);
+    let gone = |repo: &Path| {
+        git(repo, &["update-index", "--force-remove", "lib"]);
+        git(repo, &["commit", "-q", "-m", "gone"]);
+        let _ = std::fs::remove_dir(repo.join("lib"));
+    };
+    gone(&e.ws);
+    let (code, said, _) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 4, "{said}");
+    gone(&mate);
+    write(&mate.join("lib"), "team\n");
+    git(&mate, &["add", "lib"]);
+    git(&mate, &["commit", "-q", "-m", "a file"]);
+    git(&mate, &push);
+    let (code, said, _) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 4, "{said}");
+    let now = "  there now: a file (changed since this conflict)\n  \
+               the repository is removed, as you had it\n  done: ";
+    assert!(said.contains(now), "{said}");
+    assert!(!said.contains("your side"), "{said}");
 }

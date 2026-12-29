@@ -423,31 +423,154 @@ fn the_commands_touch_no_file_pasted_at_once_twice_or_late() {
     }
 }
 
+/// The steps the entry tells in words, for each thing the team can have there.
 #[test]
-fn adding_the_repository_again_brings_mine_back_after_the_team_removed_it() {
-    let rel = "queries/lib";
-    let real = checked_out(rel);
-    let Real {
-        sb, mate, w, ours, ..
-    } = &real;
-    sb.git(&w.join(rel), &["checkout", "-q", ours]);
-    sb.git(w, &["commit", "-qam", "mine"]);
-    sb.git(mate, &["rm", "-q", "-f", rel]);
-    sb.git(mate, &["commit", "-qm", "remove it"]);
-    push(sb, mate);
-    conflicted(sb, w);
-    assert_eq!(moved(sb, w).there, SubmoduleThere::Nothing);
-    // The folder is still there, and git takes it as it is.
-    let from = sb.path().join("lib.src");
-    let add = ["submodule", "add", "-q", from.to_str().unwrap(), rel];
-    sb.git(w, &add);
-    sb.git(&w.join(rel), &["checkout", "-q", ours]);
-    sb.git(w, &["add", rel]);
-    sb.git(w, &["commit", "-qm", "again"]);
-    assert!(moved(sb, w).is_yours(), "mine is in place");
-    settle(sb, w, rel, Settle::new(Resolution::TakeTheirs)).unwrap();
-    synced(sb, w);
-    assert_eq!(team_holds(sb, rel), format!("160000 commit {ours}"));
+fn adding_the_repository_again_brings_mine_back_whatever_the_team_has_there() {
+    let nothing = SubmoduleThere::Nothing;
+    for (rel, there) in [
+        ("lib", SubmoduleThere::File),
+        ("lib", SubmoduleThere::Folder),
+        ("lib", nothing.clone()),
+        ("queries/lib", nothing),
+    ] {
+        let what = format!("{rel}, {there:?}");
+        let real = checked_out(rel);
+        let Real {
+            sb, mate, w, ours, ..
+        } = &real;
+        let lib = w.join(rel);
+        sb.git(&lib, &["checkout", "-q", ours]);
+        sb.git(w, &["commit", "-qam", "mine"]);
+        sb.git(mate, &["rm", "-q", "-f", rel]);
+        sb.git(mate, &["commit", "-qm", "remove it"]);
+        let taken = there != SubmoduleThere::Nothing;
+        if taken {
+            let below = if there == SubmoduleThere::File {
+                ""
+            } else {
+                "/x.sql"
+            };
+            let file = format!("{rel}{below}");
+            write(mate, &file, "team\n");
+            sb.git(mate, &["add", "--", &file]);
+            sb.git(mate, &["commit", "-qm", "instead"]);
+            // The checkout has to make room first, so git has its history but no folder.
+            push(sb, mate);
+            let got = sync(sb, w);
+            assert!(matches!(got, Err(SyncError::InTheWay { .. })), "{got:?}");
+            std::fs::rename(&lib, sb.path().join("mine")).unwrap();
+        } else {
+            push(sb, mate);
+        }
+        conflicted(sb, w);
+        assert_eq!(moved(sb, w).there, there, "{what}");
+        if taken {
+            std::fs::rename(&lib, sb.path().join("theirs")).unwrap();
+            sb.git(w, &["add", "--", rel]);
+            sb.git(w, &["commit", "-qm", "away"]);
+        }
+        let from = sb.path().join("lib.src");
+        let from = from.to_str().unwrap();
+        sb.git(w, &["submodule", "add", "-q", "--force", from, rel]);
+        sb.git(&lib, &["checkout", "-q", ours]);
+        sb.git(w, &["add", rel]);
+        sb.git(w, &["commit", "-qm", "again"]);
+        assert!(moved(sb, w).is_yours(), "{what}");
+        settle(sb, w, rel, Settle::new(Resolution::TakeTheirs)).unwrap();
+        synced(sb, w);
+        assert_eq!(
+            team_holds(sb, rel),
+            format!("160000 commit {ours}"),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn a_file_of_the_team_where_i_removed_the_repository_is_not_my_side() {
+    for there in instead() {
+        let sb = Sandbox::new();
+        let (mate, w) = both_have(&sb, "lib");
+        point(&sb, &w, "lib", None);
+        std::fs::remove_dir(w.join("lib")).unwrap();
+        point(&sb, &mate, "lib", Some(THEIRS));
+        push(&sb, &mate);
+        conflicted(&sb, &w);
+        assert!(!moved(&sb, &w).is_settled(), "the team's is there");
+        replace(&sb, &mate, "lib", &there);
+        push(&sb, &mate);
+        synced(&sb, &w);
+        let told = moved(&sb, &w);
+        assert_eq!(told.there, there, "{told:?}");
+        assert_eq!(
+            told.is_yours(),
+            there == SubmoduleThere::Nothing,
+            "{told:?}"
+        );
+        assert!(told.is_settled(), "nothing is left to send: {told:?}");
+        assert_eq!(told.to_use_yours("git"), None, "{told:?}");
+    }
+}
+
+#[test]
+fn my_own_file_in_place_of_the_repository_is_never_overwritten() {
+    let moves = SubmoduleThere::Commit(THEIRS.to_owned());
+    for there in instead().into_iter().chain([moves]) {
+        for link in [false, true] {
+            // Beside the queries no save takes it first.
+            let sb = Sandbox::new();
+            let (mate, w) = both_have(&sb, "lib");
+            let mine = w.join("lib");
+            std::fs::remove_dir(&mine).unwrap();
+            if link {
+                std::os::unix::fs::symlink("elsewhere", &mine).unwrap();
+            } else {
+                write(&w, "lib", "my own\n");
+            }
+            let kept = || {
+                if link {
+                    std::fs::read_link(&mine).is_ok_and(|to| to == Path::new("elsewhere"))
+                } else {
+                    read(&w, "lib").as_deref() == Some("my own\n")
+                }
+            };
+            replace(&sb, &mate, "lib", &there);
+            push(&sb, &mate);
+            let got = sync(&sb, &w);
+            assert!(kept(), "{there:?}, link {link}: {got:?}");
+            // Where the team only removed the repository nothing is written there. A link git
+            // may refuse by itself, before the pull looks.
+            if !link && there != SubmoduleThere::Nothing {
+                assert!(
+                    matches!(&got, Err(SyncError::InTheWay { paths }) if *paths == ["lib"]),
+                    "{there:?}: {got:?}"
+                );
+            }
+            if there != SubmoduleThere::Nothing {
+                assert!(got.is_err(), "{there:?}, link {link}: {got:?}");
+            }
+            if got.is_err() {
+                std::fs::rename(&mine, sb.path().join("moved")).unwrap();
+            }
+            synced(&sb, &w);
+        }
+    }
+}
+
+#[test]
+fn my_own_file_in_place_of_a_repository_in_queries_is_saved_before_the_team_s_lands() {
+    let moves = SubmoduleThere::Commit(THEIRS.to_owned());
+    for there in instead().into_iter().chain([moves]) {
+        let rel = "queries/lib";
+        let sb = Sandbox::new();
+        let (mate, w) = both_have(&sb, rel);
+        std::fs::remove_dir(w.join(rel)).unwrap();
+        write(&w, rel, "my own\n");
+        replace(&sb, &mate, rel, &there);
+        push(&sb, &mate);
+        conflicted(&sb, &w);
+        assert_eq!(saved_text(&sb, &w, rel), "my own\n", "{there:?}");
+    }
 }
 
 #[test]

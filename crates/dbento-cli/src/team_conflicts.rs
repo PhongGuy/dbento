@@ -208,8 +208,12 @@ fn submodule_lines(commands: &Commands, moved: &SubmoduleMove, code: &str) -> Ve
 /// side is in place, and before the last sync, so that one ends without it.
 fn use_yours(commands: &Commands, moved: &SubmoduleMove, code: Option<&str>) -> Vec<String> {
     let drop = commands.resolve(&moved.path, code, "--take-theirs");
-    if moved.is_yours() {
-        return vec![format!("  done: {drop}")];
+    if moved.is_settled() {
+        let mut lines = vec![format!("  done: {drop}")];
+        if !moved.is_yours() {
+            lines.insert(0, "  the repository is removed, as you had it".to_owned());
+        }
+        return lines;
     }
     let theirs = format!("  use theirs: {drop}");
     if let Some(steps) = moved.to_use_yours(&commands.git) {
@@ -234,11 +238,11 @@ fn use_yours(commands: &Commands, moved: &SubmoduleMove, code: Option<&str>) -> 
             let room = if *there == SubmoduleThere::Nothing {
                 ""
             } else {
-                "move what is there away, "
+                "move what is there away and commit that, "
             };
             format!(
-                "{room}add the repository again with git submodule add, check out {id} in it and \
-                 commit that"
+                "{room}add the repository again with git submodule add --force, check out {id} \
+                 in it and commit that"
             )
         }
     };

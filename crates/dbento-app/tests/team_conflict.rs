@@ -730,10 +730,66 @@ fn a_submodule_both_sides_moved_has_one_button_and_the_commands(cx: &mut TestApp
     });
     let says = label(cx, &s, "team-conflict-text", 0).unwrap();
     assert!(
-        says.contains("git submodule add") && says.contains(&ids[1]),
+        says.contains("git submodule add --force") && says.contains(&ids[1]),
         "{says}"
     );
     assert!(says.ends_with("then press Got it."), "{says}");
+    std::fs::write(mate.join("lib"), "team\n").unwrap();
+    fx.origin.git(&mate, &["add", "lib"]);
+    fx.origin.git(&mate, &["commit", "-qm", "a file"]);
+    fx.origin.git(&mate, &["push", "-q", "origin", "main"]);
+    s.shell
+        .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).retry());
+    wait_real(cx, "the row to tell of the file", |cx| {
+        label(cx, &s, "team-conflict-text", 0).is_some_and(|t| t.contains("A file is there now"))
+    });
+    let says = label(cx, &s, "team-conflict-text", 0).unwrap();
+    assert!(
+        says.contains("move what is there away and commit that, add the repository again"),
+        "{says}"
+    );
     click(cx, &s, "team-conflict-reload", 0);
     wait_view(cx, &s, "no conflict", |v| v.conflicts.is_empty());
+}
+
+#[gpui_kit::test]
+fn a_file_of_the_team_where_i_removed_a_submodule_is_not_called_mine(cx: &mut TestAppContext) {
+    let fx = team_fx("write");
+    let git = |repo: &Path, args: &[&str]| drop(fx.origin.git(repo, args));
+    let point = |repo: &Path, id: &str| {
+        let entry = format!("160000,{},lib", id.repeat(40));
+        git(repo, &["update-index", "--add", "--cacheinfo", &entry]);
+        git(repo, &["commit", "-qm", "point"]);
+    };
+    let gone = |repo: &Path| {
+        git(repo, &["update-index", "--force-remove", "lib"]);
+        git(repo, &["commit", "-qm", "gone"]);
+        let _ = std::fs::remove_dir(repo.join("lib"));
+    };
+    let mate = fx.origin.clone_to("submodule-mate");
+    let push = ["push", "-q", "origin", "main"];
+    point(&mate, "1");
+    git(&mate, &push);
+    git(&fx.ws, &["pull", "-q", "--ff-only", "origin", "main"]);
+    gone(&fx.ws);
+    point(&mate, "3");
+    git(&mate, &push);
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "conflicted", |v| {
+        !v.conflicts.is_empty() && v.state == SyncState::Synced
+    });
+    gone(&mate);
+    std::fs::write(mate.join("lib"), "team\n").unwrap();
+    git(&mate, &["add", "lib"]);
+    git(&mate, &["commit", "-qm", "a file"]);
+    git(&mate, &push);
+    s.shell
+        .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).retry());
+    wait_view(cx, &s, "a changed row", |v| {
+        v.state == SyncState::Synced && v.conflicts.iter().any(|c| c.changed)
+    });
+    let want = "lib is a git repository inside this one, and you removed it while the team moved \
+                it. A file is there now, and the repository is removed as you had it. Press Got it.";
+    let says = label(cx, &s, "team-conflict-text", 0);
+    assert_eq!(says.as_deref(), Some(want));
 }
