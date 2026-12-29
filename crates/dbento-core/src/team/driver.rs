@@ -324,13 +324,14 @@ impl Report {
                 conflict.why = Some(choice.why.clone());
             }
         }
+        let well = matches!(state, SyncState::Synced | SyncState::ReadOnly);
         let status = SyncStatus {
             state,
             unpushed: self.unpushed,
             last_synced: self.last_synced,
             note: self.note.clone(),
             conflicts,
-            failed: self.told.shown().cloned(),
+            failed: self.told.shown(well).cloned(),
             waiting: self.waiting,
         };
         if self.last.as_ref() != Some(&status) {
@@ -470,8 +471,11 @@ impl Driver {
                 Input::Answered
             }
             Msg::BringBack => match bring_back(&self.binding, &self.git) {
-                Ok(_) => {
+                Ok(back) => {
                     self.asked = None;
+                    let note = back.note();
+                    let note = note.map(|note| SyncFailure::new(SystemTime::now(), note));
+                    self.report.told.brought_back(note, Instant::now());
                     Input::Answered
                 }
                 Err(e) => {

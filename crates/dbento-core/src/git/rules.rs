@@ -2,6 +2,7 @@
 //! to losing them, what they hid must neither be sent nor stored.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -31,8 +32,6 @@ pub(super) struct Lost {
     /// Whether the branch has lost it as well.
     pub(super) committed: bool,
     text: Vec<u8>,
-    /// The team's text, where that is not `text`.
-    shared: Option<Vec<u8>>,
 }
 
 /// Every `.gitignore` that was lost, one at least.
@@ -49,11 +48,11 @@ impl OldRules {
         base: &str,
         opts: &GitOptions,
     ) -> Result<Option<OldRules>, SyncError> {
-        let ours = listed(dir, head, opts)?;
+        let ours = in_commit(dir, head, opts)?;
         let theirs = if base == head {
             ours.clone()
         } else {
-            listed(dir, base, opts)?
+            in_commit(dir, base, opts)?
         };
         let all: BTreeMap<&Vec<u8>, &String> = theirs.iter().chain(&ours).collect();
         let mut lost = Vec::new();
@@ -61,13 +60,11 @@ impl OldRules {
             if has_rules(dir, path) {
                 continue;
             }
-            let shared = theirs.get(path).filter(|theirs| *theirs != id);
             lost.push(Lost {
                 path: path.clone(),
                 empty: left(dir, path) == Left::Empty,
                 committed: !ours.contains_key(path),
                 text: text(dir, id, opts)?,
-                shared: shared.map(|id| text(dir, id, opts)).transpose()?,
             });
         }
         Ok(Some(OldRules { lost }).filter(|rules| !rules.lost.is_empty()))
@@ -86,100 +83,56 @@ impl OldRules {
                 empty,
                 committed: true,
                 text: text(dir, id, opts)?,
-                shared: None,
             })
         });
         let lost = lost.collect::<Result<_, SyncError>>()?;
         Ok(OldRules { lost })
     }
 
-    /// Those of `files` that only the lost rules hid, in order.
+    /// Those of `files` that the lost rules hid, with all others that count. When git does not tell,
+    /// a file was hidden, so that it is asked about rather than sent.
+    pub(super) fn hid(
+        &self,
+        dir: &Path,
+        files: &[&[u8]],
+        opts: &GitOptions,
+    ) -> Result<Vec<Vec<u8>>, SyncError> {
+        let visible = self.listed(dir, files, |_| true, None, opts)?;
+        let hid = files.iter().filter(|path| !visible.contains(**path));
+        Ok(hid.map(|path| path.to_vec()).collect())
+    }
+
+    /// Those of `files` that nothing hides once the lost rules for which `counts` holds are gone.
     pub(super) fn kept(
         &self,
         dir: &Path,
         files: &[&[u8]],
+        counts: impl Fn(&Lost) -> bool,
         opts: &GitOptions,
     ) -> Result<Vec<Vec<u8>>, SyncError> {
-        self.differ(dir, files, |lost| Some(&lost.text), |_| None, opts)
-    }
-
-    /// Those of `files` that are hidden no more because the branch has lost rules.
-    pub(super) fn kept_till_committed(
-        &self,
-        dir: &Path,
-        files: &[&[u8]],
-        opts: &GitOptions,
-    ) -> Result<Vec<Vec<u8>>, SyncError> {
-        if !self.lost.iter().any(|lost| lost.committed) {
+        if !self.lost.iter().any(&counts) {
             return Ok(Vec::new());
         }
-        let unsaved = |lost: &'_ Lost| !lost.committed;
-        self.differ(
-            dir,
-            files,
-            |lost| Some(&lost.text),
-            |lost| unsaved(lost).then_some(&lost.text),
-            opts,
-        )
-    }
-
-    /// Those of `files` that the team's version of the lost rules hides and the branch's does not.
-    pub(super) fn let_go(
-        &self,
-        dir: &Path,
-        files: &[&[u8]],
-        opts: &GitOptions,
-    ) -> Result<Vec<Vec<u8>>, SyncError> {
-        if self.lost.iter().all(|lost| lost.shared.is_none()) {
-            return Ok(Vec::new());
-        }
-        let theirs = |lost: &'_ Lost| lost.shared.is_some();
-        self.differ(
-            dir,
-            files,
-            |lost| {
-                if theirs(lost) {
-                    lost.shared.as_ref()
-                } else {
-                    Some(&lost.text)
-                }
-            },
-            |lost| Some(&lost.text),
-            opts,
-        )
-    }
-
-    /// Those of `files` that are hidden with the texts `with` and not with `without`.
-    fn differ(
-        &self,
-        dir: &Path,
-        files: &[&[u8]],
-        with: impl Fn(&Lost) -> Option<&Vec<u8>>,
-        without: impl Fn(&Lost) -> Option<&Vec<u8>>,
-        opts: &GitOptions,
-    ) -> Result<Vec<Vec<u8>>, SyncError> {
-        let mut kept = self.hidden(dir, files, with, opts)?;
-        let still: Vec<&[u8]> = kept.iter().map(Vec::as_slice).collect();
-        let still: HashSet<Vec<u8>> = self
-            .hidden(dir, &still, without, opts)?
-            .into_iter()
-            .collect();
+        let mut kept = self.hid(dir, files, opts)?;
+        let hid: Vec<&[u8]> = kept.iter().map(Vec::as_slice).collect();
+        let still = self.listed(dir, &hid, |lost| !counts(lost), Some("--ignored"), opts)?;
         kept.retain(|path| !still.contains(path));
         Ok(kept)
     }
 
-    /// Those of `files` that git hides where each lost `.gitignore` has the text that `text` gives.
-    /// Git itself tells, in a folder of empty files beside the rules, so that every file of rules
-    /// counts as much as it did.
-    fn hidden(
+    /// What git lists of `files`, the visible ones or as `which` says, where each lost `.gitignore`
+    /// for which `there` holds has its text again. It does so in a folder of empty files beside the
+    /// rules, so that every file of rules counts as much as it did.
+    fn listed(
         &self,
         dir: &Path,
         files: &[&[u8]],
-        text: impl Fn(&Lost) -> Option<&Vec<u8>>,
+        there: impl Fn(&Lost) -> bool,
+        which: Option<&str>,
         opts: &GitOptions,
-    ) -> Result<Vec<Vec<u8>>, SyncError> {
+    ) -> Result<HashSet<Vec<u8>>, SyncError> {
         if files.is_empty() {
-            return Ok(Vec::new());
+            return Ok(HashSet::new());
         }
         let scratch = tempfile::tempdir()?;
         let tree = scratch.path().join("tree");
@@ -198,11 +151,11 @@ impl OldRules {
                 rules.extend(GITIGNORE.as_bytes());
                 let to = on_disk(&tree, &rules);
                 match self.lost.iter().find(|lost| lost.path == rules) {
-                    Some(lost) => fs::write(to, text(lost).map_or(&[][..], Vec::as_slice))?,
+                    Some(lost) if there(lost) => fs::write(to, &lost.text)?,
                     None if has_rules(dir, &rules) => {
                         fs::write(to, fs::read(on_disk(dir, &rules))?)?;
                     }
-                    None => {}
+                    _ => {}
                 }
             }
             match fs::File::create_new(on_disk(&tree, path)) {
@@ -212,28 +165,18 @@ impl OldRules {
         }
         // By an index that holds nothing, every file is a new one.
         let aside = &opts.aside(scratch.path().join("index"));
-        let mut at = std::ffi::OsString::from("--work-tree=");
+        let mut at = OsString::from("--work-tree=");
         at.push(&tree);
-        let mut list = vec![at];
-        let hidden = [
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-        ];
-        list.extend(hidden.map(Into::into));
+        let list = ["ls-files", "-z", "--others", "--exclude-standard"];
+        let list = list.into_iter().chain(which).map(OsString::from);
+        let list: Vec<OsString> = [at].into_iter().chain(list).collect();
         let out = local(&list, dir, aside)?;
-        let files: HashSet<&[u8]> = files.iter().copied().collect();
-        Ok(paths(&out)
-            .filter(|path| files.contains(path))
-            .map(<[u8]>::to_vec)
-            .collect())
+        Ok(paths(&out).map(<[u8]>::to_vec).collect())
     }
 }
 
 /// Every `.gitignore` with rules that `commit` has where a sync looks, and the id of its text.
-fn listed(
+fn in_commit(
     dir: &Path,
     commit: &str,
     opts: &GitOptions,

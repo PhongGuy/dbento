@@ -14,6 +14,8 @@ pub(crate) struct Told {
     failure: Option<SyncFailure>,
     /// Files that were put back, which no later sync takes back: only the user, by going on.
     put_back: Option<SyncFailure>,
+    /// Something to know that is no failure, until the user goes on.
+    notice: Option<SyncFailure>,
     /// When the last cycle ended.
     cycled: Option<Instant>,
 }
@@ -35,6 +37,13 @@ impl Told {
         self.failure = Some(failure);
     }
 
+    /// The files were brought back at `now`, and `notice` is to be told about it.
+    pub(crate) fn brought_back(&mut self, notice: Option<SyncFailure>, now: Instant) {
+        self.notice = notice;
+        // The changes this made are not the user's either.
+        self.cycled(now);
+    }
+
     /// A sync ended well.
     pub(crate) fn went_well(&mut self) {
         self.failure = None;
@@ -48,6 +57,7 @@ impl Told {
     /// The user asked for something, so what was put back was seen.
     pub(crate) fn seen(&mut self) {
         self.put_back = None;
+        self.notice = None;
     }
 
     /// A file changed: by the user, unless a cycle has only just written.
@@ -68,9 +78,10 @@ impl Told {
         self.failure.as_ref().is_some_and(|f| f.refusal.is_none())
     }
 
-    /// The failure to show.
-    pub(crate) fn shown(&self) -> Option<&SyncFailure> {
-        self.failure.as_ref().or(self.put_back.as_ref())
+    /// The failure to show, or, while the sync is `well`, the notice.
+    pub(crate) fn shown(&self, well: bool) -> Option<&SyncFailure> {
+        let notice = self.notice.as_ref().filter(|_| well);
+        self.failure.as_ref().or(self.put_back.as_ref()).or(notice)
     }
 }
 
@@ -84,7 +95,7 @@ mod tests {
     }
 
     fn text(told: &Told) -> Option<&str> {
-        told.shown().map(|f| f.text.as_str())
+        told.shown(true).map(|f| f.text.as_str())
     }
 
     #[test]

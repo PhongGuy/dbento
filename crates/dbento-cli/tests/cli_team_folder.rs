@@ -520,6 +520,25 @@ async fn a_lost_gitignore_and_emptied_files_ask_to_sync_anyway() {
 }
 
 #[tokio::test]
+async fn a_lost_gitignore_the_team_never_had_is_listed_at_the_terminal() {
+    let e = emptied().await;
+    git(&e.ws, &["checkout", "-q", "HEAD", "--", "queries"]);
+    write(&e.ws.join("queries/.gitignore"), "private/\n");
+    write(&e.ws.join("queries/private/own.sql"), "mine\n");
+    e.on_push("exit 1");
+    let (code, _, _) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_ne!(code, 0);
+    e.on_push("exit 0");
+    std::fs::remove_file(e.ws.join("queries/.gitignore")).unwrap();
+    let (code, _, stderr) = e.sync_and_answer(&[], Some("n\n")).await;
+    assert_eq!(code, 6, "{stderr}");
+    let lines = "  queries/.gitignore (gone or empty here)\n  \
+                 queries/private/own.sql (would be sent)\nSync anyway? [y/N]";
+    assert!(stderr.contains(lines), "{stderr}");
+    assert!(stderr.contains(" to get it back."), "{stderr}");
+}
+
+#[tokio::test]
 async fn the_answers_exclude_each_other_and_watch() {
     let e = joined().await;
     let (code, _, stderr) = e.run(Some(&e.tok), &["sync", "--delete", "3f9a1c2e"]).await;

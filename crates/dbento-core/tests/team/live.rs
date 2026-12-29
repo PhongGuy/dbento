@@ -802,6 +802,44 @@ fn a_question_is_answered_by_bringing_the_files_back_once_nothing_is_in_the_way(
 }
 
 #[test]
+fn files_that_stay_here_after_all_are_named_until_the_user_goes_on() {
+    let own = "queries/private/own.sql";
+    let l = live("write");
+    write(&l.ws, ".gitignore", "queries/private/\n");
+    l.sb.git(&l.ws, &["add", ".gitignore"]);
+    l.sb.git(&l.ws, &["commit", "-qm", "rules"]);
+    l.sb.git(&l.ws, &["push", "-q", "origin", "main"]);
+    std::fs::remove_file(l.ws.join(".gitignore")).unwrap();
+    write(&l.ws, own, "my own\n");
+    l.sb.git(&l.ws, &["add", "-A"]);
+    l.sb.git(&l.ws, &["commit", "-qm", "by hand"]);
+    let sync = l.start(l.config());
+    l.seen.wait(0, unconfirmed);
+    let from = l.seen.mark();
+    sync.bring_back();
+    let done = l.seen.wait(from, |s| s.state == SyncState::Synced);
+    assert_eq!(
+        done.failed.expect("nothing was told").text,
+        "queries/private/own.sql was saved for the team but not sent. It stays on this machine, as \
+         .gitignore is back."
+    );
+    let early = l
+        .seen
+        .count(from, |s| s.state != SyncState::Synced && s.failed.is_some());
+    assert_eq!(early, 0, "it would read as a failed sync");
+    // The watcher tells of the files that came back.
+    let from = l.seen.mark();
+    sync.changed();
+    l.seen
+        .wait(from, |s| s.state == SyncState::Synced && s.failed.is_some());
+    let from = l.seen.mark();
+    sync.retry();
+    l.seen
+        .wait(from, |s| s.state == SyncState::Synced && s.failed.is_none());
+    assert_eq!(l.origin_show(own), None);
+}
+
+#[test]
 fn an_open_question_stays_in_view_and_goes_once_the_files_are_back() {
     let l = live("write");
     let sync = l.start(l.config().poll_every(Duration::from_millis(200)));

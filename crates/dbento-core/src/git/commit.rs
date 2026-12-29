@@ -105,7 +105,7 @@ pub fn commit_pending(
     let mut unasked: Vec<Vec<u8>> = ruled.into_iter().map(<[u8]>::to_vec).collect();
     if let (true, Some(agreed)) = (unasked.is_empty(), &agreed) {
         let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
-        unasked = agreed.rules.kept(dir, &all, opts)?;
+        unasked = agreed.rules.hid(dir, &all, opts)?;
         unasked.retain(|path| !agreed.follows.contains(path));
     }
     if !unasked.is_empty() {
@@ -210,7 +210,7 @@ pub(super) fn on_disk_now(
     let mut freed = Vec::new();
     if let Some(rules) = rules {
         let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
-        freed = rules.kept(dir, &all, opts)?;
+        freed = rules.hid(dir, &all, opts)?;
         let kept: HashSet<&Vec<u8>> = freed.iter().collect();
         new.retain(|path| !kept.contains(path));
     }

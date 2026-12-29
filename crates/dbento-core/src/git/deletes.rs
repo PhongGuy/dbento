@@ -61,9 +61,6 @@ struct Sends {
     follows: Vec<Vec<u8>>,
     /// With any of those, every `.gitignore` that is lost, sorted.
     rules: Vec<Vec<u8>>,
-    /// The user's files that go as an unsent edit of the rules let them, though the team's rules
-    /// hide them.
-    let_go: Vec<Vec<u8>>,
 }
 
 impl TeamDeletes {
@@ -86,6 +83,12 @@ impl TeamDeletes {
     /// as that is gone or empty; relative to the workspace, `/`-separated and sorted.
     pub fn follows(&self) -> Vec<String> {
         self.sends.follows.iter().map(|path| lossy(path)).collect()
+    }
+
+    /// With any of [`follows`](TeamDeletes::follows), every `.gitignore` that is gone or empty here,
+    /// those the team does not have included; in the same form.
+    pub fn lost_rules(&self) -> Vec<String> {
+        self.sends.rules.iter().map(|path| lossy(path)).collect()
     }
 
     /// Whether a yes does nothing but delete files for the team. Otherwise it is to sync anyway.
@@ -272,7 +275,11 @@ impl fmt::Display for TeamDeletes {
                     few(&[lossy(only)])
                 }
             }
-            _ => format!("the lost {GITIGNORE} files"),
+            [first @ .., last] => {
+                let first: Vec<String> = first.iter().map(|path| lossy(path)).collect();
+                format!("{} and {}", first.join(", "), lossy(last))
+            }
+            [] => String::new(),
         };
         let too = if paths.is_empty() && others == 0 {
             ""
@@ -578,8 +585,7 @@ fn sends(
     let new = new_paths(now, |path| {
         !team_has(theirs, path) && (sent.contains(path) || is_plain_file(dir, path))
     });
-    let let_go = rules.let_go(dir, &new, opts)?;
-    let mut follows = rules.kept(dir, &new, opts)?;
+    let mut follows = rules.kept(dir, &new, |_| true, opts)?;
     follows.extend(freed);
     follows.sort_unstable();
     follows.dedup();
@@ -590,7 +596,6 @@ fn sends(
     Ok(Sends {
         follows,
         rules: lost,
-        let_go,
     })
 }
 
@@ -738,14 +743,9 @@ pub(crate) fn before_push(
     };
     let mut sends = Sends::default();
     if let Some(rules) = &rules {
-        sends.follows = rules.kept(dir, &new_paths(&all, |_| true), opts)?;
+        let new = new_paths(&all, |_| true);
+        sends.follows = rules.kept(dir, &new, |_| true, opts)?;
         sends.follows.sort_unstable();
-        // The yes was given where the branch's own rules were known, and those had let these go.
-        if let Some(yes) = &opts.delete {
-            sends
-                .follows
-                .retain(|path| !yes.sends.let_go.contains(path));
-        }
         if !sends.follows.is_empty() {
             sends.rules = rules.lost.iter().map(|lost| lost.path.clone()).collect();
         }
@@ -808,6 +808,24 @@ pub struct BroughtBack {
     pub kept_here: Vec<String>,
 }
 
+impl BroughtBack {
+    /// What to tell of [`kept_here`](BroughtBack::kept_here), if there are any.
+    pub(crate) fn note(&self) -> Option<String> {
+        let named = few(&self.kept_here);
+        match self.kept_here.len() {
+            0 => None,
+            1 => Some(format!(
+                "{named} was saved for the team but not sent. It stays on this machine, as \
+                 {GITIGNORE} is back."
+            )),
+            n => Some(format!(
+                "{n} files were saved for the team but not sent: {named}. They stay on this \
+                 machine, as {GITIGNORE} is back."
+            )),
+        }
+    }
+}
+
 /// Puts every missing file back, and the text of every one that is empty here, under the repository
 /// lock: as the branch holds it, or, when an unsent commit took it away, as it and the team last
 /// both had it, so that a pull still merges what the team did since. Such a file stays gone when the
@@ -857,7 +875,8 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Brought
     if let Some(rules) = &rules {
         // A save after a yes took these into the branch, and with the rules back they are to stay
         // here again.
-        private = rules.kept_till_committed(dir, &new_paths(&since.unsent, |_| true), opts)?;
+        let unsent = new_paths(&since.unsent, |_| true);
+        private = rules.kept(dir, &unsent, |lost| lost.committed, opts)?;
         let sends = sends(dir, &since, &now, &theirs, (rules, disk.freed), opts)?;
         // Even the rules the team has no more: without them the question would not end.
         if !sends.follows.is_empty() || !private.is_empty() {
@@ -1356,9 +1375,21 @@ mod tests {
             (
                 asked(&[], &[], &[".gitignore", "q/.gitignore"]),
                 2,
-                "2 .gitignore files are gone or empty here. p/1, which the lost .gitignore files \
-                 kept on this machine, would be sent. Nothing was sent. Sync anyway, or bring them \
-                 back?",
+                "2 .gitignore files are gone or empty here. p/1, which .gitignore and \
+                 q/.gitignore kept on this machine, would be sent. Nothing was sent. Sync anyway, \
+                 or bring them back?",
+            ),
+            (
+                asked(
+                    &[".gitignore"],
+                    &[],
+                    &[".gitignore", "q/.gitignore", "s/.gitignore"],
+                ),
+                3,
+                "Syncing would delete .gitignore for the whole team. Without .gitignore its rules \
+                 are gone for the whole team. p/1, which .gitignore, q/.gitignore and s/.gitignore \
+                 kept on this machine, would be sent too. Nothing was sent. Sync anyway, or bring \
+                 them back?",
             ),
             (
                 asked(&["q/a"], &[], &["q/.gitignore"]),

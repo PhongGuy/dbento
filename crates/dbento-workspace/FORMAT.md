@@ -685,9 +685,14 @@ the team has them. In a script, the sync stops with exit code 6 and prints the t
 `dbento team sync --delete <CODE>`, where the code stands for just these files, and
 `dbento team sync --bring-back`, which puts every missing file and the text of every emptied one
 back, even one that needs no question. One that the team deleted as well stays gone, but for a
-`.gitignore` that kept files here. If such files were saved for the team but not sent yet, they stay
-on this machine again, and it names them. If something stands in the place of a missing file, such as
-a folder of that name, it says so, and you move that away first.
+`.gitignore` that kept files here. If such files were saved for the team but not sent yet, they are
+taken out of what the next sync sends, and it names them. If something stands in the place of a
+missing file, such as a folder of that name, it says so, and you move that away first.
+
+Files are kept on this machine only as long as the team has the `.gitignore` too. If the team deletes
+or changes it, a sync takes that over, and a later one sends your files as new ones without a
+question, even if you brought it back before. Move such files out of `queries/` and `snippets/`
+first.
 
 Fewer files are deleted or emptied without a question. That goes for the only file of a folder, for
 several small deletes in a row once each was sent, and for the few files still missing from a folder
