@@ -115,7 +115,7 @@ fn filter_and_sort_ask_while_edits_are_staged(cx: &mut TestAppContext) {
     let q = m
         .read_with(cx, |m, _| m.discard_question().cloned())
         .unwrap();
-    assert_eq!(q.action, Discard::Filter("id > 1".into()));
+    assert_eq!(q.action, Discard::Filter("id > 1".into(), Vec::new()));
     assert_eq!(
         m.read_with(cx, |m, _| m.browse().unwrap().browse().filter.clone()),
         None

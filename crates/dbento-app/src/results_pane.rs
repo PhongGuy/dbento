@@ -45,13 +45,16 @@ use crate::export::{
     failed_notice, file_options, whole_export_notice,
 };
 use crate::export_dialog::{ExportAsk, ExportChoice, ask_export};
-use crate::grid::{ColumnView, GridSelection, ResultsDelegate, data_col, loaded_selection};
+use crate::grid::{
+    ColumnView, FilterField, GridSelection, ResultsDelegate, data_col, loaded_selection,
+};
 use crate::grid_menu::{
     GridTarget, MenuEntry, MenuSection, filter_clause, filter_label, insert_table, menu_sections,
 };
 use crate::keymap::{
     CancelCellEdit, CommitCellEdit, CommitCellEditRight, DeleteRow, EditCell, ExtendDown,
     ExtendEnd, ExtendHome, ExtendLeft, ExtendPageDown, ExtendPageUp, ExtendRight, ExtendUp,
+    FilterApply, FilterNext, FilterPrevious, FilterRevert, FilterStay, FilterToGrid, FindInColumn,
     RedoEdit, RunStatement, SaveEdits, SaveQuery, ToggleRowInspector, ToggleValuePanel, UndoEdit,
     VALUE_PANEL_LABEL, chip_keys, keys_for,
 };
@@ -61,7 +64,7 @@ use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
 use crate::record_form::{OpenField, RecordForm};
 use crate::result_body::{
-    ErrorView, ResultBody, body_subject, changed_rows, code_label, dml_text, empty_text,
+    ErrorView, ResultBody, Unloaded, body_subject, changed_rows, code_label, dml_text, empty_text,
     error_copy_text, error_view_timed, jump_target, result_body,
 };
 use crate::results::{OwnLimit, ResultStore};
@@ -80,6 +83,11 @@ use crate::{settings, theme, ui};
 const TICK: Duration = Duration::from_millis(100);
 
 pub use crate::labels::group_digits;
+
+mod column_filter;
+mod filter_chip;
+
+pub use filter_chip::filters_text;
 
 /// A row count with thousands separators and the right noun: "1 row", "1,000 rows".
 pub fn format_rows(n: u64) -> String {
@@ -396,6 +404,10 @@ fn keyed_tip(
         .child(button)
         .into_any_element()
 }
+
+/// The room the WHERE bar keeps for its text before the chip beside it gives up its words, and
+/// the bar its icon.
+const WHERE_ROOM: Pixels = px(160.);
 
 /// How far a one-line bar has collapsed to fit, out of `N` levels, with the widths that made
 /// it collapse and a hash of the contents they were measured with.
@@ -1017,6 +1029,16 @@ pub struct ResultsPane {
     wheel: Rc<RefCell<Animator>>,
     /// The browse tab's WHERE text; it always shows the applied filter after a browse run.
     filter: Entity<InputState>,
+    /// The pane's tab is the one on screen.
+    shown: bool,
+    /// What stood in the WHERE bar when a browse run was asked for, and the run before it.
+    typed_where: Option<(u64, String)>,
+    /// The input every field of the filter row shares; the delegate says which one is open.
+    filter_field: Entity<InputState>,
+    /// The field to open again once the run it asked for shows its rows.
+    field_return: Option<column_filter::FieldReturn>,
+    /// Takes the keys while neither the grid nor the WHERE bar can.
+    keys: FocusHandle,
     /// The in-cell editor's input, reused by every edit; the delegate says where it is open.
     cell_editor: Entity<InputState>,
     /// The open editor's table row and full table column (data + 1).
@@ -1054,6 +1076,7 @@ pub struct ResultsPane {
     tick: Option<Task<()>>,
     footer: Collapse<FOOTER_LEVELS>,
     strip: Collapse<STRIP_LEVELS>,
+    where_bar: Collapse<1>,
     _observe: Subscription,
     _mirror: Subscription,
     _filter: [Subscription; 2],
@@ -1063,6 +1086,7 @@ impl ResultsPane {
     /// A pane over `model`'s results, following them as they change.
     pub fn new(model: Entity<TabModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let menu_target = Rc::<Cell<_>>::default();
+        let filter_field = Self::new_filter_field(window, cx);
         let delegate = ResultsDelegate {
             model: model.clone(),
             stmt: 0,
@@ -1073,6 +1097,13 @@ impl ResultsPane {
             menu_cell: None,
             divider_hover: Default::default(),
             scroll: ScrollHandle::new(),
+            filter: Some(FilterField {
+                open: None,
+                input: filter_field.clone(),
+                opener: Self::field_opener(cx.weak_entity()),
+                band: false,
+                drawn: false,
+            }),
         };
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
@@ -1131,27 +1162,45 @@ impl ResultsPane {
         // back, so text typed without Enter never lingers beside rows it did not select. A
         // refused filter stands in the bar to be corrected, wherever it came from.
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filter rows"));
-        let enter = cx.subscribe_in(&filter, window, |this, input, e: &InputEvent, _, cx| {
+        let enter = cx.subscribe_in(&filter, window, |this, _, e: &InputEvent, window, cx| {
             match e {
-                InputEvent::PressEnter { .. } => {
-                    let text = input.read(cx).value().to_string();
-                    this.model.update(cx, |m, cx| m.apply_filter(&text, cx));
-                }
+                InputEvent::PressEnter { .. } => this.run_filters(window, cx),
                 // The clear X follows whether there is text.
                 InputEvent::Change => cx.notify(),
                 InputEvent::Focus | InputEvent::Blur => {}
             }
         });
         let applied = cx.subscribe_in(&model, window, |this, _, e: &BrowseEvent, window, cx| {
+            if matches!(
+                e,
+                BrowseEvent::Refused(_) | BrowseEvent::Cleared | BrowseEvent::Unavailable(_)
+            ) {
+                this.forget_field();
+            }
             match e {
-                BrowseEvent::Run(_) => this.reset_filter(window, cx),
+                BrowseEvent::Run(_) => {
+                    let run = this.model.read(cx).run_id();
+                    this.typed_where = Some((run, this.filter.read(cx).value().to_string()));
+                    this.reset_filter(window, cx);
+                    // The tab hears of the run after this pane, so whether it starts shows later.
+                    cx.defer_in(window, |this, window, cx| this.run_announced(window, cx));
+                }
                 // Typed text already stands there, and writing it again would move the caret.
                 BrowseEvent::Refused(text) if this.filter.read(cx).value() != text.as_str() => {
                     this.filter
                         .update(cx, |s, cx| s.set_value(text.clone(), window, cx));
                 }
+                // With no run since, the one asked for was given up: its text is typed again.
+                BrowseEvent::Stayed => {
+                    let m = this.model.read(cx);
+                    let (run, browses) = (m.run_id(), m.browse().is_some());
+                    let typed = this.typed_where.take();
+                    if let Some((_, text)) = typed.filter(|(at, _)| *at == run && browses) {
+                        this.filter
+                            .update(cx, |s, cx| s.set_value(text, window, cx));
+                    }
+                }
                 BrowseEvent::Refused(_)
-                | BrowseEvent::Stayed
                 | BrowseEvent::Cleared
                 | BrowseEvent::Unavailable(_)
                 | BrowseEvent::Committed { .. }
@@ -1180,6 +1229,11 @@ impl ResultsPane {
             scroll_handle,
             wheel: Rc::default(),
             filter,
+            shown: true,
+            typed_where: None,
+            filter_field,
+            field_return: None,
+            keys: cx.focus_handle(),
             cell_editor,
             editing: None,
             inserted: 0,
@@ -1199,10 +1253,12 @@ impl ResultsPane {
             tick: None,
             footer: Collapse::new(),
             strip: Collapse::new(),
+            where_bar: Collapse::new(),
             _observe: observe,
             _mirror: mirror,
             _filter: [enter, applied],
         };
+        pane.settle_on_return(window, cx);
         pane.sync(window, cx);
         pane
     }
@@ -1271,6 +1327,7 @@ impl ResultsPane {
             return;
         }
         self.finish_edit(true, false, window, cx);
+        self.close_filter_field(window, cx);
         self.record.update(cx, |f, cx| f.stage_open(window, cx));
         match view {
             ResultView::Record => {
@@ -1807,8 +1864,11 @@ impl ResultsPane {
     /// A printable key on a selected data cell opens its editor holding that text, caret at
     /// the end, and keeps the platform from inserting it a second time.
     fn type_to_edit(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // An open editor takes its own keys.
-        if self.editing.is_some() || !types_into_cell(&event.keystroke) {
+        // An open editor and a filter field take their own keys.
+        if self.editing.is_some()
+            || self.filter_focused(window, cx)
+            || !types_into_cell(&event.keystroke)
+        {
             return;
         }
         let TableSelection::Cell(row, col) = self.selection(cx) else {
@@ -1925,7 +1985,7 @@ impl ResultsPane {
     }
 
     /// Puts the applied (or deferred) filter back into the filter input, dropping text typed
-    /// over it.
+    /// over it, and the open field's text back to what the model holds for it.
     pub fn reset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self
             .model
@@ -1935,6 +1995,7 @@ impl ResultsPane {
             .unwrap_or_default();
         self.filter
             .update(cx, |s, cx| s.set_value(text, window, cx));
+        self.reset_field(window, cx);
     }
 
     // While a load counts, one pending repaint at a time keeps the footer's time moving.
@@ -1958,8 +2019,21 @@ impl ResultsPane {
         self.model.update(cx, |m, cx| m.apply_filter("", cx));
     }
 
-    /// The WHERE row of a browse tab, with the refused filter's error under it.
-    fn filter_row(&self, cx: &Context<Self>) -> AnyElement {
+    /// Whether the WHERE row shows: on a browse, and on a table waiting for Run.
+    fn shows_filter(&self, cx: &App) -> bool {
+        let m = self.model.read(cx);
+        m.browse().is_some() || m.deferred_target().is_some()
+    }
+
+    /// The WHERE row of a browse tab, with the column filters' chip at its end and the refused
+    /// filters' error under it.
+    fn render_where_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        // The bar gives its text room by shortening the chip, whose count sets how much it takes.
+        let filters = self.model.read(cx).column_filters().len();
+        let level = self.where_bar.level_for(filters as u64);
+        let input_width = Rc::new(Cell::new(None));
+        let measured = Rc::clone(&input_width);
+        let pane = cx.entity().downgrade();
         let dim = theme::dim(cx);
         let theme = cx.theme();
         let (border, accent, danger, muted) = (
@@ -1975,17 +2049,31 @@ impl ResultsPane {
         );
         let error = self.model.read(cx).filter_error().map(|e| {
             div()
-                .id("browse-filter-error")
-                .aria_label(e.to_owned())
-                .test_support()
+                .flex()
                 .flex_none()
+                .items_start()
+                .gap_2()
                 .px_3()
-                .py_1()
+                .py_0p5()
                 .border_b_1()
                 .border_color(border)
-                .text_xs()
-                .text_color(danger)
-                .child(e.to_owned())
+                .child(
+                    div()
+                        .id("browse-filter-error")
+                        .aria_label(e.to_owned())
+                        .test_support()
+                        // As tall as the button beside it, so a reason of one line is level
+                        // with its words.
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .min_h(ui::TOOL_HEIGHT)
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(div().min_w_0().child(e.to_owned())),
+                )
+                .children(self.remove_misfits_button(cx))
         });
         let row = div()
             .id("browse-filter")
@@ -1993,13 +2081,20 @@ impl ResultsPane {
             .flex()
             .flex_none()
             .items_center()
-            .gap_2()
+            .map(|d| {
+                if level > 0 {
+                    d.gap_1().px_2()
+                } else {
+                    d.gap_2().px_3()
+                }
+            })
             .h(px(32.))
-            .px_3()
             .bg(raised)
             .border_b_1()
             .border_color(border)
-            .child(ui::icon(ui::Icons::Funnel, px(14.), dim))
+            .when(level == 0, |d| {
+                d.child(ui::icon(ui::Icons::Funnel, px(14.), dim))
+            })
             .child(
                 div()
                     .id("browse-filter-where")
@@ -2018,6 +2113,7 @@ impl ResultsPane {
                     .test_support()
                     .flex_1()
                     .min_w_0()
+                    .on_prepaint(move |bounds, _, _| measured.set(Some(bounds.size.width)))
                     .child(
                         // Borderless, in the grid's mono, so the bar reads as one raised strip.
                         Input::new(&self.filter)
@@ -2036,6 +2132,19 @@ impl ResultsPane {
                         .tooltip("Clear filter")
                         .on_click(cx.listener(|this, _, window, cx| this.clear_filter(window, cx))),
                 )
+            })
+            .children(self.column_filters_chip(level > 0, cx))
+            // The input prepaints first, so what the rest takes is known with the row's width.
+            .on_prepaint(move |bounds, _, cx| {
+                let Some(input) = input_width.get() else {
+                    return;
+                };
+                let width = bounds.size.width;
+                let _ = pane.update(cx, |p, cx| {
+                    if p.where_bar.fit(level, width - input + WHERE_ROOM, width) {
+                        notify_after_frame(cx.entity().downgrade(), cx);
+                    }
+                });
             });
         div()
             .flex()
@@ -2623,7 +2732,7 @@ impl ResultsPane {
                     });
                 }
             }
-            GridTarget::Below => {}
+            GridTarget::Field | GridTarget::Below => {}
         }
         let stmt = self.table.read(cx).delegate().stmt;
         (target, menu_sections(self.model.read(cx), stmt, grid, cx))
@@ -2670,7 +2779,7 @@ impl ResultsPane {
         }
         let target = match target.grid {
             GridTarget::Cell(row, col) => Some((row, col)),
-            GridTarget::Header(_) | GridTarget::Below => None,
+            GridTarget::Header(_) | GridTarget::Field | GridTarget::Below => None,
         };
         let at = target.map(|(row, _)| self.model.read(cx).grid_row(row));
         let col = target.and_then(|(_, col)| data_col(col));
@@ -2974,6 +3083,7 @@ impl ResultsPane {
         let result = |k: Option<(u64, usize, usize, bool)>| k.map(|(run, ix, ..)| (run, ix));
         if result(key) != result(self.built) {
             self.close_grid_menu(window, cx);
+            self.close_filter_field(window, cx);
             // Results share one scroll offset, so a switched-to result has not scrolled: mark
             // the offset it lands on as loaded from.
             let y = f32::from(self.scroll_handle.offset().y);
@@ -2996,6 +3106,10 @@ impl ResultsPane {
                 t.refresh(cx);
             });
         }
+        // Editing the SQL can end the browse without a run, and the filter row goes with it.
+        if !self.table.read(cx).delegate().filter_row(cx) {
+            self.close_filter_field(window, cx);
+        }
         // A hidden, shown, fitted or dragged column rebuilds the kit's columns; a changed set of
         // visible columns also moves what each selected index means, so it drops the selection.
         let view = self.column_view(cx).cloned();
@@ -3003,6 +3117,10 @@ impl ResultsPane {
             let moved = visible_cols(view.as_ref()) != visible_cols(self.built_view.as_ref());
             self.built_view = view;
             if moved {
+                let open = self.open_filter_column(cx);
+                if open.is_some_and(|col| self.table_col(col + 1, cx).is_none()) {
+                    self.close_filter_field(window, cx);
+                }
                 self.drop_editor(window, cx);
             }
             self.table.update(cx, |t, cx| {
@@ -3066,6 +3184,8 @@ impl ResultsPane {
                 _ => {}
             }
         }
+        self.return_to_field(window, cx);
+        self.settle_focus(window, cx);
         cx.notify();
     }
 
@@ -3121,12 +3241,12 @@ impl ResultsPane {
 }
 
 impl ResultsPane {
-    /// Why the grid is empty, over its body: one row below the header when the result has
-    /// columns, else centred; a filtered browse adds Clear filter.
+    /// Why the grid is empty, over its body: just below a header of height `header` when the
+    /// result has columns, else centred; a filtered browse adds Clear filter.
     fn empty_overlay(
         &self,
         text: String,
-        header_shown: bool,
+        header: Option<Pixels>,
         clearable: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -3136,25 +3256,21 @@ impl ResultsPane {
                 .xsmall()
                 .h(ui::TOOL_HEIGHT)
                 .label("Clear filter")
-                .on_click(cx.listener(|this, _, window, cx| this.clear_filter(window, cx)))
+                .on_click(cx.listener(|this, e, window, cx| this.clear_all_filters(e, window, cx)))
         });
         div()
             .absolute()
             .left_0()
             .right_0()
             .bottom_0()
-            .top(if header_shown {
-                settings::active_metrics(cx).grid_row
-            } else {
-                px(0.)
-            })
+            .top(header.unwrap_or(px(0.)))
             .flex()
             .flex_col()
             .items_center()
             .gap_2()
             .px_3()
-            .when(header_shown, |d| d.pt_4())
-            .when(!header_shown, |d| d.justify_center())
+            .when(header.is_some(), |d| d.pt_4())
+            .when(header.is_none(), |d| d.justify_center())
             .text_sm()
             .text_color(theme::dim(cx))
             .child(
@@ -3745,9 +3861,9 @@ impl ResultsPane {
         )
     }
 
-    /// The footer's row-view pair: `inspector-toggle` opens the shell's dock (keys in its
-    /// tooltip), `row-view-expand` swaps the grid for the record view; each is accented while
-    /// on.
+    /// The footer's view buttons, each accented while on: `column-filters-toggle` over a grid with
+    /// a filter row, until the last level needs its room; `inspector-toggle` for the shell's dock
+    /// (keys in its tooltip); `row-view-expand` for the record view.
     fn row_view_buttons(&self, last: bool, cx: &Context<Self>) -> AnyElement {
         let (accent, idle) = (cx.theme().primary, theme::affordance(cx));
         let button = |id: &'static str, icon, label, on: bool| {
@@ -3796,6 +3912,7 @@ impl ResultsPane {
             .flex_none()
             .items_center()
             .when(!last, |d| d.gap_1())
+            .children((!last).then(|| self.filter_row_toggle(cx)).flatten())
             .child(toggle)
             .child(expand)
             .into_any_element()
@@ -3959,11 +4076,7 @@ impl Render for ResultsPane {
             theme.secondary_hover,
         );
         let (mono, mono_size) = (theme.mono_font_family.clone(), theme.mono_font_size);
-        let shows_filter = {
-            let m = self.model.read(cx);
-            m.browse().is_some() || m.deferred_target().is_some()
-        };
-        let filter_row = shows_filter.then(|| self.filter_row(cx));
+        let where_bar = self.shows_filter(cx).then(|| self.render_where_bar(cx));
         // The staged count matters only by its digits, and a save's changing label not at all, so
         // neither one more edit nor a save makes the strip start over.
         let strip_contents = {
@@ -4134,19 +4247,30 @@ impl Render for ResultsPane {
         let waits = m.deferred_target().is_some();
         let busy = m.running() || (m.browses() && !waits);
         let run_keys = keys_for(&RunStatement, cx);
+        let unloaded = match (waits, m.filter_error()) {
+            (false, _) => Unloaded::No,
+            (true, None) => Unloaded::Waiting,
+            (true, Some(_)) => Unloaded::Refused,
+        };
+        let column_filters = m.column_filters().len();
         let empty = empty_text(
             results,
             self.selected,
             busy,
-            waits,
+            unloaded,
             filter.as_deref(),
+            column_filters,
             run_keys.as_deref(),
         )
         .filter(|_| body == ResultBody::Grid && m.edits().inserted() == 0);
+        let grid_row = settings::active_metrics(cx).grid_row;
+        let field_row = self.table.read(cx).delegate().filter_row(cx);
+        let header_height = grid_row * if field_row { 2. } else { 1. };
         let plan_shown = self.plan.as_ref().map(|(_, v)| v.clone());
         let header_shown = body_subject(results, self.selected)
             .is_some_and(|ix| !results[ix].store.columns().is_empty());
-        let clearable = m.any_open() && filter.is_some_and(|f| !f.is_empty());
+        let clearable =
+            m.any_open() && (column_filters > 0 || filter.is_some_and(|f| !f.is_empty()));
         // A timeout names the connection's configured limit, read as it stands now.
         let spec = m.spec();
         let timeout = spec
@@ -4286,7 +4410,12 @@ impl Render for ResultsPane {
             r.after.hash(&mut h);
             stage.hash(&mut h);
             note.as_ref().map(|(text, ..)| text).hash(&mut h);
-            (self.view == ResultView::Record, plan_shown.is_some()).hash(&mut h);
+            (
+                self.view == ResultView::Record,
+                plan_shown.is_some(),
+                self.offers_filter_row(cx),
+            )
+                .hash(&mut h);
             let level = self.footer.level_for(h.finish());
             let (compact, last) = (level >= 2, level >= FOOTER_LEVELS);
             // A pause for the reason the end already names would repeat the note, so only the
@@ -4800,6 +4929,25 @@ impl Render for ResultsPane {
             )
             .on_action(cx.listener(|this, _: &ExtendHome, _, cx| this.extend(Extend::Home, cx)))
             .on_action(cx.listener(|this, _: &ExtendEnd, _, cx| this.extend(Extend::End, cx)))
+            .on_action(cx.listener(|this, _: &FindInColumn, window, cx| {
+                this.find_in_column(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilterApply, window, cx| {
+                this.run_filters(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilterNext, window, cx| {
+                this.step_filter(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilterPrevious, window, cx| {
+                this.step_filter(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilterRevert, window, cx| {
+                this.revert_filter(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilterToGrid, window, cx| {
+                this.close_filter_field(window, cx);
+            }))
+            .on_action(|_: &FilterStay, _, _| {})
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| {
                 this.save_edits(window, cx);
             }))
@@ -4815,6 +4963,15 @@ impl Render for ResultsPane {
                     this.model.update(cx, |m, cx| m.redo(cx));
                 }
             }))
+            // Drawn without a size, so it holds the focus but never takes it from a click.
+            .child(
+                div()
+                    .id("results-focus")
+                    .role(Role::Group)
+                    .aria_label("Results")
+                    .test_support()
+                    .track_focus(&self.keys),
+            )
             .children(message)
             .when(m.any_open(), |d| {
                 d.child(
@@ -4877,7 +5034,7 @@ impl Render for ResultsPane {
             })
             .children(banner)
             .children(readonly)
-            .children(filter_row)
+            .children(where_bar)
             .children(kept)
             .map(|d| match (plan_shown.clone(), self.view) {
                 (Some(plan), _) => d.child(div().flex_1().min_h_0().child(plan)),
@@ -4912,13 +5069,16 @@ impl Render for ResultsPane {
                                     ))
                                     .child(
                                         DataTable::new(&self.table)
-                                            .with_size(settings::active_metrics(cx).grid_row)
+                                            .with_size(grid_row)
+                                            // One row is the kit's own default, left as it is.
+                                            .when(field_row, |t| t.header_row_height(header_height))
                                             .stripe(true)
                                             .bordered(false),
                                     )
                                 })
                                 .children(empty.map(|text| {
-                                    self.empty_overlay(text, header_shown, clearable, cx)
+                                    let header = header_shown.then_some(header_height);
+                                    self.empty_overlay(text, header, clearable, cx)
                                 })),
                         })
                         .children(self.grid_popup.as_ref().map(|(menu, at, ..)| {

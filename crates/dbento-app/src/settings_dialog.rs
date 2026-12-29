@@ -566,6 +566,7 @@ impl SettingsView {
             "keymap-file" => self.keymap_file_control(cx),
             "keymap-problems" => Self::keymap_problems_control(cx),
             "load-on-scroll" => self.load_on_scroll_control(cx),
+            "column-filters" => self.column_filters_control(cx),
             "stream-lifetime" => self.number_choice_control(&STREAM_LIFETIME, window, cx),
             "results-memory" => self.number_choice_control(&RESULTS_MEMORY, window, cx),
             "check-updates" => self.check_updates_control(cx),
@@ -1010,6 +1011,19 @@ impl SettingsView {
             .on_click(move |checked: &bool, _, cx| {
                 let on = *checked;
                 store.update(cx, |s, cx| s.change(cx, |v| v.load_on_scroll = on));
+            })
+            .into_any_element()
+    }
+
+    // The switch for the filter row under a table's column names.
+    fn column_filters_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        let store = self.store.clone();
+        Checkbox::new("settings-column-filters")
+            .accessibility_label("Filter row")
+            .checked(self.store.read(cx).get().column_filters)
+            .on_click(move |checked: &bool, _, cx| {
+                let on = *checked;
+                store.update(cx, |s, cx| s.change(cx, |v| v.column_filters = on));
             })
             .into_any_element()
     }
