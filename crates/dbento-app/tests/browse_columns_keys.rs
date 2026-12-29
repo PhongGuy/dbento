@@ -30,18 +30,20 @@ fn a_field_keeps_the_grids_keys(cx: &mut TestAppContext) {
     click_id(cx, o.win, "cell-1-1");
     cx.simulate_keystrokes(o.win, "secondary-f");
     let before = selection(cx, &o);
-    cx.simulate_keystrokes(
-        o.win,
+    // One key at a time, since a cursor that moves there and back ends where it began.
+    let stays = |cx: &mut TestAppContext, keys: &str| {
+        for key in keys.split(' ') {
+            cx.simulate_keystrokes(o.win, key);
+            assert_eq!(selection(cx, &o), before, "{key} stays in the field");
+        }
+    };
+    stays(
+        cx,
         "up pageup pagedown shift-up shift-down left right f2 delete secondary-f secondary-z",
     );
-    assert_eq!(selection(cx, &o), before);
     cx.simulate_input(o.win, "a");
-    cx.simulate_keystrokes(o.win, "right left left");
-    assert_eq!(
-        selection(cx, &o),
-        before,
-        "the ends of the text keep the arrows"
-    );
+    // The first Left only brings the caret to the start of the text.
+    stays(cx, "right left left");
     cx.simulate_keystrokes(o.win, "delete");
     assert_eq!(typed(cx, &o), "");
     assert_eq!(open_field(cx, &o), Some(1));
