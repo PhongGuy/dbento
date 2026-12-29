@@ -10,8 +10,8 @@ use std::sync::{Arc, OnceLock};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
     AccountRecord, ApiError, Credential, KeychainTokenStore, LoginError, MemoryTokenStore,
-    SecretError, ServerUrl, TeamAccount, TeamFile, TeamToken, TokenStore, WorkspacesError,
-    team_login, team_logout, team_workspaces,
+    Resolution, SecretError, ServerUrl, Settle, TeamAccount, TeamFile, TeamToken, TokenStore,
+    WorkspacesError, team_login, team_logout, team_workspaces,
 };
 
 use crate::secret::read_secret;
@@ -88,20 +88,31 @@ pub(crate) enum TeamCommand {
         #[arg(long)]
         bring_back: bool,
     },
-    /// Settle one conflicted path, keeping your saved copy or the server's side.
+    /// Settle one conflict: put your saved version in the file's place, save it beside the file, or
+    /// drop it.
+    ///
+    /// `sync` and `status` print the commands for every open conflict and where your version is.
+    #[command(group(clap::ArgGroup::new("choice").required(true)))]
     Resolve {
-        /// The path relative to the workspace, as `sync` printed it.
-        path: String,
-        /// Put your saved copy back and sync it.
-        #[arg(
-            long,
-            conflicts_with = "take_theirs",
-            required_unless_present = "take_theirs"
-        )]
+        /// The path relative to the workspace, as `sync` printed it. A code alone will do as well.
+        #[arg(required_unless_present = "copy")]
+        path: Option<String>,
+        /// Put your saved version in the file's place and sync it.
+        #[arg(long, group = "choice")]
         keep_mine: bool,
-        /// Keep the server's side and drop your saved copy.
-        #[arg(long)]
+        /// Leave the file as it is, save your version beside it and sync that.
+        #[arg(long, group = "choice")]
+        keep_both: bool,
+        /// Leave the file as it is and delete your saved version.
+        #[arg(long, group = "choice")]
         take_theirs: bool,
+        /// Which saved version is meant, when there are several.
+        #[arg(long, value_name = "CODE")]
+        copy: Option<String>,
+        /// Put yours in place although the file changed after the conflict. The code is the one
+        /// that was printed for the text that is there now.
+        #[arg(long, value_name = "CODE", conflicts_with_all = ["keep_both", "take_theirs"])]
+        replace: Option<String>,
     },
     /// Stop syncing the folder; its files and git history stay.
     Unlink,
@@ -158,11 +169,27 @@ pub(crate) async fn run(workspace: Option<&Path>, cmd: TeamCommand) -> Exit {
             }
         }
         TeamCommand::Resolve {
-            path, keep_mine, ..
-        } => match folder() {
-            Ok(dir) => team_folder::resolve(tokens.as_ref(), &paths, &dir, &path, keep_mine),
-            Err(e) => failed(e),
-        },
+            path,
+            keep_mine,
+            keep_both,
+            take_theirs: _,
+            copy,
+            replace,
+        } => {
+            let mut how = Settle::new(match (keep_mine, keep_both) {
+                (true, _) => Resolution::KeepMine,
+                (_, true) => Resolution::KeepBoth,
+                _ => Resolution::TakeTheirs,
+            });
+            how.copy = copy;
+            how.replace = replace;
+            match folder() {
+                Ok(dir) => {
+                    team_folder::resolve(tokens.as_ref(), &paths, &dir, path.as_deref(), how)
+                }
+                Err(e) => failed(e),
+            }
+        }
         TeamCommand::Unlink => match folder() {
             Ok(dir) => team_folder::unlink(&paths, &dir),
             Err(e) => failed(e),

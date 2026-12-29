@@ -9,16 +9,16 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TOML: &str = "dbento = 1\n[connections.prod]\nengine = \"postgres\"\nhost = \"db.example\"\ndatabase = \"app\"\nuser = \"app\"\n";
 
-struct Env {
-    root: tempfile::TempDir,
-    s: MockServer,
-    state: PathBuf,
-    ws: PathBuf,
-    bare: PathBuf,
-    tok: String,
+pub(crate) struct Env {
+    pub(crate) root: tempfile::TempDir,
+    pub(crate) s: MockServer,
+    pub(crate) state: PathBuf,
+    pub(crate) ws: PathBuf,
+    pub(crate) bare: PathBuf,
+    pub(crate) tok: String,
 }
 
-async fn list(s: &MockServer, bare: &Path, role: &str) {
+pub(crate) async fn list(s: &MockServer, bare: &Path, role: &str) {
     Mock::given(method("GET"))
         .and(path("/api/v1/workspaces"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([ws_json(
@@ -32,11 +32,11 @@ async fn list(s: &MockServer, bare: &Path, role: &str) {
         .await;
 }
 
-async fn joined() -> Env {
+pub(crate) async fn joined() -> Env {
     joined_as("write").await
 }
 
-async fn joined_as(role: &str) -> Env {
+pub(crate) async fn joined_as(role: &str) -> Env {
     let root = tempfile::tempdir().unwrap();
     let bare = seed(root.path(), TOML);
     let s = MockServer::start().await;
@@ -64,7 +64,7 @@ async fn joined_as(role: &str) -> Env {
 }
 
 impl Env {
-    async fn run(&self, seed: Option<&str>, args: &[&str]) -> (i32, String, String) {
+    pub(crate) async fn run(&self, seed: Option<&str>, args: &[&str]) -> (i32, String, String) {
         let mut all = vec!["--workspace", self.ws.to_str().unwrap()];
         all.extend_from_slice(args);
         team(&self.state, seed, &all, "").await
@@ -79,7 +79,7 @@ impl Env {
     }
 
     /// Makes the server run the shell script `body` on every push, before it takes anything.
-    fn on_push(&self, body: &str) {
+    pub(crate) fn on_push(&self, body: &str) {
         // A child shell writes the hook, so no open descriptor of ours can make its exec fail.
         let ok = Command::new("sh")
             .args([
@@ -94,7 +94,7 @@ impl Env {
         assert!(ok.success(), "the hook was written");
     }
 
-    fn origin_show(&self, rel: &str) -> String {
+    pub(crate) fn origin_show(&self, rel: &str) -> String {
         git(&self.bare, &["show", &format!("main:{rel}")])
     }
 }
@@ -326,7 +326,7 @@ async fn emptied() -> Env {
     e
 }
 
-fn write(path: &Path, text: &str) {
+pub(crate) fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
 }
@@ -337,16 +337,20 @@ fn offered(said: &str) -> String {
     let code = said.split("sync --delete ").nth(1).expect(said);
     let code = code.split('"').next().unwrap().to_owned();
     assert_eq!(code.len(), 8, "{said}");
+    // The tests run outside the workspace, so the commands name it.
+    let team = said.split("Run \"").nth(1).expect(said);
+    let team = team.split(" sync --delete ").next().unwrap();
+    assert!(team.starts_with("dbento team --workspace /"), "{said}");
     let hint = format!(
-        "Run \"dbento team sync --delete {code}\" to delete them for everyone, or \"dbento team \
-         sync --bring-back\" to get them back."
+        "Run \"{team} sync --delete {code}\" to delete them for everyone, or \"{team} sync \
+         --bring-back\" to get them back."
     );
     assert!(said.contains(&hint), "{said}");
     code
 }
 
 impl Env {
-    fn origin_files(&self) -> Vec<String> {
+    pub(crate) fn origin_files(&self) -> Vec<String> {
         let list = ["ls-tree", "-r", "--name-only", "main", "queries"];
         let list = git(&self.bare, &list);
         list.lines().map(str::to_owned).collect()
