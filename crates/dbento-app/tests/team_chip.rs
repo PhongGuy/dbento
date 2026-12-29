@@ -9,12 +9,8 @@ use crate::support::{click_id, label_of, present};
 
 fn v(state: SyncState, unpushed: u32) -> TeamView {
     TeamView {
-        state,
         unpushed,
-        last_synced: None,
-        note: None,
-        conflicts: Vec::new(),
-        failed: None,
+        ..TeamView::new(state)
     }
 }
 
@@ -39,12 +35,16 @@ fn each_state_has_its_label() {
         assert_eq!(chip_label(Some(&view)), want, "{view:?}");
     }
     let why = SyncFailure::new(std::time::SystemTime::UNIX_EPOCH, "put back");
+    // The failure has a banner of its own, so the chip says where the sync stands.
     let mut told = v(SyncState::Synced, 0);
     told.failed = Some(why.clone());
-    assert_eq!(chip_label(Some(&told)), "Sync failed");
-    assert_eq!(chip_detail(&told).as_deref(), Some("put back"));
-    told.state = SyncState::Pulling;
-    assert_eq!(chip_label(Some(&told)), "Pulling");
+    assert_eq!(chip_label(Some(&told)), "Synced");
+    assert_eq!(chip_detail(&told), None);
+    let mut unsaved = v(SyncState::Synced, 0);
+    unsaved.waiting = true;
+    assert_eq!(chip_label(Some(&unsaved)), "Not synced yet");
+    unsaved.state = SyncState::Offline;
+    assert_eq!(chip_label(Some(&unsaved)), "Offline");
     let mut ro = v(SyncState::ReadOnly, 0);
     ro.failed = Some(why);
     ro.note = Some("local edits overlap the server's".into());
@@ -53,21 +53,13 @@ fn each_state_has_its_label() {
         chip_detail(&ro).as_deref(),
         Some("local edits overlap the server's")
     );
-    assert_eq!(
-        chip_detail(&v(SyncState::Failed("boom".into()), 0)).as_deref(),
-        Some("boom")
-    );
+    assert_eq!(chip_detail(&v(SyncState::Failed("boom".into()), 0)), None);
     assert_eq!(chip_detail(&v(SyncState::Synced, 0)), None);
 }
 
 #[test]
-fn retry_is_offered_only_where_a_retry_can_help() {
-    for s in [
-        SyncState::Offline,
-        SyncState::Busy,
-        SyncState::GitMissing,
-        SyncState::Failed("x".into()),
-    ] {
+fn the_chip_offers_a_retry_only_where_one_can_help_and_no_banner_has_it() {
+    for s in [SyncState::Offline, SyncState::Busy, SyncState::GitMissing] {
         assert!(retry_offered(&s), "{s:?}");
     }
     for s in [
@@ -75,6 +67,7 @@ fn retry_is_offered_only_where_a_retry_can_help() {
         SyncState::Pushing,
         SyncState::SignedOut,
         SyncState::ReadOnly,
+        SyncState::Failed("x".into()),
     ] {
         assert!(!retry_offered(&s), "{s:?}");
     }

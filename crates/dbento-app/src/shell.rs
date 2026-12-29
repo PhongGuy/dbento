@@ -128,7 +128,7 @@ use crate::tab_model::{
     TabModel,
 };
 use crate::target_pick::{PickGroup, Picked, TargetAsk, pick_target};
-use crate::team::{self, TeamEvent, TeamSession, TeamView};
+use crate::team::{self, TeamEvent, TeamSession};
 use crate::team_dialog::{TeamDialog, TeamDialogEvent, TeamDialogMode, TeamField};
 use crate::team_view;
 use crate::theme::{self, Appearance, CycleAppearance};
@@ -4075,20 +4075,7 @@ impl Shell {
                     t.set_revoke_note(live.then_some(team_view::NOT_REVOKED), cx);
                     t.retry();
                 }
-                Err(why) => {
-                    let view = t.view().cloned();
-                    t.show(
-                        TeamView {
-                            state: dbento_core::SyncState::Failed(why),
-                            unpushed: view.as_ref().map_or(0, |v| v.unpushed),
-                            last_synced: view.and_then(|v| v.last_synced),
-                            note: None,
-                            conflicts: Vec::new(),
-                            failed: None,
-                        },
-                        cx,
-                    );
-                }
+                Err(why) => t.fail(format!("cannot sign out: {why}"), cx),
             });
         })
         .detach();
@@ -5477,9 +5464,9 @@ impl Shell {
         .detach();
     }
 
-    /// Shows `conflict` as the server's file on disk (-) against my saved copy (+);
-    /// "Use theirs" and "Keep mine" act as the banner's Reload and Keep mine while the file is
-    /// still conflicted when the answer comes.
+    /// Shows `conflict` as the file on disk (-) against my saved copy (+);
+    /// its choices act as the banner's while the file is still conflicted when the answer comes,
+    /// and Keep mine replaces only the text shown here.
     pub fn ask_team_compare(
         &mut self,
         conflict: OpenConflict,
@@ -5490,37 +5477,47 @@ impl Shell {
             return;
         };
         let session = team.read(cx);
-        let theirs = match session.server_side(&conflict.path) {
-            Ok(text) => text,
+        let (theirs, code) = match session.server_side(&conflict) {
+            Ok(there) => there,
             Err(text) => {
                 let kind = ui::NoticeKind::Warning;
                 return ui::notice(window, cx, ui::Notice { text, kind });
             }
         };
-        let mine = crate::team::saved_text(&conflict).unwrap_or_default();
+        let mine = team::my_side(&conflict);
+        let both = conflict.can_keep_both();
+        let there = if conflict.changed { "folder" } else { "server" };
         let reply = ask(
             Ask {
                 title: format!("Conflict in {}", conflict.path).into(),
-                detail: Some("Lines on the server (-) and yours (+).".into()),
-                sql: Some(labelled_diff("server", &theirs, "mine", &mine).into()),
+                detail: Some(team_view::compare_detail(&conflict).into()),
+                sql: Some(labelled_diff(there, &theirs, "mine", &mine).into()),
                 language: "text",
-                choices: vec![
-                    Choice {
+                choices: [
+                    Some(Choice {
                         id: "team-compare-cancel",
                         label: "Cancel".into(),
                         danger: false,
-                    },
-                    Choice {
+                    }),
+                    Some(Choice {
                         id: "team-compare-theirs",
-                        label: "Use theirs".into(),
+                        label: team_view::take_theirs_label(&conflict).into(),
                         danger: false,
-                    },
-                    Choice {
+                    }),
+                    both.then(|| Choice {
+                        id: "team-compare-both",
+                        label: "Keep both".into(),
+                        danger: false,
+                    }),
+                    Some(Choice {
                         id: "team-compare-keep",
                         label: "Keep mine".into(),
                         danger: false,
-                    },
-                ],
+                    }),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
                 default: 0,
                 cancel: 0,
             },
@@ -5537,7 +5534,9 @@ impl Shell {
                 let still = team.read(cx).is_open(&conflict);
                 match answer {
                     Ok(1) if still => team.read(cx).take_theirs(&conflict),
-                    Ok(2) if still => team.read(cx).keep_mine(&conflict),
+                    Ok(2) if still && both => team.read(cx).keep_both(&conflict),
+                    // Keep mine is the last choice, wherever that is.
+                    Ok(2 | 3) if still => team.read(cx).keep_mine(&conflict, code),
                     _ => {}
                 }
             });
@@ -9237,11 +9236,11 @@ impl Render for Shell {
             .child(self.title_bar(window, cx))
             .children(self.workspace_banner(cx))
             .children(self.team().and_then(|t| team_view::refusal_panel(t, cx)))
+            .children(self.team().and_then(|t| team_view::failure_banner(t, cx)))
             .children(self.team().and_then(|t| team_view::deletes_banner(t, cx)))
             .children(
                 self.team()
-                    .map(|t| team_view::conflict_banners(&cx.entity(), t, cx))
-                    .unwrap_or_default(),
+                    .and_then(|t| team_view::conflict_banners(&cx.entity(), t, cx)),
             )
             .children(update_banner::banner(&cx.entity(), window, cx))
             .child(

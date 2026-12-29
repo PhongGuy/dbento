@@ -1,21 +1,25 @@
-//! What the app shows of a team sync: the status-bar chip with its retry, and the panel
-//! listing why the server refused a push, the question before many files are deleted for the
-//! team, and a banner per conflicted file.
+//! What the app shows of a team sync: the status-bar chip with its retry, the panel listing why
+//! the server refused a push, the banner of any other failure, the question before many files are
+//! deleted for the team, and a row per saved version of a conflicted file.
 
 use std::collections::HashSet;
 
 use dbento_core::{ConflictKind, OpenConflict, Refusal, SyncError, SyncState};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    AnyElement, App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    px,
 };
 
 use crate::explorer::part_id;
+use crate::scroll::ScrollArea as _;
 use crate::shell::Shell;
 use crate::team::{TeamSession, TeamView};
 use crate::team_dialog::TeamDialogMode;
+use crate::ui::Icons;
 use crate::update_banner::{banner_row, label};
 use crate::{theme, ui};
 
@@ -29,9 +33,6 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
         0 => word.to_owned(),
         n => format!("{word}, {n} not sent"),
     };
-    if view.left_to_tell().is_some() {
-        return "Sync failed".to_owned();
-    }
     let files: HashSet<&str> = view.conflicts.iter().map(|c| c.path.as_str()).collect();
     #[allow(
         clippy::wildcard_enum_match_arm,
@@ -42,6 +43,7 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
             1 => "Conflict in 1 file".to_owned(),
             n => format!("Conflicts in {n} files"),
         },
+        SyncState::Synced if view.waiting => "Not synced yet".to_owned(),
         SyncState::Synced => "Synced".to_owned(),
         SyncState::Committing => "Saving".to_owned(),
         SyncState::Pulling => "Pulling".to_owned(),
@@ -60,18 +62,14 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
     }
 }
 
-/// The chip's tooltip: a failure's reason, the open question, or why a read-only folder is not
-/// following.
+/// The chip's tooltip: the open question, or why a read-only folder is not following. A failure
+/// has its own banner.
 pub fn chip_detail(view: &TeamView) -> Option<String> {
-    if let Some(why) = view.left_to_tell() {
-        return Some(why.to_owned());
-    }
     #[allow(
         clippy::wildcard_enum_match_arm,
-        reason = "only three states carry a detail; every other one has none"
+        reason = "only two states carry a detail; every other one has none"
     )]
     match &view.state {
-        SyncState::Failed(why) => Some(why.clone()),
         SyncState::Unconfirmed(asked) => Some(asked.to_string()),
         SyncState::ReadOnly => view.note.clone(),
         _ => None,
@@ -91,11 +89,12 @@ pub fn chip_tooltip(view: Option<&TeamView>, revoke_note: Option<&str>) -> Optio
     }
 }
 
-/// Whether a retry can help: the server, the lock or git may be back, or the failure passed.
+/// Whether the chip offers a retry: the server, the lock or git may be back. A failure has its
+/// Retry in the banner.
 pub fn retry_offered(state: &SyncState) -> bool {
     matches!(
         state,
-        SyncState::Offline | SyncState::Busy | SyncState::Failed(_) | SyncState::GitMissing
+        SyncState::Offline | SyncState::Busy | SyncState::GitMissing
     )
 }
 
@@ -106,7 +105,7 @@ pub fn chip(shell: &Entity<Shell>, session: &Entity<TeamSession>, cx: &App) -> A
     let view = session.read(cx).view();
     let says = chip_label(view);
     let detail = chip_tooltip(view, session.read(cx).revoke_note());
-    let retry = view.is_some_and(|v| retry_offered(&v.state) || v.left_to_tell().is_some());
+    let retry = view.is_some_and(|v| retry_offered(&v.state));
     let signed_out = view.is_some_and(|v| v.state == SyncState::SignedOut);
     let mut chip = ui::chip_base(cx)
         .id("team-status")
@@ -150,24 +149,18 @@ pub fn refusal_title(refusal: &Refusal) -> &'static str {
     }
 }
 
-/// While the state is Refused: `team-refusal` (Role::Alert), a title `team-refusal-title`,
+/// While the last failure is a refusal, whatever the state: `team-refusal` (Role::Alert), a title `team-refusal-title`,
 /// one label per `Refusal::rows()` entry in order with id `part_id("team-refusal-row", "<ix>")`,
 /// and `team-refusal-retry` calling `TeamSession::retry`. None otherwise.
 pub fn refusal_panel(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
-    let SyncState::Refused(refusal) = &session.read(cx).view()?.state else {
-        return None;
-    };
+    let refusal = session.read(cx).view()?.failed.as_ref()?.refusal.as_ref()?;
     let fg = cx.theme().foreground;
     let rows = refusal
         .rows()
         .into_iter()
         .enumerate()
         .map(|(ix, row)| label(part_id("team-refusal-row", &ix.to_string()), row, fg));
-    let session = session.clone();
-    let retry = ui::secondary(Button::new("team-refusal-retry"))
-        .small()
-        .label("Retry")
-        .on_click(move |_, _, cx| session.read(cx).retry());
+    let retry = retry_button("team-refusal-retry", "Retry", session);
     let panel = banner_row("team-refusal", cx)
         .role(Role::Alert)
         .test_support()
@@ -185,6 +178,31 @@ pub fn refusal_panel(session: &Entity<TeamSession>, cx: &App) -> Option<AnyEleme
         )
         .child(retry);
     Some(panel.into_any_element())
+}
+
+fn retry_button(id: &'static str, says: &'static str, session: &Entity<TeamSession>) -> Button {
+    let session = session.clone();
+    button(id.into(), says).on_click(move |_, _, cx| session.read(cx).retry())
+}
+
+/// While the last failure is no refusal, whatever the state: `team-failure` (Role::Alert) with the
+/// reason as `team-failure-text`, and `team-failure-retry` calling `TeamSession::retry`, which only
+/// dismisses it once the sync is well again. None otherwise.
+pub fn failure_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
+    let view = session.read(cx).view()?;
+    let failed = view.failed.as_ref().filter(|f| f.refusal.is_none())?;
+    let says = if view.is_well() { "Dismiss" } else { "Retry" };
+    let text = label(
+        "team-failure-text",
+        format!("Sync failed: {}", failed.text),
+        cx.theme().foreground,
+    );
+    let banner = banner_row("team-failure", cx)
+        .role(Role::Alert)
+        .test_support()
+        .child(v_flex().flex_1().min_w_0().child(text))
+        .child(retry_button("team-failure-retry", says, session));
+    Some(banner.into_any_element())
 }
 
 /// While missing files wait for the viewer: `team-deletes` (Role::Alert) with what is said as
@@ -263,65 +281,188 @@ pub fn conflict_text(path: &str, kind: ConflictKind) -> String {
     }
 }
 
-/// The key of the `at`th of the `open` conflicts for `part_id`: its path, and for an older version
-/// of a path its code too, so that a row keeps its id while others come and go.
-pub fn conflict_key(open: &[OpenConflict], at: usize) -> String {
+/// The most room, in pixels, that the rows of the conflicts take before they scroll.
+pub const CONFLICTS_HEIGHT: f32 = 216.;
+
+/// The key of `conflict`'s row for `part_id`. It stands for this version of the path alone, so a
+/// row keeps its id while others come and go.
+pub fn conflict_key(conflict: &OpenConflict) -> String {
+    format!("{}#{}", conflict.path, conflict.code)
+}
+
+/// What the row of the `at`th of the `open` conflicts says, and which version of its file it is when
+/// there are several.
+fn row_text(open: &[OpenConflict], at: usize) -> String {
     let conflict = &open[at];
-    if open[..at].iter().any(|c| c.path == conflict.path) {
-        format!("{}#{}", conflict.path, conflict.code)
-    } else {
-        conflict.path.clone()
+    let path = &conflict.path;
+    let says = match (conflict.changed, &conflict.copy) {
+        (false, _) => conflict_text(path, conflict.kind),
+        (true, copy) => {
+            let mine = match copy {
+                Some(_) => "your earlier version is saved",
+                None => "you deleted it before",
+            };
+            format!(
+                "{path} changed again after this conflict. The newer text is in the folder; {mine}."
+            )
+        }
+    };
+    let same = |all: &[OpenConflict]| all.iter().filter(|c| c.path == *path).count();
+    let (nth, all) = (same(&open[..=at]), same(open));
+    if all == 1 {
+        return says;
+    }
+    let what = match conflict.copy {
+        Some(_) => "your saved version",
+        None => "version",
+    };
+    format!("{} ({what} {nth} of {all}).", says.trim_end_matches('.'))
+}
+
+/// The button that settles `conflict` and leaves the folder as it is.
+pub fn take_theirs_label(conflict: &OpenConflict) -> &'static str {
+    match (conflict.changed, &conflict.copy) {
+        (false, _) => "Use theirs",
+        (true, Some(_)) => "Delete saved version",
+        (true, None) => "Keep the file",
     }
 }
 
-/// One row per open conflict while no sync is running, all keyed by [`conflict_key`] with
-/// `part_id`: row `team-conflict`, text `team-conflict-text`, buttons `team-conflict-reload`,
-/// `team-conflict-keep`, `team-conflict-compare`.
+/// What Compare says over the diff of `conflict`.
+pub fn compare_detail(conflict: &OpenConflict) -> String {
+    if !conflict.changed {
+        return "Lines on the server (-) and yours (+).".to_owned();
+    }
+    let keep = match conflict.copy {
+        Some(_) => "replaces the text in the folder",
+        None => "deletes the file",
+    };
+    format!(
+        "Lines in the folder now (-) and in your earlier version (+). Keep mine {keep} for the \
+         whole team."
+    )
+}
+
+/// `team-conflicts`, which scrolls past [`CONFLICTS_HEIGHT`], with one row per open conflict
+/// whatever the state, all keyed by [`conflict_key`] with `part_id`: row `team-conflict`, texts
+/// `team-conflict-text`, `team-conflict-copy` and `team-conflict-why`, buttons
+/// `team-conflict-copy-path`, `team-conflict-reload`, `team-conflict-compare`,
+/// `team-conflict-both` and `team-conflict-keep`. None without conflicts.
 pub fn conflict_banners(
     shell: &Entity<Shell>,
     session: &Entity<TeamSession>,
     cx: &App,
-) -> Vec<AnyElement> {
+) -> Option<AnyElement> {
     let open = session.read(cx).conflicts();
-    open.iter()
-        .enumerate()
-        .map(|(at, conflict)| {
-            let path = conflict_key(open, at);
-            // Reload keeps the server's file already on disk and drops the saved copy; Keep
-            // mine puts the copy back and pushes it. Either way the settle rereads open tabs.
-            let reload = {
-                let (session, conflict) = (session.clone(), conflict.clone());
-                button(part_id("team-conflict-reload", &path), "Reload")
-                    .on_click(move |_, _, cx| session.read(cx).take_theirs(&conflict))
-            };
-            let keep = {
-                let (session, conflict) = (session.clone(), conflict.clone());
-                button(part_id("team-conflict-keep", &path), "Keep mine")
-                    .on_click(move |_, _, cx| session.read(cx).keep_mine(&conflict))
-            };
-            let compare = {
-                let (shell, conflict) = (shell.clone(), conflict.clone());
-                button(part_id("team-conflict-compare", &path), "Compare").on_click(
-                    move |_, window, cx| {
-                        let conflict = conflict.clone();
-                        shell.update(cx, |s, cx| s.ask_team_compare(conflict, window, cx));
-                    },
-                )
-            };
-            banner_row(part_id("team-conflict", &path), cx)
-                .role(Role::Status)
-                .test_support()
-                .child(label(
-                    part_id("team-conflict-text", &path),
-                    conflict_text(&conflict.path, conflict.kind),
-                    cx.theme().foreground,
-                ))
-                .child(reload)
-                .child(compare)
-                .child(keep)
-                .into_any_element()
+    let rows: Vec<AnyElement> = (0..open.len())
+        .map(|at| conflict_row(shell, session, open, at, cx))
+        .collect();
+    let list = v_flex()
+        .id("team-conflicts")
+        .test_support()
+        .flex_none()
+        .max_h(px(CONFLICTS_HEIGHT));
+    (!rows.is_empty()).then(|| {
+        list.children(rows)
+            .scrolls(ScrollbarAxis::Vertical)
+            .into_any_element()
+    })
+}
+
+fn conflict_row(
+    shell: &Entity<Shell>,
+    session: &Entity<TeamSession>,
+    open: &[OpenConflict],
+    at: usize,
+    cx: &App,
+) -> AnyElement {
+    let conflict = &open[at];
+    let key = conflict_key(conflict);
+    // Every choice settles this version alone, and the settle rereads open tabs.
+    let settles = |part, says, choice: fn(&TeamSession, &OpenConflict)| {
+        let (session, conflict) = (session.clone(), conflict.clone());
+        button(part_id(part, &key), says)
+            .on_click(move |_, _, cx| choice(session.read(cx), &conflict))
+    };
+    let compares = |part, says| {
+        let (shell, conflict) = (shell.clone(), conflict.clone());
+        button(part_id(part, &key), says).on_click(move |_, window, cx| {
+            let conflict = conflict.clone();
+            shell.update(cx, |s, cx| s.ask_team_compare(conflict, window, cx));
         })
-        .collect()
+    };
+    // Nothing replaces a text the user was not shown.
+    let keep = if conflict.changed {
+        compares("team-conflict-keep", "Keep mine")
+    } else {
+        settles("team-conflict-keep", "Keep mine", |s, c| {
+            s.keep_mine(c, None)
+        })
+    };
+    let both = conflict
+        .can_keep_both()
+        .then(|| settles("team-conflict-both", "Keep both", TeamSession::keep_both));
+    let text = label(
+        part_id("team-conflict-text", &key),
+        row_text(open, at),
+        cx.theme().foreground,
+    );
+    let why = conflict.why.clone();
+    let why = why.map(|why| label(part_id("team-conflict-why", &key), why, cx.theme().danger));
+    // The buttons go below the texts where they would leave these too little room.
+    banner_row(part_id("team-conflict", &key), cx)
+        .role(Role::Status)
+        .test_support()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(320.))
+                .gap_0p5()
+                .child(text)
+                .children(copy_line(conflict, &key, cx))
+                .children(why),
+        )
+        .child(
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .child(settles(
+                    "team-conflict-reload",
+                    take_theirs_label(conflict),
+                    TeamSession::take_theirs,
+                ))
+                .child(compares("team-conflict-compare", "Compare"))
+                .children(both)
+                .child(keep),
+        )
+        .into_any_element()
+}
+
+/// Where the saved copy is, since the git folder that holds it is hidden, with a button that copies
+/// the path.
+fn copy_line(conflict: &OpenConflict, key: &str, cx: &App) -> Option<AnyElement> {
+    let path = conflict.copy.as_ref()?.display().to_string();
+    let says = format!("Your version: {path}");
+    let copy = Button::new(part_id("team-conflict-copy-path", key))
+        .ghost()
+        .xsmall()
+        .icon(Icons::Copy)
+        .tooltip("Copy path")
+        .accessibility_label("Copy path")
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+        });
+    let line = h_flex()
+        .min_w_0()
+        .gap_1()
+        .text_xs()
+        .child(label(
+            part_id("team-conflict-copy", key),
+            says,
+            theme::dim(cx),
+        ))
+        .child(copy);
+    Some(line.into_any_element())
 }
 
 fn button(id: ElementId, text: &'static str) -> Button {

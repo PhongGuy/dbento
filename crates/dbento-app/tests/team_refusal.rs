@@ -1,9 +1,11 @@
 //! The refusal panel: every finding row in the order received, the overflow row, server
 //! errors titled apart, and a retry.
+use std::time::SystemTime;
+
 use dbento_app::explorer::part_id;
 use dbento_app::team::TeamView;
 use dbento_app::team_view::refusal_title;
-use dbento_core::{SyncState, parse_refusal};
+use dbento_core::{SyncFailure, SyncState, parse_refusal};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -15,13 +17,11 @@ remote: potluck-reject secret_value refs/heads/main queries/a.sql password\n\
 remote: potluck-reject-more 3\n";
 
 fn refused(text: &str) -> TeamView {
+    let refusal = parse_refusal(text).unwrap();
     TeamView {
-        state: SyncState::Refused(parse_refusal(text).unwrap()),
         unpushed: 1,
-        last_synced: None,
-        note: None,
-        conflicts: Vec::new(),
-        failed: None,
+        failed: Some(SyncFailure::refused(SystemTime::now(), refusal.clone())),
+        ..TeamView::new(SyncState::Refused(refusal))
     }
 }
 
@@ -106,6 +106,20 @@ fn retry_after_the_fix_lands_synced_and_hides_the_panel(cx: &mut TestAppContext)
     click_id(cx, s.win, "team-refusal-retry");
     wait_view(cx, &s, "synced", |v| v.state == SyncState::Synced);
     assert!(!present(cx, s.win, "team-refusal"));
+}
+
+#[gpui_kit::test]
+fn the_panel_stays_while_the_sync_does_something_else(cx: &mut TestAppContext) {
+    let fx = team_fx("write");
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "synced", |v| v.state == SyncState::Synced);
+    for state in [SyncState::Pulling, SyncState::Offline, SyncState::SignedOut] {
+        let mut view = refused(STDERR);
+        view.state = state.clone();
+        show(cx, &s, view);
+        assert!(present(cx, s.win, "team-refusal"), "{state:?}");
+        assert!(!present(cx, s.win, "team-failure"), "told once, {state:?}");
+    }
 }
 
 #[gpui_kit::test]

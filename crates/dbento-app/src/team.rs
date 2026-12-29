@@ -101,24 +101,33 @@ pub struct TeamView {
     pub conflicts: Vec<OpenConflict>,
     /// The last failure, until a sync ends well.
     pub failed: Option<SyncFailure>,
+    /// Whether the folder has changes that no sync has saved yet.
+    pub waiting: bool,
 }
 
 impl TeamView {
-    /// Whether nothing keeps the folder from syncing and no sync is running.
-    fn at_rest(&self) -> bool {
-        matches!(self.state, SyncState::Synced | SyncState::ReadOnly)
+    /// A sync in `state` with nothing else to tell.
+    pub fn new(state: SyncState) -> TeamView {
+        TeamView {
+            state,
+            unpushed: 0,
+            last_synced: None,
+            note: None,
+            conflicts: Vec::new(),
+            failed: None,
+            waiting: false,
+        }
     }
 
-    /// What went wrong although the sync goes on: the last choice for a conflict, or files that
-    /// were put back.
-    pub fn left_to_tell(&self) -> Option<&str> {
-        if !self.at_rest() {
-            return None;
-        }
-        // The note has its own label.
-        let failed = self.failed.as_ref().filter(|_| self.note.is_none());
-        let choice = self.conflicts.iter().find_map(|c| c.why.as_deref());
-        choice.or(failed.map(|f| f.text.as_str()))
+    /// Whether the folder follows the server and no sync is running.
+    pub fn is_well(&self) -> bool {
+        matches!(self.state, SyncState::Synced | SyncState::ReadOnly) && self.note.is_none()
+    }
+
+    /// This view with `why` as the last failure.
+    fn failing(mut self, why: String) -> TeamView {
+        self.failed = Some(SyncFailure::new(SystemTime::now(), why));
+        self
     }
 }
 
@@ -131,6 +140,7 @@ impl From<SyncStatus> for TeamView {
             note: s.note,
             conflicts: s.conflicts,
             failed: s.failed,
+            waiting: s.waiting,
         }
     }
 }
@@ -175,17 +185,11 @@ impl TeamSession {
         );
         let (sync, view) = match started {
             Ok(sync) => (Some(sync), None),
-            Err(e) => (
-                None,
-                Some(TeamView {
-                    state: SyncState::Failed(e.to_string()),
-                    unpushed: 0,
-                    last_synced: None,
-                    note: None,
-                    conflicts: Vec::new(),
-                    failed: None,
-                }),
-            ),
+            Err(e) => {
+                let why = e.to_string();
+                let view = TeamView::new(SyncState::Failed(why.clone())).failing(why);
+                (None, Some(view))
+            }
         };
         let pump = cx.spawn(async move |this, cx| {
             while let Ok(status) = rx.recv().await {
@@ -239,9 +243,9 @@ impl TeamSession {
         &self.record
     }
 
-    /// The conflicts that wait for a choice; several can be on one path.
+    /// The conflicts that wait for a choice, whatever the state; several can be on one path.
     pub fn conflicts(&self) -> &[OpenConflict] {
-        open_conflicts(self.view.as_ref())
+        self.view.as_ref().map_or(&[], |v| v.conflicts.as_slice())
     }
 
     /// Whether `conflict` still waits for a choice.
@@ -255,22 +259,32 @@ impl TeamSession {
         saved_text(self.conflicts().iter().find(|c| c.path == rel)?)
     }
 
-    /// The text of the server's side of conflicted `rel`, which is on disk; empty when there is
-    /// none to read. Err is the notice text when too many database files are in use to look.
-    pub fn server_side(&self, rel: &str) -> Result<String, String> {
-        let mut text = String::new();
+    /// What is in the folder at the path of `conflict`, the server's side unless it changed since,
+    /// with the code that lets keeping mine replace this very text. Empty and without a code when
+    /// nothing is there. Err is the notice text when too many database files are in use to look.
+    pub fn server_side(&self, conflict: &OpenConflict) -> Result<(String, Option<String>), String> {
+        let rel = &conflict.path;
+        let mut text = Vec::new();
         // The path may be a database a session has open.
-        let read = Look::regular(&self.dir.join(rel)).and_then(|mut l| l.read_to_string(&mut text));
+        let read = Look::regular(&self.dir.join(rel)).and_then(|mut l| l.read_to_end(&mut text));
         match read {
-            Ok(_) => Ok(text),
+            // No code for what cannot be shown: nobody has agreed to lose it.
+            Ok(_) => Ok(match String::from_utf8(text) {
+                Ok(text) => {
+                    let code = conflict.code_there(text.as_bytes());
+                    (text, Some(code))
+                }
+                Err(_) => (NO_TEXT.to_owned(), None),
+            }),
             Err(e) if too_many_files(&e) => Err(format!("{rel} cannot be read: {e}")),
-            Err(_) => Ok(String::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), None)),
+            Err(_) => Ok((NO_TEXT.to_owned(), None)),
         }
     }
 
     /// Shows `view` as the sync's status, telling the window when a conflict left the list.
     pub fn show(&mut self, view: TeamView, cx: &mut Context<Self>) {
-        let now = open_conflicts(Some(&view));
+        let now = &view.conflicts;
         let settled = self
             .conflicts()
             .iter()
@@ -280,6 +294,13 @@ impl TeamSession {
             cx.emit(TeamEvent::Settled);
         }
         cx.notify();
+    }
+
+    /// Shows `why` as the last failure, beside what the sync last reported.
+    pub fn fail(&mut self, why: String, cx: &mut Context<Self>) {
+        let view = self.view.clone();
+        let view = view.unwrap_or_else(|| TeamView::new(SyncState::Failed(why.clone())));
+        self.show(view.failing(why), cx);
     }
 
     /// A file in the folder changed.
@@ -310,19 +331,26 @@ impl TeamSession {
         }
     }
 
-    /// Settles `conflict` with the local side it stands for.
-    pub fn keep_mine(&self, conflict: &OpenConflict) {
-        self.settle(conflict, Resolution::KeepMine);
+    /// Settles `conflict` with the local side it stands for, also over the newer text in the folder
+    /// that the code `replace` stands for.
+    pub fn keep_mine(&self, conflict: &OpenConflict, replace: Option<String>) {
+        self.settle(conflict, Resolution::KeepMine, replace);
+    }
+
+    /// Settles `conflict` by saving the local side under a second name.
+    pub fn keep_both(&self, conflict: &OpenConflict) {
+        self.settle(conflict, Resolution::KeepBoth, None);
     }
 
     /// Settles `conflict` with the server's side.
     pub fn take_theirs(&self, conflict: &OpenConflict) {
-        self.settle(conflict, Resolution::TakeTheirs);
+        self.settle(conflict, Resolution::TakeTheirs, None);
     }
 
-    fn settle(&self, conflict: &OpenConflict, choice: Resolution) {
+    fn settle(&self, conflict: &OpenConflict, choice: Resolution, replace: Option<String>) {
         if let Some(sync) = &self.sync {
-            let how = Settle::new(choice).copy(conflict.code.clone());
+            let mut how = Settle::new(choice).copy(conflict.code.clone());
+            how.replace = replace;
             sync.settle(&conflict.path, how);
         }
     }
@@ -348,14 +376,20 @@ impl TeamSession {
 
 impl EventEmitter<TeamEvent> for TeamSession {}
 
+/// What Compare shows for a version it cannot read as text, which is not the same as no text.
+const NO_TEXT: &str = "(this version cannot be shown as text)\n";
+
+/// The local side of `conflict` as Compare shows it; empty for a delete.
+pub fn my_side(conflict: &OpenConflict) -> String {
+    match conflict.copy {
+        Some(_) => saved_text(conflict).unwrap_or_else(|| NO_TEXT.to_owned()),
+        None => String::new(),
+    }
+}
+
 /// The text of the local side that `conflict` keeps; `None` for a delete or an unreadable copy.
 pub fn saved_text(conflict: &OpenConflict) -> Option<String> {
     std::fs::read_to_string(conflict.copy.as_ref()?).ok()
-}
-
-fn open_conflicts(view: Option<&TeamView>) -> &[OpenConflict] {
-    view.filter(|v| v.at_rest())
-        .map_or(&[], |v| v.conflicts.as_slice())
 }
 
 impl Drop for TeamSession {

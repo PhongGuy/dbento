@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use super::settle::second_name;
 use crate::file_look::Look;
 use crate::git::{ConflictKind, GitOptions, SyncError, folders_of, git_dir, ids_on_disk, on_disk};
 use crate::paths::StatePaths;
@@ -43,6 +44,20 @@ pub struct OpenConflict {
     pub changed: bool,
     /// Why the user's last choice for it failed, as far as the running sync knows.
     pub why: Option<String>,
+}
+
+impl OpenConflict {
+    /// The code of `text` in the folder at this conflict's path, for
+    /// [`Settle::replace`](super::Settle::replace): with it, keeping mine replaces that text and no
+    /// other. For a path that is not UTF-8 it matches nothing.
+    pub fn code_there(&self, text: &[u8]) -> String {
+        code_on_disk(self.path.as_bytes(), &hex::encode(Sha256::digest(text)))
+    }
+
+    /// Whether [`KeepBoth`](super::Resolution::KeepBoth) can save the local side under a second name.
+    pub fn can_keep_both(&self) -> bool {
+        self.copy.is_some() && second_name(&self.path).is_some()
+    }
 }
 
 /// What a pull put at a conflicted path.
