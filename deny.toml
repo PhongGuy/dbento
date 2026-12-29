@@ -14,7 +14,6 @@ ignore = [
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: zbus 5, used by the Linux keychain (secret-service, zbus-secret-service-keyring-store) and GPUI's Linux platform (ashpd 0.13, notify-rust, atspi)" },
     { id = "RUSTSEC-2026-0370", reason = "zvariant: zbus 5, used by the Linux keychain (secret-service, zbus-secret-service-keyring-store) and GPUI's Linux platform (ashpd 0.13, notify-rust, atspi)" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: zbus 5, used by the Linux keychain (secret-service, zbus-secret-service-keyring-store) and GPUI's Linux platform (ashpd 0.13, notify-rust, atspi)" },
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5, which has no fixed release: used by the Linux keychain (secret-service, zbus-secret-service-keyring-store) and GPUI's Linux platform (accesskit_unix, atspi, ashpd 0.13, notify-rust). zbus 6 is locked at a fixed version" },
     { id = "RUSTSEC-2026-0543", reason = "chrono: arrow 60 depends on it directly" },
 ]
 
