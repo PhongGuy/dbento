@@ -874,6 +874,7 @@ impl Owed {
             | ExecuteError::ReadOnlyEscaped
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
+            | ExecuteError::StopPending { .. }
             | ExecuteError::SessionEnded { .. }
             | ExecuteError::AnswerLost { .. }
             | ExecuteError::IncompleteResult { .. }) => drop(self.statement.get_or_insert(e)),

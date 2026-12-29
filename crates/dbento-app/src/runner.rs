@@ -525,6 +525,8 @@ pub struct RunnerTuning {
     /// How long a command waits for the batch under way before it is read without one, so an
     /// answer to the cancel sent with it still comes first.
     pub quiet: Duration,
+    /// A test seam: changes the options the session opens with.
+    pub options: fn(&mut SessionOptions),
 }
 
 /// How long a stream parked at its cap waits for a Fetch by default.
@@ -545,6 +547,7 @@ impl Default for RunnerTuning {
             park_at_cap: PARK_AT_CAP,
             stop_reads: STOP_READS,
             quiet: QUIET,
+            options: |_| {},
         }
     }
 }
@@ -565,13 +568,24 @@ pub struct RunnerSpec {
 /// The runner's session, shared with [`guarded`] so a panic can still close it.
 pub type SessionSlot = Arc<tokio::sync::Mutex<Option<Session>>>;
 
+/// The open session's cancel handle, shared with the view.
+type CancelSlot = Arc<Mutex<Option<CancelHandle>>>;
+
 /// The view's end of a runner. Dropping it closes the session, as `Close` does.
 pub struct Runner {
     commands: Sender<Command>,
     events: Receiver<Event>,
+    cancel: CancelSlot,
 }
 
 impl Runner {
+    /// The open session's cancel handle, there before `Connected` is sent and gone before
+    /// `Disconnected` is. The runner reads its inbox after it opens a session and before it
+    /// executes, so a `Stop` sent before a call that finds None keeps that run from starting.
+    pub fn cancel_handle(&self) -> Option<CancelHandle> {
+        lock(&self.cancel).clone()
+    }
+
     /// Queues `command`; the inbox is unbounded, so only a runner that has ended drops it.
     pub fn send(&self, command: Command) {
         let _ = self.commands.try_send(command);
@@ -610,6 +624,7 @@ pub fn spawn_gated(
     let (commands, inbox) = async_channel::unbounded();
     let (outbox, events) = async_channel::bounded(tuning.events_capacity);
     let slot = SessionSlot::default();
+    let cancel = CancelSlot::default();
     let body = run(
         spec,
         tuning,
@@ -617,9 +632,14 @@ pub fn spawn_gated(
         inbox,
         outbox.clone(),
         Arc::clone(&slot),
+        Arc::clone(&cancel),
     );
     handle.spawn(guarded(body, slot, outbox));
-    Runner { commands, events }
+    Runner {
+        commands,
+        events,
+        cancel,
+    }
 }
 
 /// Runs `body`; on a panic, closes whatever session `slot` holds and sends `Stopped`, so the
@@ -746,21 +766,25 @@ async fn run(
     inbox: Receiver<Command>,
     events: Sender<Event>,
     slot: SessionSlot,
+    cancel: CancelSlot,
 ) {
     let inbox = Inbox::from(inbox);
     // Held for the task's whole life; a panic drops it while unwinding, freeing `guarded`.
     let mut session = slot.lock().await;
-    // Set when the runner drops a session whose USE/SET changes a reopen would lose.
-    let mut lost_settings = false;
+    let mut lost_settings = LostSettings {
+        lost: false,
+        cancel: Arc::clone(&cancel),
+    };
     // The last transaction state reported to the tab. Locked only between awaits; a Mutex
     // rather than a RefCell so the task's future stays Send.
     let txn = Mutex::new(TxnTrack::default());
     // The generation of the open session, as `Connected` reported it.
     let mut session_gen = 0;
+    let opening = (&spec, tuning.options);
     let mut next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
     while let Some(command) = next.take() {
         if matches!(command, Command::Connect) {
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(opening, &mut session, &mut session_gen, &cancel, &events).await;
             next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
             continue;
         }
@@ -822,7 +846,7 @@ async fn run(
         }
         if let Command::Target { rel } = command {
             // Every Target is answered, so a failed connect still ends the tab's wait.
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(opening, &mut session, &mut session_gen, &cancel, &events).await;
             let (result, foreign_keys) = match session.as_mut() {
                 // An engine core cannot edit yet answers before edit_target, so the tab browses.
                 Some(s) if !s.capabilities().edit_rows => (
@@ -861,7 +885,7 @@ async fn run(
             reply,
         } = command
         {
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(opening, &mut session, &mut session_gen, &cancel, &events).await;
             let result = match session.as_mut() {
                 Some(s) => s
                     .source_columns(&rel, &columns)
@@ -874,7 +898,7 @@ async fn run(
             continue;
         }
         if let Command::ReadKey { read, reply } = command {
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(opening, &mut session, &mut session_gen, &cancel, &events).await;
             let result = match session.as_mut() {
                 Some(s) => read_value(s, read).await.map_err(|e| e.to_string()),
                 None => Err("not connected".to_owned()),
@@ -884,7 +908,7 @@ async fn run(
             continue;
         }
         if let Command::ReadObject { key, reply } = command {
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(opening, &mut session, &mut session_gen, &cancel, &events).await;
             let result = match session.as_mut() {
                 Some(s) => read_preview(s, key).await,
                 None => Err("not connected".to_owned()),
@@ -894,7 +918,7 @@ async fn run(
             continue;
         }
         if let Command::Messages { call, reply } = command {
-            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+            ensure_open(opening, &mut session, &mut session_gen, &cancel, &events).await;
             let result = match session.as_mut() {
                 Some(s) => message_call(s, call).await,
                 None => Err(MessageError::SessionClosed),
@@ -961,7 +985,7 @@ async fn run(
         // A reopened session would run on the configured database, so the first run after
         // losing a switch is refused once and the next one proceeds.
         // A lost transaction is refused the same way, so the user sees its work is gone.
-        let settings = std::mem::take(&mut lost_settings);
+        let settings = std::mem::take(&mut lost_settings.lost);
         let txn_lost = lock(&txn).take_refusal();
         if settings || txn_lost.is_some() {
             if settings {
@@ -981,7 +1005,7 @@ async fn run(
             continue;
         }
         // A Run connects if no pre-connect did, and again after a failure, so it retries.
-        ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+        ensure_open(opening, &mut session, &mut session_gen, &cancel, &events).await;
         // In Manual mode an idle session opens Dbento's transaction before the script, since the
         // script borrows the session; a run that executes nothing rolls it back unseen.
         // The state is read before matching: a pattern guard cannot call a `&mut self` method.
@@ -1137,7 +1161,7 @@ async fn run(
 /// needs the session (kept and returned to run next), cancels it; the export is always awaited.
 async fn whole_export(
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     txn: &Mutex<TxnTrack>,
     export_id: u64,
     job: ExportJob,
@@ -1181,7 +1205,7 @@ async fn whole_export(
 /// session as a run would and reports `CountDone`; cancelled and resumed as an export is.
 async fn whole_count(
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     txn: &Mutex<TxnTrack>,
     count_id: u64,
     job: CountJob,
@@ -1322,15 +1346,20 @@ fn keeps_session(after: &After) -> bool {
 async fn idle(
     inbox: &Inbox,
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     txn: &Mutex<TxnTrack>,
     events: &Sender<Event>,
 ) -> Option<Command> {
     let Some(s) = session.as_ref() else {
         return inbox.recv().await.ok();
     };
+    // Dbento ends a session for an earlier stop only when no transaction is open, so none is lost.
+    // Read first, since the connection may take a moment longer to read as closed.
+    let ended = s.ended_for_stop().map(|e| e.to_string());
     // Scoped so the wait's borrow of the session ends before it is taken.
-    let command = {
+    let command = if ended.is_some() {
+        None
+    } else {
         let (recv, closed) = (std::pin::pin!(inbox.recv()), std::pin::pin!(s.closed()));
         match select(recv, closed).await {
             Either::Left((command, _)) => Some(command.ok()),
@@ -1343,7 +1372,7 @@ async fn idle(
     let gone = close_session(
         session,
         lost,
-        Some(LOST.to_owned()),
+        Some(ended.unwrap_or_else(|| LOST.to_owned())),
         SettledRun::default(),
         false,
         events,
@@ -1362,17 +1391,24 @@ async fn idle(
 /// Opens the session if none is open, reporting `Connected` or `ConnectFailed`; an open
 /// session is left alone and reports nothing.
 async fn ensure_open(
-    spec: &RunnerSpec,
+    (spec, change): (&RunnerSpec, fn(&mut SessionOptions)),
     session: &mut Option<Session>,
     session_gen: &mut u64,
+    cancel: &CancelSlot,
     events: &Sender<Event>,
 ) {
     if session.is_some() {
         return;
     }
-    match open_or_fix(spec, |_| SessionOptions::default()).await {
+    let options = |_: &_| {
+        let mut options = SessionOptions::default();
+        change(&mut options);
+        options
+    };
+    match open_or_fix(spec, options).await {
         Ok(s) => {
             *session_gen = NEXT_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
+            *lock(cancel) = Some(s.cancel_handle());
             let _ = events
                 .send(Event::Connected {
                     read_only: s.is_read_only(),
@@ -1424,6 +1460,8 @@ const CUT_READ_ONLY: &str = "the read-only session closed to end a cut-short res
 const LOST: &str = "the session closed; a transaction not yet committed is lost";
 /// Why a Commit or Rollback that raised no error still failed: the state after it is unknown.
 const END_UNCONFIRMED: &str = "the session cannot tell whether the transaction ended";
+/// Added to a stopped Commit that the server surely rolled back.
+const COMMIT_UNDONE: &str = "the transaction was rolled back, so nothing in it was saved";
 /// Why a Commit that waited on a write was not sent: the write did not finish.
 pub const NOT_COMMITTED: &str = "Commit not sent: the last statement did not finish. Check the transaction, then commit or roll back.";
 /// Added to a SQLite commit that failed while another tab's read still held the file.
@@ -1439,7 +1477,7 @@ pub const SETTINGS_LOST: &str = "The connection was reopened and this session's 
 /// session it closed is not reported yet: the caller first learns whether a Commit waits.
 async fn finish(
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     tail: Tail,
     keep_state: bool,
     mut run: SettledRun,
@@ -1558,7 +1596,7 @@ struct Gone {
 /// the end itself is left to [`Gone::report`]. `stopped` says that a cancel is no news.
 async fn close_session(
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     reason: Option<String>,
     mut run: SettledRun,
     stopped: bool,
@@ -1623,7 +1661,7 @@ impl Gone {
             // The report's own words tell the doubt.
             None
         } else if let ExecuteError::AnswerLost { reason, .. } = e {
-            // Its own text doubts a later write as well, which the report's words do too.
+            // Its own text may doubt a later write as well, which the report's words then do too.
             Some(reason.clone())
         } else {
             // It may repeat how the session ended before it adds the earlier failure.
@@ -1631,8 +1669,17 @@ impl Gone {
             let rest = heard.map(|rest| rest.trim_start_matches("; ").to_owned());
             Some(rest.unwrap_or_else(|| message.to_owned()))
         };
-        // A read-only refusal tells its own doubt, and why the session closed stays true beside it.
-        if e.write_unconfirmed() && !matches!(e, ExecuteError::ReadOnlyViolation { .. }) {
+        // A read-only refusal tells its own doubt, and so does an error that names the write in
+        // doubt; why the session closed stays true beside them.
+        let tells_doubt = matches!(
+            e,
+            ExecuteError::ReadOnlyViolation { .. }
+                | ExecuteError::AnswerLost {
+                    doubt_told: true,
+                    ..
+                }
+        );
+        if e.write_unconfirmed() && !tells_doubt {
             self.reason = None;
         }
     }
@@ -1739,7 +1786,7 @@ const IDLE: Event = Event::Transaction {
 async fn end_transaction(
     spec: &RunnerSpec,
     session: &mut Option<Session>,
-    lost: &mut bool,
+    lost: &mut LostSettings,
     txn: &Mutex<TxnTrack>,
     commit: bool,
     events: &Sender<Event>,
@@ -1777,6 +1824,15 @@ async fn end_transaction(
                     .is_some_and(|s| s.transaction_state() == TxnState::Open) =>
         {
             Some((format!("{e}; {READ_HOLDS}"), false))
+        }
+        // Only the server's own answer gives a stop here, and it rolls the transaction back.
+        Err(TxnError::Session(e))
+            if commit
+                && session
+                    .as_ref()
+                    .is_some_and(|s| e.undone_write(s.engine(), "COMMIT").is_some()) =>
+        {
+            Some((format!("{e}; {COMMIT_UNDONE}"), false))
         }
         Err(e) => Some((e.to_string(), false)),
     };
@@ -1826,10 +1882,26 @@ fn lock<T>(memory: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     memory.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What the runner notes as it drops a session.
+#[derive(Default)]
+struct LostSettings {
+    /// The session carried USE/SET changes that a reopen would lose.
+    lost: bool,
+    /// Emptied with the session, so the view never fires the handle of one that is gone.
+    cancel: CancelSlot,
+}
+
+impl Drop for LostSettings {
+    fn drop(&mut self) {
+        lock(&self.cancel).take();
+    }
+}
+
 /// Takes a session the runner will reopen later, marking `lost` if it carried USE/SET changes.
-fn drop_session(session: &mut Option<Session>, lost: &mut bool) -> Option<Session> {
+fn drop_session(session: &mut Option<Session>, lost: &mut LostSettings) -> Option<Session> {
     let s = session.take();
-    *lost |= s.as_ref().is_some_and(Session::settings_changed);
+    lock(&lost.cancel).take();
+    lost.lost |= s.as_ref().is_some_and(Session::settings_changed);
     s
 }
 
@@ -2394,7 +2466,7 @@ async fn run_script(
                 let owner = trail.owns(engine, &e, script.failed_settling());
                 if let Some(earlier) = owner {
                     lock(&cx.told).push(e.to_string());
-                    let unsure = earlier.and_then(|n| trail.unsure_of(n, engine, &e));
+                    let unsure = earlier.and_then(|n| trail.unsure_late(n, engine, &e));
                     cx.send(settle_failed(Some(run_id), earlier, engine, &e, unsure))
                         .await;
                 }
@@ -3609,6 +3681,7 @@ fn after_park(e: &ExecuteError) -> AfterPark {
         | ExecuteError::Unreadable { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::Syntax { .. }
+        | ExecuteError::StopPending { .. }
         | _ => AfterPark::Failed,
     }
 }
@@ -3681,7 +3754,7 @@ async fn answer(inbox: &Inbox, events: &Sender<Event>, run_id: u64, stmt: usize)
 #[cfg(test)]
 mod tests {
     use super::{
-        After, AfterPark, AppLimits, CUT_READ_ONLY, Command, Ctx, Event, Gone, Inbox,
+        After, AfterPark, AppLimits, CUT_READ_ONLY, Command, Ctx, Event, Gone, Inbox, LostSettings,
         NOT_COMMITTED, RunTrail, RunnerSpec, RunnerTuning, SettledRun, StatementEnd, StopReason,
         Tail, after_park, close_is_news, late, lost_connection, settle_failed, spawn_gated,
         spawn_tuned, sqlite_file,
@@ -4300,7 +4373,15 @@ mod tests {
             trail.executed(0);
             let run = super::SettledRun { id, trail, told };
             let (events, seen) = async_channel::unbounded();
-            super::finish(&mut session, &mut false, Tail::Escaped, false, run, &events).await;
+            super::finish(
+                &mut session,
+                &mut LostSettings::default(),
+                Tail::Escaped,
+                false,
+                run,
+                &events,
+            )
+            .await;
             assert!(session.is_none());
             let mut late = Vec::new();
             while let Ok(event) = seen.try_recv() {
@@ -4352,7 +4433,15 @@ mod tests {
             };
             let (events, _seen) = async_channel::unbounded();
             let tail = Tail::StoppedAtCap;
-            let end = super::finish(&mut session, &mut false, tail, false, run, &events).await;
+            let end = super::finish(
+                &mut session,
+                &mut LostSettings::default(),
+                tail,
+                false,
+                run,
+                &events,
+            )
+            .await;
             let super::Settled::Gone(gone) = end else {
                 panic!("the session stays open");
             };
@@ -4379,6 +4468,34 @@ mod tests {
         };
         gone.learn(&e, &text, &[]);
         assert_eq!((gone.reason, gone.also), (None, Some(text)));
+    }
+
+    /// The close's error says which write is in doubt, so the notice keeps why the session closed
+    /// and must not call the last write, whose end is known, unconfirmed.
+    #[tokio::test]
+    async fn a_close_that_names_the_write_in_doubt_keeps_the_reason() {
+        let stop = ExecuteError::StoppedAtDrainCap.to_string();
+        let earlier = "an earlier statement failed: boom; it may stand";
+        let mut e = ExecuteError::answer_lost(earlier, false);
+        if let ExecuteError::AnswerLost { doubt_told, .. } = &mut e {
+            *doubt_told = true;
+        }
+        let mut gone = Gone {
+            reason: Some(stop.clone()),
+            also: None,
+            kept: None,
+        };
+        gone.learn(&e, &e.to_string(), &[]);
+        let (events, seen) = async_channel::unbounded();
+        gone.report(false, &std::sync::Mutex::default(), &events)
+            .await;
+        let Ok(Event::Disconnected { reason }) = seen.try_recv() else {
+            panic!("no notice");
+        };
+        assert_eq!(
+            reason,
+            format!("{stop}. Closing it also reported: {earlier}")
+        );
     }
 
     /// The fence's verdict tells its own doubt, so the notice keeps why the session closed and

@@ -137,6 +137,10 @@ pub struct TestBounds {
     pub busy: Option<Duration>,
     /// On one RPC call.
     pub call: Option<Duration>,
+    /// On the wait for a Postgres cancel once its statement has ended.
+    pub cancel: Option<Duration>,
+    /// On how long a sent Postgres cancel is watched before its end counts as unknown.
+    pub cancel_watch: Option<Duration>,
     /// Switches DuckDB's transaction-state probe off, so its cost can be measured.
     pub no_txn_probe: bool,
 }
@@ -768,6 +772,15 @@ pub enum ExecuteError {
     /// A parked result was given up by the server or by its bound; the session stays open.
     #[error("the result expired; run the query again")]
     ResultExpired,
+    /// Nothing was sent, since an earlier cancel is still on its way to the server and could hit
+    /// this statement or the open transaction instead of its own. The session stays open and keeps
+    /// its transaction. It says nothing of an earlier statement. Only Postgres raises it.
+    #[error("{}", stop_pending_text(*stranded))]
+    StopPending {
+        /// Nobody will learn whether that cancel arrives, so waiting does not help: only a commit
+        /// or a rollback of the open transaction still goes through.
+        stranded: bool,
+    },
     /// The session's connection ended for a reason the shell can name.
     #[error("the session is closed: {reason}")]
     SessionEnded {
@@ -776,14 +789,17 @@ pub enum ExecuteError {
     },
     /// The connection was lost before the database answered a statement that may have saved
     /// changes. From [`Session::close`] the reason may be an earlier statement's error, so both
-    /// are told. Built with [`ExecuteError::answer_lost`].
-    #[error("{}", answer_lost_text(reason, *session_open))]
+    /// are told. Built with [`ExecuteError::answer_lost`]. With `doubt_told` the session ended
+    /// under statements whose ends are known, and one of those may have saved part of its work.
+    #[error("{}", answer_lost_text(reason, *session_open, *doubt_told))]
     #[non_exhaustive]
     AnswerLost {
         /// Why the answer never came.
         reason: String,
         /// Whether the session can still run statements, as over HTTP.
         session_open: bool,
+        /// `reason` itself says which write is in doubt, and no other is.
+        doubt_told: bool,
     },
     /// The server's answer ended before the statement did; never a success or a truncation.
     #[error("{}", incomplete_text(*began))]
@@ -807,6 +823,24 @@ pub enum WriteFate {
     Unknown,
 }
 
+/// What an unknown outcome of a write leaves to do.
+const WHOLE: &str = "the write may or may not have committed, so check before running it again";
+
+/// Why Dbento ended a session that a late stop could still have hit.
+const ENDED_FOR_STOP: &str = "an earlier stop could still arrive and hit what is sent next, so \
+                              this was not sent and the session was ended; try again";
+
+/// The text of `StopPending`: trying again only helps while the cancel can still be seen to land.
+fn stop_pending_text(stranded: bool) -> &'static str {
+    if stranded {
+        "an earlier stop may still reach the server, so this was not sent; commit or roll back \
+         this transaction"
+    } else {
+        "an earlier stop may still reach the server, so this was not sent; try again in a moment \
+         (an open transaction can still be rolled back)"
+    }
+}
+
 /// The text of `IncompleteResult`: a cut before the columns points at the path to the server, one
 /// after them at the server itself.
 fn incomplete_text(began: bool) -> &'static str {
@@ -819,13 +853,27 @@ fn incomplete_text(began: bool) -> &'static str {
     }
 }
 
-/// The text of `AnswerLost`: only a closed session is called closed.
-fn answer_lost_text(reason: &str, session_open: bool) -> String {
+/// Says that an earlier statement failed with `text`, once if `text` already says so of others.
+pub(crate) fn earlier_failed(text: &str) -> String {
+    const SAID: &str = "an earlier statement failed: ";
+    if text.starts_with(SAID) {
+        text.to_owned()
+    } else {
+        format!("{SAID}{text}")
+    }
+}
+
+/// The text of `AnswerLost`: only a closed session is called closed, and the last write is only
+/// doubted where `reason` does not say what is.
+fn answer_lost_text(reason: &str, session_open: bool, doubt_told: bool) -> String {
     let closed = if session_open {
         ""
     } else {
         "the session is closed: "
     };
+    if doubt_told {
+        return format!("{closed}{reason}");
+    }
     format!(
         "{closed}{reason}; the database never confirmed the last write, so it may or may not \
          have been saved; check the data before running it again"
@@ -923,7 +971,8 @@ impl ExecuteError {
             ExecuteError::Syntax { .. }
             | ExecuteError::TransactionControl { .. }
             | ExecuteError::Unsupported { .. }
-            | ExecuteError::UnboundParameters { .. } => true,
+            | ExecuteError::UnboundParameters { .. }
+            | ExecuteError::StopPending { .. } => true,
             ExecuteError::Cancelled | ExecuteError::Timeout => {
                 crate::classify::cancel_saves_nothing(engine, sql)
             }
@@ -959,8 +1008,6 @@ impl ExecuteError {
     /// stop surely undoes.
     pub fn unsure_write(&self, engine: Engine, sql: &str) -> Option<String> {
         const CHECK: &str = "check before running it again";
-        const WHOLE: &str = "the write may or may not have committed, so check before running it \
-                             again";
         if self.write_fate(engine, sql) != WriteFate::Unknown || self.write_unconfirmed() {
             return None;
         }
@@ -1023,10 +1070,21 @@ impl ExecuteError {
             | ExecuteError::WriteUnconfirmed
             | ExecuteError::ReadOnlyEscaped
             | ExecuteError::ResultExpired
+            | ExecuteError::StopPending { .. }
             | ExecuteError::SessionEnded { .. }
             | ExecuteError::AnswerLost { .. }
             | ExecuteError::IncompleteResult { .. } => None,
         }
+    }
+
+    /// [`unsure_write`](Self::unsure_write) for an error that a later settle or close told, which
+    /// may be another statement's: a stop then proves nothing about a COMMIT.
+    pub(crate) fn unsure_late_write(&self, engine: Engine, sql: &str) -> Option<String> {
+        let stopped = matches!(self, ExecuteError::Cancelled | ExecuteError::Timeout);
+        if stopped && engine == Engine::Postgres && crate::classify::is_pg_commit(sql) {
+            return Some(format!("{}; {WHOLE}", self.message_for(engine)));
+        }
+        self.unsure_write(engine, sql)
     }
 
     /// The whole text for the write `sql` on `engine` when this error is a stop that surely undid
@@ -1076,6 +1134,24 @@ impl ExecuteError {
         )
     }
 
+    /// Whether the statement was held back for an earlier cancel, so it was never sent and no
+    /// earlier statement is told of.
+    pub(crate) fn is_stop_pending(&self) -> bool {
+        matches!(self, ExecuteError::StopPending { .. })
+    }
+
+    /// The end of a session with no transaction to lose, whose earlier stop nobody can place.
+    pub(crate) fn ended_for_stop() -> ExecuteError {
+        ExecuteError::SessionEnded {
+            reason: ENDED_FOR_STOP.to_owned(),
+        }
+    }
+
+    /// Whether this is `ended_for_stop`, which says nothing of an earlier statement's fate.
+    pub(crate) fn is_ended_for_stop(&self) -> bool {
+        matches!(self, ExecuteError::SessionEnded { reason } if reason == ENDED_FOR_STOP)
+    }
+
     /// True when a write may or may not have been saved, or was saved only in part, so the data
     /// needs a check before the statement runs again.
     pub fn write_unconfirmed(&self) -> bool {
@@ -1117,6 +1193,17 @@ impl ExecuteError {
         ExecuteError::AnswerLost {
             reason: reason.into(),
             session_open,
+            doubt_told: false,
+        }
+    }
+
+    /// The error of a session that ended after the statements `reason` tells of, where `reason`
+    /// also says which of their writes is in doubt.
+    pub(crate) fn ended_in_doubt(reason: impl Into<String>) -> Self {
+        ExecuteError::AnswerLost {
+            reason: reason.into(),
+            session_open: false,
+            doubt_told: true,
         }
     }
 
@@ -1178,7 +1265,7 @@ impl ExecuteError {
         {
             *unconfirmed |= earlier.write_unconfirmed();
             *saved_nothing = false;
-            *message = format!("an earlier statement failed: {earlier}; {message}");
+            *message = format!("{}; {message}", earlier_failed(&earlier.to_string()));
             return self;
         }
         let open = !self.closes_session();
@@ -1189,7 +1276,7 @@ impl ExecuteError {
             self.to_string()
         };
         ExecuteError::answer_lost(
-            format!("an earlier statement failed: {earlier}; {said}"),
+            format!("{}; {said}", earlier_failed(&earlier.to_string())),
             open,
         )
     }
@@ -2891,7 +2978,8 @@ impl Session {
 
     /// Re-checks `request` as `explain_sql` does and settles the session, which spends every
     /// earlier cancel. A request that fails the check is refused unsent and settles nothing, as
-    /// `ExecuteError::Unsupported`; of the settle's errors only a lost session fails it.
+    /// `ExecuteError::Unsupported`; of the settle's errors only a lost session or, on Postgres, an
+    /// earlier cancel still on its way fails it.
     pub async fn prepare_explain(
         &mut self,
         request: &ExplainRequest,
@@ -3116,6 +3204,13 @@ impl Session {
         self.unconfirmed.lost_block()
     }
 
+    /// Why Dbento itself ended the session, when no transaction was lost with it: an earlier stop
+    /// could still have hit the next statement. Always None on engines other than Postgres.
+    pub fn ended_for_stop(&self) -> Option<ExecuteError> {
+        let ended = matches!(&self.inner, SessionInner::Postgres(d) if d.ended_for_stop());
+        ended.then(ExecuteError::ended_for_stop)
+    }
+
     /// Opens a transaction block. Refused on an engine without manual transactions, then on a
     /// read-only or AI session, then when a block is already open.
     pub async fn begin(&mut self) -> Result<(), TxnError> {
@@ -3135,7 +3230,9 @@ impl Session {
         self.unconfirmed.settled_txn(begun)
     }
 
-    /// Commits the open transaction block; a failed block is refused without sending anything.
+    /// Commits the open transaction block; a failed block is refused without sending anything. On
+    /// Postgres so is one that an earlier cancel could still hit, with
+    /// [`ExecuteError::StopPending`]; the transaction stays open.
     pub async fn commit(&mut self) -> Result<(), TxnError> {
         let sent = self.unconfirmed.commit_sent();
         let committed = match self.txn_driver().ok_or(TxnError::Unsupported)? {
@@ -3146,11 +3243,7 @@ impl Session {
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.commit(&sent).await,
         };
-        // The opening settle may have met the loss of an earlier, dropped commit, so that one is
-        // told before the flag goes.
-        let told = self.unconfirmed.settled_txn(committed);
-        self.unconfirmed.commit_answered();
-        told
+        self.unconfirmed.committed(committed)
     }
 
     /// Rolls the open transaction block back, failed or not.
@@ -3209,7 +3302,8 @@ impl Session {
     /// [`ExecuteError::WriteUnconfirmed`]. On Postgres, MySQL and libSQL, when an earlier
     /// statement's error is still untold as well, one [`ExecuteError::AnswerLost`] tells both. A
     /// stop that Postgres confirmed after such an error is told with it in one
-    /// [`ExecuteError::SessionEnded`]. If
+    /// [`ExecuteError::SessionEnded`], or in one `AnswerLost` when either statement, such as a
+    /// CALL, may have saved part of its work. If
     /// libSQL can name why the session ended, that error stands after the reason, in
     /// [`ExecuteError::SessionEnded`] where no write's fate is unknown.
     pub async fn close(self) -> Result<(), ExecuteError> {
@@ -4246,7 +4340,15 @@ mod tests {
             reason: reason.to_owned(),
         };
         for engine in EVERY_ENGINE {
-            for e in [unsupported(), syntax(), control(), unbound()] {
+            let held = |stranded| ExecuteError::StopPending { stranded };
+            for e in [
+                unsupported(),
+                syntax(),
+                control(),
+                unbound(),
+                held(false),
+                held(true),
+            ] {
                 let fate = e.write_fate(engine, INSERT);
                 assert_eq!(fate, WriteFate::NotSaved, "{engine:?} {e}");
             }
@@ -4416,6 +4518,24 @@ mod tests {
     }
 
     #[test]
+    fn a_statement_held_back_for_a_stop_keeps_the_session_and_says_what_helps() {
+        for (stranded, help) in [
+            (
+                false,
+                "try again in a moment (an open transaction can still be rolled back)",
+            ),
+            (true, "commit or roll back this transaction"),
+        ] {
+            let e = ExecuteError::StopPending { stranded };
+            let said = e.message_for(Engine::Postgres);
+            assert!(said.contains("this was not sent"), "{said}");
+            assert!(said.ends_with(help), "{said}");
+            assert!(!e.closes_session() && !e.write_unconfirmed(), "{said}");
+            assert_eq!(e.unsure_write(Engine::Postgres, "CALL p()"), None);
+        }
+    }
+
+    #[test]
     fn two_errors_told_as_one_keep_the_later_ones_code() {
         let earlier = ExecuteError::database("1644", "too late");
         let both = ExecuteError::database("1205", "lock wait").behind(&earlier);
@@ -4487,6 +4607,16 @@ mod tests {
                 assert_eq!(e.message_for(engine), e.to_string());
             }
         }
+    }
+
+    #[test]
+    fn a_session_that_ended_in_doubt_adds_no_other_doubt_to_its_reason() {
+        let e = ExecuteError::ended_in_doubt("a CALL may stand; a stop");
+        assert_eq!(
+            e.to_string(),
+            "the session is closed: a CALL may stand; a stop"
+        );
+        assert!(e.closes_session() && e.write_unconfirmed(), "{e:?}");
     }
 
     #[test]

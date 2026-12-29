@@ -426,6 +426,7 @@ async fn a_parked_cursor_killed_on_the_server_says_to_run_again() {
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
+        | ExecuteError::StopPending { .. }
         | ExecuteError::SessionEnded { .. }
         | _) => panic!("{other:?}"),
     }

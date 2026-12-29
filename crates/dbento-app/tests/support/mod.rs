@@ -547,6 +547,8 @@ pub struct Relay {
     port: u16,
     live: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     accepting: tokio::task::JoinHandle<()>,
+    /// Some once new connections are kept unanswered, with how many there are.
+    swallowed: tokio::sync::watch::Sender<Option<usize>>,
 }
 impl Relay {
     /// Relays to `host:port`.
@@ -555,8 +557,16 @@ impl Relay {
         let local = listener.local_addr().unwrap().port();
         let live = Arc::new(std::sync::Mutex::new(Vec::new()));
         let pipes = Arc::clone(&live);
+        let swallowed = tokio::sync::watch::Sender::new(None);
+        let swallows = swallowed.clone();
         let accepting = tokio::spawn(async move {
+            let mut kept = Vec::new();
             while let Ok((mut client, _)) = listener.accept().await {
+                if swallows.borrow().is_some() {
+                    kept.push(client);
+                    swallows.send_replace(Some(kept.len()));
+                    continue;
+                }
                 let host = host.clone();
                 let pipe = tokio::spawn(async move {
                     let server = tokio::net::TcpStream::connect((host.as_str(), port)).await;
@@ -571,7 +581,26 @@ impl Relay {
             port: local,
             live,
             accepting,
+            swallowed,
         }
+    }
+
+    /// From here on keeps every new connection open and passes nothing of it on.
+    pub fn swallow(&self) {
+        self.swallowed.send_replace(Some(0));
+    }
+
+    /// Waits until a connection was swallowed.
+    pub async fn swallowed(&self) {
+        let mut seen = self.swallowed.subscribe();
+        let one = seen.wait_for(|n| n.is_some_and(|n| n > 0));
+        let one = tokio::time::timeout(std::time::Duration::from_secs(20), one).await;
+        assert!(one.is_ok_and(|r| r.is_ok()), "nothing was swallowed");
+    }
+
+    /// Passes new connections on again; the swallowed ones stay as they are.
+    pub fn stop_swallowing(&self) {
+        self.swallowed.send_replace(None);
     }
 
     /// The local port it listens on.

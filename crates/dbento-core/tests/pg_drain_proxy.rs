@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dbento_core::{
-    Engine, ExecuteError, ExplainMode, IntrospectError, Limits, RelationRef, Script, Session,
-    SessionOptions, TxnError, TxnState, explain_request,
+    Engine, ExecuteError, ExplainMode, IntrospectError, Limits, OnTruncate, RelationRef, Script,
+    Session, SessionOptions, TxnError, TxnState, explain_request,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -37,6 +37,8 @@ enum Flow {
     UpToComplete {
         end: bool,
     },
+    /// Passes everything up to and including the next row, then acts as `Hold`.
+    UpToRow,
     /// Passes whole messages up to the next error, already `seen` if there is none to wait for,
     /// and `ready` ReadyForQuery messages past it, then acts as `Hold`.
     PastError {
@@ -129,20 +131,9 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
             Flow::Open => (held.len(), over),
             Flow::Hold => (0, false),
             Flow::Cut => (0, true),
-            Flow::UpToError { end } | Flow::UpToComplete { end } => match end_of(
-                if matches!(now, Flow::UpToError { .. }) {
-                    b'E'
-                } else {
-                    b'C'
-                },
-                &held,
-            ) {
-                Some(pass) => {
-                    flow.send_replace(Flow::Hold);
-                    (pass, end)
-                }
-                None => (0, false),
-            },
+            Flow::UpToError { end } => up_to(b'E', end, &held, &flow),
+            Flow::UpToComplete { end } => up_to(b'C', end, &held, &flow),
+            Flow::UpToRow => up_to(b'D', false, &held, &flow),
             Flow::PastError { seen, ready } => {
                 let (pass, next) = past_error(&held, seen, ready);
                 flow.send_replace(next);
@@ -165,6 +156,16 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
             return;
         }
     }
+}
+
+/// How much of `held` ends with the first message tagged `wanted`, after which `flow` holds, and
+/// whether the connection then closes, as `end` says.
+fn up_to(wanted: u8, end: bool, held: &[u8], flow: &watch::Sender<Flow>) -> (usize, bool) {
+    let Some(pass) = end_of(wanted, held) else {
+        return (0, false);
+    };
+    flow.send_replace(Flow::Hold);
+    (pass, end)
 }
 
 /// The tag of the message at `at` in `bytes` and where it ends, once it is there in full.
@@ -660,6 +661,81 @@ async fn closing_after_a_failed_and_a_stopped_write_tells_both_without_a_doubt()
             "{reason}"
         );
         assert!(!e.write_unconfirmed(), "{e}");
+    })
+    .await;
+}
+
+/// A session behind a proxy with a drain cap of 2 s and the procedure `boom`, which commits after a
+/// second and then fails, beside a holder whose open insert keeps key 1 of `t`.
+async fn with_a_failing_call() -> (PgFixture, Proxy, tokio_postgres::Client, Session) {
+    let (fx, proxy) = through_a_proxy().await;
+    let holder = fx.db.admin().await;
+    holder
+        .batch_execute(
+            "CREATE TABLE t(k int PRIMARY KEY, v text); \
+             CREATE PROCEDURE boom() LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1); COMMIT; \
+             RAISE EXCEPTION 'boom'; END $$",
+        )
+        .await
+        .unwrap();
+    holder
+        .batch_execute("BEGIN; INSERT INTO t VALUES (1, 'holder')")
+        .await
+        .unwrap();
+    let s = fx.session(two_second_drain()).await;
+    (fx, proxy, holder, s)
+}
+
+/// What a close must say of the failed `boom`, after which the session ended.
+const CALL_IN_DOUBT: &str = "the session is closed: an earlier statement failed: boom; the write \
+     may or may not have committed, so check before running it again (P0001)";
+
+// A write in the user's transaction is rolled back with it, so there only the CALL is in doubt.
+#[tokio::test]
+async fn closing_after_a_failed_call_and_a_lost_write_keeps_the_calls_doubt() {
+    bounded(async {
+        for in_block in [false, true] {
+            let (_fx, proxy, _holder, mut s) = with_a_failing_call().await;
+            abandon(&mut s, "CALL boom()").await;
+            if in_block {
+                s.begin().await.unwrap();
+            }
+            abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+            cut(&proxy, &s).await;
+            let e = closed(s).await.expect_err("the close tells the failure");
+            let last = if in_block {
+                ""
+            } else {
+                "; the database never confirmed the last write, so it may or may not have been \
+                 saved; check the data before running it again"
+            };
+            assert_eq!(e.to_string(), format!("{CALL_IN_DOUBT}{last}"));
+            assert!(e.write_unconfirmed() && e.closes_session(), "{e:?}");
+        }
+    })
+    .await;
+}
+
+// The execute holds the error while it waits for the end of the CALL's answer.
+#[tokio::test]
+async fn a_call_dropped_after_it_read_its_error_stays_in_doubt_beside_a_stop() {
+    bounded(async {
+        let (_fx, proxy, _holder, mut s) = with_a_failing_call().await;
+        {
+            let mut script = s.script("CALL boom()");
+            let pending = script.next().await.unwrap().unwrap();
+            proxy.flow.send_replace(Flow::UpToError { end: false });
+            let execute = pending.execute(Limits::default());
+            let r = tokio::time::timeout(Duration::from_secs(2), execute).await;
+            assert!(r.is_err(), "the call answered through the hold");
+        }
+        assert!(matches!(*proxy.flow.borrow(), Flow::Hold), "no error came");
+        proxy.flow.send_replace(Flow::Open);
+        abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+        let e = closed(s).await.expect_err("the close tells the failure");
+        let stop = ExecuteError::StoppedAtDrainCap;
+        assert_eq!(e.to_string(), format!("{CALL_IN_DOUBT}; {stop}"));
+        assert!(e.write_unconfirmed(), "{e:?}");
     })
     .await;
 }
@@ -1233,6 +1309,7 @@ async fn a_lookup_whose_own_close_is_never_answered_ends_the_session() {
                 ),
                 "{label}: {r:?}"
             );
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "{label}");
             let r = settled(&mut s).await;
             assert!(plainly_closed(&r), "{label}: {r:?}");
             assert_eq!(s.transaction_state(), TxnState::Unknown, "{label}");
@@ -1272,6 +1349,7 @@ async fn a_dropped_lookups_close_that_is_never_answered_ends_the_session() {
                 within("the settle", s.settle()).await
             };
             assert!(plainly_closed(&r), "next {next}: {r:?}");
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "next {next}");
             closed(s).await.unwrap();
         }
     })
@@ -1291,6 +1369,7 @@ async fn an_explain_whose_own_close_is_never_answered_ends_the_session() {
             hold_after(&proxy, 2);
             let r = within("the explain", s.explain(&plan)).await.map(|_| ());
             assert!(plainly_closed(&r), "in_block {in_block}: {r:?}");
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "{in_block}");
             closed(s).await.unwrap();
         }
     })
@@ -1313,7 +1392,112 @@ async fn an_explain_whose_refused_savepoint_is_never_closed_ends_the_session() {
         });
         let r = within("the explain", s.explain(&plan)).await.map(|_| ());
         assert!(plainly_closed(&r), "{r:?}");
+        assert_eq!(s.transaction_state(), TxnState::Unknown);
         closed(s).await.unwrap();
+    })
+    .await;
+}
+
+// No await comes between an answer and the state, so the aborted connection task has had no turn
+// to end, and only the driver can know that the transaction is gone.
+#[tokio::test]
+async fn a_transaction_reads_as_gone_as_soon_as_a_drain_has_ended_the_session() {
+    bounded(async {
+        // A read is aborted at the cap, a ROLLBACK cancelled and then given up.
+        for sql in ["SELECT pg_sleep(30)", "ROLLBACK"] {
+            let (_fx, proxy, mut s) = beside_a_table(short_drain()).await;
+            s.begin().await.unwrap();
+            drop_a_statement(&proxy, &mut s, sql).await;
+            let r = settled(&mut s).await;
+            assert!(plainly_closed(&r), "{sql}: {r:?}");
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "{sql}");
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_transaction_reads_as_gone_as_soon_as_a_cut_read_has_closed_the_session() {
+    bounded(async {
+        let (_fx, _proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        let mut limits = one_row();
+        limits.on_truncate = OnTruncate::Close;
+        {
+            let mut script = s.script("SELECT repeat('x', 1000) FROM generate_series(1, 100000)");
+            let pending = script.next().await.unwrap().unwrap();
+            let mut stream = pending.execute(limits).await.unwrap();
+            while stream.next_batch().await.unwrap().is_some() {}
+            assert!(stream.outcome().unwrap().truncated);
+        }
+        assert_eq!(s.transaction_state(), TxnState::Unknown);
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+/// Drops the result of a one-row `INSERT ... RETURNING` on `t`, with a value if `bound`, that ends
+/// the session when cut, while its next batch waits for what the proxy holds under `flow`.
+async fn close_a_returning_insert(proxy: &Proxy, s: &mut Session, bound: bool, flow: Flow) {
+    let v = values(&[(named(":v"), Some("1"))]);
+    let mut script = if bound {
+        s.script_with("INSERT INTO t VALUES (:v) RETURNING k", &v)
+            .unwrap()
+    } else {
+        s.script("INSERT INTO t VALUES (1) RETURNING k")
+    };
+    let pending = script.next().await.unwrap().unwrap();
+    proxy.flow.send_replace(flow);
+    let mut limits = Limits::default();
+    limits.on_truncate = OnTruncate::Close;
+    let mut stream = pending.execute(limits).await.unwrap();
+    let row = stream.next_batch().await.unwrap();
+    assert!(row.is_some(), "the insert returned no row");
+    let end = tokio::time::timeout(Duration::from_millis(500), stream.next_batch()).await;
+    assert!(end.is_err(), "the insert ended through the hold");
+}
+
+/// Who hears of a session that ended under a write.
+#[derive(Debug, Clone, Copy)]
+enum ToldBy {
+    Next,
+    Settle,
+    Close,
+}
+
+// Without values the "done" comes after the commit, so once it is read the row is saved.
+#[tokio::test]
+async fn a_returning_write_closed_after_its_end_was_read_is_in_doubt_only_with_values() {
+    bounded(async {
+        let complete = Flow::UpToComplete { end: false };
+        for (label, bound, flow, doubted) in [
+            ("done", false, complete, false),
+            ("done with values", true, complete, true),
+            ("not done", false, Flow::UpToRow, true),
+        ] {
+            for told in [ToldBy::Next, ToldBy::Settle, ToldBy::Close] {
+                let (fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+                close_a_returning_insert(&proxy, &mut s, bound, flow).await;
+                assert_eq!(s.transaction_state(), TxnState::Unknown, "{label} {told:?}");
+                let r = match told {
+                    ToldBy::Next => {
+                        let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+                        assert!(next.is_err(), "{label}: ran on a closed session");
+                        next.map(|_| ())
+                    }
+                    ToldBy::Settle => settled(&mut s).await,
+                    ToldBy::Close => closed(s).await,
+                };
+                if doubted {
+                    assert!(unconfirmed(&r), "{label} {told:?}: {r:?}");
+                } else {
+                    assert!(r.is_ok() || plainly_closed(&r), "{label} {told:?}: {r:?}");
+                    let saved = fx.db.scalar("SELECT count(*)::text FROM t").await;
+                    assert_eq!(saved.as_deref(), Some("1"), "{label} {told:?}");
+                }
+            }
+        }
     })
     .await;
 }

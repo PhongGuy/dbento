@@ -151,7 +151,73 @@ async fn a_late_error_that_undid_the_commit_names_the_cut_statement() {
         err.contains("error: after statement 2: division by zero (22012)\n"),
         "{err}"
     );
-    assert!(err.contains(OTHERS_RAN), "{err}");
+    assert!(!err.contains(OTHERS_RAN), "{err}");
+}
+
+/// How many rows of `t` have an id in the thousands, which only the scripts below insert.
+async fn saved_by_script(db: &PgDb) -> Option<String> {
+    db.scalar("SELECT count(*) FROM t WHERE id >= 1000").await
+}
+
+#[tokio::test]
+async fn a_script_rolled_back_whole_is_not_asked_to_be_checked() {
+    let db = pg_db().await;
+    table_t(&db).await;
+    let insert = "INSERT INTO t VALUES (1000, 'x')";
+    for sql in [
+        format!("BEGIN; {insert}; {FAILS_LATE}; COMMIT"),
+        format!("START TRANSACTION; DO $$ BEGIN {insert}; END $$; {FAILS_LATE}; END"),
+    ] {
+        let (code, err) = cut_at_one_row(&db, &sql);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains(ROLLED_BACK), "{err}");
+        assert!(
+            err.contains("error: after statement 3: division by zero (22012)\n"),
+            "{err}"
+        );
+        assert!(!err.contains("other statements"), "{sql}: {err}");
+        assert_eq!(saved_by_script(&db).await.as_deref(), Some("0"), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_script_that_saved_something_before_the_rollback_is_asked_to_be_checked() {
+    let db = pg_db().await;
+    table_t(&db).await;
+    let (kept, lost) = (
+        "INSERT INTO t VALUES (1000, 'x')",
+        "INSERT INTO t VALUES (1001, 'x')",
+    );
+    for (nth, before) in [
+        format!("{kept}; BEGIN"),
+        format!("BEGIN; {kept}; COMMIT; BEGIN"),
+        format!("BEGIN; {kept}; COMMIT AND CHAIN"),
+        format!("DO $$ BEGIN {kept}; END $$; BEGIN"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sql = format!("{before}; {lost}; {FAILS_LATE}; COMMIT");
+        let (code, err) = cut_at_one_row(&db, &sql);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains(ROLLED_BACK), "{err}");
+        assert!(err.contains(OTHERS_RAN), "{sql}: {err}");
+        let saved = saved_by_script(&db).await;
+        assert_eq!(saved, Some((nth + 1).to_string()), "{sql}");
+    }
+}
+
+/// Postgres refuses a COMMIT inside a DO or a CALL of an open transaction, so neither can save
+/// part of a script that is then rolled back.
+#[tokio::test]
+async fn a_block_of_code_cannot_commit_the_transaction_it_runs_in() {
+    let db = pg_db().await;
+    table_t(&db).await;
+    let sql = "BEGIN; DO $$ BEGIN INSERT INTO t VALUES (1000, 'x'); COMMIT; END $$";
+    let (code, err) = cut_at_one_row(&db, sql);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("2D000"), "{err}");
+    assert_eq!(saved_by_script(&db).await.as_deref(), Some("0"));
 }
 
 #[tokio::test]
