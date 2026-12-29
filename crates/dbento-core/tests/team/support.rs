@@ -351,6 +351,26 @@ fn disk(sb: &Sandbox, w: &Path) -> String {
     found.join("\n")
 }
 
+/// Runs `work` for each of the git calls 1 to `calls` and for both sides of it, before and after it
+/// did its work, with eight threads.
+#[cfg(unix)]
+pub fn at_every_call(calls: usize, work: impl Fn(usize, bool) + Sync) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                loop {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n >= 2 * calls {
+                        break;
+                    }
+                    work(n / 2 + 1, n % 2 == 1);
+                }
+            });
+        }
+    });
+}
+
 /// Runs `work`, the body of the test this is called from, in a process of its own. Threads that
 /// start processes at once hold each other up, so the tests that walk through all git calls with
 /// eight threads each take twice as long in one process. With `--test-threads=1` they run on the
