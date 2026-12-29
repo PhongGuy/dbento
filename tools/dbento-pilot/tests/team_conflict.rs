@@ -166,7 +166,18 @@ async fn failure(theme: &str) {
     until(&pilot, "the new reason", |tr| says(tr, "index.lock")).await;
     shot(&pilot, &format!("team-failure-wrapped-{theme}.png")).await;
 
+    // A server that says much, with empty lines, leaves the window its room.
     std::fs::remove_file(&lock).unwrap();
+    let much = "f() { for n in $(seq 40); do printf 'line %s of what the server says\\n\\n' $n >&2; \
+                done; exit 1; }; f";
+    t.origin
+        .git(&t.ws, &["config", "remote.origin.uploadpack", much]);
+    click(&pilot, "team-failure-retry").await;
+    until(&pilot, "the long reason", |tr| says(tr, "line 40 of what")).await;
+    shot(&pilot, &format!("team-failure-long-{theme}.png")).await;
+
+    t.origin
+        .git(&t.ws, &["config", "--unset", "remote.origin.uploadpack"]);
     click(&pilot, "team-failure-retry").await;
     until(&pilot, "synced after the retry", |tr| {
         name(tr, "team-status") == Some("Synced") && find_node(tr, "team-failure").is_none()

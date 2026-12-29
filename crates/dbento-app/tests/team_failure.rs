@@ -3,8 +3,9 @@ use std::time::SystemTime;
 
 use dbento_app::team::TeamView;
 use dbento_core::{SyncFailure, SyncState};
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AppContext as _, ElementId, TestAppContext};
 
+use crate::scroll_layout::{bounds, wheel};
 use crate::support::team::{
     TeamFx, TeamStarted, show, team_fx, team_started, touch, view_of, wait_view, write,
 };
@@ -158,4 +159,58 @@ fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
         let wrapped = centred_banner(cx, s.win, width, "team-failure", &texts, &buttons);
         assert!(wrapped > one, "it wraps at {width}: {wrapped}");
     }
+}
+
+/// The error of a server that says much: 60 lines, with an empty one after each.
+fn endless() -> String {
+    (0..60).map(|n| format!("remote: line {n}\n\n")).collect()
+}
+
+/// Checks that banner `row` shows about five lines of a longer text `text` in `area`, that a wheel
+/// reaches the rest, and that `button` stays in view beside it.
+fn is_bounded(cx: &mut TestAppContext, s: &TeamStarted, [row, area, text, button]: [&str; 4]) {
+    let id = |id: &str| ElementId::from(id.to_owned());
+    let (row, area, text, button) = (id(row), id(area), id(text), id(button));
+    for width in [1280., 560.] {
+        let (texts, buttons) = ([area.clone()], [button.clone()]);
+        let height = centred_banner(cx, s.win, width, row.clone(), &texts, &buttons);
+        assert!((90. ..=115.).contains(&height), "{height} at {width}");
+        let whole = bounds(cx, s.win, text.clone());
+        let lines = f32::from(whole.size.height) / 18.5;
+        assert!((59.5..60.5).contains(&lines), "{lines} lines, none empty");
+        wheel(cx, s.win, area.clone(), 0., -40.);
+        let moved = whole.top() - bounds(cx, s.win, text.clone()).top();
+        assert!(f32::from(moved) > 0., "it scrolls at {width}");
+        wheel(cx, s.win, area.clone(), 0., 4000.);
+    }
+}
+
+#[gpui_kit::test]
+fn a_long_reason_scrolls_and_leaves_the_window_its_room(cx: &mut TestAppContext) {
+    let (_fx, s) = synced(cx);
+    let why = endless();
+    show(cx, &s, failed(SyncState::Failed(why.clone()), &why));
+    is_bounded(
+        cx,
+        &s,
+        [
+            "team-failure",
+            "team-failure-reason",
+            "team-failure-text",
+            "team-failure-retry",
+        ],
+    );
+    show(cx, &s, TeamView::new(SyncState::Synced));
+    let session = s.shell.read_with(cx, |sh, _| sh.team().cloned()).unwrap();
+    session.update(cx, |t, cx| t.set_sign_out_error(Some(why), cx));
+    is_bounded(
+        cx,
+        &s,
+        [
+            "team-sign-out-error",
+            "team-sign-out-error-reason",
+            "team-sign-out-error-text",
+            "team-sign-out-error-dismiss",
+        ],
+    );
 }

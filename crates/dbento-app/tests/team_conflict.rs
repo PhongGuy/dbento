@@ -466,6 +466,31 @@ fn many_rows_scroll_and_leave_the_window_its_room(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_long_error_in_a_row_scrolls_beside_its_buttons(cx: &mut TestAppContext) {
+    let (_fx, s) = conflicted(cx);
+    let mut one = conflicts(cx, &s).remove(0);
+    one.why = Some((0..60).map(|n| format!("line {n}\n\n")).collect());
+    let view = TeamView {
+        conflicts: vec![one],
+        ..TeamView::new(SyncState::Synced)
+    };
+    show(cx, &s, view);
+    let row = id(cx, &s, "team-conflict", 0);
+    let texts = ["team-conflict-text", "team-conflict-reason"].map(|part| id(cx, &s, part, 0));
+    let buttons = ["team-conflict-keep", "team-conflict-reload"].map(|part| id(cx, &s, part, 0));
+    for width in [1280., 560.] {
+        let height = centred_banner(cx, s.win, width, row.clone(), &texts, &buttons);
+        assert!((120. ..200.).contains(&height), "{height} at {width}");
+    }
+    let whole = id(cx, &s, "team-conflict-why", 0);
+    let height = f32::from(crate::scroll_layout::bounds(cx, s.win, whole).size.height);
+    assert!(
+        (height / 18.5 - 60.).abs() < 0.5,
+        "{height}: 60 lines, none empty"
+    );
+}
+
+#[gpui_kit::test]
 fn compare_shows_both_sides_and_its_keep_mine_settles(cx: &mut TestAppContext) {
     let (fx, s) = conflicted(cx);
     click(cx, &s, "team-conflict-compare", 0);
