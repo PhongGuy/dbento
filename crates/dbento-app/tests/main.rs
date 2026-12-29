@@ -343,6 +343,7 @@ mod team_deletes;
 mod team_dialog;
 mod team_failure;
 mod team_hooks;
+mod team_left_out;
 mod team_refusal;
 mod team_session;
 mod team_sign_out;

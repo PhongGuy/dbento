@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use dbento_core::file_look::{Look, too_many_files};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    BindingRecord, GitOptions, OpenConflict, Resolution, Settle, SyncConfig, SyncFailure,
-    SyncState, SyncStatus, TeamDeletes, TeamFile, TeamSync, TokenStore,
+    BindingRecord, GitOptions, LeftOut, LeftOutWhy, OpenConflict, Resolution, Settle, SyncConfig,
+    SyncFailure, SyncState, SyncStatus, TeamDeletes, TeamFile, TeamSync, TokenStore,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Subscription, Task};
 
@@ -99,6 +99,8 @@ pub struct TeamView {
     pub note: Option<String>,
     /// The conflicts that wait for a choice.
     pub conflicts: Vec<OpenConflict>,
+    /// The files that stay on this machine though the user may not know, by reason.
+    pub left_out: Vec<LeftOut>,
     /// The last failure, until a sync ends well.
     pub failed: Option<SyncFailure>,
     /// Whether the folder has changes that no sync has saved yet.
@@ -114,6 +116,7 @@ impl TeamView {
             last_synced: None,
             note: None,
             conflicts: Vec::new(),
+            left_out: Vec::new(),
             failed: None,
             waiting: false,
         }
@@ -133,6 +136,7 @@ impl From<SyncStatus> for TeamView {
             last_synced: s.last_synced,
             note: s.note,
             conflicts: s.conflicts,
+            left_out: s.left_out,
             failed: s.failed,
             waiting: s.waiting,
         }
@@ -153,6 +157,8 @@ pub struct TeamSession {
     record: BindingRecord,
     sync: Option<TeamSync>,
     view: Option<TeamView>,
+    /// The reasons files are left out for that the user has hidden, while they stand.
+    hidden: Vec<LeftOutWhy>,
     revoke_note: Option<&'static str>,
     sign_out_error: Option<String>,
     _pump: Task<()>,
@@ -207,6 +213,7 @@ impl TeamSession {
             record,
             sync,
             view,
+            hidden: Vec::new(),
             revoke_note: None,
             sign_out_error: None,
             _pump: pump,
@@ -299,10 +306,34 @@ impl TeamSession {
             .conflicts()
             .iter()
             .any(|c| !now.iter().any(|n| n.path == c.path && n.code == c.code));
+        // Once a reason is over, the next time it comes up is news.
+        self.hidden
+            .retain(|why| view.left_out.iter().any(|left| is_same(why, &left.why)));
         self.view = Some(view);
         if settled {
             cx.emit(TeamEvent::Settled);
         }
+        cx.notify();
+    }
+
+    /// The files left out whose reason is not hidden, unless a question about the files is open:
+    /// that tells what the next sync does.
+    pub fn left_out(&self) -> impl Iterator<Item = &LeftOut> {
+        let view = self.view.as_ref().filter(|view| {
+            !matches!(
+                view.state,
+                SyncState::Unconfirmed(_) | SyncState::BackBlocked { .. }
+            )
+        });
+        let left = view.map_or(&[][..], |view| view.left_out.as_slice());
+        left.iter()
+            .filter(|left| !self.hidden.iter().any(|why| is_same(why, &left.why)))
+    }
+
+    /// Shows nothing about files left out for the reason `why` while it stands and the folder is
+    /// open.
+    pub fn hide_left_out(&mut self, why: LeftOutWhy, cx: &mut Context<Self>) {
+        self.hidden.push(why);
         cx.notify();
     }
 
@@ -378,6 +409,20 @@ impl TeamSession {
 }
 
 impl EventEmitter<TeamEvent> for TeamSession {}
+
+/// Whether both are one reason. A rule stays the same on another line of its file.
+fn is_same(a: &LeftOutWhy, b: &LeftOutWhy) -> bool {
+    if let LeftOutWhy::Rule { file, pattern, .. } = a
+        && let LeftOutWhy::Rule {
+            file: other,
+            pattern: rule,
+            ..
+        } = b
+    {
+        return (file, pattern) == (other, rule);
+    }
+    a == b
+}
 
 /// What Compare shows for a version it cannot read as text, which is not the same as no text.
 const NO_TEXT: &str = "(this version cannot be shown as text)\n";
