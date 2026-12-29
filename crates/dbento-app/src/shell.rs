@@ -16,9 +16,9 @@ use dbento_core::snippet::WorkspaceSnippets;
 use dbento_core::{
     AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec,
     Decision, Edit, EditError, EditPlan, EditTarget, Engine, EnvUse, FileKind, FileOpenError,
-    FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey, ObjectRef, OpenError,
-    ProxyFollow, QueryFileError, QueryLanguage, RelationKind, RelationRef, RenameMatch, SavedQuery,
-    Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort, SyncState, Verdict,
+    FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey, ObjectRef, OpenConflict,
+    OpenError, ProxyFollow, QueryFileError, QueryLanguage, RelationKind, RelationRef, RenameMatch,
+    SavedQuery, Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort, Verdict,
     WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, ai_follow, ai_guidance,
     apply_ai_follow, apply_proxy_follow, bind_ca, bind_key_from_disk, connect, display_key,
     file_session_dir, file_workspace, migrate_legacy_passwords, move_secret, plan_edit,
@@ -4079,7 +4079,7 @@ impl Shell {
                     let view = t.view().cloned();
                     t.show(
                         TeamView {
-                            state: SyncState::Failed(why),
+                            state: dbento_core::SyncState::Failed(why),
                             unpushed: view.as_ref().map_or(0, |v| v.unpushed),
                             last_synced: view.and_then(|v| v.last_synced),
                             note: None,
@@ -5475,25 +5475,30 @@ impl Shell {
         .detach();
     }
 
-    /// Shows conflicted `path` as the server's file on disk (-) against my saved copy (+);
+    /// Shows `conflict` as the server's file on disk (-) against my saved copy (+);
     /// "Use theirs" and "Keep mine" act as the banner's Reload and Keep mine while the file is
     /// still conflicted when the answer comes.
-    pub fn ask_team_compare(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ask_team_compare(
+        &mut self,
+        conflict: OpenConflict,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(team) = self.team().cloned() else {
             return;
         };
         let session = team.read(cx);
-        let theirs = match session.server_side(&path) {
+        let theirs = match session.server_side(&conflict.path) {
             Ok(text) => text,
             Err(text) => {
                 let kind = ui::NoticeKind::Warning;
                 return ui::notice(window, cx, ui::Notice { text, kind });
             }
         };
-        let mine = session.saved_copy(&path).unwrap_or_default();
+        let mine = crate::team::saved_text(&conflict).unwrap_or_default();
         let reply = ask(
             Ask {
-                title: format!("Conflict in {path}").into(),
+                title: format!("Conflict in {}", conflict.path).into(),
                 detail: Some("Lines on the server (-) and yours (+).".into()),
                 sql: Some(labelled_diff("server", &theirs, "mine", &mine).into()),
                 language: "text",
@@ -5527,13 +5532,10 @@ impl Shell {
                 let Some(team) = team.upgrade() else {
                     return;
                 };
-                let still = matches!(
-                    team.read(cx).view().map(|v| &v.state),
-                    Some(SyncState::Conflicted(files)) if files.iter().any(|f| f.path == path)
-                );
+                let still = team.read(cx).is_open(&conflict);
                 match answer {
-                    Ok(1) if still => team.read(cx).take_theirs(&path),
-                    Ok(2) if still => team.read(cx).keep_mine(&path),
+                    Ok(1) if still => team.read(cx).take_theirs(&conflict),
+                    Ok(2) if still => team.read(cx).keep_mine(&conflict),
                     _ => {}
                 }
             });

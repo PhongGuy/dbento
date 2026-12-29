@@ -689,6 +689,38 @@ names the lock file; delete it only when no other program is using the folder.
 Versions of Dbento from before this folder existed ignore it and never commit it. A snippet
 changed by hand there can stop that version's sync until the change is committed or undone.
 
+## Conflicts in a team workspace
+
+When you and the team changed the same file, a sync puts the team's version in the folder and saves
+yours until you settle the conflict. It is never sent to the team server, and no other clone has it.
+Your versions are inside the folder's git data, normally in the hidden folder
+`.git/dbento-conflicts/`. They are plain files that you can open or copy:
+
+| Path | Holds |
+| --- | --- |
+| `<n>/mine/<path>` | your text, byte for byte, at the file's own path |
+| `<n>/deleted/<path>` | an empty file, when you had deleted the file |
+| `<n>/about` | what kind of conflict it is, then the git id of what the team's side put there, `-` for nothing |
+| `new-*`, `old-*`, `moving-*` | work in progress; the next sync finishes or undoes it |
+
+Each conflict has its own number, and a higher one is newer. A second conflict on a file is saved
+beside the first and never replaces it. The same text of the same file is kept once.
+
+- The versions move with the folder. A second clone or a git worktree has its own.
+- **Deleting the whole folder, or its `.git`, deletes them too.** Settle the conflicts first, or copy
+  the files out.
+- `dbento team unlink` keeps them, and so does joining again in the same folder.
+- `git clean` and switching branches do not touch them. Do not edit these files by hand.
+- If an entry cannot be read, the message names its folder. Update Dbento, or move that folder out of
+  `dbento-conflicts/`.
+
+Dbento replaces a file in the folder only if it still is what the sync put there, or if you agreed to
+replace that very text. Anything saved there since is kept.
+
+Older versions of Dbento kept these copies in their own data folder instead, on Linux
+`~/.local/share/dbento/team-conflicts/`. They still count as open conflicts, are listed with their
+path and are settled in the same way, as long as the workspace folder has not moved.
+
 ## Error codes
 
 `OpenError::code()` returns one of these codes:

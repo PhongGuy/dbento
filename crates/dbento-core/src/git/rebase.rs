@@ -4,8 +4,6 @@
 //! store before that step.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::{self, Write};
 use std::path::Path;
 
 use super::base::{base, store_text};
@@ -16,7 +14,7 @@ use super::push::{Tips, remote_tip, squash, undoes_nothing};
 use super::shape::{paths, pathspec_file};
 use super::way::{Spots, refusal};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError, run};
-use crate::team::{Binding, ConflictStore, drop_kept, merge_workspace_text};
+use crate::team::{Binding, ConflictStore, Put, merge_workspace_text};
 use crate::workspace::Workspace;
 
 /// The workspace file merged per entry instead of by line.
@@ -75,9 +73,8 @@ pub enum ConflictKind {
 /// branch onto it: a fast-forward when nothing is unpushed, otherwise the unpushed changes as one
 /// commit on the server's tip. Where both sides changed a path differently the server's wins and
 /// the local side goes to `store`. `Unsaved`, `NotSynced`, `HeldInGit`, `InUse` and `InTheWay` name
-/// what of the user's own stops the pull, `SettleFirst` an earlier conflict that does, and
-/// `Unrelated` is a replaced history. An error leaves the folder on its branch with every save, or
-/// a stopped step that the next call undoes first.
+/// what of the user's own stops the pull, and `Unrelated` is a replaced history. An error leaves
+/// the folder on its branch with every save, or a stopped step that the next call undoes first.
 pub fn pull_rebase(
     binding: &Binding,
     store: &ConflictStore,
@@ -144,19 +141,29 @@ pub(crate) fn pull(
     if !conflicts.is_empty() {
         // A pull that is refused must not leave copies of conflicts that never happened.
         refusal(binding, &sides.mine, &built, opts)?;
-        settled_before(store, &conflicts)?;
-        for (file, copy) in &conflicts {
-            match copy {
-                Some(id) => keep_local(dir, id, store, &file.path, opts)?,
-                None => mark_deleted(&store.mark_path(&file.path))?,
-            }
+        for Conflict {
+            path,
+            kind,
+            mine,
+            put,
+        } in &conflicts
+        {
+            let mine = match mine {
+                Some(id) => Some(local(&["cat-file", "blob", id], dir, opts)?),
+                None => None,
+            };
+            store.add(path, *kind, put, mine.as_deref())?;
         }
     }
     land(binding, &sides.mine, &built, opts)?;
     if conflicts.is_empty() {
         return Ok((Pulled::Rebased, tips));
     }
-    let files = conflicts.into_iter().map(|(file, _)| file).collect();
+    let files = conflicts.into_iter().map(|c| ConflictFile {
+        path: String::from_utf8_lossy(&c.path).into_owned(),
+        kind: c.kind,
+    });
+    let files = files.collect();
     Ok((Pulled::Conflicted(files), tips))
 }
 
@@ -197,8 +204,16 @@ struct Sides {
     theirs: String,
 }
 
-/// A conflicted path and the blob of its local side, `None` when that side deleted it.
-type Conflict = (ConflictFile, Option<String>);
+/// One path where the server's side won.
+struct Conflict {
+    /// The path relative to the workspace, `/`-separated, as git's bytes.
+    path: Vec<u8>,
+    kind: ConflictKind,
+    /// The blob of the local side, `None` when that side deleted it.
+    mine: Option<String>,
+    /// What the server's side has there.
+    put: Put,
+}
 
 /// Makes the commit that holds both sides, with both as its parents, and lists the paths where
 /// the server's side won. Writes objects only: no file, index or branch of the workspace changes.
@@ -287,11 +302,13 @@ fn theirs_toml(dir: &Path, sides: &Sides, aside: &GitOptions) -> Result<Conflict
     let mine = blob(dir, &sides.mine, TOML, aside)?;
     let mine = mine.ok_or_else(|| unexpected("no local dbento.toml"))?;
     local(&["reset", "-q", &sides.theirs, "--", TOML], dir, aside)?;
-    let file = ConflictFile {
-        path: TOML.to_owned(),
+    let theirs = blob(dir, &sides.theirs, TOML, aside)?;
+    Ok(Conflict {
+        path: TOML.as_bytes().to_vec(),
         kind: ConflictKind::BothChanged,
-    };
-    Ok((file, Some(mine)))
+        mine: Some(mine),
+        put: theirs.map_or(Put::Nothing, Put::Id),
+    })
 }
 
 /// Decide dbento.toml from objects alone: merge it per entry when both sides changed it
@@ -335,38 +352,6 @@ fn plan_toml(
         }
         _ => TomlPlan::Failed,
     })
-}
-
-/// Keep blob `id` as the local side of `path` in `store`. The newest conflict on a path wins,
-/// so the copy replaces an older delete's mark.
-fn keep_local(
-    dir: &Path,
-    id: &str,
-    store: &ConflictStore,
-    path: &str,
-    opts: &GitOptions,
-) -> Result<(), SyncError> {
-    keep_copy(dir, id, &store.copy_path(path), opts)?;
-    Ok(drop_kept(&store.mark_path(path))?)
-}
-
-/// Refuses with `SettleFirst` when an earlier conflict in `store` stands where one of `new`
-/// needs a folder, or the other way round. Copies and marks have a tree each, so they never meet.
-fn settled_before(store: &ConflictStore, new: &[Conflict]) -> Result<(), SyncError> {
-    let spots = |copied: bool| {
-        let new = new.iter().filter(move |(_, copy)| copy.is_some() == copied);
-        Spots::new(new.map(|(file, _)| file.path.as_bytes()))
-    };
-    for (kept, copied) in [(store.copies()?, true), (store.deleted()?, false)] {
-        let new = spots(copied);
-        if let Some(path) = kept.into_iter().find(|path| new.cross(path.as_bytes())) {
-            return Err(SyncError::SettleFirst {
-                copy: copied.then(|| store.copy_path(&path)),
-                path,
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Fetch the bound branch from `origin` into its remote-tracking ref. A fetch that fails
@@ -424,12 +409,13 @@ fn by_path(
             Some(None) => ConflictKind::DeletedRemotely,
             Some(Some(_)) => ConflictKind::BothChanged,
         };
-        // An error rather than a lossy name, under which the copy would never be found.
-        let path = String::from_utf8(path.to_vec()).map_err(|_| {
-            let path = String::from_utf8_lossy(path);
-            unexpected(&format!("path is not UTF-8: {path}"))
-        })?;
-        conflicts.push((ConflictFile { path, kind }, mine));
+        let put = theirs.get(path).cloned().flatten();
+        conflicts.push(Conflict {
+            path: path.to_vec(),
+            kind,
+            mine,
+            put: put.map_or(Put::Nothing, Put::Id),
+        });
     }
     local(&["read-tree", &sides.theirs], dir, aside)?;
     // An empty list would mean every path.
@@ -459,28 +445,4 @@ fn counts(dir: &Path, left: &str, right: &str, opts: &GitOptions) -> Result<(u32
 /// The blob id of `path` in commit `tip`, `None` when the path is not there.
 fn blob(dir: &Path, tip: &str, path: &str, opts: &GitOptions) -> Result<Option<String>, SyncError> {
     rev(dir, &format!("{tip}:{path}"), opts)
-}
-
-/// Write blob `id` to `dest` through a synced temporary file beside it, replacing an older copy.
-fn keep_copy(dir: &Path, id: &str, dest: &Path, opts: &GitOptions) -> Result<(), SyncError> {
-    let bytes = local(&["cat-file", "blob", id], dir, opts)?;
-    let parent = dest
-        .parent()
-        .ok_or_else(|| io::Error::other("a copy needs a parent folder"))?;
-    fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(&bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(dest).map_err(|e| e.error)?;
-    Ok(())
-}
-
-/// Record one conflicted local delete; the mark is empty, its path is the whole message.
-fn mark_deleted(mark: &Path) -> Result<(), SyncError> {
-    let parent = mark
-        .parent()
-        .ok_or_else(|| io::Error::other("a mark needs a parent folder"))?;
-    fs::create_dir_all(parent)?;
-    fs::File::create(mark)?.sync_all()?;
-    Ok(())
 }

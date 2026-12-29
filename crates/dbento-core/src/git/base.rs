@@ -2,13 +2,13 @@
 //! branches by hand and so share several.
 
 use std::ffi::OsString;
-use std::io::Write as _;
+use std::io::{Seek as _, Write as _};
 use std::path::Path;
 
 use super::commit::{failed, local, unexpected, with_identity};
 use super::shape::paths;
 use super::way::Spots;
-use super::{GitOptions, SyncError, run};
+use super::{GitError, GitOptions, SyncError, run};
 use crate::team::Binding;
 
 /// Stands in the base for a file its branches disagree on. No side holds this text, so both count
@@ -131,4 +131,56 @@ pub(super) fn store_text(
     write.push(file.path().into());
     let id = local(&write, dir, opts)?;
     Ok(String::from_utf8_lossy(&id).trim().to_owned())
+}
+
+/// The git ids that the files `paths` have as they are in the workspace now, line ends and other
+/// filters applied, in one call; `None` for one that git cannot read. No call without paths.
+pub(crate) fn ids_on_disk(
+    dir: &Path,
+    paths: &[&[u8]],
+    opts: &GitOptions,
+) -> Result<Vec<Option<String>>, SyncError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut input = tempfile::tempfile()?;
+    for path in paths {
+        input.write_all(&quoted(path))?;
+    }
+    input.rewind()?;
+    let hash = ["hash-object", "--stdin-paths"];
+    match run::git_fed(&hash, dir, input, opts) {
+        Ok(out) => {
+            let ids: Vec<Option<String>> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|id| Some(id.trim().to_owned()))
+                .collect();
+            if ids.len() == paths.len() {
+                Ok(ids)
+            } else {
+                Err(unexpected("hash-object left a file out"))
+            }
+        }
+        // One file that git cannot read ends the whole call.
+        Err(GitError::Failed { .. }) if paths.len() == 1 => Ok(vec![None]),
+        Err(GitError::Failed { .. }) => {
+            let each = paths.iter().map(|path| ids_on_disk(dir, &[*path], opts));
+            Ok(each.collect::<Result<Vec<_>, _>>()?.concat())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `path` as a quoted line, which git reads back to the same bytes.
+fn quoted(path: &[u8]) -> Vec<u8> {
+    let mut line = vec![b'"'];
+    for &b in path {
+        match b {
+            b'"' | b'\\' => line.extend([b'\\', b]),
+            0..32 => line.extend(format!("\\{b:03o}").into_bytes()),
+            _ => line.push(b),
+        }
+    }
+    line.extend(b"\"\n");
+    line
 }

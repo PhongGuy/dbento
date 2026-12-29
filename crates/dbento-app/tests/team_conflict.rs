@@ -2,9 +2,9 @@
 //! Compare each settle the file.
 use dbento_app::explorer::part_id;
 use dbento_app::team::TeamView;
-use dbento_app::team_view::conflict_text;
+use dbento_app::team_view::{conflict_key, conflict_text};
 use dbento_app::workspace_reload::{disk_diff, labelled_diff};
-use dbento_core::{ConflictKind, SyncState, parse_refusal};
+use dbento_core::{ConflictKind, OpenConflict, SyncState, parse_refusal};
 use gpui_kit::{AppContext as _, TestAppContext};
 
 #[cfg(unix)]
@@ -111,6 +111,51 @@ fn reload_keeps_the_server_side_and_drops_my_copy(cx: &mut TestAppContext) {
         .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).saved_copy(A));
     assert_eq!(copy, None);
     assert!(!present(cx, s.win, part_id("team-conflict", A)));
+}
+
+#[gpui_kit::test]
+fn every_version_of_a_file_has_its_own_row_and_is_settled_alone(cx: &mut TestAppContext) {
+    let (fx, s) = conflicted(cx);
+    fx.local_commit(A, "select 4;\n");
+    fx.teammate(A, "select 5;\n");
+    s.shell
+        .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).retry());
+    wait_view(
+        cx,
+        &s,
+        "two versions",
+        |v| matches!(&v.state, SyncState::Conflicted(open) if open.len() == 2),
+    );
+    let texts = |cx: &mut TestAppContext| -> Vec<(String, String)> {
+        s.shell.read_with(cx, |sh, cx| {
+            let team = sh.team().unwrap().read(cx);
+            let open = team.conflicts();
+            let row = |(at, c): (usize, &OpenConflict)| {
+                let copy = std::fs::read_to_string(c.copy.as_ref().unwrap());
+                (conflict_key(open, at), copy.unwrap())
+            };
+            open.iter().enumerate().map(row).collect()
+        })
+    };
+    let rows = texts(cx);
+    assert_eq!(rows[0], (A.to_owned(), "select 4;\n".to_owned()));
+    assert_eq!(rows[1].1, "select 2;\n");
+    assert_eq!(
+        label_of(cx, s.win, "team-status").as_deref(),
+        Some("Conflict in 1 file")
+    );
+    click_id(cx, s.win, part_id("team-conflict-reload", &rows[1].0));
+    wait_view(
+        cx,
+        &s,
+        "one version",
+        |v| matches!(&v.state, SyncState::Conflicted(open) if open.len() == 1),
+    );
+    assert_eq!(texts(cx), rows[..1]);
+    click_id(cx, s.win, part_id("team-conflict-keep", A));
+    wait_real(cx, "my newer side on the origin", |_| {
+        fx.origin_show(A).as_deref() == Some("select 4;\n")
+    });
 }
 
 #[gpui_kit::test]

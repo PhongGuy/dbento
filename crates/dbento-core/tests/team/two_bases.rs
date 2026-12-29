@@ -4,11 +4,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use dbento_core::{
-    ConflictFile, ConflictKind, ConflictStore, StatePaths, SyncError, SyncOutcome, sync_once,
-};
+use dbento_core::{ConflictFile, ConflictKind, StatePaths, SyncError, SyncOutcome, sync_once};
 
-use crate::support::{Sandbox, binding, read, write};
+use crate::support::{Sandbox, binding, read, saved_text, write};
 
 fn sync(sb: &Sandbox, w: &Path) -> Result<SyncOutcome, SyncError> {
     let paths = StatePaths::in_dir(&sb.path().join("state"));
@@ -238,9 +236,7 @@ fn new_query_in_a_renamed_folder(mine: bool) {
             let all = [(NEW, end), (THERE, there), (C, Some(c))];
             both_hold(&sb, &w, &all, &what);
             if mine {
-                let paths = StatePaths::in_dir(&sb.path().join("state"));
-                let store = ConflictStore::for_workspace(&paths, &w).unwrap();
-                let copy = fs::read_to_string(store.copy_path(NEW)).unwrap();
+                let copy = saved_text(&sb, &w, NEW);
                 assert_eq!(copy, "new\n", "{what}: mine is kept");
             }
         }
@@ -345,10 +341,8 @@ fn a_file_the_branches_disagree_on_is_a_conflict() {
             want.sort_by(|a, b| a.0.cmp(&b.0));
             assert_eq!(got, want, "{what}");
             both_hold(&sb, &w, main, &what);
-            let paths = StatePaths::in_dir(&sb.path().join("state"));
-            let store = ConflictStore::for_workspace(&paths, &w).unwrap();
             for (rel, text) in feature.iter().filter_map(|(rel, t)| Some((rel, (*t)?))) {
-                let copy = fs::read_to_string(store.copy_path(rel)).unwrap();
+                let copy = saved_text(&sb, &w, rel);
                 assert_eq!(copy, text, "{what}: my {rel}");
             }
         }

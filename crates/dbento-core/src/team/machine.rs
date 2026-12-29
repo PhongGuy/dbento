@@ -3,8 +3,9 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
+use super::OpenConflict;
 use super::Role;
-use crate::git::{ConflictFile, Refusal, TeamDeletes};
+use crate::git::{Refusal, TeamDeletes};
 
 /// Where a bound folder's sync stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +32,7 @@ pub enum SyncState {
     /// The server refused the push; the saves stay local until they change.
     Refused(Refusal),
     /// The server's side won these paths; the local sides are kept for review.
-    Conflicted(Vec<ConflictFile>),
+    Conflicted(Vec<OpenConflict>),
     /// The cycle failed for this reason; the next trigger retries.
     Failed(String),
     /// The sync would delete these files for the whole team, so it waits for an answer; nothing is
@@ -94,7 +95,7 @@ pub(crate) enum Input {
     /// The account's role changed.
     Role(Role),
     /// Conflicts were resolved; these are left.
-    Settled(Vec<ConflictFile>),
+    Settled(Vec<OpenConflict>),
     /// The running cycle or poll ended.
     Ended(Ended),
 }
@@ -104,7 +105,7 @@ pub(crate) enum Input {
 pub(crate) enum Ended {
     Synced,
     ReadOnly,
-    Conflicted(Vec<ConflictFile>),
+    Conflicted(Vec<OpenConflict>),
     Refused(Refusal),
     Busy,
     Offline,
@@ -458,10 +459,13 @@ mod tests {
             silence: s(45),
         }
     }
-    fn conflict() -> Vec<ConflictFile> {
-        vec![ConflictFile {
+    fn conflict() -> Vec<OpenConflict> {
+        vec![OpenConflict {
             path: "dbento.toml".into(),
             kind: ConflictKind::BothChanged,
+            code: "1a2b3c4d".to_owned(),
+            copy: None,
+            changed: false,
         }]
     }
     /// A machine whose first cycle ran and ended as `end` at `t0`.

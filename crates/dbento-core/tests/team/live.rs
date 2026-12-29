@@ -1,12 +1,12 @@
 #![cfg(unix)]
 use crate::potluck::{fresh_token, user, ws};
 use crate::stub::{Reply, Stub};
-use crate::support::{Sandbox, read, real_git, write};
+use crate::support::{Sandbox, open_conflicts, read, real_git, write};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    AccountRecord, Binding, BindingRecord, ConflictStore, MemoryTokenStore, ServerUrl, SyncConfig,
-    SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile, TeamSync, TokenStore, public_url_of,
-    repo_lock,
+    AccountRecord, Binding, BindingRecord, MemoryTokenStore, Resolution, ServerUrl, Settle,
+    SyncConfig, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile, TeamSync, TokenStore,
+    public_url_of, repo_lock,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -306,7 +306,7 @@ fn keep_mine_puts_my_side_back_and_pushes_it() {
     let sync = l.start(l.config());
     l.seen.wait(0, |s| s.state == SyncState::Synced);
     l.conflicted(&sync);
-    sync.keep_mine("dbento.toml");
+    sync.settle("dbento.toml", Settle::new(Resolution::KeepMine));
     assert!(eventually(
         || l.origin_show("dbento.toml").as_deref() == Some("name = \"mine\"\n")
     ));
@@ -319,15 +319,9 @@ fn take_theirs_drops_my_copy_and_settles() {
     l.seen.wait(0, |s| s.state == SyncState::Synced);
     l.conflicted(&sync);
     let from = l.seen.mark();
-    sync.take_theirs("dbento.toml");
+    sync.settle("dbento.toml", Settle::new(Resolution::TakeTheirs));
     l.seen.wait(from, |s| s.state == SyncState::Synced);
-    assert!(
-        ConflictStore::for_workspace(&l.paths, &l.ws)
-            .unwrap()
-            .copies()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(open_conflicts(&l.sb, &l.ws).is_empty());
     assert_eq!(
         l.origin_show("dbento.toml").as_deref(),
         Some("name = \"theirs\"\n")
@@ -632,6 +626,16 @@ fn an_unreadable_conflict_store_fails_instead_of_showing_synced() {
     std::fs::write(&l.paths.team_conflicts, "").unwrap();
     let from = l.seen.mark();
     write(&l.ws, "queries/b.sql", "select 2;\n");
+    sync.flush();
+    l.seen
+        .wait(from, |s| matches!(s.state, SyncState::Failed(_)));
+    // The same goes for the folder of today.
+    let from = l.seen.mark();
+    std::fs::remove_file(&l.paths.team_conflicts).unwrap();
+    sync.flush();
+    l.seen.wait(from, |s| s.state == SyncState::Synced);
+    write(&l.ws, ".git/dbento-conflicts", "");
+    let from = l.seen.mark();
     sync.flush();
     l.seen
         .wait(from, |s| matches!(s.state, SyncState::Failed(_)));

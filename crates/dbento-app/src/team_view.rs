@@ -2,7 +2,9 @@
 //! listing why the server refused a push, the question before many files are deleted for the
 //! team, and a banner per conflicted file.
 
-use dbento_core::{ConflictKind, Refusal, SyncError, SyncState};
+use std::collections::HashSet;
+
+use dbento_core::{ConflictKind, OpenConflict, Refusal, SyncError, SyncState};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -43,8 +45,13 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
         SyncState::GitMissing => "Git not found".to_owned(),
         SyncState::Busy => "Busy".to_owned(),
         SyncState::Refused(_) => "Push refused".to_owned(),
-        SyncState::Conflicted(files) if files.len() == 1 => "Conflict in 1 file".to_owned(),
-        SyncState::Conflicted(files) => format!("Conflicts in {} files", files.len()),
+        SyncState::Conflicted(open) => {
+            let files: HashSet<&str> = open.iter().map(|c| c.path.as_str()).collect();
+            match files.len() {
+                1 => "Conflict in 1 file".to_owned(),
+                n => format!("Conflicts in {n} files"),
+            }
+        }
         SyncState::Failed(_) => "Sync failed".to_owned(),
         SyncState::Unconfirmed(_) => "Confirm deletes".to_owned(),
         SyncState::BackBlocked { .. } => "Files in the way".to_owned(),
@@ -275,7 +282,18 @@ pub fn conflict_text(path: &str, kind: ConflictKind) -> String {
     }
 }
 
-/// One row per conflicted file while the state is Conflicted, all keyed by path with
+/// The key of the `at`th of the `open` conflicts for `part_id`: its path, and for an older version
+/// of a path its code too, so that a row keeps its id while others come and go.
+pub fn conflict_key(open: &[OpenConflict], at: usize) -> String {
+    let conflict = &open[at];
+    if open[..at].iter().any(|c| c.path == conflict.path) {
+        format!("{}#{}", conflict.path, conflict.code)
+    } else {
+        conflict.path.clone()
+    }
+}
+
+/// One row per open conflict while the state is Conflicted, all keyed by [`conflict_key`] with
 /// `part_id`: row `team-conflict`, text `team-conflict-text`, buttons `team-conflict-reload`,
 /// `team-conflict-keep`, `team-conflict-compare`.
 pub fn conflict_banners(
@@ -283,31 +301,30 @@ pub fn conflict_banners(
     session: &Entity<TeamSession>,
     cx: &App,
 ) -> Vec<AnyElement> {
-    let Some(SyncState::Conflicted(files)) = session.read(cx).view().map(|v| &v.state) else {
-        return Vec::new();
-    };
+    let open = session.read(cx).conflicts();
     let theme = cx.theme();
-    files
-        .iter()
-        .map(|file| {
-            let path = file.path.clone();
+    open.iter()
+        .enumerate()
+        .map(|(at, conflict)| {
+            let path = conflict_key(open, at);
             // Reload keeps the server's file already on disk and drops the saved copy; Keep
             // mine puts the copy back and pushes it. Either way the settle rereads open tabs.
             let reload = {
-                let (session, path) = (session.clone(), path.clone());
+                let (session, conflict) = (session.clone(), conflict.clone());
                 button(part_id("team-conflict-reload", &path), "Reload")
-                    .on_click(move |_, _, cx| session.read(cx).take_theirs(&path))
+                    .on_click(move |_, _, cx| session.read(cx).take_theirs(&conflict))
             };
             let keep = {
-                let (session, path) = (session.clone(), path.clone());
+                let (session, conflict) = (session.clone(), conflict.clone());
                 button(part_id("team-conflict-keep", &path), "Keep mine")
-                    .on_click(move |_, _, cx| session.read(cx).keep_mine(&path))
+                    .on_click(move |_, _, cx| session.read(cx).keep_mine(&conflict))
             };
             let compare = {
-                let (shell, path) = (shell.clone(), path.clone());
+                let (shell, conflict) = (shell.clone(), conflict.clone());
                 button(part_id("team-conflict-compare", &path), "Compare").on_click(
                     move |_, window, cx| {
-                        shell.update(cx, |s, cx| s.ask_team_compare(path.clone(), window, cx));
+                        let conflict = conflict.clone();
+                        shell.update(cx, |s, cx| s.ask_team_compare(conflict, window, cx));
                     },
                 )
             };
@@ -328,7 +345,7 @@ pub fn conflict_banners(
                 .text_sm()
                 .child(label(
                     part_id("team-conflict-text", &path),
-                    conflict_text(&path, file.kind),
+                    conflict_text(&conflict.path, conflict.kind),
                     theme.foreground,
                 ))
                 .child(reload)

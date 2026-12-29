@@ -3,13 +3,12 @@ use std::path::{Path, PathBuf};
 
 use dbento_core::{ConflictFile, ConflictKind, ConflictStore, Pulled, StatePaths, pull_rebase};
 
-use crate::support::{Sandbox, binding, read, write};
+use crate::support::{Sandbox, binding, open_conflicts, read, saved, saved_text, store, write};
 
 fn setup(sb: &Sandbox) -> (PathBuf, PathBuf, ConflictStore) {
     sb.origin();
     let (mine, mate) = (sb.clone_as("mine"), sb.clone_as("mate"));
-    let paths = StatePaths::in_dir(&sb.path().join("state"));
-    let store = ConflictStore::for_workspace(&paths, &mine).expect("store");
+    let store = store(sb, &mine);
     (mine, mate, store)
 }
 
@@ -30,38 +29,6 @@ fn state_paths_in_dir_keep_team_files_in_the_test_folder() {
     let p = StatePaths::in_dir(dir);
     assert_eq!(p.team, dir.join("team.json"));
     assert_eq!(p.team_conflicts, dir.join("team-conflicts"));
-}
-
-#[test]
-fn the_store_sits_under_a_sixteen_hex_hash_of_the_canonical_dir() {
-    let sb = Sandbox::new();
-    let ws = sb.path().join("ws");
-    fs::create_dir(&ws).unwrap();
-    fs::create_dir(sb.path().join("other")).unwrap();
-    let paths = StatePaths::in_dir(&sb.path().join("state"));
-    let store = ConflictStore::for_workspace(&paths, &ws).unwrap();
-    let copy = store.copy_path("queries/a.sql");
-    let rel = copy
-        .strip_prefix(&paths.team_conflicts)
-        .expect("under team_conflicts");
-    let hash = rel.iter().next().unwrap().to_str().unwrap().to_owned();
-    assert_eq!(hash.len(), 16);
-    assert!(
-        hash.chars()
-            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
-        "{hash}"
-    );
-    assert_eq!(rel, Path::new(&hash).join("queries/a.sql"));
-    let marks = paths.team_conflicts.join(format!("{hash}.deleted"));
-    assert_eq!(
-        store.mark_path("queries/a.sql"),
-        marks.join("queries/a.sql")
-    );
-    let again = ConflictStore::for_workspace(&paths, &ws.join("..").join("ws")).unwrap();
-    assert_eq!(again, store);
-    let other = ConflictStore::for_workspace(&paths, &sb.path().join("other")).unwrap();
-    assert_ne!(other, store);
-    assert!(store.copies().unwrap().is_empty() && store.deleted().unwrap().is_empty());
 }
 
 #[test]
@@ -101,11 +68,8 @@ fn both_changed_saves_mine_takes_theirs_and_keeps_the_rest() {
         read(&mine, "dbento.toml").as_deref(),
         Some("name = \"theirs\"\n")
     );
-    assert_eq!(
-        fs::read_to_string(store.copy_path("dbento.toml")).unwrap(),
-        "name = \"mine\"\n"
-    );
-    assert_eq!(store.copies().unwrap(), ["dbento.toml"]);
+    assert_eq!(saved_text(&sb, &mine, "dbento.toml"), "name = \"mine\"\n");
+    assert_eq!(open_conflicts(&sb, &mine).len(), 1);
     assert_eq!(
         read(&mine, "queries/mine.sql").as_deref(),
         Some("select 3;\n")
@@ -134,10 +98,7 @@ fn a_local_delete_of_a_remote_edit_is_marked_and_the_remote_file_stays() {
         read(&mine, "queries/a.sql").as_deref(),
         Some("select 42;\n")
     );
-    assert!(
-        store.mark_path("queries/a.sql").exists() && !store.copy_path("queries/a.sql").exists()
-    );
-    assert_eq!(store.deleted().unwrap(), ["queries/a.sql"]);
+    assert_eq!(saved(&sb, &mine, "queries/a.sql"), [None]);
     assert_eq!(sb.rev(&mine, "HEAD"), sb.rev(&mine, "origin/main"));
 }
 
@@ -150,10 +111,7 @@ fn a_remote_delete_of_a_local_edit_saves_mine() {
     let files = conflicted(pull(&sb, &mine, &store));
     assert_eq!(files[0].kind, ConflictKind::DeletedRemotely);
     assert!(!mine.join("queries/a.sql").exists());
-    assert_eq!(
-        fs::read_to_string(store.copy_path("queries/a.sql")).unwrap(),
-        "select 7;\n"
-    );
+    assert_eq!(saved_text(&sb, &mine, "queries/a.sql"), "select 7;\n");
 }
 
 #[test]
@@ -170,5 +128,5 @@ fn a_dirty_file_outside_the_workspace_paths_is_kept_and_stops_nothing() {
     assert_eq!(toml.as_deref(), Some("name = \"theirs\"\n"));
     let readme = read(&mine, "README.md");
     assert_eq!(readme.as_deref(), Some("edited by hand\n"));
-    assert!(store.copies().unwrap().is_empty() && !mine.join(".git/rebase-merge").exists());
+    assert!(open_conflicts(&sb, &mine).is_empty() && !mine.join(".git/rebase-merge").exists());
 }
