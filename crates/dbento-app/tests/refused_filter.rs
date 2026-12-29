@@ -174,7 +174,10 @@ fn a_refused_hop_brings_a_closed_pane_back_to_say_why(cx: &mut TestAppContext) {
         rows(cx, &m, 1);
         assert!(m.update(cx, |m, cx| m.close_result(0, cx) && m.pane_closed()));
         cx.run_until_parked();
-        assert!(!present(cx, o.win, "browse-filter"), "the editor has the page");
+        assert!(
+            !present(cx, o.win, "browse-filter"),
+            "the editor has the page"
+        );
         follow(cx, &o, table, REFUSED[2].0);
         wait_real(cx, "the refusal", |cx| {
             m.read_with(cx, |m, _| m.filter_error().is_some())
