@@ -879,6 +879,8 @@ pub struct TabModel {
     append: Option<Append>,
     /// Committed updates waiting for the commit's re-run to start.
     kept_next: Vec<KeptRow>,
+    /// A commit skipped its re-run for a table on its way, so a browse that stays is due one.
+    rerun_due: bool,
     /// The first result's count before a commit, waiting for the commit's re-run to start.
     count_next: Option<CountState>,
     /// A commit's re-run is waiting to start, and its grid stays where it is.
@@ -1104,6 +1106,7 @@ impl TabModel {
             discards: 0,
             append: None,
             kept_next: Vec::new(),
+            rerun_due: false,
             count_next: None,
             keep_next: false,
             count_carry: None,
@@ -1470,7 +1473,7 @@ impl TabModel {
     }
 
     // Whether a load on its way ends in another table or other filters than the browse shown.
-    fn leaves_browse(&self) -> bool {
+    pub(crate) fn leaves_browse(&self) -> bool {
         self.target_on_its_way()
             .is_some_and(|rel| self.leaves_browse_for(rel))
     }
@@ -3186,6 +3189,7 @@ impl TabModel {
             .not_editable()
             .map(|reason| format!("Read-only: {reason}"));
         self.browse = Some(state);
+        self.rerun_due = false;
         self.refusal = None;
         cx.emit(BrowseEvent::Run(sql));
         cx.notify();
@@ -3298,6 +3302,8 @@ impl TabModel {
         if on_its_way.is_some_and(|rel| rel != next.target().relation()) {
             self.target_pending = None;
             self.target_queued = false;
+            // The change runs the browse itself.
+            self.rerun_due = false;
             self.stay(cx);
         } else if on_its_way.is_some() {
             let held_back = self.loads_filtered();
@@ -3319,11 +3325,15 @@ impl TabModel {
     }
 
     /// True when nothing is staged, so a guarded action may go ahead (a question left over
-    /// from edits since dropped goes with it). Otherwise records the question, unless one is
+    /// from edits since dropped goes with it, and so does the table it asked to show, since the
+    /// action is newer). Otherwise records the question, unless one is
     /// already pending, and returns false.
     fn ask_discard(&mut self, action: Discard, cx: &mut Context<Self>) -> bool {
         if self.edits.is_empty() {
-            if self.discard.take().is_some() {
+            if let Some(q) = self.discard.take() {
+                if matches!(q.action, Discard::Open(_)) {
+                    self.stay(cx);
+                }
                 cx.notify();
             }
             return true;
@@ -3382,6 +3392,10 @@ impl TabModel {
             return Some(false);
         }
         if self.loads_filtered() || self.leaves_browse() {
+            // One described but held for edits since undone shows now.
+            if self.edits.is_empty() {
+                self.flush_browse(cx);
+            }
             return Some(true);
         }
         let (rel, browse) = self.deferred_target.take()?;
@@ -4539,6 +4553,9 @@ impl TabModel {
                         // A table that waited for these edits shows now, in place of a re-run.
                         if m.target_landed.is_some() {
                             m.flush_browse(cx);
+                        } else if m.leaves_browse() {
+                            // Its first run must not take what this commit would carry over.
+                            m.rerun_due = true;
                         } else if m.run_id == m.finish_run
                             && let Some(state) = m.browse.clone()
                         {
@@ -4763,12 +4780,20 @@ impl TabModel {
     }
 
     // Gives up the table on its way for the one browsed, which stays unsaveable if it was
-    // reloading.
+    // reloading, and runs again if a commit left its rows behind. A tab with no session, as after
+    // a disconnect, starts none for that.
     fn stay(&mut self, cx: &mut Context<Self>) {
         self.target_landed = None;
         self.target_browse = Browse::default();
         self.stale |= std::mem::take(&mut self.announce_fresh);
         cx.emit(BrowseEvent::Stayed);
+        if std::mem::take(&mut self.rerun_due)
+            && self.runner.is_some()
+            && self.edits.is_empty()
+            && let Some(state) = self.browse.clone()
+        {
+            self.set_browse(state, cx);
+        }
         cx.notify();
     }
 

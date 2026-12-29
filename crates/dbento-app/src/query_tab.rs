@@ -63,6 +63,7 @@ use crate::results_pane::{
 };
 use crate::row_color::tag_mark;
 use crate::run_target::run_range;
+use crate::schema_tree::select_text;
 use crate::scroll::{ScrollArea as _, scroll_list};
 use crate::sidebar::{Sidebar, color_name};
 use crate::snippet_store::SnippetStore;
@@ -1140,6 +1141,17 @@ impl QueryTab {
         !sql.is_empty() && sql != self.baseline.trim()
     }
 
+    // The text of the table this tab ends up showing: its browse SQL, or its plain select while
+    // it is on its way in another's place.
+    fn browse_text(&self, cx: &gpui_kit::App) -> Option<String> {
+        let m = self.model.read(cx);
+        if m.leaves_browse() {
+            let (rel, _) = m.heads_for()?;
+            return Some(select_text(&self.conn, rel));
+        }
+        m.browse().map(|b| b.sql().to_owned())
+    }
+
     /// Takes the current text as the baseline, so the tab reads as unedited.
     pub fn mark_saved(&mut self, cx: &mut Context<Self>) {
         self.baseline = self.sql(cx);
@@ -2048,8 +2060,7 @@ impl QueryTab {
                     .update(cx, |m, cx| m.answer_discard(id, discard, cx));
                 match answered {
                     Some(Discard::Edit) if !discard => {
-                        let sql = this.model.read(cx).browse().map(|b| b.sql().to_owned());
-                        if let Some(sql) = sql {
+                        if let Some(sql) = this.browse_text(cx) {
                             this.set_sql(&sql, window, cx);
                             this.mark_saved(cx);
                         }

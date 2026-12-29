@@ -448,3 +448,88 @@ fn a_table_that_lands_under_staged_edits_is_saved_with_its_own_filters(cx: &mut 
         );
     }
 }
+
+/// Keeps every read of the file waiting until dropped.
+fn gate(o: &Opened) -> rusqlite::Connection {
+    let c = rusqlite::Connection::open(o.fx.dir.path().join("data/app.db")).unwrap();
+    c.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    c
+}
+/// While `b` is on its way: the title, the text and the saved session are all of `b`.
+fn assert_all_of_b(cx: &mut TestAppContext, o: &Opened, when: &str) {
+    let pending = o
+        .model(cx)
+        .read_with(cx, |m, _| m.target_pending().cloned());
+    assert_eq!(pending, Some(RelationRef::new("main", "b")), "{when}");
+    let (title, sql) = o.shell.read_with(cx, |s, cx| {
+        let t = s.tab().unwrap().read(cx);
+        (t.title(), t.sql(cx))
+    });
+    assert_eq!(title, "main.b", "{when}");
+    let words: Vec<&str> = sql.split_whitespace().collect();
+    assert!(
+        words.join(" ").ends_with(" b") || words.join(" ").ends_with(".b"),
+        "{when}: {sql}"
+    );
+    // Showing the tab again saves the session.
+    shell(cx, o, |s, w, cx| s.activate(0, w, cx));
+    assert_eq!(
+        saved(cx, o),
+        ("b".to_owned(), Some((None, Vec::new()))),
+        "{when}"
+    );
+    let state = load_json::<SavedState>(&AppPaths::in_dir(o.files.path()).state).value;
+    let browse = state.sessions[0].tabs[0].table.clone().unwrap().browse;
+    assert_eq!(browse.unwrap().sql, Some(sql), "{when}: the saved text");
+}
+
+#[gpui_kit::test]
+fn a_commit_on_the_way_to_another_table_keeps_that_tables_text(cx: &mut TestAppContext) {
+    let o = a(cx);
+    filter_both(cx, &o);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)), "stages");
+    assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
+    crate::support::wait_prompt(cx, &m);
+    m.update(cx, |m, cx| m.commit(cx));
+    // The tab hears of the commit only after it is on its way to b.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while o.fx.count("SELECT count(*) FROM a WHERE name = 'z'") == 0 {
+        assert!(std::time::Instant::now() < deadline, "the commit lands");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let held = gate(&o);
+    point(cx, &o, "b");
+    crate::support::wait_idle(cx, &m);
+    assert_all_of_b(cx, &o, "after the commit");
+    drop(held);
+    landed(cx, &o, 2);
+    assert_eq!(saved(cx, &o), ("b".to_owned(), Some((None, Vec::new()))));
+}
+
+#[gpui_kit::test]
+fn typing_kept_back_on_the_way_to_another_table_keeps_that_tables_text(cx: &mut TestAppContext) {
+    let o = a(cx);
+    filter_both(cx, &o);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)), "stages");
+    let held = gate(&o);
+    point(cx, &o, "b");
+    let editor = o
+        .shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).editor().clone());
+    cx.update_window(o.win, |_, w, cx| {
+        editor.update(cx, |e, cx| e.focus(w, cx));
+        w.input("x", cx);
+    })
+    .unwrap();
+    assert!(present(cx, o.win, "confirm-dialog"), "typing asks");
+    cx.update_window(o.win, |_, w, cx| w.click("discard-keep", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_all_of_b(cx, &o, "after Keep");
+    drop(held);
+    wait_real(cx, "b's own question", |cx| {
+        m.read_with(cx, |m, _| m.discard_question().is_some())
+    });
+}

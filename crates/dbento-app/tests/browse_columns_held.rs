@@ -1,15 +1,19 @@
 //! A table whose column filters cannot be applied never shows without them, with no WHERE text
 //! set: the tab waits, names the column and loads once they fit or are cleared.
-use crate::support::{Fx, exec, fixture, init_tokio, ready, spec, wait_real};
+use crate::support::{
+    Fx, exec, fixture, init_tokio, ready, spec, wait_idle, wait_prompt, wait_real,
+};
 use dbento_app::browse::BrowseEvent;
 use dbento_app::runner::Event;
 use dbento_app::tab_model::{Discard, Fence, TabModel};
 use dbento_core::{
-    Browse, ColumnFilter, Engine, ExplainMode, ExplainRequest, RelationRef, Sort, explain_request,
+    Browse, CellRef, ColumnFilter, Engine, ExplainMode, ExplainRequest, RelationRef, Sort,
+    explain_request,
 };
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 const T: &str = "CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT); \
                  CREATE TABLE b(id INTEGER PRIMARY KEY, a_id INTEGER); \
@@ -619,4 +623,223 @@ fn a_sort_applied_while_the_table_reloads_survives_its_landing(cx: &mut TestAppC
     });
     let want = Browse::new(None, Some(Sort::new("id", true)));
     assert_eq!(m.read_with(cx, |m, _| m.browse_settings()), Some(want));
+}
+
+/// Commits "z" as the name of `a`'s first row and asks for `b` before the tab hears that the
+/// commit ended. The lock returned keeps `b` from being described until it is dropped.
+fn commit_then_load(
+    cx: &mut TestAppContext,
+    fx: &Fx,
+    m: &Entity<TabModel>,
+    on_b: &Browse,
+) -> rusqlite::Connection {
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)), "stages");
+    assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
+    wait_prompt(cx, m);
+    m.update(cx, |m, cx| m.commit(cx));
+    // Nothing of the tab runs while this waits for the file alone.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fx.count("SELECT count(*) FROM a WHERE name = 'z'") == 0 {
+        assert!(Instant::now() < deadline, "the commit reaches the file");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let lock = rusqlite::Connection::open(fx.dir.path().join("data/app.db")).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    m.update(cx, |m, cx| m.load_target_browse(rel("b"), on_b.clone(), cx));
+    wait_idle(cx, m);
+    m.read_with(cx, |m, _| {
+        assert!(m.edits().is_empty(), "committed");
+        assert_eq!(m.target_pending(), Some(&rel("b")), "b is on its way");
+    });
+    lock
+}
+fn on_table(m: &TabModel, name: &str) -> bool {
+    let table = m.browse().map(|b| b.target().relation().clone());
+    table == Some(rel(name))
+}
+
+#[gpui_kit::test]
+fn a_commit_on_the_way_to_another_table_carries_nothing_into_it(cx: &mut TestAppContext) {
+    for on_b in [only("a_id", "1"), Browse::default()] {
+        let fx = fixture(T, "");
+        // b has no row keyed as a's committed one, which would hide it.
+        exec(&fx, "UPDATE b SET id = 7");
+        let m = asking(cx, &fx);
+        m.update(cx, |m, cx| {
+            m.load_target_browse(rel("a"), only("name", "x"), cx)
+        });
+        rows(cx, &m, 1);
+        drop(commit_then_load(cx, &fx, &m, &on_b));
+        wait_real(cx, "b", |cx| m.read_with(cx, |m, _| on_table(m, "b")));
+        rows(cx, &m, 1);
+        m.read_with(cx, |m, _| {
+            assert!(m.kept_rows().is_empty(), "a's row is not listed under b");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn a_table_kept_after_a_commit_shows_what_was_committed(cx: &mut TestAppContext) {
+    for way in ["stop", "disconnect"] {
+        let fx = fixture(T, "");
+        let m = asking(cx, &fx);
+        m.update(cx, |m, cx| {
+            m.load_target_browse(rel("a"), only("id", "1"), cx)
+        });
+        rows(cx, &m, 1);
+        let lock = commit_then_load(cx, &fx, &m, &Browse::default());
+        let run = m.read_with(cx, |m, _| m.run_id());
+        m.update(cx, |m, cx| {
+            if way == "stop" {
+                m.cancel();
+                m.flush_browse(cx);
+            } else {
+                drop(m.disconnect(cx));
+            }
+        });
+        drop(lock);
+        if way == "disconnect" {
+            cx.run_until_parked();
+            let now = m.read_with(cx, |m, _| (m.run_id(), m.running()));
+            assert_eq!(now, (run, false), "a disconnected tab starts nothing");
+            continue;
+        }
+        wait_real(cx, "the committed name", |cx| {
+            m.read_with(cx, |m, _| {
+                let store = m.results().first().map(|r| &r.store);
+                let name = store.and_then(|s| s.cell(0, 1));
+                !m.running() && matches!(name, Some(CellRef::Text("z")))
+            })
+        });
+        assert!(m.read_with(cx, |m, _| on_table(m, "a")), "still a");
+    }
+}
+
+/// `a` with an edit staged and `b` described, so that `b`'s question stands.
+fn asked_for_b(cx: &mut TestAppContext, fx: &Fx) -> Entity<TabModel> {
+    let m = asking(cx, fx);
+    m.update(cx, |m, cx| {
+        m.load_target_browse(rel("a"), only("name", "x"), cx)
+    });
+    rows(cx, &m, 1);
+    m.update(cx, |m, cx| {
+        assert!(m.stage_cell(0, 1, "z", cx), "stages");
+        m.load_target_browse(rel("b"), only("a_id", "1"), cx);
+    });
+    wait_real(cx, "b's question", |cx| {
+        m.read_with(cx, |m, _| m.discard_question().is_some())
+    });
+    m.read_with(cx, |m, _| asks_for_b(m, &only("name", "x")));
+    m
+}
+
+#[gpui_kit::test]
+fn undoing_the_edits_a_table_waits_for_leaves_no_dead_run(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    for way in ["run", "explain", "close"] {
+        let m = asked_for_b(cx, &fx);
+        assert!(m.update(cx, |m, cx| m.undo(cx)), "undoes");
+        let went = m.update(cx, |m, cx| match way {
+            "run" => m.request_run(PLAIN.into(), cx),
+            "explain" => m.request_explain(explain(), 0, cx),
+            _ => m.close_result(0, cx),
+        });
+        assert!(went, "{way}: goes ahead");
+        cx.run_until_parked();
+        // Run is for the table on its way; anything else is newer than the wish for it.
+        if way == "run" {
+            rows(cx, &m, 1);
+            assert!(m.read_with(cx, |m, _| on_table(m, "b")), "b shows");
+            continue;
+        }
+        m.read_with(cx, |m, _| {
+            assert_eq!(m.heads_for().map(|(r, _)| r), Some(&rel("a")), "{way}");
+            assert!(m.discard_question().is_none(), "{way}");
+        });
+        let run = m.read_with(cx, |m, _| m.run_id());
+        m.update(cx, |m, cx| m.request_run(PLAIN.into(), cx));
+        assert!(m.read_with(cx, |m, _| m.run_id()) > run, "{way}: Run runs");
+    }
+}
+
+#[gpui_kit::test]
+fn a_commit_answers_the_question_of_the_table_on_its_way(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = asked_for_b(cx, &fx);
+    assert!(m.update(cx, |m, cx| m.save(cx)), "saves");
+    wait_prompt(cx, &m);
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_real(cx, "b", |cx| m.read_with(cx, |m, _| on_table(m, "b")));
+    rows(cx, &m, 1);
+    m.read_with(cx, |m, _| {
+        assert!(m.discard_question().is_none(), "nothing is left to ask");
+        assert!(
+            m.edits().is_empty() && m.kept_rows().is_empty(),
+            "nothing of a"
+        );
+    });
+    assert_eq!(fx.count("SELECT count(*) FROM a WHERE name = 'z'"), 1);
+}
+
+#[gpui_kit::test]
+fn a_third_table_replaces_the_question_of_the_second(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    exec(&fx, "CREATE TABLE c(id INTEGER PRIMARY KEY)");
+    let m = asked_for_b(cx, &fx);
+    let old = m.read_with(cx, |m, _| m.discard_question().unwrap().id);
+    m.update(cx, |m, cx| {
+        m.load_target(rel("c"), cx);
+        assert!(m.discard_question().is_none(), "b is no longer asked for");
+        assert!(m.answer_discard(old, true, cx).is_none(), "nor answered");
+    });
+    wait_real(cx, "c's question", |cx| {
+        m.read_with(cx, |m, _| m.discard_question().is_some())
+    });
+    let q = m.read_with(cx, |m, _| m.discard_question().cloned().unwrap());
+    assert_eq!(q.action, Discard::Open(rel("c")));
+    m.update(cx, |m, cx| m.answer_discard(q.id, true, cx));
+    wait_real(cx, "c", |cx| m.read_with(cx, |m, _| on_table(m, "c")));
+}
+
+#[gpui_kit::test]
+fn a_close_or_an_edit_is_answered_before_the_table_that_landed(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    for (asks, discard) in [
+        ("close", false),
+        ("close", true),
+        ("edit", false),
+        ("edit", true),
+    ] {
+        let m = asking(cx, &fx);
+        let on_a = only("name", "x");
+        m.update(cx, |m, cx| m.load_target_browse(rel("a"), on_a.clone(), cx));
+        rows(cx, &m, 1);
+        let id = m.update(cx, |m, cx| {
+            assert!(m.stage_cell(0, 1, "z", cx), "stages");
+            let went = match asks {
+                "close" => m.close_result(0, cx),
+                _ => m.request_clear_browse(cx),
+            };
+            assert!(!went, "{asks}: asks");
+            m.load_target_browse(rel("b"), only("a_id", "1"), cx);
+            m.discard_question().unwrap().id
+        });
+        wait_real(cx, "b lands", |cx| {
+            m.read_with(cx, |m, _| m.target_pending().is_none())
+        });
+        let now = m.read_with(cx, |m, _| m.discard_question().map(|q| q.id));
+        assert_eq!(now, Some(id), "{asks}: the first question stands");
+        m.update(cx, |m, cx| m.answer_discard(id, discard, cx));
+        match (asks, discard) {
+            (_, false) => m.read_with(cx, |m, _| asks_for_b(m, &on_a)),
+            // Text typed over the browse is what the tab holds from then on.
+            ("edit", true) => {
+                assert!(!m.read_with(cx, |m, _| m.browses()), "no table at all")
+            }
+            _ => {
+                rows(cx, &m, 1);
+                assert!(m.read_with(cx, |m, _| on_table(m, "b")), "b shows");
+            }
+        }
+    }
 }
