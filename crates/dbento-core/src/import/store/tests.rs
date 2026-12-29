@@ -22,7 +22,7 @@ fn pg_with(name: &str, host: &str, secret: SecretSetting) -> ImportedConnection 
         settings: BTreeMap::new(),
         ssh: None,
     };
-    let draft = ConnectionDraft::postgres(pg, false);
+    let draft = ConnectionDraft::postgres(pg, false).unwrap();
     ImportedConnection::new(
         format!("id-{name}-{host}"),
         name.to_owned(),
@@ -336,7 +336,7 @@ fn an_imported_tls_ca_connection_stores_under_the_key_bound_to_its_ca() {
         "id-orders-db.example".to_owned(),
         "orders".to_owned(),
         "orders".to_owned(),
-        ConnectionDraft::postgres(draft, false),
+        ConnectionDraft::postgres(draft, false).unwrap(),
     );
     let set = set_of(vec![c]);
     let store = MemoryStore::new();
@@ -370,7 +370,7 @@ fn an_imported_tls_ca_connection_with_an_unreadable_ca_reports_its_secret_lost()
         "id-orders-db.example".to_owned(),
         "orders".to_owned(),
         "orders".to_owned(),
-        ConnectionDraft::postgres(draft, false),
+        ConnectionDraft::postgres(draft, false).unwrap(),
     );
     let store = MemoryStore::new();
     let given = secrets(&[("id-orders-db.example", "x")]);

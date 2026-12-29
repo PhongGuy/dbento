@@ -3,14 +3,17 @@
 
 use super::DBeaverError;
 use super::project::io;
-use crate::import::model::{ImportSet, ImportedQuery, ItemKind, SkipReason, WarningKind};
-use crate::import::read_query_file;
+use crate::import::model::{
+    ImportField, ImportSet, ImportedQuery, ItemKind, SkipReason, WarningKind,
+};
+use crate::import::{read_query_file, screen};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Adds every regular `.sql` (any case) below `<root>/Scripts`, entries in name order.
 /// `relative` is the path below `Scripts/`; the binding is `bindings["Scripts/<rel with />"]`
 /// when it is in `imported`. Symlinks are skipped (ItemKind::Query, Symlink) and never followed.
+/// A script or folder whose name may hold a password is skipped and reported under its parent.
 pub(crate) fn collect(
     root: &Path,
     bindings: &BTreeMap<String, String>,
@@ -47,10 +50,21 @@ impl Walk<'_> {
         paths.sort();
         for path in paths {
             let rel = relative.join(path.file_name().unwrap_or_default());
+            let named = screen::file_name_ok(&path);
+            // An error names the path, so a refused name turns into its folder's.
+            let shown = if named { path.as_path() } else { dir };
             let kind = std::fs::symlink_metadata(&path)
-                .map_err(|e| io(&path, e))?
+                .map_err(|e| io(shown, e))?
                 .file_type();
-            if kind.is_symlink() {
+            if !named {
+                if kind.is_symlink() || kind.is_dir() || is_sql(&path) {
+                    set.skip(
+                        ItemKind::Query,
+                        dir.display().to_string(),
+                        SkipReason::MayHoldSecret(ImportField::QueryName),
+                    );
+                }
+            } else if kind.is_symlink() {
                 symlink(&path, set);
             } else if kind.is_dir() {
                 self.dir(&path, &rel, set)?;

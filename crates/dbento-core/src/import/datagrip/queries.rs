@@ -3,9 +3,11 @@
 
 use super::DataGripError;
 use super::xml::Project;
-use crate::import::model::{ImportSet, ImportedQuery, ItemKind, SkipReason, WarningKind};
+use crate::import::model::{
+    ImportField, ImportSet, ImportedQuery, ItemKind, SkipReason, WarningKind,
+};
 use crate::import::plan::normalize;
-use crate::import::{read_failure, read_query_file};
+use crate::import::{read_failure, read_query_file, screen};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -62,11 +64,14 @@ fn bindings(
             .any(|c| c == Component::ParentDir)
         {
             if reported.insert(resolved.clone()) {
-                set.skip(
-                    ItemKind::Query,
-                    resolved.display().to_string(),
-                    SkipReason::OutsideRoot,
-                );
+                // The path is only text from the mapping file, so it is judged like a name.
+                let (subject, reason) = if screen::holds_secret(rest) {
+                    let reason = SkipReason::MayHoldSecret(ImportField::QueryName);
+                    (&project.root, reason)
+                } else {
+                    (&resolved, SkipReason::OutsideRoot)
+                };
+                set.skip(ItemKind::Query, subject.display().to_string(), reason);
             }
         } else {
             bound.insert(normalize(&resolved), m.uuid.clone());
@@ -75,7 +80,8 @@ fn bindings(
     bound
 }
 
-/// Directory entries by name, with a symlink reported and left out.
+/// Directory entries by name, with a symlink reported and left out. A query, folder or symlink
+/// whose name may hold a password is left out too, and reported under `dir`.
 fn entries(
     dir: &Path,
     set: &mut ImportSet,
@@ -87,10 +93,21 @@ fn entries(
     names.sort();
     let mut out = Vec::new();
     for path in names {
+        let named = screen::file_name_ok(&path);
+        // An error names the path, so a refused name turns into its folder's.
+        let shown = if named { path.as_path() } else { dir };
         let kind = std::fs::symlink_metadata(&path)
-            .map_err(|e| io(&path, &e))?
+            .map_err(|e| io(shown, &e))?
             .file_type();
-        if kind.is_symlink() {
+        if !named {
+            if kind.is_symlink() || kind.is_dir() || is_sql(&path) {
+                set.skip(
+                    ItemKind::Query,
+                    dir.display().to_string(),
+                    SkipReason::MayHoldSecret(ImportField::QueryName),
+                );
+            }
+        } else if kind.is_symlink() {
             set.skip(
                 ItemKind::Query,
                 path.display().to_string(),

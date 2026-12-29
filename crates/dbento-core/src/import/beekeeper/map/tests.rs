@@ -376,6 +376,7 @@ fn mysql_tls_follows_ssl_and_reject_unauthorized_without_a_host_name_check() {
             | WarningKind::KeyMissing
             | WarningKind::SecretUnreadable
             | WarningKind::SshHostKeyVerified
+            | WarningKind::LeftOut(_)
             | WarningKind::ColorUnknown(_) => None,
         });
         (m.draft.tls(), from)

@@ -1,5 +1,6 @@
 //! The importer-neutral model: what a reader found, before it is planned against a workspace.
 
+use super::screen;
 use crate::{Color, Engine, FolderPath, JumpSpec, SshAuth, TlsMode};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -192,6 +193,24 @@ fn valid_ssh_host(host: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
+/// Refuses a tunnel whose host, user, jump hosts or key path may hold a password.
+fn screen_ssh(ssh: &SshDraft) -> Result<(), SkipReason> {
+    screen::ssh_host(ImportField::SshHost, &ssh.host)?;
+    if let Some(user) = &ssh.user {
+        screen::user(ImportField::SshUser, user)?;
+    }
+    for hop in ssh.jump.iter().flatten() {
+        screen::ssh_host(ImportField::SshJump, hop.host())?;
+        if let Some(user) = hop.user() {
+            screen::user(ImportField::SshJump, user)?;
+        }
+    }
+    match &ssh.identity_file {
+        Some(path) => screen::identity_file(path),
+        None => Ok(()),
+    }
+}
+
 // Restates the jump grammar's user rule, so a user never reaches ssh as an option.
 fn valid_ssh_user(user: &str) -> bool {
     !user.is_empty()
@@ -226,30 +245,43 @@ impl ConnectionDraft {
         }
     }
 
+    /// A Postgres draft, refused when a field may hold a password.
     // The default port is stored as None so identity and output treat both spellings alike.
-    pub(crate) fn postgres(mut pg: PgDraft, read_only: bool) -> Self {
+    pub(crate) fn postgres(mut pg: PgDraft, read_only: bool) -> Result<Self, SkipReason> {
+        screen::host(&pg.host)?;
+        screen::user(ImportField::User, &pg.user)?;
+        screen::text(ImportField::Database, &pg.database)?;
+        for value in pg.settings.values() {
+            screen::text(ImportField::Settings, value)?;
+        }
         if pg.port == Some(5432) {
             pg.port = None;
         }
-        ConnectionDraft {
+        Ok(ConnectionDraft {
             kind: DraftKind::Postgres(pg),
             read_only,
             color: None,
             folder: None,
-        }
+        })
     }
 
+    /// A MySQL draft, refused when a field may hold a password.
     // As for Postgres, the default port 3306 is stored as None.
-    pub(crate) fn mysql(mut my: MysqlDraft, read_only: bool) -> Self {
+    pub(crate) fn mysql(mut my: MysqlDraft, read_only: bool) -> Result<Self, SkipReason> {
+        screen::host(&my.host)?;
+        screen::user(ImportField::User, &my.user)?;
+        if let Some(database) = &my.database {
+            screen::text(ImportField::Database, database)?;
+        }
         if my.port == Some(3306) {
             my.port = None;
         }
-        ConnectionDraft {
+        Ok(ConnectionDraft {
             kind: DraftKind::Mysql(my),
             read_only,
             color: None,
             folder: None,
-        }
+        })
     }
 
     pub(crate) fn with_color(mut self, color: Option<Color>) -> Self {
@@ -257,9 +289,16 @@ impl ConnectionDraft {
         self
     }
 
-    pub(crate) fn with_folder(mut self, folder: Option<FolderPath>) -> Self {
-        self.folder = folder;
-        self
+    /// Files the draft under `folder`, or leaves the folder out with a warning when its path may
+    /// hold a password.
+    pub(crate) fn with_folder(mut self, folder: Option<FolderPath>) -> (Self, Option<WarningKind>) {
+        // Splitting on `/` can part a URL, so the path is judged whole and by segment.
+        let refused = folder.as_ref().is_some_and(|f| {
+            screen::holds_secret(f.as_str()) || f.segments().any(screen::holds_secret)
+        });
+        self.folder = folder.filter(|_| !refused);
+        let warning = refused.then_some(WarningKind::LeftOut(ImportField::Folder));
+        (self, warning)
     }
 
     /// Attaches an SSH tunnel: the one place a source tunnel is checked against what Dbento can
@@ -276,6 +315,15 @@ impl ConnectionDraft {
             DraftKind::Postgres(pg) => &mut pg.ssh,
             DraftKind::Mysql(my) => &mut my.ssh,
         };
+        // Under agent or password auth the key path is not written, so it is not judged either.
+        let mut warnings = Vec::new();
+        if ssh.identity_file.is_some()
+            && matches!(ssh.auth, Some(SshAuth::Agent | SshAuth::Password))
+        {
+            ssh.identity_file = None;
+            warnings.push(WarningKind::DroppedParameter("ssh.identity_file".into()));
+        }
+        screen_ssh(&ssh)?;
         let user_ok = ssh.user.as_deref().is_none_or(valid_ssh_user);
         if !valid_ssh_host(&ssh.host) || !user_ok {
             return Err(SkipReason::SshTunnel(SshGap::BadHost));
@@ -290,13 +338,6 @@ impl ConnectionDraft {
         // The workspace refuses port 0, so a source's "unset" 0 becomes no port.
         if ssh.port == Some(0) {
             ssh.port = None;
-        }
-        let mut warnings = Vec::new();
-        if ssh.identity_file.is_some()
-            && matches!(ssh.auth, Some(SshAuth::Agent | SshAuth::Password))
-        {
-            ssh.identity_file = None;
-            warnings.push(WarningKind::DroppedParameter("ssh.identity_file".into()));
         }
         *slot = Some(ssh);
         Ok((self, warnings))
@@ -611,6 +652,56 @@ impl SshGap {
     }
 }
 
+/// The field of a source item that may hold a password.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportField {
+    /// The server host.
+    Host,
+    /// The server user.
+    User,
+    /// The database.
+    Database,
+    /// The SQLite file path, or the folder it is relative to.
+    Path,
+    /// A session setting.
+    Settings,
+    /// The SSH host.
+    SshHost,
+    /// The SSH user.
+    SshUser,
+    /// A jump host or its user.
+    SshJump,
+    /// The SSH private key's path.
+    SshIdentityFile,
+    /// The folder.
+    Folder,
+    /// The connection's name.
+    Name,
+    /// The query's title, or the name of its file or of a folder on the way to it.
+    QueryName,
+}
+
+impl ImportField {
+    /// The snake_case code used in reports.
+    pub fn code(self) -> &'static str {
+        match self {
+            ImportField::Host => "host",
+            ImportField::User => "user",
+            ImportField::Database => "database",
+            ImportField::Path => "path",
+            ImportField::Settings => "settings",
+            ImportField::SshHost => "ssh_host",
+            ImportField::SshUser => "ssh_user",
+            ImportField::SshJump => "ssh_jump",
+            ImportField::SshIdentityFile => "ssh_identity_file",
+            ImportField::Folder => "folder",
+            ImportField::Name => "name",
+            ImportField::QueryName => "query_name",
+        }
+    }
+}
+
 /// Why an item was skipped.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -649,6 +740,9 @@ pub enum SkipReason {
     EmptyQuery,
     /// The connection uses a Unix socket, which Dbento's MySQL driver cannot.
     UnixSocket,
+    /// A field may hold a password, which a workspace file must not; holds the field, never its
+    /// text.
+    MayHoldSecret(ImportField),
 }
 
 impl SkipReason {
@@ -672,6 +766,7 @@ impl SkipReason {
             SkipReason::CloudWorkspace => "cloud_workspace",
             SkipReason::EmptyQuery => "empty_query",
             SkipReason::UnixSocket => "unix_socket",
+            SkipReason::MayHoldSecret(_) => "may_hold_secret",
         }
     }
 
@@ -680,6 +775,7 @@ impl SkipReason {
         match self {
             SkipReason::UnsupportedDriver(s) | SkipReason::UnknownMacro(s) => Some(s),
             SkipReason::SshTunnel(gap) => Some(gap.code()),
+            SkipReason::MayHoldSecret(field) => Some(field.code()),
             SkipReason::MissingUrl
             | SkipReason::InvalidUrl
             | SkipReason::NoUser
@@ -740,6 +836,9 @@ pub enum WarningKind {
     ColorUnknown(String),
     /// The source skipped SSH host key checks; Dbento verifies the host key.
     SshHostKeyVerified,
+    /// A field that may hold a password was left out of an item that was imported; holds the
+    /// field, never its text.
+    LeftOut(ImportField),
 }
 
 impl WarningKind {
@@ -762,11 +861,12 @@ impl WarningKind {
             WarningKind::SecretUnreadable => "secret_unreadable",
             WarningKind::ColorUnknown(_) => "color_unknown",
             WarningKind::SshHostKeyVerified => "ssh_host_key_verified",
+            WarningKind::LeftOut(_) => "left_out",
         }
     }
 
-    /// The parameter or auth model name, the raw colour value, or the source TLS code for a TLS
-    /// change.
+    /// The parameter or auth model name, the colour value, the field left out, or the source TLS
+    /// code for a TLS change.
     pub fn detail(&self) -> Option<&str> {
         match self {
             WarningKind::DroppedParameter(s)
@@ -775,6 +875,7 @@ impl WarningKind {
             WarningKind::TlsStricter { from } | WarningKind::TlsWeaker { from } => {
                 Some(from.code())
             }
+            WarningKind::LeftOut(field) => Some(field.code()),
             WarningKind::PasswordInUrl
             | WarningKind::CaCertMissing
             | WarningKind::ClientCertMissing

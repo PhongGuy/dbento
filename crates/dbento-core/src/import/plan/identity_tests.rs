@@ -8,7 +8,7 @@ const ORDERS: &str = "dbento = 1\n[connections.orders]\nengine = \"postgres\"\nh
                       database = \"orders\"\nuser = \"app\"\n";
 
 fn read_only_pg(name: &str, host: &str) -> ImportedConnection {
-    let draft = ConnectionDraft::postgres(pg_fields(host), true);
+    let draft = ConnectionDraft::postgres(pg_fields(host), true).unwrap();
     ImportedConnection::new(
         format!("ro-{name}"),
         name.to_owned(),
@@ -127,7 +127,7 @@ fn port_5432_and_no_port_are_the_same_server() {
     let ws = ws_with(Some(ORDERS));
     let mut fields = pg_fields("db.example");
     fields.port = Some(5432);
-    let draft = ConnectionDraft::postgres(fields, false);
+    let draft = ConnectionDraft::postgres(fields, false).unwrap();
     let set = set_of(vec![ImportedConnection::new(
         "p".to_owned(),
         "orders".to_owned(),
@@ -215,7 +215,9 @@ fn a_connection_filed_in_another_folder_is_still_unchanged() {
     let old = format!("{ORDERS}folder = \"Mine\"\n");
     let ws = ws_with(Some(&old));
     let draft = ConnectionDraft::postgres(pg_fields("db.example"), false)
-        .with_folder(Some("Theirs".parse().unwrap()));
+        .unwrap()
+        .with_folder(Some("Theirs".parse().unwrap()))
+        .0;
     let set = set_of(vec![ImportedConnection::new(
         "u1".to_owned(),
         "orders".to_owned(),
@@ -243,7 +245,7 @@ fn my_fields(port: Option<u16>, database: Option<&str>) -> MysqlDraft {
 }
 
 fn mysql(name: &str, port: Option<u16>) -> ImportedConnection {
-    let draft = ConnectionDraft::mysql(my_fields(port, Some("orders")), false);
+    let draft = ConnectionDraft::mysql(my_fields(port, Some("orders")), false).unwrap();
     ImportedConnection::new(
         format!("my-{name}"),
         name.to_owned(),
@@ -292,7 +294,7 @@ fn mysql_matches_on_port_3306_and_never_matches_a_postgres_twin() {
 #[test]
 fn a_mysql_draft_is_written_as_engine_mysql_and_reopens() {
     let ws = ws_with(None);
-    let draft = ConnectionDraft::mysql(my_fields(Some(3306), None), false);
+    let draft = ConnectionDraft::mysql(my_fields(Some(3306), None), false).unwrap();
     let set = set_of(vec![ImportedConnection::new(
         "m".to_owned(),
         "Shop".to_owned(),
