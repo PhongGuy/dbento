@@ -9,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, App, ClipboardItem, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
     px,
 };
@@ -151,8 +151,8 @@ pub fn refusal_title(refusal: &Refusal) -> &'static str {
 
 /// While the last failure is a refusal, whatever the state: `team-refusal` (Role::Alert), a title
 /// `team-refusal-title`, one label per `Refusal::rows()` entry in order with id
-/// `part_id("team-refusal-row", "<ix>")`, and `team-refusal-retry` calling `TeamSession::retry`.
-/// None otherwise.
+/// `part_id("team-refusal-row", "<ix>")` in the scroll area `team-refusal-rows`, and
+/// `team-refusal-retry` calling `TeamSession::retry`. None otherwise.
 pub fn refusal_panel(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
     let refusal = session.read(cx).view()?.failed.as_ref()?.refusal.as_ref()?;
     let fg = cx.theme().foreground;
@@ -175,10 +175,40 @@ pub fn refusal_panel(session: &Entity<TeamSession>, cx: &App) -> Option<AnyEleme
                     refusal_title(refusal).to_owned(),
                     cx.theme().danger,
                 ))
-                .children(rows),
+                .child(bounded("team-refusal-rows", rows)),
         )
         .child(retry);
     Some(panel.into_any_element())
+}
+
+/// The most of a failure's text a banner shows before it scrolls: five lines, or five rows with the
+/// space between them.
+const REASON_HEIGHT: f32 = 98.;
+
+/// `lines` as scroll area `id`, at most [`REASON_HEIGHT`] high so the window keeps its room.
+fn bounded(id: impl Into<ElementId>, lines: impl IntoIterator<Item = AnyElement>) -> AnyElement {
+    v_flex()
+        .id(id)
+        .test_support()
+        .flex_none()
+        .gap_0p5()
+        .pr_3()
+        .max_h(px(REASON_HEIGHT))
+        .children(lines)
+        .scrolls(ScrollbarAxis::Vertical)
+        .always_shown()
+        .into_any_element()
+}
+
+/// A failure's `text` without its empty lines, as label `id` in the scroll area `area`.
+fn reason(
+    area: impl Into<ElementId>,
+    id: impl Into<ElementId>,
+    text: &str,
+    color: Hsla,
+) -> AnyElement {
+    let full: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    bounded(area, [label(id, full.join("\n"), color)])
 }
 
 fn retry_button(id: &'static str, says: &'static str, session: &Entity<TeamSession>) -> Button {
@@ -197,7 +227,12 @@ pub fn failure_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
     } else {
         (format!("Sync failed: {}", failed.text), "Retry")
     };
-    let text = label("team-failure-text", text, cx.theme().foreground);
+    let text = reason(
+        "team-failure-reason",
+        "team-failure-text",
+        &text,
+        cx.theme().foreground,
+    );
     let banner = banner_row("team-failure", cx)
         .role(Role::Alert)
         .test_support()
@@ -209,9 +244,10 @@ pub fn failure_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
 /// After a sign-out that failed: `team-sign-out-error` (Role::Alert) with the reason as
 /// `team-sign-out-error-text`, and `team-sign-out-error-dismiss`. None otherwise.
 pub fn sign_out_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
-    let text = label(
+    let text = reason(
+        "team-sign-out-error-reason",
         "team-sign-out-error-text",
-        format!("Cannot sign out: {}", session.read(cx).sign_out_error()?),
+        &format!("Cannot sign out: {}", session.read(cx).sign_out_error()?),
         cx.theme().foreground,
     );
     let session = session.clone();
@@ -434,8 +470,15 @@ fn conflict_row(
         row_text(open, at),
         cx.theme().foreground,
     );
-    let why = conflict.why.clone();
-    let why = why.map(|why| label(part_id("team-conflict-why", &key), why, cx.theme().danger));
+    let why = conflict.why.as_deref().map(|why| {
+        let (area, id) = ("team-conflict-reason", "team-conflict-why");
+        reason(
+            part_id(area, &key),
+            part_id(id, &key),
+            why,
+            cx.theme().danger,
+        )
+    });
     // The buttons go below the texts where they would leave these too little room.
     banner_row(part_id("team-conflict", &key), cx)
         .role(Role::Status)

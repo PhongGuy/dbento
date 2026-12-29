@@ -139,3 +139,20 @@ fn the_panel_is_centred_with_short_and_wrapped_rows(cx: &mut TestAppContext) {
     let narrow = centred_banner(cx, s.win, 560., "team-refusal", &texts, &buttons);
     assert!(narrow > wide, "it wraps: {narrow}");
 }
+
+#[gpui_kit::test]
+fn many_rows_scroll_beside_the_retry(cx: &mut TestAppContext) {
+    let fx = team_fx("write");
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "synced", |v| v.state == SyncState::Synced);
+    let said: String = (0..60)
+        .map(|n| format!("remote: potluck-error line {n}\n"))
+        .collect();
+    show(cx, &s, refused(&said));
+    let texts = ["team-refusal-title".into(), "team-refusal-rows".into()];
+    let buttons = ["team-refusal-retry".into()];
+    for width in [1280., 560.] {
+        let height = centred_banner(cx, s.win, width, "team-refusal", &texts, &buttons);
+        assert!((110. ..=135.).contains(&height), "{height} at {width}");
+    }
+}
