@@ -60,7 +60,7 @@ pub(crate) fn exact_number_ok(text: &str) -> bool {
 }
 
 // At least one character, every one an ASCII digit.
-fn ascii_digits(text: &str) -> bool {
+pub(super) fn ascii_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 

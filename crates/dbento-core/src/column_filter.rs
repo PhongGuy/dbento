@@ -21,6 +21,25 @@ pub enum CmpOp {
     Le,
 }
 
+impl CmpOp {
+    /// The operator as SQL writes it.
+    pub(crate) fn sql(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Ne => "<>",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+        }
+    }
+
+    /// Whether it asks which of two values comes first.
+    pub(crate) fn orders(self) -> bool {
+        !matches!(self, Self::Eq | Self::Ne)
+    }
+}
+
 /// What one field asks of its column.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]

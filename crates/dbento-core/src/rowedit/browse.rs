@@ -3,11 +3,12 @@
 
 use super::sql::{Affinity, pg_hex, sqlite_affinity};
 use super::{EditTarget, EditValue};
-use crate::Engine;
 use crate::format::{closes_unopened, stops_short};
 use crate::introspect::{quote_ident, quote_literal};
 use crate::ranges::statement_ranges;
+use crate::{ColumnFilter, Engine, FilterTextError};
 
+mod columns;
 mod sorted;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,8 @@ pub use sorted::{SortValue, keyset_refusal};
 pub struct Browse {
     /// SQL placed inside `WHERE (...)`; blank counts as no filter.
     pub filter: Option<String>,
+    /// The column filters, all of which a row must pass as well.
+    pub columns: Vec<ColumnFilter>,
     /// The column the rows are ordered by.
     pub sort: Option<Sort>,
     /// Continue after this key.
@@ -33,9 +36,15 @@ impl Browse {
     pub fn new(filter: Option<String>, sort: Option<Sort>) -> Self {
         Self {
             filter,
+            columns: Vec::new(),
             sort,
             after: None,
         }
+    }
+
+    /// The same browse with these column filters in place of its own.
+    pub fn with_columns(self, columns: Vec<ColumnFilter>) -> Self {
+        Self { columns, ..self }
     }
 
     /// The same browse, continued past the row keyed `after`.
@@ -133,6 +142,20 @@ pub enum BrowseError {
     /// that follow it.
     #[error("the filter closes a parenthesis it did not open")]
     Unbalanced,
+    /// A column filter's text does not read, or does not fit the column's type.
+    #[error("the filter on {column}: {reason}")]
+    ColumnFilter {
+        /// The filtered column.
+        column: String,
+        /// What is wrong with its text.
+        reason: FilterTextError,
+    },
+    /// A column filter names a column the target does not have.
+    #[error("no column {column} to filter")]
+    UnknownFilter {
+        /// The requested column.
+        column: String,
+    },
     /// The sort column's type has no ordering, so the engine would refuse the browse.
     #[error("column {column} cannot be sorted")]
     Unsortable {
@@ -160,9 +183,10 @@ pub enum BrowseError {
     },
 }
 
-/// The SELECT that browses `target`, one clause per line, refusing a filter that would make
-/// it more than one statement or leave a comment or quote open, as the engine's splitter sees it,
-/// that the engine may stop reading at a NUL, or that closes a parenthesis it did not open.
+/// The SELECT that browses `target`, one clause per line. It refuses a column filter that does not
+/// fit its column, and a filter that would make it more than one statement or leave a comment or
+/// quote open, as the engine's splitter sees it, that the engine may stop reading at a NUL, or that
+/// closes a parenthesis it did not open.
 /// On a stable-key target the order ends with the key, so pages split at the same rows.
 pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, BrowseError> {
     let engine = target.engine();
@@ -177,7 +201,7 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
     if let (Some(Continue::Union(branches)), Some(loc)) = (&keyset, &loc) {
         // Only a target with a rowid tiebreak continues through a union.
         let alias = target.row_tiebreak().ok_or(BrowseError::Keyset)?;
-        let sql = wrapped_union(target, browse, alias, loc, branches, &order);
+        let sql = wrapped_union(target, browse, alias, loc, branches, &order)?;
         contained(engine, &sql, browse)?;
         return Ok(sql);
     }
@@ -191,10 +215,9 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         sql.push_str(&format!("{}.", qualified(target)));
     }
     sql.push_str("*\n");
-    sql.push_str(&from_where(target, browse));
-    let filter = filter(browse);
+    let (from, joiner) = from_where(target, browse)?;
+    sql.push_str(&from);
     if let Some(Continue::Where(keyset)) = keyset {
-        let joiner = if filter.is_some() { "AND" } else { "WHERE" };
         sql.push_str(&format!("\n{joiner} {keyset}"));
     }
     if !order.is_empty() {
@@ -283,18 +306,13 @@ fn wrapped_union(
     loc: &str,
     branches: &[String],
     order: &[String],
-) -> String {
+) -> Result<String, BrowseError> {
     let engine = target.engine();
-    let joiner = if filter(browse).is_some() {
-        "AND"
-    } else {
-        "WHERE"
-    };
+    let (from, joiner) = from_where(target, browse)?;
     let head = format!(
-        "SELECT {} AS {}, *\n{}",
+        "SELECT {} AS {}, *\n{from}",
         quote_ident(engine, alias),
-        quote_ident(engine, loc),
-        from_where(target, browse)
+        quote_ident(engine, loc)
     );
     let parts: Vec<String> = branches
         .iter()
@@ -308,18 +326,19 @@ fn wrapped_union(
     // The row order holds because SQLite keeps a subquery's ORDER BY when the outer query has no
     // ORDER BY, join or aggregate; the test guarding it is
     // the_wrapped_continuation_merges_index_searches_without_a_sort.
-    format!(
+    Ok(format!(
         "SELECT {}\nFROM (\n{}\nORDER BY {}\n)",
         columns.join(", "),
         parts.join("\nUNION ALL\n"),
         order.join(", ")
-    )
+    ))
 }
 
 /// `SELECT count(*)` over the rows [`browse_sql`] would show, with its filter checked the same
 /// way; locators, sort and keyset change no count, so they are left out.
 pub fn browse_count_sql(target: &EditTarget, browse: &Browse) -> Result<String, BrowseError> {
-    let sql = format!("SELECT count(*)\n{}", from_where(target, browse));
+    let (from, _) = from_where(target, browse)?;
+    let sql = format!("SELECT count(*)\n{from}");
     contained(target.engine(), &sql, browse)?;
     Ok(sql)
 }
@@ -340,15 +359,24 @@ fn qualified(target: &EditTarget) -> String {
     )
 }
 
-/// `FROM [ONLY ]<target>` and the browse's filter as a `WHERE`. The filter goes in untrimmed
-/// on its own lines so a trailing `--` comment ends before `)`.
-fn from_where(target: &EditTarget, browse: &Browse) -> String {
+/// `FROM [ONLY ]<target>` with the browse's filter and column filters as a `WHERE`, and the word
+/// that joins one more condition. The filter goes in untrimmed on its own lines so a trailing
+/// `--` comment ends before `)`.
+fn from_where(target: &EditTarget, browse: &Browse) -> Result<(String, &'static str), BrowseError> {
     let only = if target.only() { "ONLY " } else { "" };
     let mut sql = format!("FROM {only}{}", qualified(target));
+    let mut joiner = "WHERE";
     if let Some(filter) = filter(browse) {
         sql.push_str(&format!("\nWHERE (\n{filter}\n)"));
+        joiner = "AND";
     }
-    sql
+    for filter in &browse.columns {
+        if let Some(condition) = columns::condition(target, filter)? {
+            sql.push_str(&format!("\n{joiner} {condition}"));
+            joiner = "AND";
+        }
+    }
+    Ok((sql, joiner))
 }
 
 /// The refusal [`browse_sql`] gives `filter` on an `engine` target, checked before a table is
