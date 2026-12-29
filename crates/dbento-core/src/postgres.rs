@@ -720,7 +720,7 @@ enum Request {
 enum Cut {
     #[default]
     None,
-    /// It ended a read, which is no news to anyone.
+    /// It ended a read or a write known to be saved, which is no news to anyone.
     Read,
     /// It ended a possible write, and no answer has said so yet.
     Untold,
@@ -2953,9 +2953,17 @@ impl PgStream {
             return;
         };
         if self.close_on_truncate {
-            // Noted before the abort, so no caller can find the session closed without it.
+            // Noted before the abort, so no caller can find the session closed without it. A write
+            // whose "done" was read after its commit is saved, and the cut leaves no doubt of it.
+            let saved = self.settles && self.completed.is_some();
             let may_have_written = self.may_write && !self.effect.abortable();
-            lock(&self.owed).ended_by_cut(may_have_written);
+            {
+                let mut owed = lock(&self.owed);
+                owed.ended_by_cut(may_have_written && !saved);
+                if saved {
+                    owed.open.store(false, Ordering::SeqCst);
+                }
+            }
             end_session(&self.owed, &self.abort);
             return;
         }

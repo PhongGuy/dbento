@@ -37,6 +37,8 @@ enum Flow {
     UpToComplete {
         end: bool,
     },
+    /// Passes everything up to and including the next row, then acts as `Hold`.
+    UpToRow,
     /// Passes whole messages up to the next error, already `seen` if there is none to wait for,
     /// and `ready` ReadyForQuery messages past it, then acts as `Hold`.
     PastError {
@@ -131,6 +133,7 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
             Flow::Cut => (0, true),
             Flow::UpToError { end } => up_to(b'E', end, &held, &flow),
             Flow::UpToComplete { end } => up_to(b'C', end, &held, &flow),
+            Flow::UpToRow => up_to(b'D', false, &held, &flow),
             Flow::PastError { seen, ready } => {
                 let (pass, next) = past_error(&held, seen, ready);
                 flow.send_replace(next);
@@ -1355,6 +1358,71 @@ async fn a_transaction_reads_as_gone_as_soon_as_a_cut_read_has_closed_the_sessio
         }
         assert_eq!(s.transaction_state(), TxnState::Unknown);
         closed(s).await.unwrap();
+    })
+    .await;
+}
+
+/// Drops the result of a one-row `INSERT ... RETURNING` on `t`, with a value if `bound`, that ends
+/// the session when cut, while its next batch waits for what the proxy holds under `flow`.
+async fn close_a_returning_insert(proxy: &Proxy, s: &mut Session, bound: bool, flow: Flow) {
+    let v = values(&[(named(":v"), Some("1"))]);
+    let mut script = if bound {
+        s.script_with("INSERT INTO t VALUES (:v) RETURNING k", &v)
+            .unwrap()
+    } else {
+        s.script("INSERT INTO t VALUES (1) RETURNING k")
+    };
+    let pending = script.next().await.unwrap().unwrap();
+    proxy.flow.send_replace(flow);
+    let mut limits = Limits::default();
+    limits.on_truncate = OnTruncate::Close;
+    let mut stream = pending.execute(limits).await.unwrap();
+    let row = stream.next_batch().await.unwrap();
+    assert!(row.is_some(), "the insert returned no row");
+    let end = tokio::time::timeout(Duration::from_millis(500), stream.next_batch()).await;
+    assert!(end.is_err(), "the insert ended through the hold");
+}
+
+/// Who hears of a session that ended under a write.
+#[derive(Debug, Clone, Copy)]
+enum Told {
+    ByNext,
+    BySettle,
+    ByClose,
+}
+
+// Without values the "done" comes after the commit, so once it is read the row is saved.
+#[tokio::test]
+async fn a_returning_write_closed_after_its_end_was_read_is_in_doubt_only_with_values() {
+    bounded(async {
+        let complete = Flow::UpToComplete { end: false };
+        for (label, bound, flow, doubted) in [
+            ("done", false, complete, false),
+            ("done with values", true, complete, true),
+            ("not done", false, Flow::UpToRow, true),
+        ] {
+            for told in [Told::ByNext, Told::BySettle, Told::ByClose] {
+                let (fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+                close_a_returning_insert(&proxy, &mut s, bound, flow).await;
+                assert_eq!(s.transaction_state(), TxnState::Unknown, "{label} {told:?}");
+                let r = match told {
+                    Told::ByNext => {
+                        let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+                        assert!(next.is_err(), "{label}: ran on a closed session");
+                        next.map(|_| ())
+                    }
+                    Told::BySettle => settled(&mut s).await,
+                    Told::ByClose => closed(s).await,
+                };
+                if doubted {
+                    assert!(unconfirmed(&r), "{label} {told:?}: {r:?}");
+                } else {
+                    assert!(r.is_ok() || plainly_closed(&r), "{label} {told:?}: {r:?}");
+                    let saved = fx.db.scalar("SELECT count(*)::text FROM t").await;
+                    assert_eq!(saved.as_deref(), Some("1"), "{label} {told:?}");
+                }
+            }
+        }
     })
     .await;
 }
