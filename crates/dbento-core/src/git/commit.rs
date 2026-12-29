@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use super::ahead::{Indexed, add_known, not_ahead, without_older};
 use super::deletes::before_save;
 use super::land::undo_landing;
 use super::shape::{
@@ -38,7 +39,8 @@ pub(super) const ALWAYS_LOCAL: [&str; 3] = [".dbento-export-*", "*.wal", "*.db3"
 /// folder, and with `LinkedFile` when such a file is a link or the like. A folder of new files may
 /// take a query's or snippet's place, but not a root file's. New files that are ignored, that are not
 /// regular files or that match [`ALWAYS_LOCAL`] stay local, and a new link or repository staged
-/// by hand stays staged. After an error the new files are unstaged again, as far as git can.
+/// by hand stays staged. A repository the team holds goes only when its checkout descends from the
+/// commit they have. After an error the new files are unstaged again, as far as git can.
 pub fn commit_pending(
     binding: &Binding,
     message: &str,
@@ -66,12 +68,12 @@ pub fn commit_pending(
     if usable.is_empty() {
         return Ok(false);
     }
-    let known = known(dir, &usable, opts)?;
+    let (known, repositories) = known(dir, &usable, opts)?;
     if !known.is_empty() {
+        let left_out = not_ahead(dir, repositories, opts)?;
         // The next step marks files with a conflict as settled, so this is the last look at them.
         ensure_on_branch(binding, opts)?;
-        let update = [&["add", "-u", "--"], known.as_slice()].concat();
-        local(&update, dir, opts)?;
+        add_known(dir, &known, &left_out, opts)?;
     }
     let new = new_files(dir, &usable, opts)?;
     if new.is_empty() {
@@ -104,16 +106,22 @@ fn usable(dir: &Path) -> Vec<&'static str> {
 }
 
 /// Those of `roots` that `add -u` can be given. Git fails on one the index holds nothing of, or
-/// only files marked skip-worktree.
-fn known<'a>(dir: &Path, roots: &[&'a str], opts: &GitOptions) -> Result<Vec<&'a str>, SyncError> {
-    let mut known = Vec::new();
+/// only files marked skip-worktree. With them come the repositories below them.
+fn known<'a>(
+    dir: &Path,
+    roots: &[&'a str],
+    opts: &GitOptions,
+) -> Result<(Vec<&'a str>, Vec<Indexed>), SyncError> {
+    let (mut known, mut repositories) = (Vec::new(), Vec::new());
     for root in roots {
-        let held = local(&["ls-files", "-v", "-z", "--", root], dir, opts)?;
-        if paths(&held).any(|entry| !entry.starts_with(b"S ") && !entry.starts_with(b"s ")) {
+        let held = local(&["ls-files", "-v", "-s", "-z", "--", root], dir, opts)?;
+        let is_there = |entry: &&[u8]| !entry.starts_with(b"S ") && !entry.starts_with(b"s ");
+        if paths(&held).any(|entry| is_there(&entry)) {
             known.push(*root);
         }
+        repositories.extend(paths(&held).filter(is_there).filter_map(Indexed::read));
     }
-    Ok(known)
+    Ok((known, repositories))
 }
 
 /// The tree a save would commit from what is on disk now, made in a copy of the index. Whatever is
@@ -139,13 +147,10 @@ pub(super) fn tree_on_disk(dir: &Path, opts: &GitOptions) -> Result<String, Sync
     }
     let aside = &opts.aside(copy);
     undo_deletes(dir, aside)?;
-    let known = known(dir, &WORKSPACE_PATHS, aside)?;
+    let (known, repositories) = known(dir, &WORKSPACE_PATHS, aside)?;
     if !known.is_empty() {
-        local(
-            &[&["add", "-u", "--"], known.as_slice()].concat(),
-            dir,
-            aside,
-        )?;
+        let left_out = not_ahead(dir, repositories, aside)?;
+        add_known(dir, &known, &left_out, aside)?;
     }
     let new = new_files(dir, &usable(dir), aside)?;
     if !new.is_empty() {
@@ -176,7 +181,7 @@ fn commit_staged(
     let changed = local(&[&diff, roots].concat(), dir, opts)?;
     // The commit reads every path from disk once more, so the shapes must still hold.
     check_shapes(dir, held)?;
-    let named = to_name(dir, held, &changed)?;
+    let named = without_older(dir, held, to_name(dir, held, &changed)?, opts)?;
     if named.is_empty() {
         return Ok(false);
     }

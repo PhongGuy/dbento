@@ -27,6 +27,8 @@ pub(super) struct Held {
     /// The path relative to the workspace, `/`-separated, as git's bytes.
     pub(super) path: Vec<u8>,
     kind: Kind,
+    /// The commit id of a repository.
+    pub(super) commit: Option<String>,
 }
 
 impl Held {
@@ -53,8 +55,13 @@ pub(super) fn held(
                 b"160" => Kind::Repository,
                 _ => Kind::File,
             };
+            let id = || {
+                let id = entry[..tab].rsplit(|&b| b == b' ').next()?;
+                Some(String::from_utf8_lossy(id).into_owned())
+            };
             Some(Held {
                 path: entry[tab + 1..].to_vec(),
+                commit: (kind == Kind::Repository).then(id).flatten(),
                 kind,
             })
         })
@@ -75,7 +82,7 @@ pub(super) fn check_shapes(dir: &Path, held: &[Held]) -> Result<(), SyncError> {
             });
         }
     }
-    for Held { path, kind } in held {
+    for Held { path, kind, .. } in held {
         let at = on_disk(dir, path);
         let Ok(meta) = at.symlink_metadata() else {
             continue;
@@ -96,7 +103,7 @@ pub(super) fn check_shapes(dir: &Path, held: &[Held]) -> Result<(), SyncError> {
 }
 
 /// Whether git takes the folder at `path` for a repository of its own.
-fn is_repository(path: &Path) -> bool {
+pub(super) fn is_repository(path: &Path) -> bool {
     path.join(".git").symlink_metadata().is_ok()
 }
 

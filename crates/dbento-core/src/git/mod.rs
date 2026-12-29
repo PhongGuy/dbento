@@ -1,6 +1,7 @@
 //! Team mode's git layer: one hardened runner for every git call, and reading what a Potluck
 //! server says when it refuses a push.
 
+mod ahead;
 mod base;
 mod clone;
 mod commit;

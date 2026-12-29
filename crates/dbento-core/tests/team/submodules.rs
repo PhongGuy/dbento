@@ -340,3 +340,127 @@ fn a_name_no_shell_takes_as_printed_gets_no_command() {
         assert!(open_conflicts(&sb, &w).is_empty(), "{rel}");
     }
 }
+
+#[test]
+fn a_move_i_pulled_is_never_sent_back_and_my_next_one_goes() {
+    // As a pattern the name would keep the query out too.
+    let rel = "queries/l*";
+    let real = checked_out(rel);
+    let Real {
+        sb,
+        w,
+        first,
+        ours,
+        team,
+        ..
+    } = &real;
+    let lib = w.join(rel);
+    real.team_moves(rel, team);
+    synced(sb, w);
+    for n in 0..2 {
+        write(w, "queries/lx.sql", &format!("{n}\n"));
+        synced(sb, w);
+        let sent = sb.origin_show("queries/lx.sql");
+        assert_eq!(sent, Some(format!("{n}\n")));
+        assert_eq!(team_holds(sb, rel), format!("160000 commit {team}"));
+        assert_eq!(sb.rev(&lib, "HEAD"), *first, "my checkout is mine");
+        assert_eq!(sb.git(w, &["diff", "--cached", "--name-only"]), "");
+    }
+    // Neither does one beside the team's.
+    sb.git(&lib, &["checkout", "-q", ours]);
+    synced(sb, w);
+    assert_eq!(team_holds(sb, rel), format!("160000 commit {team}"));
+
+    sb.git(&lib, &["checkout", "-q", team]);
+    let next = commit(sb, &lib, "next");
+    synced(sb, w);
+    assert_eq!(team_holds(sb, rel), format!("160000 commit {next}"));
+    std::fs::remove_dir_all(&lib).unwrap();
+    synced(sb, w);
+    assert_eq!(team_holds(sb, rel), "", "a delete still goes");
+}
+
+#[test]
+fn a_submodule_in_queries_both_sides_moved_stays_the_team_s_until_i_send_mine() {
+    let rel = "queries/my lib";
+    let real = checked_out(rel);
+    let Real {
+        sb, w, ours, team, ..
+    } = &real;
+    sb.git(&w.join(rel), &["checkout", "-q", ours]);
+    real.team_moves(rel, team);
+    conflicted(sb, w);
+    for n in 0..2 {
+        write(w, "queries/mine.sql", &format!("{n}\n"));
+        synced(sb, w);
+        assert_eq!(team_holds(sb, rel), format!("160000 commit {team}"));
+        assert_eq!(open_conflicts(sb, w).len(), 1);
+    }
+    use_yours(sb, w);
+    settle(sb, w, rel, Settle::new(Resolution::TakeTheirs)).unwrap();
+    for _ in 0..2 {
+        synced(sb, w);
+        assert_eq!(team_holds(sb, rel), format!("160000 commit {ours}"));
+    }
+    assert!(open_conflicts(sb, w).is_empty());
+}
+
+#[test]
+fn a_save_between_the_commands_leaves_the_staged_commit_to_them() {
+    let rel = "queries/lib";
+    let real = checked_out(rel);
+    let Real {
+        sb,
+        w,
+        first,
+        ours,
+        team,
+        ..
+    } = &real;
+    real.team_moves(rel, team);
+    synced(sb, w);
+    let entry = format!("160000,{ours},{rel}");
+    // With an older commit checked out, and with the staged one.
+    for checked in [first, ours] {
+        sb.git(&w.join(rel), &["checkout", "-q", checked]);
+        sb.git(w, &["update-index", "--cacheinfo", &entry]);
+        write(w, "queries/mine.sql", checked);
+        synced(sb, w);
+        assert_eq!(team_holds(sb, rel), format!("160000 commit {team}"));
+        let staged = sb.git(w, &["ls-files", "-s", "--", rel]);
+        assert!(staged.contains(ours), "{staged}");
+    }
+    sb.git(w, &["commit", "-qm", "mine"]);
+    synced(sb, w);
+    assert_eq!(team_holds(sb, rel), format!("160000 commit {ours}"));
+}
+
+#[test]
+fn a_repository_that_lacks_the_team_s_commit_is_left_out_of_a_save() {
+    let rel = "queries/lib";
+    let real = checked_out(rel);
+    let Real { sb, w, .. } = &real;
+    point(sb, w, rel, Some(BASE));
+    write(w, "queries/mine.sql", "mine\n");
+    synced(sb, w);
+    assert_eq!(team_holds(sb, rel), format!("160000 commit {BASE}"));
+    assert_eq!(sb.origin_show("queries/mine.sql").unwrap(), "mine\n");
+}
+
+#[test]
+fn a_workspace_without_a_repository_asks_git_nothing_more() {
+    let sb = Sandbox::new();
+    sb.origin();
+    let w = sb.clone_as("w");
+    write(&w, "queries/a.sql", "select 2;\n");
+    let log = sb.path().join("calls");
+    let body = format!(
+        "printf '%s\\n' \"$*\" >> '{}'\nexec \"$real\" \"$@\"",
+        log.display()
+    );
+    let saved = dbento_core::commit_pending(&binding(&w), "save", &sb.wrapped(&body));
+    assert!(saved.unwrap());
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(!calls.contains("merge-base"), "{calls}");
+    assert_eq!(calls.lines().count(), 27, "{calls}");
+}
