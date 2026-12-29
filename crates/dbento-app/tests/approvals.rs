@@ -4,9 +4,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::support::{Started, answer_id, click_id, label_of, present, started, wait_real};
 use dbento_app::app::AppPaths;
 use dbento_app::approvals::{
-    AGAIN_NOTE, ANSWER_HOLD, APPROVAL_POLL, CHANGED_NOTE, Countdown, answered_elsewhere_notice,
-    approve_is_danger, approved_notice, class_label, countdown, countdown_line, denied_notice,
-    headline, next_pending, pending_count, too_late_notice,
+    AGAIN_NOTE, ANSWER_HOLD, APPROVAL_POLL, CHANGED_NOTE, Countdown, Standing,
+    answered_elsewhere_notice, approve_is_danger, approved_notice, class_label, countdown,
+    countdown_line, denied_notice, headline, next_pending, pending_count, standing_after,
+    too_late_notice,
 };
 use dbento_app::confirm::DIALOG_TOP;
 use dbento_app::ui::NoticeKind;
@@ -305,9 +306,46 @@ fn approve_is_red_only_for_production_or_unguarded_writes() {
 #[test]
 fn the_approved_notice_says_what_to_do_next() {
     assert_eq!(
-        approved_notice().text.to_string(),
+        approved_notice(Standing::Same).text.to_string(),
         "Approved. A waiting AI call runs it now; otherwise ask your AI to retry the same call."
     );
+}
+
+const CHANGED_SINCE: &str = ", but the connection has changed since the AI asked, and the approval does not cover it as it is now. The AI has to ask again.";
+const GONE_SINCE: &str = ", but the connection cannot be found or its workspace cannot be opened, so the AI cannot run this now.";
+const ONLY_A_SESSION: &str = ". A waiting AI call runs it only if the connection still reaches the target you approved. If no call is waiting, ask your AI to retry the same call.";
+
+#[test]
+fn both_approved_notices_say_where_the_connection_stands() {
+    for (standing, rest, kind) in [
+        (Standing::Changed, CHANGED_SINCE, NoticeKind::Warning),
+        (Standing::Gone, GONE_SINCE, NoticeKind::Warning),
+        (Standing::NeedsSession, ONLY_A_SESSION, NoticeKind::Success),
+    ] {
+        let here = approved_notice(standing);
+        assert_eq!((here.text, here.kind), (format!("Approved{rest}"), kind));
+        let there = answered_elsewhere_notice(Verdict::Approved, standing);
+        let text = format!("Already approved in another window{rest}");
+        assert_eq!((there.text, there.kind), (text, kind));
+        assert_eq!(
+            answered_elsewhere_notice(Verdict::Denied, standing).text,
+            DENIED_ELSEWHERE,
+            "a denial says nothing about the connection"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_read_that_hangs_or_fails_keeps_the_last_standing() {
+    use std::future::{pending, ready};
+    let hung = standing_after(pending(), ready(()), Standing::Changed).await;
+    assert_eq!(hung, Standing::Changed, "the cap ends a hung read");
+    let failed = standing_after(ready(None), pending(), Standing::Gone).await;
+    assert_eq!(failed, Standing::Gone, "a failed read tells nothing new");
+    let ws = tempfile::tempdir().unwrap();
+    let read = shown_for(ws.path(), "pg");
+    let fresh = standing_after(ready(Some(read)), pending(), Standing::Same).await;
+    assert_eq!(fresh, Standing::Gone, "a fresh reading decides");
 }
 
 #[gpui_kit::test]
@@ -639,7 +677,7 @@ const ANSWERED_ELSEWHERE: &str = "Already answered in another window.";
 
 #[test]
 fn the_answered_elsewhere_notice_names_only_what_the_store_shows() {
-    let text = |v| answered_elsewhere_notice(v).text;
+    let text = |v| answered_elsewhere_notice(v, Standing::Same).text;
     assert_eq!(text(Verdict::Approved), APPROVED_ELSEWHERE);
     assert_eq!(text(Verdict::Denied), DENIED_ELSEWHERE);
     assert_eq!(text(Verdict::Unknown), ANSWERED_ELSEWHERE);
@@ -1016,6 +1054,108 @@ fn approve_stays_enabled_on_a_changed_connection(cx: &mut TestAppContext) {
     let other = dbento_core::approval_id(s.dir.path(), "calm", DELETE1, &now);
     assert_ne!(other, r.id());
     assert_eq!(store(&s).claim(&other).unwrap(), Claim::None);
+}
+
+fn remove_calm(s: &Started) {
+    write_toml(
+        s,
+        &TOML.replace("[connections.calm]", "[connections.other]"),
+    );
+}
+fn lock_calm(s: &Started) {
+    write_toml(
+        s,
+        &TOML.replace("path = \"c.db\"", "path = \"c.db\"\nread_only = true"),
+    );
+}
+
+/// `change` happens under an open dialog, seen by a poll before the click only when `polled`; the
+/// notice after Approve must read `notice`, and the approval is stored all the same.
+fn approving_after(cx: &mut TestAppContext, change: fn(&Started), polled: bool, notice: &str) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    change(&s);
+    if polled {
+        tick(cx);
+    }
+    // `answer_id` stays inside one poll, so an unpolled change is still unseen at the click.
+    let seen = present(cx, s.win, "approval-changed") || present(cx, s.win, "approval-unknown");
+    assert_eq!(seen, polled, "whether the dialog shows the change");
+    answer_id(cx, s.win, "approval-approve");
+    let shown = label_of(cx, s.win, "notice");
+    assert_eq!(shown.as_deref(), Some(notice), "the notice after Approve");
+    let claim = store(&s).claim(r.id()).unwrap();
+    assert_eq!(claim, Claim::Granted, "the approval is stored all the same");
+}
+
+#[gpui_kit::test]
+fn approving_a_changed_connection_says_the_ai_must_ask_again(cx: &mut TestAppContext) {
+    approving_after(cx, swap_calm, true, &format!("Approved{CHANGED_SINCE}"));
+}
+
+#[gpui_kit::test]
+fn a_change_between_the_last_poll_and_the_click_shows_in_the_notice(cx: &mut TestAppContext) {
+    approving_after(cx, swap_calm, false, &format!("Approved{CHANGED_SINCE}"));
+}
+
+#[gpui_kit::test]
+fn a_connection_locked_just_before_the_click_shows_in_the_notice(cx: &mut TestAppContext) {
+    approving_after(cx, lock_calm, false, &format!("Approved{CHANGED_SINCE}"));
+}
+
+#[gpui_kit::test]
+fn approving_a_removed_connection_says_it_cannot_run(cx: &mut TestAppContext) {
+    approving_after(cx, remove_calm, true, &format!("Approved{GONE_SINCE}"));
+}
+
+#[gpui_kit::test]
+fn a_removal_between_the_last_poll_and_the_click_shows_in_the_notice(cx: &mut TestAppContext) {
+    approving_after(cx, remove_calm, false, &format!("Approved{GONE_SINCE}"));
+}
+
+/// Another window approves, then `change` happens; this window learns of the approval from its
+/// own late Deny when `clicks`, else from its poll.
+fn approved_elsewhere_after(
+    cx: &mut TestAppContext,
+    change: fn(&Started),
+    clicks: bool,
+    rest: &str,
+) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    store(&s).decide(r.id(), Decision::Approve).unwrap();
+    change(&s);
+    if clicks {
+        answer_id(cx, s.win, "approval-deny");
+    } else {
+        tick(cx);
+    }
+    assert!(!present(cx, s.win, "approval-dialog"), "the dialog closes");
+    let notice = format!("Already approved in another window{rest}");
+    let shown = label_of(cx, s.win, "notice");
+    assert_eq!(shown, Some(notice), "the notice on their approval");
+}
+
+#[gpui_kit::test]
+fn a_late_answer_after_an_approval_elsewhere_shows_the_change(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, swap_calm, true, CHANGED_SINCE);
+}
+
+#[gpui_kit::test]
+fn a_late_answer_after_an_approval_elsewhere_shows_the_removal(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, remove_calm, true, GONE_SINCE);
+}
+
+#[gpui_kit::test]
+fn a_dialog_closed_by_an_approval_elsewhere_shows_the_change(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, swap_calm, false, CHANGED_SINCE);
+}
+
+#[gpui_kit::test]
+fn a_dialog_closed_by_an_approval_elsewhere_shows_the_removal(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, remove_calm, false, GONE_SINCE);
 }
 
 #[gpui_kit::test]
@@ -1600,10 +1740,13 @@ async fn a_tunnel_reads_as_changed_only_when_its_settings_did() {
         s.request
     );
     assert_eq!((s.engine, s.changed), (Some(Engine::Postgres), false));
+    assert_eq!(s.standing(), Standing::NeedsSession);
     let edited = text.replace("tls = \"off\"", "tls = \"off\"\nstatement_timeout = \"5s\"");
     assert_ne!(edited, text);
     std::fs::write(&toml, edited).unwrap();
-    assert!(next_pending(store.dir()).unwrap().changed);
+    let s = next_pending(store.dir()).unwrap();
+    assert!(s.changed);
+    assert_eq!(s.standing(), Standing::Changed);
 }
 
 const RLO_SQL: &str = "DELETE FROM t WHERE id = 1 \u{202E}-- x";
@@ -1723,7 +1866,7 @@ fn the_countdown_line_reads_as_the_dialog_shows_it() {
 
 #[test]
 fn a_withdrawn_request_says_the_ai_stopped_waiting() {
-    let n = answered_elsewhere_notice(Verdict::Withdrawn);
+    let n = answered_elsewhere_notice(Verdict::Withdrawn, Standing::Same);
     assert_eq!(n.text, WITHDRAWN);
     assert_eq!(n.kind, NoticeKind::Info);
     assert_eq!(too_late_notice().text, TOO_LATE);

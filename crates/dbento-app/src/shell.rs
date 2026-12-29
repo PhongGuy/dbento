@@ -57,9 +57,9 @@ use crate::app::{
     WindowState, WorkspaceSession, recent_status,
 };
 use crate::approvals::{
-    APPROVAL_POLL, Answer, Shown, answered_elsewhere_notice, approved_notice, ask_approval,
-    denied_notice, next_pending, pending_requests, read_again, still_pending, too_late_notice,
-    verdict_of, waiting_until,
+    APPROVAL_POLL, Answer, Shown, Standing, answered_elsewhere_notice, approved_notice,
+    ask_approval, denied_notice, next_pending, pending_requests, read_again, standing_after,
+    still_pending, too_late_notice, verdict_of, waiting_until,
 };
 use crate::approvals_panel::{ApprovalsPanel, ApprovalsPanelEvent, Decided, Outcome};
 use crate::browse::BrowseEvent;
@@ -313,7 +313,7 @@ fn ask_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) -> 
                         }) else {
                             return;
                         };
-                        let rereading = reread_shown(dir.clone(), shown, cx);
+                        let rereading = reread_shown(dir.clone(), Rc::clone(&shown), cx);
                         let bg = cx.background_executor().clone();
                         let answer = std::pin::pin!(asked.answer.recv());
                         let gone = std::pin::pin!(watch_shown(
@@ -326,19 +326,27 @@ fn ask_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) -> 
                             Either::Left((answer, _)) => answer.ok(),
                             Either::Right(_) => {
                                 let verdict = read_verdict(&dir, &request, &bg).await;
+                                // The dialog closes before the read below, which can take a while.
                                 let _ = this.update_in(cx, |shell, window, cx| {
                                     asked.close(window, cx);
                                     if verdict == Verdict::Withdrawn {
                                         shell.approvals_no_response(request.clone(), cx);
                                     }
-                                    ui::notice(window, cx, answered_elsewhere_notice(verdict));
+                                });
+                                let last = shown.borrow().standing();
+                                let standing =
+                                    standing_for(verdict, &dir, &request, last, &bg).await;
+                                let _ = this.update_in(cx, |_, window, cx| {
+                                    let notice = answered_elsewhere_notice(verdict, standing);
+                                    ui::notice(window, cx, notice);
                                 });
                                 None
                             }
                         };
                         drop(rereading);
                         if let Some(answered) = answered {
-                            record_answer(&this, &dir, request, answered, cx).await;
+                            let last = shown.borrow().standing();
+                            record_answer(&this, &dir, request, answered, last, cx).await;
                         }
                         continue;
                     }
@@ -422,11 +430,13 @@ fn serve_ssh_prompts(ssh: &SshContext, window: &mut Window, cx: &mut Context<She
 // Records this window's answer to the filing on screen. A recorded answer joins the list;
 // one that lost to another window shows the winner, and one that lost to the AI giving up
 // says it came too late and joins the list unanswered; any other failure goes to stderr.
+// `last` is where the dialog last saw the connection stand.
 async fn record_answer(
     this: &WeakEntity<Shell>,
     dir: &Path,
     request: ApprovalRequest,
     answered: Answer,
+    last: Standing,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) {
     let bg = cx.background_executor().clone();
@@ -441,24 +451,27 @@ async fn record_answer(
         .await;
     match recorded {
         Ok(()) => {
-            let _ = this.update_in(cx, |shell, window, cx| {
-                shell.approvals_decided(request, decision, cx);
-                if decision == Decision::Approve {
-                    ui::notice(window, cx, approved_notice());
-                } else if decision == Decision::Deny {
-                    ui::notice(window, cx, denied_notice(reason_given));
-                }
+            // The list takes the answer at once; only the notice waits for the reading.
+            let _ = this.update_in(cx, |shell, _, cx| {
+                shell.approvals_decided(request.clone(), decision, cx);
             });
+            let notice = match decision {
+                Decision::Approve => approved_notice(standing_now(dir, &request, last, &bg).await),
+                Decision::Deny => denied_notice(reason_given),
+                _ => return,
+            };
+            let _ = this.update_in(cx, |_, window, cx| ui::notice(window, cx, notice));
         }
         // The first answer stands; this window shows it instead of its own.
         Err(ApprovalError::NotPending { .. }) => {
             let verdict = read_verdict(dir, &request, &bg).await;
+            let standing = standing_for(verdict, dir, &request, last, &bg).await;
             let _ = this.update_in(cx, |shell, window, cx| {
                 if verdict == Verdict::Withdrawn {
                     shell.approvals_no_response(request, cx);
                     ui::notice(window, cx, too_late_notice());
                 } else {
-                    ui::notice(window, cx, answered_elsewhere_notice(verdict));
+                    ui::notice(window, cx, answered_elsewhere_notice(verdict, standing));
                 }
             });
         }
@@ -532,6 +545,38 @@ async fn read_verdict(
 ) -> dbento_core::Verdict {
     let (dir, request) = (dir.to_path_buf(), request.clone());
     bg.spawn(async move { verdict_of(&dir, &request) }).await
+}
+
+// How long a notice waits to learn where the connection stands now. A path that hangs must hold
+// up neither the notice nor the next request.
+const STANDING_CAP: Duration = Duration::from_secs(1);
+
+// Where `request`'s connection stands now, read again since the click can be a whole poll newer
+// than the dialog's last reading; that `last` one when the read fails or hangs.
+async fn standing_now(
+    dir: &Path,
+    request: &ApprovalRequest,
+    last: Standing,
+    bg: &BackgroundExecutor,
+) -> Standing {
+    let (dir, request) = (dir.to_path_buf(), request.clone());
+    let read = bg.spawn(async move { read_again(&dir, request) });
+    standing_after(read, bg.timer(STANDING_CAP), last).await
+}
+
+// `standing_now` for an approval; any other verdict says nothing about the connection.
+async fn standing_for(
+    verdict: Verdict,
+    dir: &Path,
+    request: &ApprovalRequest,
+    last: Standing,
+    bg: &BackgroundExecutor,
+) -> Standing {
+    if verdict == Verdict::Approved {
+        standing_now(dir, request, last, bg).await
+    } else {
+        last
+    }
 }
 
 // One answer of this session. `tentative` marks a first Expired reading not yet shown.

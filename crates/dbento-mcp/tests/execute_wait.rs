@@ -306,6 +306,26 @@ async fn a_target_changed_mid_wait_files_a_new_request_and_runs_nothing() {
 }
 
 #[tokio::test]
+async fn a_connection_removed_mid_wait_runs_nothing_and_keeps_the_approval() {
+    let server = waiting(Duration::from_secs(10)).await;
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    let toml = server.root().join("dbento.toml");
+    std::fs::write(&toml, "dbento = 1\n").unwrap();
+    server
+        .approvals()
+        .decide(request.id(), Decision::Approve)
+        .unwrap();
+    let e = error_of(&finish(handle).await);
+    assert_eq!(e["code"], "no_connection", "{e}");
+    assert_eq!(server.count("SELECT count(*) FROM t"), 2);
+    assert_eq!(
+        server.approvals().grant_state(request.id()),
+        GrantState::Waiting
+    );
+}
+
+#[tokio::test]
 async fn a_connection_made_read_only_mid_wait_runs_nothing() {
     let server = waiting(Duration::from_secs(10)).await;
     let handle = server.start_call("execute", call(DELETE)).await;

@@ -10,6 +10,7 @@ use dbento_core::{
     ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, TargetMatch,
     Unguarded, Verdict, Workspace, Writes, display_sql, has_hidden_sql_chars, statement_label,
 };
+use futures_util::future::{Either, select};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -65,9 +66,51 @@ pub struct Shown {
     pub unknown: bool,
     /// The connection resolves, but to another target than the request's.
     pub changed: bool,
+    /// The settings are the request's, but only a session can tell what they reach now.
+    pub needs_session: bool,
     /// The same call was approved for another target, with that approval given or used within the
     /// hour.
     pub approved_elsewhere: bool,
+}
+
+/// Where a request's connection stands against the target its approval covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// It still is that target.
+    Same,
+    /// It is another target now, or has other settings.
+    Changed,
+    /// It cannot be found, or its workspace cannot be opened.
+    Gone,
+    /// Its settings are the same, and only a session can tell what it reaches.
+    NeedsSession,
+}
+
+impl Shown {
+    /// Where the connection stood at this reading.
+    pub fn standing(&self) -> Standing {
+        if self.unknown {
+            Standing::Gone
+        } else if self.changed {
+            Standing::Changed
+        } else if self.needs_session {
+            Standing::NeedsSession
+        } else {
+            Standing::Same
+        }
+    }
+}
+
+/// The standing `read` finds, or `last` when it fails or `cap` ends first, as on a hung path.
+pub async fn standing_after(
+    read: impl Future<Output = Option<Shown>>,
+    cap: impl Future<Output = ()>,
+    last: Standing,
+) -> Standing {
+    match select(std::pin::pin!(read), std::pin::pin!(cap)).await {
+        Either::Left((shown, _)) => shown.map_or(last, |s| s.standing()),
+        Either::Right(_) => last,
+    }
 }
 
 /// The oldest pending request under `dir` (pruning as `pending()` does), or None when there
@@ -94,12 +137,9 @@ fn shown(store: &ApprovalStore, request: ApprovalRequest) -> Shown {
         .and_then(|ws| ws.connection(request.connection()).map(|c| c.into_owned()));
     let unknown = current.is_none();
     // What only a session can tell is not a known change; the run's own session settles it.
-    let changed = current.as_ref().is_some_and(|c| {
-        !matches!(
-            request.target().compare(&ApprovalTarget::of(c)),
-            TargetMatch::Same | TargetMatch::NeedsSession
-        )
-    });
+    let found = (current.as_ref()).map(|c| request.target().compare(&ApprovalTarget::of(c)));
+    let needs_session = found == Some(TargetMatch::NeedsSession);
+    let changed = found.is_some_and(|m| m != TargetMatch::Same) && !needs_session;
     let (engine, color, production) = match current {
         Some(c) if !changed => (Some(c.engine()), c.effective_color(), c.is_production()),
         _ => (None, None, true),
@@ -113,6 +153,7 @@ fn shown(store: &ApprovalStore, request: ApprovalRequest) -> Shown {
         production,
         unknown,
         changed,
+        needs_session,
     }
 }
 
@@ -253,13 +294,35 @@ pub fn approve_is_danger(production: bool, unguarded: &[Unguarded]) -> bool {
     production || !unguarded.is_empty()
 }
 
-/// The notice shown once an Approve is recorded: a waiting call runs it, otherwise the AI retries.
-pub fn approved_notice() -> Notice {
+/// The notice shown once an Approve is recorded: what a waiting call does with it, given where the
+/// connection stands, and when the AI has to ask or try again.
+pub fn approved_notice(standing: Standing) -> Notice {
+    approval_notice("Approved", standing)
+}
+
+// `lead` says who approved; the rest follows from the standing alone.
+fn approval_notice(lead: &str, standing: Standing) -> Notice {
+    let (rest, kind) = match standing {
+        Standing::Same => (
+            ". A waiting AI call runs it now; otherwise ask your AI to retry the same call.",
+            NoticeKind::Success,
+        ),
+        Standing::NeedsSession => (
+            ". A waiting AI call runs it only if the connection still reaches the target you approved. If no call is waiting, ask your AI to retry the same call.",
+            NoticeKind::Success,
+        ),
+        Standing::Changed => (
+            ", but the connection has changed since the AI asked, and the approval does not cover it as it is now. The AI has to ask again.",
+            NoticeKind::Warning,
+        ),
+        Standing::Gone => (
+            ", but the connection cannot be found or its workspace cannot be opened, so the AI cannot run this now.",
+            NoticeKind::Warning,
+        ),
+    };
     Notice {
-        text:
-            "Approved. A waiting AI call runs it now; otherwise ask your AI to retry the same call."
-                .to_owned(),
-        kind: NoticeKind::Success,
+        text: format!("{lead}{rest}"),
+        kind,
     }
 }
 
@@ -278,13 +341,13 @@ pub fn denied_notice(reason_given: bool) -> Notice {
 }
 
 /// The notice for a request another window answered first. It names a side only when the
-/// store recorded one, so it never says approved for a denial or the reverse.
-pub fn answered_elsewhere_notice(verdict: Verdict) -> Notice {
+/// store recorded one, so it never says approved for a denial or the reverse. Only an approval
+/// speaks of the connection, by its `standing`.
+pub fn answered_elsewhere_notice(verdict: Verdict, standing: Standing) -> Notice {
     let (text, kind) = match verdict {
-        Verdict::Approved => (
-            "Already approved in another window. A waiting AI call runs it now; otherwise ask your AI to retry the same call.",
-            NoticeKind::Success,
-        ),
+        Verdict::Approved => {
+            return approval_notice("Already approved in another window", standing);
+        }
         Verdict::Denied => ("Already denied in another window.", NoticeKind::Info),
         Verdict::Withdrawn => (
             "The AI stopped waiting, so the request closed. If it asks again, a new request appears.",
