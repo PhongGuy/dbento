@@ -1,7 +1,7 @@
 #![cfg(unix)]
 use crate::holder::Holder;
 use crate::potluck::{answer, blocking, fresh_token, me, ws};
-use crate::support::{Sandbox, open_conflicts, read, saved, write};
+use crate::support::{Sandbox, read, saved, write};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
     AccountRecord, ApiError, FolderSync, FolderSyncError, JoinError, MemoryTokenStore, Resolution,
@@ -737,7 +737,10 @@ mod unix {
         std::fs::write(&file, "old").unwrap();
         chmod(&file, 0o640);
         e.keep("a.txt", Mine::Copy);
-        let copy = open_conflicts(&e.sb, &e.ws).remove(0).copy.unwrap();
+        let copy = crate::support::open_conflicts(&e.sb, &e.ws)
+            .remove(0)
+            .copy
+            .unwrap();
         std::fs::remove_file(&copy).unwrap();
         std::fs::hard_link(long, &copy).unwrap();
         let got = e.resolve("a.txt", Resolution::KeepMine).await.unwrap_err();
