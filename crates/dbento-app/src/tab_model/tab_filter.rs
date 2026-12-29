@@ -98,10 +98,9 @@ pub(super) fn refiltered(
 }
 
 impl TabModel {
-    /// Browses with the WHERE text `filter` and the applied column filters; typing in the fields
-    /// stays. A refused filter shows as `filter_error`, and a valid one with edits staged asks
-    /// `Discard::Filter` instead. A deferred browse takes a filter `check_filter` accepts and
-    /// loads now, as an explicit run. False without a browse, when refused, or when it asks.
+    /// Browses with the WHERE text `filter` and the applied column filters; typed texts stay. A
+    /// deferred browse loads with it now. False without a browse, when refused (`filter_error`
+    /// says why), or when staged edits make it ask `Discard::Filter`.
     pub fn apply_filter(&mut self, filter: &str, cx: &mut Context<Self>) -> bool {
         self.browse_with(filter, self.column_filters().to_vec(), cx)
     }

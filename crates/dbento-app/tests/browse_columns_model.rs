@@ -201,7 +201,7 @@ fn a_walk_back_replaces_the_fields_or_says_which_filter_does_not_fit(cx: &mut Te
     // Every builder starts from the whole browse, so a state keeps its columns through each.
     let state = BrowseState::new(target, Browse::default().with_columns(kept.clone())).unwrap();
     let state = state
-        .with_filter("id > 1")
+        .with_filters("id > 1", kept.clone())
         .unwrap()
         .with_next_sort("n")
         .unwrap();

@@ -26,7 +26,7 @@ fn a_state_keeps_its_sql_in_step_with_filter_and_sort() {
     let t = edit_target(&fx, "t");
     let s = BrowseState::new(t.clone(), Browse::default()).unwrap();
     assert_eq!(s.sql(), "SELECT *\nFROM main.t\nORDER BY id ASC");
-    let s = s.with_filter("id > 1").unwrap();
+    let s = s.with_filters("id > 1", Vec::new()).unwrap();
     assert_eq!(
         s.sql(),
         "SELECT *\nFROM main.t\nWHERE (\nid > 1\n)\nORDER BY id ASC"
@@ -37,15 +37,18 @@ fn a_state_keeps_its_sql_in_step_with_filter_and_sort() {
         "SELECT *\nFROM main.t\nWHERE (\nid > 1\n)\nORDER BY name ASC, id ASC"
     );
     assert_eq!((s.sort_of("name"), s.sort_of("id")), (Some(false), None));
-    let s = s.with_filter("   ").unwrap();
+    let s = s.with_filters("   ", Vec::new()).unwrap();
     assert_eq!(s.browse().filter, None);
     assert_eq!(s.sql(), "SELECT *\nFROM main.t\nORDER BY name ASC, id ASC");
     assert_eq!(s.sql(), browse_sql(&t, s.browse()).unwrap());
     assert_eq!(
-        s.with_filter("1=1; DELETE FROM t"),
+        s.with_filters("1=1; DELETE FROM t", Vec::new()),
         Err(BrowseError::MultipleStatements)
     );
-    assert_eq!(s.with_filter("id > 1) /*"), Err(BrowseError::Unterminated));
+    assert_eq!(
+        s.with_filters("id > 1) /*", Vec::new()),
+        Err(BrowseError::Unterminated)
+    );
 }
 
 #[test]

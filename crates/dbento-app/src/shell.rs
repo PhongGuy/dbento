@@ -2648,10 +2648,9 @@ impl Shell {
         true
     }
 
-    // Shows `hop` in tab `t`, selecting its row or else a single landed row. A hop within the
-    // relation already browsed only swaps the filters, so staged edits get the discard question.
-    // With nothing staged, one whose column filters no longer fit loads the table anew, which
-    // holds the tab and says why.
+    // Shows `hop` in tab `t`, selecting its row or else a single landed row. Within the relation
+    // already browsed it only swaps the filters, so staged edits get the discard question; column
+    // filters that no longer fit load the table anew, which holds the tab and says why.
     fn load_hop(&mut self, t: usize, hop: Hop, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(t).cloned() else {
             return;

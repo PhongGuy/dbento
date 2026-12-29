@@ -28,7 +28,7 @@ impl BrowseState {
         })
     }
 
-    /// This state with `keys` as the table's foreign keys; `with_filter` and the sort builders keep them.
+    /// This state with `keys` as the table's foreign keys; the other builders keep them.
     pub fn with_foreign_keys(self, keys: Vec<ForeignKey>) -> Self {
         Self {
             foreign_keys: keys,
@@ -54,11 +54,6 @@ impl BrowseState {
     /// `browse_sql(target, browse)`, computed once.
     pub fn sql(&self) -> &str {
         &self.sql
-    }
-
-    /// Same column filters and sort, filter `filter` (None when blank, else kept as typed).
-    pub fn with_filter(&self, filter: &str) -> Result<Self, BrowseError> {
-        self.with_filters(filter, self.browse.columns.clone())
     }
 
     /// Same sort, filter `filter` (None when blank, else kept as typed) and these column filters.

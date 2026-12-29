@@ -3205,9 +3205,8 @@ impl TabModel {
     }
 
     /// Stores `state`, sets the chip from its target's `NotEditable` reason, clears the filter
-    /// error, emits `BrowseEvent::Run(state.sql())`.
-    ///
-    /// Until that run starts, one given up puts the browse before back.
+    /// error, emits `BrowseEvent::Run(state.sql())`. If that run never starts, the browse before
+    /// comes back.
     pub fn set_browse(&mut self, state: BrowseState, cx: &mut Context<Self>) {
         self.set_browse_over(state, self.drafts.clone(), cx);
     }
@@ -3335,10 +3334,9 @@ impl TabModel {
         }
     }
 
-    // Browses the user's change. A reload of the same table still on its way lands with it, or it
-    // would bring back the filters and sort it was asked with. Once filtered it holds the change's
-    // run back, so an unfiltered run still live ends here rather than fill in under the filter.
-    // Another table on its way is given up, since the change is newer than the wish for it.
+    // Browses the user's change, which is newer than another table on its way. A reload of the same
+    // table lands with it; once filtered it holds the change's run back, so an unfiltered run still
+    // live ends here rather than fill in under the filter.
     fn change_browse(&mut self, next: BrowseState, cx: &mut Context<Self>) {
         let on_its_way = self.target_on_its_way();
         if on_its_way.is_some_and(|rel| rel != next.target().relation()) {
@@ -3366,10 +3364,9 @@ impl TabModel {
         self.set_browse(next, cx);
     }
 
-    /// True when nothing is staged, so a guarded action may go ahead (a question left over
-    /// from edits since dropped goes with it, and so does the table it asked to show, since the
-    /// action is newer). Otherwise records the question, unless one is
-    /// already pending, and returns false.
+    /// True when nothing is staged, so a guarded action may go ahead (a question left over from
+    /// edits since dropped goes with it, and the table it asked to show). Otherwise records the
+    /// question, unless one is already pending, and returns false.
     fn ask_discard(&mut self, action: Discard, cx: &mut Context<Self>) -> bool {
         if self.edits.is_empty() {
             if let Some(q) = self.discard.take() {
@@ -4754,11 +4751,9 @@ impl TabModel {
         staged
     }
 
-    /// Turns a landed target and its keys into a `BrowseState` carrying the pending filters (if
-    /// any) and browses it; with edits staged it asks `Discard::Open` first and keeps the browse
-    /// they belong to. On failure a tab with filters holds them unrun with the reason, and one
-    /// without stops browsing and emits `BrowseEvent::Unavailable(message)`; staged edits keep
-    /// their table instead. The pump calls it after applying events.
+    /// Browses a landed target with the pending filters, asking `Discard::Open` first over staged
+    /// edits, which keep their table. On failure a tab with filters holds them unrun with the
+    /// reason, and one without emits `BrowseEvent::Unavailable`. The pump calls it after events.
     pub fn flush_browse(&mut self, cx: &mut Context<Self>) {
         let Some((rel, landed)) = self.target_landed.take() else {
             return;

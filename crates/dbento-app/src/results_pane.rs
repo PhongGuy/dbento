@@ -2027,7 +2027,7 @@ impl ResultsPane {
 
     /// The WHERE row of a browse tab, with the column filters' chip at its end and the refused
     /// filters' error under it.
-    fn filter_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_where_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         // The bar gives its text room by shortening the chip, whose count sets how much it takes.
         let filters = self.model.read(cx).column_filters().len();
         let level = self.where_bar.level_for(filters as u64);
@@ -3861,10 +3861,9 @@ impl ResultsPane {
         )
     }
 
-    /// The footer's view buttons: `column-filters-toggle` over a grid with a filter row, until
-    /// the last level needs its room; `inspector-toggle` opens the shell's dock (keys in its
-    /// tooltip), `row-view-expand` swaps the grid for the record view; each is accented while
-    /// on.
+    /// The footer's view buttons, each accented while on: `column-filters-toggle` over a grid with
+    /// a filter row, until the last level needs its room; `inspector-toggle` for the shell's dock
+    /// (keys in its tooltip); `row-view-expand` for the record view.
     fn row_view_buttons(&self, last: bool, cx: &Context<Self>) -> AnyElement {
         let (accent, idle) = (cx.theme().primary, theme::affordance(cx));
         let button = |id: &'static str, icon, label, on: bool| {
@@ -4077,7 +4076,7 @@ impl Render for ResultsPane {
             theme.secondary_hover,
         );
         let (mono, mono_size) = (theme.mono_font_family.clone(), theme.mono_font_size);
-        let filter_row = self.shows_filter(cx).then(|| self.filter_row(cx));
+        let where_bar = self.shows_filter(cx).then(|| self.render_where_bar(cx));
         // The staged count matters only by its digits, and a save's changing label not at all, so
         // neither one more edit nor a save makes the strip start over.
         let strip_contents = {
@@ -5035,7 +5034,7 @@ impl Render for ResultsPane {
             })
             .children(banner)
             .children(readonly)
-            .children(filter_row)
+            .children(where_bar)
             .children(kept)
             .map(|d| match (plan_shown.clone(), self.view) {
                 (Some(plan), _) => d.child(div().flex_1().min_h_0().child(plan)),
