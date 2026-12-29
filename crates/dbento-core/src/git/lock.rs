@@ -30,28 +30,34 @@ impl RepoLock {
 /// conflict had taken out of the workspace `dir`, before anybody takes them for deleted.
 pub fn repo_lock(dir: &Path, opts: &GitOptions) -> Result<RepoLock, SyncError> {
     let git_dir = git_dir(dir, opts)?;
-    let lock = git_dir.join("dbento-team.lock");
+    let file = hold(&git_dir.join("dbento-team.lock"), opts)?;
+    finish_moves(dir, &git_dir)?;
+    Ok(RepoLock {
+        _file: file,
+        git_dir,
+    })
+}
+
+/// Holds the lock file `lock` for as long as the returned file is open, after waiting for it for up
+/// to the options' lock wait. `Busy` and a cancel are as [`repo_lock`] has them.
+pub(super) fn hold(lock: &Path, opts: &GitOptions) -> Result<File, SyncError> {
     let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&lock)?;
+        .open(lock)?;
     // Poll rather than block, so the wait stays bounded on every platform.
     let deadline = Instant::now() + opts.lock_wait;
     loop {
         match file.try_lock() {
-            Ok(()) => {
-                finish_moves(dir, &git_dir)?;
-                return Ok(RepoLock {
-                    _file: file,
-                    git_dir,
-                });
-            }
+            Ok(()) => return Ok(file),
             Err(TryLockError::Error(e)) => return Err(e.into()),
             Err(TryLockError::WouldBlock) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err(SyncError::Busy { lock });
+                    return Err(SyncError::Busy {
+                        lock: lock.to_owned(),
+                    });
                 }
                 if opts.cancel.as_ref().is_some_and(CancelFlag::is_cancelled) {
                     return Err(SyncError::Git(GitError::Cancelled));

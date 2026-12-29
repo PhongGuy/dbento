@@ -9,6 +9,7 @@ mod deletes;
 mod land;
 mod left_out;
 mod lock;
+mod private;
 mod push;
 mod rebase;
 mod refusal;
@@ -36,6 +37,7 @@ pub(crate) use left_out::left_out;
 pub use left_out::{LeftOut, LeftOutWhy};
 pub(crate) use lock::git_dir;
 pub use lock::{RepoLock, repo_lock};
+pub use private::NoteTrouble;
 pub use push::{PushOutcome, push, remote_tip, squash_unpushed, unpushed};
 pub(crate) use push::{send, squash};
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
@@ -330,6 +332,15 @@ pub enum SyncError {
         /// The commands that take the flags off, for the workspace folder, in turn; none when a path
         /// is not safe in every shell.
         commands: Vec<String>,
+    },
+    /// The note of what git hides here cannot be read or written. Without it, a file that a rule kept on
+    /// this machine could go to the team; nothing was sent.
+    #[error("{}", private::told(path, why))]
+    PrivateNote {
+        /// The note, which must stay where it is.
+        path: PathBuf,
+        /// What is wrong with it.
+        why: NoteTrouble,
     },
     /// Something stands where files are to be brought back, or a log beside a database among them;
     /// nothing was overwritten.

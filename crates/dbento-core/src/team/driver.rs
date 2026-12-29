@@ -1001,6 +1001,7 @@ pub(super) fn ended_by(e: &SyncError) -> Ended {
         | SyncError::NotSynced { .. }
         | SyncError::HeldInGit { .. }
         | SyncError::FlaggedRules { .. }
+        | SyncError::PrivateNote { .. }
         | SyncError::InUse { .. }
         | SyncError::Locked { .. }
         | SyncError::Unrelated
