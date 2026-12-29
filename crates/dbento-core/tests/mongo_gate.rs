@@ -5,7 +5,7 @@ use crate::support::{failure, forced, mg, read, run};
 use dbento_core::{ExecuteError, Limits, ReadOnlyEnforcement, SessionOptions};
 use dbento_testkit::MgUser::{Reader, Writer};
 
-const WRITES: [&str; 13] = [
+const WRITES: [&str; 14] = [
     "db.many.insertOne({a: 1})",
     "db.many.updateOne({_id: 1}, {$set: {a: 1}})",
     "db.many.deleteOne({_id: 1})",
@@ -18,6 +18,8 @@ const WRITES: [&str; 13] = [
     "db.dropDatabase()",
     "db.many.findOneAndUpdate({_id: 1}, {$set: {a: 1}})",
     "db.many.findOneAndDelete({_id: 1})",
+    "db.getSiblingDB('admin').runCommand({bulkWrite: 1, ops: [{delete: 0, filter: {}, \
+     multi: true}], nsInfo: [{ns: 'app.many'}]})",
     // Options go on top of the count's own command, so this one replaces its pipeline.
     "db.many.countDocuments({}, {pipeline: [{$out: 'c'}]})",
 ];
@@ -88,12 +90,8 @@ async fn a_command_the_gate_cannot_read_is_refused_by_the_server_for_a_reader() 
         s.read_only_enforcement(),
         Some(ReadOnlyEnforcement::Database)
     );
-    let bulk = format!(
-        "db.getSiblingDB('admin').runCommand({{bulkWrite: 1, \
-         ops: [{{insert: 0, document: {{a: 1}}}}], nsInfo: [{{ns: '{}.many'}}]}})",
-        fx.db.database()
-    );
-    match failure(&mut s, &bulk).await {
+    let unknown = "db.getSiblingDB('admin').runCommand({setParameter: 1, logLevel: 0})";
+    match failure(&mut s, unknown).await {
         // The server's 13 carries its own words, unlike either of the gate's refusals.
         ExecuteError::ReadOnlyViolation { message, .. } => {
             assert!(message.contains("not authorized"), "{message}");

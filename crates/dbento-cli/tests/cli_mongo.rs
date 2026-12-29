@@ -170,6 +170,33 @@ async fn a_bulk_write_that_fails_inside_exits_with_its_error() {
 }
 
 #[tokio::test]
+async fn a_bulk_write_that_deletes_a_whole_collection_needs_yes() {
+    let db = mongo_db().await;
+    let ws = workspace(&db, MgUser::Writer, &[]);
+    let delete = format!(
+        "db.getSiblingDB('admin').runCommand({{bulkWrite: 1, \
+         ops: [{{delete: 0, filter: {{}}, multi: true}}], nsInfo: [{{ns: '{}.many'}}]}})",
+        db.database()
+    );
+    let run = |more: &[&str]| {
+        let mut args = vec!["query", "mg", delete.as_str(), "--format", "json"];
+        args.extend_from_slice(more);
+        dbento_in(&db, MgUser::Writer, &ws, &args)
+    };
+    let (code, out, err) = run(&[]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert_eq!(
+        statements(&out)[0]["reason"],
+        "delete_all_documents",
+        "{out}"
+    );
+    assert_eq!(db.count("many").await, 10_000);
+    let (code, out, err) = run(&["--yes"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(db.count("many").await, 0);
+}
+
+#[tokio::test]
 async fn a_saved_js_file_runs_and_a_sql_file_is_refused() {
     let db = mongo_db().await;
     let files = [

@@ -2,7 +2,7 @@
 //! write, and how the connection and the tools describe its language and level.
 #![cfg(feature = "mongodb")]
 use crate::common::TestServer;
-use dbento_core::{Decision, GrantState, HistoryOutcome};
+use dbento_core::{Decision, GrantState, HistoryOutcome, Unguarded, Writes};
 use dbento_testkit::{MgUser, mongo_db};
 use serde_json::{Value, json};
 
@@ -56,6 +56,28 @@ async fn javascript_is_a_syntax_error_and_a_write_waits_for_approval() {
         .err("execute", q("db.many.deleteOne({_id: 1})"))
         .await;
     assert_eq!(e["code"], "approval_required", "{e}");
+    assert_eq!(
+        db.count("many").await,
+        10_000,
+        "nothing ran before approval"
+    );
+}
+
+#[tokio::test]
+async fn a_bulk_write_on_a_whole_collection_says_so_in_its_request() {
+    let db = mongo_db().await;
+    let server = TestServer::mongo(&db, MgUser::Writer, "").await;
+    let delete = format!(
+        "db.getSiblingDB('admin').runCommand({{bulkWrite: 1, \
+         ops: [{{delete: 0, filter: {{}}, multi: true}}], nsInfo: [{{ns: '{}.many'}}]}})",
+        db.database()
+    );
+    let e = server.err("execute", q(&delete)).await;
+    assert_eq!(e["code"], "approval_required", "{e}");
+    let filed = server.approvals().pending();
+    assert_eq!(filed.len(), 1);
+    assert_eq!(filed[0].writes(), Writes::Yes);
+    assert_eq!(filed[0].unguarded(), [Unguarded::DeleteAllDocuments]);
     assert_eq!(
         db.count("many").await,
         10_000,

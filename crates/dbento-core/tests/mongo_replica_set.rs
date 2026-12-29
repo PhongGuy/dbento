@@ -107,13 +107,13 @@ async fn a_write_stays_on_the_primary_whatever_the_uri_says() {
     let raw = "db.runCommand({insert: 't', documents: [{a: 2}]})";
     assert_eq!(read(&mut s, raw).await.rows.len(), 1);
     // `Unknown` may write, so it gets the default as well.
-    let unknown = "db.runCommand({findandmodify: 't', query: {a: 2}, update: {$set: {b: 1}}})";
+    let unknown = "db.runCommand({createRole: 'r', privileges: [], roles: []})";
     {
         let mut script = s.script(unknown);
         let p = script.next().await.unwrap().unwrap();
         assert_eq!(p.classification().writes, Writes::Unknown);
     }
     assert_eq!(read(&mut s, unknown).await.rows.len(), 1);
-    let changed = set.run(doc! { "count": "t", "query": { "b": 1 } }).await;
-    assert_eq!(changed.get_i32("n").unwrap(), 1);
+    let made = set.run(doc! { "rolesInfo": "r" }).await;
+    assert_eq!(made.get_array("roles").unwrap().len(), 1);
 }
