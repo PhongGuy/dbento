@@ -587,6 +587,12 @@ struct SessionDecision {
 /// The notice a file session shows in place of a connection or folder edit.
 pub const FILE_EDIT_REFUSED: &str =
     "This file is not in a workspace, so its connection cannot be changed.";
+/// The notice for a pick from a list that another workspace has replaced.
+pub const STALE_LIST: &str =
+    "This list was for a workspace that is no longer open. Open it again and pick there.";
+/// The notice for an answer in a dialog that another workspace has replaced.
+pub const STALE_DIALOG: &str =
+    "This dialog was for a workspace that is no longer open, so nothing was changed.";
 /// The notice a file session shows in place of a reload.
 pub const FILE_RELOAD_REFUSED: &str =
     "This file is not in a workspace, so there is no dbento.toml to reload.";
@@ -1839,6 +1845,30 @@ impl Shell {
         false
     }
 
+    // Whether the workspace in folder `dir`, where a dialog was opened, is still the open one,
+    // else a warning that `says` so. Names repeat across workspaces, so the folder decides; a
+    // file session has a folder of its own, and a reload keeps it.
+    fn still_in(
+        &self,
+        dir: &Path,
+        says: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.workspace.as_ref().is_some_and(|ws| ws.dir() == dir) {
+            return true;
+        }
+        let (text, kind) = (says.to_owned(), ui::NoticeKind::Warning);
+        ui::notice(window, cx, ui::Notice { text, kind });
+        false
+    }
+
+    // `still_in` for the workspace the open connection form was loaded from.
+    fn form_still_here(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let base = self.form_base.clone();
+        base.is_none_or(|ws| self.still_in(ws.dir(), STALE_DIALOG, window, cx))
+    }
+
     /// Opens `req.sql` in a new tab on exactly the connection it was written for, and runs it when
     /// asked. `accepted` runs once every check has passed and before the tab opens, so a dialog
     /// can close first. A refusal before that opens nothing. Should the tab itself then fail to
@@ -2002,6 +2032,7 @@ impl Shell {
             sql: Some(sql.to_owned().into()),
             rows: (ws.connections().iter()).map(ConnectionPick::of).collect(),
         };
+        let dir = ws.dir().to_path_buf();
         let picked = confirm::pick(spec, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let Ok(ix) = picked.recv().await else {
@@ -2010,7 +2041,11 @@ impl Shell {
             let Some(name) = names.get(ix) else {
                 return;
             };
-            let _ = this.update_in(cx, |shell, window, cx| open(shell, name, window, cx));
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.still_in(&dir, STALE_LIST, window, cx) {
+                    open(shell, name, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -2208,6 +2243,7 @@ impl Shell {
             sql: None,
             rows: (ws.connections().iter()).map(ConnectionPick::of).collect(),
         };
+        let dir = ws.dir().to_path_buf();
         let picked = confirm::pick(spec, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let Ok(ix) = picked.recv().await else {
@@ -2217,7 +2253,9 @@ impl Shell {
                 return;
             };
             let _ = this.update_in(cx, |shell, window, cx| {
-                shell.open_connection_named(name, window, cx)
+                if shell.still_in(&dir, STALE_LIST, window, cx) {
+                    shell.open_connection_named(name, window, cx);
+                }
             });
         })
         .detach();
@@ -2997,10 +3035,15 @@ impl Shell {
             queries,
             recent: self.recent_tables.clone(),
         };
+        let dir = ws.dir().to_path_buf();
         let palette = palette::open(init, mode, window, cx);
-        cx.subscribe_in(&palette, window, |this, _, event, window, cx| {
+        cx.subscribe_in(&palette, window, move |this, _, event, window, cx| {
             window.close_dialog(cx);
-            this.on_palette(event, window, cx);
+            // A command acts on what is open now; every other row names something in `dir`.
+            let command = matches!(event, PaletteEvent::Run(_));
+            if command || this.still_in(&dir, STALE_LIST, window, cx) {
+                this.on_palette(event, window, cx);
+            }
         })
         .detach();
     }
@@ -5840,6 +5883,7 @@ impl Shell {
         let Some(ws) = self.workspace.clone() else {
             return;
         };
+        let dir = ws.dir().to_path_buf();
         let check = {
             let parent = parent.clone();
             move |name: &str| match folder_named(&ws, parent.as_ref(), name, None) {
@@ -5869,6 +5913,9 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(name) = reply.recv().await else { return };
             let _ = this.update_in(cx, |shell, window, cx| {
+                if !shell.still_in(&dir, STALE_DIALOG, window, cx) {
+                    return;
+                }
                 let Ok(path) = child_text(parent.as_ref(), &name).parse::<FolderPath>() else {
                     return;
                 };
@@ -5895,6 +5942,7 @@ impl Shell {
             return;
         };
         let parent = from.parent();
+        let dir = ws.dir().to_path_buf();
         let check = {
             let (from, parent) = (from.clone(), parent.clone());
             move |name: &str| match folder_named(&ws, parent.as_ref(), name, Some(&from)) {
@@ -5920,6 +5968,9 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(name) = reply.recv().await else { return };
             let _ = this.update_in(cx, |shell, window, cx| {
+                if !shell.still_in(&dir, STALE_DIALOG, window, cx) {
+                    return;
+                }
                 let Ok(to) = child_text(parent.as_ref(), &name).parse::<FolderPath>() else {
                     return;
                 };
@@ -5975,9 +6026,10 @@ impl Shell {
         if let WorkspaceItem::Connection(name) = item {
             return self.ask_delete_connection(name.clone(), None, window, cx);
         }
-        let WorkspaceItem::Folder(path) = item else {
+        let (Some(ws), WorkspaceItem::Folder(path)) = (&self.workspace, item) else {
             return;
         };
+        let dir = ws.dir().to_path_buf();
         let up = path.parent();
         let detail = format!(
             "Its connections and folders move to {}.",
@@ -6013,7 +6065,9 @@ impl Shell {
                 return;
             }
             let _ = this.update_in(cx, |shell, window, cx| {
-                shell.apply_edit(Edit::DeleteFolder { path }, window, cx);
+                if shell.still_in(&dir, STALE_DIALOG, window, cx) {
+                    shell.apply_edit(Edit::DeleteFolder { path }, window, cx);
+                }
             });
         })
         .detach();
@@ -6043,6 +6097,7 @@ impl Shell {
         let Some(spec) = ws.connection_spec(old) else {
             return;
         };
+        let dir = ws.dir().to_path_buf();
         let check = {
             let old = old.to_owned();
             move |name: &str| {
@@ -6075,6 +6130,9 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(name) = reply.recv().await else { return };
             let _ = this.update_in(cx, |shell, window, cx| {
+                if !shell.still_in(&dir, STALE_DIALOG, window, cx) {
+                    return;
+                }
                 // A tab may have opened on it while the dialog was up.
                 if shell.connection_in_use(&old, cx) {
                     show_error("Connection in use", IN_USE.to_owned(), window, cx);
@@ -6171,7 +6229,11 @@ impl Shell {
                     });
                 }
                 (Some("ai-check-retry"), _) => {
-                    let _ = this.update_in(cx, |s, window, cx| s.check_ai_access(&name, window, cx));
+                    let _ = this.update_in(cx, |s, window, cx| {
+                        if s.still_in(ws.dir(), STALE_DIALOG, window, cx) {
+                            s.check_ai_access(&name, window, cx);
+                        }
+                    });
                 }
                 (Some("ai-check-password"), AiCheck::NoAiPassword { variable }) => {
                     let (Some(login), Some(key)) = (login, ws.ai_password_target(&owner)) else {
@@ -6197,7 +6259,12 @@ impl Shell {
                         .await;
                     let _ = match stored {
                         Ok(()) => {
-                            this.update_in(cx, |s, window, cx| s.check_ai_access(&name, window, cx))
+                            this.update_in(cx, |s, window, cx| {
+                                // The password is stored, so a switch only drops the rerun.
+                                if s.workspace.as_ref().is_some_and(|w| w.dir() == ws.dir()) {
+                                    s.check_ai_access(&name, window, cx);
+                                }
+                            })
                         }
                         Err(e) => cx.update(|window, cx| {
                             let detail = format!(
@@ -6249,6 +6316,7 @@ impl Shell {
         // SQL Server's AI identity is a database user the main login impersonates, not a login.
         let mssql = engine == Engine::Mssql;
         let what = if mssql { "AI user" } else { "AI login" };
+        let dir = ws.dir().to_path_buf();
         // The login is checked as the edit it becomes, so the dialog refuses what would not plan.
         let check = {
             let (ws, hide) = (Arc::clone(&ws), hide.clone());
@@ -6286,7 +6354,10 @@ impl Shell {
                 return;
             };
             let _ = this.update_in(cx, |shell, window, cx| {
-                shell.finish_ai_edit(hide(Some(login)), &connection, &rel, &columns, window, cx)
+                if shell.still_in(&dir, STALE_DIALOG, window, cx) {
+                    let edit = hide(Some(login));
+                    shell.finish_ai_edit(edit, &connection, &rel, &columns, window, cx);
+                }
             });
         })
         .detach();
@@ -6348,6 +6419,7 @@ impl Shell {
         };
         let answer = ask(shown.clone(), window, cx);
         let connection = connection.to_owned();
+        let dir = ws.dir().to_path_buf();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(ix) = answer.recv().await else {
                 return;
@@ -6360,7 +6432,9 @@ impl Shell {
                 }
                 (Some("ai-guidance-check"), _) => {
                     let _ = this.update_in(cx, |s, window, cx| {
-                        s.check_ai_access(&connection, window, cx)
+                        if s.still_in(&dir, STALE_DIALOG, window, cx) {
+                            s.check_ai_access(&connection, window, cx);
+                        }
                     });
                 }
                 _ => {}
@@ -7081,7 +7155,7 @@ impl Shell {
         let Some(dir) = before.as_ref().map(|ws| ws.dir().to_path_buf()) else {
             return;
         };
-        if self.closing {
+        if self.closing || !self.form_still_here(window, cx) {
             return;
         }
         // The same read and wording as the watcher's reload, only done here and now.
@@ -7210,7 +7284,7 @@ impl Shell {
         let Some(ws) = self.workspace.clone() else {
             return;
         };
-        if self.closing {
+        if self.closing || !self.form_still_here(window, cx) {
             return;
         }
         let f = form.read(cx);
@@ -7449,7 +7523,7 @@ impl Shell {
         else {
             return;
         };
-        if self.closing {
+        if self.closing || !self.form_still_here(window, cx) {
             return;
         }
         // A workspace installed behind the form's back (a reload elsewhere) makes its loaded
@@ -7786,9 +7860,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.closing {
+        if self.closing || (form.is_some() && !self.form_still_here(window, cx)) {
             return;
         }
+        let Some(dir) = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()) else {
+            return;
+        };
         if self.connection_in_use(&name, cx) {
             Self::refuse_in_use(form, window, cx);
             return;
@@ -7822,13 +7899,18 @@ impl Shell {
             if reply.recv().await != Ok(1) {
                 return;
             }
-            let _ = this.update_in(cx, |shell, window, cx| match form {
-                Some(form) => {
-                    if let Some(form) = form.upgrade() {
-                        shell.delete_connection(Some(&form), &name, window, cx);
-                    }
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if !shell.still_in(&dir, STALE_DIALOG, window, cx) {
+                    return;
                 }
-                None => shell.delete_connection(None, &name, window, cx),
+                match form {
+                    Some(form) => {
+                        if let Some(form) = form.upgrade() {
+                            shell.delete_connection(Some(&form), &name, window, cx);
+                        }
+                    }
+                    None => shell.delete_connection(None, &name, window, cx),
+                }
             });
         })
         .detach();
