@@ -1,34 +1,13 @@
 //! Beside the filter row: the chip that clears every filter and the switch that hides the row.
 use crate::support::filter::{
-    FIELD, browsed, conditions, enter, grid_focused, landed, pane, typed,
+    FIELD, browsed, conditions, enter, enter_on, grid_focused, landed, pane, typed, where_text,
 };
-use crate::support::{Opened, click_id, label_of, present, wait_real};
+use crate::support::{click_id, label_of, present, wait_real};
 use dbento_app::results_pane::ResultView;
 use dbento_app::settings_store;
 use dbento_core::{Browse, ColumnFilter, RelationRef};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Focusable as _, TestAppContext, px, size};
-
-fn where_text(cx: &mut TestAppContext, o: &Opened) -> String {
-    pane(cx, o).read_with(cx, |p, cx| p.filter_input().read(cx).value().to_string())
-}
-/// Presses Tab from the WHERE bar until `id` has the focus, then Enter.
-fn enter_on(cx: &mut TestAppContext, o: &Opened, id: &'static str) {
-    let input = pane(cx, o).read_with(cx, |p, _| p.filter_input().clone());
-    cx.update_window(o.win, |_, w, cx| input.focus_handle(cx).focus(w, cx))
-        .unwrap();
-    let reached = (0..80).any(|_| {
-        cx.update_window(o.win, |_, w, cx| {
-            w.press("tab", cx);
-            w.render_frame(cx);
-            w.find(id).focused() == Some(true)
-        })
-        .unwrap()
-    });
-    assert!(reached, "Tab reaches {id}");
-    cx.update_window(o.win, |_, w, cx| w.press("enter", cx))
-        .unwrap();
-}
+use gpui_kit::{AppContext as _, TestAppContext, px, size};
 
 #[gpui_kit::test]
 fn the_chip_and_the_empty_text_name_the_column_filters(cx: &mut TestAppContext) {

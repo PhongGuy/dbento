@@ -2,9 +2,10 @@
 use dbento_app::results_pane::ResultsPane;
 use dbento_core::RelationKind;
 use gpui_kit::component::table::TableSelection;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext};
 
-use super::{Opened, launched, wait_real};
+use super::{Opened, label_of, launched, wait_real};
 
 pub const FIELD: &str = "column-filter";
 pub const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, n INTEGER); \
@@ -70,4 +71,40 @@ pub fn grid_focused(cx: &mut TestAppContext, o: &Opened) -> bool {
 pub fn enter(cx: &mut TestAppContext, o: &Opened, rows: u64) {
     cx.simulate_keystrokes(o.win, "enter");
     landed(cx, o, rows);
+}
+/// Types `text` in the WHERE bar, over what it holds, without running it.
+pub fn type_where(cx: &mut TestAppContext, o: &Opened, text: &str) {
+    let input = pane(cx, o).read_with(cx, |p, _| p.filter_input().clone());
+    cx.update_window(o.win, |_, w, cx| {
+        input.update(cx, |s, cx| {
+            s.set_value("", w, cx);
+            s.focus(w, cx);
+        });
+        w.input(text, cx);
+    })
+    .unwrap();
+}
+pub fn where_text(cx: &mut TestAppContext, o: &Opened) -> String {
+    pane(cx, o).read_with(cx, |p, cx| p.filter_input().read(cx).value().to_string())
+}
+/// The reason under the WHERE bar.
+pub fn reason(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+    label_of(cx, o.win, "browse-filter-error")
+}
+/// Presses Tab from the WHERE bar until `id` has the focus, then Enter.
+pub fn enter_on(cx: &mut TestAppContext, o: &Opened, id: &'static str) {
+    let input = pane(cx, o).read_with(cx, |p, _| p.filter_input().clone());
+    cx.update_window(o.win, |_, w, cx| input.focus_handle(cx).focus(w, cx))
+        .unwrap();
+    let reached = (0..80).any(|_| {
+        cx.update_window(o.win, |_, w, cx| {
+            w.press("tab", cx);
+            w.render_frame(cx);
+            w.find(id).focused() == Some(true)
+        })
+        .unwrap()
+    });
+    assert!(reached, "Tab reaches {id}");
+    cx.update_window(o.win, |_, w, cx| w.press("enter", cx))
+        .unwrap();
 }

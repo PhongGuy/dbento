@@ -217,8 +217,8 @@ pub enum BrowseEvent {
     Unavailable(String),
     /// This filter was not applied: nothing runs, and `filter_error` says why.
     Refused(String),
-    /// Another table's load failed under staged edits, so the tab is still on `browse`'s table;
-    /// the notice says why.
+    /// The tab is still on `browse`'s table with its filters and sort: another table's load
+    /// failed, or the run of a change never started. The notice says why, if there is a reason.
     Stayed,
     /// A save committed `changes` staged rows to `relation`.
     Committed {

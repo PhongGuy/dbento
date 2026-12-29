@@ -124,8 +124,8 @@ use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
 use crate::tab_model::{
-    AutoPause, CapView, Closing, Expiry, SWITCH_WHILE_RUNNING, SchemaChanged, SwitchBlocked,
-    TabModel,
+    AutoPause, BrowseStarted, CapView, Closing, Expiry, SWITCH_WHILE_RUNNING, SchemaChanged,
+    SwitchBlocked, TabModel,
 };
 use crate::target_pick::{PickGroup, Picked, TargetAsk, pick_target};
 use crate::team::{self, TeamEvent, TeamSession, TeamView};
@@ -764,7 +764,7 @@ pub struct Shell {
     tabs: Vec<Entity<QueryTab>>,
     // Per tab, index for index: the model observation the status bar follows, the tab's own
     // events, and the browse changes that re-save the session.
-    tab_observes: Vec<[Subscription; 4]>,
+    tab_observes: Vec<[Subscription; 5]>,
     // Every tab's results are charged here, and the total last seen, so a fall wakes the tabs
     // paused at the total cap.
     ledger: ResultLedger,
@@ -2463,6 +2463,9 @@ impl Shell {
                 this.save_session(cx);
             }
         });
+        let started = cx.subscribe(&model, |this, _, _: &BrowseStarted, cx| {
+            this.save_session(cx);
+        });
         let schema = cx.subscribe(&model, |this, _, e: &SchemaChanged, cx| {
             this.schema_changed(e.connection(), cx)
         });
@@ -2472,7 +2475,8 @@ impl Shell {
             p.set_inspector_open(inspector, cx);
             p.set_value_panel_open(value, cx);
         });
-        self.tab_observes.push([observe, events, browse, schema]);
+        self.tab_observes
+            .push([observe, events, browse, started, schema]);
         self.tab_recency.add(tab.entity_id());
         self.tabs.push(tab.clone());
         Some(tab)
@@ -9892,8 +9896,11 @@ fn restore_table(
 // the editor's text while unedited, since a deferred browse cannot rebuild it offline. A tab that
 // browses names the relation itself, so no table is saved with another's filters.
 fn table_state(rel: &RelationRef, tab: &QueryTab, cx: &App) -> TableState {
-    let sql = (!tab.edited(cx)).then(|| tab.sql(cx));
-    let heads_for = tab.model().read(cx).heads_for();
+    let m = tab.model().read(cx);
+    // While a change waits for its run to start, the editor is ahead of the rows and filters.
+    let waits = m.started_browse().filter(|b| m.browse() != Some(b));
+    let sql = (!tab.edited(cx)).then(|| waits.map_or_else(|| tab.sql(cx), |b| b.sql().to_owned()));
+    let heads_for = m.heads_for();
     let rel = heads_for.map_or(rel, |(rel, _)| rel);
     let column = |c: &ColumnFilter| ColumnFilterSaved {
         column: c.column().to_owned(),

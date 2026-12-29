@@ -1025,6 +1025,8 @@ pub struct ResultsPane {
     wheel: Rc<RefCell<Animator>>,
     /// The browse tab's WHERE text; it always shows the applied filter after a browse run.
     filter: Entity<InputState>,
+    /// What stood in the WHERE bar when a browse run was asked for, and the run before it.
+    typed_where: Option<(u64, String)>,
     /// The input every field of the filter row shares; the delegate says which one is open.
     filter_field: Entity<InputState>,
     /// The field to open again once the run it asked for shows its rows.
@@ -1169,6 +1171,8 @@ impl ResultsPane {
             }
             match e {
                 BrowseEvent::Run(_) => {
+                    let run = this.model.read(cx).run_id();
+                    this.typed_where = Some((run, this.filter.read(cx).value().to_string()));
                     this.reset_filter(window, cx);
                     // The tab hears of the run after this pane, so whether it starts shows later.
                     cx.defer_in(window, |this, window, cx| this.run_announced(window, cx));
@@ -1178,8 +1182,15 @@ impl ResultsPane {
                     this.filter
                         .update(cx, |s, cx| s.set_value(text.clone(), window, cx));
                 }
+                // With no run since, the one asked for was given up: its text is typed again.
+                BrowseEvent::Stayed => {
+                    let run = this.model.read(cx).run_id();
+                    if let Some((_, text)) = this.typed_where.take_if(|(at, _)| *at == run) {
+                        this.filter
+                            .update(cx, |s, cx| s.set_value(text, window, cx));
+                    }
+                }
                 BrowseEvent::Refused(_)
-                | BrowseEvent::Stayed
                 | BrowseEvent::Cleared
                 | BrowseEvent::Unavailable(_)
                 | BrowseEvent::Committed { .. }
@@ -1208,6 +1219,7 @@ impl ResultsPane {
             scroll_handle,
             wheel: Rc::default(),
             filter,
+            typed_where: None,
             filter_field,
             field_return: None,
             keys: cx.focus_handle(),

@@ -1597,7 +1597,10 @@ impl QueryTab {
             Err(e) => {
                 self.param_warning = Some(e.to_string());
                 // The warning needs the window, which the model's observer brings.
-                self.model.update(cx, |_, cx| cx.notify());
+                self.model.update(cx, |m, cx| {
+                    m.give_up_run(cx);
+                    cx.notify();
+                });
             }
         }
     }

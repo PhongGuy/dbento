@@ -1,6 +1,7 @@
 //! The filter row over a browsed table: typing asks nothing, Enter asks the database.
 use crate::support::filter::{
-    FIELD, browsed, conditions, grid_focused, landed, open_field, pane, typed,
+    FIELD, browsed, conditions, grid_focused, landed, open_field, pane, reason, type_where, typed,
+    where_text,
 };
 use crate::support::{Opened, click_id, exec, label_of, opened, present, wait_real};
 use dbento_app::palette::Mode;
@@ -15,21 +16,6 @@ use gpui_kit::{AppContext as _, Focusable as _, TestAppContext};
 const ENDLESS: &str = "(WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) \
                        SELECT count(*) FROM r) > 0";
 
-/// Types `text` in the WHERE bar, over what it holds, without running it.
-fn type_where(cx: &mut TestAppContext, o: &Opened, text: &str) {
-    let input = pane(cx, o).read_with(cx, |p, _| p.filter_input().clone());
-    cx.update_window(o.win, |_, w, cx| {
-        input.update(cx, |s, cx| {
-            s.set_value("", w, cx);
-            s.focus(w, cx);
-        });
-        w.input(text, cx);
-    })
-    .unwrap();
-}
-fn where_text(cx: &mut TestAppContext, o: &Opened) -> String {
-    pane(cx, o).read_with(cx, |p, cx| p.filter_input().read(cx).value().to_string())
-}
 /// Typing reaches the WHERE bar, so the focus is on something drawn.
 fn where_bar_takes_the_keys(cx: &mut TestAppContext, o: &Opened) {
     assert!(present(cx, o.win, "browse-filter-input"), "the bar shows");
@@ -425,7 +411,8 @@ fn a_run_given_up_at_its_values_opens_no_field_later(cx: &mut TestAppContext) {
     });
     model.update(cx, |m, cx| m.answer_params(None, cx));
     cx.run_until_parked();
-    a_later_run_opens_no_field(cx, &o, 2);
+    // The typed text was never applied, so the run without it finds every row.
+    a_later_run_opens_no_field(cx, &o, 3);
 }
 
 #[gpui_kit::test]
@@ -671,9 +658,6 @@ fn a_reason_goes_with_the_text_it_quotes(cx: &mut TestAppContext) {
     let told = reason(cx, &o);
     assert!(told.is_some(), "the WHERE text is refused");
     assert_eq!(draft(cx, "id", "5"), told);
-}
-fn reason(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
-    label_of(cx, o.win, "browse-filter-error")
 }
 
 #[gpui_kit::test]

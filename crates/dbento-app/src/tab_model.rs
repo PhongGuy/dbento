@@ -55,7 +55,7 @@ mod tab_count;
 mod tab_filter;
 mod tab_txn;
 
-use tab_filter::{Refusal, filtered};
+use tab_filter::{Refusal, filtered, not_editable_reason};
 
 pub use tab_count::{
     COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FAILED, COUNT_FENCED, COUNT_IN_TXN,
@@ -525,6 +525,10 @@ impl SchemaChanged {
     }
 }
 
+/// A browse change that had waited for its values runs, so its filters and sort apply only now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowseStarted;
+
 // Whether `event` tells of a statement starting that may change the schema on `engine`.
 fn starts_schema_change(engine: Option<Engine>, event: &Event) -> bool {
     match (engine, event) {
@@ -818,6 +822,8 @@ pub struct TabModel {
     unrecorded: Vec<HistoryEntry>,
     /// The table this tab browses, with its filters and sort.
     browse: Option<BrowseState>,
+    /// What `browse` took the place of; set until its run starts.
+    unstarted: Option<Unstarted>,
     /// The relation asked of the runner whose description has not landed yet.
     target_pending: Option<RelationRef>,
     /// What the pending target's first browse carries.
@@ -945,6 +951,14 @@ pub struct TabModel {
     schema_owed: bool,
 }
 
+/// What a browse whose run has not started took the place of.
+struct Unstarted {
+    /// The browse whose rows are drawn; None over the rows of a plain query.
+    before: Option<BrowseState>,
+    /// The texts typed in its filter fields, by column name.
+    typed: HashMap<String, String>,
+}
+
 /// The conflicting rows as a reload read them, by loaded row.
 struct FreshRows {
     /// Loaded row to its target columns now; None when no row has its key any more.
@@ -1006,6 +1020,7 @@ type ApplyResult = Result<Result<Applied, Result<ApplyError, String>>, tokio_bri
 
 impl EventEmitter<BrowseEvent> for TabModel {}
 impl EventEmitter<SchemaChanged> for TabModel {}
+impl EventEmitter<BrowseStarted> for TabModel {}
 
 impl TabModel {
     /// A tab over `spec`; no runner starts until the first connect or run.
@@ -1074,6 +1089,7 @@ impl TabModel {
             started: HashMap::new(),
             unrecorded: Vec::new(),
             browse: None,
+            unstarted: None,
             target_pending: None,
             target_browse: Browse::default(),
             target_queued: false,
@@ -1237,11 +1253,13 @@ impl TabModel {
         let count_next = self.count_next.take();
         let keep_next = std::mem::take(&mut self.keep_next);
         if self.closed || self.fence.is_some() || self.commit_holds_edits() {
+            self.give_up_run(cx);
             return false;
         }
         // The session this tab dropped had switched database or settings; a run now would land
         // silently on the configured ones, so the first one is answered with why instead.
         if std::mem::take(&mut self.lost_settings) {
+            self.give_up_run(cx);
             self.notice = Some(runner::SETTINGS_LOST.into());
             cx.notify();
             return false;
@@ -1292,6 +1310,7 @@ impl TabModel {
         self.fresh_runs += 1;
         self.fresh_keeps = keep_next;
         self.running = true;
+        self.unstarted = None;
         self.append = None;
         self.last_auto_y = 0.0;
         self.auto_blocked = false;
@@ -1820,6 +1839,11 @@ impl TabModel {
         let shown_error = self.error.is_some() && self.failure.is_none();
         if self.results.is_empty() && self.browse.is_none() && !shown_error {
             return true;
+        }
+        // The filters of a run still waiting to start never picked the rows dropped here.
+        if self.unstarted.is_some() {
+            self.params_ask = None;
+            self.restore_browse();
         }
         self.forget_results(cx);
         if let Some(state) = self.browse.take() {
@@ -3153,12 +3177,12 @@ impl TabModel {
     }
 
     /// The table this tab ends up showing with its filters and sort: the one on its way, else the
-    /// one browsed, else the one waiting for Run. None when it does not browse.
+    /// one whose rows show, else the one waiting for Run. None when it does not browse.
     pub fn heads_for(&self) -> Option<(&RelationRef, &Browse)> {
         if let Some(rel) = self.target_on_its_way() {
             return Some((rel, &self.target_browse));
         }
-        if let Some(state) = &self.browse {
+        if let Some(state) = self.started_browse() {
             return Some((state.target().relation(), state.browse()));
         }
         self.deferred_target.as_ref().map(|(rel, b)| (rel, b))
@@ -3182,13 +3206,30 @@ impl TabModel {
 
     /// Stores `state`, sets the chip from its target's `NotEditable` reason, clears the filter
     /// error, emits `BrowseEvent::Run(state.sql())`.
+    ///
+    /// Until that run starts, one given up puts the browse before back.
     pub fn set_browse(&mut self, state: BrowseState, cx: &mut Context<Self>) {
+        self.set_browse_over(state, self.drafts.clone(), cx);
+    }
+
+    // `set_browse`, with the texts typed over the browse it replaces.
+    fn set_browse_over(
+        &mut self,
+        state: BrowseState,
+        typed: HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
         let sql = state.sql().to_owned();
-        self.not_editable = state
-            .target()
-            .not_editable()
-            .map(|reason| format!("Read-only: {reason}"));
-        self.browse = Some(state);
+        self.not_editable = not_editable_reason(&state);
+        let before = self.browse.replace(state);
+        match &mut self.unstarted {
+            // The change before this one never ran, so its rows are still the ones to go back to.
+            Some(first) => first.typed.extend(typed),
+            None if before.is_some() || !self.results.is_empty() => {
+                self.unstarted = Some(Unstarted { before, typed });
+            }
+            None => {}
+        }
         self.rerun_due = false;
         self.refusal = None;
         cx.emit(BrowseEvent::Run(sql));
@@ -3199,6 +3240,7 @@ impl TabModel {
     pub fn clear_browse(&mut self, cx: &mut Context<Self>) {
         // The editor calls this on every keystroke, so an idle clear stays silent.
         let browsed = self.browses();
+        self.unstarted = None;
         let changed = self.abort_save(cx)
             | self.browse.take().is_some()
             | self.target_pending.take().is_some()
@@ -3389,6 +3431,7 @@ impl TabModel {
     // or another than it shows, goes on doing. None lets the text run.
     fn run_preempted(&mut self, cx: &mut Context<Self>) -> Option<bool> {
         if self.fence.is_some() {
+            self.give_up_run(cx);
             return Some(false);
         }
         if self.loads_filtered() || self.leaves_browse() {
@@ -3424,16 +3467,24 @@ impl TabModel {
         self.params_ask.as_ref()
     }
 
-    /// Some runs the asked text with the values; None cancels and nothing runs.
+    /// Some runs the asked text with the values; None cancels and nothing runs, so a browse
+    /// change that waited for it goes back to the browse before.
     pub fn answer_params(&mut self, values: Option<ParamValues>, cx: &mut Context<Self>) {
         let Some(ask) = self.params_ask.take() else {
             return;
         };
         match values {
             Some(values) => {
+                let waited = self.unstarted.is_some();
                 self.request_run_with(ask.sql, ask.start, values, cx);
+                if waited && self.unstarted.is_none() && self.running {
+                    cx.emit(BrowseStarted);
+                }
             }
-            None => cx.notify(),
+            None => {
+                self.give_up_run(cx);
+                cx.notify();
+            }
         }
     }
 
@@ -3486,7 +3537,9 @@ impl TabModel {
         discard: bool,
         cx: &mut Context<Self>,
     ) -> Discard {
-        // Keep puts the applied texts back in the fields, and Discard applies the typed ones.
+        // Keep puts the applied texts back in the fields, and Discard applies the typed ones,
+        // which come back if their run never starts.
+        let mut typed = self.drafts.clone();
         if matches!(action, Discard::Filter(..)) {
             self.drop_drafts();
         }
@@ -3494,6 +3547,8 @@ impl TabModel {
         if !discard {
             if matches!(action, Discard::Open(_)) {
                 self.stay(cx);
+            } else if matches!(action, Discard::Run(..)) {
+                self.give_up_run(cx);
             }
             return action;
         }
@@ -3540,6 +3595,10 @@ impl TabModel {
                         self.edit_history.clear();
                         self.banner = None;
                         self.change_browse(next, cx);
+                        if let Some(unstarted) = &mut self.unstarted {
+                            typed.extend(std::mem::take(&mut unstarted.typed));
+                            unstarted.typed = typed;
+                        }
                     }
                     Err(Some((filter, e))) => self.refuse_filter(&filter, e, cx),
                     Err(None) => {}
@@ -4732,8 +4791,9 @@ impl TabModel {
                 self.ask_discard(Discard::Open(rel), cx);
             }
             Ok(state) => {
+                let typed = self.drafts.clone();
                 self.leave_other_table(&state);
-                self.set_browse(state, cx)
+                self.set_browse_over(state, typed, cx)
             }
             // The plain SQL would show every row as if the filters had picked them, so the tab
             // waits for corrected filters, or none, with no earlier table's rows shown. A run being
@@ -4753,6 +4813,7 @@ impl TabModel {
                 self.announce_fresh = false;
                 self.stale = false;
                 self.browse = None;
+                self.unstarted = None;
                 self.edits.clear();
                 self.forget_results(cx);
                 // A refused sort has no bar to correct it in, so a held tab lets it go.
@@ -4767,6 +4828,7 @@ impl TabModel {
                 self.stale = false;
                 // The plain result is no browse and has no filter fields.
                 self.browse = None;
+                self.unstarted = None;
                 self.drop_drafts();
                 // An engine that cannot edit says so on a lasting chip, not the passing notice.
                 let spec = &self.spec;
@@ -4783,6 +4845,7 @@ impl TabModel {
     // reloading, and runs again if a commit left its rows behind. A tab with no session, as after
     // a disconnect, starts none for that.
     fn stay(&mut self, cx: &mut Context<Self>) {
+        self.restore_browse();
         self.target_landed = None;
         self.target_browse = Browse::default();
         self.stale |= std::mem::take(&mut self.announce_fresh);

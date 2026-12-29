@@ -4,7 +4,7 @@
 use dbento_core::{Browse, ColumnFilter, EditTarget, FilterTextError, check_filter};
 use gpui_kit::Context;
 
-use super::{Discard, TabModel};
+use super::{Discard, TabModel, Unstarted};
 use crate::ai_settings::clip_error;
 use crate::browse::{BrowseEvent, BrowseState, misfits};
 
@@ -46,6 +46,12 @@ impl Refusal {
             typed: false,
         })
     }
+}
+
+/// The chip of a table that cannot be edited.
+pub(super) fn not_editable_reason(state: &BrowseState) -> Option<String> {
+    let reason = state.target().not_editable()?;
+    Some(format!("Read-only: {reason}"))
 }
 
 /// Whether `browse` picks rows, so that its table may not show without it.
@@ -324,6 +330,47 @@ impl TabModel {
         }
         typed.retain(|c| !c.text().trim().is_empty());
         typed
+    }
+
+    /// The browse the rows drawn belong to, also while a change of it waits for its run to start.
+    pub fn started_browse(&self) -> Option<&BrowseState> {
+        let before = self.unstarted.as_ref().and_then(|u| u.before.as_ref());
+        before.or(self.browse.as_ref())
+    }
+
+    /// The run a browse change asked for will not start: the rows drawn get their own browse
+    /// back, and the typed texts stay typed. Rows without a browse go instead. Nothing to do
+    /// once that run started, or while a table on its way holds it back.
+    pub(crate) fn give_up_run(&mut self, cx: &mut Context<Self>) {
+        if self.target_on_its_way().is_some() {
+            return;
+        }
+        let Some(unstarted) = &self.unstarted else {
+            return;
+        };
+        if unstarted.before.is_some() {
+            self.restore_browse();
+            cx.emit(BrowseEvent::Stayed);
+        } else {
+            self.unstarted = None;
+            self.forget_results(cx);
+        }
+        cx.notify();
+    }
+
+    // Puts back the browse a change replaced, if that change never ran.
+    pub(super) fn restore_browse(&mut self) {
+        let Some(Unstarted {
+            before: Some(state),
+            mut typed,
+        }) = self.unstarted.take()
+        else {
+            return;
+        };
+        self.not_editable = not_editable_reason(&state);
+        self.browse = Some(state);
+        typed.retain(|column, text| text != self.applied_text(column));
+        self.drafts = typed;
     }
 
     // Drops the questions `next` answers by landing under staged edits: a run of the text before,
