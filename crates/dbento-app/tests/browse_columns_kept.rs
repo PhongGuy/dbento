@@ -6,7 +6,7 @@ use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::shell::Shell;
 use dbento_app::tab_model::TabModel;
-use dbento_core::{ColumnFilter, RelationKind, RelationRef, Sort};
+use dbento_core::{Browse, ColumnFilter, RelationKind, RelationRef, Sort};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, Window};
 
@@ -532,4 +532,60 @@ fn typing_kept_back_on_the_way_to_another_table_keeps_that_tables_text(cx: &mut 
     wait_real(cx, "b's own question", |cx| {
         m.read_with(cx, |m, _| m.discard_question().is_some())
     });
+}
+
+#[gpui_kit::test]
+fn a_tab_left_out_keeps_its_filters_until_its_connection_is_back(cx: &mut TestAppContext) {
+    let o = a(cx);
+    filter(cx, &o, "name", "ann", 2);
+    let model = o.model(cx);
+    model.update(cx, |m, cx| {
+        assert!(m.apply_filter("id < 3", cx), "the WHERE text applies");
+    });
+    landed(cx, &o, 1);
+    model.update(cx, |m, cx| m.set_sort(Some(Sort::new("name", true)), cx));
+    landed(cx, &o, 1);
+    let session = || {
+        let state: SavedState = load_json(&AppPaths::in_dir(o.files.path()).state).value;
+        state.session(o.fx.ws.dir()).cloned().unwrap()
+    };
+    let want = session().tabs[0].clone();
+    let browse = want.table.as_ref().and_then(|t| t.browse.as_ref()).unwrap();
+    let column = |c: &dbento_app::app::ColumnFilterSaved| (c.column.clone(), c.text.clone());
+    let columns: Vec<_> = browse.columns.iter().map(column).collect();
+    assert_eq!(columns, [("name".to_owned(), "ann".to_owned())]);
+    assert_eq!(browse.filter.as_deref(), Some("id < 3"));
+    let sort = browse.sort.as_ref().map(|s| (&*s.column, s.descending));
+    assert_eq!(sort, Some(("name", true)));
+
+    let toml = o.fx.dir.path().join("dbento.toml");
+    let declared = std::fs::read_to_string(&toml).unwrap();
+    let renamed = declared.replace("[connections.lite]", "[connections.other]");
+    std::fs::write(&toml, renamed).unwrap();
+    // The second start reads what the first one wrote, and a tab opened there saves once more.
+    for start in ["first", "second"] {
+        let (win, shell) = restart(cx, &o);
+        assert!(shell.read_with(cx, |s, _| s.tabs().is_empty()), "{start}");
+        cx.update_window(win, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_connection_named("other", w, cx);
+                s.close_tab_at(0, w, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let left: Vec<_> = session().left_out.into_iter().map(|l| l.tab).collect();
+        assert_eq!(left, [want.clone()], "{start}");
+    }
+
+    std::fs::write(&toml, declared).unwrap();
+    let (win, shell) = restart(cx, &o);
+    assert_eq!(session().tabs, [want]);
+    assert!(session().left_out.is_empty(), "no longer carried");
+    run_all(cx, win, &shell, 1);
+    let model = shell.read_with(cx, |s, cx| s.tab().unwrap().read(cx).model().clone());
+    let browsed = model.read_with(cx, |m, _| m.browse_settings()).unwrap();
+    let want = Browse::new(Some("id < 3".into()), Some(Sort::new("name", true)))
+        .with_columns(vec![ColumnFilter::new("name", "ann")]);
+    assert_eq!(browsed, want);
 }

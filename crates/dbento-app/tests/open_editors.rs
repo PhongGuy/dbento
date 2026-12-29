@@ -1,6 +1,7 @@
 //! Text typed in a cell or field editor that is still open counts as work: every path that
 //! closes its tab stages it, or keeps it open and asks when it cannot be staged.
 use crate::late_open::agreed;
+use crate::support::filter::FIELD;
 use crate::support::{
     LONG, Opened, app_sqlite, click_id, fixture, label_of, launched, present, wait_real,
 };
@@ -181,6 +182,55 @@ fn text_in_an_open_editor_is_staged_and_asked_about(cx: &mut TestAppContext) {
             let cell = m.read_with(cx, |m, _| m.edits().cell(0, 1).cloned());
             assert_eq!(cell, Some(EditValue::Text("typed".into())), "{at}");
         }
+    }
+}
+
+// Types `text` in the filter field of result column `col` without running it.
+fn type_filter(cx: &mut TestAppContext, o: &Opened, (col, name): (usize, &str), text: &str) {
+    click_id(cx, o.win, (FIELD, col));
+    type_text(cx, o, text);
+    assert_eq!(filter_text(cx, o, name), text, "typed");
+}
+fn filter_text(cx: &mut TestAppContext, o: &Opened, name: &str) -> String {
+    o.model(cx)
+        .read_with(cx, |m, _| m.column_field(name).0.to_owned())
+}
+
+#[gpui_kit::test]
+fn a_filter_typed_but_not_run_is_not_asked_about(cx: &mut TestAppContext) {
+    let (other, d) = (fixture("", ""), tempfile::tempdir().unwrap());
+    let db = app_sqlite(d.path());
+    // The second text is one its column does not take.
+    for (at, text) in [((1, "name"), "ann"), ((0, "id"), "abc")] {
+        for way in WAYS {
+            let o = browsing(cx, "");
+            type_filter(cx, &o, at, text);
+            leave(cx, &o, way, &db, other.ws.dir());
+            let gone = left(cx, &o);
+            let asks = !gone && present(cx, o.win, "discard-keep");
+            assert!(!asks, "{way:?} asks about {text}");
+            wait_real(cx, &format!("{way:?} to close"), |cx| left(cx, &o));
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn an_open_cell_editor_beside_a_typed_filter_still_asks(cx: &mut TestAppContext) {
+    let (other, d) = (fixture("", ""), tempfile::tempdir().unwrap());
+    let db = app_sqlite(d.path());
+    for way in WAYS {
+        let o = browsing(cx, "");
+        type_filter(cx, &o, (1, "name"), "ann");
+        type_in_cell(cx, &o);
+        leave(cx, &o, way, &db, other.ws.dir());
+        assert!(!left(cx, &o), "{way:?} waits for the answer");
+        let says = label_of(cx, o.win, "confirm-detail");
+        let want = format!("{} drops them.", way.verb());
+        assert_eq!(says, Some(want), "{way:?} names the edit alone");
+        click_id(cx, o.win, "discard-keep");
+        let cell = (o.model(cx)).read_with(cx, |m, _| m.edits().cell(0, 1).cloned());
+        assert_eq!(cell, Some(EditValue::Text("typed".into())), "{way:?}");
+        assert_eq!(filter_text(cx, &o, "name"), "ann", "{way:?} keeps it");
     }
 }
 
