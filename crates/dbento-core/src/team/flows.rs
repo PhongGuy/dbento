@@ -25,6 +25,10 @@ use crate::paths::StatePaths;
 use crate::secrets::SecretError;
 use crate::{SecretRename, Workspace, secret_renames};
 
+/// What to tell a member the server no longer lists.
+pub(super) const NO_ACCESS: &str = "You no longer have access to this workspace on the server. Ask \
+     to be added again, then sync again. Your files stay in this folder.";
+
 /// How a login proves who the user is.
 #[non_exhaustive]
 pub enum Credential {
@@ -141,7 +145,7 @@ pub enum RefreshError {
         server: String,
     },
     /// The workspace is no longer in the account's list.
-    #[error("you no longer have access to this workspace on the server")]
+    #[error("{NO_ACCESS}")]
     NoAccess,
     /// The server refused or could not be reached.
     #[error(transparent)]
@@ -478,7 +482,7 @@ pub enum FolderSyncError {
         server: String,
     },
     /// The workspace is no longer in the account's list.
-    #[error("you no longer have access to this workspace on the server")]
+    #[error("{NO_ACCESS}")]
     NoAccess,
     /// The server refused or could not be reached.
     #[error(transparent)]

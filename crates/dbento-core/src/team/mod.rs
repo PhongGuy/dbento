@@ -173,8 +173,15 @@ impl std::fmt::Display for ReadBlock {
                     few(paths)
                 )
             }
-            ReadBlock::Commits(1) => f.write_str("1 local commit blocks updates"),
-            ReadBlock::Commits(n) => write!(f, "{n} local commits block updates"),
+            ReadBlock::Commits(n) => {
+                let (s, were) = if *n == 1 { ("", "was") } else { ("s", "were") };
+                write!(
+                    f,
+                    "This folder has {n} commit{s} that {were} never sent, and you can only read \
+                     now, so it no longer follows the team. Ask for write access and sync again, \
+                     or join again in a new folder and copy your files over."
+                )
+            }
             ReadBlock::InTheWay(paths) => write!(f, "{}.", in_the_way(paths)),
             ReadBlock::HeldInGit(paths) => f.write_str(&held_in_git(paths, true)),
             ReadBlock::InUse { path, log } => f.write_str(&in_use(path, log)),

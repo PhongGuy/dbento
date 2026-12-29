@@ -217,7 +217,7 @@ pub enum GitError {
     #[error("git is not installed or not on PATH")]
     Missing,
     /// The call outlived this limit and was stopped.
-    #[error("git took longer than {0:?}")]
+    #[error("git took longer than {0:?} and was stopped; try again")]
     Timeout(Duration),
     /// The cancel flag was set while the call ran, and it was stopped.
     #[error("git was cancelled")]
@@ -261,7 +261,7 @@ pub enum SyncError {
         lock: PathBuf,
     },
     /// The folder is not cleanly on the bound branch; nothing was written.
-    #[error("workspace is not on {expected}")]
+    #[error("{} Nothing was synced.", off_branch(expected, found.as_deref()))]
     WrongBranch {
         /// The bound branch.
         expected: String,
@@ -409,7 +409,10 @@ pub enum SyncError {
         lock: PathBuf,
     },
     /// The local branch is missing commits the server's branch has.
-    #[error("the local branch does not contain origin/{branch}")]
+    #[error(
+        "Another program changed branch {branch} of this folder during the sync. Nothing was sent. \
+         Sync again."
+    )]
     Diverged {
         /// The bound branch.
         branch: String,
@@ -434,7 +437,10 @@ pub enum SyncError {
         pushes: u32,
     },
     /// The server no longer has the bound branch; nothing was pushed, so it is not recreated.
-    #[error("the server no longer has branch {branch}; nothing was pushed")]
+    #[error(
+        "The server no longer has branch {branch}. Ask your team to put it back, then sync again. \
+         Nothing was sent, and your files stay in this folder."
+    )]
     BranchGone {
         /// The bound branch.
         branch: String,
@@ -552,6 +558,19 @@ fn met_before(conflicts: &[String]) -> String {
          team status says how to settle {has}.",
         few(conflicts)
     )
+}
+
+fn off_branch(expected: &str, found: Option<&str>) -> String {
+    match found {
+        Some(found) => format!(
+            "This folder is on branch {found}. Switch back to {expected} in git, then sync again."
+        ),
+        None => format!(
+            "This folder is not on branch {expected}, or a merge, rebase or cherry-pick is not \
+             finished. Finish or undo it the way \"git status\" says, switch back to {expected}, \
+             then sync again."
+        ),
+    }
 }
 
 fn unfinished(paths: &[String], started: bool, reads: bool) -> String {

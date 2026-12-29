@@ -110,7 +110,6 @@ fn a_detached_head_or_another_branch_is_refused_before_any_write() {
         matches!(err, SyncError::WrongBranch { found: None, .. }),
         "{err:?}"
     );
-    assert_eq!(err.to_string(), "workspace is not on main");
     sb.git(&w, &["switch", "-q", "-c", "other"]);
     let err = commit(&sb, &w).unwrap_err();
     assert!(

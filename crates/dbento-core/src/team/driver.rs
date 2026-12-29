@@ -10,7 +10,8 @@ use super::account::{ServerUrl, TeamAccount, TeamToken, TimedTokenStore, TokenSt
 use super::api::PotluckClient;
 use super::conflicts::ConflictStore;
 use super::flows::{
-    GitFailure, Resolution, Settle, TeamResolveError, diagnose, record_sync, refresh_role,
+    GitFailure, NO_ACCESS, Resolution, Settle, TeamResolveError, diagnose, record_sync,
+    refresh_role,
 };
 use super::machine::{
     Action, Cycle, Ended, Input, Machine, SyncFailure, SyncState, SyncStatus, Timing,
@@ -627,9 +628,7 @@ impl Driver {
                 self.machine.on(Input::Role(Role::Read), Instant::now());
                 Ended::ReadOnly
             }
-            GitFailure::NoAccess => Ended::Failed(
-                "you no longer have access to this workspace on the server".to_owned(),
-            ),
+            GitFailure::NoAccess => Ended::Failed(NO_ACCESS.to_owned()),
             GitFailure::Offline => Ended::Offline,
             GitFailure::Demoted(_) | GitFailure::Other => {
                 Ended::Failed(SyncError::Git(git).to_string())
