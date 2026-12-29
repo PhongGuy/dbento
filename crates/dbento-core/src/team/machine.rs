@@ -281,7 +281,7 @@ impl Machine {
     pub(crate) fn on(&mut self, input: Input, now: Instant) {
         match input {
             // One that already waits is left alone, or looks could push it on for good.
-            Input::FilesBack if self.settling() => {}
+            Input::FilesBack if self.scheduled() => {}
             Input::Changed | Input::FilesBack => {
                 self.mark_dirty();
                 if self.trigger(Trigger::Change) {
@@ -435,9 +435,9 @@ impl Machine {
         stopped || (self.failing && !self.asking())
     }
 
-    /// Whether a cycle waits for the folder to go quiet.
-    pub(crate) fn settling(&self) -> bool {
-        self.debounce_at.is_some()
+    /// Whether a cycle is due already, now or once the folder went quiet.
+    pub(crate) fn scheduled(&self) -> bool {
+        self.due_now || self.debounce_at.is_some()
     }
 
     /// When the conflicts and the missing files are looked at next, which needs git but no server.

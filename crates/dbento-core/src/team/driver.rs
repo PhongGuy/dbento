@@ -1,6 +1,7 @@
 //! The sync driver: one thread per bound folder that carries out what the state machine
 //! decides (cycles and polls) and reports each change of status to its viewer.
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -544,12 +545,12 @@ impl Driver {
     }
 
     /// What a poll that ended as `ended` comes to: the open question again rather than a sync while
-    /// that stands, even if the server or the lock was in its place. A change that waits for its
-    /// sync goes first, as it does without a poll.
+    /// that stands, even if the server or the lock was in its place. A sync that a change or a move
+    /// of the server's branch set off runs all the same, as it does without a poll.
     fn or_ask_again(&self, ended: Ended) -> Ended {
         let held = ended == Ended::PollSame
             && self.binding.role == Role::Write
-            && !self.machine.settling()
+            && !self.machine.scheduled()
             && self.question_stands() == Some(true);
         match &self.asked {
             Some(asked) if held => Ended::Unconfirmed(asked.clone()),
@@ -558,27 +559,47 @@ impl Driver {
     }
 
     /// Whether the question asked last still stands; `None` without one, or when that cannot be told
-    /// now. It does until every file it named is back: with only some of them back the rest can be
+    /// now. It does until no file it named is missing: with only some of them back the rest can be
     /// too few to ask about, and no timer may delete those unasked.
     fn question_stands(&self) -> Option<bool> {
         let asked = self.asked.as_ref()?;
-        if !asked.paths().iter().all(|path| self.is_back(path)) {
+        if self.lacks(asked.paths()) {
             return Some(true);
         }
         let now = open_question(&self.binding, &self.git).ok()?;
         Some(now.as_ref() == Some(asked))
     }
 
-    /// Whether the file `path` is there with its text; the team's may be empty itself.
-    fn is_back(&self, path: &str) -> bool {
-        let Ok(meta) = std::fs::symlink_metadata(self.binding.dir.join(path)) else {
-            return false;
+    /// Whether the folder still lacks one of `paths`, or its text. One that the branch or the team
+    /// has no more, or has empty as well, was settled by a save or by the team.
+    fn lacks(&self, mut paths: Vec<String>) -> bool {
+        let there = |path: &str| {
+            let meta = std::fs::symlink_metadata(self.binding.dir.join(path));
+            meta.ok().filter(std::fs::Metadata::is_file)
         };
-        let teams = format!("refs/remotes/origin/{}:{path}", self.binding.branch);
-        let size = ["cat-file", "-s", teams.as_str()];
-        meta.is_file()
-            && (meta.len() > 0
-                || git_text(&size, &self.binding, &self.git).is_ok_and(|n| n.trim() == "0"))
+        paths.retain(|path| there(path).is_none_or(|meta| meta.len() == 0));
+        let team = format!("refs/remotes/origin/{}", self.binding.branch);
+        for rev in ["HEAD", team.as_str()] {
+            if paths.is_empty() {
+                break;
+            }
+            // Without an answer from git the files count as missing.
+            let list = ["ls-tree", "-r", "-l", "-z", rev];
+            let Ok(list) = git_text(&list, &self.binding, &self.git) else {
+                return true;
+            };
+            let sizes: HashMap<&str, &str> = list
+                .split('\0')
+                .filter_map(|entry| entry.split_once('\t'))
+                .map(|(about, path)| (path, about.rsplit(' ').next().unwrap_or_default()))
+                .collect();
+            paths.retain(|path| match sizes.get(path.as_str()) {
+                Some(&"0") => there(path).is_none(),
+                Some(_) => true,
+                None => false,
+            });
+        }
+        !paths.is_empty()
     }
 
     /// Brings the team file up to date with a failure that came or went.

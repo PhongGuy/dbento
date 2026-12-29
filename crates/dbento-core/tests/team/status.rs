@@ -335,6 +335,61 @@ fn a_question_that_a_busy_sync_hid_is_back_before_anything_is_deleted() {
 }
 
 #[test]
+fn a_question_another_process_answered_goes_while_the_stream_is_alive() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    let question = asked(&l, &sync);
+    let from = l.seen.mark();
+    let yes = l.sb.options().delete_for_everyone(question);
+    let done = team_sync(l.tokens.as_ref(), &l.paths, &l.ws, &yes).unwrap();
+    assert_eq!(done.outcome, SyncOutcome::Synced);
+    let next = l.seen.wait(from, |s| !unconfirmed(s));
+    assert_eq!(next.state, SyncState::Synced);
+}
+
+#[test]
+fn a_question_that_a_save_got_past_never_returns_when_the_server_was_away() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    asked(&l, &sync);
+    let away = l.sb.path().join("off.git");
+    std::fs::rename(&l.bare, &away).unwrap();
+    let me = ("GET", "/api/v1/me");
+    l.stub.reply(me.0, me.1, Reply::HangUp);
+    // Both files are there under other names, so nothing is lost.
+    let from = l.seen.mark();
+    l.sb.git(&l.ws, &["checkout", "-q", "HEAD", "--", "queries"]);
+    for (old, new) in [(A, "queries/c.sql"), (B, "queries/d.sql")] {
+        std::fs::rename(l.ws.join(old), l.ws.join(new)).unwrap();
+    }
+    sync.changed();
+    l.seen.wait(from, |s| s.state == SyncState::Offline);
+    let from = l.seen.mark();
+    l.stub
+        .reply(me.0, me.1, Reply::Json(200, crate::live::me_json()));
+    std::fs::rename(&away, &l.bare).unwrap();
+    l.seen.wait(from, |s| s.state == SyncState::Synced);
+    assert_eq!(l.seen.count(from, unconfirmed), 0, "it was answered");
+    assert_eq!(l.origin_show(A), None);
+    assert!(l.origin_show("queries/d.sql").is_some(), "it is sent");
+}
+
+#[test]
+fn a_poll_that_finds_the_team_deleted_the_files_too_ends_the_question() {
+    let l = live("write");
+    let often = Duration::from_millis(300);
+    let sync = l.start(l.config().poll_every(often).silence(often));
+    asked(&l, &sync);
+    let from = l.seen.mark();
+    for file in [A, B] {
+        l.sb.teammate(&l.mate, file, None);
+    }
+    let next = l.seen.wait(from, |s| !unconfirmed(s));
+    assert_eq!(next.state, SyncState::Synced);
+    assert!(!l.ws.join(A).exists(), "it stays deleted");
+}
+
+#[test]
 fn a_blocked_bring_back_goes_once_the_files_are_back_and_not_before() {
     let l = live("write");
     let sync = on_a_live_stream(&l);
