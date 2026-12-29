@@ -22,6 +22,7 @@ mod merge;
 #[cfg(unix)]
 mod pinned;
 mod potluck;
+mod private;
 mod pull;
 mod push;
 mod refusal;

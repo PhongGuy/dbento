@@ -920,7 +920,7 @@ mod unix {
     }
 
     #[test]
-    fn a_private_file_made_after_the_yes_is_asked_about() {
+    fn a_private_file_made_after_the_yes_stays_here() {
         let sb = Sandbox::new();
         let w = with_rules(&sb);
         remove(&w, &[RULES]);
@@ -928,12 +928,16 @@ mod unix {
         let body = "case \" $* \" in *' add -u '*) [ -n \"$GIT_INDEX_FILE\" ] || \
                     echo two > queries/private/two.sql;; esac\nexec \"$real\" \"$@\"";
         let yes = sb.wrapped(body).delete_for_everyone(asked);
-        let more = question(&sb, &w, &yes, &[RULES]);
-        assert_eq!(more.follows(), [OWN, "queries/private/two.sql"]);
-        assert!(!has(&sb, &[OWN]) && has(&sb, &[RULES]), "nothing was sent");
-        let yes = sb.options().delete_for_everyone(more);
         assert_eq!(sync(&sb, &w, &yes).unwrap(), SyncOutcome::Synced);
-        synced(&sb, &w);
+        assert!(
+            has(&sb, &[OWN]) && !has(&sb, &[RULES]),
+            "the yes was to that"
+        );
+        for _ in 0..2 {
+            assert!(!has(&sb, &["queries/private/two.sql"]));
+            assert_eq!(crate::private::held(&sb, &w), ["queries/private/two.sql"]);
+            synced(&sb, &w);
+        }
     }
 
     #[test]

@@ -523,7 +523,7 @@ fn is_temporary(name: &[u8]) -> bool {
 
 /// Whether nobody needs to hear that a new file at `path` may go to the team: a save leaves it out,
 /// or an editor or Dbento writes it beside an open file and takes it away again.
-fn is_no_other(path: &[u8]) -> bool {
+pub(super) fn is_no_other(path: &[u8]) -> bool {
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
     let ends = |all: &[&str]| all.iter().any(|end| name.ends_with(end.as_bytes()));
     let is_swap = name.starts_with(b".") && ends(&[".swp", ".swo", ".swx"]);
@@ -532,7 +532,7 @@ fn is_no_other(path: &[u8]) -> bool {
 }
 
 /// Whether a save leaves out a new file at `path` whatever the rules say, as [`ALWAYS_LOCAL`] has it.
-fn stays_anyway(path: &[u8]) -> bool {
+pub(super) fn stays_anyway(path: &[u8]) -> bool {
     let matches = |name: &[u8]| {
         ALWAYS_LOCAL.iter().any(|pattern| {
             pattern.strip_prefix('*').map_or_else(

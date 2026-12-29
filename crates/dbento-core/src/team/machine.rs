@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::OpenConflict;
 use super::Role;
-use crate::git::{LeftOut, Refusal, TeamDeletes};
+use crate::git::{HeldBack, LeftOut, Refusal, TeamDeletes};
 
 /// Where a bound folder's sync stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +61,10 @@ pub struct SyncStatus {
     /// The files that stay on this machine though the user may not know, as the last sync that ended
     /// well or a later look found them; what [`team_left_out`](crate::team_left_out) tells.
     pub left_out: Vec<LeftOut>,
+    /// The files that stay here as the rule that hid them is gone, until the user says whether they go
+    /// to the team; what [`team_held_back`](crate::team_held_back) tells. Not told while `state` is a
+    /// question of its own.
+    pub held_back: Option<HeldBack>,
     /// The last failure, until a sync ends well. Files that were put back are told until the user
     /// has asked for something or saved a file as well.
     pub failed: Option<SyncFailure>,

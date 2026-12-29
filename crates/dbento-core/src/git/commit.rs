@@ -9,6 +9,7 @@ use std::path::Path;
 use super::ahead::{add_known, not_ahead, without_older};
 use super::deletes::before_save;
 use super::land::undo_landing;
+use super::private::{Answer, Notebook, hidden_since, look, read};
 use super::rules::{GITIGNORE, OldRules, has_rules, is_rules};
 use super::shape::{
     Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, on_disk, paths,
@@ -58,7 +59,8 @@ pub(super) const ALWAYS_LOCAL: [&str; 14] = [
 /// folder, and with `LinkedFile` when such a file is a link or the like. A folder of new files may
 /// take a query's or snippet's place, but not a root file's. New files that are ignored, that are not
 /// regular files or that match [`ALWAYS_LOCAL`] stay local, and a new link or repository staged
-/// by hand stays staged. A repository the team holds goes only when its checkout descends from the
+/// by hand stays staged. So do those that a rule hid before, unless the options carry the yes to them:
+/// the note tells which. A repository the team holds goes only when its checkout descends from the
 /// commit they have. After an error the new files are unstaged again, as far as git can.
 pub fn commit_pending(
     binding: &Binding,
@@ -82,10 +84,13 @@ pub fn commit_pending(
     let rules = rules.filter(|path| is_rules(path) && *path != GITIGNORE.as_bytes());
     let mut ruled: Vec<&[u8]> = rules.chain([GITIGNORE.as_bytes()]).collect();
     ruled.retain(|path| has_rules(dir, path));
+    look(dir, opts)?;
     let agreed = match &head {
         Some(head) => before_save(binding, head, &held, opts)?,
         None => None,
     };
+    // From here on no private file may move, or it would pass for a new one.
+    let mut book = Notebook::open(dir, opts)?;
     // After the check, a root of the wrong shape can only be one git holds nothing below. It is
     // left alone, so that a pull can bring the folder back.
     let usable = usable(dir);
@@ -103,15 +108,23 @@ pub fn commit_pending(
         ensure_on_branch(binding, opts)?;
         add_known(dir, &known, &left_out, opts)?;
     }
-    let new = new_files(dir, &usable, opts)?;
+    let mut new = new_files(dir, &usable, opts)?;
     // Without the rules the list has files of the user's that nobody was asked about. The next round
     // of the sync asks.
     ruled.retain(|path| !has_rules(dir, path));
     let mut unasked: Vec<Vec<u8>> = ruled.into_iter().map(<[u8]>::to_vec).collect();
-    if let (true, Some(agreed)) = (unasked.is_empty(), &agreed) {
-        let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
-        unasked = agreed.rules.hid(dir, &all, opts)?;
-        unasked.retain(|path| !agreed.follows.contains(path));
+    let follows = agreed.as_ref().map_or(&[][..], |agreed| &agreed.follows);
+    let mut stay = Vec::new();
+    if unasked.is_empty() {
+        let free = book.judge(dir, &new, follows, head.as_deref(), opts)?;
+        book.save()?;
+        stay = std::mem::replace(&mut new, free);
+        stay.retain(|path| !new.contains(path));
+        if let Some(agreed) = &agreed {
+            let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
+            unasked = agreed.rules.hid(dir, &all, opts)?;
+            unasked.retain(|path| !follows.contains(path));
+        }
     }
     if !unasked.is_empty() {
         let paths = unasked
@@ -121,8 +134,18 @@ pub fn commit_pending(
             paths: paths.collect(),
         });
     }
+    let settle = |book: &mut Notebook| {
+        // The commit is made, and a note that lags behind it only asks more.
+        if let Ok(Some(made)) = made_on(dir, head.as_deref(), opts) {
+            let _ = book.saved(dir, made, follows, &stay, opts);
+        }
+    };
     if new.is_empty() {
-        return commit_staged(binding, message, &held, &usable, opts);
+        let saved = commit_staged(binding, message, &held, &usable, opts)?;
+        if saved {
+            settle(&mut book);
+        }
+        return Ok(saved);
     }
     let list = pathspec_file(new.iter().map(Vec::as_slice))?;
     let saved = local(&with_paths(&["add"], &list), dir, opts)
@@ -136,7 +159,32 @@ pub fn commit_pending(
         };
         let _ = local(&with_paths(&["reset", "-q"], &list), dir, opts);
     }
+    if let Ok(true) = saved {
+        settle(&mut book);
+    }
     saved
+}
+
+/// The branch's tip if that is the one commit made on `parent`; `None` when another program has
+/// committed as well.
+fn made_on(
+    dir: &Path,
+    parent: Option<&str>,
+    opts: &GitOptions,
+) -> Result<Option<String>, SyncError> {
+    let out = local(&["rev-parse", "HEAD", "HEAD^@"], dir, opts)?;
+    let out = String::from_utf8_lossy(&out);
+    let mut ids = out.lines();
+    let made = ids.next().map(str::to_owned);
+    Ok(made.filter(|_| ids.eq(parent)))
+}
+
+/// Every new file that a save would take from `dir` now if there were no rule that hid it before.
+pub(super) fn sendable(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
+    match usable(dir)[..] {
+        [] => Ok(Vec::new()),
+        ref usable => new_files(dir, usable, opts),
+    }
 }
 
 /// The workspace paths a save may look into: the others are not what they should be on disk.
@@ -174,15 +222,16 @@ fn known<'a>(
 pub(super) struct OnDisk {
     /// The tree, with whatever is staged outside the workspace paths.
     pub(super) tree: String,
-    /// The new files that only the lost rules kept here: a save would take them, and the tree is
-    /// without them.
+    /// The new files that only the lost rules kept here, but for those the user keeps here: a yes
+    /// would send them, and the tree is without them.
     pub(super) freed: Vec<Vec<u8>>,
 }
 
-/// What a save would commit, told by way of a copy of the index. With the `rules` the folder has
-/// lost, it stores nothing of a file they hide.
+/// What a save would commit on `head`, told by way of a copy of the index. With the `rules` the
+/// folder has lost, it stores nothing of a file they hide.
 pub(super) fn on_disk_now(
     dir: &Path,
+    head: &str,
     rules: Option<&OldRules>,
     opts: &GitOptions,
 ) -> Result<OnDisk, SyncError> {
@@ -224,6 +273,13 @@ pub(super) fn on_disk_now(
         let kept: HashSet<&Vec<u8>> = freed.iter().collect();
         new.retain(|path| !kept.contains(path));
     }
+    // What stays here all the same must not pass for a file of the team's that moved.
+    let note = read(dir, opts)?;
+    freed.retain(|path| note.answer(path) != Some(Answer::Kept));
+    new.retain(|path| note.answer(path).is_none());
+    let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
+    let hidden = hidden_since(dir, note.head.as_deref(), head, &all, opts)?;
+    new.retain(|path| !hidden.contains(path));
     if !new.is_empty() {
         let list = pathspec_file(new.iter().map(Vec::as_slice))?;
         local(&with_paths(&["add"], &list), dir, aside)?;

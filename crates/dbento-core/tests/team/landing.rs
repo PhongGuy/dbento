@@ -466,7 +466,7 @@ mod unix {
 
     /// Git commands that only read, which `calls_of` proves for each call. `diff-cached` stands for
     /// `diff --cached`: any other `diff` may write the file times it saw to the index.
-    const READS: [&str; 11] = [
+    const READS: [&str; 12] = [
         "cat-file",
         "config",
         "diff-cached",
@@ -477,6 +477,7 @@ mod unix {
         "merge-base",
         "rev-list",
         "rev-parse",
+        "status",
         "symbolic-ref",
     ];
 

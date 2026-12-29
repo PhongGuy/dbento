@@ -27,8 +27,8 @@ pub use driver::{SyncConfig, TeamError, TeamSync};
 pub use flows::{
     Credential, FolderSync, FolderSyncError, JoinError, LoginError, LogoutError, LogoutReport,
     RefreshError, Resolution, Settle, TeamResolveError, WorkspacesError, refresh_role,
-    team_bring_back, team_conflicts, team_join, team_kept_here, team_left_out, team_login,
-    team_logout, team_question, team_resolve, team_sync, team_workspaces,
+    team_bring_back, team_conflicts, team_held_back, team_join, team_kept_here, team_left_out,
+    team_login, team_logout, team_question, team_resolve, team_sync, team_workspaces,
 };
 pub use machine::{SyncFailure, SyncState, SyncStatus};
 pub use submodule::{SubmoduleMove, SubmoduleThere};
@@ -40,8 +40,8 @@ pub(crate) use toml_merge::merge_workspace_text;
 use crate::git::run::{self, Reach};
 use crate::git::{
     ConflictFile, Fetched, GitOptions, Pulled, PushOutcome, Refusal, SyncError, before_push,
-    ensure_on_branch, fetch_tips, few, held_in_git, in_the_way, in_use, land, pull, repo_lock,
-    send, squash, undo_landing,
+    ensure_on_branch, fetch_tips, few, held_in_git, in_the_way, in_use, land, look, pull,
+    repo_lock, send, squash, undo_landing,
 };
 use crate::paths::StatePaths;
 
@@ -282,6 +282,8 @@ pub(crate) fn sync_steps(
 /// whenever that would bury commits from before a demotion or overwrite a local edit.
 fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError> {
     undo_landing(&binding.dir, opts)?;
+    // They may write one day, and only a look now can tell what a rule that then is gone hid.
+    look(&binding.dir, opts)?;
     let Fetched {
         mine,
         theirs,
@@ -295,7 +297,10 @@ fn follow(binding: &Binding, opts: &GitOptions) -> Result<SyncOutcome, SyncError
         return Ok(SyncOutcome::ReadOnlyBlocked(ReadBlock::Commits(ahead)));
     }
     let block = match land(binding, &mine, &theirs, opts) {
-        Ok(()) => return Ok(SyncOutcome::ReadOnly),
+        Ok(()) => {
+            look(&binding.dir, opts)?;
+            return Ok(SyncOutcome::ReadOnly);
+        }
         Err(SyncError::NotSynced { paths }) => ReadBlock::Edits(paths),
         Err(SyncError::HeldInGit { paths }) => ReadBlock::HeldInGit(paths),
         Err(SyncError::InUse { path, log }) => ReadBlock::InUse { path, log },

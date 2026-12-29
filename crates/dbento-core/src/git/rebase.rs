@@ -10,6 +10,7 @@ use super::base::{base, store_text};
 use super::commit::{commit_pending, ensure_on_branch, failed, local, rev, unexpected};
 use super::commit::{with_identity, with_paths};
 use super::land::{Entry, changes, land};
+use super::private::judge_landed;
 use super::push::{Tips, remote_tip, squash, undoes_nothing};
 use super::shape::{paths, pathspec_file};
 use super::way::{Spots, refusal};
@@ -128,6 +129,7 @@ pub(crate) fn pull(
     }
     if fetched.ahead == 0 {
         land(binding, &mine, &theirs, opts)?;
+        judge_landed(dir, &theirs, opts)?;
         return Ok((Pulled::FastForwarded, tips(&mine, &theirs)));
     }
     let (base, made) = base(binding, &mine, &theirs, opts)?;
@@ -161,9 +163,12 @@ pub(crate) fn pull(
         }
     }
     land(binding, &sides.mine, &built, opts)?;
+    let judged = judge_landed(dir, &built, opts);
     if conflicts.is_empty() {
+        judged?;
         return Ok((Pulled::Rebased, tips));
     }
+    // The conflicts have happened and have to be told. The next save judges what this could not.
     let files = conflicts.into_iter().map(|c| ConflictFile {
         path: String::from_utf8_lossy(&c.path).into_owned(),
         kind: c.kind,

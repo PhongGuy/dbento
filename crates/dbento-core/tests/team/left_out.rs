@@ -111,7 +111,7 @@ fn a_rule_of_a_teammate_that_hides_new_queries_is_told_with_them() {
 }
 
 #[test]
-fn removing_the_line_ends_the_note_and_the_team_gets_the_file() {
+fn removing_the_line_ends_the_note_and_leaves_the_file_to_be_asked_about() {
     for (rules, after) in [("*.tmp\nqueries/\n", "*.tmp\n"), ("queries/\n", "")] {
         let sb = Sandbox::new();
         let (w, mate) = with_rules(&sb, RULES, rules);
@@ -126,10 +126,12 @@ fn removing_the_line_ends_the_note_and_the_team_gets_the_file() {
             sync(&sb, &w, &sb.options().delete_for_everyone(asked)).unwrap();
         } else {
             synced(&sb, &w);
+            assert_eq!(crate::private::held(&sb, &w), [NEW]);
         }
         assert_eq!(told(&sb, &w), []);
         pulled(&sb, &mate);
-        assert_eq!(read(&mate, NEW).as_deref(), Some("new\n"));
+        let sent = after.is_empty().then_some("new\n");
+        assert_eq!(read(&mate, NEW).as_deref(), sent);
         assert_eq!(read(&mate, RULES).as_deref(), Some(after));
     }
 }
@@ -873,17 +875,21 @@ fn the_status_has_the_files_in_every_later_state_and_after_a_restart() {
 
 #[cfg(feature = "watch")]
 #[test]
-fn a_rule_that_goes_ends_the_note_and_the_file_is_sent_by_itself() {
+fn a_rule_that_goes_ends_the_note_and_the_file_is_asked_about_by_itself() {
     let l = live("write");
     let sync = std::sync::Arc::new(running(&l, "*.tmp\nqueries/\n", l.sb.options()));
     let watching = crate::live::watched(&l.ws, &sync);
     let from = l.seen.mark();
     write(&l.ws, RULES, "*.tmp\n");
-    assert!(eventually(|| l.origin_show(NEW).as_deref() == Some("new\n")));
-    assert_eq!(l.origin_show(RULES).as_deref(), Some("*.tmp\n"));
-    l.seen.wait(from, |s| {
-        s.left_out.is_empty() && s.state == SyncState::Synced && !s.waiting
+    assert!(eventually(
+        || l.origin_show(RULES).as_deref() == Some("*.tmp\n")
+    ));
+    let end = l.seen.wait(from, |s| {
+        s.held_back.is_some() && s.state == SyncState::Synced && !s.waiting
     });
+    assert!(end.left_out.is_empty(), "{end:?}");
+    assert_eq!(end.held_back.unwrap().paths(), [NEW]);
+    assert_eq!(l.origin_show(NEW), None);
     drop(watching);
 }
 

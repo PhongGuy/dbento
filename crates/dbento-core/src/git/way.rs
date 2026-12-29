@@ -239,12 +239,17 @@ fn paths_in<'a>(list: &'a [u8], spots: &'a Spots<'_>) -> impl Iterator<Item = &'
 
 /// The first few of `paths` with hidden characters escaped, and how many more there are.
 pub(crate) fn few(paths: &[String]) -> String {
+    first(paths, NAMED)
+}
+
+/// The first `n` of `paths` as [`few`] has them.
+pub(super) fn first(paths: &[String], n: usize) -> String {
     let named: Vec<String> = paths
         .iter()
-        .take(NAMED)
+        .take(n)
         .map(|p| crate::display_key(p))
         .collect();
-    match paths.len().saturating_sub(NAMED) {
+    match paths.len().saturating_sub(n) {
         0 => named.join(", "),
         more => format!("{} and {more} more", named.join(", ")),
     }

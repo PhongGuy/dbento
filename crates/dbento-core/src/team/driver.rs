@@ -23,9 +23,9 @@ use super::team_file::TeamFile;
 use super::told::Told;
 use super::{Binding, OpenConflict, Role, SyncOutcome, git_text, sync_steps};
 use crate::git::{
-    CancelFlag, GitError, GitOptions, LeftOut, SAVE_MESSAGE, SyncError, TeamDeletes, bring_back,
-    commit_pending, ensure_on_branch, git_available_with, left_out, open_question, remote_tip,
-    repo_lock, unpushed,
+    CancelFlag, GitError, GitOptions, HeldBack, LeftOut, SAVE_MESSAGE, SyncError, TeamDeletes,
+    bring_back, commit_pending, ensure_on_branch, git_available_with, held_back, left_out, look,
+    open_question, remote_tip, repo_lock, unpushed,
 };
 use crate::paths::StatePaths;
 
@@ -225,6 +225,7 @@ impl TeamSync {
                 note: None,
                 conflicts: Vec::new(),
                 left_out: Vec::new(),
+                held_back: None,
                 choice: None,
                 told: Told::new(failed),
                 waiting: false,
@@ -302,6 +303,8 @@ struct Report {
     conflicts: Vec<OpenConflict>,
     /// The files that stay on this machine, as last found.
     left_out: Vec<LeftOut>,
+    /// The files held back for want of an answer, as last found.
+    held_back: Option<HeldBack>,
     /// The user's last choice, if it failed, until something new happens.
     choice: Option<FailedChoice>,
     told: Told,
@@ -333,6 +336,12 @@ impl Report {
             }
         }
         let well = matches!(state, SyncState::Synced | SyncState::ReadOnly);
+        // One question at a time.
+        let asks = matches!(
+            state,
+            SyncState::Unconfirmed(_) | SyncState::BackBlocked { .. }
+        );
+        let held_back = self.held_back.clone().filter(|_| !asks);
         let status = SyncStatus {
             state,
             unpushed: self.unpushed,
@@ -340,6 +349,7 @@ impl Report {
             note: self.note.clone(),
             conflicts,
             left_out: self.left_out.clone(),
+            held_back,
             failed: self.told.shown(well).cloned(),
             waiting: self.waiting,
         };
@@ -398,7 +408,9 @@ impl Driver {
                 }
             }
             self.machine.attend(
-                !self.report.conflicts.is_empty() || self.report.has_left_out(),
+                !self.report.conflicts.is_empty()
+                    || self.report.has_left_out()
+                    || self.report.held_back.is_some(),
                 self.report.told.may_be_over(),
             );
             let got = match self.machine.next(Instant::now()) {
@@ -409,6 +421,7 @@ impl Driver {
                 Action::Look => {
                     self.look();
                     self.look_for_left_out();
+                    self.look_for_private();
                     self.look_for_missing();
                     continue;
                 }
@@ -418,6 +431,7 @@ impl Driver {
                     self.end(ended);
                     self.look();
                     self.look_for_left_out();
+                    self.look_for_private();
                     continue;
                 }
                 Action::Wait(Some(at)) => {
@@ -507,6 +521,7 @@ impl Driver {
         if self.binding.role == Role::Read {
             // A reader sends nothing, so nothing is left out.
             self.report.left_out.clear();
+            self.report.held_back = None;
             self.report.told.looked(None);
         }
         self.report.waiting = self.machine.waiting();
@@ -588,6 +603,22 @@ impl Driver {
             self.end(ended);
         }
         self.show();
+    }
+
+    /// Notes what git hides by now, so that a rule that goes without a sync frees nothing. The next
+    /// sync tells of a note that cannot be used.
+    fn look_for_private(&mut self) {
+        let _ = look(&self.binding.dir, &self.git);
+        self.list_held_back();
+        self.show();
+    }
+
+    /// Works out afresh what waits for an answer whether it goes to the team. An error keeps the last
+    /// list.
+    fn list_held_back(&mut self) {
+        if let Ok(held) = held_back(&self.binding, &self.git) {
+            self.report.held_back = held;
+        }
     }
 
     /// Lets a sync run once the missing files are back, as if the folder watcher had told. While the
@@ -866,6 +897,7 @@ impl Driver {
         if let Ok(n) = unpushed(&self.binding, &self.git) {
             self.report.unpushed = n;
         }
+        self.list_held_back();
         let listed = self.list_conflicts();
         if let (Err(why), Ended::Synced | Ended::ReadOnly | Ended::Blocked(_)) = (listed, &ended) {
             ended = Ended::Failed(why);

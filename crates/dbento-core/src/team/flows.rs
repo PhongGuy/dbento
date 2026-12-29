@@ -19,8 +19,8 @@ use super::{
 };
 use crate::git::run::{self, Reach};
 use crate::git::{
-    BroughtBack, CloneError, GitError, GitOptions, LeftOut, SyncError, TeamDeletes, bring_back,
-    clone, ensure_on_branch, left_out, open_question, set_up,
+    BroughtBack, CloneError, GitError, GitOptions, HeldBack, LeftOut, SyncError, TeamDeletes,
+    bring_back, clone, ensure_on_branch, held_back, left_out, open_question, set_up,
 };
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
@@ -375,6 +375,9 @@ pub struct FolderSync {
     pub outcome: SyncOutcome,
     /// Connections the server's changes renamed, whose saved secrets can follow.
     pub renames: Vec<SecretRename>,
+    /// The files it left here as the rule that hid them is gone, until the user says whether they go
+    /// to the team.
+    pub held_back: Option<HeldBack>,
 }
 
 /// Which side of a conflicted path to keep.
@@ -806,11 +809,13 @@ fn sync_folder(
         // What the server refused matters more than that it could not be recorded.
         recorded => recorded.unwrap_or(binding),
     };
+    let held_back = held_back(&binding.to_binding(&folder), base).map_err(FolderSyncError::Sync)?;
     Ok(FolderSync {
         dir: folder,
         binding,
         outcome,
         renames,
+        held_back,
     })
 }
 
@@ -1032,6 +1037,22 @@ fn look_for_left_out(
         .map_err(FolderSyncError::File)?;
     let (folder, record) = data.binding_for(dir).ok_or(FolderSyncError::NotBound)?;
     left_out(&record.to_binding(&folder), opts, all).map_err(FolderSyncError::Sync)
+}
+
+/// The files that a rule kept on this machine and that syncing the folder bound at or around `dir`
+/// still leaves here though the rule is gone, as nobody has said yet whether they go to the team.
+/// `None` for a reader, who sends nothing. It goes by what the last sync noted, without the lock and
+/// the server, and changes nothing. Ask it only once [`team_question`] has nothing to ask.
+pub fn team_held_back(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+) -> Result<Option<HeldBack>, FolderSyncError> {
+    let data = TeamFile::new(&paths.team)
+        .load()
+        .map_err(FolderSyncError::File)?;
+    let (folder, record) = data.binding_for(dir).ok_or(FolderSyncError::NotBound)?;
+    held_back(&record.to_binding(&folder), opts).map_err(FolderSyncError::Sync)
 }
 
 /// Settles one conflict on `rel` in the folder bound at or around `dir`, as `how` says, and

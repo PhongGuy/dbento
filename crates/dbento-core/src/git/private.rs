@@ -1,13 +1,22 @@
 //! The note of what git hides in this workspace. It outlives the rules: a file that one of them kept
 //! on this machine stays here once the rule is gone, until the user says otherwise.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
+use super::commit::{WORKSPACE_PATHS, local, sendable};
+use super::left_out::{is_no_other, stays_anyway};
 use super::lock::{git_dir, hold};
-use super::{GitOptions, SyncError};
+use super::rules::hid_by;
+use super::shape::paths;
+use super::way::first;
+use super::{GitError, GitOptions, SyncError};
+use crate::team::{Binding, Role};
 
 const NOTE: &str = "dbento-private";
 /// The version of the format, the note's first record.
@@ -97,15 +106,20 @@ impl Note {
     /// What the longest entry that fits says of `path`: each covers its own path and all below it.
     pub(super) fn answer(&self, path: &[u8]) -> Option<Answer> {
         let key = folded(path);
+        let end = self.covering(&key)?;
+        let entry = &self.entries[&key[..end]];
+        // The answer about a file says nothing of a folder that took its place.
+        let itself = end == key.len() || entry.path.ends_with(b"/");
+        Some(if itself { entry.answer } else { Answer::Open })
+    }
+
+    /// How much of `key` is the longest entry that fits.
+    fn covering(&self, key: &[u8]) -> Option<usize> {
         let mut end = key.len();
-        loop {
-            if let Some(entry) = self.entries.get(&key[..end]) {
-                // The answer about a file says nothing of a folder that took its place.
-                let itself = end == key.len() || entry.path.ends_with(b"/");
-                return Some(if itself { entry.answer } else { Answer::Open });
-            }
+        while !self.entries.contains_key(&key[..end]) {
             end = key[..end].iter().rposition(|&b| b == b'/')?;
         }
+        Some(end)
     }
 
     /// Notes that `path` was hidden, unless an entry covers it.
@@ -117,6 +131,17 @@ impl Note {
 
     fn put(&mut self, path: Vec<u8>, answer: Answer) {
         self.entries.insert(folded(&path), Entry { path, answer });
+    }
+
+    /// Takes out every entry that covers `path`, up to the first that is the user's own answer.
+    fn drop_open(&mut self, path: &[u8]) {
+        let key = folded(path);
+        while let Some(end) = self.covering(&key) {
+            if self.entries[&key[..end]].answer == Answer::Kept {
+                break;
+            }
+            self.entries.remove(&key[..end]);
+        }
     }
 
     /// Whether any entry waits for an answer.
@@ -176,6 +201,145 @@ impl Note {
             }
         }
         Err(NoteTrouble::Damaged)
+    }
+}
+
+/// Files that a rule kept on this machine and that no rule hides any more. A sync leaves them here
+/// until the user has said whether they go to the team. Its text is the question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HeldBack {
+    /// Sorted, and never empty.
+    files: Vec<Vec<u8>>,
+}
+
+impl HeldBack {
+    /// The files relative to the workspace, `/`-separated and sorted.
+    pub fn paths(&self) -> Vec<String> {
+        let paths = self.files.iter().map(|path| String::from_utf8_lossy(path));
+        paths.map(std::borrow::Cow::into_owned).collect()
+    }
+
+    /// Eight hex digits that stand for exactly these files.
+    pub fn code(&self) -> String {
+        let mut all = Sha256::new();
+        for path in &self.files {
+            all.update(path);
+            all.update(b"\0");
+        }
+        hex::encode(&all.finalize()[..4])
+    }
+}
+
+impl fmt::Display for HeldBack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let paths = self.paths();
+        let named = first(&paths, 2);
+        if paths.len() == 1 {
+            write!(
+                f,
+                "{named} stays on this machine for now. A rule that hid it is gone. Share it with \
+                 the team, or keep it here?"
+            )
+        } else {
+            write!(
+                f,
+                "{} files stay on this machine for now: {named}. A rule that hid them is gone. \
+                 Share them with the team, or keep them here?",
+                paths.len()
+            )
+        }
+    }
+}
+
+/// What a sync of `binding` holds back, going by the note as it is; nothing for a reader, who sends
+/// nothing. Takes no lock and writes nothing.
+pub(crate) fn held_back(
+    binding: &Binding,
+    opts: &GitOptions,
+) -> Result<Option<HeldBack>, SyncError> {
+    let dir = binding.dir.as_path();
+    match binding.role {
+        Role::Read => return Ok(None),
+        Role::Write => {}
+    }
+    if !read(dir, opts)?.has_open() {
+        return Ok(None);
+    }
+    // First the files, then the note, so that it knows of all that was moved up to then.
+    let mut files = sendable(dir, opts)?;
+    let note = read(dir, opts)?;
+    files.retain(|path| note.answer(path) == Some(Answer::Open));
+    files.sort_unstable();
+    Ok(Some(HeldBack { files }).filter(|held| !held.files.is_empty()))
+}
+
+/// Notes what git hides in `dir` now. It never says that anything was judged.
+pub(crate) fn look(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
+    let mut book = Notebook::open(dir, opts)?;
+    book.look(dir, opts)?;
+    book.save()
+}
+
+/// Judges the new files of `dir` on commit `head` right after a landing put that there, so that what
+/// it freed is asked about at once.
+pub(super) fn judge_landed(dir: &Path, head: &str, opts: &GitOptions) -> Result<(), SyncError> {
+    let mut book = Notebook::open(dir, opts)?;
+    book.look(dir, opts)?;
+    book.save()?;
+    let new = sendable(dir, opts)?;
+    book.judge(dir, &new, &[], Some(head), opts)?;
+    book.save()
+}
+
+/// Tells the note that the branch went from commit `old` to `new`, which has the same files. A note
+/// that misses this only asks more, so nothing depends on it.
+pub(super) fn moved(dir: &Path, old: &str, new: &str, opts: &GitOptions) {
+    let tell = || -> Result<(), SyncError> {
+        let mut book = Notebook::open(dir, opts)?;
+        if book.note.head.as_deref() == Some(old) {
+            book.note.head = Some(new.to_owned());
+        }
+        book.save()
+    };
+    let _ = tell();
+}
+
+/// Those of `files`, which git would take as new, that a rule of the commits since the one judged
+/// last hid: `from`, `head` or any between them. Where `from` is none, or gone, all of `head`'s
+/// history counts.
+pub(super) fn hidden_since(
+    dir: &Path,
+    from: Option<&str>,
+    head: &str,
+    files: &[&[u8]],
+    opts: &GitOptions,
+) -> Result<BTreeSet<Vec<u8>>, SyncError> {
+    if files.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let since = |from: Option<&str>| {
+        let mut commits: Vec<String> = from.into_iter().chain([head]).map(str::to_owned).collect();
+        if from != Some(head) {
+            let range = from.map_or_else(|| head.to_owned(), |from| format!("{from}..{head}"));
+            let list = [
+                "--no-literal-pathspecs",
+                "rev-list",
+                "--full-history",
+                &range,
+                "--",
+                ".gitignore",
+                ":(glob)**/.gitignore",
+            ];
+            let list = local(&list, dir, opts)?;
+            commits.extend(String::from_utf8_lossy(&list).lines().map(str::to_owned));
+        }
+        hid_by(dir, &commits, files, opts)
+    };
+    match since(from) {
+        // Git has cleaned that commit away.
+        Err(SyncError::Git(GitError::Failed { .. })) if from.is_some() => since(None),
+        done => done,
     }
 }
 
@@ -242,9 +406,9 @@ fn replace(
 #[derive(Debug)]
 pub(crate) struct Notebook {
     path: PathBuf,
-    pub(super) note: Note,
+    note: Note,
     /// The note as the disk has it.
-    saved: Note,
+    on_disk: Note,
     _lock: File,
 }
 
@@ -263,15 +427,97 @@ impl Notebook {
         let note = load(&path)?;
         Ok(Notebook {
             path,
-            saved: note.clone(),
+            on_disk: note.clone(),
             note,
             _lock: lock,
         })
     }
 
+    /// Notes what git hides now, but for databases, keys and what programs write beside a file: a
+    /// folder counts as one where a rule hides the folder itself.
+    pub(super) fn look(&mut self, dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
+        let status = [
+            "status",
+            "--porcelain",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--ignored=matching",
+            "--untracked-files=all",
+            "--",
+        ];
+        let status = local(&[&status, &WORKSPACE_PATHS[..]].concat(), dir, opts)?;
+        for path in paths(&status).filter_map(|record| record.strip_prefix(b"!! ")) {
+            let is_noise = match path.strip_suffix(b"/") {
+                Some(folder) => stays_anyway(folder),
+                None => is_no_other(path),
+            };
+            if !is_noise {
+                self.note.add(path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns those of `new`, all that git would take as new on commit `head`, that may go to the
+    /// team, and notes the others: what an entry covers, and what a rule hid since the last time. The
+    /// user has agreed to send `agreed`.
+    pub(super) fn judge(
+        &mut self,
+        dir: &Path,
+        new: &[Vec<u8>],
+        agreed: &[Vec<u8>],
+        head: Option<&str>,
+        opts: &GitOptions,
+    ) -> Result<Vec<Vec<u8>>, SyncError> {
+        let mut free = new.to_vec();
+        free.retain(|path| match self.note.answer(path) {
+            Some(Answer::Kept) => false,
+            Some(Answer::Open) => agreed.contains(path),
+            None => true,
+        });
+        if let Some(head) = head {
+            let unknown = free.iter().filter(|path| !agreed.contains(path));
+            let unknown: Vec<&[u8]> = unknown.map(Vec::as_slice).collect();
+            let from = self.note.head.as_deref();
+            let hidden = hidden_since(dir, from, head, &unknown, opts)?;
+            free.retain(|path| !hidden.contains(path));
+            for path in &hidden {
+                self.note.add(path);
+            }
+            self.note.head = Some(head.to_owned());
+        }
+        Ok(free)
+    }
+
+    /// The save that was judged is commit `head`, so what the user `agreed` to is the team's now and a
+    /// file made next is judged by the rules from here on. `held` are the files that stayed. An entry
+    /// that goes may have stood for more, which gets entries of its own.
+    pub(super) fn saved(
+        &mut self,
+        dir: &Path,
+        head: String,
+        agreed: &[Vec<u8>],
+        held: &[Vec<u8>],
+        opts: &GitOptions,
+    ) -> Result<(), SyncError> {
+        let entries = self.note.entries.len();
+        for path in agreed {
+            self.note.drop_open(path);
+        }
+        if self.note.entries.len() < entries {
+            self.look(dir, opts)?;
+        }
+        for path in held {
+            self.note.add(path);
+        }
+        self.note.head = Some(head);
+        self.save()
+    }
+
     /// Writes the note if it says something new.
     pub(super) fn save(&mut self) -> Result<(), SyncError> {
-        if self.note == self.saved {
+        if self.note == self.on_disk {
             return Ok(());
         }
         let written = replace(&self.path, &self.note.to_bytes(), &mut |_| Ok(()));
@@ -279,7 +525,7 @@ impl Notebook {
             path: self.path.clone(),
             why: NoteTrouble::Unwritable(e.to_string()),
         })?;
-        self.saved = self.note.clone();
+        self.on_disk = self.note.clone();
         Ok(())
     }
 }
@@ -440,6 +686,34 @@ mod tests {
             assert!(!said.to_lowercase().contains("delete"), "{said}");
             assert!(!said.contains("remove"), "{said}");
         }
+    }
+
+    #[test]
+    fn the_question_names_two_files_and_its_code_stands_for_all() {
+        let held = |paths: &[&str]| HeldBack {
+            files: paths.iter().map(|p| p.as_bytes().to_vec()).collect(),
+        };
+        let one = held(&["queries/private/a.sql"]);
+        assert_eq!(
+            one.to_string(),
+            "queries/private/a.sql stays on this machine for now. A rule that hid it is gone. Share \
+             it with the team, or keep it here?"
+        );
+        let two = held(&["q/a", "q/b"]);
+        assert!(two.to_string().contains(": q/a, q/b. "), "{two}");
+        let three = held(&[
+            "queries/private/a.sql",
+            "queries/private/b.sql",
+            "queries/private/c.sql",
+        ]);
+        assert_eq!(
+            three.to_string(),
+            "3 files stay on this machine for now: queries/private/a.sql, queries/private/b.sql and \
+             1 more. A rule that hid them is gone. Share them with the team, or keep them here?"
+        );
+        assert_eq!(three.code().len(), 8);
+        assert_ne!(two.code(), held(&["q/a"]).code());
+        assert_ne!(two.code(), held(&["q/a", "q/c"]).code());
     }
 
     #[test]
