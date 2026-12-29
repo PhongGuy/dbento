@@ -768,3 +768,11 @@ impl Watching {
         seen
     }
 }
+
+/// A test that fails must not leave the command running.
+impl Drop for Watching {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
