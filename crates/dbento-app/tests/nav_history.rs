@@ -1,10 +1,12 @@
 //! Back and Forward walk a preview tab's hops: the pure history, the inspector's buttons and
 //! Alt+Left/Right from the grid and the inspector, never from an input.
-use crate::support::{Opened, click_id, launched, present, wait_real};
+use crate::support::{Opened, click_id, launched, present, tab_sql, wait_real};
 use dbento_app::nav::{Hop, NavHistory};
-use dbento_core::{RelationKind, RelationRef};
+use dbento_app::schema_tree::NodeKey;
+use dbento_app::shell::Shell;
+use dbento_core::{RelationKind, RelationRef, Sort};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Focusable as _, TestAppContext};
+use gpui_kit::{AppContext as _, Context, Focusable as _, TestAppContext, Window};
 
 const T: &str = "CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT); \
                  CREATE TABLE b(id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES a(id), note TEXT); \
@@ -228,4 +230,220 @@ fn back_from_the_first_follow_returns_to_the_starting_row(cx: &mut TestAppContex
         "nothing before the start"
     );
     assert!(!disabled(cx, &o, "inspector-forward"));
+}
+
+/// Runs `act` on the shell in one update, before any load can land.
+fn go<R>(
+    cx: &mut TestAppContext,
+    o: &Opened,
+    act: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) -> R,
+) -> R {
+    let shell = o.shell.clone();
+    let done = cx
+        .update_window(o.win, |_, w, cx| shell.update(cx, |s, cx| act(s, w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    done
+}
+fn link(s: &mut Shell, rel: &str, filter: &str, w: &mut Window, cx: &mut Context<Shell>) {
+    let rel = RelationRef::new("main", rel);
+    let opened = s.open_filtered("lite", &rel, filter.to_owned(), w, cx);
+    assert!(opened, "the link opens");
+}
+/// Sorts the rows tab 1 still shows, which gives up the table on its way there.
+fn sort(s: &mut Shell, descending: bool, cx: &mut Context<Shell>) {
+    let m = s.tabs()[1].read(cx).model().clone();
+    let by = Some(Sort::new("name", descending));
+    assert!(m.update(cx, |m, cx| m.set_sort(by, cx)), "sorts");
+}
+/// Closes the question for the values of a filter's `?`, so its run never starts.
+fn decline(cx: &mut TestAppContext, o: &Opened) {
+    let m = o.model(cx);
+    wait_real(cx, "the question for values", |cx| {
+        m.read_with(cx, |m, _| m.params_ask().is_some())
+    });
+    m.update(cx, |m, cx| m.answer_params(None, cx));
+    cx.run_until_parked();
+}
+/// Tab `ix`'s current step as table and filter, and whether Back and Forward have one.
+fn steps(cx: &mut TestAppContext, o: &Opened, ix: usize) -> (String, bool, bool) {
+    o.shell.read_with(cx, |s, cx| {
+        let nav = s.tabs()[ix].read(cx).nav();
+        let at = nav.current().map_or_else(String::new, |h| {
+            format!("{} {}", h.relation.name(), h.filter)
+        });
+        (at, nav.can_back(), nav.can_forward())
+    })
+}
+/// The table selected in the explorer.
+fn explorer(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+    let selected = o
+        .shell
+        .read_with(cx, |s, cx| s.sidebar().unwrap().read(cx).selected_node());
+    match selected {
+        Some(NodeKey::Relation { rel, .. }) => Some(rel.name().to_owned()),
+        _ => None,
+    }
+}
+// b, then a follow to a's first row in the preview, tab 1.
+fn on_a(cx: &mut TestAppContext) -> Opened {
+    let o = launched(cx, T, "");
+    o.open_relation(cx, "b", RelationKind::Table);
+    o.wait_browse(cx, B);
+    follow(cx, &o, "a", "id = '1'", A1);
+    o
+}
+
+// Staged edits clear the history, so there Back has no step at all.
+#[gpui_kit::test]
+fn a_link_refused_under_a_staged_edit_leaves_the_explorer_on_the_tabs_table(
+    cx: &mut TestAppContext,
+) {
+    for (rel, filter) in [("b", "id = 'x"), ("gone", "id = 1")] {
+        let o = on_a(cx);
+        let m = o.model(cx);
+        go(cx, &o, |s, w, cx| {
+            link(s, rel, filter, w, cx);
+            assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)), "stages");
+        });
+        wait_real(cx, "the refusal", |cx| {
+            m.read_with(cx, |m, _| m.notice().is_some())
+        });
+        assert_eq!(explorer(cx, &o).as_deref(), Some("a"), "{rel}");
+        assert_eq!(steps(cx, &o, 1), (String::new(), false, false), "{rel}");
+        assert!(!go(cx, &o, |s, w, cx| s.nav_back(w, cx)), "{rel}");
+        assert_eq!(tab_sql(cx, &o), A1, "{rel}");
+        assert_eq!(m.read_with(cx, |m, _| m.edits().len()), 1, "{rel}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_link_the_tab_gives_up_leaves_no_step(cx: &mut TestAppContext) {
+    for way in ["unanswered", "sorted"] {
+        let o = on_a(cx);
+        go(cx, &o, |s, w, cx| match way {
+            "unanswered" => link(s, "b", "a_id = ?", w, cx),
+            _ => {
+                link(s, "b", "a_id = '1'", w, cx);
+                sort(s, true, cx);
+            }
+        });
+        if way == "unanswered" {
+            decline(cx, &o);
+        }
+        assert_eq!(
+            steps(cx, &o, 1),
+            ("a id = '1'".into(), true, false),
+            "{way}"
+        );
+        assert_eq!(explorer(cx, &o).as_deref(), Some("a"), "{way}");
+        assert!(go(cx, &o, |s, w, cx| s.nav_back(w, cx)), "{way}");
+        o.wait_browse(cx, B);
+        assert_eq!(steps(cx, &o, 1), ("b ".into(), false, true), "{way}");
+        assert_eq!(explorer(cx, &o).as_deref(), Some("b"), "{way}");
+    }
+}
+
+// A stopped link leaves the tab waiting on the link's own table, so its step stands.
+#[gpui_kit::test]
+fn a_stopped_link_keeps_its_step(cx: &mut TestAppContext) {
+    let o = on_a(cx);
+    go(cx, &o, |s, w, cx| {
+        link(s, "b", "a_id = '1'", w, cx);
+        s.tabs()[1].clone().update(cx, |t, cx| t.cancel(cx));
+    });
+    assert_eq!(steps(cx, &o, 1), ("b a_id = '1'".into(), true, false));
+    assert_eq!(explorer(cx, &o).as_deref(), Some("b"));
+    assert!(go(cx, &o, |s, w, cx| s.nav_back(w, cx)));
+    o.wait_browse(cx, A1);
+    assert_eq!(steps(cx, &o, 1), ("a id = '1'".into(), true, true));
+}
+
+#[gpui_kit::test]
+fn a_back_a_forward_or_a_link_given_up_keeps_every_step(cx: &mut TestAppContext) {
+    let o = on_a(cx);
+    follow(cx, &o, "b", "", B);
+    go(cx, &o, |s, w, cx| s.nav_back(w, cx));
+    o.wait_browse(cx, A1);
+    let between = ("a id = '1'".to_owned(), true, true);
+    assert_eq!(steps(cx, &o, 1), between);
+    for (way, descending) in [("back", true), ("forward", false), ("link", true)] {
+        go(cx, &o, |s, w, cx| {
+            match way {
+                "back" => assert!(s.nav_back(w, cx)),
+                "forward" => assert!(s.nav_forward(w, cx)),
+                _ => link(s, "b", "", w, cx),
+            }
+            sort(s, descending, cx);
+        });
+        assert_eq!(steps(cx, &o, 1), between, "{way}");
+        assert_eq!(explorer(cx, &o).as_deref(), Some("a"), "{way}");
+    }
+    assert!(go(cx, &o, |s, w, cx| s.nav_forward(w, cx)));
+    o.wait_browse(cx, B);
+    assert_eq!(steps(cx, &o, 1), ("b ".into(), true, false));
+}
+
+#[gpui_kit::test]
+fn a_filter_given_up_after_a_link_landed_keeps_its_step(cx: &mut TestAppContext) {
+    let o = walked(cx);
+    let m = o.model(cx);
+    let landed = ("b a_id = '1'".to_owned(), true, false);
+    assert!(m.update(cx, |m, cx| m.apply_filter("id = ?", cx)));
+    decline(cx, &o);
+    assert_eq!(steps(cx, &o, 1), landed);
+    // The tab has left the link's own filter by the second time.
+    assert!(m.update(cx, |m, cx| m.apply_filter("id = 3", cx)));
+    o.wait_browse(
+        cx,
+        "SELECT *\nFROM main.b\nWHERE (\nid = 3\n)\nORDER BY id ASC",
+    );
+    assert!(m.update(cx, |m, cx| m.apply_filter("id = ?", cx)));
+    decline(cx, &o);
+    assert_eq!(steps(cx, &o, 1), landed);
+    assert_eq!(explorer(cx, &o).as_deref(), Some("b"));
+}
+
+#[gpui_kit::test]
+fn two_quick_links_whose_last_is_refused_leave_neither_step(cx: &mut TestAppContext) {
+    let o = on_a(cx);
+    go(cx, &o, |s, w, cx| {
+        link(s, "b", "a_id = '1'", w, cx);
+        link(s, "b", "a_id = ?", w, cx);
+    });
+    decline(cx, &o);
+    assert_eq!(steps(cx, &o, 1), ("a id = '1'".into(), true, false));
+    assert_eq!(explorer(cx, &o).as_deref(), Some("a"));
+}
+
+// The second link gives up the first one's table and lands itself, so its step stays.
+#[gpui_kit::test]
+fn a_quick_link_back_into_the_tabs_table_keeps_its_step(cx: &mut TestAppContext) {
+    let o = on_a(cx);
+    go(cx, &o, |s, w, cx| {
+        link(s, "b", "a_id = '1'", w, cx);
+        link(s, "a", "id = '2'", w, cx);
+    });
+    o.wait_browse(
+        cx,
+        "SELECT *\nFROM main.a\nWHERE (\nid = '2'\n)\nORDER BY id ASC",
+    );
+    assert_eq!(steps(cx, &o, 1), ("a id = '2'".into(), true, false));
+    assert_eq!(explorer(cx, &o).as_deref(), Some("a"));
+}
+
+#[gpui_kit::test]
+fn a_background_tabs_refused_link_leaves_the_explorer_alone(cx: &mut TestAppContext) {
+    let o = on_a(cx);
+    go(cx, &o, |s, w, cx| {
+        link(s, "b", "", w, cx);
+        s.activate(0, w, cx);
+        sort(s, true, cx);
+    });
+    assert_eq!(steps(cx, &o, 1), ("a id = '1'".into(), true, false));
+    assert_eq!(
+        explorer(cx, &o).as_deref(),
+        Some("b"),
+        "the active tab's table"
+    );
 }

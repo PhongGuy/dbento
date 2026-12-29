@@ -46,11 +46,14 @@ pub struct NavHistory {
     hops: Vec<Hop>,
     // Index of the current hop; meaningless while `hops` is empty.
     cursor: usize,
+    // The hops and cursor to go back to while the steps taken since have not landed.
+    before: Option<(Vec<Hop>, usize)>,
 }
 
 impl NavHistory {
-    /// Drops every forward hop and makes `hop` current.
+    /// Drops every forward hop and makes `hop` current, until `land` or `give_up`.
     pub fn push(&mut self, hop: Hop) {
+        self.remember();
         if !self.hops.is_empty() {
             self.hops.truncate(self.cursor + 1);
         }
@@ -78,6 +81,7 @@ impl NavHistory {
         if !self.can_back() {
             return None;
         }
+        self.remember();
         self.cursor -= 1;
         self.current().cloned()
     }
@@ -87,12 +91,39 @@ impl NavHistory {
         if !self.can_forward() {
             return None;
         }
+        self.remember();
         self.cursor += 1;
         self.current().cloned()
     }
 
-    /// Forgets every hop.
+    /// Whether a step was taken whose table has neither landed nor been given up.
+    pub fn stepping(&self) -> bool {
+        self.before.is_some()
+    }
+
+    /// Keeps the steps taken: the current hop shows.
+    pub fn land(&mut self) {
+        self.before = None;
+    }
+
+    /// Takes back every step since the last one that landed, with the forward hops they
+    /// dropped. Nothing to do when the current hop landed.
+    pub fn give_up(&mut self) {
+        if let Some((hops, cursor)) = self.before.take() {
+            (self.hops, self.cursor) = (hops, cursor);
+        }
+    }
+
+    // Of several quick steps only the first left a hop that showed.
+    fn remember(&mut self) {
+        if self.before.is_none() {
+            self.before = Some((self.hops.clone(), self.cursor));
+        }
+    }
+
+    /// Forgets every hop, and any step not landed yet.
     pub fn clear(&mut self) {
+        self.before = None;
         self.hops.clear();
         self.cursor = 0;
     }

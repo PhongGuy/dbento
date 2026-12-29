@@ -62,7 +62,7 @@ use crate::approvals::{
     still_pending, too_late_notice, verdict_of, waiting_until,
 };
 use crate::approvals_panel::{ApprovalsPanel, ApprovalsPanelEvent, Decided, Outcome};
-use crate::browse::{BrowseEvent, misfits};
+use crate::browse::{BrowseEvent, BrowseState, misfits};
 use crate::catalog::CatalogClosing;
 use crate::confirm::{self, Ask, Choice, TextAsk, ask, ask_text};
 use crate::connection_dialog::{
@@ -2411,6 +2411,12 @@ impl Shell {
                     t.nav_mut().clear();
                 });
             }
+            if let Some(tab) = weak.upgrade()
+                && tab.read(cx).nav().stepping()
+                && step_landed(tab.read(cx), cx)
+            {
+                tab.update(cx, |t, _| t.nav_mut().land());
+            }
             cx.notify();
         });
         // A closed tab's model can outlive its close by a frame, and its results leave the
@@ -2455,7 +2461,16 @@ impl Shell {
             }
         });
         // A filter, a sort or leaving the browse changes what the session restores.
-        let browse = cx.subscribe(&model, |this, _, e: &BrowseEvent, cx| {
+        let weak = tab.downgrade();
+        let browse = cx.subscribe(&model, move |this, model, e: &BrowseEvent, cx| {
+            if let Some(tab) = weak.upgrade() {
+                if *e == BrowseEvent::Stayed {
+                    this.step_given_up(&tab, cx);
+                } else if matches!(e, BrowseEvent::Refused(_)) && at_rest(model.read(cx)) {
+                    // The tab waits on the link's own table or text, so the step stands.
+                    tab.update(cx, |t, _| t.nav_mut().land());
+                }
+            }
             if matches!(
                 e,
                 BrowseEvent::Run(_)
@@ -2707,6 +2722,27 @@ impl Shell {
         self.load_hop(t, hop, window, cx);
         cx.notify();
         true
+    }
+
+    // `tab` stayed on its table: a step that did not land is taken back, and the explorer
+    // selects the active tab's table again. A newer step still loading is left to its own end.
+    fn step_given_up(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) {
+        let t = tab.read(cx);
+        let m = t.model().read(cx);
+        if m.target_on_its_way().is_some() {
+            return;
+        }
+        let hop = t.nav().current();
+        // A quick second link within the table gives up the first one's table and shows itself.
+        if m.browse()
+            .is_some_and(|b| hop.is_some_and(|hop| !shows(m, b, hop)))
+        {
+            tab.update(cx, |t, _| t.nav_mut().give_up());
+        }
+        if let Some(ix) = self.active.filter(|&ix| self.tabs.get(ix) == Some(tab)) {
+            self.show_in_explorer(ix, cx);
+        }
+        cx.notify();
     }
 
     /// Pins tab `ix`, so no later follow replaces it.
@@ -10500,6 +10536,28 @@ impl Render for TabDragPreview {
             .opacity(0.9)
             .child(self.0.clone())
     }
+}
+
+// Whether `browse` is what `hop` asked for.
+fn shows(m: &TabModel, browse: &BrowseState, hop: &Hop) -> bool {
+    let applied = browse.browse();
+    same_relation(m, browse.target().relation(), &hop.relation)
+        && applied.filter.as_deref().unwrap_or_default().trim() == hop.filter.trim()
+        && applied.columns == hop.columns
+}
+
+// Whether no table is on its way and no change of the browse still waits for its run.
+fn at_rest(m: &TabModel) -> bool {
+    m.target_on_its_way().is_none()
+        && m.started_browse().map(|b| b.sql()) == m.browse().map(|b| b.sql())
+}
+
+// Whether `tab`'s last step came to its end: its rows run, or the tab left its earlier browse.
+fn step_landed(tab: &QueryTab, cx: &App) -> bool {
+    let m = tab.model().read(cx);
+    at_rest(m)
+        && m.browse()
+            .is_none_or(|b| tab.nav().current().is_some_and(|hop| shows(m, b, hop)))
 }
 
 // Where a follow from `tab` starts: the relation it browses, its applied filters and its
