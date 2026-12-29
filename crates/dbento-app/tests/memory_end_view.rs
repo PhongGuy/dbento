@@ -200,8 +200,8 @@ fn the_memory_rerun_runs_the_same_query_with_the_same_limit(cx: &mut TestAppCont
     );
 }
 
-/// A browse of a 5,000-row table parked at its cap, then ended for memory.
-fn browse_memory_ended(cx: &mut TestAppContext) -> Opened {
+/// A browse of a 5,000-row table parked at its cap.
+fn browse_parked(cx: &mut TestAppContext) -> Opened {
     let big = "CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT); \
         WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
         INSERT INTO big SELECT x, 'v' FROM r;";
@@ -211,6 +211,12 @@ fn browse_memory_ended(cx: &mut TestAppContext) -> Opened {
     wait_real(cx, "the park at the cap", |cx| {
         m.read_with(cx, |m, _| m.parked_at_cap().is_some())
     });
+    o
+}
+/// [`browse_parked`], then ended for memory.
+fn browse_memory_ended(cx: &mut TestAppContext) -> Opened {
+    let o = browse_parked(cx);
+    let m = o.model(cx);
     m.update(cx, |m, cx| {
         let run_id = m.run_id();
         m.apply(Event::ParkExpired {
@@ -574,11 +580,14 @@ fn a_note_tip_carries_the_note_with_its_remedy_and_the_bare_note_only_at_the_las
 /// A result paused at a 1-byte total cap, so the total pause is the footer's note.
 fn total_paused(cx: &mut TestAppContext) -> Opened {
     let o = parked(cx);
+    pause_on_total(cx, &o);
+    o
+}
+fn pause_on_total(cx: &mut TestAppContext, o: &Opened) {
     o.model(cx).update(cx, |m, cx| {
         m.set_total_cap(Some(1));
         cx.notify();
     });
-    o
 }
 fn bounds_of(cx: &mut TestAppContext, o: &Opened, id: &'static str) -> Option<Bounds<Pixels>> {
     cx.update_window(o.win, |_, w, cx| {
@@ -641,19 +650,38 @@ fn the_total_pause_reads_at_every_width_with_the_explorer_shown(cx: &mut TestApp
 #[gpui_kit::test]
 fn the_narrowest_paused_footer_keeps_its_icons_whole(cx: &mut TestAppContext) {
     let o = total_paused(cx);
+    icons_whole_at_480(cx, &o);
+}
+
+// A browse offers the filter row's button too, which gives its room to the others.
+#[gpui_kit::test]
+fn the_narrowest_paused_browse_drops_the_filter_row_button(cx: &mut TestAppContext) {
+    let o = browse_parked(cx);
+    pause_on_total(cx, &o);
     resize(cx, &o, 1_280.);
-    let rows_wide = bounds_of(cx, &o, "footer-rows").unwrap().size.width;
-    resize(cx, &o, 480.);
-    let items = bounds_of(cx, &o, "footer-items").unwrap();
-    let left = bounds_of(cx, &o, "footer-left").unwrap();
-    let pause = bounds_of(cx, &o, "auto-load-paused").expect("the pause icon at 480");
+    let toggle = "column-filters-toggle";
+    assert!(bounds_of(cx, &o, toggle).is_some(), "there is room at 1280");
+    icons_whole_at_480(cx, &o);
+    assert_eq!(bounds_of(cx, &o, toggle), None, "it gives way at 480");
+    resize(cx, &o, 1_280.);
+    assert!(bounds_of(cx, &o, toggle).is_some(), "it comes back at 1280");
+}
+
+#[track_caller]
+fn icons_whole_at_480(cx: &mut TestAppContext, o: &Opened) {
+    resize(cx, o, 1_280.);
+    let rows_wide = bounds_of(cx, o, "footer-rows").unwrap().size.width;
+    resize(cx, o, 480.);
+    let items = bounds_of(cx, o, "footer-items").unwrap();
+    let left = bounds_of(cx, o, "footer-left").unwrap();
+    let pause = bounds_of(cx, o, "auto-load-paused").expect("the pause icon at 480");
     let shown = pause.intersect(&items);
     assert!(
         shown.size.width >= px(12.) - px(0.01),
         "the pause icon {pause:?} is cut by {items:?}"
     );
     for id in ["fetch-next", "fetch-all", "auto-pause-raise-limit"] {
-        let b = bounds_of(cx, &o, id).unwrap_or_else(|| panic!("{id} at 480"));
+        let b = bounds_of(cx, o, id).unwrap_or_else(|| panic!("{id} at 480"));
         assert!(
             b.size.width > px(8.)
                 && b.left() >= items.right() - px(0.5)
@@ -661,14 +689,14 @@ fn the_narrowest_paused_footer_keeps_its_icons_whole(cx: &mut TestAppContext) {
             "{id} {b:?} is clipped: items {items:?}, left {left:?}"
         );
     }
-    let rows = bounds_of(cx, &o, "footer-rows").unwrap();
+    let rows = bounds_of(cx, o, "footer-rows").unwrap();
     assert_eq!(rows.size.width, rows_wide, "the row count is cut");
     assert!(
         rows.right() <= items.right() + px(0.5),
         "{rows:?} in {items:?}"
     );
     assert!(
-        has_tip(cx, &o, "auto-load-paused"),
+        has_tip(cx, o, "auto-load-paused"),
         "the pause icon raises no tooltip"
     );
 }

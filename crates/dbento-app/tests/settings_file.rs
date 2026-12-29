@@ -193,6 +193,17 @@ fn load_on_scroll_defaults_on_and_round_trips() {
 }
 
 #[test]
+fn the_filter_row_defaults_on_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |text| load(&file(dir.path(), text), Appearance::System).settings;
+    assert!(read(r#"{"density":"compact"}"#).column_filters);
+    let off = read(r#"{"column_filters":false}"#);
+    assert!(!off.column_filters);
+    let saved = serde_json::to_string(&off).unwrap();
+    assert!(!read(&saved).column_filters);
+}
+
+#[test]
 fn the_stream_lifetime_defaults_to_two_minutes_and_clamps_on_load() {
     let s = Settings::default();
     assert_eq!(s.stream_lifetime_minutes, 2);

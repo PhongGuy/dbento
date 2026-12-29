@@ -64,7 +64,7 @@ use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
 use crate::record_form::{OpenField, RecordForm};
 use crate::result_body::{
-    ErrorView, ResultBody, body_subject, changed_rows, code_label, dml_text, empty_text,
+    ErrorView, ResultBody, Unloaded, body_subject, changed_rows, code_label, dml_text, empty_text,
     error_copy_text, error_view_timed, jump_target, result_body,
 };
 use crate::results::{OwnLimit, ResultStore};
@@ -85,6 +85,9 @@ const TICK: Duration = Duration::from_millis(100);
 pub use crate::labels::group_digits;
 
 mod column_filter;
+mod filter_chip;
+
+pub use filter_chip::filters_text;
 
 /// A row count with thousands separators and the right noun: "1 row", "1,000 rows".
 pub fn format_rows(n: u64) -> String {
@@ -1998,7 +2001,8 @@ impl ResultsPane {
         m.browse().is_some() || m.deferred_target().is_some()
     }
 
-    /// The WHERE row of a browse tab, with the refused filter's error under it.
+    /// The WHERE row of a browse tab, with the column filters' chip at its end and the refused
+    /// filters' error under it.
     fn filter_row(&self, cx: &Context<Self>) -> AnyElement {
         let dim = theme::dim(cx);
         let theme = cx.theme();
@@ -2015,17 +2019,26 @@ impl ResultsPane {
         );
         let error = self.model.read(cx).filter_error().map(|e| {
             div()
-                .id("browse-filter-error")
-                .aria_label(e.to_owned())
-                .test_support()
+                .flex()
                 .flex_none()
+                .items_start()
+                .gap_2()
                 .px_3()
-                .py_1()
                 .border_b_1()
                 .border_color(border)
-                .text_xs()
-                .text_color(danger)
-                .child(e.to_owned())
+                .child(
+                    div()
+                        .id("browse-filter-error")
+                        .aria_label(e.to_owned())
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .py_1()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(e.to_owned()),
+                )
+                .children(self.remove_misfits_button(cx))
         });
         let row = div()
             .id("browse-filter")
@@ -2076,7 +2089,8 @@ impl ResultsPane {
                         .tooltip("Clear filter")
                         .on_click(cx.listener(|this, _, window, cx| this.clear_filter(window, cx))),
                 )
-            });
+            })
+            .children(self.column_filters_chip(cx));
         div()
             .flex()
             .flex_col()
@@ -3187,7 +3201,7 @@ impl ResultsPane {
                 .xsmall()
                 .h(ui::TOOL_HEIGHT)
                 .label("Clear filter")
-                .on_click(cx.listener(|this, _, window, cx| this.clear_filter(window, cx)))
+                .on_click(cx.listener(|this, e, window, cx| this.clear_all_filters(e, window, cx)))
         });
         div()
             .absolute()
@@ -3792,7 +3806,8 @@ impl ResultsPane {
         )
     }
 
-    /// The footer's row-view pair: `inspector-toggle` opens the shell's dock (keys in its
+    /// The footer's view buttons: `column-filters-toggle` over a grid with a filter row, until
+    /// the last level needs its room; `inspector-toggle` opens the shell's dock (keys in its
     /// tooltip), `row-view-expand` swaps the grid for the record view; each is accented while
     /// on.
     fn row_view_buttons(&self, last: bool, cx: &Context<Self>) -> AnyElement {
@@ -3843,6 +3858,7 @@ impl ResultsPane {
             .flex_none()
             .items_center()
             .when(!last, |d| d.gap_1())
+            .children((!last).then(|| self.filter_row_toggle(cx)).flatten())
             .child(toggle)
             .child(expand)
             .into_any_element()
@@ -4177,12 +4193,19 @@ impl Render for ResultsPane {
         let waits = m.deferred_target().is_some();
         let busy = m.running() || (m.browses() && !waits);
         let run_keys = keys_for(&RunStatement, cx);
+        let unloaded = match (waits, m.filter_error()) {
+            (false, _) => Unloaded::No,
+            (true, None) => Unloaded::Waiting,
+            (true, Some(_)) => Unloaded::Refused,
+        };
+        let column_filters = m.column_filters().len();
         let empty = empty_text(
             results,
             self.selected,
             busy,
-            waits,
+            unloaded,
             filter.as_deref(),
+            column_filters,
             run_keys.as_deref(),
         )
         .filter(|_| body == ResultBody::Grid && m.edits().inserted() == 0);
@@ -4192,7 +4215,8 @@ impl Render for ResultsPane {
         let plan_shown = self.plan.as_ref().map(|(_, v)| v.clone());
         let header_shown = body_subject(results, self.selected)
             .is_some_and(|ix| !results[ix].store.columns().is_empty());
-        let clearable = m.any_open() && filter.is_some_and(|f| !f.is_empty());
+        let clearable =
+            m.any_open() && (column_filters > 0 || filter.is_some_and(|f| !f.is_empty()));
         // A timeout names the connection's configured limit, read as it stands now.
         let spec = m.spec();
         let timeout = spec
@@ -4332,7 +4356,12 @@ impl Render for ResultsPane {
             r.after.hash(&mut h);
             stage.hash(&mut h);
             note.as_ref().map(|(text, ..)| text).hash(&mut h);
-            (self.view == ResultView::Record, plan_shown.is_some()).hash(&mut h);
+            (
+                self.view == ResultView::Record,
+                plan_shown.is_some(),
+                self.offers_filter_row(cx),
+            )
+                .hash(&mut h);
             let level = self.footer.level_for(h.finish());
             let (compact, last) = (level >= 2, level >= FOOTER_LEVELS);
             // A pause for the reason the end already names would repeat the note, so only the

@@ -5,7 +5,7 @@ use crate::support::{
     ready, spec, wait_prompt, wait_real,
 };
 use dbento_app::export::file_options;
-use dbento_app::result_body::{body_subject, empty_text, result_body};
+use dbento_app::result_body::{Unloaded, body_subject, empty_text, result_body};
 use dbento_app::results_pane::{displayed, shown};
 use dbento_app::runner::{Event, RunnerTuning, StatementEnd, StopNews, StopReason};
 use dbento_app::status_bar::run_elapsed;
@@ -547,7 +547,7 @@ fn a_late_failure_blamed_on_a_closed_result_opens_it(cx: &mut TestAppContext) {
         assert!(!m.pane_closed());
         assert!(matches!(m.results()[0].after, Aftermath::Failed(_)));
         assert_ne!(
-            empty_text(m.results(), None, false, false, None, None).as_deref(),
+            empty_text(m.results(), None, false, Unloaded::No, None, 0, None).as_deref(),
             Some("No rows"),
             "freed rows are not an empty result"
         );
@@ -923,7 +923,7 @@ fn the_readers_of_the_results_skip_a_closed_one(cx: &mut TestAppContext) {
         );
         assert_eq!(run_elapsed(r), None);
         assert_eq!(
-            empty_text(r, None, false, false, None, None).as_deref(),
+            empty_text(r, None, false, Unloaded::No, None, 0, None).as_deref(),
             Some("Run a statement")
         );
     });

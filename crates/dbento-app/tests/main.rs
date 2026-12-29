@@ -23,6 +23,7 @@ mod browse_columns_kept;
 mod browse_columns_keys;
 mod browse_columns_model;
 mod browse_columns_row;
+mod browse_columns_switch;
 mod browse_columns_view;
 mod browse_continue;
 mod browse_continue_view;

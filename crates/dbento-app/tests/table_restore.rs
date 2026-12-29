@@ -5,7 +5,7 @@ use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::keymap::{RUN_STATEMENT_KEYS, plus_keys};
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
-use dbento_app::result_body::empty_text;
+use dbento_app::result_body::{Unloaded, empty_text};
 use dbento_app::schema_tree::NodeKey;
 use dbento_app::shell::Shell;
 use dbento_core::{RelationKind, RelationRef, Sort};
@@ -344,18 +344,18 @@ fn a_session_without_saved_browse_text_restores_the_plain_select(cx: &mut TestAp
 fn an_empty_deferred_browse_says_run_loads_its_rows() {
     let keys = Some("secondary-enter");
     assert_eq!(
-        empty_text(&[], None, false, true, None, keys),
+        empty_text(&[], None, false, Unloaded::Waiting, None, 0, keys),
         Some(format!(
             "Run to load rows with {}",
             plus_keys("secondary-enter")
         ))
     );
     assert_eq!(
-        empty_text(&[], None, false, true, None, None).as_deref(),
+        empty_text(&[], None, false, Unloaded::Waiting, None, 0, None).as_deref(),
         Some("Run to load rows")
     );
     assert_eq!(
-        empty_text(&[], None, false, false, None, None).as_deref(),
+        empty_text(&[], None, false, Unloaded::No, None, 0, None).as_deref(),
         Some("Run a statement")
     );
 }
@@ -389,5 +389,22 @@ fn a_deferred_browse_draws_no_empty_header_strip(cx: &mut TestAppContext) {
     assert!(
         !present(cx, win, "table-inner"),
         "no empty table, whose header draws a strip, under a grid without results"
+    );
+}
+
+#[test]
+fn a_refused_load_does_not_ask_for_a_run() {
+    assert_eq!(
+        empty_text(
+            &[],
+            None,
+            false,
+            Unloaded::Refused,
+            None,
+            0,
+            Some("secondary-enter")
+        )
+        .as_deref(),
+        Some("Table not loaded")
     );
 }
