@@ -344,6 +344,8 @@ fn an_unordered_command_counts_its_failures_and_details_five() {
         message,
         "2 of 9 operations failed, the first is operation 1: a"
     );
+    let (_, one, ..) = told(&command, &write_errors(&[(2, "dup")], 0));
+    assert_eq!(one, "operation 3 of 9 failed: dup", "the rest did run");
     let long = "é".repeat(1_000);
     let entries: Vec<_> = (0..7).map(|i| (i, long.as_str())).collect();
     let (_, _, detail, _) = told(&command, &write_errors(&entries, 0));

@@ -288,10 +288,10 @@ fn failed_message(command: &Document, failed: usize, first: Option<FailedOp<'_>>
     let ordered = command.get("ordered") != Some(&Bson::Boolean(false));
     let place = index + 1;
     match total.saturating_sub(place) {
-        _ if !ordered || failed > 1 => {
+        _ if failed > 1 => {
             format!("{failed}{of} operations failed, the first is operation {place}: {errmsg}")
         }
-        0 => format!("operation {place}{of} failed: {errmsg}"),
+        after if !ordered || after == 0 => format!("operation {place}{of} failed: {errmsg}"),
         after => {
             format!("operation {place}{of} failed, so the {after} after it did not run: {errmsg}")
         }
