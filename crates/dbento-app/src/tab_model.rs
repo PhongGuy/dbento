@@ -1506,9 +1506,10 @@ impl TabModel {
 
     // Ends the wait for `rel`. A filtered one lands as a failure, so the next run asks for it
     // again instead of running the tab's text; so does one that was to replace another browse,
-    // which then stays.
+    // which then stays, and one that held back the run of a change, which then goes back.
     fn drop_target(&mut self, rel: RelationRef, why: &'static str) {
-        if filtered(&self.target_browse) || self.leaves_browse_for(&rel) {
+        let holds_change = self.unstarted.is_some();
+        if filtered(&self.target_browse) || self.leaves_browse_for(&rel) || holds_change {
             self.target_landed = Some((rel, Err(NotLanded::Cut(why))));
         } else {
             self.target_browse = Browse::default();
@@ -1710,8 +1711,9 @@ impl TabModel {
         self.error = None;
         self.failure = None;
         // No pump is left to land a filtered table, so it waits for the next run from here, and
-        // a browse that was to be replaced stays.
-        if (filtered(&self.target_browse) || self.leaves_browse())
+        // a browse that was to be replaced stays, as do the rows of a change that never ran.
+        let ends = filtered(&self.target_browse) || self.leaves_browse();
+        if (ends || self.unstarted.is_some())
             && let Some(rel) = self.target_pending.take()
         {
             self.target_queued = false;
@@ -1867,7 +1869,7 @@ impl TabModel {
         // The filters of a run still waiting to start never picked the rows dropped here.
         if self.unstarted.is_some() {
             self.params_ask = None;
-            self.restore_browse();
+            self.restore_browse(cx);
         }
         self.forget_results(cx);
         if let Some(state) = self.browse.take() {
@@ -4899,7 +4901,7 @@ impl TabModel {
     // reloading, and runs again if a commit left its rows behind. A tab with no session, as after
     // a disconnect, starts none for that.
     fn stay(&mut self, cx: &mut Context<Self>) {
-        self.restore_browse();
+        self.restore_browse(cx);
         self.target_landed = None;
         self.target_browse = Browse::default();
         self.stale |= std::mem::take(&mut self.announce_fresh);

@@ -1,9 +1,12 @@
 //! A browse change whose run never starts: the rows drawn keep the filters and the sort that
 //! picked them, in the tab and in the saved session, and the typed texts wait in their fields.
 use crate::support::filter::{FIELD, browsed, conditions, landed, reason, type_where, where_text};
-use crate::support::{Opened, click_id, label_of, opened, present, wait_real};
+use crate::support::{
+    Opened, click_id, exec, label_of, opened, present, wait_idle, wait_real, wait_unlocked,
+};
 use dbento_app::app::AppPaths;
 use dbento_app::runner::{Event, SETTINGS_LOST};
+use dbento_app::tab_model::{COLUMNS_BLOCKED, Fence};
 use dbento_core::{Browse, ColumnFilter, ParamValue, ParamValues, RelationRef, Sort};
 use gpui_kit::TestAppContext;
 
@@ -250,4 +253,109 @@ fn a_table_whose_run_never_starts_does_not_stand_over_a_querys_rows(cx: &mut Tes
     click_id(cx, o.win, "run-all");
     answer(cx, &o, "1");
     landed(cx, &o, 1);
+}
+
+#[gpui_kit::test]
+fn a_fence_or_a_close_before_the_values_leaves_the_rows_their_filters(cx: &mut TestAppContext) {
+    for way in ["fence", "fence, no values", "close"] {
+        let o = on_ann(cx);
+        type_where(cx, &o, "id = ?");
+        cx.simulate_keystrokes(o.win, "enter");
+        asked(cx, &o);
+        let model = o.model(cx);
+        let run = model.update(cx, |m, cx| {
+            if way == "close" {
+                drop(m.close(cx));
+            } else {
+                m.set_fence(Some(Fence::Gone), cx);
+            }
+            let values = (way != "fence, no values").then(ParamValues::default);
+            m.answer_params(values, cx);
+            m.run_id()
+        });
+        assert_eq!(browse(cx, &o), ("t".into(), None, None), "{way}");
+        assert_eq!(conditions(cx, &o), ["name ann"], "{way}");
+        assert_eq!(rows(cx, &o), Some(2), "{way}");
+        assert_eq!(where_text(cx, &o), "id = ?", "{way}: stays typed");
+        let session = (None, vec!["name ann".to_owned()], None);
+        assert_eq!(saved(cx, &o), session, "{way}");
+        assert_eq!(model.read_with(cx, |m, _| m.run_id()), run, "{way}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_stopped_reload_leaves_the_rows_their_filters(cx: &mut TestAppContext) {
+    for way in ["stop", "disconnect"] {
+        let o = on_ann(cx);
+        let model = o.model(cx);
+        let ann = (None, vec!["name ann".to_owned()], None);
+        // A save finds its row changed and the reload its columns, so the next run reads the table
+        // anew before it runs.
+        assert!(model.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)));
+        exec(&o.fx, "UPDATE t SET name = name || 'x'");
+        assert!(model.update(cx, |m, cx| m.save(cx)));
+        wait_idle(cx, &model);
+        wait_unlocked(cx, &o.fx);
+        exec(&o.fx, "ALTER TABLE t ADD COLUMN extra TEXT");
+        assert!(model.update(cx, |m, cx| m.reload_conflicts(cx)));
+        wait_real(cx, "the changed columns", |cx| {
+            model.read_with(cx, |m, _| m.notice() == Some(COLUMNS_BLOCKED))
+        });
+        let lock = rusqlite::Connection::open(o.fx.dir.path().join("data/app.db")).unwrap();
+        lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        click_id(cx, o.win, "column-filters-clear");
+        let question = model.read_with(cx, |m, _| m.discard_question().unwrap().id);
+        model.update(cx, |m, cx| m.answer_discard(question, true, cx));
+        cx.run_until_parked();
+        model.update(cx, |m, cx| {
+            assert!(m.target_pending().is_some(), "the table is being read");
+            if way == "stop" {
+                m.cancel();
+                m.flush_browse(cx);
+            } else {
+                drop(m.disconnect(cx));
+            }
+        });
+        drop(lock);
+        assert_eq!(browse(cx, &o), ("t".into(), None, None), "{way}");
+        assert_eq!(rows(cx, &o), Some(2));
+        assert_eq!(conditions(cx, &o), ["name ann"]);
+        assert!(present(cx, o.win, "column-filters-clear"));
+        assert_eq!(saved(cx, &o), ann);
+        click_id(cx, o.win, "run-all");
+        wait_real(cx, "the fresh rows", |cx| {
+            model.read_with(cx, |m, _| {
+                let fresh = m
+                    .results()
+                    .first()
+                    .is_some_and(|r| r.store.columns().len() == 4);
+                fresh && !m.running()
+            })
+        });
+        landed(cx, &o, 2);
+        assert_eq!(saved(cx, &o), ann);
+        click_id(cx, o.win, "column-filters-clear");
+        landed(cx, &o, 3);
+        assert_eq!(saved(cx, &o), (None, Vec::new(), None));
+    }
+}
+
+#[gpui_kit::test]
+fn a_stopped_load_does_not_leave_a_querys_rows_under_a_waiting_table(cx: &mut TestAppContext) {
+    let o = opened(cx, crate::support::filter::T, "", 0);
+    o.run(cx, "SELECT * FROM t");
+    o.idle(cx);
+    let model = o.model(cx);
+    model.update(cx, |m, cx| {
+        let browse = Browse::new(Some("id = ?".into()), None);
+        m.load_target_browse(RelationRef::new("main", "t"), browse, cx);
+    });
+    asked(cx, &o);
+    model.update(cx, |m, cx| {
+        m.load_target(RelationRef::new("main", "loose"), cx);
+        m.cancel();
+        m.flush_browse(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(rows(cx, &o), None, "no unfiltered rows beside the filter");
 }

@@ -419,32 +419,30 @@ impl TabModel {
         if self.target_on_its_way().is_some() {
             return;
         }
-        let Some(unstarted) = &self.unstarted else {
+        if self.unstarted.is_none() {
             return;
-        };
-        if unstarted.before.is_some() {
-            self.restore_browse();
+        }
+        if self.restore_browse(cx) {
             cx.emit(BrowseEvent::Stayed);
-        } else {
-            self.unstarted = None;
-            self.forget_results(cx);
         }
         cx.notify();
     }
 
-    // Puts back the browse a change replaced, if that change never ran.
-    pub(super) fn restore_browse(&mut self) {
-        let Some(Unstarted {
-            before: Some(state),
-            mut typed,
-        }) = self.unstarted.take()
-        else {
-            return;
+    // Puts back the browse a change replaced, if that change never ran; rows that had none go,
+    // since the change did not pick them. True when a browse came back.
+    pub(super) fn restore_browse(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(Unstarted { before, mut typed }) = self.unstarted.take() else {
+            return false;
+        };
+        let Some(state) = before else {
+            self.forget_results(cx);
+            return false;
         };
         self.not_editable = not_editable_reason(&state);
         self.browse = Some(state);
         typed.retain(|column, text| text != self.applied_text(column));
         self.drafts = typed;
+        true
     }
 
     // Drops the questions `next` answers by landing under staged edits: a run of the text before,
