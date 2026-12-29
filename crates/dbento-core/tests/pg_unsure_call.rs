@@ -49,7 +49,8 @@ const DRAIN: Duration = Duration::from_secs(2);
 /// word about any other.
 fn ended_in_doubt(r: &Result<(), ExecuteError>, reason: &str) {
     let e = r.as_ref().expect_err("the close tells the failure");
-    assert_eq!(e.to_string(), format!("the session is closed: {reason}"));
+    let said = e.to_string();
+    assert_eq!(said, format!("the session is closed: {reason}"), "{e:?}");
     assert!(e.write_unconfirmed() && e.closes_session(), "{e:?}");
 }
 

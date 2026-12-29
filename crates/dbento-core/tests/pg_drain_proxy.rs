@@ -1386,9 +1386,9 @@ async fn close_a_returning_insert(proxy: &Proxy, s: &mut Session, bound: bool, f
 /// Who hears of a session that ended under a write.
 #[derive(Debug, Clone, Copy)]
 enum Told {
-    ByNext,
-    BySettle,
-    ByClose,
+    Next,
+    Settle,
+    Close,
 }
 
 // Without values the "done" comes after the commit, so once it is read the row is saved.
@@ -1401,18 +1401,18 @@ async fn a_returning_write_closed_after_its_end_was_read_is_in_doubt_only_with_v
             ("done with values", true, complete, true),
             ("not done", false, Flow::UpToRow, true),
         ] {
-            for told in [Told::ByNext, Told::BySettle, Told::ByClose] {
+            for told in [Told::Next, Told::Settle, Told::Close] {
                 let (fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
                 close_a_returning_insert(&proxy, &mut s, bound, flow).await;
                 assert_eq!(s.transaction_state(), TxnState::Unknown, "{label} {told:?}");
                 let r = match told {
-                    Told::ByNext => {
+                    Told::Next => {
                         let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
                         assert!(next.is_err(), "{label}: ran on a closed session");
                         next.map(|_| ())
                     }
-                    Told::BySettle => settled(&mut s).await,
-                    Told::ByClose => closed(s).await,
+                    Told::Settle => settled(&mut s).await,
+                    Told::Close => closed(s).await,
                 };
                 if doubted {
                     assert!(unconfirmed(&r), "{label} {told:?}: {r:?}");
