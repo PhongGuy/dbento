@@ -122,6 +122,8 @@ pub(crate) enum Input {
     Flush,
     /// The viewer answered the question of `Unconfirmed`.
     Answered,
+    /// A look found the missing files back in the folder.
+    FilesBack,
     /// The viewer asked to retry whatever held the sync.
     Retry,
     /// The server's branch moved.
@@ -278,7 +280,9 @@ impl Machine {
     /// Take in one input at `now`.
     pub(crate) fn on(&mut self, input: Input, now: Instant) {
         match input {
-            Input::Changed => {
+            // One that already waits is left alone, or looks could push it on for good.
+            Input::FilesBack if self.settling() => {}
+            Input::Changed | Input::FilesBack => {
                 self.mark_dirty();
                 if self.trigger(Trigger::Change) {
                     self.debounce_at = Some(now + self.timing.debounce);
@@ -327,10 +331,16 @@ impl Machine {
                         | Ended::Busy
                         | Ended::Offline
                 );
+                let ran = self.running == Running::Cycle;
                 self.end(ended);
                 if retried {
                     // A try that took long is not followed by the next one at once.
-                    self.next_poll = self.next_poll.max(now + self.timing.poll_every);
+                    let next = now + self.timing.poll_every;
+                    self.next_poll = self.next_poll.max(next);
+                    if ran && self.hold == Hold::SignedOut {
+                        // No poll runs while signed out, so the commit that failed waits here.
+                        self.debounce_at.get_or_insert(next);
+                    }
                 }
             }
         }
@@ -418,9 +428,16 @@ impl Machine {
         }
     }
 
-    /// Whether only another try tells that what stopped the last one is over: no notice does.
+    /// Whether only another try tells that what stopped the last one is over: no notice does. An
+    /// open question waits for its answer, whatever failed before it.
     fn retrying(&self) -> bool {
-        self.failing || matches!(self.state, SyncState::Busy | SyncState::Offline)
+        let stopped = matches!(self.state, SyncState::Busy | SyncState::Offline);
+        stopped || (self.failing && !self.asking())
+    }
+
+    /// Whether a cycle waits for the folder to go quiet.
+    pub(crate) fn settling(&self) -> bool {
+        self.debounce_at.is_some()
     }
 
     /// When the conflicts and the missing files are looked at next, which needs git but no server.
@@ -494,6 +511,8 @@ impl Machine {
             }
             Ended::Synced => (SyncState::Synced, Hold::None),
             Ended::ReadOnly | Ended::Blocked(_) => (SyncState::ReadOnly, Hold::None),
+            // Signed out is what the user can do something about; the commit is tried again.
+            Ended::Busy if still_signed_out => (SyncState::SignedOut, Hold::SignedOut),
             Ended::Busy => (SyncState::Busy, Hold::None),
             Ended::Offline => (SyncState::Offline, Hold::None),
             Ended::SignedOut => (SyncState::SignedOut, Hold::SignedOut),
@@ -750,7 +769,7 @@ mod tests {
             m.on(Input::RemoteMoved, t0 + s(5));
             assert_eq!(
                 m.next(t0 + s(5)),
-                Action::Wait(None),
+                Action::Wait(Some(t0 + s(64))),
                 "{end:?} keeps the sign-out hold"
             );
             m.on(Input::Changed, t0 + s(5));
@@ -760,6 +779,43 @@ mod tests {
                 "{end:?} still only commits"
             );
         }
+    }
+
+    #[test]
+    fn a_local_commit_that_meets_a_lock_is_tried_again_and_shows_signed_out() {
+        let (mut m, t0) = after_start(Role::Write, Ended::SignedOut);
+        m.on(Input::Changed, t0);
+        assert_eq!(m.next(t0 + s(4)), Action::Run(Cycle::CommitOnly));
+        m.on(Input::Ended(Ended::Busy), t0 + s(14));
+        assert_eq!(m.state(), &SyncState::SignedOut);
+        assert_eq!(m.next(t0 + s(14)), Action::Wait(Some(t0 + s(74))));
+        assert_eq!(m.next(t0 + s(74)), Action::Run(Cycle::CommitOnly));
+        // A save made while it runs keeps its own, shorter wait.
+        m.on(Input::Changed, t0 + s(75));
+        m.on(Input::Ended(Ended::Busy), t0 + s(76));
+        assert_eq!(m.next(t0 + s(79)), Action::Run(Cycle::CommitOnly));
+        m.on(Input::Ended(Ended::SignedOut), t0 + s(79));
+        assert!(!m.waiting());
+        assert_eq!(m.next(t0 + s(500)), Action::Wait(None));
+    }
+
+    #[test]
+    fn looks_faster_than_the_debounce_never_push_it_on() {
+        let t0 = Instant::now();
+        let fast = Timing {
+            poll_every: s(2),
+            ..timing()
+        };
+        let mut m = Machine::new(Role::Write, fast, t0);
+        assert_eq!(m.next(t0), Action::Run(Cycle::Sync));
+        m.on(Input::Ended(Ended::Unconfirmed(asked())), t0);
+        m.on(Input::StreamUp, t0);
+        m.on(Input::StreamAlive, t0 + s(1000));
+        for n in [2, 4] {
+            assert_eq!(m.next(t0 + s(n)), Action::Look);
+            m.on(Input::FilesBack, t0 + s(n));
+        }
+        assert_eq!(m.next(t0 + s(6)), Action::Run(Cycle::Sync));
     }
 
     /// A machine whose stream shows it is alive until `t0 + 1000 s`.
@@ -894,15 +950,17 @@ mod tests {
             ),
         ] {
             let (mut m, t0) = on_a_live_stream(end);
+            // A failure from before stands until a sync ends well, which none can before the answer.
+            m.attend(false, true);
             for n in [60, 120, 180] {
                 assert_eq!(m.next(t0 + s(n - 1)), Action::Wait(Some(t0 + s(n))));
                 assert_eq!(m.next(t0 + s(n)), Action::Look);
                 assert_eq!(m.state(), &shows);
             }
-            // The look found the files, and tells it as the folder watcher would have.
-            m.on(Input::Changed, t0 + s(180));
+            m.on(Input::FilesBack, t0 + s(180));
             assert_eq!(m.next(t0 + s(184)), Action::Run(Cycle::Sync));
             m.on(Input::Ended(Ended::Synced), t0 + s(184));
+            m.attend(false, false);
             assert_eq!(m.next(t0 + s(500)), Action::Wait(Some(t0 + s(1045))));
         }
     }
