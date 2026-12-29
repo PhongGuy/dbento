@@ -2743,7 +2743,7 @@ impl Shell {
                     && tab.origin().is_some_and(same)
                     && tab.sql(cx) == sql;
             }
-            m.heads_for().is_some_and(|(r, _)| same(r))
+            m.heads_for().is_some_and(|h| same(h.relation))
         })
     }
 
@@ -9886,37 +9886,37 @@ fn restore_table(
             .iter()
             .map(|c| ColumnFilter::new(&c.column, &c.text));
         let browse = Browse::new(b.filter.clone(), sort).with_columns(columns.collect());
-        tab.model()
-            .clone()
-            .update(cx, |m, cx| m.defer_target(rel, browse, cx));
+        let sql = b.sql.clone();
+        tab.model().clone().update(cx, |m, cx| {
+            if let Some(sql) = sql {
+                m.remember_sql(rel.clone(), browse.clone(), sql);
+            }
+            m.defer_target(rel, browse, cx);
+        });
         tab.results_pane()
             .clone()
             .update(cx, |p, cx| p.reset_filter(window, cx));
     }
 }
 
-// What the session keeps of a tab opened on `rel`: the relation and the browse it runs, with
-// the editor's text while unedited, since a deferred browse cannot rebuild it offline. A tab that
-// browses names the relation itself, so no table is saved with another's filters.
+// What the session keeps of a tab opened on `rel`. One that browses gives its table, filters, sort
+// and SQL in one answer, so none is saved with another's; the SQL is left out once the text in the
+// editor was edited, which its draft keeps.
 fn table_state(rel: &RelationRef, tab: &QueryTab, cx: &App) -> TableState {
-    let m = tab.model().read(cx);
-    // While a change waits for its run to start, the editor is ahead of the rows and filters.
-    let waits = m.started_browse().filter(|b| m.browse() != Some(b));
-    let sql = (!tab.edited(cx)).then(|| waits.map_or_else(|| tab.sql(cx), |b| b.sql().to_owned()));
-    let heads_for = m.heads_for();
-    let rel = heads_for.map_or(rel, |(rel, _)| rel);
+    let heading = tab.model().read(cx).heads_for();
+    let rel = heading.as_ref().map_or(rel, |h| h.relation);
     let column = |c: &ColumnFilter| ColumnFilterSaved {
         column: c.column().to_owned(),
         text: c.text().to_owned(),
     };
-    let browse = heads_for.map(|(_, b)| BrowseSaved {
-        filter: b.filter.clone(),
-        sort: b.sort.as_ref().map(|s| SortSaved {
+    let browse = heading.as_ref().map(|h| BrowseSaved {
+        filter: h.browse.filter.clone(),
+        sort: h.browse.sort.as_ref().map(|s| SortSaved {
             column: s.column.clone(),
             descending: s.descending,
         }),
-        sql,
-        columns: b.columns.iter().map(column).collect(),
+        sql: h.sql.clone().filter(|_| !tab.edited(cx)),
+        columns: h.browse.columns.iter().map(column).collect(),
     });
     TableState {
         schema: rel.schema().to_owned(),

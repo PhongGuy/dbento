@@ -753,7 +753,7 @@ fn undoing_the_edits_a_table_waits_for_leaves_no_dead_run(cx: &mut TestAppContex
             continue;
         }
         m.read_with(cx, |m, _| {
-            assert_eq!(m.heads_for().map(|(r, _)| r), Some(&rel("a")), "{way}");
+            assert_eq!(m.heads_for().map(|h| h.relation), Some(&rel("a")), "{way}");
             assert!(m.discard_question().is_none(), "{way}");
         });
         let run = m.read_with(cx, |m, _| m.run_id());

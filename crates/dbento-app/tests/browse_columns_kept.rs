@@ -4,9 +4,10 @@ use crate::support::{Opened, label_of, launched, present, wait_real};
 use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
+use dbento_app::schema_tree::select_sql;
 use dbento_app::shell::Shell;
 use dbento_app::tab_model::TabModel;
-use dbento_core::{Browse, ColumnFilter, RelationKind, RelationRef, Sort};
+use dbento_core::{Browse, ColumnFilter, Engine, RelationKind, RelationRef, Sort};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, Window};
 
@@ -360,7 +361,7 @@ fn point(cx: &mut TestAppContext, o: &Opened, table: &str) {
     cx.update_window(o.win, |_, w, cx| {
         tab.update(cx, |t, cx| {
             t.set_origin(rel.clone());
-            t.set_sql(&format!("SELECT * FROM {table}"), w, cx);
+            t.set_sql(&select_sql(Engine::Sqlite, &rel), w, cx);
             t.mark_saved(cx);
             t.model().clone().update(cx, |m, cx| m.load_target(rel, cx));
         })
@@ -376,12 +377,10 @@ fn a_table_that_fails_to_load_is_saved_without_the_filters_before(cx: &mut TestA
         crate::support::exec(&o.fx, "DROP TABLE b; ALTER TABLE a RENAME TO moved;");
         point(cx, &o, table);
         let m = o.model(cx);
+        let plain = select_sql(Engine::Sqlite, &RelationRef::new("main", table));
         wait_real(cx, "the plain query", |cx| {
             m.read_with(cx, |m, _| {
-                !m.running()
-                    && m.results()
-                        .first()
-                        .is_some_and(|r| r.sql.contains("SELECT * FROM"))
+                !m.running() && m.results().first().is_some_and(|r| r.sql == plain)
             })
         });
         assert_eq!(saved(cx, &o), (table.to_owned(), None));
@@ -478,9 +477,104 @@ fn assert_all_of_b(cx: &mut TestAppContext, o: &Opened, when: &str) {
         ("b".to_owned(), Some((None, Vec::new()))),
         "{when}"
     );
+    let (text, sort) = saved_text(cx, o);
+    assert_eq!(text, sql, "{when}: the saved text");
+    assert_eq!(sort, None, "{when}: the saved sort");
+}
+/// The browse text and the sorted column the state file holds of the only tab.
+fn saved_text(cx: &mut TestAppContext, o: &Opened) -> (String, Option<String>) {
+    cx.run_until_parked();
     let state = load_json::<SavedState>(&AppPaths::in_dir(o.files.path()).state).value;
-    let browse = state.sessions[0].tabs[0].table.clone().unwrap().browse;
-    assert_eq!(browse.unwrap().sql, Some(sql), "{when}: the saved text");
+    let table = state.sessions[0].tabs[0].table.clone().unwrap();
+    let browse = table.browse.unwrap();
+    (browse.sql.unwrap(), browse.sort.map(|s| s.column))
+}
+
+const ON_A: &str = "SELECT *\nFROM main.a\n";
+
+#[gpui_kit::test]
+fn a_session_saved_on_the_way_holds_one_table(cx: &mut TestAppContext) {
+    for way in ["held back", "prompt"] {
+        let o = a(cx);
+        let m = o.model(cx);
+        m.update(cx, |m, cx| m.set_sort(Some(Sort::new("name", true)), cx));
+        landed(cx, &o, 3);
+        filter(cx, &o, "name", "ann", 2);
+        let held = if way == "held back" {
+            let held = gate(&o);
+            // A change made while the table reloads lands with it.
+            m.update(cx, |m, cx| {
+                let same = m.browse_settings().unwrap();
+                m.load_target_browse(RelationRef::new("main", "a"), same, cx);
+                m.set_column_draft("name", "bob", cx);
+                assert!(m.apply_filters("id > 0", cx));
+            });
+            held
+        } else {
+            m.update(cx, |m, cx| {
+                m.set_column_draft("name", "bob", cx);
+                assert!(m.apply_filters("id = ?", cx));
+            });
+            wait_real(cx, "the prompt for values", |cx| {
+                m.read_with(cx, |m, _| m.params_ask().is_some())
+            });
+            gate(&o)
+        };
+        shell(cx, &o, |s, w, cx| s.activate(0, w, cx));
+        let (filter, name) = match way {
+            "held back" => (Some("id > 0".to_owned()), "bob"),
+            _ => (None, "ann"),
+        };
+        let columns = vec![("name".to_owned(), name.to_owned())];
+        let where_text = filter.clone();
+        assert_eq!(
+            saved(cx, &o),
+            ("a".to_owned(), Some((filter, columns))),
+            "{way}"
+        );
+        let (text, sort) = saved_text(cx, &o);
+        assert!(text.starts_with(ON_A), "{way}: {text}");
+        assert!(text.contains(&format!("'%{name}%'")), "{way}: {text}");
+        assert_eq!(text.contains("id > 0"), where_text.is_some(), "{way}");
+        assert!(text.contains("ORDER BY name DESC"), "{way}: {text}");
+        assert_eq!(sort.as_deref(), Some("name"), "{way}");
+        point(cx, &o, "b");
+        assert_all_of_b(cx, &o, way);
+        drop(held);
+        landed(cx, &o, 2);
+        assert_eq!(saved(cx, &o), ("b".to_owned(), Some((None, Vec::new()))));
+        assert!(saved_text(cx, &o).0.starts_with("SELECT *\nFROM main.b\n"));
+    }
+}
+
+#[gpui_kit::test]
+fn a_held_tab_is_saved_with_the_text_of_its_own_filters(cx: &mut TestAppContext) {
+    let o = a(cx);
+    filter(cx, &o, "name", "ann", 2);
+    let m = o.model(cx);
+    crate::support::exec(&o.fx, "ALTER TABLE a RENAME COLUMN name TO label");
+    m.update(cx, |m, cx| {
+        let same = m.browse_settings().unwrap();
+        m.load_target_browse(RelationRef::new("main", "a"), same, cx);
+    });
+    wait_real(cx, "the refusal", |cx| {
+        m.read_with(cx, |m, _| m.filter_error().is_some())
+    });
+    let ann = vec![("name".to_owned(), "ann".to_owned())];
+    assert_eq!(saved(cx, &o), ("a".to_owned(), Some((None, ann))));
+    let (text, _) = saved_text(cx, &o);
+    assert!(text.starts_with(ON_A) && text.contains("'%ann%'"), "{text}");
+    // The refused WHERE text keeps the tab held once the column filter is gone.
+    m.update(cx, |m, cx| {
+        assert!(!m.apply_filters("id > 0) OR (id < 9", cx));
+        m.clear_column_filters(cx);
+    });
+    assert_eq!(saved(cx, &o), ("a".to_owned(), Some((None, Vec::new()))));
+    let (text, _) = saved_text(cx, &o);
+    assert_eq!(
+        text,
+        select_sql(Engine::Sqlite, &RelationRef::new("main", "a"))
+    );
 }
 
 #[gpui_kit::test]

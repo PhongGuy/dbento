@@ -43,6 +43,7 @@ use crate::runner::{
     MessageReply, ParkEnd, Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd, StopNews,
     StopReason,
 };
+use crate::schema_tree::select_text;
 use crate::settings;
 use crate::ssh::{connect_message, failure_text, not_trusted_text, unknown_key};
 use crate::staged::{self, EditHistory, GridRow, StagedEdits};
@@ -832,6 +833,8 @@ pub struct TabModel {
     target_queued: bool,
     /// A restored table whose target the next run loads, with the browse it resumes.
     deferred_target: Option<(RelationRef, Browse)>,
+    /// The SQL of a browse this tab has no state of any more, and of nothing else.
+    known_sql: Option<KnownSql>,
     /// A landed description (or why there is none), waiting for `flush_browse` to act on it.
     target_landed: Option<(RelationRef, Landed)>,
     /// Why a table tab on an engine that cannot edit rows runs as a plain query.
@@ -949,6 +952,26 @@ pub struct TabModel {
     count_before: Option<(u64, CountState)>,
     /// A statement that may have changed the schema started, and nobody was told yet.
     schema_owed: bool,
+}
+
+/// The table a tab ends up showing, with the filters, the sort and the SQL that select its rows.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Heading<'a> {
+    /// The table.
+    pub relation: &'a RelationRef,
+    /// Its filters and sort.
+    pub browse: &'a Browse,
+    /// Its browse SQL, or its plain select while that is not known; None once the connection
+    /// is gone.
+    pub sql: Option<String>,
+}
+
+/// The SQL that browses `relation` with `browse`.
+struct KnownSql {
+    relation: RelationRef,
+    browse: Browse,
+    sql: String,
 }
 
 /// What a browse whose run has not started took the place of.
@@ -1094,6 +1117,7 @@ impl TabModel {
             target_browse: Browse::default(),
             target_queued: false,
             deferred_target: None,
+            known_sql: None,
             target_landed: None,
             not_editable: None,
             refusal: None,
@@ -1848,6 +1872,7 @@ impl TabModel {
         self.forget_results(cx);
         if let Some(state) = self.browse.take() {
             let rel = state.target().relation().clone();
+            self.remember_sql(rel.clone(), state.browse().clone(), state.sql().to_owned());
             self.deferred_target = Some((rel, state.browse().clone()));
             self.not_editable = None;
             self.refusal = None;
@@ -3176,16 +3201,47 @@ impl TabModel {
         self.deferred_target.as_ref().map(|(_, b)| b.clone())
     }
 
-    /// The table this tab ends up showing with its filters and sort: the one on its way, else the
+    /// The table this tab ends up showing, all of it told together: the one on its way, else the
     /// one whose rows show, else the one waiting for Run. None when it does not browse.
-    pub fn heads_for(&self) -> Option<(&RelationRef, &Browse)> {
-        if let Some(rel) = self.target_on_its_way() {
-            return Some((rel, &self.target_browse));
+    pub fn heads_for(&self) -> Option<Heading<'_>> {
+        let (relation, browse) = if let Some(rel) = self.target_on_its_way() {
+            (rel, &self.target_browse)
+        } else if let Some(state) = self.started_browse() {
+            (state.target().relation(), state.browse())
+        } else {
+            self.deferred_target.as_ref().map(|(rel, b)| (rel, b))?
+        };
+        Some(Heading {
+            relation,
+            browse,
+            sql: self.sql_of(relation, browse),
+        })
+    }
+
+    // The SQL that browses `rel` with exactly `browse`, so no text of another table or of other
+    // filters is ever taken for it; else the plain select of `rel`.
+    fn sql_of(&self, rel: &RelationRef, browse: &Browse) -> Option<String> {
+        let states = [self.started_browse(), self.browse.as_ref()];
+        let state = (states.into_iter().flatten())
+            .find(|s| s.target().relation() == rel && s.browse() == browse);
+        if let Some(state) = state {
+            return Some(state.sql().to_owned());
         }
-        if let Some(state) = self.started_browse() {
-            return Some((state.target().relation(), state.browse()));
+        let known = self.known_sql.as_ref();
+        if let Some(known) = known.filter(|k| k.relation == *rel && k.browse == *browse) {
+            return Some(known.sql.clone());
         }
-        self.deferred_target.as_ref().map(|(rel, b)| (rel, b))
+        let conn = self.spec.workspace.connection(&self.spec.connection)?;
+        Some(select_text(&conn, rel))
+    }
+
+    /// Keeps `sql` as the text that browses `relation` with `browse`, for a table that waits.
+    pub fn remember_sql(&mut self, relation: RelationRef, browse: Browse, sql: String) {
+        self.known_sql = Some(KnownSql {
+            relation,
+            browse,
+            sql,
+        });
     }
 
     /// The relation whose description has been asked for and not yet landed.
@@ -4807,7 +4863,10 @@ impl TabModel {
                 let filter = browse.filter.clone().unwrap_or_default();
                 self.announce_fresh = false;
                 self.stale = false;
-                self.browse = None;
+                if let Some(s) = self.browse.take() {
+                    let on = s.target().relation().clone();
+                    self.remember_sql(on, s.browse().clone(), s.sql().to_owned());
+                }
                 self.unstarted = None;
                 self.edits.clear();
                 self.forget_results(cx);
