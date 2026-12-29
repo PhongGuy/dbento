@@ -1,8 +1,9 @@
 //! The predicate a sorted browse continues with: rows after the last row's sort value, ties
 //! broken by the key in the sort's direction, with NULLs placed where the engine sorts them.
 
+use super::tail::Tail;
 use super::{BrowseError, Sort};
-use crate::introspect::{nuls_fit, quote_ident, quote_literal};
+use crate::introspect::{nuls_fit, quote_ident};
 use crate::rowedit::sql::pg_hex;
 use crate::rowedit::target::mysql_bytes;
 use crate::rowedit::{EditColumn, EditTarget};
@@ -60,7 +61,7 @@ pub(crate) fn exact_number_ok(text: &str) -> bool {
 }
 
 // At least one character, every one an ASCII digit.
-fn ascii_digits(text: &str) -> bool {
+pub(super) fn ascii_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -194,7 +195,8 @@ pub(super) fn type_keyable(target: &EditTarget, name: &str) -> bool {
     }
 }
 
-fn mysql_base(type_name: &str) -> &str {
+/// The type's name without its length, labels or attributes.
+pub(super) fn mysql_base(type_name: &str) -> &str {
     type_name.split(['(', ' ']).next().unwrap_or_default()
 }
 
@@ -249,6 +251,7 @@ pub(crate) fn sorted_condition(
     sort: &Sort,
     value: &SortValue,
     key: &[(String, SortValue)],
+    tail: Tail,
 ) -> Result<Continue, BrowseError> {
     if let Some(refusal) = keyset_refusal(target, &sort.column) {
         return Err(refusal);
@@ -280,12 +283,12 @@ pub(crate) fn sorted_condition(
     for (column, v) in key.iter().filter(|(c, _)| breaks_tie(&c)) {
         cols.push(target.key_term(column));
         // A NULL key part was refused above, so every key part has a literal.
-        vals.extend(sort_literal(target, v, column)?);
+        vals.extend(sort_literal(target, v, column, tail)?);
     }
     // A native DESC sort descends level by level, the sort column first, over the key parts
     // just written; its cursor value is never NULL.
     if target.native_desc(sort) {
-        let x = sort_literal(target, value, &sort.column)?.ok_or(BrowseError::Keyset)?;
+        let x = sort_literal(target, value, &sort.column, tail)?.ok_or(BrowseError::Keyset)?;
         let nullable = |c: &str| target.column(c).is_some_and(|c| c.meta().nullable());
         let mut levels = vec![(target.key_term(&sort.column), x, !not_null)];
         let names = key.iter().filter(|(c, _)| breaks_tie(&c)).map(|(c, _)| c);
@@ -295,7 +298,7 @@ pub(crate) fn sorted_condition(
         return Ok(Continue::Union(native_branches(&levels)));
     }
     // A NULL cursor has no place to resume from unless key columns order the NULL run.
-    let x = match sort_literal(target, value, &sort.column)? {
+    let x = match sort_literal(target, value, &sort.column, tail)? {
         None if cols.is_empty() || not_null => return Err(BrowseError::Keyset),
         x => x,
     };
@@ -357,6 +360,7 @@ pub(super) fn sort_literal(
     target: &EditTarget,
     value: &SortValue,
     column: &str,
+    tail: Tail,
 ) -> Result<Option<String>, BrowseError> {
     let engine = target.engine();
     let unkeyable = || BrowseError::Unkeyable {
@@ -371,10 +375,10 @@ pub(super) fn sort_literal(
             if t.contains('\\') && !MYSQL_CONVERT_KEYABLE {
                 return Err(unkeyable());
             }
-            quote_literal(engine, t)
+            tail.literal(t)
         }
         (SortValue::Text(t), _) if !nuls_fit(engine, t) => return Err(unkeyable()),
-        (SortValue::Text(t), _) => quote_literal(engine, t),
+        (SortValue::Text(t), _) => tail.literal(t),
         (SortValue::Number(n), _) if number_ok(n) => n.clone(),
         (SortValue::Bytes(b), Engine::Mysql) if binary() => format!("X'{}'", &pg_hex(b)[2..]),
         // Text that is UTF-8 is delivered as Text, so these bytes are a blob; any others may be
@@ -382,7 +386,7 @@ pub(super) fn sort_literal(
         (SortValue::Bytes(b), Engine::Sqlite) if std::str::from_utf8(b).is_ok() => {
             format!("X'{}'", &pg_hex(b)[2..])
         }
-        (SortValue::Bytes(b), Engine::Postgres) => quote_literal(engine, &pg_hex(b)),
+        (SortValue::Bytes(b), Engine::Postgres) => tail.literal(&pg_hex(b)),
         _ => return Err(unkeyable()),
     };
     if literal.len() > MAX_LITERAL {

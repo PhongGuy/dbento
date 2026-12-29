@@ -21,6 +21,7 @@ pub struct EditColumn {
     key_binary: bool,
     key_desc: bool,
     collation: Option<String>,
+    labels: Vec<String>,
 }
 
 impl EditColumn {
@@ -33,6 +34,7 @@ impl EditColumn {
             key_binary: false,
             key_desc: false,
             collation: None,
+            labels: Vec::new(),
         }
     }
 
@@ -46,6 +48,17 @@ impl EditColumn {
     /// is not a table column. Always None off SQLite.
     pub fn collation(&self) -> Option<&str> {
         self.collation.as_deref()
+    }
+
+    /// The column with the labels of its Postgres enum type.
+    pub(crate) fn with_labels(mut self, labels: Vec<String>) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    /// The labels of a Postgres enum column in their declared order; empty for any other.
+    pub fn labels(&self) -> &[String] {
+        &self.labels
     }
 
     /// The column with [`Self::key_binary`] set to `on`.
@@ -351,7 +364,9 @@ WHERE n.nspname = $1::text AND c.relname = $2::text";
 const PG_EDIT_COLUMNS_SQL: &str = "\
 SELECT a.attname::text,
        pg_catalog.quote_ident(cn.nspname) || '.' || pg_catalog.quote_ident(ct.typname),
-       a.attgenerated <> '' OR a.attidentity = 'a'
+       a.attgenerated <> '' OR a.attidentity = 'a',
+       ARRAY(SELECT l.enumlabel::text FROM pg_catalog.pg_enum l
+             WHERE l.enumtypid = ct.oid ORDER BY l.enumsortorder)
 FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -384,9 +399,12 @@ pub(crate) async fn pg_edit_target(
     let instead_update = cell::<bool>(row, 2)?;
 
     let metas = Driver::columns(d, rel).await?;
-    let extra = d
-        .catalog(PG_EDIT_COLUMNS_SQL, &params)
-        .await?
+    let rows = d.catalog(PG_EDIT_COLUMNS_SQL, &params).await?;
+    let labels = rows
+        .iter()
+        .map(|r| cell::<Vec<String>>(r, 3))
+        .collect::<Result<Vec<_>, _>>()?;
+    let extra = rows
         .iter()
         .map(|r| {
             Ok((
@@ -396,7 +414,11 @@ pub(crate) async fn pg_edit_target(
             ))
         })
         .collect::<Result<Vec<_>, IntrospectError>>()?;
-    let columns = zip_columns(metas, extra)?;
+    let columns: Vec<EditColumn> = zip_columns(metas, extra)?
+        .into_iter()
+        .zip(labels)
+        .map(|(c, labels)| c.with_labels(labels))
+        .collect();
 
     // Only plain and partitioned tables are edited; a keyless plain table falls back to its
     // physical row address, checked against xmin so a moved or rewritten row reads as gone.
