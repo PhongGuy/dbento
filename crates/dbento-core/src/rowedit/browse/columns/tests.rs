@@ -221,7 +221,7 @@ fn sqlite_conditions_keep_the_columns_affinity() {
             (
                 "DATETIME",
                 ">2026-12-28T09:30",
-                Ok("c > '2026-12-28T09:30'"),
+                Ok("replace(c, 'T', ' ') > '2026-12-28 09:30'"),
             ),
             ("DATETIME", ">2026-12-28 9:30", Err(Bad::DateTime)),
             ("DATE", "<today", Err(Bad::DateTime)),
@@ -373,4 +373,63 @@ fn a_value_almost_in_form_is_refused() {
             ("INTEGER", ">+5", Ok("c > '5'")),
         ],
     );
+}
+
+#[test]
+fn null_tests_ask_about_the_value_and_not_its_fields() {
+    let (null, not_null) = ("c IS NOT DISTINCT FROM NULL", "c IS DISTINCT FROM NULL");
+    for ty in ["public.pair", "pg_catalog.json", "pg_catalog._int4"] {
+        check(
+            Engine::Postgres,
+            &[(ty, "null", Ok(null)), (ty, "!null", Ok(not_null))],
+        );
+    }
+    // MySQL has no such form and no composites.
+    check(
+        Engine::Mysql,
+        &[
+            ("json", "null", Ok("c IS NULL")),
+            ("json", "!null", Ok("c IS NOT NULL")),
+        ],
+    );
+}
+
+#[test]
+fn sqlite_values_are_written_as_the_column_shows_them() {
+    check(
+        Engine::Sqlite,
+        &[
+            ("", "=+5", Ok("c IN (5, '5')")),
+            ("", "!=.5", Ok("c NOT IN (0.5, '0.5')")),
+            (
+                "DATE",
+                "<=2026-12-28 09:30:05",
+                Ok("replace(c, 'T', ' ') <= '2026-12-28 09:30:05'"),
+            ),
+            ("DATE", "=2026-12-28T09:30", Ok("c = '2026-12-28T09:30'")),
+            // As text a zone orders nothing.
+            ("DATE", ">2026-12-28T09:30Z", Err(Bad::DateTime)),
+            ("DATE", ">2026-12-28 09:30+01", Err(Bad::DateTime)),
+            ("DATE", ">2026-12-28 09:30-01:00", Err(Bad::DateTime)),
+        ],
+    );
+}
+
+#[test]
+fn a_text_with_a_nul_is_refused_on_every_kind_of_column() {
+    let postgres = [
+        "text", "int4", "bool", "date", "uuid", "inet", "bytea", "json",
+    ];
+    let postgres = postgres.map(|ty| (Engine::Postgres, format!("pg_catalog.{ty}")));
+    let sqlite = ["TEXT", "INTEGER", "", "DATE", "TIME", "BOOLEAN"];
+    let sqlite = sqlite.map(|ty| (Engine::Sqlite, ty.to_owned()));
+    for (engine, ty) in postgres.into_iter().chain(sqlite) {
+        for text in ["a\0b", "=a\0b", ">=\"1\0\"", "\0", "null\0"] {
+            assert_eq!(
+                cond(engine, &ty, text),
+                Err(Bad::Nul),
+                "{engine:?} {ty} {text:?}"
+            );
+        }
+    }
 }

@@ -234,9 +234,16 @@ pub(super) fn condition(
 fn written(engine: Engine, column: &EditColumn, test: ColumnTest) -> Result<String, Bad> {
     let kind = Kind::of(engine, column);
     let name = quote_ident(engine, column.name());
+    // Postgres calls a composite of NULL fields NULL and one with some of them not `NOT NULL`. Only
+    // the DISTINCT form asks about the value itself, and it needs no operator of the type.
+    let (null, not_null) = if engine == Engine::Postgres && kind == Kind::Other {
+        ("IS NOT DISTINCT FROM NULL", "IS DISTINCT FROM NULL")
+    } else {
+        ("IS NULL", "IS NOT NULL")
+    };
     match test {
-        ColumnTest::IsNull => Ok(format!("{name} IS NULL")),
-        ColumnTest::NotNull => Ok(format!("{name} IS NOT NULL")),
+        ColumnTest::IsNull => Ok(format!("{name} {null}")),
+        ColumnTest::NotNull => Ok(format!("{name} {not_null}")),
         ColumnTest::Cmp(op, value) => compare(engine, &kind, column, op, &value),
         ColumnTest::Contains(value) if kind.plain_equals() => {
             // A SQLite number column may hold `abc`, but only `=abc` asks for it.
@@ -262,10 +269,19 @@ fn compare(
     let name = quote_ident(engine, column.name());
     let literal = kind.literal(engine, op, value)?;
     // Without an affinity a column may hold 5 and '5', which look alike in the grid.
-    if *kind == Kind::LiteLoose && !op.orders() && Number::read(value).is_some() {
+    if *kind == Kind::LiteLoose
+        && !op.orders()
+        && let Some(number) = Number::read(value)
+    {
         let word = if op == CmpOp::Eq { "IN" } else { "NOT IN" };
-        let text = SqlLiteral::quoted(engine, value);
+        let text = SqlLiteral::quoted(engine, number.as_str());
         return Ok(format!("{name} {word} ({literal}, {text})"));
+    }
+    // A stored time follows a space or a `T`, which order apart, so both sides are read with a
+    // space. A day alone orders rightly against either and leaves the column to its index.
+    if *kind == Kind::LiteDate && op.orders() && value.contains([' ', 'T']) {
+        let literal = SqlLiteral::quoted(engine, &value.replace('T', " "));
+        return Ok(format!("replace({name}, 'T', ' ') {} {literal}", op.sql()));
     }
     // Postgres has no operator for a domain over an enum, so the column is read as the enum. The
     // cast type is a name the server quoted itself.
