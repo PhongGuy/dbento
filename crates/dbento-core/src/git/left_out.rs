@@ -75,7 +75,10 @@ pub enum LeftOutWhy {
     /// The folders are git repositories of their own.
     Repository,
     /// `queries` or `snippets` itself is a git repository.
-    RootRepository,
+    RootRepository {
+        /// Those that are staged as one, which keeps their files out until they are unstaged.
+        staged: Vec<String>,
+    },
     /// `queries` or `snippets` itself is this and not a folder.
     Root(Found),
     /// The folders cannot be read.
@@ -162,7 +165,8 @@ impl fmt::Display for LeftOut {
                     f,
                     "{} {stay} on this machine: {named}. Dbento keeps names that match \"{}\" here, as \
                      databases and keys do. To share {them}, run git add -f on {each}, then sync. To \
-                     avoid this, rename the folder. To keep {them} here without this note, {}.",
+                     avoid this, rename the connection in Dbento, or the folder if it belongs to no \
+                     connection. To keep {them} here without this note, {}.",
                     self.paths.len(),
                     display_key(pattern),
                     silence()
@@ -187,17 +191,26 @@ impl fmt::Display for LeftOut {
                     silence()
                 )
             }
-            LeftOutWhy::Repository | LeftOutWhy::RootRepository => {
+            LeftOutWhy::Repository | LeftOutWhy::RootRepository { .. } => {
                 let are = if one {
                     "is a git repository of its own"
                 } else {
                     "are git repositories of their own"
                 };
-                let how = match (self.why == LeftOutWhy::RootRepository, one) {
-                    (true, true) => "move its .git folder out of the workspace",
-                    (true, false) => "move their .git folders out of the workspace",
-                    (false, true) => "move the files to share out of it",
-                    (false, false) => "move the files to share out of them",
+                let how = if let LeftOutWhy::RootRepository { staged } = &self.why {
+                    let folders = if one {
+                        "its .git folder"
+                    } else {
+                        "their .git folders"
+                    };
+                    let reset = if staged.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" and run git reset -- {}", staged.join(" "))
+                    };
+                    format!("move {folders} out of the workspace{reset}")
+                } else {
+                    format!("move the files to share out of {them}")
                 };
                 write!(
                     f,
@@ -505,11 +518,17 @@ pub(crate) fn left_out(
     for reason in [
         LeftOutWhy::Link,
         LeftOutWhy::Repository,
-        LeftOutWhy::RootRepository,
+        LeftOutWhy::RootRepository { staged: Vec::new() },
     ] {
         let of_it = odd_ones.iter().filter(|(why, ..)| *why == reason);
         let paths = of_it.map(|(_, path, _)| path.to_vec()).collect();
-        left.push(Kept::new(reason, paths));
+        let mut why = reason;
+        if let LeftOutWhy::RootRepository { staged: roots } = &mut why {
+            let is_root =
+                |path: &&&[u8]| [QUERIES, SNIPPETS].iter().any(|r| r.as_bytes() == **path);
+            roots.extend(staged.iter().filter(is_root).map(|path| text(path)));
+        }
+        left.push(Kept::new(why, paths));
     }
     if all {
         let mut kept = always_local(dir, &roots, &visible, opts)?;
@@ -593,7 +612,7 @@ fn odd_one(dir: &Path, path: &[u8]) -> Option<LeftOutWhy> {
     }
     // Dbento reads no snippet in a folder, unless it is the folder of snippets itself.
     if path == QUERIES.as_bytes() || path == SNIPPETS.as_bytes() {
-        return Some(LeftOutWhy::RootRepository);
+        return Some(LeftOutWhy::RootRepository { staged: Vec::new() });
     }
     in_queries.then_some(LeftOutWhy::Repository)
 }

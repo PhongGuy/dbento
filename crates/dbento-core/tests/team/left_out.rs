@@ -780,7 +780,8 @@ fn a_query_kept_here_by_a_name_of_dbento_s_own_is_told_whoever_says_so() {
             left.to_string(),
             "1 file stays on this machine: queries/trade-journal/a.sql. Dbento keeps names that \
              match \"*-journal\" here, as databases and keys do. To share it, run git add -f on it, \
-             then sync. To avoid this, rename the folder. To keep it here without this note, add \
+             then sync. To avoid this, rename the connection in Dbento, or the folder if it \
+             belongs to no connection. To keep it here without this note, add \
              the line \"queries/trade-journal/a.sql\" to .git/info/exclude."
         );
         assert!(
@@ -809,7 +810,8 @@ fn a_query_kept_here_by_a_name_of_dbento_s_own_is_told_whoever_says_so() {
         }
         let said = only(&sb, &w).to_string();
         let many = "To share them, run git add -f on each, then sync. To avoid this, rename the \
-                    folder. To keep them here without this note, add a line for each to ";
+                    connection in Dbento, or the folder if it belongs to no connection. To keep \
+                    them here without this note, add a line for each to ";
         assert!(said.contains(many), "{said}");
         fs::rename(w.join("queries/trade-journal"), w.join("queries/trades")).unwrap();
         synced(&sb, &w);
@@ -827,7 +829,7 @@ fn a_root_folder_that_is_a_repository_is_told_how_to_be_one_no_more() {
         sb.git(&w.join("snippets"), &["init", "-q"]);
         synced(&sb, &w);
         let left = only(&sb, &w);
-        assert_eq!(left.why, LeftOutWhy::RootRepository);
+        assert!(matches!(&left.why, LeftOutWhy::RootRepository { staged } if staged.is_empty()));
         assert_eq!(
             left.to_string(),
             "snippets is a git repository of its own, so its files stay on this machine. To share \
@@ -845,6 +847,58 @@ fn a_root_folder_that_is_a_repository_is_told_how_to_be_one_no_more() {
         } else {
             // Now the rule is all that is left to tell.
             assert_eq!(only(&sb, &w).paths, ["snippets/s.sql"]);
+        }
+    }
+}
+
+#[test]
+fn the_advice_for_a_staged_root_repository_shares_its_files_when_followed() {
+    // The roots that are repositories, those of them that are staged, and what the text says of it.
+    for (roots, staged, moved) in [
+        (&["snippets"][..], &["snippets"][..], "its .git folder"),
+        (
+            &["queries", "snippets"],
+            &["queries", "snippets"],
+            "their .git folders",
+        ),
+        (&["queries", "snippets"], &["queries"], "their .git folders"),
+    ] {
+        let sb = Sandbox::new();
+        let (w, mate) = with_rules(&sb, RULES, "*.tmp\n");
+        // Git takes a folder that the team has files in for a part of this repository.
+        fs::remove_dir_all(w.join("queries")).unwrap();
+        publish(&sb, &w);
+        for root in roots {
+            write(&w, &format!("{root}/own.sql"), "mine\n");
+            let at = w.join(root);
+            sb.git(&at, &["init", "-q"]);
+            sb.git(&at, &["add", "."]);
+            sb.git(&at, &["commit", "-qm", "own"]);
+        }
+        for root in staged {
+            sb.git(&w, &["add", root]);
+        }
+        synced(&sb, &w);
+        let left = only(&sb, &w);
+        assert_eq!(left.paths, roots);
+        let reset = [&["reset", "--"], staged].concat();
+        let how = format!(
+            "To share them, move {moved} out of the workspace and run git {}. To keep",
+            reset.join(" ")
+        );
+        assert!(left.to_string().contains(&how), "{left}");
+
+        for root in roots {
+            let away = sb.path().join(format!("away-{root}"));
+            fs::rename(w.join(root).join(".git"), away).unwrap();
+        }
+        sb.git(&w, &reset);
+        synced(&sb, &w);
+        assert_eq!(told(&sb, &w), []);
+        pulled(&sb, &mate);
+        for root in roots {
+            let own = read(&mate, &format!("{root}/own.sql"));
+            assert_eq!(own.as_deref(), Some("mine\n"), "{root}");
         }
     }
 }

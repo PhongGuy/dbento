@@ -491,7 +491,7 @@ fn hide_name(left: &LeftOut) -> String {
         LeftOutWhy::Name { pattern } => format!("names like \"{}\"", display_key(pattern)),
         LeftOutWhy::Repository => "git repositories".to_owned(),
         LeftOutWhy::Unreadable => "folders that cannot be read".to_owned(),
-        LeftOutWhy::RootRepository
+        LeftOutWhy::RootRepository { .. }
         | LeftOutWhy::Root(_)
         | LeftOutWhy::Local
         | LeftOutWhy::Behind
