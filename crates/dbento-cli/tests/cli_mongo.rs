@@ -2,7 +2,7 @@
 //! refusal reasons and syntax code, and the saved-file language check.
 #![cfg(feature = "mongodb")]
 use crate::common::{dbento, write_tree};
-use dbento_testkit::{MG_SECRET_VAR, MgDb, MgUser, mongo_db};
+use dbento_testkit::{MG_SECRET_VAR, MgDb, MgUser, mongo_db, mongo_replica_set};
 use serde_json::{Value, json};
 
 fn workspace(db: &MgDb, user: MgUser, files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -222,4 +222,27 @@ async fn a_saved_js_file_runs_and_a_sql_file_is_refused() {
         err.contains("MongoDB shell") && err.contains(".js"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn an_unconfirmed_merge_exits_with_its_error() {
+    let set = mongo_replica_set().await;
+    let uri = set.uri("retryReads=false");
+    let toml = format!("dbento = 1\n[connections.mg]\nengine = \"mongodb\"\nuri = \"{uri}\"\n");
+    let ws = write_tree(&[("dbento.toml", toml.as_str())]);
+    let merge = "db.t.aggregate([{$merge: 'm'}], {writeConcern: {w: 5, wtimeout: 100}})";
+    let run = |text: &str| {
+        let mut cmd = dbento();
+        cmd.current_dir(ws.path());
+        cmd.args(["query", "mg", text, "--yes", "--format", "json"])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run("db.t.insertOne({_id: 1})").status.code(), Some(0));
+    let out = run(merge);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    let error = &statements(&stdout)[0]["error"];
+    assert_eq!(error["code"], "UnsatisfiableWriteConcern", "{stdout}");
+    assert_eq!(error["write_unconfirmed"], true, "{stdout}");
 }

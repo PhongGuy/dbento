@@ -5,13 +5,13 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bson::{Bson, Document, RawDocumentBuf};
+use bson::{Bson, Document, RawDocumentBuf, doc};
 use mongodb::action::Action;
 use mongodb::{Cursor, Database};
 
 use super::columns::ColumnModel;
 use super::driver::{MongoCancel, Shared};
-use super::exec::read_preference;
+use super::exec::{command_failure, read_preference};
 use super::parse::{MongoMethod, MongoOp};
 use crate::session::{
     ExecuteError, ExtendError, Limits, OnTruncate, Outcome, StreamItem, TruncatedBy, Writes,
@@ -131,19 +131,74 @@ pub(super) async fn cursor_of(
         .await
 }
 
-/// `countDocuments`' `$group` document, left raw for `render::decode`. There is none at all
-/// when nothing matched.
-pub(crate) async fn counted(
+/// Whether `command` is an aggregate whose last stage is `$out` or `$merge`, the only place the
+/// server takes one. It writes its documents and returns none.
+fn ends_in_write(command: &Document) -> bool {
+    let aggregate = command
+        .keys()
+        .next()
+        .is_some_and(|name| name == "aggregate");
+    let stages = command.get_array("pipeline").ok();
+    let last = stages.and_then(|s| s.last()).and_then(Bson::as_document);
+    aggregate
+        && !command.contains_key("explain")
+        && last.is_some_and(|stage| stage.contains_key("$out") || stage.contains_key("$merge"))
+}
+
+/// Runs an aggregate that `ends_in_write` to its end. It takes no `Cursor`, since the driver
+/// builds one without a look at the reply's write concern error.
+async fn write_out(
     database: &Database,
     command: Document,
     writes: Writes,
-) -> mongodb::error::Result<Option<RawDocumentBuf>> {
-    let mut cursor = cursor_of(database, command, writes).await?;
-    Ok(if cursor.advance().await? {
-        Some(cursor.current().to_owned())
-    } else {
-        None
-    })
+    shared: &Shared,
+) -> Result<(), ExecuteError> {
+    let failed = |e| shared.failure(e, writes);
+    // The server takes a cursor's `getMore` only from the session that opened it.
+    let session = database.client().start_session().causal_consistency(false);
+    let mut session = session.await.map_err(failed)?;
+    let mut next = Some(command.clone());
+    // With `batchSize: 0` the first reply comes before the write, and the `getMore` does it.
+    while let Some(step) = next {
+        let reply = database.run_command(step).session(&mut session);
+        let reply = reply.await.map_err(failed)?;
+        if let Some(failure) = command_failure(&command, &reply, writes) {
+            return Err(failure);
+        }
+        next = get_more(&reply);
+    }
+    Ok(())
+}
+
+/// The command that reads on from `reply`'s cursor, unless that has ended.
+fn get_more(reply: &Document) -> Option<Document> {
+    let cursor = reply.get_document("cursor").ok()?;
+    let id = cursor.get_i64("id").ok().filter(|id| *id != 0)?;
+    let (_, collection) = cursor.get_str("ns").ok()?.split_once('.')?;
+    Some(doc! { "getMore": id, "collection": collection })
+}
+
+/// `countDocuments`' `$group` document, left raw for `render::decode`. There is none at all
+/// when nothing matched, or when a `pipeline` option made it write instead.
+pub(super) async fn counted(
+    database: &Database,
+    command: Document,
+    writes: Writes,
+    shared: &Shared,
+) -> Result<Option<RawDocumentBuf>, ExecuteError> {
+    if ends_in_write(&command) {
+        write_out(database, command, writes, shared).await?;
+        return Ok(None);
+    }
+    let group = async {
+        let mut cursor = cursor_of(database, command, writes).await?;
+        Ok(if cursor.advance().await? {
+            Some(cursor.current().to_owned())
+        } else {
+            None
+        })
+    };
+    group.await.map_err(|e| shared.failure(e, writes))
 }
 
 fn outcome(rows: u64, cut: Option<TruncatedBy>, rows_affected: Option<u64>) -> Outcome {
@@ -193,6 +248,10 @@ impl MongoStream {
         // A `$out` or `$merge` aggregate writes in this first batch, so it is the step to keep.
         let (database, owner) = (database.clone(), Arc::clone(&shared));
         let first = async move {
+            if ends_in_write(&command) {
+                write_out(&database, command, writes, &owner).await?;
+                return Ok((Vec::new(), None));
+            }
             let opened = async {
                 let cursor = cursor_of(&database, command, writes).await?;
                 fill(cursor.with_type(), limits).await

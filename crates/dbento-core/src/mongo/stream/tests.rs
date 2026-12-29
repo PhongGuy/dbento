@@ -77,3 +77,46 @@ fn batch_size_stays_out_when_it_could_not_help_or_the_user_gave_one() {
         assert_eq!(with_batch_size(command.clone(), limits), command);
     }
 }
+
+#[test]
+fn only_an_out_or_merge_in_the_last_stage_ends_in_a_write() {
+    let command = |src: &str| match op(src) {
+        MongoOp::Method { command, .. } | MongoOp::RunCommand(command) => command,
+        MongoOp::Use(name) => panic!("use {name}"),
+    };
+    for src in [
+        "db.t.aggregate([{$out: 'x'}])",
+        "db.t.aggregate([{$match: {}}, {$merge: {into: 'x'}}], {batchSize: 0})",
+        "db.runCommand({aggregate: 't', pipeline: [{$merge: 'x'}], cursor: {}})",
+        "db.runCommand({aggregate: 1, pipeline: [{$currentOp: {}}, {$out: 'x'}], cursor: {}})",
+        "db.t.countDocuments({}, {pipeline: [{$out: 'x'}]})",
+    ] {
+        assert!(ends_in_write(&command(src)), "{src}");
+    }
+    for src in [
+        "db.t.aggregate([])",
+        "db.t.aggregate([{$match: {}}])",
+        "db.t.aggregate([{$project: {a: {$literal: {$out: 'x'}}}}])",
+        "db.t.aggregate([{$facet: {a: [{$merge: 'x'}]}}])",
+        "db.t.aggregate([{$out: 'x'}, {$match: {}}])",
+        "db.t.aggregate([{$out: 'x'}], {explain: true})",
+        "db.t.countDocuments()",
+        "db.runCommand({aggregate: 't', pipeline: {$out: 'x'}, cursor: {}})",
+        "db.runCommand({aggregate: 't', pipeline: ['$out'], cursor: {}})",
+        "db.runCommand({aggregate: 't', cursor: {}})",
+        // Only the first key names a command.
+        "db.runCommand({find: 't', pipeline: [{$out: 'x'}]})",
+    ] {
+        assert!(!ends_in_write(&command(src)), "{src}");
+    }
+}
+
+#[test]
+fn a_cursor_left_open_is_read_on_and_an_ended_one_is_not() {
+    let open = doc! { "ok": 1, "cursor": { "id": 7_i64, "ns": "app.a.b", "firstBatch": [] } };
+    let next = doc! { "getMore": 7_i64, "collection": "a.b" };
+    assert_eq!(get_more(&open), Some(next));
+    let ended = doc! { "ok": 1, "cursor": { "id": 0_i64, "ns": "app.t", "nextBatch": [] } };
+    assert_eq!(get_more(&ended), None);
+    assert_eq!(get_more(&doc! { "ok": 1 }), None);
+}

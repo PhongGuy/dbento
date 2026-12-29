@@ -3,7 +3,7 @@
 #![cfg(feature = "mongodb")]
 use crate::common::TestServer;
 use dbento_core::{Decision, GrantState, HistoryOutcome, Unguarded, Writes};
-use dbento_testkit::{MgUser, mongo_db};
+use dbento_testkit::{MgUser, mongo_db, mongo_replica_set};
 use serde_json::{Value, json};
 
 const MG: &str = "dbento = 1\n[connections.mg]\nengine = \"mongodb\"\n\
@@ -203,4 +203,24 @@ async fn the_listing_and_the_tools_speak_of_the_connections_language() {
             .unwrap_or_default();
         assert!(says.contains("query language"), "{name}: {says}");
     }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_merge_is_an_error_and_not_recorded_as_failed() {
+    let set = mongo_replica_set().await;
+    let uri = set.uri("retryReads=false");
+    let server = TestServer::start(&format!(
+        "dbento = 1\n[connections.mg]\nengine = \"mongodb\"\nuri = \"{uri}\"\n"
+    ))
+    .await;
+    let merge = "db.t.aggregate([{$merge: 'm'}], {writeConcern: {w: 5, wtimeout: 100}})";
+    let insert = "db.t.insertOne({_id: 1})";
+    server.decided("mg", insert, Decision::Approve).await;
+    server.ok("execute", q(insert)).await;
+    let (message, state) = failed(&server, merge).await;
+    assert_eq!(state, GrantState::Started, "{message}");
+    assert!(
+        message.contains("the server did not confirm the write concern"),
+        "{message}"
+    );
 }
