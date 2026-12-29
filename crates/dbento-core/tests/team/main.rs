@@ -29,6 +29,8 @@ mod shapes;
 mod squash;
 mod status;
 mod stub;
+#[cfg(unix)]
+mod submodules;
 mod support;
 mod sync;
 mod two_bases;

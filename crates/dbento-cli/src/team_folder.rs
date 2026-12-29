@@ -293,19 +293,23 @@ pub(crate) fn resolve(
         now.print(&commands);
         exit
     };
-    let (rel, deleted) = match (&meant[..], &how.copy, rel) {
+    let (rel, dropped) = match (&meant[..], &how.copy, rel) {
         ([], Some(code), _) => return is_gone(code),
         ([only], ..) => {
             // From here on this text is meant, whatever is saved for the path meanwhile.
             how.copy = Some(only.code.clone());
-            (only.path.clone(), only.copy.is_none())
+            let dropped = match (&only.copy, &only.submodule) {
+                (None, _) => "delete",
+                (Some(_), Some(_)) => "commit id",
+                (Some(_), None) => "version",
+            };
+            (only.path.clone(), dropped)
         }
-        (_, _, rel) => (rel.unwrap_or_default().to_owned(), false),
+        (_, _, rel) => (rel.unwrap_or_default().to_owned(), "version"),
     };
     let exit = match team_resolve(tokens, paths, dir, &rel, &how, &base) {
         Ok(Some(done)) => print_sync(&done),
         Ok(None) => {
-            let dropped = if deleted { "delete" } else { "version" };
             eprintln!(
                 "kept {} as it is in the folder; deleted your saved {dropped}",
                 display_key(&rel)

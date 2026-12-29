@@ -8,6 +8,7 @@ mod flows;
 mod machine;
 mod notice;
 mod settle;
+mod submodule;
 mod team_file;
 mod told;
 mod toml_merge;
@@ -30,6 +31,7 @@ pub use flows::{
     team_resolve, team_sync, team_workspaces,
 };
 pub use machine::{SyncFailure, SyncState, SyncStatus};
+pub use submodule::SubmoduleMove;
 pub use team_file::{
     AccountRecord, BindingRecord, FailureRecord, TeamData, TeamFile, TeamFileError,
 };

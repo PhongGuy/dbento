@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::driver::ended_by;
 use super::machine::Ended;
 use super::settle::{second_name, settle_path};
+use super::submodule::SubmoduleMove;
 use super::{
     AccountRecord, ApiError, BindingRecord, ConflictList, ConflictStore, FailureRecord,
     PotluckClient, RemoteWorkspace, Role, ServerUrl, SyncFailure, SyncOutcome, TeamAccount,
@@ -553,6 +554,13 @@ pub enum TeamResolveError {
     /// Only one side of this conflict can be kept; nothing was changed.
     #[error("{0} cannot be kept twice; keep yours or theirs")]
     OnlyOne(String),
+    /// The conflict is about a repository inside the workspace, whose files Dbento never touches;
+    /// nothing was changed.
+    #[error(
+        "{} is a git repository of its own, so only git can put your side back. Nothing was changed.",
+        .0.path
+    )]
+    Submodule(SubmoduleMove),
     /// A database is at the path, or it could not be checked for one; nothing was written.
     #[error("{0}")]
     Database(String),

@@ -4,7 +4,9 @@
 
 use std::collections::HashSet;
 
-use dbento_core::{ConflictKind, OpenConflict, Refusal, SyncError, SyncState};
+use dbento_core::{
+    ConflictKind, OpenConflict, Refusal, SubmoduleMove, SyncError, SyncState, display_key,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
@@ -337,6 +339,35 @@ pub fn conflict_text(path: &str, kind: ConflictKind) -> String {
     }
 }
 
+/// The banner line for a repository inside the workspace: what became of each side, and the
+/// commands that send mine, as no button may touch it.
+fn submodule_text(moved: &SubmoduleMove) -> String {
+    let path = display_key(&moved.path);
+    let short = |id: &str| id.chars().take(7).collect::<String>();
+    let what = match (&moved.yours, &moved.theirs) {
+        (Some(yours), Some(theirs)) => format!(
+            "you and the team moved it to different commits. The team's {} is taken; yours was {}.",
+            short(theirs),
+            short(yours)
+        ),
+        (Some(yours), None) => format!(
+            "you moved it while the team removed or replaced it. The team's side is taken; yours \
+             was {}.",
+            short(yours)
+        ),
+        (None, _) => "you removed it while the team moved it. It is back.".to_owned(),
+    };
+    let how = match (moved.to_use_yours("git"), &moved.yours) {
+        (Some(steps), _) => format!(
+            "run {} in the workspace folder, then sync",
+            steps.join(", then ")
+        ),
+        (None, Some(id)) => format!("commit {id} for it with git yourself, then sync"),
+        (None, None) => "commit its removal with git yourself, then sync".to_owned(),
+    };
+    format!("{path} is a git repository inside this one, and {what} To use yours, {how}.")
+}
+
 /// The most room, in pixels, that the rows of the conflicts take before they scroll.
 pub const CONFLICTS_HEIGHT: f32 = 216.;
 
@@ -351,9 +382,10 @@ pub fn conflict_key(conflict: &OpenConflict) -> String {
 fn row_text(open: &[OpenConflict], at: usize) -> String {
     let conflict = &open[at];
     let path = &conflict.path;
-    let says = match (conflict.changed, &conflict.copy) {
-        (false, _) => conflict_text(path, conflict.kind),
-        (true, copy) => {
+    let says = match (conflict.changed, &conflict.copy, &conflict.submodule) {
+        (_, _, Some(moved)) => submodule_text(moved),
+        (false, _, None) => conflict_text(path, conflict.kind),
+        (true, copy, None) => {
             let mine = match copy {
                 Some(_) => "your earlier version is saved",
                 None => "you deleted it before",
@@ -377,6 +409,9 @@ fn row_text(open: &[OpenConflict], at: usize) -> String {
 
 /// The button that settles `conflict` and leaves the folder as it is.
 pub fn take_theirs_label(conflict: &OpenConflict) -> &'static str {
+    if conflict.submodule.is_some() {
+        return "Got it";
+    }
     match (conflict.changed, &conflict.copy) {
         (false, _) => "Use theirs",
         (true, Some(_)) => "Delete saved version",
@@ -410,7 +445,8 @@ pub fn compare_detail(conflict: &OpenConflict, empty: bool) -> String {
 /// whatever the state, all keyed by [`conflict_key`] with `part_id`: row `team-conflict`, texts
 /// `team-conflict-text`, `team-conflict-copy` and `team-conflict-why`, buttons
 /// `team-conflict-copy-path`, `team-conflict-reload`, `team-conflict-compare`,
-/// `team-conflict-both` and `team-conflict-keep`. None without conflicts.
+/// `team-conflict-both` and `team-conflict-keep`; a repository has the first text and Reload alone.
+/// None without conflicts.
 pub fn conflict_banners(
     shell: &Entity<Shell>,
     session: &Entity<TeamSession>,
@@ -479,6 +515,10 @@ fn conflict_row(
             cx.theme().danger,
         )
     });
+    // A repository has no text to show, and only git can put mine back.
+    let is_file = conflict.submodule.is_none();
+    let copy = is_file.then(|| copy_line(conflict, &key, cx)).flatten();
+    let compare = is_file.then(|| compares("team-conflict-compare", "Compare"));
     // The buttons go below the texts where they would leave these too little room.
     banner_row(part_id("team-conflict", &key), cx)
         .role(Role::Status)
@@ -489,7 +529,7 @@ fn conflict_row(
                 .min_w(px(320.))
                 .gap_0p5()
                 .child(text)
-                .children(copy_line(conflict, &key, cx))
+                .children(copy)
                 .children(why),
         )
         .child(
@@ -501,9 +541,9 @@ fn conflict_row(
                     take_theirs_label(conflict),
                     TeamSession::take_theirs,
                 ))
-                .child(compares("team-conflict-compare", "Compare"))
+                .children(compare)
                 .children(both)
-                .child(keep),
+                .children(is_file.then_some(keep)),
         )
         .into_any_element()
 }

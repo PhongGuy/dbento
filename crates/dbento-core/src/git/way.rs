@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use super::commit::{is_synced, local, with_paths};
-use super::land::{Change, changes};
-use super::shape::{Spot, folders_of, paths, pathspec_file, spot};
+use super::land::{Change, Entry, changes};
+use super::shape::{Spot, folders_of, on_disk, paths, pathspec_file, spot};
 use super::{GitOptions, SyncError};
 use crate::team::{Binding, Role};
 
@@ -205,6 +205,18 @@ fn in_the_way(dir: &Path, changes: &[Change], opts: &GitOptions) -> Result<Vec<S
         if matches!(spot(dir, &c.path)?, Spot::File | Spot::Other)
             && !mine.contains(&folded(&c.path))
             && !folders_of(&c.path).any(|(_, folder)| mine.contains(&folded(folder)))
+        {
+            taken.push(String::from_utf8_lossy(&c.path).into_owned());
+        }
+    }
+    // Nor does git list the files of a repository whose place a file or folder of the team takes.
+    for c in rest {
+        let goes = |entry: &Option<Entry>| entry.as_ref().is_some_and(|e| e.repository);
+        if goes(&c.old)
+            && !goes(&c.new)
+            && incoming.meet(&c.path)
+            && spot(dir, &c.path)? == Spot::Folder
+            && on_disk(dir, &c.path).read_dir()?.next().is_some()
         {
             taken.push(String::from_utf8_lossy(&c.path).into_owned());
         }

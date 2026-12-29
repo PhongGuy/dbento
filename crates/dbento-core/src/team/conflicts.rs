@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::settle::{as_git_spells, second_name};
+use super::submodule::SubmoduleMove;
 use crate::file_look::Look;
 use crate::git::{
     ConflictKind, GitOptions, SyncError, folders_of, git_dir, hold_on_disk, is_synced, on_disk,
@@ -23,6 +24,9 @@ const DELETED: &str = "deleted";
 /// In an entry, a line each: the kind, the git id of what the pull put at the path, and in hex the
 /// path, which tells the entry's own file from those that other programs put beside it.
 const ABOUT: &str = "about";
+/// In the note, what comes before the id when that is the commit id of a repository. An older
+/// Dbento reads the whole word as unknown.
+const REPOSITORY: &str = "commit:";
 /// An entry that is being written. Nothing refers to it yet.
 const NEW: &str = "new-";
 /// An entry that is settled and being deleted.
@@ -42,13 +46,16 @@ pub struct OpenConflict {
     pub kind: ConflictKind,
     /// Eight hex digits that stand for this version of this path.
     pub code: String,
-    /// The file that keeps the local text; `None` when the local side is a delete.
+    /// The file that keeps the local text, or the commit id of a repository; `None` when the
+    /// local side is a delete.
     pub copy: Option<PathBuf>,
     /// Whether the folder now holds a text that is neither the one the pull put there nor the
     /// local side, so that keeping mine has to ask.
     pub changed: bool,
     /// Why the user's last choice for it failed, as far as the running sync knows.
     pub why: Option<String>,
+    /// Where each side left the repository at the path, for [`ConflictKind::Submodule`] alone.
+    pub submodule: Option<SubmoduleMove>,
 }
 
 /// The open conflicts of a folder, and what is saved there but cannot be read.
@@ -87,7 +94,7 @@ impl OpenConflict {
 
     /// Whether [`KeepBoth`](super::Resolution::KeepBoth) can save the local side under a second name.
     pub fn can_keep_both(&self) -> bool {
-        self.copy.is_some() && second_name(&self.path).is_some()
+        self.submodule.is_none() && self.copy.is_some() && second_name(&self.path).is_some()
     }
 }
 
@@ -98,28 +105,35 @@ pub(crate) enum Put {
     Nothing,
     /// The git id of the team's file.
     Id(String),
+    /// The commit id of the team's repository there.
+    Repository(String),
     /// Nobody knows, so every text there has to be asked about.
     Unknown,
 }
 
 impl Put {
-    fn word(&self) -> &str {
+    fn word(&self) -> String {
         match self {
-            Put::Nothing => "-",
-            Put::Id(id) => id,
-            Put::Unknown => "?",
+            Put::Nothing => "-".to_owned(),
+            Put::Id(id) => id.clone(),
+            Put::Repository(id) => format!("{REPOSITORY}{id}"),
+            Put::Unknown => "?".to_owned(),
         }
     }
 
     fn from_word(word: &str) -> Put {
-        match word {
-            "-" => Put::Nothing,
-            id if id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                Put::Id(id.to_owned())
-            }
+        match (word, word.strip_prefix(REPOSITORY)) {
+            ("-", _) => Put::Nothing,
+            (_, Some(id)) if is_id(id) => Put::Repository(id.to_owned()),
+            (id, None) if is_id(id) => Put::Id(id.to_owned()),
             _ => Put::Unknown,
         }
     }
+}
+
+/// Whether `text` is a full git id.
+fn is_id(text: &str) -> bool {
+    text.len() >= 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// One saved version of a path.
@@ -134,6 +148,8 @@ pub(crate) struct Saved {
     pub(crate) deleted: bool,
     /// The SHA-256 of the local text, in hex.
     pub(crate) sum: String,
+    /// The local commit id, for a [`ConflictKind::Submodule`] that is no delete.
+    commit: Option<String>,
     /// The entry's folder; `None` for a file of a released version.
     entry: Option<PathBuf>,
 }
@@ -142,6 +158,18 @@ impl Saved {
     /// The file that keeps the local text; `None` for a delete.
     pub(crate) fn copy(&self) -> Option<PathBuf> {
         (!self.deleted).then(|| self.file.clone())
+    }
+
+    /// Where each side left the repository, when the conflict is about one.
+    pub(crate) fn submodule(&self) -> Option<SubmoduleMove> {
+        (self.kind == ConflictKind::Submodule).then(|| SubmoduleMove {
+            path: String::from_utf8_lossy(&self.path).into_owned(),
+            yours: self.commit.clone(),
+            theirs: match &self.put {
+                Put::Repository(id) => Some(id.clone()),
+                Put::Nothing | Put::Id(_) | Put::Unknown => None,
+            },
+        })
     }
 
     pub(crate) fn code(&self) -> String {
@@ -302,11 +330,14 @@ impl ConflictStore {
                 kind: saved.kind,
                 code: saved.code(),
                 copy: saved.copy(),
+                // Nothing of a repository is ever put into the folder.
                 changed: match there {
+                    _ if saved.kind == ConflictKind::Submodule => false,
                     There::Nothing | There::Folder => false,
                     There::File(_) | There::Link(_) | There::Other => !as_put && !as_mine,
                 },
                 why: None,
+                submodule: saved.submodule(),
             }
         });
         Ok(ConflictList {
@@ -363,6 +394,7 @@ impl ConflictStore {
                     sum,
                     file,
                     deleted,
+                    commit: None,
                     entry: None,
                 });
             }
@@ -630,10 +662,22 @@ fn read_entry(entry: &Path) -> io::Result<Saved> {
             Err(e) if !is_missing(&e) => return Err(e),
             Ok(_) | Err(_) => continue,
         }
+        // A kind of a later version reads as the plain one.
+        let kind = about.kind.unwrap_or(kind_of(deleted));
+        let commit = if kind == ConflictKind::Submodule && !deleted {
+            let text = fs::read_to_string(&file)?;
+            let id = text.trim_ascii_end();
+            Some(id.to_owned()).filter(|id| is_id(id))
+        } else {
+            None
+        };
+        if kind == ConflictKind::Submodule && commit.is_none() && !deleted {
+            return Err(damaged());
+        }
         return Ok(Saved {
             path,
-            // A kind of a later version reads as the plain one.
-            kind: about.kind.unwrap_or(kind_of(deleted)),
+            kind,
+            commit,
             put: about.put,
             sum: sum(&mut fs::File::open(&file)?)?,
             file,
@@ -691,12 +735,13 @@ fn word(kind: ConflictKind) -> &'static str {
         ConflictKind::BothChanged => "both_changed",
         ConflictKind::DeletedLocally => "deleted_locally",
         ConflictKind::DeletedRemotely => "deleted_remotely",
+        ConflictKind::Submodule => "submodule",
     }
 }
 
 fn from_word(kind: &str) -> Option<ConflictKind> {
-    use ConflictKind::{BothChanged, DeletedLocally, DeletedRemotely};
-    [BothChanged, DeletedLocally, DeletedRemotely]
+    use ConflictKind::{BothChanged, DeletedLocally, DeletedRemotely, Submodule};
+    [BothChanged, DeletedLocally, DeletedRemotely, Submodule]
         .into_iter()
         .find(|k| word(*k) == kind)
 }
