@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use dbento_core::{
-    ConflictKind, Resolution, Settle, StatePaths, SyncError, SyncOutcome, TeamResolveError,
-    sync_once,
+    ConflictKind, Resolution, Settle, StatePaths, SubmoduleMove, SubmoduleThere, SyncError,
+    SyncOutcome, TeamResolveError, sync_once,
 };
 
 use crate::support::{Sandbox, binding, open_conflicts, read, saved_text, settle, write};
@@ -175,7 +175,7 @@ fn a_submodule_both_sides_moved_waits_while_the_rest_syncs_both_ways() {
     assert!(!one.changed && !one.can_keep_both());
     let moved = one.submodule.as_ref().unwrap();
     assert_eq!(moved.yours.as_deref(), Some(ours.as_str()));
-    assert_eq!(moved.theirs.as_deref(), Some(team.as_str()));
+    assert_eq!(moved.there, SubmoduleThere::Commit(team.clone()));
     assert_eq!(saved_text(sb, w, "lib"), format!("{ours}\n"));
 
     // The entry stays, and nothing waits for it.
@@ -207,48 +207,247 @@ fn a_submodule_both_sides_moved_waits_while_the_rest_syncs_both_ways() {
     assert_eq!(own, "", "no file was written");
 }
 
+/// What the team does with the repository at `rel` in place of moving it.
+fn replace(sb: &Sandbox, mate: &Path, rel: &str, there: &SubmoduleThere) {
+    let below = match there {
+        SubmoduleThere::Commit(id) => return point(sb, mate, rel, Some(id)),
+        SubmoduleThere::Folder => "/x.sql",
+        _ => "",
+    };
+    point(sb, mate, rel, None);
+    let _ = std::fs::remove_dir_all(mate.join(rel));
+    if *there != SubmoduleThere::Nothing {
+        let file = format!("{rel}{below}");
+        write(mate, &file, "team\n");
+        sb.git(mate, &["add", "--", &file]);
+        sb.git(mate, &["commit", "-qm", "instead"]);
+    }
+}
+
+fn instead() -> [SubmoduleThere; 3] {
+    [
+        SubmoduleThere::Folder,
+        SubmoduleThere::File,
+        SubmoduleThere::Nothing,
+    ]
+}
+
+/// The one open conflict of `w`, which is about a repository.
+#[track_caller]
+fn moved(sb: &Sandbox, w: &Path) -> SubmoduleMove {
+    let open = open_conflicts(sb, w);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].kind, ConflictKind::Submodule, "{open:?}");
+    let moved = open[0].submodule.clone().unwrap();
+    assert_eq!(open[0].changed, moved.changed, "{open:?}");
+    moved
+}
+
+/// Every file of `w` that is not git's, with its text.
+fn work_tree(w: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let (mut found, mut folders) = (Vec::new(), vec![w.to_owned()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().unwrap() == ".git" {
+                continue;
+            }
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                found.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Pastes all of `commands` at once, so that each runs whatever became of the one before.
+fn paste(sb: &Sandbox, w: &Path, commands: &[String]) {
+    let me = ["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_NAME"), "me"));
+    let at = ["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_EMAIL"), "me@x.invalid"));
+    let ran = Command::new("sh")
+        .args(["-c", &commands.join("\n")])
+        .current_dir(w)
+        .envs(sb.env())
+        .envs(me)
+        .envs(at)
+        .output();
+    ran.unwrap();
+}
+
 #[test]
-fn the_commands_put_my_side_at_the_team_whatever_the_team_did() {
+fn the_commands_send_my_commit() {
     for rel in ["lib", "my lib", "queries/lib"] {
-        for theirs in ["commit", "delete", "file", "folder"] {
-            let what = format!("{rel}, {theirs}");
+        let sb = Sandbox::new();
+        let (mate, w) = both_have(&sb, rel);
+        point(&sb, &w, rel, Some(MINE));
+        point(&sb, &mate, rel, Some(THEIRS));
+        push(&sb, &mate);
+        conflicted(&sb, &w);
+        use_yours(&sb, &w);
+        // The entry tells that mine is in place, and what to paste is no more.
+        let now = moved(&sb, &w);
+        assert_eq!(now.there, SubmoduleThere::Commit(MINE.to_owned()));
+        assert!(now.is_yours(), "{now:?}");
+        assert_eq!(now.to_use_yours("git"), None);
+        settle(&sb, &w, rel, Settle::new(Resolution::TakeTheirs)).unwrap();
+        synced(&sb, &w);
+        let there = format!("160000 commit {MINE}");
+        assert_eq!(team_holds(&sb, rel), there, "{rel}");
+        assert!(open_conflicts(&sb, &w).is_empty(), "{rel}");
+    }
+}
+
+#[test]
+fn the_entry_tells_what_the_team_has_there_now() {
+    let later = SubmoduleThere::Commit("4".repeat(40));
+    for (rel, now) in [
+        ("lib", later.clone()),
+        ("queries/lib", later),
+        ("lib", SubmoduleThere::Nothing),
+        ("my lib", SubmoduleThere::File),
+        ("lib", SubmoduleThere::Folder),
+    ] {
+        let sb = Sandbox::new();
+        let (mate, w) = both_have(&sb, rel);
+        point(&sb, &w, rel, Some(MINE));
+        point(&sb, &mate, rel, Some(THEIRS));
+        push(&sb, &mate);
+        conflicted(&sb, &w);
+        assert!(!moved(&sb, &w).changed);
+        replace(&sb, &mate, rel, &now);
+        push(&sb, &mate);
+        synced(&sb, &w);
+        let told = moved(&sb, &w);
+        assert_eq!((&told.there, told.changed), (&now, true), "{rel}");
+        assert_eq!(told.yours.as_deref(), Some(MINE));
+        // What a refused choice tells is as new.
+        let got = settle(&sb, &w, rel, Settle::new(Resolution::KeepMine));
+        assert!(
+            matches!(&got, Err(TeamResolveError::Submodule(m)) if *m == told),
+            "{got:?}"
+        );
+    }
+}
+
+#[test]
+fn no_command_is_told_where_the_team_removed_or_replaced_the_repository() {
+    for rel in ["lib", "queries/lib"] {
+        for there in instead() {
+            let what = format!("{rel}, {there:?}");
             let sb = Sandbox::new();
             let (mate, w) = both_have(&sb, rel);
             point(&sb, &w, rel, Some(MINE));
-            match theirs {
-                "commit" => point(&sb, &mate, rel, Some(THEIRS)),
-                "delete" => point(&sb, &mate, rel, None),
-                _ => {
-                    point(&sb, &mate, rel, None);
-                    let _ = std::fs::remove_dir(mate.join(rel));
-                    let below = if theirs == "file" { "" } else { "/x.sql" };
-                    let file = format!("{rel}{below}");
-                    write(&mate, &file, "team\n");
-                    sb.git(&mate, &["add", "--", &file]);
-                    sb.git(&mate, &["commit", "-qm", "instead"]);
-                }
-            }
+            replace(&sb, &mate, rel, &there);
             push(&sb, &mate);
             conflicted(&sb, &w);
-            let open = open_conflicts(&sb, &w);
-            assert_eq!(open.len(), 1, "{what}");
-            assert_eq!(open[0].kind, ConflictKind::Submodule, "{what}");
-            let moved = open[0].submodule.clone().unwrap();
-            assert_eq!(moved.yours.as_deref(), Some(MINE), "{what}");
-            let there = (theirs == "commit").then_some(THEIRS);
-            assert_eq!(moved.theirs.as_deref(), there, "{what}");
-
-            use_yours(&sb, &w);
-            settle(&sb, &w, rel, Settle::new(Resolution::TakeTheirs)).unwrap();
-            synced(&sb, &w);
-            assert_eq!(
-                team_holds(&sb, rel),
-                format!("160000 commit {MINE}"),
-                "{what}"
-            );
-            assert!(open_conflicts(&sb, &w).is_empty(), "{what}");
+            let told = moved(&sb, &w);
+            // An edit of the team's file, not saved yet.
+            let file = if there == SubmoduleThere::Folder {
+                format!("{rel}/x.sql")
+            } else {
+                rel.to_owned()
+            };
+            if there != SubmoduleThere::Nothing {
+                write(&w, &file, "my edit\n");
+            }
+            let before = work_tree(&w);
+            paste(&sb, &w, &told.to_use_yours("git").unwrap_or_default());
+            assert_eq!(work_tree(&w), before, "{what}");
+            assert_eq!(told.to_use_yours("git"), None, "{what}");
+            assert_eq!((&told.there, told.changed), (&there, false), "{what}");
         }
     }
+}
+
+#[test]
+fn the_commands_touch_no_file_pasted_at_once_twice_or_late() {
+    for rel in ["lib", "queries/lib"] {
+        // Mine moved it, and mine removed it, with the folder left where it is.
+        for removed in [false, true] {
+            for late in [
+                None,
+                Some(SubmoduleThere::File),
+                Some(SubmoduleThere::Folder),
+            ] {
+                let what = format!("{rel}, removed {removed}, late {late:?}");
+                let real = checked_out(rel);
+                let Real {
+                    sb,
+                    mate,
+                    w,
+                    ours,
+                    team,
+                    ..
+                } = &real;
+                let lib = w.join(rel);
+                if removed {
+                    point(sb, w, rel, None);
+                    std::fs::rename(&lib, sb.path().join("mine")).unwrap();
+                } else {
+                    sb.git(&lib, &["checkout", "-q", ours]);
+                    point(sb, w, rel, Some(ours));
+                }
+                real.team_moves(rel, team);
+                conflicted(sb, w);
+                let commands = moved(sb, w).to_use_yours("git").unwrap();
+                if removed {
+                    let _ = std::fs::remove_dir(&lib);
+                    std::fs::rename(sb.path().join("mine"), &lib).unwrap();
+                }
+                if let Some(now) = &late {
+                    std::fs::rename(&lib, sb.path().join("away")).unwrap();
+                    replace(sb, mate, rel, now);
+                    push(sb, mate);
+                    // In queries/ the missing folder is a delete of mine, which is fine here.
+                    drop(sync(sb, w).unwrap());
+                    let below = if *now == SubmoduleThere::File {
+                        ""
+                    } else {
+                        "/x.sql"
+                    };
+                    write(w, &format!("{rel}{below}"), "my edit\n");
+                } else {
+                    write(&lib, "in.txt", "my edit\n");
+                    write(&lib, "new.txt", "new\n");
+                }
+                let before = work_tree(w);
+                paste(sb, w, &commands);
+                assert_eq!(work_tree(w), before, "{what}");
+                paste(sb, w, &commands);
+                assert_eq!(work_tree(w), before, "{what}, twice");
+            }
+        }
+    }
+}
+
+#[test]
+fn adding_the_repository_again_brings_mine_back_after_the_team_removed_it() {
+    let rel = "queries/lib";
+    let real = checked_out(rel);
+    let Real {
+        sb, mate, w, ours, ..
+    } = &real;
+    sb.git(&w.join(rel), &["checkout", "-q", ours]);
+    sb.git(w, &["commit", "-qam", "mine"]);
+    sb.git(mate, &["rm", "-q", "-f", rel]);
+    sb.git(mate, &["commit", "-qm", "remove it"]);
+    push(sb, mate);
+    conflicted(sb, w);
+    assert_eq!(moved(sb, w).there, SubmoduleThere::Nothing);
+    // The folder is still there, and git takes it as it is.
+    let from = sb.path().join("lib.src");
+    let add = ["submodule", "add", "-q", from.to_str().unwrap(), rel];
+    sb.git(w, &add);
+    sb.git(&w.join(rel), &["checkout", "-q", ours]);
+    sb.git(w, &["add", rel]);
+    sb.git(w, &["commit", "-qm", "again"]);
+    assert!(moved(sb, w).is_yours(), "mine is in place");
+    settle(sb, w, rel, Settle::new(Resolution::TakeTheirs)).unwrap();
+    synced(sb, w);
+    assert_eq!(team_holds(sb, rel), format!("160000 commit {ours}"));
 }
 
 #[test]
@@ -264,7 +463,8 @@ fn a_submodule_i_removed_and_the_team_moved_can_be_removed_again() {
         let open = open_conflicts(&sb, &w);
         assert_eq!(open[0].kind, ConflictKind::Submodule);
         let moved = open[0].submodule.clone().unwrap();
-        assert_eq!((moved.yours, moved.theirs.as_deref()), (None, Some(THEIRS)));
+        assert_eq!(moved.yours, None);
+        assert_eq!(moved.there, SubmoduleThere::Commit(THEIRS.to_owned()));
         // It would say that mine is kept and leave the team's.
         let got = settle(&sb, &w, rel, Settle::new(Resolution::KeepMine));
         assert!(
@@ -297,13 +497,18 @@ fn a_file_of_mine_against_a_submodule_of_the_team_is_an_ordinary_conflict() {
 
 #[test]
 fn a_file_of_the_team_never_lands_in_a_repository_that_is_checked_out() {
-    for below in ["", "/in.txt"] {
-        let real = checked_out("lib");
+    for (rel, below) in [
+        ("lib", ""),
+        ("lib", "/in.txt"),
+        ("queries/lib", ""),
+        ("queries/lib", "/in.txt"),
+    ] {
+        let real = checked_out(rel);
         let Real {
             sb, mate, w, first, ..
         } = &real;
-        sb.git(mate, &["rm", "-q", "-f", "lib"]);
-        let file = format!("lib{below}");
+        sb.git(mate, &["rm", "-q", "-f", rel]);
+        let file = format!("{rel}{below}");
         write(mate, &file, "team\n");
         sb.git(mate, &["add", "--", &file]);
         sb.git(mate, &["commit", "-qm", "instead"]);
@@ -311,14 +516,14 @@ fn a_file_of_the_team_never_lands_in_a_repository_that_is_checked_out() {
         write(w, "queries/mine.sql", "mine\n");
         let got = sync(sb, w);
         assert!(
-            matches!(&got, Err(SyncError::InTheWay { paths }) if *paths == ["lib"]),
-            "{below}: {got:?}"
+            matches!(&got, Err(SyncError::InTheWay { paths }) if *paths == [rel]),
+            "{file}: {got:?}"
         );
-        assert_eq!(sb.rev(&w.join("lib"), "HEAD"), *first);
-        assert_eq!(read(w, "lib/in.txt").as_deref(), Some("first"));
+        assert_eq!(sb.rev(&w.join(rel), "HEAD"), *first);
+        assert_eq!(read(w, &format!("{rel}/in.txt")).as_deref(), Some("first"));
         assert!(open_conflicts(sb, w).is_empty(), "nothing happened yet");
         // What it asks for ends it.
-        std::fs::rename(w.join("lib"), sb.path().join("moved")).unwrap();
+        std::fs::rename(w.join(rel), sb.path().join("moved")).unwrap();
         synced(sb, w);
         assert_eq!(read(w, &file).as_deref(), Some("team\n"));
         assert_eq!(sb.origin_show("queries/mine.sql").unwrap(), "mine\n");

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub(crate) use base::hold_on_disk;
+pub(crate) use base::{InBranch, hold_on_disk, in_branch};
 pub(crate) use clone::set_up;
 pub use clone::{CloneError, clone};
 pub use commit::commit_pending;

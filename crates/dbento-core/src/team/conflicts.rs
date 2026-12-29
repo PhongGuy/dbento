@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::settle::{as_git_spells, second_name};
-use super::submodule::SubmoduleMove;
+use super::submodule::{SubmoduleMove, SubmoduleThere};
 use crate::file_look::Look;
 use crate::git::{
-    ConflictKind, GitOptions, SyncError, folders_of, git_dir, hold_on_disk, is_synced, on_disk,
+    ConflictKind, GitOptions, InBranch, SyncError, folders_of, git_dir, hold_on_disk, in_branch,
+    is_synced, on_disk,
 };
 use crate::paths::StatePaths;
 
@@ -50,7 +51,8 @@ pub struct OpenConflict {
     /// local side is a delete.
     pub copy: Option<PathBuf>,
     /// Whether the folder now holds a text that is neither the one the pull put there nor the
-    /// local side, so that keeping mine has to ask.
+    /// local side, so that keeping mine has to ask. For a repository, whether the branch holds
+    /// something else there than the pull put.
     pub changed: bool,
     /// Why the user's last choice for it failed, as far as the running sync knows.
     pub why: Option<String>,
@@ -158,18 +160,6 @@ impl Saved {
     /// The file that keeps the local text; `None` for a delete.
     pub(crate) fn copy(&self) -> Option<PathBuf> {
         (!self.deleted).then(|| self.file.clone())
-    }
-
-    /// Where each side left the repository, when the conflict is about one.
-    pub(crate) fn submodule(&self) -> Option<SubmoduleMove> {
-        (self.kind == ConflictKind::Submodule).then(|| SubmoduleMove {
-            path: String::from_utf8_lossy(&self.path).into_owned(),
-            yours: self.commit.clone(),
-            theirs: match &self.put {
-                Put::Repository(id) => Some(id.clone()),
-                Put::Nothing | Put::Id(_) | Put::Unknown => None,
-            },
-        })
     }
 
     pub(crate) fn code(&self) -> String {
@@ -303,7 +293,7 @@ impl ConflictStore {
     }
 
     /// Every open conflict, by path and newest first. It asks git about the files in the
-    /// folder at most twice, and not at all when no conflict is open.
+    /// folder at most twice, once about each repository, and not at all when no conflict is open.
     pub fn list(&self, opts: &GitOptions) -> Result<ConflictList, SyncError> {
         let (mut all, damaged) = self.saved()?;
         all.sort_by(|a, b| a.path.cmp(&b.path));
@@ -319,31 +309,60 @@ impl ConflictStore {
             }
         }
         let mut hold = hold_on_disk(&self.dir, &asked, opts)?.into_iter();
-        let list = all.iter().zip(&there).map(|(saved, there)| {
+        let mut open = Vec::new();
+        for (saved, there) in all.iter().zip(&there) {
+            let submodule = self.submodule(saved, opts)?;
             let as_put = match (&saved.put, there) {
                 (Put::Id(_), There::File(_)) => hold.next() == Some(true),
                 _ => false,
             };
             let as_mine = !saved.deleted && *there == There::File(saved.sum.clone());
-            OpenConflict {
+            open.push(OpenConflict {
                 path: String::from_utf8_lossy(&saved.path).into_owned(),
                 kind: saved.kind,
                 code: saved.code(),
                 copy: saved.copy(),
-                // Nothing of a repository is ever put into the folder.
-                changed: match there {
-                    _ if saved.kind == ConflictKind::Submodule => false,
-                    There::Nothing | There::Folder => false,
-                    There::File(_) | There::Link(_) | There::Other => !as_put && !as_mine,
+                changed: match (&submodule, there) {
+                    (Some(moved), _) => moved.changed,
+                    (None, There::Nothing | There::Folder) => false,
+                    (None, There::File(_) | There::Link(_) | There::Other) => !as_put && !as_mine,
                 },
                 why: None,
-                submodule: saved.submodule(),
-            }
-        });
-        Ok(ConflictList {
-            open: list.collect(),
-            damaged,
-        })
+                submodule,
+            });
+        }
+        Ok(ConflictList { open, damaged })
+    }
+
+    /// Where each side left the repository of `saved`, as the branch has it now: the team may have
+    /// moved on since. `None`, without asking git, when the conflict is about a file.
+    pub(crate) fn submodule(
+        &self,
+        saved: &Saved,
+        opts: &GitOptions,
+    ) -> Result<Option<SubmoduleMove>, SyncError> {
+        if saved.kind != ConflictKind::Submodule {
+            return Ok(None);
+        }
+        let now = in_branch(&self.dir, &saved.path, opts)?;
+        let changed = match (&saved.put, &now) {
+            (Put::Repository(put), Some(InBranch::Repository(now)))
+            | (Put::Id(put), Some(InBranch::File(now))) => put != now,
+            // The team's folder in its place was noted as nothing.
+            (Put::Nothing, None | Some(InBranch::Folder)) | (Put::Unknown, _) => false,
+            (Put::Nothing | Put::Id(_) | Put::Repository(_), _) => true,
+        };
+        Ok(Some(SubmoduleMove {
+            path: String::from_utf8_lossy(&saved.path).into_owned(),
+            yours: saved.commit.clone(),
+            there: match now {
+                Some(InBranch::Repository(id)) => SubmoduleThere::Commit(id),
+                Some(InBranch::File(_)) => SubmoduleThere::File,
+                Some(InBranch::Folder) => SubmoduleThere::Folder,
+                None => SubmoduleThere::Nothing,
+            },
+            changed,
+        }))
     }
 
     /// Every saved version, newest first, each text of a path once, and what to say of each that

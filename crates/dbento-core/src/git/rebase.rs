@@ -404,6 +404,15 @@ fn by_path(
             continue;
         }
         let mine = id(&change.new);
+        // I made room where the team put a file for the repository, so theirs is all there is.
+        if mine.is_none()
+            && is_repository(&change.old)
+            && theirs
+                .get(path)
+                .is_some_and(|theirs| theirs.is_some() && !is_repository(theirs))
+        {
+            continue;
+        }
         let kind = match theirs.get(path) {
             Some(theirs) if id(theirs) == mine => continue,
             _ if mine.is_some() && there.cross(path) => ConflictKind::BothChanged,

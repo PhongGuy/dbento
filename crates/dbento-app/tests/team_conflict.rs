@@ -686,7 +686,7 @@ fn a_submodule_both_sides_moved_has_one_button_and_the_commands(cx: &mut TestApp
         "lib is a git repository inside this one, and you and the team moved it to different \
          commits. The team's 3333333 is taken; yours was 2222222. To use yours, run git \
          update-index --cacheinfo \"160000,{},lib\", then git commit -m \"Move lib\" in the \
-         workspace folder, then sync.",
+         workspace folder, sync, then press Got it. The commit also takes whatever else is staged.",
         ids[1]
     );
     let says = label(cx, &s, "team-conflict-text", 0);
@@ -703,6 +703,37 @@ fn a_submodule_both_sides_moved_has_one_button_and_the_commands(cx: &mut TestApp
         let id = id(cx, &s, part, 0);
         assert!(!present(cx, s.win, id), "{part}");
     }
+    // The team moves it once more, and then puts a file there.
+    point(&mate, &"4".repeat(40));
+    fx.origin.git(&mate, &["push", "-q", "origin", "main"]);
+    let retry = |cx: &mut TestAppContext| {
+        s.shell
+            .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).retry());
+        wait_view(cx, &s, "a changed row", |v| {
+            v.state == SyncState::Synced && v.conflicts.iter().any(|c| c.changed)
+        });
+    };
+    retry(cx);
+    let says = label(cx, &s, "team-conflict-text", 0).unwrap();
+    assert!(
+        says.contains("It is at 4444444 now, changed since this conflict"),
+        "{says}"
+    );
+    fx.origin
+        .git(&mate, &["update-index", "--force-remove", "lib"]);
+    fx.origin.git(&mate, &["commit", "-qm", "gone"]);
+    fx.origin.git(&mate, &["push", "-q", "origin", "main"]);
+    s.shell
+        .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).retry());
+    wait_real(cx, "the row to tell that it is gone", |cx| {
+        label(cx, &s, "team-conflict-text", 0).is_some_and(|t| t.contains("Nothing is there now"))
+    });
+    let says = label(cx, &s, "team-conflict-text", 0).unwrap();
+    assert!(
+        says.contains("git submodule add") && says.contains(&ids[1]),
+        "{says}"
+    );
+    assert!(says.ends_with("then press Got it."), "{says}");
     click(cx, &s, "team-conflict-reload", 0);
     wait_view(cx, &s, "no conflict", |v| v.conflicts.is_empty());
 }

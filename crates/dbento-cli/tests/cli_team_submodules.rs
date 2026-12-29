@@ -1,5 +1,6 @@
 //! What `dbento team` says of a repository inside the workspace that both sides moved, and that
 //! the commands it prints end the conflict.
+use crate::cli_team_conflicts::Watching;
 use crate::cli_team_folder::*;
 use crate::common::team::*;
 use std::path::Path;
@@ -100,8 +101,10 @@ async fn the_printed_commands_send_my_commit_and_end_the_conflict_wherever_they_
         let ws = e.ws.display();
         let (code, said) = paste(&e, &at, &format!("dbento team --workspace {ws} status")).await;
         assert_eq!(code, 0, "{said}");
+        assert!(said.contains("whatever else is staged"), "{said}");
         let steps = steps(&said);
         assert_eq!(steps.len(), 4, "{said}");
+        assert!(steps[2].contains("resolve"), "the entry goes too: {said}");
         for command in &steps {
             let (code, out) = paste(&e, &at, command).await;
             assert_eq!(code, 0, "{command}: {out}");
@@ -145,4 +148,70 @@ async fn a_name_no_shell_takes_as_printed_is_told_in_words() {
     let said = both_moved(&e, "lib;id").await;
     assert!(steps(&said).is_empty(), "{said}");
     assert!(said.contains(&format!("commit {MINE} for it")), "{said}");
+}
+
+#[tokio::test]
+async fn status_says_what_the_team_has_there_now_and_that_it_changed() {
+    let e = joined().await;
+    let said = both_moved(&e, "lib").await;
+    assert!(!said.contains("changed since"), "{said}");
+    let mate = e.root.path().join("mate");
+    let push = ["push", "-q", "origin", "HEAD:refs/heads/main"];
+    let later = "4".repeat(40);
+    point(&mate, "lib", &later);
+    git(&mate, &push);
+    let (code, said, _) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 4, "{said}");
+    assert!(said.contains(&format!("{later} (changed since")), "{said}");
+    assert!(!said.contains(THEIRS), "{said}");
+
+    git(&mate, &["update-index", "--force-remove", "lib"]);
+    let _ = std::fs::remove_dir(mate.join("lib"));
+    write(&mate.join("lib"), "team\n");
+    git(&mate, &["add", "lib"]);
+    git(&mate, &["commit", "-q", "-m", "a file"]);
+    git(&mate, &push);
+    let (code, said, _) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 4, "{said}");
+    assert!(said.contains("a file"), "{said}");
+    assert!(said.contains("git submodule add"), "{said}");
+    assert!(said.contains(MINE) && steps(&said).is_empty(), "{said}");
+    assert!(said.contains("resolve lib --copy"), "{said}");
+}
+
+#[tokio::test]
+async fn once_mine_is_committed_only_the_command_that_drops_the_entry_is_left() {
+    let e = joined().await;
+    let said = both_moved(&e, "lib").await;
+    for command in &steps(&said)[..2] {
+        let (code, out) = paste(&e, e.root.path(), command).await;
+        assert_eq!(code, 0, "{command}: {out}");
+    }
+    let (code, said, _) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 4, "{said}");
+    assert_eq!(team_has(&e, "lib"), MINE);
+    assert!(steps(&said).is_empty(), "{said}");
+    let done = said.lines().find_map(|l| l.trim().strip_prefix("done: "));
+    let (code, out) = paste(&e, e.root.path(), done.expect(&said)).await;
+    assert_eq!(code, 0, "{out}");
+    let (code, said, _) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!((code, said.as_str()), (0, "synced acme/shared\n"));
+}
+
+#[tokio::test]
+async fn watch_tells_the_conflict_again_when_the_team_moves_on() {
+    let e = joined().await;
+    both_moved(&e, "lib").await;
+    let watching = Watching::start(&e);
+    watching.until(&format!("  there now: {THEIRS}"));
+    let mate = e.root.path().join("mate");
+    let later = "4".repeat(40);
+    point(&mate, "lib", &later);
+    git(&mate, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    // The commands on the screen would undo that move.
+    watching.until(&format!(
+        "  there now: {later} (changed since this conflict)"
+    ));
+    let said = watching.stop().join("\n");
+    assert_eq!(said.matches("conflict: ").count(), 2, "{said}");
 }

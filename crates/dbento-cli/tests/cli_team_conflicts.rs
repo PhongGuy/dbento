@@ -743,14 +743,14 @@ async fn watch_lists_the_conflicts_once_and_says_when_they_are_settled() {
 }
 
 /// A running `dbento team sync --watch`.
-struct Watching {
+pub(crate) struct Watching {
     child: std::process::Child,
     lines: std::sync::mpsc::Receiver<String>,
     seen: std::cell::RefCell<Vec<String>>,
 }
 
 impl Watching {
-    fn start(e: &Env) -> Watching {
+    pub(crate) fn start(e: &Env) -> Watching {
         use std::io::BufRead as _;
         let mut child = Command::new(assert_cmd::cargo::cargo_bin("dbento"))
             .env("DBENTO_STATE_DIR", &e.state)
@@ -781,7 +781,7 @@ impl Watching {
     }
 
     /// Reads on to the next line `want`.
-    fn until(&self, want: &str) {
+    pub(crate) fn until(&self, want: &str) {
         let mut seen = self.seen.borrow_mut();
         loop {
             let line = self.lines.recv_timeout(Duration::from_secs(30));
@@ -794,7 +794,7 @@ impl Watching {
     }
 
     /// Ends it with Ctrl-C; every line it printed.
-    fn stop(mut self) -> Vec<String> {
+    pub(crate) fn stop(mut self) -> Vec<String> {
         let kill = ["-INT", &self.child.id().to_string()];
         assert!(
             Command::new("kill").args(kill).status().unwrap().success(),

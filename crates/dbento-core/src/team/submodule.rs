@@ -9,38 +9,54 @@ pub struct SubmoduleMove {
     pub path: String,
     /// The commit id the local side had there; `None` when that side removed the repository.
     pub yours: Option<String>,
-    /// The commit id the team has there now; `None` when it has none, but a file or nothing.
-    pub theirs: Option<String>,
+    /// What the branch holds there now, the team's side unless it was changed here since.
+    pub there: SubmoduleThere,
+    /// Whether that is something else than the conflict put there.
+    pub changed: bool,
+}
+
+/// What the branch holds at the path of a [`SubmoduleMove`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SubmoduleThere {
+    /// A repository, by its commit id.
+    Commit(String),
+    /// A file or a link.
+    File,
+    /// A folder with files of its own.
+    Folder,
+    /// Nothing.
+    Nothing,
 }
 
 impl SubmoduleMove {
+    /// Whether the branch has the local side again, so that only the entry is left to drop.
+    pub fn is_yours(&self) -> bool {
+        match (&self.yours, &self.there) {
+            (Some(yours), SubmoduleThere::Commit(there)) => yours == there,
+            (None, there) => !matches!(there, SubmoduleThere::Commit(_)),
+            (Some(_), _) => false,
+        }
+    }
+
     /// The commands that commit the local side again, in turn. They are for the workspace folder
-    /// itself, or for anywhere when `git` names that folder with `-C`, and leave the repository's
-    /// own files alone. `None` for a path that no quotes make safe in every shell.
+    /// itself, or for anywhere when `git` names that folder with `-C`, and change the index and the
+    /// branch alone, never a file. `None` when that side is there, when the branch has no
+    /// repository there to move, and for a path that no quotes make safe in every shell.
     pub fn to_use_yours(&self, git: &str) -> Option<Vec<String>> {
         let path = &self.path;
         let safe = |c: char| c.is_alphanumeric() || " _./-".contains(c);
-        if !path.chars().all(safe) {
+        let moves = matches!(self.there, SubmoduleThere::Commit(_)) && !self.is_yours();
+        if !moves || !path.chars().all(safe) {
             return None;
         }
-        let Some(id) = &self.yours else {
-            return Some(vec![
-                format!("{git} update-index --force-remove -- \"{path}\""),
-                format!("{git} commit -m \"Remove {path}\""),
-            ]);
+        let (stage, what) = match &self.yours {
+            Some(id) => (format!("--cacheinfo \"160000,{id},{path}\""), "Move"),
+            None => (format!("--force-remove -- \"{path}\""), "Remove"),
         };
-        let entry = format!("--cacheinfo \"160000,{id},{path}\"");
-        let commit = format!("{git} commit -m \"Move {path}\"");
-        if self.theirs.is_some() {
-            return Some(vec![format!("{git} update-index {entry}"), commit]);
-        }
-        // What the team put there goes first, unless it was edited since. The folder has to be
-        // there in the end, or the next save would take the repository for deleted.
         Some(vec![
-            format!("{git} rm -r -q --ignore-unmatch -- \"{path}\""),
-            format!("{git} update-index --add {entry}"),
-            format!("{git} checkout --no-recurse-submodules -- \"{path}\""),
-            commit,
+            format!("{git} update-index {stage}"),
+            format!("{git} commit -m \"{what} {path}\""),
         ])
     }
 }

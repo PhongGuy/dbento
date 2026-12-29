@@ -10,10 +10,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
     ApiError, BindingRecord, CancelFlag, CloneError, FolderSync, FolderSyncError, GitError,
-    GitOptions, JoinError, OpenConflict, Refusal, ServerUrl, Settle, SyncConfig, SyncError,
-    SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile, TeamResolveError,
-    TeamSync, TokenStore, WatchEvent, WorkspaceWatcher, display_key, secret_env_var,
-    team_bring_back, team_conflicts, team_join, team_question, team_resolve, team_sync, unpushed,
+    GitOptions, JoinError, OpenConflict, Refusal, ServerUrl, Settle, SubmoduleMove, SyncConfig,
+    SyncError, SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile,
+    TeamResolveError, TeamSync, TokenStore, WatchEvent, WorkspaceWatcher, display_key,
+    secret_env_var, team_bring_back, team_conflicts, team_join, team_question, team_resolve,
+    team_sync, unpushed,
 };
 
 use crate::Exit;
@@ -492,8 +493,9 @@ struct Printer {
     server: String,
     code: Arc<AtomicI32>,
     last: Mutex<Option<EndState>>,
-    /// The path and code of each conflict printed last.
-    open: Mutex<Vec<(String, String)>>,
+    /// The path and code of each conflict printed last, and what was told of a repository: its
+    /// commands are out of date once the team moves on.
+    open: Mutex<Vec<(String, String, Option<SubmoduleMove>)>>,
 }
 
 impl Printer {
@@ -502,7 +504,7 @@ impl Printer {
         self.show_end(status);
         let now: Vec<_> = conflicts
             .iter()
-            .map(|c| (c.path.clone(), c.code.clone()))
+            .map(|c| (c.path.clone(), c.code.clone(), c.submodule.clone()))
             .collect();
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         if *open == now {

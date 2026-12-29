@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
     ConflictKind, FolderSyncError, GitOptions, OpenConflict, Resolution, Settle, SubmoduleMove,
-    TeamResolveError, display_key, team_conflicts,
+    SubmoduleThere, TeamResolveError, display_key, team_conflicts,
 };
 
 use crate::Exit;
@@ -174,52 +174,78 @@ fn lines(commands: &Commands, conflict: &OpenConflict) -> Vec<String> {
 
 /// [`lines`] for a repository inside the workspace that both sides changed.
 fn submodule_lines(commands: &Commands, moved: &SubmoduleMove, code: &str) -> Vec<String> {
-    let what = match (&moved.yours, &moved.theirs) {
-        (Some(_), Some(_)) => "moved on both sides",
-        (Some(_), None) => "moved here, removed or replaced on the server",
+    let what = match (&moved.yours, &moved.there) {
+        (Some(_), SubmoduleThere::Commit(_)) => "moved on both sides",
+        (Some(_), _) => "moved here, removed or replaced on the server",
         (None, _) => "removed here, moved on the server",
     };
     let path = display_key(&moved.path);
     let mut lines = vec![format!(
         "conflict: {path} (a git repository of its own, {what})"
     )];
-    if let Some(id) = &moved.theirs {
-        lines.push(format!("  the team's commit, taken: {id}"));
-    }
+    let there = match &moved.there {
+        SubmoduleThere::Commit(id) => id,
+        SubmoduleThere::File => "a file",
+        SubmoduleThere::Folder => "a folder of files",
+        SubmoduleThere::Nothing | _ => "nothing",
+    };
+    let since = if moved.is_yours() {
+        " (your side; sync sends it if the team does not have it yet)"
+    } else if moved.changed {
+        " (changed since this conflict)"
+    } else {
+        ""
+    };
+    lines.push(format!("  there now: {there}{since}"));
     if let Some(id) = &moved.yours {
         lines.push(format!("  your commit: {id}"));
     }
     lines.extend(use_yours(commands, moved, Some(code)));
-    let theirs = commands.resolve(&moved.path, Some(code), "--take-theirs");
-    lines.push(format!("  use theirs: {theirs}"));
     lines
 }
 
-/// The commands that send the user's side of `moved`, in turn, or how to where its name cannot be
-/// printed. The conflict is dropped once that side is committed, so the sync ends without it.
+/// How to send the user's side of `moved`, and the command that drops the conflict: last once that
+/// side is in place, and before the last sync, so that one ends without it.
 fn use_yours(commands: &Commands, moved: &SubmoduleMove, code: Option<&str>) -> Vec<String> {
     let drop = commands.resolve(&moved.path, code, "--take-theirs");
-    let Some(steps) = moved.to_use_yours(&commands.git) else {
-        let what = match &moved.yours {
-            Some(id) => format!("commit {id} for it"),
-            None => "commit its removal".to_owned(),
-        };
-        return vec![format!(
-            "  to send yours, {what} with git yourself, run the command below, then sync"
-        )];
-    };
-    let place = if commands.git_there {
-        ", in the workspace folder itself"
-    } else {
-        ""
-    };
-    let mut lines = vec![format!("  use yours, with these commands in turn{place}:")];
-    let steps = steps.into_iter().chain([drop, commands.team("sync")]);
-    lines.extend(steps.map(|step| format!("    {step}")));
-    if moved.yours.is_some() && moved.theirs.is_none() {
-        lines.push("  put its lines back in .gitmodules too, if the team removed them".to_owned());
+    if moved.is_yours() {
+        return vec![format!("  done: {drop}")];
     }
-    lines
+    let theirs = format!("  use theirs: {drop}");
+    if let Some(steps) = moved.to_use_yours(&commands.git) {
+        let place = if commands.git_there {
+            " in the workspace folder itself"
+        } else {
+            ""
+        };
+        let mut lines = vec![
+            "  git commit takes whatever else is staged too".to_owned(),
+            format!("  use yours, with these commands in turn{place}:"),
+        ];
+        let steps = steps.into_iter().chain([drop, commands.team("sync")]);
+        lines.extend(steps.map(|step| format!("    {step}")));
+        lines.push(theirs);
+        return lines;
+    }
+    let how = match (&moved.yours, &moved.there) {
+        (None, _) => "commit its removal with git yourself".to_owned(),
+        (Some(id), SubmoduleThere::Commit(_)) => format!("commit {id} for it with git yourself"),
+        (Some(id), there) => {
+            let room = if *there == SubmoduleThere::Nothing {
+                ""
+            } else {
+                "move what is there away, "
+            };
+            format!(
+                "{room}add the repository again with git submodule add, check out {id} in it and \
+                 commit that"
+            )
+        }
+    };
+    vec![
+        format!("  to send yours, {how}; then run the command below and sync"),
+        theirs,
+    ]
 }
 
 /// The open conflicts of a folder, and an error for each that cannot be read.
@@ -321,7 +347,6 @@ pub(crate) fn refused(
         TeamResolveError::Submodule(moved) => {
             lines.push(e.to_string());
             lines.extend(use_yours(commands, moved, given));
-            lines.push(format!("  use theirs: {}", settle(given, "--take-theirs")));
         }
         other => {
             let said = other.to_string();

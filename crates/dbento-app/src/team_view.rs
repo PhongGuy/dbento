@@ -5,7 +5,8 @@
 use std::collections::HashSet;
 
 use dbento_core::{
-    ConflictKind, OpenConflict, Refusal, SubmoduleMove, SyncError, SyncState, display_key,
+    ConflictKind, OpenConflict, Refusal, SubmoduleMove, SubmoduleThere, SyncError, SyncState,
+    display_key,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollbarAxis;
@@ -344,28 +345,49 @@ pub fn conflict_text(path: &str, kind: ConflictKind) -> String {
 fn submodule_text(moved: &SubmoduleMove) -> String {
     let path = display_key(&moved.path);
     let short = |id: &str| id.chars().take(7).collect::<String>();
-    let what = match (&moved.yours, &moved.theirs) {
-        (Some(yours), Some(theirs)) => format!(
-            "you and the team moved it to different commits. The team's {} is taken; yours was {}.",
-            short(theirs),
-            short(yours)
-        ),
-        (Some(yours), None) => format!(
-            "you moved it while the team removed or replaced it. The team's side is taken; yours \
-             was {}.",
-            short(yours)
-        ),
-        (None, _) => "you removed it while the team moved it. It is back.".to_owned(),
+    let yours = moved.yours.as_deref().map(short);
+    let what = match (&yours, &moved.there) {
+        (Some(_), SubmoduleThere::Commit(_)) => "you and the team moved it to different commits.",
+        (Some(_), _) => "you moved it while the team removed or replaced it.",
+        (None, _) => "you removed it while the team moved it.",
     };
-    let how = match (moved.to_use_yours("git"), &moved.yours) {
-        (Some(steps), _) => format!(
-            "run {} in the workspace folder, then sync",
+    let there = match &moved.there {
+        SubmoduleThere::Commit(id) if moved.changed => {
+            format!("It is at {} now, changed since this conflict", short(id))
+        }
+        SubmoduleThere::Commit(id) => format!("The team's {} is taken", short(id)),
+        SubmoduleThere::File => "A file is there now".to_owned(),
+        SubmoduleThere::Folder => "A folder of files is there now".to_owned(),
+        SubmoduleThere::Nothing | _ => "Nothing is there now".to_owned(),
+    };
+    let there = match &yours {
+        _ if moved.is_yours() => "Your side is there now".to_owned(),
+        Some(yours) => format!("{there}; yours was {yours}"),
+        None => there,
+    };
+    let how = if moved.is_yours() {
+        "Sync, then press Got it.".to_owned()
+    } else if let Some(steps) = moved.to_use_yours("git") {
+        format!(
+            "To use yours, run {} in the workspace folder, sync, then press Got it. The commit \
+             also takes whatever else is staged.",
             steps.join(", then ")
-        ),
-        (None, Some(id)) => format!("commit {id} for it with git yourself, then sync"),
-        (None, None) => "commit its removal with git yourself, then sync".to_owned(),
+        )
+    } else {
+        let how = match (&moved.yours, &moved.there) {
+            (None, _) => "commit its removal with git".to_owned(),
+            (Some(id), SubmoduleThere::Commit(_)) => format!("commit {id} for it with git"),
+            (Some(id), SubmoduleThere::Nothing) => add_again(id),
+            (Some(id), _) => format!("move what is there away, {}", add_again(id)),
+        };
+        format!("To use yours, {how}, sync, then press Got it.")
     };
-    format!("{path} is a git repository inside this one, and {what} To use yours, {how}.")
+    format!("{path} is a git repository inside this one, and {what} {there}. {how}")
+}
+
+/// How to have a repository at commit `id` again where the team has none.
+fn add_again(id: &str) -> String {
+    format!("add the repository again with git submodule add, check out {id} in it, commit that")
 }
 
 /// The most room, in pixels, that the rows of the conflicts take before they scroll.

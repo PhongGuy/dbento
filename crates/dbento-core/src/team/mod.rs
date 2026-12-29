@@ -31,7 +31,7 @@ pub use flows::{
     team_resolve, team_sync, team_workspaces,
 };
 pub use machine::{SyncFailure, SyncState, SyncStatus};
-pub use submodule::SubmoduleMove;
+pub use submodule::{SubmoduleMove, SubmoduleThere};
 pub use team_file::{
     AccountRecord, BindingRecord, FailureRecord, TeamData, TeamFile, TeamFileError,
 };
