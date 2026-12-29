@@ -49,6 +49,11 @@ impl TeamDeletes {
         self.deletes.iter().map(|(path, _)| lossy(path)).collect()
     }
 
+    /// How many files are missing here in all, those the team changed or deleted since included.
+    pub fn missing(&self) -> usize {
+        self.deletes.len() + self.others.len()
+    }
+
     /// Eight hex digits that stand for this very question, to answer it with later.
     pub fn code(&self) -> String {
         let mut all = Sha256::new();

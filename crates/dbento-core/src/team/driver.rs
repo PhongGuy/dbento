@@ -264,7 +264,8 @@ impl TeamSync {
         let _ = self.tx.send(Msg::DeleteForEveryone(asked));
     }
 
-    /// Puts every missing file of the team's back in the folder, then syncs.
+    /// Puts every missing file of the team's back in the folder, then syncs. With anything in the
+    /// way it changes nothing and says so with [`SyncState::BackBlocked`].
     pub fn bring_back(&self) {
         let _ = self.tx.send(Msg::BringBack);
     }
@@ -635,7 +636,10 @@ impl Driver {
             return (Ended::GitMissing, None);
         }
         // An open question stays in view while its files are looked at again.
-        let open = matches!(self.machine.state(), SyncState::Unconfirmed(_));
+        let open = matches!(
+            self.machine.state(),
+            SyncState::Unconfirmed(_) | SyncState::BackBlocked { .. }
+        );
         let binding = match cycle {
             Cycle::CommitOnly => {
                 self.report.show(SyncState::Committing);
@@ -754,6 +758,7 @@ fn ended_by(e: SyncError) -> Ended {
     match e {
         SyncError::Git(GitError::Missing) => Ended::GitMissing,
         SyncError::Unconfirmed { deletes, .. } => Ended::Unconfirmed(deletes),
+        SyncError::BackBlocked { paths } => Ended::BackBlocked(paths),
         SyncError::Busy { .. } | SyncError::Raced { .. } | SyncError::Moving => Ended::Busy,
         other @ (SyncError::Git(_)
         | SyncError::WrongBranch { .. }
@@ -768,7 +773,6 @@ fn ended_by(e: SyncError) -> Ended {
         | SyncError::Locked { .. }
         | SyncError::Unrelated
         | SyncError::PutBack { .. }
-        | SyncError::BackBlocked { .. }
         | SyncError::BrokenRecord { .. }
         | SyncError::SettleFirst { .. }
         | SyncError::Diverged { .. }

@@ -782,11 +782,9 @@ fn a_question_is_answered_by_bringing_the_files_back_once_nothing_is_in_the_way(
     sync.bring_back();
     let told = l
         .seen
-        .wait(from, |s| matches!(s.state, SyncState::Failed(_)));
-    let SyncState::Failed(why) = told.state else {
-        unreachable!()
-    };
-    assert!(why.starts_with("queries/a.sql is in the way of"), "{why}");
+        .wait(from, |s| matches!(s.state, SyncState::BackBlocked { .. }));
+    let paths = vec!["queries/a.sql".to_owned()];
+    assert_eq!(told.state, SyncState::BackBlocked { paths });
     std::fs::remove_dir_all(l.ws.join("queries")).unwrap();
     question(&l, l.seen.mark(), &sync);
     let from = l.seen.mark();

@@ -2,7 +2,7 @@
 //! listing why the server refused a push, the question before many files are deleted for the
 //! team, and a banner per conflicted file.
 
-use dbento_core::{ConflictKind, Refusal, SyncState};
+use dbento_core::{ConflictKind, Refusal, SyncError, SyncState};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -47,6 +47,7 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
         SyncState::Conflicted(files) => format!("Conflicts in {} files", files.len()),
         SyncState::Failed(_) => "Sync failed".to_owned(),
         SyncState::Unconfirmed(_) => "Confirm deletes".to_owned(),
+        SyncState::BackBlocked { .. } => "Files in the way".to_owned(),
         _ => "Syncing".to_owned(),
     }
 }
@@ -186,28 +187,50 @@ pub fn refusal_panel(session: &Entity<TeamSession>, cx: &App) -> Option<AnyEleme
     Some(panel.into_any_element())
 }
 
-/// While the state is Unconfirmed: `team-deletes` (Role::Alert) with the question as
-/// `team-deletes-text`, and its answers `team-deletes-back` and `team-deletes-confirm`. None
-/// otherwise.
+/// While missing files wait for the viewer: `team-deletes` (Role::Alert) with what is said as
+/// `team-deletes-text`. The question has its answers `team-deletes-back` and
+/// `team-deletes-confirm`; a bring back that was blocked has `team-deletes-retry`. None otherwise.
 pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
-    let SyncState::Unconfirmed(asked) = &session.read(cx).view()?.state else {
-        return None;
+    let bring_back = |id: &'static str, says: &'static str| {
+        let team = session.clone();
+        ui::secondary(Button::new(id))
+            .small()
+            .label(says)
+            .on_click(move |_, _, cx| team.read(cx).bring_back())
     };
-    let team = session.clone();
-    let back = ui::secondary(Button::new("team-deletes-back"))
-        .small()
-        .label("Bring them back")
-        .on_click(move |_, _, cx| team.read(cx).bring_back());
-    // The yes is to the question on screen, not to whatever is missing by then.
-    let (team, files) = (session.clone(), asked.clone());
-    let confirm = ui::secondary(Button::new("team-deletes-confirm"))
-        .small()
-        .label(if asked.paths().is_empty() {
-            "Sync anyway"
-        } else {
-            "Delete for everyone"
-        })
-        .on_click(move |_, _, cx| team.read(cx).delete_for_everyone(&files));
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "only these two states wait for the viewer over missing files"
+    )]
+    let (says, buttons) = match &session.read(cx).view()?.state {
+        SyncState::Unconfirmed(asked) => {
+            let back = if asked.missing() == 1 {
+                "Bring it back"
+            } else {
+                "Bring them back"
+            };
+            // The yes is to the question on screen, not to whatever is missing by then.
+            let (team, files) = (session.clone(), asked.clone());
+            let confirm = ui::secondary(Button::new("team-deletes-confirm"))
+                .small()
+                .label(if asked.paths().is_empty() {
+                    "Sync anyway"
+                } else {
+                    "Delete for everyone"
+                })
+                .on_click(move |_, _, cx| team.read(cx).delete_for_everyone(&files));
+            let back = bring_back("team-deletes-back", back);
+            (asked.to_string(), vec![back, confirm])
+        }
+        SyncState::BackBlocked { paths } => {
+            let blocked = SyncError::BackBlocked {
+                paths: paths.clone(),
+            };
+            let retry = bring_back("team-deletes-retry", "Try again");
+            (blocked.to_string(), vec![retry])
+        }
+        _ => return None,
+    };
     let theme = cx.theme();
     let banner = h_flex()
         .id("team-deletes")
@@ -226,10 +249,10 @@ pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
         // The text takes the room the buttons leave and wraps there.
         .child(v_flex().flex_1().min_w_0().child(label(
             "team-deletes-text",
-            asked.to_string(),
+            says,
             theme.foreground,
         )))
-        .child(h_flex().flex_none().gap_2().child(back).child(confirm));
+        .child(h_flex().flex_none().gap_2().children(buttons));
     Some(banner.into_any_element())
 }
 
