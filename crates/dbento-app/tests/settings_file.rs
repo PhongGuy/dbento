@@ -41,6 +41,7 @@ fn the_defaults_are_the_bundled_fonts_and_system() {
             "color_backgrounds": true,
             "check_for_updates": true,
             "load_on_scroll": true,
+            "column_filters": true,
             "stream_lifetime_minutes": 2,
             "results_memory_gib": DEFAULT_RESULTS_MEMORY_GIB
         })

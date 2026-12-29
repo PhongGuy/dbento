@@ -45,7 +45,9 @@ use crate::export::{
     failed_notice, file_options, whole_export_notice,
 };
 use crate::export_dialog::{ExportAsk, ExportChoice, ask_export};
-use crate::grid::{ColumnView, GridSelection, ResultsDelegate, data_col, loaded_selection};
+use crate::grid::{
+    ColumnView, FilterField, GridSelection, ResultsDelegate, data_col, loaded_selection,
+};
 use crate::grid_menu::{
     GridTarget, MenuEntry, MenuSection, filter_clause, filter_label, insert_table, menu_sections,
 };
@@ -80,6 +82,8 @@ use crate::{settings, theme, ui};
 const TICK: Duration = Duration::from_millis(100);
 
 pub use crate::labels::group_digits;
+
+mod column_filter;
 
 /// A row count with thousands separators and the right noun: "1 row", "1,000 rows".
 pub fn format_rows(n: u64) -> String {
@@ -1017,6 +1021,8 @@ pub struct ResultsPane {
     wheel: Rc<RefCell<Animator>>,
     /// The browse tab's WHERE text; it always shows the applied filter after a browse run.
     filter: Entity<InputState>,
+    /// The input every field of the filter row shares; the delegate says which one is open.
+    filter_field: Entity<InputState>,
     /// The in-cell editor's input, reused by every edit; the delegate says where it is open.
     cell_editor: Entity<InputState>,
     /// The open editor's table row and full table column (data + 1).
@@ -1063,6 +1069,7 @@ impl ResultsPane {
     /// A pane over `model`'s results, following them as they change.
     pub fn new(model: Entity<TabModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let menu_target = Rc::<Cell<_>>::default();
+        let filter_field = Self::new_filter_field(window, cx);
         let delegate = ResultsDelegate {
             model: model.clone(),
             stmt: 0,
@@ -1073,6 +1080,12 @@ impl ResultsPane {
             menu_cell: None,
             divider_hover: Default::default(),
             scroll: ScrollHandle::new(),
+            filter: Some(FilterField {
+                open: None,
+                input: filter_field.clone(),
+                opener: Self::field_opener(cx.weak_entity()),
+                band: false,
+            }),
         };
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
@@ -1180,6 +1193,7 @@ impl ResultsPane {
             scroll_handle,
             wheel: Rc::default(),
             filter,
+            filter_field,
             cell_editor,
             editing: None,
             inserted: 0,
@@ -1271,6 +1285,7 @@ impl ResultsPane {
             return;
         }
         self.finish_edit(true, false, window, cx);
+        self.close_filter_field(window, cx);
         self.record.update(cx, |f, cx| f.stage_open(window, cx));
         match view {
             ResultView::Record => {
@@ -1807,8 +1822,11 @@ impl ResultsPane {
     /// A printable key on a selected data cell opens its editor holding that text, caret at
     /// the end, and keeps the platform from inserting it a second time.
     fn type_to_edit(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // An open editor takes its own keys.
-        if self.editing.is_some() || !types_into_cell(&event.keystroke) {
+        // An open editor and a filter field take their own keys.
+        if self.editing.is_some()
+            || self.filter_focused(window, cx)
+            || !types_into_cell(&event.keystroke)
+        {
             return;
         }
         let TableSelection::Cell(row, col) = self.selection(cx) else {
@@ -2609,7 +2627,7 @@ impl ResultsPane {
                     });
                 }
             }
-            GridTarget::Below => {}
+            GridTarget::Field | GridTarget::Below => {}
         }
         let stmt = self.table.read(cx).delegate().stmt;
         (target, menu_sections(self.model.read(cx), stmt, grid, cx))
@@ -2656,7 +2674,7 @@ impl ResultsPane {
         }
         let target = match target.grid {
             GridTarget::Cell(row, col) => Some((row, col)),
-            GridTarget::Header(_) | GridTarget::Below => None,
+            GridTarget::Header(_) | GridTarget::Field | GridTarget::Below => None,
         };
         let at = target.map(|(row, _)| self.model.read(cx).grid_row(row));
         let col = target.and_then(|(_, col)| data_col(col));
@@ -2959,6 +2977,7 @@ impl ResultsPane {
         let result = |k: Option<(u64, usize, usize, bool)>| k.map(|(run, ix, ..)| (run, ix));
         if result(key) != result(self.built) {
             self.close_grid_menu(window, cx);
+            self.close_filter_field(window, cx);
             // Results share one scroll offset, so a switched-to result has not scrolled: mark
             // the offset it lands on as loaded from.
             let y = f32::from(self.scroll_handle.offset().y);
@@ -2988,6 +3007,10 @@ impl ResultsPane {
             let moved = visible_cols(view.as_ref()) != visible_cols(self.built_view.as_ref());
             self.built_view = view;
             if moved {
+                let open = self.open_filter_column(cx);
+                if open.is_some_and(|col| self.table_col(col + 1, cx).is_none()) {
+                    self.close_filter_field(window, cx);
+                }
                 self.drop_editor(window, cx);
             }
             self.table.update(cx, |t, cx| {
@@ -3105,12 +3128,12 @@ impl ResultsPane {
 }
 
 impl ResultsPane {
-    /// Why the grid is empty, over its body: one row below the header when the result has
-    /// columns, else centred; a filtered browse adds Clear filter.
+    /// Why the grid is empty, over its body: just below a header of height `header` when the
+    /// result has columns, else centred; a filtered browse adds Clear filter.
     fn empty_overlay(
         &self,
         text: String,
-        header_shown: bool,
+        header: Option<Pixels>,
         clearable: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -3127,18 +3150,14 @@ impl ResultsPane {
             .left_0()
             .right_0()
             .bottom_0()
-            .top(if header_shown {
-                settings::active_metrics(cx).grid_row
-            } else {
-                px(0.)
-            })
+            .top(header.unwrap_or(px(0.)))
             .flex()
             .flex_col()
             .items_center()
             .gap_2()
             .px_3()
-            .when(header_shown, |d| d.pt_4())
-            .when(!header_shown, |d| d.justify_center())
+            .when(header.is_some(), |d| d.pt_4())
+            .when(header.is_none(), |d| d.justify_center())
             .text_sm()
             .text_color(theme::dim(cx))
             .child(
@@ -4127,6 +4146,9 @@ impl Render for ResultsPane {
             run_keys.as_deref(),
         )
         .filter(|_| body == ResultBody::Grid && m.edits().inserted() == 0);
+        let grid_row = settings::active_metrics(cx).grid_row;
+        let field_row = self.table.read(cx).delegate().filter_row(cx);
+        let header_height = grid_row * if field_row { 2. } else { 1. };
         let plan_shown = self.plan.as_ref().map(|(_, v)| v.clone());
         let header_shown = body_subject(results, self.selected)
             .is_some_and(|ix| !results[ix].store.columns().is_empty());
@@ -4896,13 +4918,16 @@ impl Render for ResultsPane {
                                     ))
                                     .child(
                                         DataTable::new(&self.table)
-                                            .with_size(settings::active_metrics(cx).grid_row)
+                                            .with_size(grid_row)
+                                            // One row is the kit's own default, left as it is.
+                                            .when(field_row, |t| t.header_row_height(header_height))
                                             .stripe(true)
                                             .bordered(false),
                                     )
                                 })
                                 .children(empty.map(|text| {
-                                    self.empty_overlay(text, header_shown, clearable, cx)
+                                    let header = header_shown.then_some(header_height);
+                                    self.empty_overlay(text, header, clearable, cx)
                                 })),
                         })
                         .children(self.grid_popup.as_ref().map(|(menu, at, ..)| {

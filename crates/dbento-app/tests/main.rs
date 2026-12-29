@@ -21,6 +21,7 @@ mod bridge;
 mod browse_columns_held;
 mod browse_columns_kept;
 mod browse_columns_model;
+mod browse_columns_view;
 mod browse_continue;
 mod browse_continue_view;
 mod browse_model;

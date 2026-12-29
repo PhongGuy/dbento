@@ -266,7 +266,8 @@ fn a_long_cell_menu_fits_a_short_window(cx: &mut TestAppContext) {
     let o = launched(cx, T, "");
     o.open_relation(cx, "t", RelationKind::Table);
     o.wait_browse(cx, "SELECT *\nFROM main.t\nORDER BY id ASC");
-    let height = gpui_kit::px(420.);
+    // Room for the names, the filter row and the row clicked; the menu is taller than what is left.
+    let height = gpui_kit::px(448.);
     cx.simulate_window_resize(o.win, gpui_kit::size(gpui_kit::px(1280.), height));
     cx.run_until_parked();
     cx.update_window(o.win, |_, w, cx| w.right_click("cell-0-1", cx))

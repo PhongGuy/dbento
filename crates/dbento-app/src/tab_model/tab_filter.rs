@@ -201,6 +201,10 @@ impl TabModel {
             Some(draft) => draft,
             None => self.applied_text(column),
         };
+        // Every column takes a blank text, and the grid asks for each shown column every frame.
+        if text.trim().is_empty() {
+            return (text, None);
+        }
         let filter = ColumnFilter::new(column, text);
         let refused = self
             .browse
@@ -223,6 +227,34 @@ impl TabModel {
             self.drafts.remove(column);
         }
         cx.notify();
+    }
+
+    /// Whether statement `stmt`'s result has a filter row. For now only the browse result.
+    pub fn can_filter_columns(&self, stmt: usize) -> bool {
+        stmt == 0 && self.browse_result()
+    }
+
+    /// The table column that data column `col` shows; None off a browse and for `ctid` or `rowid`.
+    pub fn browse_column(&self, stmt: usize, col: usize) -> Option<&str> {
+        if !self.can_filter_columns(stmt) {
+            return None;
+        }
+        let name = self.results.first()?.store.columns().get(col)?.name();
+        let column = self.browse.as_ref()?.target().column(name)?;
+        Some(column.name())
+    }
+
+    /// What that column's field holds and its error; None where the column has no field.
+    pub fn field_at(&self, stmt: usize, col: usize) -> Option<(&str, Option<FilterTextError>)> {
+        let column = self.browse_column(stmt, col)?;
+        Some(self.column_field(column))
+    }
+
+    /// Whether plain text in that field asks for equality rather than a search.
+    pub fn field_equals(&self, stmt: usize, col: usize) -> bool {
+        let target = self.browse.as_ref().map(BrowseState::target);
+        let column = self.browse_column(stmt, col);
+        (target.zip(column)).is_some_and(|(t, column)| t.filter_equals(column))
     }
 
     /// The first column, in table order, whose field holds a text it does not take.

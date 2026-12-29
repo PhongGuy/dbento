@@ -7,16 +7,18 @@ use std::fmt::Write as _;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use dbento_core::{CellRef, ColumnInfo, EditValue, Engine, FkDirection, display_key};
+use dbento_core::{
+    CellRef, ColumnInfo, EditValue, Engine, FilterTextError, FkDirection, display_key,
+};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::table::{Column, TableDelegate, TableSelection, TableState};
-use gpui_kit::component::{ActiveTheme as _, Size};
+use gpui_kit::component::{ActiveTheme as _, Size, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, Edges, Entity, Focusable as _, FontWeight,
     InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, ParentElement, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, TestSupportExt, Window, canvas, div, fill, point, px, size,
+    MouseMoveEvent, ParentElement, Pixels, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, TestSupportExt, Window, canvas, div, fill, point, px, size,
 };
 
 use crate::grid_menu::GridTarget;
@@ -24,7 +26,7 @@ use crate::results::ResultStore;
 use crate::runner::RunnerTuning;
 use crate::staged::{GridRow, RowEdit, was_fresh_text};
 use crate::tab_model::TabModel;
-use crate::{settings, theme, ui};
+use crate::{settings, settings_store, theme, ui};
 
 /// The kit's 4 px top and bottom cell padding would crowd a mono line in a grid row;
 /// every column drops the vertical padding and centres its single line instead.
@@ -130,6 +132,24 @@ pub struct ResultsDelegate {
     pub divider_hover: Rc<Cell<Option<usize>>>,
     /// A clone of the table's vertical scroll handle, read where the kit has the table leased.
     pub scroll: ScrollHandle,
+    /// The filter row's fields; None draws no filter row.
+    pub filter: Option<FilterField>,
+}
+
+/// Opens the filter field of a data column.
+pub type FieldOpener = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// What serves the filter row, and which of its fields is open.
+pub struct FilterField {
+    /// The data column of the open field.
+    pub open: Option<usize>,
+    /// The one input every field shares, drawn in the open field while it has the focus.
+    pub input: Entity<InputState>,
+    /// Opens a data column's field.
+    pub opener: FieldOpener,
+    /// Whether the header being drawn still owes the space right of its columns the row's band.
+    /// The kit asks for that space in every body row too, which must draw none.
+    pub band: bool,
 }
 
 /// The advance of one monospace character at the grid's font size.
@@ -483,15 +503,20 @@ fn modifier_click(
 const DIVIDER_REACH: Pixels = px(4.);
 
 impl ResultsDelegate {
+    /// How far a header cell's right edge lies past its content: our cell padding and the kit's.
+    fn header_edge(cx: &App) -> Pixels {
+        let kit_pad = Size::from(settings::active_metrics(cx).grid_row)
+            .table_cell_padding()
+            .right;
+        CELL_PADDING.right + (kit_pad - CELL_PADDING.right).max(px(0.))
+    }
+
     /// The divider on data column `data`'s header edge. It is placed against the cell's right
     /// edge, past the kit's own and our cell padding, and draws one pixel just inside the
     /// kit's resize hairline. A window-level move listener lights it while the pointer is
     /// within the resize band, since the band itself sits above the header and takes no styling.
     fn divider(&self, data: usize, cx: &App) -> impl IntoElement + use<> {
-        let kit_pad = Size::from(settings::active_metrics(cx).grid_row)
-            .table_cell_padding()
-            .right;
-        let offset = CELL_PADDING.right + (kit_pad - CELL_PADDING.right).max(px(0.));
+        let offset = Self::header_edge(cx);
         let (idle, lit) = (theme::header_divider(cx), theme::header_divider_hover(cx));
         let hovered = Rc::clone(&self.divider_hover);
         let paint = move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
@@ -724,127 +749,58 @@ impl TableDelegate for ResultsDelegate {
     fn render_th(
         &mut self,
         col_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let fields = self.filter_row(cx);
+        // The gutter is the header's first cell, so it tells the space after the last one.
+        if let Some(filter) = self.filter.as_mut().filter(|_| col_ix == 0) {
+            filter.band = fields;
+        }
+        let divider = self
+            .data(col_ix, cx)
+            .map(|data| self.divider(data, cx).into_any_element());
+        if !fields {
+            return self.name_cell(col_ix, divider, cx);
+        }
+        // The kit's bottom border lies inside the header's two rows, so the name gives up the
+        // pixel and the field gets a whole row.
+        let name_height = settings::active_metrics(cx).grid_row - px(1.);
+        div()
+            .relative()
+            .size_full()
+            .min_w_0()
+            .child(
+                div()
+                    .w_full()
+                    .h(name_height)
+                    .child(self.name_cell(col_ix, None, cx)),
+            )
+            .child(self.filter_cell(col_ix, window, cx))
+            // Last, so the field's background does not cover its lower half.
+            .children(divider)
+            .into_any_element()
+    }
+
+    fn render_last_empty_col(
+        &mut self,
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let dim = theme::dim(cx);
-        let (mono, size) = settings::grid_font(cx);
-        let theme = cx.theme();
-        let (fg, accent) = (theme.foreground, theme.primary);
-        let head = div()
-            .size_full()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .font_family(mono)
-            .text_size(size);
-        let Some(data) = self.data(col_ix, cx) else {
-            return head.into_any_element();
-        };
-        let name = self.column(col_ix, cx).name;
-        let type_name = self
-            .info(col_ix, cx)
-            .map(|i| i.type_name().to_owned())
-            .filter(|t| !t.is_empty());
-        // Some(sorted) where a click sorts instead of selecting: a browse result's sortable
-        // column sorts on the server (an unsortable locator such as Postgres xmin keeps the
-        // plain header), any other result's column sorts its loaded rows.
-        let m = self.model.read(cx);
-        let browsing = self.stmt == 0 && m.browse_result();
-        let sort = if browsing {
-            m.browse()
-                .filter(|b| b.target().sortable(name.as_ref()))
-                .map(|b| b.sort_of(name.as_ref()))
-        } else {
-            m.results().get(self.stmt).map(|r| {
-                r.store
-                    .local_sort()
-                    .filter(|&(col, _)| col == data)
-                    .map(|(_, descending)| descending)
-            })
-        };
-        let arrow = sort.flatten().map(|descending| {
-            let (icon, label) = if descending {
-                (ui::Icons::ArrowDown, "descending")
-            } else {
-                (ui::Icons::ArrowUp, "ascending")
-            };
-            div()
-                .id(("result-sort", data))
-                .aria_label(label)
-                .test_support()
-                .flex_none()
-                .child(ui::icon(icon, px(12.), accent))
-        });
-        // Key markers belong to the browse result's table; a free query's columns carry none.
-        let (pk, fk) = self.key_marks(name.as_ref(), cx);
-        let key_icon = |id: &'static str, icon, label: SharedString| {
-            div()
-                .id((id, data))
-                .aria_label(label)
-                .test_support()
-                .flex_none()
-                .child(ui::icon(icon, px(12.), dim))
-        };
-        let pk = pk.then(|| key_icon("result-pk", ui::Icons::KeyRound, "primary key".into()));
-        let fk = fk.map(|to| {
-            key_icon(
-                "result-fk",
-                ui::Icons::Link,
-                format!("foreign key to {to}").into(),
-            )
-        });
-        let model = self.model.clone();
-        let column = name.clone();
-        let menu_target = Rc::clone(&self.menu_target);
-        let divider = self.divider(data, cx);
-        head.id(("result-col", data))
-            .relative()
-            .child(divider)
-            // A right-click on the header aims the pane's menu at the whole column.
-            .on_mouse_down(MouseButton::Right, move |_, _, _| {
-                menu_target.set(GridTarget::Header(data + 1));
-            })
-            .aria_label(name.clone())
-            .test_support()
-            .when(self.numeric(col_ix, cx), |d| d.justify_end())
-            .children(pk)
-            .children(fk)
-            // The name keeps its width and the type gives way first in a narrow column.
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .max_w_full()
-                    .truncate()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(fg)
-                    .child(name),
-            )
-            .children(type_name.map(|t| div().min_w_0().truncate().text_color(dim).child(t)))
-            .children(arrow)
-            // Stopping propagation keeps the kit's column-header click from selecting the column.
-            .when(sort.is_some(), |d| {
-                let stmt = self.stmt;
-                let current = sort.flatten();
-                d.cursor_pointer().on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    model.update(cx, |m, cx| {
-                        if browsing {
-                            m.cycle_sort(&column, cx);
-                        } else {
-                            // Ascending, then descending, then loaded order, as `next_sort` cycles.
-                            let next = match current {
-                                None => Some(false),
-                                Some(false) => Some(true),
-                                Some(true) => None,
-                            };
-                            m.sort_loaded(stmt, data, next, cx);
-                        }
-                    });
-                })
-            })
-            .into_any_element()
+        let rest = h_flex().w_3().h_full().flex_shrink_0();
+        let band = (self.filter.as_mut()).is_some_and(|f| std::mem::take(&mut f.band));
+        if !band {
+            return rest;
+        }
+        let row = settings::active_metrics(cx).grid_row;
+        rest.flex_grow_1().relative().child(
+            filter_band(cx)
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(row - px(1.))
+                .h(row),
+        )
     }
 
     fn render_td(
@@ -1066,5 +1022,255 @@ impl TableDelegate for ResultsDelegate {
         self.display(row_ix, col_ix, cx)
             .map(|(text, _)| text.to_string())
             .unwrap_or_default()
+    }
+}
+
+/// The filter row's own background and the hairline over it.
+fn filter_band(cx: &App) -> Div {
+    div()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .bg(theme::editor_fill(cx))
+}
+
+impl ResultsDelegate {
+    /// Whether the header shows the filter row: the result has one and the setting is on.
+    pub fn filter_row(&self, cx: &App) -> bool {
+        self.filter.is_some()
+            && self.model.read(cx).can_filter_columns(self.stmt)
+            && settings_store::store(cx).is_none_or(|s| s.read(cx).get().column_filters)
+    }
+
+    /// The filter row's part of a header cell: the search icon over the row numbers, the live
+    /// input in the focused field, plain text in every other, nothing for a locator.
+    fn filter_cell(&self, col_ix: usize, window: &Window, cx: &App) -> AnyElement {
+        let (mono, size) = settings::grid_font(cx);
+        let dim = theme::dim(cx);
+        // The band, the focus border and the mouse cover the cell's padding too, so they sit in
+        // a layer under the text.
+        let layer = filter_band(cx)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(-CELL_PADDING.left)
+            .right(-Self::header_edge(cx));
+        let base = div()
+            .relative()
+            .w_full()
+            .h(settings::active_metrics(cx).grid_row)
+            .flex()
+            .items_center()
+            .font_family(mono.clone())
+            .text_size(size);
+        let Some(data) = self.data(col_ix, cx) else {
+            return base
+                .justify_end()
+                .child(layer)
+                .child(ui::icon(ui::Icons::Search, px(12.), dim))
+                .into_any_element();
+        };
+        let field = self.model.read(cx).field_at(self.stmt, data);
+        let (Some(filter), Some(info), Some((text, error))) =
+            (&self.filter, self.info(col_ix, cx), field)
+        else {
+            return base.child(layer).into_any_element();
+        };
+        let mut label = format!("Filter {}", info.name());
+        if !text.is_empty() {
+            _ = write!(label, ": {text}");
+        }
+        if let Some(e) = error {
+            _ = write!(label, ", {e}");
+        }
+        let theme = cx.theme();
+        // A text still being typed is no mistake yet.
+        let color = match error {
+            None => theme.foreground,
+            Some(FilterTextError::Unfinished) => dim,
+            Some(_) => theme.danger,
+        };
+        let numeric = numeric_column(info);
+        let live =
+            filter.open == Some(data) && filter.input.read(cx).focus_handle(cx).is_focused(window);
+        let opener = Rc::clone(&filter.opener);
+        let menu_target = Rc::clone(&self.menu_target);
+        let layer = layer
+            .id(("column-filter-area", data))
+            .cursor_text()
+            // The header around the field would select its column or take the focus.
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                if !live {
+                    opener(data, window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                menu_target.set(GridTarget::Field);
+            })
+            .when_some(error, |d, e| {
+                d.tooltip(move |window, cx| theme::tooltip(e.to_string(), window, cx))
+            })
+            .when(live, |d| {
+                // One pixel short on the right, where the column divider runs.
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .right(px(1.))
+                        .border_1()
+                        .border_color(theme.primary),
+                )
+            });
+        let content = if live {
+            Input::new(&filter.input)
+                .appearance(false)
+                .font_family(mono)
+                .text_size(size)
+                .text_color(color)
+                .px_0()
+                .when(numeric, |i| i.text_right())
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(color)
+                .when(numeric, |d| d.text_right())
+                .child(SharedString::from(text.to_owned()))
+                .into_any_element()
+        };
+        base.id(("column-filter", data))
+            .role(Role::Group)
+            .aria_label(label)
+            .test_support()
+            .child(layer)
+            .child(content)
+            .into_any_element()
+    }
+
+    /// A header cell's name, type, key and sort marks, with `divider` on its edge. A click sorts.
+    fn name_cell(&self, col_ix: usize, divider: Option<AnyElement>, cx: &App) -> AnyElement {
+        let dim = theme::dim(cx);
+        let (mono, size) = settings::grid_font(cx);
+        let theme = cx.theme();
+        let (fg, accent) = (theme.foreground, theme.primary);
+        let head = div()
+            .size_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .font_family(mono)
+            .text_size(size);
+        let Some(data) = self.data(col_ix, cx) else {
+            return head.into_any_element();
+        };
+        let name = self.column(col_ix, cx).name;
+        let type_name = self
+            .info(col_ix, cx)
+            .map(|i| i.type_name().to_owned())
+            .filter(|t| !t.is_empty());
+        // Some(sorted) where a click sorts instead of selecting: a browse result's sortable
+        // column sorts on the server (an unsortable locator such as Postgres xmin keeps the
+        // plain header), any other result's column sorts its loaded rows.
+        let m = self.model.read(cx);
+        let browsing = self.stmt == 0 && m.browse_result();
+        let sort = if browsing {
+            m.browse()
+                .filter(|b| b.target().sortable(name.as_ref()))
+                .map(|b| b.sort_of(name.as_ref()))
+        } else {
+            m.results().get(self.stmt).map(|r| {
+                r.store
+                    .local_sort()
+                    .filter(|&(col, _)| col == data)
+                    .map(|(_, descending)| descending)
+            })
+        };
+        let arrow = sort.flatten().map(|descending| {
+            let (icon, label) = if descending {
+                (ui::Icons::ArrowDown, "descending")
+            } else {
+                (ui::Icons::ArrowUp, "ascending")
+            };
+            div()
+                .id(("result-sort", data))
+                .aria_label(label)
+                .test_support()
+                .flex_none()
+                .child(ui::icon(icon, px(12.), accent))
+        });
+        // Key markers belong to the browse result's table; a free query's columns carry none.
+        let (pk, fk) = self.key_marks(name.as_ref(), cx);
+        let key_icon = |id: &'static str, icon, label: SharedString| {
+            div()
+                .id((id, data))
+                .aria_label(label)
+                .test_support()
+                .flex_none()
+                .child(ui::icon(icon, px(12.), dim))
+        };
+        let pk = pk.then(|| key_icon("result-pk", ui::Icons::KeyRound, "primary key".into()));
+        let fk = fk.map(|to| {
+            key_icon(
+                "result-fk",
+                ui::Icons::Link,
+                format!("foreign key to {to}").into(),
+            )
+        });
+        let model = self.model.clone();
+        let column = name.clone();
+        let menu_target = Rc::clone(&self.menu_target);
+        head.id(("result-col", data))
+            .relative()
+            .children(divider)
+            // A right-click on the header aims the pane's menu at the whole column.
+            .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                menu_target.set(GridTarget::Header(data + 1));
+            })
+            .aria_label(name.clone())
+            .test_support()
+            .when(self.numeric(col_ix, cx), |d| d.justify_end())
+            .children(pk)
+            .children(fk)
+            // The name keeps its width and the type gives way first in a narrow column.
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .truncate()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(fg)
+                    .child(name),
+            )
+            .children(type_name.map(|t| div().min_w_0().truncate().text_color(dim).child(t)))
+            .children(arrow)
+            // Stopping propagation keeps the kit's column-header click from selecting the column.
+            .when(sort.is_some(), |d| {
+                let stmt = self.stmt;
+                let current = sort.flatten();
+                d.cursor_pointer().on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    model.update(cx, |m, cx| {
+                        if browsing {
+                            m.cycle_sort(&column, cx);
+                        } else {
+                            // Ascending, then descending, then loaded order, as `next_sort` cycles.
+                            let next = match current {
+                                None => Some(false),
+                                Some(false) => Some(true),
+                                Some(true) => None,
+                            };
+                            m.sort_loaded(stmt, data, next, cx);
+                        }
+                    });
+                })
+            })
+            .into_any_element()
     }
 }
