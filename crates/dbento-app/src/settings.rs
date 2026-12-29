@@ -54,6 +54,8 @@ pub struct Settings {
     pub check_for_updates: bool,
     /// Whether reaching the end of a result's loaded rows loads more by itself.
     pub load_on_scroll: bool,
+    /// Whether a browsed table shows a row of filter fields under its column names.
+    pub column_filters: bool,
     /// Minutes a paused result stays open before it closes; 0 means never.
     pub stream_lifetime_minutes: u32,
     /// GiB all open results may hold before auto-load pauses; 0 means Off.
@@ -73,6 +75,7 @@ impl Default for Settings {
             color_backgrounds: true,
             check_for_updates: true,
             load_on_scroll: true,
+            column_filters: true,
             stream_lifetime_minutes: 2,
             results_memory_gib: DEFAULT_RESULTS_MEMORY_GIB,
             extra: serde_json::Map::new(),
@@ -216,6 +219,7 @@ struct RawSettings {
     color_backgrounds: Option<bool>,
     check_for_updates: Option<bool>,
     load_on_scroll: Option<bool>,
+    column_filters: Option<bool>,
     stream_lifetime_minutes: Option<Whole>,
     results_memory_gib: Option<Whole>,
     #[serde(flatten)]
@@ -271,6 +275,7 @@ impl From<RawSettings> for Settings {
             color_backgrounds: raw.color_backgrounds.unwrap_or(d.color_backgrounds),
             check_for_updates: raw.check_for_updates.unwrap_or(d.check_for_updates),
             load_on_scroll: raw.load_on_scroll.unwrap_or(d.load_on_scroll),
+            column_filters: raw.column_filters.unwrap_or(d.column_filters),
             stream_lifetime_minutes: raw
                 .stream_lifetime_minutes
                 .map_or(d.stream_lifetime_minutes, |m| m.0),

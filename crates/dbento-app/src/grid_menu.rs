@@ -20,6 +20,8 @@ pub enum GridTarget {
     Cell(usize, usize),
     /// A column header: table column.
     Header(usize),
+    /// A filter field, which has no grid menu.
+    Field,
     /// Below the rows, or nowhere the grid tracks.
     #[default]
     Below,
@@ -50,13 +52,16 @@ pub struct MenuSection {
 /// Column (a header target), then Edit (statement 0 of a browse result: `menu_entries`, Add
 /// row alone off a cell), then Filter (a browse header's `header-menu-filter`, a browse cell's
 /// `FILTER_OPS`), then Copy (any result with columns), which ends with Export. `target` uses
-/// full indexes.
+/// full indexes. A filter field has none.
 pub fn menu_sections(m: &TabModel, stmt: usize, target: GridTarget, cx: &App) -> Vec<MenuSection> {
+    if target == GridTarget::Field {
+        return Vec::new();
+    }
     let mut sections = Vec::new();
     let browse = stmt == 0 && m.browse_result();
     let header = match target {
         GridTarget::Header(col) => data_col(col),
-        GridTarget::Cell(..) | GridTarget::Below => None,
+        GridTarget::Cell(..) | GridTarget::Field | GridTarget::Below => None,
     };
     if let Some(data) = header
         && let Some(entries) = column_entries(m, stmt, data)
@@ -69,7 +74,7 @@ pub fn menu_sections(m: &TabModel, stmt: usize, target: GridTarget, cx: &App) ->
     if browse {
         let entries = match target {
             GridTarget::Cell(row, col) => menu_entries(m, Some(m.grid_row(row)), data_col(col), cx),
-            GridTarget::Header(_) | GridTarget::Below => {
+            GridTarget::Header(_) | GridTarget::Field | GridTarget::Below => {
                 let mut all = menu_entries(m, None, None, cx);
                 all.retain(|e| e.id == "grid-menu-add-row");
                 all
@@ -124,7 +129,7 @@ pub fn menu_sections(m: &TabModel, stmt: usize, target: GridTarget, cx: &App) ->
             .checked_sub(inserted)
             .is_some_and(|r| (r as u64) < store.rows()),
         GridTarget::Header(col) => data_col(col).is_some(),
-        GridTarget::Below => false,
+        GridTarget::Field | GridTarget::Below => false,
     };
     let sql = copyable && insert_table(m, stmt).is_some();
     let entry = |id, label, enabled| MenuEntry {

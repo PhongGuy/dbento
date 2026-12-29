@@ -5,7 +5,7 @@ use crate::support::{
 };
 use dbento_app::results_pane::{ResultView, ResultsPane};
 use dbento_app::runner::{Event, ParkEnd};
-use dbento_core::RelationKind;
+use dbento_core::{Browse, ColumnFilter, RelationKind, RelationRef};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, Entity, Focusable as _, Pixels, TestAppContext, px, size};
 
@@ -24,7 +24,7 @@ const STRIP: [&str; 10] = [
     "revert-edits",
     "save-edits",
 ];
-const FOOTER: [&str; 11] = [
+const FOOTER: [&str; 12] = [
     "footer-rows",
     "auto-load-paused",
     "fetch-next",
@@ -34,6 +34,7 @@ const FOOTER: [&str; 11] = [
     "record-position",
     "record-prev",
     "record-next",
+    "column-filters-toggle",
     "inspector-toggle",
     "row-view-expand",
 ];
@@ -293,6 +294,22 @@ fn the_notice_and_error_buttons_are_as_tall_as_run(cx: &mut TestAppContext) {
         present(cx, o.win, "result-clear-filter")
     });
     tall(cx, &o, false, &["result-clear-filter"]);
+    tall(cx, &o, true, &["column-filters-toggle"]);
+
+    let model = o.model(cx);
+    let browse = Browse::default().with_columns(vec![ColumnFilter::new("gone", "x")]);
+    model.update(cx, |m, cx| {
+        m.load_target_browse(RelationRef::new("main", "t"), browse, cx)
+    });
+    wait_real(cx, "the refusal", |cx| {
+        present(cx, o.win, "browse-filter-remove")
+    });
+    tall(
+        cx,
+        &o,
+        false,
+        &["browse-filter-remove", "column-filters-clear"],
+    );
 }
 
 #[gpui_kit::test]

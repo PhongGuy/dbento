@@ -1140,6 +1140,16 @@ impl QueryTab {
         !sql.is_empty() && sql != self.baseline.trim()
     }
 
+    // The text of the table this tab ends up showing: its browse SQL, also while it is on
+    // its way in another's place.
+    fn browse_text(&self, cx: &gpui_kit::App) -> Option<String> {
+        let m = self.model.read(cx);
+        if m.leaves_browse() {
+            return m.heads_for()?.sql;
+        }
+        m.browse().map(|b| b.sql().to_owned())
+    }
+
     /// Takes the current text as the baseline, so the tab reads as unedited.
     pub fn mark_saved(&mut self, cx: &mut Context<Self>) {
         self.baseline = self.sql(cx);
@@ -1585,7 +1595,10 @@ impl QueryTab {
             Err(e) => {
                 self.param_warning = Some(e.to_string());
                 // The warning needs the window, which the model's observer brings.
-                self.model.update(cx, |_, cx| cx.notify());
+                self.model.update(cx, |m, cx| {
+                    m.give_up_run(cx);
+                    cx.notify();
+                });
             }
         }
     }
@@ -2048,15 +2061,19 @@ impl QueryTab {
                     .update(cx, |m, cx| m.answer_discard(id, discard, cx));
                 match answered {
                     Some(Discard::Edit) if !discard => {
-                        let sql = this.model.read(cx).browse().map(|b| b.sql().to_owned());
-                        if let Some(sql) = sql {
+                        if let Some(sql) = this.browse_text(cx) {
                             this.set_sql(&sql, window, cx);
                             this.mark_saved(cx);
                         }
                     }
-                    Some(Discard::Filter(_)) if !discard => {
-                        this.results.update(cx, |p, cx| p.reset_filter(window, cx));
-                    }
+                    Some(Discard::Filter(..)) => this.results.update(cx, |p, cx| {
+                        if discard {
+                            p.expect_field();
+                        } else {
+                            p.forget_field();
+                            p.reset_filter(window, cx);
+                        }
+                    }),
                     _ => {}
                 }
             });
