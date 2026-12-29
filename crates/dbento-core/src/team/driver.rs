@@ -478,9 +478,9 @@ impl Driver {
         let now = SystemTime::now();
         let put_back = matches!(ended, Ended::PutBack(_));
         let failure = match &ended {
-            Ended::Failed(why) | Ended::PutBack(why) | Ended::Blocked(why) => {
-                Some(SyncFailure::new(now, why.as_str()))
-            }
+            Ended::Failed(why) | Ended::Blocked(why) => Some(SyncFailure::new(now, why.as_str())),
+            // The driver goes on by itself, so the advice for a single sync does not hold here.
+            Ended::PutBack(why) => Some(SyncFailure::new(now, why.replace(" Sync again.", ""))),
             Ended::Refused(refusal) => Some(SyncFailure::refused(now, refusal.clone())),
             Ended::Synced
             | Ended::ReadOnly

@@ -262,7 +262,8 @@ async fn dismissed(theme: &str) {
     })
     .await;
     let says = name(&tree, "team-failure-text").unwrap();
-    assert!(says.contains("The last sync was interrupted"), "{says}");
+    assert!(says.starts_with("The last sync was interrupted"), "{says}");
+    assert!(!says.contains("Sync again"), "it has synced: {says}");
     shot(&pilot, &format!("team-failure-dismiss-{theme}.png")).await;
     click(&pilot, "team-failure-retry").await;
     until(&pilot, "the banner to go", |tr| {

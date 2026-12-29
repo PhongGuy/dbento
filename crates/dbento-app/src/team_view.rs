@@ -192,12 +192,12 @@ fn retry_button(id: &'static str, says: &'static str, session: &Entity<TeamSessi
 pub fn failure_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
     let view = session.read(cx).view()?;
     let failed = view.failed.as_ref().filter(|f| f.refusal.is_none())?;
-    let says = if view.is_well() { "Dismiss" } else { "Retry" };
-    let text = label(
-        "team-failure-text",
-        format!("Sync failed: {}", failed.text),
-        cx.theme().foreground,
-    );
+    let (text, says) = if view.is_well() {
+        (failed.text.clone(), "Dismiss")
+    } else {
+        (format!("Sync failed: {}", failed.text), "Retry")
+    };
+    let text = label("team-failure-text", text, cx.theme().foreground);
     let banner = banner_row("team-failure", cx)
         .role(Role::Alert)
         .test_support()

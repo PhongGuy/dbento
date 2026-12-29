@@ -87,6 +87,7 @@ fn a_failure_that_is_over_can_be_dismissed(cx: &mut TestAppContext) {
     let (_fx, s) = synced(cx);
     show(cx, &s, failed(SyncState::Synced, "files were put back"));
     assert_eq!(button(cx, &s).as_deref(), Some("Dismiss"));
+    assert_eq!(text(cx, &s).as_deref(), Some("files were put back"));
     assert_eq!(
         label_of(cx, s.win, "team-status").as_deref(),
         Some("Synced")
