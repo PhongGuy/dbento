@@ -577,6 +577,18 @@ fn the_results_page_turns_load_on_scroll_off_and_on(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_results_page_switches_the_filter_row(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    click_id(cx, d.win, "settings-nav-results");
+    assert!(present(cx, d.win, "settings-row-column-filters"));
+    assert!(get(cx, &d).column_filters, "on by default");
+    click_id(cx, d.win, "settings-column-filters");
+    assert!(!get(cx, &d).column_filters);
+    click_id(cx, d.win, "settings-column-filters");
+    assert!(get(cx, &d).column_filters);
+}
+
+#[gpui_kit::test]
 fn search_finds_load_on_scroll(cx: &mut TestAppContext) {
     let d = dialog(cx);
     set_query(cx, &d, "scroll");

@@ -166,6 +166,13 @@ pub const ENTRIES: &[SettingEntry] = &[
         ],
     },
     SettingEntry {
+        key: "column-filters",
+        page: SettingsPage::Results,
+        label: "Filter row",
+        description: "A search field under each column name of a table. Hiding the row keeps its filters.",
+        keywords: &["search", "find", "column", "header", "grid", "narrow"],
+    },
+    SettingEntry {
         key: "stream-lifetime",
         page: SettingsPage::Results,
         label: "Close paused results after",
