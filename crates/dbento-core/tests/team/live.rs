@@ -5,7 +5,8 @@ use crate::support::{Sandbox, read, real_git, write};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
     AccountRecord, Binding, BindingRecord, ConflictStore, MemoryTokenStore, ServerUrl, SyncConfig,
-    SyncState, SyncStatus, TeamAccount, TeamFile, TeamSync, TokenStore, public_url_of, repo_lock,
+    SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile, TeamSync, TokenStore, public_url_of,
+    repo_lock,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -723,4 +724,177 @@ fn a_file_put_back_stays_told_while_the_sync_goes_on_by_itself() {
         assert_eq!(found, conflict, "{after:?}");
         drop(watching);
     }
+}
+
+fn unconfirmed(s: &SyncStatus) -> bool {
+    matches!(s.state, SyncState::Unconfirmed(_))
+}
+
+/// A synced folder of two queries, both gone since, and the question about them.
+fn asked(l: &Live, sync: &TeamSync) -> TeamDeletes {
+    l.seen.wait(0, |s| s.state == SyncState::Synced);
+    l.sb.teammate(&l.mate, "queries/b.sql", Some("select 2;\n"));
+    sync.flush();
+    assert!(
+        eventually(|| l.ws.join("queries/b.sql").exists()),
+        "the files are back"
+    );
+    l.seen
+        .wait(l.seen.mark() - 1, |s| s.state == SyncState::Synced);
+    std::fs::remove_dir_all(l.ws.join("queries")).unwrap();
+    question(l, l.seen.mark(), sync)
+}
+
+/// The question the next cycle ends with.
+fn question(l: &Live, from: usize, sync: &TeamSync) -> TeamDeletes {
+    sync.changed();
+    let SyncState::Unconfirmed(asked) = l.seen.wait(from, unconfirmed).state else {
+        unreachable!()
+    };
+    assert_eq!(
+        asked.paths(),
+        ["queries/a.sql", "queries/b.sql"],
+        "asked again"
+    );
+    asked
+}
+
+#[test]
+fn a_question_is_answered_with_a_delete_for_everyone() {
+    let l = live("write");
+    let sync = l.start(l.config());
+    let asked = asked(&l, &sync);
+    let from = l.seen.mark();
+    sync.delete_for_everyone(asked);
+    l.seen.wait(from, |s| s.state == SyncState::Synced);
+    assert_eq!(l.origin_show("queries/a.sql"), None);
+    assert_eq!(l.origin_show("queries/b.sql"), None);
+    assert!(l.origin_show("dbento.toml").is_some());
+}
+
+#[test]
+fn a_question_is_answered_by_bringing_the_files_back_once_nothing_is_in_the_way() {
+    let l = live("write");
+    let sync = l.start(l.config());
+    asked(&l, &sync);
+    let from = l.seen.mark();
+    write(&l.ws, "queries/a.sql/own.db3", "mine\n");
+    sync.bring_back();
+    let told = l
+        .seen
+        .wait(from, |s| matches!(s.state, SyncState::Failed(_)));
+    let SyncState::Failed(why) = told.state else {
+        unreachable!()
+    };
+    assert!(why.starts_with("queries/a.sql is in the way of"), "{why}");
+    std::fs::remove_dir_all(l.ws.join("queries")).unwrap();
+    question(&l, l.seen.mark(), &sync);
+    let from = l.seen.mark();
+    sync.bring_back();
+    l.seen.wait(from, |s| s.state == SyncState::Synced);
+    assert_eq!(read(&l.ws, "queries/b.sql").as_deref(), Some("select 2;\n"));
+    assert!(l.origin_show("queries/a.sql").is_some());
+}
+
+#[test]
+fn an_open_question_stays_in_view_and_goes_once_the_files_are_back() {
+    let l = live("write");
+    let sync = l.start(l.config().poll_every(Duration::from_millis(200)));
+    asked(&l, &sync);
+    let from = l.seen.mark();
+    // Several cycles and polls run meanwhile, and none of them may show anything else.
+    for _ in 0..5 {
+        sync.retry();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(l.seen.count(from, |s| !unconfirmed(s)), 0, "it was lost");
+    l.sb.git(&l.ws, &["checkout", "-q", "HEAD", "--", "queries"]);
+    sync.changed();
+    l.seen.wait(from, |s| s.state == SyncState::Synced);
+    assert!(l.origin_show("queries/a.sql").is_some());
+}
+
+#[test]
+fn dropping_the_handle_never_answers_an_open_question() {
+    let l = live("write");
+    let sync = l.start(l.config());
+    asked(&l, &sync);
+    let head = l.sb.rev(&l.ws, "HEAD");
+    drop(sync);
+    assert_eq!(l.sb.rev(&l.ws, "HEAD"), head);
+    assert!(l.origin_show("queries/a.sql").is_some());
+}
+
+#[test]
+fn a_yes_is_gone_after_a_cycle_that_did_not_reach_the_server() {
+    let l = live("write");
+    let sync = l.start(l.config());
+    let asked = asked(&l, &sync);
+    let (from, away) = (l.seen.mark(), l.sb.path().join("off.git"));
+    std::fs::rename(&l.bare, &away).unwrap();
+    sync.delete_for_everyone(asked);
+    l.seen
+        .wait(from, |s| matches!(s.state, SyncState::Failed(_)));
+    std::fs::rename(&away, &l.bare).unwrap();
+    question(&l, l.seen.mark(), &sync);
+    assert!(l.origin_show("queries/a.sql").is_some());
+}
+
+#[test]
+fn signed_out_a_save_that_would_ask_waits_for_the_next_sign_in() {
+    let l = live("write");
+    l.sb.teammate(&l.mate, "queries/b.sql", Some("select 2;\n"));
+    let sync = l.start(l.config());
+    l.seen.wait(0, |s| s.state == SyncState::Synced);
+    let server = ServerUrl::parse(l.stub.uri()).unwrap();
+    let account = TeamAccount::new(server, "ada");
+    l.tokens.delete(&account).unwrap();
+    let from = l.seen.mark();
+    sync.retry();
+    l.seen.wait(from, |s| s.state == SyncState::SignedOut);
+    // One of two goes silently, and the second would make it a question.
+    std::fs::remove_file(l.ws.join("queries/a.sql")).unwrap();
+    sync.changed();
+    l.seen.wait(from, |s| s.unpushed == 1);
+    let (from, head) = (l.seen.mark(), l.sb.rev(&l.ws, "HEAD"));
+    std::fs::remove_file(l.ws.join("queries/b.sql")).unwrap();
+    sync.changed();
+    l.seen.wait(from, |s| s.state == SyncState::Committing);
+    let ended = l.seen.wait(from + 1, |s| s.state != SyncState::Committing);
+    assert_eq!(ended.state, SyncState::SignedOut);
+    assert_eq!(l.sb.rev(&l.ws, "HEAD"), head, "nothing was saved");
+    l.tokens.set(&account, &fresh_token()).unwrap();
+    let from = l.seen.mark();
+    sync.retry();
+    let got = l.seen.wait(from, unconfirmed);
+    let SyncState::Unconfirmed(asked) = got.state else {
+        unreachable!()
+    };
+    assert_eq!(asked.paths(), ["queries/a.sql", "queries/b.sql"]);
+}
+
+#[test]
+fn a_file_put_back_is_told_without_a_token_as_well() {
+    let l = live("write");
+    l.sb.teammate(&l.mate, "queries/a.sql", Some("theirs\n"));
+    let dead = l.sb.path().join("dead");
+    let cut = l.sb.wrapped(&format!(
+        "[ -e '{0}' ] && exit 1\ncase \" $* \" in *' --no-overwrite-ignore '*) : > '{0}'; \
+         printf 'th' > queries/a.sql; exit 1;; esac\nexec \"$real\" \"$@\"",
+        dead.display()
+    ));
+    let sync = l.start(l.config().git(cut));
+    l.seen.wait(0, |s| matches!(s.state, SyncState::Failed(_)));
+    drop(sync);
+    let server = ServerUrl::parse(l.stub.uri()).unwrap();
+    l.tokens.delete(&TeamAccount::new(server, "ada")).unwrap();
+    let from = l.seen.mark();
+    let sync = l.start(l.config());
+    l.seen.wait(from, |s| s.state == SyncState::SignedOut);
+    sync.changed();
+    l.seen.wait(
+        from,
+        |s| matches!(&s.state, SyncState::Failed(why) if why.contains("a copy of what was there")),
+    );
+    assert_eq!(read(&l.ws, "queries/a.sql").as_deref(), Some("select 1;\n"));
 }

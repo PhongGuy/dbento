@@ -22,16 +22,28 @@ enum Kind {
     Repository,
 }
 
-/// One path `HEAD` holds.
+/// One path a commit holds.
 pub(super) struct Held {
     /// The path relative to the workspace, `/`-separated, as git's bytes.
-    path: Vec<u8>,
+    pub(super) path: Vec<u8>,
     kind: Kind,
 }
 
-/// What `HEAD` holds at or below `roots`.
-pub(super) fn held(dir: &Path, roots: &[&str], opts: &GitOptions) -> Result<Vec<Held>, SyncError> {
-    let list = ["ls-tree", "-r", "-z", "HEAD", "--"];
+impl Held {
+    /// Whether this is a repository's commit id rather than a file.
+    pub(super) fn is_repository(&self) -> bool {
+        self.kind == Kind::Repository
+    }
+}
+
+/// What commit `commit` holds at or below `roots`.
+pub(super) fn held(
+    dir: &Path,
+    commit: &str,
+    roots: &[&str],
+    opts: &GitOptions,
+) -> Result<Vec<Held>, SyncError> {
+    let list = ["ls-tree", "-r", "-z", commit, "--"];
     // Each entry is the mode, more fields, a tab and the path.
     Ok(paths(&local(&[&list, roots].concat(), dir, opts)?)
         .filter_map(|entry| {

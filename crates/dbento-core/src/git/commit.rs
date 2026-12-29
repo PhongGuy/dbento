@@ -1,11 +1,14 @@
 //! Saving a workspace's own files as one commit on the bound branch, as the right person.
 
 use std::ffi::OsString;
+use std::fs;
+use std::io;
 use std::path::Path;
 
+use super::deletes::before_save;
 use super::land::undo_landing;
 use super::shape::{
-    Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, paths,
+    Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, on_disk, paths,
     pathspec_file, to_name, under,
 };
 use super::{GitError, GitOptions, SyncError, run};
@@ -29,10 +32,11 @@ pub(super) const ALWAYS_LOCAL: [&str; 3] = [".dbento-export-*", "*.wal", "*.db3"
 
 /// Commit every change to the workspace paths with `message`, leaving other files, staged or
 /// not, alone. Returns whether a commit was made. A pull that stopped halfway is undone first.
-/// Refuses without a commit: with `WrongBranch` when the folder is not cleanly on the bound
-/// branch, with `UnusableFolder` when a folder of files git holds is not a readable folder, and
-/// with `LinkedFile` when such a file is a link or the like. A folder of new files may take a
-/// query's or snippet's place, but not a root file's. New files that are ignored, that are not
+/// Refuses without a commit: with `Unconfirmed` when many of the team's files are missing, unless
+/// the options carry the yes to just those, with `WrongBranch` when the folder is not cleanly on
+/// the bound branch, with `UnusableFolder` when a folder of files git holds is not a readable
+/// folder, and with `LinkedFile` when such a file is a link or the like. A folder of new files may
+/// take a query's or snippet's place, but not a root file's. New files that are ignored, that are not
 /// regular files or that match [`ALWAYS_LOCAL`] stay local, and a new link or repository staged
 /// by hand stays staged. After an error the new files are unstaged again, as far as git can.
 pub fn commit_pending(
@@ -44,35 +48,25 @@ pub fn commit_pending(
     ensure_on_branch(binding, opts)?;
     // What a stopped pull left on disk is not the user's, so it must never be saved as theirs.
     undo_landing(dir, opts)?;
-    let held = if rev(dir, "HEAD", opts)?.is_some() {
-        held(dir, &WORKSPACE_PATHS, opts)?
-    } else {
-        Vec::new()
+    let head = rev(dir, "HEAD", opts)?;
+    let held = match &head {
+        Some(head) => held(dir, head, &WORKSPACE_PATHS, opts)?,
+        None => Vec::new(),
     };
     check_shapes(dir, &held)?;
     if !held.is_empty() {
         undo_deletes(dir, opts)?;
     }
+    if let Some(head) = &head {
+        before_save(binding, head, &held, opts)?;
+    }
     // After the check, a root of the wrong shape can only be one git holds nothing below. It is
     // left alone, so that a pull can bring the folder back.
-    let usable: Vec<&str> = WORKSPACE_PATHS
-        .into_iter()
-        .filter(|root| match *root {
-            "queries" | "snippets" => missing_or_readable(&dir.join(root)),
-            _ => !dir.join(root).is_dir(),
-        })
-        .collect();
+    let usable = usable(dir);
     if usable.is_empty() {
         return Ok(false);
     }
-    // Git fails on a root the index holds nothing of, or only files marked skip-worktree.
-    let mut known = Vec::new();
-    for root in &usable {
-        let held = local(&["ls-files", "-v", "-z", "--", root], dir, opts)?;
-        if paths(&held).any(|entry| !entry.starts_with(b"S ") && !entry.starts_with(b"s ")) {
-            known.push(*root);
-        }
-    }
+    let known = known(dir, &usable, opts)?;
     if !known.is_empty() {
         // The next step marks files with a conflict as settled, so this is the last look at them.
         ensure_on_branch(binding, opts)?;
@@ -96,6 +90,60 @@ pub fn commit_pending(
         let _ = local(&with_paths(&["reset", "-q"], &list), dir, opts);
     }
     saved
+}
+
+/// The workspace paths a save may look into: the others are not what they should be on disk.
+fn usable(dir: &Path) -> Vec<&'static str> {
+    WORKSPACE_PATHS
+        .into_iter()
+        .filter(|root| match *root {
+            "queries" | "snippets" => missing_or_readable(&dir.join(root)),
+            _ => !dir.join(root).is_dir(),
+        })
+        .collect()
+}
+
+/// Those of `roots` that `add -u` can be given. Git fails on one the index holds nothing of, or
+/// only files marked skip-worktree.
+fn known<'a>(dir: &Path, roots: &[&'a str], opts: &GitOptions) -> Result<Vec<&'a str>, SyncError> {
+    let mut known = Vec::new();
+    for root in roots {
+        let held = local(&["ls-files", "-v", "-z", "--", root], dir, opts)?;
+        if paths(&held).any(|entry| !entry.starts_with(b"S ") && !entry.starts_with(b"s ")) {
+            known.push(*root);
+        }
+    }
+    Ok(known)
+}
+
+/// The tree a save would commit from what is on disk now, made in a copy of the index. Whatever is
+/// staged outside the workspace paths is in it too.
+pub(super) fn tree_on_disk(dir: &Path, opts: &GitOptions) -> Result<String, SyncError> {
+    let scratch = tempfile::tempdir()?;
+    let copy = scratch.path().join("index");
+    let index = local(&["rev-parse", "--git-path", "index"], dir, opts)?;
+    match fs::copy(on_disk(dir, index.trim_ascii_end()), &copy) {
+        // A repository without an index holds no staged file.
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let aside = &opts.aside(copy);
+    undo_deletes(dir, aside)?;
+    let known = known(dir, &WORKSPACE_PATHS, aside)?;
+    if !known.is_empty() {
+        local(
+            &[&["add", "-u", "--"], known.as_slice()].concat(),
+            dir,
+            aside,
+        )?;
+    }
+    let new = new_files(dir, &usable(dir), aside)?;
+    if !new.is_empty() {
+        let list = pathspec_file(new.iter().map(Vec::as_slice))?;
+        local(&with_paths(&["add"], &list), dir, aside)?;
+    }
+    let tree = local(&["write-tree"], dir, aside)?;
+    Ok(String::from_utf8_lossy(&tree).trim().to_owned())
 }
 
 /// Commits what is staged at or below `roots` with `message`, as far as it may be committed.

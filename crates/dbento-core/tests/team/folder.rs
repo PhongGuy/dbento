@@ -243,6 +243,24 @@ async fn join_takes_over_a_folder_already_cloned_and_refuses_a_bound_one() {
 }
 
 #[tokio::test]
+async fn join_takes_over_a_clone_whose_queries_are_gone_without_deleting_them() {
+    let e = joined().await;
+    for rel in ["queries/b.sql", "queries/c.sql"] {
+        e.sb.teammate(&e.mate, rel, Some("select 2;\n"));
+    }
+    let url = format!("file://{}", e.bare.display());
+    e.sb.git(e.sb.path(), &["clone", "-q", "-b", "main", &url, "half"]);
+    let half = e.sb.path().join("half");
+    let head = e.sb.rev(&half, "HEAD");
+    std::fs::remove_dir_all(half.join("queries")).unwrap();
+    // An earlier join that stopped had not written this yet.
+    let _ = std::fs::remove_file(half.join(".gitignore"));
+    e.join("acme/shared", half.clone()).await.unwrap();
+    assert_eq!(e.sb.rev(&half, "HEAD"), head, "nothing was committed");
+    assert_eq!(e.sb.git(&half, &["diff", "--cached", "--name-only"]), "");
+}
+
+#[tokio::test]
 async fn join_refuses_a_clone_of_another_repository_or_another_branch() {
     let e = joined().await;
     let foreign = e.sb.clone_as("foreign");

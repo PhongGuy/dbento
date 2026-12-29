@@ -4,6 +4,7 @@
 mod base;
 mod clone;
 mod commit;
+mod deletes;
 mod land;
 mod lock;
 mod push;
@@ -24,6 +25,8 @@ pub(crate) use clone::set_up;
 pub use clone::{CloneError, clone};
 pub use commit::commit_pending;
 pub(crate) use commit::ensure_on_branch;
+pub use deletes::TeamDeletes;
+pub(crate) use deletes::{before_push, bring_back};
 pub(crate) use land::{land, undo_landing};
 pub use lock::{RepoLock, repo_lock};
 pub use push::{PushOutcome, push, remote_tip, squash_unpushed, unpushed};
@@ -44,6 +47,8 @@ pub struct GitOptions {
     cancel: Option<CancelFlag>,
     /// The index file a call uses in place of the repository's.
     index: Option<PathBuf>,
+    /// The files a sync may delete for the whole team.
+    delete: Option<Arc<TeamDeletes>>,
 }
 
 // The env may carry a team token in an injected config value, so the debug form hides every
@@ -72,6 +77,7 @@ impl fmt::Debug for GitOptions {
             .field("lock_wait", &self.lock_wait)
             .field("cancel", &self.cancel)
             .field("index", &self.index)
+            .field("delete", &self.delete)
             .finish()
     }
 }
@@ -85,6 +91,7 @@ impl Default for GitOptions {
             lock_wait: Duration::from_secs(10),
             cancel: None,
             index: None,
+            delete: None,
         }
     }
 }
@@ -125,6 +132,13 @@ impl GitOptions {
     /// Stop a running call as soon as `flag` is cancelled.
     pub fn cancel(mut self, flag: CancelFlag) -> GitOptions {
         self.cancel = Some(flag);
+        self
+    }
+
+    /// Answer yes to the question `asked`: a sync may delete exactly these files for the whole
+    /// team, and asks anew about any others. For one sync only.
+    pub fn delete_for_everyone(mut self, asked: TeamDeletes) -> GitOptions {
+        self.delete = Some(Arc::new(asked));
         self
     }
 
@@ -283,6 +297,28 @@ pub enum SyncError {
         /// What is there.
         found: Found,
     },
+    /// Many of the team's files are missing here, and the sync would delete them for everyone.
+    /// Nothing was sent; `GitOptions::delete_for_everyone` and `team_bring_back` answer it.
+    #[error("{deletes}{}", met_before(conflicts))]
+    Unconfirmed {
+        /// The files in question.
+        deletes: TeamDeletes,
+        /// The paths on which the same sync had met a conflict before that, still to be settled.
+        conflicts: Vec<String>,
+    },
+    /// Something stands where files are to be brought back, or a log beside a database among them;
+    /// nothing was changed.
+    #[error(
+        "{} {} in the way of the files to bring back. Move or rename {}, then try again. Nothing \
+         was overwritten.",
+        few(paths),
+        if paths.len() == 1 { "is" } else { "are" },
+        if paths.len() == 1 { "it" } else { "them" }
+    )]
+    BackBlocked {
+        /// What is in the way, relative to the workspace, `/`-separated and sorted.
+        paths: Vec<String>,
+    },
     /// Files git does not hold, ignored ones included, stand where the server's commits have
     /// some; none was overwritten, and a save made before the pull stays a local commit.
     #[error("{}; your saved changes are sent after that.", in_the_way(paths))]
@@ -418,9 +454,12 @@ pub enum SyncError {
 }
 
 impl SyncError {
-    /// This error of a sync that had met `met` before, which a `PutBack` has to tell as well.
+    /// This error of a sync that had met `met` before, which one that ends the sync at once has to
+    /// tell as well.
     pub(crate) fn after(mut self, met: &[ConflictFile]) -> SyncError {
-        if let SyncError::PutBack { conflicts, .. } = &mut self {
+        if let SyncError::PutBack { conflicts, .. } | SyncError::Unconfirmed { conflicts, .. } =
+            &mut self
+        {
             *conflicts = met.iter().map(|f| f.path.clone()).collect();
         }
         self
@@ -481,7 +520,8 @@ fn unusable(path: &str, found: Found) -> String {
     let files = path.split('/').next().unwrap_or(path);
     format!(
         "{is}. Put the original folder with your {files} back, then sync again. Do not leave it \
-         empty or missing: the next sync would delete the team's {files} in it. Nothing was synced."
+         empty or missing: a sync deletes a few missing {files} for the team without asking. \
+         Nothing was synced."
     )
 }
 

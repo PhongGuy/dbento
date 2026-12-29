@@ -106,7 +106,15 @@ pub(crate) fn pull(
 ) -> Result<(Pulled, Tips), SyncError> {
     let dir = binding.dir.as_path();
     ensure_on_branch(binding, opts)?;
-    commit_pending(binding, SAVE_MESSAGE, opts)?;
+    match commit_pending(binding, SAVE_MESSAGE, opts) {
+        Err(SyncError::Unconfirmed { .. }) => {
+            // The team may have changed or deleted some of those files since, so the question goes
+            // by what they have now. Offline, that is what has to be told instead.
+            fetch(binding, opts)?;
+            commit_pending(binding, SAVE_MESSAGE, opts)?;
+        }
+        saved => drop(saved?),
+    }
     let fetched = fetch_tips(binding, opts)?;
     let Fetched { mine, theirs, .. } = fetched;
     let tips = |base: &str, tip: &str| Tips {

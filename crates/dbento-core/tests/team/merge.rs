@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dbento_core::{
-    ConflictFile, ConflictKind, ConflictStore, Pulled, StatePaths, SyncOutcome, Workspace,
-    pull_rebase, sync_once,
+    ConflictFile, ConflictKind, ConflictStore, Pulled, StatePaths, SyncError, SyncOutcome,
+    Workspace, pull_rebase, sync_once,
 };
 
 use crate::support::{Sandbox, binding, read, write};
@@ -158,7 +158,12 @@ fn a_local_delete_of_dbento_toml_keeps_the_delete_conflict() {
     let theirs = format!("{BASE}{}", entry("b"));
     sb.teammate(&mate, TOML, Some(&theirs));
     fs::remove_file(mine.join(TOML)).unwrap();
-    let got = sync(&sb, &mine);
+    let asked = sync_once(&binding(&mine), TOKEN, &state(&sb), &sb.options());
+    let Err(SyncError::Unconfirmed { deletes, .. }) = asked else {
+        panic!("nothing was asked: {asked:?}")
+    };
+    let yes = sb.options().delete_for_everyone(deletes);
+    let got = sync_once(&binding(&mine), TOKEN, &state(&sb), &yes).expect("sync");
     let SyncOutcome::Conflicted(files) = &got else {
         panic!("no conflict: {got:?}")
     };

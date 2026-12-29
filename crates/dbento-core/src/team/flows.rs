@@ -14,7 +14,9 @@ use super::{
     public_url_of, sync_once,
 };
 use crate::git::run::{self, Reach};
-use crate::git::{CloneError, GitOptions, SyncError, clone, ensure_on_branch, repo_lock, set_up};
+use crate::git::{
+    CloneError, GitOptions, SyncError, bring_back, clone, ensure_on_branch, repo_lock, set_up,
+};
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
 use crate::{LandError, Landing, Over, SecretRename, Workspace, refuse_database, secret_renames};
@@ -673,6 +675,21 @@ pub fn team_sync(
         outcome,
         renames,
     })
+}
+
+/// Puts every file of the team's that is missing from the folder bound at or around `dir` back,
+/// deletes already committed but not sent included, without the server. Returns their paths; with
+/// anything in the way it refuses with `BackBlocked` and changes nothing.
+pub fn team_bring_back(
+    paths: &StatePaths,
+    dir: &Path,
+    base: &GitOptions,
+) -> Result<Vec<String>, FolderSyncError> {
+    let data = TeamFile::new(&paths.team)
+        .load()
+        .map_err(FolderSyncError::File)?;
+    let (folder, record) = data.binding_for(dir).ok_or(FolderSyncError::NotBound)?;
+    bring_back(&record.to_binding(&folder), base).map_err(FolderSyncError::Sync)
 }
 
 /// What the server says about a git failure.

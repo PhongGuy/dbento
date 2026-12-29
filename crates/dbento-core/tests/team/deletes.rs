@@ -1,0 +1,716 @@
+//! A sync that would delete many of the team's files, or its workspace file, asks first, however
+//! they went missing.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use dbento_core::{
+    BindingRecord, FolderSyncError, GitOptions, Role, StatePaths, SyncError, SyncOutcome,
+    TeamDeletes, TeamFile, sync_once, team_bring_back,
+};
+
+use crate::support::{Sandbox, binding, read, write};
+
+const TOML: &str = "dbento.toml";
+const A: &str = "queries/a.sql";
+const B: &str = "queries/b.sql";
+const C: &str = "queries/c.sql";
+const D: &str = "queries/d.sql";
+const E: &str = "queries/e.sql";
+const FIVE: [&str; 5] = [A, B, C, D, E];
+
+fn sync_as(
+    sb: &Sandbox,
+    w: &Path,
+    role: Role,
+    opts: &GitOptions,
+) -> Result<SyncOutcome, SyncError> {
+    let paths = StatePaths::in_dir(&sb.path().join("state"));
+    sync_once(
+        &binding(w).with_role(role),
+        "plk_testtoken123",
+        &paths,
+        opts,
+    )
+}
+
+fn sync(sb: &Sandbox, w: &Path, opts: &GitOptions) -> Result<SyncOutcome, SyncError> {
+    sync_as(sb, w, Role::Write, opts)
+}
+
+#[track_caller]
+fn synced(sb: &Sandbox, w: &Path) {
+    let got = sync(sb, w, &sb.options());
+    assert!(matches!(got, Ok(SyncOutcome::Synced)), "{got:?}");
+}
+
+/// Every file on origin.
+fn origin(sb: &Sandbox) -> Vec<String> {
+    let args = ["--git-dir", "origin.git", "ls-tree", "-r", "--name-only"];
+    let tree = sb.git(sb.path(), &[&args[..], &["main"]].concat());
+    tree.lines().map(str::to_owned).collect()
+}
+
+fn has(sb: &Sandbox, paths: &[&str]) -> bool {
+    let there = origin(sb);
+    paths.iter().all(|p| there.iter().any(|t| t == p))
+}
+
+/// Commits and pushes everything in clone `repo` by hand.
+fn publish(sb: &Sandbox, repo: &Path) {
+    sb.git(repo, &["add", "-A"]);
+    sb.git(repo, &["commit", "-qm", "by hand"]);
+    sb.git(repo, &["push", "-q", "origin", "main"]);
+}
+
+/// A clone `w` of a team that holds `dbento.toml`, `queries/a.sql` and `more`.
+fn team(sb: &Sandbox, more: &[&str]) -> PathBuf {
+    sb.origin();
+    let w = sb.clone_as("w");
+    for rel in more {
+        write(&w, rel, &format!("select '{rel}';\n"));
+    }
+    if !more.is_empty() {
+        publish(sb, &w);
+    }
+    w
+}
+
+fn five(sb: &Sandbox) -> PathBuf {
+    team(sb, &FIVE[1..])
+}
+
+fn empty(w: &Path, root: &str) {
+    fs::remove_dir_all(w.join(root)).unwrap();
+}
+
+fn remove(w: &Path, paths: &[&str]) {
+    for path in paths {
+        fs::remove_file(w.join(path)).unwrap();
+    }
+}
+
+/// The question a sync ends with.
+#[track_caller]
+fn question(sb: &Sandbox, w: &Path, opts: &GitOptions, paths: &[&str]) -> TeamDeletes {
+    let got = sync(sb, w, opts);
+    let Err(SyncError::Unconfirmed { deletes, .. }) = got else {
+        panic!("nothing was asked: {got:?}");
+    };
+    assert_eq!(deletes.paths(), paths, "other files were asked about");
+    deletes
+}
+
+/// [`question`] before anything is saved: the branch, the index file, the folder and origin are
+/// left as they were.
+#[track_caller]
+fn asks(sb: &Sandbox, w: &Path, opts: &GitOptions, paths: &[&str]) -> TeamDeletes {
+    let look = || {
+        (
+            sb.rev(w, "HEAD"),
+            origin(sb),
+            sb.git(w, &["status", "--porcelain"]),
+        )
+    };
+    let before = look();
+    let index = fs::read(w.join(".git/index")).unwrap();
+    let asked = question(sb, w, opts, paths);
+    assert!(
+        fs::read(w.join(".git/index")).unwrap() == index,
+        "the index changed"
+    );
+    let after = look();
+    assert_eq!(after, before, "something was left behind");
+    asked
+}
+
+fn bring_back(sb: &Sandbox, w: &Path, opts: &GitOptions) -> Result<Vec<String>, SyncError> {
+    let paths = StatePaths::in_dir(&sb.path().join("state"));
+    let server = "https://potluck.test";
+    let git = "https://potluck.test/git/t/w.git";
+    let bound = BindingRecord::new(server, git, "ada", "t", "w", "main", "write");
+    let file = TeamFile::new(&paths.team);
+    file.update(|d| d.put_binding(w, bound)).unwrap().unwrap();
+    team_bring_back(&paths, w, opts).map_err(|e| match e {
+        FolderSyncError::Sync(e) => e,
+        e => panic!("{e:?}"),
+    })
+}
+
+/// Everything is back, the sync goes on without a question and the team has lost nothing.
+#[track_caller]
+fn all_back(sb: &Sandbox, w: &Path, paths: &[&str]) {
+    for path in paths {
+        assert!(
+            w.join(path).symlink_metadata().is_ok(),
+            "{path} is not back"
+        );
+    }
+    synced(sb, w);
+    assert!(has(sb, paths), "{:?}", origin(sb));
+}
+
+#[test]
+fn an_emptied_folder_asks_until_it_is_answered() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    empty(&w, "queries");
+    write(&w, TOML, "name = \"edited\"\n");
+    write(&w, "snippets/new.sql", "new\n");
+    write(&w, "staged.txt", "by hand\n");
+    sb.git(&w, &["add", "staged.txt"]);
+    asks(&sb, &w, &sb.options(), &FIVE);
+    let asked = asks(&sb, &w, &sb.options(), &FIVE);
+    assert_eq!(
+        asked.to_string(),
+        "Syncing would delete 5 files for the whole team: queries/a.sql, queries/b.sql, \
+         queries/c.sql and 2 more. Nothing was sent. Delete them for everyone, or bring them back?"
+    );
+    let code = asked.code();
+    assert!(
+        code.len() == 8 && code.chars().all(|c| c.is_ascii_hexdigit()),
+        "{code}"
+    );
+    let got = sync(&sb, &w, &sb.options().delete_for_everyone(asked));
+    assert_eq!(got.unwrap(), SyncOutcome::Synced);
+    assert_eq!(origin(&sb), [TOML, "snippets/new.sql"]);
+    assert_eq!(sb.origin_show(TOML).as_deref(), Some("name = \"edited\"\n"));
+    synced(&sb, &w);
+}
+
+#[test]
+fn a_few_deletes_go_through_and_a_large_part_of_a_folder_asks() {
+    for (root, gone, silent) in [
+        ("queries", 2, true),
+        ("queries", 3, false),
+        ("snippets", 1, true),
+        ("snippets", 2, false),
+    ] {
+        let sb = Sandbox::new();
+        let snippets = ["snippets/1.sql", "snippets/2.sql", "snippets/3.sql"];
+        let w = team(&sb, &[&FIVE[1..], &snippets].concat());
+        let all: &[&str] = if root == "queries" { &FIVE } else { &snippets };
+        remove(&w, &all[..gone]);
+        if silent {
+            synced(&sb, &w);
+            assert!(!has(&sb, &all[..1]), "{root} {gone}");
+        } else {
+            asks(&sb, &w, &sb.options(), &all[..gone]);
+        }
+    }
+}
+
+#[test]
+fn the_workspace_file_asks_alone_and_though_it_has_a_copy() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    fs::rename(w.join(TOML), w.join("queries/old.toml")).unwrap();
+    let asked = asks(&sb, &w, &sb.options(), &[TOML]);
+    assert_eq!(
+        asked.to_string(),
+        "Syncing would delete dbento.toml for the whole team. Without dbento.toml the team cannot \
+         open this workspace. Nothing was sent. Delete it for everyone, or bring it back?"
+    );
+}
+
+#[test]
+fn moved_files_are_not_missed_unless_they_left_the_synced_folders() {
+    let more: Vec<String> = (0..9).map(|n| format!("queries/{n}.sql")).collect();
+    let more: Vec<&str> = more.iter().map(String::as_str).collect();
+    for to in ["queries/sub", "snippets/old"] {
+        let sb = Sandbox::new();
+        let w = team(&sb, &more);
+        fs::rename(w.join("queries"), w.join("away")).unwrap();
+        fs::create_dir_all(w.join(to).parent().unwrap()).unwrap();
+        fs::rename(w.join("away"), w.join(to)).unwrap();
+        synced(&sb, &w);
+        assert_eq!(origin(&sb).len(), 11, "{to}");
+    }
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    fs::rename(w.join("queries"), w.join("away")).unwrap();
+    asks(&sb, &w, &sb.options(), &FIVE);
+    // One comes back under another name, one with another text, and one as a folder that holds it.
+    fs::create_dir_all(w.join("queries/c.sql")).unwrap();
+    fs::rename(w.join("away/a.sql"), w.join("queries/new.sql")).unwrap();
+    write(&w, "queries/edited.sql", "select 'other';\n");
+    fs::rename(w.join("away/c.sql"), w.join("queries/c.sql/c.sql")).unwrap();
+    asks(&sb, &w, &sb.options(), &[B, D, E]);
+}
+
+#[test]
+fn files_git_is_told_not_to_watch_count_as_there() {
+    for flag in ["--skip-worktree", "--assume-unchanged"] {
+        let sb = Sandbox::new();
+        let w = five(&sb);
+        sb.git(&w, &["update-index", flag, A]);
+        empty(&w, "queries");
+        asks(&sb, &w, &sb.options(), &FIVE[1..]);
+        sb.git(&w, &["update-index", flag, B, C, D, E]);
+        write(&w, "snippets/x.sql", "x\n");
+        synced(&sb, &w);
+        assert!(has(&sb, &FIVE), "{flag}");
+    }
+}
+
+#[test]
+fn a_hand_pull_into_an_emptied_folder_does_not_hide_what_is_missing() {
+    for asked_before in [false, true] {
+        let sb = Sandbox::new();
+        let w = five(&sb);
+        let mate = sb.clone_as("mate");
+        empty(&w, "queries");
+        if asked_before {
+            asks(&sb, &w, &sb.options(), &FIVE);
+        }
+        sb.teammate(&mate, "queries/new.sql", Some("new\n"));
+        sb.git(&w, &["pull", "-q"]);
+        assert!(w.join("queries/new.sql").exists());
+        asks(&sb, &w, &sb.options(), &FIVE);
+    }
+}
+
+#[test]
+fn a_reader_made_a_writer_is_asked_about_an_emptied_folder() {
+    for asked_before in [false, true] {
+        let sb = Sandbox::new();
+        let w = five(&sb);
+        let mate = sb.clone_as("mate");
+        empty(&w, "queries");
+        if asked_before {
+            asks(&sb, &w, &sb.options(), &FIVE);
+        }
+        sb.teammate(&mate, "queries/new.sql", Some("new\n"));
+        let got = sync_as(&sb, &w, Role::Read, &sb.options()).unwrap();
+        assert_eq!(got, SyncOutcome::ReadOnly);
+        assert!(w.join("queries/new.sql").exists());
+        asks(&sb, &w, &sb.options(), &FIVE);
+    }
+}
+
+#[test]
+fn a_commit_by_hand_answers_nothing() {
+    for all in [false, true] {
+        let sb = Sandbox::new();
+        let w = five(&sb);
+        empty(&w, "queries");
+        asks(&sb, &w, &sb.options(), &FIVE);
+        sb.git(&w, &["checkout", "-q", "HEAD", "--", A]);
+        let how = if all { "-qam" } else { "-qm" };
+        sb.git(&w, &["commit", "--allow-empty", how, "by hand"]);
+        let asked = asks(&sb, &w, &sb.options(), &FIVE[1..]);
+        // The first yes is enough.
+        let got = sync(&sb, &w, &sb.options().delete_for_everyone(asked));
+        assert_eq!(got.unwrap(), SyncOutcome::Synced);
+        assert_eq!(origin(&sb), [TOML, A]);
+    }
+}
+
+#[test]
+fn one_yes_covers_every_other_file_the_commit_deletes() {
+    let sb = Sandbox::new();
+    let more = [
+        B,
+        C,
+        "snippets/1.sql",
+        "snippets/2.sql",
+        "snippets/3.sql",
+        "notes.txt",
+    ];
+    let w = team(&sb, &more);
+    sb.git(&w, &["rm", "-q", "notes.txt"]);
+    sb.git(&w, &["commit", "-qm", "by hand"]);
+    empty(&w, "queries");
+    remove(&w, &["snippets/1.sql"]);
+    let gone = ["notes.txt", A, B, C, "snippets/1.sql"];
+    let asked = asks(&sb, &w, &sb.options(), &gone);
+    let got = sync(&sb, &w, &sb.options().delete_for_everyone(asked));
+    assert_eq!(got.unwrap(), SyncOutcome::Synced);
+    assert_eq!(origin(&sb), [TOML, "snippets/2.sql", "snippets/3.sql"]);
+}
+
+#[test]
+fn a_folder_moved_back_by_hand_ends_the_question() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    fs::rename(w.join("queries"), sb.path().join("away")).unwrap();
+    asks(&sb, &w, &sb.options(), &FIVE);
+    fs::rename(sb.path().join("away"), w.join("queries")).unwrap();
+    synced(&sb, &w);
+    remove(&w, &[A]);
+    synced(&sb, &w);
+    assert_eq!(origin(&sb), [&[TOML][..], &FIVE[1..]].concat());
+}
+
+#[test]
+fn a_teammate_s_edit_survives_while_the_folder_is_away() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    let mate = sb.clone_as("mate");
+    fs::rename(w.join("queries"), sb.path().join("away")).unwrap();
+    asks(&sb, &w, &sb.options(), &FIVE);
+    sb.teammate(&mate, B, Some("theirs\n"));
+    let rest = [A, C, D, E];
+    let asked = asks(&sb, &w, &sb.options(), &rest);
+    assert_eq!(
+        asked.to_string(),
+        "5 files are missing here. Syncing would delete 4 files for the whole team: \
+         queries/a.sql, queries/c.sql, queries/d.sql and 1 more. The other one was changed or \
+         deleted by the team and stays as the team has it. Nothing was sent. Delete them for \
+         everyone, or bring the files back?"
+    );
+    fs::rename(sb.path().join("away"), w.join("queries")).unwrap();
+    synced(&sb, &w);
+    assert_eq!(read(&w, B).as_deref(), Some("theirs\n"));
+    assert_eq!(sb.origin_show(B).as_deref(), Some("theirs\n"));
+}
+
+#[test]
+fn files_the_team_changed_since_are_told_apart_and_stay() {
+    let sb = Sandbox::new();
+    let w = team(&sb, &[B, C]);
+    let mate = sb.clone_as("mate");
+    write(&mate, B, "theirs\n");
+    fs::remove_file(mate.join(C)).unwrap();
+    publish(&sb, &mate);
+    empty(&w, "queries");
+    let asked = asks(&sb, &w, &sb.options(), &[A]);
+    assert_eq!(
+        asked.to_string(),
+        "3 files are missing here. Syncing would delete queries/a.sql for the whole team. The \
+         other 2 were changed or deleted by the team and stay as the team has them. Nothing was \
+         sent. Delete it for everyone, or bring the files back?"
+    );
+    let first = asked.code();
+    sb.teammate(&mate, A, Some("theirs too\n"));
+    let asked = asks(&sb, &w, &sb.options(), &[]);
+    assert_ne!(asked.code(), first);
+    assert_eq!(
+        asked.to_string(),
+        "3 files are missing here. The team changed or deleted them since, so syncing deletes \
+         nothing and keeps the team's versions. Nothing was sent. Sync anyway, or bring the files \
+         back?"
+    );
+    let got = sync(&sb, &w, &sb.options().delete_for_everyone(asked)).unwrap();
+    assert!(matches!(got, SyncOutcome::Conflicted(_)), "{got:?}");
+    assert_eq!(read(&w, A).as_deref(), Some("theirs too\n"));
+    assert!(has(&sb, &[A, B]));
+    synced(&sb, &w);
+}
+
+#[test]
+fn files_the_team_deleted_as_well_need_no_question() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    let mate = sb.clone_as("mate");
+    empty(&mate, "queries");
+    publish(&sb, &mate);
+    empty(&w, "queries");
+    synced(&sb, &w);
+    assert_eq!(origin(&sb), [TOML]);
+}
+
+#[test]
+fn an_unrelated_push_of_the_team_keeps_the_yes() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    let mate = sb.clone_as("mate");
+    empty(&w, "queries");
+    let asked = asks(&sb, &w, &sb.options(), &FIVE);
+    sb.teammate(&mate, "queries/new.sql", Some("new\n"));
+    let got = sync(&sb, &w, &sb.options().delete_for_everyone(asked));
+    assert_eq!(got.unwrap(), SyncOutcome::Synced);
+    assert_eq!(origin(&sb), [TOML, "queries/new.sql"]);
+}
+
+#[test]
+fn a_yes_does_not_hold_for_other_files() {
+    let sb = Sandbox::new();
+    let w = team(
+        &sb,
+        &[&FIVE[1..], &["snippets/1.sql", "snippets/2.sql"]].concat(),
+    );
+    empty(&w, "queries");
+    let yes = sb
+        .options()
+        .delete_for_everyone(asks(&sb, &w, &sb.options(), &FIVE));
+    remove(&w, &["snippets/1.sql"]);
+    asks(&sb, &w, &yes, &[&FIVE[..], &["snippets/1.sql"]].concat());
+}
+
+#[test]
+fn an_edit_of_the_team_to_a_missing_file_voids_the_yes_it_did_not_know() {
+    let sb = Sandbox::new();
+    let w = team(&sb, &[&FIVE[1..], &["queries/f.sql"]].concat());
+    let mate = sb.clone_as("mate");
+    empty(&w, "queries");
+    let all = [&FIVE[..], &["queries/f.sql"]].concat();
+    let asked = asks(&sb, &w, &sb.options(), &all);
+    sb.teammate(&mate, A, Some("theirs\n"));
+    // The save went by what was last fetched, so the look before the push has to catch it.
+    let yes = sb.options().delete_for_everyone(asked);
+    let asked = question(&sb, &w, &yes, &all[1..]);
+    assert!(has(&sb, &all));
+    assert_eq!(
+        read(&w, A).as_deref(),
+        Some("theirs\n"),
+        "the pull has landed"
+    );
+    let got = sync(&sb, &w, &sb.options().delete_for_everyone(asked));
+    assert_eq!(got.unwrap(), SyncOutcome::Synced);
+    assert_eq!(origin(&sb), [TOML, A]);
+}
+
+#[test]
+fn deletes_saved_offline_add_up() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    let away = sb.path().join("off.git");
+    fs::rename(sb.path().join("origin.git"), &away).unwrap();
+    for (path, saves) in [(A, true), (B, true), (C, false)] {
+        let head = sb.rev(&w, "HEAD");
+        remove(&w, &[path]);
+        let got = sync(&sb, &w, &sb.options());
+        assert!(matches!(got, Err(SyncError::Git(_))), "{path}: {got:?}");
+        assert_eq!(sb.rev(&w, "HEAD") != head, saves, "{path}");
+    }
+    fs::rename(&away, sb.path().join("origin.git")).unwrap();
+    asks(&sb, &w, &sb.options(), &[A, B, C]);
+}
+
+#[test]
+fn bringing_back_restores_every_missing_file_whatever_happened_to_it() {
+    // By hand: how many of the five are committed as deleted before the rest go missing.
+    for committed in [0, 2, 5] {
+        let sb = Sandbox::new();
+        let w = five(&sb);
+        if committed > 0 {
+            sb.git(&w, &[&["rm", "-q"][..], &FIVE[..committed]].concat());
+            sb.git(&w, &["commit", "-qm", "by hand"]);
+        }
+        let _ = fs::remove_dir_all(w.join("queries"));
+        write(&w, TOML, "name = \"edited\"\n");
+        asks(&sb, &w, &sb.options(), &FIVE);
+        assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), FIVE);
+        let status = sb.git(&w, &["status", "--porcelain"]);
+        assert_eq!(status, " M dbento.toml\n", "{committed}");
+        assert_eq!(read(&w, A).as_deref(), Some("select 1;\n"));
+        all_back(&sb, &w, &FIVE);
+        assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), [""; 0]);
+    }
+}
+
+#[test]
+fn bringing_back_keeps_unsent_work_and_what_the_team_did() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    let mate = sb.clone_as("mate");
+    write(&w, A, "my edit\n");
+    write(&w, "queries/mine.sql", "my own\n");
+    sb.git(&w, &["add", "queries"]);
+    sb.git(&w, &["commit", "-qm", "unsent"]);
+    sb.git(&w, &["rm", "-q", B, C]);
+    sb.git(&w, &["commit", "-qm", "unsent deletes"]);
+    write(&mate, B, "theirs\n");
+    fs::remove_file(mate.join(C)).unwrap();
+    publish(&sb, &mate);
+    empty(&w, "queries");
+    asks(&sb, &w, &sb.options(), &[A, D, E]);
+    let back = bring_back(&sb, &w, &sb.options()).unwrap();
+    assert_eq!(back, [A, B, D, E, "queries/mine.sql"]);
+    assert_eq!(read(&w, A).as_deref(), Some("my edit\n"));
+    assert_eq!(read(&w, B).as_deref(), Some("theirs\n"));
+    synced(&sb, &w);
+    let all = [TOML, A, B, D, E, "queries/mine.sql"];
+    assert_eq!(origin(&sb), all);
+    assert_eq!(sb.origin_show(A).as_deref(), Some("my edit\n"));
+}
+
+#[test]
+fn bringing_back_works_below_the_threshold_and_leaves_moved_files() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    remove(&w, &[A]);
+    fs::rename(w.join(B), w.join("queries/new.sql")).unwrap();
+    assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), [A]);
+    assert!(!w.join(B).exists());
+    all_back(&sb, &w, &[A, C, D, E, "queries/new.sql"]);
+}
+
+#[test]
+fn an_ignored_database_comes_back_too_and_whatever_is_in_the_way_stays() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    write(&w, ".gitignore", "*.db3\n");
+    write(&w, "queries/x.db3", "data\n");
+    sb.git(&w, &["add", "-f", "queries/x.db3"]);
+    publish(&sb, &w);
+    sb.git(&w, &["rm", "-rq", "queries"]);
+    sb.git(&w, &["commit", "-qm", "by hand"]);
+    let gone = [&FIVE[..], &["queries/x.db3"]].concat();
+    for (blocker, text, named) in [
+        // Git would call this one identical and say nothing.
+        ("queries/x.db3", "data\n", "queries/x.db3"),
+        ("queries/x.db3-wal", "log\n", "queries/x.db3-wal"),
+        ("queries/a.sql/own.db3", "mine\n", "queries/a.sql"),
+        ("queries", "mine\n", "queries"),
+    ] {
+        write(&w, blocker, text);
+        let head = sb.rev(&w, "HEAD");
+        let index = fs::read(w.join(".git/index")).unwrap();
+        let got = bring_back(&sb, &w, &sb.options()).unwrap_err();
+        assert_eq!(
+            got.to_string(),
+            format!(
+                "{named} is in the way of the files to bring back. Move or rename it, then try \
+                 again. Nothing was overwritten."
+            )
+        );
+        assert_eq!(read(&w, blocker).as_deref(), Some(text));
+        assert!(!w.join(B).exists());
+        assert_eq!(sb.rev(&w, "HEAD"), head);
+        assert!(fs::read(w.join(".git/index")).unwrap() == index);
+        if blocker == "queries" {
+            remove(&w, &["queries"]);
+        } else {
+            empty(&w, "queries");
+        }
+    }
+    assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), gone);
+    assert_eq!(read(&w, "queries/x.db3").as_deref(), Some("data\n"));
+    all_back(&sb, &w, &gone);
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// A git under which the files vanish right before the save stages what is gone.
+    fn vanishing(sb: &Sandbox) -> GitOptions {
+        sb.wrapped(
+            "case \" $* \" in *' add -u '*) [ -n \"$GIT_INDEX_FILE\" ] || rm -rf queries;; esac\n\
+             exec \"$real\" \"$@\"",
+        )
+    }
+
+    #[test]
+    fn files_that_vanish_after_the_first_look_are_asked_about_before_the_push() {
+        for back in [false, true] {
+            let sb = Sandbox::new();
+            let w = five(&sb);
+            let mate = sb.clone_as("mate");
+            sb.teammate(&mate, "queries/new.sql", Some("new\n"));
+            question(&sb, &w, &vanishing(&sb), &FIVE);
+            assert!(has(&sb, &FIVE), "nothing was sent");
+            assert!(w.join("queries/new.sql").exists(), "the pull has landed");
+            let asked = asks(&sb, &w, &sb.options(), &FIVE);
+            if back {
+                assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), FIVE);
+                all_back(&sb, &w, &FIVE);
+            } else {
+                let got = sync(&sb, &w, &sb.options().delete_for_everyone(asked));
+                assert_eq!(got.unwrap(), SyncOutcome::Synced);
+                assert_eq!(origin(&sb), [TOML, "queries/new.sql"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_conflict_met_before_the_question_is_told_with_it() {
+        let sb = Sandbox::new();
+        let w = team(&sb, &[&FIVE[1..], &["snippets/x.sql"]].concat());
+        let mate = sb.clone_as("mate");
+        sb.teammate(&mate, "snippets/x.sql", Some("theirs\n"));
+        write(&w, "snippets/x.sql", "mine\n");
+        let got = sync(&sb, &w, &vanishing(&sb)).unwrap_err();
+        let SyncError::Unconfirmed { deletes, conflicts } = &got else {
+            panic!("nothing was asked: {got:?}");
+        };
+        assert_eq!(deletes.paths(), FIVE);
+        assert_eq!(*conflicts, ["snippets/x.sql"]);
+        let told = "bring them back? There is also a conflict on snippets/x.sql: ";
+        assert!(got.to_string().contains(told), "{got}");
+    }
+
+    #[test]
+    fn links_come_back_as_the_team_has_them() {
+        let sb = Sandbox::new();
+        let w = five(&sb);
+        symlink("a.sql", w.join("queries/link")).unwrap();
+        publish(&sb, &w);
+        empty(&w, "queries");
+        let gone = [&FIVE[..], &["queries/link"]].concat();
+        asks(&sb, &w, &sb.options(), &gone);
+        assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), gone);
+        all_back(&sb, &w, &gone);
+        let tree = ["--git-dir", "origin.git", "ls-tree", "main", "queries/link"];
+        assert!(sb.git(sb.path(), &tree).starts_with("120000 "));
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_folder_is_in_the_way() {
+        let sb = Sandbox::new();
+        let w = five(&sb);
+        let away = sb.path().join("away");
+        fs::rename(w.join("queries"), &away).unwrap();
+        symlink(&away, w.join("queries")).unwrap();
+        let got = bring_back(&sb, &w, &sb.options()).unwrap_err();
+        assert!(
+            matches!(&got, SyncError::BackBlocked { paths } if paths[..] == ["queries"]),
+            "{got:?}"
+        );
+        assert_eq!(fs::read_dir(&away).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn bringing_back_stopped_at_any_call_loses_nothing() {
+        let ready = Sandbox::new();
+        let w = five(&ready);
+        write(&w, A, "my edit\n");
+        ready.git(&w, &["commit", "-qam", "unsent"]);
+        ready.git(&w, &["rm", "-q", B, C]);
+        ready.git(&w, &["commit", "-qm", "by hand"]);
+        empty(&w, "queries");
+        // Counts its calls and is gone from call `at` on, before or after that did its work.
+        let gone_from = |sb: &Sandbox, at: usize, after: bool| {
+            let work = if after { "\"$real\" \"$@\";" } else { "" };
+            sb.wrapped(&format!(
+                "P='{}'\nn=0; [ -e \"$P/n\" ] && read -r n < \"$P/n\"; n=$((n+1)); \
+                 echo $n > \"$P/n\"\n[ $n -gt {at} ] && exit 1\n\
+                 [ $n = {at} ] && {{ {work} exit 1; }}\nexec \"$real\" \"$@\"",
+                sb.path().display()
+            ))
+        };
+        let count = ready.copy(&["w"]);
+        let opts = gone_from(&count, usize::MAX >> 1, false);
+        bring_back(&count, &count.path().join("w"), &opts).unwrap();
+        let calls: usize = read(count.path(), "n").unwrap().trim().parse().unwrap();
+        assert!(calls > 10, "{calls}");
+        let (mut asked, mut finished) = (0, 0);
+        for at in 1..=calls {
+            for after in [false, true] {
+                let what = format!("call {at} of {calls}, after {after}");
+                let sb = ready.copy(&["w"]);
+                let w = sb.path().join("w");
+                let _ = bring_back(&sb, &w, &gone_from(&sb, at, after));
+                match sync(&sb, &w, &sb.options()) {
+                    Err(SyncError::Unconfirmed { .. }) => {
+                        asked += 1;
+                        assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), FIVE, "{what}");
+                        synced(&sb, &w);
+                    }
+                    Ok(SyncOutcome::Synced) => finished += 1,
+                    got => panic!("{what}: {got:?}"),
+                }
+                assert!(has(&sb, &FIVE), "{what}");
+                assert_eq!(sb.origin_show(A).as_deref(), Some("my edit\n"), "{what}");
+                assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{what}");
+            }
+        }
+        assert!(
+            asked > 0 && finished > 0,
+            "{asked} asked, {finished} finished"
+        );
+    }
+}

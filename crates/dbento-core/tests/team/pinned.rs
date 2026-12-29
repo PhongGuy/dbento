@@ -255,7 +255,8 @@ fn what_i_delete_or_rename_is_still_sent_beside_the_team_s_changes() {
     let sb = Sandbox::new();
     sb.origin();
     let mate = sb.clone_as("mate");
-    for name in ["gone", "old", "file"] {
+    // Enough of them stay that the three deletes need no yes.
+    for name in ["gone", "old", "file", "k1", "k2", "k3", "k4"] {
         write(&mate, &format!("queries/{name}"), &format!("{name}\n"));
     }
     commit_all(&sb, &mate);
@@ -276,7 +277,9 @@ fn what_i_delete_or_rename_is_still_sent_beside_the_team_s_changes() {
     assert!(matches!(got, Ok(SyncOutcome::Synced)), "{got:?}");
     let args = ["--git-dir", "origin.git", "ls-tree", "-r", "--name-only"];
     let there = sb.git(sb.path(), &[&args[..], &["main", "queries"]].concat());
-    assert_eq!(there, "queries/file/x.sql\nqueries/new\nqueries/t.sql\n");
+    let kept = "queries/k1\nqueries/k2\nqueries/k3\nqueries/k4\n";
+    let want = format!("queries/file/x.sql\n{kept}queries/new\nqueries/t.sql\n");
+    assert_eq!(there, want);
 }
 
 #[test]

@@ -658,8 +658,26 @@ nothing when:
 - a link stands where the team has a file. A folder may take the place of a query or snippet, once
   it holds a file that syncs, but not that of `dbento.toml`.
 
-Anything else that is gone from these folders is deleted for the team as well, also when a whole
-folder is empty or missing. So put a folder's files back before you sync.
+Anything else that is gone from these folders is deleted for the team as well. Before a sync deletes
+much of what the team has, it stops and asks. It does so when these are missing:
+
+- `dbento.toml`; or
+- five or more files of `queries/` and `snippets/` together; or
+- two or more files that are at least half of the team's files in one of the two folders.
+
+Deletes that an earlier sync saved but could not send count too. A file that only moved or was
+renamed within these folders is not missing, nor is one that git was told not to look at. A file
+that was renamed and edited at once is, and so is one that moved anywhere else.
+
+Until you answer, nothing is sent. You can delete the files for everyone or bring them back. If the
+team changed or deleted some of them meanwhile, those stay as the team has them. In a script, the
+sync stops with exit code 6 and prints the two commands: `dbento team sync --delete <CODE>`, where
+the code stands for just these files, and `dbento team sync --bring-back`, which puts every missing
+file back, even one that needs no question.
+
+Fewer files are deleted without a question. That goes for the only file of a folder, for several
+small deletes in a row once each was sent, and for the few files still missing from a folder that
+you partly refilled. So put a folder's files back before you sync.
 
 After an interrupted sync, the next one puts the files back first. If something else was in their
 place by then, it keeps a copy and says where. If git was cut off and left a lock file, the sync
