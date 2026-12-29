@@ -20,7 +20,8 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AppContext as _, Hsla, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
-    MouseDownEvent, MouseUpEvent, ParentElement as _, TestAppContext, VisualTestContext, px,
+    MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, PlatformInput, Point, TestAppContext,
+    VisualTestContext, px,
 };
 
 // `lite` is production through its red tag; `calm` is untagged.
@@ -1364,9 +1365,32 @@ fn a_key_on_a_focused_button_waits_like_a_click(cx: &mut TestAppContext) {
 enum Half {
     MouseDown,
     MouseUp,
+    RightDown,
+    RightUp,
     /// Never marked as held, as on X11, where a repeat looks like a first press.
     KeyDown(&'static str),
+    /// Marked as held, as Wayland, macOS and Windows mark a repeat.
+    KeyRepeat(&'static str),
     KeyUp(&'static str),
+}
+
+fn mouse_down(button: MouseButton, position: Point<Pixels>) -> PlatformInput {
+    MouseDownEvent {
+        button,
+        position,
+        click_count: 1,
+        ..Default::default()
+    }
+    .to_platform_input()
+}
+fn mouse_up(button: MouseButton, position: Point<Pixels>) -> PlatformInput {
+    MouseUpEvent {
+        button,
+        position,
+        click_count: 1,
+        ..Default::default()
+    }
+    .to_platform_input()
 }
 
 fn send(cx: &mut TestAppContext, s: &Started, half: Half) {
@@ -1375,18 +1399,14 @@ fn send(cx: &mut TestAppContext, s: &Started, half: Half) {
         w.render_frame(cx);
         let position = w.find("approval-approve").bounds().center();
         let input = match half {
-            Half::MouseDown => MouseDownEvent {
-                button: MouseButton::Left,
-                position,
-                click_count: 1,
-                ..Default::default()
-            }
-            .to_platform_input(),
-            Half::MouseUp => MouseUpEvent {
-                button: MouseButton::Left,
-                position,
-                click_count: 1,
-                ..Default::default()
+            Half::MouseDown => mouse_down(MouseButton::Left, position),
+            Half::MouseUp => mouse_up(MouseButton::Left, position),
+            Half::RightDown => mouse_down(MouseButton::Right, position),
+            Half::RightUp => mouse_up(MouseButton::Right, position),
+            Half::KeyRepeat(key) => KeyDownEvent {
+                keystroke: stroke(key),
+                is_held: true,
+                prefer_character_input: false,
             }
             .to_platform_input(),
             Half::KeyDown(key) => KeyDownEvent {
@@ -1429,6 +1449,7 @@ fn a_warning_voids(cx: &mut TestAppContext, down: Half, up: Half) {
     cx.executor().advance_clock(ANSWER_HOLD);
     send(cx, &s, up);
     unanswered(cx, &s, &r, "by a press from before the warning");
+    cx.executor().advance_clock(ANSWER_HOLD);
     send(cx, &s, down);
     send(cx, &s, up);
     assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
@@ -1460,6 +1481,7 @@ fn a_held_key_never_answers(cx: &mut TestAppContext, key: &'static str) {
     }
     send(cx, &s, Half::KeyUp(key));
     unanswered(cx, &s, &r, "by a key held since the hold");
+    cx.executor().advance_clock(ANSWER_HOLD);
     send(cx, &s, Half::KeyDown(key));
     send(cx, &s, Half::KeyUp(key));
     assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
@@ -1490,26 +1512,241 @@ fn a_held_key_whose_focus_moved_answers_nothing(cx: &mut TestAppContext) {
     send(cx, &s, Half::KeyDown("enter"));
     send(cx, &s, Half::KeyUp("enter"));
     unanswered(cx, &s, &r, "by a key held while the focus moved");
+    cx.executor().advance_clock(ANSWER_HOLD);
     send(cx, &s, Half::KeyDown("enter"));
     send(cx, &s, Half::KeyUp("enter"));
     assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+fn activate(cx: &mut TestAppContext, s: &Started) {
+    cx.update_window(s.win, |_, w, _| w.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.is_window_active(), "the window is active");
+    })
+    .unwrap();
+}
+
+/// A whole press, `down` and `up`, that must answer once the hold is over.
+fn answers(cx: &mut TestAppContext, s: &Started, r: &ApprovalRequest, down: Half, up: Half) {
+    cx.executor().advance_clock(ANSWER_HOLD);
+    send(cx, s, down);
+    send(cx, s, up);
+    assert!(store(s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+const ENTER: (Half, Half) = (Half::KeyDown("enter"), Half::KeyUp("enter"));
+
+#[gpui_kit::test]
+fn a_second_button_never_revives_a_void_press(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = note_cleared(cx, &s);
+    send(cx, &s, Half::MouseDown);
+    cx.executor().advance_clock(ANSWER_HOLD);
+    send(cx, &s, Half::RightDown);
+    send(cx, &s, Half::MouseUp);
+    unanswered(cx, &s, &r, "by the press from the hold");
+    send(cx, &s, Half::RightUp);
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+#[gpui_kit::test]
+fn another_button_pressed_elsewhere_voids_the_press(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    send(cx, &s, Half::MouseDown);
+    cx.update_window(s.win, |_, w, cx| {
+        let corner = gpui_kit::point(px(2.), px(2.));
+        w.dispatch_event(mouse_down(MouseButton::Middle, corner), cx);
+    })
+    .unwrap();
+    send(cx, &s, Half::MouseUp);
+    unanswered(cx, &s, &r, "by a press another button broke into");
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+#[gpui_kit::test]
+fn another_button_coming_up_answers_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    send(cx, &s, Half::MouseDown);
+    send(cx, &s, Half::RightUp);
+    unanswered(cx, &s, &r, "by the right button");
+    send(cx, &s, Half::MouseUp);
+    unanswered(cx, &s, &r, "by what is left of the press");
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+#[gpui_kit::test]
+fn a_window_that_becomes_active_starts_the_hold_again(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    activate(cx, &s);
+    send(cx, &s, Half::MouseDown);
+    send(cx, &s, Half::MouseUp);
+    unanswered(cx, &s, &r, "by the click that came with the window");
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+/// Enter was held in another window; its first repeat here comes long after the hold.
+#[gpui_kit::test]
+fn the_first_key_after_the_window_arrives_is_void_however_late(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    activate(cx, &s);
+    cx.executor().advance_clock(ANSWER_HOLD);
+    send(cx, &s, ENTER.0);
+    send(cx, &s, ENTER.1);
+    unanswered(cx, &s, &r, "by a key held in another window");
+    answers(cx, &s, &r, ENTER.0, ENTER.1);
+}
+
+#[gpui_kit::test]
+fn a_focus_moved_after_the_arrival_makes_the_first_key_count(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    activate(cx, &s);
+    cx.update_window(s.win, |_, w, cx| w.press("shift-tab", cx))
+        .unwrap();
+    focus_approve(cx, &s);
+    answers(cx, &s, &r, ENTER.0, ENTER.1);
+}
+
+/// Opens a plain dialog over the approval dialog, closes it again and lets both animations end.
+fn covered_and_back(cx: &mut TestAppContext, s: &Started) {
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            cx.update_window(s.win, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+    };
+    cx.update_window(s.win, |_, w, cx| {
+        w.open_dialog(cx, |dialog, _, _| dialog.child("on top"));
+    })
+    .unwrap();
+    settle(cx);
+    cx.update_window(s.win, |_, w, cx| {
+        assert_eq!(w.find("approval-approve").focused(), Some(false), "covered");
+        w.close_dialog(cx);
+    })
+    .unwrap();
+    settle(cx);
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("approval-approve").focused(), Some(true), "back");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_dialog_closing_on_top_voids_the_first_key(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    covered_and_back(cx, &s);
+    cx.executor().advance_clock(ANSWER_HOLD);
+    send(cx, &s, ENTER.0);
+    send(cx, &s, ENTER.1);
+    unanswered(cx, &s, &r, "by a key held in the dialog on top");
+    answers(cx, &s, &r, ENTER.0, ENTER.1);
+}
+
+/// X11 sends the repeats of a held key as an up and a down, which can arrive apart.
+fn a_split_repeat_never_answers(cx: &mut TestAppContext, seen_down: bool) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    if seen_down {
+        // Back in step with the poll, so the hold starts as the tick ends.
+        cx.executor().advance_clock(APPROVAL_POLL - ANSWER_HOLD);
+        swap_calm(&s);
+        tick(cx);
+        cx.update_window(s.win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        send(cx, &s, ENTER.0);
+    }
+    let gap = ANSWER_HOLD - Duration::from_millis(1);
+    for _ in 0..3 {
+        send(cx, &s, ENTER.1);
+        cx.executor().advance_clock(gap);
+        send(cx, &s, ENTER.0);
+    }
+    send(cx, &s, ENTER.1);
+    unanswered(cx, &s, &r, "by a split repeat");
+    answers(cx, &s, &r, ENTER.0, ENTER.1);
+}
+
+#[gpui_kit::test]
+fn a_split_repeat_of_a_void_key_stays_void(cx: &mut TestAppContext) {
+    a_split_repeat_never_answers(cx, true);
+}
+
+#[gpui_kit::test]
+fn a_split_repeat_of_a_key_never_seen_down_stays_void(cx: &mut TestAppContext) {
+    a_split_repeat_never_answers(cx, false);
+}
+
+#[gpui_kit::test]
+fn a_repeat_of_a_key_never_seen_down_is_void(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    send(cx, &s, Half::KeyRepeat("enter"));
+    send(cx, &s, ENTER.1);
+    unanswered(cx, &s, &r, "by a key held since before");
+    answers(cx, &s, &r, ENTER.0, ENTER.1);
+}
+
+/// The focus comes back and a click follows with no paint between them.
+#[gpui_kit::test]
+fn an_arrival_no_paint_has_seen_voids_the_click(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    cx.update_window(s.win, |_, w, cx| {
+        let position = w.find("approval-approve").bounds().center();
+        let approve = w.focused(cx).unwrap();
+        w.blur(cx);
+        w.render_frame(cx);
+        w.focus(&approve, cx);
+        w.dispatch_event(mouse_down(MouseButton::Left, position), cx);
+        w.dispatch_event(mouse_up(MouseButton::Left, position), cx);
+    })
+    .unwrap();
+    unanswered(cx, &s, &r, "by a click on a dialog that just came back");
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+/// A screen reader's or a driver's click is a left press with no paint inside it, and moves the
+/// focus onto the button as it goes down.
+#[gpui_kit::test]
+fn a_synthetic_click_answers_after_the_hold(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    cx.update_window(s.win, |_, w, cx| {
+        w.press("shift-tab", cx);
+        w.render_frame(cx);
+        let focused = w.find("approval-approve").focused();
+        assert_eq!(focused, Some(false), "the focus is elsewhere");
+        let position = w.find("approval-approve").bounds().center();
+        w.dispatch_event(mouse_down(MouseButton::Left, position), cx);
+        w.dispatch_event(mouse_up(MouseButton::Left, position), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(store(&s).answered(r.id()).unwrap(), "the click answers");
 }
 
 /// The window goes inactive and back while `down` is held; a held key then repeats.
 fn an_inactive_window_voids(cx: &mut TestAppContext, down: Half, up: Half) {
     let s = started(cx, TOML);
     let r = settled(cx, &s);
-    let activate = |cx: &mut TestAppContext| {
-        cx.update_window(s.win, |_, w, _| w.activate_window())
-            .unwrap();
-        cx.run_until_parked();
-        cx.update_window(s.win, |_, w, cx| {
-            w.render_frame(cx);
-            assert!(w.is_window_active(), "the window is active");
-        })
+    activate(cx, &s);
+    // The arrival's own hold and void first key are over before the press under test.
+    cx.executor().advance_clock(ANSWER_HOLD);
+    cx.update_window(s.win, |_, w, cx| w.press("shift-tab", cx))
         .unwrap();
-    };
-    activate(cx);
+    focus_approve(cx, &s);
     send(cx, &s, down);
     VisualTestContext::from_window(s.win, cx).deactivate_window();
     cx.update_window(s.win, |_, w, cx| {
@@ -1517,7 +1754,7 @@ fn an_inactive_window_voids(cx: &mut TestAppContext, down: Half, up: Half) {
         w.render_frame(cx);
     })
     .unwrap();
-    activate(cx);
+    activate(cx, &s);
     if matches!(down, Half::KeyDown(_)) {
         send(cx, &s, down);
     }
@@ -1528,6 +1765,7 @@ fn an_inactive_window_voids(cx: &mut TestAppContext, down: Half, up: Half) {
         &r,
         "by a press from before the window went inactive",
     );
+    cx.executor().advance_clock(ANSWER_HOLD);
     send(cx, &s, down);
     send(cx, &s, up);
     assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");

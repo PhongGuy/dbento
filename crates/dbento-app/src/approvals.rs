@@ -19,9 +19,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Placement, WindowExt, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Bounds, ClickEvent, Div, FocusHandle, InteractiveElement, ParentElement,
-    Pixels, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
-    div, point, px,
+    App, AppContext as _, Bounds, ClickEvent, DispatchPhase, Div, FocusHandle, InteractiveElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, TestSupportExt, Window, canvas, div, point, px,
 };
 
 use crate::confirm::{DIALOG_WIDTH, HIDDEN_NOTE, capped, capped_top, footer, frame, title_row};
@@ -452,8 +452,9 @@ impl Asked {
 
 // Holds the answers back for ANSWER_HOLD after anything that could put a button, or a new
 // meaning, under a press already on its way. Only a press begun and ended outside a hold answers.
-#[derive(Default)]
 struct Hold {
+    // The dialog's content: focus inside it is focus the user can see here.
+    content: FocusHandle,
     buttons: Cell<Option<Bounds<Pixels>>>,
     since: Cell<Option<Instant>>,
     // Whether the mouse press in progress may answer.
@@ -461,13 +462,36 @@ struct Hold {
     // The same for Enter and Space while down, each from its first key down to its key up. Not
     // every platform marks a repeat, so a key already in here is one.
     keys: RefCell<HashMap<String, bool>>,
+    // When each key that could not answer was let go. X11 can split a repeat into an up and a
+    // later down, so the key going down again soon is still the old press.
+    let_go: RefCell<HashMap<String, Instant>>,
     // What the key just let go may do, for the click that follows its key up.
     released: Cell<bool>,
+    // Whether the next Enter or Space is void however late it comes: after an arrival, a key held
+    // elsewhere can start to repeat here only once the hold is over.
+    first_void: Cell<bool>,
     focus: RefCell<Option<FocusHandle>>,
+    inside: Cell<bool>,
     active: Cell<bool>,
 }
 
 impl Hold {
+    fn new(content: FocusHandle) -> Hold {
+        Hold {
+            content,
+            buttons: Cell::default(),
+            since: Cell::default(),
+            mouse: Cell::default(),
+            keys: RefCell::default(),
+            let_go: RefCell::default(),
+            released: Cell::default(),
+            first_void: Cell::default(),
+            focus: RefCell::default(),
+            inside: Cell::default(),
+            active: Cell::default(),
+        }
+    }
+
     fn restart(&self, now: Instant) {
         self.since.set(Some(now));
         self.mouse.set(false);
@@ -488,17 +512,30 @@ impl Hold {
         }
     }
 
-    // Takes the focus and the window's state at each paint; both changes repaint. A mouse press
-    // moves the focus itself, so only a window gone inactive voids that one.
-    fn watch(&self, focus: Option<FocusHandle>, active: bool) {
-        let left = self.active.replace(active) && !active;
+    // Takes the focus and the window's state, at each paint and before each press is judged,
+    // since an event does not wait for a paint. The window becoming active, or the focus coming
+    // in from outside, is an arrival: the dialog must be read before anything answers it.
+    fn watch(&self, window: &Window, cx: &App) {
+        let (focus, active) = (window.focused(cx), window.is_window_active());
+        let inside = self.content.contains_focused(window, cx);
+        let was_active = self.active.replace(active);
+        let was_inside = self.inside.replace(inside);
+        let moved = *self.focus.borrow() != focus;
+        self.focus.replace(focus);
+        let left = was_active && !active;
         if left {
             self.mouse.set(false);
         }
-        if left || *self.focus.borrow() != focus {
+        if left || moved {
             self.void_keys();
         }
-        self.focus.replace(focus);
+        if (active && !was_active) || (inside && !was_inside) {
+            self.first_void.set(true);
+            self.restart(cx.background_executor().now());
+        } else if inside && moved {
+            // A focus the user moved within the dialog shows that they are here.
+            self.first_void.set(false);
+        }
     }
 
     fn over(&self, now: Instant) -> bool {
@@ -507,27 +544,47 @@ impl Hold {
             .is_some_and(|since| now.duration_since(since) >= ANSWER_HOLD)
     }
 
-    fn mouse_down(&self, now: Instant) {
-        self.mouse.set(self.over(now));
+    // A press on the buttons, by any mouse button.
+    fn mouse_down(&self, button: MouseButton, now: Instant) {
+        self.mouse
+            .set(button == MouseButton::Left && self.over(now));
     }
 
-    fn key_down(&self, key: &str, now: Instant) {
-        if matches!(key, "enter" | "space") {
-            let live = self.over(now);
-            self.keys.borrow_mut().entry(key.to_owned()).or_insert(live);
+    // A press anywhere in the window. Only the left button answers, so any other one going down
+    // ends the press in progress.
+    fn pressed(&self, button: MouseButton) {
+        if button != MouseButton::Left {
+            self.mouse.set(false);
         }
     }
 
-    fn key_up(&self, key: &str) {
-        let live = self.keys.borrow_mut().remove(key);
-        self.released.set(live.unwrap_or(false));
+    // `repeat` is the platform's own word that the key was already down.
+    fn key_down(&self, key: &str, repeat: bool, now: Instant) {
+        if !matches!(key, "enter" | "space") {
+            return;
+        }
+        let first = self.first_void.take();
+        let split =
+            (self.let_go.borrow().get(key)).is_some_and(|up| now.duration_since(*up) < ANSWER_HOLD);
+        let live = self.over(now) && !first && !split && !repeat;
+        self.keys.borrow_mut().entry(key.to_owned()).or_insert(live);
+    }
+
+    fn key_up(&self, key: &str, now: Instant) {
+        let live = self.keys.borrow_mut().remove(key) == Some(true);
+        self.released.set(live);
+        if !live {
+            self.let_go.borrow_mut().insert(key.to_owned(), now);
+        }
     }
 
     fn lets_answer(&self, click: &ClickEvent, now: Instant) -> bool {
         let live = match click {
-            ClickEvent::Mouse(_) => self.mouse.take(),
+            // The button that came up may not be the one that went down.
+            ClickEvent::Mouse(_) => self.mouse.take() && click.standard_click(),
             ClickEvent::Keyboard(_) => self.released.take(),
-            ClickEvent::Touch(_) => true,
+            // A tap has no press to judge.
+            ClickEvent::Touch(_) => false,
         };
         live && self.over(now)
     }
@@ -536,7 +593,7 @@ impl Hold {
 /// Opens the modal; `answer` yields the user's decision once. `shown`, `queued` (the pending
 /// requests, this one included) and `deadline` (when a waiting AI call gives up) are read at every
 /// paint, so later readings show. Past the deadline the answers are disabled, and for
-/// [`ANSWER_HOLD`] after a move they are ignored.
+/// [`ANSWER_HOLD`] after a move, or after the window or the focus arrives here, they are ignored.
 pub fn ask_approval(
     shown: Rc<RefCell<Shown>>,
     queued: impl Fn(&App) -> usize + 'static,
@@ -570,7 +627,7 @@ pub fn ask_approval(
         .file_name()
         .map_or(path.clone(), |n| one_line(&n.to_string_lossy()).into());
     let content_focus = focus.clone();
-    let hold = Rc::new(Hold::default());
+    let hold = Rc::new(Hold::new(focus.clone()));
     let body = ScrollHandle::new();
     let warned_before = Cell::new([false; 3]);
     // Built once and shared, since the frame takes a fresh content builder at every paint.
@@ -582,7 +639,7 @@ pub fn ask_approval(
             // The connection's name comes from the request, so it can carry hidden characters too.
             let connection: SharedString = one_line(&now.headline).into();
             drop(now);
-            hold.watch(window.focused(cx), window.is_window_active());
+            hold.watch(window, cx);
             // A warning that appears must be seen before the next answer, so it comes into view.
             let warned = [production, changed || unknown, again];
             let before = warned_before.replace(warned);
@@ -614,6 +671,7 @@ pub fn ask_approval(
                     .h(px(32.))
                     .disabled(done)
                     .on_click(move |click, window, cx| {
+                        hold.watch(window, cx);
                         if !hold.lets_answer(click, cx.background_executor().now()) {
                             return;
                         }
@@ -631,7 +689,7 @@ pub fn ask_approval(
                         window.close_dialog(cx);
                     })
             };
-            let [mouse, key_down, key_up, layout] = [(); 4].map(|()| Rc::clone(&hold));
+            let [mouse, pressed, key_down, key_up, layout] = [(); 5].map(|()| Rc::clone(&hold));
             let queued = queued(cx);
             let queue: Option<SharedString> = (queued > 1).then(|| format!("1 of {queued}").into());
             let theme = cx.theme();
@@ -673,11 +731,34 @@ pub fn ask_approval(
                     .track_focus(&content_focus)
                     // Over the whole dialog, so a key held before the focus reached a button is
                     // known when it repeats there.
-                    .capture_key_down(move |event, _, cx| {
+                    .capture_key_down(move |event, window, cx| {
+                        key_down.watch(window, cx);
                         let now = cx.background_executor().now();
-                        key_down.key_down(&event.keystroke.key, now);
+                        key_down.key_down(&event.keystroke.key, event.is_held, now);
                     })
-                    .capture_key_up(move |event, _, _| key_up.key_up(&event.keystroke.key))
+                    .capture_key_up(move |event, window, cx| {
+                        key_up.watch(window, cx);
+                        let now = cx.background_executor().now();
+                        key_up.key_up(&event.keystroke.key, now);
+                    })
+                    // Takes no space; its paint listens for presses in the whole window.
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, (), window, _| {
+                                let pressed = Rc::clone(&pressed);
+                                window.on_mouse_event(
+                                    move |event: &MouseDownEvent, phase, _, _| {
+                                        if phase == DispatchPhase::Capture {
+                                            pressed.pressed(event.button);
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .size_0(),
+                    )
                     .flex_1()
                     .min_h_0()
                     .child(
@@ -803,8 +884,10 @@ pub fn ask_approval(
                                     .relative()
                                     .flex_none()
                                     .gap_2()
-                                    .capture_any_mouse_down(move |_, _, cx| {
-                                        mouse.mouse_down(cx.background_executor().now());
+                                    .capture_any_mouse_down(move |event, window, cx| {
+                                        mouse.watch(window, cx);
+                                        let now = cx.background_executor().now();
+                                        mouse.mouse_down(event.button, now);
                                     })
                                     .child(
                                         ui::secondary(answer("approval-deny", Decision::Deny))
@@ -861,7 +944,19 @@ fn line_caption(shown: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::line_caption;
+    use super::{ClickEvent, Hold, line_caption};
+    use gpui_kit::{TestAppContext, TouchClickEvent};
+
+    // No platform sends a tap yet, so it cannot come through a window.
+    #[gpui_kit::test]
+    fn a_tap_answers_nothing(cx: &mut TestAppContext) {
+        let hold = Hold::new(cx.update(|cx| cx.focus_handle()));
+        let now = cx.executor().now();
+        hold.since.set(now.checked_sub(super::ANSWER_HOLD));
+        hold.mouse.set(true);
+        let tap = ClickEvent::Touch(TouchClickEvent::default());
+        assert!(!hold.lets_answer(&tap, now), "a tap has no press to judge");
+    }
 
     #[test]
     fn a_trailing_newline_adds_no_line() {
