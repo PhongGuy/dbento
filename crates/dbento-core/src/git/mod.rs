@@ -363,10 +363,11 @@ pub enum SyncError {
     /// An unsettled conflict is kept where a folder for a new one has to be, or the other way
     /// round; the pull did not happen, and a save made before it stays a local commit.
     #[error(
-        "an earlier conflict on {0} has to be settled first{1}; run dbento team resolve {0} \
+        "an earlier conflict on {0} has to be settled first{1}; run dbento team resolve {2} \
          --take-theirs to drop it, or --keep-mine, then sync again",
         crate::display_key(path),
-        your_version(copy.as_deref())
+        your_version(copy.as_deref()),
+        in_command(path)
     )]
     SettleFirst {
         /// The earlier conflict's path relative to the workspace, `/`-separated.
@@ -647,7 +648,7 @@ fn parse_version(line: &str) -> Option<GitVersion> {
 mod tests {
     #[cfg(unix)]
     use super::lock_in;
-    use super::{met_before, parse_version};
+    use super::{SyncError, met_before, parse_version};
     #[cfg(unix)]
     use std::path::PathBuf;
 
@@ -666,6 +667,21 @@ mod tests {
             let said = met_before(&paths);
             let command = format!("dbento team resolve {want} --keep-mine or --take-theirs.");
             assert!(said.ends_with(&command), "{said}");
+        }
+        for (path, want) in cases
+            .iter()
+            .filter_map(|(p, want)| Some((p.first()?, want)))
+            .take(4)
+        {
+            let said = SyncError::SettleFirst {
+                path: (*path).to_owned(),
+                copy: None,
+            }
+            .to_string();
+            assert!(
+                said.contains(&format!(" resolve {want} --take-theirs ")),
+                "{said}"
+            );
         }
     }
 
