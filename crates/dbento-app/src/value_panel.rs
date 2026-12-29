@@ -11,9 +11,9 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, Hsla, ImageSource,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
-    RenderImage, Role, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window, div, img, px,
-    uniform_list,
+    RenderImage, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window,
+    div, img, px, uniform_list,
 };
 
 use crate::export::land_error_text;
@@ -102,6 +102,7 @@ struct Outside {
 // the row's id, so a late file read finds the row again or stages nothing.
 #[derive(Debug, Clone, Copy)]
 struct Target {
+    model: EntityId,
     at: CursorCell,
     run: u64,
     row_id: Option<u64>,
@@ -265,6 +266,17 @@ impl ValuePanel {
     pub fn drafts_for(&self, tab: EntityId) -> usize {
         let live = self.tab.as_ref().map(Entity::entity_id) == Some(tab) && self.pinned().is_some();
         usize::from(live) + self.parked.iter().filter(|(t, _)| *t == tab).count()
+    }
+
+    /// The editor and text of each draft `drafts_for` counts, which tell a changed or replaced
+    /// draft from the one seen before.
+    pub fn draft_texts(&self, tab: EntityId, cx: &App) -> Vec<(EntityId, SharedString)> {
+        let followed = self.tab.as_ref().map(Entity::entity_id) == Some(tab);
+        let live = self.draft.iter().filter(|d| followed && d.dirty);
+        let parked = self.parked.iter().filter(|(t, _)| *t == tab);
+        live.chain(parked.map(|(_, d)| d))
+            .map(|d| (d.editor.entity_id(), d.editor.read(cx).value()))
+            .collect()
     }
 
     /// Unapplied drafts held for every tab, live and parked.
@@ -530,7 +542,12 @@ impl ValuePanel {
                 (at, self.key?.run, row_id)
             }
         };
-        (m.run_id() == run && model_block(m, &at).is_none()).then_some(Target { at, run, row_id })
+        (m.run_id() == run && model_block(m, &at).is_none()).then_some(Target {
+            model: model.entity_id(),
+            at,
+            run,
+            row_id,
+        })
     }
 
     /// Asks where to save the shown value and writes it whole there, never opening the file;
@@ -654,8 +671,18 @@ impl ValuePanel {
             Ok(bytes) => bytes,
             Err(e) => return self.file_failed(e.to_string(), cx),
         };
-        let Target { at, run, row_id } = target;
-        let staged = self.followed_model(cx).is_some_and(|model| {
+        let Target {
+            model: asked,
+            at,
+            run,
+            row_id,
+        } = target;
+        // Runs count from one on every tab, so the tab followed by now is compared too.
+        let followed = self.followed_model(cx);
+        let staged = followed.is_some_and(|model| {
+            if model.entity_id() != asked {
+                return false;
+            }
             model.update(cx, |m, cx| {
                 let Some(row) = draft_row(m, at.row, row_id) else {
                     return false;

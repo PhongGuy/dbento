@@ -6,6 +6,7 @@ use crate::{JumpSpec, SshAuth, Workspace};
 
 fn tunnelled(name: &str, ssh: SshDraft) -> ImportedConnection {
     let (draft, _) = ConnectionDraft::postgres(pg_fields("localhost"), false)
+        .unwrap()
         .with_ssh(ssh)
         .unwrap();
     ImportedConnection::new(

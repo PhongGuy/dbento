@@ -25,19 +25,27 @@ const READS: [&str; 18] = [
     "getParameter",
     "explain",
 ];
-const WRITES: [&str; 12] = [
+// The lower-case names are aliases the server still takes.
+const WRITES: [&str; 19] = [
     "insert",
     "update",
     "delete",
+    "bulkWrite",
     "findAndModify",
+    "findandmodify",
     "create",
     "drop",
     "dropDatabase",
     "createIndexes",
     "dropIndexes",
+    "deleteIndexes",
     "renameCollection",
     "collMod",
+    "convertToCapped",
+    "cloneCollectionAsCapped",
     "mapReduce",
+    "mapreduce",
+    "applyOps",
 ];
 
 /// What `op` does, known before it runs; `transaction_control` is always false.
@@ -95,7 +103,7 @@ fn holds_out_or_merge(value: &Bson) -> bool {
 }
 
 // One entry per many-document statement with an empty or missing filter, in
-// statement order, plus `Drop` for the two drop commands.
+// statement order, plus `Drop` for a command that removes a collection or a database.
 fn unguarded(name: &str, command: &Document) -> Vec<Unguarded> {
     let statements = |key| match command.get(key) {
         Some(Bson::Array(items)) => items.iter().filter_map(Bson::as_document).collect(),
@@ -104,21 +112,46 @@ fn unguarded(name: &str, command: &Document) -> Vec<Unguarded> {
     match name {
         "update" => statements("updates")
             .into_iter()
-            .filter(|s| empty_filter(s) && s.get("multi") == Some(&Bson::Boolean(true)))
+            .filter(|s| empty_filter(s, "q") && multi(s))
             .map(|_| Unguarded::UpdateAllDocuments)
             .collect(),
         "delete" => statements("deletes")
             .into_iter()
-            .filter(|s| empty_filter(s) && s.get("limit").is_some_and(|l| !is_nonzero_number(l)))
+            .filter(|s| {
+                empty_filter(s, "q") && s.get("limit").is_some_and(|l| !is_nonzero_number(l))
+            })
             .map(|_| Unguarded::DeleteAllDocuments)
             .collect(),
+        "bulkWrite" => statements("ops")
+            .into_iter()
+            .filter(|op| empty_filter(op, "filter") && multi(op))
+            .filter_map(|op| {
+                if op.contains_key("delete") {
+                    Some(Unguarded::DeleteAllDocuments)
+                } else if op.contains_key("update") {
+                    Some(Unguarded::UpdateAllDocuments)
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        // `true`, or the UUID of the collection in the way, drops what already has the new name.
+        "renameCollection" => match command.get("dropTarget") {
+            None | Some(Bson::Boolean(false) | Bson::Null) => vec![],
+            Some(_) => vec![Unguarded::Drop],
+        },
         "drop" | "dropDatabase" => vec![Unguarded::Drop],
         _ => vec![],
     }
 }
 
-fn empty_filter(statement: &Document) -> bool {
-    match statement.get("q") {
+// The server takes nothing but a boolean here, and reads null as false.
+fn multi(statement: &Document) -> bool {
+    statement.get("multi") == Some(&Bson::Boolean(true))
+}
+
+fn empty_filter(statement: &Document, key: &str) -> bool {
+    match statement.get(key) {
         None => true,
         Some(Bson::Document(q)) => q.is_empty(),
         Some(_) => false,

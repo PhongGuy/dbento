@@ -23,6 +23,7 @@ mod cli_import_dbeaver;
 mod cli_import_dbeaver_e2e;
 mod cli_import_e2e;
 mod cli_import_mysql_e2e;
+mod cli_import_secrets;
 mod cli_interrupt;
 mod cli_libsql;
 mod cli_mcp;

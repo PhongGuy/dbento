@@ -677,11 +677,7 @@ async fn reply_rows(
         let command = sendable(&statement.op, shared.timeout)?;
         let database = script.client.database(&shared.database_of(statement));
         let owner = Arc::clone(shared);
-        let step = async move {
-            counted(&database, command, writes)
-                .await
-                .map_err(|e| owner.failure(e, writes))
-        };
+        let step = async move { counted(&database, command, writes, &owner).await };
         let group = script
             .cancel
             .guard(shared.deadline(shared.first_step(writes, step)))
