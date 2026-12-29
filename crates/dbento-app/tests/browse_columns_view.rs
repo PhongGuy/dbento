@@ -59,13 +59,16 @@ fn plain_text_asks_a_number_for_equality(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_right_click_in_a_field_opens_no_grid_menu(cx: &mut TestAppContext) {
+fn a_right_click_in_a_field_opens_it_and_no_grid_menu(cx: &mut TestAppContext) {
     let o = browsed(cx, "t");
     cx.update_window(o.win, |_, w, cx| w.right_click((FIELD, 1usize), cx))
         .unwrap();
     cx.run_until_parked();
     assert!(!present(cx, o.win, "header-menu-copy-name"));
     assert!(!present(cx, o.win, "grid-menu-export"));
+    assert_eq!(open_field(cx, &o), Some(1), "it opens the field instead");
+    cx.simulate_input(o.win, "bob");
+    assert_eq!(typed(cx, &o), "bob");
 }
 
 #[gpui_kit::test]

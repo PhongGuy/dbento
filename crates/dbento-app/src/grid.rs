@@ -18,7 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, Edges, Entity, Focusable as _, FontWeight,
     InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, ParentElement, Pixels, Role, ScrollHandle, SharedString,
+    MouseMoveEvent, ParentElement, Pixels, Role, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, Styled, TestSupportExt, Window, canvas, div, fill, point, px, size,
 };
 
@@ -152,6 +152,9 @@ pub struct FilterField {
     /// Whether the header being drawn still owes the space right of its columns the row's band.
     /// The kit asks for that space in every body row too, which must draw none.
     pub band: bool,
+    /// Whether the header being drawn has drawn the open field. It draws only the columns in
+    /// view, and the input takes no keys while nothing draws it.
+    pub drawn: bool,
 }
 
 /// The advance of one monospace character at the grid's font size.
@@ -758,10 +761,14 @@ impl TableDelegate for ResultsDelegate {
         // The gutter is the header's first cell, so it tells the space after the last one.
         if let Some(filter) = self.filter.as_mut().filter(|_| col_ix == 0) {
             filter.band = fields;
+            filter.drawn = false;
         }
-        let divider = self
-            .data(col_ix, cx)
-            .map(|data| self.divider(data, cx).into_any_element());
+        let data = self.data(col_ix, cx);
+        let open = data.filter(|&data| self.is_live(data, window, cx));
+        if let Some(filter) = self.filter.as_mut().filter(|_| open.is_some()) {
+            filter.drawn = true;
+        }
+        let divider = data.map(|data| self.divider(data, cx).into_any_element());
         if !fields {
             return self.name_cell(col_ix, divider, cx);
         }
@@ -779,14 +786,27 @@ impl TableDelegate for ResultsDelegate {
                     .child(self.name_cell(col_ix, None, cx)),
             )
             .child(self.filter_cell(col_ix, window, cx))
-            // Last, so the field's background does not cover its lower half.
+            // After the field, whose background would cover its lower half.
             .children(divider)
+            // Over the divider, which runs where the right side of the border goes.
+            .when(open.is_some(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(name_height + px(1.))
+                        .bottom_0()
+                        .left(-CELL_PADDING.left)
+                        .right(px(1.) - Self::header_edge(cx))
+                        .border_1()
+                        .border_color(cx.theme().primary),
+                )
+            })
             .into_any_element()
     }
 
     fn render_last_empty_col(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let rest = h_flex().w_3().h_full().flex_shrink_0();
@@ -795,14 +815,17 @@ impl TableDelegate for ResultsDelegate {
             return rest;
         }
         let row = settings::active_metrics(cx).grid_row;
-        rest.flex_grow_1().relative().child(
-            filter_band(cx)
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(row - px(1.))
-                .h(row),
-        )
+        rest.flex_grow_1()
+            .relative()
+            .child(
+                filter_band(cx)
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(row - px(1.))
+                    .h(row),
+            )
+            .children(self.field_out_of_view(window, cx))
     }
 
     fn render_td(
@@ -1035,12 +1058,69 @@ fn filter_band(cx: &App) -> Div {
         .bg(theme::editor_fill(cx))
 }
 
+/// The keys of an open filter field.
+fn filter_keys(field: Stateful<Div>) -> Stateful<Div> {
+    field
+        .key_context("ColumnFilter")
+        // The input passes Left and Right on at the ends of its text; bindings of ours would
+        // take them from the caret, so they stop here before the grid's cursor moves.
+        .on_action(|_: &SelectPrevColumn, _, _| {})
+        .on_action(|_: &SelectNextColumn, _, _| {})
+}
+
+/// What a filter field is read out as; `pending` is a typed text that is not applied.
+fn field_label(name: &str, text: &str, error: Option<FilterTextError>, pending: bool) -> String {
+    let mut label = format!("Filter {name}");
+    if !text.trim().is_empty() {
+        _ = write!(label, ": {text}");
+    }
+    if let Some(e) = error {
+        _ = write!(label, ", {e}");
+    }
+    if pending {
+        label.push_str(", not applied yet");
+    }
+    label
+}
+
 impl ResultsDelegate {
     /// Whether the header shows the filter row: the result has one and the setting is on.
     pub fn filter_row(&self, cx: &App) -> bool {
         self.filter.is_some()
             && self.model.read(cx).can_filter_columns(self.stmt)
             && settings_store::store(cx).is_none_or(|s| s.read(cx).get().column_filters)
+    }
+
+    /// Whether data column `data`'s field draws the input: it is open and typing goes to it, or
+    /// to the input's right-click menu, which takes the focus but acts on a drawn input only.
+    fn is_live(&self, data: usize, window: &Window, cx: &App) -> bool {
+        self.filter.as_ref().is_some_and(|f| {
+            f.open == Some(data) && f.input.read(cx).has_selection_focus(window, cx)
+        })
+    }
+
+    /// The input of an open field that no header cell drew, clipped to nothing: it still gets the
+    /// keys, and typing scrolls its column back into view.
+    fn field_out_of_view(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        let filter = self.filter.as_ref().filter(|f| !f.drawn)?;
+        let data = filter.open.filter(|&data| self.is_live(data, window, cx))?;
+        let m = self.model.read(cx);
+        let name = m.browse_column(self.stmt, data)?;
+        let (text, error) = m.field_at(self.stmt, data)?;
+        let field = filter_keys(div().id(("column-filter-away", data)))
+            .role(Role::Group)
+            .aria_label(field_label(name, text, error, false))
+            .test_support()
+            .absolute()
+            .size_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(MIN_COL_WIDTH)
+                    .h(settings::active_metrics(cx).grid_row)
+                    .child(Input::new(&filter.input).appearance(false)),
+            );
+        Some(field.into_any_element())
     }
 
     /// The filter row's part of a header cell: the search icon over the row numbers, the live
@@ -1078,20 +1158,11 @@ impl ResultsDelegate {
             return base.child(layer).into_any_element();
         };
         let blank = text.trim().is_empty();
-        let mut label = format!("Filter {}", info.name());
-        if !blank {
-            _ = write!(label, ": {text}");
-        }
-        if let Some(e) = error {
-            _ = write!(label, ", {e}");
-        }
         // The open field is still being typed in; a mistake has words of its own.
         let pending = error.is_none()
             && filter.open != Some(data)
             && self.model.read(cx).field_pending(self.stmt, data);
-        if pending {
-            label.push_str(", not applied yet");
-        }
+        let label = field_label(info.name(), text, error, pending);
         let theme = cx.theme();
         // A text still being typed is no mistake yet.
         let color = match error {
@@ -1101,10 +1172,9 @@ impl ResultsDelegate {
             Some(_) => theme.danger,
         };
         let numeric = numeric_column(info);
-        // The input's right-click menu takes the focus but acts on a drawn input only.
-        let live =
-            filter.open == Some(data) && filter.input.read(cx).has_selection_focus(window, cx);
+        let live = self.is_live(data, window, cx);
         let opener = Rc::clone(&filter.opener);
+        let menu_opener = Rc::clone(&filter.opener);
         let menu_target = Rc::clone(&self.menu_target);
         let layer = layer
             .id(("column-filter-area", data))
@@ -1118,27 +1188,24 @@ impl ResultsDelegate {
                 cx.stop_propagation();
             })
             .on_click(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, move |_, _, _| {
+            // The input's own menu needs a press on the drawn input, so the first one opens the
+            // field only.
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                 menu_target.set(GridTarget::Field);
+                if !live {
+                    menu_opener(data, window, cx);
+                }
             })
             .when(pending, |d| {
-                d.tooltip(|window, cx| theme::tooltip("Press Enter to filter", window, cx))
+                let how = if blank {
+                    "Press Enter to clear"
+                } else {
+                    "Press Enter to filter"
+                };
+                d.tooltip(move |window, cx| theme::tooltip(how, window, cx))
             })
             .when_some(error, |d, e| {
                 d.tooltip(move |window, cx| theme::tooltip(e.to_string(), window, cx))
-            })
-            .when(live, |d| {
-                // One pixel short on the right, where the column divider runs.
-                d.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .right(px(1.))
-                        .border_1()
-                        .border_color(theme.primary),
-                )
             });
         let content = if live {
             Input::new(&filter.input)
@@ -1167,12 +1234,7 @@ impl ResultsDelegate {
                 })
                 .into_any_element()
         };
-        base.id(("column-filter", data))
-            .key_context("ColumnFilter")
-            // The input passes Left and Right on at the ends of its text; bindings of ours would
-            // take them from the caret, so they stop here before the grid's cursor moves.
-            .on_action(|_: &SelectPrevColumn, _, _| {})
-            .on_action(|_: &SelectNextColumn, _, _| {})
+        filter_keys(base.id(("column-filter", data)))
             .role(Role::Group)
             .aria_label(label)
             .test_support()

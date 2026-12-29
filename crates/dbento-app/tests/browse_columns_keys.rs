@@ -1,8 +1,8 @@
 //! Keys in a browsed table's filter row: what they do there and what never reaches the grid.
 use crate::support::filter::{
-    FIELD, browsed, editing, grid_focused, landed, open_field, selection, typed,
+    FIELD, browsed, conditions, editing, grid_focused, landed, open_field, pane, selection, typed,
 };
-use crate::support::{click_id, label_of, launched, opened, present, wait_real};
+use crate::support::{Opened, click_id, label_of, launched, opened, present, wait_real};
 use dbento_app::keymap;
 use dbento_app::settings_store;
 use dbento_core::RelationKind;
@@ -123,20 +123,26 @@ fn no_grid_binding_reaches_an_input_inside_the_grid() {
     }
 }
 
-#[gpui_kit::test]
-fn tab_scrolls_a_field_into_view(cx: &mut TestAppContext) {
+/// A table of 40 number columns, too wide for the window.
+fn wide(cx: &mut TestAppContext) -> Opened {
     let columns: Vec<String> = (0..40).map(|i| format!("column_{i} INTEGER")).collect();
-    let wide = format!(
+    let setup = format!(
         "CREATE TABLE wide({}, PRIMARY KEY(column_0)); INSERT INTO wide(column_0) VALUES (1);",
         columns.join(", ")
     );
-    let o = launched(cx, &wide, "");
+    let o = launched(cx, &setup, "");
     o.open_relation(cx, "wide", RelationKind::Table);
     let model = o.model(cx);
     wait_real(cx, "the browse", |cx| {
         model.read_with(cx, |m, _| m.browse_result() && !m.running())
     });
     cx.run_until_parked();
+    o
+}
+
+#[gpui_kit::test]
+fn tab_scrolls_a_field_into_view(cx: &mut TestAppContext) {
+    let o = wide(cx);
     click_id(cx, o.win, (FIELD, 0usize));
     assert!(!present(cx, o.win, (FIELD, 39usize)), "far to the right");
     for _ in 0..39 {
@@ -278,4 +284,55 @@ fn no_other_binding_takes_a_fields_keys_on_any_system() {
             }
         }
     }
+}
+
+/// Scrolls `wide` to its last column, which takes the open field of column 1 out of the header.
+fn scroll_away(cx: &mut TestAppContext, o: &Opened) {
+    let table = pane(cx, o).read_with(cx, |p, _| p.table().clone());
+    table.update(cx, |t, cx| t.scroll_to_col(40, cx));
+    assert!(!present(cx, o.win, (FIELD, 1usize)), "out of view");
+    assert_eq!(open_field(cx, o), Some(1), "still open");
+}
+
+#[gpui_kit::test]
+fn typing_in_a_field_scrolled_out_of_view_brings_it_back(cx: &mut TestAppContext) {
+    let o = wide(cx);
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_input(o.win, "6");
+    for (paste, holds) in [(false, "69"), (true, "696")] {
+        scroll_away(cx, &o);
+        if paste {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("6".into()));
+            cx.simulate_keystrokes(o.win, "secondary-v");
+        } else {
+            cx.simulate_input(o.win, "9");
+        }
+        assert!(present(cx, o.win, (FIELD, 1usize)), "back in view");
+        assert_eq!(typed(cx, &o), holds);
+        assert_eq!(
+            label_of(cx, o.win, (FIELD, 1usize)),
+            Some(format!("Filter column_1: {holds}"))
+        );
+    }
+    scroll_away(cx, &o);
+    cx.simulate_keystrokes(o.win, "enter");
+    landed(cx, &o, 0);
+    assert_eq!(conditions(cx, &o), ["column_1 696"]);
+    assert_eq!(open_field(cx, &o), Some(1));
+    assert!(present(cx, o.win, (FIELD, 1usize)));
+}
+
+#[gpui_kit::test]
+fn a_refused_enter_brings_its_field_back_into_view(cx: &mut TestAppContext) {
+    let o = wide(cx);
+    let run = o.model(cx).read_with(cx, |m, _| m.run_id());
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_input(o.win, "abc");
+    scroll_away(cx, &o);
+    cx.simulate_keystrokes(o.win, "enter");
+    assert!(present(cx, o.win, (FIELD, 1usize)), "back in view");
+    assert_eq!(typed(cx, &o), "abc");
+    assert_eq!(o.model(cx).read_with(cx, |m, _| m.run_id()), run);
+    cx.simulate_input(o.win, "d");
+    assert_eq!(typed(cx, &o), "abcd", "it still has the keys");
 }

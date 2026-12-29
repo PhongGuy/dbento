@@ -290,20 +290,28 @@ fn a_bad_value_that_shows_nowhere_is_told_under_the_where_bar(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn a_reason_shown_in_its_field_replaces_the_one_under_the_where_bar(cx: &mut TestAppContext) {
+fn a_refused_enter_tells_its_reason_in_words_until_it_is_corrected(cx: &mut TestAppContext) {
     let o = browsed(cx, "t");
-    let model = o.model(cx);
+    let on_n = "the filter on n: this column holds numbers (typed: abc)";
     click_id(cx, o.win, (FIELD, 2usize));
-    cx.simulate_input(o.win, "abc");
-    model.update(cx, |m, cx| m.refuse_draft(cx));
-    assert!(present(cx, o.win, "browse-filter-error"));
-    cx.simulate_keystrokes(o.win, "enter");
-    assert!(!present(cx, o.win, "browse-filter-error"));
-    assert_eq!(
-        (open_field(cx, &o), typed(cx, &o).as_str()),
-        (Some(2), "abc")
-    );
-    assert!(field_focused(cx, &o));
+    for way in ["escape", "backspace"] {
+        cx.simulate_input(o.win, "abc");
+        assert_eq!(reason(cx, &o), None, "nothing is refused while typing");
+        cx.simulate_keystrokes(o.win, "enter");
+        assert_eq!(reason(cx, &o).as_deref(), Some(on_n), "{way}");
+        assert_eq!(
+            (open_field(cx, &o), typed(cx, &o).as_str()),
+            (Some(2), "abc")
+        );
+        assert!(field_focused(cx, &o));
+        if way == "escape" {
+            cx.simulate_keystrokes(o.win, "escape");
+        } else {
+            cx.simulate_keystrokes(o.win, "backspace backspace backspace");
+            cx.simulate_input(o.win, "5");
+        }
+        assert_eq!(reason(cx, &o), None, "{way} takes the reason away");
+    }
 }
 
 // The focus is on nothing drawn once the chip is gone, so the grid must take it.

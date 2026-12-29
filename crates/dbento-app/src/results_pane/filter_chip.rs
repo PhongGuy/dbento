@@ -3,7 +3,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
-use gpui_kit::{App, ClickEvent, Context, Styled as _, Window};
+use gpui_kit::{App, ClickEvent, Context, ParentElement as _, Styled as _, Window, div, px};
 
 use super::{ResultView, ResultsPane};
 use crate::{settings_store, theme, ui};
@@ -31,16 +31,25 @@ impl ResultsPane {
     }
 
     /// The chip that counts the applied column filters and clears them, typed texts included,
-    /// but not the WHERE text; None without any.
-    pub(super) fn column_filters_chip(&self, cx: &Context<Self>) -> Option<Button> {
+    /// but not the WHERE text; None without any. A `short` one shows the count and a cross.
+    pub(super) fn column_filters_chip(&self, short: bool, cx: &Context<Self>) -> Option<Button> {
         let n = self.model.read(cx).column_filters().len();
         (n > 0).then(|| {
-            text_button("column-filters-clear", format!("Clear {}", filters_text(n))).on_click(
-                cx.listener(|this, e, window, cx| {
-                    this.leave_button(e, window, cx);
-                    this.model.update(cx, |m, cx| m.clear_column_filters(cx));
-                }),
-            )
+            let words = format!("Clear {}", filters_text(n));
+            let id = "column-filters-clear";
+            let chip = if short {
+                let cross = ui::icon(ui::Icons::X, px(12.), cx.theme().muted_foreground);
+                let counted = div().flex().items_center().gap_1();
+                ghost_button(id, words.clone())
+                    .child(counted.child(n.to_string()).child(cross))
+                    .tooltip(words)
+            } else {
+                text_button(id, words)
+            };
+            chip.on_click(cx.listener(|this, e, window, cx| {
+                this.leave_button(e, window, cx);
+                this.model.update(cx, |m, cx| m.clear_column_filters(cx));
+            }))
         })
     }
 
@@ -100,11 +109,15 @@ impl ResultsPane {
 
 /// A ghost text button as tall as the tool buttons.
 fn text_button(id: &'static str, label: String) -> Button {
+    ghost_button(id, label.clone()).label(label)
+}
+
+/// A ghost button as tall as the tool buttons, read out as `label`.
+fn ghost_button(id: &'static str, label: String) -> Button {
     ui::accessibility_id(Button::new(id), id)
         .ghost()
         .xsmall()
         .h(ui::TOOL_HEIGHT)
         .flex_none()
-        .accessibility_label(label.clone())
-        .label(label)
+        .accessibility_label(label)
 }

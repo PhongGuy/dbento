@@ -405,6 +405,10 @@ fn keyed_tip(
         .into_any_element()
 }
 
+/// The room the WHERE bar keeps for its text before the chip beside it gives up its words, and
+/// the bar its icon.
+const WHERE_ROOM: Pixels = px(160.);
+
 /// How far a one-line bar has collapsed to fit, out of `N` levels, with the widths that made
 /// it collapse and a hash of the contents they were measured with.
 struct Collapse<const N: usize> {
@@ -1072,6 +1076,7 @@ pub struct ResultsPane {
     tick: Option<Task<()>>,
     footer: Collapse<FOOTER_LEVELS>,
     strip: Collapse<STRIP_LEVELS>,
+    where_bar: Collapse<1>,
     _observe: Subscription,
     _mirror: Subscription,
     _filter: [Subscription; 2],
@@ -1097,6 +1102,7 @@ impl ResultsPane {
                 input: filter_field.clone(),
                 opener: Self::field_opener(cx.weak_entity()),
                 band: false,
+                drawn: false,
             }),
         };
         let table = cx.new(|cx| {
@@ -1247,6 +1253,7 @@ impl ResultsPane {
             tick: None,
             footer: Collapse::new(),
             strip: Collapse::new(),
+            where_bar: Collapse::new(),
             _observe: observe,
             _mirror: mirror,
             _filter: [enter, applied],
@@ -2020,7 +2027,13 @@ impl ResultsPane {
 
     /// The WHERE row of a browse tab, with the column filters' chip at its end and the refused
     /// filters' error under it.
-    fn filter_row(&self, cx: &Context<Self>) -> AnyElement {
+    fn filter_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        // The bar gives its text room by shortening the chip, whose count sets how much it takes.
+        let filters = self.model.read(cx).column_filters().len();
+        let level = self.where_bar.level_for(filters as u64);
+        let input_width = Rc::new(Cell::new(None));
+        let measured = Rc::clone(&input_width);
+        let pane = cx.entity().downgrade();
         let dim = theme::dim(cx);
         let theme = cx.theme();
         let (border, accent, danger, muted) = (
@@ -2041,6 +2054,7 @@ impl ResultsPane {
                 .items_start()
                 .gap_2()
                 .px_3()
+                .py_0p5()
                 .border_b_1()
                 .border_color(border)
                 .child(
@@ -2048,12 +2062,16 @@ impl ResultsPane {
                         .id("browse-filter-error")
                         .aria_label(e.to_owned())
                         .test_support()
+                        // As tall as the button beside it, so a reason of one line is level
+                        // with its words.
+                        .flex()
                         .flex_1()
+                        .items_center()
+                        .min_h(ui::TOOL_HEIGHT)
                         .min_w_0()
-                        .py_1()
                         .text_xs()
                         .text_color(danger)
-                        .child(e.to_owned()),
+                        .child(div().min_w_0().child(e.to_owned())),
                 )
                 .children(self.remove_misfits_button(cx))
         });
@@ -2063,13 +2081,20 @@ impl ResultsPane {
             .flex()
             .flex_none()
             .items_center()
-            .gap_2()
+            .map(|d| {
+                if level > 0 {
+                    d.gap_1().px_2()
+                } else {
+                    d.gap_2().px_3()
+                }
+            })
             .h(px(32.))
-            .px_3()
             .bg(raised)
             .border_b_1()
             .border_color(border)
-            .child(ui::icon(ui::Icons::Funnel, px(14.), dim))
+            .when(level == 0, |d| {
+                d.child(ui::icon(ui::Icons::Funnel, px(14.), dim))
+            })
             .child(
                 div()
                     .id("browse-filter-where")
@@ -2088,6 +2113,7 @@ impl ResultsPane {
                     .test_support()
                     .flex_1()
                     .min_w_0()
+                    .on_prepaint(move |bounds, _, _| measured.set(Some(bounds.size.width)))
                     .child(
                         // Borderless, in the grid's mono, so the bar reads as one raised strip.
                         Input::new(&self.filter)
@@ -2107,7 +2133,19 @@ impl ResultsPane {
                         .on_click(cx.listener(|this, _, window, cx| this.clear_filter(window, cx))),
                 )
             })
-            .children(self.column_filters_chip(cx));
+            .children(self.column_filters_chip(level > 0, cx))
+            // The input prepaints first, so what the rest takes is known with the row's width.
+            .on_prepaint(move |bounds, _, cx| {
+                let Some(input) = input_width.get() else {
+                    return;
+                };
+                let width = bounds.size.width;
+                let _ = pane.update(cx, |p, cx| {
+                    if p.where_bar.fit(level, width - input + WHERE_ROOM, width) {
+                        notify_after_frame(cx.entity().downgrade(), cx);
+                    }
+                });
+            });
         div()
             .flex()
             .flex_col()

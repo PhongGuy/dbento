@@ -431,3 +431,37 @@ fn the_chip_of_a_held_tab_leaves_a_refused_where_text_alone(cx: &mut TestAppCont
         }
     }
 }
+
+#[gpui_kit::test]
+fn the_chip_shortens_before_the_where_bar_does(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    o.model(cx).update(cx, |m, cx| {
+        m.set_column_draft("name", "ann", cx);
+        m.set_column_draft("id", "1", cx);
+        assert!(m.apply_filters("id < 3", cx));
+    });
+    landed(cx, &o, 1);
+    let widths = |cx: &mut TestAppContext, width: f32| {
+        cx.simulate_window_resize(o.win, size(px(width), px(700.)));
+        // The width is known after one frame and drawn for in the next.
+        for _ in 0..3 {
+            present(cx, o.win, "browse-filter");
+        }
+        assert_eq!(
+            label_of(cx, o.win, "column-filters-clear").as_deref(),
+            Some("Clear 2 column filters"),
+            "at {width}"
+        );
+        cx.update_window(o.win, |_, w, cx| {
+            w.render_frame(cx);
+            let width = |id: &'static str| w.find(id).bounds().size.width;
+            (width("browse-filter-input"), width("column-filters-clear"))
+        })
+        .unwrap()
+    };
+    let (_, full) = widths(cx, 1_400.);
+    let (input, short) = widths(cx, 480.);
+    assert!(input >= px(120.), "room to type: {input:?}");
+    assert!(short < full / 2., "{short:?} of {full:?}");
+    assert_eq!(widths(cx, 1_400.).1, full, "the words come back");
+}

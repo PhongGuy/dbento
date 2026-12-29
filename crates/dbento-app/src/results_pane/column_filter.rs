@@ -62,7 +62,7 @@ impl ResultsPane {
     }
 
     /// Enter in a field: browses with the WHERE bar's text and every field. A text that its
-    /// column does not take runs nothing and shows why, in its field or else under the WHERE bar.
+    /// column does not take runs nothing: its field opens and the WHERE bar says why.
     pub fn run_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let asked_from = self
             .open_filter_column(cx)
@@ -78,9 +78,8 @@ impl ResultsPane {
         let ran = self.model.update(cx, |m, cx| m.apply_filters(&text, cx));
         let m = self.model.read(cx);
         if let Some(bad) = m.bad_draft().filter(|_| !ran).map(str::to_owned) {
-            if !self.open_field_named(&bad, window, cx) {
-                self.model.update(cx, |m, cx| m.refuse_draft(cx));
-            }
+            self.open_field_named(&bad, window, cx);
+            self.model.update(cx, |m, cx| m.refuse_draft(cx));
             return;
         }
         let question = m
@@ -215,22 +214,18 @@ impl ResultsPane {
             || (self.filter_field.read(cx).focus_handle(cx)).is_focused(window)
     }
 
-    /// Opens the field of the table column `name` with the caret at the end; false when it
+    /// Opens the field of the table column `name` with the caret at the end; nothing when it
     /// cannot show.
-    fn open_field_named(
-        &mut self,
-        name: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn open_field_named(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ix, data)) = self.named_field(name, cx) else {
-            return false;
+            return;
         };
         // Enter on the refused field itself leaves the caret where the mistake is.
-        if self.open_filter_column(cx) != Some(data) || !self.filter_focused(window, cx) {
+        if self.open_filter_column(cx) == Some(data) && self.filter_focused(window, cx) {
+            self.table.update(cx, |t, cx| t.scroll_to_col(ix, cx));
+        } else {
             self.reveal_filter(ix, data, window, cx);
         }
-        true
     }
 
     /// The table and data column whose drawn field filters `name`.
@@ -424,6 +419,14 @@ impl ResultsPane {
         let Some(col) = self.open_filter_column(cx) else {
             return;
         };
+        // The field may have been scrolled out of view since it opened.
+        if let Some(&(ix, _)) = self
+            .filter_fields(cx)
+            .iter()
+            .find(|&&(_, data)| data == col)
+        {
+            self.table.update(cx, |t, cx| t.scroll_to_col(ix, cx));
+        }
         let text = self.filter_field.read(cx).value();
         self.model.update(cx, |m, cx| {
             if let Some(column) = m.browse_column(stmt, col).map(str::to_owned) {

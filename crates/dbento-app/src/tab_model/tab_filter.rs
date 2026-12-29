@@ -371,8 +371,7 @@ impl TabModel {
         (columns.iter().map(|c| c.name())).find(|name| self.column_field(name).1.is_some())
     }
 
-    /// Says under the WHERE bar why typed texts cannot be applied, for a pane that cannot show
-    /// the first refused field.
+    /// Says under the WHERE bar why typed texts cannot be applied, until they are corrected.
     pub fn refuse_draft(&mut self, cx: &mut Context<Self>) {
         let Some(state) = &self.browse else {
             return;
