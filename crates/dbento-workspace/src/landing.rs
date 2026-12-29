@@ -248,6 +248,27 @@ impl Landing {
         self.tmp.path()
     }
 
+    /// Checks the target again and moves it to `aside`, a free path on the same disk. From then on
+    /// the target has to be free: [`land`](Self::land) gives `Exists` when something is there. The
+    /// new file still keeps the old one's mode, owner and group. Returns whether there was a file
+    /// to move. Only for a landing that does not follow a link.
+    pub fn move_aside(&mut self, aside: &Path) -> Result<bool, LandError> {
+        let io = |source| LandError::Io {
+            path: self.given.clone(),
+            source,
+        };
+        // A sync can take long, so it comes before the check.
+        self.tmp.as_file().sync_all().map_err(io)?;
+        let target = check(&self.given, self.over, self.follow)?;
+        self.keep_attributes(&target)?;
+        let moved = match fs::rename(&target.path, aside) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            moved => moved.map(|()| true).map_err(io)?,
+        };
+        self.over = Over::Nothing;
+        Ok(moved)
+    }
+
     /// Syncs the file, checks the target again and renames the file over it. On an error the
     /// target is untouched and the temporary file is gone.
     pub fn land(self) -> Result<(), LandError> {
