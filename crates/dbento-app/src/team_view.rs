@@ -1,6 +1,6 @@
 //! What the app shows of a team sync: the status-bar chip with its retry, the panel listing why
 //! the server refused a push, the banner of any other failure, the question before many files are
-//! deleted for the team, and a row per saved version of a conflicted file.
+//! deleted or emptied for the team, and a row per saved version of a conflicted file.
 
 use std::collections::HashSet;
 
@@ -56,7 +56,8 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
         SyncState::Busy => "Busy".to_owned(),
         SyncState::Refused(_) => "Push refused".to_owned(),
         SyncState::Failed(_) => "Sync failed".to_owned(),
-        SyncState::Unconfirmed(_) => "Confirm deletes".to_owned(),
+        SyncState::Unconfirmed(asked) if asked.only_deletes() => "Confirm deletes".to_owned(),
+        SyncState::Unconfirmed(_) => "Confirm changes".to_owned(),
         SyncState::BackBlocked { .. } => "Files in the way".to_owned(),
         _ => "Syncing".to_owned(),
     }
@@ -261,8 +262,8 @@ pub fn sign_out_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyEle
     Some(banner.into_any_element())
 }
 
-/// While missing files wait for the viewer: `team-deletes` (Role::Alert) with what is said as
-/// `team-deletes-text`. The question has its answers `team-deletes-back` and
+/// While missing or emptied files wait for the viewer: `team-deletes` (Role::Alert) with what is
+/// said as `team-deletes-text`. The question has its answers `team-deletes-back` and
 /// `team-deletes-confirm`; a bring back that was blocked has `team-deletes-retry`. None otherwise.
 pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
     let bring_back = |id: &'static str, says: &'static str| {
@@ -274,7 +275,7 @@ pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
     };
     #[allow(
         clippy::wildcard_enum_match_arm,
-        reason = "only these two states wait for the viewer over missing files"
+        reason = "only these two states wait for the viewer over missing or emptied files"
     )]
     let (says, buttons) = match &session.read(cx).view()?.state {
         SyncState::Unconfirmed(asked) => {
@@ -287,10 +288,10 @@ pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
             let (team, files) = (session.clone(), asked.clone());
             let confirm = ui::secondary(Button::new("team-deletes-confirm"))
                 .small()
-                .label(if asked.paths().is_empty() {
-                    "Sync anyway"
-                } else {
+                .label(if asked.only_deletes() {
                     "Delete for everyone"
+                } else {
+                    "Sync anyway"
                 })
                 .on_click(move |_, _, cx| team.read(cx).delete_for_everyone(&files));
             let back = bring_back("team-deletes-back", back);

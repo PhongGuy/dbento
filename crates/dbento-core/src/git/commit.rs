@@ -1,5 +1,6 @@
 //! Saving a workspace's own files as one commit on the bound branch, as the right person.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -7,6 +8,7 @@ use std::path::Path;
 
 use super::deletes::before_save;
 use super::land::undo_landing;
+use super::rules::{GITIGNORE, OldRules, has_rules};
 use super::shape::{
     Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, on_disk, paths,
     pathspec_file, to_name, under,
@@ -26,14 +28,30 @@ pub(crate) fn is_synced(path: &[u8]) -> bool {
     })
 }
 
-/// New files a save leaves out whatever `.gitignore` says: the temporary files Dbento writes
-/// beside a file it replaces, and databases an older join `.gitignore` does not name.
-pub(super) const ALWAYS_LOCAL: [&str; 3] = [".dbento-export-*", "*.wal", "*.db3"];
+/// New files a save leaves out whatever `.gitignore` says: databases, their side files, keys and
+/// the temporary files Dbento writes beside a file it replaces. A join writes these as its rules.
+pub(super) const ALWAYS_LOCAL: [&str; 14] = [
+    "*.db",
+    "*.sqlite",
+    "*.sqlite3",
+    "*.duckdb",
+    "*-wal",
+    "*-shm",
+    "*-journal",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    ".dbento-export-*",
+    "*.wal",
+    "*.db3",
+];
 
 /// Commit every change to the workspace paths with `message`, leaving other files, staged or
 /// not, alone. Returns whether a commit was made. A pull that stopped halfway is undone first.
-/// Refuses without a commit: with `Unconfirmed` when many of the team's files are missing, unless
-/// the options carry the yes to just those, with `WrongBranch` when the folder is not cleanly on
+/// Refuses without a commit: with `Unconfirmed` when many of the team's files are missing or empty,
+/// or its `.gitignore` is, unless the options carry the yes to just that, with `Unsaved` when
+/// `.gitignore` goes meanwhile, with `WrongBranch` when the folder is not cleanly on
 /// the bound branch, with `UnusableFolder` when a folder of files git holds is not a readable
 /// folder, and with `LinkedFile` when such a file is a link or the like. A folder of new files may
 /// take a query's or snippet's place, but not a root file's. New files that are ignored, that are not
@@ -57,9 +75,11 @@ pub fn commit_pending(
     if !held.is_empty() {
         undo_deletes(dir, opts)?;
     }
-    if let Some(head) = &head {
-        before_save(binding, head, &held, opts)?;
-    }
+    let ruled = has_rules(dir);
+    let agreed = match &head {
+        Some(head) => before_save(binding, head, &held, opts)?,
+        None => None,
+    };
     // After the check, a root of the wrong shape can only be one git holds nothing below. It is
     // left alone, so that a pull can bring the folder back.
     let usable = usable(dir);
@@ -73,7 +93,23 @@ pub fn commit_pending(
         let update = [&["add", "-u", "--"], known.as_slice()].concat();
         local(&update, dir, opts)?;
     }
-    let new = new_files(dir, &usable, opts)?;
+    let new = new_files(dir, &usable, None, opts)?;
+    // Without its rules the list has files of the user's that nobody was asked about. The next round
+    // of the sync asks.
+    if !has_rules(dir) {
+        let mut unasked = Vec::new();
+        if ruled {
+            unasked.push(GITIGNORE.to_owned());
+        } else if let Some(agreed) = &agreed {
+            let kept = new_files(dir, &usable, Some(&agreed.rules), opts)?;
+            let fine: HashSet<&Vec<u8>> = kept.iter().chain(&agreed.follows).collect();
+            let more = new.iter().filter(|path| !fine.contains(path));
+            unasked.extend(more.map(|p| String::from_utf8_lossy(p).into_owned()));
+        }
+        if !unasked.is_empty() {
+            return Err(SyncError::Unsaved { paths: unasked });
+        }
+    }
     if new.is_empty() {
         return commit_staged(binding, message, &held, &usable, opts);
     }
@@ -116,9 +152,24 @@ fn known<'a>(dir: &Path, roots: &[&'a str], opts: &GitOptions) -> Result<Vec<&'a
     Ok(known)
 }
 
-/// The tree a save would commit from what is on disk now, made in a copy of the index. Whatever is
-/// staged outside the workspace paths is in it too.
-pub(super) fn tree_on_disk(dir: &Path, opts: &GitOptions) -> Result<String, SyncError> {
+/// What a save would commit from what is on disk now.
+pub(super) struct OnDisk {
+    /// The tree, with whatever is staged outside the workspace paths.
+    pub(super) tree: String,
+    /// The new files that only the lost rules kept here: a save would take them, and the tree is
+    /// without them.
+    pub(super) freed: Vec<Vec<u8>>,
+    /// The files of the tree that the lost rules match.
+    pub(super) hidden: Vec<Vec<u8>>,
+}
+
+/// What a save would commit, told by way of a copy of the index. With the `rules` the folder has
+/// lost, it stores nothing of a file they hide.
+pub(super) fn on_disk_now(
+    dir: &Path,
+    rules: Option<&OldRules>,
+    opts: &GitOptions,
+) -> Result<OnDisk, SyncError> {
     let scratch = tempfile::tempdir()?;
     let copy = scratch.path().join("index");
     let index = local(&["rev-parse", "--git-path", "index"], dir, opts)?;
@@ -147,13 +198,28 @@ pub(super) fn tree_on_disk(dir: &Path, opts: &GitOptions) -> Result<String, Sync
             aside,
         )?;
     }
-    let new = new_files(dir, &usable(dir), aside)?;
+    let usable = usable(dir);
+    let new = new_files(dir, &usable, rules, aside)?;
+    let mut freed = Vec::new();
+    if rules.is_some() {
+        let ruled: HashSet<&Vec<u8>> = new.iter().collect();
+        freed = new_files(dir, &usable, None, aside)?;
+        freed.retain(|path| !ruled.contains(path));
+    }
     if !new.is_empty() {
         let list = pathspec_file(new.iter().map(Vec::as_slice))?;
         local(&with_paths(&["add"], &list), dir, aside)?;
     }
+    let hidden = match rules {
+        Some(rules) => rules.hidden(dir, aside)?,
+        None => Vec::new(),
+    };
     let tree = local(&["write-tree"], dir, aside)?;
-    Ok(String::from_utf8_lossy(&tree).trim().to_owned())
+    Ok(OnDisk {
+        tree: String::from_utf8_lossy(&tree).trim().to_owned(),
+        freed,
+        hidden,
+    })
 }
 
 /// Commits what is staged at or below `roots` with `message`, as far as it may be committed.
@@ -224,15 +290,24 @@ fn undo_deletes(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
     Ok(())
 }
 
-/// The regular files below `roots` that git neither holds nor ignores and that may leave this
-/// machine.
-fn new_files(dir: &Path, roots: &[&str], opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
-    let mut list = vec!["ls-files", "-z", "--others", "--exclude-standard"];
+/// The regular files below `roots` that neither git holds nor its rules or `rules` hide and that may
+/// leave this machine.
+fn new_files(
+    dir: &Path,
+    roots: &[&str],
+    rules: Option<&OldRules>,
+    opts: &GitOptions,
+) -> Result<Vec<Vec<u8>>, SyncError> {
+    let list = ["ls-files", "-z", "--others", "--exclude-standard"];
+    let mut list: Vec<OsString> = list.map(OsString::from).to_vec();
+    // Of the rules for the whole folder git goes by the last named, so these stand above its own
+    // files as those of `.gitignore` did.
+    list.extend(rules.map(OldRules::arg));
     for pattern in ALWAYS_LOCAL {
-        list.extend(["-x", pattern]);
+        list.extend(["-x", pattern].map(OsString::from));
     }
-    list.push("--");
-    list.extend(roots);
+    list.push("--".into());
+    list.extend(roots.iter().map(OsString::from));
     let out = local(&list, dir, opts)?;
     Ok(paths(&out)
         .filter(|path| is_plain_file(dir, path))

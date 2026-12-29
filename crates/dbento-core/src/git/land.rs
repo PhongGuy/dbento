@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use super::commit::{ensure_on_branch, failed, local, rev, unexpected, with_paths};
 use super::lock::git_dir;
-use super::shape::{Spot, folders_of, on_disk, paths, pathspec_file, spot, under};
+use super::shape::{Spot, folders_of, is_empty_id, on_disk, paths, pathspec_file, spot, under};
 use super::way::{Spots, flags, refusal};
 use super::{GitError, GitOptions, SyncError, run};
 use crate::file_look::Look;
@@ -37,6 +37,17 @@ pub(super) struct Change {
     pub(super) path: Vec<u8>,
     pub(super) old: Option<Entry>,
     pub(super) new: Option<Entry>,
+}
+
+impl Change {
+    /// Whether this leaves a file that had something in it with 0 bytes.
+    pub(super) fn is_emptied(&self) -> bool {
+        let empty = |entry: &Option<Entry>| {
+            let file = entry.as_ref().filter(|e| !e.repository);
+            file.map(|e| is_empty_id(&e.id))
+        };
+        empty(&self.old) == Some(false) && empty(&self.new) == Some(true)
+    }
 }
 
 /// The paths that differ between commits `from` and `to`, sorted, a rename as a delete and an
@@ -157,20 +168,42 @@ pub(super) fn begin(
 /// nobody can tell what to undo. Any other error leaves it to be called again, and nothing may be
 /// saved before it succeeds. A cancel does not stop it.
 pub(crate) fn undo_landing(dir: &Path, opts: &GitOptions) -> Result<bool, SyncError> {
+    settle(dir, true, opts).map(|settled| settled.landed)
+}
+
+/// [`undo_landing`] right after [`begin`], before git wrote any file for it: what is not whole as
+/// the landing's target has it is the user's and stays. Returns the paths that so did not get the
+/// version of the landing's start.
+pub(super) fn take_back(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
+    settle(dir, false, opts).map(|settled| settled.stayed)
+}
+
+/// How the last landing was settled.
+#[derive(Default)]
+struct Settled {
+    /// Whether it had reached the branch.
+    landed: bool,
+    /// The paths where something of the user's stands in place of the version of its start.
+    stayed: Vec<Vec<u8>>,
+}
+
+/// Settles the recorded landing as [`undo_landing`] says. `begun` tells whether git may have written
+/// some of its files.
+fn settle(dir: &Path, begun: bool, opts: &GitOptions) -> Result<Settled, SyncError> {
     let opts = &steady(opts);
     let Some(Recorded { record, from, to }) = recorded(dir, opts)? else {
-        return Ok(false);
+        return Ok(Settled::default());
     };
     let head = rev(dir, "HEAD", opts)?.ok_or_else(|| unexpected("HEAD names no commit"))?;
     let landed = holds(dir, &head, &to, opts)?;
-    let mut told = None;
+    let (mut told, mut stayed) = (None, Vec::new());
     if !landed && holds(dir, &head, &from, opts)? {
-        told = put_back(dir, &from, &to, &head, opts)?;
+        (told, stayed) = put_back(dir, [&from, &to, &head], begun, opts)?;
     }
     let forgotten = forget(dir, &record, opts);
     match told {
         Some(told) => Err(told),
-        None => forgotten.map(|()| landed),
+        None => forgotten.map(|()| Settled { landed, stayed }),
     }
 }
 
@@ -258,15 +291,15 @@ pub(super) fn steady(opts: &GitOptions) -> GitOptions {
 
 /// Undoes what a stopped landing from `from` to `to` did to the index and the files, but for
 /// paths changed between `from` and `head`. Returns `PutBack` when it is done and replaced what
-/// may be the user's. The same as an error means that the files are not all back yet; on any
-/// other error either nothing was touched or nothing was replaced that needs telling.
+/// may be the user's, and the paths where something of theirs stayed. `PutBack` as an error means
+/// that the files are not all back yet; on any other error either nothing was touched or nothing
+/// was replaced that needs telling.
 fn put_back(
     dir: &Path,
-    from: &str,
-    to: &str,
-    head: &str,
+    [from, to, head]: [&str; 3],
+    begun: bool,
     opts: &GitOptions,
-) -> Result<Option<SyncError>, SyncError> {
+) -> Result<(Option<SyncError>, Vec<Vec<u8>>), SyncError> {
     let mut changes = changes(dir, from, to, opts)?;
     if head != from {
         let since = self::changes(dir, from, head, opts)?;
@@ -274,10 +307,10 @@ fn put_back(
         changes.retain(|c| !since.meet(&c.path));
     }
     if changes.is_empty() {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     // Everything is judged before anything changes, attribute files included.
-    let judged = judge(dir, from, to, &changes, opts)?;
+    let judged = judge(dir, from, to, &changes, begun, opts)?;
     let kept = if judged.unsure.is_empty() {
         None
     } else {
@@ -298,9 +331,9 @@ fn put_back(
         kept: kept.as_ref().map(TempDir::path),
         sparse: &sparse,
     };
-    let (edited, stopped) = match restore(dir, from, &changes, &way, opts) {
-        Ok(edited) => (edited, None),
-        Err(e) => (Vec::new(), Some(e)),
+    let (Restored { edited, stayed }, stopped) = match restore(dir, from, &changes, &way, opts) {
+        Ok(restored) => (restored, None),
+        Err(e) => (Restored::default(), Some(e)),
     };
     let replaced: Vec<String> = judged
         .unsure
@@ -316,7 +349,7 @@ fn put_back(
             conflicts: Vec::new(),
         });
     match (stopped, told) {
-        (None, told) => Ok(told),
+        (None, told) => Ok((told, stayed.into_iter().map(<[u8]>::to_vec).collect())),
         (Some(_), Some(told)) => Err(told),
         (Some(e), None) => Err(e),
     }
@@ -325,6 +358,8 @@ fn put_back(
 /// The files on disk that a stopped landing may have written.
 struct Judged<'a> {
     git_wrote: HashSet<&'a [u8]>,
+    /// The files that are whole as the landing's start has them.
+    back: HashSet<&'a [u8]>,
     /// The files as the landing's target has them, each at its own path in this folder.
     theirs: TempDir,
     /// Those of `git_wrote` that are only the start of either side's: git was stopped in the
@@ -332,12 +367,14 @@ struct Judged<'a> {
     unsure: Vec<&'a [u8]>,
 }
 
-/// Tells the files of `changes` that a landing from `from` to `to` wrote from the user's own.
+/// Tells the files of `changes` that a landing from `from` to `to` wrote from the user's own. One
+/// that has not `begun` left no file half written, so there the start of a file is the user's.
 fn judge<'a>(
     dir: &Path,
     from: &str,
     to: &str,
     changes: &'a [Change],
+    begun: bool,
     opts: &GitOptions,
 ) -> Result<Judged<'a>, SyncError> {
     let mut files = Vec::new();
@@ -351,14 +388,18 @@ fn judge<'a>(
     let theirs = written(dir, to, theirs.map(|c| c.path.as_slice()).collect(), opts)?;
     let mine = files.iter().filter(|c| is_file(&c.old));
     let mine = written(dir, from, mine.map(|c| c.path.as_slice()).collect(), opts)?;
-    let (mut git_wrote, mut unsure) = (HashSet::new(), Vec::new());
+    let (mut git_wrote, mut back, mut unsure) = (HashSet::new(), HashSet::new(), Vec::new());
     for c in files {
         let path = c.path.as_slice();
         let like = |side: &TempDir| likeness(&on_disk(dir, path), &on_disk(side.path(), path));
         let as_theirs = like(&theirs)?;
         if as_theirs != Likeness::Whole {
             let as_mine = like(&mine)?;
-            if as_mine == Likeness::Whole || ![as_theirs, as_mine].contains(&Likeness::Start) {
+            if as_mine == Likeness::Whole {
+                back.insert(path);
+                continue;
+            }
+            if !begun || ![as_theirs, as_mine].contains(&Likeness::Start) {
                 continue;
             }
             unsure.push(path);
@@ -367,6 +408,7 @@ fn judge<'a>(
     }
     Ok(Judged {
         git_wrote,
+        back,
         theirs,
         unsure,
     })
@@ -474,15 +516,24 @@ impl WayBack<'_> {
     }
 }
 
+/// What [`restore`] left as it was.
+#[derive(Default)]
+struct Restored<'a> {
+    /// The files git had written that the user has edited since they were judged.
+    edited: Vec<&'a [u8]>,
+    /// Every path that `from` has a version of and where something else of the user's stands,
+    /// edited ones included.
+    stayed: Vec<&'a [u8]>,
+}
+
 /// Gives every path of `changes` that is missing or that git wrote the version of `from` back.
-/// Returns those the user has edited since they were judged; they stay as they are.
 fn restore<'a>(
     dir: &Path,
     from: &str,
     changes: &'a [Change],
     way: &WayBack<'_>,
     opts: &GitOptions,
-) -> Result<Vec<&'a [u8]>, SyncError> {
+) -> Result<Restored<'a>, SyncError> {
     let mut edited = Vec::new();
     // Several git calls passed since the files were judged, so each is looked at once more right
     // before it goes.
@@ -502,7 +553,7 @@ fn restore<'a>(
             fs::remove_file(on_disk(dir, &c.path))?;
         }
     }
-    let mut back = Vec::new();
+    let (mut back, mut stayed) = (Vec::new(), Vec::new());
     for c in changes.iter().filter(|c| c.old.is_some()) {
         if spot(dir, &c.path)? == Spot::Folder {
             drop_empty_folders(dir, &c.path, changes)?;
@@ -513,14 +564,15 @@ fn restore<'a>(
             Spot::Missing if way.sparse.contains(path) => {}
             Spot::Missing => back.push(path),
             Spot::File if may_go(path)? => back.push(path),
-            Spot::File | Spot::Folder | Spot::Other => {}
+            Spot::File if way.judged.back.contains(path) => {}
+            Spot::File | Spot::Folder | Spot::Other => stayed.push(path),
         }
     }
     if !back.is_empty() {
         let list = pathspec_file(back)?;
         local(&with_paths(&["checkout", "-q", from], &list), dir, opts)?;
     }
-    Ok(edited)
+    Ok(Restored { edited, stayed })
 }
 
 /// Removes the folder at `path` and those the landing made in it, as far as they are empty.

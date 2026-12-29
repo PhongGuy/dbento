@@ -1,4 +1,4 @@
-//! The question before a sync deletes many of the team's files, and its two answers.
+//! The question before a sync deletes or empties many of the team's files, and its two answers.
 use dbento_app::team::TeamView;
 use dbento_core::SyncState;
 use gpui_kit::TestAppContext;
@@ -146,6 +146,53 @@ fn files_the_team_changed_since_offer_to_sync_anyway(cx: &mut TestAppContext) {
         !v.conflicts.is_empty() && v.state == SyncState::Synced
     });
     assert_eq!(fx.origin_show("queries/a.sql").as_deref(), Some("theirs\n"));
+}
+
+/// Two emptied queries ask with these words, and `button` leaves `text` in the first of them.
+fn answer_emptied(cx: &mut TestAppContext, button: &'static str, text: &str) {
+    let fx = team_fx("write");
+    fx.local_commit("queries/b.sql", "select 2;\n");
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "the first sync", |v| v.state == SyncState::Synced);
+    for path in ["queries/a.sql", "queries/b.sql"] {
+        std::fs::write(fx.ws.join(path), "").unwrap();
+    }
+    touch(cx, &s);
+    wait_view(cx, &s, "the question", |v| {
+        matches!(v.state, SyncState::Unconfirmed(_))
+    });
+    for (id, says) in [
+        (
+            "team-deletes-text",
+            "2 files are empty here, and syncing would empty them for the whole team: \
+             queries/a.sql, queries/b.sql. Nothing was sent. Empty them for everyone, or bring \
+             their text back?",
+        ),
+        ("team-deletes-back", "Bring them back"),
+        ("team-deletes-confirm", "Sync anyway"),
+        ("team-status", "Confirm changes"),
+    ] {
+        assert_eq!(label_of(cx, s.win, id).as_deref(), Some(says), "{id}");
+    }
+    click_id(cx, s.win, button);
+    wait_view(cx, &s, "the sync after the answer", |v| {
+        v.state == SyncState::Synced
+    });
+    let team = fx.origin_show("queries/a.sql");
+    assert_eq!(team.as_deref(), Some(text), "at the team");
+    let here = std::fs::read_to_string(fx.ws.join("queries/a.sql")).unwrap();
+    assert_eq!(here, text, "in the folder");
+    assert!(!present(cx, s.win, "team-deletes"), "the banner stayed");
+}
+
+#[gpui_kit::test]
+fn sync_anyway_empties_the_files_for_the_team(cx: &mut TestAppContext) {
+    answer_emptied(cx, "team-deletes-confirm", "");
+}
+
+#[gpui_kit::test]
+fn bring_them_back_restores_the_text_of_emptied_files(cx: &mut TestAppContext) {
+    answer_emptied(cx, "team-deletes-back", "select 1;\n");
 }
 
 #[gpui_kit::test]
