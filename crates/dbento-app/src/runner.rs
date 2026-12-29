@@ -1030,6 +1030,18 @@ async fn run(
                     })
                     .await;
                 let _ = events.send(Event::RunDone { run_id }).await;
+                if let Some(reason) = ended_with_reason(&e) {
+                    let run = SettledRun::default();
+                    let gone = close_session(
+                        &mut session,
+                        &mut lost_settings,
+                        Some(reason),
+                        run,
+                        false,
+                        &events,
+                    );
+                    gone.await.report(false, &txn, &events).await;
+                }
                 next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
                 continue;
             }
@@ -1334,6 +1346,16 @@ fn keeps_session(after: &After) -> bool {
                     | Command::Rollback
             )
     )
+}
+
+/// Why the session ended, if `e` from opening a transaction names a reason: `LOST` would then
+/// speak of a transaction that never opened.
+fn ended_with_reason(e: &TxnError) -> Option<String> {
+    if let TxnError::Session(ended @ ExecuteError::SessionEnded { .. }) = e {
+        Some(ended.to_string())
+    } else {
+        None
+    }
 }
 
 /// Waits for the next command, or None once every `Runner` is gone. An open session that
@@ -3731,8 +3753,8 @@ mod tests {
     use super::{
         After, AfterPark, AppLimits, CUT_READ_ONLY, Command, Ctx, Event, Gone, Inbox, LostSettings,
         NOT_COMMITTED, RunTrail, RunnerSpec, RunnerTuning, SettledRun, StatementEnd, StopReason,
-        Tail, after_park, close_is_news, late, lost_connection, settle_failed, spawn_gated,
-        spawn_tuned, sqlite_file,
+        Tail, after_park, close_is_news, ended_with_reason, late, lost_connection, settle_failed,
+        spawn_gated, spawn_tuned, sqlite_file,
     };
     use crate::parks;
     use crate::results::ResultLedger;
@@ -3768,6 +3790,22 @@ mod tests {
 
     // A failed block arises only where a read cannot stream in it (Postgres and DuckDB refuse
     // every statement there), save SQL Server's doomed transaction, which no local test opens.
+    #[test]
+    fn a_begin_on_an_ended_session_names_its_reason_and_no_lost_transaction() {
+        let ended = ExecuteError::SessionEnded {
+            reason: "a stop went astray".to_owned(),
+        };
+        let said = ended_with_reason(&ended.into());
+        assert_eq!(
+            said.as_deref(),
+            Some("the session is closed: a stop went astray")
+        );
+        // Any other loss keeps the words that warn of a transaction.
+        for e in [ExecuteError::SessionClosed, ExecuteError::WriteUnconfirmed] {
+            assert_eq!(ended_with_reason(&e.into()), None, "a reason was made up");
+        }
+    }
+
     #[test]
     fn a_failed_block_counts_as_open_and_an_untracked_state_does_not() {
         use dbento_core::TxnState;

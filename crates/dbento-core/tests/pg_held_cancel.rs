@@ -167,6 +167,13 @@ impl Held {
         let r = polled_once(self.s.settle()).await;
         assert!(r.is_pending(), "the settle had nothing to cancel: {r:?}");
         self.proxy.held(1).await;
+        if self.proxy.delivers() {
+            let ended = "wait_event_type IS DISTINCT FROM 'Lock'";
+            assert!(
+                backend(&self.fx, &self.pid, ended).await,
+                "the stop never ended the lookup"
+            );
+        }
         self.holder.batch_execute("ROLLBACK").await.unwrap();
     }
 
@@ -217,9 +224,17 @@ async fn backend(fx: &PgFixture, pid: &str, condition: &str) -> bool {
 }
 
 const REFUSED: &str = "an earlier stop may still reach the server, so this was not sent; try \
-                       again in a moment, or roll back";
+                       again in a moment (an open transaction can still be rolled back)";
 const STRANDED: &str = "an earlier stop may still reach the server, so this was not sent; commit \
                         or roll back this transaction";
+
+const ENDED: &str = "the session is closed: an earlier stop may still have reached the server and \
+                     hit a later statement";
+
+/// Whether the session ended for a stop that nobody can place, and no transaction was lost with it.
+fn ended_for_the_stop(r: &Result<(), ExecuteError>) -> bool {
+    matches!(r, Err(e @ ExecuteError::SessionEnded { .. }) if e.to_string() == ENDED)
+}
 
 fn refused<T>(r: &Result<T, ExecuteError>) -> bool {
     matches!(r, Err(e) if e.to_string() == REFUSED)
@@ -426,10 +441,7 @@ async fn a_cancel_whose_end_is_unknown_leaves_the_transaction_to_be_ended() {
             assert_eq!(row.is_some(), saved, "{how}: {row:?}");
             // Nothing is left to keep, so the doubt goes with the session.
             let r = only(&mut held.s, "SELECT 1").await;
-            assert!(
-                matches!(r, Err(ExecuteError::SessionClosed)),
-                "{how}: {r:?}"
-            );
+            assert!(ended_for_the_stop(&r), "{how}: {r:?}");
             assert_eq!(held.s.transaction_state(), TxnState::Unknown, "{how}");
             closed(held.s).await.unwrap();
         }
@@ -481,10 +493,137 @@ async fn a_cancel_whose_end_is_unknown_ends_a_session_with_no_transaction() {
         for how in [Gated::Statement, Gated::Explained] {
             let mut held = held_with(soon_unknown()).await;
             held.stop_too_late(how).await;
-            let r = only(&mut held.s, "SELECT 1").await;
-            assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+            let r = match how {
+                Gated::Statement => only(&mut held.s, "SELECT 1").await,
+                Gated::Explained => match held.s.begin().await {
+                    Err(TxnError::Session(e)) => Err(e),
+                    other => panic!("{other:?}"),
+                },
+            };
+            assert!(ended_for_the_stop(&r), "{how:?}: {r:?}");
             assert_eq!(held.s.transaction_state(), TxnState::Unknown, "{how:?}");
+            // Whatever asks next hears the same reason.
+            let r = held.s.settle().await;
+            assert!(ended_for_the_stop(&r), "{how:?}: {r:?}");
             closed(held.s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stopped_explain_leaves_the_transaction_open_while_its_cancel_is_unanswered() {
+    bounded(async {
+        for unknown in [false, true] {
+            let opts = if unknown { soon_unknown() } else { patient() };
+            let mut held = held_with(opts).await;
+            held.begin_with_a_row().await;
+            held.proxy.deliver();
+            let request = analyze("INSERT INTO t SELECT 2, 'explained' FROM pg_sleep(30)");
+            let (fx, pid, cancel) = (&held.fx, &held.pid, &held.cancel);
+            let (ran, ()) = tokio::join!(held.s.explain(&request), async {
+                assert!(backend(fx, pid, "wait_event = 'PgSleep'").await);
+                cancel.cancel();
+            });
+            assert!(matches!(ran, Err(ExecuteError::Cancelled)), "{ran:?}");
+            let state = held.s.transaction_state();
+            assert_eq!(
+                state,
+                TxnState::Open,
+                "unknown {unknown}: no commit is offered"
+            );
+            if !unknown {
+                let r = held.s.commit().await;
+                assert!(
+                    matches!(&r, Err(TxnError::Session(e)) if e.to_string() == REFUSED),
+                    "{r:?}"
+                );
+                assert_eq!(held.s.transaction_state(), TxnState::Open);
+                held.let_it_land().await;
+            }
+            let r = held.s.commit().await;
+            assert!(r.is_ok(), "unknown {unknown}: {r:?}");
+            let saved = held.saved().await;
+            assert_eq!(saved.as_deref(), Some("mine"), "unknown {unknown}");
+            closed(held.s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stopped_lookup_leaves_the_transaction_open_while_its_cancel_is_unanswered() {
+    bounded(async {
+        let mut held = held_with(patient()).await;
+        held.begin_with_a_row().await;
+        held.proxy.deliver();
+        held.drop_a_lookup().await;
+        held.proxy.landed(1).await;
+        settled(&mut held.s).await.unwrap();
+        assert_eq!(held.s.transaction_state(), TxnState::Open);
+        held.proxy.release();
+        held.s.commit().await.unwrap();
+        assert_eq!(held.saved().await.as_deref(), Some("mine"));
+        closed(held.s).await.unwrap();
+    })
+    .await;
+}
+
+// On this runtime nothing answers the ROLLBACK before the next call reads the state.
+#[tokio::test]
+async fn a_dropped_rollback_is_waited_out_before_a_commit() {
+    bounded(async {
+        for how in ["commit()", "COMMIT", "rollback()", "begin()"] {
+            for explained in [false, true] {
+                let label = format!("{how}, explained {explained}");
+                let mut held = held_with(patient()).await;
+                held.begin_with_a_row().await;
+                if explained {
+                    held.stop_too_late(Gated::Explained).await;
+                }
+                let dropped = if explained {
+                    // The settle before it waits for the held cancel first.
+                    held.proxy.hold_answers(true);
+                    let sent =
+                        tokio::time::timeout(Duration::from_secs(1), held.s.rollback()).await;
+                    held.proxy.hold_answers(false);
+                    held.proxy.release();
+                    sent.is_err()
+                } else {
+                    polled_once(held.s.rollback()).await.is_pending()
+                };
+                assert!(dropped, "{label}: the rollback was answered at once");
+                let state = held.s.transaction_state();
+                match how {
+                    "commit()" => {
+                        let r = held.s.commit().await;
+                        assert!(matches!(r, Err(TxnError::NotOpen)), "{label}: {r:?}");
+                    }
+                    "rollback()" => {
+                        let r = held.s.rollback().await;
+                        assert!(
+                            matches!(r, Ok(()) | Err(TxnError::NotOpen)),
+                            "{label}: {r:?}"
+                        );
+                    }
+                    "begin()" => {
+                        held.s.begin().await.unwrap();
+                        held.s.rollback().await.unwrap();
+                    }
+                    sql => drop(only(&mut held.s, sql).await),
+                }
+                assert_ne!(
+                    state,
+                    TxnState::Open,
+                    "{label}: it offers what is being undone"
+                );
+                assert_eq!(held.s.transaction_state(), TxnState::Idle, "{label}");
+                assert_eq!(held.saved().await, None, "{label}");
+                run_all(&mut held.s, "INSERT INTO t VALUES (1, 'later')").await;
+                let saved = held.saved().await;
+                assert_eq!(saved.as_deref(), Some("later"), "{label}");
+                closed(held.s).await.unwrap();
+            }
         }
     })
     .await;

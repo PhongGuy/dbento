@@ -858,6 +858,11 @@ struct Owed {
     /// The block whose close was sent and is not answered yet, so the client may still report the
     /// block as open.
     closing: Block,
+    /// The owed savepoint was opened, so the user's block had not failed and only what ran under
+    /// the savepoint can have.
+    savepoint_open: bool,
+    /// The ROLLBACK of the user's transaction was sent and is not answered yet.
+    rolling_back: bool,
     /// An explain's or a lookup's request was sent and may still run.
     request: Request,
     /// Where the cancel of a dropped bare lookup ended up, kept until the session has acted on it.
@@ -875,6 +880,8 @@ struct Owed {
     stop_unsure: Option<String>,
     /// Set by `end_session`: nothing sent from here on is answered.
     ending: bool,
+    /// It was ended since a stop may still arrive, which every later answer then says.
+    ended_for_stop: bool,
     /// The session's flag that a sent statement's fate is unknown; see `Unread::doubt`.
     open: Arc<AtomicBool>,
 }
@@ -1003,6 +1010,23 @@ impl Owed {
     fn own_block(&self) -> bool {
         let own = |block| matches!(block, Block::ReadOnly | Block::Begin);
         own(self.block) || own(self.closing)
+    }
+
+    /// Owes the close of `block`, whose open is about to be sent.
+    fn open_block(&mut self, block: Block) {
+        self.block = block;
+        self.savepoint_open = false;
+    }
+
+    /// The user's transaction state, which the client last read as `reported`. Work under an owed
+    /// savepoint can fail only itself, and a transaction that is being rolled back takes no commit.
+    fn users_state(&self, reported: TxnState) -> TxnState {
+        let savepoint = self.block == Block::Savepoint || self.closing == Block::Savepoint;
+        match reported {
+            TxnState::Open if self.rolling_back => TxnState::Failed,
+            TxnState::Failed if savepoint && self.savepoint_open => TxnState::Open,
+            TxnState::Idle | TxnState::Open | TxnState::Failed | TxnState::Unknown => reported,
+        }
     }
 
     /// Whether the session ended under a possible write.
@@ -1254,8 +1278,9 @@ async fn may_send(
         }
         // Without a transaction there is nothing to lose with the session.
         (Fence::Stranded, Next::Send | Next::End) if !in_users_block(client, owed) => {
+            lock(owed).ended_for_stop = true;
             end_session(owed, abort);
-            Err(ExecuteError::SessionClosed)
+            Err(ExecuteError::ended_for_stop())
         }
         (Fence::Stranded, Next::Send) => Err(ExecuteError::StopPending { stranded: true }),
         (Fence::Stranded, Next::End) => Ok(true),
@@ -1362,12 +1387,18 @@ async fn settle_owed(
         if o.lost_a_write() {
             return Err(o.untold().unwrap_or(ExecuteError::SessionClosed));
         }
+        if o.ended_for_stop {
+            return Err(ExecuteError::ended_for_stop());
+        }
     }
     // A settle dropped after it sent a close left the answer unread. It is waited out and never
-    // sent again: a second ROLLBACK TO would fail the user's block. A ROLLBACK needs no wait, since
-    // it ends whatever the close left.
-    let closing = lock(owed).closing;
-    if closing != Block::None && next != Next::Rollback {
+    // sent again: a second ROLLBACK TO would fail the user's block. So is a dropped ROLLBACK, which
+    // the client may not report yet. Another ROLLBACK needs no wait, since it ends whatever is left.
+    let unanswered = {
+        let o = lock(owed);
+        o.closing != Block::None || o.rolling_back
+    };
+    if unanswered && next != Next::Rollback {
         // Nothing else is owed yet, since nothing was sent after the close.
         if !may_send(client, owed, abort, cancel, next).await? {
             return Ok(());
@@ -1376,7 +1407,11 @@ async fn settle_owed(
             end_session(owed, abort);
             return Err(ExecuteError::SessionClosed);
         }
-        lock(owed).closing = Block::None;
+        let mut o = lock(owed);
+        o.closing = Block::None;
+        if std::mem::take(&mut o.rolling_back) && block_state(client) == TxnState::Idle {
+            o.rolled_back();
+        }
     }
     // Everything stays owed through every await, so a settle dropped midway leaves it for the
     // next one; each part is cleared only once its work is done.
@@ -2828,8 +2863,11 @@ impl PgDriver {
         let abort = self.connection.abort_handle();
         let result = settle(&self.client, &self.owed, &abort, &self.cancel, next).await;
         // A connection that ended on its own (a terminated backend) owes nothing, so only the
-        // client's own state can tell the caller the session is gone; a capped drain says why.
-        if self.client.is_closed() && !matches!(result, Err(ExecuteError::StoppedAtDrainCap)) {
+        // client's own state can tell the caller the session is gone; a capped drain and an end for
+        // a stop say why.
+        let told = matches!(&result, Err(e) if matches!(e, ExecuteError::StoppedAtDrainCap)
+            || e.is_ended_for_stop());
+        if self.client.is_closed() && !told {
             return Err(ExecuteError::SessionClosed);
         }
         result
@@ -2972,12 +3010,12 @@ impl PgDriver {
         let sent = loop {
             // The ROLLBACK closes an owed savepoint as well. Noted in the poll that sends it, so a
             // drop leaves its answer to be waited out.
-            {
+            let savepoint = {
                 let mut o = lock(&self.owed);
-                if o.block == Block::Savepoint {
-                    o.closing = std::mem::take(&mut o.block);
-                }
-            }
+                o.rolling_back = true;
+                let blocks = [std::mem::take(&mut o.block), std::mem::take(&mut o.closing)];
+                blocks.contains(&Block::Savepoint)
+            };
             let Some(sent) = own_command(&self.client, &self.cancel, "ROLLBACK").await else {
                 end_session(&self.owed, &self.connection.abort_handle());
                 return Err(ExecuteError::SessionClosed.into());
@@ -2985,10 +3023,11 @@ impl PgDriver {
             let hit = matches!(&sent, Err(e) if e.code().is_some_and(|c| c.code() == "57014"));
             {
                 let mut o = lock(&self.owed);
-                let closing = std::mem::take(&mut o.closing);
-                // The block is still there, and the savepoint with it.
-                if sent.is_err() && closing == Block::Savepoint {
-                    o.block = closing;
+                o.rolling_back = false;
+                // The block is still there, and the savepoint with it, but it is the user's own
+                // ROLLBACK that failed.
+                if sent.is_err() && savepoint {
+                    o.open_block(Block::Savepoint);
                 }
             }
             if !hit || hits == 0 {
@@ -3015,8 +3054,8 @@ impl PgDriver {
     /// statement's, so only a lost session or a refused send fails it.
     async fn settle_to_send(&self) -> Result<(), ExecuteError> {
         match self.settle_session(Next::Send).await {
+            Err(e) if e.is_stop_pending() || e.is_ended_for_stop() => Err(e),
             Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed),
-            Err(e) if e.is_stop_pending() => Err(e),
             Ok(()) | Err(_) => Ok(()),
         }
     }
@@ -3142,11 +3181,15 @@ impl PgDriver {
             "BEGIN READ ONLY; SET LOCAL search_path = pg_catalog"
         };
         // Owed from before the open is sent, so a lookup dropped at any point is still closed.
-        lock(&self.owed).block = block;
+        lock(&self.owed).open_block(block);
         let result = async {
             self.client.batch_execute(open).await?;
             // Only from here on: a cancel that hit the SAVEPOINT would fail the user's block.
-            lock(&self.owed).request = Request::Wrapped;
+            {
+                let mut o = lock(&self.owed);
+                o.savepoint_open = block == Block::Savepoint;
+                o.request = Request::Wrapped;
+            }
             let rows = self.client.query(sql, params).await;
             lock(&self.owed).request = Request::None;
             rows
@@ -3189,8 +3232,10 @@ impl PgDriver {
         } else {
             Block::Begin
         };
-        lock(&self.owed).block = block;
-        let result = match self.client.batch_execute(block.open()).await {
+        lock(&self.owed).open_block(block);
+        let opened = self.client.batch_execute(block.open()).await;
+        lock(&self.owed).savepoint_open = block == Block::Savepoint && opened.is_ok();
+        let result = match opened {
             Err(e) => {
                 // A cancel that broke the open was aimed at this explain.
                 let err = if self.cancel.requested.load(Ordering::SeqCst) {
@@ -3287,18 +3332,16 @@ impl PgDriver {
 /// The transaction state the server last reported. A session that is closed or being ended is
 /// `Unknown`, since what its transaction held is rolled back or unknown; a read-only
 /// one is `Idle`, since its only block is Dbento's own read-only wrapper, and so is one whose
-/// open block is an explain's or a lookup's own.
+/// open block is an explain's or a lookup's own. Until an owed savepoint is closed or a dropped
+/// ROLLBACK answered, it is what `Owed::users_state` makes of the report.
 fn txn_state(client: &Client, owed: &SharedOwed, read_only: bool) -> TxnState {
-    let gone = {
-        let o = lock(owed);
-        o.ending || o.lost_a_write()
-    };
-    if gone || client.is_closed() {
+    let o = lock(owed);
+    if o.ending || o.lost_a_write() || client.is_closed() {
         TxnState::Unknown
-    } else if read_only || lock(owed).own_block() {
+    } else if read_only || o.own_block() {
         TxnState::Idle
     } else {
-        TxnState::from_ready_status(client.transaction_status())
+        o.users_state(block_state(client))
     }
 }
 

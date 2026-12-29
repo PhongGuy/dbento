@@ -823,14 +823,18 @@ pub enum WriteFate {
     Unknown,
 }
 
+/// Why Dbento ended a session that a late stop could still have hit.
+const ENDED_FOR_STOP: &str =
+    "an earlier stop may still have reached the server and hit a later statement";
+
 /// The text of `StopPending`: trying again only helps while the cancel can still be seen to land.
 fn stop_pending_text(stranded: bool) -> &'static str {
     if stranded {
         "an earlier stop may still reach the server, so this was not sent; commit or roll back \
          this transaction"
     } else {
-        "an earlier stop may still reach the server, so this was not sent; try again in a moment, \
-         or roll back"
+        "an earlier stop may still reach the server, so this was not sent; try again in a moment \
+         (an open transaction can still be rolled back)"
     }
 }
 
@@ -1123,6 +1127,18 @@ impl ExecuteError {
     /// earlier statement is told of.
     pub(crate) fn is_stop_pending(&self) -> bool {
         matches!(self, ExecuteError::StopPending { .. })
+    }
+
+    /// The end of a session with no transaction to lose, whose earlier stop nobody can place.
+    pub(crate) fn ended_for_stop() -> ExecuteError {
+        ExecuteError::SessionEnded {
+            reason: ENDED_FOR_STOP.to_owned(),
+        }
+    }
+
+    /// Whether this is `ended_for_stop`, which says nothing of an earlier statement's fate.
+    pub(crate) fn is_ended_for_stop(&self) -> bool {
+        matches!(self, ExecuteError::SessionEnded { reason } if reason == ENDED_FOR_STOP)
     }
 
     /// True when a write may or may not have been saved, or was saved only in part, so the data
@@ -4486,7 +4502,10 @@ mod tests {
     #[test]
     fn a_statement_held_back_for_a_stop_keeps_the_session_and_says_what_helps() {
         for (stranded, help) in [
-            (false, "try again in a moment, or roll back"),
+            (
+                false,
+                "try again in a moment (an open transaction can still be rolled back)",
+            ),
             (true, "commit or roll back this transaction"),
         ] {
             let e = ExecuteError::StopPending { stranded };

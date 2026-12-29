@@ -9,6 +9,7 @@ use crate::{
     comments::leading_words,
     session::{
         Classification, KEPT_WITHOUT_TRANSACTIONS, LOST_BLOCK_UNKNOWN, READ_ONLY_STOPPED, Writes,
+        earlier_failed,
     },
     sqlite::lead,
 };
@@ -207,8 +208,8 @@ impl Unconfirmed {
         self.seen(r)
     }
 
-    /// Passes a driver's answer on, turning the first `SessionClosed` after an unconfirmed
-    /// statement into `WriteUnconfirmed`. `StoppedAtDrainCap` says that the writes were rolled back,
+    /// Passes a driver's answer on, turning the first `SessionClosed` or end for an earlier stop
+    /// after an unconfirmed statement into `WriteUnconfirmed`. `StoppedAtDrainCap` says that the writes were rolled back,
     /// so it becomes that too while a COMMIT is unconfirmed. What else a lost MySQL block or a
     /// stopped read-only statement left behind is told as `with_fate` says. An `Ok` changes
     /// nothing; see `done` and `next`. Nor does a `StopPending`, which tells of no earlier
@@ -225,8 +226,8 @@ impl Unconfirmed {
             }
             let commit = self.take_commit();
             let open = self.take_open() || commit;
-            let lost = (open && matches!(e, ExecuteError::SessionClosed))
-                || (commit && matches!(e, ExecuteError::StoppedAtDrainCap));
+            let closed = matches!(e, ExecuteError::SessionClosed) || e.is_ended_for_stop();
+            let lost = (open && closed) || (commit && matches!(e, ExecuteError::StoppedAtDrainCap));
             self.with_fate(if lost {
                 ExecuteError::WriteUnconfirmed
             } else {
@@ -324,7 +325,7 @@ impl Unconfirmed {
             {
                 reason
             } else {
-                format!("an earlier statement failed: {e}")
+                earlier_failed(&e.to_string())
             };
             ExecuteError::answer_lost(reason, false)
         })
@@ -1491,6 +1492,49 @@ mod tests {
                 assert!(unconfirmed(&lost), "{label} after {what}: {lost:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_session_ended_for_a_stop_still_tells_an_earlier_doubt_once() {
+        type Tell = fn(&mut Unconfirmed) -> Result<(), ExecuteError>;
+        let ended = || Err::<(), _>(ExecuteError::ended_for_stop());
+        let tells: [Tell; 3] = [
+            |f| {
+                f.next(Some(Err(ExecuteError::ended_for_stop())), false)
+                    .unwrap()
+            },
+            |f| f.settled(Err(ExecuteError::ended_for_stop())),
+            |f| told_by_txn(f.settled_txn(Err(ExecuteError::ended_for_stop().into()))),
+        ];
+        for tell in tells {
+            for mut flag in [after(&[WRITE]), dropped_commit(&[])] {
+                let first = tell(&mut flag);
+                assert!(unconfirmed(&first), "{first:?}");
+                let second = tell(&mut flag);
+                assert!(
+                    matches!(&second, Err(e) if e.is_ended_for_stop()),
+                    "{second:?}"
+                );
+            }
+        }
+        let told = crate::txn::settled_for_txn(ended()).unwrap_err();
+        assert!(
+            matches!(&told, TxnError::Session(e) if e.is_ended_for_stop()),
+            "{told:?}"
+        );
+    }
+
+    #[test]
+    fn a_joined_earlier_error_says_once_that_it_failed() {
+        let joined = ExecuteError::database("1205", "lock wait")
+            .behind(&ExecuteError::database("1644", "too late"));
+        let told = after(&[WRITE]).after_earlier(Err::<(), _>(joined), true);
+        let said = told.unwrap_err().to_string();
+        assert_eq!(
+            said.matches("an earlier statement failed").count(),
+            1,
+            "{said}"
+        );
     }
 
     #[test]

@@ -96,13 +96,13 @@ pub enum TxnError {
 }
 
 /// What a settle before a transaction command means for that command. An earlier statement's
-/// drain error is that statement's; only a lost session or a refused send counts, and a capped drain
-/// or an escape from the read-only transaction keeps its own reason.
+/// drain error is that statement's; only a lost session or a refused send counts, and a capped drain,
+/// an escape from the read-only transaction or an end for an earlier stop keeps its own reason.
 pub(crate) fn settled_for_txn(settled: Result<(), ExecuteError>) -> Result<(), TxnError> {
     match settled {
         Err(e @ (ExecuteError::StoppedAtDrainCap | ExecuteError::ReadOnlyEscaped)) => Err(e.into()),
+        Err(e) if e.is_stop_pending() || e.is_ended_for_stop() => Err(e.into()),
         Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed.into()),
-        Err(e) if e.is_stop_pending() => Err(e.into()),
         Ok(()) | Err(_) => Ok(()),
     }
 }

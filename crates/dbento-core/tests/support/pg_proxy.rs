@@ -153,6 +153,7 @@ const CANCELLED_IN_A_BLOCK: &[u8] = b"E\0\0\0\x24SERROR\0VERROR\0C57014\0Mcancel
 /// `release` is called. Its first connection is the session's, which passes untouched.
 pub struct HeldCancels {
     pub port: u16,
+    delivered: watch::Sender<bool>,
     released: watch::Sender<bool>,
     cut: watch::Sender<bool>,
     counts: Arc<Counts>,
@@ -166,6 +167,8 @@ struct Counts {
     landed: watch::Sender<usize>,
     /// TLS cancels whose client hung up before the server answered its request for TLS.
     given_up: watch::Sender<usize>,
+    /// Whether the server's answers to the session are kept back.
+    answers_held: watch::Sender<bool>,
     /// How many of the session's next `ROLLBACK`s to answer as cancelled, unsent.
     refused_rollbacks: AtomicUsize,
 }
@@ -175,11 +178,13 @@ impl HeldCancels {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = HeldCancels {
             port: listener.local_addr().unwrap().port(),
+            delivered: watch::Sender::new(false),
             released: watch::Sender::new(false),
             cut: watch::Sender::new(false),
             counts: Arc::default(),
         };
         let (released, mut cut) = (proxy.released.subscribe(), proxy.cut.subscribe());
+        let delivered = proxy.delivered.subscribe();
         let counts = Arc::clone(&proxy.counts);
         tokio::spawn(async move {
             let (client, _) = listener.accept().await.unwrap();
@@ -192,9 +197,9 @@ impl HeldCancels {
                 }
             });
             while let Ok((client, _)) = listener.accept().await {
-                let (host, counts, released) =
-                    (host.clone(), Arc::clone(&counts), released.clone());
-                tokio::spawn(hold_a_cancel(client, host, port, released, counts));
+                let (host, counts) = (host.clone(), Arc::clone(&counts));
+                let gates = (delivered.clone(), released.clone());
+                tokio::spawn(hold_a_cancel(client, host, port, gates, counts));
             }
         });
         proxy
@@ -205,8 +210,19 @@ impl HeldCancels {
         reached(&self.counts.held, n, "held").await;
     }
 
+    /// Lets every cancel reach the server from here on, but hides from the client that it did.
+    pub fn deliver(&self) {
+        self.delivered.send_replace(true);
+    }
+
+    /// Whether cancels reach the server.
+    pub fn delivers(&self) -> bool {
+        *self.delivered.borrow()
+    }
+
     /// Lets every cancel through, now and from here on.
     pub fn release(&self) {
+        self.deliver();
         self.released.send_replace(true);
     }
 
@@ -218,6 +234,11 @@ impl HeldCancels {
     /// Waits until `n` TLS cancels were given up before they could be sent.
     pub async fn given_up(&self, n: usize) {
         reached(&self.counts.given_up, n, "given up").await;
+    }
+
+    /// Keeps the server's answers to the session back, or lets them through again.
+    pub fn hold_answers(&self, held: bool) {
+        self.counts.answers_held.send_replace(held);
     }
 
     /// Closes the session's connection.
@@ -247,7 +268,7 @@ async fn hold_a_cancel(
     mut client: TcpStream,
     host: String,
     port: u16,
-    mut released: watch::Receiver<bool>,
+    (mut delivered, mut released): (watch::Receiver<bool>, watch::Receiver<bool>),
     counts: Arc<Counts>,
 ) {
     let mut len = [0; 4];
@@ -260,7 +281,7 @@ async fn hold_a_cancel(
     // Only a CancelRequest is longer than a request for TLS, whose client waits for an answer.
     let tls = request.len() == 4;
     tokio::select! {
-        _ = released.wait_for(|released| *released) => {}
+        _ = delivered.wait_for(|delivered| *delivered) => {}
         gone = client.read_u8(), if tls => {
             assert!(gone.is_err(), "the client went on before TLS was agreed");
             counts.given_up.send_modify(|n| *n += 1);
@@ -278,6 +299,8 @@ async fn hold_a_cancel(
         let _ = server.read_to_end(&mut Vec::new()).await;
     }
     counts.landed.send_modify(|n| *n += 1);
+    // The client's connection stays open until here.
+    let _ = released.wait_for(|released| *released).await;
 }
 
 /// Carries the session's bytes both ways, answering a `ROLLBACK` that is to be refused itself.
@@ -308,6 +331,8 @@ async fn relay_session(client: TcpStream, server: TcpStream, counts: Arc<Counts>
     let answers = async {
         let mut chunk = [0; 8192];
         while let Ok(n @ 1..) = from_server.read(&mut chunk).await {
+            let mut held = counts.answers_held.subscribe();
+            let _ = held.wait_for(|held| !held).await;
             if to_client.lock().await.write_all(&chunk[..n]).await.is_err() {
                 return;
             }
