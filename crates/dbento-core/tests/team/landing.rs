@@ -519,6 +519,8 @@ mod unix {
         Cancelled,
         /// Stopped once this long has passed, which holds for every call of the sync.
         TimedOut(Duration),
+        /// For the landing: stopped once it wrote one file and took the next one away.
+        HalfLanded,
     }
 
     /// How a sync with a faulted call went.
@@ -547,6 +549,10 @@ mod unix {
             Fault::Failed => "echo broken >&2; exit 77",
             Fault::Cancelled => "sleep 1; : > \"$P/survived\"; exit 143",
             Fault::TimedOut(_) => "exec sleep 60",
+            Fault::HalfLanded => {
+                "for to; do :; done; \"$real\" cat-file blob \"$to:dbento.toml\" > dbento.toml; \
+                 rm queries/a.sql; exit 143"
+            }
         };
         let body = format!(
             "P='{}'\nn=0; [ -e \"$P/n\" ] && read -r n < \"$P/n\"; n=$((n+1)); echo $n > \"$P/n\"\n\
@@ -684,10 +690,14 @@ mod unix {
     /// - a call that only reads leaves the same disk before and after its work;
     /// - nothing tells a time-out from a cancel but the calls that follow, so a call that listens
     ///   to the cancel and ends the sync needs the cancel only.
+    ///
+    /// The landing, the one call that changes several files, is also stopped among them.
     fn every_call(route: Route) {
         let ready = route.set_up();
         let calls = calls_of(&ready, route);
         assert!(calls.len() >= 10, "{} calls", calls.len());
+        let lands = |call: &Call| call.args.contains(" --no-overwrite-ignore ");
+        assert!(calls.iter().any(lands), "{route:?} never lands");
         let skipped = match route {
             Route::Conflict => shared(&ready, &calls),
             Route::FastForward | Route::Clean | Route::Reader => 0,
@@ -707,6 +717,9 @@ mod unix {
                             break;
                         };
                         let at = n + 1;
+                        if lands(call) {
+                            run(at, Fault::HalfLanded, false);
+                        }
                         for after in [false, true] {
                             if after && call.reads {
                                 continue;
