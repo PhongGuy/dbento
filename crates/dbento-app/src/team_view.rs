@@ -1,5 +1,6 @@
 //! What the app shows of a team sync: the status-bar chip with its retry, and the panel
-//! listing why the server refused a push, and a banner per conflicted file.
+//! listing why the server refused a push, the question before many files are deleted for the
+//! team, and a banner per conflicted file.
 
 use dbento_core::{ConflictKind, Refusal, SyncState};
 use gpui_kit::component::button::Button;
@@ -45,18 +46,21 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
         SyncState::Conflicted(files) if files.len() == 1 => "Conflict in 1 file".to_owned(),
         SyncState::Conflicted(files) => format!("Conflicts in {} files", files.len()),
         SyncState::Failed(_) => "Sync failed".to_owned(),
+        SyncState::Unconfirmed(_) => "Confirm deletes".to_owned(),
         _ => "Syncing".to_owned(),
     }
 }
 
-/// The chip's tooltip: a failure's reason, or why a read-only folder is not following.
+/// The chip's tooltip: a failure's reason, the open question, or why a read-only folder is not
+/// following.
 pub fn chip_detail(view: &TeamView) -> Option<String> {
     #[allow(
         clippy::wildcard_enum_match_arm,
-        reason = "only two states carry a detail; every other one has none"
+        reason = "only three states carry a detail; every other one has none"
     )]
     match &view.state {
         SyncState::Failed(why) => Some(why.clone()),
+        SyncState::Unconfirmed(asked) => Some(asked.to_string()),
         SyncState::ReadOnly => view.note.clone(),
         _ => None,
     }
@@ -180,6 +184,53 @@ pub fn refusal_panel(session: &Entity<TeamSession>, cx: &App) -> Option<AnyEleme
         )
         .child(retry);
     Some(panel.into_any_element())
+}
+
+/// While the state is Unconfirmed: `team-deletes` (Role::Alert) with the question as
+/// `team-deletes-text`, and its answers `team-deletes-back` and `team-deletes-confirm`. None
+/// otherwise.
+pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
+    let SyncState::Unconfirmed(asked) = &session.read(cx).view()?.state else {
+        return None;
+    };
+    let team = session.clone();
+    let back = ui::secondary(Button::new("team-deletes-back"))
+        .small()
+        .label("Bring them back")
+        .on_click(move |_, _, cx| team.read(cx).bring_back());
+    // The yes is to the question on screen, not to whatever is missing by then.
+    let (team, files) = (session.clone(), asked.clone());
+    let confirm = ui::secondary(Button::new("team-deletes-confirm"))
+        .small()
+        .label(if asked.paths().is_empty() {
+            "Sync anyway"
+        } else {
+            "Delete for everyone"
+        })
+        .on_click(move |_, _, cx| team.read(cx).delete_for_everyone(&files));
+    let theme = cx.theme();
+    let banner = h_flex()
+        .id("team-deletes")
+        .role(Role::Alert)
+        .test_support()
+        .min_h(px(32.))
+        .py_1()
+        .flex_none()
+        .items_start()
+        .gap_2()
+        .px_3()
+        .border_b_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .text_sm()
+        // The text takes the room the buttons leave and wraps there.
+        .child(v_flex().flex_1().min_w_0().child(label(
+            "team-deletes-text",
+            asked.to_string(),
+            theme.foreground,
+        )))
+        .child(h_flex().flex_none().gap_2().child(back).child(confirm));
+    Some(banner.into_any_element())
 }
 
 /// The banner line for conflicted `path`: where the server's side and mine each went.
