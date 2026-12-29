@@ -5,11 +5,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dbento_core::{
-    BindingRecord, ConflictStore, GitOptions, MemoryTokenStore, Pulled, ReadBlock, Resolution,
-    Role, StatePaths, SyncError, SyncOutcome, TeamFile, pull_rebase, sync_once, team_resolve,
+    GitOptions, Pulled, ReadBlock, Resolution, Role, Settle, StatePaths, SyncError, SyncOutcome,
+    pull_rebase, sync_once,
 };
 
-use crate::support::{Sandbox, binding, read, write};
+use crate::support::{
+    Sandbox, binding, open_conflicts, read, saved, saved_text, settle, store, write,
+};
 
 const BASE: &str = "dbento = 1\n\n[connections.a]\nengine = \"sqlite\"\npath = \"a.db\"\n";
 
@@ -25,11 +27,6 @@ fn sync(sb: &Sandbox, w: &Path, opts: &GitOptions, role: Role) -> Result<SyncOut
 
 fn synced(sb: &Sandbox, w: &Path) -> SyncOutcome {
     sync(sb, w, &sb.options(), Role::Write).expect("sync")
-}
-
-fn store(sb: &Sandbox, w: &Path) -> ConflictStore {
-    let paths = StatePaths::in_dir(&sb.path().join("state"));
-    ConflictStore::for_workspace(&paths, w).expect("store")
 }
 
 fn conflicts(got: &SyncOutcome) -> Vec<&str> {
@@ -181,7 +178,7 @@ fn a_file_against_a_folder_keeps_mine_in_the_store_and_takes_theirs() {
         push_all(&sb, &mate);
         let got = synced(&sb, &w);
         assert_eq!(conflicts(&got), [mine]);
-        let copy = fs::read_to_string(store(&sb, &w).copy_path(mine)).unwrap();
+        let copy = saved_text(&sb, &w, mine);
         assert_eq!(copy, "mine\n");
         assert_eq!(read(&w, theirs).as_deref(), Some("theirs\n"));
         assert_eq!(sb.origin_show(theirs).as_deref(), Some("theirs\n"));
@@ -233,18 +230,6 @@ fn a_pull_leaves_one_commit_on_the_server_s_tip_and_a_staged_file_staged() {
     assert_eq!(status, "A  staged.txt\n");
 }
 
-/// Settles `rel` the way the command does.
-fn take_theirs(sb: &Sandbox, w: &Path, rel: &str) {
-    let paths = StatePaths::in_dir(&sb.path().join("state"));
-    let at = "https://potluck.test";
-    let git = "https://potluck.test/git/t/w.git";
-    let bound = BindingRecord::new(at, git, "ada", "t", "w", "main", "write");
-    let file = TeamFile::new(&paths.team);
-    file.update(|d| d.put_binding(w, bound)).unwrap().unwrap();
-    let (tokens, theirs) = (MemoryTokenStore::new(), Resolution::TakeTheirs);
-    team_resolve(&tokens, &paths, w, rel, theirs, &sb.options()).unwrap();
-}
-
 /// The team replaces `one`, which is in conflict, by `two`, and that conflicts as well.
 fn across_file_and_folder(one: &str, two: &str, first_deleted: bool, then_deleted: bool) {
     let what = format!("{one} {first_deleted}, {two} {then_deleted}");
@@ -269,44 +254,17 @@ fn across_file_and_folder(one: &str, two: &str, first_deleted: bool, then_delete
     assert_eq!(synced(&sb, &w), SyncOutcome::Synced, "{what}");
     clash(two, then_deleted);
     write(&w, "queries/more.sql", "more\n");
-    if first_deleted == then_deleted {
-        let copy = store(&sb, &w).copy_path(one);
-        let yours = if first_deleted {
-            String::new()
-        } else {
-            format!("; your version is at {}", copy.display())
-        };
-        for _ in 0..2 {
-            let got = sync(&sb, &w, &sb.options(), Role::Write).unwrap_err();
-            assert_eq!(
-                got.to_string(),
-                format!(
-                    "an earlier conflict on {one} has to be settled first{yours}; run \
-                     dbento team resolve {one} --take-theirs to drop it, or \
-                     --keep-mine, then sync again"
-                ),
-                "{what}"
-            );
-        }
-        if !first_deleted {
-            let mine = fs::read_to_string(copy).unwrap();
-            assert_eq!(mine, format!("mine {one}\n"), "{what}");
-        }
-        assert_eq!(sb.origin_show("queries/more.sql"), None, "{what}");
-        assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{what}");
-        at_rest(&sb, &w);
-        take_theirs(&sb, &w, one);
-    }
+    // The first conflict is still open, and stops nothing.
     assert_eq!(conflicts(&synced(&sb, &w)), [two], "{what}");
     let more = sb.origin_show("queries/more.sql");
     assert_eq!(more.as_deref(), Some("more\n"), "{what}");
-    if first_deleted != then_deleted {
-        take_theirs(&sb, &w, one);
+    for (rel, deleted) in [(one, first_deleted), (two, then_deleted)] {
+        let mine = (!deleted).then(|| format!("mine {rel}\n"));
+        assert_eq!(saved(&sb, &w, rel), [mine], "{what}: {rel}");
+        settle(&sb, &w, rel, Settle::new(Resolution::TakeTheirs)).unwrap();
     }
-    take_theirs(&sb, &w, two);
-    let (copies, marks) = (store(&sb, &w).copies(), store(&sb, &w).deleted());
     assert!(
-        copies.unwrap().is_empty() && marks.unwrap().is_empty(),
+        open_conflicts(&sb, &w).is_empty(),
         "{what}: nothing is left"
     );
 }
@@ -423,6 +381,8 @@ mod unix {
         FastForward,
         Clean,
         Conflict,
+        /// As `Conflict`, with an earlier conflict on the same query still open.
+        Second,
         Reader,
     }
 
@@ -440,6 +400,12 @@ mod unix {
             let sb = Sandbox::new();
             let old = [("dbento.toml", BASE), ("queries/gone.sql", "gone\n")];
             let (mate, w) = both_hold(&sb, &old);
+            if self == Route::Second {
+                sb.teammate(&mate, "queries/a.sql", Some("first\n"));
+                write(&w, "queries/a.sql", "MINE FIRST\n");
+                let first = synced(&sb, &w);
+                assert_eq!(conflicts(&first), ["queries/a.sql"], "the earlier one");
+            }
             write(&mate, "dbento.toml", &plus("b"));
             write(&mate, "queries/a.sql", "theirs\n");
             write(&mate, "queries/t.sql", "team\n");
@@ -448,12 +414,12 @@ mod unix {
             match self {
                 Route::FastForward => {}
                 Route::Reader => write(&w, "queries/own.sql", "own\n"),
-                Route::Clean | Route::Conflict => {
+                Route::Clean | Route::Conflict | Route::Second => {
                     write(&w, "dbento.toml", &plus("c"));
                     write(&w, "queries/mine.sql", "mine\n");
                 }
             }
-            if self == Route::Conflict {
+            if matches!(self, Route::Conflict | Route::Second) {
                 write(&w, "queries/a.sql", "MINE\n");
             }
             sb
@@ -478,15 +444,19 @@ mod unix {
             match self {
                 Route::FastForward => {}
                 Route::Reader => status = "?? queries/own.sql\n",
-                Route::Clean | Route::Conflict => {
+                Route::Clean | Route::Conflict | Route::Second => {
                     assert!(toml.contains("connections.c"), "{what}: {toml}");
                     let mine = sb.origin_show("queries/mine.sql");
                     assert_eq!(mine.as_deref(), Some("mine\n"), "{what}");
                 }
             }
             if self == Route::Conflict {
-                let copy = fs::read_to_string(store(sb, w).copy_path("queries/a.sql"));
-                assert_eq!(copy.ok().as_deref(), Some("MINE\n"), "{what}");
+                let copy = saved_text(sb, w, "queries/a.sql");
+                assert_eq!(copy, "MINE\n", "{what}");
+            }
+            if self == Route::Second {
+                let all = ["MINE\n", "MINE FIRST\n"].map(|t| Some(t.to_owned()));
+                assert_eq!(saved(sb, w, "queries/a.sql"), all, "{what}");
             }
             assert_eq!(sb.git(w, &["status", "--porcelain"]), status, "{what}");
             let left = unpushed(&binding(w), &sb.options()).unwrap();
@@ -700,6 +670,11 @@ mod unix {
         assert!(calls.iter().any(lands), "{route:?} never lands");
         let skipped = match route {
             Route::Conflict => shared(&ready, &calls),
+            // Up to where the copies are written, `Conflict` stands for both.
+            Route::Second => {
+                let built = calls.iter().position(|c| c.args.contains(" commit-tree "));
+                built.expect("a commit of both sides") + 1
+            }
             Route::FastForward | Route::Clean | Route::Reader => 0,
         };
         let (next, runs) = (AtomicUsize::new(skipped), AtomicUsize::new(0));
@@ -764,6 +739,11 @@ mod unix {
     }
 
     #[test]
+    fn no_call_of_a_second_conflict_on_a_file_can_lose_either_text() {
+        alone(|| every_call(Route::Second));
+    }
+
+    #[test]
     fn no_call_of_a_reader_s_pull_can_lose_anything() {
         alone(|| every_call(Route::Reader));
     }
@@ -812,8 +792,8 @@ mod unix {
         let both = ["queries/a.sql", "queries/mine.sql"];
         assert_eq!(conflicts(got), both, "both edits conflict");
         for (name, text) in [("a", "my a\n"), ("mine", "TYPED\n")] {
-            let copy = store(sb, w).copy_path(&format!("queries/{name}.sql"));
-            assert_eq!(fs::read_to_string(copy).unwrap(), text, "{name}");
+            let copy = saved_text(sb, w, &format!("queries/{name}.sql"));
+            assert_eq!(copy, text, "{name}");
         }
         for name in ["a", "missing", "empty", "cut", "mine", "new"] {
             let rel = format!("queries/{name}.sql");
@@ -965,13 +945,9 @@ mod unix {
                         resolve queries/a.sql --keep-mine or --take-theirs.";
         assert!(said.ends_with(conflict), "{said}");
         assert_eq!(read(&w, "queries/q.sql").as_deref(), Some(old));
-        assert_eq!(store(&sb, &w).copies().unwrap(), ["queries/a.sql"]);
-        let copy = fs::read_to_string(store(&sb, &w).copy_path("queries/a.sql"));
-        assert_eq!(
-            copy.unwrap(),
-            "MINE\n",
-            "the conflict is still in the store"
-        );
+        assert_eq!(open_conflicts(&sb, &w).len(), 1);
+        let copy = saved_text(&sb, &w, "queries/a.sql");
+        assert_eq!(copy, "MINE\n", "the conflict is still in the store");
         synced(&sb, &w);
         let mine = sb.origin_show("queries/mine.sql");
         assert_eq!(mine.as_deref(), Some("mine\n"));
@@ -997,14 +973,14 @@ mod unix {
             push_all(&sb, &mate);
             let act = "trap '' XFSZ; ulimit -f 100; \"$real\" \"$@\"; exit $?";
             let got = sync(&sb, &w, &landing(&sb, act), Role::Write);
-            let copy = || fs::read_to_string(store(&sb, &w).copy_path("queries/b.sql"));
+            let copy = || saved_text(&sb, &w, "queries/b.sql");
             assert_eq!(put_back(got).0, ["queries/b.sql"], "{added}");
             assert_eq!(read(&w, "queries/b.sql").as_deref(), Some(mine), "{added}");
-            assert_eq!(copy().unwrap(), "MY WORK\n", "{added}");
+            assert_eq!(copy(), "MY WORK\n", "{added}");
             assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{added}");
             at_rest(&sb, &w);
             assert_eq!(conflicts(&synced(&sb, &w)), ["queries/b.sql"]);
-            assert_eq!(copy().unwrap(), "MY WORK\n", "{added}");
+            assert_eq!(copy(), "MY WORK\n", "{added}");
         }
     }
 
@@ -1499,8 +1475,8 @@ mod unix {
         at_rest(&sb, &w);
         assert_eq!(conflicts(&synced(&sb, &w)), names);
         for rel in &names {
-            let copy = fs::read_to_string(store(&sb, &w).copy_path(rel));
-            assert_eq!(copy.unwrap(), "TYPED\n", "{rel}");
+            let copy = saved_text(&sb, &w, rel);
+            assert_eq!(copy, "TYPED\n", "{rel}");
         }
     }
 

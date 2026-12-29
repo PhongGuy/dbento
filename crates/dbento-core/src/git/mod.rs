@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub(crate) use base::ids_on_disk;
 pub(crate) use clone::set_up;
 pub use clone::{CloneError, clone};
 pub use commit::commit_pending;
@@ -28,12 +29,14 @@ pub(crate) use commit::ensure_on_branch;
 pub use deletes::TeamDeletes;
 pub(crate) use deletes::{before_push, bring_back};
 pub(crate) use land::{land, undo_landing};
+pub(crate) use lock::git_dir;
 pub use lock::{RepoLock, repo_lock};
 pub use push::{PushOutcome, push, remote_tip, squash_unpushed, unpushed};
 pub(crate) use push::{send, squash};
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
 pub(crate) use rebase::{Fetched, fetch_tips, pull};
 pub use refusal::{Finding, Refusal, parse_refusal, redact_token, rule_text};
+pub(crate) use shape::{folders_of, on_disk};
 pub(crate) use way::few;
 
 /// How a team sync calls git: extra environment, time limits and an optional cancel flag.
@@ -396,21 +399,6 @@ pub enum SyncError {
         /// The file to delete.
         path: PathBuf,
     },
-    /// An unsettled conflict is kept where a folder for a new one has to be, or the other way
-    /// round; the pull did not happen, and a save made before it stays a local commit.
-    #[error(
-        "an earlier conflict on {0} has to be settled first{1}; run dbento team resolve {2} \
-         --take-theirs to drop it, or --keep-mine, then sync again",
-        crate::display_key(path),
-        your_version(copy.as_deref()),
-        in_command(path)
-    )]
-    SettleFirst {
-        /// The earlier conflict's path relative to the workspace, `/`-separated.
-        path: String,
-        /// The kept local version; `None` when the conflict is a local delete.
-        copy: Option<PathBuf>,
-    },
     /// Another sync held the repository lock for the whole wait.
     #[error("another Dbento is syncing this workspace; try again")]
     Busy {
@@ -641,12 +629,6 @@ fn undoing(paths: &[String]) -> String {
     }
 }
 
-fn your_version(copy: Option<&std::path::Path>) -> String {
-    copy.map_or_else(String::new, |copy| {
-        format!("; your version is at {}", copy.display())
-    })
-}
-
 /// [`git_available_with`] with [`GitOptions::new`].
 pub fn git_available() -> Result<GitVersion, GitError> {
     git_available_with(&GitOptions::new())
@@ -688,7 +670,7 @@ fn parse_version(line: &str) -> Option<GitVersion> {
 mod tests {
     #[cfg(unix)]
     use super::lock_in;
-    use super::{SyncError, met_before, parse_version};
+    use super::{met_before, parse_version};
     #[cfg(unix)]
     use std::path::PathBuf;
 
@@ -707,21 +689,6 @@ mod tests {
             let said = met_before(&paths);
             let command = format!("dbento team resolve {want} --keep-mine or --take-theirs.");
             assert!(said.ends_with(&command), "{said}");
-        }
-        for (path, want) in cases
-            .iter()
-            .filter_map(|(p, want)| Some((p.first()?, want)))
-            .take(4)
-        {
-            let said = SyncError::SettleFirst {
-                path: (*path).to_owned(),
-                copy: None,
-            }
-            .to_string();
-            assert!(
-                said.contains(&format!(" resolve {want} --take-theirs ")),
-                "{said}"
-            );
         }
     }
 

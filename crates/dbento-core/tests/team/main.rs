@@ -5,6 +5,7 @@ mod api;
 mod both_changed;
 mod clone;
 mod commit;
+mod conflicts;
 mod deletes;
 mod folder;
 #[cfg(unix)]

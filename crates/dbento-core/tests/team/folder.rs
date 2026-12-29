@@ -1,13 +1,12 @@
 #![cfg(unix)]
 use crate::holder::Holder;
 use crate::potluck::{answer, blocking, fresh_token, me, ws};
-use crate::support::{Sandbox, read, write};
+use crate::support::{Sandbox, open_conflicts, read, saved, write};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    AccountRecord, ApiError, ConflictStore, FolderSync, FolderSyncError, JoinError,
-    MemoryTokenStore, Resolution, ServerUrl, SyncOutcome, TeamAccount, TeamFile,
-    TeamResolveError as ResolveError, TokenStore, file_look, repo_lock, team_join, team_resolve,
-    team_sync, unpushed,
+    AccountRecord, ApiError, FolderSync, FolderSyncError, JoinError, MemoryTokenStore, Resolution,
+    ServerUrl, Settle, SyncOutcome, TeamAccount, TeamFile, TeamResolveError as ResolveError,
+    TokenStore, file_look, repo_lock, team_join, team_resolve, team_sync, unpushed,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -102,6 +101,9 @@ impl Env {
         blocking(move || team_sync(t.as_ref(), &p, &w, &o)).await
     }
     async fn resolve(&self, rel: &str, c: Resolution) -> Result<Option<FolderSync>, ResolveError> {
+        self.settle(rel, Settle::new(c)).await
+    }
+    async fn settle(&self, rel: &str, how: Settle) -> Result<Option<FolderSync>, ResolveError> {
         let (t, p, w, r, o) = (
             Arc::clone(&self.tokens),
             self.paths.clone(),
@@ -109,7 +111,7 @@ impl Env {
             rel.to_owned(),
             self.sb.options(),
         );
-        blocking(move || team_resolve(t.as_ref(), &p, &w, &r, c, &o)).await
+        blocking(move || team_resolve(t.as_ref(), &p, &w, &r, &how, &o)).await
     }
     async fn join(&self, name: &'static str, dir: PathBuf) -> Result<(), JoinError> {
         let (t, p, s, o) = (
@@ -468,8 +470,11 @@ async fn refused_keep_mine(e: &Env, why: &str) {
     assert_eq!(refused.unwrap_err().to_string(), why, "the reason shown");
     let after = std::fs::read(e.ws.join("dbento.toml")).unwrap();
     assert_eq!(after, before, "nothing written");
-    let store = ConflictStore::for_workspace(&e.paths, &e.ws).unwrap();
-    assert!(store.copy_path("dbento.toml").is_file(), "the copy stays");
+    assert_eq!(
+        saved(&e.sb, &e.ws, "dbento.toml").len(),
+        1,
+        "the copy stays"
+    );
 }
 
 #[tokio::test]
@@ -488,21 +493,27 @@ enum Mine {
 }
 
 impl Env {
-    fn store(&self) -> ConflictStore {
-        ConflictStore::for_workspace(&self.paths, &self.ws).unwrap()
+    /// Saves `mine` for `rel` as a conflict that put what is there now would.
+    fn keep(&self, rel: &str, mine: Mine) {
+        let there = self.ws.join(rel);
+        let put = if there.is_file() && !there.is_symlink() {
+            let hash = ["hash-object", "--no-filters", "--", rel];
+            self.sb.git(&self.ws, &hash)
+        } else {
+            "-\n".to_owned()
+        };
+        let (kind, text, at) = match mine {
+            Mine::Copy => ("both_changed", "mine", "mine"),
+            Mine::Delete => ("deleted_locally", "", "deleted"),
+        };
+        let entry = self.ws.join(".git/dbento-conflicts/1");
+        write(&entry, &format!("{at}/{rel}"), text);
+        write(&entry, "about", &format!("{kind}\n{put}"));
     }
 
-    /// Saves `mine` for `rel` as a conflict would: an owner-only file.
-    fn keep(&self, rel: &str, mine: Mine) {
-        let store = self.store();
-        let (at, text) = match mine {
-            Mine::Copy => (store.copy_path(rel), "mine"),
-            Mine::Delete => (store.mark_path(rel), ""),
-        };
-        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        let mut tmp = tempfile::NamedTempFile::new_in(at.parent().unwrap()).unwrap();
-        std::io::Write::write_all(&mut tmp, text.as_bytes()).unwrap();
-        tmp.persist(&at).unwrap();
+    /// Whether anything is saved for `rel`.
+    fn keeps_a_copy(&self, rel: &str) -> bool {
+        !saved(&self.sb, &self.ws, rel).is_empty()
     }
 
     /// Keeping `mine` on `rel` fails with `why` and what was saved stays.
@@ -510,19 +521,22 @@ impl Env {
         self.keep(rel, mine);
         let e = self.resolve(rel, Resolution::KeepMine).await.unwrap_err();
         assert_eq!(e.to_string(), why, "{mine:?}");
-        let store = self.store();
-        let saved = match mine {
-            Mine::Copy => store.copy_path(rel),
-            Mine::Delete => store.mark_path(rel),
-        };
-        assert!(saved.is_file(), "{mine:?}: what was saved stays");
-        std::fs::remove_file(saved).unwrap();
+        assert!(self.keeps_a_copy(rel), "{mine:?}: what was saved stays");
+        self.resolve(rel, Resolution::TakeTheirs).await.unwrap();
     }
 
     /// Keeps `mine` on `rel`; the sync that follows may say anything about other files.
     async fn keeps(&self, rel: &str, mine: Mine) {
         self.keep(rel, mine);
-        match self.resolve(rel, Resolution::KeepMine).await {
+        let mut how = Settle::new(Resolution::KeepMine);
+        if self.ws.join(rel).is_symlink() {
+            let got = self.settle(rel, how.clone()).await;
+            let Err(ResolveError::Changed { code, .. }) = got else {
+                panic!("a link the team never had: {got:?}")
+            };
+            how = how.replace(code);
+        }
+        match self.settle(rel, how).await {
             Ok(_) | Err(ResolveError::Sync(_)) => {}
             Err(e) => panic!("{rel} {mine:?}: {e}"),
         }
@@ -593,7 +607,7 @@ async fn keep_my_delete_removes_an_ordinary_file_and_one_that_is_gone_already() 
     for _ in 0..2 {
         e.keeps("notes.txt", Mine::Delete).await;
         assert!(!e.ws.join("notes.txt").exists());
-        assert!(!e.store().mark_path("notes.txt").exists());
+        assert!(!e.keeps_a_copy("notes.txt"));
     }
 }
 
@@ -687,7 +701,7 @@ mod unix {
         );
         assert_eq!(std::fs::read(shut.join("a.txt")).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(&shut).unwrap().count(), 1);
-        assert!(e.store().copy_path("shut/a.txt").is_file());
+        assert!(e.keeps_a_copy("shut/a.txt"));
     }
 
     // A file size limit stops the write halfway, as a full disk does. It holds for a whole
@@ -719,9 +733,9 @@ mod unix {
         std::fs::write(&file, "old").unwrap();
         chmod(&file, 0o640);
         e.keep("a.txt", Mine::Copy);
-        let copy = e.store().copy_path("a.txt");
+        let copy = open_conflicts(&e.sb, &e.ws).remove(0).copy.unwrap();
         std::fs::remove_file(&copy).unwrap();
-        symlink(long, &copy).unwrap();
+        std::fs::hard_link(long, &copy).unwrap();
         let got = e.resolve("a.txt", Resolution::KeepMine).await.unwrap_err();
         let got = got.to_string();
         assert!(got.starts_with("cannot write a.txt: "), "{got}");
@@ -875,20 +889,18 @@ async fn keep_mine_waits_for_the_repo_lock_and_writes_nothing_while_busy() {
         e.ws.clone(),
         e.sb.options().lock_wait(Duration::from_millis(200)),
     );
-    let got =
-        blocking(move || team_resolve(t.as_ref(), &p, &w, "dbento.toml", Resolution::KeepMine, &o))
-            .await;
+    let got = blocking(move || {
+        let mine = Settle::new(Resolution::KeepMine);
+        team_resolve(t.as_ref(), &p, &w, "dbento.toml", &mine, &o)
+    })
+    .await;
     assert!(matches!(got, Err(ResolveError::Busy)), "{got:?}");
     assert_eq!(
         read(&e.ws, "dbento.toml").unwrap(),
         theirs,
         "nothing written under another sync's lock"
     );
-    let store = ConflictStore::for_workspace(&e.paths, &e.ws).unwrap();
-    assert!(
-        store.copy_path("dbento.toml").is_file(),
-        "the saved copy stays"
-    );
+    assert!(e.keeps_a_copy("dbento.toml"), "the saved copy stays");
     drop(held);
     let done = e
         .resolve("dbento.toml", Resolution::KeepMine)

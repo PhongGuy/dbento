@@ -9,11 +9,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    ApiError, BindingRecord, CancelFlag, CloneError, ConflictFile, ConflictKind, ConflictStore,
-    FolderSync, FolderSyncError, GitError, GitOptions, JoinError, Refusal, Resolution, ServerUrl,
-    SyncError, SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile,
+    ApiError, BindingRecord, CancelFlag, CloneError, ConflictFile, ConflictKind, FolderSync,
+    FolderSyncError, GitError, GitOptions, JoinError, OpenConflict, Refusal, Resolution, ServerUrl,
+    Settle, SyncError, SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile,
     TeamResolveError, TeamSync, TokenStore, WatchEvent, WorkspaceWatcher, display_key,
-    secret_env_var, team_bring_back, team_join, team_resolve, team_sync, unpushed,
+    secret_env_var, team_bring_back, team_conflicts, team_join, team_resolve, team_sync, unpushed,
 };
 
 use crate::Exit;
@@ -212,7 +212,14 @@ pub(crate) fn resolve(
     } else {
         Resolution::TakeTheirs
     };
-    match team_resolve(tokens, paths, dir, rel, choice, &GitOptions::new()) {
+    match team_resolve(
+        tokens,
+        paths,
+        dir,
+        rel,
+        &Settle::new(choice),
+        &GitOptions::new(),
+    ) {
         Ok(Some(done)) => print_sync(paths, &done),
         Ok(None) => {
             eprintln!("kept the server's {rel}");
@@ -263,7 +270,7 @@ fn print_sync(paths: &StatePaths, done: &FolderSync) -> Exit {
             Exit::Refused
         }
         SyncOutcome::Conflicted(files) => {
-            print_conflicts(paths, &done.dir, files);
+            print_met(paths, &done.dir, files);
             Exit::Conflicted
         }
         _ => {
@@ -290,27 +297,40 @@ fn print_refused(refusal: &Refusal) {
     }
 }
 
-/// One line per conflicted file of the folder at `dir`, with where the local side was saved.
-fn print_conflicts(paths: &StatePaths, dir: &Path, files: &[ConflictFile]) {
-    let store = ConflictStore::for_workspace(paths, dir).ok();
-    for f in files {
-        let copy = store.as_ref().map(|s| s.copy_path(&f.path));
-        match (f.kind, copy) {
-            // A local delete keeps no copy, only a mark, so there is nothing to compare.
-            (ConflictKind::DeletedLocally, _) | (_, None) => {
+/// The lines for the conflicts a sync of the folder at `dir` met, older ones on the same files
+/// included.
+fn print_met(paths: &StatePaths, dir: &Path, files: &[ConflictFile]) {
+    match team_conflicts(paths, dir, &GitOptions::new()) {
+        Ok(mut open) => {
+            open.retain(|c| files.iter().any(|f| f.path == c.path));
+            print_conflicts(dir, &open);
+        }
+        Err(e) => {
+            for f in files {
                 println!("conflict: {} ({})", f.path, kind_text(f.kind));
             }
-            (kind, Some(copy)) => {
+            eprintln!("error: {e}");
+        }
+    }
+}
+
+/// One line per open conflict of the folder at `dir`, with where the local side was saved.
+fn print_conflicts(dir: &Path, open: &[OpenConflict]) {
+    for c in open {
+        match &c.copy {
+            // A local delete keeps no copy, only a mark, so there is nothing to compare.
+            None => println!("conflict: {} ({})", c.path, kind_text(c.kind)),
+            Some(copy) => {
                 println!(
                     "conflict: {} ({}); yours is saved at {}",
-                    f.path,
-                    kind_text(kind),
+                    c.path,
+                    kind_text(c.kind),
                     copy.display()
                 );
                 println!(
                     "  compare: git diff --no-index {} {}",
                     copy.display(),
-                    dir.join(&f.path).display()
+                    dir.join(&c.path).display()
                 );
             }
         }
@@ -335,7 +355,6 @@ pub(crate) fn watch(tokens: Arc<dyn TokenStore>, paths: &StatePaths, dir: &Path)
     // The status callback runs on the driver thread; it hands a final exit code back here.
     let code = Arc::new(AtomicI32::new(-1));
     let printer = Printer {
-        paths: paths.clone(),
         dir: folder.clone(),
         name: full_name(&rec),
         server: rec.server.clone(),
@@ -394,7 +413,6 @@ type EndState = (SyncState, Option<String>, Option<SystemTime>);
 
 /// Turns `--watch` statuses into lines: one per new end state, none for progress.
 struct Printer {
-    paths: StatePaths,
     dir: PathBuf,
     name: String,
     server: String,
@@ -433,7 +451,7 @@ impl Printer {
                 println!("read-only: {name} not updated; {note}");
             }
             (SyncState::Refused(refusal), _, _) => print_refused(refusal),
-            (SyncState::Conflicted(files), _, _) => print_conflicts(&self.paths, &self.dir, files),
+            (SyncState::Conflicted(files), _, _) => print_conflicts(&self.dir, files),
             (SyncState::Offline, _, _) => println!("offline; retrying"),
             (SyncState::Busy, _, _) => {
                 println!("busy: another Dbento is syncing this workspace; retrying");

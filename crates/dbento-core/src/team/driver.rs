@@ -1,7 +1,6 @@
 //! The sync driver: one thread per bound folder that carries out what the state machine
 //! decides (cycles and polls) and reports each change of status to its viewer.
 
-use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -11,17 +10,17 @@ use super::account::{ServerUrl, TeamAccount, TeamToken, TimedTokenStore, TokenSt
 use super::api::PotluckClient;
 use super::conflicts::ConflictStore;
 use super::flows::{
-    GitFailure, Resolution, TeamResolveError, diagnose, refresh_role, settle_path, stamp_synced,
+    GitFailure, Resolution, Settle, TeamResolveError, diagnose, refresh_role, stamp_synced,
 };
 use super::machine::{Action, Cycle, Ended, Input, Machine, SyncState, SyncStatus, Timing};
 use super::notice::{Notice, ReaderConfig, spawn_reader};
+use super::settle::settle_path;
 use super::team_file::TeamFile;
 use super::told::Told;
-use super::{Binding, Role, SyncOutcome, git_text, sync_steps};
+use super::{Binding, OpenConflict, Role, SyncOutcome, git_text, sync_steps};
 use crate::git::{
-    CancelFlag, ConflictFile, ConflictKind, GitError, GitOptions, SAVE_MESSAGE, SyncError,
-    TeamDeletes, bring_back, commit_pending, ensure_on_branch, git_available_with, remote_tip,
-    repo_lock, unpushed,
+    CancelFlag, GitError, GitOptions, SAVE_MESSAGE, SyncError, TeamDeletes, bring_back,
+    commit_pending, ensure_on_branch, git_available_with, remote_tip, repo_lock, unpushed,
 };
 use crate::paths::StatePaths;
 
@@ -123,8 +122,7 @@ enum Msg {
     Changed,
     Flush,
     Retry,
-    KeepMine(String),
-    TakeTheirs(String),
+    Settle(String, Settle),
     DeleteForEveryone(TeamDeletes),
     BringBack,
     /// From the reader thread.
@@ -206,7 +204,6 @@ impl TeamSync {
             file,
             git: config.git.cancel(cancel.clone()),
             delete: None,
-            kinds: HashMap::new(),
             report: Report {
                 on_status: Box::new(on_status),
                 last: None,
@@ -247,14 +244,9 @@ impl TeamSync {
         let _ = self.tx.send(Msg::Retry);
     }
 
-    /// Settle conflicted path `rel` by putting the local side back, then sync it.
-    pub fn keep_mine(&self, rel: &str) {
-        let _ = self.tx.send(Msg::KeepMine(rel.to_owned()));
-    }
-
-    /// Settle conflicted path `rel` by keeping the server's side and dropping the local one.
-    pub fn take_theirs(&self, rel: &str) {
-        let _ = self.tx.send(Msg::TakeTheirs(rel.to_owned()));
+    /// Settle conflicted path `rel` as `how` says; whatever keeps the local side is synced at once.
+    pub fn settle(&self, rel: &str, how: Settle) {
+        let _ = self.tx.send(Msg::Settle(rel.to_owned(), how));
     }
 
     /// Answers the question of [`SyncState::Unconfirmed`] with yes: the next sync, which starts at
@@ -329,8 +321,6 @@ struct Driver {
     git: GitOptions,
     /// The viewer's yes, for the next cycle only.
     delete: Option<TeamDeletes>,
-    /// Each path's kind at the last conflict this thread saw.
-    kinds: HashMap<String, ConflictKind>,
     report: Report,
 }
 
@@ -381,8 +371,7 @@ impl Driver {
                 msg @ (Msg::Changed
                 | Msg::Flush
                 | Msg::Retry
-                | Msg::KeepMine(_)
-                | Msg::TakeTheirs(_)
+                | Msg::Settle(..)
                 | Msg::DeleteForEveryone(_)
                 | Msg::BringBack
                 | Msg::Notice(_)) => self.take(msg),
@@ -413,8 +402,7 @@ impl Driver {
                 }
                 Input::Retry
             }
-            Msg::KeepMine(rel) => return self.settle(&rel, Resolution::KeepMine),
-            Msg::TakeTheirs(rel) => return self.settle(&rel, Resolution::TakeTheirs),
+            Msg::Settle(rel, how) => return self.settle(&rel, &how),
             Msg::DeleteForEveryone(asked) => {
                 self.delete = Some(asked);
                 Input::Answered
@@ -547,15 +535,15 @@ impl Driver {
         }
     }
 
-    /// Settles one conflicted path under the repo lock. A held lock reports busy and writes
-    /// nothing; keeping mine then syncs the restored side at once.
-    fn settle(&mut self, rel: &str, choice: Resolution) {
+    /// Settles one conflict under the repo lock. A held lock reports busy and writes nothing;
+    /// what keeps my side is then synced at once.
+    fn settle(&mut self, rel: &str, how: &Settle) {
         let now = Instant::now();
-        match settle_path(&self.paths, &self.binding.dir, rel, choice, &self.git) {
+        match settle_path(&self.paths, &self.binding.dir, rel, how, &self.git) {
             Ok(()) | Err(TeamResolveError::NoSavedCopy(_)) => match self.outstanding() {
                 Ok(left) => {
                     self.machine.on(Input::Settled(left), now);
-                    if let Resolution::KeepMine = choice {
+                    if !matches!(how.choice, Resolution::TakeTheirs) {
                         self.machine.on(Input::Flush, now);
                     }
                 }
@@ -569,28 +557,12 @@ impl Driver {
         self.report.show(self.machine.state().clone());
     }
 
-    /// The conflicts still waiting in the store, so they outlive the thread. A path that is
-    /// both copied and marked was last a local delete, so its mark wins. A store that cannot be
-    /// read is an error, never "no conflicts".
-    fn outstanding(&self) -> Result<Vec<ConflictFile>, String> {
-        let unreadable = |e: std::io::Error| format!("cannot read the conflict copies: {e}");
-        let store =
-            ConflictStore::for_workspace(&self.paths, &self.binding.dir).map_err(unreadable)?;
-        // Sorted by path, with marks written last so they replace a copy.
-        let mut left = BTreeMap::new();
-        for p in store.copies().map_err(unreadable)? {
-            left.insert(p, ConflictKind::BothChanged);
-        }
-        for p in store.deleted().map_err(unreadable)? {
-            left.insert(p, ConflictKind::DeletedLocally);
-        }
-        Ok(left
-            .into_iter()
-            .map(|(path, fallback)| {
-                let kind = self.kinds.get(&path).copied().unwrap_or(fallback);
-                ConflictFile { path, kind }
-            })
-            .collect())
+    /// The conflicts still waiting in the store, so they outlive the thread. A store that cannot
+    /// be read is an error, never "no conflicts".
+    fn outstanding(&self) -> Result<Vec<OpenConflict>, String> {
+        ConflictStore::open(&self.paths, &self.binding.dir, &self.git)
+            .and_then(|store| store.list(&self.git))
+            .map_err(|e| format!("cannot read the saved conflicts: {e}"))
     }
 
     /// Carries out one cycle, then recounts the unpushed commits and reports how it ended.
@@ -609,10 +581,7 @@ impl Driver {
             self.report.unpushed = n;
         }
         // Conflicts left from an earlier cycle or run still need a choice.
-        let ended = if matches!(
-            ended,
-            Ended::Synced | Ended::ReadOnly | Ended::Conflicted(_)
-        ) {
+        let ended = if matches!(ended, Ended::Synced | Ended::ReadOnly) {
             match self.outstanding() {
                 Ok(left) if left.is_empty() => ended,
                 Ok(left) => Ended::Conflicted(left),
@@ -668,14 +637,9 @@ impl Driver {
         match got {
             Ok(outcome) => {
                 let ended = match &outcome {
-                    SyncOutcome::Synced => Ended::Synced,
+                    // `cycle` lists what is open, these conflicts included.
+                    SyncOutcome::Synced | SyncOutcome::Conflicted(_) => Ended::Synced,
                     SyncOutcome::ReadOnly | SyncOutcome::ReadOnlyBlocked(_) => Ended::ReadOnly,
-                    SyncOutcome::Conflicted(files) => {
-                        for f in files {
-                            self.kinds.insert(f.path.clone(), f.kind);
-                        }
-                        Ended::Conflicted(files.clone())
-                    }
                     SyncOutcome::Refused(refusal) => Ended::Refused(refusal.clone()),
                 };
                 (ended, Some(outcome))
@@ -774,7 +738,6 @@ fn ended_by(e: SyncError) -> Ended {
         | SyncError::Unrelated
         | SyncError::PutBack { .. }
         | SyncError::BrokenRecord { .. }
-        | SyncError::SettleFirst { .. }
         | SyncError::Diverged { .. }
         | SyncError::WouldUndo { .. }
         | SyncError::BranchGone { .. }

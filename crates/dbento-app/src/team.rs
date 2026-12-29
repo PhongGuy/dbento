@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use dbento_core::file_look::{Look, too_many_files};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    BindingRecord, ConflictStore, GitOptions, SyncConfig, SyncState, SyncStatus, TeamDeletes,
-    TeamFile, TeamSync, TokenStore,
+    BindingRecord, GitOptions, OpenConflict, Resolution, Settle, SyncConfig, SyncState, SyncStatus,
+    TeamDeletes, TeamFile, TeamSync, TokenStore,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Subscription, Task};
 
@@ -122,7 +122,6 @@ pub enum TeamEvent {
 pub struct TeamSession {
     dir: PathBuf,
     record: BindingRecord,
-    conflicts: Option<ConflictStore>,
     sync: Option<TeamSync>,
     view: Option<TeamView>,
     revoke_note: Option<&'static str>,
@@ -138,8 +137,6 @@ impl TeamSession {
         cx: &mut Context<TeamSession>,
     ) -> TeamSession {
         let (tx, rx) = async_channel::unbounded::<SyncStatus>();
-        // A folder that cannot be resolved has no saved copies to show.
-        let conflicts = ConflictStore::for_workspace(&hooks.paths, &dir).ok();
         let config = hooks.sync.clone().git(hooks.git.clone());
         // The driver thread only forwards; all state changes happen on the UI thread.
         let started = TeamSync::start_with(
@@ -181,7 +178,6 @@ impl TeamSession {
         TeamSession {
             dir,
             record,
-            conflicts,
             sync,
             view,
             revoke_note: None,
@@ -216,10 +212,20 @@ impl TeamSession {
         &self.record
     }
 
-    /// The text of my saved side of conflicted `rel`, if a copy is kept.
+    /// The conflicts that wait for a choice; several can be on one path.
+    pub fn conflicts(&self) -> &[OpenConflict] {
+        open_conflicts(self.view.as_ref())
+    }
+
+    /// Whether `conflict` still waits for a choice.
+    pub fn is_open(&self, conflict: &OpenConflict) -> bool {
+        let same = |c: &OpenConflict| c.path == conflict.path && c.code == conflict.code;
+        self.conflicts().iter().any(same)
+    }
+
+    /// The text of my newest saved side of conflicted `rel`, if a copy is kept.
     pub fn saved_copy(&self, rel: &str) -> Option<String> {
-        let path = self.conflicts.as_ref()?.copy_path(rel);
-        std::fs::read_to_string(path).ok()
+        saved_text(self.conflicts().iter().find(|c| c.path == rel)?)
     }
 
     /// The text of the server's side of conflicted `rel`, which is on disk; empty when there is
@@ -237,10 +243,11 @@ impl TeamSession {
 
     /// Shows `view` as the sync's status, telling the window when a conflict left the list.
     pub fn show(&mut self, view: TeamView, cx: &mut Context<Self>) {
-        let now = conflict_paths(Some(&view));
-        let settled = conflict_paths(self.view.as_ref())
+        let now = open_conflicts(Some(&view));
+        let settled = self
+            .conflicts()
             .iter()
-            .any(|p| !now.contains(p));
+            .any(|c| !now.iter().any(|n| n.path == c.path && n.code == c.code));
         self.view = Some(view);
         if settled {
             cx.emit(TeamEvent::Settled);
@@ -276,17 +283,20 @@ impl TeamSession {
         }
     }
 
-    /// Settles conflicted `rel` with the local side.
-    pub fn keep_mine(&self, rel: &str) {
-        if let Some(sync) = &self.sync {
-            sync.keep_mine(rel);
-        }
+    /// Settles `conflict` with the local side it stands for.
+    pub fn keep_mine(&self, conflict: &OpenConflict) {
+        self.settle(conflict, Resolution::KeepMine);
     }
 
-    /// Settles conflicted `rel` with the server's side.
-    pub fn take_theirs(&self, rel: &str) {
+    /// Settles `conflict` with the server's side.
+    pub fn take_theirs(&self, conflict: &OpenConflict) {
+        self.settle(conflict, Resolution::TakeTheirs);
+    }
+
+    fn settle(&self, conflict: &OpenConflict, choice: Resolution) {
         if let Some(sync) = &self.sync {
-            sync.take_theirs(rel);
+            let how = Settle::new(choice).copy(conflict.code.clone());
+            sync.settle(&conflict.path, how);
         }
     }
 
@@ -311,14 +321,19 @@ impl TeamSession {
 
 impl EventEmitter<TeamEvent> for TeamSession {}
 
-fn conflict_paths(view: Option<&TeamView>) -> Vec<String> {
+/// The text of the local side that `conflict` keeps; `None` for a delete or an unreadable copy.
+pub fn saved_text(conflict: &OpenConflict) -> Option<String> {
+    std::fs::read_to_string(conflict.copy.as_ref()?).ok()
+}
+
+fn open_conflicts(view: Option<&TeamView>) -> &[OpenConflict] {
     #[allow(
         clippy::wildcard_enum_match_arm,
         reason = "only Conflicted carries files; every other state has none"
     )]
     match view.map(|v| &v.state) {
-        Some(SyncState::Conflicted(files)) => files.iter().map(|f| f.path.clone()).collect(),
-        _ => Vec::new(),
+        Some(SyncState::Conflicted(open)) => open,
+        _ => &[],
     }
 }
 
