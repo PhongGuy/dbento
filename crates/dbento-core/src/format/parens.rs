@@ -8,7 +8,8 @@ use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
 
 /// Whether some session of `engine` may read a `)` in `sql` that closes no `(` of it, quoted text
 /// and comments aside. On MySQL also when a comment that a server may run or skip does not leave
-/// the parentheses around it alone. False for text that lexes in no reading.
+/// the parentheses around it alone. A reading that MySQL leaves open counts only when the statement
+/// can end inside it.
 pub(crate) fn closes_unopened(engine: Engine, sql: &str) -> bool {
     match engine {
         // Postgres's own scanner knows a string that goes on after a line break; it reads plain
@@ -39,6 +40,54 @@ pub(crate) fn closes_unopened(engine: Engine, sql: &str) -> bool {
 pub(crate) fn stops_short(engine: Engine, sql: &str) -> bool {
     sql.contains('\0')
         || (matches!(engine, Engine::Sqlite | Engine::Libsql) && lex_sqlite(sql).is_none())
+}
+
+/// Whether some session of `engine` reads `sql` to its end with a quote or comment still open. The
+/// engines not named read a text one way in every session.
+pub(crate) fn open_somewhere(engine: Engine, sql: &str) -> bool {
+    match engine {
+        Engine::Mysql => MysqlQuotes::ALL
+            .iter()
+            .any(|&quotes| !lex_mysql(sql, quotes).1),
+        Engine::Postgres => lex_escaped(sql, sql.len()).is_none(),
+        Engine::Sqlite
+        | Engine::Libsql
+        | Engine::Duckdb
+        | Engine::Mssql
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3 => false,
+    }
+}
+
+/// Whether nothing in `sql` but the quotes around its strings and names could open or close a quote
+/// or comment in some session, hide such a quote or end the statement. False for a text that does not lex.
+pub(crate) fn tokens_hold_no_marks(engine: Engine, sql: &str) -> bool {
+    const PAIRS: [&str; 3] = ["--", "/*", "*/"];
+    let marks = ['\'', '"', '`', '\\', '[', ']', '#', '$', ';'];
+    let bare = |text: &str| !text.contains(marks) && !PAIRS.iter().any(|p| text.contains(p));
+    lex(engine, sql).is_some_and(|toks| {
+        toks.iter().all(|t| {
+            let text = &sql[t.range.clone()];
+            // A string's prefix, as in `E'…'`, stands before the quote that opens it.
+            let inside = match t.kind {
+                Kind::String | Kind::QuotedIdent => text
+                    .find(['\'', '"', '`'])
+                    .and_then(|open| text.get(open + 1..text.len() - 1)),
+                Kind::Space
+                | Kind::LineComment
+                | Kind::BlockComment
+                | Kind::Word
+                | Kind::Number
+                | Kind::Param
+                | Kind::Punct
+                | Kind::Op => Some(text),
+            };
+            inside.is_some_and(bare)
+        })
+    })
 }
 
 /// How many parentheses `tokens` leave open; None when one closes that they did not open.
@@ -84,11 +133,34 @@ fn duckdb_closes(sql: &str) -> bool {
 // that runs it may see it end later, and read that text another way.
 fn mysql_closes(sql: &str, quotes: MysqlQuotes) -> bool {
     let (toks, complete) = lex_mysql(sql, quotes);
-    (complete && toks_left_open(sql, &toks).is_none())
+    // What a text leaves open makes the server refuse the whole statement, one of a comment it may
+    // run included, unless a `;` in plain code ends the statement before that.
+    let closes = if complete {
+        toks_left_open(sql, &toks).is_none()
+    } else {
+        ends_early(sql, &toks)
+    };
+    closes
         || toks
             .iter()
             .filter(|t| t.kind == Kind::BlockComment)
             .any(|t| !stands_alone(&sql[t.range.clone()], quotes))
+}
+
+/// Whether a `;` follows a `)` that closes no `(` before it, so that the statement around `sql` can
+/// end there whole.
+fn ends_early(sql: &str, toks: &[Tok]) -> bool {
+    let (mut open, mut closed) = (0usize, false);
+    toks.iter().any(|t| {
+        match &sql[t.range.clone()] {
+            "(" => open += 1,
+            ")" if open == 0 => closed = true,
+            ")" => open -= 1,
+            ";" => return closed,
+            _ => {}
+        }
+        false
+    })
 }
 
 /// Whether `comment` ends at the same place and changes no parenthesis around it, both on a server
