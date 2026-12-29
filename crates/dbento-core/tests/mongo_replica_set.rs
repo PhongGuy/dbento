@@ -161,7 +161,7 @@ async fn an_aggregate_that_writes_tells_its_write_concern_error() {
                  cursor: {{}}, {CONCERN}}})"
             ),
         ),
-        // With an empty first batch the server writes at the `getMore`, whose reply tells it.
+        // Sent as typed, this size would put the write off to a `getMore`.
         (
             "e",
             format!("db.t.aggregate([{{$merge: 'e'}}], {{batchSize: 0, {CONCERN}}})"),

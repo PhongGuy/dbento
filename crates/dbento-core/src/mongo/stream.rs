@@ -5,13 +5,13 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bson::{Bson, Document, RawDocumentBuf, doc};
+use bson::{Bson, Document, RawDocumentBuf};
 use mongodb::action::Action;
 use mongodb::{Cursor, Database};
 
 use super::columns::ColumnModel;
 use super::driver::{MongoCancel, Shared};
-use super::exec::{command_failure, read_preference};
+use super::exec::{command_failure, number, read_preference};
 use super::parse::{MongoMethod, MongoOp};
 use crate::session::{
     ExecuteError, ExtendError, Limits, OnTruncate, Outcome, StreamItem, TruncatedBy, Writes,
@@ -145,37 +145,58 @@ fn ends_in_write(command: &Document) -> bool {
         && last.is_some_and(|stage| stage.contains_key("$out") || stage.contains_key("$merge"))
 }
 
-/// Runs an aggregate that `ends_in_write` to its end. It takes no `Cursor`, since the driver
-/// builds one without a look at the reply's write concern error.
+/// Runs an aggregate that `ends_in_write`. It takes no `Cursor`, since the driver builds one
+/// without a look at the reply's write concern error.
 async fn write_out(
     database: &Database,
     command: Document,
     writes: Writes,
     shared: &Shared,
 ) -> Result<(), ExecuteError> {
-    let failed = |e| shared.failure(e, writes);
-    // The server takes a cursor's `getMore` only from the session that opened it.
-    let session = database.client().start_session().causal_consistency(false);
-    let mut session = session.await.map_err(failed)?;
-    let mut next = Some(command.clone());
-    // With `batchSize: 0` the first reply comes before the write, and the `getMore` does it.
-    while let Some(step) = next {
-        let reply = database.run_command(step).session(&mut session);
-        let reply = reply.await.map_err(failed)?;
-        if let Some(failure) = command_failure(&command, &reply, writes) {
-            return Err(failure);
-        }
-        next = get_more(&reply);
+    let command = writing_at_once(command);
+    let reply = database.run_command(command.clone()).await;
+    let reply = reply.map_err(|e| shared.failure(e, writes))?;
+    match command_failure(&command, &reply, writes).or_else(|| left_open(&reply)) {
+        Some(failure) => Err(failure),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// The command that reads on from `reply`'s cursor, unless that has ended.
-fn get_more(reply: &Document) -> Option<Document> {
-    let cursor = reply.get_document("cursor").ok()?;
-    let id = cursor.get_i64("id").ok().filter(|id| *id != 0)?;
-    let (_, collection) = cursor.get_str("ns").ok()?.split_once('.')?;
-    Some(doc! { "getMore": id, "collection": collection })
+/// `command` without a `batchSize` that rounds down to 0. It asks for an empty first reply, and
+/// the server would then write only at a `getMore`; no row is lost, since there are none.
+fn writing_at_once(mut command: Document) -> Document {
+    if let Ok(cursor) = command.get_document_mut("cursor")
+        && cursor.get("batchSize").is_some_and(rounds_to_zero)
+    {
+        cursor.remove("batchSize");
+    }
+    command
+}
+
+/// Whether `size` is a number from 0 up to 1. Any other value is the server's to judge.
+fn rounds_to_zero(size: &Bson) -> bool {
+    let size = if let Bson::Decimal128(d) = size {
+        d.to_string().parse::<f64>().ok()
+    } else {
+        number(size)
+    };
+    size.is_some_and(|n| (0.0..1.0).contains(&n))
+}
+
+/// The failure of a writing aggregate whose `reply` does not show an ended cursor: the server may
+/// not have written yet, so it is never a success.
+fn left_open(reply: &Document) -> Option<ExecuteError> {
+    let cursor = reply.get_document("cursor").ok();
+    let id = cursor.and_then(|c| c.get("id")).and_then(number);
+    (id != Some(0.0)).then(|| {
+        ExecuteError::database(
+            "aggregate",
+            "the server did not report the aggregate as finished",
+        )
+        .doubting(
+            "the write may or may not have been saved; check the data before running it again",
+        )
+    })
 }
 
 /// `countDocuments`' `$group` document, left raw for `render::decode`. There is none at all
@@ -245,7 +266,7 @@ impl MongoStream {
         shared: Arc<Shared>,
         cancel: Arc<MongoCancel>,
     ) -> Result<(Vec<ColumnInfo>, Self), ExecuteError> {
-        // A `$out` or `$merge` aggregate writes in this first batch, so it is the step to keep.
+        // An aggregate that writes does so in this step, so a Stop leaves it running to its end.
         let (database, owner) = (database.clone(), Arc::clone(&shared));
         let first = async move {
             if ends_in_write(&command) {

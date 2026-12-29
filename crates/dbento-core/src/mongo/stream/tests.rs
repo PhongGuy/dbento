@@ -112,11 +112,67 @@ fn only_an_out_or_merge_in_the_last_stage_ends_in_a_write() {
 }
 
 #[test]
-fn a_cursor_left_open_is_read_on_and_an_ended_one_is_not() {
-    let open = doc! { "ok": 1, "cursor": { "id": 7_i64, "ns": "app.a.b", "firstBatch": [] } };
-    let next = doc! { "getMore": 7_i64, "collection": "a.b" };
-    assert_eq!(get_more(&open), Some(next));
-    let ended = doc! { "ok": 1, "cursor": { "id": 0_i64, "ns": "app.t", "nextBatch": [] } };
-    assert_eq!(get_more(&ended), None);
-    assert_eq!(get_more(&doc! { "ok": 1 }), None);
+fn a_writing_aggregate_is_sent_without_an_empty_first_batch() {
+    let sent = |size: Bson| {
+        writing_at_once(doc! {
+            "aggregate": "t", "pipeline": [{ "$out": "x" }],
+            "cursor": { "batchSize": size }, "maxTimeMS": 5,
+        })
+    };
+    let bare = doc! {
+        "aggregate": "t", "pipeline": [{ "$out": "x" }], "cursor": {}, "maxTimeMS": 5,
+    };
+    let decimal = |text: &str| Bson::Decimal128(text.parse().unwrap());
+    for size in [
+        Bson::Int32(0),
+        Bson::Int64(0),
+        Bson::Double(0.0),
+        Bson::Double(0.5),
+        decimal("0"),
+        decimal("0.5"),
+    ] {
+        assert_eq!(sent(size.clone()), bare, "{size:?}");
+    }
+    // What the server refuses, or takes as it is, stays as typed.
+    for size in [
+        Bson::Int32(5),
+        Bson::Int32(1),
+        Bson::Int32(-1),
+        Bson::Double(-1.0),
+        Bson::Double(f64::NAN),
+        decimal("5"),
+        Bson::from("0"),
+        Bson::Null,
+        Bson::Boolean(false),
+    ] {
+        let command = sent(size.clone());
+        let kept = command.get_document("cursor").unwrap().get("batchSize");
+        assert_eq!(format!("{kept:?}"), format!("{:?}", Some(&size)));
+    }
+    for command in [
+        doc! { "aggregate": "t", "pipeline": [{ "$out": "x" }], "cursor": {} },
+        doc! { "aggregate": "t", "pipeline": [{ "$out": "x" }] },
+        doc! { "aggregate": "t", "pipeline": [{ "$out": "x" }], "cursor": 0 },
+    ] {
+        assert_eq!(writing_at_once(command.clone()), command);
+    }
+}
+
+#[test]
+fn a_writing_aggregate_is_done_only_when_its_cursor_has_ended() {
+    for id in [Bson::Int64(0), Bson::Int32(0)] {
+        let ended = doc! { "ok": 1, "cursor": { "id": id, "ns": "app.t", "firstBatch": [] } };
+        assert!(left_open(&ended).is_none(), "{ended}");
+    }
+    for reply in [
+        doc! { "ok": 1, "cursor": { "id": 7_i64, "ns": "app.t", "firstBatch": [] } },
+        doc! { "ok": 1, "cursor": { "id": "0", "ns": "app.t", "firstBatch": [] } },
+        doc! { "ok": 1, "cursor": { "ns": "app.t", "firstBatch": [] } },
+        doc! { "ok": 1 },
+    ] {
+        let failure = left_open(&reply).unwrap_or_else(|| panic!("{reply} is a success"));
+        assert!(failure.write_unconfirmed(), "{reply}");
+        let text = failure.to_string();
+        assert!(text.contains("may or may not have been saved"), "{text}");
+    }
 }

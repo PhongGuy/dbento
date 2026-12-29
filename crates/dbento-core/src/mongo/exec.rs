@@ -514,7 +514,7 @@ fn code_text(name: &str, code: i32) -> String {
 }
 
 // The server picks the numeric type of a count, and it may differ by version and size.
-fn number(value: &Bson) -> Option<f64> {
+pub(super) fn number(value: &Bson) -> Option<f64> {
     #[allow(
         clippy::wildcard_enum_match_arm,
         reason = "Bson has too many variants to list; the rest share one arm"
