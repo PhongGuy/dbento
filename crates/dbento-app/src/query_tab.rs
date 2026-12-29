@@ -2054,7 +2054,7 @@ impl QueryTab {
                             this.mark_saved(cx);
                         }
                     }
-                    Some(Discard::Filter(_)) if !discard => {
+                    Some(Discard::Filter(..)) if !discard => {
                         this.results.update(cx, |p, cx| p.reset_filter(window, cx));
                     }
                     _ => {}

@@ -79,6 +79,8 @@ impl TabModel {
             self.clear_conflicts();
             self.kept.clear();
             self.kept_check.clear();
+            // No field is left to show them, and the next Enter would apply them unseen.
+            self.drafts.clear();
         }
         let loading = self
             .open_result(ix)

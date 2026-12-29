@@ -360,7 +360,7 @@ fn a_cell_filter_ands_into_the_where_bar_behind_the_guard(cx: &mut TestAppContex
         .unwrap();
     assert_eq!(
         q.action,
-        Discard::Filter("id > 0 AND name = 'b' AND note IS NULL".into())
+        Discard::Filter("id > 0 AND name = 'b' AND note IS NULL".into(), Vec::new())
     );
 }
 

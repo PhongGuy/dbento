@@ -1,0 +1,266 @@
+//! The filters of a browse: the WHERE text and the column fields' texts, how they are applied, and
+//! how they are refused. A child module, so it reads `TabModel`'s private state.
+
+use dbento_core::{Browse, ColumnFilter, EditTarget, FilterTextError, check_filter};
+use gpui_kit::Context;
+
+use super::{Discard, TabModel};
+use crate::ai_settings::clip_error;
+use crate::browse::{BrowseEvent, BrowseState, misfits};
+
+/// Why filters were not applied, with the column filters the table did not take, so that
+/// whatever clears or replaces the reason takes them along.
+pub(super) struct Refusal {
+    why: String,
+    misfits: Vec<ColumnFilter>,
+}
+
+impl From<String> for Refusal {
+    /// A reason that blames no column filter.
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            misfits: Vec::new(),
+        }
+    }
+}
+
+impl Refusal {
+    pub(super) fn why(&self) -> &str {
+        &self.why
+    }
+
+    /// Refuses `columns` when `target` does not take all of them, naming each that it does not.
+    pub(super) fn of_misfits(target: &EditTarget, columns: &[ColumnFilter]) -> Result<(), Self> {
+        let bad = misfits(target, columns);
+        if bad.is_empty() {
+            return Ok(());
+        }
+        let said = |(c, e): &(ColumnFilter, _)| format!("{e} (typed: {})", clip_error(c.text()));
+        Err(Self {
+            why: bad.iter().map(said).collect::<Vec<_>>().join("; "),
+            misfits: bad.into_iter().map(|(c, _)| c).collect(),
+        })
+    }
+}
+
+/// Whether `browse` picks rows, so that its table may not show without it.
+pub(super) fn filtered(browse: &Browse) -> bool {
+    browse.filter.is_some() || !browse.columns.is_empty()
+}
+
+/// `state` with these filters in place of its own; all of them apply or none.
+pub(super) fn refiltered(
+    state: &BrowseState,
+    filter: &str,
+    columns: Vec<ColumnFilter>,
+) -> Result<BrowseState, Refusal> {
+    Refusal::of_misfits(state.target(), &columns)?;
+    state
+        .with_filters(filter, columns)
+        .map_err(|e| Refusal::from(e.to_string()))
+}
+
+impl TabModel {
+    /// Browses with the WHERE text `filter` and the applied column filters; typing in the fields
+    /// stays. A refused filter shows as `filter_error`, and a valid one with edits staged asks
+    /// `Discard::Filter` instead. A deferred browse takes a filter `check_filter` accepts and
+    /// loads now, as an explicit run. False without a browse, when refused, or when it asks.
+    pub fn apply_filter(&mut self, filter: &str, cx: &mut Context<Self>) -> bool {
+        self.browse_with(filter, self.column_filters().to_vec(), cx)
+    }
+
+    /// Browses with the WHERE text and what every field holds, as `apply_filter` does; false when
+    /// nothing ran. While a field holds a text its column does not take, nothing runs and that
+    /// field alone says why.
+    pub fn apply_filters(&mut self, filter: &str, cx: &mut Context<Self>) -> bool {
+        if self.fence.is_some() {
+            return false;
+        }
+        if self.bad_draft().is_some() {
+            cx.notify();
+            return false;
+        }
+        self.replace_filters(filter, self.typed_filters(), cx)
+    }
+
+    /// Browses with exactly these filters, as `apply_filter` does, and forgets every draft once
+    /// they run. False when nothing ran; a refusal keeps the drafts.
+    pub fn replace_filters(
+        &mut self,
+        filter: &str,
+        columns: Vec<ColumnFilter>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ran = self.browse_with(filter, columns, cx);
+        if ran {
+            self.drafts.clear();
+        }
+        ran
+    }
+
+    fn browse_with(
+        &mut self,
+        filter: &str,
+        columns: Vec<ColumnFilter>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.fence.is_some() {
+            return false;
+        }
+        // A refused filter is caught before the table is described, so the deferred tab keeps
+        // waiting with the error under its filter bar instead of falling back to its text.
+        let conn = self.spec.workspace.connection(&self.spec.connection);
+        if self.deferred_target.is_some()
+            && let Some(Err(e)) = conn.map(|c| check_filter(c.engine(), filter))
+        {
+            self.refuse_filter(filter, e.to_string().into(), cx);
+            return false;
+        }
+        if let Some((rel, browse)) = self.deferred_target.take() {
+            let filter = Some(filter.trim())
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned);
+            let browse = Browse::new(filter, browse.sort).with_columns(columns);
+            self.load_target_browse(rel, browse, cx);
+            return true;
+        }
+        let Some(state) = &self.browse else {
+            return false;
+        };
+        match refiltered(state, filter, columns.clone()) {
+            Ok(next) => self.guard(Discard::Filter(filter.to_owned(), columns), next, cx),
+            Err(refusal) => {
+                self.refuse_filter(filter, refusal, cx);
+                false
+            }
+        }
+    }
+
+    // Shows why the filters were not applied, with the WHERE text back in its bar to correct.
+    pub(super) fn refuse_filter(&mut self, filter: &str, refusal: Refusal, cx: &mut Context<Self>) {
+        self.refusal = Some(refusal);
+        // Only the pane shows the reason, so one the last close hid comes back.
+        self.pane_closed = false;
+        cx.emit(BrowseEvent::Refused(filter.to_owned()));
+        cx.notify();
+    }
+
+    /// Why the last filters were refused; cleared by the next applied browse state.
+    pub fn filter_error(&self) -> Option<&str> {
+        self.refusal.as_ref().map(Refusal::why)
+    }
+
+    /// How many filters a held tab's table did not take; 0 unless `deferred_target` is set.
+    pub fn removable_misfits(&self) -> usize {
+        let held = self
+            .refusal
+            .as_ref()
+            .filter(|_| self.deferred_target.is_some());
+        held.map_or(0, |r| r.misfits.len())
+    }
+
+    /// Takes those filters away and loads the table with the rest, the WHERE text and the sort.
+    /// False, and nothing changes, under a fence or when `removable_misfits` is 0.
+    pub fn remove_misfits(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.fence.is_some() || self.removable_misfits() == 0 {
+            return false;
+        }
+        let (Some((rel, mut browse)), Some(refusal)) =
+            (self.deferred_target.take(), self.refusal.take())
+        else {
+            return false;
+        };
+        browse.columns.retain(|c| !refusal.misfits.contains(c));
+        self.load_target_browse(rel, browse, cx);
+        true
+    }
+
+    /// The column filters this tab browses with, of the browse, else of the table being loaded,
+    /// else of the one waiting for Run.
+    pub fn column_filters(&self) -> &[ColumnFilter] {
+        if let Some(state) = &self.browse {
+            &state.browse().columns
+        } else if self.target_pending.is_some() || self.target_landed.is_some() {
+            &self.target_browse.columns
+        } else {
+            (self.deferred_target.as_ref()).map_or(&[], |(_, b)| &b.columns)
+        }
+    }
+
+    /// The text of the filter applied to `column`; empty without one.
+    pub fn applied_text(&self, column: &str) -> &str {
+        let applied = self.column_filters().iter().find(|c| c.column() == column);
+        applied.map_or("", ColumnFilter::text)
+    }
+
+    /// What `column`'s field holds, the typed text or else the applied one, and why the column
+    /// does not take it.
+    pub fn column_field(&self, column: &str) -> (&str, Option<FilterTextError>) {
+        let text = match self.drafts.get(column) {
+            Some(draft) => draft,
+            None => self.applied_text(column),
+        };
+        let filter = ColumnFilter::new(column, text);
+        let refused = self
+            .browse
+            .as_ref()
+            .and_then(|b| b.target().check_column_filter(&filter).err());
+        let error = match refused {
+            Some(dbento_core::BrowseError::ColumnFilter { reason, .. }) => Some(reason),
+            _ => None,
+        };
+        (text, error)
+    }
+
+    /// Holds `text` as typed in `column`'s field, running nothing. The applied text is no draft,
+    /// and neither is a text for a column the browsed table does not have.
+    pub fn set_column_draft(&mut self, column: &str, text: &str, cx: &mut Context<Self>) {
+        let known = (self.browse.as_ref()).is_some_and(|b| b.target().column(column).is_some());
+        if known && text != self.applied_text(column) {
+            self.drafts.insert(column.to_owned(), text.to_owned());
+        } else {
+            self.drafts.remove(column);
+        }
+        cx.notify();
+    }
+
+    /// The first column, in table order, whose field holds a text it does not take.
+    pub fn bad_draft(&self) -> Option<&str> {
+        let columns = self.browse.as_ref()?.target().columns();
+        (columns.iter().map(|c| c.name())).find(|name| self.column_field(name).1.is_some())
+    }
+
+    // What the fields hold, in table order; a blank field filters nothing. A tab without a browse
+    // shows no fields, so there the filters it waits with stand.
+    fn typed_filters(&self) -> Vec<ColumnFilter> {
+        let Some(state) = &self.browse else {
+            return self.column_filters().to_vec();
+        };
+        let mut typed = Vec::new();
+        for column in state.target().columns() {
+            let name = column.name();
+            match self.drafts.get(name) {
+                Some(draft) => typed.push(ColumnFilter::new(name, draft.as_str())),
+                None => {
+                    let applied = self.column_filters().iter().filter(|c| c.column() == name);
+                    typed.extend(applied.cloned());
+                }
+            }
+        }
+        typed.retain(|c| !c.text().trim().is_empty());
+        typed
+    }
+
+    // Keeps the drafts that still have a field when `next` lands: none of another table's, and
+    // none of a column that is gone, which would refuse every later Enter.
+    pub(super) fn keep_drafts_of(&mut self, next: &BrowseState) {
+        let (target, applied) = (next.target(), &next.browse().columns);
+        let same =
+            (self.browse.as_ref()).is_some_and(|b| b.target().relation() == target.relation());
+        self.drafts.retain(|column, text| {
+            let is_applied = |c: &ColumnFilter| c.column() == column && c.text() == text;
+            same && target.column(column).is_some() && !applied.iter().any(is_applied)
+        });
+    }
+}

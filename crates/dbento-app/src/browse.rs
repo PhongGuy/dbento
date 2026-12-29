@@ -3,10 +3,11 @@
 
 use crate::completion::{Tok, lex};
 use dbento_core::{
-    Browse, BrowseError, EditTarget, Engine, ForeignKey, RelationRef, Sort, browse_sql,
+    Browse, BrowseError, ColumnFilter, EditTarget, Engine, ForeignKey, RelationRef, Sort,
+    browse_sql,
 };
 
-/// A described table with its filter and sort, and the browse SQL for both.
+/// A described table with its filters and sort, and the browse SQL for both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowseState {
     target: EditTarget,
@@ -45,7 +46,7 @@ impl BrowseState {
         &self.target
     }
 
-    /// The applied filter and sort.
+    /// The applied filters and sort.
     pub fn browse(&self) -> &Browse {
         &self.browse
     }
@@ -55,33 +56,39 @@ impl BrowseState {
         &self.sql
     }
 
-    /// Same sort, filter `filter` (None when blank, else kept as typed).
+    /// Same column filters and sort, filter `filter` (None when blank, else kept as typed).
     pub fn with_filter(&self, filter: &str) -> Result<Self, BrowseError> {
-        let filter = (!filter.trim().is_empty()).then(|| filter.to_owned());
-        Self::new(
-            self.target.clone(),
-            Browse::new(filter, self.browse.sort.clone()),
-        )
-        .map(|s| s.with_foreign_keys(self.foreign_keys.clone()))
+        self.with_filters(filter, self.browse.columns.clone())
     }
 
-    /// Same filter, sort `next_sort(current, column)`.
+    /// Same sort, filter `filter` (None when blank, else kept as typed) and these column filters.
+    pub fn with_filters(
+        &self,
+        filter: &str,
+        columns: Vec<ColumnFilter>,
+    ) -> Result<Self, BrowseError> {
+        self.rebuilt(|b| {
+            b.filter = (!filter.trim().is_empty()).then(|| filter.to_owned());
+            b.columns = columns;
+        })
+    }
+
+    /// Same filters, sort `next_sort(current, column)`.
     pub fn with_next_sort(&self, column: &str) -> Result<Self, BrowseError> {
-        let sort = next_sort(self.browse.sort.as_ref(), column);
-        Self::new(
-            self.target.clone(),
-            Browse::new(self.browse.filter.clone(), sort),
-        )
-        .map(|s| s.with_foreign_keys(self.foreign_keys.clone()))
+        self.with_sort(next_sort(self.browse.sort.as_ref(), column))
     }
 
-    /// Same filter, sort `sort`; fails on an unknown or unsortable column.
+    /// Same filters, sort `sort`; fails on an unknown or unsortable column.
     pub fn with_sort(&self, sort: Option<Sort>) -> Result<Self, BrowseError> {
-        Self::new(
-            self.target.clone(),
-            Browse::new(self.browse.filter.clone(), sort),
-        )
-        .map(|s| s.with_foreign_keys(self.foreign_keys.clone()))
+        self.rebuilt(|b| b.sort = sort)
+    }
+
+    // Every change starts from the whole browse, so none can lose a part it does not name.
+    fn rebuilt(&self, change: impl FnOnce(&mut Browse)) -> Result<Self, BrowseError> {
+        let mut browse = self.browse.clone();
+        change(&mut browse);
+        Self::new(self.target.clone(), browse)
+            .map(|s| s.with_foreign_keys(self.foreign_keys.clone()))
     }
 
     /// Some(descending) when sorted by `column`.
@@ -92,6 +99,14 @@ impl BrowseState {
             .filter(|s| s.column == column)
             .map(|s| s.descending)
     }
+}
+
+/// The filters of `columns` that `target` does not take, each with the reason, in their order.
+pub fn misfits(target: &EditTarget, columns: &[ColumnFilter]) -> Vec<(ColumnFilter, BrowseError)> {
+    columns
+        .iter()
+        .filter_map(|c| Some((c.clone(), target.check_column_filter(c).err()?)))
+        .collect()
 }
 
 /// `clause` ANDed onto the `existing` filter, which is parenthesised when it holds an OR
