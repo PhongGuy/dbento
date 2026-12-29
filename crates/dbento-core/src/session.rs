@@ -137,6 +137,10 @@ pub struct TestBounds {
     pub busy: Option<Duration>,
     /// On one RPC call.
     pub call: Option<Duration>,
+    /// On the wait for a Postgres cancel once its statement has ended.
+    pub cancel: Option<Duration>,
+    /// On how long a sent Postgres cancel is watched before its end counts as unknown.
+    pub cancel_watch: Option<Duration>,
     /// Switches DuckDB's transaction-state probe off, so its cost can be measured.
     pub no_txn_probe: bool,
 }
