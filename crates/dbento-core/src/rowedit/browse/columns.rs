@@ -450,7 +450,8 @@ fn compare(
         };
         let literal = SqlLiteral::quoted(tail, &bound);
         // A stored time follows a space or a `T`, which order apart, so both sides are read with a
-        // space. A day alone orders rightly against either and leaves the column to its index.
+        // space. A bound without a time, which a day has only for `<` and `>=`, orders rightly
+        // against either and leaves the column to its index.
         let term = if bound.contains(' ') {
             // `replace` would turn a stored number into text, which orders among the dates.
             format!(

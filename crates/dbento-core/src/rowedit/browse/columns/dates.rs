@@ -59,9 +59,9 @@ pub(super) fn lite_time(text: &str) -> bool {
 }
 
 /// The shortest and the longest spelling of the date or time `text`, which [`lite_date`] or
-/// [`lite_time`] accepts. Every stored spelling of it starts with the shortest and goes on with zeros
-/// only, so as text it is neither before the shortest nor, to nine digits of a second, after the
-/// longest. A month alone is a mere beginning and stays as it is.
+/// [`lite_time`] accepts. Every stored spelling of it without a zone starts with the shortest and
+/// goes on with zeros only, so as text it is neither before the shortest nor, to nine digits of a
+/// second, after the longest. A month alone is a mere beginning and stays as it is.
 pub(super) fn lite_span(text: &str) -> (String, String) {
     let (date, time) = match text.split_once([' ', 'T']) {
         Some((date, time)) => (Some(date), time),
