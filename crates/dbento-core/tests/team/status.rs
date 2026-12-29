@@ -1,0 +1,416 @@
+//! Open conflicts and the last failure stay in view beside whatever else the sync is doing.
+#![cfg(unix)]
+
+use crate::live::{Live, eventually, live};
+use crate::potluck::fresh_token;
+use crate::stub::Reply;
+use crate::support::{open_conflicts, read, write};
+use dbento_core::{
+    BindingRecord, Resolution, ServerUrl, Settle, SyncOutcome, SyncState, SyncStatus, TeamAccount,
+    TeamFile, TeamSync, TokenStore, repo_lock, team_resolve, team_sync,
+};
+use std::time::{Duration, SystemTime};
+
+const A: &str = "queries/a.sql";
+
+fn account(l: &Live) -> TeamAccount {
+    TeamAccount::new(ServerUrl::parse(l.stub.uri()).unwrap(), "ada")
+}
+
+fn record(l: &Live) -> BindingRecord {
+    let data = TeamFile::new(&l.paths.team).load().unwrap();
+    data.binding_for(&l.ws).unwrap().1
+}
+
+fn synced(l: &Live) {
+    l.seen.wait(0, |s| s.state == SyncState::Synced);
+}
+
+/// Both sides change `queries/a.sql`, and the next sync finds it.
+fn clash(l: &Live, sync: &TeamSync, mine: &str, theirs: &str) {
+    let from = l.seen.mark();
+    let before = l.seen.last().conflicts.len();
+    l.sb.git(&l.mate, &["pull", "-q", "--rebase"]);
+    l.sb.teammate(&l.mate, A, Some(theirs));
+    write(&l.ws, A, mine);
+    sync.flush();
+    l.seen.wait(from, |s| s.conflicts.len() == before + 1);
+}
+
+/// The server refuses every push from now on.
+fn refuse(l: &Live) -> std::path::PathBuf {
+    let hook = l.bare.join("hooks/pre-receive");
+    l.sb.script(&hook, "cat >/dev/null\necho 'potluck-reject secret_value refs/heads/main dbento.toml password' >&2\nexit 1");
+    hook
+}
+
+/// Puts the sync through each state it can be in for a while, and hands `check` every status.
+fn through_every_state(l: &Live, sync: &TeamSync, check: &dyn Fn(&str, &SyncStatus)) {
+    let look = |what: &str, from: usize, there: &dyn Fn(&SyncState) -> bool| {
+        l.seen.wait(from, |s| there(&s.state));
+        for status in l.seen.since(from) {
+            check(what, &status);
+        }
+    };
+
+    let held = repo_lock(&l.ws, &l.sb.options()).unwrap();
+    let from = l.seen.mark();
+    sync.retry();
+    look("busy", from, &|s| *s == SyncState::Busy);
+    drop(held);
+
+    let away = l.sb.path().join("off.git");
+    std::fs::rename(&l.bare, &away).unwrap();
+    let me = ("GET", "/api/v1/me");
+    l.stub.reply(me.0, me.1, Reply::HangUp);
+    let from = l.seen.mark();
+    sync.retry();
+    look("offline", from, &|s| *s == SyncState::Offline);
+    std::fs::rename(&away, &l.bare).unwrap();
+    l.stub
+        .reply(me.0, me.1, Reply::Json(200, crate::live::me_json()));
+
+    l.tokens.delete(&account(l)).unwrap();
+    let from = l.seen.mark();
+    sync.retry();
+    look("signed out", from, &|s| *s == SyncState::SignedOut);
+    l.tokens.set(&account(l), &fresh_token()).unwrap();
+
+    let toml = l.ws.join("dbento.toml");
+    let text = std::fs::read(&toml).unwrap();
+    std::fs::remove_file(&toml).unwrap();
+    let from = l.seen.mark();
+    sync.retry();
+    look("a question", from, &|s| {
+        matches!(s, SyncState::Unconfirmed(_))
+    });
+    std::fs::write(&toml, text).unwrap();
+}
+
+fn short_waits(l: &Live) -> TeamSync {
+    let git = l.sb.options().lock_wait(Duration::from_millis(200));
+    l.start(l.config().git(git))
+}
+
+#[test]
+fn a_conflict_stays_in_view_whatever_the_sync_does_and_after_a_restart() {
+    let l = live("write");
+    let sync = short_waits(&l);
+    synced(&l);
+    clash(&l, &sync, "mine\n", "theirs\n");
+    let open = l.seen.last().conflicts;
+    assert_eq!(open[0].path, A);
+    let copy = open[0].copy.as_deref().unwrap();
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "mine\n");
+    through_every_state(&l, &sync, &|what, status| {
+        assert_eq!(status.conflicts, open, "{what}: {status:?}");
+    });
+    drop(sync);
+    let from = l.seen.mark();
+    let sync = short_waits(&l);
+    l.seen.wait(from, |s| s.state == SyncState::Synced);
+    for status in l.seen.since(from) {
+        assert_eq!(status.conflicts, open, "restarted: {status:?}");
+    }
+    let from = l.seen.mark();
+    sync.settle(A, Settle::new(Resolution::TakeTheirs));
+    l.seen.wait(from, |s| s.conflicts.is_empty());
+}
+
+#[test]
+fn a_failure_stays_in_view_until_a_sync_ends_well_and_survives_a_restart() {
+    let l = live("write");
+    let sync = short_waits(&l);
+    synced(&l);
+    let hook = refuse(&l);
+    let before = SystemTime::now();
+    let from = l.seen.mark();
+    write(&l.ws, A, "select 2;\n");
+    sync.flush();
+    let failed = l.seen.wait(from, |s| s.failed.is_some()).failed.unwrap();
+    assert!(failed.text.contains("dbento.toml"), "{failed:?}");
+    assert!(failed.text.starts_with("the server refused the push"));
+    let rule = &failed.refusal.as_ref().unwrap().findings[0].rule;
+    assert_eq!(rule, "password");
+    assert!(failed.at + Duration::from_secs(1) >= before, "{failed:?}");
+    through_every_state(&l, &sync, &|what, status| {
+        let kept = status.failed.as_ref().map(|f| &f.text);
+        assert_eq!(kept, Some(&failed.text), "{what}: {status:?}");
+    });
+    drop(sync);
+    let stored = record(&l).failed.unwrap();
+    assert_eq!(stored.text, failed.text);
+
+    std::fs::remove_file(hook).unwrap();
+    let from = l.seen.mark();
+    let _sync = short_waits(&l);
+    l.seen
+        .wait(from, |s| s.state == SyncState::Synced && s.failed.is_none());
+    let since = l.seen.since(from);
+    let first = since[0].failed.as_ref().unwrap();
+    assert_eq!(first.text, failed.text);
+    let at = first.at.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    assert_eq!(at.as_secs(), stored.at);
+    // Until the new cycle ends well, every status has it.
+    let gone = since.iter().position(|s| s.failed.is_none()).unwrap();
+    assert_eq!(since[gone].state, SyncState::Synced, "{since:?}");
+    assert_eq!(record(&l).failed, None);
+}
+
+#[test]
+fn a_failure_is_tried_again_by_a_poll_that_reaches_the_server() {
+    let l = live("write");
+    let often = Duration::from_millis(300);
+    let sync = l.start(l.config().poll_every(often).silence(often));
+    synced(&l);
+    let away = l.sb.path().join("off.git");
+    std::fs::rename(&l.bare, &away).unwrap();
+    let from = l.seen.mark();
+    sync.retry();
+    l.seen.wait(from, |s| s.failed.is_some());
+    let from = l.seen.mark();
+    std::fs::rename(&away, &l.bare).unwrap();
+    l.seen
+        .wait(from, |s| s.state == SyncState::Synced && s.failed.is_none());
+}
+
+/// A sync that polls often, but never while the server's stream, which is open, is alive.
+fn on_a_live_stream(l: &Live) -> TeamSync {
+    let often = Duration::from_millis(300);
+    let sync = l.start(
+        l.config()
+            .poll_every(often)
+            .silence(Duration::from_secs(600)),
+    );
+    synced(l);
+    l.role_checked();
+    std::thread::sleep(2 * often);
+    sync
+}
+
+#[test]
+fn a_conflict_settled_elsewhere_leaves_the_list_while_the_stream_is_alive() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    clash(&l, &sync, "mine\n", "theirs\n");
+    l.seen.wait(0, |s| {
+        s.state == SyncState::Synced && !s.conflicts.is_empty()
+    });
+    let from = l.seen.mark();
+    let how = Settle::new(Resolution::TakeTheirs);
+    team_resolve(l.tokens.as_ref(), &l.paths, &l.ws, A, &how, &l.sb.options()).unwrap();
+    l.seen.wait(from, |s| s.conflicts.is_empty());
+}
+
+#[test]
+fn a_failure_whose_cause_is_gone_ends_while_the_stream_is_alive() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    l.sb.git(&l.ws, &["switch", "-q", "-c", "other"]);
+    let from = l.seen.mark();
+    sync.flush();
+    let failed = l.seen.wait(from, |s| s.failed.is_some()).failed.unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    // The retries show the same failure all along.
+    let since = l.seen.since(from);
+    let first = since.iter().position(|s| s.failed.is_some()).unwrap();
+    for status in &since[first..] {
+        let text = status.failed.as_ref().map(|f| &f.text);
+        assert_eq!(text, Some(&failed.text), "{status:?}");
+    }
+    l.sb.git(&l.ws, &["switch", "-q", "main"]);
+    l.seen.wait(from + first, |s| {
+        s.state == SyncState::Synced && s.failed.is_none()
+    });
+}
+
+#[test]
+fn a_reader_s_folder_follows_again_by_itself_once_nothing_is_in_the_way() {
+    let l = live("read");
+    write(&l.ws, A, "mine\n");
+    l.sb.teammate(&l.mate, A, Some("theirs\n"));
+    let often = Duration::from_millis(300);
+    let _sync = l.start(
+        l.config()
+            .poll_every(often)
+            .silence(Duration::from_secs(600)),
+    );
+    l.seen
+        .wait(0, |s| s.state == SyncState::ReadOnly && s.failed.is_some());
+    let from = l.seen.mark();
+    l.sb.git(&l.ws, &["checkout", "-q", "--", A]);
+    l.seen.wait(from, |s| {
+        s.state == SyncState::ReadOnly && s.failed.is_none()
+    });
+    assert_eq!(read(&l.ws, A).as_deref(), Some("theirs\n"));
+}
+
+#[test]
+fn a_damaged_conflict_is_a_failure_beside_the_others() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    clash(&l, &sync, "mine\n", "theirs\n");
+    let settled = l.seen.wait(0, |s| {
+        s.state == SyncState::Synced && !s.conflicts.is_empty()
+    });
+    let entry = l.ws.join(".git/dbento-conflicts/7");
+    let from = l.seen.mark();
+    std::fs::create_dir(&entry).unwrap();
+    let got = l.seen.wait(from, |s| s.failed.is_some());
+    let why = got.failed.unwrap().text;
+    assert!(why.contains(entry.to_str().unwrap()), "{why}");
+    assert_eq!(got.conflicts, settled.conflicts);
+
+    // The others can be settled, and what is kept is sent.
+    sync.settle(A, Settle::new(Resolution::KeepMine));
+    assert!(eventually(|| l.origin_show(A).as_deref() == Some("mine\n")));
+    assert!(open_conflicts(&l.sb, &l.ws).is_empty());
+    let from = l.seen.mark();
+    std::fs::remove_dir(&entry).unwrap();
+    l.seen
+        .wait(from, |s| s.state == SyncState::Synced && s.failed.is_none());
+}
+
+#[test]
+fn files_put_back_are_not_kept_as_a_failure_once_the_sync_went_on() {
+    let l = live("write");
+    l.sb.teammate(&l.mate, "queries/q.sql", Some("one;\ntwo;\n"));
+    l.sb.git(&l.ws, &["pull", "-q"]);
+    l.sb.teammate(&l.mate, "queries/q.sql", Some("zero;\none;\ntwo;\n"));
+    let body = "case \" $* \" in *' --no-overwrite-ignore '*) [ -e ../cut ] || \
+                { : > ../cut; printf 'one;\\n' > queries/q.sql; exit 1; };; esac\n\
+                exec \"$real\" \"$@\"";
+    let sync = l.start(l.config().git(l.sb.wrapped(body)));
+    l.seen.wait(0, |s| s.failed.is_some());
+    let from = l.seen.mark();
+    sync.changed();
+    let on = l
+        .seen
+        .wait(from, |s| s.state == SyncState::Synced && !s.waiting);
+    assert!(on.failed.is_some(), "the user has not seen it: {on:?}");
+    drop(sync);
+    let stored = record(&l);
+    assert!(stored.last_synced.is_some());
+    assert_eq!(stored.failed, None);
+}
+
+#[test]
+fn a_sync_clears_a_failure_another_process_recorded_meanwhile() {
+    let l = live("write");
+    l.sb.teammate(&l.mate, A, Some("theirs\n"));
+    write(&l.ws, A, "mine\n");
+    let team = l.paths.team.to_str().unwrap().to_owned();
+    let clean = std::fs::read_to_string(&team).unwrap();
+    let mut data: serde_json::Value = serde_json::from_str(&clean).unwrap();
+    for binding in data["bindings"].as_object_mut().unwrap().values_mut() {
+        binding["failed"] = serde_json::json!({"at": 1, "text": "boom"});
+    }
+    std::fs::write(format!("{team}.held"), data.to_string()).unwrap();
+    // The other process writes while this one is with git.
+    let body = format!(
+        "[ -e ../cut ] || {{ : > ../cut; cp '{team}.held' '{team}'; }}\nexec \"$real\" \"$@\""
+    );
+    let git = l.sb.wrapped(&body);
+    let done = team_sync(l.tokens.as_ref(), &l.paths, &l.ws, &git).unwrap();
+    assert!(matches!(done.outcome, SyncOutcome::Conflicted(_)));
+    assert!(l.sb.path().join("cut").exists() || l.ws.join("../cut").exists());
+    assert_eq!(record(&l).failed, None);
+}
+
+#[test]
+fn files_put_back_and_a_new_conflict_are_both_told_until_the_user_has_seen_them() {
+    let l = live("write");
+    l.sb.teammate(&l.mate, "queries/q.sql", Some("one;\ntwo;\n"));
+    l.sb.git(&l.ws, &["pull", "-q"]);
+    write(&l.mate, "queries/q.sql", "zero;\none;\ntwo;\n");
+    l.sb.teammate(&l.mate, A, Some("theirs\n"));
+    write(&l.ws, A, "MINE\n");
+    let body = "case \" $* \" in *' --no-overwrite-ignore '*) [ -e ../cut ] || \
+                { : > ../cut; printf 'one;\\n' > queries/q.sql; };; esac\n\
+                exec \"$real\" \"$@\"";
+    let sync = l.start(l.config().git(l.sb.wrapped(body)));
+    let told = |s: &SyncStatus| {
+        let why = s.failed.as_ref().map(|f| f.text.as_str());
+        why.is_some_and(|why| why.starts_with("The last sync was"))
+    };
+    l.seen.wait(0, told);
+    let from = l.seen.mark();
+    // As the watcher does over what the undo wrote.
+    sync.changed();
+    let both = l.seen.wait(from, |s| s.state == SyncState::Synced);
+    assert!(told(&both), "{both:?}");
+    assert_eq!(both.conflicts.len(), 1, "{both:?}");
+    assert!(read(&l.ws, "queries/q.sql").is_some_and(|q| q.starts_with("zero")));
+    let from = l.seen.mark();
+    sync.retry();
+    let seen = l.seen.wait(from, |s| s.failed.is_none());
+    assert_eq!(seen.conflicts.len(), 1, "{seen:?}");
+    assert!(eventually(|| record(&l).failed.is_none()));
+}
+
+#[test]
+fn a_reader_who_cannot_follow_is_told_beside_read_only() {
+    let l = live("read");
+    write(&l.ws, A, "mine\n");
+    l.sb.teammate(&l.mate, A, Some("theirs\n"));
+    let sync = l.start(l.config());
+    let got = l.seen.wait(0, |s| s.state == SyncState::ReadOnly);
+    let failed = got.failed.unwrap();
+    assert_eq!(Some(&failed.text), got.note.as_ref());
+    write(&l.ws, A, "select 1;\n");
+    let from = l.seen.mark();
+    sync.changed();
+    let got = l.seen.wait(from, |s| s.failed.is_none());
+    assert_eq!(got.state, SyncState::ReadOnly);
+}
+
+#[test]
+fn a_choice_that_fails_is_told_on_its_row_until_the_next_one() {
+    let l = live("write");
+    let sync = l.start(l.config());
+    synced(&l);
+    clash(&l, &sync, "first\n", "theirs\n");
+    clash(&l, &sync, "second\n", "their second\n");
+    let open = l.seen.last().conflicts;
+    write(&l.ws, A, "newer\n");
+    let from = l.seen.mark();
+    let older = &open[1].code;
+    sync.settle(A, Settle::new(Resolution::KeepMine).copy(older));
+    let got = l
+        .seen
+        .wait(from, |s| s.conflicts.iter().any(|c| c.why.is_some()));
+    assert_eq!(got.conflicts[0].why, None, "the other row says nothing");
+    let why = got.conflicts[1].why.as_deref().unwrap();
+    assert!(why.contains("changed again"), "{why}");
+    assert!(got.conflicts[1].changed, "listed anew: {got:?}");
+    assert_eq!(got.failed, None, "a choice is no sync");
+    assert_eq!(read(&l.ws, A).as_deref(), Some("newer\n"));
+
+    let from = l.seen.mark();
+    sync.changed();
+    l.seen
+        .wait(from, |s| s.conflicts.iter().all(|c| c.why.is_none()));
+    let from = l.seen.mark();
+    sync.settle(A, Settle::new(Resolution::KeepBoth).copy(older));
+    l.seen.wait(from, |s| s.conflicts.len() == 1 && !s.waiting);
+    assert!(eventually(|| l
+        .origin_show("queries/a_mine.sql")
+        .as_deref()
+        == Some("first\n")));
+}
+
+#[test]
+fn a_change_no_sync_has_saved_yet_is_waiting() {
+    let l = live("write");
+    let sync = l.start(l.config().debounce(Duration::from_millis(400)));
+    synced(&l);
+    assert!(!l.seen.last().waiting);
+    let from = l.seen.mark();
+    write(&l.ws, "queries/b.sql", "select 2;\n");
+    sync.changed();
+    let got = l.seen.wait(from, |s| s.waiting);
+    assert_eq!(got.state, SyncState::Synced);
+    l.seen
+        .wait(from + 1, |s| s.state == SyncState::Synced && !s.waiting);
+    assert!(l.origin_show("queries/b.sql").is_some());
+}

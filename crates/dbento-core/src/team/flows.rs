@@ -5,21 +5,29 @@
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::driver::ended_by;
+use super::machine::Ended;
+use super::settle::{second_name, settle_path};
 use super::{
-    AccountRecord, ApiError, BindingRecord, ConflictStore, PotluckClient, RemoteWorkspace, Role,
-    ServerUrl, SyncOutcome, TeamAccount, TeamFile, TeamFileError, TeamToken, TokenStore, drop_kept,
-    public_url_of, sync_once,
+    AccountRecord, ApiError, BindingRecord, ConflictList, ConflictStore, FailureRecord,
+    PotluckClient, RemoteWorkspace, Role, ServerUrl, SyncFailure, SyncOutcome, TeamAccount,
+    TeamFile, TeamFileError, TeamToken, TokenStore, public_url_of, sync_once,
 };
 use crate::git::run::{self, Reach};
 use crate::git::{
-    CloneError, GitOptions, SyncError, bring_back, clone, ensure_on_branch, repo_lock, set_up,
+    CloneError, GitError, GitOptions, SyncError, TeamDeletes, bring_back, clone, ensure_on_branch,
+    open_question, set_up,
 };
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
-use crate::{LandError, Landing, Over, SecretRename, Workspace, refuse_database, secret_renames};
+use crate::{SecretRename, Workspace, secret_renames};
+
+/// What to tell a member the server no longer lists.
+pub(super) const NO_ACCESS: &str = "You no longer have access to this workspace on the server. Ask \
+     to be added again, then sync again. Your files stay in this folder.";
 
 /// How a login proves who the user is.
 #[non_exhaustive]
@@ -137,7 +145,7 @@ pub enum RefreshError {
         server: String,
     },
     /// The workspace is no longer in the account's list.
-    #[error("you no longer have access to this workspace on the server")]
+    #[error("{NO_ACCESS}")]
     NoAccess,
     /// The server refused or could not be reached.
     #[error(transparent)]
@@ -372,10 +380,47 @@ pub struct FolderSync {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy)]
 pub enum Resolution {
-    /// Put the saved local side back and push it.
+    /// Put the saved local side in the file's place and push it.
     KeepMine,
-    /// Keep the server's side and drop the saved local side.
+    /// Leave the file as it is, save the local side beside it under a free name and push that.
+    KeepBoth,
+    /// Leave the file as it is and drop the saved local side.
     TakeTheirs,
+}
+
+/// How to settle one conflict.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct Settle {
+    /// Which side to keep.
+    pub choice: Resolution,
+    /// The code of the saved version meant, needed when the path has several.
+    pub copy: Option<String>,
+    /// The code of the newer text in the folder that [`Resolution::KeepMine`] may replace.
+    pub replace: Option<String>,
+}
+
+impl Settle {
+    /// `choice` for the only saved version of a path, replacing no newer text.
+    pub fn new(choice: Resolution) -> Settle {
+        Settle {
+            choice,
+            copy: None,
+            replace: None,
+        }
+    }
+
+    /// The same for the saved version `code` stands for.
+    pub fn copy(mut self, code: impl Into<String>) -> Settle {
+        self.copy = Some(code.into());
+        self
+    }
+
+    /// The same, also over the newer text `code` stands for.
+    pub fn replace(mut self, code: impl Into<String>) -> Settle {
+        self.replace = Some(code.into());
+        self
+    }
 }
 
 /// Why a folder could not join a team workspace.
@@ -437,7 +482,7 @@ pub enum FolderSyncError {
         server: String,
     },
     /// The workspace is no longer in the account's list.
-    #[error("you no longer have access to this workspace on the server")]
+    #[error("{NO_ACCESS}")]
     NoAccess,
     /// The server refused or could not be reached.
     #[error(transparent)]
@@ -466,6 +511,48 @@ pub enum TeamResolveError {
     /// No conflict kept a local side of this path.
     #[error("no saved copy of {0}; nothing to resolve")]
     NoSavedCopy(String),
+    /// The folder holds a text at the path that is newer than the conflict; nothing was replaced.
+    #[error("{path} changed again after this conflict. Nothing was replaced.")]
+    Changed {
+        /// The path asked about.
+        path: String,
+        /// Stands for the text in the folder now, for [`Settle::replace`].
+        code: String,
+        /// The file that keeps the local text; `None` when the local side is a delete.
+        copy: Option<PathBuf>,
+    },
+    /// The path has several saved versions, or none of the code given; nothing was changed.
+    #[error("{}", versions(path, codes))]
+    Several {
+        /// The path asked about.
+        path: String,
+        /// The code of each saved version, newest first, for [`Settle::copy`].
+        codes: Vec<String>,
+        /// The file that keeps each of them, in the same order; `None` for a delete.
+        copies: Vec<Option<PathBuf>>,
+    },
+    /// A folder took the file's place; nothing was changed.
+    #[error("{path} is a folder now. Move or rename it and try again{}.", or_both(second_name(path).as_deref()))]
+    FolderThere {
+        /// The path asked about.
+        path: String,
+    },
+    /// A folder above the path is a file now; nothing was changed.
+    #[error(
+        "{folder} is a file now, not a folder. Move or rename it and try again{}.",
+        or_both(both.as_deref())
+    )]
+    FileThere {
+        /// The path asked about.
+        path: String,
+        /// The folder that is a file now.
+        folder: String,
+        /// Where [`Resolution::KeepBoth`] would save the local side, if it can.
+        both: Option<String>,
+    },
+    /// Only one side of this conflict can be kept; nothing was changed.
+    #[error("{0} cannot be kept twice; keep yours or theirs")]
+    OnlyOne(String),
     /// A database is at the path, or it could not be checked for one; nothing was written.
     #[error("{0}")]
     Database(String),
@@ -479,6 +566,10 @@ pub enum TeamResolveError {
     /// Another sync held the repository lock for the whole wait; nothing was written.
     #[error("another Dbento is syncing this workspace; try again")]
     Busy,
+    /// A sync that was cut off had to be undone first, and files the user has to hear of were put
+    /// back; nothing was settled.
+    #[error("{0}")]
+    PutBack(String),
     /// Keeping mine wrote the file back, but the sync after it failed.
     #[error(transparent)]
     Sync(FolderSyncError),
@@ -588,12 +679,38 @@ fn is_clone_of(binding: &super::Binding, git_url: &str, opts: &GitOptions) -> bo
 
 /// One sync of the folder bound at or around `dir`: refreshes the role, runs one git cycle
 /// and reports the connections the server's changes renamed. A git failure the server
-/// confirms as a rejected token is `SignedOut`.
+/// confirms as a rejected token is `SignedOut`. A failure is recorded in the team file until a
+/// sync ends well.
 pub fn team_sync(
     tokens: &dyn TokenStore,
     paths: &StatePaths,
     dir: &Path,
     base: &GitOptions,
+) -> Result<FolderSync, FolderSyncError> {
+    let mut offline = false;
+    let done = sync_folder(tokens, paths, dir, base, &mut offline);
+    if let Err(e) = &done
+        && !offline
+        && let Some(why) = lasting(e)
+    {
+        let file = TeamFile::new(&paths.team);
+        if let Some((folder, binding)) = file.load().ok().and_then(|d| d.binding_for(dir)) {
+            let failed = SyncFailure::new(SystemTime::now(), why);
+            // The error itself is what the caller has to hear of.
+            let _ = record_sync(&file, &folder, binding, false, Some(&failed));
+        }
+    }
+    done
+}
+
+/// [`team_sync`] without the record of a failure; `offline` tells that git failed for want of a
+/// server.
+fn sync_folder(
+    tokens: &dyn TokenStore,
+    paths: &StatePaths,
+    dir: &Path,
+    base: &GitOptions,
+    offline: &mut bool,
 ) -> Result<FolderSync, FolderSyncError> {
     let file = TeamFile::new(&paths.team);
     let data = file.load().map_err(FolderSyncError::File)?;
@@ -634,6 +751,8 @@ pub fn team_sync(
     let (binding, outcome) =
         match sync_once(&binding.to_binding(&folder), token.expose(), paths, base) {
             Ok(outcome) => (binding, outcome),
+            // Whoever stopped it is not kept waiting for the server.
+            Err(e @ SyncError::Git(GitError::Cancelled)) => return Err(FolderSyncError::Sync(e)),
             Err(SyncError::Git(e)) => {
                 // Git cannot tell a rejected token or a lost write role from other failures; the
                 // API can. A demotion reruns the cycle once as a reader, so the save stays local.
@@ -646,11 +765,12 @@ pub fn team_sync(
                     GitFailure::NoAccess => return Err(FolderSyncError::NoAccess),
                     GitFailure::Demoted(rec) => {
                         match sync_once(&rec.to_binding(&folder), token.expose(), paths, base) {
-                            Ok(outcome) => (rec, outcome),
+                            Ok(outcome) => (*rec, outcome),
                             Err(e) => return Err(FolderSyncError::Sync(e)),
                         }
                     }
-                    GitFailure::Offline | GitFailure::Other => {
+                    unexplained @ (GitFailure::Offline | GitFailure::Other) => {
+                        *offline = matches!(unexplained, GitFailure::Offline);
                         return Err(FolderSyncError::Sync(SyncError::Git(e)));
                     }
                 }
@@ -663,11 +783,20 @@ pub fn team_sync(
         _ => Vec::new(),
     };
 
-    let binding = match outcome {
-        SyncOutcome::Synced | SyncOutcome::ReadOnly => stamp_synced(&file, &folder, binding)?,
-        SyncOutcome::Conflicted(_) | SyncOutcome::Refused(_) | SyncOutcome::ReadOnlyBlocked(_) => {
-            binding
+    let now = SystemTime::now();
+    let (matched, failed) = match &outcome {
+        SyncOutcome::Synced | SyncOutcome::ReadOnly => (true, None),
+        SyncOutcome::Conflicted(_) => (false, None),
+        SyncOutcome::Refused(refusal) => (false, Some(SyncFailure::refused(now, refusal.clone()))),
+        SyncOutcome::ReadOnlyBlocked(block) => {
+            (false, Some(SyncFailure::new(now, block.to_string())))
         }
+    };
+    let recorded = record_sync(&file, &folder, binding.clone(), matched, failed.as_ref());
+    let binding = match recorded {
+        Err(e) if matched => return Err(e),
+        // What the server refused matters more than that it could not be recorded.
+        recorded => recorded.unwrap_or(binding),
     };
     Ok(FolderSync {
         dir: folder,
@@ -700,7 +829,7 @@ pub(crate) enum GitFailure {
     /// The server no longer accepts the token.
     SignedOut,
     /// The account may no longer push; the binding as now recorded.
-    Demoted(BindingRecord),
+    Demoted(Box<BindingRecord>),
     /// The workspace is gone from the account's list.
     NoAccess,
     /// The server cannot be reached.
@@ -724,227 +853,166 @@ pub(crate) fn diagnose(
         Ok(_) | Err(_) => {}
     }
     match refresh_role(tokens, paths, folder) {
-        Ok(rec) if rec.to_binding(folder).role == Role::Read => GitFailure::Demoted(rec),
+        Ok(rec) if rec.to_binding(folder).role == Role::Read => GitFailure::Demoted(Box::new(rec)),
         Err(RefreshError::NoAccess) => GitFailure::NoAccess,
         Ok(_) | Err(_) => GitFailure::Other,
     }
 }
 
-/// Records now as the folder's last sync, unless it was unbound meanwhile.
-pub(crate) fn stamp_synced(
+/// Records how a sync of the folder went, unless it was unbound meanwhile: now as its last sync
+/// when it `matched` the server, and the failure to show from here on.
+pub(crate) fn record_sync(
     file: &TeamFile,
     folder: &Path,
     mut binding: BindingRecord,
+    matched: bool,
+    failed: Option<&SyncFailure>,
 ) -> Result<BindingRecord, FolderSyncError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default();
-    binding.last_synced = Some(now);
+    let failed = failed.map(FailureRecord::of);
+    let enter = |binding: &mut BindingRecord| {
+        if matched {
+            binding.last_synced = Some(now);
+        }
+        binding.failed.clone_from(&failed);
+    };
     let key = folder.to_string_lossy().into_owned();
-    let stamped = file
-        .update(|d| {
-            let mut current = d.bindings().get(&key).cloned()?;
-            current.last_synced = Some(now);
-            Some(d.put_binding(folder, current.clone()).map(|()| current))
+    // Another process may have written since the caller read the file.
+    let recorded = file
+        .update_if(|d| {
+            let Some(mut current) = d.bindings().get(&key).cloned() else {
+                return (None, false);
+            };
+            if !matched && current.failed == failed {
+                return (Some(Ok(current)), false);
+            }
+            enter(&mut current);
+            let put = d.put_binding(folder, current.clone());
+            (Some(put.map(|()| current)), true)
         })
         .map_err(FolderSyncError::File)?;
-    match stamped {
+    match recorded {
         Some(Ok(current)) => Ok(current),
         Some(Err(e)) => Err(FolderSyncError::File(TeamFileError::Io {
             path: file.path().to_owned(),
             message: e.to_string(),
         })),
-        None => Ok(binding),
+        None => {
+            enter(&mut binding);
+            Ok(binding)
+        }
     }
 }
 
-/// Settles conflicted path `rel` of the folder bound at or around `dir`. Keeping mine puts
-/// the saved local side back (or deletes the file again for a conflicted delete) and syncs;
-/// taking theirs drops the saved side. Returns the sync keeping mine ran.
+/// What a sync that ended with `e` leaves to be told; nothing where it only did not get to run.
+fn lasting(e: &FolderSyncError) -> Option<String> {
+    match e {
+        FolderSyncError::Sync(e) => match ended_by(e) {
+            Ended::Failed(why) | Ended::PutBack(why) => Some(why),
+            Ended::Synced
+            | Ended::ReadOnly
+            | Ended::Blocked(_)
+            | Ended::Refused(_)
+            | Ended::Busy
+            | Ended::Offline
+            | Ended::SignedOut
+            | Ended::GitMissing
+            | Ended::Unconfirmed(_)
+            | Ended::BackBlocked(_)
+            | Ended::PollSame => None,
+        },
+        FolderSyncError::Api(ApiError::Offline(_) | ApiError::Unauthenticated)
+        | FolderSyncError::NotBound
+        | FolderSyncError::NotSignedIn { .. }
+        | FolderSyncError::SignedOut { .. }
+        | FolderSyncError::File(_) => None,
+        FolderSyncError::NoAccess | FolderSyncError::Api(_) | FolderSyncError::Tokens(_) => {
+            Some(e.to_string())
+        }
+    }
+}
+
+fn versions(path: &str, codes: &[String]) -> String {
+    match codes {
+        [only] => {
+            format!("{path} has one saved version, with the code {only}. Nothing was changed.")
+        }
+        _ => format!(
+            "{path} has {} saved versions. Say which one you mean. Nothing was changed.",
+            codes.len()
+        ),
+    }
+}
+
+/// The offer to save the text beside its old name; nothing where that is no choice.
+fn or_both(name: Option<&str>) -> String {
+    name.map_or_else(String::new, |name| {
+        format!(", or use Keep both to save yours as {name}")
+    })
+}
+
+/// The open conflicts of the folder bound at or around `dir`, without the lock and without the
+/// server.
+pub fn team_conflicts(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+) -> Result<ConflictList, FolderSyncError> {
+    let data = TeamFile::new(&paths.team)
+        .load()
+        .map_err(FolderSyncError::File)?;
+    let (folder, _) = data.binding_for(dir).ok_or(FolderSyncError::NotBound)?;
+    ConflictStore::open(paths, &folder, opts)
+        .and_then(|store| store.list(opts))
+        .map_err(FolderSyncError::Sync)
+}
+
+/// The question the next sync of the folder bound at or around `dir` would ask before it deletes
+/// files for the team, as far as the last fetch tells; `None` when it would ask nothing, as for a
+/// reader. Without the lock and the server, and it changes neither the folder, the index nor the
+/// branch. While a sync runs or after one that was cut off it fails with `UnderWay`.
+pub fn team_question(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+) -> Result<Option<TeamDeletes>, FolderSyncError> {
+    let data = TeamFile::new(&paths.team)
+        .load()
+        .map_err(FolderSyncError::File)?;
+    let (folder, record) = data.binding_for(dir).ok_or(FolderSyncError::NotBound)?;
+    let binding = record.to_binding(&folder);
+    match binding.role {
+        Role::Read => Ok(None),
+        Role::Write => open_question(&binding, opts).map_err(FolderSyncError::Sync),
+    }
+}
+
+/// Settles one conflict on `rel` in the folder bound at or around `dir`, as `how` says, and
+/// returns the sync that keeping mine or both ran. A text in the folder is replaced only if the
+/// pull put it there, if it is the saved one or if `how` names its code: `Changed` otherwise.
+/// `Several` asks which version is meant. After any error but `Sync` the conflict stays open and
+/// no text is lost.
 pub fn team_resolve(
     tokens: &dyn TokenStore,
     paths: &StatePaths,
     dir: &Path,
     rel: &str,
-    choice: Resolution,
+    how: &Settle,
     base: &GitOptions,
 ) -> Result<Option<FolderSync>, TeamResolveError> {
     let data = TeamFile::new(&paths.team)
         .load()
         .map_err(|e| TeamResolveError::Io(e.to_string()))?;
     let (folder, _) = data.binding_for(dir).ok_or(TeamResolveError::NotBound)?;
-    settle_path(paths, &folder, rel, choice, base)?;
+    settle_path(paths, &folder, rel, how, base)?;
     // The lock is free again here, so the sync can take it for itself.
-    match choice {
-        Resolution::KeepMine => team_sync(tokens, paths, &folder, base)
+    match how.choice {
+        Resolution::KeepMine | Resolution::KeepBoth => team_sync(tokens, paths, &folder, base)
             .map(Some)
             .map_err(TeamResolveError::Sync),
         Resolution::TakeTheirs => Ok(None),
-    }
-}
-
-/// Settles `rel` of bound `folder` while holding the repo lock: keep mine writes the saved bytes
-/// back (or deletes for a mark); both drop the saved copy. The lock is released on return.
-pub(crate) fn settle_path(
-    paths: &StatePaths,
-    folder: &Path,
-    rel: &str,
-    choice: Resolution,
-    opts: &GitOptions,
-) -> Result<(), TeamResolveError> {
-    let inside = !rel.is_empty()
-        && Path::new(rel)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)));
-    if !inside {
-        return Err(TeamResolveError::BadPath(rel.to_owned()));
-    }
-    let io = |e: io::Error| TeamResolveError::Io(e.to_string());
-    // Another sync may be rewriting this very file, so nothing is touched without the lock.
-    let _lock = repo_lock(folder, opts).map_err(|e| {
-        if let SyncError::Busy { .. } = e {
-            TeamResolveError::Busy
-        } else {
-            TeamResolveError::Io(e.to_string())
-        }
-    })?;
-    let store = ConflictStore::for_workspace(paths, folder).map_err(io)?;
-    let (copy, mark) = (store.copy_path(rel), store.mark_path(rel));
-    // A path both copied and marked deleted was last a local delete, so the mark wins.
-    let (has_copy, has_mark) = (copy.is_file(), mark.is_file());
-    if !has_copy && !has_mark {
-        return Err(TeamResolveError::NoSavedCopy(rel.to_owned()));
-    }
-    if let Resolution::KeepMine = choice {
-        no_linked_folder(folder, rel)?;
-        let target = folder.join(rel);
-        if has_mark {
-            delete(&target, rel)?;
-        } else {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(io)?;
-            }
-            let landing =
-                Landing::begin_unfollowed(&target, Over::Writable).map_err(|e| kept(e, rel))?;
-            let mut mine = fs::File::open(&copy).map_err(io)?;
-            io::copy(&mut mine, &mut landing.file())
-                .map_err(|e| TeamResolveError::Io(format!("cannot write {rel}: {e}")))?;
-            no_linked_folder(folder, rel)?;
-            landing.land().map_err(|e| kept(e, rel))?;
-        }
-    }
-    forget(&store, rel).map_err(io)
-}
-
-/// Deletes the file at `target`, workspace path `rel`, unless it is a database. A link goes
-/// itself, whatever it leads to; a file already gone is fine.
-fn delete(target: &Path, rel: &str) -> Result<(), TeamResolveError> {
-    let io = |e: io::Error| TeamResolveError::Io(e.to_string());
-    match fs::symlink_metadata(target) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io(e)),
-        Ok(meta) if meta.is_symlink() => {}
-        Ok(_) => refuse_database(target).map_err(|e| kept(e, rel))?,
-    }
-    match fs::remove_file(target) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io(e)),
-        _ => Ok(()),
-    }
-}
-
-/// Refuses `rel` when a folder between `folder` and its file is a link: it may lead outside.
-fn no_linked_folder(folder: &Path, rel: &str) -> Result<(), TeamResolveError> {
-    let mut at = folder.to_owned();
-    for part in Path::new(rel)
-        .parent()
-        .into_iter()
-        .flat_map(Path::components)
-    {
-        at.push(part);
-        match fs::symlink_metadata(&at) {
-            Ok(meta) if meta.is_symlink() => {
-                let shown = at.strip_prefix(folder).unwrap_or(&at).display();
-                return Err(TeamResolveError::LinkedFolder(shown.to_string()));
-            }
-            Ok(_) => {}
-            // Nothing below a missing folder can be a link.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-            Err(e) => return Err(TeamResolveError::Io(e.to_string())),
-        }
-    }
-    Ok(())
-}
-
-/// Why keeping mine left `rel` alone. The name is git's, so "choose another" is no advice here.
-fn kept(e: LandError, rel: &str) -> TeamResolveError {
-    use TeamResolveError::{Database, Io};
-    match e {
-        LandError::Database { .. } => Database(format!("{rel} is a database file")),
-        LandError::EmptyDatabase { .. } => {
-            Database(format!("{rel} is empty and may be a new database"))
-        }
-        LandError::DatabasePart { database, .. } => {
-            Database(format!("{rel} belongs to the database {database}"))
-        }
-        LandError::InUse { sidecar, .. } => Database(format!(
-            "{rel} has a database's working file beside it ({sidecar}) and may be in use"
-        )),
-        LandError::Unchecked { source, .. } => {
-            Database(format!("{rel} cannot be checked: {source}"))
-        }
-        LandError::NotAFile { .. } => Io(format!("{rel} is not a regular file")),
-        LandError::ReadOnly { .. } => Io(format!(
-            "{rel} is read-only; make it writable, then try again"
-        )),
-        LandError::Folder { source, .. } => {
-            let advice = if source.kind() == io::ErrorKind::PermissionDenied {
-                "; make it writable, then try again"
-            } else {
-                ""
-            };
-            Io(format!(
-                "no file can be created in the folder of {rel}: {source}{advice}"
-            ))
-        }
-        LandError::Io { source, .. } => Io(format!("cannot write {rel}: {source}")),
-        e @ (LandError::Exists { .. }
-        | LandError::BrokenLink { .. }
-        | LandError::FolderName { .. }
-        | LandError::NoFolder { .. }
-        | _) => Io(e.to_string()),
-    }
-}
-
-/// Drops `rel`'s saved copy and delete mark, then the folders they leave empty.
-fn forget(store: &ConflictStore, rel: &str) -> io::Result<()> {
-    for path in [store.copy_path(rel), store.mark_path(rel)] {
-        drop_kept(&path)?;
-    }
-    // Every folder between rel and the store root, deepest first; non-empty ones stay.
-    for parent in Path::new(rel).ancestors().skip(1) {
-        let Some(parent) = parent.to_str().filter(|p| !p.is_empty()) else {
-            continue;
-        };
-        let _ = fs::remove_dir(store.copy_path(parent));
-        let _ = fs::remove_dir(store.mark_path(parent));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keeping_mine_on_a_full_disk_is_not_told_to_make_the_folder_writable() {
-        let full = LandError::Folder {
-            folder: PathBuf::from("/ws/queries"),
-            source: io::ErrorKind::StorageFull.into(),
-        };
-        assert_eq!(
-            kept(full, "queries/a.sql").to_string(),
-            "no file can be created in the folder of queries/a.sql: no storage space"
-        );
     }
 }

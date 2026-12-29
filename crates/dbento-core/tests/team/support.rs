@@ -7,7 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use dbento_core::GitOptions;
+use dbento_core::{
+    BindingRecord, ConflictStore, GitOptions, MemoryTokenStore, OpenConflict, Settle, StatePaths,
+    TeamFile, TeamResolveError, team_resolve,
+};
 use tempfile::TempDir;
 
 pub struct Sandbox {
@@ -91,6 +94,49 @@ pub fn real_git() -> PathBuf {
         .output()
         .expect("sh runs");
     PathBuf::from(String::from_utf8(out.stdout).expect("utf-8").trim())
+}
+
+/// Where clone `w`, whose state is in the sandbox's `state`, keeps its conflicts.
+pub fn store(sb: &Sandbox, w: &Path) -> ConflictStore {
+    let paths = StatePaths::in_dir(&sb.path().join("state"));
+    ConflictStore::open(&paths, w, &sb.options()).expect("store")
+}
+
+/// The open conflicts of clone `w`.
+pub fn open_conflicts(sb: &Sandbox, w: &Path) -> Vec<OpenConflict> {
+    store(sb, w).list(&sb.options()).expect("list").open
+}
+
+/// What is saved for `rel`, newest first; `None` stands for a delete.
+pub fn saved(sb: &Sandbox, w: &Path, rel: &str) -> Vec<Option<String>> {
+    let open = open_conflicts(sb, w).into_iter().filter(|c| c.path == rel);
+    open.map(|c| c.copy.map(|copy| fs::read_to_string(copy).expect("copy")))
+        .collect()
+}
+
+/// The one text saved for `rel`.
+#[track_caller]
+pub fn saved_text(sb: &Sandbox, w: &Path, rel: &str) -> String {
+    match &saved(sb, w, rel)[..] {
+        [Some(text)] => text.clone(),
+        all => panic!("{rel} has {all:?}"),
+    }
+}
+
+/// Settles `rel` in clone `w` the way the command does, up to the sync that follows.
+pub fn settle(sb: &Sandbox, w: &Path, rel: &str, how: Settle) -> Result<(), TeamResolveError> {
+    let paths = StatePaths::in_dir(&sb.path().join("state"));
+    let (at, git) = ("https://potluck.test", "https://potluck.test/git/t/w.git");
+    let bound = BindingRecord::new(at, git, "ada", "t", "w", "main", "write");
+    let file = TeamFile::new(&paths.team);
+    let bind = file.update(|d| d.put_binding(w, bound));
+    bind.expect("team file").expect("binding");
+    let tokens = MemoryTokenStore::new();
+    match team_resolve(&tokens, &paths, w, rel, &how, &sb.options()) {
+        // Nobody is signed in here.
+        Ok(_) | Err(TeamResolveError::Sync(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 pub const PUBLIC_URL: &str = "http://127.0.0.1:9";
@@ -257,13 +303,10 @@ fn disk(sb: &Sandbox, w: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
 
     let root = sb.path().to_str().expect("utf-8");
-    // A temporary file has a random name, and a folder of copies one made from the sandbox's path.
-    let plain = |rel: &str| match rel.strip_prefix("state/team-conflicts/") {
-        Some(rel) => format!("copies{}", rel.trim_start_matches(|c| c != '/')),
-        None => match rel.find("tmp") {
-            Some(at) => format!("{} ({})", &rel[..at], rel.len()),
-            None => rel.to_owned(),
-        },
+    // A temporary file has a random name.
+    let plain = |rel: &str| match rel.find("tmp") {
+        Some(at) => format!("{} ({})", &rel[..at], rel.len()),
+        None => rel.to_owned(),
     };
     // Neither call writes the index.
     let calls = [

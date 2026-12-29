@@ -5,7 +5,7 @@ use dbento_app::app::{AppPaths, Services};
 use dbento_app::explorer::connection_id;
 use dbento_app::launch::Target;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, ScrollDelta, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, ScrollDelta, TestAppContext, size};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1507,4 +1507,52 @@ pub fn grid_offset(cx: &mut TestAppContext, o: &Opened) -> f32 {
     t.read_with(cx, |t, _| {
         f32::from(t.vertical_scroll_handle.0.borrow().base_handle.offset().y)
     })
+}
+
+/// Checks banner `row` in a window `width` wide: it has the same space above and below what it
+/// holds, and each of `buttons` is level with the middle of the text it stands beside. `texts` is
+/// one text, or lines on top of each other. Returns the row's height.
+#[track_caller]
+pub fn centred_banner(
+    cx: &mut TestAppContext,
+    win: AnyWindowHandle,
+    width: f32,
+    row: impl Into<ElementId>,
+    texts: &[ElementId],
+    buttons: &[ElementId],
+) -> f32 {
+    cx.simulate_window_resize(win, size(px(width), px(800.)));
+    cx.run_until_parked();
+    let mut span = |id: ElementId| {
+        let b = cx
+            .update_window(win, |_, w, cx| {
+                w.render_frame(cx);
+                w.find(id).bounds()
+            })
+            .unwrap();
+        (f32::from(b.top()), f32::from(b.bottom()))
+    };
+    let around = |spans: &[(f32, f32)]| {
+        let top = spans.iter().map(|s| s.0).fold(f32::MAX, f32::min);
+        (top, spans.iter().map(|s| s.1).fold(f32::MIN, f32::max))
+    };
+    let row = span(row.into());
+    let texts: Vec<_> = texts.iter().cloned().map(&mut span).collect();
+    let text = around(&texts);
+    let buttons: Vec<_> = buttons.iter().cloned().map(&mut span).collect();
+    let all = around(&[&[text], &buttons[..]].concat());
+    // The row's last pixel is its border.
+    let (above, below) = (all.0 - row.0, row.1 - 1. - all.1);
+    let seen = format!("at {width} px: row {row:?}, text {text:?}, buttons {buttons:?}");
+    assert!(
+        (above - below).abs() <= 1.,
+        "{above} above, {below} below {seen}"
+    );
+    for b in &buttons {
+        if b.0 < text.1 && text.0 < b.1 {
+            let off = (b.0 + b.1 - text.0 - text.1) / 2.;
+            assert!(off.abs() <= 1., "a button is {off} off the text {seen}");
+        }
+    }
+    row.1 - row.0
 }

@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use dbento_core::file_look::{Look, too_many_files};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    BindingRecord, ConflictStore, GitOptions, SyncConfig, SyncState, SyncStatus, TeamDeletes,
-    TeamFile, TeamSync, TokenStore,
+    BindingRecord, GitOptions, OpenConflict, Resolution, Settle, SyncConfig, SyncFailure,
+    SyncState, SyncStatus, TeamDeletes, TeamFile, TeamSync, TokenStore,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Subscription, Task};
 
@@ -97,6 +97,32 @@ pub struct TeamView {
     pub last_synced: Option<SystemTime>,
     /// Why a read-only folder is not following the server, when it is not.
     pub note: Option<String>,
+    /// The conflicts that wait for a choice.
+    pub conflicts: Vec<OpenConflict>,
+    /// The last failure, until a sync ends well.
+    pub failed: Option<SyncFailure>,
+    /// Whether the folder has changes that no sync has saved yet.
+    pub waiting: bool,
+}
+
+impl TeamView {
+    /// A sync in `state` with nothing else to tell.
+    pub fn new(state: SyncState) -> TeamView {
+        TeamView {
+            state,
+            unpushed: 0,
+            last_synced: None,
+            note: None,
+            conflicts: Vec::new(),
+            failed: None,
+            waiting: false,
+        }
+    }
+
+    /// Whether the folder follows the server and no sync is running.
+    pub fn is_well(&self) -> bool {
+        matches!(self.state, SyncState::Synced | SyncState::ReadOnly) && self.note.is_none()
+    }
 }
 
 impl From<SyncStatus> for TeamView {
@@ -106,6 +132,9 @@ impl From<SyncStatus> for TeamView {
             unpushed: s.unpushed,
             last_synced: s.last_synced,
             note: s.note,
+            conflicts: s.conflicts,
+            failed: s.failed,
+            waiting: s.waiting,
         }
     }
 }
@@ -122,10 +151,10 @@ pub enum TeamEvent {
 pub struct TeamSession {
     dir: PathBuf,
     record: BindingRecord,
-    conflicts: Option<ConflictStore>,
     sync: Option<TeamSync>,
     view: Option<TeamView>,
     revoke_note: Option<&'static str>,
+    sign_out_error: Option<String>,
     _pump: Task<()>,
     _quit: Subscription,
 }
@@ -138,8 +167,6 @@ impl TeamSession {
         cx: &mut Context<TeamSession>,
     ) -> TeamSession {
         let (tx, rx) = async_channel::unbounded::<SyncStatus>();
-        // A folder that cannot be resolved has no saved copies to show.
-        let conflicts = ConflictStore::for_workspace(&hooks.paths, &dir).ok();
         let config = hooks.sync.clone().git(hooks.git.clone());
         // The driver thread only forwards; all state changes happen on the UI thread.
         let started = TeamSync::start_with(
@@ -153,15 +180,12 @@ impl TeamSession {
         );
         let (sync, view) = match started {
             Ok(sync) => (Some(sync), None),
-            Err(e) => (
-                None,
-                Some(TeamView {
-                    state: SyncState::Failed(e.to_string()),
-                    unpushed: 0,
-                    last_synced: None,
-                    note: None,
-                }),
-            ),
+            Err(e) => {
+                let why = e.to_string();
+                let failed = Some(SyncFailure::new(SystemTime::now(), why.as_str()));
+                let view = TeamView::new(SyncState::Failed(why));
+                (None, Some(TeamView { failed, ..view }))
+            }
         };
         let pump = cx.spawn(async move |this, cx| {
             while let Ok(status) = rx.recv().await {
@@ -181,10 +205,10 @@ impl TeamSession {
         TeamSession {
             dir,
             record,
-            conflicts,
             sync,
             view,
             revoke_note: None,
+            sign_out_error: None,
             _pump: pump,
             _quit: quit,
         }
@@ -200,9 +224,22 @@ impl TeamSession {
         self.revoke_note
     }
 
+    /// Why the last sign-out failed, until it is dismissed or the account signs out or in.
+    pub fn sign_out_error(&self) -> Option<&str> {
+        self.sign_out_error.as_deref()
+    }
+
+    /// Records why a sign-out failed; None dismisses it.
+    pub fn set_sign_out_error(&mut self, why: Option<String>, cx: &mut Context<Self>) {
+        self.sign_out_error = why;
+        cx.notify();
+    }
+
     /// Records whether the last sign-out could not revoke its token; a sign-in passes None.
+    /// Either ends an earlier sign-out error.
     pub fn set_revoke_note(&mut self, note: Option<&'static str>, cx: &mut Context<Self>) {
         self.revoke_note = note;
+        self.sign_out_error = None;
         cx.notify();
     }
 
@@ -216,31 +253,52 @@ impl TeamSession {
         &self.record
     }
 
-    /// The text of my saved side of conflicted `rel`, if a copy is kept.
-    pub fn saved_copy(&self, rel: &str) -> Option<String> {
-        let path = self.conflicts.as_ref()?.copy_path(rel);
-        std::fs::read_to_string(path).ok()
+    /// The conflicts that wait for a choice, whatever the state; several can be on one path.
+    pub fn conflicts(&self) -> &[OpenConflict] {
+        self.view.as_ref().map_or(&[], |v| v.conflicts.as_slice())
     }
 
-    /// The text of the server's side of conflicted `rel`, which is on disk; empty when there is
-    /// none to read. Err is the notice text when too many database files are in use to look.
-    pub fn server_side(&self, rel: &str) -> Result<String, String> {
-        let mut text = String::new();
+    /// Whether `conflict` still waits for a choice.
+    pub fn is_open(&self, conflict: &OpenConflict) -> bool {
+        let same = |c: &OpenConflict| c.path == conflict.path && c.code == conflict.code;
+        self.conflicts().iter().any(same)
+    }
+
+    /// The text of my newest saved side of conflicted `rel`, if a copy is kept.
+    pub fn saved_copy(&self, rel: &str) -> Option<String> {
+        saved_text(self.conflicts().iter().find(|c| c.path == rel)?)
+    }
+
+    /// What is in the folder at the path of `conflict`, the server's side unless it changed since,
+    /// with the code that lets keeping mine replace this very text. Empty and without a code when
+    /// nothing is there. Err is the notice text when too many database files are in use to look.
+    pub fn server_side(&self, conflict: &OpenConflict) -> Result<(String, Option<String>), String> {
+        let rel = &conflict.path;
+        let mut text = Vec::new();
         // The path may be a database a session has open.
-        let read = Look::regular(&self.dir.join(rel)).and_then(|mut l| l.read_to_string(&mut text));
+        let read = Look::regular(&self.dir.join(rel)).and_then(|mut l| l.read_to_end(&mut text));
         match read {
-            Ok(_) => Ok(text),
+            // No code for what cannot be shown: nobody has agreed to lose it.
+            Ok(_) => Ok(match String::from_utf8(text) {
+                Ok(text) => {
+                    let code = conflict.code_there(text.as_bytes());
+                    (text, Some(code))
+                }
+                Err(_) => (NO_TEXT.to_owned(), None),
+            }),
             Err(e) if too_many_files(&e) => Err(format!("{rel} cannot be read: {e}")),
-            Err(_) => Ok(String::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), None)),
+            Err(_) => Ok((NO_TEXT.to_owned(), None)),
         }
     }
 
     /// Shows `view` as the sync's status, telling the window when a conflict left the list.
     pub fn show(&mut self, view: TeamView, cx: &mut Context<Self>) {
-        let now = conflict_paths(Some(&view));
-        let settled = conflict_paths(self.view.as_ref())
+        let now = &view.conflicts;
+        let settled = self
+            .conflicts()
             .iter()
-            .any(|p| !now.contains(p));
+            .any(|c| !now.iter().any(|n| n.path == c.path && n.code == c.code));
         self.view = Some(view);
         if settled {
             cx.emit(TeamEvent::Settled);
@@ -276,17 +334,27 @@ impl TeamSession {
         }
     }
 
-    /// Settles conflicted `rel` with the local side.
-    pub fn keep_mine(&self, rel: &str) {
-        if let Some(sync) = &self.sync {
-            sync.keep_mine(rel);
-        }
+    /// Settles `conflict` with the local side it stands for, also over the newer text in the folder
+    /// that the code `replace` stands for.
+    pub fn keep_mine(&self, conflict: &OpenConflict, replace: Option<String>) {
+        self.settle(conflict, Resolution::KeepMine, replace);
     }
 
-    /// Settles conflicted `rel` with the server's side.
-    pub fn take_theirs(&self, rel: &str) {
+    /// Settles `conflict` by saving the local side under a second name.
+    pub fn keep_both(&self, conflict: &OpenConflict) {
+        self.settle(conflict, Resolution::KeepBoth, None);
+    }
+
+    /// Settles `conflict` with the server's side.
+    pub fn take_theirs(&self, conflict: &OpenConflict) {
+        self.settle(conflict, Resolution::TakeTheirs, None);
+    }
+
+    fn settle(&self, conflict: &OpenConflict, choice: Resolution, replace: Option<String>) {
         if let Some(sync) = &self.sync {
-            sync.take_theirs(rel);
+            let mut how = Settle::new(choice).copy(conflict.code.clone());
+            how.replace = replace;
+            sync.settle(&conflict.path, how);
         }
     }
 
@@ -311,15 +379,20 @@ impl TeamSession {
 
 impl EventEmitter<TeamEvent> for TeamSession {}
 
-fn conflict_paths(view: Option<&TeamView>) -> Vec<String> {
-    #[allow(
-        clippy::wildcard_enum_match_arm,
-        reason = "only Conflicted carries files; every other state has none"
-    )]
-    match view.map(|v| &v.state) {
-        Some(SyncState::Conflicted(files)) => files.iter().map(|f| f.path.clone()).collect(),
-        _ => Vec::new(),
+/// What Compare shows for a version it cannot read as text, which is not the same as no text.
+const NO_TEXT: &str = "(this version cannot be shown as text)\n";
+
+/// The local side of `conflict` as Compare shows it; empty for a delete.
+pub fn my_side(conflict: &OpenConflict) -> String {
+    match conflict.copy {
+        Some(_) => saved_text(conflict).unwrap_or_else(|| NO_TEXT.to_owned()),
+        None => String::new(),
     }
+}
+
+/// The text of the local side that `conflict` keeps; `None` for a delete or an unreadable copy.
+pub fn saved_text(conflict: &OpenConflict) -> Option<String> {
+    std::fs::read_to_string(conflict.copy.as_ref()?).ok()
 }
 
 impl Drop for TeamSession {

@@ -1,13 +1,13 @@
 //! Open saved queries follow their files through the reload pass: clean tabs take the new
 //! text, edited ones get the banner, and the app's own saves and moves change nothing.
 use crate::support::{
-    Opened, click_id, files_changed, label_of, open_saved, opened, present, settle_reload, tab_sql,
-    wait_real,
+    Opened, centred_banner, click_id, files_changed, label_of, open_saved, opened, present,
+    settle_reload, tab_sql, wait_real,
 };
 use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::persist::load_json;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AppContext as _, ElementId, TestAppContext};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -306,4 +306,19 @@ fn unbinding_a_tab_clears_its_banner(cx: &mut TestAppContext) {
         !present(cx, o.win, "disk-banner"),
         "a tab with no file has no file to report on"
     );
+}
+
+#[gpui_kit::test]
+fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let file = open_saved(cx, &o, "lite", "SELECT 1");
+    type_sql(cx, &o, "SELECT 1 -- mine");
+    fs::write(&file, "SELECT 2").unwrap();
+    files_changed(cx, &o);
+    let texts = ["disk-banner-text".into()];
+    let buttons = ["disk-reload", "disk-compare", "disk-keep"].map(ElementId::from);
+    let wide = centred_banner(cx, o.win, 1280., "disk-banner", &texts, &buttons);
+    assert_eq!(wide, 32., "one line");
+    let narrow = centred_banner(cx, o.win, 400., "disk-banner", &texts, &buttons);
+    assert!(narrow > wide, "it wraps: {narrow}");
 }

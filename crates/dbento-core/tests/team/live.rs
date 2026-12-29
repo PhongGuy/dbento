@@ -1,12 +1,12 @@
 #![cfg(unix)]
 use crate::potluck::{fresh_token, user, ws};
 use crate::stub::{Reply, Stub};
-use crate::support::{Sandbox, read, real_git, write};
+use crate::support::{Sandbox, open_conflicts, read, real_git, write};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    AccountRecord, Binding, BindingRecord, ConflictStore, MemoryTokenStore, ServerUrl, SyncConfig,
-    SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile, TeamSync, TokenStore, public_url_of,
-    repo_lock,
+    AccountRecord, Binding, BindingRecord, MemoryTokenStore, Resolution, ServerUrl, Settle,
+    SyncConfig, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile, TeamSync, TokenStore,
+    public_url_of, repo_lock,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -22,6 +22,10 @@ impl Seen {
     }
     pub fn mark(&self) -> usize {
         self.0.lock().unwrap().len()
+    }
+    /// Every status after `from`.
+    pub fn since(&self, from: usize) -> Vec<SyncStatus> {
+        self.0.lock().unwrap()[from..].to_vec()
     }
     pub fn last(&self) -> SyncStatus {
         self.0.lock().unwrap().last().unwrap().clone()
@@ -204,10 +208,8 @@ fn start_syncs_and_a_change_is_pushed_after_the_debounce() {
     write(&l.ws, "queries/b.sql", "select 2;\n");
     sync.changed();
     l.seen.wait(from, |s| s.state == SyncState::Pushing);
-    assert_eq!(
-        l.seen.wait(from, |s| s.state == SyncState::Synced).unpushed,
-        0
-    );
+    let done = |s: &SyncStatus| s.state == SyncState::Synced && !s.waiting;
+    assert_eq!(l.seen.wait(from, done).unpushed, 0);
     assert_eq!(
         l.origin_show("queries/b.sql").as_deref(),
         Some("select 2;\n")
@@ -242,14 +244,14 @@ impl Live {
             .teammate(&self.mate, "dbento.toml", Some("name = \"theirs\"\n"));
         write(&self.ws, "dbento.toml", "name = \"mine\"\n");
         sync.flush();
-        let got = self
-            .seen
-            .wait(from, |s| matches!(s.state, SyncState::Conflicted(_)));
-        let SyncState::Conflicted(files) = got.state else {
-            unreachable!()
-        };
+        let got = self.seen.wait(from, |s| {
+            !s.conflicts.is_empty() && s.state == SyncState::Synced
+        });
         assert_eq!(
-            files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            got.conflicts
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
             ["dbento.toml"],
             "one conflict"
         );
@@ -306,7 +308,7 @@ fn keep_mine_puts_my_side_back_and_pushes_it() {
     let sync = l.start(l.config());
     l.seen.wait(0, |s| s.state == SyncState::Synced);
     l.conflicted(&sync);
-    sync.keep_mine("dbento.toml");
+    sync.settle("dbento.toml", Settle::new(Resolution::KeepMine));
     assert!(eventually(
         || l.origin_show("dbento.toml").as_deref() == Some("name = \"mine\"\n")
     ));
@@ -319,15 +321,9 @@ fn take_theirs_drops_my_copy_and_settles() {
     l.seen.wait(0, |s| s.state == SyncState::Synced);
     l.conflicted(&sync);
     let from = l.seen.mark();
-    sync.take_theirs("dbento.toml");
-    l.seen.wait(from, |s| s.state == SyncState::Synced);
-    assert!(
-        ConflictStore::for_workspace(&l.paths, &l.ws)
-            .unwrap()
-            .copies()
-            .unwrap()
-            .is_empty()
-    );
+    sync.settle("dbento.toml", Settle::new(Resolution::TakeTheirs));
+    l.seen.wait(from, |s| s.conflicts.is_empty());
+    assert!(open_conflicts(&l.sb, &l.ws).is_empty());
     assert_eq!(
         l.origin_show("dbento.toml").as_deref(),
         Some("name = \"theirs\"\n")
@@ -343,10 +339,9 @@ fn a_conflict_outlives_a_restart() {
     drop(sync);
     let from = l.seen.mark();
     let _again = l.start(l.config());
-    l.seen.wait(
-        from,
-        |s| matches!(&s.state, SyncState::Conflicted(f) if f.len() == 1),
-    );
+    l.seen.wait(from, |s| {
+        s.state == SyncState::Synced && s.conflicts.len() == 1
+    });
 }
 
 #[test]
@@ -635,6 +630,16 @@ fn an_unreadable_conflict_store_fails_instead_of_showing_synced() {
     sync.flush();
     l.seen
         .wait(from, |s| matches!(s.state, SyncState::Failed(_)));
+    // The same goes for the folder of today.
+    let from = l.seen.mark();
+    std::fs::remove_file(&l.paths.team_conflicts).unwrap();
+    sync.flush();
+    l.seen.wait(from, |s| s.state == SyncState::Synced);
+    write(&l.ws, ".git/dbento-conflicts", "");
+    let from = l.seen.mark();
+    sync.flush();
+    l.seen
+        .wait(from, |s| matches!(s.state, SyncState::Failed(_)));
 }
 
 #[test]
@@ -706,7 +711,10 @@ fn a_file_put_back_stays_told_while_the_sync_goes_on_by_itself() {
         let config = l.config().git(l.sb.wrapped(body));
         let sync = Arc::new(l.start(config));
         let watching = watched(&l.ws, &sync);
-        let told = |s: &SyncStatus| matches!(&s.state, SyncState::Failed(why) if why.starts_with("The last sync was"));
+        let told = |s: &SyncStatus| {
+            let why = s.failed.as_ref().map(|f| f.text.as_str());
+            why.is_some_and(|why| why.starts_with("The last sync was"))
+        };
         l.seen.wait(0, told);
         assert!(
             eventually(|| read(&l.ws, "queries/q.sql").is_some_and(|q| q.starts_with("zero"))),
@@ -717,11 +725,10 @@ fn a_file_put_back_stays_told_while_the_sync_goes_on_by_itself() {
         assert!(told(&last), "conflict {conflict}: {last:?}");
         let next = l.seen.mark();
         sync.retry();
-        let after = l.seen.wait(next, |s| {
-            matches!(s.state, SyncState::Synced | SyncState::Conflicted(_))
-        });
-        let found = matches!(after.state, SyncState::Conflicted(_));
-        assert_eq!(found, conflict, "{after:?}");
+        let after = l
+            .seen
+            .wait(next, |s| s.state == SyncState::Synced && s.failed.is_none());
+        assert_eq!(!after.conflicts.is_empty(), conflict, "{after:?}");
         drop(watching);
     }
 }
@@ -895,4 +902,39 @@ fn a_file_put_back_is_told_without_a_token_as_well() {
         |s| matches!(&s.state, SyncState::Failed(why) if why.contains("a copy of what was there")),
     );
     assert_eq!(read(&l.ws, "queries/a.sql").as_deref(), Some("select 1;\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_put_back_before_a_choice_is_told_like_any_other() {
+    let l = live("write");
+    let sync = l.start(l.config());
+    l.conflicted(&sync);
+    drop(sync);
+    l.sb.git(&l.mate, &["pull", "-q", "--rebase"]);
+    l.sb.teammate(&l.mate, "queries/a.sql", Some("theirs\n"));
+    let dead = l.sb.path().join("dead");
+    let cut = l.sb.wrapped(&format!(
+        "[ -e '{0}' ] && exit 1\ncase \" $* \" in *' --no-overwrite-ignore '*) : > '{0}'; \
+         printf 'th' > queries/a.sql; exit 1;; esac\nexec \"$real\" \"$@\"",
+        dead.display()
+    ));
+    let from = l.seen.mark();
+    let sync = l.start(l.config().git(cut));
+    l.seen
+        .wait(from, |s| matches!(s.state, SyncState::Failed(_)));
+    drop(sync);
+    // Without a token no cycle gets to it before the choice does.
+    let server = ServerUrl::parse(l.stub.uri()).unwrap();
+    l.tokens.delete(&TeamAccount::new(server, "ada")).unwrap();
+    let from = l.seen.mark();
+    let sync = l.start(l.config());
+    l.seen.wait(from, |s| s.state == SyncState::SignedOut);
+    sync.settle("dbento.toml", Settle::new(Resolution::KeepMine));
+    let told = l.seen.wait(from, |s| {
+        let failed = s.failed.as_ref();
+        failed.is_some_and(|f| f.text.contains("a copy of what was there"))
+    });
+    assert_eq!(told.conflicts.len(), 1, "nothing was settled");
+    assert_eq!(told.conflicts[0].why, None, "it is no fault of the choice");
 }

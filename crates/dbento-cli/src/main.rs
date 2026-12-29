@@ -24,6 +24,8 @@ mod table;
 #[cfg(feature = "team")]
 mod team;
 #[cfg(feature = "team")]
+mod team_conflicts;
+#[cfg(feature = "team")]
 mod team_folder;
 
 use std::ffi::OsString;

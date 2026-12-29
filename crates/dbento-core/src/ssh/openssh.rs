@@ -92,6 +92,7 @@ pub(super) fn run(
         program: program.as_os_str(),
         args,
         cwd,
+        input: None,
         deadline,
         env: outside::Env::default(),
         stdout_cap: STDOUT_CAP,

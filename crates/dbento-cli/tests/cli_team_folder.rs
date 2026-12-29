@@ -9,16 +9,16 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TOML: &str = "dbento = 1\n[connections.prod]\nengine = \"postgres\"\nhost = \"db.example\"\ndatabase = \"app\"\nuser = \"app\"\n";
 
-struct Env {
-    root: tempfile::TempDir,
-    s: MockServer,
-    state: PathBuf,
-    ws: PathBuf,
-    bare: PathBuf,
-    tok: String,
+pub(crate) struct Env {
+    pub(crate) root: tempfile::TempDir,
+    pub(crate) s: MockServer,
+    pub(crate) state: PathBuf,
+    pub(crate) ws: PathBuf,
+    pub(crate) bare: PathBuf,
+    pub(crate) tok: String,
 }
 
-async fn list(s: &MockServer, bare: &Path, role: &str) {
+pub(crate) async fn list(s: &MockServer, bare: &Path, role: &str) {
     Mock::given(method("GET"))
         .and(path("/api/v1/workspaces"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([ws_json(
@@ -32,11 +32,11 @@ async fn list(s: &MockServer, bare: &Path, role: &str) {
         .await;
 }
 
-async fn joined() -> Env {
+pub(crate) async fn joined() -> Env {
     joined_as("write").await
 }
 
-async fn joined_as(role: &str) -> Env {
+pub(crate) async fn joined_as(role: &str) -> Env {
     let root = tempfile::tempdir().unwrap();
     let bare = seed(root.path(), TOML);
     let s = MockServer::start().await;
@@ -64,7 +64,7 @@ async fn joined_as(role: &str) -> Env {
 }
 
 impl Env {
-    async fn run(&self, seed: Option<&str>, args: &[&str]) -> (i32, String, String) {
+    pub(crate) async fn run(&self, seed: Option<&str>, args: &[&str]) -> (i32, String, String) {
         let mut all = vec!["--workspace", self.ws.to_str().unwrap()];
         all.extend_from_slice(args);
         team(&self.state, seed, &all, "").await
@@ -78,7 +78,23 @@ impl Env {
         git(&mate, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
     }
 
-    fn origin_show(&self, rel: &str) -> String {
+    /// Makes the server run the shell script `body` on every push, before it takes anything.
+    pub(crate) fn on_push(&self, body: &str) {
+        // A child shell writes the hook, so no open descriptor of ours can make its exec fail.
+        let ok = Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                body,
+            ])
+            .arg(self.bare.join("hooks/pre-receive"))
+            .status()
+            .unwrap();
+        assert!(ok.success(), "the hook was written");
+    }
+
+    pub(crate) fn origin_show(&self, rel: &str) -> String {
         git(&self.bare, &["show", &format!("main:{rel}")])
     }
 }
@@ -194,21 +210,10 @@ async fn sync_exit_codes_for_signed_out_and_unbound() {
 #[tokio::test]
 async fn a_refused_push_prints_every_finding_and_exits_2() {
     let e = joined().await;
-    let hook = e.bare.join("hooks/pre-receive");
-    // A child shell writes the hook, so no open descriptor of ours can make its exec fail.
-    let body = "#!/bin/sh\necho 'potluck-reject secret refs%2Fheads%2Fmain dbento.toml password' >&2\n\
-                echo 'potluck-reject-detail line%203' >&2\necho 'potluck-reject-more 2' >&2\nexit 1\n";
-    let ok = std::process::Command::new("sh")
-        .args([
-            "-c",
-            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
-            "sh",
-            body,
-        ])
-        .arg(&hook)
-        .status()
-        .unwrap();
-    assert!(ok.success(), "the hook was written");
+    e.on_push(
+        "echo 'potluck-reject secret refs%2Fheads%2Fmain dbento.toml password' >&2\n\
+         echo 'potluck-reject-detail line%203' >&2\necho 'potluck-reject-more 2' >&2\nexit 1\n",
+    );
     std::fs::write(
         e.ws.join("dbento.toml"),
         TOML.replace("db.example", "x.example"),
@@ -321,7 +326,7 @@ async fn emptied() -> Env {
     e
 }
 
-fn write(path: &Path, text: &str) {
+pub(crate) fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
 }
@@ -332,16 +337,20 @@ fn offered(said: &str) -> String {
     let code = said.split("sync --delete ").nth(1).expect(said);
     let code = code.split('"').next().unwrap().to_owned();
     assert_eq!(code.len(), 8, "{said}");
+    // The tests run outside the workspace, so the commands name it.
+    let team = said.split("Run \"").nth(1).expect(said);
+    let team = team.split(" sync --delete ").next().unwrap();
+    assert!(team.starts_with("dbento team --workspace /"), "{said}");
     let hint = format!(
-        "Run \"dbento team sync --delete {code}\" to delete them for everyone, or \"dbento team \
-         sync --bring-back\" to get them back."
+        "Run \"{team} sync --delete {code}\" to delete them for everyone, or \"{team} sync \
+         --bring-back\" to get them back."
     );
     assert!(said.contains(&hint), "{said}");
     code
 }
 
 impl Env {
-    fn origin_files(&self) -> Vec<String> {
+    pub(crate) fn origin_files(&self) -> Vec<String> {
         let list = ["ls-tree", "-r", "--name-only", "main", "queries"];
         let list = git(&self.bare, &list);
         list.lines().map(str::to_owned).collect()
@@ -616,4 +625,175 @@ async fn watch_exits_5_when_signed_out_and_1_when_unbound() {
     .await;
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("not a team workspace"), "{stderr}");
+}
+
+/// A `dbento team sync` at a terminal whose question was answered with yes.
+#[cfg(unix)]
+struct Answered(std::process::Child);
+
+#[cfg(unix)]
+impl Answered {
+    fn start(e: &Env) -> Answered {
+        use std::io::Write as _;
+        let mut child = Command::new(assert_cmd::cargo::cargo_bin("dbento"))
+            .env("DBENTO_STATE_DIR", &e.state)
+            .env("DBENTO_TEST_TOKEN_STORE", "memory")
+            .env("DBENTO_TEST_TEAM_TOKEN", &e.tok)
+            .env("DBENTO_TEST_ASSUME_TTY", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["team", "--workspace", e.ws.to_str().unwrap(), "sync"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        Answered(child)
+    }
+
+    fn press_ctrl_c(&self) {
+        let kill = ["-INT", &self.0.id().to_string()];
+        let sent = Command::new("kill").args(kill).status().unwrap();
+        assert!(sent.success(), "kill -INT failed");
+    }
+
+    /// Its exit code, stdout and stderr, once it has ended by itself within ten seconds.
+    async fn ended(mut self) -> (Option<i32>, String, String) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.0.try_wait().unwrap().is_none() {
+            if Instant::now() > until {
+                let _ = self.0.kill();
+                let out = self.0.wait_with_output().unwrap();
+                panic!("it went on: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let out = self.0.wait_with_output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_first_ctrl_c_after_the_answer_stops_the_sync() {
+    let e = emptied().await;
+    let pushing = e.root.path().join("pushing");
+    e.on_push(&format!(": > '{}'\nexec sleep 60\n", pushing.display()));
+    let run = Answered::start(&e);
+    let until = Instant::now() + Duration::from_secs(30);
+    while !pushing.exists() {
+        assert!(Instant::now() < until, "it never pushed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let asked = hits(&e.s, "GET", "/api/v1/workspaces").await;
+    run.press_ctrl_c();
+    let (code, stdout, stderr) = run.ended().await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(stdout, "");
+    let said = stderr.split("[y/N] ").nth(1).expect(&stderr);
+    assert_eq!(
+        said,
+        "stopping; press Ctrl-C again to exit now\ninterrupted\n"
+    );
+    assert_eq!(
+        hits(&e.s, "GET", "/api/v1/workspaces").await,
+        asked,
+        "a stopped sync asks the server nothing more"
+    );
+    assert_eq!(e.origin_files(), FILES, "nothing was deleted");
+
+    // An open conflict is listed even then.
+    let copy = e.ws.join(".git/dbento-conflicts/1/mine/queries/old.sql");
+    write(&copy, "mine\n");
+    let hex: String = "queries/old.sql"
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let about = format!("both_changed\n-\n{}\n", hex);
+    write(&e.ws.join(".git/dbento-conflicts/1/about"), &about);
+    std::fs::remove_file(&pushing).unwrap();
+    let run = Answered::start(&e);
+    while !pushing.exists() {
+        assert!(Instant::now() < until, "it never pushed again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    run.press_ctrl_c();
+    let pressed = Instant::now();
+    let (code, stdout, stderr) = run.ended().await;
+    assert!(pressed.elapsed() < Duration::from_secs(3), "it lingered");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.ends_with("interrupted\n"), "{stderr}");
+    assert!(stdout.starts_with("conflict: queries/old.sql "), "{stdout}");
+    std::fs::remove_dir_all(e.ws.join(".git/dbento-conflicts/1")).unwrap();
+
+    // The folder is on its branch with nothing half done, and the next sync finishes the job.
+    let on = git(&e.ws, &["symbolic-ref", "HEAD"]);
+    assert_eq!(on.trim(), "refs/heads/main");
+    e.on_push("exit 0\n");
+    let (code, stdout, stderr) = e.sync_and_answer(&[], Some("y\n")).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("synced acme/shared"), "{stdout}");
+    assert_eq!(e.origin_files(), [""; 0]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_second_ctrl_c_exits_while_the_sync_waits_for_the_server() {
+    let e = emptied().await;
+    // The try that ends in the question gets its answer, the one after the yes waits for it.
+    e.s.reset().await;
+    let answer = ResponseTemplate::new(200).set_body_json(json!([ws_json(
+        &format!("file://{}", e.bare.display()),
+        "acme",
+        "shared",
+        "write",
+        "main"
+    )]));
+    let list = || Mock::given(method("GET")).and(path("/api/v1/workspaces"));
+    let slow = answer.clone().set_delay(Duration::from_secs(25));
+    list()
+        .respond_with(answer)
+        .up_to_n_times(1)
+        .mount(&e.s)
+        .await;
+    list().respond_with(slow).mount(&e.s).await;
+    let mut run = Answered::start(&e);
+    let until = Instant::now() + Duration::from_secs(30);
+    while hits(&e.s, "GET", "/api/v1/workspaces").await < 2 {
+        assert!(Instant::now() < until, "it never asked again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    run.press_ctrl_c();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(run.0.try_wait().unwrap().is_none(), "one press waits");
+    run.press_ctrl_c();
+    let (code, stdout, stderr) = run.ended().await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(e.origin_files(), FILES);
+}
+
+#[tokio::test]
+async fn a_conflict_outlives_unlinking_and_joining_again() {
+    let e = joined().await;
+    let mate = e.root.path().join("mate");
+    write(&mate.join("queries/a.sql"), "theirs\n");
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-q", "-m", "mate"]);
+    git(&mate, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    write(&e.ws.join("queries/a.sql"), "mine\n");
+    assert_eq!(e.run(Some(&e.tok), &["sync"]).await.0, 4);
+    assert_eq!(e.run(None, &["unlink"]).await.0, 0);
+    let again = ["join", &e.s.uri(), "acme/shared", e.ws.to_str().unwrap()];
+    let (code, _, stderr) = team(&e.state, Some(&e.tok), &again, "").await;
+    assert_eq!(code, 0, "{stderr}");
+    let keep = ["resolve", "queries/a.sql", "--keep-mine"];
+    let (code, _, stderr) = e.run(Some(&e.tok), &keep).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(e.origin_show("queries/a.sql"), "mine\n");
 }

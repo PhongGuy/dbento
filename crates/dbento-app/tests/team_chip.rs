@@ -1,7 +1,7 @@
 //! The status-bar team chip: its label per state, its retry, and its absence outside team mode.
 use dbento_app::team::TeamView;
 use dbento_app::team_view::{chip_detail, chip_label, retry_offered};
-use dbento_core::SyncState;
+use dbento_core::{SyncFailure, SyncState};
 use gpui_kit::TestAppContext;
 
 use crate::support::team::{show, start_on, team_fx, team_fx_with, team_started, wait_view};
@@ -9,10 +9,8 @@ use crate::support::{click_id, label_of, present};
 
 fn v(state: SyncState, unpushed: u32) -> TeamView {
     TeamView {
-        state,
         unpushed,
-        last_synced: None,
-        note: None,
+        ..TeamView::new(state)
     }
 }
 
@@ -31,34 +29,37 @@ fn each_state_has_its_label() {
         (v(SyncState::SignedOut, 1), "Signed out, 1 not sent"),
         (v(SyncState::GitMissing, 0), "Git not found"),
         (v(SyncState::Busy, 0), "Busy"),
-        (v(SyncState::Conflicted(vec![]), 0), "Conflicts in 0 files"),
         (v(SyncState::Failed("boom".into()), 0), "Sync failed"),
     ];
     for (view, want) in cases {
         assert_eq!(chip_label(Some(&view)), want, "{view:?}");
     }
+    let why = SyncFailure::new(std::time::SystemTime::UNIX_EPOCH, "put back");
+    // The failure has a banner of its own, so the chip says where the sync stands.
+    let mut told = v(SyncState::Synced, 0);
+    told.failed = Some(why.clone());
+    assert_eq!(chip_label(Some(&told)), "Synced");
+    assert_eq!(chip_detail(&told), None);
+    let mut unsaved = v(SyncState::Synced, 0);
+    unsaved.waiting = true;
+    assert_eq!(chip_label(Some(&unsaved)), "Not synced yet");
+    unsaved.state = SyncState::Offline;
+    assert_eq!(chip_label(Some(&unsaved)), "Offline");
     let mut ro = v(SyncState::ReadOnly, 0);
+    ro.failed = Some(why);
     ro.note = Some("local edits overlap the server's".into());
     assert_eq!(chip_label(Some(&ro)), "Read only, not following");
     assert_eq!(
         chip_detail(&ro).as_deref(),
         Some("local edits overlap the server's")
     );
-    assert_eq!(
-        chip_detail(&v(SyncState::Failed("boom".into()), 0)).as_deref(),
-        Some("boom")
-    );
+    assert_eq!(chip_detail(&v(SyncState::Failed("boom".into()), 0)), None);
     assert_eq!(chip_detail(&v(SyncState::Synced, 0)), None);
 }
 
 #[test]
-fn retry_is_offered_only_where_a_retry_can_help() {
-    for s in [
-        SyncState::Offline,
-        SyncState::Busy,
-        SyncState::GitMissing,
-        SyncState::Failed("x".into()),
-    ] {
+fn the_chip_offers_a_retry_only_where_one_can_help_and_no_banner_has_it() {
+    for s in [SyncState::Offline, SyncState::Busy, SyncState::GitMissing] {
         assert!(retry_offered(&s), "{s:?}");
     }
     for s in [
@@ -66,6 +67,7 @@ fn retry_is_offered_only_where_a_retry_can_help() {
         SyncState::Pushing,
         SyncState::SignedOut,
         SyncState::ReadOnly,
+        SyncState::Failed("x".into()),
     ] {
         assert!(!retry_offered(&s), "{s:?}");
     }

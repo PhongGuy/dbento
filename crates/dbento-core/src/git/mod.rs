@@ -21,19 +21,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub(crate) use base::hold_on_disk;
 pub(crate) use clone::set_up;
 pub use clone::{CloneError, clone};
 pub use commit::commit_pending;
-pub(crate) use commit::ensure_on_branch;
+pub(crate) use commit::{ensure_on_branch, is_synced};
 pub use deletes::TeamDeletes;
-pub(crate) use deletes::{before_push, bring_back};
+pub(crate) use deletes::{before_push, bring_back, open_question};
 pub(crate) use land::{land, undo_landing};
+pub(crate) use lock::git_dir;
 pub use lock::{RepoLock, repo_lock};
 pub use push::{PushOutcome, push, remote_tip, squash_unpushed, unpushed};
 pub(crate) use push::{send, squash};
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
 pub(crate) use rebase::{Fetched, fetch_tips, pull};
 pub use refusal::{Finding, Refusal, parse_refusal, redact_token, rule_text};
+pub(crate) use shape::{folders_of, on_disk};
 pub(crate) use way::few;
 
 /// How a team sync calls git: extra environment, time limits and an optional cancel flag.
@@ -214,7 +217,7 @@ pub enum GitError {
     #[error("git is not installed or not on PATH")]
     Missing,
     /// The call outlived this limit and was stopped.
-    #[error("git took longer than {0:?}")]
+    #[error("git took longer than {0:?} and was stopped; try again")]
     Timeout(Duration),
     /// The cancel flag was set while the call ran, and it was stopped.
     #[error("git was cancelled")]
@@ -258,7 +261,7 @@ pub enum SyncError {
         lock: PathBuf,
     },
     /// The folder is not cleanly on the bound branch; nothing was written.
-    #[error("workspace is not on {expected}")]
+    #[error("{} Nothing was synced.", off_branch(expected, found.as_deref()))]
     WrongBranch {
         /// The bound branch.
         expected: String,
@@ -385,6 +388,9 @@ pub enum SyncError {
         /// The paths on which the same sync had met a conflict before that, still to be settled.
         conflicts: Vec<String>,
     },
+    /// The folder is halfway through a sync, so what is missing from it says nothing.
+    #[error("a sync is running or was interrupted; run dbento team sync")]
+    UnderWay,
     /// The record of a stopped pull is damaged, so what it wrote cannot be told from the user's
     /// own files; nothing was touched.
     #[error(
@@ -396,21 +402,6 @@ pub enum SyncError {
         /// The file to delete.
         path: PathBuf,
     },
-    /// An unsettled conflict is kept where a folder for a new one has to be, or the other way
-    /// round; the pull did not happen, and a save made before it stays a local commit.
-    #[error(
-        "an earlier conflict on {0} has to be settled first{1}; run dbento team resolve {2} \
-         --take-theirs to drop it, or --keep-mine, then sync again",
-        crate::display_key(path),
-        your_version(copy.as_deref()),
-        in_command(path)
-    )]
-    SettleFirst {
-        /// The earlier conflict's path relative to the workspace, `/`-separated.
-        path: String,
-        /// The kept local version; `None` when the conflict is a local delete.
-        copy: Option<PathBuf>,
-    },
     /// Another sync held the repository lock for the whole wait.
     #[error("another Dbento is syncing this workspace; try again")]
     Busy {
@@ -418,7 +409,10 @@ pub enum SyncError {
         lock: PathBuf,
     },
     /// The local branch is missing commits the server's branch has.
-    #[error("the local branch does not contain origin/{branch}")]
+    #[error(
+        "Another program changed branch {branch} of this folder during the sync. Nothing was sent. \
+         Sync again."
+    )]
     Diverged {
         /// The bound branch.
         branch: String,
@@ -443,7 +437,10 @@ pub enum SyncError {
         pushes: u32,
     },
     /// The server no longer has the bound branch; nothing was pushed, so it is not recreated.
-    #[error("the server no longer has branch {branch}; nothing was pushed")]
+    #[error(
+        "The server no longer has branch {branch}. Ask your team to put it back, then sync again. \
+         Nothing was sent, and your files stay in this folder."
+    )]
     BranchGone {
         /// The bound branch.
         branch: String,
@@ -551,32 +548,28 @@ pub(crate) fn in_the_way(paths: &[String]) -> String {
 }
 
 fn met_before(conflicts: &[String]) -> String {
-    let (there, path) = match conflicts {
+    let (there, it, has) = match conflicts {
         [] => return String::new(),
-        [path] => ("is also a conflict", in_command(path)),
-        _ => ("are also conflicts", "<path>".to_owned()),
-    };
-    let (it, has) = if conflicts.len() == 1 {
-        ("it is", "it")
-    } else {
-        ("they are", "them")
+        [_] => ("is also a conflict", "it is", "it"),
+        _ => ("are also conflicts", "they are", "them"),
     };
     format!(
-        " There {there} on {}: here {it} now as the team has {has}, and your side is kept. Settle \
-         that with dbento team resolve {path} --keep-mine or --take-theirs.",
+        " There {there} on {}: here {it} now as the team has {has}, and your side is kept. dbento \
+         team status says how to settle {has}.",
         few(conflicts)
     )
 }
 
-/// `path` as a shell takes it, or a placeholder for a name that no quotes make safe in every shell.
-fn in_command(path: &str) -> String {
-    let safe = |c: char| c.is_alphanumeric() || "_./-".contains(c);
-    if path.chars().all(safe) {
-        path.to_owned()
-    } else if path.chars().all(|c| c == ' ' || safe(c)) {
-        format!("\"{path}\"")
-    } else {
-        "<path>".to_owned()
+fn off_branch(expected: &str, found: Option<&str>) -> String {
+    match found {
+        Some(found) => format!(
+            "This folder is on branch {found}. Switch back to {expected} in git, then sync again."
+        ),
+        None => format!(
+            "This folder is not on branch {expected}, or a merge, rebase or cherry-pick is not \
+             finished. Finish or undo it the way \"git status\" says, switch back to {expected}, \
+             then sync again."
+        ),
     }
 }
 
@@ -641,12 +634,6 @@ fn undoing(paths: &[String]) -> String {
     }
 }
 
-fn your_version(copy: Option<&std::path::Path>) -> String {
-    copy.map_or_else(String::new, |copy| {
-        format!("; your version is at {}", copy.display())
-    })
-}
-
 /// [`git_available_with`] with [`GitOptions::new`].
 pub fn git_available() -> Result<GitVersion, GitError> {
     git_available_with(&GitOptions::new())
@@ -688,40 +675,21 @@ fn parse_version(line: &str) -> Option<GitVersion> {
 mod tests {
     #[cfg(unix)]
     use super::lock_in;
-    use super::{SyncError, met_before, parse_version};
+    use super::{met_before, parse_version};
     #[cfg(unix)]
     use std::path::PathBuf;
 
     #[test]
-    fn the_command_for_an_earlier_conflict_can_be_pasted_whatever_the_file_is_called() {
-        let cases: [(&[&str], &str); 5] = [
-            (&["queries/a.sql"], "queries/a.sql"),
-            (&["queries/top 10.sql"], "\"queries/top 10.sql\""),
-            // A name from a teammate must not become a command of its own.
-            (&["queries/$(id).sql"], "<path>"),
-            (&["queries/a;id.sql"], "<path>"),
-            (&["queries/a.sql", "queries/b.sql"], "<path>"),
-        ];
-        for (paths, want) in cases {
+    fn an_earlier_conflict_is_told_with_a_command_that_no_file_name_can_change() {
+        for (paths, them) in [
+            (&["queries/top 10.sql"][..], "it"),
+            (&["queries/$(id).sql"], "it"),
+            (&["queries/a.sql", "queries/b.sql"], "them"),
+        ] {
             let paths: Vec<String> = paths.iter().map(|&p| p.to_owned()).collect();
             let said = met_before(&paths);
-            let command = format!("dbento team resolve {want} --keep-mine or --take-theirs.");
+            let command = format!(" dbento team status says how to settle {them}.");
             assert!(said.ends_with(&command), "{said}");
-        }
-        for (path, want) in cases
-            .iter()
-            .filter_map(|(p, want)| Some((p.first()?, want)))
-            .take(4)
-        {
-            let said = SyncError::SettleFirst {
-                path: (*path).to_owned(),
-                copy: None,
-            }
-            .to_string();
-            assert!(
-                said.contains(&format!(" resolve {want} --take-theirs ")),
-                "{said}"
-            );
         }
     }
 
