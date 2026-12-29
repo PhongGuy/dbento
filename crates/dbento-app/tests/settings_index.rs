@@ -168,6 +168,7 @@ fn pause_and_lock_words_find_the_stream_lifetime_row() {
         hits("results", &[], SettingsPage::Results),
         [
             setting("load-on-scroll"),
+            setting("column-filters"),
             setting("stream-lifetime"),
             setting("results-memory")
         ]

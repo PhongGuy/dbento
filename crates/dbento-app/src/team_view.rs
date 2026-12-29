@@ -4,6 +4,7 @@
 //! reason files stay on this machine.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use dbento_core::{
     ConflictKind, OpenConflict, Refusal, SubmoduleMove, SubmoduleThere, SyncError, SyncState,
@@ -287,8 +288,10 @@ pub fn sign_out_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyEle
 }
 
 /// While missing or emptied files wait for the viewer: `team-deletes` (Role::Alert) with what is
-/// said as `team-deletes-text`. The question has its answers `team-deletes-back` and
-/// `team-deletes-confirm`; a bring back that was blocked has `team-deletes-retry`. None otherwise.
+/// said as `team-deletes-text` and, where that names only some of the files, all of them as
+/// `team-deletes-files`, both in the scroll area `team-deletes-reason`. The question has its answers
+/// `team-deletes-back` and `team-deletes-confirm`; a bring back that was blocked has
+/// `team-deletes-retry`. None otherwise.
 pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
     let bring_back = |id: &'static str, says: &'static str| {
         let team = session.clone();
@@ -301,7 +304,7 @@ pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
         clippy::wildcard_enum_match_arm,
         reason = "only these two states wait for the viewer over missing or emptied files"
     )]
-    let (says, buttons) = match &session.read(cx).view()?.state {
+    let (says, files, buttons) = match &session.read(cx).view()?.state {
         SyncState::Unconfirmed(asked) => {
             let back = if asked.missing() == 1 {
                 "Bring it back"
@@ -319,26 +322,33 @@ pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
                 })
                 .on_click(move |_, _, cx| team.read(cx).delete_for_everyone(&files));
             let back = bring_back("team-deletes-back", back);
-            (asked.to_string(), vec![back, confirm])
+            let files = asked.is_cut().then(|| asked.list().join("\n"));
+            (asked.to_string(), files, vec![back, confirm])
         }
         SyncState::BackBlocked { paths } => {
             let blocked = SyncError::BackBlocked {
                 paths: paths.clone(),
             };
             let retry = bring_back("team-deletes-retry", "Try again");
-            (blocked.to_string(), vec![retry])
+            (blocked.to_string(), None, vec![retry])
         }
         _ => return None,
     };
+    let color = cx.theme().foreground;
+    let files = files.map(|files| label("team-deletes-files", files, color));
+    let lines = [label("team-deletes-text", says, color)]
+        .into_iter()
+        .chain(files);
     let banner = banner_row("team-deletes", cx)
         .role(Role::Alert)
         .test_support()
         // The text takes the room the buttons leave and wraps there.
-        .child(v_flex().flex_1().min_w_0().child(label(
-            "team-deletes-text",
-            says,
-            cx.theme().foreground,
-        )))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(bounded("team-deletes-reason", lines)),
+        )
         .child(h_flex().flex_none().gap_2().children(buttons));
     Some(banner.into_any_element())
 }
@@ -543,7 +553,8 @@ pub fn compare_detail(conflict: &OpenConflict, empty: bool) -> String {
 /// whatever the state, all keyed by [`conflict_key`] with `part_id`: row `team-conflict`, texts
 /// `team-conflict-text`, `team-conflict-copy` and `team-conflict-why`, buttons
 /// `team-conflict-copy-path`, `team-conflict-reload`, `team-conflict-compare`,
-/// `team-conflict-both` and `team-conflict-keep`; a repository has the first text and Reload alone.
+/// `team-conflict-both` and `team-conflict-keep`; a repository has the first text, Reload and,
+/// while there are any, `team-conflict-copy-commands` alone.
 /// None without conflicts.
 pub fn conflict_banners(
     shell: &Entity<Shell>,
@@ -617,6 +628,15 @@ fn conflict_row(
     let is_file = conflict.submodule.is_none();
     let copy = is_file.then(|| copy_line(conflict, &key, cx)).flatten();
     let compare = is_file.then(|| compares("team-conflict-compare", "Compare"));
+    // The text of a row cannot be selected.
+    let commands = conflict
+        .submodule
+        .as_ref()
+        .and_then(|moved| commands_to_copy(moved, session.read(cx).dir()));
+    let commands = commands.map(|text| {
+        let id = part_id("team-conflict-copy-commands", &key);
+        copies(button(id, "Copy commands"), text)
+    });
     // The buttons go below the texts where they would leave these too little room.
     banner_row(part_id("team-conflict", &key), cx)
         .role(Role::Status)
@@ -634,6 +654,7 @@ fn conflict_row(
             h_flex()
                 .flex_none()
                 .gap_2()
+                .children(commands)
                 .child(settles(
                     "team-conflict-reload",
                     take_theirs_label(conflict),
@@ -646,6 +667,30 @@ fn conflict_row(
         .into_any_element()
 }
 
+/// The commands that commit my side of `moved` in the workspace `folder` again, one per line, for a
+/// shell that is anywhere. `None` when there are none, and for a folder that no quotes make safe
+/// in every shell.
+pub fn commands_to_copy(moved: &SubmoduleMove, folder: &Path) -> Option<String> {
+    let name = dunce::simplified(folder).to_str()?;
+    let safe = |c: char| {
+        let windows = cfg!(windows) && "\\:".contains(c);
+        windows || c.is_alphanumeric() || " _./-".contains(c)
+    };
+    // A backslash at the end would take the quote after it along.
+    if !folder.is_absolute() || !name.chars().all(safe) || name.ends_with('\\') {
+        return None;
+    }
+    let commands = moved.to_use_yours(&format!("git -C \"{name}\""))?;
+    Some(commands.join("\n"))
+}
+
+/// `button`, which puts `text` on the clipboard.
+fn copies(button: Button, text: String) -> Button {
+    button
+        .icon(Icons::Copy)
+        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+}
+
 /// Where the saved copy is, since the git folder that holds it is hidden, with a button that copies
 /// the path.
 fn copy_line(conflict: &OpenConflict, key: &str, cx: &App) -> Option<AnyElement> {
@@ -654,12 +699,8 @@ fn copy_line(conflict: &OpenConflict, key: &str, cx: &App) -> Option<AnyElement>
     let copy = Button::new(part_id("team-conflict-copy-path", key))
         .ghost()
         .xsmall()
-        .icon(Icons::Copy)
         .tooltip("Copy path")
-        .accessibility_label("Copy path")
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-        });
+        .accessibility_label("Copy path");
     let line = h_flex()
         .min_w_0()
         .gap_1()
@@ -669,7 +710,7 @@ fn copy_line(conflict: &OpenConflict, key: &str, cx: &App) -> Option<AnyElement>
             says,
             theme::dim(cx),
         ))
-        .child(copy);
+        .child(copies(copy, path));
     Some(line.into_any_element())
 }
 

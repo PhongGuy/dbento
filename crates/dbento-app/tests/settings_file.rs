@@ -41,6 +41,7 @@ fn the_defaults_are_the_bundled_fonts_and_system() {
             "color_backgrounds": true,
             "check_for_updates": true,
             "load_on_scroll": true,
+            "column_filters": true,
             "stream_lifetime_minutes": 2,
             "results_memory_gib": DEFAULT_RESULTS_MEMORY_GIB
         })
@@ -189,6 +190,17 @@ fn load_on_scroll_defaults_on_and_round_trips() {
         serde_json::to_value(&off).unwrap()["load_on_scroll"],
         json!(false)
     );
+}
+
+#[test]
+fn the_filter_row_defaults_on_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |text| load(&file(dir.path(), text), Appearance::System).settings;
+    assert!(read(r#"{"density":"compact"}"#).column_filters);
+    let off = read(r#"{"column_filters":false}"#);
+    assert!(!off.column_filters);
+    let saved = serde_json::to_string(&off).unwrap();
+    assert!(!read(&saved).column_filters);
 }
 
 #[test]

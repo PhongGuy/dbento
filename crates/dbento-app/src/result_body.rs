@@ -118,26 +118,39 @@ fn dml_verb(engine: Option<Engine>, sql: &str) -> Option<&'static str> {
     .find_map(|(k, verb)| k.eq_ignore_ascii_case(keyword).then_some(verb))
 }
 
+/// Why a table tab has no result yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unloaded {
+    /// It is no table tab waiting to load.
+    No,
+    /// A restored table, loaded by the next run.
+    Waiting,
+    /// The load was refused or cut short; `filter_error` says why.
+    Refused,
+}
+
 /// No open results and not `busy` (a running or loading table tab stays quiet): "Run a statement
-/// with <run_keys>", or "Run to load rows with <run_keys>" for a `deferred` browse (without
-/// " with ..." when unbound); an ended result with columns and no rows "No rows", "No rows
-/// match <filter>" with a filter, or that it failed late, was stopped before any arrived or had
+/// with <run_keys>", "Run to load rows with <run_keys>" for a table waiting for Run (without
+/// " with ..." when unbound), or "Table not loaded" for a refused one; an ended result with
+/// columns and no rows "No rows", "No rows match <filter> and the column filters" with what is
+/// set of the two, or that it failed late, was stopped before any arrived or had
 /// its rows freed by a close; else None.
 pub fn empty_text(
     results: &[StatementResult],
     selected: Option<usize>,
     busy: bool,
-    deferred: bool,
+    unloaded: Unloaded,
     filter: Option<&str>,
+    column_filters: usize,
     run_keys: Option<&str>,
 ) -> Option<String> {
     if results.iter().all(|r| r.closed) {
-        let prompt = if deferred {
-            "Run to load rows"
-        } else {
-            "Run a statement"
+        let (prompt, keys) = match unloaded {
+            Unloaded::No => ("Run a statement", run_keys),
+            Unloaded::Waiting => ("Run to load rows", run_keys),
+            Unloaded::Refused => ("Table not loaded", None),
         };
-        return (!busy).then(|| match run_keys {
+        return (!busy).then(|| match keys {
             Some(k) => format!("{prompt} with {}", plus_keys(k)),
             None => prompt.to_owned(),
         });
@@ -154,7 +167,9 @@ pub fn empty_text(
         _ if freed > 0 => "Its rows were freed when it was closed".to_owned(),
         _ if late => failed_late(if stopped { "Stopped" } else { "0 rows" }, r),
         _ if stopped => "Stopped before any rows arrived".to_owned(),
+        Some(f) if column_filters > 0 => format!("No rows match {f} and the column filters"),
         Some(f) => format!("No rows match {f}"),
+        None if column_filters > 0 => "No rows match the column filters".to_owned(),
         None => "No rows".to_owned(),
     })
 }

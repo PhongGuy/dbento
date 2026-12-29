@@ -10,7 +10,7 @@ use super::{GitOptions, SyncError};
 use crate::team::{Binding, Role};
 
 /// How many paths a message names before it counts the rest.
-const NAMED: usize = 3;
+pub(super) const NAMED: usize = 3;
 
 /// What SQLite adds to a database's name for the log beside it. That may hold rows the database
 /// does not have yet, and beside another database it damages that.
@@ -162,8 +162,8 @@ fn flagged(
 pub(super) struct Flags {
     /// Those with skip-worktree, as a sparse checkout sets it.
     pub(super) sparse: HashSet<Vec<u8>>,
-    /// Those with assume-unchanged alone.
-    unwatched: HashSet<Vec<u8>>,
+    /// Those with assume-unchanged.
+    pub(super) unwatched: HashSet<Vec<u8>>,
 }
 
 pub(super) fn flags(dir: &Path, opts: &GitOptions) -> Result<Flags, SyncError> {
@@ -177,7 +177,8 @@ pub(super) fn flags(dir: &Path, opts: &GitOptions) -> Result<Flags, SyncError> {
         let Some(path) = entry.get(2..) else { continue };
         if entry[0].eq_ignore_ascii_case(&b'S') {
             flags.sparse.insert(path.to_vec());
-        } else if entry[0].is_ascii_lowercase() {
+        }
+        if entry[0].is_ascii_lowercase() {
             flags.unwatched.insert(path.to_vec());
         }
     }

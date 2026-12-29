@@ -7,7 +7,7 @@ use std::io::{Seek as _, Write as _};
 use std::path::Path;
 
 use super::ahead::not_ahead;
-use super::commit::{ALWAYS_LOCAL, failed, known, local};
+use super::commit::{ALWAYS_LOCAL, failed, local};
 use super::rules::is_rules;
 use super::shape::{found, is_plain_file, missing_or_readable, on_disk, paths};
 use super::way::few;
@@ -375,8 +375,7 @@ pub(crate) fn left_out(
             LeftOutWhy::Local,
             always_local(dir, &roots, &visible, opts)?,
         ));
-        let (_, repositories) = known(dir, &roots, opts)?;
-        left.push((LeftOutWhy::Behind, not_ahead(dir, repositories, opts)?));
+        left.push((LeftOutWhy::Behind, not_ahead(dir, &roots, opts)?));
     }
 
     left.retain(|(_, files)| !files.is_empty());

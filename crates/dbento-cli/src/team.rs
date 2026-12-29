@@ -112,7 +112,7 @@ Exit codes:
   3  the command line is wrong
   4  the conflict is settled and another conflict is open
   5  signed out of the server
-  6  files are missing and the question about them has no answer yet")]
+  6  files are missing or empty and the question about them has no answer yet")]
     Resolve {
         /// The path relative to the workspace, as `sync` printed it. A code alone will do as well.
         #[arg(required_unless_present = "copy")]

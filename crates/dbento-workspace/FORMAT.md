@@ -670,9 +670,11 @@ asks. It does so when these are missing, or are here with 0 bytes while the team
 - two or more files that are at least half of the team's files in one of the two folders.
 
 Without `.gitignore`, your own files that it kept on this machine would be sent as well. The question
-names them, and nothing of them is saved before you answer. When there are any it asks too if a
+names them all, and nothing of them is saved before you answer. When there are any it asks too if a
 `.gitignore` further down, such as `queries/.gitignore`, is gone or empty, or one that the team does
 not have. A file that you only shortened never counts, nor does one that the team has empty already.
+If git was told not to look at such a `.gitignore`, no answer could settle its loss. The sync then
+stops, and names the flag and the command that takes it off. After that it asks as usual.
 
 Deletes that an earlier sync saved but could not send count too. A file that only moved or was
 renamed within these folders is not missing, nor is one that git was told not to look at. A file

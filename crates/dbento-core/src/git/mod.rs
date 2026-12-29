@@ -316,6 +316,21 @@ pub enum SyncError {
         /// The paths on which the same sync had met a conflict before that, still to be settled.
         conflicts: Vec<String>,
     },
+    /// A `.gitignore` is gone or empty here, and git was told not to look at it. A sync would send
+    /// the user's own files it kept here, and could neither ask about its loss nor bring it back;
+    /// nothing was sent.
+    #[error("{}", flagged_rules(rules, flags, follows, commands))]
+    FlaggedRules {
+        /// Each such `.gitignore` relative to the workspace, `/`-separated.
+        rules: Vec<String>,
+        /// The names git has for the flags they carry.
+        flags: Vec<&'static str>,
+        /// The user's own files, in the same form and sorted.
+        follows: Vec<String>,
+        /// The commands that take the flags off, for the workspace folder, in turn; none when a path
+        /// is not safe in every shell.
+        commands: Vec<String>,
+    },
     /// Something stands where files are to be brought back, or a log beside a database among them;
     /// nothing was overwritten.
     #[error(
@@ -552,6 +567,37 @@ pub(crate) fn in_the_way(paths: &[String]) -> String {
         format!("The team added files where you have your own: {both}.")
     };
     format!("{what} Rename or move yours, then sync again. Nothing was overwritten")
+}
+
+fn flagged_rules(
+    rules: &[String],
+    flags: &[&str],
+    follows: &[String],
+    commands: &[String],
+) -> String {
+    let (is, it, they) = if rules.len() == 1 {
+        ("is", "it", "it")
+    } else {
+        ("are", "them", "they")
+    };
+    let help = if commands.is_empty() {
+        "Take that off in git".to_owned()
+    } else {
+        let quoted = commands.iter().map(|command| {
+            // Quotes of its own would end the double ones early.
+            let mark = if command.contains('"') { '`' } else { '"' };
+            format!("{mark}{command}{mark}")
+        });
+        let quoted: Vec<String> = quoted.collect();
+        format!("In the workspace folder run {}", quoted.join(", then "))
+    };
+    format!(
+        "{} {is} gone or empty here, but {} in git, so git does not look at {it}. Syncing would send \
+         what {they} kept on this machine: {}. Nothing was sent. {help}, then sync again to be asked.",
+        few(rules),
+        flags.join(" and "),
+        few(follows),
+    )
 }
 
 fn met_before(conflicts: &[String]) -> String {

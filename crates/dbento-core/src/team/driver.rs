@@ -587,17 +587,32 @@ impl Driver {
     }
 
     /// Lets a sync run once the missing files are back, as if the folder watcher had told. While the
-    /// question stands, or when that cannot be told now, everything stays as it is.
+    /// question stands it is shown as it is by now, unless a sync that asks anew is due. When that
+    /// cannot be told, everything stays as it is.
     fn look_for_missing(&mut self) {
-        if self.machine.asking() && self.question_stands() == Some(false) {
-            self.machine.on(Input::FilesBack, Instant::now());
+        if !self.machine.asking() {
+            return;
+        }
+        match self.question_stands() {
+            Some(false) => self.machine.on(Input::FilesBack, Instant::now()),
+            Some(true) if !self.machine.scheduled() => {
+                if let (SyncState::Unconfirmed(shown), Some(asked)) =
+                    (self.machine.state(), &self.asked)
+                    && shown != asked
+                {
+                    let asked = asked.clone();
+                    self.end(Ended::Unconfirmed(asked));
+                    self.show();
+                }
+            }
+            Some(true) | None => {}
         }
     }
 
     /// What a poll that ended as `ended` comes to: the open question again rather than a sync while
     /// that stands, even if the server or the lock was in its place. A sync that a change or a move
     /// of the server's branch set off runs all the same, as it does without a poll.
-    fn or_ask_again(&self, ended: Ended) -> Ended {
+    fn or_ask_again(&mut self, ended: Ended) -> Ended {
         let held = ended == Ended::PollSame
             && self.binding.role == Role::Write
             && !self.machine.scheduled()
@@ -610,10 +625,12 @@ impl Driver {
 
     /// Whether the question asked last still stands; `None` without one, or when that cannot be told
     /// now. It does until no file it named is missing: with only some of them back the rest can be
-    /// too few to ask about, and no timer may delete those unasked.
-    fn question_stands(&self) -> Option<bool> {
+    /// too few to ask about, and no timer may delete those unasked. For the same reason it only stops
+    /// naming those of the user's own files that were moved away.
+    fn question_stands(&mut self) -> Option<bool> {
         let asked = self.asked.as_ref()?;
         if self.lacks(asked.paths()) {
+            self.asked = Some(asked.without_moved(&self.binding.dir));
             return Some(true);
         }
         let now = open_question(&self.binding, &self.git).ok()?;
@@ -979,6 +996,7 @@ pub(super) fn ended_by(e: &SyncError) -> Ended {
         | SyncError::Unsaved { .. }
         | SyncError::NotSynced { .. }
         | SyncError::HeldInGit { .. }
+        | SyncError::FlaggedRules { .. }
         | SyncError::InUse { .. }
         | SyncError::Locked { .. }
         | SyncError::Unrelated

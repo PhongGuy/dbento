@@ -828,7 +828,9 @@ fn an_ignored_database_comes_back_too_and_whatever_is_in_the_way_stays() {
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use crate::support::{Settled, alone, at_every_call};
     use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     /// A git under which the files vanish right before the save stages what is gone.
     fn vanishing(sb: &Sandbox) -> GitOptions {
@@ -934,6 +936,10 @@ mod unix {
 
     #[test]
     fn bringing_back_stopped_at_any_call_loses_nothing() {
+        alone(back_stopped_at_any_call);
+    }
+
+    fn back_stopped_at_any_call() {
         let ready = Sandbox::new();
         let w = five(&ready);
         write(&w, A, "my edit\n");
@@ -956,27 +962,33 @@ mod unix {
         bring_back(&count, &count.path().join("w"), &opts).unwrap();
         let calls: usize = read(count.path(), "n").unwrap().trim().parse().unwrap();
         assert!(calls > 10, "{calls}");
-        let (mut asked, mut finished) = (0, 0);
-        for at in 1..=calls {
-            for after in [false, true] {
-                let what = format!("call {at} of {calls}, after {after}");
-                let sb = ready.copy(&["w"]);
-                let w = sb.path().join("w");
-                let _ = bring_back(&sb, &w, &gone_from(&sb, at, after));
-                match sync(&sb, &w, &sb.options()) {
-                    Err(SyncError::Unconfirmed { .. }) => {
-                        asked += 1;
-                        assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), FIVE, "{what}");
-                        synced(&sb, &w);
-                    }
-                    Ok(SyncOutcome::Synced) => finished += 1,
-                    got => panic!("{what}: {got:?}"),
-                }
-                assert!(has(&sb, &FIVE), "{what}");
-                assert_eq!(sb.origin_show(A).as_deref(), Some("my edit\n"), "{what}");
-                assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{what}");
+        let (asked, finished) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let settled = Settled::default();
+        at_every_call(calls, |at, after| {
+            let what = format!("call {at} of {calls}, after {after}");
+            let sb = ready.copy(&["w"]);
+            let w = sb.path().join("w");
+            let _ = bring_back(&sb, &w, &gone_from(&sb, at, after));
+            // Most calls only read, so many stops leave a disk that was already seen to be sound.
+            if !settled.is_new(&sb, &w) {
+                return;
             }
-        }
+            match sync(&sb, &w, &sb.options()) {
+                Err(SyncError::Unconfirmed { .. }) => {
+                    asked.fetch_add(1, SeqCst);
+                    assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), FIVE, "{what}");
+                    synced(&sb, &w);
+                }
+                Ok(SyncOutcome::Synced) => {
+                    finished.fetch_add(1, SeqCst);
+                }
+                got => panic!("{what}: {got:?}"),
+            }
+            assert!(has(&sb, &FIVE), "{what}");
+            assert_eq!(sb.origin_show(A).as_deref(), Some("my edit\n"), "{what}");
+            assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{what}");
+        });
+        let (asked, finished) = (asked.into_inner(), finished.into_inner());
         assert!(
             asked > 0 && finished > 0,
             "{asked} asked, {finished} finished"

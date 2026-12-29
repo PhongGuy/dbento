@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use dbento_app::explorer::part_id;
 use dbento_app::team::TeamView;
-use dbento_app::team_view::{CONFLICTS_HEIGHT, conflict_key, conflict_text};
+use dbento_app::team_view::{CONFLICTS_HEIGHT, commands_to_copy, conflict_key, conflict_text};
 use dbento_app::workspace_reload::{disk_diff, labelled_diff};
 use dbento_core::{ConflictKind, OpenConflict, SyncState, parse_refusal};
 use gpui_kit::test::TestWindowExt as _;
@@ -660,7 +660,7 @@ fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_submodule_both_sides_moved_has_one_button_and_the_commands(cx: &mut TestAppContext) {
+fn a_submodule_both_sides_moved_has_the_commands_to_copy_and_got_it(cx: &mut TestAppContext) {
     // Git never looks up the commits of a repository that is not checked out.
     let ids = ["1", "2", "3"].map(|n| n.repeat(40));
     let fx = team_fx("write");
@@ -703,6 +703,41 @@ fn a_submodule_both_sides_moved_has_one_button_and_the_commands(cx: &mut TestApp
         let id = id(cx, &s, part, 0);
         assert!(!present(cx, s.win, id), "{part}");
     }
+    // They work wherever they are pasted, so they name the folder.
+    let folder = dunce::simplified(&fx.ws).display().to_string();
+    let commands = |id: &str, folder: &str| {
+        format!(
+            "git -C \"{folder}\" update-index --cacheinfo \"160000,{id},lib\"\n\
+             git -C \"{folder}\" commit -m \"Move lib\""
+        )
+    };
+    let copy = label(cx, &s, "team-conflict-copy-commands", 0);
+    assert_eq!(copy.as_deref(), Some("Copy commands"));
+    click(cx, &s, "team-conflict-copy-commands", 0);
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied, Some(commands(&ids[1], &folder)));
+    assert_eq!(conflicts(cx, &s).len(), 1, "copying settles nothing");
+    let moved = conflicts(cx, &s)[0].submodule.clone().unwrap();
+    let root = if cfg!(windows) { "C:\\" } else { "/" };
+    let spaced = format!("{root}my team");
+    assert_eq!(
+        commands_to_copy(&moved, Path::new(&spaced)),
+        Some(commands(&ids[1], &spaced))
+    );
+    // No quotes keep a shell from reading these, and one would mean another folder elsewhere.
+    for folder in ["$(id)", "a\"b", "a`id`", "a%b", "it's", "a\nb"] {
+        let folder = format!("{root}{folder}");
+        assert_eq!(
+            commands_to_copy(&moved, Path::new(&folder)),
+            None,
+            "{folder}"
+        );
+    }
+    assert_eq!(
+        commands_to_copy(&moved, Path::new("team")),
+        None,
+        "relative"
+    );
     // The team moves it once more, and then puts a file there.
     point(&mate, &"4".repeat(40));
     fx.origin.git(&mate, &["push", "-q", "origin", "main"]);
@@ -729,6 +764,8 @@ fn a_submodule_both_sides_moved_has_one_button_and_the_commands(cx: &mut TestApp
         label(cx, &s, "team-conflict-text", 0).is_some_and(|t| t.contains("Nothing is there now"))
     });
     let says = label(cx, &s, "team-conflict-text", 0).unwrap();
+    let copy = id(cx, &s, "team-conflict-copy-commands", 0);
+    assert!(!present(cx, s.win, copy), "no command is left to copy");
     assert!(
         says.contains("git submodule add --force") && says.contains(&ids[1]),
         "{says}"

@@ -289,11 +289,11 @@ pub struct TableState {
     pub schema: String,
     /// The relation's name, unquoted.
     pub name: String,
-    /// The filter and sort it browsed with; None once its SQL was edited away from the browse.
+    /// The filters and sort it browsed with; None once its SQL was edited away from the browse.
     pub browse: Option<BrowseSaved>,
 }
 
-/// A browse's filter and sort.
+/// A browse's filters and sort.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowseSaved {
@@ -305,6 +305,19 @@ pub struct BrowseSaved {
     /// sessions saved before it was kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sql: Option<String>,
+    /// The texts of its column filters; absent without any, and from older sessions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<ColumnFilterSaved>,
+}
+
+/// One column filter as typed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnFilterSaved {
+    /// The column filtered.
+    pub column: String,
+    /// The text its rows must match.
+    pub text: String,
 }
 
 /// One sort column and its direction.
