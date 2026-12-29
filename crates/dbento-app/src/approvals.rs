@@ -71,8 +71,8 @@ pub struct Shown {
     pub needs_session: bool,
     /// Whether the connection is read-only now, which refuses the call whatever its target.
     pub read_only: bool,
-    /// Whether a call took the approval and ran the statement, or may have.
-    pub used: bool,
+    /// What became of the approval, once one was given.
+    pub grant: GrantState,
     /// The same call was approved for another target, with that approval given or used within the
     /// hour.
     pub approved_elsewhere: bool,
@@ -97,7 +97,10 @@ impl Shown {
     /// Where the connection stood at this reading. A used approval ran on the target it was for,
     /// so what the connection became since says nothing about it.
     pub fn standing(&self) -> Standing {
-        if self.used {
+        let ran = matches!(self.grant, GrantState::Ran | GrantState::Failed);
+        // A call that only took the approval has yet to open the session that settles it.
+        let taken = self.grant == GrantState::Started && !self.needs_session;
+        if ran || taken {
             Standing::Same
         } else if self.unknown {
             Standing::Gone
@@ -154,10 +157,7 @@ fn shown(store: &ApprovalStore, request: ApprovalRequest) -> Shown {
     let changed = found.is_some_and(|m| m != TargetMatch::Same) && !needs_session;
     let read_only = current.as_ref().is_some_and(|c| c.read_only());
     // Read after the connection: a grant still unused here was not used on what was read above.
-    let used = matches!(
-        store.grant_state(request.id()),
-        GrantState::Started | GrantState::Ran | GrantState::Failed
-    );
+    let grant = store.grant_state(request.id());
     let (engine, color, production) = match current {
         Some(c) if !changed => (Some(c.engine()), c.effective_color(), c.is_production()),
         _ => (None, None, true),
@@ -173,7 +173,7 @@ fn shown(store: &ApprovalStore, request: ApprovalRequest) -> Shown {
         changed,
         needs_session,
         read_only,
-        used,
+        grant,
     }
 }
 
@@ -540,10 +540,9 @@ impl Hold {
         }
     }
 
-    // Takes the focus and the window's state, at each paint and before each press is judged,
-    // since an event does not wait for a paint. The window becoming active, the focus coming in,
-    // or the focus leaving what was on top is an arrival: the dialog must be read before anything
-    // answers it.
+    // Takes the focus and the window's state, at each paint and before each press is judged.
+    // The window becoming active, the focus coming in, or the focus leaving what was on top is
+    // an arrival: the dialog must be read before anything answers it.
     fn watch(&self, window: &Window, cx: &App) {
         let (focus, active) = (window.focused(cx), window.is_window_active());
         let inside = self.content.contains_focused(window, cx);

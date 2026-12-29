@@ -6,15 +6,16 @@ use dbento_app::app::AppPaths;
 use dbento_app::approvals::{
     AGAIN_NOTE, ANSWER_HOLD, APPROVAL_POLL, CHANGED_NOTE, Countdown, Standing,
     answered_elsewhere_notice, approve_is_danger, approved_notice, class_label, countdown,
-    countdown_line, denied_notice, headline, next_pending, pending_count, standing_after,
-    too_late_notice,
+    countdown_line, denied_notice, headline, next_pending, pending_count, read_again,
+    standing_after, too_late_notice,
 };
 use dbento_app::confirm::DIALOG_TOP;
 use dbento_app::ssh_prompt::ask_ssh_prompt;
 use dbento_app::ui::NoticeKind;
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Engine, Secret, SessionOptions, SshEnv,
-    SshHome, StatePaths, Unguarded, Verdict, Withdraw, Workspace, Writes, connect,
+    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Engine, RunOutcome, Secret,
+    SessionOptions, SshEnv, SshHome, StatePaths, Unguarded, Verdict, Withdraw, Workspace, Writes,
+    connect,
 };
 use dbento_testkit::SSH_PASSWORD;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
@@ -2087,6 +2088,17 @@ async fn a_tunnel_reads_as_changed_only_when_its_settings_did() {
     let s = next_pending(store.dir()).unwrap();
     assert!(s.changed);
     assert_eq!(s.standing(), Standing::Changed);
+    // A call that only took the approval may still be refused once its session is up; one that
+    // ran is settled.
+    std::fs::write(&toml, &text).unwrap();
+    store.decide(r.id(), Decision::Approve).unwrap();
+    let (claim, _, ticket) = store.claim_run(r.id()).unwrap();
+    assert_eq!(claim, Claim::Granted);
+    let taken = read_again(store.dir(), r.clone()).unwrap();
+    assert_eq!(taken.standing(), Standing::NeedsSession);
+    store.record_run(&ticket.unwrap(), RunOutcome::Ran).unwrap();
+    let ran = read_again(store.dir(), r).unwrap();
+    assert_eq!(ran.standing(), Standing::Same);
 }
 
 const RLO_SQL: &str = "DELETE FROM t WHERE id = 1 \u{202E}-- x";
