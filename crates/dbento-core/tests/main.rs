@@ -168,6 +168,7 @@ mod mysql_timeout;
 mod mysql_tls;
 mod mysql_txn;
 mod mysql_values;
+mod nul_text;
 mod objects_pg;
 mod objects_sqlite;
 mod paths;

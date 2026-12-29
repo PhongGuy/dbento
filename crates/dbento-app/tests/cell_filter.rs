@@ -141,6 +141,24 @@ fn a_browse_cell_offers_the_filters_that_apply(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_cell_holding_a_nul_filters_to_its_own_rows(cx: &mut TestAppContext) {
+    let fx = fixture(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); \
+         INSERT INTO t VALUES (1, 'a' || char(0) || 'b'), (2, 'a'), (3, 'ab');",
+        "",
+    );
+    let m = ready(cx, &fx, "t");
+    let clause = m.read_with(cx, |m, _| {
+        filter_clause(m, 0, GridTarget::Cell(0, 2), "grid-menu-filter-eq")
+    });
+    assert_eq!(clause.as_deref(), Some("name = ('a' || char(0) || 'b')"));
+    assert!(m.update(cx, |m, cx| m.apply_filter(&clause.unwrap(), cx)));
+    wait_real(cx, "the one row", |cx| {
+        m.read_with(cx, |m, _| !m.running() && m.results()[0].store.rows() == 1)
+    });
+}
+
+#[gpui_kit::test]
 fn a_cell_filter_on_a_commented_filter_survives_the_where_bar(cx: &mut TestAppContext) {
     let o = launched(cx, T, "");
     o.open_relation(cx, "t", RelationKind::Table);

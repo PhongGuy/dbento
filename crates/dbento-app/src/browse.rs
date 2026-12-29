@@ -200,6 +200,11 @@ pub enum BrowseEvent {
     Cleared,
     /// The table could not be described, with why; the tab runs its plain SQL instead.
     Unavailable(String),
+    /// This filter was not applied: nothing runs, and `filter_error` says why.
+    Refused(String),
+    /// Another table's load failed under staged edits, so the tab is still on `browse`'s table;
+    /// the notice says why.
+    Stayed,
     /// A save committed `changes` staged rows to `relation`.
     Committed {
         /// The staged rows the commit carried, as the pending pill counted them.
