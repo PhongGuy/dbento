@@ -266,8 +266,10 @@ pub fn sign_out_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyEle
 }
 
 /// While missing or emptied files wait for the viewer: `team-deletes` (Role::Alert) with what is
-/// said as `team-deletes-text`. The question has its answers `team-deletes-back` and
-/// `team-deletes-confirm`; a bring back that was blocked has `team-deletes-retry`. None otherwise.
+/// said as `team-deletes-text` and, where that names only some of the files, all of them as
+/// `team-deletes-files`, both in the scroll area `team-deletes-reason`. The question has its answers
+/// `team-deletes-back` and `team-deletes-confirm`; a bring back that was blocked has
+/// `team-deletes-retry`. None otherwise.
 pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
     let bring_back = |id: &'static str, says: &'static str| {
         let team = session.clone();
@@ -280,7 +282,7 @@ pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
         clippy::wildcard_enum_match_arm,
         reason = "only these two states wait for the viewer over missing or emptied files"
     )]
-    let (says, buttons) = match &session.read(cx).view()?.state {
+    let (says, files, buttons) = match &session.read(cx).view()?.state {
         SyncState::Unconfirmed(asked) => {
             let back = if asked.missing() == 1 {
                 "Bring it back"
@@ -298,26 +300,33 @@ pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
                 })
                 .on_click(move |_, _, cx| team.read(cx).delete_for_everyone(&files));
             let back = bring_back("team-deletes-back", back);
-            (asked.to_string(), vec![back, confirm])
+            let files = asked.is_cut().then(|| asked.list().join("\n"));
+            (asked.to_string(), files, vec![back, confirm])
         }
         SyncState::BackBlocked { paths } => {
             let blocked = SyncError::BackBlocked {
                 paths: paths.clone(),
             };
             let retry = bring_back("team-deletes-retry", "Try again");
-            (blocked.to_string(), vec![retry])
+            (blocked.to_string(), None, vec![retry])
         }
         _ => return None,
     };
+    let color = cx.theme().foreground;
+    let files = files.map(|files| label("team-deletes-files", files, color));
+    let lines = [label("team-deletes-text", says, color)]
+        .into_iter()
+        .chain(files);
     let banner = banner_row("team-deletes", cx)
         .role(Role::Alert)
         .test_support()
         // The text takes the room the buttons leave and wraps there.
-        .child(v_flex().flex_1().min_w_0().child(label(
-            "team-deletes-text",
-            says,
-            cx.theme().foreground,
-        )))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(bounded("team-deletes-reason", lines)),
+        )
         .child(h_flex().flex_none().gap_2().children(buttons));
     Some(banner.into_any_element())
 }

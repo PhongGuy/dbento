@@ -520,6 +520,62 @@ async fn a_lost_gitignore_and_emptied_files_ask_to_sync_anyway() {
 }
 
 #[tokio::test]
+async fn every_private_file_is_named_wherever_the_question_is() {
+    let e = emptied().await;
+    git(&e.ws, &["checkout", "-q", "HEAD", "--", "queries"]);
+    write(&e.ws.join(".gitignore"), "queries/private/\n");
+    let (code, _, stderr) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    for n in 1..=5 {
+        write(&e.ws.join(format!("queries/private/{n}.sql")), "mine\n");
+    }
+    std::fs::remove_file(e.ws.join(".gitignore")).unwrap();
+    let (code, _, asked) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 6, "{asked}");
+    let (code, _, watched) = e.sync_and_answer(&["--watch"], None).await;
+    assert_eq!(code, 6, "{watched}");
+    let (code, status, _) = e.run(Some(&e.tok), &["status"]).await;
+    assert_eq!(code, 0, "{status}");
+    let (_, _, terminal) = e.sync_and_answer(&[], Some("n\n")).await;
+    let all: String = (1..=5)
+        .map(|n| format!("  queries/private/{n}.sql (would be sent)\n"))
+        .collect();
+    for said in [asked, watched, status, terminal] {
+        assert!(said.contains(&format!("  .gitignore\n{all}")), "{said}");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_gitignore_git_does_not_look_at_is_told_with_the_way_out() {
+    let e = emptied().await;
+    git(&e.ws, &["checkout", "-q", "HEAD", "--", "queries"]);
+    write(&e.ws.join(".gitignore"), "queries/private/\n");
+    let (code, _, stderr) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    write(&e.ws.join("queries/private/own.sql"), "mine\n");
+    git(&e.ws, &["update-index", "--assume-unchanged", ".gitignore"]);
+    write(&e.ws.join(".gitignore"), "");
+    let way_out = "git update-index --no-assume-unchanged .gitignore";
+    let (code, _, stderr) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains(way_out), "{stderr}");
+    let (_, status, _) = e.run(Some(&e.tok), &["status"]).await;
+    assert!(status.contains(way_out), "{status}");
+    assert!(!status.contains("cannot tell"), "{status}");
+    assert_eq!(e.origin_files(), FILES);
+}
+
+#[tokio::test]
+async fn sync_and_resolve_say_the_same_of_exit_code_6() {
+    let e = joined().await;
+    for command in ["sync", "resolve"] {
+        let (_, help, _) = team(&e.state, None, &[command, "--help"], "").await;
+        let says = "6  files are missing or empty and the question about them has no answer yet";
+        assert!(help.contains(says), "{command}: {help}");
+    }
+}
+
+#[tokio::test]
 async fn a_lost_gitignore_the_team_never_had_is_listed_at_the_terminal() {
     let e = emptied().await;
     git(&e.ws, &["checkout", "-q", "HEAD", "--", "queries"]);

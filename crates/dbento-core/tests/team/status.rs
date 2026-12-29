@@ -315,6 +315,65 @@ fn a_question_stays_until_all_its_files_are_back_and_can_be_answered_meanwhile()
 }
 
 #[test]
+fn a_question_stops_naming_a_private_file_that_was_moved_away() {
+    let often = Duration::from_millis(300);
+    let (own, two) = ("queries/private/own.sql", "queries/private/two.sql");
+    for rules in [".gitignore", "queries/.gitignore"] {
+        for alive in [true, false] {
+            let l = live("write");
+            l.sb.teammate(&l.mate, rules, Some("private/\n"));
+            l.sb.git(&l.ws, &["pull", "-q"]);
+            write(&l.ws, own, "my own\n");
+            write(&l.ws, two, "two\n");
+            let sync = if alive {
+                on_a_live_stream(&l)
+            } else {
+                l.start(l.config().poll_every(often).silence(often))
+            };
+            l.seen.wait(0, |s| s.state == SyncState::Synced);
+            let from = l.seen.mark();
+            std::fs::remove_file(l.ws.join(rules)).unwrap();
+            sync.changed();
+            let names = |s: &SyncStatus, own: &[&str]| matches!(&s.state, SyncState::Unconfirmed(asked) if asked.follows() == own);
+            let first = l.seen.wait(from, |s| names(s, &[own, two]));
+
+            // The folder watcher tells nothing here.
+            let from = l.seen.mark();
+            std::fs::rename(l.ws.join(own), l.sb.path().join("own.sql")).unwrap();
+            l.seen.wait(from, |s| names(s, &[two]));
+            std::fs::rename(l.ws.join(two), l.sb.path().join("two.sql")).unwrap();
+            let last = l.seen.wait(from, |s| names(s, &[]));
+            let SyncState::Unconfirmed(asked) = last.state else {
+                unreachable!()
+            };
+            assert_eq!(asked.paths(), [rules]);
+            assert!(asked.lost_rules().is_empty());
+            std::thread::sleep(Duration::from_secs(1));
+            assert_eq!(l.seen.count(from, |s| s.state == SyncState::Synced), 0);
+            assert!(l.origin_show(rules).is_some(), "nobody said yes");
+
+            // An older yes covers no file that was not named.
+            let three = "queries/private/three.sql";
+            write(&l.ws, three, "three\n");
+            let SyncState::Unconfirmed(old) = first.state else {
+                unreachable!()
+            };
+            let from = l.seen.mark();
+            sync.delete_for_everyone(old);
+            let next = l.seen.wait(from, |s| names(s, &[three]));
+            assert_eq!(l.origin_show(three), None);
+            let SyncState::Unconfirmed(now) = next.state else {
+                unreachable!()
+            };
+            sync.delete_for_everyone(now);
+            l.seen.wait(from, |s| s.state == SyncState::Synced);
+            assert_eq!(l.origin_show(rules), None);
+            assert!(l.origin_show(three).is_some());
+        }
+    }
+}
+
+#[test]
 fn a_question_that_a_busy_sync_hid_is_back_before_anything_is_deleted() {
     let l = live("write");
     let sync = on_a_live_stream(&l);

@@ -676,9 +676,158 @@ fn a_file_another_gitignore_let_through_is_not_said_to_be_kept_here() {
     assert_eq!(asked.follows(), ["queries/mine.txt"]);
 }
 
+/// The git commands `said` tells the user to run.
+fn told_commands(said: &str) -> Vec<&str> {
+    let parts = said.split('"').skip(1).step_by(2);
+    parts.filter(|part| part.starts_with("git ")).collect()
+}
+
+#[test]
+fn a_lost_gitignore_git_does_not_look_at_stops_the_sync_until_the_flag_is_off() {
+    let (assumed, skipped) = ("assume-unchanged", "skip-worktree");
+    for (flags, by_emptying) in [
+        (&[assumed][..], false),
+        (&[assumed], true),
+        (&[skipped], true),
+        (&[assumed, skipped], true),
+    ] {
+        for back in [false, true] {
+            let sb = Sandbox::new();
+            let w = with_rules(&sb);
+            for flag in flags {
+                sb.git(&w, &["update-index", &format!("--{flag}"), RULES]);
+            }
+            lose_rules(&w, by_emptying);
+            write(&w, A, "edited\n");
+            let off: Vec<String> = flags
+                .iter()
+                .map(|flag| format!("git update-index --no-{flag} .gitignore"))
+                .collect();
+            // Bringing back cannot help either, and the sync after it ends in the same words.
+            for _ in 0..2 {
+                let said = sync(&sb, &w, &sb.options()).unwrap_err().to_string();
+                assert!(
+                    said.starts_with(".gitignore is gone or empty here"),
+                    "{said}"
+                );
+                assert!(said.contains(&flags.join(" and ")), "{said}");
+                assert!(said.contains(OWN), "{said}");
+                assert_eq!(told_commands(&said), off, "{said}");
+                assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), [""; 0]);
+            }
+            assert!(!is_stored(&sb, &w, OWN));
+            assert_eq!(sb.origin_show(A).as_deref(), Some("select 1;\n"));
+            for command in &off {
+                let args: Vec<&str> = command.split(' ').skip(1).collect();
+                sb.git(&w, &args);
+            }
+            let asked = asks(&sb, &w, &sb.options(), &[RULES]);
+            assert_eq!(asked.follows(), [OWN]);
+            if back {
+                assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), [RULES]);
+            } else {
+                let yes = sb.options().delete_for_everyone(asked);
+                assert_eq!(sync(&sb, &w, &yes).unwrap(), SyncOutcome::Synced);
+            }
+            synced(&sb, &w);
+            assert_eq!(has(&sb, &[OWN]), !back);
+            assert_eq!(sb.origin_show(A).as_deref(), Some("edited\n"));
+        }
+    }
+}
+
+#[test]
+fn a_flagged_gitignore_that_is_lost_stops_nothing_where_it_keeps_nothing_or_still_works() {
+    // Git takes the rules of a file a sparse checkout left out from its index.
+    let sb = Sandbox::new();
+    let w = with_rules(&sb);
+    sb.git(&w, &["update-index", "--skip-worktree", RULES]);
+    lose_rules(&w, false);
+    synced(&sb, &w);
+    assert!(!has(&sb, &[OWN]) && has(&sb, &[RULES]));
+    // Another one that is lost is asked about as ever.
+    write(&w, INNER, "own/\n");
+    write(&w, "queries/own/x.sql", "x\n");
+    synced(&sb, &w);
+    remove(&w, &[INNER]);
+    let asked = asks(&sb, &w, &sb.options(), &[INNER]);
+    assert_eq!(asked.follows(), ["queries/own/x.sql"]);
+
+    for by_emptying in [false, true] {
+        let sb = Sandbox::new();
+        let w = with_rules(&sb);
+        fs::remove_dir_all(w.join("queries/private")).unwrap();
+        sb.git(&w, &["update-index", "--assume-unchanged", RULES]);
+        lose_rules(&w, by_emptying);
+        synced(&sb, &w);
+        assert!(has(&sb, &[RULES]), "the team keeps its rules");
+    }
+}
+
+const MOVED: &str = "queries/private/a.sql";
+
+/// A query moved in between the private files, and then the rules that hide these were lost.
+fn moved_among_private(sb: &Sandbox) -> std::path::PathBuf {
+    let w = with_rules(sb);
+    fs::rename(w.join(A), w.join(MOVED)).unwrap();
+    lose_rules(&w, false);
+    w
+}
+
+#[test]
+fn one_yes_is_enough_where_a_query_moved_among_the_private_files() {
+    let sb = Sandbox::new();
+    let w = moved_among_private(&sb);
+    let asked = asks(&sb, &w, &sb.options(), &[RULES, A]);
+    assert_eq!(asked.follows(), [MOVED, OWN]);
+    let yes = sb.options().delete_for_everyone(asked);
+    assert_eq!(sync(&sb, &w, &yes).unwrap(), SyncOutcome::Synced);
+    synced(&sb, &w);
+    assert!(has(&sb, &[MOVED, OWN]) && !has(&sb, &[A]));
+}
+
+#[test]
+fn a_moved_query_saved_after_a_yes_asks_the_same_again_and_either_answer_ends_it() {
+    for back in [false, true] {
+        let sb = Sandbox::new();
+        let w = moved_among_private(&sb);
+        yes_offline(&sb, &w, &[RULES, A], &[MOVED, OWN]);
+        let asked = asks(&sb, &w, &sb.options(), &[RULES, A]);
+        assert_eq!(asked.follows(), [MOVED, OWN]);
+        if back {
+            assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), [RULES, A]);
+        } else {
+            let yes = sb.options().delete_for_everyone(asked);
+            assert_eq!(sync(&sb, &w, &yes).unwrap(), SyncOutcome::Synced);
+        }
+        synced(&sb, &w);
+        assert_eq!(has(&sb, &[MOVED]), !back);
+        assert_eq!(has(&sb, &[A]), back);
+        assert_eq!(read(&w, MOVED).as_deref(), Some("select 1;\n"));
+    }
+}
+
+#[test]
+fn one_yes_is_enough_where_only_rules_the_team_never_had_hid_the_moved_query() {
+    let sb = Sandbox::new();
+    let w = with_rules(&sb);
+    write(&w, INNER, "mine/\n");
+    offline(&sb, &w, &sb.options());
+    fs::create_dir_all(w.join("queries/mine")).unwrap();
+    fs::rename(w.join(A), w.join("queries/mine/a.sql")).unwrap();
+    remove(&w, &[RULES, INNER]);
+    let asked = asks(&sb, &w, &sb.options(), &[RULES, A]);
+    assert_eq!(asked.follows(), ["queries/mine/a.sql", OWN]);
+    let yes = sb.options().delete_for_everyone(asked);
+    assert_eq!(sync(&sb, &w, &yes).unwrap(), SyncOutcome::Synced);
+    synced(&sb, &w);
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use crate::support::{Settled, alone, at_every_call};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     #[test]
     fn a_text_written_while_files_come_back_stays_and_is_told() {
@@ -803,12 +952,12 @@ mod unix {
 
     #[test]
     fn bringing_text_back_stopped_at_any_call_loses_nothing() {
-        stopped_at_any_call(false);
+        alone(|| stopped_at_any_call(false));
     }
 
     #[test]
     fn a_private_text_coming_back_is_safe_wherever_it_stops() {
-        stopped_at_any_call(true);
+        alone(|| stopped_at_any_call(true));
     }
 
     /// Bringing back five emptied files and a `.gitignore`, and with `own` the emptied file that
@@ -843,30 +992,36 @@ mod unix {
         let back = bring_back(&count, &count.path().join("w"), &opts);
         assert_eq!(shared(back.unwrap()), gone, "in one go");
         let calls: usize = read(count.path(), "n").unwrap().trim().parse().unwrap();
-        let (mut asked, mut finished) = (0, 0);
-        for at in 1..=calls {
-            for after in [false, true] {
-                let what = format!("call {at} of {calls}, after {after}");
-                let sb = ready.copy(&["w"]);
-                let w = sb.path().join("w");
-                let _ = bring_back(&sb, &w, &gone_from(&sb, at, after));
-                match sync(&sb, &w, &sb.options()) {
-                    Err(SyncError::Unconfirmed { .. }) => {
-                        asked += 1;
-                        let back = bring_back(&sb, &w, &sb.options()).unwrap();
-                        assert_eq!(shared(back), gone, "{what}");
-                        synced(&sb, &w);
-                    }
-                    Ok(SyncOutcome::Synced) => finished += 1,
-                    got => panic!("{what}: {got:?}"),
-                }
-                assert!(has(&sb, &gone), "{what}");
-                assert_eq!(sb.origin_show(A).as_deref(), Some("select 1;\n"), "{what}");
-                assert!(!has(&sb, &[OWN]), "{what}");
-                assert_eq!(read(&w, OWN).as_deref(), Some("my own\n"), "{what}");
-                assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{what}");
+        let (asked, finished) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let settled = Settled::default();
+        at_every_call(calls, |at, after| {
+            let what = format!("call {at} of {calls}, after {after}");
+            let sb = ready.copy(&["w"]);
+            let w = sb.path().join("w");
+            let _ = bring_back(&sb, &w, &gone_from(&sb, at, after));
+            // Most calls only read, so many stops leave a disk that was already seen to be sound.
+            if !settled.is_new(&sb, &w) {
+                return;
             }
-        }
+            match sync(&sb, &w, &sb.options()) {
+                Err(SyncError::Unconfirmed { .. }) => {
+                    asked.fetch_add(1, SeqCst);
+                    let back = bring_back(&sb, &w, &sb.options()).unwrap();
+                    assert_eq!(shared(back), gone, "{what}");
+                    synced(&sb, &w);
+                }
+                Ok(SyncOutcome::Synced) => {
+                    finished.fetch_add(1, SeqCst);
+                }
+                got => panic!("{what}: {got:?}"),
+            }
+            assert!(has(&sb, &gone), "{what}");
+            assert_eq!(sb.origin_show(A).as_deref(), Some("select 1;\n"), "{what}");
+            assert!(!has(&sb, &[OWN]), "{what}");
+            assert_eq!(read(&w, OWN).as_deref(), Some("my own\n"), "{what}");
+            assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{what}");
+        });
+        let (asked, finished) = (asked.into_inner(), finished.into_inner());
         assert!(
             asked > 0 && finished > 0,
             "{asked} asked, {finished} finished"

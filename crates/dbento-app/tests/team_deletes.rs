@@ -211,3 +211,33 @@ fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
     let narrow = centred_banner(cx, s.win, 560., "team-deletes", &texts, &buttons);
     assert!(narrow > wide, "it wraps: {narrow}");
 }
+
+#[gpui_kit::test]
+fn the_banner_names_every_private_file_and_scrolls(cx: &mut TestAppContext) {
+    let fx = team_fx("write");
+    fx.local_commit(".gitignore", "queries/private/\n");
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "synced", |v| v.state == SyncState::Synced);
+    let own: Vec<String> = (10..40)
+        .map(|n| format!("queries/private/{n}.sql"))
+        .collect();
+    std::fs::create_dir_all(fx.ws.join("queries/private")).unwrap();
+    for path in &own {
+        std::fs::write(fx.ws.join(path), "mine\n").unwrap();
+    }
+    std::fs::remove_file(fx.ws.join(".gitignore")).unwrap();
+    touch(cx, &s);
+    wait_view(cx, &s, "the question", |v| {
+        matches!(v.state, SyncState::Unconfirmed(_))
+    });
+    let files = label_of(cx, s.win, "team-deletes-files").expect("the list");
+    for path in &own {
+        assert!(files.contains(path.as_str()), "{path}: {files}");
+    }
+    let area = ["team-deletes-reason".into()];
+    let buttons = ["team-deletes-back".into(), "team-deletes-confirm".into()];
+    for width in [1280., 560.] {
+        let height = centred_banner(cx, s.win, width, "team-deletes", &area, &buttons);
+        assert!(height <= 115., "the window keeps its room: {height}");
+    }
+}

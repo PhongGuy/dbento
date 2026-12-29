@@ -90,10 +90,17 @@ pub(crate) fn status(tokens: &dyn TokenStore, paths: &StatePaths, dir: &Path) ->
     let commands = Commands::for_folder(&folder);
     match team_question(paths, dir, &GitOptions::new()) {
         Ok(None) => {}
-        Ok(Some(deletes)) => println!(
-            "As of the last sync with the server: {deletes} {}",
-            how_to_answer(&deletes, &commands)
-        ),
+        Ok(Some(deletes)) => {
+            println!(
+                "As of the last sync with the server: {deletes} {}",
+                how_to_answer(&deletes, &commands)
+            );
+            for line in unnamed(&deletes) {
+                println!("  {line}");
+            }
+        }
+        // It tells of the files itself.
+        Err(FolderSyncError::Sync(e @ SyncError::FlaggedRules { .. })) => println!("{e}"),
         Err(FolderSyncError::Sync(SyncError::UnderWay)) => {
             println!(
                 "a sync is running or was interrupted; run {}",
@@ -223,23 +230,10 @@ async fn sync_once(
         };
         eprintln!("{e}");
         // The text above names only the first few, and the yes is for all of them.
-        let (files, emptied) = (deletes.paths(), deletes.emptied());
-        for path in &files {
-            let empty = if emptied.contains(path) {
-                " (empty)"
-            } else {
-                ""
-            };
-            eprintln!("  {}{empty}", display_key(path));
+        for line in deletes.list() {
+            eprintln!("  {line}");
         }
-        let rules = deletes.lost_rules().into_iter();
-        for path in rules.filter(|path| !files.contains(path)) {
-            eprintln!("  {} (gone or empty here)", display_key(&path));
-        }
-        for path in deletes.follows() {
-            eprintln!("  {} (would be sent)", display_key(&path));
-        }
-        let question = match files.len() {
+        let question = match deletes.paths().len() {
             _ if !deletes.only_deletes() => "Sync anyway?".to_owned(),
             1 => "Delete this file for the whole team?".to_owned(),
             n => format!("Delete these {n} files for the whole team?"),
@@ -260,7 +254,19 @@ async fn sync_once(
 /// Prints the question `e` about `deletes` where nobody is there to answer it.
 fn unanswered(e: &dyn std::fmt::Display, deletes: &TeamDeletes, commands: &Commands) -> Exit {
     eprintln!("error: {e} {}", how_to_answer(deletes, commands));
+    for line in unnamed(deletes) {
+        eprintln!("  {line}");
+    }
     Exit::Unconfirmed
+}
+
+/// The whole list of files where the text of the question about `deletes` names only some.
+fn unnamed(deletes: &TeamDeletes) -> Vec<String> {
+    if deletes.is_cut() {
+        deletes.list()
+    } else {
+        Vec::new()
+    }
 }
 
 /// The commands that answer the question about `deletes`.
