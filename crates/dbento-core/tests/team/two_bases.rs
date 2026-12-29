@@ -41,7 +41,10 @@ fn merge(sb: &Sandbox, dir: &Path, from: &str, settled: Option<&str>) {
     let says = format!("in {}", dir.display());
     let says = says.as_str();
     let Some(settled) = settled else {
-        sb.git(dir, &["merge", "-q", "--no-ff", "-m", says, from]);
+        // A file one branch adds follows the folder the other renamed, as the user may have settled.
+        let follow = "merge.directoryRenames=true";
+        let merge = ["-c", follow, "merge", "-q", "--no-ff", "-m", says, from];
+        sb.git(dir, &merge);
         return;
     };
     sb.git(
@@ -188,6 +191,58 @@ fn what_the_team_deletes_or_puts_back_stays_so_beside_a_conflict() {
             let want = vec![(C.to_owned(), ConflictKind::BothChanged)];
             assert_eq!(conflicts(sync(&sb, &w)), want, "{what}");
             both_hold(&sb, &w, &back, &what);
+        }
+    }
+}
+
+#[test]
+fn my_new_query_in_a_folder_a_merged_branch_renamed_is_not_lost_unsaid() {
+    new_query_in_a_renamed_folder(true);
+}
+
+#[test]
+fn a_new_query_of_the_team_in_a_folder_a_merged_branch_renamed_stays() {
+    new_query_in_a_renamed_folder(false);
+}
+
+/// One branch adds a query to a folder the other renames, and later I, or the team when not `mine`,
+/// add a new one at that path. Git would let it follow the folder, onto the first one.
+fn new_query_in_a_renamed_folder(mine: bool) {
+    const NEW: &str = "queries/old/new.sql";
+    const THERE: &str = "queries/moved/new.sql";
+    let old: Files<'_> = &[("queries/old/p.sql", Some("p\n")), (C, Some("c\n"))];
+    let adds: Files<'_> = &[(NEW, Some("from a branch\n"))];
+    let renames: Files<'_> = &[
+        ("queries/old/p.sql", None),
+        ("queries/moved/p.sql", Some("p\n")),
+    ];
+    for (main, feature) in [(adds, renames), (renames, adds)] {
+        for turned in [false, true] {
+            let what = format!("main {main:?}, turned {turned}, mine {mine}");
+            let sb = Sandbox::new();
+            let (mate, w) = crossed(&sb, old, main, &[feature], turned, false);
+            both_hold(&sb, &w, &[(NEW, None)], &what);
+            let (kind, end) = if mine {
+                team(&sb, &mate, &[(C, Some("theirs\n"))]);
+                write(&w, NEW, "new\n");
+                (ConflictKind::DeletedRemotely, None)
+            } else {
+                team(&sb, &mate, &[(NEW, Some("new\n"))]);
+                write(&w, C, "mine\n");
+                (ConflictKind::DeletedLocally, Some("new\n"))
+            };
+            let got = conflicts(sync(&sb, &w));
+            assert_eq!(got, [(NEW.to_owned(), kind)], "{what}");
+            let c = if mine { "theirs\n" } else { "mine\n" };
+            let there = Some("from a branch\n");
+            let all = [(NEW, end), (THERE, there), (C, Some(c))];
+            both_hold(&sb, &w, &all, &what);
+            if mine {
+                let paths = StatePaths::in_dir(&sb.path().join("state"));
+                let store = ConflictStore::for_workspace(&paths, &w).unwrap();
+                let copy = fs::read_to_string(store.copy_path(NEW)).unwrap();
+                assert_eq!(copy, "new\n", "{what}: mine is kept");
+            }
         }
     }
 }

@@ -19,13 +19,14 @@ const DISPUTED: &str = "dbento: the branches both sides merged disagree on this 
 const AT_ONCE: usize = 200;
 
 /// The commit both sides' changes are measured from: their last common one, or a new commit on no
-/// branch that merges all of them. `Unrelated` when `mine` and `theirs` share no commit.
+/// branch that merges all of them, and whether it is such a new one. `Unrelated` when `mine` and
+/// `theirs` share no commit.
 pub(super) fn base(
     binding: &Binding,
     mine: &str,
     theirs: &str,
     opts: &GitOptions,
-) -> Result<String, SyncError> {
+) -> Result<(String, bool), SyncError> {
     let dir = binding.dir.as_path();
     let args = ["merge-base", "--all", mine, theirs];
     let out = run::git(&args, dir, run::Reach::Local, opts)?;
@@ -44,7 +45,8 @@ pub(super) fn base(
         let made = local(&commit, dir, &with_identity(binding, opts)?)?;
         all = String::from_utf8_lossy(&made).trim().to_owned();
     }
-    Ok(all)
+    let made = all != first;
+    Ok((all, made))
 }
 
 /// The tree that merges two commits, with [`DISPUTED`] wherever they conflict.

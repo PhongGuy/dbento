@@ -122,9 +122,10 @@ pub(crate) fn pull(
         land(binding, &mine, &theirs, opts)?;
         return Ok((Pulled::FastForwarded, tips(&mine, &theirs)));
     }
-    let base = base(binding, &mine, &theirs, opts)?;
+    let (base, made) = base(binding, &mine, &theirs, opts)?;
     let sides = Sides {
         base,
+        made,
         mine: mine.clone(),
         theirs: theirs.clone(),
     };
@@ -182,6 +183,8 @@ pub(crate) fn fetch_tips(binding: &Binding, opts: &GitOptions) -> Result<Fetched
 struct Sides {
     /// What both had, as [`base()`] tells it.
     base: String,
+    /// Whether `base` was made for this pull, as the sides share several commits.
+    made: bool,
     mine: String,
     theirs: String,
 }
@@ -197,7 +200,12 @@ fn build(
     opts: &GitOptions,
 ) -> Result<(String, Vec<Conflict>), SyncError> {
     let dir = binding.dir.as_path();
-    let Sides { base, mine, theirs } = sides;
+    let Sides {
+        base,
+        made,
+        mine,
+        theirs,
+    } = sides;
     let plan = plan_toml(dir, base, mine, theirs, opts)?;
     // Git puts a lock beside an index, so the throwaway one gets a folder of its own.
     let scratch = tempfile::tempdir()?;
@@ -214,19 +222,30 @@ fn build(
         mine,
         theirs,
     ];
-    let out = run::git(&merge, dir, run::Reach::Local, opts)?;
-    let conflicts = match out.status.code() {
-        Some(0) => {
-            let tree = paths(&out.stdout).next().unwrap_or_default();
-            let tree = String::from_utf8_lossy(tree);
+    // Git makes a base of its own when there are several, and may take a new file in a folder that
+    // was once renamed for one in the new folder, so its answer counts with a single base only.
+    let clean = if *made {
+        None
+    } else {
+        let out = run::git(&merge, dir, run::Reach::Local, opts)?;
+        match out.status.code() {
+            Some(0) => {
+                let tree = paths(&out.stdout).next().unwrap_or_default();
+                Some(String::from_utf8_lossy(tree).into_owned())
+            }
+            Some(1) => None,
+            _ => return Err(failed(&merge, out.stderr)),
+        }
+    };
+    let conflicts = match clean {
+        Some(tree) => {
             local(&["read-tree", tree.trim()], dir, aside)?;
             match plan {
                 TomlPlan::Failed => vec![theirs_toml(dir, sides, aside)?],
                 TomlPlan::Untouched | TomlPlan::Merged(_) => Vec::new(),
             }
         }
-        Some(1) => by_path(dir, sides, matches!(plan, TomlPlan::Merged(_)), aside)?,
-        _ => return Err(failed(&merge, out.stderr)),
+        None => by_path(dir, sides, matches!(plan, TomlPlan::Merged(_)), aside)?,
     };
     if let TomlPlan::Merged(text) = plan {
         let id = store_text(dir, scratch.path(), &text, opts)?;
@@ -361,8 +380,9 @@ fn fetch(binding: &Binding, opts: &GitOptions) -> Result<(), SyncError> {
     }
 }
 
-/// Settles a merge git could not finish path by path, in the index of `aside`: the server's tree
-/// with every local change the server's side does not contradict. `merged` leaves dbento.toml out.
+/// Settles a merge path by path, where git could not finish it or is not asked, in the index of
+/// `aside`: the server's tree with every local change the server's side does not contradict.
+/// `merged` leaves dbento.toml out.
 fn by_path(
     dir: &Path,
     sides: &Sides,
