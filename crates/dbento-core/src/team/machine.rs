@@ -78,6 +78,8 @@ pub struct SyncFailure {
     pub text: String,
     /// What the server refused, when that is the reason and it was in this run.
     pub refusal: Option<Refusal>,
+    /// Whether the sync itself went well, and only which files stay on this machine cannot be told.
+    pub look: bool,
 }
 
 impl SyncFailure {
@@ -87,6 +89,15 @@ impl SyncFailure {
             at,
             text: text.into(),
             refusal: None,
+            look: false,
+        }
+    }
+
+    /// What stays on this machine could not be told at `at` for the reason `text`.
+    pub(crate) fn of_look(at: SystemTime, text: String) -> SyncFailure {
+        SyncFailure {
+            look: true,
+            ..SyncFailure::new(at, text)
         }
     }
 
@@ -101,6 +112,7 @@ impl SyncFailure {
             at,
             text: format!("{what}: {}", refusal.rows().join("; ")),
             refusal: Some(refusal),
+            look: false,
         }
     }
 }

@@ -95,17 +95,18 @@ fn a_rule_of_a_teammate_that_hides_new_queries_is_told_with_them() {
     );
     assert_eq!(
         left.to_string(),
-        "1 file stays on this machine: queries/new.sql. Line 2 of .gitignore, \"queries/\", keeps \
-         new files like this from the team. To share it, remove that line and sync again. To keep \
-         it to yourself, move the line to .git/info/exclude."
+        "1 file stays on this machine: queries/new.sql. Line 2 of .gitignore, \"queries/\", hides new \
+         files like it. To share it, run git add -f on it, then sync. To share all such files, \
+         remove the line; that can also send files it hides for teammates. To keep such files to \
+         yourself, add \"queries/\" to .git/info/exclude."
     );
     for n in 1..5 {
         write(&w, &format!("queries/{n}.sql"), "new\n");
     }
     let said = only(&sb, &w).to_string();
     let start = "5 files stay on this machine: queries/1.sql, queries/2.sql, queries/3.sql and 2 \
-                 more. Line 2 of .gitignore, \"queries/\", keeps new files like these from the \
-                 team. To share them, remove that line and sync again. To keep them to yourself, ";
+                 more. Line 2 of .gitignore, \"queries/\", hides new files like these. To share \
+                 them, run git add -f on each, then sync. To share all such files, remove the line; ";
     assert!(said.starts_with(start), "{said}");
 }
 
@@ -134,24 +135,181 @@ fn removing_the_line_ends_the_note_and_the_team_gets_the_file() {
 }
 
 #[test]
-fn moving_the_line_to_the_exclude_file_ends_the_note_and_keeps_the_file_here() {
+fn the_other_files_a_rule_hides_are_named_and_adding_one_by_force_sends_it_alone() {
+    let sb = Sandbox::new();
+    let (w, mate) = with_rules(&sb, RULES, "*.db\nqueries/\n");
+    for path in [
+        "new.sql",
+        ".env",
+        "x.db",
+        "id.key",
+        "x.sqlite-wal",
+        ".dbento-export-1",
+    ] {
+        write(&w, &format!("queries/{path}"), "mine\n");
+    }
+    let sends =
+        |what: &str| format!("remove the line; that can also send {what} from here, and files");
+    let left = only(&sb, &w);
+    assert_eq!(
+        (&left.paths[..], &left.others[..]),
+        (&[NEW.to_owned()][..], &["queries/.env".to_owned()][..])
+    );
+    assert!(left.to_string().contains(&sends("queries/.env")), "{left}");
+    write(&w, "queries/customers.csv", "mine\n");
+    let left = only(&sb, &w);
+    let two = "queries/.env and queries/customers.csv";
+    assert!(left.to_string().contains(&sends(two)), "{left}");
+    for n in 1..4 {
+        write(&w, &format!("queries/{n}.txt"), "mine\n");
+    }
+    let left = only(&sb, &w);
+    let many = "queries/.env, queries/1.txt, queries/2.txt and 2 more";
+    assert!(left.to_string().contains(&sends(many)), "{left}");
+
+    sb.git(&w, &["add", "-f", NEW]);
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w), []);
+    pulled(&sb, &mate);
+    assert_eq!(read(&mate, NEW).as_deref(), Some("mine\n"));
+    assert_eq!(read(&mate, "queries/.env"), None);
+}
+
+/// Follows what a note of `left` advises for whoever wants no note.
+fn silence(w: &Path, left: &LeftOut) {
+    let said = left.to_string();
+    let line = said.rsplit_once(" add ").unwrap().1;
+    let line = line.split('"').nth(1).unwrap();
+    let before = read(w, EXCLUDE).unwrap_or_default();
+    write(w, EXCLUDE, &format!("{before}{line}\n"));
+}
+
+#[test]
+fn the_printed_line_silences_every_reason_whatever_the_team_lets_through() {
+    type Make<'a> = &'a dyn Fn(&Sandbox, &Path);
+    let set: [(&str, &str, Make); 6] = [
+        ("a link", "queries/*\n!queries/*.sql\n", &|_, w| {
+            symlink("/nowhere", w.join("queries/l.sql")).unwrap();
+        }),
+        ("a staged link", "", &|sb, w| {
+            symlink("/nowhere", w.join("queries/l.sql")).unwrap();
+            sb.git(w, &["add", "queries/l.sql"]);
+        }),
+        ("a repository", "queries/*\n!queries/nest\n", &|sb, w| {
+            write(&w.join("queries/nest"), "n.sql", "x\n");
+            sb.git(&w.join("queries/nest"), &["init", "-q"]);
+        }),
+        ("a linked folder", "snippets\n!snippets\n", &|sb, w| {
+            symlink(sb.path(), w.join("snippets")).unwrap();
+        }),
+        ("a rule", "!queries/a*.sql\nqueries/*\n", &|_, w| {
+            write(w, "queries/a1.sql", "x\n");
+            write(w, NEW, "x\n");
+        }),
+        (
+            "a rule and its exception",
+            "!queries/*.js\nqueries/\n",
+            &|_, w| {
+                write(w, "queries/a.js", "x\n");
+            },
+        ),
+    ];
+    for (what, rules, make) in set {
+        let sb = Sandbox::new();
+        let (w, _) = with_rules(&sb, RULES, &format!("*.tmp\n{rules}"));
+        make(&sb, &w);
+        synced(&sb, &w);
+        let left = only(&sb, &w);
+        // A new clone may have no such file at all.
+        let _ = fs::remove_file(w.join(EXCLUDE));
+        assert_eq!(only(&sb, &w), left, "{what}");
+        silence(&w, &left);
+        assert_eq!(told(&sb, &w), [], "{what}: {left}");
+        assert_eq!(only_in_status(&sb, &w), [""; 0], "{what}: {left}");
+        let before = sb.origin_show("queries/a1.sql");
+        synced(&sb, &w);
+        assert_eq!(told(&sb, &w), [], "{what}");
+        assert_eq!((before, sb.origin_show("queries/a1.sql")), (None, None));
+    }
+}
+
+#[test]
+fn a_silent_file_leaves_the_others_told() {
+    let sb = Sandbox::new();
+    let (w, _) = with_rules(&sb, RULES, "queries/\n");
+    for path in ["a.sql", "b.sql", "c.txt", "d.txt"] {
+        write(&w, &format!("queries/{path}"), "x\n");
+    }
+    write(&w, EXCLUDE, "queries/a.sql\nqueries/c.txt\n");
+    let left = only(&sb, &w);
+    assert_eq!(left.paths, ["queries/b.sql"]);
+    assert_eq!(left.others, ["queries/d.txt"]);
+}
+
+#[test]
+fn a_rule_that_hides_every_connection_s_folder_is_told() {
+    for rule in ["queries/*/", "queries/*/*.sql", "/queries/*/*"] {
+        let sb = Sandbox::new();
+        let (w, _) = with_rules(&sb, RULES, &format!("{rule}\n"));
+        write(&w, "queries/app-prod/r.sql", "x\n");
+        write(&w, NEW, "x\n");
+        synced(&sb, &w);
+        assert_eq!(only(&sb, &w).paths, ["queries/app-prod/r.sql"], "{rule}");
+        assert!(sb.origin_show(NEW).is_some(), "{rule}");
+    }
+}
+
+#[test]
+fn a_link_or_a_repository_staged_by_hand_is_told_until_its_text_is_followed() {
+    let sb = Sandbox::new();
+    let w = team(&sb, &[]);
+    let mate = sb.clone_as("mate");
+    let (link, nest) = (w.join("queries/l.sql"), w.join("queries/nest"));
+    symlink("/nowhere", &link).unwrap();
+    write(&nest, "n.sql", "nested\n");
+    sb.git(&nest, &["init", "-q"]);
+    sb.git(&nest, &["add", "-A"]);
+    sb.git(&nest, &["commit", "-qm", "first"]);
+    sb.git(&w, &["add", "queries/l.sql", "queries/nest"]);
+    synced(&sb, &w);
+    let left = told(&sb, &w);
+    let paths: Vec<_> = left.iter().map(|l| (&l.why, l.paths[0].as_str())).collect();
+    assert_eq!(
+        paths,
+        [
+            (&LeftOutWhy::Link, "queries/l.sql"),
+            (&LeftOutWhy::Repository, "queries/nest")
+        ]
+    );
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, "own\n").unwrap();
+    fs::rename(nest.join("n.sql"), w.join("queries/n.sql")).unwrap();
+    fs::remove_dir_all(&nest).unwrap();
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w), []);
+    pulled(&sb, &mate);
+    assert_eq!(read(&mate, "queries/l.sql").as_deref(), Some("own\n"));
+    assert_eq!(read(&mate, "queries/n.sql").as_deref(), Some("nested\n"));
+}
+
+#[test]
+fn adding_the_line_to_the_exclude_file_ends_the_note_and_keeps_the_file_here() {
     let sb = Sandbox::new();
     let (w, mate) = with_rules(&sb, RULES, "*.tmp\nqueries/\n");
     write(&w, NEW, "new\n");
     let before = only(&sb, &w);
-    write(&w, EXCLUDE, "queries/\n");
-    assert_eq!(told(&sb, &w), [before], "the team is still cut off");
-    write(&w, RULES, "*.tmp\n");
+    silence(&w, &before);
     synced(&sb, &w);
     assert_eq!(told(&sb, &w), []);
     assert_eq!(only_in_status(&sb, &w), [""; 0]);
     pulled(&sb, &mate);
     assert_eq!(read(&mate, NEW), None, "it is private");
-    write(&mate, "queries/theirs.sql", "theirs\n");
-    publish(&sb, &mate);
-    synced(&sb, &w);
-    let got = read(&w, "queries/theirs.sql");
-    assert_eq!(got.as_deref(), Some("theirs\n"), "the team can share again");
+    let rules = read(&mate, RULES);
+    assert_eq!(
+        rules.as_deref(),
+        Some("*.tmp\nqueries/\n"),
+        "the team's rule stays"
+    );
 }
 
 #[test]
@@ -220,12 +378,9 @@ fn a_rule_is_judged_for_each_extension_by_itself() {
     assert_eq!(told(&sb, &w), []);
     write(&w, "queries/new.js", "db.t.find()\n");
     write(&w, "queries/private/own.sql", "own\n");
+    // No query in any folder there gets through.
     let left = only(&sb, &w);
-    assert_eq!(left.paths, ["queries/new.js"]);
-    assert_eq!(
-        only_in_status(&sb, &w),
-        ["kept here by .gitignore: queries/private/own.sql (line 1, \"queries/*\")"]
-    );
+    assert_eq!(left.paths, ["queries/new.js", "queries/private/own.sql"]);
 }
 
 #[test]
@@ -505,11 +660,8 @@ fn a_shared_rule_in_a_folder_is_told_with_the_line_that_keeps_its_files_here() {
         let (w, _) = with_rules(&sb, file, &format!("{rule}\n{rest}"));
         write(&w, NEW, "new\n");
         let said = only(&sb, &w).to_string();
-        let end = format!(
-            "To keep it to yourself, remove the line and add \"{line}\" to .git/info/exclude."
-        );
+        let end = format!("To keep such files to yourself, add \"{line}\" to .git/info/exclude.");
         assert!(said.ends_with(&end), "{said}");
-        write(&w, file, rest);
         write(&w, EXCLUDE, &format!("{line}\n"));
         synced(&sb, &w);
         assert_eq!(told(&sb, &w), [], "{rule}");
@@ -528,6 +680,25 @@ fn hidden_characters_in_names_and_rules_are_shown_as_codes() {
     let said = only(&sb, &w).to_string();
     assert!(said.contains("queries/a\\u{1b}[2J\\u{a}.sql"), "{said}");
     assert!(!said.contains(['\u{1b}', '\n']), "{said:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_line_for_a_name_that_is_no_text_hides_that_name_alone() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let sb = Sandbox::new();
+    let w = team(&sb, &[]);
+    let name = std::ffi::OsStr::from_bytes(b"\xe2\x82.sql");
+    fs::create_dir_all(w.join("queries")).unwrap();
+    symlink("/nowhere", w.join("queries").join(name)).unwrap();
+    let left = only(&sb, &w);
+    assert!(left.to_string().contains("\"queries/??.sql\""), "{left}");
+    silence(&w, &left);
+    assert_eq!(told(&sb, &w), []);
+    write(&w, "queries/later.sql", "x\n");
+    synced(&sb, &w);
+    assert!(sb.origin_show("queries/later.sql").is_some());
 }
 
 #[test]
@@ -745,7 +916,7 @@ fn nothing_looks_by_itself_while_nothing_is_left_out() {
 }
 
 #[test]
-fn a_look_that_fails_is_a_failure_of_the_sync_and_keeps_the_last_list() {
+fn a_look_that_fails_is_told_as_that_alone_and_keeps_the_last_list() {
     let l = live("write");
     let stop = l.sb.path().join("stop");
     let body = format!(
@@ -756,20 +927,24 @@ fn a_look_that_fails_is_a_failure_of_the_sync_and_keeps_the_last_list() {
     fs::write(&stop, "").unwrap();
     let from = l.seen.mark();
     sync.flush();
-    let got = l
-        .seen
-        .wait(from, |s| matches!(s.state, SyncState::Failed(_)));
-    let why = got.failed.clone().unwrap().text;
+    let got = l.seen.wait(from, |s| s.failed.is_some());
+    let failed = got.failed.clone().unwrap();
     assert!(
-        why.starts_with("cannot tell which files stay on this machine: "),
-        "{why}"
+        failed
+            .text
+            .starts_with("cannot tell which files stay on this machine: "),
+        "{failed:?}"
     );
+    assert!(failed.look, "the sync itself went well");
     assert_eq!(names(&got), [NEW]);
-    fs::remove_file(&stop).unwrap();
+    std::thread::sleep(3 * OFTEN);
     let from = l.seen.mark();
-    sync.flush();
-    l.seen
-        .wait(from, |s| s.state == SyncState::Synced && s.failed.is_none());
+    fs::remove_file(&stop).unwrap();
+    // A look clears it without a sync.
+    l.seen.wait(from, |s| s.failed.is_none());
+    for status in l.seen.since(0) {
+        assert!(!matches!(status.state, SyncState::Failed(_)), "{status:?}");
+    }
 }
 
 #[test]

@@ -41,8 +41,13 @@ pub struct LeftOut {
     /// The files relative to the workspace, `/`-separated and sorted; the folder for
     /// [`LeftOutWhy::Root`], [`LeftOutWhy::Repository`] and [`LeftOutWhy::Behind`].
     pub paths: Vec<String>,
+    /// The other files here that a rule which hides ordinary names hides too, sorted: the team gets
+    /// them once it is gone.
+    pub others: Vec<String>,
     /// Where git reads the rules of this machine alone, as a user in the workspace names it.
     pub exclude: String,
+    /// What to add there: the rule itself, or the line that hides the first of `paths` alone.
+    line: String,
 }
 
 /// Why files stay on this machine.
@@ -76,6 +81,7 @@ impl fmt::Display for LeftOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let named = few(&self.paths);
         let exclude = display_key(&self.exclude);
+        let line = display_key(&self.line);
         let one = self.paths.len() == 1;
         let (them, their) = if one {
             ("it", "its")
@@ -83,17 +89,17 @@ impl fmt::Display for LeftOut {
             ("them", "their")
         };
         // The way to be rid of the note for somebody who wants it as it is.
-        let silence = || match &self.paths[..] {
-            [only] => format!("add the line \"{}\" to {exclude}", line_for(only)),
-            all => format!(
-                "add a line for each to {exclude}, such as \"{}\"",
-                line_for(all.first().map_or("", String::as_str))
-            ),
+        let silence = || {
+            if one {
+                format!("add the line \"{line}\" to {exclude}")
+            } else {
+                format!("add a line for each to {exclude}, such as \"{line}\"")
+            }
         };
         match &self.why {
             LeftOutWhy::Rule {
                 file,
-                line,
+                line: line_no,
                 pattern,
                 narrow: true,
             } => {
@@ -108,33 +114,30 @@ impl fmt::Display for LeftOut {
                     )?,
                     _ => f.write_str(&named)?,
                 }
-                write!(f, " (line {line}, \"{pattern}\")")
+                write!(f, " (line {line_no}, \"{pattern}\")")
             }
             LeftOutWhy::Rule {
                 file,
-                line,
+                line: line_no,
                 pattern,
                 narrow: false,
             } => {
-                let (stay, like) = if one {
-                    ("file stays", "this")
+                let (stay, like, each) = if one {
+                    ("file stays", "it", "it")
                 } else {
-                    ("files stay", "these")
+                    ("files stay", "these", "each")
                 };
-                let own = match own_rule(file, pattern) {
-                    None => format!("move the line to {exclude}"),
-                    Some(own) => {
-                        format!(
-                            "remove the line and add \"{}\" to {exclude}",
-                            display_key(&own)
-                        )
-                    }
+                let others = match &self.others[..] {
+                    [] => String::new(),
+                    [a, b] => format!("{} and {} from here, and ", display_key(a), display_key(b)),
+                    all => format!("{} from here, and ", few(all)),
                 };
                 write!(
                     f,
-                    "{} {stay} on this machine: {named}. Line {line} of {}, \"{}\", keeps new files \
-                     like {like} from the team. To share {them}, remove that line and sync again. To \
-                     keep {them} to yourself, {own}.",
+                    "{} {stay} on this machine: {named}. Line {line_no} of {}, \"{}\", hides new files \
+                     like {like}. To share {them}, run git add -f on {each}, then sync. To share all \
+                     such files, remove the line; that can also send {others}files it hides for \
+                     teammates. To keep such files to yourself, add \"{line}\" to {exclude}.",
                     self.paths.len(),
                     display_key(file),
                     display_key(pattern),
@@ -214,35 +217,47 @@ impl fmt::Display for LeftOut {
 
 /// The line of an exclude file that hides `path` alone. `?` stands for each byte that a rule or a
 /// terminal would take for something else.
-fn line_for(path: &str) -> String {
+fn line_for(path: &[u8]) -> String {
     let mut line = String::new();
-    if !path.contains('/') {
+    if !path.contains(&b'/') {
         line.push('/');
     }
-    let last = path.len().saturating_sub(1);
-    for (at, c) in path.char_indices() {
-        match c {
-            // What the name had there is not known.
-            '\u{fffd}' => line.push('*'),
-            '\\' | '*' | '?' | '[' => line.push('?'),
-            ' ' if at == last => line.push('?'),
-            c if is_hidden_char(c) => line.extend(std::iter::repeat_n('?', c.len_utf8())),
-            c => line.push(c),
-        }
+    line.push_str(&legible(path, |c| matches!(c, '\\' | '*' | '?' | '[')));
+    if line.ends_with(' ') {
+        line.pop();
+        line.push('?');
     }
     line
 }
 
-/// `pattern` of the `.gitignore` at `file` as a rule that counts from the top folder; `None` when it
-/// does already.
-fn own_rule(file: &str, pattern: &str) -> Option<String> {
-    let (folder, _) = file.rsplit_once('/')?;
-    let folder = line_for(folder);
+/// `bytes` with a `?` for each byte of a hidden character, of what is no text and of what `odd` says.
+fn legible(bytes: &[u8], odd: impl Fn(char) -> bool) -> String {
+    let mut out = String::new();
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if is_hidden_char(c) || odd(c) {
+                out.extend(std::iter::repeat_n('?', c.len_utf8()));
+            } else {
+                out.push(c);
+            }
+        }
+        out.extend(chunk.invalid().iter().map(|_| '?'));
+    }
+    out
+}
+
+/// `rule` as it reads in the exclude file, whose rules count from the top folder.
+fn own_rule(rule: &Rule) -> String {
+    let pattern = legible(&rule.pattern, |_| false);
+    let Some(at) = rule.file.iter().rposition(|&b| b == b'/') else {
+        return pattern;
+    };
+    let folder = line_for(&rule.file[..at]);
     let folder = folder.trim_start_matches('/');
     let anchored = pattern.trim_end_matches('/').contains('/');
     let deep = if anchored { "" } else { "**/" };
-    let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
-    Some(format!("/{folder}/{deep}{pattern}"))
+    let pattern = pattern.strip_prefix('/').unwrap_or(&pattern);
+    format!("/{folder}/{deep}{pattern}")
 }
 
 /// A rule by which git ignores a path.
@@ -278,58 +293,86 @@ pub(crate) fn left_out(
         .into_iter()
         .partition(|root| *root == TOML || missing_or_readable(&dir.join(root)));
 
-    // An ordinary name of each kind stands for all new files of that kind.
-    let mut probes: Vec<(&str, Vec<u8>)> = vec![(TOML, TOML.into())];
-    for name in ORDINARY {
-        if roots.contains(&QUERIES) {
-            let kinds = LANGUAGES.map(QueryLanguage::file_extension);
-            probes.extend(kinds.map(|ext| (ext, format!("{QUERIES}/{name}.{ext}").into())));
-        }
-        if roots.contains(&SNIPPETS) {
-            probes.push((SNIPPETS, format!("{SNIPPETS}/{name}.sql").into()));
+    // Two ordinary names of each kind stand for all new files of that kind. Queries are kept in a
+    // folder for each connection too.
+    let mut probes: Vec<(&str, [Vec<u8>; 2])> = vec![(TOML, [TOML, TOML].map(Into::into))];
+    if roots.contains(&QUERIES) {
+        for ext in LANGUAGES.map(QueryLanguage::file_extension) {
+            let flat = ORDINARY.map(|name| format!("{QUERIES}/{name}.{ext}").into());
+            let deep = ORDINARY.map(|name| format!("{QUERIES}/{name}/{name}.{ext}").into());
+            probes.extend([(ext, flat), (ext, deep)]);
         }
     }
-    let asked = probes.iter().map(|(_, path)| path.as_slice());
+    if roots.contains(&SNIPPETS) {
+        let names = ORDINARY.map(|name| format!("{SNIPPETS}/{name}.sql").into());
+        probes.push((SNIPPETS, names));
+    }
+    let asked = probes.iter().flat_map(|(_, pair)| pair).map(Vec::as_slice);
     let rules = hidden(dir, asked.chain(odd.iter().map(|r| r.as_bytes())), opts)?;
-    let mut broad: HashMap<&str, HashSet<Option<&Rule>>> = HashMap::new();
-    for (kind, path) in &probes {
-        let rule = rules.get(path).filter(|rule| rule.may_be_shared());
-        broad.entry(*kind).or_default().insert(rule);
-    }
     // One that hides only one of the two names is about names.
-    let broad: HashSet<(&str, &Rule)> = broad
-        .into_iter()
-        .filter(|(_, rules)| rules.len() == 1)
-        .filter_map(|(kind, rules)| Some((kind, rules.into_iter().next()??)))
+    let broad: HashSet<(&str, &Rule)> = probes
+        .iter()
+        .filter_map(|(kind, [one, other])| {
+            let rule = rules.get(one).filter(|rule| rule.may_be_shared())?;
+            (rules.get(other) == Some(rule)).then_some((*kind, rule))
+        })
         .collect();
+    let is_loud = |rule: &Rule| broad.iter().any(|(_, loud)| *loud == rule);
     let odd: Vec<&str> = odd
         .into_iter()
         .filter(|root| rules.get(root.as_bytes()).is_none_or(Rule::may_be_shared))
         .collect();
 
     let mut by_rule: BTreeMap<(bool, Rule), Vec<Vec<u8>>> = BTreeMap::new();
+    let mut others: HashMap<Rule, Vec<Vec<u8>>> = HashMap::new();
     if all || !broad.is_empty() {
         let list = ["ls-files", "-z", "-o", "-i", "--exclude-standard", "--"];
         let ignored = local(&[&list, &roots[..]].concat(), dir, opts)?;
-        let mine: Vec<(&str, &[u8])> = paths(&ignored)
-            .filter_map(|path| Some((kind(path)?, path)))
-            .filter(|(_, path)| is_plain_file(dir, path))
+        let mine: Vec<&[u8]> = paths(&ignored)
+            .filter(|path| kind(path).is_some() || !(broad.is_empty() || stays_anyway(path)))
+            .filter(|path| is_plain_file(dir, path))
             .collect();
-        let mut rules = hidden(dir, mine.iter().map(|(_, path)| *path), opts)?;
-        for (kind, path) in mine {
+        let mut rules = hidden(dir, mine.iter().copied(), opts)?;
+        for path in mine {
             let Some(rule) = rules.remove(path).filter(Rule::may_be_shared) else {
                 continue;
             };
-            let narrow = !broad.contains(&(kind, &rule));
-            if all || !narrow {
-                by_rule.entry((narrow, rule)).or_default().push(path.into());
+            let kind = kind(path);
+            let is_news = kind.is_some_and(|kind| broad.contains(&(kind, &rule)));
+            if !is_news && is_loud(&rule) {
+                others.entry(rule.clone()).or_default().push(path.into());
+            }
+            if is_news || (all && kind.is_some()) {
+                by_rule
+                    .entry((!is_news, rule))
+                    .or_default()
+                    .push(path.into());
             }
         }
     }
-    let files = by_rule.keys().map(|(_, rule)| rule.file.as_slice());
-    let shared = in_head(dir, files.chain(odd.iter().map(|r| r.as_bytes())), opts)?;
 
-    let mut left: Vec<(LeftOutWhy, Vec<Vec<u8>>)> = Vec::new();
+    // What git holds comes with its mode, as a link or a repository staged by hand is no new file
+    // to git, and yet no save takes it.
+    let list = ["ls-files", "-z", "-s", "-o", "--exclude-standard", "--"];
+    let listed = local(&[&list, &roots[..]].concat(), dir, opts)?;
+    let (mut visible, mut staged) = (Vec::new(), Vec::new());
+    for entry in paths(&listed) {
+        // `<mode> <id> <stage>`, a tab and the path; a new file is its path alone.
+        match entry.iter().position(|&b| b == b'\t') {
+            Some(at) if entry.starts_with(b"120000 ") || entry.starts_with(b"160000 ") => {
+                staged.push(&entry[at + 1..]);
+            }
+            _ if entry.first().is_some_and(u8::is_ascii_digit) => {}
+            _ => visible.push(entry),
+        }
+    }
+
+    let files = by_rule.keys().map(|(_, rule)| rule.file.as_slice());
+    let asked = files.chain(odd.iter().map(|r| r.as_bytes()));
+    let shared = in_head(dir, asked.chain(staged.iter().copied()), opts)?;
+    staged.retain(|path| !shared.contains(*path));
+
+    let mut left: Vec<Kept> = Vec::new();
     for root in odd {
         // Where the team has something there, the sync itself stops or takes it as it is.
         let at = dir.join(root);
@@ -341,7 +384,7 @@ pub(crate) fn left_out(
                 Found::Folder => Found::Unreadable,
                 other @ (Found::Link | Found::File | Found::Unreadable | Found::Other) => other,
             };
-            left.push((LeftOutWhy::Root(there), vec![root.into()]));
+            left.push(Kept::new(LeftOutWhy::Root(there), vec![root.into()]));
         }
     }
     for ((narrow, rule), files) in by_rule {
@@ -352,47 +395,107 @@ pub(crate) fn left_out(
                 pattern: text(&rule.pattern),
                 narrow,
             };
-            left.push((why, files));
+            left.push(Kept {
+                others: others.remove(&rule).filter(|_| !narrow).unwrap_or_default(),
+                line: Some(own_rule(&rule)),
+                ..Kept::new(why, files)
+            });
         }
     }
-    let list = ["ls-files", "-z", "-o", "--exclude-standard", "--"];
-    let visible = local(&[&list, &roots[..]].concat(), dir, opts)?;
-    let is_link = |path: &[u8]| {
+    let is = |path: &[u8], what: fn(&std::fs::Metadata) -> bool| {
         let meta = on_disk(dir, path).symlink_metadata();
-        kind(path).is_some() && meta.is_ok_and(|meta| meta.is_symlink())
+        meta.is_ok_and(|meta| what(&meta))
     };
-    let links = paths(&visible).filter(|path| is_link(path));
-    left.push((LeftOutWhy::Link, links.map(<[u8]>::to_vec).collect()));
+    let new = visible.iter().chain(&staged).copied();
+    let links = new.filter(|path| kind(path).is_some() && is(path, std::fs::Metadata::is_symlink));
+    left.push(Kept::new(
+        LeftOutWhy::Link,
+        links.map(<[u8]>::to_vec).collect(),
+    ));
     // Git lists a repository as a folder and looks no further. Dbento reads no snippet in one,
     // unless it is the folder of snippets itself.
-    let nested = paths(&visible)
-        .filter_map(|path| path.strip_suffix(b"/"))
-        .filter(|path| path.starts_with(QUERIES.as_bytes()) || *path == SNIPPETS.as_bytes());
-    let nested = nested.map(<[u8]>::to_vec).collect();
-    left.push((LeftOutWhy::Repository, nested));
+    let nested = visible.iter().filter_map(|path| path.strip_suffix(b"/"));
+    let held = staged.iter().copied();
+    let nested = nested
+        .chain(held.filter(|path| is(path, std::fs::Metadata::is_dir)))
+        .filter(|path| path.starts_with(b"queries") || *path == SNIPPETS.as_bytes());
+    left.push(Kept::new(
+        LeftOutWhy::Repository,
+        nested.map(<[u8]>::to_vec).collect(),
+    ));
     if all {
-        left.push((
-            LeftOutWhy::Local,
-            always_local(dir, &roots, &visible, opts)?,
-        ));
-        left.push((LeftOutWhy::Behind, not_ahead(dir, &roots, opts)?));
+        let kept = always_local(dir, &roots, &visible, opts)?;
+        left.push(Kept::new(LeftOutWhy::Local, kept));
+        let behind = not_ahead(dir, &roots, opts)?;
+        left.push(Kept::new(LeftOutWhy::Behind, behind));
     }
 
-    left.retain(|(_, files)| !files.is_empty());
+    left.retain(|found| !found.paths.is_empty());
     if left.is_empty() {
         return Ok(Vec::new());
     }
     let exclude = exclude_file(dir, opts)?;
-    let left = left.into_iter().map(|(why, files)| {
-        let mut paths: Vec<String> = files.iter().map(|path| text(path)).collect();
-        paths.sort();
-        LeftOut {
+    let silent = silent(dir, &exclude, opts)?;
+    for found in &mut left {
+        found.paths.retain(|path| !silent.contains(path));
+        found.others.retain(|path| !silent.contains(path));
+    }
+    left.retain(|found| !found.paths.is_empty());
+    let exclude = text(&exclude);
+    Ok(left.into_iter().map(|found| found.told(&exclude)).collect())
+}
+
+/// [`LeftOut`] with the names as git has them.
+struct Kept {
+    why: LeftOutWhy,
+    paths: Vec<Vec<u8>>,
+    others: Vec<Vec<u8>>,
+    /// What hides all of `paths`, if one line does.
+    line: Option<String>,
+}
+
+impl Kept {
+    fn new(why: LeftOutWhy, paths: Vec<Vec<u8>>) -> Kept {
+        Kept {
             why,
             paths,
-            exclude: exclude.clone(),
+            others: Vec::new(),
+            line: None,
         }
-    });
-    Ok(left.collect())
+    }
+
+    fn told(mut self, exclude: &str) -> LeftOut {
+        self.paths.sort();
+        self.others.sort();
+        let first = self.paths.first().map(|path| line_for(path));
+        LeftOut {
+            why: self.why,
+            paths: self.paths.iter().map(|path| text(path)).collect(),
+            others: self.others.iter().map(|path| text(path)).collect(),
+            exclude: exclude.to_owned(),
+            line: self.line.or(first).unwrap_or_default(),
+        }
+    }
+}
+
+/// What the file `exclude` hides by itself, whatever the team's rules let through again: the user
+/// put it there to hear no more of it.
+fn silent(dir: &Path, exclude: &[u8], opts: &GitOptions) -> Result<HashSet<Vec<u8>>, SyncError> {
+    // Git refuses a file that is not there, and a clone need not have one.
+    if std::fs::File::open(on_disk(dir, exclude)).is_err() {
+        return Ok(HashSet::new());
+    }
+    let mut from = std::ffi::OsString::from("--exclude-from=");
+    from.push(on_disk(Path::new(""), exclude));
+    // With `-c` for what was staged by hand.
+    let mut list: Vec<std::ffi::OsString> = ["ls-files", "-z", "-c", "-o", "-i"]
+        .map(Into::into)
+        .to_vec();
+    list.push(from);
+    list.extend(["--", TOML, QUERIES, SNIPPETS].map(Into::into));
+    let hidden = local(&list, dir, opts)?;
+    let hidden = paths(&hidden).map(|path| path.strip_suffix(b"/").unwrap_or(path));
+    Ok(hidden.map(<[u8]>::to_vec).collect())
 }
 
 /// What `path` is to Dbento: the workspace file, a snippet, or a query by its extension. `None` for a
@@ -418,11 +521,24 @@ fn is_temporary(name: &[u8]) -> bool {
     name.starts_with(b".dbento-export-")
 }
 
+/// Whether a save leaves out a new file at `path` whatever the rules say, as [`ALWAYS_LOCAL`] has it.
+fn stays_anyway(path: &[u8]) -> bool {
+    let matches = |name: &[u8]| {
+        ALWAYS_LOCAL.iter().any(|pattern| {
+            pattern.strip_prefix('*').map_or_else(
+                || name.starts_with(pattern.trim_end_matches('*').as_bytes()),
+                |end| name.ends_with(end.as_bytes()),
+            )
+        })
+    };
+    path.split(|&b| b == b'/').any(matches)
+}
+
 /// The files of `visible`, which git would take, that a save leaves out all the same.
 fn always_local(
     dir: &Path,
     roots: &[&str],
-    visible: &[u8],
+    visible: &[&[u8]],
     opts: &GitOptions,
 ) -> Result<Vec<Vec<u8>>, SyncError> {
     let mut list = vec!["ls-files", "-z", "-o", "-i"];
@@ -430,7 +546,7 @@ fn always_local(
     list.push("--");
     list.extend(roots);
     let kept = local(&list, dir, opts)?;
-    let visible: HashSet<&[u8]> = paths(visible).collect();
+    let visible: HashSet<&[u8]> = visible.iter().copied().collect();
     let kept = paths(&kept).filter(|path| {
         let mut names = path.split(|&b| b == b'/');
         visible.contains(path) && !names.any(is_temporary) && is_plain_file(dir, path)
@@ -512,12 +628,12 @@ fn in_head<'a>(
 }
 
 /// The file with the rules of this machine alone: in a linked work tree it is elsewhere.
-fn exclude_file(dir: &Path, opts: &GitOptions) -> Result<String, SyncError> {
+fn exclude_file(dir: &Path, opts: &GitOptions) -> Result<Vec<u8>, SyncError> {
     if dir.join(".git").is_dir() {
-        return Ok(".git/info/exclude".to_owned());
+        return Ok(b".git/info/exclude".to_vec());
     }
     let ask = ["rev-parse", "--git-path", "info/exclude"];
-    Ok(text(local(&ask, dir, opts)?.trim_ascii_end()))
+    Ok(local(&ask, dir, opts)?.trim_ascii_end().to_vec())
 }
 
 fn text(path: &[u8]) -> String {

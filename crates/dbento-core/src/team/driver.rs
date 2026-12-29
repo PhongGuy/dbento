@@ -316,6 +316,11 @@ struct FailedChoice {
 }
 
 impl Report {
+    /// Whether files stay on this machine, or the last look could not tell.
+    fn has_left_out(&self) -> bool {
+        !self.left_out.is_empty() || self.told.is_look_due()
+    }
+
     /// Sends the status in `state`, unless it equals the last one sent.
     fn show(&mut self, state: SyncState) {
         let mut conflicts = self.conflicts.clone();
@@ -393,7 +398,7 @@ impl Driver {
                 }
             }
             self.machine.attend(
-                !(self.report.conflicts.is_empty() && self.report.left_out.is_empty()),
+                !self.report.conflicts.is_empty() || self.report.has_left_out(),
                 self.report.told.may_be_over(),
             );
             let got = match self.machine.next(Instant::now()) {
@@ -502,6 +507,7 @@ impl Driver {
         if self.binding.role == Role::Read {
             // A reader sends nothing, so nothing is left out.
             self.report.left_out.clear();
+            self.report.told.looked(None);
         }
         self.report.waiting = self.machine.waiting();
         self.report.show(self.machine.state().clone());
@@ -550,31 +556,36 @@ impl Driver {
         self.show();
     }
 
-    /// Works out afresh what stays on this machine. An error keeps the last list and is how a sync
-    /// that went well ends instead.
+    /// Works out afresh what stays on this machine. An error keeps the last list and is told by
+    /// itself, as the sync went well; `Err` is for one that ends the sync all the same.
     fn list_left_out(&mut self) -> Result<(), Ended> {
-        self.report.left_out = left_out(&self.binding, &self.git, false).map_err(|e| {
-            let ended = ended_by(&e);
-            if let Ended::Failed(why) = &ended {
-                return Ended::Failed(format!(
-                    "cannot tell which files stay on this machine: {why}"
-                ));
+        let failed = match left_out(&self.binding, &self.git, false) {
+            Ok(left) => {
+                self.report.left_out = left;
+                None
             }
-            ended
-        })?;
+            Err(e) => {
+                let ended = ended_by(&e);
+                let Ended::Failed(why) = ended else {
+                    return Err(ended);
+                };
+                let why = format!("cannot tell which files stay on this machine: {why}");
+                Some(SyncFailure::of_look(SystemTime::now(), why))
+            }
+        };
+        self.report.told.looked(failed);
         Ok(())
     }
 
-    /// Looks again at what stayed on this machine, if anything did. A user may have hidden it in the
-    /// exclude file, of which the folder watcher tells nothing.
+    /// Looks again at what stayed on this machine, if anything did or that could not be told. A user
+    /// may have hidden it in the exclude file, of which the folder watcher tells nothing.
     fn look_for_left_out(&mut self) {
         let well = *self.machine.state() == SyncState::Synced;
-        if !well || self.report.left_out.is_empty() {
+        if !well || !self.report.has_left_out() {
             return;
         }
         if let Err(ended) = self.list_left_out() {
             self.end(ended);
-            self.record_failure();
         }
         self.show();
     }

@@ -1,6 +1,7 @@
 //! `dbento team` says which files a sync leaves on this machine.
 
 use std::io::{BufRead as _, BufReader};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use crate::cli_team_folder::{Env, joined, joined_as};
 use crate::common::team::git;
 
 const NOTE: &str = "1 file stays on this machine: queries/new.sql. Line 2 of .gitignore, \
-                    \"queries/\", keeps new files like this from the team. ";
+                    \"queries/\", hides new files like it. ";
 
 impl Env {
     fn write(&self, rel: &str, text: &str) {
@@ -87,23 +88,69 @@ async fn a_reader_is_told_nothing() {
     }
 }
 
+/// `dbento team` in the folder of `e`, with a git that fails to say which rule hides a file while
+/// the file it returns is there.
+fn with_failing_look(e: &Env) -> (Command, PathBuf) {
+    let bin = e.root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let (stop, git) = (e.root.path().join("stop"), bin.join("git"));
+    let own = std::env::var_os("PATH").unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *\" check-ignore \"*) [ -e '{}' ] && exit 3;; esac\n\
+         PATH='{}' exec git \"$@\"\n",
+        stop.display(),
+        own.to_str().unwrap()
+    );
+    // A child shell writes it, so no open descriptor of ours can make its exec fail.
+    let write = "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"";
+    let mut sh = Command::new("sh");
+    sh.args(["-c", write, "sh", &script]).arg(&git);
+    assert!(sh.status().unwrap().success(), "the git was written");
+    let dirs = std::iter::once(bin).chain(std::env::split_paths(&own));
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin("dbento"));
+    command
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("DBENTO_STATE_DIR", &e.state)
+        .env("DBENTO_TEST_TOKEN_STORE", "memory")
+        .env("DBENTO_TEST_TEAM_TOKEN", &e.tok)
+        .env("DBENTO_TEST_POLL_MS", "300")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["team", "--workspace", e.ws.to_str().unwrap()])
+        .stdin(Stdio::null());
+    (command, stop)
+}
+
+#[tokio::test]
+async fn a_sync_that_cannot_tell_what_stays_here_says_so_after_its_result() {
+    let e = joined().await;
+    e.write(".gitignore", "*.db\nqueries/\n");
+    e.write("queries/new.sql", "select 1;\n");
+    let (mut command, stop) = with_failing_look(&e);
+    std::fs::write(stop, "").unwrap();
+    let out = tokio::task::spawn_blocking(move || command.arg("sync").output().unwrap());
+    let out = out.await.unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    );
+    assert_eq!(stdout, "synced acme/shared\n", "{stderr}");
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let why = "error: cannot tell which files stay on this machine: ";
+    assert!(stderr.starts_with(why), "{stderr}");
+    let status = e.run(Some(&e.tok), &["status"]).await.1;
+    assert!(!status.contains("last sync failed"), "{status}");
+}
+
 #[tokio::test]
 async fn watch_prints_the_note_once_and_when_it_is_over() {
     let e = joined().await;
     e.write(".gitignore", "*.db\nqueries/\n");
     e.write("queries/new.sql", "select 1;\n");
-    let (state, ws, tok) = (e.state.clone(), e.ws.clone(), e.tok.clone());
+    let ((mut command, stop), ws) = (with_failing_look(&e), e.ws.clone());
     let out = tokio::task::spawn_blocking(move || {
-        let mut child = Command::new(assert_cmd::cargo::cargo_bin("dbento"))
-            .env("DBENTO_STATE_DIR", &state)
-            .env("DBENTO_TEST_TOKEN_STORE", "memory")
-            .env("DBENTO_TEST_TEAM_TOKEN", &tok)
-            .env("DBENTO_TEST_POLL_MS", "300")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args(["team", "--workspace", ws.to_str().unwrap()])
+        let mut child = command
             .args(["sync", "--watch"])
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -135,18 +182,30 @@ async fn watch_prints_the_note_once_and_when_it_is_over() {
         std::thread::sleep(Duration::from_secs(1));
         std::fs::write(ws.join(".gitignore"), "*.db\n").unwrap();
         let over = until("nothing left to tell");
+        std::fs::write(&stop, "").unwrap();
+        std::fs::write(ws.join(".gitignore"), "*.db\n*.js\n").unwrap();
+        std::fs::write(ws.join("queries/new.js"), "x\n").unwrap();
+        let unknown = until("cannot tell");
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::remove_file(&stop).unwrap();
+        let known = until("queries/new.js");
         let _ = child.kill();
         let _ = child.wait();
-        assert!(told && again && over, "{told} {again} {over}: {out:?}");
+        assert!(
+            told && again && over && unknown && known,
+            "{told} {again} {over} {unknown} {known}: {out:?}"
+        );
         out
     })
     .await
     .unwrap();
     let notes: Vec<&String> = out.iter().filter(|line| line.contains("stay")).collect();
-    assert_eq!(notes.len(), 2, "{out:?}");
+    assert_eq!(notes.len(), 4, "{out:?}");
     assert!(notes[0].starts_with(NOTE), "{out:?}");
     assert_eq!(
         notes[1],
         "nothing left to tell about files that stay on this machine"
     );
+    let why = "error: cannot tell which files stay on this machine: ";
+    assert!(notes[2].starts_with(why), "{out:?}");
 }

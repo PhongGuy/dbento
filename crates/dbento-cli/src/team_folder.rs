@@ -467,6 +467,7 @@ pub(crate) fn watch(tokens: Arc<dyn TokenStore>, paths: &StatePaths, dir: &Path)
         last: Mutex::new(None),
         open: Mutex::new(Vec::new()),
         left_out: Mutex::new(Vec::new()),
+        unknown: Mutex::new(None),
     };
     let show = move |status| printer.show(status);
     let binding = rec.to_binding(&folder);
@@ -541,14 +542,25 @@ struct Printer {
     open: Mutex<Vec<(String, String, Option<SubmoduleMove>)>>,
     /// The files that stay here, as printed last.
     left_out: Mutex<Vec<LeftOut>>,
+    /// Why that could not be told, as printed last.
+    unknown: Mutex<Option<String>>,
 }
 
 impl Printer {
     fn show(&self, status: SyncStatus) {
         let conflicts = status.conflicts.clone();
         let (left_out, reads) = (status.left_out.clone(), status.state == SyncState::ReadOnly);
+        let unknown = status.failed.as_ref().filter(|failed| failed.look);
+        let unknown = unknown.map(|failed| failed.text.clone());
         self.show_end(status);
         self.show_conflicts(&conflicts);
+        let mut told = self.unknown.lock().unwrap_or_else(|e| e.into_inner());
+        if *told != unknown {
+            if let Some(why) = &unknown {
+                println!("error: {why}");
+            }
+            *told = unknown;
+        }
         let mut last = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
         if *last != left_out {
             // For a reader the files stay all the same: they send nothing.
