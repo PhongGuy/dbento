@@ -14,15 +14,15 @@ use dbento_core::data_import::{self, ImportError};
 use dbento_core::ddl;
 use dbento_core::snippet::WorkspaceSnippets;
 use dbento_core::{
-    AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec,
-    Decision, Edit, EditError, EditPlan, EditTarget, Engine, EnvUse, FileKind, FileOpenError,
-    FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey, ObjectRef, OpenError,
-    ProxyFollow, QueryFileError, QueryLanguage, RelationKind, RelationRef, RenameMatch, SavedQuery,
-    Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort, SyncState, Verdict,
-    WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, ai_follow, ai_guidance,
-    apply_ai_follow, apply_proxy_follow, bind_ca, bind_key_from_disk, connect, display_key,
-    file_session_dir, file_workspace, migrate_legacy_passwords, move_secret, plan_edit,
-    probe_writable, proxy_follow, proxy_secret_for, read_ca, read_text_file,
+    AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ColumnFilter,
+    ConnectionSpec, Decision, Edit, EditError, EditPlan, EditTarget, Engine, EnvUse, FileKind,
+    FileOpenError, FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey,
+    ObjectRef, OpenError, ProxyFollow, QueryFileError, QueryLanguage, RelationKind, RelationRef,
+    RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort,
+    SyncState, Verdict, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError,
+    ai_follow, ai_guidance, apply_ai_follow, apply_proxy_follow, bind_ca, bind_key_from_disk,
+    connect, display_key, file_session_dir, file_workspace, migrate_legacy_passwords, move_secret,
+    plan_edit, probe_writable, proxy_follow, proxy_secret_for, read_ca, read_text_file,
     resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
     seen_workspace, sniff, suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key,
     write_text_atomic,
@@ -53,8 +53,8 @@ use gpui_kit::{
 use crate::ai_check::{AiCheck, ai_check_ask, ask_ai_password, check_ai_access};
 use crate::ai_settings::AiPageContext;
 use crate::app::{
-    BrowseSaved, PIN_EPOCH, RecentFile, SavedState, Services, SortSaved, TabState, TableState,
-    WindowState, WorkspaceSession, recent_status,
+    BrowseSaved, ColumnFilterSaved, PIN_EPOCH, RecentFile, SavedState, Services, SortSaved,
+    TabState, TableState, WindowState, WorkspaceSession, recent_status,
 };
 use crate::approvals::{
     APPROVAL_POLL, Answer, Shown, Standing, answered_elsewhere_notice, approved_notice,
@@ -62,7 +62,7 @@ use crate::approvals::{
     still_pending, too_late_notice, verdict_of, waiting_until,
 };
 use crate::approvals_panel::{ApprovalsPanel, ApprovalsPanelEvent, Decided, Outcome};
-use crate::browse::BrowseEvent;
+use crate::browse::{BrowseEvent, misfits};
 use crate::catalog::CatalogClosing;
 use crate::confirm::{self, Ask, Choice, TextAsk, ask, ask_text};
 use crate::connection_dialog::{
@@ -2445,6 +2445,7 @@ impl Shell {
                     | BrowseEvent::Cleared
                     | BrowseEvent::Refused(_)
                     | BrowseEvent::Stayed
+                    | BrowseEvent::Unavailable(_)
             ) {
                 this.save_session(cx);
             }
@@ -2592,7 +2593,7 @@ impl Shell {
         let tab = match target {
             Some(t) => {
                 self.activate(t, window, cx);
-                self.load_hop(t, rel, filter, None, window, cx);
+                self.load_hop(t, hop.clone(), window, cx);
                 self.tabs[t].clone()
             }
             None => {
@@ -2626,30 +2627,31 @@ impl Shell {
         true
     }
 
-    // Shows `rel` filtered by `filter` in tab `t`, selecting row `row` or else a single landed
-    // row. A hop within the relation already browsed only swaps the filter, so staged edits get
-    // the discard question.
-    fn load_hop(
-        &mut self,
-        t: usize,
-        rel: &RelationRef,
-        filter: String,
-        row: Option<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    // Shows `hop` in tab `t`, selecting its row or else a single landed row. A hop within the
+    // relation already browsed only swaps the filters, so staged edits get the discard question.
+    // With nothing staged, one whose column filters no longer fit loads the table anew, which
+    // holds the tab and says why.
+    fn load_hop(&mut self, t: usize, hop: Hop, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(t).cloned() else {
             return;
         };
         let model = tab.read(cx).model().clone();
-        let same = model
-            .read(cx)
-            .browse()
-            .is_some_and(|b| same_relation(model.read(cx), b.target().relation(), rel));
-        if same {
-            model.update(cx, |m, cx| m.apply_filter(&filter, cx));
+        let m = model.read(cx);
+        let swaps = m.browse().is_some_and(|b| {
+            same_relation(m, b.target().relation(), &hop.relation)
+                && (!m.edits().is_empty() || misfits(b.target(), &hop.columns).is_empty())
+        });
+        let Hop {
+            relation,
+            filter,
+            columns,
+            row,
+        } = hop;
+        if swaps {
+            model.update(cx, |m, cx| m.replace_filters(&filter, columns, cx));
         } else {
-            self.load_relation(t, rel, true, Some(filter), window, cx);
+            let browse = Browse::new(Some(filter), None).with_columns(columns);
+            self.load_relation(t, &relation, true, browse, window, cx);
         }
         let pane = tab.read(cx).results_pane().clone();
         pane.update(cx, |p, cx| p.select_landed(row, cx));
@@ -2682,7 +2684,7 @@ impl Shell {
         let Some(hop) = tab.update(cx, |t, _| step(t.nav_mut())) else {
             return false;
         };
-        self.load_hop(t, &hop.relation, hop.filter, hop.row, window, cx);
+        self.load_hop(t, hop, window, cx);
         cx.notify();
         true
     }
@@ -2696,7 +2698,7 @@ impl Shell {
     }
 
     // The tab on connection `name` showing `rel`: one holding exactly its select `sql`, or for
-    // a `table` one browsing it or waiting for its target. A table whose target failed is the
+    // a `table` one that browses it or is on its way to it. A table whose target failed is the
     // unsaved tab opened from it that still holds only its select.
     fn relation_tab(
         &self,
@@ -2721,9 +2723,7 @@ impl Shell {
                     && tab.origin().is_some_and(same)
                     && tab.sql(cx) == sql;
             }
-            m.browse().is_some_and(|b| same(b.target().relation()))
-                || m.target_pending().is_some_and(same)
-                || m.deferred_target().is_some_and(same)
+            m.heads_for().is_some_and(|(r, _)| same(r))
         })
     }
 
@@ -2987,18 +2987,19 @@ impl Shell {
         let tab = self.open_unnumbered(connection, window, cx)?;
         let height = relation_editor_height(window);
         tab.update(cx, |t, _| t.set_editor_height(height));
-        self.load_relation(self.tabs.len() - 1, rel, table, filter, window, cx);
+        let browse = Browse::new(filter, None);
+        self.load_relation(self.tabs.len() - 1, rel, table, browse, window, cx);
         Some(tab)
     }
 
-    // Points tab `ix` at `rel`'s select, marked saved. A table loads its target, whose first
-    // browse carries `filter`; anything else runs the select at once.
+    // Points tab `ix` at `rel`'s select, marked saved. A table loads its target and shows it as
+    // `browse`; anything else runs the select at once.
     fn load_relation(
         &mut self,
         ix: usize,
         rel: &RelationRef,
         table: bool,
-        filter: Option<String>,
+        browse: Browse,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3011,7 +3012,7 @@ impl Shell {
             if table {
                 t.model()
                     .clone()
-                    .update(cx, |m, cx| m.load_target_filtered(rel.clone(), filter, cx));
+                    .update(cx, |m, cx| m.load_target_browse(rel.clone(), browse, cx));
             } else {
                 t.run_all(cx);
             }
@@ -9763,7 +9764,11 @@ fn restore_table(
     }
     if let Some(b) = &table.browse {
         let sort = b.sort.as_ref().map(|s| Sort::new(&s.column, s.descending));
-        let browse = Browse::new(b.filter.clone(), sort);
+        let columns = b
+            .columns
+            .iter()
+            .map(|c| ColumnFilter::new(&c.column, &c.text));
+        let browse = Browse::new(b.filter.clone(), sort).with_columns(columns.collect());
         tab.model()
             .clone()
             .update(cx, |m, cx| m.defer_target(rel, browse, cx));
@@ -9774,16 +9779,24 @@ fn restore_table(
 }
 
 // What the session keeps of a tab opened on `rel`: the relation and the browse it runs, with
-// the editor's text while unedited, since a deferred browse cannot rebuild it offline.
+// the editor's text while unedited, since a deferred browse cannot rebuild it offline. A tab that
+// browses names the relation itself, so no table is saved with another's filters.
 fn table_state(rel: &RelationRef, tab: &QueryTab, cx: &App) -> TableState {
     let sql = (!tab.edited(cx)).then(|| tab.sql(cx));
-    let browse = tab.model().read(cx).browse_settings().map(|b| BrowseSaved {
-        filter: b.filter,
-        sort: b.sort.map(|s| SortSaved {
-            column: s.column,
+    let heads_for = tab.model().read(cx).heads_for();
+    let rel = heads_for.map_or(rel, |(rel, _)| rel);
+    let column = |c: &ColumnFilter| ColumnFilterSaved {
+        column: c.column().to_owned(),
+        text: c.text().to_owned(),
+    };
+    let browse = heads_for.map(|(_, b)| BrowseSaved {
+        filter: b.filter.clone(),
+        sort: b.sort.as_ref().map(|s| SortSaved {
+            column: s.column.clone(),
             descending: s.descending,
         }),
         sql,
+        columns: b.columns.iter().map(column).collect(),
     });
     TableState {
         schema: rel.schema().to_owned(),
@@ -10391,13 +10404,20 @@ impl Render for TabDragPreview {
     }
 }
 
-// Where a follow from `tab` starts: the relation it browses, its filter and its current row.
+// Where a follow from `tab` starts: the relation it browses, its applied filters and its
+// current row.
 fn start_hop(tab: &Entity<QueryTab>, cx: &App) -> Option<Hop> {
     let tab = tab.read(cx);
     let browse = tab.model().read(cx).browse()?;
-    let filter = browse.browse().filter.clone().unwrap_or_default();
+    let Browse {
+        filter, columns, ..
+    } = browse.browse().clone();
     let row = tab.results_pane().read(cx).current_row(cx);
-    Some(Hop::new(browse.target().relation().clone(), filter).with_row(row))
+    let hop = Hop::new(
+        browse.target().relation().clone(),
+        filter.unwrap_or_default(),
+    );
+    Some(hop.with_columns(columns).with_row(row))
 }
 
 // The note after a hide or unhide on `connection`: on Postgres, MySQL or SQL Server the grants

@@ -1,9 +1,9 @@
 //! A tab's Back and Forward history: the reference hops that loaded it, with a cursor on the
 //! one showing.
 
-use dbento_core::RelationRef;
+use dbento_core::{ColumnFilter, RelationRef};
 
-/// One hop: the relation a tab browsed and the WHERE text it browsed it with.
+/// One hop: the relation a tab browsed and the filters it browsed it with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Hop {
@@ -11,18 +11,26 @@ pub struct Hop {
     pub relation: RelationRef,
     /// The WHERE text of the browse.
     pub filter: String,
+    /// The applied column filters of the browse.
+    pub columns: Vec<ColumnFilter>,
     /// The row to select once the browse lands; None selects a lone row.
     pub row: Option<usize>,
 }
 
 impl Hop {
-    /// The hop to `relation` filtered by `filter`.
+    /// The hop to `relation` filtered by `filter` alone.
     pub fn new(relation: RelationRef, filter: String) -> Self {
         Hop {
             relation,
             filter,
+            columns: Vec::new(),
             row: None,
         }
+    }
+
+    /// The same hop with these column filters.
+    pub fn with_columns(self, columns: Vec<ColumnFilter>) -> Self {
+        Hop { columns, ..self }
     }
 
     /// The same hop, landing on table row `row`.

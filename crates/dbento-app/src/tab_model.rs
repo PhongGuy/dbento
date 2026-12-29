@@ -124,7 +124,24 @@ const LOAD_STOPPED: &str = "stopped before the table loaded";
 const LOAD_FENCED: &str = "the connection changed before the table loaded";
 
 // A described table and its foreign keys, or why there is no description.
-type Landed = Result<(EditTarget, Vec<ForeignKey>), String>;
+type Landed = Result<(EditTarget, Vec<ForeignKey>), NotLanded>;
+
+/// Why a table has no description.
+enum NotLanded {
+    /// The database or its session said no.
+    Failed(String),
+    /// The load was ended before an answer.
+    Cut(&'static str),
+}
+
+impl NotLanded {
+    fn why(&self) -> &str {
+        match self {
+            Self::Failed(why) => why,
+            Self::Cut(why) => why,
+        }
+    }
+}
 
 /// The notice of a browse loaded again because its table's columns changed under it.
 pub const COLUMNS_RELOADED: &str =
@@ -445,6 +462,8 @@ pub enum Discard {
     Edit,
     /// Closing the result at this index, which holds the staged edits.
     Close(usize),
+    /// Showing this table, described while the edits were staged.
+    Open(RelationRef),
 }
 
 /// A run waiting on values for its placeholders.
@@ -1238,8 +1257,9 @@ impl TabModel {
             self.fresh_load(cx);
             return false;
         }
-        // The tab's text would show the table without the filter still being loaded.
-        if self.loads_filtered() {
+        // The tab's text would show the table without the filter still being loaded, or another
+        // table's rows under this one's filters.
+        if self.loads_filtered() || self.leaves_browse() {
             self.notice = Some(STILL_LOADING.into());
             cx.notify();
             return false;
@@ -1439,13 +1459,32 @@ impl TabModel {
     }
 
     // Ends the wait for `rel`. A filtered one lands as a failure, so the next run asks for it
-    // again instead of running the tab's text.
-    fn drop_target(&mut self, rel: RelationRef, why: &str) {
-        if filtered(&self.target_browse) {
-            self.target_landed = Some((rel, Err(why.to_owned())));
+    // again instead of running the tab's text; so does one that was to replace another browse,
+    // which then stays.
+    fn drop_target(&mut self, rel: RelationRef, why: &'static str) {
+        if filtered(&self.target_browse) || self.leaves_browse_for(&rel) {
+            self.target_landed = Some((rel, Err(NotLanded::Cut(why))));
         } else {
             self.target_browse = Browse::default();
         }
+    }
+
+    // Whether a load on its way ends in another table or other filters than the browse shown.
+    fn leaves_browse(&self) -> bool {
+        self.target_on_its_way()
+            .is_some_and(|rel| self.leaves_browse_for(rel))
+    }
+
+    fn leaves_browse_for(&self, rel: &RelationRef) -> bool {
+        self.browse
+            .as_ref()
+            .is_some_and(|b| b.target().relation() != rel || *b.browse() != self.target_browse)
+    }
+
+    // The table asked for, or described and not yet shown.
+    fn target_on_its_way(&self) -> Option<&RelationRef> {
+        let landed = self.target_landed.as_ref().map(|(rel, _)| rel);
+        self.target_pending.as_ref().or(landed)
     }
 
     // Whether a table is on its way whose rows a filter picks.
@@ -1624,8 +1663,9 @@ impl TabModel {
         self.read_only_level = None;
         self.error = None;
         self.failure = None;
-        // No pump is left to land a filtered table, so it waits for the next run from here.
-        if filtered(&self.target_browse)
+        // No pump is left to land a filtered table, so it waits for the next run from here, and
+        // a browse that was to be replaced stays.
+        if (filtered(&self.target_browse) || self.leaves_browse())
             && let Some(rel) = self.target_pending.take()
         {
             self.target_queued = false;
@@ -1779,10 +1819,9 @@ impl TabModel {
             return true;
         }
         self.forget_results(cx);
-        if let Some(browse) = self.browse_settings()
-            && let Some(state) = self.browse.take()
-        {
-            self.deferred_target = Some((state.target().relation().clone(), browse));
+        if let Some(state) = self.browse.take() {
+            let rel = state.target().relation().clone();
+            self.deferred_target = Some((rel, state.browse().clone()));
             self.not_editable = None;
             self.refusal = None;
             self.stale = false;
@@ -2053,7 +2092,7 @@ impl TabModel {
                 // A pending target will never be answered; parking the message ends the wait.
                 self.target_queued = false;
                 if let Some(rel) = self.target_pending.take() {
-                    self.target_landed = Some((rel, Err(message.clone())));
+                    self.target_landed = Some((rel, Err(NotLanded::Failed(message.clone()))));
                 }
                 self.end_export(|file, rows| ExportEnd::Failed {
                     file,
@@ -2434,7 +2473,8 @@ impl TabModel {
                 foreign_keys,
             } if self.target_pending.as_ref() == Some(&rel) => {
                 self.target_pending = None;
-                self.target_landed = Some((rel, result.map(|t| (t, foreign_keys))));
+                let landed = result.map(|t| (t, foreign_keys));
+                self.target_landed = Some((rel, landed.map_err(NotLanded::Failed)));
             }
             Event::ExportProgress { export_id, rows } => {
                 if let Some(e) = self.export.as_mut().filter(|e| e.id == export_id) {
@@ -3073,6 +3113,8 @@ impl TabModel {
         }
         self.target_queued = queued;
         self.target_landed = None;
+        // A question about showing the table this one replaces has nothing left to show.
+        self.drop_questions(|a| matches!(a, Discard::Open(_)));
         self.not_editable = None;
         self.target_pending = Some(rel);
         self.target_browse = browse;
@@ -3105,6 +3147,18 @@ impl TabModel {
             return Some(self.target_browse.clone());
         }
         self.deferred_target.as_ref().map(|(_, b)| b.clone())
+    }
+
+    /// The table this tab ends up showing with its filters and sort: the one on its way, else the
+    /// one browsed, else the one waiting for Run. None when it does not browse.
+    pub fn heads_for(&self) -> Option<(&RelationRef, &Browse)> {
+        if let Some(rel) = self.target_on_its_way() {
+            return Some((rel, &self.target_browse));
+        }
+        if let Some(state) = &self.browse {
+            return Some((state.target().relation(), state.browse()));
+        }
+        self.deferred_target.as_ref().map(|(rel, b)| (rel, b))
     }
 
     /// The relation whose description has been asked for and not yet landed.
@@ -3238,9 +3292,14 @@ impl TabModel {
     // Browses the user's change. A reload of the same table still on its way lands with it, or it
     // would bring back the filters and sort it was asked with. Once filtered it holds the change's
     // run back, so an unfiltered run still live ends here rather than fill in under the filter.
+    // Another table on its way is given up, since the change is newer than the wish for it.
     fn change_browse(&mut self, next: BrowseState, cx: &mut Context<Self>) {
-        let landed = self.target_landed.as_ref().map(|(rel, _)| rel);
-        if self.target_pending.as_ref().or(landed) == Some(next.target().relation()) {
+        let on_its_way = self.target_on_its_way();
+        if on_its_way.is_some_and(|rel| rel != next.target().relation()) {
+            self.target_pending = None;
+            self.target_queued = false;
+            self.stay(cx);
+        } else if on_its_way.is_some() {
             let held_back = self.loads_filtered();
             self.target_browse = next.browse().clone();
             // Only a Stop: a cancel could hit the table's description, read before the run. A
@@ -3316,13 +3375,13 @@ impl TabModel {
     }
 
     // A run decided before its text matters: a fenced tab runs nothing (Some(false)) and a
-    // restored table tab loads its target (Some(true)), as one already loading a filtered table
-    // goes on doing. None lets the text run.
+    // restored table tab loads its target (Some(true)), as one already loading a filtered table,
+    // or another than it shows, goes on doing. None lets the text run.
     fn run_preempted(&mut self, cx: &mut Context<Self>) -> Option<bool> {
         if self.fence.is_some() {
             return Some(false);
         }
-        if self.loads_filtered() {
+        if self.loads_filtered() || self.leaves_browse() {
             return Some(true);
         }
         let (rel, browse) = self.deferred_target.take()?;
@@ -3401,13 +3460,28 @@ impl TabModel {
             return None;
         }
         let action = self.discard.take()?.action;
+        let answered = self.settle_discard(action, discard, cx);
+        // A table that landed meanwhile waited for this answer.
+        self.flush_browse(cx);
+        Some(answered)
+    }
+
+    fn settle_discard(
+        &mut self,
+        action: Discard,
+        discard: bool,
+        cx: &mut Context<Self>,
+    ) -> Discard {
         // Keep puts the applied texts back in the fields, and Discard applies the typed ones.
         if matches!(action, Discard::Filter(..)) {
             self.drafts.clear();
         }
         cx.notify();
         if !discard {
-            return Some(action);
+            if matches!(action, Discard::Open(_)) {
+                self.stay(cx);
+            }
+            return action;
         }
         match &action {
             // `clear_browse` drops the edits, history and banner itself. A run's go first, so a
@@ -3426,6 +3500,12 @@ impl TabModel {
             }
             Discard::Edit => self.clear_browse(cx),
             Discard::Close(ix) => self.close_discarding(*ix),
+            // The caller lands the table, now that nothing is staged.
+            Discard::Open(_) => {
+                self.edits.clear();
+                self.edit_history.clear();
+                self.banner = None;
+            }
             // Recomputed, since the question only held the request. The edits go before
             // `set_browse` emits its run, so that run does not ask again.
             Discard::Filter(..) | Discard::Sort(_) | Discard::SetSort(_) => {
@@ -3438,7 +3518,7 @@ impl TabModel {
                     (Discard::SetSort(s), Some(state)) => {
                         state.with_sort(s.clone()).map_err(|_| None)
                     }
-                    _ => return Some(action),
+                    _ => return action,
                 };
                 match next {
                     Ok(next) => {
@@ -3452,7 +3532,7 @@ impl TabModel {
                 }
             }
         }
-        Some(action)
+        action
     }
 
     /// `browse::edit_block` over the browse state, `read_only() == Some(true)` and the last
@@ -4456,7 +4536,10 @@ impl TabModel {
                         if let Some(relation) = relation {
                             cx.emit(BrowseEvent::Committed { changes, relation });
                         }
-                        if m.run_id == m.finish_run
+                        // A table that waited for these edits shows now, in place of a re-run.
+                        if m.target_landed.is_some() {
+                            m.flush_browse(cx);
+                        } else if m.run_id == m.finish_run
                             && let Some(state) = m.browse.clone()
                         {
                             m.kept_next = kept;
@@ -4596,8 +4679,10 @@ impl TabModel {
     }
 
     /// Turns a landed target and its keys into a `BrowseState` carrying the pending filters (if
-    /// any) and browses it. On failure a tab with filters holds them unrun with the reason, and one
-    /// without emits `BrowseEvent::Unavailable(message)`. The pump calls it after applying events.
+    /// any) and browses it; with edits staged it asks `Discard::Open` first and keeps the browse
+    /// they belong to. On failure a tab with filters holds them unrun with the reason, and one
+    /// without stops browsing and emits `BrowseEvent::Unavailable(message)`; staged edits keep
+    /// their table instead. The pump calls it after applying events.
     pub fn flush_browse(&mut self, cx: &mut Context<Self>) {
         let Some((rel, landed)) = self.target_landed.take() else {
             return;
@@ -4605,7 +4690,7 @@ impl TabModel {
         let mut browse = std::mem::take(&mut self.target_browse);
         let mut bad_sort = false;
         let state = match &landed {
-            Err(message) => Err(Refusal::from(message.clone())),
+            Err(e) => Err(Refusal::from(e.why().to_owned())),
             // The columns are asked first: `browse_sql` would name an unknown sort before them.
             Ok((target, keys)) => Refusal::of_misfits(target, &browse.columns).and_then(|()| {
                 BrowseState::new(target.clone(), browse.clone())
@@ -4619,7 +4704,16 @@ impl TabModel {
                     })
             }),
         };
+        let edited = self.browse.is_some() && !self.edits.is_empty();
+        let cut = matches!(landed, Err(NotLanded::Cut(_)));
         match state {
+            // The rows and edits shown are the browse's, so the table waits for the answer.
+            Ok(state) if edited => {
+                self.drop_questions_before(&state);
+                self.target_browse = browse;
+                self.target_landed = Some((rel.clone(), landed));
+                self.ask_discard(Discard::Open(rel), cx);
+            }
             Ok(state) => {
                 self.leave_other_table(&state);
                 self.set_browse(state, cx)
@@ -4631,14 +4725,11 @@ impl TabModel {
                 self.target_browse = browse;
                 self.target_landed = Some((rel, landed));
             }
-            // Staged edits keep their table as it was; one that was reloading stays unsaveable.
-            Err(refusal)
-                if filtered(&browse) && self.browse.is_some() && !self.edits.is_empty() =>
-            {
-                self.stale = std::mem::take(&mut self.announce_fresh);
+            // Staged edits keep their table as it was, and so does an unfiltered load the user
+            // stopped, whose rows shown are still the browse's.
+            Err(refusal) if edited || cut && !filtered(&browse) && self.browse.is_some() => {
                 self.notice = Some(format!("{} did not open: {}", rel.name(), refusal.why()));
-                cx.emit(BrowseEvent::Stayed);
-                cx.notify();
+                self.stay(cx);
             }
             Err(refusal) if filtered(&browse) => {
                 let filter = browse.filter.clone().unwrap_or_default();
@@ -4656,7 +4747,9 @@ impl TabModel {
             }
             Err(refusal) => {
                 self.announce_fresh = false;
-                // The plain result has no filter fields.
+                self.stale = false;
+                // The plain result is no browse and has no filter fields.
+                self.browse = None;
                 self.drafts.clear();
                 // An engine that cannot edit says so on a lasting chip, not the passing notice.
                 let spec = &self.spec;
@@ -4667,6 +4760,16 @@ impl TabModel {
                 cx.emit(BrowseEvent::Unavailable(refusal.why().to_owned()));
             }
         }
+    }
+
+    // Gives up the table on its way for the one browsed, which stays unsaveable if it was
+    // reloading.
+    fn stay(&mut self, cx: &mut Context<Self>) {
+        self.target_landed = None;
+        self.target_browse = Browse::default();
+        self.stale |= std::mem::take(&mut self.announce_fresh);
+        cx.emit(BrowseEvent::Stayed);
+        cx.notify();
     }
 
     /// Marks the browse stale after a column change. With nothing staged the pump loads it

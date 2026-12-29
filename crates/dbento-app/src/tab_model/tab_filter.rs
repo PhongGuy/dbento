@@ -252,22 +252,32 @@ impl TabModel {
         typed
     }
 
+    // Drops the questions `next` answers by landing under staged edits: a run of the text before,
+    // and a filter or sort of another table. The landing asks its own instead.
+    pub(super) fn drop_questions_before(&mut self, next: &BrowseState) {
+        let same = (self.browse.as_ref())
+            .is_some_and(|b| b.target().relation() == next.target().relation());
+        self.drop_questions(|a| match a {
+            Discard::Run(..) | Discard::Explain(_) => true,
+            Discard::Filter(..) | Discard::Sort(_) | Discard::SetSort(_) => !same,
+            Discard::Edit | Discard::Close(_) | Discard::Open(_) => false,
+        });
+    }
+
+    pub(super) fn drop_questions(&mut self, drops: impl FnOnce(&Discard) -> bool) {
+        if self.discard.as_ref().is_some_and(|q| drops(&q.action)) {
+            self.discard = None;
+        }
+    }
+
     // Drops what was typed or asked for the table before when `next` lands. Of the same table only
-    // the draft of a column that is gone goes, since it would refuse every later Enter. A filter or
-    // sort question about another table must not change this one, whose run then asks its own.
+    // the draft of a column that is gone goes, since it would refuse every later Enter. Nothing is
+    // staged by now, so no question is left to ask.
     pub(super) fn leave_other_table(&mut self, next: &BrowseState) {
         let (target, applied) = (next.target(), &next.browse().columns);
         let same =
             (self.browse.as_ref()).is_some_and(|b| b.target().relation() == target.relation());
-        let changes = |a: &Discard| {
-            matches!(
-                a,
-                Discard::Filter(..) | Discard::Sort(_) | Discard::SetSort(_)
-            )
-        };
-        if !same && self.discard.as_ref().is_some_and(|q| changes(&q.action)) {
-            self.discard = None;
-        }
+        self.discard = None;
         self.drafts.retain(|column, text| {
             let is_applied = |c: &ColumnFilter| c.column() == column && c.text() == text;
             same && target.column(column).is_some() && !applied.iter().any(is_applied)

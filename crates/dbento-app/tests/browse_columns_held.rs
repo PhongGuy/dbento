@@ -4,8 +4,12 @@ use crate::support::{Fx, exec, fixture, init_tokio, ready, spec, wait_real};
 use dbento_app::browse::BrowseEvent;
 use dbento_app::runner::Event;
 use dbento_app::tab_model::{Discard, Fence, TabModel};
-use dbento_core::{Browse, ColumnFilter, RelationRef, Sort};
+use dbento_core::{
+    Browse, ColumnFilter, Engine, ExplainMode, ExplainRequest, RelationRef, Sort, explain_request,
+};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use std::cell::Cell;
+use std::rc::Rc;
 
 const T: &str = "CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT); \
                  CREATE TABLE b(id INTEGER PRIMARY KEY, a_id INTEGER); \
@@ -312,54 +316,219 @@ fn asking(cx: &mut TestAppContext, fx: &Fx) -> Entity<TabModel> {
     m
 }
 
+/// Which table a question holds back, and whether `m` still browses `a` with `on_a`.
+fn asks_for_b(m: &TabModel, on_a: &Browse) {
+    let action = m.discard_question().map(|q| q.action.clone());
+    assert_eq!(action, Some(Discard::Open(rel("b"))), "b's landing asks");
+    assert_eq!(m.browse_settings().as_ref(), Some(on_a), "the rows are a's");
+    let table = m.browse().unwrap().target().relation();
+    assert_eq!(table, &rel("a"), "and so is the table");
+}
+
 #[gpui_kit::test]
 fn a_question_asked_on_one_table_is_never_answered_on_another(cx: &mut TestAppContext) {
     let fx = fixture(T, "");
     for discard in [true, false] {
-        for change in ["columns", "where", "cycle", "sort"] {
+        for change in [
+            "none", "columns", "where", "cycle", "sort", "run", "explain",
+        ] {
             let m = asking(cx, &fx);
+            let (on_a, on_b) = (only("name", "x"), only("a_id", "1"));
+            m.update(cx, |m, cx| m.load_target_browse(rel("a"), on_a.clone(), cx));
+            rows(cx, &m, 1);
             m.update(cx, |m, cx| {
-                m.load_target_browse(rel("a"), Browse::default(), cx)
-            });
-            rows(cx, &m, 2);
-            let on_b = only("a_id", "1");
-            m.update(cx, |m, cx| {
-                m.load_target_browse(rel("b"), on_b.clone(), cx);
-                assert!(m.stage_cell(0, 1, "z", cx), "stages while b loads");
+                // A run asked for once b is on its way waits for b, so these two ask before.
+                let runs = ["run", "explain"].contains(&change);
+                if !runs {
+                    m.load_target_browse(rel("b"), on_b.clone(), cx);
+                }
+                assert!(m.stage_cell(0, 1, "z", cx), "stages");
                 let ran = match change {
+                    "none" => return,
                     "columns" => {
                         m.set_column_draft("id", "2", cx);
                         m.apply_filters("", cx)
                     }
                     "where" => m.apply_filter("id = 2", cx),
                     "cycle" => m.cycle_sort("id", cx),
-                    _ => m.set_sort(Some(Sort::new("id", true)), cx),
+                    "sort" => m.set_sort(Some(Sort::new("id", true)), cx),
+                    "run" => m.request_run(PLAIN.into(), cx),
+                    _ => m.request_explain(explain(), 0, cx),
                 };
                 assert!(!ran && m.discard_question().is_some(), "{change}: asks");
+                if runs {
+                    m.load_target_browse(rel("b"), on_b.clone(), cx);
+                }
             });
             wait_real(cx, "b lands", |cx| {
                 m.read_with(cx, |m, _| {
-                    m.browse()
-                        .is_some_and(|b| b.target().relation() == &rel("b"))
+                    let landed = m.target_pending().is_none();
+                    landed && m.discard_question().is_some()
                 })
             });
-            let (q, sql) = m.read_with(cx, |m, _| {
-                let sql = m.browse().unwrap().sql().to_owned();
-                (m.discard_question().cloned().unwrap(), sql)
+            let q = m.read_with(cx, |m, _| {
+                asks_for_b(m, &on_a);
+                m.discard_question().unwrap().id
             });
-            assert!(
-                matches!(&q.action, Discard::Run(run, _) if *run == sql),
-                "{change}: b's own run asks, not {:?}",
-                q.action
-            );
-            m.update(cx, |m, cx| m.answer_discard(q.id, discard, cx));
+            m.update(cx, |m, cx| m.answer_discard(q, discard, cx));
             if discard {
                 rows(cx, &m, 1);
             }
-            let settings = m.read_with(cx, |m, _| m.browse_settings());
-            assert_eq!(settings.as_ref(), Some(&on_b), "{change} {discard}");
+            cx.run_until_parked();
+            m.read_with(cx, |m, _| {
+                let want = if discard { &on_b } else { &on_a };
+                assert_eq!(m.browse_settings().as_ref(), Some(want), "{change}");
+                assert_eq!(m.edits().len(), usize::from(!discard), "{change}");
+                assert!(m.discard_question().is_none() && m.target_pending().is_none());
+                let table = m.browse().unwrap().target().relation().clone();
+                assert_eq!(table, rel(if discard { "b" } else { "a" }), "{change}");
+            });
         }
     }
+}
+
+fn explain() -> ExplainRequest {
+    explain_request(Engine::Sqlite, PLAIN, ExplainMode::Plan).unwrap()
+}
+
+/// The filters of `a` that a table shown in its place must not keep.
+fn on_a() -> [Browse; 2] {
+    [only("name", "x"), Browse::new(Some("id = 1".into()), None)]
+}
+
+#[gpui_kit::test]
+fn a_table_that_fails_to_load_unfiltered_keeps_no_filters(cx: &mut TestAppContext) {
+    for table in ["gone", "a"] {
+        for browse in on_a() {
+            let fx = fixture(T, "");
+            let m = model(cx, &fx);
+            m.update(cx, |m, cx| m.load_target_browse(rel("a"), browse, cx));
+            rows(cx, &m, 1);
+            exec(&fx, "DROP TABLE a");
+            m.update(cx, |m, cx| m.load_target(rel(table), cx));
+            wait_real(cx, "the plain query", |cx| {
+                m.read_with(cx, |m, _| {
+                    !m.running() && m.results().first().is_some_and(|r| r.sql.contains("plain"))
+                })
+            });
+            m.read_with(cx, |m, _| {
+                assert!(m.browse().is_none(), "{table}: a plain result");
+                assert_eq!(m.browse_settings(), None, "{table}");
+                assert!(m.column_filters().is_empty(), "{table}");
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_failed_unfiltered_load_under_staged_edits_keeps_the_table(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    for browse in on_a() {
+        let m = model(cx, &fx);
+        m.update(cx, |m, cx| {
+            m.load_target_browse(rel("a"), browse.clone(), cx)
+        });
+        rows(cx, &m, 1);
+        assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)), "stages");
+        m.update(cx, |m, cx| m.load_target(rel("gone"), cx));
+        wait_real(cx, "the failure", |cx| {
+            m.read_with(cx, |m, _| m.target_pending().is_none())
+        });
+        cx.run_until_parked();
+        m.read_with(cx, |m, _| {
+            assert_eq!(
+                m.notice(),
+                Some("gone did not open: no table or view main.gone")
+            );
+            assert_eq!(m.browse_settings(), Some(browse));
+            assert_eq!(m.edits().len(), 1, "the edit stays");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn an_unfiltered_load_cut_short_stays_on_the_table_shown(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    for table in ["b", "a"] {
+        for way in ["stop", "disconnect"] {
+            let m = model(cx, &fx);
+            let browse = only("name", "x");
+            m.update(cx, |m, cx| {
+                m.load_target_browse(rel("a"), browse.clone(), cx)
+            });
+            rows(cx, &m, 1);
+            let stayed = Rc::new(Cell::new(false));
+            let seen = Rc::clone(&stayed);
+            cx.update(|cx| {
+                cx.subscribe(&m, move |_, e: &BrowseEvent, _| {
+                    seen.set(seen.get() || *e == BrowseEvent::Stayed);
+                })
+                .detach();
+            });
+            m.update(cx, |m, cx| {
+                m.load_target(rel(table), cx);
+                if way == "stop" {
+                    m.cancel();
+                    m.flush_browse(cx);
+                } else {
+                    drop(m.disconnect(cx));
+                }
+            });
+            cx.run_until_parked();
+            assert!(stayed.get(), "{table} {way}: the tab takes a's text back");
+            m.read_with(cx, |m, _| {
+                assert_eq!(m.browse_settings(), Some(browse), "{table} {way}");
+                assert!(!m.running() && m.target_pending().is_none());
+                assert_eq!(m.results()[0].store.rows(), 1, "{table} {way}: a's row");
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn run_on_the_way_to_another_table_waits_for_it(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    for busy in [false, true] {
+        let m = model(cx, &fx);
+        m.update(cx, |m, cx| {
+            m.load_target_browse(rel("a"), only("name", "x"), cx)
+        });
+        rows(cx, &m, 1);
+        m.update(cx, |m, cx| {
+            if busy {
+                m.run(PLAIN.into(), cx);
+            }
+            let run = m.run_id();
+            m.load_target(rel("b"), cx);
+            assert!(m.request_run("SELECT * FROM b".into(), cx), "still loading");
+            m.run("SELECT * FROM b".into(), cx);
+            assert_eq!(m.run_id(), run, "no plain rows show under a's filters");
+        });
+        wait_real(cx, "b", |cx| {
+            m.read_with(cx, |m, _| {
+                m.browse_settings() == Some(Browse::default()) && m.browse_result() && !m.running()
+            })
+        });
+        let on = m.read_with(cx, |m, _| m.browse().unwrap().target().relation().clone());
+        assert_eq!(on, rel("b"));
+    }
+}
+
+#[gpui_kit::test]
+fn a_filter_applied_on_the_way_to_another_table_stays_on_this_one(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = ready(cx, &fx, "a");
+    let x = only("name", "x");
+    m.update(cx, |m, cx| {
+        m.load_target_browse(rel("b"), only("a_id", "1"), cx);
+        assert!(m.replace_filters("", x.columns.clone(), cx));
+        assert_eq!(m.target_pending(), None, "b is given up");
+    });
+    rows(cx, &m, 1);
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.browse().unwrap().target().relation(), &rel("a"));
+        assert_eq!(m.browse_settings(), Some(x));
+    });
 }
 
 /// Answers the pending load of `a` with `target`, as the runner would.

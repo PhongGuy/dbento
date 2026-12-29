@@ -19,6 +19,7 @@ mod approvals_panel;
 mod bench_driver;
 mod bridge;
 mod browse_columns_held;
+mod browse_columns_kept;
 mod browse_columns_model;
 mod browse_continue;
 mod browse_continue_view;
