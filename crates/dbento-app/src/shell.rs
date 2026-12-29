@@ -37,7 +37,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMen
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     ActiveTheme as _, ResizableState, Sizable as _, TITLE_BAR_HEIGHT, TitleBar, WindowExt as _,
-    h_flex, h_resizable, resizable_panel, resize_handle_appearance, v_flex,
+    h_resizable, resizable_panel, resize_handle_appearance, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -8594,21 +8594,9 @@ impl Shell {
                 .label("Reload")
                 .on_click(cx.listener(|this, _, w, cx| this.reload_workspace(w, cx)))
         });
-        let row = h_flex()
-            .id("workspace-banner")
+        let row = update_banner::banner_row("workspace-banner", cx)
             .role(Role::Status)
             .test_support()
-            // A narrow window wraps the row onto more lines instead of clipping its actions.
-            .min_h(px(32.))
-            .py_1()
-            .flex_wrap()
-            .flex_none()
-            .gap_2()
-            .px_3()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .text_sm()
             .children(error)
             .children(snippets)
             .children(show_all)

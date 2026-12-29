@@ -7,14 +7,14 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, px,
+    Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 
 use crate::explorer::part_id;
 use crate::shell::Shell;
 use crate::team::{TeamSession, TeamView};
 use crate::team_dialog::TeamDialogMode;
-use crate::update_banner::label;
+use crate::update_banner::{banner_row, label};
 use crate::{theme, ui};
 
 /// The chip's text for `view`; "Connecting" before the sync has reported.
@@ -157,20 +157,9 @@ pub fn refusal_panel(session: &Entity<TeamSession>, cx: &App) -> Option<AnyEleme
         .small()
         .label("Retry")
         .on_click(move |_, _, cx| session.read(cx).retry());
-    let panel = h_flex()
-        .id("team-refusal")
+    let panel = banner_row("team-refusal", cx)
         .role(Role::Alert)
         .test_support()
-        .min_h(px(32.))
-        .py_1()
-        .flex_none()
-        .items_start()
-        .gap_2()
-        .px_3()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().secondary)
-        .text_sm()
         .child(
             v_flex()
                 .flex_1()
@@ -231,26 +220,14 @@ pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
         }
         _ => return None,
     };
-    let theme = cx.theme();
-    let banner = h_flex()
-        .id("team-deletes")
+    let banner = banner_row("team-deletes", cx)
         .role(Role::Alert)
         .test_support()
-        .min_h(px(32.))
-        .py_1()
-        .flex_none()
-        .items_start()
-        .gap_2()
-        .px_3()
-        .border_b_1()
-        .border_color(theme.border)
-        .bg(theme.secondary)
-        .text_sm()
         // The text takes the room the buttons leave and wraps there.
         .child(v_flex().flex_1().min_w_0().child(label(
             "team-deletes-text",
             says,
-            theme.foreground,
+            cx.theme().foreground,
         )))
         .child(h_flex().flex_none().gap_2().children(buttons));
     Some(banner.into_any_element())
@@ -286,7 +263,6 @@ pub fn conflict_banners(
     let Some(SyncState::Conflicted(files)) = session.read(cx).view().map(|v| &v.state) else {
         return Vec::new();
     };
-    let theme = cx.theme();
     files
         .iter()
         .map(|file| {
@@ -311,25 +287,13 @@ pub fn conflict_banners(
                     },
                 )
             };
-            h_flex()
-                .id(part_id("team-conflict", &path))
+            banner_row(part_id("team-conflict", &path), cx)
                 .role(Role::Status)
                 .test_support()
-                // A narrow window wraps the row onto more lines instead of clipping its actions.
-                .min_h(px(32.))
-                .py_1()
-                .flex_wrap()
-                .flex_none()
-                .gap_2()
-                .px_3()
-                .border_b_1()
-                .border_color(theme.border)
-                .bg(theme.secondary)
-                .text_sm()
                 .child(label(
                     part_id("team-conflict-text", &path),
                     conflict_text(&path, file.kind),
-                    theme.foreground,
+                    cx.theme().foreground,
                 ))
                 .child(reload)
                 .child(compare)

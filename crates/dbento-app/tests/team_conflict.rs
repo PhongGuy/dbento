@@ -10,7 +10,7 @@ use gpui_kit::{AppContext as _, TestAppContext};
 #[cfg(unix)]
 use crate::file_locks::{FULL, Locked, fill_the_table, in_a_child, is_child};
 use crate::support::team::{TeamFx, TeamStarted, show, team_fx, team_started, view_of, wait_view};
-use crate::support::{click_id, label_of, present, wait_real};
+use crate::support::{centred_banner, click_id, label_of, present, wait_real};
 
 const A: &str = "queries/a.sql";
 const REFUSAL: &str =
@@ -224,4 +224,34 @@ fn leaving_the_conflict_list_rereads_without_waking_the_sync(cx: &mut TestAppCon
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(view_of(cx, &s), Some(refused), "the sync was woken");
+}
+
+#[gpui_kit::test]
+fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
+    let (_fx, s) = conflicted(cx);
+    let texts = [part_id("team-conflict-text", A)];
+    let buttons = [
+        "team-conflict-reload",
+        "team-conflict-compare",
+        "team-conflict-keep",
+    ]
+    .map(|id| part_id(id, A));
+    let wide = centred_banner(
+        cx,
+        s.win,
+        1280.,
+        part_id("team-conflict", A),
+        &texts,
+        &buttons,
+    );
+    assert_eq!(wide, 32., "one line");
+    let narrow = centred_banner(
+        cx,
+        s.win,
+        560.,
+        part_id("team-conflict", A),
+        &texts,
+        &buttons,
+    );
+    assert!(narrow > wide, "it wraps: {narrow}");
 }
