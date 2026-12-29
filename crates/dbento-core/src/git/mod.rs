@@ -479,8 +479,8 @@ fn unusable(path: &str, found: Found) -> String {
     };
     let files = path.split('/').next().unwrap_or(path);
     format!(
-        "{is}. Put the original folder with your {files} back, then sync again. Nothing was \
-         synced."
+        "{is}. Put the original folder with your {files} back, then sync again. Do not leave it \
+         empty or missing: the next sync would delete the team's {files} in it. Nothing was synced."
     )
 }
 

@@ -658,6 +658,9 @@ nothing when:
 - a link stands where the team has a file. A folder may take the place of a query or snippet, once
   it holds a file that syncs, but not that of `dbento.toml`.
 
+Anything else that is gone from these folders is deleted for the team as well, also when a whole
+folder is empty or missing. So put a folder's files back before you sync.
+
 After an interrupted sync, the next one puts the files back first. If something else was in their
 place by then, it keeps a copy and says where. If git was cut off and left a lock file, the sync
 names the lock file; delete it only when no other program is using the folder.

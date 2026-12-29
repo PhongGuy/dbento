@@ -63,7 +63,10 @@ fn folder(path: &str, is: &str) -> String {
     let help = if is == "cannot be read" {
         "Allow access to it, then sync again.".to_owned()
     } else {
-        format!("Put the original folder with your {files} back, then sync again.")
+        format!(
+            "Put the original folder with your {files} back, then sync again. Do not leave it empty \
+             or missing: the next sync would delete the team's {files} in it."
+        )
     };
     format!("\"{path}\" {is}. {help} Nothing was synced.")
 }
