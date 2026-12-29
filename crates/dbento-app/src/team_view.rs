@@ -3,6 +3,7 @@
 //! deleted or emptied for the team, and a row per saved version of a conflicted file.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use dbento_core::{
     ConflictKind, OpenConflict, Refusal, SubmoduleMove, SubmoduleThere, SyncError, SyncState,
@@ -487,7 +488,8 @@ pub fn compare_detail(conflict: &OpenConflict, empty: bool) -> String {
 /// whatever the state, all keyed by [`conflict_key`] with `part_id`: row `team-conflict`, texts
 /// `team-conflict-text`, `team-conflict-copy` and `team-conflict-why`, buttons
 /// `team-conflict-copy-path`, `team-conflict-reload`, `team-conflict-compare`,
-/// `team-conflict-both` and `team-conflict-keep`; a repository has the first text and Reload alone.
+/// `team-conflict-both` and `team-conflict-keep`; a repository has the first text, Reload and,
+/// while there are any, `team-conflict-copy-commands` alone.
 /// None without conflicts.
 pub fn conflict_banners(
     shell: &Entity<Shell>,
@@ -561,6 +563,15 @@ fn conflict_row(
     let is_file = conflict.submodule.is_none();
     let copy = is_file.then(|| copy_line(conflict, &key, cx)).flatten();
     let compare = is_file.then(|| compares("team-conflict-compare", "Compare"));
+    // The text of a row cannot be selected.
+    let commands = conflict
+        .submodule
+        .as_ref()
+        .and_then(|moved| commands_to_copy(moved, session.read(cx).dir()));
+    let commands = commands.map(|text| {
+        let id = part_id("team-conflict-copy-commands", &key);
+        copies(button(id, "Copy commands"), text)
+    });
     // The buttons go below the texts where they would leave these too little room.
     banner_row(part_id("team-conflict", &key), cx)
         .role(Role::Status)
@@ -578,6 +589,7 @@ fn conflict_row(
             h_flex()
                 .flex_none()
                 .gap_2()
+                .children(commands)
                 .child(settles(
                     "team-conflict-reload",
                     take_theirs_label(conflict),
@@ -590,6 +602,30 @@ fn conflict_row(
         .into_any_element()
 }
 
+/// The commands that commit my side of `moved` in the workspace `folder` again, one per line, for a
+/// shell that is anywhere. `None` when there are none, and for a folder that no quotes make safe
+/// in every shell.
+pub fn commands_to_copy(moved: &SubmoduleMove, folder: &Path) -> Option<String> {
+    let name = dunce::simplified(folder).to_str()?;
+    let safe = |c: char| {
+        let windows = cfg!(windows) && "\\:".contains(c);
+        windows || c.is_alphanumeric() || " _./-".contains(c)
+    };
+    // A backslash at the end would take the quote after it along.
+    if !folder.is_absolute() || !name.chars().all(safe) || name.ends_with('\\') {
+        return None;
+    }
+    let commands = moved.to_use_yours(&format!("git -C \"{name}\""))?;
+    Some(commands.join("\n"))
+}
+
+/// `button`, which puts `text` on the clipboard.
+fn copies(button: Button, text: String) -> Button {
+    button
+        .icon(Icons::Copy)
+        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+}
+
 /// Where the saved copy is, since the git folder that holds it is hidden, with a button that copies
 /// the path.
 fn copy_line(conflict: &OpenConflict, key: &str, cx: &App) -> Option<AnyElement> {
@@ -598,12 +634,8 @@ fn copy_line(conflict: &OpenConflict, key: &str, cx: &App) -> Option<AnyElement>
     let copy = Button::new(part_id("team-conflict-copy-path", key))
         .ghost()
         .xsmall()
-        .icon(Icons::Copy)
         .tooltip("Copy path")
-        .accessibility_label("Copy path")
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-        });
+        .accessibility_label("Copy path");
     let line = h_flex()
         .min_w_0()
         .gap_1()
@@ -613,7 +645,7 @@ fn copy_line(conflict: &OpenConflict, key: &str, cx: &App) -> Option<AnyElement>
             says,
             theme::dim(cx),
         ))
-        .child(copy);
+        .child(copies(copy, path));
     Some(line.into_any_element())
 }
 
