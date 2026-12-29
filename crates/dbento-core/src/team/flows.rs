@@ -19,12 +19,13 @@ use super::{
 };
 use crate::git::run::{self, Reach};
 use crate::git::{
-    BroughtBack, CloneError, GitError, GitOptions, HeldBack, LeftOut, SyncError, TeamDeletes,
-    bring_back, clone, ensure_on_branch, held_back, left_out, open_question, set_up,
+    BroughtBack, CloneError, GitError, GitOptions, HeldBack, LeftOut, PrivateHold, SyncError,
+    TeamDeletes, bring_back, carry, clone, ensure_on_branch, held_back, left_out, open_question,
+    set_up,
 };
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
-use crate::{SecretRename, Workspace, secret_renames};
+use crate::{EditPlan, SecretRename, Workspace, secret_renames};
 
 /// What to tell a member the server no longer lists.
 pub(super) const NO_ACCESS: &str = "You no longer have access to this workspace on the server. Ask \
@@ -1053,6 +1054,32 @@ pub fn team_held_back(
         .map_err(FolderSyncError::File)?;
     let (folder, record) = data.binding_for(dir).ok_or(FolderSyncError::NotBound)?;
     held_back(&record.to_binding(&folder), opts).map_err(FolderSyncError::Sync)
+}
+
+/// Gets the saved queries of `plan`'s connection ready to move with its rename, which has to come
+/// before the plan is applied: where a team syncs the workspace, what a rule keeps on this machine in
+/// `queries/<old>/` stays here in `queries/<new>/` as well. Hold what this returns until
+/// [`EditPlan::move_queries`] is done. After an error neither is to be done, as private queries could
+/// be sent. It waits only a short while for a sync that runs.
+pub fn team_carry_private(
+    paths: &StatePaths,
+    plan: &EditPlan,
+    opts: &GitOptions,
+) -> Result<PrivateHold, FolderSyncError> {
+    let Some((old, new)) = plan.renamed_connection() else {
+        return Ok(PrivateHold::none());
+    };
+    let dir = plan.workspace().dir();
+    let data = TeamFile::new(&paths.team)
+        .load()
+        .map_err(FolderSyncError::File)?;
+    match data.binding_for(dir) {
+        // A workspace somewhere inside a bound folder is not what that syncs.
+        Some((folder, _)) if fs::canonicalize(dir).is_ok_and(|dir| dir == folder) => {
+            carry(&folder, old, new, opts).map_err(FolderSyncError::Sync)
+        }
+        _ => Ok(PrivateHold::none()),
+    }
 }
 
 /// Settles one conflict on `rel` in the folder bound at or around `dir`, as `how` says, and

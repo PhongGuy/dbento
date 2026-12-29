@@ -605,6 +605,176 @@ fn a_sync_stopped_at_any_call_never_sends_a_private_file() {
     });
 }
 
+mod renamed {
+    use std::time::{Duration, Instant};
+
+    use dbento_core::{Edit, EditPlan, FolderSyncError, GitOptions, Workspace, plan_edit};
+    use dbento_core::{PrivateHold, team_carry_private};
+
+    use super::*;
+
+    const LITE: &str = "dbento = 1\n\n[connections.lite]\nengine = \"sqlite\"\npath = \"a.db\"\n";
+    const RULE: &str = "queries/lite/private/\n";
+    const OLD: &str = "queries/lite/private/own.sql";
+    const NEW: &str = "queries/next/private/own.sql";
+
+    /// A synced workspace with a connection `lite` and the private file `OLD` below its queries.
+    fn lite(sb: &Sandbox, rules: &str) -> PathBuf {
+        let w = ruled(sb, rules);
+        write(&w, "dbento.toml", LITE);
+        write(&w, "queries/lite/all.sql", "all\n");
+        write(&w, OLD, "my own\n");
+        synced(sb, &w);
+        w
+    }
+
+    /// The rename of `lite` in `w` to `next`.
+    fn plan(w: &Path) -> EditPlan {
+        let ws = Workspace::open(w).unwrap();
+        let edit = Edit::PutConnection {
+            previous: Some("lite".into()),
+            name: "next".into(),
+            spec: ws.connection_spec("lite").unwrap(),
+        };
+        plan_edit(&ws, &edit).unwrap()
+    }
+
+    fn carry(
+        sb: &Sandbox,
+        w: &Path,
+        plan: &EditPlan,
+        opts: &GitOptions,
+    ) -> Result<PrivateHold, FolderSyncError> {
+        team_carry_private(&bind(sb, w, "write"), plan, opts)
+    }
+
+    fn rename(sb: &Sandbox, w: &Path) {
+        let plan = plan(w);
+        let hold = carry(sb, w, &plan, &sb.options()).unwrap();
+        plan.apply().unwrap();
+        plan.move_queries().unwrap();
+        drop(hold);
+    }
+
+    #[test]
+    fn a_private_file_stays_private_under_the_new_name() {
+        for noted in [true, false] {
+            let sb = Sandbox::new();
+            let w = lite(&sb, RULE);
+            if !noted {
+                fs::remove_file(w.join(NOTE)).unwrap();
+            }
+            rename(&sb, &w);
+            stays(&sb, &w, &[NEW]);
+            assert!(has(&sb, &["queries/next/all.sql"]), "the rest moves");
+            assert!(!has(&sb, &["queries/lite/all.sql"]));
+            // And under the next one.
+            write(&w, "queries/new.sql", "new\n");
+            stays(&sb, &w, &[NEW]);
+        }
+    }
+
+    #[test]
+    fn a_rule_gone_since_the_last_sync_still_counts() {
+        let sb = Sandbox::new();
+        let w = lite(&sb, RULE);
+        // Without the note, only the commits know the rule.
+        fs::remove_file(w.join(NOTE)).unwrap();
+        write(&w, RULES, "*.tmp\n");
+        rename(&sb, &w);
+        stays(&sb, &w, &[NEW]);
+    }
+
+    #[test]
+    fn an_answer_goes_along() {
+        let sb = Sandbox::new();
+        let w = lite(&sb, RULE);
+        let note = fs::read_to_string(w.join(NOTE)).unwrap();
+        fs::write(w.join(NOTE), note.replace("? ", "k ")).unwrap();
+        rename(&sb, &w);
+        synced(&sb, &w);
+        assert_eq!(held(&sb, &w), [""; 0]);
+        assert!(!has(&sb, &[NEW]) && w.join(NEW).exists());
+    }
+
+    #[test]
+    fn a_reader_carries_as_well() {
+        let sb = Sandbox::new();
+        let w = lite(&sb, RULE);
+        let plan = plan(&w);
+        let hold = team_carry_private(&bind(&sb, &w, "read"), &plan, &sb.options()).unwrap();
+        plan.apply().unwrap();
+        plan.move_queries().unwrap();
+        drop(hold);
+        stays(&sb, &w, &[NEW]);
+    }
+
+    #[test]
+    fn without_a_note_nothing_may_move() {
+        let sb = Sandbox::new();
+        let w = lite(&sb, "*.tmp\n");
+        write(&w, RULES, &format!("*.tmp\n{RULE}"));
+        write(&w, "queries/lite/private/two.sql", "two\n");
+        fs::create_dir(w.join(".git/dbento-private.tmp")).unwrap();
+        let plan = plan(&w);
+        let got = carry(&sb, &w, &plan, &sb.options()).unwrap_err();
+        assert!(
+            matches!(got, FolderSyncError::Sync(SyncError::PrivateNote { .. })),
+            "{got:?}"
+        );
+        fs::remove_dir(w.join(".git/dbento-private.tmp")).unwrap();
+        let state = StatePaths::in_dir(&sb.path().join("state"));
+        fs::write(&state.team, "no team file\n").unwrap();
+        let got = team_carry_private(&state, &plan, &sb.options()).unwrap_err();
+        assert!(matches!(got, FolderSyncError::File(_)), "{got:?}");
+    }
+
+    #[test]
+    fn a_folder_no_team_syncs_has_no_note() {
+        let sb = Sandbox::new();
+        let w = lite(&sb, RULE);
+        fs::remove_file(w.join(NOTE)).unwrap();
+        let state = StatePaths::in_dir(&sb.path().join("elsewhere"));
+        drop(team_carry_private(&state, &plan(&w), &sb.options()).unwrap());
+        assert!(!w.join(NOTE).exists());
+    }
+
+    #[test]
+    fn a_move_that_fails_leaves_the_entries_for_one_by_hand() {
+        let sb = Sandbox::new();
+        let w = lite(&sb, RULE);
+        let plan = plan(&w);
+        let hold = carry(&sb, &w, &plan, &sb.options()).unwrap();
+        plan.apply().unwrap();
+        drop(hold);
+        synced(&sb, &w);
+        fs::rename(w.join("queries/lite"), w.join("queries/next")).unwrap();
+        stays(&sb, &w, &[NEW]);
+    }
+
+    #[test]
+    fn a_sync_and_a_rename_wait_for_each_other_but_not_long() {
+        let sb = Sandbox::new();
+        let w = lite(&sb, RULE);
+        let plan = plan(&w);
+        let hold = carry(&sb, &w, &plan, &sb.options()).unwrap();
+        write(&w, A, "edited\n");
+        let brief = sb.options().lock_wait(Duration::from_millis(200));
+        let got = sync(&sb, &w, &brief).unwrap_err();
+        assert!(matches!(got, SyncError::Busy { .. }), "{got:?}");
+        let long = sb.options().lock_wait(Duration::from_secs(60));
+        let start = Instant::now();
+        let got = carry(&sb, &w, &plan, &long).unwrap_err();
+        assert!(
+            matches!(got, FolderSyncError::Sync(SyncError::Busy { .. })),
+            "{got:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(20));
+        drop(hold);
+        synced(&sb, &w);
+    }
+}
+
 #[cfg(unix)]
 mod running {
     use std::time::Duration;

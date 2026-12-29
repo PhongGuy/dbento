@@ -6,14 +6,15 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use super::commit::{WORKSPACE_PATHS, local, sendable};
+use super::commit::{WORKSPACE_PATHS, local, rev, sendable};
 use super::left_out::{is_no_other, stays_anyway};
 use super::lock::{git_dir, hold};
 use super::rules::hid_by;
-use super::shape::paths;
+use super::shape::{paths, under};
 use super::way::first;
 use super::{GitError, GitOptions, SyncError};
 use crate::team::{Binding, Role};
@@ -141,6 +142,26 @@ impl Note {
                 break;
             }
             self.entries.remove(&key[..end]);
+        }
+    }
+
+    /// Enters each entry at or below `from`, a [`folded`] path of two parts, at `to` as well.
+    fn carry(&mut self, from: &[u8], to: &[u8]) {
+        let all = self.entries.iter();
+        let inside = all.filter(|(key, _)| *key == from || under(key, from));
+        let moved: Vec<Entry> = inside
+            .map(|(_, entry)| {
+                // A folded path may have another length, but never another number of parts.
+                let mut slashes = entry.path.iter().enumerate().filter(|(_, b)| **b == b'/');
+                let rest = slashes.nth(1).map_or(&b""[..], |(at, _)| &entry.path[at..]);
+                Entry {
+                    path: [to, rest].concat(),
+                    answer: entry.answer,
+                }
+            })
+            .collect();
+        for entry in moved {
+            self.put(entry.path, entry.answer);
         }
     }
 
@@ -279,6 +300,56 @@ pub(crate) fn look(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
     let mut book = Notebook::open(dir, opts)?;
     book.look(dir, opts)?;
     book.save()
+}
+
+/// Holds the note of private files while a connection's saved queries move, so that no sync judges
+/// them halfway. Drop it once they have moved.
+#[derive(Debug)]
+#[non_exhaustive]
+#[must_use = "the note is free again once this is dropped"]
+pub struct PrivateHold {
+    _book: Option<Notebook>,
+}
+
+impl PrivateHold {
+    /// For a folder that no team syncs, which has no note.
+    pub(crate) fn none() -> PrivateHold {
+        PrivateHold { _book: None }
+    }
+}
+
+/// How long a rename in the app waits for a sync to be done with the note, and for each git call.
+const RENAME_WAIT: Duration = Duration::from_secs(2);
+
+/// Notes that what is private in `queries/<old>/` is so in `queries/<new>/` too, with the user's
+/// answers. The old entries stay, as nothing has moved yet.
+pub(crate) fn carry(
+    dir: &Path,
+    old: &str,
+    new: &str,
+    opts: &GitOptions,
+) -> Result<PrivateHold, SyncError> {
+    let opts = &GitOptions {
+        lock_wait: opts.lock_wait.min(RENAME_WAIT),
+        timeout: opts.timeout.min(RENAME_WAIT),
+        ..opts.clone()
+    };
+    let mut book = Notebook::open(dir, opts)?;
+    book.look(dir, opts)?;
+    // The old rules say nothing of the new name, so what they alone hid is judged now.
+    let from = folded(format!("queries/{old}").as_bytes());
+    let mut files = sendable(dir, opts)?;
+    files.retain(|path| under(&folded(path), &from) && book.note.answer(path).is_none());
+    if let Some(head) = rev(dir, "HEAD", opts)? {
+        let files: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
+        let judged = book.note.head.as_deref();
+        for path in hidden_since(dir, judged, &head, &files, opts)? {
+            book.note.add(&path);
+        }
+    }
+    book.note.carry(&from, format!("queries/{new}").as_bytes());
+    book.save()?;
+    Ok(PrivateHold { _book: Some(book) })
 }
 
 /// Judges the new files of `dir` on commit `head` right after a landing put that there, so that what
@@ -624,6 +695,32 @@ mod tests {
         for path in ["queries/æble/οδος/a", "queries/Æble/οδοσ/a"] {
             assert_eq!(note.answer(path.as_bytes()), Some(Open), "{path}");
         }
+    }
+
+    #[test]
+    fn entries_are_carried_to_a_new_name_with_their_answers() {
+        let old: &[(&[u8], Answer)] = &[
+            (b"queries/", Open),
+            (b"queries/PG/private/", Kept),
+            (b"queries/pg/private/ask/", Open),
+            (b"queries/pg/a.local.sql", Kept),
+            (b"queries/pg2/other/", Kept),
+        ];
+        let mut all = note(None, old);
+        all.carry(b"queries/pg", b"queries/new");
+        let more: &[(&[u8], Answer)] = &[
+            (b"queries/new/private/", Kept),
+            (b"queries/new/private/ask/", Open),
+            (b"queries/new/a.local.sql", Kept),
+        ];
+        assert_eq!(all, note(None, &[old, more].concat()));
+
+        let mut whole = note(None, &[(b"queries/pg/", Kept), (b"queries/link", Open)]);
+        whole.carry(b"queries/pg", b"queries/new");
+        whole.carry(b"queries/link", b"queries/to");
+        assert_eq!(whole.answer(b"queries/new/x/y"), Some(Kept));
+        assert_eq!(whole.answer(b"queries/pg/x"), Some(Kept));
+        assert_eq!(whole.answer(b"queries/to/x"), Some(Open));
     }
 
     #[test]

@@ -353,6 +353,7 @@ mod team_failure;
 mod team_hooks;
 mod team_left_out;
 mod team_refusal;
+mod team_rename;
 mod team_session;
 mod team_sign_out;
 mod theme;

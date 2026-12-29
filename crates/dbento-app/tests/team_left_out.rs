@@ -70,15 +70,12 @@ fn the_chip_counts_them_and_a_row_says_why_until_the_line_is_gone(cx: &mut TestA
     );
     write(&fx.ws, ".gitignore", "*.db\n");
     touch(cx, &s);
-    wait_view(cx, &s, "sent", |v| {
+    wait_view(cx, &s, "synced", |v| {
         v.state == SyncState::Synced && !v.waiting && v.left_out.is_empty()
     });
     assert_eq!(chip(cx, &s), "Synced");
     assert!(!present(cx, s.win, "team-left-out"));
-    assert_eq!(
-        fx.origin_show("queries/b.sql").as_deref(),
-        Some("select 2;\n")
-    );
+    assert_eq!(fx.origin_show("queries/b.sql"), None, "nobody was asked");
 }
 
 #[gpui_kit::test]
