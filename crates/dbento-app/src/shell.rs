@@ -746,7 +746,7 @@ pub struct Shell {
     saved: SavedState,
     saving: bool,
     state_file: Arc<ChangeQueue<SavedState>>,
-    // Tables opened this session, newest first, for the palette.
+    // Tables opened in the open workspace, newest first, for the palette.
     recent_tables: Vec<TableRef>,
     requested: Option<PathBuf>,
     workspace: Option<Arc<Workspace>>,
@@ -3075,7 +3075,7 @@ impl Shell {
         .detach();
     }
 
-    /// The tables opened this session, newest first (at most 20).
+    /// The tables opened since the workspace was, newest first (at most 20).
     pub fn recent_tables(&self) -> &[TableRef] {
         &self.recent_tables
     }
@@ -4317,6 +4317,8 @@ impl Shell {
             }
         }
         self.follow_active(window, cx);
+        // Named by connection, so one left here could open a same-named table elsewhere.
+        self.recent_tables.clear();
         self.inspector.update(cx, |i, _| i.keep_tabs(&self.tabs));
         // The dock names an object of the old workspace, whose sidebar would answer its load.
         if self.dock == Dock::Definition {
