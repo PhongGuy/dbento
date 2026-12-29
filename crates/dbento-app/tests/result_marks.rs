@@ -114,6 +114,7 @@ fn stopped_by_new_run(rows: u32) -> StatementResult {
         session_gen: 0,
         count: CountState::Idle,
         after: Default::default(),
+        closed: false,
     }
 }
 

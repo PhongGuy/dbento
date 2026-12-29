@@ -246,6 +246,7 @@ fn a_stopped_statement_says_so() {
             session_gen: 0,
             count: CountState::Idle,
             after: Default::default(),
+            closed: false,
         })
     };
     assert_eq!(

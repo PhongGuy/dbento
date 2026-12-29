@@ -249,6 +249,10 @@ pub enum PaletteCommand {
     CancelQuery,
     /// Counts the shown result's rows, or cancels the running count.
     CountRows,
+    /// Closes the shown result.
+    CloseResult,
+    /// Closes every result of the active tab.
+    CloseAllResults,
     /// Drops the results of every other query tab.
     CloseOtherResults,
     /// Opens the new connection dialog.
@@ -287,7 +291,7 @@ pub enum PaletteCommand {
 
 impl PaletteCommand {
     /// Every command, in the order the Commands group lists them.
-    pub const ALL: [PaletteCommand; 28] = [
+    pub const ALL: [PaletteCommand; 30] = [
         Self::NewTab,
         Self::CloseTab,
         Self::SaveQuery,
@@ -299,6 +303,8 @@ impl PaletteCommand {
         Self::ToggleComment,
         Self::CancelQuery,
         Self::CountRows,
+        Self::CloseResult,
+        Self::CloseAllResults,
         Self::CloseOtherResults,
         Self::NewConnection,
         Self::NewIndex,
@@ -337,7 +343,9 @@ impl PaletteCommand {
             Self::ToggleComment => "Toggle line comment",
             Self::CancelQuery => "Cancel query",
             Self::CountRows => "Count rows",
-            Self::CloseOtherResults => "Close other results",
+            Self::CloseResult => "Close result",
+            Self::CloseAllResults => "Close all results",
+            Self::CloseOtherResults => "Close results in other tabs",
             Self::NewConnection => "New connection",
             Self::NewIndex => "New index\u{2026}",
             Self::ReloadWorkspace => "Reload dbento.toml",
@@ -357,8 +365,8 @@ impl PaletteCommand {
         }
     }
 
-    /// The keymap action it stands for; None for `KeyboardShortcuts`, `CloseOtherResults`,
-    /// `NewIndex`, the team commands and the two shell command ones.
+    /// The keymap action it stands for; None for `KeyboardShortcuts`, the three that
+    /// close results, `NewIndex`, the team commands and the two shell command ones.
     pub fn action(self) -> Option<Box<dyn Action>> {
         Some(match self {
             Self::NewTab => Box::new(keymap::NewTab),
@@ -383,6 +391,8 @@ impl PaletteCommand {
             Self::OpenSettings => Box::new(keymap::OpenSettings),
             Self::CheckForUpdates => Box::new(keymap::CheckForUpdates),
             Self::KeyboardShortcuts
+            | Self::CloseResult
+            | Self::CloseAllResults
             | Self::CloseOtherResults
             | Self::NewIndex
             | Self::JoinTeamWorkspace

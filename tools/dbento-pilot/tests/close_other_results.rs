@@ -1,4 +1,4 @@
-//! Close other results under gpui-pilot: from the tab menu and from the palette it empties
+//! Close results in other tabs under gpui-pilot: from the tab menu and from the palette it empties
 //! every other query tab's result but keeps each tab and its SQL, and the kept tab's result
 //! stays; a read parked at its row limit is ended and named in the notice.
 mod common;
@@ -132,15 +132,15 @@ async fn close_other_results_empties_the_other_tabs_but_keeps_their_sql() {
     click(&pilot, "title-search", json!({})).await;
     until(&pilot, "the palette", |t| find_node(t, "palette").is_some()).await;
     pilot
-        .ok("type", json!({ "text": "> close other results" }))
+        .ok("type", json!({ "text": "> close results in other tabs" }))
         .await;
     let tree = until(&pilot, "the command row", |t| {
-        row_named(t, "Close other results").is_some()
+        row_named(t, "Close results in other tabs").is_some()
     })
     .await;
     click(
         &pilot,
-        &row_named(&tree, "Close other results").unwrap(),
+        &row_named(&tree, "Close results in other tabs").unwrap(),
         json!({}),
     )
     .await;

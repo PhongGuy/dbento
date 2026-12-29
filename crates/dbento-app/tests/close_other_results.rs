@@ -1,4 +1,4 @@
-//! Close other results: every other query tab drops its results and keeps its SQL, unless
+//! Close results in other tabs: every other query tab drops its results and keeps its SQL, unless
 //! the tab is busy or holds work, which the notice then names.
 use std::cell::Cell;
 use std::rc::Rc;
