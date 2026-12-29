@@ -2,12 +2,13 @@
 //! connection there has the same name; a reload of the same folder leaves it working.
 use crate::derived_tabs::{install, tab_conns, with_shell};
 use crate::support::{
-    Started, app_sqlite, click_id, file_opened, label_of, name, palette_pick, palette_rows,
-    present, saved_query, started, wait_real,
+    LONG, Opened, Started, app_sqlite, click_id, file_opened, file_opened_in, fixture, label_of,
+    launched, name, palette_pick, palette_rows, present, saved_query, seed_state, started,
+    wait_real,
 };
 use dbento_app::palette::Mode;
 use dbento_app::shell::{STALE_DIALOG, STALE_LIST};
-use dbento_core::{Engine, HiddenColumn, RelationRef, WorkspaceItem};
+use dbento_core::{Engine, HiddenColumn, RelationKind, RelationRef, WorkspaceItem};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -65,7 +66,11 @@ fn hand_over(cx: &mut TestAppContext, s: &Started) -> tempfile::TempDir {
 
 fn assert_stale(cx: &mut TestAppContext, s: &Started, before: usize, says: &str) {
     assert_eq!(tab_conns(cx, s).len(), before, "nothing opened");
-    assert_eq!(label_of(cx, s.win, "notice").as_deref(), Some(says));
+    assert_eq!(
+        label_of(cx, s.win, "notice").as_deref(),
+        Some(says),
+        "the notice says why"
+    );
 }
 
 // Hands over the other file, runs `pick`, and expects no tab and the notice.
@@ -86,19 +91,28 @@ fn pick_first(cx: &mut TestAppContext, s: &Started) {
 
 fn ask_history(cx: &mut TestAppContext, s: &Started) {
     with_shell(cx, s, |sh, w, cx| sh.open_history("old", "SELECT 1", w, cx));
-    assert!(present(cx, s.win, "pick-connection-dialog"));
+    assert!(
+        present(cx, s.win, "pick-connection-dialog"),
+        "the picker asks"
+    );
 }
 
 fn ask_saved(cx: &mut TestAppContext, s: &Started) {
     let q = saved_query(cx, s, "queries/old/a.sql", "SELECT 2");
     with_shell(cx, s, |sh, w, cx| sh.open_saved(&q, w, cx));
-    assert!(present(cx, s.win, "pick-connection-dialog"));
+    assert!(
+        present(cx, s.win, "pick-connection-dialog"),
+        "the picker asks"
+    );
 }
 
 fn ask_new_tab(cx: &mut TestAppContext, s: &Started) {
     cx.update_window(s.win, |_, w, cx| w.press("ctrl-t", cx))
         .unwrap();
-    assert!(present(cx, s.win, "pick-connection-dialog"));
+    assert!(
+        present(cx, s.win, "pick-connection-dialog"),
+        "the picker asks"
+    );
 }
 
 fn palette(cx: &mut TestAppContext, s: &Started, typed: &str) {
@@ -195,9 +209,17 @@ fn changes_nothing(
     let dir = other.path().to_path_buf();
     with_shell(cx, &s, |sh, w, cx| sh.switch_workspace(dir, w, cx));
     let open = (s.shell).read_with(cx, |sh, _| sh.workspace().unwrap().dir().to_path_buf());
-    assert_eq!(open, std::fs::canonicalize(other.path()).unwrap());
+    assert_eq!(
+        open,
+        std::fs::canonicalize(other.path()).unwrap(),
+        "the second workspace is open"
+    );
     reply(cx, &s);
-    assert_eq!(std::fs::read_to_string(&toml).unwrap(), TREE);
+    assert_eq!(
+        std::fs::read_to_string(&toml).unwrap(),
+        TREE,
+        "its file is untouched"
+    );
     assert_stale(cx, &s, 0, STALE_DIALOG);
 }
 
@@ -303,5 +325,152 @@ fn a_late_ai_check_opens_no_session_in_another_workspace(cx: &mut TestAppContext
             });
         },
         |cx, s| click_id(cx, s.win, "ai-guidance-check"),
+    );
+}
+
+fn said(cx: &mut TestAppContext, win: gpui_kit::AnyWindowHandle) -> Option<String> {
+    label_of(cx, win, "notice")
+}
+
+#[gpui_kit::test]
+fn a_late_add_to_workspace_adds_no_other_file(cx: &mut TestAppContext) {
+    let target = tempfile::tempdir().unwrap();
+    let toml = target.path().join("dbento.toml");
+    std::fs::write(&toml, "dbento = 1\n").unwrap();
+    for native in [false, true] {
+        let (dir, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        seed_state(files.path(), &[target.path()], &[], &[]);
+        let o = file_opened_in(cx, files, &orders_file(dir.path()));
+        let (files, win, shell) = (o.files, o.win, o.shell);
+        let s = Started {
+            dir,
+            files,
+            win,
+            shell,
+        };
+        with_shell(cx, &s, |sh, w, cx| sh.add_to_workspace(w, cx));
+        wait_real(cx, "the picker", |cx| present(cx, win, "target-dialog"));
+        // The folder prompt is up when the other file arrives, or the picker still is.
+        if native {
+            click_id(cx, win, "target-choose");
+        }
+        let _other = hand_over(cx, &s);
+        if native {
+            let folder = target.path().to_path_buf();
+            cx.simulate_path_prompt_response(move |_| Some(vec![folder.clone()]));
+            cx.run_until_parked();
+        } else {
+            click_id(cx, win, ("target-row", 0usize));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&toml).unwrap(),
+            "dbento = 1\n",
+            "native prompt: {native}"
+        );
+        assert_eq!(
+            said(cx, win).as_deref(),
+            Some(STALE_DIALOG),
+            "native prompt: {native}"
+        );
+    }
+}
+
+const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a');";
+
+// Stages one edit in table t of the open workspace's `lite`.
+fn stage(cx: &mut TestAppContext, o: &Opened) {
+    o.open_relation(cx, "t", RelationKind::Table);
+    o.wait_browse(cx, "SELECT *\nFROM main.t\nORDER BY id ASC");
+    let m = o.model(cx);
+    assert!(
+        m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)),
+        "the cell stages"
+    );
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_late_disconnect_keeps_the_sessions_of_another_workspace(cx: &mut TestAppContext) {
+    let o = launched(cx, T, "");
+    stage(cx, &o);
+    let (shell, other) = (o.shell.clone(), fixture(T, ""));
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |sh, cx| sh.disconnect("lite", w, cx))
+    })
+    .unwrap();
+    assert!(present(cx, o.win, "confirm-dialog"), "the edit is at risk");
+    // Nothing is at risk any more when the switch comes, so only the old question is left.
+    o.model(cx).update(cx, |m, cx| m.revert_edits(cx));
+    let dir = other.dir.path().to_path_buf();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |sh, cx| sh.switch_workspace(dir, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let open = shell.read_with(cx, |sh, _| sh.workspace().unwrap().dir().to_path_buf());
+    assert_eq!(open, other.ws.dir(), "the second workspace is open");
+    stage(cx, &o);
+    click_id(cx, o.win, "discard-close");
+    let m = o.model(cx);
+    assert_eq!(
+        m.read_with(cx, |m, _| (m.edits().len(), m.events().is_some())),
+        (1, true),
+        "the edit and its session stay"
+    );
+    assert_eq!(said(cx, o.win).as_deref(), Some(STALE_DIALOG));
+}
+
+#[gpui_kit::test]
+fn a_late_unlock_leaves_another_file_read_only(cx: &mut TestAppContext) {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let o = file_opened(cx, &app_sqlite(dir.path()));
+    o.tab_on(cx, "app");
+    let tab = (o.shell).read_with(cx, |sh, _| sh.tab().unwrap().clone());
+    let m = tab.read_with(cx, |t, _| t.model().clone());
+    drop(tab);
+    o.run(cx, LONG);
+    wait_real(cx, "the running row", |cx| {
+        m.read_with(cx, |m, _| !m.results().is_empty() && m.running())
+    });
+    click_id(cx, o.win, "unlock-file");
+    assert!(
+        present(cx, o.win, "confirm-dialog"),
+        "the statement is at risk"
+    );
+    m.update(cx, |m, _| m.cancel());
+    o.idle(cx);
+    let path = app_sqlite(other.path());
+    o.open(cx, &path);
+    click_id(cx, o.win, "discard-close");
+    let writable = |cx: &mut TestAppContext| {
+        o.shell
+            .read_with(cx, |sh, _| sh.file().map(|f| (f.path.clone(), f.writable)))
+    };
+    // The unlock probes the file on another thread, so an accepted one shows only after a while.
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < until {
+        cx.run_until_parked();
+        assert_eq!(writable(cx), Some((path.clone(), false)), "still read-only");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(said(cx, o.win).as_deref(), Some(STALE_DIALOG));
+}
+
+#[gpui_kit::test]
+fn a_late_save_name_writes_no_file_in_another_workspace(cx: &mut TestAppContext) {
+    let s = started(cx, APP);
+    with_shell(cx, &s, |sh, w, cx| {
+        sh.open_sql("app", "SELECT 1", w, cx);
+        sh.save_active(w, cx);
+    });
+    wait_real(cx, "the name dialog", |cx| present(cx, s.win, "save-name"));
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("dbento.toml"), APP).unwrap();
+    let dir = other.path().to_path_buf();
+    with_shell(cx, &s, |sh, w, cx| sh.switch_workspace(dir, w, cx));
+    name(cx, &s, "mine");
+    assert!(
+        !other.path().join("queries").exists(),
+        "the closed tab's query is not saved there"
     );
 }

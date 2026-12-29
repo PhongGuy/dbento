@@ -6481,6 +6481,9 @@ impl Shell {
     /// then disconnects those tabs and catalogs; children share the parent's credentials. Close drops the staged edits and cancels the statements; the tabs
     /// stay open and reconnect on their next run.
     pub fn disconnect(&mut self, conn: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()) else {
+            return;
+        };
         // Open transactions on `conn` are settled first; the disconnect then starts over.
         let on_conn = self
             .tabs
@@ -6490,7 +6493,9 @@ impl Shell {
         if !open.is_empty() {
             let conn = conn.to_owned();
             return self.ask_txn(open, "Disconnecting", window, cx, move |shell, w, cx| {
-                shell.disconnect(&conn, w, cx)
+                if shell.still_in(&dir, STALE_DIALOG, w, cx) {
+                    shell.disconnect(&conn, w, cx);
+                }
             });
         }
         let ask = format!("Disconnect {conn}?");
@@ -6498,8 +6503,10 @@ impl Shell {
             return self.disconnect_now(conn, cx);
         };
         let conn = conn.to_owned();
-        self.ask_once(title, detail, "Keep", window, cx, move |shell, _, cx| {
-            shell.disconnect_now(&conn, cx)
+        self.ask_once(title, detail, "Keep", window, cx, move |shell, w, cx| {
+            if shell.still_in(&dir, STALE_DIALOG, w, cx) {
+                shell.disconnect_now(&conn, cx);
+            }
         });
     }
 
@@ -6594,9 +6601,10 @@ impl Shell {
     /// a folder chosen in a dialog, then offers to switch to it. Only that workspace's
     /// dbento.toml is written. Nothing outside a file session or once the pick is cancelled.
     pub fn add_to_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(file) = self.file.as_ref() else {
+        let (Some(file), Some(session)) = (&self.file, &self.workspace) else {
             return;
         };
+        let opened = session.dir().to_path_buf();
         let folders = self.saved.recent_workspaces.clone();
         // An empty group would be a heading over nothing, so it is left out.
         let groups = (!folders.is_empty())
@@ -6639,7 +6647,11 @@ impl Shell {
             let Some(dir) = dir else {
                 return;
             };
-            let _ = this.update_in(cx, |shell, window, cx| shell.add_file_to(&dir, window, cx));
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if shell.still_in(&opened, STALE_DIALOG, window, cx) {
+                    shell.add_file_to(&dir, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -6727,10 +6739,10 @@ impl Shell {
         let Some(file) = self.file.as_ref().filter(|f| !f.writable) else {
             return;
         };
-        let Some(conn) = (self.workspace.as_ref())
-            .and_then(|ws| ws.connections().first())
-            .map(|c| c.name().to_owned())
-        else {
+        let Some(ws) = self.workspace.clone() else {
+            return;
+        };
+        let Some(conn) = ws.connections().first().map(|c| c.name().to_owned()) else {
             return;
         };
         if self.unlocking || self.closing {
@@ -6746,7 +6758,11 @@ impl Shell {
             "Keep",
             window,
             cx,
-            move |shell, window, cx| shell.unlock_now(&conn, window, cx),
+            move |shell, window, cx| {
+                if shell.still_in(ws.dir(), STALE_DIALOG, window, cx) {
+                    shell.unlock_now(&conn, window, cx);
+                }
+            },
         );
     }
 
