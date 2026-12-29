@@ -136,6 +136,40 @@ async fn json_tells_a_partial_insert_and_marks_it() {
 }
 
 #[tokio::test]
+async fn a_bulk_write_that_fails_inside_exits_with_its_error() {
+    let db = mongo_db().await;
+    let ws = workspace(&db, MgUser::Writer, &[]);
+    let bulk = |first: i32| {
+        let ops = [first, first + 1, first]
+            .map(|id| format!("{{insert: 0, document: {{_id: {id}}}}}"))
+            .join(", ");
+        format!(
+            "db.getSiblingDB('admin').runCommand({{bulkWrite: 1, ops: [{ops}], \
+             nsInfo: [{{ns: '{}.w'}}]}})",
+            db.database()
+        )
+    };
+    let run = |text: &str, format: &str| {
+        let args = ["query", "mg", text, "--yes", "--format", format];
+        dbento_in(&db, MgUser::Writer, &ws, &args)
+    };
+    let (code, out, err) = run(&bulk(1), "table");
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains("nErrors"), "the reply shows: {out}");
+    assert!(err.contains("operation 3 of 3 failed: E11000"), "{err}");
+    assert!(err.contains("reported 2 inserted"), "{err}");
+
+    let (code, out, err) = run(&bulk(5), "json");
+    assert_eq!(code, 1, "{err}");
+    let error = &statements(&out)[0]["error"];
+    assert_eq!(error["code"], "11000", "{out}");
+    assert_eq!(error["write_unconfirmed"], true, "{out}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("reported 2 inserted"), "{message}");
+    assert_eq!(db.count("w").await, 4);
+}
+
+#[tokio::test]
 async fn a_saved_js_file_runs_and_a_sql_file_is_refused() {
     let db = mongo_db().await;
     let files = [

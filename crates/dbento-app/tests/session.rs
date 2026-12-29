@@ -315,7 +315,7 @@ fn restored_untitled_tabs_are_numbered_in_restore_order(cx: &mut TestAppContext)
 // Opens a value tab on key `k` of DB 0, as the explorer's OpenKey does; it becomes active.
 fn open_key_tab(cx: &mut TestAppContext, win: AnyWindowHandle, shell: &Entity<Shell>) {
     cx.update_window(win, |_, w, cx| {
-        shell.update(cx, |s, cx| s.open_key(0, 0, b"k".to_vec(), w, cx))
+        shell.update(cx, |s, cx| s.open_key("lite", 0, b"k".to_vec(), w, cx))
     })
     .unwrap();
     cx.run_until_parked();

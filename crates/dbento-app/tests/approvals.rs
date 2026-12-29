@@ -4,22 +4,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::support::{Started, answer_id, click_id, label_of, present, started, wait_real};
 use dbento_app::app::AppPaths;
 use dbento_app::approvals::{
-    AGAIN_NOTE, ANSWER_HOLD, APPROVAL_POLL, CHANGED_NOTE, Countdown, answered_elsewhere_notice,
-    approve_is_danger, approved_notice, class_label, countdown, countdown_line, denied_notice,
-    headline, next_pending, pending_count, too_late_notice,
+    AGAIN_NOTE, ANSWER_HOLD, APPROVAL_POLL, CHANGED_NOTE, Countdown, Standing,
+    answered_elsewhere_notice, approve_is_danger, approved_notice, class_label, countdown,
+    countdown_line, denied_notice, headline, next_pending, pending_count, read_again,
+    standing_after, too_late_notice,
 };
 use dbento_app::confirm::DIALOG_TOP;
+use dbento_app::ssh_prompt::ask_ssh_prompt;
 use dbento_app::ui::NoticeKind;
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Engine, Secret, SessionOptions, SshEnv,
-    SshHome, StatePaths, Unguarded, Verdict, Withdraw, Workspace, Writes, connect,
+    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Engine, RunOutcome, Secret,
+    SessionOptions, SshEnv, SshHome, StatePaths, Unguarded, Verdict, Withdraw, Workspace, Writes,
+    connect,
 };
 use dbento_testkit::SSH_PASSWORD;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AppContext as _, Hsla, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
-    MouseDownEvent, MouseUpEvent, ParentElement as _, TestAppContext, VisualTestContext, px,
+    MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, PlatformInput, Point, TestAppContext,
+    VisualTestContext, px,
 };
 
 // `lite` is production through its red tag; `calm` is untagged.
@@ -305,9 +309,48 @@ fn approve_is_red_only_for_production_or_unguarded_writes() {
 #[test]
 fn the_approved_notice_says_what_to_do_next() {
     assert_eq!(
-        approved_notice().text.to_string(),
+        approved_notice(Standing::Same).text.to_string(),
         "Approved. A waiting AI call runs it now; otherwise ask your AI to retry the same call."
     );
+}
+
+const CHANGED_SINCE: &str = ", but the connection has changed since the AI asked, and the approval does not cover it as it is now. The AI has to ask again.";
+const GONE_SINCE: &str = ", but the connection cannot be found or its workspace cannot be opened, so the AI cannot run this now.";
+const LOCKED_SINCE: &str = ", but the connection is read-only now, so the AI cannot write to it.";
+const ONLY_A_SESSION: &str = ". A waiting AI call runs it only if the connection still reaches the target you approved. If no call is waiting, ask your AI to retry the same call.";
+
+#[test]
+fn both_approved_notices_say_where_the_connection_stands() {
+    for (standing, rest, kind) in [
+        (Standing::Changed, CHANGED_SINCE, NoticeKind::Warning),
+        (Standing::Gone, GONE_SINCE, NoticeKind::Warning),
+        (Standing::ReadOnly, LOCKED_SINCE, NoticeKind::Warning),
+        (Standing::NeedsSession, ONLY_A_SESSION, NoticeKind::Success),
+    ] {
+        let here = approved_notice(standing);
+        assert_eq!((here.text, here.kind), (format!("Approved{rest}"), kind));
+        let there = answered_elsewhere_notice(Verdict::Approved, standing);
+        let text = format!("Already approved in another window{rest}");
+        assert_eq!((there.text, there.kind), (text, kind));
+        assert_eq!(
+            answered_elsewhere_notice(Verdict::Denied, standing).text,
+            DENIED_ELSEWHERE,
+            "a denial says nothing about the connection"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_read_that_hangs_or_fails_keeps_the_last_standing() {
+    use std::future::{pending, ready};
+    let hung = standing_after(pending(), ready(()), Standing::Changed).await;
+    assert_eq!(hung, Standing::Changed, "the cap ends a hung read");
+    let failed = standing_after(ready(None), pending(), Standing::Gone).await;
+    assert_eq!(failed, Standing::Gone, "a failed read tells nothing new");
+    let ws = tempfile::tempdir().unwrap();
+    let read = shown_for(ws.path(), "pg");
+    let fresh = standing_after(ready(Some(read)), pending(), Standing::Same).await;
+    assert_eq!(fresh, Standing::Gone, "a fresh reading decides");
 }
 
 #[gpui_kit::test]
@@ -639,7 +682,7 @@ const ANSWERED_ELSEWHERE: &str = "Already answered in another window.";
 
 #[test]
 fn the_answered_elsewhere_notice_names_only_what_the_store_shows() {
-    let text = |v| answered_elsewhere_notice(v).text;
+    let text = |v| answered_elsewhere_notice(v, Standing::Same).text;
     assert_eq!(text(Verdict::Approved), APPROVED_ELSEWHERE);
     assert_eq!(text(Verdict::Denied), DENIED_ELSEWHERE);
     assert_eq!(text(Verdict::Unknown), ANSWERED_ELSEWHERE);
@@ -1018,6 +1061,150 @@ fn approve_stays_enabled_on_a_changed_connection(cx: &mut TestAppContext) {
     assert_eq!(store(&s).claim(&other).unwrap(), Claim::None);
 }
 
+fn remove_calm(s: &Started) {
+    write_toml(
+        s,
+        &TOML.replace("[connections.calm]", "[connections.other]"),
+    );
+}
+fn lock_calm(s: &Started) {
+    write_toml(
+        s,
+        &TOML.replace("path = \"c.db\"", "path = \"c.db\"\nread_only = true"),
+    );
+}
+
+/// `change` happens under an open dialog, seen by a poll before the click only when `polled`; the
+/// notice after Approve must read `notice`, and the approval is stored all the same.
+fn approving_after(cx: &mut TestAppContext, change: fn(&Started), polled: bool, notice: &str) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    change(&s);
+    if polled {
+        tick(cx);
+    }
+    // `answer_id` stays inside one poll, so an unpolled change is still unseen at the click.
+    let seen = present(cx, s.win, "approval-changed") || present(cx, s.win, "approval-unknown");
+    assert_eq!(seen, polled, "whether the dialog shows the change");
+    answer_id(cx, s.win, "approval-approve");
+    let shown = label_of(cx, s.win, "notice");
+    assert_eq!(shown.as_deref(), Some(notice), "the notice after Approve");
+    let claim = store(&s).claim(r.id()).unwrap();
+    assert_eq!(claim, Claim::Granted, "the approval is stored all the same");
+}
+
+#[gpui_kit::test]
+fn approving_a_changed_connection_says_the_ai_must_ask_again(cx: &mut TestAppContext) {
+    approving_after(cx, swap_calm, true, &format!("Approved{CHANGED_SINCE}"));
+}
+
+#[gpui_kit::test]
+fn a_change_between_the_last_poll_and_the_click_shows_in_the_notice(cx: &mut TestAppContext) {
+    approving_after(cx, swap_calm, false, &format!("Approved{CHANGED_SINCE}"));
+}
+
+#[gpui_kit::test]
+fn a_connection_locked_just_before_the_click_shows_in_the_notice(cx: &mut TestAppContext) {
+    approving_after(cx, lock_calm, false, &format!("Approved{LOCKED_SINCE}"));
+}
+
+#[gpui_kit::test]
+fn approving_a_connection_locked_and_moved_says_it_is_read_only(cx: &mut TestAppContext) {
+    let lock_and_move = |s: &Started| {
+        let line = "path = \"lite.db\"\nread_only = true";
+        write_toml(s, &TOML.replace("path = \"c.db\"", line));
+    };
+    approving_after(cx, lock_and_move, true, &format!("Approved{LOCKED_SINCE}"));
+}
+
+#[gpui_kit::test]
+fn approving_a_removed_connection_says_it_cannot_run(cx: &mut TestAppContext) {
+    approving_after(cx, remove_calm, true, &format!("Approved{GONE_SINCE}"));
+}
+
+#[gpui_kit::test]
+fn a_removal_between_the_last_poll_and_the_click_shows_in_the_notice(cx: &mut TestAppContext) {
+    approving_after(cx, remove_calm, false, &format!("Approved{GONE_SINCE}"));
+}
+
+/// Another window approves, then `change` happens; this window learns of the approval from its
+/// own late Deny when `clicks`, else from its poll.
+fn approved_elsewhere_after(
+    cx: &mut TestAppContext,
+    change: fn(&Started),
+    clicks: bool,
+    rest: &str,
+) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", DELETE1, vec![], 1);
+    open_dialog(cx, &s);
+    store(&s).decide(r.id(), Decision::Approve).unwrap();
+    change(&s);
+    if clicks {
+        answer_id(cx, s.win, "approval-deny");
+    } else {
+        tick(cx);
+    }
+    assert!(!present(cx, s.win, "approval-dialog"), "the dialog closes");
+    let notice = format!("Already approved in another window{rest}");
+    let shown = label_of(cx, s.win, "notice");
+    assert_eq!(shown, Some(notice), "the notice on their approval");
+}
+
+#[gpui_kit::test]
+fn a_late_answer_after_an_approval_elsewhere_shows_the_change(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, swap_calm, true, CHANGED_SINCE);
+}
+
+#[gpui_kit::test]
+fn a_late_answer_after_an_approval_elsewhere_shows_the_removal(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, remove_calm, true, GONE_SINCE);
+}
+
+#[gpui_kit::test]
+fn a_dialog_closed_by_an_approval_elsewhere_shows_the_change(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, swap_calm, false, CHANGED_SINCE);
+}
+
+#[gpui_kit::test]
+fn a_dialog_closed_by_an_approval_elsewhere_shows_the_removal(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, remove_calm, false, GONE_SINCE);
+}
+
+#[gpui_kit::test]
+fn an_approval_elsewhere_of_a_connection_locked_since_says_so(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, lock_calm, false, LOCKED_SINCE);
+}
+
+const RUNS_NOW: &str =
+    ". A waiting AI call runs it now; otherwise ask your AI to retry the same call.";
+
+/// The AI's call takes the grant, so its write ran on the connection as it was approved.
+fn take(s: &Started) {
+    let id = unfiled(s).id().to_owned();
+    let claim = store(s).claim(&id).unwrap();
+    assert_eq!(claim, Claim::Granted, "the call runs");
+}
+fn take_and_swap(s: &Started) {
+    take(s);
+    swap_calm(s);
+}
+fn take_and_remove(s: &Started) {
+    take(s);
+    remove_calm(s);
+}
+
+#[gpui_kit::test]
+fn a_change_after_the_write_ran_is_not_in_the_notice(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, take_and_swap, false, RUNS_NOW);
+}
+
+#[gpui_kit::test]
+fn a_removal_after_the_write_ran_is_not_in_the_notice(cx: &mut TestAppContext) {
+    approved_elsewhere_after(cx, take_and_remove, true, RUNS_NOW);
+}
+
 #[gpui_kit::test]
 fn a_reading_that_changes_keeps_the_typed_reason_and_the_focus(cx: &mut TestAppContext) {
     let s = started(cx, TOML);
@@ -1224,9 +1411,32 @@ fn a_key_on_a_focused_button_waits_like_a_click(cx: &mut TestAppContext) {
 enum Half {
     MouseDown,
     MouseUp,
+    RightDown,
+    RightUp,
     /// Never marked as held, as on X11, where a repeat looks like a first press.
     KeyDown(&'static str),
+    /// Marked as held, as Wayland, macOS and Windows mark a repeat.
+    KeyRepeat(&'static str),
     KeyUp(&'static str),
+}
+
+fn mouse_down(button: MouseButton, position: Point<Pixels>) -> PlatformInput {
+    MouseDownEvent {
+        button,
+        position,
+        click_count: 1,
+        ..Default::default()
+    }
+    .to_platform_input()
+}
+fn mouse_up(button: MouseButton, position: Point<Pixels>) -> PlatformInput {
+    MouseUpEvent {
+        button,
+        position,
+        click_count: 1,
+        ..Default::default()
+    }
+    .to_platform_input()
 }
 
 fn send(cx: &mut TestAppContext, s: &Started, half: Half) {
@@ -1235,18 +1445,14 @@ fn send(cx: &mut TestAppContext, s: &Started, half: Half) {
         w.render_frame(cx);
         let position = w.find("approval-approve").bounds().center();
         let input = match half {
-            Half::MouseDown => MouseDownEvent {
-                button: MouseButton::Left,
-                position,
-                click_count: 1,
-                ..Default::default()
-            }
-            .to_platform_input(),
-            Half::MouseUp => MouseUpEvent {
-                button: MouseButton::Left,
-                position,
-                click_count: 1,
-                ..Default::default()
+            Half::MouseDown => mouse_down(MouseButton::Left, position),
+            Half::MouseUp => mouse_up(MouseButton::Left, position),
+            Half::RightDown => mouse_down(MouseButton::Right, position),
+            Half::RightUp => mouse_up(MouseButton::Right, position),
+            Half::KeyRepeat(key) => KeyDownEvent {
+                keystroke: stroke(key),
+                is_held: true,
+                prefer_character_input: false,
             }
             .to_platform_input(),
             Half::KeyDown(key) => KeyDownEvent {
@@ -1289,6 +1495,7 @@ fn a_warning_voids(cx: &mut TestAppContext, down: Half, up: Half) {
     cx.executor().advance_clock(ANSWER_HOLD);
     send(cx, &s, up);
     unanswered(cx, &s, &r, "by a press from before the warning");
+    cx.executor().advance_clock(ANSWER_HOLD);
     send(cx, &s, down);
     send(cx, &s, up);
     assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
@@ -1320,6 +1527,7 @@ fn a_held_key_never_answers(cx: &mut TestAppContext, key: &'static str) {
     }
     send(cx, &s, Half::KeyUp(key));
     unanswered(cx, &s, &r, "by a key held since the hold");
+    cx.executor().advance_clock(ANSWER_HOLD);
     send(cx, &s, Half::KeyDown(key));
     send(cx, &s, Half::KeyUp(key));
     assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
@@ -1350,26 +1558,298 @@ fn a_held_key_whose_focus_moved_answers_nothing(cx: &mut TestAppContext) {
     send(cx, &s, Half::KeyDown("enter"));
     send(cx, &s, Half::KeyUp("enter"));
     unanswered(cx, &s, &r, "by a key held while the focus moved");
+    cx.executor().advance_clock(ANSWER_HOLD);
     send(cx, &s, Half::KeyDown("enter"));
     send(cx, &s, Half::KeyUp("enter"));
     assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+fn activate(cx: &mut TestAppContext, s: &Started) {
+    cx.update_window(s.win, |_, w, _| w.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.is_window_active(), "the window is active");
+    })
+    .unwrap();
+}
+
+/// A whole press, `down` and `up`, that must answer once the hold is over.
+fn answers(cx: &mut TestAppContext, s: &Started, r: &ApprovalRequest, down: Half, up: Half) {
+    cx.executor().advance_clock(ANSWER_HOLD);
+    send(cx, s, down);
+    send(cx, s, up);
+    assert!(store(s).answered(r.id()).unwrap(), "a fresh press answers");
+}
+
+const ENTER: (Half, Half) = (Half::KeyDown("enter"), Half::KeyUp("enter"));
+
+#[gpui_kit::test]
+fn a_second_button_never_revives_a_void_press(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = note_cleared(cx, &s);
+    send(cx, &s, Half::MouseDown);
+    cx.executor().advance_clock(ANSWER_HOLD);
+    send(cx, &s, Half::RightDown);
+    send(cx, &s, Half::MouseUp);
+    unanswered(cx, &s, &r, "by the press from the hold");
+    send(cx, &s, Half::RightUp);
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+#[gpui_kit::test]
+fn another_button_pressed_elsewhere_voids_the_press(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    send(cx, &s, Half::MouseDown);
+    cx.update_window(s.win, |_, w, cx| {
+        let corner = gpui_kit::point(px(2.), px(2.));
+        w.dispatch_event(mouse_down(MouseButton::Middle, corner), cx);
+    })
+    .unwrap();
+    send(cx, &s, Half::MouseUp);
+    unanswered(cx, &s, &r, "by a press another button broke into");
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+#[gpui_kit::test]
+fn another_button_coming_up_answers_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    send(cx, &s, Half::MouseDown);
+    send(cx, &s, Half::RightUp);
+    unanswered(cx, &s, &r, "by the right button");
+    send(cx, &s, Half::MouseUp);
+    unanswered(cx, &s, &r, "by what is left of the press");
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+#[gpui_kit::test]
+fn a_window_that_becomes_active_starts_the_hold_again(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    activate(cx, &s);
+    send(cx, &s, Half::MouseDown);
+    send(cx, &s, Half::MouseUp);
+    unanswered(cx, &s, &r, "by the click that came with the window");
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+/// Enter was held in another window; its first repeat here comes long after the hold.
+#[gpui_kit::test]
+fn the_first_key_after_the_window_arrives_is_void_however_late(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    activate(cx, &s);
+    cx.executor().advance_clock(ANSWER_HOLD);
+    send(cx, &s, ENTER.0);
+    send(cx, &s, ENTER.1);
+    unanswered(cx, &s, &r, "by a key held in another window");
+    answers(cx, &s, &r, ENTER.0, ENTER.1);
+}
+
+#[gpui_kit::test]
+fn a_focus_moved_after_the_arrival_makes_the_first_key_count(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    activate(cx, &s);
+    cx.update_window(s.win, |_, w, cx| w.press("shift-tab", cx))
+        .unwrap();
+    focus_approve(cx, &s);
+    answers(cx, &s, &r, ENTER.0, ENTER.1);
+}
+
+/// Opens a plain dialog over the approval dialog, closes it again and lets both animations end.
+fn covered_and_back(cx: &mut TestAppContext, s: &Started) {
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            cx.update_window(s.win, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+    };
+    cx.update_window(s.win, |_, w, cx| {
+        w.open_dialog(cx, |dialog, _, _| dialog.child("on top"));
+    })
+    .unwrap();
+    settle(cx);
+    cx.update_window(s.win, |_, w, cx| {
+        assert_eq!(w.find("approval-approve").focused(), Some(false), "covered");
+        w.close_dialog(cx);
+    })
+    .unwrap();
+    settle(cx);
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("approval-approve").focused(), Some(true), "back");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_dialog_closing_on_top_voids_the_first_key(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    covered_and_back(cx, &s);
+    cx.executor().advance_clock(ANSWER_HOLD);
+    send(cx, &s, ENTER.0);
+    send(cx, &s, ENTER.1);
+    unanswered(cx, &s, &r, "by a key held in the dialog on top");
+    answers(cx, &s, &r, ENTER.0, ENTER.1);
+}
+
+/// Enter in the prompt's field closes it with an exit animation: it covers nothing more at once,
+/// but the focus comes back only when the animation ends.
+#[gpui_kit::test]
+fn a_click_while_the_dialog_on_top_is_leaving_answers_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    let asked =
+        dbento_core::SshPromptRequest::new("tun", "me", None, "", "", &[("Code: ", true)]).unwrap();
+    let answer = cx
+        .update_window(s.win, |_, w, cx| ask_ssh_prompt(&asked, w, cx))
+        .unwrap();
+    for _ in 0..4 {
+        cx.run_until_parked();
+        cx.update_window(s.win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(100));
+    }
+    cx.update_window(s.win, |_, w, cx| {
+        assert!(w.try_find("ssh-prompt-login").is_some(), "covered");
+        assert_eq!(w.find("approval-approve").focused(), Some(false), "behind");
+        w.press("enter", cx);
+    })
+    .unwrap();
+    assert!(answer.try_recv().is_ok(), "the prompt is answered");
+    send(cx, &s, Half::MouseDown);
+    send(cx, &s, Half::MouseUp);
+    unanswered(cx, &s, &r, "by a click right after the prompt closed");
+    // The animation ends and the focus comes back, which starts the hold once more.
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(s.win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+/// A press beside the content, on the dialog's edge or the backdrop, costs a later click nothing.
+#[gpui_kit::test]
+fn a_press_beside_the_content_leaves_the_next_click_good(cx: &mut TestAppContext) {
+    for edge in [true, false] {
+        let s = started(cx, TOML);
+        let r = settled(cx, &s);
+        cx.update_window(s.win, |_, w, cx| {
+            let origin = w.find("approval-dialog").bounds().origin;
+            let at = if edge {
+                origin - gpui_kit::point(px(4.), px(-40.))
+            } else {
+                gpui_kit::point(px(2.), px(2.))
+            };
+            w.dispatch_event(mouse_down(MouseButton::Left, at), cx);
+            w.dispatch_event(mouse_up(MouseButton::Left, at), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+    }
+}
+
+/// X11 sends the repeats of a held key as an up and a down, which can arrive apart.
+fn a_split_repeat_never_answers(cx: &mut TestAppContext, seen_down: bool) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    if seen_down {
+        // Back in step with the poll, so the hold starts as the tick ends.
+        cx.executor().advance_clock(APPROVAL_POLL - ANSWER_HOLD);
+        swap_calm(&s);
+        tick(cx);
+        cx.update_window(s.win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        send(cx, &s, ENTER.0);
+    }
+    let gap = ANSWER_HOLD - Duration::from_millis(1);
+    for _ in 0..3 {
+        send(cx, &s, ENTER.1);
+        cx.executor().advance_clock(gap);
+        send(cx, &s, ENTER.0);
+    }
+    send(cx, &s, ENTER.1);
+    unanswered(cx, &s, &r, "by a split repeat");
+    answers(cx, &s, &r, ENTER.0, ENTER.1);
+}
+
+#[gpui_kit::test]
+fn a_split_repeat_of_a_void_key_stays_void(cx: &mut TestAppContext) {
+    a_split_repeat_never_answers(cx, true);
+}
+
+#[gpui_kit::test]
+fn a_split_repeat_of_a_key_never_seen_down_stays_void(cx: &mut TestAppContext) {
+    a_split_repeat_never_answers(cx, false);
+}
+
+#[gpui_kit::test]
+fn a_repeat_of_a_key_never_seen_down_is_void(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    send(cx, &s, Half::KeyRepeat("enter"));
+    send(cx, &s, ENTER.1);
+    unanswered(cx, &s, &r, "by a key held since before");
+    answers(cx, &s, &r, ENTER.0, ENTER.1);
+}
+
+/// The focus comes back and a click follows with no paint between them.
+#[gpui_kit::test]
+fn an_arrival_no_paint_has_seen_voids_the_click(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    cx.update_window(s.win, |_, w, cx| {
+        let position = w.find("approval-approve").bounds().center();
+        let approve = w.focused(cx).unwrap();
+        w.blur(cx);
+        w.render_frame(cx);
+        w.focus(&approve, cx);
+        w.dispatch_event(mouse_down(MouseButton::Left, position), cx);
+        w.dispatch_event(mouse_up(MouseButton::Left, position), cx);
+    })
+    .unwrap();
+    unanswered(cx, &s, &r, "by a click on a dialog that just came back");
+    answers(cx, &s, &r, Half::MouseDown, Half::MouseUp);
+}
+
+/// A screen reader's or a driver's click is a left press with no paint inside it, and moves the
+/// focus onto the button as it goes down.
+#[gpui_kit::test]
+fn a_synthetic_click_answers_after_the_hold(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = settled(cx, &s);
+    cx.update_window(s.win, |_, w, cx| {
+        w.press("shift-tab", cx);
+        w.render_frame(cx);
+        let focused = w.find("approval-approve").focused();
+        assert_eq!(focused, Some(false), "the focus is elsewhere");
+        let position = w.find("approval-approve").bounds().center();
+        w.dispatch_event(mouse_down(MouseButton::Left, position), cx);
+        w.dispatch_event(mouse_up(MouseButton::Left, position), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(store(&s).answered(r.id()).unwrap(), "the click answers");
 }
 
 /// The window goes inactive and back while `down` is held; a held key then repeats.
 fn an_inactive_window_voids(cx: &mut TestAppContext, down: Half, up: Half) {
     let s = started(cx, TOML);
     let r = settled(cx, &s);
-    let activate = |cx: &mut TestAppContext| {
-        cx.update_window(s.win, |_, w, _| w.activate_window())
-            .unwrap();
-        cx.run_until_parked();
-        cx.update_window(s.win, |_, w, cx| {
-            w.render_frame(cx);
-            assert!(w.is_window_active(), "the window is active");
-        })
+    activate(cx, &s);
+    // The arrival's own hold and void first key are over before the press under test.
+    cx.executor().advance_clock(ANSWER_HOLD);
+    cx.update_window(s.win, |_, w, cx| w.press("shift-tab", cx))
         .unwrap();
-    };
-    activate(cx);
+    focus_approve(cx, &s);
     send(cx, &s, down);
     VisualTestContext::from_window(s.win, cx).deactivate_window();
     cx.update_window(s.win, |_, w, cx| {
@@ -1377,7 +1857,7 @@ fn an_inactive_window_voids(cx: &mut TestAppContext, down: Half, up: Half) {
         w.render_frame(cx);
     })
     .unwrap();
-    activate(cx);
+    activate(cx, &s);
     if matches!(down, Half::KeyDown(_)) {
         send(cx, &s, down);
     }
@@ -1388,6 +1868,7 @@ fn an_inactive_window_voids(cx: &mut TestAppContext, down: Half, up: Half) {
         &r,
         "by a press from before the window went inactive",
     );
+    cx.executor().advance_clock(ANSWER_HOLD);
     send(cx, &s, down);
     send(cx, &s, up);
     assert!(store(&s).answered(r.id()).unwrap(), "a fresh press answers");
@@ -1600,10 +2081,24 @@ async fn a_tunnel_reads_as_changed_only_when_its_settings_did() {
         s.request
     );
     assert_eq!((s.engine, s.changed), (Some(Engine::Postgres), false));
+    assert_eq!(s.standing(), Standing::NeedsSession);
     let edited = text.replace("tls = \"off\"", "tls = \"off\"\nstatement_timeout = \"5s\"");
     assert_ne!(edited, text);
     std::fs::write(&toml, edited).unwrap();
-    assert!(next_pending(store.dir()).unwrap().changed);
+    let s = next_pending(store.dir()).unwrap();
+    assert!(s.changed);
+    assert_eq!(s.standing(), Standing::Changed);
+    // A call that only took the approval may still be refused once its session is up; one that
+    // ran is settled.
+    std::fs::write(&toml, &text).unwrap();
+    store.decide(r.id(), Decision::Approve).unwrap();
+    let (claim, _, ticket) = store.claim_run(r.id()).unwrap();
+    assert_eq!(claim, Claim::Granted);
+    let taken = read_again(store.dir(), r.clone()).unwrap();
+    assert_eq!(taken.standing(), Standing::NeedsSession);
+    store.record_run(&ticket.unwrap(), RunOutcome::Ran).unwrap();
+    let ran = read_again(store.dir(), r).unwrap();
+    assert_eq!(ran.standing(), Standing::Same);
 }
 
 const RLO_SQL: &str = "DELETE FROM t WHERE id = 1 \u{202E}-- x";
@@ -1723,7 +2218,7 @@ fn the_countdown_line_reads_as_the_dialog_shows_it() {
 
 #[test]
 fn a_withdrawn_request_says_the_ai_stopped_waiting() {
-    let n = answered_elsewhere_notice(Verdict::Withdrawn);
+    let n = answered_elsewhere_notice(Verdict::Withdrawn, Standing::Same);
     assert_eq!(n.text, WITHDRAWN);
     assert_eq!(n.kind, NoticeKind::Info);
     assert_eq!(too_late_notice().text, TOO_LATE);
