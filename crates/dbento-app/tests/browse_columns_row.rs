@@ -2,9 +2,11 @@
 use crate::support::filter::{
     FIELD, browsed, conditions, grid_focused, landed, open_field, pane, typed,
 };
-use crate::support::{Opened, click_id, exec, label_of, present, wait_real};
+use crate::support::{Opened, click_id, exec, label_of, opened, present, wait_real};
+use dbento_app::palette::Mode;
 use dbento_app::results_pane::ResultView;
 use dbento_app::settings_store;
+use dbento_app::tab_model::TabModel;
 use dbento_core::{Browse, RelationRef};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Focusable as _, TestAppContext};
@@ -494,4 +496,221 @@ fn the_grid_gives_its_focus_to_the_where_bar_only_when_no_rows_come(cx: &mut Tes
     assert!(model.update(cx, |m, cx| m.apply_filter("nosuch = 1", cx)));
     wait_real(cx, "the error", |cx| present(cx, o.win, "result-error"));
     where_bar_takes_the_keys(cx, &o);
+}
+
+/// Runs for a second or so before it answers.
+const SLOW: &str = "(WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
+                    WHERE x < 4000000) SELECT count(*) FROM r) > 0";
+
+/// Opens the palette in the active window, since an inactive one is told of no focus.
+fn open_palette(cx: &mut TestAppContext, o: &Opened) {
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        w.activate_window();
+        shell.update(cx, |s, cx| s.open_palette(Mode::All, w, cx));
+    })
+    .unwrap();
+}
+/// Opens the palette over the run on its way, and closes it once the rows are in.
+fn palette_over_the_run(cx: &mut TestAppContext, o: &Opened) {
+    let model = o.model(cx);
+    open_palette(cx, o);
+    let waits = model.read_with(cx, |m, _| m.running() && m.results().is_empty());
+    assert!(waits, "the palette opens before the rows");
+    wait_real(cx, "the rows", |cx| {
+        model.read_with(cx, |m, _| {
+            !m.running() && m.results().first().is_some_and(|r| r.store.rows() == 3)
+        })
+    });
+    cx.simulate_keystrokes(o.win, "escape");
+    wait_real(cx, "the close", |cx| !present(cx, o.win, "palette"));
+}
+
+#[gpui_kit::test]
+fn a_palette_closed_after_the_rows_landed_gives_the_grid_its_keys(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    click_id(cx, o.win, "cell-0-1");
+    let model = o.model(cx);
+    assert!(model.update(cx, |m, cx| m.apply_filter(SLOW, cx)));
+    palette_over_the_run(cx, &o);
+    assert!(grid_focused(cx, &o));
+}
+
+#[gpui_kit::test]
+fn a_palette_over_a_query_gives_the_grid_its_keys(cx: &mut TestAppContext) {
+    let o = opened(cx, crate::support::filter::T, "", 0);
+    o.run(cx, "SELECT id FROM t");
+    o.idle(cx);
+    click_id(cx, o.win, "cell-0-0");
+    assert!(grid_focused(cx, &o));
+    let model = o.model(cx);
+    let sql = format!("SELECT id FROM t WHERE {SLOW}");
+    assert!(model.update(cx, |m, cx| m.request_run(sql, cx)));
+    palette_over_the_run(cx, &o);
+    assert!(grid_focused(cx, &o));
+}
+
+#[gpui_kit::test]
+fn a_palette_closed_after_a_run_failed_gives_the_where_bar_its_keys(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    let model = o.model(cx);
+    click_id(cx, o.win, "cell-0-1");
+    open_palette(cx, &o);
+    assert!(present(cx, o.win, "palette"), "over the grid");
+    assert!(model.update(cx, |m, cx| m.apply_filter("nosuch = 1", cx)));
+    wait_real(cx, "the error", |cx| present(cx, o.win, "result-error"));
+    cx.simulate_keystrokes(o.win, "escape");
+    wait_real(cx, "the close", |cx| !present(cx, o.win, "palette"));
+    where_bar_takes_the_keys(cx, &o);
+}
+
+#[gpui_kit::test]
+fn the_focus_has_a_name_while_the_run_has_no_grid(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    let model = o.model(cx);
+    let run = run_id(cx, &o);
+    enter_from_name(cx, &o, ENDLESS);
+    wait_real(cx, "the run", |cx| {
+        model.read_with(cx, |m, _| m.run_id() > run && m.running())
+    });
+    assert_eq!(
+        label_of(cx, o.win, "results-focus").as_deref(),
+        Some("Results")
+    );
+    let focused = cx
+        .update_window(o.win, |_, w, _| w.find("results-focus").focused())
+        .unwrap();
+    assert_eq!(focused, Some(true));
+    cx.simulate_keystrokes(o.win, "secondary-.");
+    wait_real(cx, "the stop", |cx| {
+        model.read_with(cx, |m, _| !m.running())
+    });
+}
+
+#[gpui_kit::test]
+fn a_newer_run_opens_no_field_for_the_one_it_replaced(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    let model = o.model(cx);
+    let run = run_id(cx, &o);
+    enter_from_name(cx, &o, ENDLESS);
+    wait_real(cx, "the run", |cx| {
+        model.read_with(cx, |m, _| m.run_id() > run && m.running())
+    });
+    assert!(model.update(cx, |m, cx| m.apply_filter("", cx)));
+    landed(cx, &o, 2);
+    assert_eq!(open_field(cx, &o), None);
+    assert!(grid_focused(cx, &o), "the focus was free to return");
+}
+
+#[gpui_kit::test]
+fn a_hop_before_the_run_opens_no_field_on_the_other_table(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    let model = o.model(cx);
+    exec(
+        &o.fx,
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO u VALUES (1, 'x')",
+    );
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_input(o.win, "ann");
+    let load = |m: &mut TabModel, name: &str, cx: &mut gpui_kit::Context<TabModel>| {
+        m.load_target_browse(RelationRef::new("main", name), Browse::default(), cx);
+    };
+    // Enter is held back for the table being read again, and the hop comes before it runs.
+    let pane = pane(cx, &o);
+    cx.update_window(o.win, |_, w, cx| {
+        model.update(cx, |m, cx| load(m, "t", cx));
+        pane.update(cx, |p, cx| p.run_filters(w, cx));
+    })
+    .unwrap();
+    model.update(cx, |m, cx| load(m, "u", cx));
+    wait_real(cx, "the other table", |cx| {
+        model.read_with(cx, |m, _| {
+            let shown = m.browse().map(|b| b.target().relation().name());
+            m.browse_result() && !m.running() && shown == Some("u")
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(open_field(cx, &o), None);
+}
+
+#[gpui_kit::test]
+fn a_reason_goes_with_the_text_it_quotes(cx: &mut TestAppContext) {
+    let o = browsed(cx, "t");
+    let model = o.model(cx);
+    let on_id = "the filter on id: this column holds numbers (typed: x)";
+    let on_n = "the filter on n: this column holds numbers (typed: abc)";
+    let refuse = |cx: &mut TestAppContext| {
+        model.update(cx, |m, cx| {
+            m.set_column_draft("id", "x", cx);
+            m.set_column_draft("n", "abc", cx);
+            m.refuse_draft(cx);
+        });
+        let both = format!("{on_id}; {on_n}");
+        assert_eq!(reason(cx, &o), Some(both), "both are told");
+    };
+    let draft = |cx: &mut TestAppContext, column: &str, text: &str| {
+        model.update(cx, |m, cx| m.set_column_draft(column, text, cx));
+        reason(cx, &o)
+    };
+    refuse(cx);
+    let both = Some(format!("{on_id}; {on_n}"));
+    assert_eq!(draft(cx, "name", "ann"), both, "another field's text");
+    assert_eq!(draft(cx, "id", "5").as_deref(), Some(on_n), "corrected");
+    assert_eq!(draft(cx, "n", ""), None, "dropped");
+    // Keeping staged edits drops every typed text at once.
+    refuse(cx);
+    model.update(cx, |m, cx| {
+        assert!(m.stage_cell(0, 1, "z", cx), "stages");
+        assert!(!m.apply_filter("id > 1", cx), "asks");
+        let question = m.discard_question().unwrap().id;
+        m.answer_discard(question, false, cx);
+    });
+    assert_eq!(reason(cx, &o), None, "dropped by Keep");
+    // A reason about the WHERE text is not the fields' to take away.
+    model.update(cx, |m, cx| m.apply_filter("id > 1) OR (1", cx));
+    let told = reason(cx, &o);
+    assert!(told.is_some(), "the WHERE text is refused");
+    assert_eq!(draft(cx, "id", "5"), told);
+}
+fn reason(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+    label_of(cx, o.win, "browse-filter-error")
+}
+
+#[gpui_kit::test]
+fn the_question_holds_the_where_text_and_the_fields_together(cx: &mut TestAppContext) {
+    for discard in [false, true] {
+        let o = browsed(cx, "t");
+        let model = o.model(cx);
+        assert!(model.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)));
+        enter_from_name(cx, &o, "id < 3");
+        wait_real(cx, "the question", |cx| {
+            present(cx, o.win, "confirm-dialog")
+        });
+        let answer = if discard {
+            "discard-edits"
+        } else {
+            "discard-keep"
+        };
+        click_id(cx, o.win, answer);
+        wait_real(cx, "the answer", |cx| {
+            model.read_with(cx, |m, _| m.discard_question().is_none())
+        });
+        let (rows, filter, field, edits) = if discard {
+            (1, "id < 3", "ann", 0)
+        } else {
+            (3, "", "", 1)
+        };
+        landed(cx, &o, rows);
+        assert_eq!(where_text(cx, &o), filter);
+        assert_eq!(
+            (open_field(cx, &o), typed(cx, &o).as_str()),
+            (Some(1), field)
+        );
+        model.read_with(cx, |m, _| {
+            let applied = m.browse().unwrap().browse();
+            assert_eq!(applied.filter.as_deref().unwrap_or_default(), filter);
+            assert_eq!(m.applied_text("name"), field);
+            assert_eq!(m.edits().len(), edits);
+        });
+    }
 }

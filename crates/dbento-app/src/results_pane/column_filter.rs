@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use dbento_core::RelationRef;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::table::{TableDelegate as _, TableSelection};
 use gpui_kit::{App, AppContext as _, Context, Entity, Focusable as _, WeakEntity, Window};
@@ -15,6 +16,8 @@ use crate::tab_model::Discard;
 
 /// A field whose Enter asked for a run, to be opened again on that run's rows.
 pub(super) struct FieldReturn {
+    /// The table the field belongs to; another may have a column of the same name.
+    relation: RelationRef,
     column: String,
     /// The run before the one asked for, and in `Wait::Rows` the run itself.
     run: u64,
@@ -89,7 +92,15 @@ impl ResultsPane {
             Some(id) => Wait::Answer(id),
             None => return,
         };
-        self.field_return = asked_from.map(|column| FieldReturn { column, run, wait });
+        let relation = m.browse().map(|b| b.target().relation().clone());
+        self.field_return = asked_from
+            .zip(relation)
+            .map(|(column, relation)| FieldReturn {
+                relation,
+                column,
+                run,
+                wait,
+            });
     }
 
     /// Opens no field again: the run it waited for was refused.
@@ -116,7 +127,8 @@ impl ResultsPane {
     }
 
     /// Opens the field Enter was pressed in once its run shows the table's columns, unless the
-    /// focus went elsewhere. A run that ends without them, or another run, forgets the field.
+    /// focus went elsewhere. A run that ends without them, another run or another table forgets
+    /// the field.
     pub(super) fn return_to_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(back) = &mut self.field_return else {
             return;
@@ -139,6 +151,9 @@ impl ResultsPane {
         if back.wait != Wait::Rows {
             return;
         }
+        if m.browse().map(|b| b.target().relation()) != Some(&back.relation) {
+            return self.forget_field();
+        }
         let column = back.column.clone();
         if self.named_field(&column, cx).is_some() {
             self.forget_field();
@@ -148,6 +163,13 @@ impl ResultsPane {
         } else if !m.running() && !loading {
             self.forget_field();
         }
+    }
+
+    /// Settles the focus also when a palette or dialog opened during a run gives it back: to the
+    /// pane's own handle beside a grid drawn since, or to a grid or field drawn no more.
+    pub(super) fn settle_on_return(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_focus(&self.keys, window, Self::settle_focus).detach();
+        cx.on_focus_lost(window, Self::settle_focus).detach();
     }
 
     /// Keeps the keys on something drawn. The grid's focus, or a closed field's, waits in the

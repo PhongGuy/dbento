@@ -1231,6 +1231,7 @@ impl ResultsPane {
             _mirror: mirror,
             _filter: [enter, applied],
         };
+        pane.settle_on_return(window, cx);
         pane.sync(window, cx);
         pane
     }
@@ -4880,7 +4881,14 @@ impl Render for ResultsPane {
                 }
             }))
             // Drawn without a size, so it holds the focus but never takes it from a click.
-            .child(div().track_focus(&self.keys))
+            .child(
+                div()
+                    .id("results-focus")
+                    .role(Role::Group)
+                    .aria_label("Results")
+                    .test_support()
+                    .track_focus(&self.keys),
+            )
             .children(message)
             .when(m.any_open(), |d| {
                 d.child(

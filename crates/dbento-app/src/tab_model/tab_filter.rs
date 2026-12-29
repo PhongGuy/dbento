@@ -13,6 +13,8 @@ use crate::browse::{BrowseEvent, BrowseState, misfits};
 pub(super) struct Refusal {
     why: String,
     misfits: Vec<ColumnFilter>,
+    /// The misfits are texts still typed in the fields, so the reason goes when they do.
+    typed: bool,
 }
 
 impl From<String> for Refusal {
@@ -21,6 +23,7 @@ impl From<String> for Refusal {
         Self {
             why,
             misfits: Vec::new(),
+            typed: false,
         }
     }
 }
@@ -40,6 +43,7 @@ impl Refusal {
         Err(Self {
             why: bad.iter().map(said).collect::<Vec<_>>().join("; "),
             misfits: bad.into_iter().map(|(c, _)| c).collect(),
+            typed: false,
         })
     }
 }
@@ -228,7 +232,27 @@ impl TabModel {
         } else {
             self.drafts.remove(column);
         }
+        self.requote_drafts();
         cx.notify();
+    }
+
+    /// Forgets every typed text, and a reason that quotes one.
+    pub(super) fn drop_drafts(&mut self) {
+        self.drafts.clear();
+        self.requote_drafts();
+    }
+
+    // Takes the texts that are typed no more out of a `refuse_draft` reason, and the reason with
+    // the last of them. It names no new ones: those show in their fields until Enter.
+    fn requote_drafts(&mut self) {
+        let Some(refusal) = self.refusal.take_if(|r| r.typed) else {
+            return;
+        };
+        let mut misfits = refusal.misfits;
+        misfits.retain(|c| self.column_field(c.column()).0 == c.text());
+        let left =
+            (self.browse.as_ref()).and_then(|b| Refusal::of_misfits(b.target(), &misfits).err());
+        self.refusal = left.map(|r| Refusal { typed: true, ..r });
     }
 
     /// Whether statement `stmt`'s result has a filter row. For now only the browse result.
@@ -272,7 +296,10 @@ impl TabModel {
             return;
         };
         if let Err(refusal) = Refusal::of_misfits(state.target(), &self.typed_filters()) {
-            self.refusal = Some(refusal);
+            self.refusal = Some(Refusal {
+                typed: true,
+                ..refusal
+            });
             self.pane_closed = false;
             cx.notify();
         }

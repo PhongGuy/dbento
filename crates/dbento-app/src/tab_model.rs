@@ -3488,7 +3488,7 @@ impl TabModel {
     ) -> Discard {
         // Keep puts the applied texts back in the fields, and Discard applies the typed ones.
         if matches!(action, Discard::Filter(..)) {
-            self.drafts.clear();
+            self.drop_drafts();
         }
         cx.notify();
         if !discard {
@@ -4767,7 +4767,7 @@ impl TabModel {
                 self.stale = false;
                 // The plain result is no browse and has no filter fields.
                 self.browse = None;
-                self.drafts.clear();
+                self.drop_drafts();
                 // An engine that cannot edit says so on a lasting chip, not the passing notice.
                 let spec = &self.spec;
                 self.not_editable = spec
