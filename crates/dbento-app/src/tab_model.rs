@@ -3205,6 +3205,8 @@ impl TabModel {
     // Shows why `filter` was not applied, with its text back in the filter bar to correct.
     fn refuse_filter(&mut self, filter: &str, why: String, cx: &mut Context<Self>) {
         self.filter_error = Some(why);
+        // Only the pane shows the reason, so one the last close hid comes back.
+        self.pane_closed = false;
         cx.emit(BrowseEvent::Refused(filter.to_owned()));
         cx.notify();
     }
