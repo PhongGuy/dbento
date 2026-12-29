@@ -514,8 +514,7 @@ fn a_damaged_entry_is_named_and_hides_no_other() {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use std::os::unix::fs::{MetadataExt as _, symlink};
-    use std::process::Command;
+    use std::os::unix::fs::symlink;
 
     // Other systems take no such name.
     #[cfg(target_os = "linux")]
@@ -609,6 +608,8 @@ mod unix {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_git_folder_on_another_disk_changes_nothing_and_names_a_way_out() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::process::Command;
         for mine in [Some("mine\n"), None] {
             let t = Two::new();
             let Ok(far) = tempfile::tempdir_in("/dev/shm") else {
