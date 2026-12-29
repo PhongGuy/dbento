@@ -2,24 +2,25 @@
 //! to an exit code, plus `sync --watch`, which keeps a driver running. Results go to stdout,
 //! notes to stderr.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    ApiError, BindingRecord, CloneError, ConflictFile, ConflictKind, ConflictStore, FolderSync,
-    FolderSyncError, GitError, GitOptions, JoinError, Refusal, Resolution, ServerUrl, SyncError,
+    ApiError, BindingRecord, CancelFlag, CloneError, FolderSync, FolderSyncError, GitError,
+    GitOptions, JoinError, OpenConflict, Refusal, ServerUrl, Settle, SyncConfig, SyncError,
     SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile, TeamResolveError,
     TeamSync, TokenStore, WatchEvent, WorkspaceWatcher, display_key, secret_env_var,
-    team_bring_back, team_join, team_resolve, team_sync, unpushed,
+    team_bring_back, team_conflicts, team_join, team_question, team_resolve, team_sync, unpushed,
 };
 
 use crate::Exit;
 use crate::confirm::{confirm, stdin_is_terminal};
 use crate::interrupt::Interrupt;
 use crate::team::{api_failed, failed};
+use crate::team_conflicts::{Commands, gone, list, print_conflicts, refused};
 
 const NOT_BOUND: &str = "not a team workspace; join it with `dbento team join`";
 
@@ -48,7 +49,9 @@ pub(crate) fn join(
     }
 }
 
-/// Prints the binding of `dir` without calling the network: "signed in" means a stored token.
+/// Prints the binding of `dir`, its last failure, the question the next sync would ask and every
+/// open conflict. It changes nothing, waits for no lock and asks no server: "signed in" means a
+/// stored token.
 pub(crate) fn status(tokens: &dyn TokenStore, paths: &StatePaths, dir: &Path) -> Exit {
     let data = match TeamFile::new(&paths.team).load() {
         Ok(data) => data,
@@ -66,16 +69,7 @@ pub(crate) fn status(tokens: &dyn TokenStore, paths: &StatePaths, dir: &Path) ->
         Ok(n) => n.to_string(),
         Err(e) => format!("unknown ({e})"),
     };
-    let last = match b.last_synced {
-        None => "never".to_owned(),
-        Some(at) => {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or_default();
-            format!("{}s ago", now.saturating_sub(at))
-        }
-    };
+    let last = b.last_synced.map_or_else(|| "never".to_owned(), ago);
     let state = if has_token { "signed in" } else { "signed out" };
     let rows = [
         ("workspace", format!("{}/{}", b.team, b.workspace)),
@@ -89,7 +83,42 @@ pub(crate) fn status(tokens: &dyn TokenStore, paths: &StatePaths, dir: &Path) ->
     for (key, value) in rows {
         println!("{:<11}{}", format!("{key}:"), value);
     }
+    if let Some(failed) = b.last_failure() {
+        println!("failed {}: {}", ago(failed.at), failed.text);
+    }
+    let commands = Commands::for_folder(&folder);
+    match team_question(paths, dir, &GitOptions::new()) {
+        Ok(None) => {}
+        Ok(Some(deletes)) => println!(
+            "As of the last sync with the server: {deletes} {}",
+            how_to_answer(&deletes, &commands)
+        ),
+        Err(FolderSyncError::Sync(SyncError::UnderWay)) => {
+            println!(
+                "a sync is running or was interrupted; run {}",
+                commands.team("sync")
+            );
+            if let Some(hint) = commands.where_to_run("it") {
+                println!("{hint}");
+            }
+        }
+        Err(e) => println!("cannot tell which files are missing: {e}"),
+    }
+    let listed = list(paths, dir, &GitOptions::new());
+    print_conflicts(&commands, &listed.open);
+    for error in &listed.errors {
+        println!("error: {error}");
+    }
     Exit::Ok
+}
+
+/// How long ago the unix time `at` was.
+fn ago(at: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    format!("{}s ago", now.saturating_sub(at))
 }
 
 /// What a sync does about missing files of the team's that it would have to ask about.
@@ -102,14 +131,48 @@ pub(crate) enum Answer {
     BringBack,
 }
 
-/// One sync of the folder bound at or around `dir`. A yes counts for one try, so whatever goes
-/// missing meanwhile is asked about again.
+/// One sync of the folder bound at or around `dir`, and then every conflict still open. One that
+/// went well exits with `Conflicted` when there is any, and with `Failed` when one cannot be read.
 pub(crate) async fn sync(
     tokens: &dyn TokenStore,
     paths: &StatePaths,
     dir: &Path,
     answer: Answer,
 ) -> Exit {
+    let commands = commands_for(paths, dir);
+    let done = sync_once(tokens, paths, dir, &commands, answer).await;
+    let mut git = GitOptions::new();
+    if done.is_none() {
+        eprintln!("interrupted");
+        // Whoever stopped it is not kept waiting for the list.
+        git = git.timeout(Duration::from_secs(1));
+    }
+    // Outside a team workspace the error has said so, and nothing is listed.
+    let listed = list(paths, dir, &git);
+    listed.print(&commands);
+    match done.unwrap_or(Exit::Failed) {
+        Exit::Ok | Exit::Conflicted if !listed.errors.is_empty() => Exit::Failed,
+        Exit::Ok if !listed.open.is_empty() => Exit::Conflicted,
+        exit => exit,
+    }
+}
+
+/// The commands for the folder bound at or around `dir`.
+fn commands_for(paths: &StatePaths, dir: &Path) -> Commands {
+    let data = TeamFile::new(&paths.team).load().ok();
+    let bound = data.and_then(|d| d.binding_for(dir));
+    Commands::for_folder(&bound.map_or_else(|| dir.to_owned(), |(folder, _)| folder))
+}
+
+/// The sync itself, `None` when Ctrl-C stopped it. A yes counts for one try, so whatever goes
+/// missing meanwhile is asked about again.
+async fn sync_once(
+    tokens: &dyn TokenStore,
+    paths: &StatePaths,
+    dir: &Path,
+    commands: &Commands,
+    answer: Answer,
+) -> Option<Exit> {
     let mut code = None;
     match answer {
         Answer::Ask => {}
@@ -120,18 +183,25 @@ pub(crate) async fn sync(
                 1 => println!("brought back 1 file"),
                 n => println!("brought back {n} files"),
             },
-            Err(e) => return sync_failed(&e),
+            Err(e) => return Some(sync_failed(&e, commands)),
         },
     }
     let mut base = GitOptions::new();
     let mut interrupt = None;
     loop {
         let e = match team_sync(tokens, paths, dir, &base) {
-            Ok(done) => return print_sync(paths, &done),
+            Ok(done) => return Some(print_sync(&done)),
             Err(e) => e,
         };
         let FolderSyncError::Sync(SyncError::Unconfirmed { deletes, .. }) = &e else {
-            return sync_failed(&e);
+            // Only a Ctrl-C cancels a sync, and its press has said so already.
+            if matches!(
+                e,
+                FolderSyncError::Sync(SyncError::Git(GitError::Cancelled))
+            ) {
+                return None;
+            }
+            return Some(sync_failed(&e, commands));
         };
         if let Some(code) = code.take() {
             if code == deletes.code() {
@@ -141,12 +211,12 @@ pub(crate) async fn sync(
             eprintln!("The files changed since that code was shown.");
         }
         if !stdin_is_terminal() {
-            return unanswered(&e, deletes);
+            return Some(unanswered(&e, deletes, commands));
         }
         // It takes over the signals for the rest of the process, so once is enough.
         let interrupt = match interrupt.take().map_or_else(Interrupt::install, Ok) {
             Ok(installed) => interrupt.insert(installed),
-            Err(e) => return failed(e),
+            Err(e) => return Some(failed(e)),
         };
         eprintln!("{e}");
         let files = deletes.paths();
@@ -159,55 +229,106 @@ pub(crate) async fn sync(
             n => format!("Delete these {n} files for the whole team?"),
         };
         if !confirm(&question, false, interrupt).await {
-            eprintln!("{}", how_to_answer(deletes));
-            return Exit::Unconfirmed;
+            eprintln!("{}", how_to_answer(deletes, commands));
+            return Some(Exit::Unconfirmed);
         }
-        base = GitOptions::new().delete_for_everyone(deletes.clone());
+        // From here on a first press stops git, as the handler no longer lets it end the process.
+        let stop = CancelFlag::new();
+        interrupt.arm_flag(stop.clone());
+        base = GitOptions::new()
+            .delete_for_everyone(deletes.clone())
+            .cancel(stop);
     }
 }
 
 /// Prints the question `e` about `deletes` where nobody is there to answer it.
-fn unanswered(e: &dyn std::fmt::Display, deletes: &TeamDeletes) -> Exit {
-    eprintln!("error: {e} {}", how_to_answer(deletes));
+fn unanswered(e: &dyn std::fmt::Display, deletes: &TeamDeletes, commands: &Commands) -> Exit {
+    eprintln!("error: {e} {}", how_to_answer(deletes, commands));
     Exit::Unconfirmed
 }
 
 /// The commands that answer the question about `deletes`.
-fn how_to_answer(deletes: &TeamDeletes) -> String {
+fn how_to_answer(deletes: &TeamDeletes, commands: &Commands) -> String {
     let (delete, back) = match deletes.paths().len() {
         0 => ("sync anyway", "them"),
         1 => ("delete it for everyone", "it"),
         _ => ("delete them for everyone", "them"),
     };
+    let hint = commands.where_to_run("them");
+    let hint = hint.map_or_else(String::new, |hint| format!(" {hint}"));
     format!(
-        "Run \"dbento team sync --delete {}\" to {delete}, or \"dbento team sync --bring-back\" to \
-         get {back} back.",
-        deletes.code()
+        "Run {} to {delete}, or {} to get {back} back.{hint}",
+        named(&commands.team(&format!("sync --delete {}", deletes.code()))),
+        named(&commands.team("sync --bring-back")),
     )
 }
 
-/// Settles conflicted `rel`; keeping mine syncs right after.
+/// `command` set apart from the words around it.
+fn named(command: &str) -> String {
+    // Quotes of its own would end the double ones early.
+    let mark = if command.contains('"') { '`' } else { '"' };
+    format!("{mark}{command}{mark}")
+}
+
+/// Settles the conflict on `rel`, or the one whose code `how` has, and lists those that are left;
+/// keeping mine or both syncs right after.
 pub(crate) fn resolve(
     tokens: &dyn TokenStore,
     paths: &StatePaths,
     dir: &Path,
-    rel: &str,
-    keep_mine: bool,
+    rel: Option<&str>,
+    mut how: Settle,
 ) -> Exit {
-    let choice = if keep_mine {
-        Resolution::KeepMine
-    } else {
-        Resolution::TakeTheirs
+    let commands = commands_for(paths, dir);
+    let base = GitOptions::new();
+    let open = match team_conflicts(paths, dir, &base) {
+        Ok(list) => list.open,
+        Err(e) => return failed(e),
     };
-    match team_resolve(tokens, paths, dir, rel, choice, &GitOptions::new()) {
-        Ok(Some(done)) => print_sync(paths, &done),
+    let meant: Vec<&OpenConflict> = open
+        .iter()
+        .filter(|c| rel.is_none_or(|rel| c.is_at(rel)))
+        .filter(|c| how.copy.as_ref().is_none_or(|code| *code == c.code))
+        .collect();
+    // It is said here, as a version that is gone must not be taken for the one there is now.
+    let is_gone = |code: &str| {
+        let now = list(paths, dir, &GitOptions::new());
+        let exit = failed(gone(code, rel, &now.open));
+        now.print(&commands);
+        exit
+    };
+    let (rel, deleted) = match (&meant[..], &how.copy, rel) {
+        ([], Some(code), _) => return is_gone(code),
+        ([only], ..) => {
+            // From here on this text is meant, whatever is saved for the path meanwhile.
+            how.copy = Some(only.code.clone());
+            (only.path.clone(), only.copy.is_none())
+        }
+        (_, _, rel) => (rel.unwrap_or_default().to_owned(), false),
+    };
+    let exit = match team_resolve(tokens, paths, dir, &rel, &how, &base) {
+        Ok(Some(done)) => print_sync(&done),
         Ok(None) => {
-            eprintln!("kept the server's {rel}");
+            let dropped = if deleted { "delete" } else { "version" };
+            eprintln!(
+                "kept {} as it is in the folder; deleted your saved {dropped}",
+                display_key(&rel)
+            );
             Exit::Ok
         }
-        Err(TeamResolveError::Sync(e)) => sync_failed(&e),
-        Err(e) => failed(e),
-    }
+        Err(TeamResolveError::Sync(e)) => sync_failed(&e, &commands),
+        Err(e) => {
+            return match (&e, &how.copy) {
+                (
+                    TeamResolveError::Several { .. } | TeamResolveError::NoSavedCopy(_),
+                    Some(code),
+                ) => is_gone(code),
+                _ => failed(refused(&commands, &rel, &how, &e)),
+            };
+        }
+    };
+    list(paths, dir, &base).print(&commands);
+    exit
 }
 
 /// Forgets the binding of the folder at or around `dir`; the files and history stay.
@@ -230,7 +351,8 @@ pub(crate) fn unlink(paths: &StatePaths, dir: &Path) -> Exit {
     }
 }
 
-fn print_sync(paths: &StatePaths, done: &FolderSync) -> Exit {
+/// Prints how a sync ended but for the conflicts, which are listed with those from before.
+fn print_sync(done: &FolderSync) -> Exit {
     let name = full_name(&done.binding);
     let exit = match &done.outcome {
         SyncOutcome::Synced => {
@@ -249,8 +371,8 @@ fn print_sync(paths: &StatePaths, done: &FolderSync) -> Exit {
             print_refused(refusal);
             Exit::Refused
         }
-        SyncOutcome::Conflicted(files) => {
-            print_conflicts(paths, &done.dir, files);
+        SyncOutcome::Conflicted(_) => {
+            println!("{name} has conflicts");
             Exit::Conflicted
         }
         _ => {
@@ -277,34 +399,6 @@ fn print_refused(refusal: &Refusal) {
     }
 }
 
-/// One line per conflicted file of the folder at `dir`, with where the local side was saved.
-fn print_conflicts(paths: &StatePaths, dir: &Path, files: &[ConflictFile]) {
-    let store = ConflictStore::for_workspace(paths, dir).ok();
-    for f in files {
-        let copy = store.as_ref().map(|s| s.copy_path(&f.path));
-        match (f.kind, copy) {
-            // A local delete keeps no copy, only a mark, so there is nothing to compare.
-            (ConflictKind::DeletedLocally, _) | (_, None) => {
-                println!("conflict: {} ({})", f.path, kind_text(f.kind));
-            }
-            (kind, Some(copy)) => {
-                println!(
-                    "conflict: {} ({}); yours is saved at {}",
-                    f.path,
-                    kind_text(kind),
-                    copy.display()
-                );
-                println!(
-                    "  compare: git diff --no-index {} {}",
-                    copy.display(),
-                    dir.join(&f.path).display()
-                );
-            }
-        }
-    }
-    println!("settle each with: dbento team resolve <path> --keep-mine | --take-theirs");
-}
-
 /// Keeps the folder bound at or around `dir` in sync until Ctrl-C, a sign-out, missing git or a
 /// question, printing each new end state.
 pub(crate) fn watch(tokens: Arc<dyn TokenStore>, paths: &StatePaths, dir: &Path) -> Exit {
@@ -322,16 +416,16 @@ pub(crate) fn watch(tokens: Arc<dyn TokenStore>, paths: &StatePaths, dir: &Path)
     // The status callback runs on the driver thread; it hands a final exit code back here.
     let code = Arc::new(AtomicI32::new(-1));
     let printer = Printer {
-        paths: paths.clone(),
-        dir: folder.clone(),
+        commands: Commands::for_folder(&folder),
         name: full_name(&rec),
         server: rec.server.clone(),
         code: Arc::clone(&code),
         last: Mutex::new(None),
+        open: Mutex::new(Vec::new()),
     };
-    let sync = match TeamSync::start(rec.to_binding(&folder), tokens, paths, move |status| {
-        printer.show(status);
-    }) {
+    let show = move |status| printer.show(status);
+    let binding = rec.to_binding(&folder);
+    let sync = match TeamSync::start_with(binding, tokens, paths, watch_config(), show) {
         Ok(sync) => Arc::new(sync),
         Err(e) => return failed(e),
     };
@@ -370,6 +464,16 @@ pub(crate) fn watch(tokens: Arc<dyn TokenStore>, paths: &StatePaths, dir: &Path)
     }
 }
 
+/// The pace of `--watch`. Debug builds take `DBENTO_TEST_POLL_MS`, so tests need not wait a minute.
+fn watch_config() -> SyncConfig {
+    let config = SyncConfig::new();
+    let poll = std::env::var("DBENTO_TEST_POLL_MS").ok();
+    match poll.and_then(|ms| ms.parse().ok()) {
+        Some(ms) if cfg!(debug_assertions) => config.poll_every(Duration::from_millis(ms)),
+        _ => config,
+    }
+}
+
 fn watch_lost(reason: &str) {
     eprintln!(
         "warning: not watching the folder ({reason}); local saves sync when the server changes or on the next start"
@@ -379,18 +483,39 @@ fn watch_lost(reason: &str) {
 /// An end state as `--watch` compares it: the state, its read-only note and, for a sync, when.
 type EndState = (SyncState, Option<String>, Option<SystemTime>);
 
-/// Turns `--watch` statuses into lines: one per new end state, none for progress.
+/// Turns `--watch` statuses into lines: one per new end state, none for progress, and the open
+/// conflicts whenever they are others than before.
 struct Printer {
-    paths: StatePaths,
-    dir: PathBuf,
+    commands: Commands,
     name: String,
     server: String,
     code: Arc<AtomicI32>,
     last: Mutex<Option<EndState>>,
+    /// The path and code of each conflict printed last.
+    open: Mutex<Vec<(String, String)>>,
 }
 
 impl Printer {
     fn show(&self, status: SyncStatus) {
+        let conflicts = status.conflicts.clone();
+        self.show_end(status);
+        let now: Vec<_> = conflicts
+            .iter()
+            .map(|c| (c.path.clone(), c.code.clone()))
+            .collect();
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if *open == now {
+            return;
+        }
+        if now.is_empty() {
+            println!("all conflicts settled");
+        } else {
+            print_conflicts(&self.commands, &conflicts);
+        }
+        *open = now;
+    }
+
+    fn show_end(&self, status: SyncStatus) {
         let SyncStatus {
             state,
             note,
@@ -414,30 +539,29 @@ impl Printer {
         }
         let name = &self.name;
         match &end {
-            (SyncState::Synced, _, _) => println!("synced {name}"),
+            (SyncState::Synced, ..) => println!("synced {name}"),
             (SyncState::ReadOnly, None, _) => println!("read-only: following {name}"),
             (SyncState::ReadOnly, Some(note), _) => {
                 println!("read-only: {name} not updated; {note}");
             }
-            (SyncState::Refused(refusal), _, _) => print_refused(refusal),
-            (SyncState::Conflicted(files), _, _) => print_conflicts(&self.paths, &self.dir, files),
-            (SyncState::Offline, _, _) => println!("offline; retrying"),
-            (SyncState::Busy, _, _) => {
+            (SyncState::Refused(refusal), ..) => print_refused(refusal),
+            (SyncState::Offline, ..) => println!("offline; retrying"),
+            (SyncState::Busy, ..) => {
                 println!("busy: another Dbento is syncing this workspace; retrying");
             }
-            (SyncState::Failed(text), _, _) => println!("error: {text}"),
-            (SyncState::SignedOut, _, _) => {
+            (SyncState::Failed(text), ..) => println!("error: {text}"),
+            (SyncState::SignedOut, ..) => {
                 eprintln!(
                     "error: signed out of {}; run dbento team login",
                     self.server
                 );
                 self.code.store(Exit::SignedOut as i32, Ordering::SeqCst);
             }
-            (SyncState::Unconfirmed(deletes), _, _) => {
-                let exit = unanswered(deletes, deletes);
+            (SyncState::Unconfirmed(deletes), ..) => {
+                let exit = unanswered(deletes, deletes, &self.commands);
                 self.code.store(exit as i32, Ordering::SeqCst);
             }
-            (SyncState::GitMissing, _, _) => {
+            (SyncState::GitMissing, ..) => {
                 eprintln!("error: git is not installed");
                 self.code.store(Exit::Failed as i32, Ordering::SeqCst);
             }
@@ -447,20 +571,11 @@ impl Printer {
     }
 }
 
-fn kind_text(kind: ConflictKind) -> &'static str {
-    match kind {
-        ConflictKind::BothChanged => "changed on both sides",
-        ConflictKind::DeletedLocally => "deleted here, changed on the server",
-        ConflictKind::DeletedRemotely => "changed here, deleted on the server",
-        _ => "conflicted",
-    }
-}
-
 fn full_name(b: &BindingRecord) -> String {
     format!("{}/{}", b.team, b.workspace)
 }
 
-fn sync_failed(e: &FolderSyncError) -> Exit {
+fn sync_failed(e: &FolderSyncError, commands: &Commands) -> Exit {
     match e {
         FolderSyncError::SignedOut { .. } | FolderSyncError::Api(ApiError::Unauthenticated) => {
             signed_out(e)
@@ -468,7 +583,7 @@ fn sync_failed(e: &FolderSyncError) -> Exit {
         FolderSyncError::Api(api) => api_failed(api),
         FolderSyncError::Sync(SyncError::Git(GitError::Missing)) => git_missing(),
         FolderSyncError::Sync(asked @ SyncError::Unconfirmed { deletes, .. }) => {
-            unanswered(asked, deletes)
+            unanswered(asked, deletes, commands)
         }
         _ => failed(e),
     }

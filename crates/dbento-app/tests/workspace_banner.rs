@@ -1,7 +1,8 @@
 //! A bad dbento.toml keeps the last good workspace behind a banner; a failed watcher says so
 //! and offers Reload.
 use crate::support::{
-    Opened, click_id, files_changed, label_of, opened, present, reload, rewrite, settle_reload,
+    Opened, centred_banner, click_id, files_changed, label_of, opened, present, reload, rewrite,
+    settle_reload,
 };
 use dbento_app::query_tab::ConnState;
 use dbento_core::WatchEvent;
@@ -145,4 +146,24 @@ fn a_failed_watcher_offers_reload(cx: &mut TestAppContext) {
         present(cx, o.win, "workspace-banner-watch"),
         "still not watching"
     );
+}
+
+#[gpui_kit::test]
+fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let shell = o.shell.clone();
+    let generation = shell.read_with(cx, |s, _| s.watch_generation());
+    let failed = WatchEvent::Failed {
+        reason: "watch limit reached".into(),
+    };
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.watch_event(generation, failed, w, cx))
+    })
+    .unwrap();
+    let texts = ["workspace-banner-watch".into()];
+    let buttons = ["workspace-banner-reload".into()];
+    let wide = centred_banner(cx, o.win, 1280., "workspace-banner", &texts, &buttons);
+    assert_eq!(wide, 32., "one line");
+    let narrow = centred_banner(cx, o.win, 560., "workspace-banner", &texts, &buttons);
+    assert!(narrow > wide, "it wraps: {narrow}");
 }

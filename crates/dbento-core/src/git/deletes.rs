@@ -9,13 +9,15 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use super::commit::{
-    ensure_on_branch, failed, is_synced, local, rev, tree_on_disk, with_identity, with_paths,
+    WORKSPACE_PATHS, ensure_on_branch, failed, is_synced, local, rev, tree_on_disk, with_identity,
+    with_paths,
 };
-use super::land::{Change, Entry, begin, changes, forget, nobody, steady, undo_landing};
+use super::land::{Change, Entry, begin, changes, forget, nobody, recorded, steady, undo_landing};
 use super::lock::repo_lock;
 use super::push::Tips;
 use super::shape::{
-    Held, Spot, folders_of, held, is_committable, is_plain_file, pathspec_file, spot, under,
+    Held, Spot, check_shapes, folders_of, held, is_committable, is_plain_file, pathspec_file, spot,
+    under,
 };
 use super::way::{LOGS, Spots, few};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError, run};
@@ -335,6 +337,38 @@ pub(super) fn before_save(
     let (others, deletes): (Vec<&Change>, Vec<&Change>) =
         gone.into_iter().partition(|c| theirs.contains_key(&c.path));
     confirm(&deletes, &others, opts)
+}
+
+/// The question the next save would ask, without the repository lock: `None` when it would ask
+/// nothing. Adds at most loose objects to git's folder. Fails with `UnderWay` when a sync has the
+/// folder in its hands, and as a save would where that refuses before it asks.
+pub(crate) fn open_question(
+    binding: &Binding,
+    opts: &GitOptions,
+) -> Result<Option<TeamDeletes>, SyncError> {
+    let dir = binding.dir.as_path();
+    let at_rest = || match recorded(dir, opts)? {
+        Some(_) => Err(SyncError::UnderWay),
+        None => rev(dir, "HEAD", opts),
+    };
+    let Some(head) = at_rest()? else {
+        return Ok(None);
+    };
+    let asked = ensure_on_branch(binding, opts)
+        .and_then(|()| held(dir, &head, &WORKSPACE_PATHS, opts))
+        .and_then(|held| {
+            check_shapes(dir, &held)?;
+            before_save(binding, &head, &held, opts)
+        });
+    // Whatever was found in a folder that changed meanwhile says nothing.
+    if at_rest()?.as_ref() != Some(&head) {
+        return Err(SyncError::UnderWay);
+    }
+    match asked {
+        Ok(()) => Ok(None),
+        Err(SyncError::Unconfirmed { deletes, .. }) => Ok(Some(deletes)),
+        Err(e) => Err(e),
+    }
 }
 
 /// The same question right before commit `commit` is sent to the team, whose tip is `tips.onto`:

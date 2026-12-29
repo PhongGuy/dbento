@@ -1,5 +1,5 @@
 //! The update banner in the shell, the Settings section and the manual check's toast.
-use crate::support::{self, LONG, click_id, label_of, present, wait_real};
+use crate::support::{self, LONG, centred_banner, click_id, label_of, present, wait_real};
 use dbento_app::keymap::{self, CheckForUpdates};
 use dbento_app::palette::PaletteCommand;
 use dbento_app::settings_dialog::SettingsView;
@@ -12,7 +12,7 @@ use dbento_app::updates::{
 use dbento_core::update::{Relaunch, ReleaseNotes, release_notes_url};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Pixels, Task, TestAppContext,
+    AnyWindowHandle, App, AppContext as _, Bounds, ElementId, Entity, Pixels, Task, TestAppContext,
     WindowBounds, WindowOptions, point, px, size,
 };
 use std::rc::Rc;
@@ -455,4 +455,21 @@ fn escape_closes_whats_new(cx: &mut TestAppContext) {
         !present(cx, o.win, "update-notes-dialog"),
         "Escape left it open"
     );
+}
+
+#[gpui_kit::test]
+fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
+    let o = open(cx, None);
+    let texts = ["update-banner-text".into()];
+    let buttons = [
+        "update-notes",
+        "update-download-page",
+        "update-later",
+        "update-skip",
+    ]
+    .map(ElementId::from);
+    let wide = centred_banner(cx, o.win, 1280., "update-banner", &texts, &buttons);
+    assert_eq!(wide, 32., "one line");
+    let narrow = centred_banner(cx, o.win, 560., "update-banner", &texts, &buttons);
+    assert!(narrow > wide, "it wraps: {narrow}");
 }

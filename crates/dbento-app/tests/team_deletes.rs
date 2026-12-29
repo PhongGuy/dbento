@@ -1,9 +1,10 @@
 //! The question before a sync deletes many of the team's files, and its two answers.
+use dbento_app::team::TeamView;
 use dbento_core::SyncState;
 use gpui_kit::TestAppContext;
 
-use crate::support::team::{TeamFx, TeamStarted, team_fx, team_started, touch, wait_view};
-use crate::support::{click_id, label_of, present};
+use crate::support::team::{TeamFx, TeamStarted, show, team_fx, team_started, touch, wait_view};
+use crate::support::{centred_banner, click_id, label_of, present};
 
 fn gone(fx: &TeamFx, rel: &str) -> bool {
     fx.origin_show(rel).is_none()
@@ -142,7 +143,24 @@ fn files_the_team_changed_since_offer_to_sync_anyway(cx: &mut TestAppContext) {
     );
     click_id(cx, s.win, "team-deletes-confirm");
     wait_view(cx, &s, "the team's side", |v| {
-        matches!(v.state, SyncState::Conflicted(_))
+        !v.conflicts.is_empty() && v.state == SyncState::Synced
     });
     assert_eq!(fx.origin_show("queries/a.sql").as_deref(), Some("theirs\n"));
+}
+
+#[gpui_kit::test]
+fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
+    let fx = team_fx("write");
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "synced", |v| v.state == SyncState::Synced);
+    let blocked = TeamView::new(SyncState::BackBlocked {
+        paths: vec!["queries".to_owned()],
+    });
+    show(cx, &s, blocked);
+    let texts = ["team-deletes-text".into()];
+    let buttons = ["team-deletes-retry".into()];
+    let wide = centred_banner(cx, s.win, 1280., "team-deletes", &texts, &buttons);
+    assert_eq!(wide, 32., "one line");
+    let narrow = centred_banner(cx, s.win, 560., "team-deletes", &texts, &buttons);
+    assert!(narrow > wide, "it wraps: {narrow}");
 }

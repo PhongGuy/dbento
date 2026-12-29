@@ -1,6 +1,7 @@
 //! One git call: fixed flags and environment, a time limit, a cancel flag, and the raw result.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::OnceLock;
@@ -82,12 +83,28 @@ pub(crate) fn git<S: AsRef<OsStr>>(
         Reach::Local => opts.timeout,
         Reach::Network => opts.network_timeout,
     };
+    spawn(&argv(args)?, cwd, limit, None, opts)
+}
+
+/// [`PREFIX`], the empty hooks folder and `args`.
+fn argv<S: AsRef<OsStr>>(args: &[S]) -> Result<Vec<OsString>, GitError> {
     let mut argv: Vec<OsString> = PREFIX.iter().map(OsString::from).collect();
     let mut hooks = OsString::from("core.hooksPath=");
     hooks.push(no_hooks()?);
     argv.extend([OsString::from("-c"), hooks]);
     argv.extend(args.iter().map(|a| a.as_ref().to_owned()));
-    spawn(&argv, cwd, limit, opts)
+    Ok(argv)
+}
+
+/// [`git_ok`] on the repository alone, with `input` as its stdin.
+pub(crate) fn git_fed(
+    args: &[&str],
+    cwd: &Path,
+    input: File,
+    opts: &GitOptions,
+) -> Result<Output, GitError> {
+    let out = spawn(&argv(args)?, cwd, opts.timeout, Some(input), opts)?;
+    succeeded(args, out)
 }
 
 /// Like [`git`], with a non-zero exit turned into `Failed`.
@@ -98,6 +115,10 @@ pub(crate) fn git_ok<S: AsRef<OsStr>>(
     opts: &GitOptions,
 ) -> Result<Output, GitError> {
     let out = git(args, cwd, reach, opts)?;
+    succeeded(args, out)
+}
+
+fn succeeded<S: AsRef<OsStr>>(args: &[S], out: Output) -> Result<Output, GitError> {
     if out.status.success() {
         Ok(out)
     } else {
@@ -138,6 +159,7 @@ fn spawn(
     argv: &[OsString],
     cwd: &Path,
     limit: Duration,
+    input: Option<File>,
     opts: &GitOptions,
 ) -> Result<Output, GitError> {
     let cancelled = || opts.cancel.as_ref().is_some_and(|c| c.is_cancelled());
@@ -151,6 +173,7 @@ fn spawn(
         program: OsStr::new("git"),
         args: argv,
         cwd,
+        input,
         deadline: Instant::now() + limit,
         env: outside::Env {
             set: &set,

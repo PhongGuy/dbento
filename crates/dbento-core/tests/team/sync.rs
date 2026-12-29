@@ -3,11 +3,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use dbento_core::{
-    ConflictKind, ConflictStore, GitOptions, ReadBlock, Role, StatePaths, SyncError, SyncOutcome,
-    repo_lock, sync_once, unpushed,
+    ConflictKind, GitOptions, ReadBlock, Role, StatePaths, SyncError, SyncOutcome, repo_lock,
+    sync_once, unpushed,
 };
 
-use crate::support::{Sandbox, binding, read, write};
+use crate::support::{Sandbox, binding, read, saved_text, write};
 
 const TOKEN: &str = "plk_testtoken123";
 
@@ -60,11 +60,7 @@ fn a_conflict_keeps_mine_outside_and_pushes_the_rest() {
         sb.origin_show("queries/b.sql").as_deref(),
         Some("select 3;\n")
     );
-    let store = ConflictStore::for_workspace(&state(&sb), &b).unwrap();
-    assert_eq!(
-        fs::read_to_string(store.copy_path("dbento.toml")).unwrap(),
-        "name = \"mine\"\n"
-    );
+    assert_eq!(saved_text(&sb, &b, "dbento.toml"), "name = \"mine\"\n");
 }
 
 #[cfg(unix)]
@@ -326,8 +322,7 @@ fn a_snippet_reaches_a_teammate_and_a_conflict_keeps_both_sides() {
     assert_eq!((files.len(), files[0].path.as_str()), (1, FILE));
     assert_eq!(files[0].kind, ConflictKind::BothChanged);
     assert_eq!(read(&b, FILE).as_deref(), Some("select 'theirs';\n"));
-    let store = ConflictStore::for_workspace(&state(&sb), &b).unwrap();
-    let mine = fs::read_to_string(store.copy_path(FILE)).unwrap();
+    let mine = saved_text(&sb, &b, FILE);
     assert_eq!(mine, "select 'mine';\n");
 }
 

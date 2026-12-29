@@ -204,7 +204,7 @@ fn record(dir: &Path, from: &str, to: &str, opts: &GitOptions) -> Result<String,
 }
 
 /// A landing as its record tells it.
-struct Recorded {
+pub(super) struct Recorded {
     /// The commit that is the record.
     record: String,
     from: String,
@@ -212,7 +212,7 @@ struct Recorded {
 }
 
 /// The recorded landing, `None` without a record.
-fn recorded(dir: &Path, opts: &GitOptions) -> Result<Option<Recorded>, SyncError> {
+pub(super) fn recorded(dir: &Path, opts: &GitOptions) -> Result<Option<Recorded>, SyncError> {
     let path = || {
         let out = local(&["rev-parse", "--git-path", JOURNAL], dir, opts)?;
         Ok::<_, SyncError>(on_disk(dir, out.trim_ascii_end()))

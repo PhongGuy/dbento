@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use dbento_core::{
     BindingRecord, FolderSyncError, GitOptions, Role, StatePaths, SyncError, SyncOutcome,
-    TeamDeletes, TeamFile, sync_once, team_bring_back,
+    TeamDeletes, TeamFile, sync_once, team_bring_back, team_question,
 };
 
 use crate::support::{Sandbox, binding, read, write};
@@ -115,6 +115,11 @@ fn asks(sb: &Sandbox, w: &Path, opts: &GitOptions, paths: &[&str]) -> TeamDelete
     let before = look();
     let index = fs::read(w.join(".git/index")).unwrap();
     let asked = question(sb, w, opts, paths);
+    assert_eq!(
+        open_question(sb, w, Role::Write).unwrap(),
+        Some(asked.clone()),
+        "a look tells something else"
+    );
     assert!(
         fs::read(w.join(".git/index")).unwrap() == index,
         "the index changed"
@@ -135,6 +140,21 @@ fn bring_back(sb: &Sandbox, w: &Path, opts: &GitOptions) -> Result<Vec<String>, 
         FolderSyncError::Sync(e) => e,
         e => panic!("{e:?}"),
     })
+}
+
+/// What is known of the question without a sync.
+fn open_question(
+    sb: &Sandbox,
+    w: &Path,
+    role: Role,
+) -> Result<Option<TeamDeletes>, FolderSyncError> {
+    let paths = StatePaths::in_dir(&sb.path().join("state"));
+    let at = "https://potluck.test";
+    let role = if role == Role::Write { "write" } else { "read" };
+    let bound = BindingRecord::new(at, at, "ada", "t", "w", "main", role);
+    let file = TeamFile::new(&paths.team);
+    file.update(|d| d.put_binding(w, bound)).unwrap().unwrap();
+    team_question(&paths, w, &sb.options())
 }
 
 /// Everything is back, the sync goes on without a question and the team has lost nothing.
@@ -916,4 +936,86 @@ mod unix {
             "{asked} asked, {finished} finished"
         );
     }
+}
+
+/// The folder with everything in git's folder but loose objects, by path, time and text.
+fn everything(w: &Path) -> Vec<(PathBuf, std::time::SystemTime, Vec<u8>)> {
+    let (mut found, mut folders) = (Vec::new(), vec![w.to_owned()]);
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().ends_with(".git/objects") {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.path());
+            } else {
+                let time = entry.metadata().unwrap().modified().unwrap();
+                found.push((entry.path(), time, fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn a_look_at_the_question_changes_nothing_and_needs_neither_lock_nor_server() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    synced(&sb, &w);
+    let ask = |role| open_question(&sb, &w, role).unwrap();
+    assert_eq!(ask(Role::Write), None);
+    empty(&w, "queries");
+    write(&w, "queries/new.sql", "new\n");
+    fs::rename(sb.path().join("origin.git"), sb.path().join("away.git")).unwrap();
+    let lock = dbento_core::repo_lock(&w, &sb.options()).unwrap();
+    let before = everything(&w);
+    let asked = ask(Role::Write).unwrap();
+    assert_eq!(asked.paths(), FIVE);
+    assert_eq!(ask(Role::Read), None, "a reader deletes nothing");
+    assert!(everything(&w) == before, "something was written");
+    drop(lock);
+    fs::rename(sb.path().join("away.git"), sb.path().join("origin.git")).unwrap();
+    // The answer to what was shown is the answer to what the sync asks.
+    let yes = sb.options().delete_for_everyone(asked);
+    assert!(matches!(sync(&sb, &w, &yes), Ok(SyncOutcome::Synced)));
+    assert!(!has(&sb, &[A]));
+}
+
+#[cfg(unix)]
+#[test]
+fn half_a_sync_is_no_question() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    synced(&sb, &w);
+    let under_way = |got: Result<_, FolderSyncError>| {
+        let said = got.unwrap_err().to_string();
+        let want = "a sync is running or was interrupted; run dbento team sync";
+        assert_eq!(said, want);
+    };
+    // The record that a landing writes before it touches the folder.
+    let mate = sb.clone_as("mate");
+    remove(&mate, &FIVE[1..]);
+    publish(&sb, &mate);
+    let dead = sb.path().join("dead");
+    let cut = format!(
+        "[ -e '{0}' ] && exit 1\ncase \" $* \" in *' --no-overwrite-ignore '*) : > '{0}'; exit 1;; esac\n\
+         exec \"$real\" \"$@\"",
+        dead.display()
+    );
+    sync(&sb, &w, &sb.wrapped(&cut)).unwrap_err();
+    empty(&w, "queries");
+    under_way(open_question(&sb, &w, Role::Write));
+
+    // A commit made while it looks.
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    synced(&sb, &w);
+    assert_eq!(open_question(&sb, &w, Role::Write).unwrap(), None);
+    empty(&w, "queries");
+    let body = "case \" $* \" in *' write-tree '*) \"$real\" -c user.name=x -c user.email=x@x commit -q --allow-empty -m x;; esac\n\
+                exec \"$real\" \"$@\"";
+    let paths = StatePaths::in_dir(&sb.path().join("state"));
+    under_way(team_question(&paths, &w, &sb.wrapped(body)));
 }

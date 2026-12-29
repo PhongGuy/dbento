@@ -1,10 +1,12 @@
 //! The dbento-core team-mode suite: git against temp dirs over file:// and a loopback API stub.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod advice;
 mod api;
 mod both_changed;
 mod clone;
 mod commit;
+mod conflicts;
 mod deletes;
 mod folder;
 #[cfg(unix)]
@@ -25,6 +27,7 @@ mod session;
 mod shapes;
 #[cfg(unix)]
 mod squash;
+mod status;
 mod stub;
 mod support;
 mod sync;

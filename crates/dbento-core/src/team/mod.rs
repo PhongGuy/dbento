@@ -7,6 +7,7 @@ mod driver;
 mod flows;
 mod machine;
 mod notice;
+mod settle;
 mod team_file;
 mod told;
 mod toml_merge;
@@ -19,16 +20,19 @@ pub use account::{
     TokenStore,
 };
 pub use api::{ApiError, PotluckClient, PotluckInfo, RemoteWorkspace, SignIn, public_url_of};
-pub use conflicts::ConflictStore;
-pub(crate) use conflicts::drop_kept;
+pub use conflicts::{ConflictList, ConflictStore, OpenConflict};
+pub(crate) use conflicts::{Put, finish_moves};
 pub use driver::{SyncConfig, TeamError, TeamSync};
 pub use flows::{
     Credential, FolderSync, FolderSyncError, JoinError, LoginError, LogoutError, LogoutReport,
-    RefreshError, Resolution, TeamResolveError, WorkspacesError, refresh_role, team_bring_back,
-    team_join, team_login, team_logout, team_resolve, team_sync, team_workspaces,
+    RefreshError, Resolution, Settle, TeamResolveError, WorkspacesError, refresh_role,
+    team_bring_back, team_conflicts, team_join, team_login, team_logout, team_question,
+    team_resolve, team_sync, team_workspaces,
 };
-pub use machine::{SyncState, SyncStatus};
-pub use team_file::{AccountRecord, BindingRecord, TeamData, TeamFile, TeamFileError};
+pub use machine::{SyncFailure, SyncState, SyncStatus};
+pub use team_file::{
+    AccountRecord, BindingRecord, FailureRecord, TeamData, TeamFile, TeamFileError,
+};
 pub(crate) use toml_merge::merge_workspace_text;
 
 use crate::git::run::{self, Reach};
@@ -169,8 +173,15 @@ impl std::fmt::Display for ReadBlock {
                     few(paths)
                 )
             }
-            ReadBlock::Commits(1) => f.write_str("1 local commit blocks updates"),
-            ReadBlock::Commits(n) => write!(f, "{n} local commits block updates"),
+            ReadBlock::Commits(n) => {
+                let (s, were) = if *n == 1 { ("", "was") } else { ("s", "were") };
+                write!(
+                    f,
+                    "This folder has {n} commit{s} that {were} never sent, and you can only read \
+                     now, so it no longer follows the team. Ask for write access and sync again, \
+                     or join again in a new folder and copy your files over."
+                )
+            }
             ReadBlock::InTheWay(paths) => write!(f, "{}.", in_the_way(paths)),
             ReadBlock::HeldInGit(paths) => f.write_str(&held_in_git(paths, true)),
             ReadBlock::InUse { path, log } => f.write_str(&in_use(path, log)),
@@ -199,7 +210,7 @@ pub(crate) fn sync_steps(
     step: &mut dyn FnMut(SyncState),
 ) -> Result<SyncOutcome, SyncError> {
     let opts = base.clone().team_env(&binding.public_url, token);
-    let _lock = repo_lock(&binding.dir, &opts)?;
+    let lock = repo_lock(&binding.dir, &opts)?;
     ensure_on_branch(binding, &opts)?;
     match binding.role {
         Role::Write => {}
@@ -208,7 +219,7 @@ pub(crate) fn sync_steps(
             return follow(binding, &opts);
         }
     }
-    let store = ConflictStore::for_workspace(paths, &binding.dir)?;
+    let store = ConflictStore::at(paths, &binding.dir, lock.git_dir())?;
     let mut conflicts = Vec::new();
     let mut pushes = 0;
     let mut why = SyncError::Moving;

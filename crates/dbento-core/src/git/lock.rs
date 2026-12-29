@@ -5,7 +5,8 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{GitError, GitOptions, SyncError, run};
+use super::{CancelFlag, GitError, GitOptions, SyncError, run};
+use crate::team::finish_moves;
 
 /// A held repository lock, released when dropped or when the process exits.
 #[derive(Debug)]
@@ -13,13 +14,23 @@ use super::{GitError, GitOptions, SyncError, run};
 #[must_use]
 pub struct RepoLock {
     _file: File,
+    git_dir: PathBuf,
+}
+
+impl RepoLock {
+    /// The absolute git dir of the locked repository.
+    pub(crate) fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
 }
 
 /// Take the lock of the repository holding `dir`, retrying for up to the options' lock wait.
-/// Another holder for the whole wait is `Busy`; any other failure is an error, never an
-/// unlocked go-ahead.
+/// Another holder for the whole wait is `Busy`, and a cancel ends the wait. Any other failure is
+/// an error, never an unlocked go-ahead. First it puts back the files that a stopped settling of a
+/// conflict had taken out of the workspace `dir`, before anybody takes them for deleted.
 pub fn repo_lock(dir: &Path, opts: &GitOptions) -> Result<RepoLock, SyncError> {
-    let lock = git_dir(dir, opts)?.join("dbento-team.lock");
+    let git_dir = git_dir(dir, opts)?;
+    let lock = git_dir.join("dbento-team.lock");
     let file = File::options()
         .create(true)
         .truncate(false)
@@ -29,12 +40,21 @@ pub fn repo_lock(dir: &Path, opts: &GitOptions) -> Result<RepoLock, SyncError> {
     let deadline = Instant::now() + opts.lock_wait;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(RepoLock { _file: file }),
+            Ok(()) => {
+                finish_moves(dir, &git_dir)?;
+                return Ok(RepoLock {
+                    _file: file,
+                    git_dir,
+                });
+            }
             Err(TryLockError::Error(e)) => return Err(e.into()),
             Err(TryLockError::WouldBlock) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     return Err(SyncError::Busy { lock });
+                }
+                if opts.cancel.as_ref().is_some_and(CancelFlag::is_cancelled) {
+                    return Err(SyncError::Git(GitError::Cancelled));
                 }
                 std::thread::sleep(left.min(Duration::from_millis(50)));
             }
@@ -43,7 +63,7 @@ pub fn repo_lock(dir: &Path, opts: &GitOptions) -> Result<RepoLock, SyncError> {
 }
 
 /// The absolute git dir of the repository holding `dir`.
-pub(super) fn git_dir(dir: &Path, opts: &GitOptions) -> Result<PathBuf, SyncError> {
+pub(crate) fn git_dir(dir: &Path, opts: &GitOptions) -> Result<PathBuf, SyncError> {
     let out = run::git_ok(
         &["rev-parse", "--absolute-git-dir"],
         dir,

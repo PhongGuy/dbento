@@ -4,11 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dbento_core::{
-    ConflictFile, ConflictKind, ConflictStore, Pulled, StatePaths, SyncError, SyncOutcome,
-    Workspace, pull_rebase, sync_once,
+    ConflictFile, ConflictKind, Pulled, StatePaths, SyncError, SyncOutcome, Workspace, pull_rebase,
+    sync_once,
 };
 
-use crate::support::{Sandbox, binding, read, write};
+use crate::support::{Sandbox, binding, open_conflicts, read, saved_text, store, write};
 
 const TOKEN: &str = "plk_testtoken123";
 const TOML: &str = "dbento.toml";
@@ -39,10 +39,6 @@ fn state(sb: &Sandbox) -> StatePaths {
 
 fn sync(sb: &Sandbox, w: &Path) -> SyncOutcome {
     sync_once(&binding(w), TOKEN, &state(sb), &sb.options()).expect("sync")
-}
-
-fn store(sb: &Sandbox, w: &Path) -> ConflictStore {
-    ConflictStore::for_workspace(&state(sb), w).expect("store")
 }
 
 fn valid(text: &str) -> bool {
@@ -80,7 +76,7 @@ fn two_fields_of_one_connection_conflict_where_git_would_rebase_cleanly() {
         sb.origin_show("queries/mine.sql").as_deref(),
         Some("select 3;\n")
     );
-    let copy = fs::read_to_string(store(&sb, &mine).copy_path(TOML)).unwrap();
+    let copy = saved_text(&sb, &mine, TOML);
     assert_eq!(copy, ours);
     assert_eq!(sb.git(&mine, &["status", "--porcelain"]), "");
 }
@@ -147,7 +143,7 @@ fn a_dbento_toml_that_is_not_utf8_is_left_to_the_conflict_choice() {
     write(&mine, TOML, &ours);
     toml_conflict(sync(&sb, &mine));
     assert_eq!(fs::read(mine.join(TOML)).unwrap(), bytes);
-    let copy = fs::read_to_string(store(&sb, &mine).copy_path(TOML)).unwrap();
+    let copy = saved_text(&sb, &mine, TOML);
     assert_eq!(copy, ours);
 }
 
@@ -190,7 +186,7 @@ fn different_connections_added_on_both_sides_sync_without_a_conflict() {
         sb.origin_show("queries/mine.sql").as_deref(),
         Some("select 3;\n")
     );
-    assert!(store(&sb, &mine).copies().unwrap().is_empty());
+    assert_eq!(open_conflicts(&sb, &mine), []);
     assert_eq!(sb.git(&mine, &["status", "--porcelain"]), "");
 }
 
@@ -205,7 +201,7 @@ fn the_same_connection_edited_both_ways_still_conflicts() {
     toml_conflict(sync(&sb, &mine));
     assert_eq!(sb.origin_show(TOML).as_deref(), Some(theirs.as_str()));
     assert_eq!(read(&mine, TOML).as_deref(), Some(theirs.as_str()));
-    let copy = fs::read_to_string(store(&sb, &mine).copy_path(TOML)).unwrap();
+    let copy = saved_text(&sb, &mine, TOML);
     assert_eq!(copy, ours);
 }
 
@@ -221,7 +217,7 @@ fn a_merge_the_workspace_rejects_falls_back_to_the_conflict() {
     toml_conflict(sync(&sb, &mine));
     assert_eq!(sb.origin_show(TOML).as_deref(), Some(theirs.as_str()));
     assert_eq!(read(&mine, TOML).as_deref(), Some(theirs.as_str()));
-    let copy = fs::read_to_string(store(&sb, &mine).copy_path(TOML)).unwrap();
+    let copy = saved_text(&sb, &mine, TOML);
     assert_eq!(copy, ours);
 }
 
@@ -238,7 +234,7 @@ fn a_clean_rebase_whose_merge_the_workspace_rejects_reports_the_conflict() {
     toml_conflict(sync(&sb, &mine));
     assert_eq!(sb.origin_show(TOML).as_deref(), Some(theirs.as_str()));
     assert_eq!(read(&mine, TOML).as_deref(), Some(theirs.as_str()));
-    let copy = fs::read_to_string(store(&sb, &mine).copy_path(TOML)).unwrap();
+    let copy = saved_text(&sb, &mine, TOML);
     assert_eq!(copy, ours);
 }
 
@@ -283,7 +279,8 @@ fn another_conflicting_file_keeps_its_conflict_while_dbento_toml_merges() {
         sb.origin_show("queries/a.sql").as_deref(),
         Some("select 'theirs';\n")
     );
-    assert_eq!(store(&sb, &mine).copies().unwrap(), ["queries/a.sql"]);
+    assert_eq!(open_conflicts(&sb, &mine).len(), 1);
+    assert_eq!(saved_text(&sb, &mine, "queries/a.sql"), "select 'mine';\n");
 }
 
 #[test]

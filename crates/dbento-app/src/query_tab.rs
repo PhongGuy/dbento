@@ -2318,21 +2318,9 @@ impl QueryTab {
                 .label(text)
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
         };
-        let row = h_flex()
-            .id("disk-banner")
+        let row = update_banner::banner_row("disk-banner", cx)
             .role(Role::Status)
             .test_support()
-            // A narrow window wraps the row onto more lines instead of clipping its actions.
-            .min_h(px(32.))
-            .py_1()
-            .flex_wrap()
-            .flex_none()
-            .gap_2()
-            .px_3()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
-            .text_sm()
             .child(update_banner::label("disk-banner-text", says, color))
             .when(changed, |d| {
                 d.child(button("disk-reload", "Reload", || {

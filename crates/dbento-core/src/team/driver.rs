@@ -1,7 +1,6 @@
 //! The sync driver: one thread per bound folder that carries out what the state machine
 //! decides (cycles and polls) and reports each change of status to its viewer.
 
-use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -11,17 +10,20 @@ use super::account::{ServerUrl, TeamAccount, TeamToken, TimedTokenStore, TokenSt
 use super::api::PotluckClient;
 use super::conflicts::ConflictStore;
 use super::flows::{
-    GitFailure, Resolution, TeamResolveError, diagnose, refresh_role, settle_path, stamp_synced,
+    GitFailure, NO_ACCESS, Resolution, Settle, TeamResolveError, diagnose, record_sync,
+    refresh_role,
 };
-use super::machine::{Action, Cycle, Ended, Input, Machine, SyncState, SyncStatus, Timing};
+use super::machine::{
+    Action, Cycle, Ended, Input, Machine, SyncFailure, SyncState, SyncStatus, Timing,
+};
 use super::notice::{Notice, ReaderConfig, spawn_reader};
+use super::settle::settle_path;
 use super::team_file::TeamFile;
 use super::told::Told;
-use super::{Binding, Role, SyncOutcome, git_text, sync_steps};
+use super::{Binding, OpenConflict, Role, SyncOutcome, git_text, sync_steps};
 use crate::git::{
-    CancelFlag, ConflictFile, ConflictKind, GitError, GitOptions, SAVE_MESSAGE, SyncError,
-    TeamDeletes, bring_back, commit_pending, ensure_on_branch, git_available_with, remote_tip,
-    repo_lock, unpushed,
+    CancelFlag, GitError, GitOptions, SAVE_MESSAGE, SyncError, TeamDeletes, bring_back,
+    commit_pending, ensure_on_branch, git_available_with, remote_tip, repo_lock, unpushed,
 };
 use crate::paths::StatePaths;
 
@@ -123,8 +125,7 @@ enum Msg {
     Changed,
     Flush,
     Retry,
-    KeepMine(String),
-    TakeTheirs(String),
+    Settle(String, Settle),
     DeleteForEveryone(TeamDeletes),
     BringBack,
     /// From the reader thread.
@@ -174,11 +175,17 @@ impl TeamSync {
         let account = TeamAccount::new(server, binding.username.as_str());
         let file = TeamFile::new(&paths.team);
         let data = file.load().ok();
-        let last_synced = data
+        let record = data
             .as_ref()
             .and_then(|d| d.binding_for(&binding.dir))
-            .and_then(|(_, rec)| rec.last_synced)
+            .map(|(_, record)| record);
+        let last_synced = record
+            .as_ref()
+            .and_then(|record| record.last_synced)
             .map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
+        let failed = record
+            .as_ref()
+            .and_then(|record| Some(record.last_failure()?.failure()));
         let insecure_http = data
             .as_ref()
             .and_then(|d| d.account(&account.server, Some(&account.username)))
@@ -206,14 +213,17 @@ impl TeamSync {
             file,
             git: config.git.cancel(cancel.clone()),
             delete: None,
-            kinds: HashMap::new(),
+            recorded: failed.clone(),
             report: Report {
                 on_status: Box::new(on_status),
                 last: None,
                 unpushed: 0,
                 last_synced,
                 note: None,
-                told: Told::default(),
+                conflicts: Vec::new(),
+                choice: None,
+                told: Told::new(failed),
+                waiting: false,
             },
         };
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -247,14 +257,10 @@ impl TeamSync {
         let _ = self.tx.send(Msg::Retry);
     }
 
-    /// Settle conflicted path `rel` by putting the local side back, then sync it.
-    pub fn keep_mine(&self, rel: &str) {
-        let _ = self.tx.send(Msg::KeepMine(rel.to_owned()));
-    }
-
-    /// Settle conflicted path `rel` by keeping the server's side and dropping the local one.
-    pub fn take_theirs(&self, rel: &str) {
-        let _ = self.tx.send(Msg::TakeTheirs(rel.to_owned()));
+    /// Settle conflicted path `rel` as `how` says; whatever keeps the local side is synced at once.
+    /// Why that failed is told as [`OpenConflict::why`].
+    pub fn settle(&self, rel: &str, how: Settle) {
+        let _ = self.tx.send(Msg::Settle(rel.to_owned(), how));
     }
 
     /// Answers the question of [`SyncState::Unconfirmed`] with yes: the next sync, which starts at
@@ -288,17 +294,41 @@ struct Report {
     unpushed: u32,
     last_synced: Option<SystemTime>,
     note: Option<String>,
+    /// The conflicts as last listed.
+    conflicts: Vec<OpenConflict>,
+    /// The user's last choice, if it failed, until something new happens.
+    choice: Option<FailedChoice>,
     told: Told,
+    waiting: bool,
+}
+
+/// A choice for conflict `rel`, of the version `copy` if it named one, that failed.
+struct FailedChoice {
+    rel: String,
+    copy: Option<String>,
+    why: String,
 }
 
 impl Report {
     /// Sends the status in `state`, unless it equals the last one sent.
     fn show(&mut self, state: SyncState) {
+        let mut conflicts = self.conflicts.clone();
+        if let Some(choice) = &self.choice {
+            let meant = |c: &&mut OpenConflict| {
+                c.path == choice.rel && choice.copy.as_ref().is_none_or(|code| *code == c.code)
+            };
+            for conflict in conflicts.iter_mut().filter(meant) {
+                conflict.why = Some(choice.why.clone());
+            }
+        }
         let status = SyncStatus {
-            state: self.told.over(state, Instant::now()),
+            state,
             unpushed: self.unpushed,
             last_synced: self.last_synced,
             note: self.note.clone(),
+            conflicts,
+            failed: self.told.shown().cloned(),
+            waiting: self.waiting,
         };
         if self.last.as_ref() != Some(&status) {
             (self.on_status)(status.clone());
@@ -329,8 +359,8 @@ struct Driver {
     git: GitOptions,
     /// The viewer's yes, for the next cycle only.
     delete: Option<TeamDeletes>,
-    /// Each path's kind at the last conflict this thread saw.
-    kinds: HashMap<String, ConflictKind>,
+    /// The failure the team file holds.
+    recorded: Option<SyncFailure>,
     report: Report,
 }
 
@@ -338,7 +368,9 @@ impl Driver {
     /// Runs until stopped or the handle is gone. Queued messages are taken before each step,
     /// so a stop is seen between steps and never waits behind a debounce.
     fn run(mut self, rx: &Receiver<Msg>) {
-        self.report.show(self.machine.state().clone());
+        // The first cycle tells of a store that cannot be read.
+        let _ = self.list_conflicts();
+        self.show();
         self.spawn_reader();
         loop {
             loop {
@@ -349,15 +381,23 @@ impl Driver {
                     Err(TryRecvError::Disconnected) => return,
                 }
             }
+            self.machine.attend(
+                !self.report.conflicts.is_empty(),
+                self.report.told.may_be_over(),
+            );
             let got = match self.machine.next(Instant::now()) {
                 Action::Run(cycle) => {
                     self.cycle(cycle);
                     continue;
                 }
+                Action::Look => {
+                    self.look();
+                    continue;
+                }
                 Action::Poll => {
                     let ended = self.poll();
-                    self.machine.on(Input::Ended(ended), Instant::now());
-                    self.report.show(self.machine.state().clone());
+                    self.end(ended);
+                    self.look();
                     continue;
                 }
                 Action::Wait(Some(at)) => {
@@ -381,8 +421,7 @@ impl Driver {
                 msg @ (Msg::Changed
                 | Msg::Flush
                 | Msg::Retry
-                | Msg::KeepMine(_)
-                | Msg::TakeTheirs(_)
+                | Msg::Settle(..)
                 | Msg::DeleteForEveryone(_)
                 | Msg::BringBack
                 | Msg::Notice(_)) => self.take(msg),
@@ -399,10 +438,13 @@ impl Driver {
     }
 
     fn take(&mut self, msg: Msg) {
-        if let Msg::Changed = msg {
-            self.report.told.changed(Instant::now());
-        } else if !matches!(msg, Msg::Notice(_)) {
-            self.report.told.seen();
+        if !matches!(msg, Msg::Notice(_)) {
+            self.report.choice = None;
+            if let Msg::Changed = msg {
+                self.report.told.changed(Instant::now());
+            } else {
+                self.report.told.seen();
+            }
         }
         let input = match msg {
             Msg::Changed => Input::Changed,
@@ -413,8 +455,7 @@ impl Driver {
                 }
                 Input::Retry
             }
-            Msg::KeepMine(rel) => return self.settle(&rel, Resolution::KeepMine),
-            Msg::TakeTheirs(rel) => return self.settle(&rel, Resolution::TakeTheirs),
+            Msg::Settle(rel, how) => return self.settle(rel, how),
             Msg::DeleteForEveryone(asked) => {
                 self.delete = Some(asked);
                 Input::Answered
@@ -422,15 +463,87 @@ impl Driver {
             Msg::BringBack => match bring_back(&self.binding, &self.git) {
                 Ok(_) => Input::Answered,
                 Err(e) => {
-                    self.keep_told(&e);
-                    Input::Ended(ended_by(e))
+                    self.end(ended_by(&e));
+                    self.record_failure();
+                    return self.show();
                 }
             },
             Msg::Notice(notice) => return self.notice(notice),
             Msg::Stop => return,
         };
         self.machine.on(input, Instant::now());
+        self.record_failure();
+        self.show();
+    }
+
+    fn show(&mut self) {
+        self.report.waiting = self.machine.waiting();
         self.report.show(self.machine.state().clone());
+    }
+
+    /// Tells the machine how a cycle or a poll ended, and keeps a failure for the user.
+    fn end(&mut self, ended: Ended) {
+        let now = SystemTime::now();
+        let put_back = matches!(ended, Ended::PutBack(_));
+        let failure = match &ended {
+            Ended::Failed(why) | Ended::Blocked(why) => Some(SyncFailure::new(now, why.as_str())),
+            // The driver goes on by itself, so the advice for a single sync does not hold here.
+            Ended::PutBack(why) => Some(SyncFailure::new(now, why.replace(" Sync again.", ""))),
+            Ended::Refused(refusal) => Some(SyncFailure::refused(now, refusal.clone())),
+            Ended::Synced
+            | Ended::ReadOnly
+            | Ended::Busy
+            | Ended::Offline
+            | Ended::SignedOut
+            | Ended::GitMissing
+            | Ended::Unconfirmed(_)
+            | Ended::BackBlocked(_)
+            | Ended::PollSame => None,
+        };
+        if let Some(failure) = failure {
+            self.report.told.failed(failure, put_back);
+        }
+        self.machine.on(Input::Ended(ended), Instant::now());
+    }
+
+    /// Lists the conflicts again, as they are settled from elsewhere too. One that cannot be read
+    /// is a failure, unless the sync has something else to tell.
+    fn look(&mut self) {
+        let listed = self.list_conflicts();
+        let well = matches!(
+            self.machine.state(),
+            SyncState::Synced | SyncState::ReadOnly
+        );
+        if let (Err(why), true) = (listed, well) {
+            self.end(Ended::Failed(why));
+        }
+        self.record_failure();
+        self.show();
+    }
+
+    /// Brings the team file up to date with a failure that came or went.
+    fn record_failure(&mut self) {
+        if self.report.told.failure() != self.recorded.as_ref() {
+            self.record(false);
+        }
+    }
+
+    /// Brings the team file up to date with the failure that stands, over one another process left,
+    /// and, when the folder `matched` the server, with the time. The status keeps what the file
+    /// cannot take, and tells of files that were put back once the sync went on.
+    fn record(&mut self, matched: bool) {
+        let failed = self.report.told.failure().cloned();
+        let data = self.file.load().ok();
+        let Some((folder, record)) = data.and_then(|d| d.binding_for(&self.binding.dir)) else {
+            return;
+        };
+        if let Ok(record) = record_sync(&self.file, &folder, record, matched, failed.as_ref()) {
+            self.recorded = failed;
+            if matched {
+                let at = record.last_synced.map(Duration::from_secs);
+                self.report.last_synced = at.map(|at| UNIX_EPOCH + at);
+            }
+        }
     }
 
     /// Starts a notice reader, unless one is still running or there is no token. A reader stuck
@@ -495,7 +608,7 @@ impl Driver {
             Notice::Down => self.machine.on(Input::StreamDown, now),
             Notice::SignedOut => self.machine.on(Input::SignedOut, now),
         }
-        self.report.show(self.machine.state().clone());
+        self.show();
     }
 
     /// Where the bound branch was at the last fetch.
@@ -514,10 +627,11 @@ impl Driver {
     /// the folder with its commits kept, and lost access or anything unexplained fails.
     fn diagnosed(&mut self, e: SyncError, token: &TeamToken) -> Ended {
         let SyncError::Git(git) = e else {
-            return ended_by(e);
+            return ended_by(&e);
         };
-        if let GitError::Missing = git {
-            return Ended::GitMissing;
+        // Nobody waits for the server's word on a git that is gone or was stopped.
+        if let GitError::Missing | GitError::Cancelled = git {
+            return ended_by(&SyncError::Git(git));
         }
         let failure = PotluckClient::new(&self.account.server, self.insecure_http)
             .map_or(GitFailure::Other, |client| {
@@ -537,9 +651,7 @@ impl Driver {
                 self.machine.on(Input::Role(Role::Read), Instant::now());
                 Ended::ReadOnly
             }
-            GitFailure::NoAccess => Ended::Failed(
-                "you no longer have access to this workspace on the server".to_owned(),
-            ),
+            GitFailure::NoAccess => Ended::Failed(NO_ACCESS.to_owned()),
             GitFailure::Offline => Ended::Offline,
             GitFailure::Demoted(_) | GitFailure::Other => {
                 Ended::Failed(SyncError::Git(git).to_string())
@@ -547,93 +659,84 @@ impl Driver {
         }
     }
 
-    /// Settles one conflicted path under the repo lock. A held lock reports busy and writes
-    /// nothing; keeping mine then syncs the restored side at once.
-    fn settle(&mut self, rel: &str, choice: Resolution) {
-        let now = Instant::now();
-        match settle_path(&self.paths, &self.binding.dir, rel, choice, &self.git) {
-            Ok(()) | Err(TeamResolveError::NoSavedCopy(_)) => match self.outstanding() {
-                Ok(left) => {
-                    self.machine.on(Input::Settled(left), now);
-                    if let Resolution::KeepMine = choice {
-                        self.machine.on(Input::Flush, now);
-                    }
+    /// Settles one conflict under the repo lock. One that cannot be settled now stays as it was,
+    /// with the reason beside it; what keeps my side is synced at once.
+    fn settle(&mut self, rel: String, how: Settle) {
+        let settled = settle_path(&self.paths, &self.binding.dir, &rel, &how, &self.git);
+        // Before what keeps my side is synced, as a failure would hold that back.
+        if let Err(why) = self.list_conflicts() {
+            self.end(Ended::Failed(why));
+        }
+        match settled {
+            Ok(()) | Err(TeamResolveError::NoSavedCopy(_)) => {
+                if !matches!(how.choice, Resolution::TakeTheirs) {
+                    self.machine.on(Input::Flush, Instant::now());
                 }
-                Err(why) => self.machine.on(Input::Ended(Ended::Failed(why)), now),
-            },
-            Err(TeamResolveError::Busy) => self.machine.on(Input::Ended(Ended::Busy), now),
-            Err(e) => self
-                .machine
-                .on(Input::Ended(Ended::Failed(e.to_string())), now),
+            }
+            Err(TeamResolveError::PutBack(why)) => self.end(Ended::PutBack(why)),
+            Err(e) => {
+                self.report.choice = Some(FailedChoice {
+                    rel,
+                    copy: how.copy,
+                    why: e.to_string(),
+                });
+            }
         }
-        self.report.show(self.machine.state().clone());
+        self.record_failure();
+        self.show();
     }
 
-    /// The conflicts still waiting in the store, so they outlive the thread. A path that is
-    /// both copied and marked was last a local delete, so its mark wins. A store that cannot be
-    /// read is an error, never "no conflicts".
-    fn outstanding(&self) -> Result<Vec<ConflictFile>, String> {
-        let unreadable = |e: std::io::Error| format!("cannot read the conflict copies: {e}");
-        let store =
-            ConflictStore::for_workspace(&self.paths, &self.binding.dir).map_err(unreadable)?;
-        // Sorted by path, with marks written last so they replace a copy.
-        let mut left = BTreeMap::new();
-        for p in store.copies().map_err(unreadable)? {
-            left.insert(p, ConflictKind::BothChanged);
-        }
-        for p in store.deleted().map_err(unreadable)? {
-            left.insert(p, ConflictKind::DeletedLocally);
-        }
-        Ok(left
-            .into_iter()
-            .map(|(path, fallback)| {
-                let kind = self.kinds.get(&path).copied().unwrap_or(fallback);
-                ConflictFile { path, kind }
-            })
-            .collect())
+    /// Lists the conflicts still waiting in the store, so they outlive the thread. A store that
+    /// cannot be read is an error, never "no conflicts", and leaves the last list; a conflict that
+    /// cannot be read is one as well, beside the others.
+    fn list_conflicts(&mut self) -> Result<(), String> {
+        let list = ConflictStore::open(&self.paths, &self.binding.dir, &self.git)
+            .and_then(|store| store.list(&self.git))
+            .map_err(|e| format!("cannot read the saved conflicts: {e}"))?;
+        let problem = list.problem();
+        self.report.conflicts = list.open;
+        problem.map_or(Ok(()), Err)
     }
 
-    /// Carries out one cycle, then recounts the unpushed commits and reports how it ended.
+    /// Carries out one cycle, then recounts the unpushed commits, lists the conflicts and reports
+    /// how it ended.
     fn cycle(&mut self, cycle: Cycle) {
-        let (ended, outcome) = self.carry_out(cycle);
+        let (mut ended, matched) = self.carry_out(cycle);
         self.report.told.cycled(Instant::now());
-        self.report.note = if let Some(SyncOutcome::ReadOnlyBlocked(block)) = &outcome {
-            Some(block.to_string())
+        self.report.note = if let Ended::Blocked(why) = &ended {
+            Some(why.clone())
         } else {
             None
         };
-        if matches!(outcome, Some(SyncOutcome::Synced | SyncOutcome::ReadOnly)) {
-            self.stamp();
-        }
         if let Ok(n) = unpushed(&self.binding, &self.git) {
             self.report.unpushed = n;
         }
-        // Conflicts left from an earlier cycle or run still need a choice.
-        let ended = if matches!(
-            ended,
-            Ended::Synced | Ended::ReadOnly | Ended::Conflicted(_)
-        ) {
-            match self.outstanding() {
-                Ok(left) if left.is_empty() => ended,
-                Ok(left) => Ended::Conflicted(left),
-                Err(why) => Ended::Failed(why),
-            }
+        let listed = self.list_conflicts();
+        if let (Err(why), Ended::Synced | Ended::ReadOnly | Ended::Blocked(_)) = (listed, &ended) {
+            ended = Ended::Failed(why);
+        }
+        let well = matches!(ended, Ended::Synced | Ended::ReadOnly);
+        if well {
+            self.report.told.went_well();
+        }
+        self.end(ended);
+        if well || matched {
+            self.record(matched);
         } else {
-            ended
-        };
-        self.machine.on(Input::Ended(ended), Instant::now());
-        self.report.show(self.machine.state().clone());
+            self.record_failure();
+        }
+        self.show();
     }
 
-    /// How the cycle ended, and the git outcome when one ran to the end.
-    fn carry_out(&mut self, cycle: Cycle) -> (Ended, Option<SyncOutcome>) {
+    /// How the cycle ended, and whether the folder matched the server then.
+    fn carry_out(&mut self, cycle: Cycle) -> (Ended, bool) {
         // An answer is for this cycle alone, even when it ends before it gets to use it.
         let git = match self.delete.take() {
             Some(asked) => self.git.clone().delete_for_everyone(asked),
             None => self.git.clone(),
         };
         if let Err(GitError::Missing) = git_available_with(&git) {
-            return (Ended::GitMissing, None);
+            return (Ended::GitMissing, false);
         }
         // An open question stays in view while its files are looked at again.
         let open = matches!(
@@ -644,11 +747,8 @@ impl Driver {
             Cycle::CommitOnly => {
                 self.report.show(SyncState::Committing);
                 return match self.commit_only() {
-                    Ok(()) => (Ended::SignedOut, None),
-                    Err(e) => {
-                        self.keep_told(&e);
-                        (ended_by(e), None)
-                    }
+                    Ok(()) => (Ended::SignedOut, false),
+                    Err(e) => (ended_by(&e), false),
                 };
             }
             Cycle::PullOnly => self.binding.clone().with_role(Role::Read),
@@ -656,8 +756,8 @@ impl Driver {
         };
         let token = match self.tokens.get(&self.account) {
             Ok(Some(token)) => token,
-            Ok(None) => return (Ended::SignedOut, None),
-            Err(e) => return (Ended::Failed(e.to_string()), None),
+            Ok(None) => return (Ended::SignedOut, false),
+            Err(e) => return (Ended::Failed(e.to_string()), false),
         };
         let report = &mut self.report;
         let got = sync_steps(&binding, token.expose(), &self.paths, &git, &mut |s| {
@@ -666,32 +766,13 @@ impl Driver {
             }
         });
         match got {
-            Ok(outcome) => {
-                let ended = match &outcome {
-                    SyncOutcome::Synced => Ended::Synced,
-                    SyncOutcome::ReadOnly | SyncOutcome::ReadOnlyBlocked(_) => Ended::ReadOnly,
-                    SyncOutcome::Conflicted(files) => {
-                        for f in files {
-                            self.kinds.insert(f.path.clone(), f.kind);
-                        }
-                        Ended::Conflicted(files.clone())
-                    }
-                    SyncOutcome::Refused(refusal) => Ended::Refused(refusal.clone()),
-                };
-                (ended, Some(outcome))
-            }
-            Err(e) => {
-                self.keep_told(&e);
-                (self.diagnosed(e, &token), None)
-            }
-        }
-    }
-
-    /// Files that were put back are told until the user has seen it: what the undo wrote starts the
-    /// next cycle, and that has nothing to say about them.
-    fn keep_told(&mut self, e: &SyncError) {
-        if let SyncError::PutBack { .. } = e {
-            self.report.told.tell(e.to_string(), Instant::now());
+            // The conflicts it met are listed with those from before.
+            Ok(SyncOutcome::Conflicted(_)) => (Ended::Synced, false),
+            Ok(SyncOutcome::Synced) => (Ended::Synced, true),
+            Ok(SyncOutcome::ReadOnly) => (Ended::ReadOnly, true),
+            Ok(SyncOutcome::ReadOnlyBlocked(block)) => (Ended::Blocked(block.to_string()), false),
+            Ok(SyncOutcome::Refused(refusal)) => (Ended::Refused(refusal), false),
+            Err(e) => (self.diagnosed(e, &token), false),
         }
     }
 
@@ -703,22 +784,6 @@ impl Driver {
         match commit_pending(&self.binding, SAVE_MESSAGE, &self.git) {
             Ok(_) | Err(SyncError::Unconfirmed { .. }) => Ok(()),
             Err(e) => Err(e),
-        }
-    }
-
-    /// Records the sync in the team file, keeping the time shown when that fails.
-    fn stamp(&mut self) {
-        let record = self
-            .file
-            .load()
-            .ok()
-            .and_then(|d| d.binding_for(&self.binding.dir));
-        if let Some((folder, record)) = record
-            && let Ok(stamped) = stamp_synced(&self.file, &folder, record)
-        {
-            self.report.last_synced = stamped
-                .last_synced
-                .map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
         }
     }
 
@@ -753,14 +818,19 @@ impl Driver {
 }
 
 /// How a cycle that failed with `e` ends: a held lock or a racing server is worth a retry, and
-/// a git that is gone waits for one.
-fn ended_by(e: SyncError) -> Ended {
+/// a git that is gone waits for one. One that was stopped is nothing to tell the user.
+pub(super) fn ended_by(e: &SyncError) -> Ended {
     match e {
         SyncError::Git(GitError::Missing) => Ended::GitMissing,
-        SyncError::Unconfirmed { deletes, .. } => Ended::Unconfirmed(deletes),
-        SyncError::BackBlocked { paths } => Ended::BackBlocked(paths),
-        SyncError::Busy { .. } | SyncError::Raced { .. } | SyncError::Moving => Ended::Busy,
-        other @ (SyncError::Git(_)
+        SyncError::Unconfirmed { deletes, .. } => Ended::Unconfirmed(deletes.clone()),
+        SyncError::BackBlocked { paths } => Ended::BackBlocked(paths.clone()),
+        SyncError::PutBack { .. } => Ended::PutBack(e.to_string()),
+        SyncError::Git(GitError::Cancelled)
+        | SyncError::UnderWay
+        | SyncError::Busy { .. }
+        | SyncError::Raced { .. }
+        | SyncError::Moving => Ended::Busy,
+        SyncError::Git(_)
         | SyncError::WrongBranch { .. }
         | SyncError::Unfinished { .. }
         | SyncError::UnusableFolder { .. }
@@ -772,12 +842,10 @@ fn ended_by(e: SyncError) -> Ended {
         | SyncError::InUse { .. }
         | SyncError::Locked { .. }
         | SyncError::Unrelated
-        | SyncError::PutBack { .. }
         | SyncError::BrokenRecord { .. }
-        | SyncError::SettleFirst { .. }
         | SyncError::Diverged { .. }
         | SyncError::WouldUndo { .. }
         | SyncError::BranchGone { .. }
-        | SyncError::Io(_)) => Ended::Failed(other.to_string()),
+        | SyncError::Io(_) => Ended::Failed(e.to_string()),
     }
 }

@@ -181,6 +181,48 @@ fn a_file_that_appears_meanwhile_is_kept_when_the_file_must_be_new() {
 }
 
 #[test]
+fn the_old_file_can_be_moved_aside_first_and_a_new_one_in_its_place_is_kept() {
+    for meanwhile in [None, Some("typed")] {
+        let dir = folder(&[("a.csv", b"old")]);
+        let away = tempfile::tempdir_in(dir.path().parent().unwrap()).unwrap();
+        let (dest, aside) = (dir.path().join("a.csv"), away.path().join("a.csv"));
+        let mut landing = Landing::begin_unfollowed(&dest, Over::Writable).unwrap();
+        landing.file().write_all(b"new").unwrap();
+        assert!(landing.move_aside(&aside).unwrap());
+        assert_eq!(
+            names(dir.path()).len(),
+            1,
+            "only the temporary file is there"
+        );
+        assert_eq!(fs::read(&aside).unwrap(), b"old");
+        if let Some(text) = meanwhile {
+            fs::write(&dest, text).unwrap();
+            assert_eq!(said(landing.land()), "Exists");
+            assert_eq!(fs::read_to_string(&dest).unwrap(), text);
+        } else {
+            landing.land().unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), b"new");
+        }
+        assert_eq!(names(dir.path()), ["a.csv"]);
+    }
+}
+
+#[test]
+fn a_file_that_is_gone_or_became_a_database_is_not_moved_aside() {
+    let dir = folder(&[("a.csv", b"old")]);
+    let (dest, aside) = (dir.path().join("a.csv"), dir.path().join("aside"));
+    let mut landing = Landing::begin_unfollowed(&dest, Over::Writable).unwrap();
+    fs::write(&dest, LITE).unwrap();
+    let got = landing.move_aside(&aside).map(drop);
+    assert_eq!(said(got), "Database");
+    assert_eq!(fs::read(&dest).unwrap(), LITE);
+    fs::remove_file(&dest).unwrap();
+    assert!(!landing.move_aside(&aside).unwrap(), "nothing was there");
+    assert!(!aside.exists());
+    landing.land().unwrap();
+}
+
+#[test]
 fn a_target_that_becomes_a_database_meanwhile_is_kept() {
     for begin in [
         (|p| Landing::begin(p, Over::Anything, false)) as fn(&Path) -> _,
