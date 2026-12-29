@@ -749,3 +749,23 @@ async fn a_second_ctrl_c_exits_while_the_sync_waits_for_the_server() {
     assert_eq!(stdout, "");
     assert_eq!(e.origin_files(), FILES);
 }
+
+#[tokio::test]
+async fn a_conflict_outlives_unlinking_and_joining_again() {
+    let e = joined().await;
+    let mate = e.root.path().join("mate");
+    write(&mate.join("queries/a.sql"), "theirs\n");
+    git(&mate, &["add", "-A"]);
+    git(&mate, &["commit", "-q", "-m", "mate"]);
+    git(&mate, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    write(&e.ws.join("queries/a.sql"), "mine\n");
+    assert_eq!(e.run(Some(&e.tok), &["sync"]).await.0, 4);
+    assert_eq!(e.run(None, &["unlink"]).await.0, 0);
+    let again = ["join", &e.s.uri(), "acme/shared", e.ws.to_str().unwrap()];
+    let (code, _, stderr) = team(&e.state, Some(&e.tok), &again, "").await;
+    assert_eq!(code, 0, "{stderr}");
+    let keep = ["resolve", "queries/a.sql", "--keep-mine"];
+    let (code, _, stderr) = e.run(Some(&e.tok), &keep).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(e.origin_show("queries/a.sql"), "mine\n");
+}

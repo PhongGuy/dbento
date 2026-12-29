@@ -562,6 +562,10 @@ pub enum TeamResolveError {
     /// Another sync held the repository lock for the whole wait; nothing was written.
     #[error("another Dbento is syncing this workspace; try again")]
     Busy,
+    /// A sync that was cut off had to be undone first, and files the user has to hear of were put
+    /// back; nothing was settled.
+    #[error("{0}")]
+    PutBack(String),
     /// Keeping mine wrote the file back, but the sync after it failed.
     #[error(transparent)]
     Sync(FolderSyncError),

@@ -133,11 +133,32 @@ pub(super) fn store_text(
     Ok(String::from_utf8_lossy(&id).trim().to_owned())
 }
 
-/// The git ids that the files `paths` have as they are in the workspace now, line ends and other
-/// filters applied, in one call; `None` for one that git cannot read. No call without paths.
-pub(crate) fn ids_on_disk(
+/// Whether each file of `files` holds the content of the git id beside it, in one call; a file
+/// that git cannot read does not. A second call looks at those that differ once line ends and other
+/// filters are applied, as git leaves line ends alone that it finds in its own copy.
+pub(crate) fn hold_on_disk(
+    dir: &Path,
+    files: &[(&[u8], &str)],
+    opts: &GitOptions,
+) -> Result<Vec<bool>, SyncError> {
+    let mut hold = vec![false; files.len()];
+    for filters in [true, false] {
+        let left: Vec<usize> = (0..files.len()).filter(|&at| !hold[at]).collect();
+        let paths: Vec<&[u8]> = left.iter().map(|&at| files[at].0).collect();
+        let ids = ids_on_disk(dir, &paths, filters, opts)?;
+        for (at, id) in left.into_iter().zip(ids) {
+            hold[at] = id.as_deref() == Some(files[at].1);
+        }
+    }
+    Ok(hold)
+}
+
+/// The git ids that the files `paths` have as they are in the workspace now, with or without
+/// `filters`, in one call; `None` for one that git cannot read. No call without paths.
+fn ids_on_disk(
     dir: &Path,
     paths: &[&[u8]],
+    filters: bool,
     opts: &GitOptions,
 ) -> Result<Vec<Option<String>>, SyncError> {
     if paths.is_empty() {
@@ -148,8 +169,9 @@ pub(crate) fn ids_on_disk(
         input.write_all(&quoted(path))?;
     }
     input.rewind()?;
-    let hash = ["hash-object", "--stdin-paths"];
-    match run::git_fed(&hash, dir, input, opts) {
+    let hash = ["hash-object", "--stdin-paths", "--no-filters"];
+    let hash = if filters { &hash[..2] } else { &hash };
+    match run::git_fed(hash, dir, input, opts) {
         Ok(out) => {
             let ids: Vec<Option<String>> = String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -164,7 +186,9 @@ pub(crate) fn ids_on_disk(
         // One file that git cannot read ends the whole call.
         Err(GitError::Failed { .. }) if paths.len() == 1 => Ok(vec![None]),
         Err(GitError::Failed { .. }) => {
-            let each = paths.iter().map(|path| ids_on_disk(dir, &[*path], opts));
+            let each = paths
+                .iter()
+                .map(|path| ids_on_disk(dir, &[*path], filters, opts));
             Ok(each.collect::<Result<Vec<_>, _>>()?.concat())
         }
         Err(e) => Err(e.into()),

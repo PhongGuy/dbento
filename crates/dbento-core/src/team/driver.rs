@@ -646,6 +646,7 @@ impl Driver {
                     self.machine.on(Input::Flush, Instant::now());
                 }
             }
+            Err(TeamResolveError::PutBack(why)) => self.end(Ended::PutBack(why)),
             Err(e) => {
                 self.report.choice = Some(FailedChoice {
                     rel,

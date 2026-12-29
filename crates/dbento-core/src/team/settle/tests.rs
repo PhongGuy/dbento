@@ -269,6 +269,26 @@ fn a_file_saved_anew_while_the_old_one_is_out_leaves_all_three_texts() {
     assert_eq!(fx.texts(), ["typed\n", "newer\n", "mine\n"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_folder_that_became_a_link_once_mine_was_written_leads_nowhere() {
+    let fx = Fx::new(Some("mine\n"));
+    let (folder, outside) = (fx.w().join("queries"), fx.dir.path().join("outside"));
+    let got = fx.keep_mine(None, &mut |step| {
+        if step == Step::Written {
+            fs::rename(&folder, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &folder).unwrap();
+        }
+        Ok(())
+    });
+    assert!(
+        matches!(got, Err(TeamResolveError::LinkedFolder(_))),
+        "{got:?}"
+    );
+    let there = fs::read_to_string(outside.join("a.sql")).unwrap();
+    assert_eq!(there, "theirs\n", "nothing outside is touched");
+}
+
 #[test]
 fn a_second_name_goes_before_the_ending() {
     for (path, below, n, want) in [

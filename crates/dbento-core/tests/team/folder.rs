@@ -508,7 +508,11 @@ impl Env {
         };
         let entry = self.ws.join(".git/dbento-conflicts/1");
         write(&entry, &format!("{at}/{rel}"), text);
-        write(&entry, "about", &format!("{kind}\n{put}"));
+        write(
+            &entry,
+            "about",
+            &format!("{kind}\n{put}{}\n", hex::encode(rel)),
+        );
     }
 
     /// Whether anything is saved for `rel`.

@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::file_look::Look;
-use crate::git::{ConflictKind, GitOptions, SyncError, folders_of, git_dir, ids_on_disk, on_disk};
+use crate::git::{
+    ConflictKind, GitOptions, SyncError, folders_of, git_dir, hold_on_disk, is_synced, on_disk,
+};
 use crate::paths::StatePaths;
 
 /// The store's folder in the git folder.
@@ -17,12 +19,15 @@ const ROOT: &str = "dbento-conflicts";
 const MINE: &str = "mine";
 /// In an entry, the folder that holds an empty file at the path of a local delete.
 const DELETED: &str = "deleted";
-/// In an entry, the kind and the git id of what the pull put at the path, a line each.
+/// In an entry, a line each: the kind, the git id of what the pull put at the path, and in hex the
+/// path, which tells the entry's own file from those that other programs put beside it.
 const ABOUT: &str = "about";
 /// An entry that is being written. Nothing refers to it yet.
 const NEW: &str = "new-";
 /// An entry that is settled and being deleted.
 const OLD: &str = "old-";
+/// Files of other programs that were in a settled entry. Nothing lists or deletes them.
+const LEFT: &str = "left-";
 /// A file taken out of the workspace while a conflict is settled.
 const MOVING: &str = "moving-";
 
@@ -228,8 +233,8 @@ impl ConflictStore {
         }
     }
 
-    /// Every open conflict, by path and newest first. It asks git at most once about the files in
-    /// the folder, and not at all when no conflict is open.
+    /// Every open conflict, by path and newest first. It asks git about the files in the
+    /// folder at most twice, and not at all when no conflict is open.
     pub fn list(&self, opts: &GitOptions) -> Result<Vec<OpenConflict>, SyncError> {
         let mut all = self.saved()?;
         all.sort_by(|a, b| a.path.cmp(&b.path));
@@ -240,14 +245,14 @@ impl ConflictStore {
             .collect();
         let mut asked = Vec::new();
         for (saved, there) in all.iter().zip(&there) {
-            if let (Put::Id(_), There::File(_)) = (&saved.put, there) {
-                asked.push(saved.path.as_slice());
+            if let (Put::Id(put), There::File(_)) = (&saved.put, there) {
+                asked.push((saved.path.as_slice(), put.as_str()));
             }
         }
-        let mut ids = ids_on_disk(&self.dir, &asked, opts)?.into_iter();
+        let mut hold = hold_on_disk(&self.dir, &asked, opts)?.into_iter();
         let list = all.iter().zip(&there).map(|(saved, there)| {
             let as_put = match (&saved.put, there) {
-                (Put::Id(put), There::File(_)) => ids.next().flatten().as_ref() == Some(put),
+                (Put::Id(_), There::File(_)) => hold.next() == Some(true),
                 _ => false,
             };
             let as_mine = !saved.deleted && *there == There::File(saved.sum.clone());
@@ -300,7 +305,8 @@ impl ConflictStore {
         };
         for (folder, deleted) in [(marks, true), (copies, false)] {
             for (path, file) in files_in(folder)? {
-                if !file.is_file() {
+                // These have no note, so a file is known by its path alone.
+                if !is_synced(&path) || is_an_editor_s(&path) || !file.is_file() {
                     continue;
                 }
                 all.push(Saved {
@@ -326,9 +332,9 @@ impl ConflictStore {
         put: &Put,
         mine: Option<&[u8]>,
     ) -> io::Result<()> {
-        self.sweep()?;
+        self.sweep();
         let sum = sum(&mut mine.unwrap_or_default())?;
-        let n = numbers(&self.root)?.into_iter().max().unwrap_or(0) + 1;
+        let n = self.next_number()?;
         let new = self.root.join(format!("{NEW}{n}"));
         let below = if mine.is_some() { MINE } else { DELETED };
         write_synced(
@@ -336,7 +342,7 @@ impl ConflictStore {
             mine.unwrap_or_default(),
             &self.root,
         )?;
-        let about = format!("{}\n{}\n", word(kind), put.word());
+        let about = format!("{}\n{}\n{}\n", word(kind), put.word(), hex::encode(path));
         write_synced(&new.join(ABOUT), about.as_bytes(), &self.root)?;
         let entry = self.root.join(n.to_string());
         fs::rename(&new, &entry)?;
@@ -345,10 +351,20 @@ impl ConflictStore {
         for old in self.all().unwrap_or_default() {
             let same = old.path == path && old.deleted == mine.is_none() && old.sum == sum;
             if same && old.entry.as_ref() != Some(&entry) {
-                self.discard(&old)?;
+                // Until it can be deleted, the newer one is listed in its place.
+                let _ = self.discard(&old);
             }
         }
         Ok(())
+    }
+
+    /// A number that no folder of the store has, whatever it is for, and above all of them.
+    fn next_number(&self) -> io::Result<u64> {
+        let names = names(&self.root)?;
+        let numbers = names
+            .iter()
+            .filter_map(|n| n.rsplit('-').next()?.parse().ok());
+        Ok(numbers.max().unwrap_or(0) + 1)
     }
 
     /// Drops the version `settled`, wherever the same text of the path is saved. Needs the lock.
@@ -367,10 +383,12 @@ impl ConflictStore {
             // In one step, so that half an entry is never taken for a whole one.
             let name = entry.file_name().unwrap_or_default().to_string_lossy();
             let old = self.root.join(format!("{OLD}{name}"));
-            fs::rename(entry, &old)?;
-            return fs::remove_dir_all(old);
+            fs::rename(entry, &old).map_err(about_path(entry))?;
+            // What cannot be deleted now goes with a later sweep.
+            let _ = self.clear(&old);
+            return Ok(());
         }
-        fs::remove_file(&saved.file)?;
+        fs::remove_file(&saved.file).map_err(about_path(&saved.file))?;
         // Every folder that is empty now, up to the one of this workspace.
         let above = self
             .released
@@ -386,14 +404,35 @@ impl ConflictStore {
         Ok(())
     }
 
+    /// Deletes the settled entry `old`, but no file another program put there, such as the unsaved
+    /// text of an editor: that is set aside as [`LEFT`].
+    fn clear(&self, old: &Path) -> io::Result<()> {
+        // The note goes last, as it tells which file is the entry's own.
+        if let Some(path) = read_about(old)?.path {
+            for below in [MINE, DELETED] {
+                gone(fs::remove_file(on_disk(&old.join(below), &path)))?;
+            }
+            fs::remove_file(old.join(ABOUT))?;
+        }
+        remove_empty(old);
+        if files_in(old)?.is_empty() {
+            return Ok(());
+        }
+        let name = old.file_name().unwrap_or_default().to_string_lossy();
+        fs::rename(old, self.root.join(name.replacen(OLD, LEFT, 1)))
+    }
+
     /// Deletes what a stopped call left of entries that were never finished or already settled.
-    fn sweep(&self) -> io::Result<()> {
-        for name in names(&self.root)? {
-            if name.starts_with(NEW) || name.starts_with(OLD) {
-                fs::remove_dir_all(self.root.join(name))?;
+    /// Nothing refers to them, so one that cannot be deleted just stays.
+    fn sweep(&self) {
+        for name in names(&self.root).unwrap_or_default() {
+            let left_over = self.root.join(&name);
+            if name.starts_with(NEW) {
+                let _ = fs::remove_dir_all(left_over);
+            } else if name.starts_with(OLD) {
+                let _ = self.clear(&left_over);
             }
         }
-        Ok(())
     }
 
     /// Prepares to take the file at `path` out of the workspace, in favour of a text with the sum
@@ -406,11 +445,7 @@ impl ConflictStore {
         known: bool,
         mine: Option<&str>,
     ) -> io::Result<Moving> {
-        let mut n = 1;
-        while self.root.join(format!("{MOVING}{n}")).exists() {
-            n += 1;
-        }
-        let dir = self.root.join(format!("{MOVING}{n}"));
+        let dir = self.root.join(format!("{MOVING}{}", self.next_number()?));
         let known = if known { "team" } else { "asked" };
         let about = format!("{agreed}\n{known}\n{}\n", mine.unwrap_or("-"));
         let file = on_disk(&dir.join(OLD), path);
@@ -424,9 +459,12 @@ impl ConflictStore {
     pub(crate) fn end_move(&self, moving: &Moving) -> io::Result<()> {
         for (path, file) in files_in(&moving.dir.join(OLD))? {
             let named = |e: io::Error| {
-                let path = String::from_utf8_lossy(&path);
                 let text = format!(
-                    "{path} was set aside while a conflict was settled and cannot be put back: {e}"
+                    "{} was set aside while a conflict was settled and cannot be put back ({e}). \
+                     It is in {}. Move it back yourself, or make its folder in the workspace \
+                     writable, then try again.",
+                    String::from_utf8_lossy(&path),
+                    file.display()
                 );
                 io::Error::new(e.kind(), text)
             };
@@ -444,7 +482,7 @@ impl ConflictStore {
                 self.add_moved(&path, &file).map_err(named)?;
             }
         }
-        fs::remove_dir_all(&moving.dir)
+        moving.delete()
     }
 
     /// Saves the text of the moved `file` as a version of `path`.
@@ -497,7 +535,14 @@ pub(crate) struct Moving {
 impl Moving {
     /// Forgets the move and deletes the file, if it came.
     pub(crate) fn delete(&self) -> io::Result<()> {
-        fs::remove_dir_all(&self.dir)
+        // Under another name first: a file that cannot be deleted must not be put back later.
+        let name = self.dir.file_name().unwrap_or_default().to_string_lossy();
+        let forgotten = self.dir.with_file_name(name.replacen(MOVING, NEW, 1));
+        if fs::rename(&self.dir, &forgotten).is_ok() {
+            let _ = fs::remove_dir_all(forgotten);
+            return Ok(());
+        }
+        fs::remove_dir_all(&self.dir).map_err(about_path(&self.dir))
     }
 }
 
@@ -514,26 +559,26 @@ pub(crate) fn finish_moves(dir: &Path, git_dir: &Path) -> io::Result<()> {
             })?;
         }
     }
-    store.sweep()
+    store.sweep();
+    Ok(())
 }
 
 fn read_entry(entry: &Path) -> io::Result<Saved> {
     let damaged = || io::Error::new(io::ErrorKind::InvalidData, "it is incomplete");
-    let about = match fs::read_to_string(entry.join(ABOUT)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        about => about?,
-    };
-    let mut about = about.lines();
-    let (kind, put) = (about.next().unwrap_or(""), about.next().unwrap_or(""));
+    let about = read_about(entry)?;
+    let path = about.path.ok_or_else(damaged)?;
     for (below, deleted) in [(MINE, false), (DELETED, true)] {
-        let Some((path, file)) = files_in(&entry.join(below))?.into_iter().next() else {
-            continue;
-        };
+        let file = on_disk(&entry.join(below), &path);
+        match file.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Err(e) if !is_missing(&e) => return Err(e),
+            Ok(_) | Err(_) => continue,
+        }
         return Ok(Saved {
             path,
             // A kind of a later version reads as the plain one.
-            kind: from_word(kind).unwrap_or(kind_of(deleted)),
-            put: Put::from_word(put),
+            kind: about.kind.unwrap_or(kind_of(deleted)),
+            put: about.put,
             sum: sum(&mut fs::File::open(&file)?)?,
             file,
             deleted,
@@ -541,6 +586,40 @@ fn read_entry(entry: &Path) -> io::Result<Saved> {
         });
     }
     Err(damaged())
+}
+
+/// What the note of an entry says; no path when there is no note or it is damaged.
+struct About {
+    kind: Option<ConflictKind>,
+    put: Put,
+    path: Option<Vec<u8>>,
+}
+
+fn read_about(entry: &Path) -> io::Result<About> {
+    let text = match fs::read_to_string(entry.join(ABOUT)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        text => text?,
+    };
+    let mut lines = text.lines();
+    let mut next = || lines.next().unwrap_or("");
+    Ok(About {
+        kind: from_word(next()),
+        put: Put::from_word(next()),
+        path: hex::decode(next()).ok().filter(|path| !path.is_empty()),
+    })
+}
+
+/// Whether `path` has a name that an editor or a file manager gives its own files.
+fn is_an_editor_s(path: &[u8]) -> bool {
+    let name = path.rsplit(|b| *b == b'/').next().unwrap_or(path);
+    let hidden = name.starts_with(b".");
+    let swap = |end: &[u8]| hidden && end.len() == 4 && end.starts_with(b".sw");
+    name == b".DS_Store"
+        || name.starts_with(b".#")
+        || name.starts_with(b"._")
+        || name.ends_with(b"~")
+        || (name.starts_with(b"#") && name.ends_with(b"#"))
+        || name.last_chunk::<4>().is_some_and(|end| swap(end))
 }
 
 fn kind_of(deleted: bool) -> ConflictKind {
@@ -566,11 +645,35 @@ fn from_word(kind: &str) -> Option<ConflictKind> {
         .find(|k| word(*k) == kind)
 }
 
+/// Adds `path` to an error, which has none of its own.
+fn about_path(path: &Path) -> impl Fn(io::Error) -> io::Error {
+    let shown = path.display().to_string();
+    move |e| io::Error::new(e.kind(), format!("{shown}: {e}"))
+}
+
+/// The result of a delete, which is fine where nothing was.
+fn gone(deleted: io::Result<()>) -> io::Result<()> {
+    match deleted {
+        Err(e) if is_missing(&e) => Ok(()),
+        deleted => deleted,
+    }
+}
+
+/// Deletes `dir` and the folders below it as far as they hold no file.
+fn remove_empty(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_empty(&entry.path());
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
 /// The names in the folder `dir`; none when it is missing.
 fn names(dir: &Path) -> io::Result<Vec<String>> {
     let entries = match fs::read_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        entries => entries?,
+        entries => entries.map_err(about_path(dir))?,
     };
     entries
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
@@ -590,7 +693,7 @@ fn files_in(dir: &Path) -> io::Result<Vec<(Vec<u8>, PathBuf)>> {
     while let Some((above, folder)) = folders.pop() {
         let entries = match fs::read_dir(&folder) {
             Err(e) if folder == dir && e.kind() == io::ErrorKind::NotFound => break,
-            entries => entries?,
+            entries => entries.map_err(about_path(&folder))?,
         };
         for entry in entries {
             let entry = entry?;

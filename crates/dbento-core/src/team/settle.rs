@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 use super::conflicts::{ConflictStore, Moving, Put, Saved, There, code_on_disk};
 use super::flows::{Resolution, Settle, TeamResolveError};
 use crate::git::{
-    GitOptions, SyncError, folders_of, ids_on_disk, on_disk, repo_lock, undo_landing,
+    GitOptions, SyncError, folders_of, hold_on_disk, on_disk, repo_lock, undo_landing,
 };
 use crate::paths::StatePaths;
 use crate::{LandError, Landing, Over, refuse_database};
@@ -57,13 +57,7 @@ pub(super) fn settle_steps(
     opts: &GitOptions,
     steps: Steps<'_>,
 ) -> Result<(), TeamResolveError> {
-    let inside = !rel.is_empty()
-        && Path::new(rel)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)));
-    if !inside {
-        return Err(TeamResolveError::BadPath(rel.to_owned()));
-    }
+    let rel = &as_git_spells(rel).ok_or_else(|| TeamResolveError::BadPath(rel.to_owned()))?;
     let git = |e: SyncError| TeamResolveError::Io(e.to_string());
     // Another sync may be rewriting this very file, so nothing is touched without the lock.
     let lock = match repo_lock(folder, opts) {
@@ -83,12 +77,32 @@ pub(super) fn settle_steps(
         Resolution::TakeTheirs => {}
         Resolution::KeepMine => {
             // Half of a stopped pull is no text the user should be asked about.
-            undo_landing(folder, opts).map_err(git)?;
+            undo_landing(folder, opts).map_err(|e| {
+                if let SyncError::PutBack { .. } = e {
+                    TeamResolveError::PutBack(e.to_string())
+                } else {
+                    git(e)
+                }
+            })?;
             settling.keep_mine(how.replace.as_deref(), steps)?;
         }
         Resolution::KeepBoth => settling.keep_both()?,
     }
     store.forget(&saved).map_err(io_error)
+}
+
+/// `rel` with one `/` between its names and no `.`; `None` when it does not lead to something
+/// inside the folder.
+fn as_git_spells(rel: &str) -> Option<String> {
+    let mut names = Vec::new();
+    for part in Path::new(rel).components() {
+        match part {
+            Component::Normal(name) => names.push(name.to_str()?),
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => return None,
+        }
+    }
+    (!names.is_empty()).then(|| names.join("/"))
 }
 
 fn io_error(e: io::Error) -> TeamResolveError {
@@ -317,9 +331,9 @@ impl Settling<'_> {
         let (Put::Id(put), There::File(_)) = (&self.saved.put, there) else {
             return Ok(false);
         };
-        let ids = ids_on_disk(self.folder, &[self.saved.path.as_slice()], self.opts);
-        let ids = ids.map_err(|e| TeamResolveError::Io(e.to_string()))?;
-        Ok(ids.first().is_some_and(|id| id.as_ref() == Some(put)))
+        let file = (self.saved.path.as_slice(), put.as_str());
+        let holds = hold_on_disk(self.folder, &[file], self.opts);
+        Ok(holds.map_err(|e| TeamResolveError::Io(e.to_string()))? == [true])
     }
 
     fn look(&self, target: &Path) -> Result<There, TeamResolveError> {

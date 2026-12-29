@@ -676,3 +676,232 @@ fn a_saved_copy_is_the_owner_s_alone_and_a_settled_file_is_not() {
     t.settle(b, how).unwrap();
     assert_eq!(mode(&t.w.join(b)), plain);
 }
+
+/// The files below `dir` that are no conflict's own, by name.
+fn left(t: &Two) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut look = vec![t.w.join(".git/dbento-conflicts")];
+    while let Some(at) = look.pop() {
+        for entry in fs::read_dir(at).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                look.push(path);
+            } else {
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                found.push((name, fs::read_to_string(&path).unwrap_or_default()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn files_an_editor_puts_beside_a_copy_are_no_conflict_and_are_never_deleted() {
+    for name in [".a.sql.swp", ".DS_Store", "a.sql~", "#a.sql#", "z.sql"] {
+        for how in [keep_mine(), keep_both(), take_theirs()] {
+            let t = Two::new();
+            t.clash(A, Some("mine\n"), Some("theirs\n"));
+            let open = t.open();
+            let copy = open[0].copy.clone().unwrap();
+            fs::write(copy.with_file_name(name), "unsaved\n").unwrap();
+            fs::create_dir(copy.with_file_name("folder")).unwrap();
+            assert_eq!(t.open(), open, "{name}");
+            let kept = [(name.to_owned(), "unsaved\n".to_owned())];
+            t.settle(A, how.clone()).unwrap();
+            assert!(t.open().is_empty(), "{name} {how:?}");
+            assert_eq!(left(&t), kept, "{name} {how:?}");
+            // Neither the next sync nor the next conflict minds it.
+            t.sync();
+            t.clash(A, Some("mine 2\n"), Some("theirs 2\n"));
+            assert_eq!(t.saved(A), texts(&["mine 2\n"]), "{name}");
+            t.settle(A, take_theirs()).unwrap();
+            assert_eq!(left(&t), kept, "{name}");
+        }
+    }
+}
+
+#[test]
+fn an_entry_without_its_own_file_is_damaged_whatever_else_is_in_it() {
+    let t = Two::new();
+    t.clash(A, Some("mine\n"), Some("theirs\n"));
+    let copy = t.open()[0].copy.clone().unwrap();
+    fs::rename(&copy, copy.with_file_name("b.sql")).unwrap();
+    let store = crate::support::store(&t.sb, &t.w);
+    let got = store.list(&t.sb.options()).unwrap_err().to_string();
+    assert!(got.contains("is incomplete"), "{got}");
+}
+
+#[test]
+fn a_copy_edited_where_it_is_counts_as_edited_and_has_a_new_code() {
+    let t = Two::new();
+    t.clash(A, Some("mine\n"), Some("theirs\n"));
+    let old = t.open().remove(0);
+    fs::write(old.copy.as_ref().unwrap(), "mine, edited\n").unwrap();
+    let new = t.open().remove(0);
+    assert_ne!(new.code, old.code);
+    match t.settle(A, keep_mine().copy(old.code)) {
+        Err(ResolveError::Several { codes, .. }) => {
+            assert_eq!(codes, std::slice::from_ref(&new.code))
+        }
+        got => panic!("{got:?}"),
+    }
+    assert_eq!(read(&t.w, A).as_deref(), Some("theirs\n"));
+    t.settle(A, keep_mine().copy(new.code)).unwrap();
+    assert_eq!(read(&t.w, A).as_deref(), Some("mine, edited\n"));
+    assert!(t.open().is_empty(), "it is settled");
+}
+
+#[test]
+fn only_files_a_sync_carries_are_conflicts_of_a_released_version() {
+    let t = Two::new();
+    let (copies, _) = released(&t);
+    let others = [
+        "queries/.a.sql.swp",
+        "queries/.DS_Store",
+        "queries/._a.sql",
+        "queries/a.sql~",
+        "queries/#a.sql#",
+        "notes.txt",
+    ];
+    for other in others.iter().chain(&[A, "queries/.hidden.sql"]) {
+        write(&copies, other, "released\n");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("me@host.1", copies.join("queries/.#a.sql")).unwrap();
+    let paths: Vec<String> = t.open().into_iter().map(|c| c.path).collect();
+    assert_eq!(paths, ["queries/.hidden.sql", A]);
+    t.settle(A, take_theirs()).unwrap();
+    assert!(!copies.join(A).exists(), "it is settled");
+    for other in others {
+        assert!(copies.join(other).exists(), "{other} is not Dbento's");
+    }
+}
+
+#[test]
+fn a_team_file_with_windows_line_ends_is_still_the_team_s() {
+    for by_attribute in [false, true] {
+        let t = Two::new();
+        if by_attribute {
+            write(&t.w, ".git/info/attributes", "* text=auto\n");
+        } else {
+            t.sb.git(&t.w, &["config", "core.autocrlf", "true"]);
+        }
+        t.clash(A, Some("mine\n"), Some("theirs\r\n"));
+        assert!(!t.open()[0].changed, "attribute {by_attribute}");
+        t.settle(A, keep_mine()).unwrap();
+        assert_eq!(read(&t.w, A).as_deref(), Some("mine\n"));
+    }
+}
+
+#[test]
+fn a_path_is_found_however_it_is_spelled() {
+    let windows = if cfg!(windows) { "queries\\a.sql" } else { A };
+    for rel in [
+        "queries//a.sql",
+        "./queries/a.sql",
+        "queries/./a.sql",
+        windows,
+    ] {
+        let t = Two::new();
+        t.clash(A, Some("mine\n"), Some("theirs\n"));
+        t.settle(rel, keep_mine()).unwrap();
+        assert_eq!(read(&t.w, A).as_deref(), Some("mine\n"), "{rel}");
+    }
+    let t = Two::new();
+    for rel in ["", ".", "../a.sql", "/a.sql", "queries/../a.sql"] {
+        let got = t.settle(rel, take_theirs());
+        assert!(
+            matches!(got, Err(ResolveError::BadPath(_))),
+            "{rel}: {got:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_released_copy_is_found_through_a_link_to_the_folder() {
+    let t = Two::new();
+    let (copies, _) = released(&t);
+    write(&copies, A, "released\n");
+    let link = t.sb.path().join("link");
+    std::os::unix::fs::symlink(&t.w, &link).unwrap();
+    assert_eq!(saved(&t.sb, &link, A), texts(&["released\n"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn git_is_asked_twice_only_about_a_file_that_differs() {
+    let t = Two::new();
+    t.clash(A, Some("mine\n"), Some("theirs\n"));
+    let log = t.sb.path().join("log");
+    let body = format!(
+        "case \" $* \" in *' hash-object '*) echo x >> '{}';; esac\nexec \"$real\" \"$@\"",
+        log.display()
+    );
+    let opts = t.sb.wrapped(&body);
+    let store = crate::support::store(&t.sb, &t.w);
+    for (newer, calls) in [(None, 1), (Some("newer\n"), 3)] {
+        if newer.is_some() {
+            t.mine(A, newer);
+        }
+        assert_eq!(store.list(&opts).unwrap()[0].changed, newer.is_some());
+        let said = fs::read_to_string(&log).unwrap();
+        assert_eq!(said.lines().count(), calls, "{newer:?}");
+    }
+}
+
+#[cfg(unix)]
+fn may_write(folder: &Path, may: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = if may { 0o755 } else { 0o555 };
+    fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn what_cannot_be_deleted_stops_neither_a_choice_nor_a_sync() {
+    let t = Two::new();
+    t.clash(A, Some("mine\n"), Some("theirs\n"));
+    let copy = t.open()[0].copy.clone().unwrap();
+    may_write(copy.parent().unwrap(), false);
+    t.settle(A, take_theirs()).unwrap();
+    assert!(t.open().is_empty(), "it is settled");
+    t.mine("queries/new.sql", Some("new\n"));
+    assert_eq!(t.sync(), SyncOutcome::Synced);
+    t.clash(A, Some("mine 2\n"), Some("theirs 2\n"));
+    t.settle(A, keep_mine()).unwrap();
+    assert_eq!(t.sync(), SyncOutcome::Synced);
+    // It goes as soon as it can.
+    let mut held = Vec::new();
+    for entry in fs::read_dir(t.w.join(".git/dbento-conflicts")).unwrap() {
+        held.push(entry.unwrap().path());
+    }
+    assert_eq!(held.len(), 1, "{held:?}");
+    may_write(&held[0].join("mine/queries"), true);
+    t.sync();
+    assert!(!held[0].exists(), "nothing is left over");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_go_back_stops_the_sync_and_says_where_it_is() {
+    let t = Two::new();
+    let aside = t.w.join(".git/dbento-conflicts/moving-1");
+    write(&aside, "about", "sum\nasked\n-\n");
+    fs::create_dir_all(aside.join("old-/queries")).unwrap();
+    let file = aside.join("old-").join(A);
+    fs::rename(t.w.join(A), &file).unwrap();
+    let folder = t.w.join("queries");
+    may_write(&folder, false);
+    let sync = || {
+        let paths = StatePaths::in_dir(&t.sb.path().join("state"));
+        sync_once(&binding(&t.w), "plk_testtoken123", &paths, &t.sb.options())
+    };
+    let got = sync().unwrap_err().to_string();
+    may_write(&folder, true);
+    let place = format!("It is in {}. Move it back yourself", file.display());
+    assert!(got.starts_with(A) && got.contains(&place), "{got}");
+    assert_eq!(sync().unwrap(), SyncOutcome::Synced);
+    assert_eq!(read(&t.w, A).as_deref(), Some("select 1;\n"));
+}

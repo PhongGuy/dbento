@@ -19,7 +19,7 @@ pub(super) const WORKSPACE_PATHS: [&str; 4] = ["dbento.toml", "queries", "snippe
 
 /// Whether a save takes every change of a file git holds at `path`. A root folder the team holds as
 /// a file is never saved.
-pub(super) fn is_synced(path: &[u8]) -> bool {
+pub(crate) fn is_synced(path: &[u8]) -> bool {
     WORKSPACE_PATHS.iter().any(|root| match *root {
         "queries" | "snippets" => under(path, root.as_bytes()),
         _ => path == root.as_bytes(),

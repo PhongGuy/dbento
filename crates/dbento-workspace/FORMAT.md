@@ -700,18 +700,24 @@ Your versions are inside the folder's git data, normally in the hidden folder
 | --- | --- |
 | `<n>/mine/<path>` | your text, byte for byte, at the file's own path |
 | `<n>/deleted/<path>` | an empty file, when you had deleted the file |
-| `<n>/about` | what kind of conflict it is, then the git id of what the team's side put there, `-` for nothing |
+| `<n>/about` | a line each: what kind of conflict it is, the git id of what the team's side put there (`-` for nothing), and the path in hex |
 | `new-*`, `old-*`, `moving-*` | work in progress; the next sync finishes or undoes it |
+| `left-*` | files that another program, such as your editor, had put beside a version that is settled now |
 
 Each conflict has its own number, and a higher one is newer. A second conflict on a file is saved
 beside the first and never replaces it. The same text of the same file is kept once.
+
+You may edit your version where it is; what you save there is what you settle. An editor often puts
+files of its own beside it, which may hold unsaved text. They are no conflicts, and Dbento never
+deletes them: once the conflict is settled they are in `left-*`, which you can delete.
 
 - The versions move with the folder. A second clone or a git worktree has its own.
 - On Linux and macOS only you can read them. A file you settle has its usual rights again.
 - **Deleting the whole folder, or its `.git`, deletes them too.** Settle the conflicts first, or copy
   the files out.
 - `dbento team unlink` keeps them, and so does joining again in the same folder.
-- `git clean` and switching branches do not touch them. Do not edit these files by hand.
+- `git worktree remove` deletes the versions of that worktree without a warning.
+- `git clean` and switching branches do not touch them. Do not edit `about` or rename anything.
 - If an entry cannot be read, the message names its folder. Update Dbento, or move that folder out of
   `dbento-conflicts/`.
 
@@ -720,7 +726,8 @@ replace that very text. Anything saved there since is kept.
 
 Older versions of Dbento kept these copies in their own data folder instead, on Linux
 `~/.local/share/dbento/team-conflicts/`. They still count as open conflicts, are listed with their
-path and are settled in the same way, as long as the workspace folder has not moved.
+path and are settled in the same way, as long as the workspace folder has not moved. Files there
+with the name of an editor's or a file manager's own file, such as `.a.sql.swp`, are left alone.
 
 ## Error codes
 

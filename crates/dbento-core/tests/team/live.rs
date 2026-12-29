@@ -903,3 +903,38 @@ fn a_file_put_back_is_told_without_a_token_as_well() {
     );
     assert_eq!(read(&l.ws, "queries/a.sql").as_deref(), Some("select 1;\n"));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_file_put_back_before_a_choice_is_told_like_any_other() {
+    let l = live("write");
+    let sync = l.start(l.config());
+    l.conflicted(&sync);
+    drop(sync);
+    l.sb.git(&l.mate, &["pull", "-q", "--rebase"]);
+    l.sb.teammate(&l.mate, "queries/a.sql", Some("theirs\n"));
+    let dead = l.sb.path().join("dead");
+    let cut = l.sb.wrapped(&format!(
+        "[ -e '{0}' ] && exit 1\ncase \" $* \" in *' --no-overwrite-ignore '*) : > '{0}'; \
+         printf 'th' > queries/a.sql; exit 1;; esac\nexec \"$real\" \"$@\"",
+        dead.display()
+    ));
+    let from = l.seen.mark();
+    let sync = l.start(l.config().git(cut));
+    l.seen
+        .wait(from, |s| matches!(s.state, SyncState::Failed(_)));
+    drop(sync);
+    // Without a token no cycle gets to it before the choice does.
+    let server = ServerUrl::parse(l.stub.uri()).unwrap();
+    l.tokens.delete(&TeamAccount::new(server, "ada")).unwrap();
+    let from = l.seen.mark();
+    let sync = l.start(l.config());
+    l.seen.wait(from, |s| s.state == SyncState::SignedOut);
+    sync.settle("dbento.toml", Settle::new(Resolution::KeepMine));
+    let told = l.seen.wait(from, |s| {
+        let failed = s.failed.as_ref();
+        failed.is_some_and(|f| f.text.contains("a copy of what was there"))
+    });
+    assert_eq!(told.conflicts.len(), 1, "nothing was settled");
+    assert_eq!(told.conflicts[0].why, None, "it is no fault of the choice");
+}
