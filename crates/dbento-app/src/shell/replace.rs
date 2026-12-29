@@ -2,6 +2,7 @@
 //! long after the question, so the work open by then is asked about before anything closes.
 
 use super::*;
+use crate::record_form::OpenField;
 
 /// What the questions say drops the work when a file is opened over it.
 pub(super) const OPENING: &str = "Opening a file";
@@ -16,6 +17,8 @@ pub(super) struct TabRisk {
     edits: Option<u64>,
     /// Each unapplied value panel draft: its editor and text.
     drafts: Vec<(EntityId, SharedString)>,
+    /// Each open field whose text cannot be staged.
+    fields: Vec<OpenField>,
     /// The run whose statement would be cancelled.
     run: Option<u64>,
     /// Its title and SQL, when they could not be written as a draft.
@@ -26,6 +29,7 @@ impl TabRisk {
     fn is_nothing(&self) -> bool {
         self.edits.is_none()
             && self.drafts.is_empty()
+            && self.fields.is_empty()
             && self.run.is_none()
             && self.unkept.is_none()
     }
@@ -35,9 +39,39 @@ impl TabRisk {
         self.tab == agreed.tab
             && (self.edits.is_none() || self.edits == agreed.edits)
             && self.drafts.iter().all(|d| agreed.drafts.contains(d))
+            && self.fields.iter().all(|f| agreed.fields.contains(f))
             && (self.run.is_none() || self.run == agreed.run)
             && (self.unkept.is_none() || self.unkept == agreed.unkept)
     }
+}
+
+// Stages what is typed in `tab`'s open cell and field editors, so it counts as an edit; the
+// fields whose text cannot be staged stay open and are returned.
+fn settle(tab: &Entity<QueryTab>, window: &mut Window, cx: &mut Context<Shell>) -> Vec<OpenField> {
+    let pane = tab.read(cx).results_pane().clone();
+    pane.update(cx, |p, cx| p.settle_editors(window, cx))
+}
+
+/// Stages what is typed in the open editors of `tabs`, and counts the fields that stay open
+/// because their text cannot be staged.
+pub(super) fn settle_all<'a>(
+    tabs: impl Iterator<Item = &'a Entity<QueryTab>>,
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) -> usize {
+    tabs.map(|tab| settle(tab, window, cx).len()).sum()
+}
+
+/// The sentence naming the text of the `n` open fields that `verb` drops; None for none.
+pub(super) fn field_detail(verb: &str, n: usize) -> Option<String> {
+    let fields = match n {
+        0 => return None,
+        1 => "an open field".to_owned(),
+        n => format!("{n} open fields"),
+    };
+    Some(format!(
+        "{verb} drops text in {fields} that cannot be staged."
+    ))
 }
 
 /// The text of the script at `script`, or why it cannot be read.
@@ -55,11 +89,11 @@ pub(super) fn script_text(script: &Path) -> Result<String, String> {
 impl Shell {
     /// The work every open tab would lose if the workspace closed now.
     pub(super) fn at_risk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<TabRisk> {
-        self.stage_open_editors(window, cx);
         let panel = self.value_panel.clone();
         self.tabs
             .iter()
             .map(|tab| {
+                let fields = settle(tab, window, cx);
                 let unkept = tab.update(cx, |t, cx| t.flush_draft(cx)).is_err();
                 let t = tab.read(cx);
                 let m = t.model().read(cx);
@@ -67,6 +101,7 @@ impl Shell {
                     tab: tab.entity_id(),
                     edits: (!m.edits().is_empty()).then(|| m.edits().stamp()),
                     drafts: panel.read(cx).draft_texts(tab.entity_id(), cx),
+                    fields,
                     run: (m.running() || m.settling()).then(|| m.run_id()),
                     unkept: unkept.then(|| (t.title(), t.sql(cx))),
                 }

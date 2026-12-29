@@ -323,7 +323,12 @@ fn a_late_switch_answer_drops_nothing_of_another_workspace(cx: &mut TestAppConte
 }
 
 // A script is handed over, Discard is answered and "Choose database file" waits for its answer.
-fn agreed(cx: &mut TestAppContext, win: AnyWindowHandle, shell: &Entity<Shell>, dir: &Path) {
+pub(crate) fn agreed(
+    cx: &mut TestAppContext,
+    win: AnyWindowHandle,
+    shell: &Entity<Shell>,
+    dir: &Path,
+) {
     let script = script_file(dir, "q.sql", b"SELECT 1");
     cx.update_window(win, |_, w, cx| {
         shell.update(cx, |s, cx| s.open_requested(script, w, cx))

@@ -59,7 +59,7 @@ use crate::link::ConnectFailure;
 use crate::plan_view::PlanView;
 use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
-use crate::record_form::RecordForm;
+use crate::record_form::{OpenField, RecordForm};
 use crate::result_body::{
     ErrorView, ResultBody, body_subject, changed_rows, code_label, dml_text, empty_text,
     error_copy_text, error_view_timed, jump_target, result_body,
@@ -1879,6 +1879,20 @@ impl ResultsPane {
         for form in self.forms().collect::<Vec<_>>() {
             form.update(cx, |f, cx| f.stage_open(window, cx));
         }
+    }
+
+    /// As [`Self::stage_open_editors`], but a field whose text cannot be staged stays open;
+    /// returns each such field.
+    pub fn settle_editors(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<OpenField> {
+        self.finish_edit(true, false, window, cx);
+        let forms: Vec<_> = self.forms().collect();
+        (forms.iter())
+            .filter_map(|form| form.update(cx, |f, cx| f.settle(window, cx)))
+            .collect()
     }
 
     /// Whether the cell editor or any form's field is open; history steps wait for it.

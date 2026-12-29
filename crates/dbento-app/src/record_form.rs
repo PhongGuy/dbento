@@ -5,11 +5,11 @@ use dbento_core::EditValue;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, RopeExt as _, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollbarAxis;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, TestSupportExt, Window, div, px,
 };
 
@@ -64,6 +64,15 @@ const EDIT_PY: gpui_kit::Pixels = px(2.);
 /// The leading key-marker slot and its gap to the name; stacked boxes inset by both.
 const MARKER_SLOT: gpui_kit::Pixels = px(12.);
 const MARKER_GAP: gpui_kit::Pixels = px(4.);
+
+/// The text of a field left open because it cannot be staged, and which field it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenField {
+    form: EntityId,
+    /// The statement, table row and result column.
+    at: (usize, usize, usize),
+    text: SharedString,
+}
 
 /// The form over one table row of one result of a tab.
 pub struct RecordForm {
@@ -130,10 +139,12 @@ impl RecordForm {
         });
         let focus = cx.focus_handle();
         // Leaving the form stages its open field, so two forms over one tab never both hold
-        // one; the window losing focus (switching apps) leaves the field open.
+        // one; the window losing focus (switching apps) leaves the field open, and so does a
+        // dialog over text that cannot be staged, since it may be asking about that text.
         let leave = cx.on_focus_out(&focus, window, |this, _, window, cx| {
             if window.is_window_active() {
-                this.stage_open(window, cx);
+                let keep_bad = window.has_active_dialog(cx);
+                this.end_edit(true, keep_bad, window, cx);
             }
         });
         RecordForm {
@@ -219,6 +230,18 @@ impl RecordForm {
     /// Stages the open edit, dropping a value that does not parse; for leaving the form.
     pub fn stage_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_edit(true, false, window, cx);
+    }
+
+    /// Stages the open edit; text that does not parse stays open with its error and is returned.
+    pub fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<OpenField> {
+        if self.end_edit(true, true, window, cx) {
+            return None;
+        }
+        Some(OpenField {
+            form: cx.entity_id(),
+            at: (self.stmt, self.row, self.editing?),
+            text: self.editor.read(cx).value(),
+        })
     }
 
     /// The result column being edited.

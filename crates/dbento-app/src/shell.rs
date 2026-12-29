@@ -143,7 +143,7 @@ use crate::workspace_reload::{
 };
 
 mod replace;
-use replace::{OPENING, script_text};
+use replace::{OPENING, field_detail, script_text, settle_all};
 
 /// The database a Postgres Test opens when the form names none: every server has it.
 const TEST_DATABASE_POSTGRES: &str = crate::connection_dialog::POSTGRES_DATABASE;
@@ -1215,13 +1215,17 @@ impl Shell {
             return false;
         }
         if !self.close_confirmed {
+            let fields = settle_all(self.tabs.iter(), window, cx);
             let lost = self.flush_drafts(cx);
             let staged = self.staged_total(cx);
             let running = running_titles(self.tabs.iter(), cx);
             let fetching = self.downloads.read(cx).running();
             let drafts = self.value_panel.read(cx).drafts_total();
-            if lost > 0 || staged > 0 || drafts > 0 || !running.is_empty() || !fetching.is_empty() {
-                self.ask_close(lost, staged, drafts, &running, &fetching, window, cx);
+            let typed = lost + staged + drafts + fields;
+            if typed > 0 || !running.is_empty() || !fetching.is_empty() {
+                self.ask_close(
+                    lost, staged, drafts, fields, &running, &fetching, window, cx,
+                );
                 return false;
             }
         }
@@ -1284,16 +1288,17 @@ impl Shell {
         false
     }
 
-    // Asks whether closing the window may discard `staged` edits, `drafts` value panel drafts
-    // and the SQL of `lost` tabs whose drafts could not be written, and cancel the statements
-    // of the `running` tabs, in one question; Close takes the title bar's path, so the bounded
-    // shutdown runs exactly as for an unedited window.
+    // Asks in one question whether closing the window may discard `staged` edits, `drafts` value
+    // panel drafts, the text of `fields` open fields and the SQL of `lost` tabs whose drafts could
+    // not be written, and cancel the statements of the `running` tabs. Close takes the title bar's
+    // path, so the bounded shutdown runs exactly as for an unedited window.
     #[allow(clippy::too_many_arguments)] // one count per kind of loss the question names
     fn ask_close(
         &mut self,
         lost: usize,
         staged: usize,
         drafts: usize,
+        fields: usize,
         running: &[String],
         downloads: &[String],
         window: &mut Window,
@@ -1307,6 +1312,7 @@ impl Shell {
             ),
         };
         parts.extend(draft_detail("Closing Dbento", drafts));
+        parts.extend(field_detail("Closing Dbento", fields));
         parts.extend((lost > 0).then(|| lost_detail(lost)));
         parts.extend(running_detail("Closing Dbento", running));
         parts.extend(download_detail("Closing Dbento", downloads));
@@ -3534,6 +3540,8 @@ impl Shell {
                 },
             );
         }
+        let fields = settle_all(std::iter::once(tab), window, cx);
+        let fields = field_detail("Closing the tab", fields);
         let edited = tab.read(cx).edited(cx);
         let binding = binding_of(tab, cx);
         // Closing a tab answers its open apply prompt with a roll back, so it asks nothing more.
@@ -3548,7 +3556,8 @@ impl Shell {
             "Closing the tab",
             self.value_panel.read(cx).drafts_for(tab.entity_id()),
         );
-        if staged == 0 && drafts.is_none() && running.is_none() && unsaved.is_none() {
+        let rest = [drafts, fields, running, unsaved];
+        if staged == 0 && rest.iter().all(Option::is_none) {
             return self.remove_tab(ix, window, cx);
         }
         let title = match staged {
@@ -3556,9 +3565,8 @@ impl Shell {
             n => discard_title(n),
         };
         let drops = (staged > 0).then(|| "Closing the tab drops them.".to_owned());
-        let detail = [drops, drafts, running, unsaved]
-            .into_iter()
-            .flatten()
+        let detail = (drops.into_iter())
+            .chain(rest.into_iter().flatten())
             .collect::<Vec<_>>()
             .join(" ");
         let save = edited && binding.is_some();
@@ -3594,7 +3602,7 @@ impl Shell {
     }
 
     /// Closes every tab except `keep` (all with None), asking once when any closing tab holds
-    /// staged edits, a value panel draft or unsaved SQL; Keep closes none.
+    /// staged edits, a value panel draft, unsaved SQL or a running statement; Keep closes none.
     pub fn close_tabs_except(
         &mut self,
         keep: Option<usize>,
@@ -3626,6 +3634,8 @@ impl Shell {
                 },
             );
         }
+        let fields = settle_all(closing.iter().copied(), window, cx);
+        let running = running_titles(closing.iter().copied(), cx);
         // As in `close_tab_at`, a tab whose apply prompt is open rolls back without asking.
         let staged: usize = closing
             .iter()
@@ -3637,7 +3647,7 @@ impl Shell {
         let keep = keep.and_then(|ix| self.tabs.get(ix)).map(|t| t.entity_id());
         let panel = self.value_panel.read(cx);
         let drafts: usize = ids.iter().map(|id| panel.drafts_for(*id)).sum();
-        if staged == 0 && edited == 0 && drafts == 0 {
+        if staged + edited + drafts + fields == 0 && running.is_empty() {
             return self.remove_tabs(&ids, keep, window, cx);
         }
         let (ask, verb) = match closing.len() {
@@ -3654,11 +3664,18 @@ impl Shell {
             1 => Some("1 closing tab has SQL not saved anywhere.".to_owned()),
             n => Some(format!("{n} closing tabs have SQL not saved anywhere.")),
         };
-        let detail = [drops, draft_detail(verb, drafts), unsaved]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let (drafts, fields) = (draft_detail(verb, drafts), field_detail(verb, fields));
+        let detail = [
+            drops,
+            drafts,
+            fields,
+            running_detail(verb, &running),
+            unsaved,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
         self.ask_once(
             title,
             detail,
@@ -3745,9 +3762,9 @@ impl Shell {
         self.close_results(&tab, &which, window, cx);
     }
 
-    // Removes the tabs `ids` still open with nothing active, so no closing tab is activated
-    // (and connected) on the way, then activates `keep`, else the first tab left.
-    fn remove_tabs(
+    /// Removes the tabs `ids` still open, asking nothing, with nothing active, so no closing tab
+    /// is activated (and connected) on the way, then activates `keep`, else the first tab left.
+    pub fn remove_tabs(
         &mut self,
         ids: &[EntityId],
         keep: Option<EntityId>,
@@ -4171,13 +4188,13 @@ impl Shell {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        self.stage_open_editors(window, cx);
+        let fields = settle_all(self.tabs.iter(), window, cx);
         let lost = self.flush_drafts(cx);
         let staged = self.staged_total(cx);
         let running = running_titles(self.tabs.iter(), cx);
         let drafts = self.value_panel.read(cx).drafts_total();
         let form = self.form_unsaved(cx);
-        if staged == 0 && lost == 0 && drafts == 0 && running.is_empty() && !form {
+        if staged + lost + drafts + fields == 0 && running.is_empty() && !form {
             return then(self, window, cx);
         }
         let (title, mut parts) = match staged {
@@ -4185,6 +4202,7 @@ impl Shell {
             n => (discard_title(n), vec![format!("{verb} drops them.")]),
         };
         parts.extend(draft_detail(verb, drafts));
+        parts.extend(field_detail(verb, fields));
         parts.extend((lost > 0).then(|| lost_detail(lost)));
         parts.extend(form.then(|| format!("{verb} drops unsaved changes in the connection form.")));
         parts.extend(running_detail(verb, &running));
@@ -4197,10 +4215,9 @@ impl Shell {
             cx,
             move |s, w, cx| {
                 if opened.is_none_or(|dir| s.still_in(&dir, STALE_DIALOG, w, cx)) {
-                    // The form could save nowhere once its workspace is gone; what lies above
-                    // it goes too.
-                    if form && s.drop_connection_form(w, cx) {
-                        w.close_all_dialogs(cx);
+                    // Agreed now, so a later step does not ask about it again.
+                    if form {
+                        s.shut_connection_form(w, cx);
                     }
                     then(s, w, cx);
                 }
@@ -4208,11 +4225,11 @@ impl Shell {
         );
     }
 
-    // Stages what is typed in an open cell or field editor of any tab, so it counts as an edit.
-    fn stage_open_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            let pane = tab.read(cx).results_pane().clone();
-            pane.update(cx, |p, cx| p.stage_open_editors(window, cx));
+    // Closes the connection form with all that lies above it: it could save nowhere once its
+    // workspace is gone.
+    fn shut_connection_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drop_connection_form(window, cx) {
+            window.close_all_dialogs(cx);
         }
     }
 
@@ -4294,6 +4311,7 @@ impl Shell {
     // Closes the workspace's tabs and catalog sessions, keeping their drafts and saved
     // session, and drops what names its objects: the step before any workspace change.
     fn shut_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shut_connection_form(window, cx);
         self.close_all_tabs(cx);
         if let Some(sidebar) = &self.sidebar {
             for closing in sidebar.update(cx, |s, _| s.close_catalogs()) {
