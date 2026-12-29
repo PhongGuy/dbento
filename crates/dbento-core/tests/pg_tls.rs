@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::support::{pg_fixture, run, text};
+use crate::support::pg_proxy::HeldCancels;
+use crate::support::{Cell, pg_fixture, run, text};
 use dbento_core::{
     ConnectError, ConnectionConfig, ExecuteError, Limits, Secret, SecretError, SessionOptions,
     TlsSetting, Workspace, connect, read_ca,
@@ -104,12 +105,14 @@ async fn recording_proxy(upstream: u16) -> (u16, Arc<Mutex<Vec<[u8; 8]>>>) {
     (port, seen)
 }
 
-#[tokio::test]
-async fn a_cancel_on_a_tls_session_opens_with_an_ssl_request() {
-    let (db, ca_pem) = dbento_testkit::pg_tls().await;
-    let (port, seen) = recording_proxy(db.port()).await;
+/// A workspace whose connection `pg` reaches `db` over TLS through the proxy on local `port`.
+fn tls_through(
+    db: &dbento_testkit::PgDb,
+    ca_pem: &str,
+    port: u16,
+) -> (tempfile::TempDir, Workspace) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("ca.pem"), &ca_pem).unwrap();
+    std::fs::write(dir.path().join("ca.pem"), ca_pem).unwrap();
     std::fs::write(
         dir.path().join("dbento.toml"),
         format!(
@@ -123,6 +126,74 @@ async fn a_cancel_on_a_tls_session_opens_with_an_ssl_request() {
     )
     .unwrap();
     let ws = Workspace::open(dir.path()).unwrap();
+    (dir, ws)
+}
+
+// The request is only written once TLS is agreed, so giving it up before that recalls it.
+#[tokio::test]
+async fn a_cancel_stuck_in_its_tls_handshake_was_never_sent() {
+    let (db, ca_pem) = dbento_testkit::pg_tls().await;
+    let proxy = HeldCancels::start(db.host().to_owned(), db.port()).await;
+    let (_dir, ws) = tls_through(&db, &ca_pem, proxy.port);
+    let conn = ws.declared("pg").unwrap();
+    let mut opts = with_ca(conn);
+    opts.bounds.cancel = Some(Duration::from_millis(500));
+    // Were it taken for sent, this would soon make its end unknown.
+    opts.bounds.cancel_watch = Some(Duration::from_millis(200));
+    let mut s = connect(&ws, conn, Some(Secret::new(db.password())), opts)
+        .await
+        .unwrap();
+    s.begin().await.unwrap();
+    let pid = run(&mut s, "SELECT pg_backend_pid()::text", Limits::default()).await;
+    let Cell::Text(pid) = &pid[0].as_ref().unwrap().rows[0][0] else {
+        panic!("the backend id is no text");
+    };
+    // Blocked by a lock of its own number until the stop is held, so the stop is for this statement
+    // and comes too late to end it.
+    let (_direct, ws) = tls_through(&db, &ca_pem, db.port());
+    let conn = ws.declared("pg").unwrap();
+    let mut holder = connect(&ws, conn, Some(Secret::new(db.password())), with_ca(conn))
+        .await
+        .unwrap();
+    let lock = format!("SELECT pg_advisory_lock({pid})::text");
+    assert!(
+        run(&mut holder, &lock, Limits::default()).await[0].is_ok(),
+        "no lock"
+    );
+    let cancel = s.cancel_handle();
+    let sql = format!("SELECT pg_advisory_xact_lock({pid})::text");
+    let (ran, ()) = tokio::join!(run(&mut s, &sql, Limits::default()), async {
+        let waiting =
+            format!("SELECT (count(*) > 0)::text FROM pg_locks WHERE pid = {pid} AND NOT granted");
+        loop {
+            let seen = run(&mut holder, &waiting, Limits::default()).await;
+            if seen[0].as_ref().unwrap().rows == vec![vec![text("true")]] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+        proxy.held(1).await;
+        let unlock = format!("SELECT pg_advisory_unlock({pid})::text");
+        assert!(
+            run(&mut holder, &unlock, Limits::default()).await[0].is_ok(),
+            "still locked"
+        );
+    });
+    assert!(ran[0].is_ok(), "{:?}", ran[0].as_ref().err());
+    proxy.given_up(1).await;
+    let next = run(&mut s, "SELECT 1::text", Limits::default()).await;
+    assert_eq!(next[0].as_ref().unwrap().rows, vec![vec![text("1")]]);
+    s.commit().await.unwrap();
+    s.close().await.unwrap();
+    holder.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancel_on_a_tls_session_opens_with_an_ssl_request() {
+    let (db, ca_pem) = dbento_testkit::pg_tls().await;
+    let (port, seen) = recording_proxy(db.port()).await;
+    let (_dir, ws) = tls_through(&db, &ca_pem, port);
     let conn = ws.declared("pg").unwrap();
     let mut s = connect(&ws, conn, Some(Secret::new(db.password())), with_ca(conn))
         .await

@@ -163,7 +163,7 @@ fn ended_with(e: &Result<(), ExecuteError>, why: &str) -> bool {
     let says = matches!(
         e,
         ExecuteError::SessionEnded { reason }
-            | ExecuteError::AnswerLost { reason, session_open: false } if reason == why
+            | ExecuteError::AnswerLost { reason, session_open: false, .. } if reason == why
     );
     says && e.write_unconfirmed() == why.starts_with(UNCONFIRMED)
 }
@@ -2429,6 +2429,7 @@ fn tells_both(closed: &Result<(), ExecuteError>) {
         e @ ExecuteError::AnswerLost {
             reason,
             session_open: false,
+            ..
         },
     ) = closed
     else {
@@ -2452,7 +2453,7 @@ fn ended_after_a_failure(closed: &Result<(), ExecuteError>, why: &str) -> bool {
     let says = matches!(
         e,
         ExecuteError::SessionEnded { reason }
-            | ExecuteError::AnswerLost { reason, session_open: false }
+            | ExecuteError::AnswerLost { reason, session_open: false, .. }
             if reason.starts_with(&earlier) && reason.contains("FOREIGN KEY constraint failed")
     );
     says && e.write_unconfirmed() == why.starts_with(UNCONFIRMED)
@@ -5406,7 +5407,7 @@ async fn an_end_of_unknown_outcome_keeps_its_mark_and_tells_an_earlier_failure()
     let told = flag.seen(told).unwrap_err();
     assert!(told.write_unconfirmed() && told.closes_session(), "{told}");
     assert!(
-        matches!(&told, ExecuteError::AnswerLost { reason, session_open: false }
+        matches!(&told, ExecuteError::AnswerLost { reason, session_open: false, .. }
             if *reason == joined),
         "{told}"
     );

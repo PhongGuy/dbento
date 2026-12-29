@@ -854,6 +854,7 @@ fn fail(e: ExecuteError, progress: &ImportProgress, sent: u64) -> ImportError {
         | ExecuteError::ReadOnlyEscaped
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
+        | ExecuteError::StopPending { .. }
         | ExecuteError::SessionEnded { .. }
         | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }

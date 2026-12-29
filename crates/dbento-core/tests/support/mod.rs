@@ -778,6 +778,7 @@ pub fn code_of(e: ExecuteError) -> String {
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
+        | ExecuteError::StopPending { .. }
         | ExecuteError::SessionEnded { .. }
         | _) => panic!("{other:?}"),
     }

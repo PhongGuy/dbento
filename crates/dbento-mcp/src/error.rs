@@ -302,6 +302,8 @@ impl ToolError {
             ExecuteError::ReadOnlyEscaped => "read_only_escaped",
             ExecuteError::Timeout => "timeout",
             ExecuteError::Cancelled => "cancelled",
+            // Never sent, for an earlier stop that is still on its way.
+            ExecuteError::StopPending { .. } => "stop_pending",
             ExecuteError::TransactionControl { .. } => "transaction_control",
             ExecuteError::Unsupported { .. } => "unsupported",
             ExecuteError::Unreadable { .. } => "unreadable",
@@ -699,6 +701,10 @@ mod tests {
             (
                 ToolError::from_execute(&ExecuteError::Cancelled),
                 "cancelled",
+            ),
+            (
+                ToolError::from_execute(&ExecuteError::StopPending { stranded: false }),
+                "stop_pending",
             ),
             (
                 ToolError::from_execute(&ExecuteError::read_only("ro")),
