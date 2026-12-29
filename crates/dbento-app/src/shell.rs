@@ -4446,7 +4446,6 @@ impl Shell {
         let files = self.services.paths.files.clone();
         let dir = file_session_dir(&files, &canonical);
         let ws = file_workspace(&canonical, kind, !writable, dir).map_err(|e| e.to_string())?;
-        let evicted = self.saved.evicted_by(&canonical);
         let file = OpenFile {
             path: canonical.clone(),
             kind,
@@ -4454,20 +4453,7 @@ impl Shell {
         };
         self.adopt(ws, Source::File(file), window, cx);
         let recent = RecentFile::new(canonical, kind, remembered);
-        let root = files.clone();
-        self.update_saved(move |s| s.remember_file(recent.clone(), &root), cx);
-        // A file pushed off the list takes its unsaved tab texts with it, off the UI thread.
-        if !evicted.is_empty() {
-            let drafts = Drafts::new(self.services.paths.drafts.clone());
-            cx.background_spawn(async move {
-                for gone in evicted {
-                    for draft in drafts.load(&file_session_dir(&files, &gone)) {
-                        let _ = drafts.remove(&draft.id);
-                    }
-                }
-            })
-            .detach();
-        }
+        self.update_saved(move |s| s.remember_file(recent.clone(), &files), cx);
         if let Some(text) = downgraded {
             let kind = ui::NoticeKind::Warning;
             ui::notice(window, cx, ui::Notice { text, kind });
@@ -8330,20 +8316,12 @@ impl Shell {
         .detach();
     }
 
-    // Drops a recent file from the welcome list with its remembered unlock and tab session,
-    // and its unsaved tab texts off the UI thread.
+    // Drops a recent file from the welcome list with its remembered unlock and tab session.
+    // Its unsaved tab texts stay on disk and come back when the file is opened again.
     fn remove_recent_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let files = self.services.paths.files.clone();
-        let dir = file_session_dir(&files, &path);
         self.update_saved(move |s| s.forget_file(&path, &files), cx);
         self.refresh_recents();
-        let drafts = Drafts::new(self.services.paths.drafts.clone());
-        cx.background_spawn(async move {
-            for draft in drafts.load(&dir) {
-                let _ = drafts.remove(&draft.id);
-            }
-        })
-        .detach();
         cx.notify();
     }
 

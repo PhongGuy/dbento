@@ -2,7 +2,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::support::{
-    self, click_id, file_opened, hover, label_of, present, right_click_empty_in, wait_real,
+    self, click_id, file_opened, file_opened_in, hover, label_of, present, right_click_empty_in,
+    wait_real,
 };
 use dbento_app::app::{AppPaths, RecentFile, SavedState};
 use dbento_app::drafts::{Draft, Drafts};
@@ -144,7 +145,7 @@ fn the_welcome_view_offers_open_file_and_the_recent_files(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn removing_a_recent_file_forgets_its_unlock_and_drafts(cx: &mut TestAppContext) {
+fn removing_a_recent_file_forgets_its_unlock_and_keeps_its_drafts(cx: &mut TestAppContext) {
     support::init(cx);
     let d = tempfile::tempdir().unwrap();
     let p = sqlite(d.path());
@@ -171,13 +172,35 @@ fn removing_a_recent_file_forgets_its_unlock_and_drafts(cx: &mut TestAppContext)
         shell.read_with(cx, |s, _| s.file().is_none()),
         "removing opens nothing"
     );
-    wait_real(cx, "the drafts to go", |_| drafts.load(&dir).is_empty());
     wait_real(cx, "the state write", |_| {
         load_json::<SavedState>(&paths.state)
             .value
             .recent_files
             .is_empty()
     });
+    // Anything the click left running in the background has its chance to delete first.
+    cx.run_until_parked();
+    let kept: Vec<String> = drafts.load(&dir).into_iter().map(|d| d.sql).collect();
+    assert_eq!(kept, ["SELECT 1"]);
+}
+
+#[gpui_kit::test]
+fn a_file_removed_from_the_list_reopens_read_only_with_its_text(cx: &mut TestAppContext) {
+    let d = tempfile::tempdir().unwrap();
+    let p = sqlite(d.path());
+    let files = seeded(&[RecentFile::new(p.clone(), FileKind::Sqlite, true)]);
+    let o = file_opened_in(cx, files, &p);
+    let writable =
+        |cx: &mut TestAppContext| (o.shell).read_with(cx, |s, _| s.file().map(|f| f.writable));
+    assert_eq!(writable(cx), Some(true), "unlocked before");
+    o.draft_on(cx, "app", "SELECT 'unsaved'");
+    o.close_workspace(cx);
+    click_id(cx, o.win, ("recent-file-remove", 0usize));
+    wait_real(cx, "the state write", |_| o.saved().recent_files.is_empty());
+    cx.run_until_parked();
+    o.open(cx, &p);
+    assert_eq!(writable(cx), Some(false), "the unlock is forgotten");
+    assert_eq!(o.sqls(cx), ["SELECT 'unsaved'"]);
 }
 
 #[gpui_kit::test]
