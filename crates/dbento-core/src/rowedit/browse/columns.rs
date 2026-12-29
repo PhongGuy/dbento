@@ -1,6 +1,8 @@
 //! What each column's filter field may hold and the condition it becomes. A typed value reaches
 //! the SQL only as a [`SqlLiteral`], so it is always a checked number or quoted text.
 
+use std::iter;
+
 use super::BrowseError;
 use crate::Engine;
 use crate::column_filter::{
@@ -268,20 +270,30 @@ fn compare(
 ) -> Result<String, Bad> {
     let name = quote_ident(engine, column.name());
     let literal = kind.literal(engine, op, value)?;
-    // Without an affinity a column may hold 5 and '5', which look alike in the grid.
+    // Without an affinity a column may hold 5, '5' and '+5', and the text may be the one typed.
     if *kind == Kind::LiteLoose
         && !op.orders()
         && let Some(number) = Number::read(value)
     {
         let word = if op == CmpOp::Eq { "IN" } else { "NOT IN" };
-        let text = SqlLiteral::quoted(engine, number.as_str());
-        return Ok(format!("{name} {word} ({literal}, {text})"));
+        let mut texts = vec![number.as_str(), value];
+        texts.dedup();
+        let texts = texts.into_iter().map(|t| SqlLiteral::quoted(engine, t));
+        let held: Vec<String> = iter::once(literal)
+            .chain(texts)
+            .map(|l| l.to_string())
+            .collect();
+        return Ok(format!("{name} {word} ({})", held.join(", ")));
     }
     // A stored time follows a space or a `T`, which order apart, so both sides are read with a
     // space. A day alone orders rightly against either and leaves the column to its index.
     if *kind == Kind::LiteDate && op.orders() && value.contains([' ', 'T']) {
         let literal = SqlLiteral::quoted(engine, &value.replace('T', " "));
-        return Ok(format!("replace({name}, 'T', ' ') {} {literal}", op.sql()));
+        // `replace` would turn a stored number into text, which orders among the dates.
+        let spaced = format!(
+            "CASE typeof({name}) WHEN 'text' THEN replace({name}, 'T', ' ') ELSE {name} END"
+        );
+        return Ok(format!("{spaced} {} {literal}", op.sql()));
     }
     // Postgres has no operator for a domain over an enum, so the column is read as the enum. The
     // cast type is a name the server quoted itself.

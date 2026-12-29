@@ -221,7 +221,9 @@ fn sqlite_conditions_keep_the_columns_affinity() {
             (
                 "DATETIME",
                 ">2026-12-28T09:30",
-                Ok("replace(c, 'T', ' ') > '2026-12-28 09:30'"),
+                Ok(
+                    "CASE typeof(c) WHEN 'text' THEN replace(c, 'T', ' ') ELSE c END > '2026-12-28 09:30'",
+                ),
             ),
             ("DATETIME", ">2026-12-28 9:30", Err(Bad::DateTime)),
             ("DATE", "<today", Err(Bad::DateTime)),
@@ -399,12 +401,14 @@ fn sqlite_values_are_written_as_the_column_shows_them() {
     check(
         Engine::Sqlite,
         &[
-            ("", "=+5", Ok("c IN (5, '5')")),
-            ("", "!=.5", Ok("c NOT IN (0.5, '0.5')")),
+            ("", "=+5", Ok("c IN (5, '5', '+5')")),
+            ("", "!=.5", Ok("c NOT IN (0.5, '0.5', '.5')")),
             (
                 "DATE",
                 "<=2026-12-28 09:30:05",
-                Ok("replace(c, 'T', ' ') <= '2026-12-28 09:30:05'"),
+                Ok(
+                    "CASE typeof(c) WHEN 'text' THEN replace(c, 'T', ' ') ELSE c END <= '2026-12-28 09:30:05'",
+                ),
             ),
             ("DATE", "=2026-12-28T09:30", Ok("c = '2026-12-28T09:30'")),
             // As text a zone orders nothing.
