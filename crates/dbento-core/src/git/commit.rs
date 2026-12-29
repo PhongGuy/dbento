@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use super::ahead::{Indexed, add_known, not_ahead, without_older};
+use super::ahead::{add_known, not_ahead, without_older};
 use super::deletes::before_save;
 use super::land::undo_landing;
 use super::rules::{GITIGNORE, OldRules, has_rules, is_rules};
@@ -51,7 +51,8 @@ pub(super) const ALWAYS_LOCAL: [&str; 14] = [
 /// Commit every change to the workspace paths with `message`, leaving other files, staged or
 /// not, alone. Returns whether a commit was made. A pull that stopped halfway is undone first.
 /// Refuses without a commit: with `Unconfirmed` when many of the team's files are missing or empty,
-/// or its `.gitignore` is, unless the options carry the yes to just that, with `Unsaved` when
+/// or its `.gitignore` is, unless the options carry the yes to just that, with `FlaggedRules` when
+/// git was told not to look at a `.gitignore` that is, with `Unsaved` when
 /// `.gitignore` goes meanwhile, with `WrongBranch` when the folder is not cleanly on
 /// the bound branch, with `UnusableFolder` when a folder of files git holds is not a readable
 /// folder, and with `LinkedFile` when such a file is a link or the like. A folder of new files may
@@ -93,7 +94,11 @@ pub fn commit_pending(
     }
     let (known, repositories) = known(dir, &usable, opts)?;
     if !known.is_empty() {
-        let left_out = not_ahead(dir, repositories, opts)?;
+        let left_out = if repositories {
+            not_ahead(dir, &known, opts)?
+        } else {
+            Vec::new()
+        };
         // The next step marks files with a conflict as settled, so this is the last look at them.
         ensure_on_branch(binding, opts)?;
         add_known(dir, &known, &left_out, opts)?;
@@ -146,20 +151,21 @@ fn usable(dir: &Path) -> Vec<&'static str> {
 }
 
 /// Those of `roots` that `add -u` can be given. Git fails on one the index holds nothing of, or
-/// only files marked skip-worktree. With them come the repositories below them.
+/// only files marked skip-worktree. With them comes whether any repository is below them.
 fn known<'a>(
     dir: &Path,
     roots: &[&'a str],
     opts: &GitOptions,
-) -> Result<(Vec<&'a str>, Vec<Indexed>), SyncError> {
-    let (mut known, mut repositories) = (Vec::new(), Vec::new());
+) -> Result<(Vec<&'a str>, bool), SyncError> {
+    let (mut known, mut repositories) = (Vec::new(), false);
     for root in roots {
         let held = local(&["ls-files", "-v", "-s", "-z", "--", root], dir, opts)?;
         let is_there = |entry: &&[u8]| !entry.starts_with(b"S ") && !entry.starts_with(b"s ");
         if paths(&held).any(|entry| is_there(&entry)) {
             known.push(*root);
         }
-        repositories.extend(paths(&held).filter(is_there).filter_map(Indexed::read));
+        // Each is a letter, the mode, the id, the stage and the path.
+        repositories |= paths(&held).any(|entry| entry[1..].starts_with(b" 160000 "));
     }
     Ok((known, repositories))
 }
@@ -202,7 +208,11 @@ pub(super) fn on_disk_now(
     undo_deletes(dir, aside)?;
     let (known, repositories) = known(dir, &WORKSPACE_PATHS, aside)?;
     if !known.is_empty() {
-        let left_out = not_ahead(dir, repositories, aside)?;
+        let left_out = if repositories {
+            not_ahead(dir, &known, aside)?
+        } else {
+            Vec::new()
+        };
         add_known(dir, &known, &left_out, aside)?;
     }
     let usable = usable(dir);

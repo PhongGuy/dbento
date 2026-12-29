@@ -4,39 +4,31 @@
 use std::path::Path;
 
 use super::commit::{local, with_paths};
-use super::shape::{Held, is_repository, on_disk, pathspec_file};
+use super::shape::{Held, is_repository, on_disk, paths, pathspec_file};
 use super::{GitOptions, SyncError, run};
 
-/// A repository the index holds, by the commit id it has there.
-pub(super) struct Indexed {
-    pub(super) path: Vec<u8>,
-    pub(super) id: String,
-}
-
-impl Indexed {
-    /// Reads an entry of `ls-files -v -s -z`; `None` for anything but a repository.
-    pub(super) fn read(entry: &[u8]) -> Option<Indexed> {
-        let tab = entry.iter().position(|&b| b == b'\t')?;
-        let about = String::from_utf8_lossy(&entry[..tab]);
-        let mut fields = about.split(' ').skip(1);
-        (fields.next() == Some("160000")).then_some(())?;
-        Some(Indexed {
-            path: entry[tab + 1..].to_vec(),
-            id: fields.next()?.to_owned(),
-        })
-    }
-}
-
-/// The paths of `repositories` that a save must leave as the index has them.
+/// The repositories below `roots` that a save must leave as the index has them. One git call tells
+/// which are at another commit than that, however many there are, and only those are looked into.
 pub(super) fn not_ahead(
     dir: &Path,
-    repositories: Vec<Indexed>,
+    roots: &[&str],
     opts: &GitOptions,
 ) -> Result<Vec<Vec<u8>>, SyncError> {
+    // What was edited inside one is no move, and git would start another git in each to see it.
+    let differ = ["diff-files", "-z", "--ignore-submodules=dirty", "--"];
+    let differ = local(&[&differ, roots].concat(), dir, opts)?;
+    let mut parts = paths(&differ);
     let mut left = Vec::new();
-    for Indexed { path, id } in repositories {
-        if !goes(dir, &path, &id, opts)? {
-            left.push(path);
+    // Each is `:<old mode> <new mode> <old id> <new id> <letter>`, then the path.
+    while let (Some(about), Some(path)) = (parts.next(), parts.next()) {
+        let about = String::from_utf8_lossy(about);
+        let id = about
+            .strip_prefix(":160000 ")
+            .and_then(|rest| rest.split(' ').nth(1));
+        if let Some(id) = id
+            && !goes(dir, path, id, opts)?
+        {
+            left.push(path.to_vec());
         }
     }
     Ok(left)

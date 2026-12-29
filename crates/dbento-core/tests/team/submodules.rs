@@ -792,3 +792,50 @@ fn a_workspace_without_a_repository_asks_git_nothing_more() {
     assert!(!calls.contains("merge-base"), "{calls}");
     assert_eq!(calls.lines().count(), 27, "{calls}");
 }
+
+#[cfg(unix)]
+#[test]
+fn any_number_of_repositories_costs_a_sync_one_git_call() {
+    let sb = Sandbox::new();
+    sb.origin();
+    let w = sb.clone_as("w");
+    synced(&sb, &w);
+    let log = sb.path().join("calls");
+    let body = format!(
+        "printf '%s\\n' \"$*\" >> '{}'\nexec \"$real\" \"$@\"",
+        log.display()
+    );
+    let calls = || {
+        let paths = StatePaths::in_dir(&sb.path().join("state"));
+        let got = sync_once(&binding(&w), "plk_testtoken123", &paths, &sb.wrapped(&body));
+        assert!(matches!(got, Ok(SyncOutcome::Synced)), "{got:?}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        calls
+    };
+    let without = calls().lines().count();
+    let looked_at = |calls: &str, id: &str| calls.contains(&format!("--is-ancestor {id} HEAD"));
+    for n in 0..3 {
+        let rel = format!("{}/lib{n}", ["queries", "snippets"][n % 2]);
+        sb.git(&w, &["init", "-q", "-b", "main", &rel]);
+        let id = commit(&sb, &w.join(&rel), &format!("first {n}"));
+        // Changed files of its own are no move.
+        write(&w.join(&rel), "in.txt", "edited");
+        point(&sb, &w, &rel, Some(&id));
+        push(&sb, &w);
+        synced(&sb, &w);
+        let with = calls();
+        assert_eq!(with.lines().count(), without + 1, "{n}: {with}");
+        assert!(!looked_at(&with, &id), "{with}");
+    }
+    // Only the one that moved is looked at any closer.
+    let lib = w.join("snippets/lib1");
+    let old = sb.rev(&lib, "HEAD");
+    let new = commit(&sb, &lib, "next");
+    let with = calls();
+    assert!(looked_at(&with, &old), "{with}");
+    let still = sb.rev(&w.join("queries/lib0"), "HEAD");
+    assert!(!looked_at(&with, &still), "{with}");
+    let theirs = team_holds(&sb, "snippets/lib1");
+    assert_eq!(theirs, format!("160000 commit {new}"));
+}
