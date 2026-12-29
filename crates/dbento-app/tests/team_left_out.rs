@@ -3,7 +3,7 @@
 use dbento_app::explorer::part_id;
 use dbento_app::team::TeamView;
 use dbento_app::team_view::{LEFT_OUT_HEIGHT, chip_detail};
-use dbento_core::{LeftOut, LeftOutWhy, SyncState};
+use dbento_core::{Found, LeftOut, LeftOutWhy, SyncFailure, SyncState};
 use gpui_kit::{ElementId, TestAppContext};
 
 use crate::scroll_layout::bounds;
@@ -131,6 +131,59 @@ fn hide_is_for_one_reason_as_long_as_it_stands(cx: &mut TestAppContext) {
     // It was over, so the hidden one is news again.
     show(cx, &s, with(&view, SyncState::Synced, &[first]));
     assert!(text(cx, &s, 0).unwrap().starts_with(NOTE));
+}
+
+#[gpui_kit::test]
+fn each_hide_says_what_it_hides(cx: &mut TestAppContext) {
+    let (_fx, s, view) = hidden(cx);
+    let of = |why| {
+        let mut left = view.left_out[0].clone();
+        left.why = why;
+        left
+    };
+    let all = [
+        view.left_out[0].clone(),
+        of(LeftOutWhy::Link),
+        of(LeftOutWhy::Repository),
+        {
+            let mut root = of(LeftOutWhy::Root(Found::Link));
+            root.paths = vec!["snippets".to_owned()];
+            root
+        },
+    ];
+    let all: Vec<&LeftOut> = all.iter().collect();
+    show(cx, &s, with(&view, SyncState::Synced, &all));
+    let names: Vec<_> = (0..4)
+        .filter_map(|at| label_of(cx, s.win, id("team-left-out-hide", at)))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Hide the note about \"queries/\" in .gitignore",
+            "Hide the note about links",
+            "Hide the note about git repositories",
+            "Hide the note about snippets",
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn a_look_that_failed_is_no_failed_sync(cx: &mut TestAppContext) {
+    let (_fx, s, view) = hidden(cx);
+    let why = "cannot tell which files stay on this machine: boom";
+    let mut failed = SyncFailure::new(std::time::SystemTime::now(), why);
+    failed.look = true;
+    for state in [SyncState::Synced, SyncState::Pulling] {
+        let mut view = with(&view, state, &[]);
+        view.failed = Some(failed.clone());
+        show(cx, &s, view);
+        assert_eq!(
+            label_of(cx, s.win, "team-failure-text").as_deref(),
+            Some(why)
+        );
+        let button = label_of(cx, s.win, "team-failure-retry");
+        assert_eq!(button.as_deref(), Some("Retry"));
+    }
 }
 
 #[gpui_kit::test]

@@ -7,8 +7,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use dbento_core::{
-    ConflictKind, OpenConflict, Refusal, SubmoduleMove, SubmoduleThere, SyncError, SyncState,
-    display_key,
+    ConflictKind, LeftOut, LeftOutWhy, OpenConflict, Refusal, SubmoduleMove, SubmoduleThere,
+    SyncError, SyncState, display_key,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollbarAxis;
@@ -248,7 +248,9 @@ fn retry_button(id: &'static str, says: &'static str, session: &Entity<TeamSessi
 pub fn failure_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
     let view = session.read(cx).view()?;
     let failed = view.failed.as_ref().filter(|f| f.refusal.is_none())?;
-    let (text, says) = if view.is_well() {
+    let (text, says) = if failed.look {
+        (failed.text.clone(), "Retry")
+    } else if view.is_well() {
         (failed.text.clone(), "Dismiss")
     } else {
         (format!("Sync failed: {}", failed.text), "Retry")
@@ -450,8 +452,9 @@ pub fn left_out_rows(session: &Entity<TeamSession>, cx: &App) -> Option<AnyEleme
         .map(|(at, left)| {
             let at = at.to_string();
             let (session, why) = (session.clone(), left.why.clone());
-            let hide =
-                button(part_id("team-left-out-hide", &at), "Hide").on_click(move |_, _, cx| {
+            let hide = button(part_id("team-left-out-hide", &at), "Hide")
+                .accessibility_label(hide_name(left))
+                .on_click(move |_, _, cx| {
                     session.update(cx, |t, cx| t.hide_left_out(why.clone(), cx));
                 });
             let text = label(
@@ -477,6 +480,22 @@ pub fn left_out_rows(session: &Entity<TeamSession>, cx: &App) -> Option<AnyEleme
             .scrolls(ScrollbarAxis::Vertical)
             .into_any_element()
     })
+}
+
+/// What the Hide button of `left` is read out as, since there may be several.
+fn hide_name(left: &LeftOut) -> String {
+    let about = match &left.why {
+        LeftOutWhy::Rule { file, pattern, .. } => {
+            format!("\"{}\" in {}", display_key(pattern), display_key(file))
+        }
+        LeftOutWhy::Link => "links".to_owned(),
+        LeftOutWhy::Repository => "git repositories".to_owned(),
+        LeftOutWhy::Root(_) | LeftOutWhy::Local | LeftOutWhy::Behind | _ => left
+            .paths
+            .first()
+            .map_or_else(String::new, |path| display_key(path)),
+    };
+    format!("Hide the note about {about}")
 }
 
 /// The key of `conflict`'s row for `part_id`. It stands for this version of the path alone, so a
