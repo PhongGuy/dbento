@@ -6,7 +6,8 @@ mod project;
 mod scripts;
 
 use crate::import::datagrip::{assign_name, base_name};
-use crate::import::model::{ImportSet, ImportedConnection, ItemKind};
+use crate::import::model::{ImportField, ImportSet, ImportedConnection, ItemKind, WarningKind};
+use crate::import::screen;
 use crate::import::store::ImportSecrets;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -88,17 +89,24 @@ pub fn read_dbeaver(folder: &Path, opts: &DBeaverOptions) -> Result<DBeaverRead,
     // Only imported connections take names, so a skipped one never pushes the next to `-2`.
     let (mut used, mut imported) = (HashSet::new(), HashSet::new());
     for mut raw in project.connections {
+        // The one name used from here on: the source's own never leaves this loop unjudged.
+        let label = screen::label(&raw.name, raw.index);
+        let shown = label.shown;
+        let base = base_name(label.base);
+        if label.withheld {
+            set.warn(shown.clone(), WarningKind::LeftOut(ImportField::Name));
+        }
         match map::map_connection(&raw, &ctx) {
             Ok(mapped) => {
-                let name = assign_name(&base_name(&raw.name), &mut used);
+                let name = assign_name(&base, &mut used);
                 set.add_connection(ImportedConnection::new(
                     raw.id.clone(),
-                    raw.name.clone(),
+                    shown.clone(),
                     name,
                     mapped.draft,
                 ));
                 for w in mapped.warnings {
-                    set.warn(raw.name.clone(), w);
+                    set.warn(shown.clone(), w);
                 }
                 if mapped.keep_secret
                     && opts.secrets
@@ -111,7 +119,7 @@ pub fn read_dbeaver(folder: &Path, opts: &DBeaverOptions) -> Result<DBeaverRead,
                 }
                 imported.insert(raw.id);
             }
-            Err(reason) => set.skip(ItemKind::DataSource, raw.name, reason),
+            Err(reason) => set.skip(ItemKind::DataSource, shown, reason),
         }
     }
     scripts::collect(&project.root, &project.bindings, &imported, &mut set)?;
@@ -180,5 +188,7 @@ fn projects_here(projects: &[String]) -> String {
     }
 }
 
+#[cfg(test)]
+mod secret_tests;
 #[cfg(test)]
 mod tests;

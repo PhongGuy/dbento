@@ -5,6 +5,7 @@
 use super::DBeaverError;
 use super::credentials::read_credentials;
 use crate::Secret;
+use crate::import::screen;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -30,6 +31,8 @@ pub(crate) struct RawProject {
 #[derive(Debug, Default)]
 pub(crate) struct RawConnection {
     pub(crate) id: String,
+    /// Its place among the connections of the storages as written, from 0.
+    pub(crate) index: usize,
     /// Empty when absent.
     pub(crate) provider: String,
     /// Empty when absent.
@@ -145,6 +148,7 @@ pub(crate) fn read_project(folder: &Path, secrets: bool) -> Result<RawProject, D
 
     let mut seen = BTreeSet::new();
     let mut connections = Vec::new();
+    let mut listed = 0;
     let mut connection_types = BTreeMap::new();
     for name in storages(&meta) {
         let Some(storage) = read_object(&meta.join(&name))? else {
@@ -166,17 +170,20 @@ pub(crate) fn read_project(folder: &Path, secrets: bool) -> Result<RawProject, D
                 connection_types.entry(id.clone()).or_insert(color);
             }
         }
-        // serde_json's map order depends on a feature flag, so ids are sorted explicitly.
+        // serde_json's map order depends on a feature flag, so ids are sorted explicitly. The core
+        // turns the flag on, so a place counted before the sort is the one in the file.
         let mut entries: Vec<_> = object(storage.get("connections"))
-            .map(|m| m.iter().collect())
+            .map(|m| (listed..).zip(m).collect())
             .unwrap_or_default();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        for (id, value) in entries {
+        listed += entries.len();
+        entries.sort_by(|a, b| a.1.0.cmp(b.1.0));
+        for (index, (id, value)) in entries {
             if !seen.insert(id.clone()) {
                 continue;
             }
             let c = object(Some(value)).unwrap_or(&empty);
             let mut conn = connection(id, c, folders, profiles, secrets);
+            conn.index = index;
             if let Some(c) = creds.remove(id) {
                 conn.user = c.user;
                 conn.password = c.password;
@@ -297,12 +304,14 @@ fn storages(meta: &Path) -> Vec<String> {
     names
 }
 
+// The names go into an error, so one that may hold a password is left out.
 fn projects_below(folder: &Path) -> Vec<String> {
     let mut found: Vec<String> = std::fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.path().is_dir() && !storages(&e.path().join(".dbeaver")).is_empty())
+        .filter(|e| screen::file_name_ok(&e.path()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     found.sort();

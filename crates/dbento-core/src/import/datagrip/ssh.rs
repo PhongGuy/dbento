@@ -5,6 +5,7 @@ use super::xml::{parse, read_text};
 use crate::SshAuth;
 use crate::import::model::{SkipReason, SshDraft, SshGap, WarningKind};
 use crate::import::pg::parse_port;
+use crate::import::screen;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -60,7 +61,7 @@ pub(crate) fn read_ssh_configs(
 /// bad port is `SshTunnel(BadHost)`.
 pub(crate) fn tunnel(cfg: &RawSshConfig) -> Result<(SshDraft, Vec<WarningKind>), SkipReason> {
     let mut warnings = Vec::new();
-    let dropped = |key: &str| WarningKind::DroppedParameter(format!("ssh.{key}"));
+    let dropped = |key: &str| WarningKind::DroppedParameter(format!("ssh.{}", screen::word(key)));
     // A port of 0 is DataGrip's "unset", as a missing one is.
     let port = match cfg.port.as_deref() {
         None | Some("0") => None,

@@ -25,7 +25,7 @@ pub(super) fn pg_fields(host: &str) -> PgDraft {
 
 /// A writable Postgres draft `name` for `app@host/orders`, with source id `id-<name>-<host>`.
 pub(super) fn pg(name: &str, host: &str) -> ImportedConnection {
-    let draft = ConnectionDraft::postgres(pg_fields(host), false);
+    let draft = ConnectionDraft::postgres(pg_fields(host), false).unwrap();
     ImportedConnection::new(
         format!("id-{name}-{host}"),
         name.to_owned(),
@@ -81,7 +81,7 @@ fn new_tables_follow_the_old_text_byte_for_byte() {
     fields
         .settings
         .insert("search_path".to_owned(), "sales".to_owned());
-    let draft = ConnectionDraft::postgres(fields, true);
+    let draft = ConnectionDraft::postgres(fields, true).unwrap();
     let set = set_of(vec![ImportedConnection::new(
         "u1".to_owned(),
         "Orders DB".to_owned(),
@@ -124,7 +124,7 @@ fn a_missing_file_and_folder_are_created_from_the_init_template() {
             "u2".to_owned(),
             "Local".to_owned(),
             "local-pg".to_owned(),
-            ConnectionDraft::postgres(fields, false),
+            ConnectionDraft::postgres(fields, false).unwrap(),
         ),
     ]);
     plan(&dir, &set, OnConflict::Skip).unwrap().apply().unwrap();
@@ -308,7 +308,7 @@ fn a_bad_draft_is_reported_as_itself_not_as_an_inline_table() {
     fields
         .settings
         .insert("password".to_owned(), "x".to_owned());
-    let draft = ConnectionDraft::postgres(fields, false);
+    let draft = ConnectionDraft::postgres(fields, false).unwrap();
     let set = set_of(vec![ImportedConnection::new(
         "u1".to_owned(),
         "A".to_owned(),
@@ -324,7 +324,9 @@ fn a_bad_draft_is_reported_as_itself_not_as_an_inline_table() {
 fn a_draft_folder_is_written_and_reopens_as_that_folder() {
     let ws = ws_with(Some(OLD));
     let draft = ConnectionDraft::postgres(pg_fields("db.example"), true)
-        .with_folder(Some("Prod/EU".parse().unwrap()));
+        .unwrap()
+        .with_folder(Some("Prod/EU".parse().unwrap()))
+        .0;
     let set = set_of(vec![ImportedConnection::new(
         "u1".to_owned(),
         "Orders DB".to_owned(),
@@ -358,7 +360,9 @@ fn odd_folder_names_survive_toml_escaping_through_apply() {
     for (n, folder) in odd.into_iter().enumerate() {
         let ws = ws_with(Some(OLD));
         let draft = ConnectionDraft::postgres(pg_fields("db.example"), true)
-            .with_folder(Some(folder.parse().unwrap()));
+            .unwrap()
+            .with_folder(Some(folder.parse().unwrap()))
+            .0;
         let set = set_of(vec![ImportedConnection::new(
             "u1".to_owned(),
             "Odd".to_owned(),
@@ -400,8 +404,9 @@ fn apply_refuses_a_dbento_toml_turned_into_a_symlink_after_planning() {
 #[test]
 fn a_draft_colour_is_written_and_reopens_as_that_colour() {
     let ws = ws_with(None);
-    let draft =
-        ConnectionDraft::postgres(pg_fields("db.example"), false).with_color(Some(Color::Red));
+    let draft = ConnectionDraft::postgres(pg_fields("db.example"), false)
+        .unwrap()
+        .with_color(Some(Color::Red));
     let set = set_of(vec![ImportedConnection::new(
         "u1".to_owned(),
         "X".to_owned(),
@@ -437,8 +442,9 @@ fn a_red_draft_of_an_uncoloured_existing_server_is_unchanged_and_not_retagged() 
     let old = "dbento = 1\n[connections.x]\nengine = \"postgres\"\nhost = \"db.example\"\n\
                database = \"orders\"\nuser = \"app\"\n";
     let ws = ws_with(Some(old));
-    let draft =
-        ConnectionDraft::postgres(pg_fields("db.example"), false).with_color(Some(Color::Red));
+    let draft = ConnectionDraft::postgres(pg_fields("db.example"), false)
+        .unwrap()
+        .with_color(Some(Color::Red));
     let set = set_of(vec![ImportedConnection::new(
         "u1".to_owned(),
         "X".to_owned(),
@@ -456,8 +462,9 @@ fn a_skipped_name_clash_keeps_the_existing_colour() {
     let old =
         "dbento = 1\n[connections.x]\nengine = \"sqlite\"\npath = \"old.db\"\ncolor = \"blue\"\n";
     let ws = ws_with(Some(old));
-    let draft =
-        ConnectionDraft::postgres(pg_fields("db.example"), false).with_color(Some(Color::Red));
+    let draft = ConnectionDraft::postgres(pg_fields("db.example"), false)
+        .unwrap()
+        .with_color(Some(Color::Red));
     let set = set_of(vec![ImportedConnection::new(
         "u1".to_owned(),
         "X".to_owned(),

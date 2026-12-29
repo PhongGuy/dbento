@@ -192,7 +192,7 @@ fn panel(cx: &mut TestAppContext, o: &Opened) -> Entity<ValuePanel> {
     o.shell.read_with(cx, |s, _| s.value_panel().clone())
 }
 /// Selects table row `row`, data column `data`, and waits for the panel to finish.
-fn select(cx: &mut TestAppContext, o: &Opened, row: usize, data: usize) {
+pub(crate) fn select(cx: &mut TestAppContext, o: &Opened, row: usize, data: usize) {
     let table = pane(cx, o).read_with(cx, |p, _| p.table().clone());
     cx.update_window(o.win, |_, w, cx| {
         table.update(cx, |t, cx| t.set_selected_cell(row, data + 1, cx));
@@ -781,14 +781,14 @@ fn editable_values() -> String {
     )
 }
 /// The browse of `v` with the panel open; `extra` goes into the connection's table.
-fn browsing_v(cx: &mut TestAppContext, extra: &str) -> Opened {
+pub(crate) fn browsing_v(cx: &mut TestAppContext, extra: &str) -> Opened {
     let o = launched(cx, &editable_values(), extra);
     o.open_relation(cx, "v", RelationKind::Table);
     o.wait_browse(cx, "SELECT *\nFROM main.v\nORDER BY id ASC");
     o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
     o
 }
-fn draft(cx: &mut TestAppContext, o: &Opened) -> Option<Entity<EditorState>> {
+pub(crate) fn draft(cx: &mut TestAppContext, o: &Opened) -> Option<Entity<EditorState>> {
     cx.run_until_parked();
     cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
         .unwrap();
@@ -801,7 +801,7 @@ fn pinned(cx: &mut TestAppContext, o: &Opened) -> Option<CursorCell> {
     panel(cx, o).read_with(cx, |p, _| p.pinned())
 }
 /// Replaces the draft's whole text by typing into it, as a user does.
-fn type_draft(cx: &mut TestAppContext, o: &Opened, text: &str) {
+pub(crate) fn type_draft(cx: &mut TestAppContext, o: &Opened, text: &str) {
     let e = draft(cx, o).expect("a draft editor");
     cx.update_window(o.win, |_, w, cx| {
         e.update(cx, |e, cx| {
@@ -815,7 +815,7 @@ fn type_draft(cx: &mut TestAppContext, o: &Opened, text: &str) {
         .unwrap();
     cx.run_until_parked();
 }
-fn press(cx: &mut TestAppContext, o: &Opened, id: &'static str) {
+pub(crate) fn press(cx: &mut TestAppContext, o: &Opened, id: &'static str) {
     assert!(present(cx, o.win, id), "{id} is not shown");
     click_id(cx, o.win, id);
 }
@@ -1325,6 +1325,30 @@ fn replace_from_file_refuses_a_file_over_the_cap_and_stages_a_small_one(cx: &mut
     cx.simulate_path_prompt_response(move |_| Some(vec![small]));
     wait_real(cx, "the staged bytes", |cx| staged(cx, &o, 1, 2).is_some());
     assert_eq!(staged(cx, &o, 1, 2), Some(EditValue::Bytes(vec![9, 8, 7])));
+}
+
+#[gpui_kit::test]
+fn a_late_replacement_file_stages_nothing_on_another_tab(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    support::exec(
+        &o.fx,
+        "CREATE TABLE w(id INTEGER PRIMARY KEY, a TEXT, b BLOB); \
+         INSERT INTO w VALUES (1, 'x', x'01'), (2, 'y', x'02');",
+    );
+    select(cx, &o, 1, 2);
+    let dir = tempfile::tempdir().unwrap();
+    let small = dir.path().join("small.bin");
+    std::fs::write(&small, [9u8, 8, 7]).unwrap();
+    press(cx, &o, "value-panel-replace-file");
+    // Both tabs are on their first run, so only the tab tells their cells apart.
+    o.open_relation(cx, "w", RelationKind::Table);
+    o.wait_browse(cx, "SELECT *\nFROM main.w\nORDER BY id ASC");
+    select(cx, &o, 1, 2);
+    cx.simulate_path_prompt_response(move |_| Some(vec![small]));
+    wait_real(cx, "the refusal", |cx| {
+        label_of(cx, o.win, "value-panel-error").is_some()
+    });
+    assert!(nothing_staged(cx, &o));
 }
 
 #[gpui_kit::test]

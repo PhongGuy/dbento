@@ -616,3 +616,96 @@ async fn an_unauthorized_upsert_leaves_no_collection() {
     }
     assert!(!exists(&fx.db, "up").await);
 }
+
+// Which operations ask first rests on these answers, so a server that changes one fails here.
+#[tokio::test]
+async fn the_server_reads_a_bulk_write_and_a_rename_as_the_classifier_does() {
+    let fx = mg("").await;
+    let mut s = fx.session(Root, SessionOptions::default()).await;
+    let db = fx.db.database();
+    for collection in ["a", "b"] {
+        let documents = vec![doc! { "_id": 1 }, doc! { "_id": 2 }, doc! { "_id": 3 }];
+        fx.db
+            .run(doc! { "insert": collection, "documents": documents })
+            .await;
+    }
+    let bulk = |op: &str| {
+        format!(
+            "db.getSiblingDB('admin').runCommand({{bulkWrite: 1, ops: [{op}], \
+             nsInfo: [{{ns: '{db}.a'}}]}})"
+        )
+    };
+    let set = "updateMods: {$set: {z: 1}}";
+    for (op, code) in [
+        ("{delete: 0, multi: true}".to_owned(), "IDLFailedToParse"),
+        (
+            "{delete: 0, filter: null, multi: true}".to_owned(),
+            "IDLFailedToParse",
+        ),
+        (
+            format!("{{update: 0, {set}, multi: true}}"),
+            "IDLFailedToParse",
+        ),
+        (
+            "{delete: 0, filter: {}, multi: 1}".to_owned(),
+            "TypeMismatch",
+        ),
+        (
+            format!("{{update: 0, filter: {{}}, {set}, multi: 1}}"),
+            "TypeMismatch",
+        ),
+        (
+            "{filter: {}, multi: true, delete: 0}".to_owned(),
+            "IDLUnknownField",
+        ),
+    ] {
+        let failed = failure(&mut s, &bulk(&op)).await;
+        assert_eq!(code_of(failed), code, "{op}");
+    }
+    let untouched = [doc! { "_id": 1 }, doc! { "_id": 2 }, doc! { "_id": 3 }];
+    assert_eq!(all(&fx.db, "a").await, untouched);
+
+    read(
+        &mut s,
+        &bulk(&format!("{{update: 0, filter: {{}}, {set}, multi: null}}")),
+    )
+    .await;
+    let changed = fx.db.run(doc! { "count": "a", "query": { "z": 1 } }).await;
+    assert_eq!(changed.get_i32("n").unwrap(), 1, "a null multi changes one");
+    read(&mut s, &bulk("{delete: 0, filter: {}, multi: null}")).await;
+    assert_eq!(fx.db.count("a").await, 2, "a null multi deletes one");
+
+    let rename = |target: &str| {
+        format!(
+            "db.getSiblingDB('admin').runCommand({{renameCollection: '{db}.a', to: '{db}.b', \
+             dropTarget: {target}}})"
+        )
+    };
+    for (target, code) in [
+        ("1", "TypeMismatch"),
+        ("null", "TypeMismatch"),
+        ("false", "NamespaceExists"),
+    ] {
+        let failed = failure(&mut s, &rename(target)).await;
+        assert_eq!(code_of(failed), code, "{target}");
+    }
+    assert_eq!(fx.db.count("b").await, 3);
+    let listed = fx
+        .db
+        .run(doc! { "listCollections": 1, "filter": { "name": "b" } })
+        .await;
+    let target = listed
+        .get_document("cursor")
+        .and_then(|c| c.get_array("firstBatch"))
+        .unwrap()[0]
+        .as_document()
+        .and_then(|c| c.get_document("info").ok())
+        .and_then(|info| info.get("uuid"));
+    let Some(bson::Bson::Binary(uuid)) = target else {
+        panic!("{listed:?}");
+    };
+    let uuid = uuid.to_uuid().unwrap();
+    read(&mut s, &rename(&format!("UUID('{uuid}')"))).await;
+    assert_eq!(fx.db.count("b").await, 2, "the renamed one took its place");
+    assert_eq!(fx.db.count("a").await, 0);
+}

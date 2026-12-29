@@ -6,10 +6,12 @@ use super::project::{RawConnection, RawHandler};
 use crate::import::color::{ColorMatch, from_rgb};
 use crate::import::datagrip::clean_folder;
 use crate::import::model::{
-    ConnectionDraft, SecretSetting, SkipReason, SourceTls, SshDraft, SshGap, WarningKind,
+    ConnectionDraft, ImportField, SecretSetting, SkipReason, SourceTls, SshDraft, SshGap,
+    WarningKind,
 };
 use crate::import::mysql::{self, Driver};
 use crate::import::pg;
+use crate::import::screen;
 use crate::import::sqlite::map_path;
 use crate::import::store::{ImportSshSecrets, JumpSecrets};
 use crate::{Color, Engine, JumpSpec, SshAuth};
@@ -56,7 +58,9 @@ pub(crate) fn detect_engine(provider: &str, driver: &str) -> Result<Engine, Skip
         }
         ("mysql", "mysql8" | "mysql5" | "mysql3" | "mariaDB") => Ok(Engine::Mysql),
         _ => Err(SkipReason::UnsupportedDriver(format!(
-            "{provider}/{driver}"
+            "{}/{}",
+            screen::word(provider),
+            screen::word(driver)
         ))),
     }
 }
@@ -86,7 +90,9 @@ pub(crate) fn map_connection(raw: &RawConnection, ctx: &MapContext) -> Result<Ma
         Engine::S3 => return Err(SkipReason::UnsupportedDriver("s3".to_owned())),
         Engine::Libsql => return Err(SkipReason::UnsupportedDriver("libsql".to_owned())),
     };
-    mapped.draft = mapped.draft.with_folder(folder);
+    let (draft, left_out) = mapped.draft.with_folder(folder);
+    mapped.draft = draft;
+    mapped.warnings.extend(left_out);
     if let Some(t) = tunnel {
         let (draft, warnings) = mapped.draft.with_ssh(t.ssh)?;
         mapped.draft = draft;
@@ -125,7 +131,9 @@ fn color(
     match rgb(value).map(|(r, g, b)| from_rgb(r, g, b)) {
         Some(ColorMatch::Tag(c)) => Ok(Some(c)),
         Some(ColorMatch::Blank) => Ok(None),
-        _ => Err(WarningKind::ColorUnknown(value.to_owned())),
+        _ => Err(WarningKind::ColorUnknown(
+            screen::color_word(value).to_owned(),
+        )),
     }
 }
 
@@ -221,10 +229,10 @@ fn map_postgres(raw: &RawConnection, ctx: &MapContext) -> Result<Mapped, SkipRea
 
     let auth = foreign_auth(raw);
     if let Some(a) = auth {
-        warnings.push(WarningKind::AuthModel(a.to_owned()));
+        warnings.push(WarningKind::AuthModel(screen::word(a).to_owned()));
     }
     Ok(Mapped {
-        draft: ConnectionDraft::postgres(pg, raw.read_only),
+        draft: ConnectionDraft::postgres(pg, raw.read_only)?,
         warnings,
         keep_secret: auth.is_none(),
         ssh_secrets: None,
@@ -281,10 +289,10 @@ fn map_mysql(raw: &RawConnection, ctx: &MapContext) -> Result<Mapped, SkipReason
 
     let auth = foreign_auth(raw);
     if let Some(a) = auth {
-        warnings.push(WarningKind::AuthModel(a.to_owned()));
+        warnings.push(WarningKind::AuthModel(screen::word(a).to_owned()));
     }
     Ok(Mapped {
-        draft: ConnectionDraft::mysql(my, raw.read_only),
+        draft: ConnectionDraft::mysql(my, raw.read_only)?,
         warnings,
         keep_secret: auth.is_none(),
         ssh_secrets: None,
@@ -304,13 +312,15 @@ fn map_sqlite(raw: &RawConnection, ctx: &MapContext) -> Result<Mapped, SkipReaso
     no_macro(raw_path)?;
     let (raw_path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
 
-    let names: Vec<&str> = query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|p| p.split_once('=').map_or(p, |(k, _)| k))
+    let names: Vec<&str> = screen::query_pairs(query, &[])
+        .into_iter()
+        .map(|(name, _)| name)
         .chain(cfg.properties.keys().map(String::as_str))
         .collect();
     let (draft, warnings) = map_path(raw_path, &names, ctx.root, raw.read_only)?;
+    if warnings.contains(&WarningKind::FileMissing) && screen::cuts_login(query) {
+        return Err(SkipReason::MayHoldSecret(ImportField::Path));
+    }
     Ok(Mapped {
         draft,
         warnings,
@@ -463,6 +473,7 @@ fn jump_spec(
     name: Option<&str>,
 ) -> Result<JumpSpec, SkipReason> {
     let host = host.unwrap_or("").trim();
+    screen::jump_host(host)?;
     let mut entry = non_blank(name).map_or_else(String::new, |n| format!("{}@", n.trim()));
     if host.contains(':') && !host.starts_with('[') {
         entry.push_str(&format!("[{host}]"));
@@ -493,7 +504,8 @@ fn non_blank(s: Option<&str>) -> Option<&str> {
 
 /// DBeaver expands `${...}` variables at connect time, which an import cannot, so a field
 /// holding one is `UnknownMacro`. The detail is `${name}` only for a closed placeholder with a
-/// plain name, else the bare `${`, so no other field text (perhaps a password) reaches a report.
+/// plain name that cannot be a piece of a password, else the bare `${`, so no other field text
+/// reaches a report.
 fn no_macro(field: &str) -> Result<(), SkipReason> {
     let Some(start) = field.find("${") else {
         return Ok(());
@@ -501,7 +513,13 @@ fn no_macro(field: &str) -> Result<(), SkipReason> {
     let after = &field[start + 2..];
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
     let detail = match after.split_once('}') {
-        Some((name, _)) if !name.is_empty() && name.chars().all(plain) => format!("${{{name}}}"),
+        Some((name, _))
+            if !name.is_empty()
+                && name.chars().all(plain)
+                && screen::may_name_macro(field, start) =>
+        {
+            format!("${{{name}}}")
+        }
         _ => "${".to_owned(),
     };
     Err(SkipReason::UnknownMacro(detail))

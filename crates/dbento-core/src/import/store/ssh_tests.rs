@@ -101,7 +101,10 @@ fn tunnelled(auth: SshAuth, jump: Option<Vec<JumpSpec>>) -> ImportedConnection {
         identity_file: None,
         jump,
     };
-    let (draft, _) = ConnectionDraft::postgres(pg, false).with_ssh(ssh).unwrap();
+    let (draft, _) = ConnectionDraft::postgres(pg, false)
+        .unwrap()
+        .with_ssh(ssh)
+        .unwrap();
     ImportedConnection::new("id-app".into(), "app".into(), "app".into(), draft)
 }
 

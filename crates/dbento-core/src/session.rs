@@ -286,9 +286,9 @@ pub enum Unguarded {
     Drop,
     /// `TRUNCATE`.
     Truncate,
-    /// `updateMany` with an empty filter.
+    /// `updateMany`, or a `bulkWrite` update of many documents, with an empty filter.
     UpdateAllDocuments,
-    /// `deleteMany` with an empty filter.
+    /// `deleteMany`, or a `bulkWrite` delete of many documents, with an empty filter.
     DeleteAllDocuments,
     /// `FLUSHDB` or `FLUSHALL`.
     FlushKeys,

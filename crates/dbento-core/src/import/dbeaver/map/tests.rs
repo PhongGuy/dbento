@@ -465,6 +465,7 @@ fn tls_from(m: &Mapped) -> (Option<TlsMode>, Option<SourceTls>) {
         | WarningKind::KeyMissing
         | WarningKind::SecretUnreadable
         | WarningKind::SshHostKeyVerified
+        | WarningKind::LeftOut(_)
         | WarningKind::ColorUnknown(_) => None,
     });
     (m.draft.tls(), from)

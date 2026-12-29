@@ -53,8 +53,8 @@ use gpui_kit::{
 use crate::ai_check::{AiCheck, ai_check_ask, ask_ai_password, check_ai_access};
 use crate::ai_settings::AiPageContext;
 use crate::app::{
-    BrowseSaved, PIN_EPOCH, RecentFile, SavedState, Services, SortSaved, TabState, TableState,
-    WindowState, WorkspaceSession, recent_status,
+    BrowseSaved, LeftOutTab, PIN_EPOCH, RecentFile, SavedState, Services, SortSaved, TabState,
+    TableState, WindowState, WorkspaceSession, recent_status,
 };
 use crate::approvals::{
     APPROVAL_POLL, Answer, Shown, Standing, answered_elsewhere_notice, approved_notice,
@@ -108,7 +108,7 @@ use crate::rename_secret::{
     adopt_held, bind_rename_keys, env_lines, env_notice, move_ask, not_moved_text, probe,
     rename_keys, stays_line, still_renamed,
 };
-use crate::restore::plan_restore;
+use crate::restore::{left_out, left_out_notice, plan_restore, rename_left_out};
 use crate::results::ResultLedger;
 use crate::results_pane::{OpenResultsSettings, ResultView};
 use crate::runner::{self, Event, RunnerSpec};
@@ -141,6 +141,9 @@ use crate::workspace_reload::{
     self, DiskBanner, DiskRead, TabDisk, TabVerdict, TomlVerdict, disk_diff, judge_tab, judge_toml,
     labelled_diff,
 };
+
+mod replace;
+use replace::{OPENING, field_detail, script_text, settle_all};
 
 /// The database a Postgres Test opens when the form names none: every server has it.
 const TEST_DATABASE_POSTGRES: &str = crate::connection_dialog::POSTGRES_DATABASE;
@@ -815,6 +818,8 @@ pub struct Shell {
     restoring: bool,
     // The next "Query N" for an untitled tab; numbers are never reused within a session.
     next_query: usize,
+    // The open workspace's saved tabs whose connection is gone, carried by every session save.
+    left_out: Vec<LeftOutTab>,
     // The explorer's selection serial as the last tab activation left it, so `new_tab` can
     // tell a selection the user made since.
     activated_serial: u64,
@@ -1120,6 +1125,7 @@ impl Shell {
             close_confirmed: false,
             restoring: false,
             next_query: 1,
+            left_out: Vec::new(),
             activated_serial: 0,
             tab_menu_target: None,
             tab_menu_open: false,
@@ -1209,13 +1215,17 @@ impl Shell {
             return false;
         }
         if !self.close_confirmed {
+            let fields = settle_all(self.tabs.iter(), window, cx);
             let lost = self.flush_drafts(cx);
             let staged = self.staged_total(cx);
             let running = running_titles(self.tabs.iter(), cx);
             let fetching = self.downloads.read(cx).running();
             let drafts = self.value_panel.read(cx).drafts_total();
-            if lost > 0 || staged > 0 || drafts > 0 || !running.is_empty() || !fetching.is_empty() {
-                self.ask_close(lost, staged, drafts, &running, &fetching, window, cx);
+            let typed = lost + staged + drafts + fields;
+            if typed > 0 || !running.is_empty() || !fetching.is_empty() {
+                self.ask_close(
+                    lost, staged, drafts, fields, &running, &fetching, window, cx,
+                );
                 return false;
             }
         }
@@ -1278,16 +1288,17 @@ impl Shell {
         false
     }
 
-    // Asks whether closing the window may discard `staged` edits, `drafts` value panel drafts
-    // and the SQL of `lost` tabs whose drafts could not be written, and cancel the statements
-    // of the `running` tabs, in one question; Close takes the title bar's path, so the bounded
-    // shutdown runs exactly as for an unedited window.
+    // Asks in one question whether closing the window may discard `staged` edits, `drafts` value
+    // panel drafts, the text of `fields` open fields and the SQL of `lost` tabs whose drafts could
+    // not be written, and cancel the statements of the `running` tabs. Close takes the title bar's
+    // path, so the bounded shutdown runs exactly as for an unedited window.
     #[allow(clippy::too_many_arguments)] // one count per kind of loss the question names
     fn ask_close(
         &mut self,
         lost: usize,
         staged: usize,
         drafts: usize,
+        fields: usize,
         running: &[String],
         downloads: &[String],
         window: &mut Window,
@@ -1301,6 +1312,7 @@ impl Shell {
             ),
         };
         parts.extend(draft_detail("Closing Dbento", drafts));
+        parts.extend(field_detail("Closing Dbento", fields));
         parts.extend((lost > 0).then(|| lost_detail(lost)));
         parts.extend(running_detail("Closing Dbento", running));
         parts.extend(download_detail("Closing Dbento", downloads));
@@ -1584,6 +1596,7 @@ impl Shell {
             workspace: ws.dir().to_path_buf(),
             tabs,
             active,
+            left_out: self.left_out.clone(),
             collapsed: self
                 .sidebar
                 .as_ref()
@@ -3527,6 +3540,8 @@ impl Shell {
                 },
             );
         }
+        let fields = settle_all(std::iter::once(tab), window, cx);
+        let fields = field_detail("Closing the tab", fields);
         let edited = tab.read(cx).edited(cx);
         let binding = binding_of(tab, cx);
         // Closing a tab answers its open apply prompt with a roll back, so it asks nothing more.
@@ -3541,7 +3556,8 @@ impl Shell {
             "Closing the tab",
             self.value_panel.read(cx).drafts_for(tab.entity_id()),
         );
-        if staged == 0 && drafts.is_none() && running.is_none() && unsaved.is_none() {
+        let rest = [drafts, fields, running, unsaved];
+        if staged == 0 && rest.iter().all(Option::is_none) {
             return self.remove_tab(ix, window, cx);
         }
         let title = match staged {
@@ -3549,9 +3565,8 @@ impl Shell {
             n => discard_title(n),
         };
         let drops = (staged > 0).then(|| "Closing the tab drops them.".to_owned());
-        let detail = [drops, drafts, running, unsaved]
-            .into_iter()
-            .flatten()
+        let detail = (drops.into_iter())
+            .chain(rest.into_iter().flatten())
             .collect::<Vec<_>>()
             .join(" ");
         let save = edited && binding.is_some();
@@ -3587,7 +3602,7 @@ impl Shell {
     }
 
     /// Closes every tab except `keep` (all with None), asking once when any closing tab holds
-    /// staged edits, a value panel draft or unsaved SQL; Keep closes none.
+    /// staged edits, a value panel draft, unsaved SQL or a running statement; Keep closes none.
     pub fn close_tabs_except(
         &mut self,
         keep: Option<usize>,
@@ -3619,6 +3634,8 @@ impl Shell {
                 },
             );
         }
+        let fields = settle_all(closing.iter().copied(), window, cx);
+        let running = running_titles(closing.iter().copied(), cx);
         // As in `close_tab_at`, a tab whose apply prompt is open rolls back without asking.
         let staged: usize = closing
             .iter()
@@ -3630,7 +3647,7 @@ impl Shell {
         let keep = keep.and_then(|ix| self.tabs.get(ix)).map(|t| t.entity_id());
         let panel = self.value_panel.read(cx);
         let drafts: usize = ids.iter().map(|id| panel.drafts_for(*id)).sum();
-        if staged == 0 && edited == 0 && drafts == 0 {
+        if staged + edited + drafts + fields == 0 && running.is_empty() {
             return self.remove_tabs(&ids, keep, window, cx);
         }
         let (ask, verb) = match closing.len() {
@@ -3647,11 +3664,18 @@ impl Shell {
             1 => Some("1 closing tab has SQL not saved anywhere.".to_owned()),
             n => Some(format!("{n} closing tabs have SQL not saved anywhere.")),
         };
-        let detail = [drops, draft_detail(verb, drafts), unsaved]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let (drafts, fields) = (draft_detail(verb, drafts), field_detail(verb, fields));
+        let detail = [
+            drops,
+            drafts,
+            fields,
+            running_detail(verb, &running),
+            unsaved,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
         self.ask_once(
             title,
             detail,
@@ -3738,9 +3762,9 @@ impl Shell {
         self.close_results(&tab, &which, window, cx);
     }
 
-    // Removes the tabs `ids` still open with nothing active, so no closing tab is activated
-    // (and connected) on the way, then activates `keep`, else the first tab left.
-    fn remove_tabs(
+    /// Removes the tabs `ids` still open, asking nothing, with nothing active, so no closing tab
+    /// is activated (and connected) on the way, then activates `keep`, else the first tab left.
+    pub fn remove_tabs(
         &mut self,
         ids: &[EntityId],
         keep: Option<EntityId>,
@@ -3866,7 +3890,8 @@ impl Shell {
                 window.focus(&self.focus, cx);
             }
         }
-        // After the follow above, which parks a draft the closing tab still held live.
+        // After the follow above, which parks a draft and holds a form of the closing tab.
+        self.inspector.update(cx, |i, _| i.keep_tabs(&self.tabs));
         self.value_panel
             .update(cx, |p, _| p.drop_tab(tab.entity_id()));
         self.save_session(cx);
@@ -4155,8 +4180,8 @@ impl Shell {
         });
     }
 
-    // Runs `then` at once when no draft, staged edit or running statement is at risk, else
-    // behind the keep-or-discard question that names `verb` as what drops them.
+    // Runs `then` at once when no draft, staged edit, typed connection form or running statement
+    // is at risk, else behind the keep-or-discard question that names `verb` as what drops them.
     fn guard_discard(
         &mut self,
         verb: &'static str,
@@ -4164,11 +4189,13 @@ impl Shell {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        let fields = settle_all(self.tabs.iter(), window, cx);
         let lost = self.flush_drafts(cx);
         let staged = self.staged_total(cx);
         let running = running_titles(self.tabs.iter(), cx);
         let drafts = self.value_panel.read(cx).drafts_total();
-        if staged == 0 && lost == 0 && drafts == 0 && running.is_empty() {
+        let form = self.form_unsaved(cx);
+        if staged + lost + drafts + fields == 0 && running.is_empty() && !form {
             return then(self, window, cx);
         }
         let (title, mut parts) = match staged {
@@ -4176,9 +4203,41 @@ impl Shell {
             n => (discard_title(n), vec![format!("{verb} drops them.")]),
         };
         parts.extend(draft_detail(verb, drafts));
+        parts.extend(field_detail(verb, fields));
         parts.extend((lost > 0).then(|| lost_detail(lost)));
+        parts.extend(form.then(|| format!("{verb} drops unsaved changes in the connection form.")));
         parts.extend(running_detail(verb, &running));
-        self.ask_once(title, parts.join(" "), "Keep", window, cx, then);
+        let opened = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf());
+        self.ask_once(
+            title,
+            parts.join(" "),
+            "Keep",
+            window,
+            cx,
+            move |s, w, cx| {
+                if opened.is_none_or(|dir| s.still_in(&dir, STALE_DIALOG, w, cx)) {
+                    // Agreed now, so a later step does not ask about it again.
+                    if form {
+                        s.shut_connection_form(w, cx);
+                    }
+                    then(s, w, cx);
+                }
+            },
+        );
+    }
+
+    // Closes the connection form with all that lies above it: it could save nowhere once its
+    // workspace is gone.
+    fn shut_connection_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drop_connection_form(window, cx) {
+            window.close_all_dialogs(cx);
+        }
+    }
+
+    // Whether the open connection form holds changes that are not saved.
+    fn form_unsaved(&self, cx: &App) -> bool {
+        let form = self.connection_form.as_ref();
+        form.is_some_and(|(f, _)| f.read(cx).unsaved(cx))
     }
 
     /// Opens `path`, handed over by the operating system, without dropping work silently:
@@ -4191,8 +4250,14 @@ impl Shell {
         }
         // With a workspace open a bad file is refused in a dialog; the welcome view instead
         // goes the `open_file` way, which shows its own error.
-        let canonical = match resolve_file(&path) {
-            Ok((canonical, _)) => canonical,
+        let resolved = resolve_file(&path).and_then(|(canonical, kind)| {
+            if kind == FileKind::Script {
+                script_text(&canonical)?;
+            }
+            Ok(canonical)
+        });
+        let canonical = match resolved {
+            Ok(canonical) => canonical,
             Err(e) if self.workspace.is_some() => {
                 return show_error("Cannot open file", e, window, cx);
             }
@@ -4219,18 +4284,14 @@ impl Shell {
         // starts over and asks the rest.
         let open = open_txns(self.tabs.iter(), cx);
         if !open.is_empty() {
-            return self.ask_txn(
-                open,
-                "Opening a file",
-                window,
-                cx,
-                move |shell, window, cx| shell.open_requested(canonical, window, cx),
-            );
+            return self.ask_txn(open, OPENING, window, cx, move |shell, window, cx| {
+                shell.open_requested(canonical, window, cx)
+            });
         }
         // No question is up, so whatever an earlier one left behind (its Keep) is stale.
         self.os_open_question = None;
         self.os_open_pending = Some(canonical);
-        self.guard_discard("Opening a file", window, cx, |shell, window, cx| {
+        self.guard_discard(OPENING, window, cx, |shell, window, cx| {
             shell.os_open_question = None;
             if let Some(p) = shell.os_open_pending.take() {
                 shell.open_file(p, window, cx);
@@ -4251,6 +4312,7 @@ impl Shell {
     // Closes the workspace's tabs and catalog sessions, keeping their drafts and saved
     // session, and drops what names its objects: the step before any workspace change.
     fn shut_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shut_connection_form(window, cx);
         self.close_all_tabs(cx);
         if let Some(sidebar) = &self.sidebar {
             for closing in sidebar.update(cx, |s, _| s.close_catalogs()) {
@@ -4258,6 +4320,7 @@ impl Shell {
             }
         }
         self.follow_active(window, cx);
+        self.inspector.update(cx, |i, _| i.keep_tabs(&self.tabs));
         // The dock names an object of the old workspace, whose sidebar would answer its load.
         if self.dock == Dock::Definition {
             self.dock = Dock::Closed;
@@ -4278,6 +4341,7 @@ impl Shell {
         self.seen = None;
         self.legacy_baseline = None;
         self.migration = None;
+        self.left_out = Vec::new();
         self.sidebar = None;
         self._sidebar_events = None;
         self._sidebar_notify = None;
@@ -4424,14 +4488,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = match read_text_file(&script) {
-            Ok(Some(text)) => text,
-            Ok(None) => {
-                let gone = FileOpenError::NotFound { path: script };
-                return self.open_database_failed(&gone.to_string(), window, cx);
+        let text = match script_text(&script) {
+            Ok(text) => text,
+            Err(e) if self.workspace.is_some() => {
+                return show_error("Cannot open file", e, window, cx);
             }
-            Err(e) => return self.open_database_failed(&e.to_string(), window, cx),
+            Err(e) => return self.open_database_failed(&e, window, cx),
         };
+        // Whatever is at risk now was asked about on the way here; the pick may take a while,
+        // so only work that is new by then is asked about again.
+        let agreed = self.at_risk(window, cx);
         let name = display_name(&script);
         let folders = self.saved.recent_workspaces.clone();
         let files: Vec<PathBuf> = (self.saved.recent_files.iter())
@@ -4499,11 +4565,10 @@ impl Shell {
                 Err(_) => None,
             };
             let _ = this.update_in(cx, |shell, window, cx| match target {
-                Some(ScriptTarget::File(db)) => shell.open_script_on(db, script, text, window, cx),
-                Some(ScriptTarget::Connection { workspace, conn }) => {
-                    shell.open_script_in(workspace, &conn, script, text, window, cx);
+                Some(target) => {
+                    shell.open_script_target(target, script, text, agreed, window, cx);
                 }
-                None if announce_cancel => {
+                None if announce_cancel && shell.workspace.is_none() => {
                     shell.error = Some(crate::labels::sentence(&not_opened(&name)));
                     cx.notify();
                 }
@@ -4525,6 +4590,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.open_workspace(dir, window, cx);
+        self.bind_script_to(conn, script, text, window, cx);
+    }
+
+    // The script in a tab on connection `conn` of the open workspace, or a warning without it.
+    fn bind_script_to(
+        &mut self,
+        conn: &str,
+        script: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ws) = self.workspace.as_ref() else {
             return;
         };
@@ -4555,6 +4632,17 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.open_database(db, window, cx);
+        self.bind_script_to_file(script, text, window, cx);
+    }
+
+    // The script in a tab on the open file session's connection; nothing without a session.
+    fn bind_script_to_file(
+        &mut self,
+        script: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ws = self.file.as_ref().and(self.workspace.as_ref());
         let Some(conn) = ws.and_then(|ws| ws.connections().first().map(|c| c.name().to_owned()))
         else {
@@ -7665,6 +7753,9 @@ impl Shell {
                 tab.update(cx, |t, cx| t.rebase_file(&from, &to, cx));
             }
         }
+        if let Some((old, new)) = &renamed {
+            rename_left_out(&mut self.left_out, old, new, matches!(moved, Some(Ok(()))));
+        }
         self.install_workspace(plan.into_workspace(), window, cx);
         if matches!(moved, Some(Ok(()))) {
             self.save_session(cx);
@@ -8027,17 +8118,19 @@ impl Shell {
             return;
         };
         let drafts = Drafts::new(self.services.paths.drafts.clone()).load(ws.dir());
-        // A child is not declared, so every saved or drafted name that still resolves joins
-        // the declared ones; a child the parent no longer lists stays out.
+        // A child is not declared, so every saved, left-out or drafted name that resolves now
+        // joins the declared ones; a child the parent no longer lists stays out.
         let session = self.saved.session(ws.dir());
         let mut owned: Vec<String> = ws
             .connections()
             .iter()
             .map(|c| c.name().to_owned())
             .collect();
+        let carried = session.into_iter().flat_map(|s| &s.left_out);
         let used = session
             .map_or(&[][..], |s| &s.tabs[..])
             .iter()
+            .chain(carried.map(|l| &l.tab))
             .map(|t| t.connection.as_str())
             .chain(drafts.iter().map(|d| d.connection.as_str()));
         for name in used {
@@ -8046,7 +8139,14 @@ impl Shell {
             }
         }
         let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut left = left_out(session, &drafts, &names);
         let (plan, active) = plan_restore(session, drafts, &names);
+        if let Some(text) = left_out_notice(&left) {
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
+        left.iter_mut().for_each(|l| l.told = true);
+        self.left_out = left;
         // The folder is listed only when some tab edits a saved query.
         let queries = if plan.iter().any(|t| t.file.is_some()) {
             ws.saved_queries().unwrap_or_default()
@@ -8054,8 +8154,11 @@ impl Shell {
             Vec::new()
         };
         self.restoring = true;
-        // Saved numbers come back as they were, so a tab opened later counts on past them.
-        self.next_query = plan.iter().filter_map(|t| t.number).max().unwrap_or(0) + 1;
+        // Saved numbers come back as they were, so a tab opened later counts on past them, the
+        // ones left closed included.
+        let closed = self.left_out.iter().filter_map(|l| l.tab.number);
+        let numbers = plan.iter().filter_map(|t| t.number).chain(closed);
+        self.next_query = numbers.max().unwrap_or(0) + 1;
         // A tab the closing window refuses must not drop out of the saved session.
         let mut refused = false;
         for restored in plan {
@@ -8198,7 +8301,13 @@ impl Shell {
                 return;
             };
             let _ = this.update_in(cx, |shell, window, cx| {
-                shell.open_file_as(path, false, window, cx)
+                // Something may have opened while the prompt was up; its work is asked about
+                // first, as for a file the system hands over.
+                if shell.workspace.is_some() || shell.closing {
+                    shell.open_requested(path, window, cx);
+                } else {
+                    shell.open_file_as(path, false, window, cx);
+                }
             });
         })
         .detach();
