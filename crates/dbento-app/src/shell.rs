@@ -4075,7 +4075,7 @@ impl Shell {
                     t.set_revoke_note(live.then_some(team_view::NOT_REVOKED), cx);
                     t.retry();
                 }
-                Err(why) => t.fail(format!("cannot sign out: {why}"), cx),
+                Err(why) => t.set_sign_out_error(Some(why), cx),
             });
         })
         .detach();
@@ -9237,6 +9237,7 @@ impl Render for Shell {
             .children(self.workspace_banner(cx))
             .children(self.team().and_then(|t| team_view::refusal_panel(t, cx)))
             .children(self.team().and_then(|t| team_view::failure_banner(t, cx)))
+            .children(self.team().and_then(|t| team_view::sign_out_banner(t, cx)))
             .children(self.team().and_then(|t| team_view::deletes_banner(t, cx)))
             .children(
                 self.team()

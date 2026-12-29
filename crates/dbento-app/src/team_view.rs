@@ -149,9 +149,10 @@ pub fn refusal_title(refusal: &Refusal) -> &'static str {
     }
 }
 
-/// While the last failure is a refusal, whatever the state: `team-refusal` (Role::Alert), a title `team-refusal-title`,
-/// one label per `Refusal::rows()` entry in order with id `part_id("team-refusal-row", "<ix>")`,
-/// and `team-refusal-retry` calling `TeamSession::retry`. None otherwise.
+/// While the last failure is a refusal, whatever the state: `team-refusal` (Role::Alert), a title
+/// `team-refusal-title`, one label per `Refusal::rows()` entry in order with id
+/// `part_id("team-refusal-row", "<ix>")`, and `team-refusal-retry` calling `TeamSession::retry`.
+/// None otherwise.
 pub fn refusal_panel(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
     let refusal = session.read(cx).view()?.failed.as_ref()?.refusal.as_ref()?;
     let fg = cx.theme().foreground;
@@ -202,6 +203,25 @@ pub fn failure_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
         .test_support()
         .child(v_flex().flex_1().min_w_0().child(text))
         .child(retry_button("team-failure-retry", says, session));
+    Some(banner.into_any_element())
+}
+
+/// After a sign-out that failed: `team-sign-out-error` (Role::Alert) with the reason as
+/// `team-sign-out-error-text`, and `team-sign-out-error-dismiss`. None otherwise.
+pub fn sign_out_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
+    let text = label(
+        "team-sign-out-error-text",
+        format!("Cannot sign out: {}", session.read(cx).sign_out_error()?),
+        cx.theme().foreground,
+    );
+    let session = session.clone();
+    let dismiss = button("team-sign-out-error-dismiss".into(), "Dismiss")
+        .on_click(move |_, _, cx| session.update(cx, |t, cx| t.set_sign_out_error(None, cx)));
+    let banner = banner_row("team-sign-out-error", cx)
+        .role(Role::Alert)
+        .test_support()
+        .child(v_flex().flex_1().min_w_0().child(text))
+        .child(dismiss);
     Some(banner.into_any_element())
 }
 

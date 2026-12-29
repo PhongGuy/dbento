@@ -1,6 +1,7 @@
 //! Conflicts and a failed sync under gpui-pilot, in dark and light: every version of a file has a
 //! row with its four choices, a newer text is shown before Keep mine replaces it, and a failure
-//! stays in view until its Retry goes well. Set DBENTO_SHOTS_DIR to keep the shots.
+//! stays in view until its Retry goes well or, once it is over, until it is dismissed.
+//! Set DBENTO_SHOTS_DIR to keep the shots.
 mod common;
 
 use std::time::{Duration, Instant};
@@ -176,6 +177,127 @@ async fn failure(theme: &str) {
     pilot.assert_bus_untouched();
 }
 
+/// A saved delete, unchanged and changed since, and a choice that cannot be carried out.
+async fn deletes_and_errors(theme: &str) {
+    const B: &str = "queries/b.sql";
+    let t = team_fixture("write");
+    t.origin.git(&t.ws, &["rm", "-q", A]);
+    t.local_commit(B, "mine\n");
+    t.teammate(A, "select 3;\n");
+    t.teammate(B, "theirs\n");
+    let pilot = Pilot::start().await;
+    let mut args = t.launch_args();
+    args["env"][dbento_pilot::THEME_VAR] = json!(theme);
+    pilot.ok("launch", args).await;
+    let says = |tr: &Value, part: &str, path: &str, what: &str| {
+        let ids = rows(tr, part, path);
+        ids.iter()
+            .any(|id| name(tr, id).is_some_and(|n| n.contains(what)))
+    };
+    let tree = until(&pilot, "the saved delete", |tr| {
+        says(tr, "team-conflict-text", A, "was deleted here")
+            && !rows(tr, "team-conflict", B).is_empty()
+    })
+    .await;
+    assert!(rows(&tree, "team-conflict-both", A).is_empty());
+    shot(&pilot, &format!("team-conflict-delete-{theme}.png")).await;
+
+    // A newer file at the deleted path, and a folder where the other file was.
+    write(&t.ws, A, "newer\n");
+    std::fs::remove_file(t.ws.join(B)).unwrap();
+    write(&t.ws, "queries/b.sql/inner.sql", "select 1;\n");
+    let tree = until(&pilot, "the changed row", |tr| {
+        says(tr, "team-conflict-reload", A, "Keep the file")
+            && name(tr, "team-status") == Some("Conflicts in 2 files")
+    })
+    .await;
+    assert!(says(
+        &tree,
+        "team-conflict-text",
+        A,
+        "you deleted it before"
+    ));
+    reaches_the_origin(&t, "queries/b.sql/inner.sql", "select 1;\n");
+    click(&pilot, &rows(&tree, "team-conflict-keep", B)[0]).await;
+    let failed = |tr: &Value| says(tr, "team-conflict-why", B, "queries/b.sql is a folder now");
+    until(&pilot, "the reason", failed).await;
+    shot(&pilot, &format!("team-conflict-error-{theme}.png")).await;
+    let tree = pilot.ok("tree", json!({})).await;
+    assert!(failed(&tree), "the reason went by itself");
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+    pilot.assert_bus_untouched();
+}
+
+/// A sync that put a file back is well again but says so until dismissed, and so does a sign-out
+/// that failed.
+async fn dismissed(theme: &str) {
+    const Q: &str = "queries/q.sql";
+    let t = team_fixture("write");
+    t.teammate(Q, "one;\n");
+    t.origin.git(&t.ws, &["pull", "-q", "--ff-only"]);
+    t.teammate(Q, "zero;\none;\n");
+    // As a sync leaves the folder that was killed while it wrote the team's file.
+    let git = |args: &[&str]| t.origin.git(&t.ws, args).trim().to_owned();
+    git(&["fetch", "-q"]);
+    let tree = "origin/main^{tree}";
+    let landing = git(&[
+        "commit-tree",
+        tree,
+        "-p",
+        "HEAD",
+        "-p",
+        "origin/main",
+        "-m",
+        "landing",
+    ]);
+    git(&["update-ref", "refs/worktree/dbento-landing", &landing]);
+    write(&t.ws, Q, "zero;\n");
+    let pilot = Pilot::start().await;
+    let mut args = t.launch_args();
+    args["env"][dbento_pilot::THEME_VAR] = json!(theme);
+    pilot.ok("launch", args).await;
+    let tree = until(&pilot, "a sync that is well again", |tr| {
+        name(tr, "team-failure-retry") == Some("Dismiss")
+            && name(tr, "team-status") == Some("Synced")
+    })
+    .await;
+    let says = name(&tree, "team-failure-text").unwrap();
+    assert!(says.contains("The last sync was interrupted"), "{says}");
+    shot(&pilot, &format!("team-failure-dismiss-{theme}.png")).await;
+    click(&pilot, "team-failure-retry").await;
+    until(&pilot, "the banner to go", |tr| {
+        find_node(tr, "team-failure").is_none()
+    })
+    .await;
+
+    // The account cannot be taken out of a file that is a folder.
+    std::fs::remove_file(t.state.join("team.json")).unwrap();
+    std::fs::create_dir(t.state.join("team.json")).unwrap();
+    pilot.ok("key", json!({ "keys": "ctrl-shift-p" })).await;
+    until(&pilot, "the palette", |tr| {
+        find_node(tr, "palette").is_some()
+    })
+    .await;
+    pilot
+        .ok("type", json!({ "text": "sign out of team" }))
+        .await;
+    pilot.ok("key", json!({ "keys": "enter" })).await;
+    let tree = until(&pilot, "the reason", |tr| {
+        find_node(tr, "team-sign-out-error").is_some()
+    })
+    .await;
+    let says = name(&tree, "team-sign-out-error-text").unwrap();
+    assert!(says.starts_with("Cannot sign out: "), "{says}");
+    shot(&pilot, &format!("team-sign-out-error-{theme}.png")).await;
+    click(&pilot, "team-sign-out-error-dismiss").await;
+    until(&pilot, "the banner to go", |tr| {
+        find_node(tr, "team-sign-out-error").is_none()
+    })
+    .await;
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+    pilot.assert_bus_untouched();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_version_is_shown_and_settled_in_the_dark_theme() {
     conflicts("dark").await;
@@ -194,4 +316,24 @@ async fn a_failed_sync_is_retried_from_its_banner_in_the_dark_theme() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_sync_is_retried_from_its_banner_in_the_light_theme() {
     failure("light").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_delete_and_a_failed_choice_are_told_in_the_dark_theme() {
+    deletes_and_errors("dark").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_over_can_be_dismissed_in_the_dark_theme() {
+    dismissed("dark").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_delete_and_a_failed_choice_are_told_in_the_light_theme() {
+    deletes_and_errors("light").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_over_can_be_dismissed_in_the_light_theme() {
+    dismissed("light").await;
 }

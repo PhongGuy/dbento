@@ -123,12 +123,6 @@ impl TeamView {
     pub fn is_well(&self) -> bool {
         matches!(self.state, SyncState::Synced | SyncState::ReadOnly) && self.note.is_none()
     }
-
-    /// This view with `why` as the last failure.
-    fn failing(mut self, why: String) -> TeamView {
-        self.failed = Some(SyncFailure::new(SystemTime::now(), why));
-        self
-    }
 }
 
 impl From<SyncStatus> for TeamView {
@@ -160,6 +154,7 @@ pub struct TeamSession {
     sync: Option<TeamSync>,
     view: Option<TeamView>,
     revoke_note: Option<&'static str>,
+    sign_out_error: Option<String>,
     _pump: Task<()>,
     _quit: Subscription,
 }
@@ -187,8 +182,9 @@ impl TeamSession {
             Ok(sync) => (Some(sync), None),
             Err(e) => {
                 let why = e.to_string();
-                let view = TeamView::new(SyncState::Failed(why.clone())).failing(why);
-                (None, Some(view))
+                let failed = Some(SyncFailure::new(SystemTime::now(), why.as_str()));
+                let view = TeamView::new(SyncState::Failed(why));
+                (None, Some(TeamView { failed, ..view }))
             }
         };
         let pump = cx.spawn(async move |this, cx| {
@@ -212,6 +208,7 @@ impl TeamSession {
             sync,
             view,
             revoke_note: None,
+            sign_out_error: None,
             _pump: pump,
             _quit: quit,
         }
@@ -227,9 +224,22 @@ impl TeamSession {
         self.revoke_note
     }
 
+    /// Why the last sign-out failed, until it is dismissed or the account signs out or in.
+    pub fn sign_out_error(&self) -> Option<&str> {
+        self.sign_out_error.as_deref()
+    }
+
+    /// Records why a sign-out failed; None dismisses it.
+    pub fn set_sign_out_error(&mut self, why: Option<String>, cx: &mut Context<Self>) {
+        self.sign_out_error = why;
+        cx.notify();
+    }
+
     /// Records whether the last sign-out could not revoke its token; a sign-in passes None.
+    /// Either ends an earlier sign-out error.
     pub fn set_revoke_note(&mut self, note: Option<&'static str>, cx: &mut Context<Self>) {
         self.revoke_note = note;
+        self.sign_out_error = None;
         cx.notify();
     }
 
@@ -294,13 +304,6 @@ impl TeamSession {
             cx.emit(TeamEvent::Settled);
         }
         cx.notify();
-    }
-
-    /// Shows `why` as the last failure, beside what the sync last reported.
-    pub fn fail(&mut self, why: String, cx: &mut Context<Self>) {
-        let view = self.view.clone();
-        let view = view.unwrap_or_else(|| TeamView::new(SyncState::Failed(why.clone())));
-        self.show(view.failing(why), cx);
     }
 
     /// A file in the folder changed.

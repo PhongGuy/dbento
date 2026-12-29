@@ -106,28 +106,38 @@ fn a_failure_that_is_over_can_be_dismissed(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_sign_out_that_fails_says_so_and_hides_nothing(cx: &mut TestAppContext) {
+fn a_sign_out_that_fails_says_so_until_dismissed(cx: &mut TestAppContext) {
     let (fx, s) = synced(cx);
     // The account cannot be taken out of a file that is a folder.
     std::fs::remove_file(&fx.paths.team).unwrap();
     std::fs::create_dir(&fx.paths.team).unwrap();
-    let before = view_of(cx, &s).unwrap();
+    let before = view_of(cx, &s);
     let shell = s.shell.clone();
     cx.update_window(s.win, |_, w, cx| {
         shell.update(cx, |sh, cx| sh.team_sign_out(w, cx))
     })
     .unwrap();
-    wait_view(cx, &s, "the reason", |v| v.failed.is_some());
-    let says = text(cx, &s).unwrap();
-    assert!(says.starts_with("Sync failed: cannot sign out: "), "{says}");
-    let after = view_of(cx, &s).unwrap();
+    wait_real(cx, "the reason", |cx| {
+        present(cx, s.win, "team-sign-out-error")
+    });
+    let says = label_of(cx, s.win, "team-sign-out-error-text").unwrap();
+    assert!(says.starts_with("Cannot sign out: "), "{says}");
+    assert_eq!(view_of(cx, &s), before, "the sync did not fail");
+    assert!(!present(cx, s.win, "team-failure"), "the sync did not fail");
+    let texts = ["team-sign-out-error-text".into()];
+    let buttons = ["team-sign-out-error-dismiss".into()];
+    for width in [1280., 560.] {
+        centred_banner(cx, s.win, width, "team-sign-out-error", &texts, &buttons);
+    }
+    // What the sync reports next does not take it away.
+    show(cx, &s, TeamView::new(SyncState::Offline));
+    assert!(present(cx, s.win, "team-sign-out-error"));
     assert_eq!(
-        TeamView {
-            failed: None,
-            ..after
-        },
-        before
+        label_of(cx, s.win, "team-sign-out-error-dismiss").as_deref(),
+        Some("Dismiss")
     );
+    click_id(cx, s.win, "team-sign-out-error-dismiss");
+    assert!(!present(cx, s.win, "team-sign-out-error"));
 }
 
 #[gpui_kit::test]
