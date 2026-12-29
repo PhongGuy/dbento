@@ -697,6 +697,8 @@ struct Owed {
     /// Set once a cut under `OnTruncate::Close`, or the drain of a possible write, has ended the
     /// session.
     cut: Cut,
+    /// Set by `end_session`: nothing sent from here on is answered.
+    ending: bool,
     /// The session's flag that a sent statement's fate is unknown; see `Unread::doubt`.
     open: Arc<AtomicBool>,
 }
@@ -989,6 +991,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Ends the session by aborting its connection. Noted first, since the client reads as closed only
+/// once the aborted task has ended; `txn_state` answers `Unknown` from here on.
+fn end_session(owed: &SharedOwed, abort: &AbortHandle) {
+    lock(owed).ending = true;
+    abort.abort();
+}
+
 /// Reads the rest of an unfinished result for at most the session's drain cap, closing the
 /// session past it, then sends the open block's close. ROLLBACK discards the statement's
 /// transactional effects, and the read-only wrapper's unlock drops session-level advisory locks.
@@ -1079,7 +1088,7 @@ async fn fence_bare_cancel(
         Landing::Unknown => false,
     };
     if !harmless {
-        abort.abort();
+        end_session(owed, abort);
         return Err(ExecuteError::SessionClosed);
     }
     lock(owed).bare_cancel = None;
@@ -1104,7 +1113,7 @@ async fn settle_owed(
     let closing = lock(owed).closing;
     if closing != Block::None {
         if !matches!(own_command(client, cancel, "").await, Some(Ok(()))) {
-            abort.abort();
+            end_session(owed, abort);
             return Err(ExecuteError::SessionClosed);
         }
         lock(owed).closing = Block::None;
@@ -1131,7 +1140,7 @@ async fn settle_owed(
             };
         }
         // Boxed, since every engine's settle future is as large as the largest arm.
-        let end = Box::pin(finish(unread, cancel, abort)).await;
+        let end = Box::pin(finish(unread, owed, cancel, abort)).await;
         // No await until the error is kept: a drop from here on finds the result gone.
         if let Some(unread) = lent.ended() {
             let Unread { kind, error, .. } = *unread;
@@ -1169,7 +1178,7 @@ async fn settle_owed(
             }
             // The transaction state is unknown, so the session must not run anything else.
             Some(Err(_)) | None => {
-                abort.abort();
+                end_session(owed, abort);
                 return Err(ExecuteError::SessionClosed);
             }
         }
@@ -1229,8 +1238,8 @@ fn follows_commit(settles: bool, completed: bool, e: &tokio_postgres::Error) -> 
 /// Reads `u` to its end under the drain cap; past it, aborts what cannot write and cancels the
 /// rest, which it then reads on, since that may still commit. `Stopped` and `Lost` leave the
 /// connection aborted. Dropped midway, `u` keeps its place and can be read on.
-async fn finish(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
-    let mut end = read_to_end(u, cancel, abort).await;
+async fn finish(u: &mut Unread, owed: &SharedOwed, cancel: &PgCancel, abort: &AbortHandle) -> End {
+    let mut end = read_to_end(u, owed, cancel, abort).await;
     if matches!(end, End::Lost) && u.settles && *u.completed.get_mut() {
         end = End::LostAfterCommit;
     }
@@ -1243,7 +1252,12 @@ async fn finish(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
 }
 
 /// `finish` without what the end means for the statement's fate.
-async fn read_to_end(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
+async fn read_to_end(
+    u: &mut Unread,
+    owed: &SharedOwed,
+    cancel: &PgCancel,
+    abort: &AbortHandle,
+) -> End {
     let Unread {
         rows,
         kind,
@@ -1284,7 +1298,7 @@ async fn read_to_end(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> 
                 *left = CANCEL_WAIT + CAP_WAIT_MAX;
             }
             Read::TimedOut | Read::Broke => {
-                abort.abort();
+                end_session(owed, abort);
                 return End::Lost;
             }
         }
@@ -1306,7 +1320,7 @@ async fn read_to_end(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> 
     if matches!(read, Read::Ended) {
         return End::Ended;
     }
-    abort.abort();
+    end_session(owed, abort);
     if stopped { End::Stopped } else { End::Lost }
 }
 
@@ -1591,12 +1605,13 @@ impl Drop for OrphanGuard {
             return;
         };
         if unread.kind.effect().abortable() {
-            self.abort.abort();
+            end_session(&self.owed, &self.abort);
             return;
         }
         let (cancel, abort) = (Arc::clone(&self.cancel), self.abort.clone());
+        let owed = Arc::clone(&self.owed);
         self.cancel.runtime.spawn(async move {
-            finish(&mut unread, &cancel, &abort).await;
+            finish(&mut unread, &owed, &cancel, &abort).await;
         });
     }
 }
@@ -2023,6 +2038,11 @@ impl Driver for PgDriver {
     ) -> Result<(Vec<ColumnInfo>, PgStream), ExecuteError> {
         let (sql, statement) = script.current.take().ok_or(ExecuteError::SessionClosed)?;
         let bound = script.current_bound.take();
+        // The state already reads as gone, so the session does not count this statement as one that
+        // may have saved; it must not reach a connection that has yet to notice its abort.
+        if lock(&script.owed).ending {
+            return Err(ExecuteError::SessionClosed);
+        }
         // Earlier cancel requests land before this statement is sent. One still flagged here
         // came after `prepare_next`'s settle, so it was aimed at this statement: it never runs.
         script.cancel.spend().await;
@@ -2306,13 +2326,13 @@ impl Driver for PgDriver {
         if let Some(unread) = lent.unread.as_deref_mut() {
             let effect = unread.kind.effect();
             if effect.abortable() {
-                connection.abort();
+                end_session(&owed, &connection.abort_handle());
                 // An error that an earlier, dropped settle had already read is still told.
                 if let Some(e) = lent.ended().and_then(|u| u.error) {
                     lock(&owed).keep(effect, e);
                 }
             } else {
-                let end = finish(unread, &cancel, &connection.abort_handle()).await;
+                let end = finish(unread, &owed, &cancel, &connection.abort_handle()).await;
                 let error = lent.ended().and_then(|u| u.error);
                 // One that gave its own error is no second loss.
                 lost = matches!(end, End::Lost) && error.is_none();
@@ -2803,7 +2823,7 @@ impl PgDriver {
                     let close = Block::Savepoint.close().unwrap_or_default();
                     let closed = own_command(&self.client, &self.cancel, close).await;
                     if closed.is_none() {
-                        self.connection.abort();
+                        end_session(&self.owed, &self.connection.abort_handle());
                         return Err(ExecuteError::SessionClosed);
                     }
                 }
@@ -2880,11 +2900,16 @@ impl PgDriver {
     }
 }
 
-/// The transaction state the server last reported. A closed session is `Unknown`; a read-only
+/// The transaction state the server last reported. A session that is closed or being ended is
+/// `Unknown`, since what its transaction held is rolled back or unknown; a read-only
 /// one is `Idle`, since its only block is Dbento's own read-only wrapper, and so is one whose
 /// open block is an explain's or a lookup's own.
 fn txn_state(client: &Client, owed: &SharedOwed, read_only: bool) -> TxnState {
-    if client.is_closed() || lock(owed).lost_a_write() {
+    let gone = {
+        let o = lock(owed);
+        o.ending || o.lost_a_write()
+    };
+    if gone || client.is_closed() {
         TxnState::Unknown
     } else if read_only || lock(owed).own_begin() {
         TxnState::Idle
@@ -2931,7 +2956,7 @@ impl PgStream {
             // Noted before the abort, so no caller can find the session closed without it.
             let may_have_written = self.may_write && !self.effect.abortable();
             lock(&self.owed).ended_by_cut(may_have_written);
-            self.abort.abort();
+            end_session(&self.owed, &self.abort);
             return;
         }
         let kind = if self.answered {

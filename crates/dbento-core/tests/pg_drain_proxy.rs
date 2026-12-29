@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dbento_core::{
-    Engine, ExecuteError, ExplainMode, IntrospectError, Limits, RelationRef, Script, Session,
-    SessionOptions, TxnError, TxnState, explain_request,
+    Engine, ExecuteError, ExplainMode, IntrospectError, Limits, OnTruncate, RelationRef, Script,
+    Session, SessionOptions, TxnError, TxnState, explain_request,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -129,20 +129,8 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
             Flow::Open => (held.len(), over),
             Flow::Hold => (0, false),
             Flow::Cut => (0, true),
-            Flow::UpToError { end } | Flow::UpToComplete { end } => match end_of(
-                if matches!(now, Flow::UpToError { .. }) {
-                    b'E'
-                } else {
-                    b'C'
-                },
-                &held,
-            ) {
-                Some(pass) => {
-                    flow.send_replace(Flow::Hold);
-                    (pass, end)
-                }
-                None => (0, false),
-            },
+            Flow::UpToError { end } => up_to(b'E', end, &held, &flow),
+            Flow::UpToComplete { end } => up_to(b'C', end, &held, &flow),
             Flow::PastError { seen, ready } => {
                 let (pass, next) = past_error(&held, seen, ready);
                 flow.send_replace(next);
@@ -165,6 +153,16 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
             return;
         }
     }
+}
+
+/// How much of `held` ends with the first message tagged `wanted`, after which `flow` holds, and
+/// whether the connection then closes, as `end` says.
+fn up_to(wanted: u8, end: bool, held: &[u8], flow: &watch::Sender<Flow>) -> (usize, bool) {
+    let Some(pass) = end_of(wanted, held) else {
+        return (0, false);
+    };
+    flow.send_replace(Flow::Hold);
+    (pass, end)
 }
 
 /// The tag of the message at `at` in `bytes` and where it ends, once it is there in full.
@@ -1233,6 +1231,7 @@ async fn a_lookup_whose_own_close_is_never_answered_ends_the_session() {
                 ),
                 "{label}: {r:?}"
             );
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "{label}");
             let r = settled(&mut s).await;
             assert!(plainly_closed(&r), "{label}: {r:?}");
             assert_eq!(s.transaction_state(), TxnState::Unknown, "{label}");
@@ -1272,6 +1271,7 @@ async fn a_dropped_lookups_close_that_is_never_answered_ends_the_session() {
                 within("the settle", s.settle()).await
             };
             assert!(plainly_closed(&r), "next {next}: {r:?}");
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "next {next}");
             closed(s).await.unwrap();
         }
     })
@@ -1291,6 +1291,7 @@ async fn an_explain_whose_own_close_is_never_answered_ends_the_session() {
             hold_after(&proxy, 2);
             let r = within("the explain", s.explain(&plan)).await.map(|_| ());
             assert!(plainly_closed(&r), "in_block {in_block}: {r:?}");
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "{in_block}");
             closed(s).await.unwrap();
         }
     })
@@ -1313,6 +1314,46 @@ async fn an_explain_whose_refused_savepoint_is_never_closed_ends_the_session() {
         });
         let r = within("the explain", s.explain(&plan)).await.map(|_| ());
         assert!(plainly_closed(&r), "{r:?}");
+        assert_eq!(s.transaction_state(), TxnState::Unknown);
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+// No await comes between an answer and the state, so the aborted connection task has had no turn
+// to end, and only the driver can know that the transaction is gone.
+#[tokio::test]
+async fn a_transaction_reads_as_gone_as_soon_as_a_drain_has_ended_the_session() {
+    bounded(async {
+        // A read is aborted at the cap, a ROLLBACK cancelled and then given up.
+        for sql in ["SELECT pg_sleep(30)", "ROLLBACK"] {
+            let (_fx, proxy, mut s) = beside_a_table(short_drain()).await;
+            s.begin().await.unwrap();
+            drop_a_statement(&proxy, &mut s, sql).await;
+            let r = settled(&mut s).await;
+            assert!(plainly_closed(&r), "{sql}: {r:?}");
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "{sql}");
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_transaction_reads_as_gone_as_soon_as_a_cut_read_has_closed_the_session() {
+    bounded(async {
+        let (_fx, _proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        let mut limits = one_row();
+        limits.on_truncate = OnTruncate::Close;
+        {
+            let mut script = s.script("SELECT repeat('x', 1000) FROM generate_series(1, 100000)");
+            let pending = script.next().await.unwrap().unwrap();
+            let mut stream = pending.execute(limits).await.unwrap();
+            while stream.next_batch().await.unwrap().is_some() {}
+            assert!(stream.outcome().unwrap().truncated);
+        }
+        assert_eq!(s.transaction_state(), TxnState::Unknown);
         closed(s).await.unwrap();
     })
     .await;
