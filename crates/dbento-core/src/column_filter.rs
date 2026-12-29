@@ -1,4 +1,10 @@
-//! What a column's filter field means: its small text language.
+//! What a column's filter field means: its small text language, and whether a loaded cell
+//! passes it.
+
+use std::cmp::Ordering;
+
+use crate::Engine;
+use crate::value::{CellRef, ColumnInfo};
 
 /// The longest field text, in characters.
 pub const MAX_FILTER_TEXT: usize = 8_192;
@@ -37,6 +43,18 @@ impl CmpOp {
     /// Whether it asks which of two values comes first.
     pub(crate) fn orders(self) -> bool {
         !matches!(self, Self::Eq | Self::Ne)
+    }
+
+    /// Whether it holds for a value that sorts so against the one asked for.
+    fn holds(self, order: Ordering) -> bool {
+        match self {
+            Self::Eq => order.is_eq(),
+            Self::Ne => order.is_ne(),
+            Self::Gt => order.is_gt(),
+            Self::Ge => order.is_ge(),
+            Self::Lt => order.is_lt(),
+            Self::Le => order.is_le(),
+        }
     }
 }
 
@@ -196,6 +214,480 @@ impl ColumnFilter {
     pub fn text(&self) -> &str {
         &self.text
     }
+}
+
+/// Base names of number types on engines that give no oid.
+const NUMBER_TYPES: [&str; 27] = [
+    "tinyint",
+    "smallint",
+    "mediumint",
+    "int",
+    "integer",
+    "bigint",
+    "hugeint",
+    "utinyint",
+    "usmallint",
+    "uinteger",
+    "ubigint",
+    "uhugeint",
+    "int2",
+    "int4",
+    "int8",
+    "decimal",
+    "dec",
+    "numeric",
+    "number",
+    "float",
+    "float4",
+    "float8",
+    "double",
+    "real",
+    "money",
+    "smallmoney",
+    "year",
+];
+/// Base names of types whose cells arrive as bytes on every engine that is not SQLite.
+const BYTES_TYPES: [&str; 8] = [
+    "blob",
+    "tinyblob",
+    "mediumblob",
+    "longblob",
+    "binary",
+    "varbinary",
+    "bytea",
+    "image",
+];
+/// Base names of types whose text sorts like their values.
+const ORDERED_TYPES: [&str; 24] = [
+    "char",
+    "varchar",
+    "text",
+    "bpchar",
+    "character",
+    "nchar",
+    "nvarchar",
+    "ntext",
+    "tinytext",
+    "mediumtext",
+    "longtext",
+    "string",
+    "clob",
+    "date",
+    "datetime",
+    "datetime2",
+    "smalldatetime",
+    "timestamp",
+    "timestamptz",
+    "timestamp_s",
+    "timestamp_ms",
+    "timestamp_ns",
+    "uuid",
+    "uniqueidentifier",
+];
+
+/// How a column's cells compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// True or false, in any of the spellings Postgres reads.
+    Bool,
+    /// Bytes, which only the NULL tests read.
+    Bytes,
+    /// Text whose trailing spaces do not count.
+    Padded,
+    /// Numbers; a column that is not `strict` can hold text beside them.
+    Number { strict: bool },
+    /// No useful type: numbers when both sides read as one, else text.
+    Loose,
+    /// Any other text; `ordered` when it sorts like the values it shows.
+    Text { ordered: bool },
+}
+
+impl Kind {
+    fn of(column: &ColumnInfo, engine: Option<Engine>) -> Kind {
+        let name = column.type_name().to_ascii_lowercase();
+        if name.ends_with(']') {
+            return Kind::Text { ordered: false };
+        }
+        if engine == Some(Engine::Redis) {
+            return Kind::Loose;
+        }
+        let base = name.split(['(', ' ']).next().unwrap_or_default();
+        if samples_types(engine) {
+            Kind::of_sampled(base)
+        } else if let Some(oid) = column.pg_type_oid() {
+            Kind::of_oid(oid)
+        } else if matches!(engine, Some(Engine::Sqlite | Engine::Libsql)) {
+            Kind::of_sqlite(base, column.is_numeric())
+        } else {
+            Kind::of_declared(base, engine)
+        }
+    }
+
+    /// A type named after the first rows' values, so later rows may hold anything else.
+    fn of_sampled(base: &str) -> Kind {
+        match base {
+            "int" | "long" | "float" | "double" | "decimal" | "n" | "any" | "mixed" | "null"
+            | "" => Kind::Loose,
+            "bindata" | "bytes" | "b" => Kind::Bytes,
+            "string" | "date" | "datetime" | "uuid" | "s" => Kind::Text { ordered: true },
+            _ => Kind::Text { ordered: false },
+        }
+    }
+
+    fn of_oid(oid: u32) -> Kind {
+        match oid {
+            16 => Kind::Bool,
+            17 => Kind::Bytes,
+            1042 => Kind::Padded,
+            // int8, int2, int4, oid, float4, float8, numeric.
+            20 | 21 | 23 | 26 | 700 | 701 | 1700 => Kind::Number { strict: true },
+            // "char", name, text, varchar, date, timestamp, timestamptz, uuid.
+            18 | 19 | 25 | 1043 | 1082 | 1114 | 1184 | 2950 => Kind::Text { ordered: true },
+            _ => Kind::Text { ordered: false },
+        }
+    }
+
+    /// A declared type is only a preference here, so none of them rules a value out.
+    fn of_sqlite(base: &str, numeric: bool) -> Kind {
+        if base.is_empty() || BYTES_TYPES.contains(&base) {
+            Kind::Loose
+        } else if numeric || NUMBER_TYPES.contains(&base) {
+            Kind::Number { strict: false }
+        } else {
+            Kind::Text {
+                ordered: ORDERED_TYPES.contains(&base),
+            }
+        }
+    }
+
+    fn of_declared(base: &str, engine: Option<Engine>) -> Kind {
+        let (mysql, mssql) = (engine == Some(Engine::Mysql), engine == Some(Engine::Mssql));
+        let bytes = BYTES_TYPES.contains(&base)
+            || mysql && matches!(base, "bit" | "geometry" | "vector")
+            || mssql
+                && matches!(
+                    base,
+                    "rowversion" | "geometry" | "geography" | "hierarchyid"
+                );
+        if base.is_empty() {
+            Kind::Loose
+        } else if bytes {
+            Kind::Bytes
+        } else if matches!(base, "bool" | "boolean") || mssql && base == "bit" {
+            Kind::Bool
+        } else if NUMBER_TYPES.contains(&base) {
+            Kind::Number { strict: true }
+        } else {
+            Kind::Text {
+                ordered: ORDERED_TYPES.contains(&base),
+            }
+        }
+    }
+}
+
+/// Whether the engine names a column's type after the values in its first rows.
+fn samples_types(engine: Option<Engine>) -> bool {
+    matches!(
+        engine,
+        Some(Engine::Mongodb | Engine::Surrealdb | Engine::Dynamodb)
+    )
+}
+
+/// `text` as Postgres reads a boolean, in any case.
+fn boolean(text: &str) -> Option<bool> {
+    let is = |spellings: [&str; 6]| spellings.iter().any(|s| text.eq_ignore_ascii_case(s));
+    if is(["t", "true", "yes", "y", "on", "1"]) {
+        Some(true)
+    } else if is(["f", "false", "no", "n", "off", "0"]) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// What a cell is asked, its value read once for every row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ask {
+    Null,
+    NotNull,
+    /// The lower-case text to find.
+    Contains(String),
+    Bool {
+        op: CmpOp,
+        value: bool,
+    },
+    Cmp {
+        op: CmpOp,
+        value: String,
+        number: Option<OwnedNumber>,
+    },
+}
+
+/// A `ColumnTest` made ready for the cells of one loaded column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellTest {
+    kind: Kind,
+    ask: Ask,
+}
+
+impl CellTest {
+    /// Whether plain text asks any value of `column` for equality rather than a search.
+    pub fn plain_equals(column: &ColumnInfo, engine: Option<Engine>) -> bool {
+        matches!(Kind::of(column, engine), Kind::Number { .. } | Kind::Bool)
+    }
+
+    /// Refuses a value the column's type can never hold, and an order its text does not have.
+    pub fn new(
+        test: &ColumnTest,
+        column: &ColumnInfo,
+        engine: Option<Engine>,
+    ) -> Result<CellTest, FilterTextError> {
+        let kind = Kind::of(column, engine);
+        let (op, value) = match test {
+            ColumnTest::IsNull => {
+                return Ok(CellTest {
+                    kind,
+                    ask: Ask::Null,
+                });
+            }
+            ColumnTest::NotNull => {
+                return Ok(CellTest {
+                    kind,
+                    ask: Ask::NotNull,
+                });
+            }
+            ColumnTest::Contains(value) => (None, value.as_str()),
+            ColumnTest::Cmp(op, value) => (Some(*op), value.as_str()),
+        };
+        let number = Number::parse(value).map(|n| n.owned());
+        let equals = match kind {
+            Kind::Bytes => return Err(FilterTextError::Bytes),
+            Kind::Bool => {
+                let value = boolean(value).ok_or(FilterTextError::NotABoolean)?;
+                let op = op.unwrap_or(CmpOp::Eq);
+                if op.orders() {
+                    return Err(FilterTextError::OnlyEquals);
+                }
+                let ask = Ask::Bool { op, value };
+                return Ok(CellTest { kind, ask });
+            }
+            // Text in a column that is not strict has to be asked for with an operator.
+            Kind::Number { strict } if number.is_none() && (strict || op.is_none()) => {
+                return Err(FilterTextError::NotANumber);
+            }
+            Kind::Number { .. } => true,
+            Kind::Loose => samples_types(engine) && number.is_some(),
+            Kind::Padded | Kind::Text { .. } => false,
+        };
+        let Some(op) = op.or(equals.then_some(CmpOp::Eq)) else {
+            let ask = Ask::Contains(value.to_lowercase());
+            return Ok(CellTest { kind, ask });
+        };
+        if op.orders() && kind == (Kind::Text { ordered: false }) {
+            return Err(FilterTextError::OnlyEquals);
+        }
+        let ask = Ask::Cmp {
+            op,
+            value: kind.compared(value).to_owned(),
+            number,
+        };
+        Ok(CellTest { kind, ask })
+    }
+
+    /// Whether a cell passes; `stored_number` as `ResultBatch::is_number` says. NULL and bytes
+    /// pass only the NULL tests.
+    pub fn passes(&self, cell: CellRef<'_>, stored_number: bool) -> bool {
+        let text = match (&self.ask, cell) {
+            (Ask::Null, cell) => return cell == CellRef::Null,
+            (Ask::NotNull, cell) => return cell != CellRef::Null,
+            (_, CellRef::Null | CellRef::Bytes(_)) => return false,
+            (_, CellRef::Text(text)) => text,
+        };
+        match &self.ask {
+            Ask::Null | Ask::NotNull => false,
+            Ask::Contains(needle) => text.to_lowercase().contains(needle.as_str()),
+            Ask::Bool { op, value } => boolean(text).is_some_and(|cell| op.holds(cell.cmp(value))),
+            Ask::Cmp { op, value, number } => {
+                op.holds(self.kind.order(text, stored_number, value, number.as_ref()))
+            }
+        }
+    }
+}
+
+impl Kind {
+    /// The part of `text` a comparison reads.
+    fn compared(self, text: &str) -> &str {
+        if self == Kind::Padded {
+            text.trim_end_matches(' ')
+        } else {
+            text
+        }
+    }
+
+    /// Where `cell` sorts against `value`, which reads as `number`.
+    fn order(
+        self,
+        cell: &str,
+        stored_number: bool,
+        value: &str,
+        number: Option<&OwnedNumber>,
+    ) -> Ordering {
+        let as_text = || self.compared(cell).cmp(value);
+        let numeric = stored_number || matches!(self, Kind::Number { .. });
+        if !numeric && self != Kind::Loose {
+            return as_text();
+        }
+        match (Number::parse(cell), number) {
+            (Some(cell), Some(number)) => cell.cmp(&number.borrowed()),
+            // Among numbers a text comes last, as SQLite sorts them.
+            (Some(_), None) if numeric => Ordering::Less,
+            (None, Some(_)) if numeric => Ordering::Greater,
+            _ => as_text(),
+        }
+    }
+}
+
+/// A number read from text, compared digit by digit so no precision is lost and a huge exponent
+/// costs nothing. Ordered -Infinity, finite, Infinity, NaN, as Postgres orders them.
+#[derive(Debug, Clone, Copy)]
+struct Number<'a> {
+    /// -1 for -Infinity, 0 for a finite number, 1 for Infinity, 2 for NaN.
+    class: i8,
+    negative: bool,
+    /// The digits around the point, from the first that is not zero; both empty for zero.
+    digits: [&'a [u8]; 2],
+    /// The power of ten of the first digit, plus one.
+    scale: i64,
+}
+
+/// A [`Number`] that owns its digits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedNumber {
+    class: i8,
+    negative: bool,
+    digits: Vec<u8>,
+    scale: i64,
+}
+
+impl<'a> Number<'a> {
+    fn parse(text: &'a str) -> Option<Number<'a>> {
+        let (negative, body) = match text.as_bytes().first()? {
+            b'-' => (true, &text[1..]),
+            b'+' => (false, &text[1..]),
+            _ => (false, text),
+        };
+        let special = |class| Number {
+            class,
+            negative,
+            digits: [&[], &[]],
+            scale: 0,
+        };
+        if !body.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+            return match body.to_ascii_lowercase().as_str() {
+                "inf" | "infinity" => Some(special(if negative { -1 } else { 1 })),
+                "nan" => Some(special(2)),
+                _ => None,
+            };
+        }
+        let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+            Some((mantissa, exponent)) => (mantissa, power(exponent)?),
+            None => (body, 0),
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits_only = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        if whole.len() + fraction.len() == 0 || !digits_only(whole) || !digits_only(fraction) {
+            return None;
+        }
+        let zeros = |s: &str| s.bytes().take_while(|b| *b == b'0').count();
+        let (skipped, first) = (zeros(whole), whole.len());
+        let (whole, fraction, lead) = if skipped < first {
+            (&whole[skipped..], fraction, (first - skipped) as i64)
+        } else {
+            let skipped = zeros(fraction);
+            ("", &fraction[skipped..], -(skipped as i64))
+        };
+        // Zero has no first digit, so its sign and exponent mean nothing.
+        let zero = whole.is_empty() && fraction.is_empty();
+        Some(Number {
+            class: 0,
+            negative: negative && !zero,
+            digits: [whole.as_bytes(), fraction.as_bytes()],
+            scale: if zero {
+                0
+            } else {
+                exponent.saturating_add(lead)
+            },
+        })
+    }
+
+    fn owned(&self) -> OwnedNumber {
+        OwnedNumber {
+            class: self.class,
+            negative: self.negative,
+            digits: self.digits.concat(),
+            scale: self.scale,
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.digits.iter().all(|d| d.is_empty())
+    }
+
+    fn cmp(&self, other: &Number<'_>) -> Ordering {
+        if (self.class, other.class) != (0, 0) {
+            return self.class.cmp(&other.class);
+        }
+        let sign = |n: &Number<'_>| match (n.is_zero(), n.negative) {
+            (true, _) => 0,
+            (false, true) => -1,
+            (false, false) => 1,
+        };
+        let (a, b) = (sign(self), sign(other));
+        if a != b || a == 0 {
+            return a.cmp(&b);
+        }
+        let size = self.scale.cmp(&other.scale).then_with(|| {
+            let (mut x, mut y) = (self.significant(), other.significant());
+            // The shorter number goes on with zeros, so 1.50 equals 1.5.
+            loop {
+                let (a, b) = (x.next(), y.next());
+                if a.is_none() && b.is_none() {
+                    return Ordering::Equal;
+                }
+                let digit = a.unwrap_or(b'0').cmp(&b.unwrap_or(b'0'));
+                if digit.is_ne() {
+                    return digit;
+                }
+            }
+        });
+        if self.negative { size.reverse() } else { size }
+    }
+
+    fn significant(&self) -> impl Iterator<Item = u8> + '_ {
+        self.digits.iter().flat_map(|d| d.iter().copied())
+    }
+}
+
+impl OwnedNumber {
+    fn borrowed(&self) -> Number<'_> {
+        Number {
+            class: self.class,
+            negative: self.negative,
+            digits: [&self.digits, &[]],
+            scale: self.scale,
+        }
+    }
+}
+
+/// A signed exponent; one too large to hold is pinned to the largest that is.
+fn power(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let size = digits.parse::<i64>().unwrap_or(i64::MAX / 2);
+    let size = size.min(i64::MAX / 2);
+    Some(if text.starts_with('-') { -size } else { size })
 }
 
 #[cfg(test)]
