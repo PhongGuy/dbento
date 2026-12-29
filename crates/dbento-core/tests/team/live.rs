@@ -733,6 +733,31 @@ fn a_file_put_back_stays_told_while_the_sync_goes_on_by_itself() {
     }
 }
 
+#[cfg(feature = "watch")]
+#[test]
+fn a_lost_gitignore_is_asked_about_by_itself() {
+    let l = live("write");
+    l.sb.teammate(&l.mate, ".gitignore", Some("queries/private/\n"));
+    l.sb.git(&l.ws, &["pull", "-q"]);
+    write(&l.ws, "queries/private/own.sql", "my own\n");
+    // No poll runs within the test, so only the folder watcher can tell.
+    let config = l.config().poll_every(Duration::from_secs(600));
+    let sync = Arc::new(l.start(config.silence(Duration::from_secs(600))));
+    l.seen.wait(0, |s| s.state == SyncState::Synced);
+    let watching = watched(&l.ws, &sync);
+    let from = l.seen.mark();
+    std::fs::remove_file(l.ws.join(".gitignore")).unwrap();
+    let SyncState::Unconfirmed(asked) = l.seen.wait(from, unconfirmed).state else {
+        unreachable!()
+    };
+    assert_eq!(asked.follows(), ["queries/private/own.sql"]);
+    let from = l.seen.mark();
+    write(&l.ws, ".gitignore", "queries/private/\n");
+    l.seen.wait(from, |s| s.state == SyncState::Synced);
+    assert_eq!(l.origin_show("queries/private/own.sql"), None);
+    drop(watching);
+}
+
 pub fn unconfirmed(s: &SyncStatus) -> bool {
     matches!(s.state, SyncState::Unconfirmed(_))
 }
