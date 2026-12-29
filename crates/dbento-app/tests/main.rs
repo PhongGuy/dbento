@@ -166,6 +166,7 @@ mod late_open;
 mod launch_args;
 mod layout;
 mod layout_direction;
+mod left_tabs;
 mod legacy_secrets;
 mod libsql_form;
 mod libsql_labels;

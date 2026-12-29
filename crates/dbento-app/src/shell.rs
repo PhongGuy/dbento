@@ -53,8 +53,8 @@ use gpui_kit::{
 use crate::ai_check::{AiCheck, ai_check_ask, ask_ai_password, check_ai_access};
 use crate::ai_settings::AiPageContext;
 use crate::app::{
-    BrowseSaved, PIN_EPOCH, RecentFile, SavedState, Services, SortSaved, TabState, TableState,
-    WindowState, WorkspaceSession, recent_status,
+    BrowseSaved, LeftOutTab, PIN_EPOCH, RecentFile, SavedState, Services, SortSaved, TabState,
+    TableState, WindowState, WorkspaceSession, recent_status,
 };
 use crate::approvals::{
     APPROVAL_POLL, Answer, Shown, Standing, answered_elsewhere_notice, approved_notice,
@@ -108,7 +108,7 @@ use crate::rename_secret::{
     adopt_held, bind_rename_keys, env_lines, env_notice, move_ask, not_moved_text, probe,
     rename_keys, stays_line, still_renamed,
 };
-use crate::restore::plan_restore;
+use crate::restore::{left_out, left_out_notice, plan_restore, rename_left_out};
 use crate::results::ResultLedger;
 use crate::results_pane::{OpenResultsSettings, ResultView};
 use crate::runner::{self, Event, RunnerSpec};
@@ -818,6 +818,8 @@ pub struct Shell {
     restoring: bool,
     // The next "Query N" for an untitled tab; numbers are never reused within a session.
     next_query: usize,
+    // The open workspace's saved tabs whose connection is gone, carried by every session save.
+    left_out: Vec<LeftOutTab>,
     // The explorer's selection serial as the last tab activation left it, so `new_tab` can
     // tell a selection the user made since.
     activated_serial: u64,
@@ -1123,6 +1125,7 @@ impl Shell {
             close_confirmed: false,
             restoring: false,
             next_query: 1,
+            left_out: Vec::new(),
             activated_serial: 0,
             tab_menu_target: None,
             tab_menu_open: false,
@@ -1587,6 +1590,7 @@ impl Shell {
             workspace: ws.dir().to_path_buf(),
             tabs,
             active,
+            left_out: self.left_out.clone(),
             collapsed: self
                 .sidebar
                 .as_ref()
@@ -4295,6 +4299,7 @@ impl Shell {
         self.seen = None;
         self.legacy_baseline = None;
         self.migration = None;
+        self.left_out = Vec::new();
         self.sidebar = None;
         self._sidebar_events = None;
         self._sidebar_notify = None;
@@ -7706,6 +7711,9 @@ impl Shell {
                 tab.update(cx, |t, cx| t.rebase_file(&from, &to, cx));
             }
         }
+        if let Some((old, new)) = &renamed {
+            rename_left_out(&mut self.left_out, old, new, matches!(moved, Some(Ok(()))));
+        }
         self.install_workspace(plan.into_workspace(), window, cx);
         if matches!(moved, Some(Ok(()))) {
             self.save_session(cx);
@@ -8087,7 +8095,14 @@ impl Shell {
             }
         }
         let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut left = left_out(session, &drafts, &names);
         let (plan, active) = plan_restore(session, drafts, &names);
+        if let Some(text) = left_out_notice(&left) {
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
+        left.iter_mut().for_each(|l| l.told = true);
+        self.left_out = left;
         // The folder is listed only when some tab edits a saved query.
         let queries = if plan.iter().any(|t| t.file.is_some()) {
             ws.saved_queries().unwrap_or_default()
@@ -8095,8 +8110,11 @@ impl Shell {
             Vec::new()
         };
         self.restoring = true;
-        // Saved numbers come back as they were, so a tab opened later counts on past them.
-        self.next_query = plan.iter().filter_map(|t| t.number).max().unwrap_or(0) + 1;
+        // Saved numbers come back as they were, so a tab opened later counts on past them, the
+        // ones left closed included.
+        let closed = self.left_out.iter().filter_map(|l| l.tab.number);
+        let numbers = plan.iter().filter_map(|t| t.number).chain(closed);
+        self.next_query = numbers.max().unwrap_or(0) + 1;
         // A tab the closing window refuses must not drop out of the saved session.
         let mut refused = false;
         for restored in plan {
