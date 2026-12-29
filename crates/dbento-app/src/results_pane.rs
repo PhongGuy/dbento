@@ -2892,11 +2892,12 @@ impl ResultsPane {
         }
     }
 
-    /// Closes the record form's field editor unstaged: after rows shift or a new result
-    /// lands, its row would address different data.
+    /// Closes every form's field editor unstaged: after rows shift or a new result lands, its
+    /// row would address different data.
     fn drop_record_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.record
-            .update(cx, |f, cx| f.finish_edit(false, window, cx));
+        for form in self.forms().collect::<Vec<_>>() {
+            form.update(cx, |f, cx| f.finish_edit(false, window, cx));
+        }
     }
 
     /// Closes the editor without staging; the dropped input is no longer rendered, so the

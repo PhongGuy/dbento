@@ -380,6 +380,89 @@ fn a_run_behind_the_inspectors_back_drops_the_text_it_held(cx: &mut TestAppConte
     assert_eq!(staged(cx, &o), 0);
 }
 
+fn stages_nothing_after_a_later_run(cx: &mut TestAppContext, switch: bool) {
+    // Without a type, the row's own value decides whether text is read as bytes.
+    let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, pic); \
+                 INSERT INTO t VALUES (1, 'b', x'01');";
+    let o = launched(cx, setup, "");
+    o.open_relation(cx, "t", RelationKind::Table);
+    o.wait_browse(cx, T_SQL);
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    type_in_inspector(cx, &o);
+    assert_eq!(inspected(cx, &o), Some((2, "zz".into())), "typed");
+    let m = o.model(cx);
+    click_id(cx, o.win, "tab-new");
+    assert_eq!(
+        m.read_with(cx, |m, _| m.edits().len()),
+        0,
+        "it cannot be staged yet"
+    );
+    rusqlite::Connection::open(o.fx.dir.path().join("data/app.db"))
+        .unwrap()
+        .execute("UPDATE t SET pic = 'text'", [])
+        .unwrap();
+    let run = m.read_with(cx, |m, _| m.run_id());
+    m.update(cx, |m, cx| m.run(T_SQL.into(), cx));
+    wait_real(cx, "the run", |cx| {
+        m.read_with(cx, |m, _| m.run_id() != run && !m.running())
+    });
+    let other = fixture("", "");
+    let dir = other.ws.dir().to_path_buf();
+    act(cx, &o, |s, w, cx| {
+        if switch {
+            s.switch_workspace(dir, w, cx);
+        } else {
+            s.close_tab_at(0, w, cx);
+        }
+    });
+    let staged = m.read_with(cx, |m, _| m.edits().len());
+    assert_eq!(staged, 0, "nothing is staged, switch: {switch}");
+    let asks = present(cx, o.win, "discard-keep");
+    assert!(!asks, "nothing is left to ask about, switch: {switch}");
+}
+
+#[gpui_kit::test]
+fn closing_a_tab_stages_no_held_text_on_the_row_of_a_later_run(cx: &mut TestAppContext) {
+    stages_nothing_after_a_later_run(cx, false);
+}
+
+#[gpui_kit::test]
+fn a_switch_stages_no_held_text_on_the_row_of_a_later_run(cx: &mut TestAppContext) {
+    stages_nothing_after_a_later_run(cx, true);
+}
+
+fn frees_the_held_form(cx: &mut TestAppContext, switch: bool) {
+    let o = clicked(cx, "");
+    click_id(cx, o.win, "tab-new");
+    click_id(cx, o.win, ("tab", 0usize));
+    type_in_inspector(cx, &o);
+    let form = inspector_form(cx, &o).downgrade();
+    let other = fixture("", "");
+    let dir = other.ws.dir().to_path_buf();
+    act(cx, &o, |s, w, cx| {
+        if switch {
+            s.switch_workspace(dir, w, cx);
+        } else {
+            s.close_tab_at(0, w, cx);
+        }
+    });
+    click_id(cx, o.win, "discard-close");
+    // The last drawn frame may still hold the form.
+    assert!(!present(cx, o.win, "discard-close"), "answered");
+    assert!(form.upgrade().is_none(), "switch: {switch}");
+}
+
+#[gpui_kit::test]
+fn a_closed_tabs_form_leaves_the_inspector_with_it(cx: &mut TestAppContext) {
+    frees_the_held_form(cx, false);
+}
+
+#[gpui_kit::test]
+fn a_closed_workspaces_form_leaves_the_inspector_with_it(cx: &mut TestAppContext) {
+    frees_the_held_form(cx, true);
+}
+
 #[gpui_kit::test]
 fn a_second_field_opens_only_once_the_first_can_be_staged(cx: &mut TestAppContext) {
     let o = clicked(cx, "");

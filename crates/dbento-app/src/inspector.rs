@@ -103,7 +103,6 @@ impl Inspector {
         }
         // The old form goes with the swap, and a key or an unfocused window gives it no blur,
         // so its open field stages here as leaving the form would stage it.
-        self.held.retain(|h| h.tab.upgrade().is_some());
         let seen = self.seen.take();
         if let (Some(form), Some(old)) = (self.form.take(), &self.tab) {
             form.update(cx, |f, cx| f.stage_open(window, cx));
@@ -145,6 +144,11 @@ impl Inspector {
         };
         self.tab = tab;
         self.refresh(window, cx);
+    }
+
+    /// Forgets the form held for any tab not in `open`; a form owns its tab's results.
+    pub fn keep_tabs(&mut self, open: &[Entity<QueryTab>]) {
+        self.held.retain(|h| open.iter().any(|t| h.tab == *t));
     }
 
     /// The inspector's form, while it follows a tab.

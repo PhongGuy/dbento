@@ -3890,7 +3890,8 @@ impl Shell {
                 window.focus(&self.focus, cx);
             }
         }
-        // After the follow above, which parks a draft the closing tab still held live.
+        // After the follow above, which parks a draft and holds a form of the closing tab.
+        self.inspector.update(cx, |i, _| i.keep_tabs(&self.tabs));
         self.value_panel
             .update(cx, |p, _| p.drop_tab(tab.entity_id()));
         self.save_session(cx);
@@ -4319,6 +4320,7 @@ impl Shell {
             }
         }
         self.follow_active(window, cx);
+        self.inspector.update(cx, |i, _| i.keep_tabs(&self.tabs));
         // The dock names an object of the old workspace, whose sidebar would answer its load.
         if self.dock == Dock::Definition {
             self.dock = Dock::Closed;
