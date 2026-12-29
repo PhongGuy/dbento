@@ -1,7 +1,7 @@
 //! Open conflicts and the last failure stay in view beside whatever else the sync is doing.
 #![cfg(unix)]
 
-use crate::live::{Live, eventually, live};
+use crate::live::{Live, asked, eventually, live, unconfirmed};
 use crate::potluck::fresh_token;
 use crate::stub::Reply;
 use crate::support::{open_conflicts, read, write};
@@ -177,8 +177,10 @@ fn a_failure_is_tried_again_by_a_poll_that_reaches_the_server() {
 /// A sync that polls often, but never while the server's stream, which is open, is alive.
 fn on_a_live_stream(l: &Live) -> TeamSync {
     let often = Duration::from_millis(300);
+    let git = l.sb.options().lock_wait(Duration::from_millis(200));
     let sync = l.start(
         l.config()
+            .git(git)
             .poll_every(often)
             .silence(Duration::from_secs(600)),
     );
@@ -222,6 +224,48 @@ fn a_failure_whose_cause_is_gone_ends_while_the_stream_is_alive() {
     l.seen.wait(from + first, |s| {
         s.state == SyncState::Synced && s.failed.is_none()
     });
+}
+
+#[test]
+fn a_busy_sync_goes_on_once_the_lock_is_free_while_the_stream_is_alive() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    let held = repo_lock(&l.ws, &l.sb.options()).unwrap();
+    write(&l.ws, A, "select 2;\n");
+    let from = l.seen.mark();
+    sync.flush();
+    l.seen.wait(from, |s| s.state == SyncState::Busy);
+    let busy = l.seen.mark();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(l.seen.since(busy), [], "the retries that fail show nothing");
+    drop(held);
+    l.seen.wait(busy, |s| s.state == SyncState::Synced);
+    assert_eq!(l.origin_show(A).as_deref(), Some("select 2;\n"));
+}
+
+#[test]
+fn a_question_goes_once_the_files_are_back_while_the_stream_is_alive() {
+    let l = live("write");
+    let sync = on_a_live_stream(&l);
+    asked(&l, &sync);
+    let (from, head) = (l.seen.mark(), l.sb.rev(&l.ws, "HEAD"));
+    let polls = l.stub.hits("GET", "/api/v1/workspaces");
+    std::thread::sleep(Duration::from_secs(1));
+    // Somebody else at work in the folder does not take it out of view either.
+    let held = repo_lock(&l.ws, &l.sb.options()).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    drop(held);
+    assert_eq!(l.seen.since(from), [], "a look shows nothing new");
+    assert_eq!(l.sb.rev(&l.ws, "HEAD"), head);
+    assert_eq!(l.stub.hits("GET", "/api/v1/workspaces"), polls);
+    assert!(l.origin_show(A).is_some());
+
+    // The folder watcher tells nothing here.
+    l.sb.git(&l.ws, &["checkout", "-q", "HEAD", "--", "queries"]);
+    let next = l.seen.wait(from, |s| !unconfirmed(s));
+    assert_eq!(next.state, SyncState::Synced);
+    assert!(l.origin_show(A).is_some());
+    assert!(l.origin_show("queries/b.sql").is_some());
 }
 
 #[test]

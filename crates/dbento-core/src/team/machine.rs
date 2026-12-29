@@ -27,11 +27,11 @@ pub enum SyncState {
     SignedOut,
     /// No usable git was found.
     GitMissing,
-    /// The repository was locked or the server kept moving; the next trigger retries.
+    /// The repository was locked or the server kept moving; the next trigger or poll retries.
     Busy,
     /// The server refused the push; the saves stay local until they change.
     Refused(Refusal),
-    /// The cycle failed for this reason; the next trigger retries.
+    /// The cycle failed for this reason; the next trigger or poll retries.
     Failed(String),
     /// The sync would delete these files for the whole team, so it waits for an answer; nothing is
     /// sent until then, or until the files are back.
@@ -177,7 +177,7 @@ pub(crate) enum Cycle {
 pub(crate) enum Action {
     Run(Cycle),
     Poll,
-    /// Only list the conflicts, without the server.
+    /// Only list the conflicts and see whether an open question still stands, without the server.
     Look,
     /// Nothing until this time, or until the next input when `None`.
     Wait(Option<Instant>),
@@ -319,12 +319,16 @@ impl Machine {
             }
             Input::Role(role) => self.set_role(role),
             Input::Ended(ended) => {
-                let failed = matches!(
+                let retried = matches!(
                     ended,
-                    Ended::Failed(_) | Ended::PutBack(_) | Ended::Blocked(_)
+                    Ended::Failed(_)
+                        | Ended::PutBack(_)
+                        | Ended::Blocked(_)
+                        | Ended::Busy
+                        | Ended::Offline
                 );
                 self.end(ended);
-                if failed {
+                if retried {
                     // A try that took long is not followed by the next one at once.
                     self.next_poll = self.next_poll.max(now + self.timing.poll_every);
                 }
@@ -407,16 +411,22 @@ impl Machine {
     fn poll_at(&self) -> Option<Instant> {
         match self.hold {
             Hold::SignedOut | Hold::GitMissing => None,
-            Hold::None | Hold::Refused | Hold::Failed if self.stream_up && !self.failing => {
+            Hold::None | Hold::Refused | Hold::Failed if self.stream_up && !self.retrying() => {
                 Some(self.next_poll.max(self.last_alive + self.timing.silence))
             }
             Hold::None | Hold::Refused | Hold::Failed => Some(self.next_poll),
         }
     }
 
-    /// When the conflicts are looked at next, which needs git but no server.
+    /// Whether only another try tells that what stopped the last one is over: no notice does.
+    fn retrying(&self) -> bool {
+        self.failing || matches!(self.state, SyncState::Busy | SyncState::Offline)
+    }
+
+    /// When the conflicts and the missing files are looked at next, which needs git but no server.
     fn look_at(&self) -> Option<Instant> {
-        (self.conflicts && self.hold != Hold::GitMissing).then_some(self.next_look)
+        let any = self.conflicts || self.asking();
+        (any && self.hold != Hold::GitMissing).then_some(self.next_look)
     }
 
     fn set_role(&mut self, role: Role) {
@@ -442,7 +452,7 @@ impl Machine {
     }
 
     /// Whether missing files wait for the viewer.
-    fn asking(&self) -> bool {
+    pub(crate) fn asking(&self) -> bool {
         matches!(
             self.state,
             SyncState::Unconfirmed(_) | SyncState::BackBlocked { .. }
@@ -473,16 +483,12 @@ impl Machine {
             );
         let (state, hold) = match ended {
             Ended::PollSame => {
-                if matches!(self.state, SyncState::Busy | SyncState::Offline) {
-                    self.due_now = true;
-                } else if self.asking()
-                    || self.failing
-                    || matches!(self.state, SyncState::Failed(_))
-                {
+                if self.retrying() || self.asking() || matches!(self.state, SyncState::Failed(_)) {
                     // What it failed for may have passed, and the missing files may be back,
-                    // without the folder watcher having told.
+                    // without the folder watcher having told. A change that waits for the folder
+                    // to go quiet brings the retry with it.
                     self.hold = Hold::None;
-                    self.due_now = true;
+                    self.due_now |= self.debounce_at.is_none();
                 }
                 return;
             }
@@ -818,6 +824,85 @@ mod tests {
             assert_eq!(m.next(t0 + s(270)), Action::Run(Cycle::Sync));
             m.on(Input::Ended(Ended::Synced), t0 + s(270));
             m.attend(false, false);
+            assert_eq!(m.next(t0 + s(500)), Action::Wait(Some(t0 + s(1045))));
+        }
+    }
+
+    #[test]
+    fn busy_and_offline_are_tried_again_at_the_poll_s_pace_on_a_live_stream() {
+        for (end, shows) in [
+            (Ended::Busy, SyncState::Busy),
+            (Ended::Offline, SyncState::Offline),
+        ] {
+            let (mut m, t0) = on_a_live_stream(Ended::Synced);
+            // The last poll is long ago by now, which must not make the first retry due at once.
+            m.on(Input::Flush, t0 + s(300));
+            assert_eq!(m.next(t0 + s(300)), Action::Run(Cycle::Sync));
+            m.on(Input::Ended(end.clone()), t0 + s(310));
+            for (n, ended) in [(370, 370), (430, 510), (570, 570)] {
+                assert_eq!(
+                    m.next(t0 + s(n - 1)),
+                    Action::Wait(Some(t0 + s(n))),
+                    "{end:?}"
+                );
+                assert_eq!(m.next(t0 + s(n)), Action::Poll, "{end:?}");
+                assert_eq!(m.state(), &shows);
+                m.on(Input::Ended(Ended::PollSame), t0 + s(n));
+                assert_eq!(m.state(), &shows);
+                assert_eq!(m.next(t0 + s(n)), Action::Run(Cycle::Sync), "{end:?}");
+                m.on(Input::Ended(end.clone()), t0 + s(ended));
+            }
+            // A server that is not reached is asked again after a whole pace, not at once.
+            assert_eq!(m.next(t0 + s(630)), Action::Poll);
+            m.on(Input::Ended(Ended::Offline), t0 + s(700));
+            assert_eq!(m.next(t0 + s(700)), Action::Wait(Some(t0 + s(760))));
+            assert_eq!(m.next(t0 + s(760)), Action::Poll);
+            m.on(Input::Ended(Ended::PollSame), t0 + s(760));
+            assert_eq!(m.next(t0 + s(760)), Action::Run(Cycle::Sync));
+            m.on(Input::Ended(Ended::Synced), t0 + s(760));
+            assert_eq!(m.next(t0 + s(900)), Action::Wait(Some(t0 + s(1045))));
+        }
+    }
+
+    #[test]
+    fn a_retry_leaves_a_change_its_quiet_seconds() {
+        for end in [
+            Ended::Busy,
+            Ended::Offline,
+            Ended::Failed("off main".into()),
+        ] {
+            let (mut m, t0) = after_start(Role::Write, end.clone());
+            m.on(Input::Changed, t0 + s(58));
+            assert_eq!(m.next(t0 + s(60)), Action::Poll);
+            m.on(Input::Ended(Ended::PollSame), t0 + s(60));
+            assert_eq!(
+                m.next(t0 + s(60)),
+                Action::Wait(Some(t0 + s(62))),
+                "{end:?}"
+            );
+            assert_eq!(m.next(t0 + s(62)), Action::Run(Cycle::Sync), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn an_open_question_is_only_looked_at_on_a_live_stream() {
+        for (end, shows) in [
+            (Ended::Unconfirmed(asked()), SyncState::Unconfirmed(asked())),
+            (
+                Ended::BackBlocked(blocked()),
+                SyncState::BackBlocked { paths: blocked() },
+            ),
+        ] {
+            let (mut m, t0) = on_a_live_stream(end);
+            for n in [60, 120, 180] {
+                assert_eq!(m.next(t0 + s(n - 1)), Action::Wait(Some(t0 + s(n))));
+                assert_eq!(m.next(t0 + s(n)), Action::Look);
+                assert_eq!(m.state(), &shows);
+            }
+            // The look found the files, and tells it as the folder watcher would have.
+            m.on(Input::Changed, t0 + s(180));
+            assert_eq!(m.next(t0 + s(184)), Action::Run(Cycle::Sync));
+            m.on(Input::Ended(Ended::Synced), t0 + s(184));
             assert_eq!(m.next(t0 + s(500)), Action::Wait(Some(t0 + s(1045))));
         }
     }

@@ -733,12 +733,12 @@ fn a_file_put_back_stays_told_while_the_sync_goes_on_by_itself() {
     }
 }
 
-fn unconfirmed(s: &SyncStatus) -> bool {
+pub fn unconfirmed(s: &SyncStatus) -> bool {
     matches!(s.state, SyncState::Unconfirmed(_))
 }
 
 /// A synced folder of two queries, both gone since, and the question about them.
-fn asked(l: &Live, sync: &TeamSync) -> TeamDeletes {
+pub fn asked(l: &Live, sync: &TeamSync) -> TeamDeletes {
     l.seen.wait(0, |s| s.state == SyncState::Synced);
     l.sb.teammate(&l.mate, "queries/b.sql", Some("select 2;\n"));
     sync.flush();
