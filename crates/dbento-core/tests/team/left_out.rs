@@ -1,0 +1,760 @@
+//! A sync that leaves files of the user's on this machine says which and why, and stays quiet about
+//! those that are meant to stay.
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use dbento_core::{
+    BindingRecord, FolderSyncError, Found, GitOptions, LeftOut, LeftOutWhy, StatePaths, SyncError,
+    SyncState, SyncStatus, TeamFile, TeamSync, team_kept_here, team_left_out,
+};
+
+use crate::deletes::{publish, question, sync, synced, team};
+use crate::live::{Live, live};
+use crate::stub::Reply;
+use crate::support::{Sandbox, read, write};
+
+const RULES: &str = ".gitignore";
+const EXCLUDE: &str = ".git/info/exclude";
+const NEW: &str = "queries/new.sql";
+
+/// The team file with `w` bound for a member with `role`.
+fn bound(sb: &Sandbox, w: &Path, role: &str) -> StatePaths {
+    let paths = StatePaths::in_dir(&sb.path().join("state"));
+    let at = "https://potluck.test";
+    let record = BindingRecord::new(at, at, "ada", "t", "w", "main", role);
+    let file = TeamFile::new(&paths.team);
+    file.update(|d| d.put_binding(w, record)).unwrap().unwrap();
+    paths
+}
+
+fn look(sb: &Sandbox, w: &Path, opts: &GitOptions) -> Result<Vec<LeftOut>, FolderSyncError> {
+    team_left_out(&bound(sb, w, "write"), w, opts)
+}
+
+fn told(sb: &Sandbox, w: &Path) -> Vec<LeftOut> {
+    look(sb, w, &sb.options()).unwrap()
+}
+
+/// What `status` tells beyond that.
+fn only_in_status(sb: &Sandbox, w: &Path) -> Vec<String> {
+    let news = told(sb, w);
+    let mut all = team_kept_here(&bound(sb, w, "write"), w, &sb.options()).unwrap();
+    all.retain(|left| !news.contains(left));
+    all.iter().map(ToString::to_string).collect()
+}
+
+/// The one thing told.
+#[track_caller]
+fn only(sb: &Sandbox, w: &Path) -> LeftOut {
+    let mut all = told(sb, w);
+    assert_eq!(all.len(), 1, "{all:?}");
+    all.remove(0)
+}
+
+/// A clone `w` of a team whose `.gitignore`, at `file`, holds `rules`, and a teammate's clone.
+fn with_rules(sb: &Sandbox, file: &str, rules: &str) -> (PathBuf, PathBuf) {
+    let w = team(sb, &[]);
+    write(&w, file, rules);
+    sb.git(&w, &["add", "-f", file]);
+    publish(sb, &w);
+    (w, sb.clone_as("mate"))
+}
+
+fn pulled(sb: &Sandbox, mate: &Path) {
+    sb.git(mate, &["pull", "-q"]);
+}
+
+#[test]
+fn a_rule_of_a_teammate_that_hides_new_queries_is_told_with_them() {
+    let sb = Sandbox::new();
+    let w = team(&sb, &[]);
+    let mate = sb.clone_as("mate");
+    sb.teammate(&mate, RULES, Some("*.tmp\nqueries/\n"));
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w), [], "nothing is hidden yet");
+
+    write(&w, NEW, "new\n");
+    synced(&sb, &w);
+    pulled(&sb, &mate);
+    assert_eq!(read(&mate, NEW), None);
+    let left = only(&sb, &w);
+    assert_eq!(left.paths, [NEW]);
+    assert_eq!(
+        left.why,
+        LeftOutWhy::Rule {
+            file: RULES.to_owned(),
+            line: 2,
+            pattern: "queries/".to_owned(),
+            narrow: false,
+        }
+    );
+    assert_eq!(
+        left.to_string(),
+        "1 file stays on this machine: queries/new.sql. Line 2 of .gitignore, \"queries/\", keeps \
+         new files like this from the team. To share it, remove that line and sync again. To keep \
+         it to yourself, move the line to .git/info/exclude."
+    );
+    for n in 1..5 {
+        write(&w, &format!("queries/{n}.sql"), "new\n");
+    }
+    let said = only(&sb, &w).to_string();
+    let start = "5 files stay on this machine: queries/1.sql, queries/2.sql, queries/3.sql and 2 \
+                 more. Line 2 of .gitignore, \"queries/\", keeps new files like these from the \
+                 team. To share them, remove that line and sync again. To keep them to yourself, ";
+    assert!(said.starts_with(start), "{said}");
+}
+
+#[test]
+fn removing_the_line_ends_the_note_and_the_team_gets_the_file() {
+    for (rules, after) in [("*.tmp\nqueries/\n", "*.tmp\n"), ("queries/\n", "")] {
+        let sb = Sandbox::new();
+        let (w, mate) = with_rules(&sb, RULES, rules);
+        write(&w, NEW, "new\n");
+        synced(&sb, &w);
+        only(&sb, &w);
+        write(&w, RULES, after);
+        if after.is_empty() {
+            // An empty file asks first, and names what goes with the yes.
+            let asked = question(&sb, &w, &sb.options(), &[RULES]);
+            assert_eq!(asked.follows(), [NEW]);
+            sync(&sb, &w, &sb.options().delete_for_everyone(asked)).unwrap();
+        } else {
+            synced(&sb, &w);
+        }
+        assert_eq!(told(&sb, &w), []);
+        pulled(&sb, &mate);
+        assert_eq!(read(&mate, NEW).as_deref(), Some("new\n"));
+        assert_eq!(read(&mate, RULES).as_deref(), Some(after));
+    }
+}
+
+#[test]
+fn moving_the_line_to_the_exclude_file_ends_the_note_and_keeps_the_file_here() {
+    let sb = Sandbox::new();
+    let (w, mate) = with_rules(&sb, RULES, "*.tmp\nqueries/\n");
+    write(&w, NEW, "new\n");
+    let before = only(&sb, &w);
+    write(&w, EXCLUDE, "queries/\n");
+    assert_eq!(told(&sb, &w), [before], "the team is still cut off");
+    write(&w, RULES, "*.tmp\n");
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w), []);
+    assert_eq!(only_in_status(&sb, &w), [""; 0]);
+    pulled(&sb, &mate);
+    assert_eq!(read(&mate, NEW), None, "it is private");
+    write(&mate, "queries/theirs.sql", "theirs\n");
+    publish(&sb, &mate);
+    synced(&sb, &w);
+    let got = read(&w, "queries/theirs.sql");
+    assert_eq!(got.as_deref(), Some("theirs\n"), "the team can share again");
+}
+
+#[test]
+fn every_rule_that_hides_an_ordinary_name_is_told() {
+    for rule in [
+        "queries/",
+        "queries",
+        "/queries/*",
+        "queries/**",
+        "*.sql",
+        "*",
+        "/queries/*.sql",
+    ] {
+        let sb = Sandbox::new();
+        let (w, _) = with_rules(&sb, RULES, &format!("{rule}\n"));
+        write(&w, NEW, "new\n");
+        // Neither of these is a file Dbento uses, or one that stays here.
+        write(&w, "queries/notes.txt", "text\n");
+        write(&w, "queries/data.db", "rows\n");
+        let left = only(&sb, &w);
+        assert_eq!(left.paths, [NEW], "{rule}");
+        assert!(left.to_string().contains(&format!("\"{rule}\"")), "{left}");
+    }
+}
+
+#[test]
+fn each_kind_of_file_dbento_uses_counts_where_dbento_uses_it() {
+    let sb = Sandbox::new();
+    let (w, _) = with_rules(&sb, RULES, "queries/\nsnippets/\n");
+    let used = [
+        "queries/a/b.js",
+        "queries/c.surql",
+        "queries/d.redis",
+        "queries/e.partiql",
+        "queries/f.s3",
+        "queries/g.SQL",
+    ];
+    for path in used {
+        write(&w, path, "x\n");
+    }
+    write(&w, "snippets/s.sql", "x\n");
+    for path in [
+        "snippets/s.js",
+        "snippets/deep/s.sql",
+        "queries/.dbento-export-1.sql",
+        "queries/.sql",
+    ] {
+        write(&w, path, "x\n");
+    }
+    let told = told(&sb, &w);
+    let paths: Vec<&[String]> = told.iter().map(|l| l.paths.as_slice()).collect();
+    assert_eq!(
+        paths,
+        [&used.map(str::to_owned)[..], &["snippets/s.sql".to_owned()]]
+    );
+}
+
+#[test]
+fn a_rule_is_judged_for_each_extension_by_itself() {
+    let sb = Sandbox::new();
+    let (w, mate) = with_rules(&sb, RULES, "queries/*\n!queries/*.sql\n");
+    write(&w, NEW, "new\n");
+    synced(&sb, &w);
+    pulled(&sb, &mate);
+    assert_eq!(read(&mate, NEW).as_deref(), Some("new\n"));
+    assert_eq!(told(&sb, &w), []);
+    write(&w, "queries/new.js", "db.t.find()\n");
+    write(&w, "queries/private/own.sql", "own\n");
+    let left = only(&sb, &w);
+    assert_eq!(left.paths, ["queries/new.js"]);
+    assert_eq!(
+        only_in_status(&sb, &w),
+        ["kept here by .gitignore: queries/private/own.sql (line 1, \"queries/*\")"]
+    );
+}
+
+#[test]
+fn files_that_are_meant_to_stay_are_never_news() {
+    let quiet = |what: &str, set: &dyn Fn(&Sandbox, &Path)| {
+        let sb = Sandbox::new();
+        let w = team(&sb, &[]);
+        set(&sb, &w);
+        synced(&sb, &w);
+        assert_eq!(told(&sb, &w), [], "{what}");
+    };
+    quiet("a folder with rules that hide themselves", &|_, w| {
+        write(w, "queries/.gitignore", "*\n");
+        write(w, NEW, "mine\n");
+    });
+    quiet("my own exclude file", &|_, w| {
+        write(w, EXCLUDE, "queries/\n");
+        write(w, NEW, "mine\n");
+        symlink("new.sql", w.join("queries/l.sql")).unwrap();
+        symlink("queries", w.join("snippets")).unwrap();
+        write(w, EXCLUDE, "queries/\nsnippets\n");
+    });
+    quiet("my own excludes for every folder", &|sb, w| {
+        let mine = sb.path().join("ignore");
+        fs::write(&mine, "queries/\n").unwrap();
+        sb.git(w, &["config", "core.excludesFile", mine.to_str().unwrap()]);
+        write(w, NEW, "mine\n");
+    });
+    quiet("databases, keys and files Dbento does not use", &|_, w| {
+        for path in ["x.db", "x.db-wal", "id.pem", "notes.txt"] {
+            write(w, &format!("queries/{path}"), "x\n");
+        }
+        symlink("notes.txt", w.join("queries/link.txt")).unwrap();
+        write(w, "elsewhere/x.sql", "x\n");
+    });
+    quiet("an empty folder", &|_, w| {
+        fs::create_dir(w.join("queries/empty")).unwrap();
+    });
+    quiet("a file added by hand", &|sb, w| {
+        write(w, RULES, "queries/\n");
+        write(w, NEW, "new\n");
+        sb.git(w, &["add", "-f", RULES, NEW]);
+        sb.git(w, &["commit", "-qm", "both"]);
+    });
+}
+
+#[test]
+fn a_narrow_rule_of_the_team_is_told_by_the_status_alone() {
+    let sb = Sandbox::new();
+    let (w, _) = with_rules(&sb, RULES, "queries/private/\nscratch-*.sql\n");
+    for path in [
+        "private/a.sql",
+        "private/b.sql",
+        "private/x.db",
+        "scratch-1.sql",
+    ] {
+        write(&w, &format!("queries/{path}"), "x\n");
+    }
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w), []);
+    assert_eq!(
+        only_in_status(&sb, &w),
+        [
+            "kept here by .gitignore: 2 files, such as queries/private/a.sql (line 1, \
+             \"queries/private/\")",
+            "kept here by .gitignore: queries/scratch-1.sql (line 2, \"scratch-*.sql\")",
+        ]
+    );
+}
+
+#[test]
+fn what_dbento_keeps_here_by_itself_is_told_by_the_status_until_it_is_added() {
+    let sb = Sandbox::new();
+    let (w, mate) = with_rules(&sb, RULES, "*.db\n!seed.db\n");
+    let seed = "queries/seed.db";
+    write(&w, seed, "rows\n");
+    write(&w, "queries/other.db", "rows\n");
+    write(&w, "queries/.dbento-export-1", "half\n");
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w), []);
+    assert_eq!(
+        only_in_status(&sb, &w),
+        [
+            "kept here by Dbento: queries/seed.db, as databases and keys never go by themselves. \
+             \"git add -f\" shares it."
+        ]
+    );
+    sb.git(&w, &["add", "-f", seed]);
+    synced(&sb, &w);
+    assert_eq!(only_in_status(&sb, &w), [""; 0]);
+    pulled(&sb, &mate);
+    assert_eq!(read(&mate, seed).as_deref(), Some("rows\n"));
+}
+
+#[test]
+fn a_new_link_is_told_until_a_copy_takes_its_place_or_it_is_excluded() {
+    let sb = Sandbox::new();
+    let w = team(&sb, &[]);
+    let mate = sb.clone_as("mate");
+    let outside = sb.path().join("own.sql");
+    fs::write(&outside, "own\n").unwrap();
+    // As it stands, this name would be a rule for another file.
+    let odd = "queries/a[1]*\u{e9}\u{202e}.sql";
+    for (name, line) in [
+        ("queries/l.sql", "queries/l.sql"),
+        ("snippets/l.sql", "snippets/l.sql"),
+        (odd, "queries/a?1]?\u{e9}???.sql"),
+    ] {
+        let at = w.join(name);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        symlink(&outside, &at).unwrap();
+        synced(&sb, &w);
+        let left = only(&sb, &w);
+        assert_eq!(
+            (&left.why, &left.paths[..]),
+            (&LeftOutWhy::Link, &[name.to_owned()][..])
+        );
+        let name = dbento_core::display_key(name);
+        assert_eq!(
+            left.to_string(),
+            format!(
+                "{name} is a link, so it stays on this machine. To share it, put a copy of the \
+                 file in its place. To keep it here without this note, add the line \"{line}\" to \
+                 .git/info/exclude."
+            )
+        );
+        write(&w, EXCLUDE, &format!("{line}\n"));
+        assert_eq!(told(&sb, &w), [], "{name}");
+        write(&w, EXCLUDE, "");
+        fs::remove_file(&at).unwrap();
+        fs::copy(&outside, &at).unwrap();
+        synced(&sb, &w);
+        assert_eq!(told(&sb, &w), [], "{name}");
+    }
+    pulled(&sb, &mate);
+    assert_eq!(read(&mate, "queries/l.sql").as_deref(), Some("own\n"));
+    assert_eq!(read(&mate, odd).as_deref(), Some("own\n"));
+
+    for n in 1..6 {
+        symlink(&outside, w.join(format!("queries/{n}.sql"))).unwrap();
+    }
+    assert_eq!(
+        only(&sb, &w).to_string(),
+        "queries/1.sql, queries/2.sql, queries/3.sql and 2 more are links, so they stay on this \
+         machine. To share them, put copies of the files in their place. To keep them here without \
+         this note, add a line for each to .git/info/exclude, such as \"queries/1.sql\"."
+    );
+}
+
+#[test]
+fn a_repository_among_the_queries_is_told_until_its_files_are_moved_out() {
+    let sb = Sandbox::new();
+    let w = team(&sb, &[]);
+    let mate = sb.clone_as("mate");
+    let nest = w.join("queries/nest");
+    write(&nest, "n.sql", "nested\n");
+    sb.git(&nest, &["init", "-q"]);
+    synced(&sb, &w);
+    let left = only(&sb, &w);
+    assert_eq!(left.why, LeftOutWhy::Repository);
+    assert_eq!(
+        left.to_string(),
+        "queries/nest is a git repository of its own, so its files stay on this machine. To share \
+         them, move them out of it. To keep them here without this note, add the line \
+         \"queries/nest\" to .git/info/exclude."
+    );
+    write(&w, EXCLUDE, "queries/nest\n");
+    assert_eq!(told(&sb, &w), []);
+    write(&w, EXCLUDE, "");
+    fs::rename(nest.join("n.sql"), w.join("queries/n.sql")).unwrap();
+    fs::remove_dir_all(&nest).unwrap();
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w), []);
+    pulled(&sb, &mate);
+    assert_eq!(read(&mate, "queries/n.sql").as_deref(), Some("nested\n"));
+}
+
+#[test]
+fn a_folder_that_is_something_else_is_told_unless_the_team_has_files_there() {
+    let sb = Sandbox::new();
+    let w = team(&sb, &[]);
+    let mate = sb.clone_as("mate");
+    let (away, at) = (sb.path().join("away"), w.join("snippets"));
+    write(&away, "s.sql", "mine\n");
+    symlink(&away, &at).unwrap();
+    synced(&sb, &w);
+    let left = only(&sb, &w);
+    assert_eq!(left.why, LeftOutWhy::Root(Found::Link));
+    assert_eq!(
+        left.to_string(),
+        "snippets is a link, so nothing in it is synced. To share its files, put a real folder \
+         there. To keep it as it is without this note, add the line \"/snippets\" to \
+         .git/info/exclude."
+    );
+    write(&w, EXCLUDE, "/snippets\n");
+    assert_eq!(told(&sb, &w), []);
+    write(&w, EXCLUDE, "");
+    fs::remove_file(&at).unwrap();
+    fs::rename(&away, &at).unwrap();
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w), []);
+    pulled(&sb, &mate);
+    assert_eq!(read(&mate, "snippets/s.sql").as_deref(), Some("mine\n"));
+
+    // Now the sync itself stops and says so.
+    fs::rename(&at, &away).unwrap();
+    symlink(&away, &at).unwrap();
+    let got = sync(&sb, &w, &sb.options());
+    assert!(
+        matches!(got, Err(SyncError::UnusableFolder { .. })),
+        "{got:?}"
+    );
+    assert_eq!(told(&sb, &w), []);
+
+    let sb = Sandbox::new();
+    let w = team(&sb, &[]);
+    write(&w, "snippets", "text\n");
+    synced(&sb, &w);
+    let said = only(&sb, &w).to_string();
+    assert!(
+        said.starts_with("snippets is a file, so nothing is synced there. "),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_is_told_until_it_can() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let sb = Sandbox::new();
+    let w = team(&sb, &[]);
+    write(&w, "snippets/s.sql", "mine\n");
+    let at = w.join("snippets");
+    let allow = |mode| fs::set_permissions(&at, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o000);
+    if at.read_dir().is_ok() {
+        // Root reads everything, so there is nothing to tell.
+        return allow(0o755);
+    }
+    synced(&sb, &w);
+    let left = told(&sb, &w);
+    allow(0o755);
+    assert_eq!(
+        left.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        [
+            "snippets cannot be read, so nothing in it is synced. Allow access to it, then sync \
+             again."
+        ]
+    );
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w), []);
+    assert!(sb.origin_show("snippets/s.sql").is_some());
+}
+
+#[test]
+fn a_rule_about_one_first_letter_is_a_choice() {
+    for letter in ["q", "z"] {
+        let sb = Sandbox::new();
+        let (w, _) = with_rules(&sb, RULES, &format!("queries/{letter}*\n"));
+        write(&w, &format!("queries/{letter}.sql"), "x\n");
+        assert_eq!(told(&sb, &w), [], "{letter}");
+        assert_eq!(only_in_status(&sb, &w).len(), 1, "{letter}");
+    }
+}
+
+#[test]
+fn a_shared_rule_in_a_folder_is_told_with_the_line_that_keeps_its_files_here() {
+    // The line for the exclude file counts from the top folder, not from its own.
+    for (rule, line) in [
+        ("*.sql", "/queries/**/*.sql"),
+        ("/*.sql", "/queries/*.sql"),
+        ("*", "/queries/**/*"),
+    ] {
+        let sb = Sandbox::new();
+        let file = "queries/.gitignore";
+        let rest = "!.gitignore\n*.tmp\n";
+        let (w, _) = with_rules(&sb, file, &format!("{rule}\n{rest}"));
+        write(&w, NEW, "new\n");
+        let said = only(&sb, &w).to_string();
+        let end = format!(
+            "To keep it to yourself, remove the line and add \"{line}\" to .git/info/exclude."
+        );
+        assert!(said.ends_with(&end), "{said}");
+        write(&w, file, rest);
+        write(&w, EXCLUDE, &format!("{line}\n"));
+        synced(&sb, &w);
+        assert_eq!(told(&sb, &w), [], "{rule}");
+        assert_eq!(sb.origin_show(NEW), None, "{rule}");
+        write(&w, "snippets/s.sql", "shared\n");
+        synced(&sb, &w);
+        assert!(sb.origin_show("snippets/s.sql").is_some(), "{rule}");
+    }
+}
+
+#[test]
+fn hidden_characters_in_names_and_rules_are_shown_as_codes() {
+    let sb = Sandbox::new();
+    let (w, _) = with_rules(&sb, RULES, "quer*\u{202e}\nqueries/*\u{1b}*\nqueries/\n");
+    write(&w, "queries/a\u{1b}[2J\n.sql", "x\n");
+    let said = only(&sb, &w).to_string();
+    assert!(said.contains("queries/a\\u{1b}[2J\\u{a}.sql"), "{said}");
+    assert!(!said.contains(['\u{1b}', '\n']), "{said:?}");
+}
+
+#[test]
+fn a_linked_work_tree_names_its_own_exclude_file() {
+    let sb = Sandbox::new();
+    let (w, _) = with_rules(&sb, RULES, "queries/\n");
+    sb.git(&w, &["switch", "-qc", "other"]);
+    let tree = sb.path().join("tree");
+    sb.git(
+        &w,
+        &["worktree", "add", "-q", tree.to_str().unwrap(), "main"],
+    );
+    write(&tree, NEW, "new\n");
+    let left = only(&sb, &tree);
+    let exclude = w.join(EXCLUDE);
+    assert_eq!(Path::new(&left.exclude), exclude.canonicalize().unwrap());
+    assert!(
+        left.to_string().ends_with(&format!("{}.", left.exclude)),
+        "{left}"
+    );
+}
+
+#[test]
+fn a_repository_not_ahead_of_the_team_s_is_told_by_the_status_alone() {
+    let sb = Sandbox::new();
+    let w = team(&sb, &[]);
+    let lib = w.join("queries/lib");
+    write(&lib, "in.sql", "1\n");
+    sb.git(&lib, &["init", "-q"]);
+    sb.git(&lib, &["add", "-A"]);
+    sb.git(&lib, &["commit", "-qm", "first"]);
+    sb.git(&w, &["add", "queries/lib"]);
+    sb.git(&w, &["commit", "-qm", "add it"]);
+    synced(&sb, &w);
+    assert_eq!(only_in_status(&sb, &w), [""; 0]);
+    sb.git(&lib, &["commit", "-q", "--amend", "-m", "another"]);
+    synced(&sb, &w);
+    assert_eq!(told(&sb, &w), []);
+    assert_eq!(
+        only_in_status(&sb, &w),
+        [
+            "kept here: the commit checked out in queries/lib, as it does not build on the one the \
+             team has"
+        ]
+    );
+}
+
+/// Options whose git notes each call in the sandbox's `calls`.
+fn counting(sb: &Sandbox) -> GitOptions {
+    let log = sb.path().join("calls");
+    sb.wrapped(&format!(
+        "echo \"$*\" >> '{}'\nexec \"$real\" \"$@\"",
+        log.display()
+    ))
+}
+
+#[test]
+fn a_look_that_finds_nothing_costs_two_calls_and_a_reader_s_none() {
+    let sb = Sandbox::new();
+    let (w, _) = with_rules(&sb, RULES, "queries/private/\n*.db\n");
+    write(&w, "queries/private/a.sql", "x\n");
+    write(&w, "queries/x.db", "x\n");
+    write(&w, "snippets/s.sql", "x\n");
+    synced(&sb, &w);
+    let opts = counting(&sb);
+    assert_eq!(look(&sb, &w, &opts).unwrap(), []);
+    let calls = read(sb.path(), "calls").unwrap();
+    assert_eq!(calls.lines().count(), 2, "{calls}");
+
+    write(&w, RULES, "queries/\n");
+    let paths = bound(&sb, &w, "read");
+    assert_eq!(team_left_out(&paths, &w, &opts).unwrap(), []);
+    assert_eq!(team_kept_here(&paths, &w, &opts).unwrap(), []);
+    assert_eq!(
+        read(sb.path(), "calls").unwrap(),
+        calls,
+        "a reader sends nothing"
+    );
+}
+
+#[test]
+fn a_look_that_fails_at_any_call_is_an_error() {
+    let sb = Sandbox::new();
+    let (w, _) = with_rules(&sb, RULES, "queries/\n");
+    write(&w, NEW, "new\n");
+    look(&sb, &w, &counting(&sb)).unwrap();
+    let calls = read(sb.path(), "calls").unwrap().lines().count();
+    assert!(calls > 2, "{calls}");
+    for at in 1..=calls {
+        fs::write(sb.path().join("n"), "").unwrap();
+        let n = sb.path().join("n");
+        let body = format!(
+            "echo x >> '{0}'\n[ $(wc -l < '{0}') -eq {at} ] && exit 3\nexec \"$real\" \"$@\"",
+            n.display()
+        );
+        let got = look(&sb, &w, &sb.wrapped(&body));
+        assert!(
+            matches!(got, Err(FolderSyncError::Sync(_))),
+            "call {at}: {got:?}"
+        );
+    }
+}
+
+/// How often the running sync of these tests looks by itself.
+const OFTEN: Duration = Duration::from_millis(300);
+
+/// A running sync of a folder whose team has `rules`, with a query and a note about it if those
+/// hide it. The server's stream is open, so that nothing but a look comes by itself.
+fn running(l: &Live, rules: &str, opts: GitOptions) -> TeamSync {
+    l.sb.teammate(&l.mate, RULES, Some(rules));
+    l.sb.git(&l.ws, &["pull", "-q"]);
+    write(&l.ws, NEW, "new\n");
+    let config = l.config().poll_every(OFTEN).git(opts);
+    let sync = l.start(config.silence(Duration::from_secs(600)));
+    l.seen.wait(0, |s| s.state == SyncState::Synced);
+    l.role_checked();
+    sync
+}
+
+fn names(status: &SyncStatus) -> Vec<&str> {
+    let paths = status.left_out.iter().flat_map(|left| &left.paths);
+    paths.map(String::as_str).collect()
+}
+
+#[test]
+fn the_status_has_the_files_in_every_later_state_and_after_a_restart() {
+    let l = live("write");
+    let sync = running(&l, "*.tmp\nqueries/\n", l.sb.options());
+    let first = l.seen.wait(0, |s| s.state == SyncState::Synced);
+    assert_eq!(names(&first), [NEW]);
+    let from = l.seen.mark();
+    write(&l.ws, "snippets/s.sql", "x\n");
+    sync.flush();
+    l.seen.wait(from, |s| s.state == SyncState::Pushing);
+    l.seen
+        .wait(from, |s| s.state == SyncState::Synced && !s.waiting);
+    for status in l.seen.since(from) {
+        assert_eq!(names(&status), [NEW], "{status:?}");
+    }
+    drop(sync);
+    let from = l.seen.mark();
+    let _sync = l.start(l.config());
+    let again = l.seen.wait(from, |s| s.state == SyncState::Synced);
+    assert_eq!(names(&again), [NEW]);
+}
+
+#[test]
+fn a_rule_that_goes_is_noticed_without_the_watcher_and_the_file_is_sent() {
+    let l = live("write");
+    let _sync = running(&l, "*.tmp\nqueries/\n", l.sb.options());
+    let from = l.seen.mark();
+    // Nothing tells of a change of this file.
+    write(&l.ws, RULES, "*.tmp\n");
+    l.seen.wait(from, |s| {
+        s.left_out.is_empty() && s.state == SyncState::Synced && !s.waiting
+    });
+    assert_eq!(l.origin_show(NEW).as_deref(), Some("new\n"));
+    assert_eq!(l.origin_show(RULES).as_deref(), Some("*.tmp\n"));
+}
+
+/// The options of `l` whose git notes each call.
+fn noted(l: &Live) -> GitOptions {
+    counting(&l.sb).lock_wait(Duration::from_millis(200))
+}
+
+#[test]
+fn nothing_looks_by_itself_while_nothing_is_left_out() {
+    let calls = |rules: &str| {
+        let l = live("write");
+        let sync = running(&l, rules, noted(&l));
+        std::thread::sleep(OFTEN);
+        let before = read(l.sb.path(), "calls").unwrap().lines().count();
+        std::thread::sleep(4 * OFTEN);
+        let after = read(l.sb.path(), "calls").unwrap();
+        drop(sync);
+        after
+            .lines()
+            .skip(before)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(calls("*.tmp\n"), [""; 0]);
+    let looks = calls("*.tmp\nqueries/\n");
+    assert!(
+        looks.iter().any(|call| call.contains("check-ignore")),
+        "{looks:?}"
+    );
+    let syncs = looks.iter().filter(|call| call.contains("fetch"));
+    assert_eq!(syncs.count(), 0, "a look is no sync: {looks:?}");
+}
+
+#[test]
+fn a_look_that_fails_is_a_failure_of_the_sync_and_keeps_the_last_list() {
+    let l = live("write");
+    let stop = l.sb.path().join("stop");
+    let body = format!(
+        "case \" $* \" in *\" check-ignore \"*) [ -e '{}' ] && exit 3;; esac\nexec \"$real\" \"$@\"",
+        stop.display()
+    );
+    let sync = running(&l, "*.tmp\nqueries/\n", l.sb.wrapped(&body));
+    fs::write(&stop, "").unwrap();
+    let from = l.seen.mark();
+    sync.flush();
+    let got = l
+        .seen
+        .wait(from, |s| matches!(s.state, SyncState::Failed(_)));
+    let why = got.failed.clone().unwrap().text;
+    assert!(
+        why.starts_with("cannot tell which files stay on this machine: "),
+        "{why}"
+    );
+    assert_eq!(names(&got), [NEW]);
+    fs::remove_file(&stop).unwrap();
+    let from = l.seen.mark();
+    sync.flush();
+    l.seen
+        .wait(from, |s| s.state == SyncState::Synced && s.failed.is_none());
+}
+
+#[test]
+fn a_member_who_becomes_a_reader_has_no_note() {
+    let l = live("write");
+    let sync = running(&l, "*.tmp\nqueries/\n", l.sb.options());
+    let from = l.seen.mark();
+    l.push_to_stub(Reply::Status(403));
+    let listed = Reply::Json(200, l.listed("read"));
+    l.stub.reply("GET", "/api/v1/workspaces", listed);
+    write(&l.ws, "snippets/s.sql", "x\n");
+    sync.flush();
+    let got = l.seen.wait(from, |s| s.state == SyncState::ReadOnly);
+    assert_eq!(names(&got), [""; 0]);
+}

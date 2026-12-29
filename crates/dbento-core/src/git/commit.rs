@@ -147,7 +147,7 @@ fn usable(dir: &Path) -> Vec<&'static str> {
 
 /// Those of `roots` that `add -u` can be given. Git fails on one the index holds nothing of, or
 /// only files marked skip-worktree. With them come the repositories below them.
-fn known<'a>(
+pub(super) fn known<'a>(
     dir: &Path,
     roots: &[&'a str],
     opts: &GitOptions,

@@ -19,8 +19,8 @@ use super::{
 };
 use crate::git::run::{self, Reach};
 use crate::git::{
-    BroughtBack, CloneError, GitError, GitOptions, SyncError, TeamDeletes, bring_back, clone,
-    ensure_on_branch, open_question, set_up,
+    BroughtBack, CloneError, GitError, GitOptions, LeftOut, SyncError, TeamDeletes, bring_back,
+    clone, ensure_on_branch, left_out, open_question, set_up,
 };
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
@@ -997,6 +997,41 @@ pub fn team_question(
         Role::Read => Ok(None),
         Role::Write => open_question(&binding, opts).map_err(FolderSyncError::Sync),
     }
+}
+
+/// The files that syncing the folder bound at or around `dir` leaves on this machine though the user
+/// may not know: what Dbento uses and a rule of the team hides with every ordinary name, links,
+/// repositories, and `queries` or `snippets` as something else than a folder. Empty for a reader,
+/// who sends nothing. It is worked out afresh, without the lock and the server, and changes nothing.
+pub fn team_left_out(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+) -> Result<Vec<LeftOut>, FolderSyncError> {
+    look_for_left_out(paths, dir, opts, false)
+}
+
+/// [`team_left_out`] with what looks like a choice as well: files a narrower rule of the team
+/// hides, databases and keys that no rule does, and repositories that are not ahead of the team's.
+pub fn team_kept_here(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+) -> Result<Vec<LeftOut>, FolderSyncError> {
+    look_for_left_out(paths, dir, opts, true)
+}
+
+fn look_for_left_out(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+    all: bool,
+) -> Result<Vec<LeftOut>, FolderSyncError> {
+    let data = TeamFile::new(&paths.team)
+        .load()
+        .map_err(FolderSyncError::File)?;
+    let (folder, record) = data.binding_for(dir).ok_or(FolderSyncError::NotBound)?;
+    left_out(&record.to_binding(&folder), opts, all).map_err(FolderSyncError::Sync)
 }
 
 /// Settles one conflict on `rel` in the folder bound at or around `dir`, as `how` says, and
