@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dbento_core::{GitOptions, Role, StatePaths, SyncError, SyncOutcome, sync_once, unpushed};
 
-use crate::support::{Sandbox, binding, read, write};
+use crate::support::{Sandbox, Settled, alone, binding, read, write};
 
 fn sync(sb: &Sandbox, w: &Path, opts: &GitOptions) -> Result<SyncOutcome, SyncError> {
     let paths = StatePaths::in_dir(&sb.path().join("state"));
@@ -59,8 +59,8 @@ const COMMIT: &str = "echo hand > queries/hand.sql; \"$real\" add queries/hand.s
                       user.name=T -c user.email=t@x commit -qm hand queries/hand.sql";
 
 /// One sync during which `act` runs just before git call number `at` after the fetch, then a sound
-/// one. Returns how many calls there were after the fetch.
-fn moved_at(ready: &Sandbox, pull: Pull, at: usize, act: &str) -> usize {
+/// one unless that settled the same disk before. Returns how many calls there were after the fetch.
+fn moved_at((ready, settled): (&Sandbox, &Settled), pull: Pull, at: usize, act: &str) -> usize {
     let sb = ready.copy(&["w", "mate"]);
     let w = sb.path().join("w");
     let body = format!(
@@ -91,6 +91,11 @@ fn moved_at(ready: &Sandbox, pull: Pull, at: usize, act: &str) -> usize {
         }
     };
     kept("at once");
+    let calls = read(sb.path(), "n").unwrap_or_default();
+    let calls = calls.trim().parse().unwrap_or_default();
+    if !settled.is_new(&sb, &w) {
+        return calls;
+    }
     let next = sync(&sb, &w, &sb.options());
     assert!(matches!(next, Ok(SyncOutcome::Synced)), "{what}, {next:?}");
     kept("after the next sync");
@@ -108,13 +113,13 @@ fn moved_at(ready: &Sandbox, pull: Pull, at: usize, act: &str) -> usize {
     }
     assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{what}");
     assert_eq!(unpushed(&binding(&w), &sb.options()).unwrap(), 0, "{what}");
-    let calls = read(sb.path(), "n").unwrap_or_default();
-    calls.trim().parse().unwrap_or_default()
+    calls
 }
 
 fn at_every_call(pull: Pull) {
-    let ready = ready(pull);
-    let calls = moved_at(&ready, pull, 0, ":");
+    let (ready, settled) = (ready(pull), Settled::default());
+    let ready = (&ready, &settled);
+    let calls = moved_at(ready, pull, 0, ":");
     assert!(calls >= 8, "{calls} calls");
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
@@ -125,26 +130,27 @@ fn at_every_call(pull: Pull) {
                     let Some(act) = [FETCH, COMMIT].get(n / calls) else {
                         break;
                     };
-                    moved_at(&ready, pull, n % calls + 1, act);
+                    moved_at(ready, pull, n % calls + 1, act);
                 }
             });
         }
     });
+    println!("{pull:?}: {calls} calls, {} disks", settled.len());
 }
 
 #[test]
 fn a_ref_moved_during_a_pull_that_merges_loses_nothing() {
-    at_every_call(Pull::Merges);
+    alone(|| at_every_call(Pull::Merges));
 }
 
 #[test]
 fn a_ref_moved_during_a_pull_whose_saves_cancel_out_loses_nothing() {
-    at_every_call(Pull::CancelsOut);
+    alone(|| at_every_call(Pull::CancelsOut));
 }
 
 #[test]
 fn a_ref_moved_while_two_commits_are_sent_loses_nothing() {
-    at_every_call(Pull::UpToDate);
+    alone(|| at_every_call(Pull::UpToDate));
 }
 
 #[test]
