@@ -97,7 +97,12 @@ pub(crate) fn set_up(binding: &Binding, opts: &GitOptions) -> Result<(), CloneEr
         Role::Write => {
             if dest.join(".gitignore").symlink_metadata().is_err() {
                 fs::write(dest.join(".gitignore"), join_gitignore())?;
-                commit_pending(binding, "Add .gitignore", opts).map_err(CloneError::Setup)?;
+                match commit_pending(binding, "Add .gitignore", opts) {
+                    // A folder left by an earlier join may lack files. Once it is bound, its first
+                    // sync asks about them and saves this too.
+                    Ok(_) | Err(SyncError::Unconfirmed { .. }) => {}
+                    Err(e) => return Err(CloneError::Setup(e)),
+                }
             }
             Ok(())
         }

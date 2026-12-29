@@ -227,3 +227,106 @@ impl Sandbox {
         self.script(&self.path().join("origin.git/hooks").join(name), body);
     }
 }
+
+/// What a wrapped git leaves beside the clones to tell a test how the sync went.
+#[cfg(unix)]
+const NOTES: [&str; 5] = ["fake", "mark", "n", "survived", "which"];
+
+/// The disks a sound sync was already seen to settle. What a sync does follows from the disk
+/// alone, as every date here is fixed, so many faults that leave one disk need one more sync.
+#[cfg(unix)]
+#[derive(Default)]
+pub struct Settled(std::sync::Mutex<std::collections::HashSet<String>>);
+
+#[cfg(unix)]
+impl Settled {
+    /// Whether no run before left `sb`, with its clone `w`, on the disk it has now.
+    pub fn is_new(&self, sb: &Sandbox, w: &Path) -> bool {
+        self.0.lock().expect("settled").insert(disk(sb, w))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.lock().expect("settled").len()
+    }
+}
+
+/// Every path under `sb` with its kind, mode and content. The index of `w` stands as git reads it:
+/// its entries, their flags, and which of them have other file times than the disk.
+#[cfg(unix)]
+fn disk(sb: &Sandbox, w: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = sb.path().to_str().expect("utf-8");
+    // A temporary file has a random name, and a folder of copies one made from the sandbox's path.
+    let plain = |rel: &str| match rel.strip_prefix("state/team-conflicts/") {
+        Some(rel) => format!("copies{}", rel.trim_start_matches(|c| c != '/')),
+        None => match rel.find("tmp") {
+            Some(at) => format!("{} ({})", &rel[..at], rel.len()),
+            None => rel.to_owned(),
+        },
+    };
+    // Neither call writes the index.
+    let calls = [
+        &["ls-files", "--stage", "-v", "--resolve-undo"][..],
+        &["ls-files", "--stage", "-f"],
+        &["diff-files"],
+    ];
+    let calls = calls.map(|args| sb.command(w, args).output().expect("git runs"));
+    let read_by_git = calls.iter().all(|out| out.status.success());
+    let index = w.join(".git/index");
+    let mut found = vec![format!("{calls:?}").replace(root, "")];
+    let mut folders = vec![sb.path().to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).expect("folder") {
+            let path = entry.expect("entry").path();
+            let rel = path.strip_prefix(sb.path()).expect("inside");
+            let rel = rel.to_str().expect("utf-8");
+            if NOTES.contains(&rel) {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).expect("metadata");
+            let mode = meta.permissions().mode();
+            let content = if meta.is_dir() {
+                folders.push(path.clone());
+                Vec::new()
+            } else if meta.is_symlink() {
+                let to = fs::read_link(&path).expect("link");
+                to.into_os_string().into_encoded_bytes()
+            } else if path == index && read_by_git {
+                Vec::new()
+            } else {
+                fs::read(&path).expect("file")
+            };
+            let content = match String::from_utf8(content) {
+                Ok(text) => format!("{:?}", text.replace(root, "")),
+                Err(other) => format!("{:?}", other.into_bytes()),
+            };
+            found.push(format!("{} {mode:o} {content}", plain(rel)));
+        }
+    }
+    found.sort();
+    found.join("\n")
+}
+
+/// Runs `work`, the body of the test this is called from, in a process of its own. Threads that
+/// start processes at once hold each other up, so the tests that walk through all git calls with
+/// eight threads each take twice as long in one process. With `--test-threads=1` they run on the
+/// main thread, one after the other, and need no process.
+pub fn alone(work: impl FnOnce()) {
+    const ALONE: &str = "DBENTO_TEAM_TEST_ALONE";
+    let thread = std::thread::current();
+    let name = thread.name().expect("a test's thread has its name");
+    if name == "main" || std::env::var_os(ALONE).is_some() {
+        return work();
+    }
+    let out = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", name, "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .expect("test binary runs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    println!("{text}{}", String::from_utf8_lossy(&out.stderr));
+    // A name that matches no test would pass without running anything.
+    let ran = text.contains("test result: ok. 1 passed");
+    assert!(out.status.success() && ran, "{name} failed on its own");
+}

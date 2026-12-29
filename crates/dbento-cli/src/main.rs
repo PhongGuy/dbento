@@ -53,6 +53,12 @@ pub(crate) enum Exit {
         allow(dead_code, reason = "only team commands sign out")
     )]
     SignedOut = 5,
+    /// A team sync waits for a yes or a no, as it would delete many of the team's files.
+    #[cfg_attr(
+        not(feature = "team"),
+        allow(dead_code, reason = "only team syncs ask")
+    )]
+    Unconfirmed = 6,
     /// Stopped by a signal: 128 plus its number, as a shell reports it.
     #[cfg(unix)]
     Hangup = 129,
@@ -627,7 +633,9 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
         Command::Mcp(args) => return mcp::serve(cli.workspace.as_deref(), &args).await,
         Command::Update(args) => return Ok(self_update::run(&args).await),
         #[cfg(feature = "team")]
-        Command::Team { action } => return Ok(team::run(cli.workspace.as_deref(), action)),
+        Command::Team { action } => {
+            return Ok(team::run(cli.workspace.as_deref(), action).await);
+        }
         Command::Secret { action } => {
             let ws = open_workspace(cli.workspace.as_deref())?;
             match action {

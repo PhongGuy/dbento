@@ -1,12 +1,16 @@
 //! The reusable import layer: an importer reads into an `ImportSet`, `plan` decides every
-//! action against a workspace, and `ImportPlan::apply` writes it. No password is ever written.
+//! action against a workspace, and `ImportPlan::apply` writes it. No password is ever written, not
+//! even one typed into another field.
 
 mod color;
+#[cfg(test)]
+mod leak_check;
 mod model;
 mod mysql;
 mod names;
 pub(crate) mod pg;
 mod plan;
+mod screen;
 mod sqlite;
 mod store;
 mod tls;
@@ -17,8 +21,8 @@ use std::path::Path;
 use dbento_workspace::file_look::{Look, too_many_files};
 
 pub use model::{
-    ConnectionDraft, ImportSet, ImportedConnection, ImportedQuery, ItemKind, SecretSetting,
-    SkipReason, Skipped, SourceTls, SshGap, SshView, Warning, WarningKind,
+    ConnectionDraft, ImportField, ImportSet, ImportedConnection, ImportedQuery, ItemKind,
+    SecretSetting, SkipReason, Skipped, SourceTls, SshGap, SshView, Warning, WarningKind,
 };
 pub use plan::{Action, Applied, ApplyError, ImportPlan, Imported, OnConflict, PlanError, plan};
 pub use store::{

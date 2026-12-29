@@ -11,7 +11,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, TestSupportExt, Window, div, px, relative,
+    StatefulInteractiveElement, Styled, Subscription, TestSupportExt, WeakEntity, Window, div, px,
+    relative,
 };
 
 use crate::keymap::{
@@ -44,13 +45,24 @@ pub enum InspectorEvent {
     },
 }
 
+/// (run, displayed result, its local sort, inserted rows): a change re-addresses every row.
+type Seen = (u64, Option<usize>, Option<(usize, bool)>, usize);
+
+/// The form of a tab no longer followed, kept for the text in its field that cannot be staged.
+struct Held {
+    tab: WeakEntity<QueryTab>,
+    form: Entity<RecordForm>,
+    seen: Option<Seen>,
+}
+
 /// The row inspector's view.
 pub struct Inspector {
     tab: Option<Entity<QueryTab>>,
     /// The followed tab's row as a form; a new tab gets a new form.
     form: Option<Entity<RecordForm>>,
-    /// (run, displayed result, inserted rows) last seen; a change re-addresses every row.
-    seen: Option<(u64, Option<usize>, usize)>,
+    /// What the form's row was last read from.
+    seen: Option<Seen>,
+    held: Vec<Held>,
     // The panel's own focus, so Alt+Left and Alt+Right reach it outside its inputs.
     focus: FocusHandle,
     // The followed tab's model, results pane and grid state; any change re-renders.
@@ -72,13 +84,14 @@ impl Inspector {
             tab: None,
             form: None,
             seen: None,
+            held: Vec::new(),
             focus: cx.focus_handle(),
             _follows: Vec::new(),
         }
     }
 
-    /// Follows `tab`'s results pane and model, first staging the old form's open field; a no-op
-    /// when it already follows that tab.
+    /// Follows `tab`'s results pane and model, first staging the old form's open field, whose
+    /// form is kept when it cannot be; a no-op when it already follows that tab.
     pub fn follow(
         &mut self,
         tab: Option<Entity<QueryTab>>,
@@ -90,9 +103,17 @@ impl Inspector {
         }
         // The old form goes with the swap, and a key or an unfocused window gives it no blur,
         // so its open field stages here as leaving the form would stage it.
-        if let Some(old) = &self.form {
-            old.update(cx, |f, cx| f.stage_open(window, cx));
+        let seen = self.seen.take();
+        if let (Some(form), Some(old)) = (self.form.take(), &self.tab) {
+            form.update(cx, |f, cx| f.stage_open(window, cx));
+            if form.read(cx).editing().is_some() {
+                let tab = old.downgrade();
+                self.held.push(Held { tab, form, seen });
+            }
         }
+        let ours = |h: &Held| tab.as_ref().is_some_and(|t| h.tab == *t);
+        let held = (self.held.iter().position(ours)).map(|ix| self.held.remove(ix));
+        self.seen = held.as_ref().and_then(|h| h.seen);
         // Replacing the list drops the old tab's subscriptions.
         (self._follows, self.form) = match &tab {
             Some(t) => {
@@ -101,8 +122,11 @@ impl Inspector {
                     t.read(cx).results_pane().clone(),
                 );
                 let table = pane.read(cx).table().clone();
-                let form = cx.new(|cx| RecordForm::inspector(model.clone(), window, cx));
-                pane.update(cx, |p, cx| p.attach_form(&form, cx));
+                let form = held.map(|h| h.form).unwrap_or_else(|| {
+                    let form = cx.new(|cx| RecordForm::inspector(model.clone(), window, cx));
+                    pane.update(cx, |p, cx| p.attach_form(&form, cx));
+                    form
+                });
                 let follows = vec![
                     cx.observe_in(&model, window, |this, _, window, cx| {
                         this.refresh(window, cx)
@@ -119,8 +143,12 @@ impl Inspector {
             None => (Vec::new(), None),
         };
         self.tab = tab;
-        self.seen = None;
         self.refresh(window, cx);
+    }
+
+    /// Forgets the form held for any tab not in `open`; a form owns its tab's results.
+    pub fn keep_tabs(&mut self, open: &[Entity<QueryTab>]) {
+        self.held.retain(|h| open.iter().any(|t| h.tab == *t));
     }
 
     /// The inspector's form, while it follows a tab.
@@ -128,7 +156,7 @@ impl Inspector {
         self.form.as_ref()
     }
 
-    /// Points the form at the followed row. A new run, result or inserted-row count first
+    /// Points the form at the followed row. A new run, result, sort or inserted-row count first
     /// drops its open field unstaged, as the results pane does, since its row would address
     /// different data.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -138,7 +166,8 @@ impl Inspector {
         let pane = tab.read(cx).results_pane().read(cx);
         let (stmt, row) = (pane.displayed(cx), pane.current_row(cx));
         let m = tab.read(cx).model().read(cx);
-        let key = (m.run_id(), stmt, m.edits().inserted());
+        let sort = stmt.and_then(|ix| m.results()[ix].store.local_sort());
+        let key = (m.run_id(), stmt, sort, m.edits().inserted());
         if self.seen.replace(key).is_some_and(|seen| seen != key) {
             form.update(cx, |f, cx| f.finish_edit(false, window, cx));
         }

@@ -7,7 +7,10 @@ mod map;
 mod queries;
 
 use crate::import::datagrip::{assign_name, base_name};
-use crate::import::model::{ImportSet, ImportedConnection, ItemKind, SshView, WarningKind};
+use crate::import::model::{
+    ImportField, ImportSet, ImportedConnection, ItemKind, SshView, WarningKind,
+};
+use crate::import::screen;
 use crate::import::store::{ImportSecrets, ImportSshSecrets, JumpSecrets};
 use crate::{Secret, SshAuth};
 use db::{Ciphertext, RawConnection};
@@ -102,14 +105,20 @@ pub fn read_beekeeper(
     };
     // Only imported connections take names, so a skipped one never pushes the next to `-2`.
     let mut used = HashSet::new();
-    for c in &raw.connections {
+    for (i, c) in raw.connections.iter().enumerate() {
+        // The one name used from here on: the source's own never leaves this loop unjudged.
+        let label = screen::label(&c.name, i);
+        let shown = label.shown;
+        if label.withheld {
+            set.warn(shown.clone(), WarningKind::LeftOut(ImportField::Name));
+        }
         if c.name_not_utf8 {
-            set.warn(c.name.clone(), WarningKind::NotUtf8);
+            set.warn(shown.clone(), WarningKind::NotUtf8);
         }
         let mapped = match map::map_connection(c, &ctx) {
             Ok(mapped) => mapped,
             Err(reason) => {
-                set.skip(ItemKind::DataSource, c.name.clone(), reason);
+                set.skip(ItemKind::DataSource, shown.clone(), reason);
                 continue;
             }
         };
@@ -118,27 +127,27 @@ pub fn read_beekeeper(
             .draft
             .ssh()
             .map(|view| ssh_secrets(c, view, key.as_deref().map(String::as_str)));
-        let name = assign_name(&base_name(&c.name), &mut used);
+        let name = assign_name(&base_name(label.base), &mut used);
         set.add_connection(ImportedConnection::new(
             id.clone(),
-            c.name.clone(),
+            shown.clone(),
             name,
             mapped.draft,
         ));
         for w in mapped.warnings {
-            set.warn(c.name.clone(), w);
+            set.warn(shown.clone(), w);
         }
         // Decrypt only a password the connection will keep.
         let cipher = c.password.as_ref().filter(|p| !p.as_str().is_empty());
         if let (true, Some(key), Some(cipher)) = (mapped.keep_secret, &key, cipher) {
             match crypto::decrypt_string(key, cipher.as_str()) {
                 Some(secret) => secrets.insert(id.clone(), secret),
-                None => set.warn(c.name.clone(), WarningKind::SecretUnreadable),
+                None => set.warn(shown.clone(), WarningKind::SecretUnreadable),
             }
         }
         if let Some((ssh, unreadable)) = ssh {
             if unreadable {
-                set.warn(c.name.clone(), WarningKind::SecretUnreadable);
+                set.warn(shown.clone(), WarningKind::SecretUnreadable);
             }
             secrets.insert_ssh(id, ssh);
         }
@@ -223,5 +232,7 @@ pub enum BeekeeperError {
     },
 }
 
+#[cfg(test)]
+mod secret_tests;
 #[cfg(test)]
 mod tests;

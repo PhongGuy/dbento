@@ -254,6 +254,7 @@ fn tls_first_then_ssl_mode_then_legacy_then_fallback_then_the_driver_default() {
             | WarningKind::KeyMissing
             | WarningKind::SecretUnreadable
             | WarningKind::SshHostKeyVerified
+            | WarningKind::LeftOut(_)
             | WarningKind::ColorUnknown(_) => None,
         });
         (d.tls, from)

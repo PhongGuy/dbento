@@ -1,8 +1,10 @@
 //! The pgjdbc URL parser and the Postgres draft builder shared by the importers. Each
 //! importer reads its own source format into a `PgInput`; the mapping rules live here once.
 
-use crate::import::model::{PgDraft, SecretSetting, SkipReason, SourceTls, WarningKind};
-use crate::import::tls;
+use crate::import::model::{
+    ImportField, PgDraft, SecretSetting, SkipReason, SourceTls, WarningKind,
+};
+use crate::import::{screen, tls};
 use percent_encoding::percent_decode_str;
 use std::collections::BTreeMap;
 
@@ -19,7 +21,8 @@ pub(crate) struct PgUrl {
 }
 
 /// Parses `jdbc:postgresql:...` or `postgresql:...`. A wrong scheme, any `@`, `//h/a/b`, a
-/// bad host char, a bad port or a bad escape is `InvalidUrl`; a host list is `MultiHost`.
+/// bad host char, a bad port or a bad escape is `InvalidUrl`; a host list is `MultiHost`. A
+/// parameter name that may be a piece of a password is `screen::UNNAMED`.
 pub(crate) fn parse_url(url: &str) -> Result<PgUrl, SkipReason> {
     let url = url.strip_prefix("jdbc:").unwrap_or(url);
     let rest = url
@@ -37,11 +40,13 @@ pub(crate) fn parse_url(url: &str) -> Result<PgUrl, SkipReason> {
         None if rest.starts_with('/') => return Err(SkipReason::InvalidUrl),
         None => ("", rest),
     };
+    if screen::name_cuts_login(query) {
+        return Err(SkipReason::InvalidUrl);
+    }
     let (host, port) = parse_authority(authority)?;
     let database = decode(database)?;
     let mut params = Vec::new();
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+    for (k, v) in screen::query_pairs(query, &KEPT) {
         params.push((k.to_owned(), decode(v)?));
     }
     Ok(PgUrl {
@@ -112,6 +117,17 @@ const KNOWN: [&str; 6] = [
     "ApplicationName",
 ];
 
+/// The names that are read from a URL, whatever stands before them.
+const KEPT: [&str; 7] = [
+    "user",
+    "password",
+    "sslmode",
+    "ssl",
+    "currentSchema",
+    "ApplicationName",
+    "service",
+];
+
 /// Builds the draft fields and the warnings, in order: parameters, TLS, `CaCertMissing`,
 /// `ClientCertMissing`. Errors with `ServiceFile` or `NoUser` when no draft can be made.
 pub(crate) fn build(input: PgInput) -> Result<(PgDraft, Vec<WarningKind>), SkipReason> {
@@ -125,7 +141,9 @@ pub(crate) fn build(input: PgInput) -> Result<(PgDraft, Vec<WarningKind>), SkipR
         if name == "password" {
             warnings.push(WarningKind::PasswordInUrl);
         } else if !KNOWN.contains(&name.as_str()) {
-            warnings.push(WarningKind::DroppedParameter(name.clone()));
+            warnings.push(WarningKind::DroppedParameter(
+                screen::word(&name).to_owned(),
+            ));
         }
         params.insert(name, value);
     }
@@ -166,6 +184,12 @@ pub(crate) fn build(input: PgInput) -> Result<(PgDraft, Vec<WarningKind>), SkipR
         ("ApplicationName", "application_name"),
     ] {
         if let Some(v) = params.get(param) {
+            // The name is only a label, so it goes and the connection stays. Without its
+            // search_path a query would reach other tables, so the draft's own check skips that.
+            if setting == "application_name" && screen::holds_secret(v) {
+                warnings.push(WarningKind::LeftOut(ImportField::Settings));
+                continue;
+            }
             settings.insert(setting.to_owned(), v.clone());
         }
     }

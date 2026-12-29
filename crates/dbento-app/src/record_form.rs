@@ -8,8 +8,8 @@ use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, TestSupportExt, Window, div, px,
 };
 
@@ -64,6 +64,15 @@ const EDIT_PY: gpui_kit::Pixels = px(2.);
 /// The leading key-marker slot and its gap to the name; stacked boxes inset by both.
 const MARKER_SLOT: gpui_kit::Pixels = px(12.);
 const MARKER_GAP: gpui_kit::Pixels = px(4.);
+
+/// The text of a field left open because it cannot be staged, and which field it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenField {
+    form: EntityId,
+    /// The statement, table row and result column.
+    at: (usize, usize, usize),
+    text: SharedString,
+}
 
 /// The form over one table row of one result of a tab.
 pub struct RecordForm {
@@ -130,7 +139,8 @@ impl RecordForm {
         });
         let focus = cx.focus_handle();
         // Leaving the form stages its open field, so two forms over one tab never both hold
-        // one; the window losing focus (switching apps) leaves the field open.
+        // one; the window losing focus (switching apps) leaves the field open. Text that cannot
+        // be staged stays in its field, so no click drops it unasked.
         let leave = cx.on_focus_out(&focus, window, |this, _, window, cx| {
             if window.is_window_active() {
                 this.stage_open(window, cx);
@@ -186,12 +196,15 @@ impl RecordForm {
     }
 
     /// Opens the editor on result column `col` (staging an open one first); false when the
-    /// field is not editable.
+    /// field is not editable, or when the open one cannot be staged, which keeps the keys.
     pub fn begin_edit(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(field) = self.field_at(col, cx).filter(|f| f.editable) else {
             return false;
         };
-        self.end_edit(true, false, window, cx);
+        if !self.end_edit(true, true, window, cx) {
+            self.editor.read(cx).focus_handle(cx).focus(window, cx);
+            return false;
+        }
         let text = edit_text(&field.value);
         self.multiline = enter_inserts_newline(&field.type_name, &text);
         self.editor.update(cx, |s, cx| {
@@ -216,9 +229,21 @@ impl RecordForm {
         self.end_edit(stage, true, window, cx)
     }
 
-    /// Stages the open edit, dropping a value that does not parse; for leaving the form.
+    /// Stages the open edit for leaving the form; a value that does not parse stays open.
     pub fn stage_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_edit(true, false, window, cx);
+        self.end_edit(true, true, window, cx);
+    }
+
+    /// Stages the open edit; text that does not parse stays open with its error and is returned.
+    pub fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<OpenField> {
+        if self.end_edit(true, true, window, cx) {
+            return None;
+        }
+        Some(OpenField {
+            form: cx.entity_id(),
+            at: (self.stmt, self.row, self.editing?),
+            text: self.editor.read(cx).value(),
+        })
     }
 
     /// The result column being edited.

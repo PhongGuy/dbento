@@ -24,8 +24,8 @@ pub(crate) use conflicts::drop_kept;
 pub use driver::{SyncConfig, TeamError, TeamSync};
 pub use flows::{
     Credential, FolderSync, FolderSyncError, JoinError, LoginError, LogoutError, LogoutReport,
-    RefreshError, Resolution, TeamResolveError, WorkspacesError, refresh_role, team_join,
-    team_login, team_logout, team_resolve, team_sync, team_workspaces,
+    RefreshError, Resolution, TeamResolveError, WorkspacesError, refresh_role, team_bring_back,
+    team_join, team_login, team_logout, team_resolve, team_sync, team_workspaces,
 };
 pub use machine::{SyncState, SyncStatus};
 pub use team_file::{AccountRecord, BindingRecord, TeamData, TeamFile, TeamFileError};
@@ -33,9 +33,9 @@ pub(crate) use toml_merge::merge_workspace_text;
 
 use crate::git::run::{self, Reach};
 use crate::git::{
-    ConflictFile, Fetched, GitOptions, Pulled, PushOutcome, Refusal, SyncError, ensure_on_branch,
-    fetch_tips, few, held_in_git, in_the_way, in_use, land, pull, repo_lock, send, squash,
-    undo_landing,
+    ConflictFile, Fetched, GitOptions, Pulled, PushOutcome, Refusal, SyncError, before_push,
+    ensure_on_branch, fetch_tips, few, held_in_git, in_the_way, in_use, land, pull, repo_lock,
+    send, squash, undo_landing,
 };
 use crate::paths::StatePaths;
 
@@ -220,7 +220,11 @@ pub(crate) fn sync_steps(
                 conflicts.retain(|c: &ConflictFile| files.iter().all(|f| f.path != c.path));
                 conflicts.extend(files);
             }
-            squash(binding, &tips, &opts)
+            let squashed = squash(binding, &tips, &opts)?;
+            if let Some(commit) = &squashed.send {
+                before_push(binding, &tips, commit, &opts)?;
+            }
+            Ok(squashed)
         });
         let commit = match squashed {
             Ok(done) => done.send,
@@ -231,8 +235,10 @@ pub(crate) fn sync_steps(
                 why = e;
                 continue;
             }
-            // No later sync would say where the copy is.
-            Err(e @ SyncError::PutBack { .. }) => return Err(e.after(&conflicts)),
+            // No later sync would say where the copy is, and a question waits for its answer.
+            Err(e @ (SyncError::PutBack { .. } | SyncError::Unconfirmed { .. })) => {
+                return Err(e.after(&conflicts));
+            }
             Err(e) => {
                 why = e;
                 break;

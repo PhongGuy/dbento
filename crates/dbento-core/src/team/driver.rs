@@ -20,7 +20,8 @@ use super::told::Told;
 use super::{Binding, Role, SyncOutcome, git_text, sync_steps};
 use crate::git::{
     CancelFlag, ConflictFile, ConflictKind, GitError, GitOptions, SAVE_MESSAGE, SyncError,
-    commit_pending, ensure_on_branch, git_available_with, remote_tip, repo_lock, unpushed,
+    TeamDeletes, bring_back, commit_pending, ensure_on_branch, git_available_with, remote_tip,
+    repo_lock, unpushed,
 };
 use crate::paths::StatePaths;
 
@@ -124,6 +125,8 @@ enum Msg {
     Retry,
     KeepMine(String),
     TakeTheirs(String),
+    DeleteForEveryone(TeamDeletes),
+    BringBack,
     /// From the reader thread.
     Notice(Notice),
     Stop,
@@ -202,6 +205,7 @@ impl TeamSync {
             paths: paths.clone(),
             file,
             git: config.git.cancel(cancel.clone()),
+            delete: None,
             kinds: HashMap::new(),
             report: Report {
                 on_status: Box::new(on_status),
@@ -251,6 +255,19 @@ impl TeamSync {
     /// Settle conflicted path `rel` by keeping the server's side and dropping the local one.
     pub fn take_theirs(&self, rel: &str) {
         let _ = self.tx.send(Msg::TakeTheirs(rel.to_owned()));
+    }
+
+    /// Answers the question of [`SyncState::Unconfirmed`] with yes: the next sync, which starts at
+    /// once, deletes the files `asked` names for the whole team. If they are others by then, it
+    /// asks anew instead.
+    pub fn delete_for_everyone(&self, asked: TeamDeletes) {
+        let _ = self.tx.send(Msg::DeleteForEveryone(asked));
+    }
+
+    /// Puts every missing file of the team's back in the folder, then syncs. With anything in the
+    /// way it overwrites nothing and says so with [`SyncState::BackBlocked`].
+    pub fn bring_back(&self) {
+        let _ = self.tx.send(Msg::BringBack);
     }
 }
 
@@ -310,6 +327,8 @@ struct Driver {
     paths: StatePaths,
     file: TeamFile,
     git: GitOptions,
+    /// The viewer's yes, for the next cycle only.
+    delete: Option<TeamDeletes>,
     /// Each path's kind at the last conflict this thread saw.
     kinds: HashMap<String, ConflictKind>,
     report: Report,
@@ -342,16 +361,20 @@ impl Driver {
                     continue;
                 }
                 Action::Wait(Some(at)) => {
+                    self.delete = None;
                     match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                         Ok(msg) => msg,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
-                Action::Wait(None) => match rx.recv() {
-                    Ok(msg) => msg,
-                    Err(_) => return,
-                },
+                Action::Wait(None) => {
+                    self.delete = None;
+                    match rx.recv() {
+                        Ok(msg) => msg,
+                        Err(_) => return,
+                    }
+                }
             };
             match got {
                 Msg::Stop => return self.stop(),
@@ -360,6 +383,8 @@ impl Driver {
                 | Msg::Retry
                 | Msg::KeepMine(_)
                 | Msg::TakeTheirs(_)
+                | Msg::DeleteForEveryone(_)
+                | Msg::BringBack
                 | Msg::Notice(_)) => self.take(msg),
             }
         }
@@ -390,6 +415,17 @@ impl Driver {
             }
             Msg::KeepMine(rel) => return self.settle(&rel, Resolution::KeepMine),
             Msg::TakeTheirs(rel) => return self.settle(&rel, Resolution::TakeTheirs),
+            Msg::DeleteForEveryone(asked) => {
+                self.delete = Some(asked);
+                Input::Answered
+            }
+            Msg::BringBack => match bring_back(&self.binding, &self.git) {
+                Ok(_) => Input::Answered,
+                Err(e) => {
+                    self.keep_told(&e);
+                    Input::Ended(ended_by(e))
+                }
+            },
             Msg::Notice(notice) => return self.notice(notice),
             Msg::Stop => return,
         };
@@ -591,9 +627,19 @@ impl Driver {
 
     /// How the cycle ended, and the git outcome when one ran to the end.
     fn carry_out(&mut self, cycle: Cycle) -> (Ended, Option<SyncOutcome>) {
-        if let Err(GitError::Missing) = git_available_with(&self.git) {
+        // An answer is for this cycle alone, even when it ends before it gets to use it.
+        let git = match self.delete.take() {
+            Some(asked) => self.git.clone().delete_for_everyone(asked),
+            None => self.git.clone(),
+        };
+        if let Err(GitError::Missing) = git_available_with(&git) {
             return (Ended::GitMissing, None);
         }
+        // An open question stays in view while its files are looked at again.
+        let open = matches!(
+            self.machine.state(),
+            SyncState::Unconfirmed(_) | SyncState::BackBlocked { .. }
+        );
         let binding = match cycle {
             Cycle::CommitOnly => {
                 self.report.show(SyncState::Committing);
@@ -614,8 +660,10 @@ impl Driver {
             Err(e) => return (Ended::Failed(e.to_string()), None),
         };
         let report = &mut self.report;
-        let got = sync_steps(&binding, token.expose(), &self.paths, &self.git, &mut |s| {
-            report.show(s);
+        let got = sync_steps(&binding, token.expose(), &self.paths, &git, &mut |s| {
+            if !(open && s == SyncState::Pulling) {
+                report.show(s);
+            }
         });
         match got {
             Ok(outcome) => {
@@ -647,12 +695,15 @@ impl Driver {
         }
     }
 
-    /// Signed out, local changes are still committed, under the lock, without the server.
+    /// Signed out, local changes are still committed, under the lock, without the server. A save
+    /// that would have to ask waits for the first sync after the next sign-in.
     fn commit_only(&self) -> Result<(), SyncError> {
         let _lock = repo_lock(&self.binding.dir, &self.git)?;
         ensure_on_branch(&self.binding, &self.git)?;
-        commit_pending(&self.binding, SAVE_MESSAGE, &self.git)?;
-        Ok(())
+        match commit_pending(&self.binding, SAVE_MESSAGE, &self.git) {
+            Ok(_) | Err(SyncError::Unconfirmed { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Records the sync in the team file, keeping the time shown when that fails.
@@ -706,6 +757,8 @@ impl Driver {
 fn ended_by(e: SyncError) -> Ended {
     match e {
         SyncError::Git(GitError::Missing) => Ended::GitMissing,
+        SyncError::Unconfirmed { deletes, .. } => Ended::Unconfirmed(deletes),
+        SyncError::BackBlocked { paths } => Ended::BackBlocked(paths),
         SyncError::Busy { .. } | SyncError::Raced { .. } | SyncError::Moving => Ended::Busy,
         other @ (SyncError::Git(_)
         | SyncError::WrongBranch { .. }

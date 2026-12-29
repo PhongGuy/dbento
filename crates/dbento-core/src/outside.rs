@@ -101,7 +101,10 @@ pub(crate) fn run(call: Call<'_>) -> Result<Finished, OutsideError> {
 
     // Poll the program and its stdout together, so an over-cap read is refused at once instead
     // of leaving the program blocked on a full pipe until the deadline.
+    // The first waits are short, since most calls are over within a millisecond or two and a sync
+    // makes dozens of them.
     let mut early = None;
+    let mut pause = Duration::from_micros(200);
     let status = loop {
         if early.is_none()
             && let Ok(read) = stdout.try_recv()
@@ -130,7 +133,8 @@ pub(crate) fn run(call: Call<'_>) -> Result<Finished, OutsideError> {
             stop(&mut running);
             return Err(OutsideError::TimedOut);
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(pause);
+        pause = (pause * 3 / 2).min(Duration::from_millis(5));
     };
     // A pipe still open past the grace, or still filling past the cap, is fed by something the
     // program started; stop its group so that writer does not outlive the call.

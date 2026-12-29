@@ -62,7 +62,7 @@ use crate::link::ConnectFailure;
 use crate::plan_view::PlanView;
 use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
-use crate::record_form::RecordForm;
+use crate::record_form::{OpenField, RecordForm};
 use crate::result_body::{
     ErrorView, ResultBody, body_subject, changed_rows, code_label, dml_text, empty_text,
     error_copy_text, error_view_timed, jump_target, result_body,
@@ -1913,6 +1913,20 @@ impl ResultsPane {
         }
     }
 
+    /// As [`Self::stage_open_editors`], but a field whose text cannot be staged stays open;
+    /// returns each such field.
+    pub fn settle_editors(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<OpenField> {
+        self.finish_edit(true, false, window, cx);
+        let forms: Vec<_> = self.forms().collect();
+        (forms.iter())
+            .filter_map(|form| form.update(cx, |f, cx| f.settle(window, cx)))
+            .collect()
+    }
+
     /// Whether the cell editor or any form's field is open; history steps wait for it.
     fn any_editor_open(&self, cx: &App) -> bool {
         self.editing.is_some() || self.forms().any(|f| f.read(cx).editing().is_some())
@@ -2917,11 +2931,12 @@ impl ResultsPane {
         }
     }
 
-    /// Closes the record form's field editor unstaged: after rows shift or a new result
-    /// lands, its row would address different data.
+    /// Closes every form's field editor unstaged: after rows shift or a new result lands, its
+    /// row would address different data.
     fn drop_record_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.record
-            .update(cx, |f, cx| f.finish_edit(false, window, cx));
+        for form in self.forms().collect::<Vec<_>>() {
+            form.update(cx, |f, cx| f.finish_edit(false, window, cx));
+        }
     }
 
     /// Closes the editor without staging; the dropped input is no longer rendered, so the
@@ -3053,6 +3068,7 @@ impl ResultsPane {
         if sort != self.built_sort {
             self.built_sort = sort;
             self.drop_editor(window, cx);
+            self.drop_record_edit(window, cx);
             self.table.update(cx, |t, cx| {
                 t.delegate_mut().selection = TableSelection::None;
                 t.delegate_mut().range = None;

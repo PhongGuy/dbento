@@ -1,7 +1,8 @@
 //! What the app shows of a team sync: the status-bar chip with its retry, and the panel
-//! listing why the server refused a push, and a banner per conflicted file.
+//! listing why the server refused a push, the question before many files are deleted for the
+//! team, and a banner per conflicted file.
 
-use dbento_core::{ConflictKind, Refusal, SyncState};
+use dbento_core::{ConflictKind, Refusal, SyncError, SyncState};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -45,18 +46,22 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
         SyncState::Conflicted(files) if files.len() == 1 => "Conflict in 1 file".to_owned(),
         SyncState::Conflicted(files) => format!("Conflicts in {} files", files.len()),
         SyncState::Failed(_) => "Sync failed".to_owned(),
+        SyncState::Unconfirmed(_) => "Confirm deletes".to_owned(),
+        SyncState::BackBlocked { .. } => "Files in the way".to_owned(),
         _ => "Syncing".to_owned(),
     }
 }
 
-/// The chip's tooltip: a failure's reason, or why a read-only folder is not following.
+/// The chip's tooltip: a failure's reason, the open question, or why a read-only folder is not
+/// following.
 pub fn chip_detail(view: &TeamView) -> Option<String> {
     #[allow(
         clippy::wildcard_enum_match_arm,
-        reason = "only two states carry a detail; every other one has none"
+        reason = "only three states carry a detail; every other one has none"
     )]
     match &view.state {
         SyncState::Failed(why) => Some(why.clone()),
+        SyncState::Unconfirmed(asked) => Some(asked.to_string()),
         SyncState::ReadOnly => view.note.clone(),
         _ => None,
     }
@@ -180,6 +185,75 @@ pub fn refusal_panel(session: &Entity<TeamSession>, cx: &App) -> Option<AnyEleme
         )
         .child(retry);
     Some(panel.into_any_element())
+}
+
+/// While missing files wait for the viewer: `team-deletes` (Role::Alert) with what is said as
+/// `team-deletes-text`. The question has its answers `team-deletes-back` and
+/// `team-deletes-confirm`; a bring back that was blocked has `team-deletes-retry`. None otherwise.
+pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
+    let bring_back = |id: &'static str, says: &'static str| {
+        let team = session.clone();
+        ui::secondary(Button::new(id))
+            .small()
+            .label(says)
+            .on_click(move |_, _, cx| team.read(cx).bring_back())
+    };
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "only these two states wait for the viewer over missing files"
+    )]
+    let (says, buttons) = match &session.read(cx).view()?.state {
+        SyncState::Unconfirmed(asked) => {
+            let back = if asked.missing() == 1 {
+                "Bring it back"
+            } else {
+                "Bring them back"
+            };
+            // The yes is to the question on screen, not to whatever is missing by then.
+            let (team, files) = (session.clone(), asked.clone());
+            let confirm = ui::secondary(Button::new("team-deletes-confirm"))
+                .small()
+                .label(if asked.paths().is_empty() {
+                    "Sync anyway"
+                } else {
+                    "Delete for everyone"
+                })
+                .on_click(move |_, _, cx| team.read(cx).delete_for_everyone(&files));
+            let back = bring_back("team-deletes-back", back);
+            (asked.to_string(), vec![back, confirm])
+        }
+        SyncState::BackBlocked { paths } => {
+            let blocked = SyncError::BackBlocked {
+                paths: paths.clone(),
+            };
+            let retry = bring_back("team-deletes-retry", "Try again");
+            (blocked.to_string(), vec![retry])
+        }
+        _ => return None,
+    };
+    let theme = cx.theme();
+    let banner = h_flex()
+        .id("team-deletes")
+        .role(Role::Alert)
+        .test_support()
+        .min_h(px(32.))
+        .py_1()
+        .flex_none()
+        .items_start()
+        .gap_2()
+        .px_3()
+        .border_b_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .text_sm()
+        // The text takes the room the buttons leave and wraps there.
+        .child(v_flex().flex_1().min_w_0().child(label(
+            "team-deletes-text",
+            says,
+            theme.foreground,
+        )))
+        .child(h_flex().flex_none().gap_2().children(buttons));
+    Some(banner.into_any_element())
 }
 
 /// The banner line for conflicted `path`: where the server's side and mine each went.

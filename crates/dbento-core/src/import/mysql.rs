@@ -3,7 +3,7 @@
 
 use crate::import::model::{MysqlDraft, SecretSetting, SkipReason, SourceTls, WarningKind};
 use crate::import::pg::{decode, parse_authority};
-use crate::import::tls;
+use crate::import::{screen, tls};
 
 #[cfg(test)]
 mod tests;
@@ -19,7 +19,8 @@ pub(crate) struct MysqlUrl {
 }
 
 /// Parses `jdbc:mysql://...` or `jdbc:mariadb://...`. Host lists, HA prefixes and
-/// `mysql+srv:` are `MultiHost`; any other scheme, form or bad part is `InvalidUrl`.
+/// `mysql+srv:` are `MultiHost`; any other scheme, form or bad part is `InvalidUrl`. A parameter
+/// name that may be a piece of a password is `screen::UNNAMED`.
 pub(crate) fn parse_url(url: &str) -> Result<MysqlUrl, SkipReason> {
     let url = url.strip_prefix("jdbc:").unwrap_or(url);
     if url.starts_with("mysql+srv:") {
@@ -41,7 +42,14 @@ pub(crate) fn parse_url(url: &str) -> Result<MysqlUrl, SkipReason> {
     let rest = rest.strip_prefix("//").ok_or(SkipReason::InvalidUrl)?;
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (authority, database) = rest.split_once('/').unwrap_or((rest, ""));
-    if database.contains('/') {
+    // In `u:12/w@host` the password's `/` ends the authority early, so a later `@` means the
+    // parts are cut wrong. Only a user, as in `user=me@server`, has one of its own.
+    let own_at = |pair: &str| {
+        let name = pair.split_once('=').map(|(name, _)| name);
+        name.is_some_and(|name| name.eq_ignore_ascii_case("user"))
+    };
+    let stray_at = query.split('&').any(|p| p.contains('@') && !own_at(p));
+    if database.contains(['/', '@']) || stray_at || screen::name_cuts_login(query) {
         return Err(SkipReason::InvalidUrl);
     }
 
@@ -69,8 +77,7 @@ pub(crate) fn parse_url(url: &str) -> Result<MysqlUrl, SkipReason> {
     }
     let (host, port) = parse_authority(host_part)?;
     let database = Some(decode(database)?).filter(|d| !d.is_empty());
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+    for (k, v) in screen::query_pairs(query, &KNOWN) {
         params.push((k.to_owned(), decode(v)?));
     }
     Ok(MysqlUrl {
@@ -182,7 +189,9 @@ pub(crate) fn build(input: MysqlInput) -> Result<(MysqlDraft, Vec<WarningKind>),
         if name.eq_ignore_ascii_case("password") {
             warnings.push(WarningKind::PasswordInUrl);
         } else if !KNOWN.iter().any(|k| k.eq_ignore_ascii_case(&name)) {
-            warnings.push(WarningKind::DroppedParameter(name.clone()));
+            warnings.push(WarningKind::DroppedParameter(
+                screen::word(&name).to_owned(),
+            ));
         }
         params.0.push((name, value));
     }

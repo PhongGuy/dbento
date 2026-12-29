@@ -26,7 +26,7 @@ const KEPT: &str = "dbento-kept";
 /// What a commit holds at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Entry {
-    repository: bool,
+    pub(super) repository: bool,
     pub(super) id: String,
 }
 
@@ -97,14 +97,7 @@ pub(crate) fn land(
     // from one git had only begun to write.
     refusal(binding, from, to, opts)?;
     let steady = &steady(opts);
-    let record = record(dir, from, to, steady)?;
-    let ready = local(&["update-ref", JOURNAL, &record], dir, steady)
-        .and_then(|_| ensure_on_branch(binding, steady));
-    if let Err(e) = ready {
-        // Git may have failed after it wrote the ref, and nothing has begun yet.
-        let _ = forget(dir, &record, steady);
-        return Err(e);
-    }
+    begin(binding, from, to, steady)?;
     // The user's options for merges of this branch are for merges of their own.
     let options = format!("branch.{}.mergeOptions=", binding.branch);
     let merge = [
@@ -134,6 +127,26 @@ pub(crate) fn land(
         }
         (Err(e), _) => Err(e),
     }
+}
+
+/// Records a landing from `from` to `to`, which [`undo_landing`] settles from then on, and returns
+/// the record. After an error there is none. The options must be [`steady`].
+pub(super) fn begin(
+    binding: &Binding,
+    from: &str,
+    to: &str,
+    opts: &GitOptions,
+) -> Result<String, SyncError> {
+    let dir = binding.dir.as_path();
+    let record = record(dir, from, to, opts)?;
+    let ready = local(&["update-ref", JOURNAL, &record], dir, opts)
+        .and_then(|_| ensure_on_branch(binding, opts));
+    if let Err(e) = ready {
+        // Git may have failed after it wrote the ref, and nothing has begun yet.
+        let _ = forget(dir, &record, opts);
+        return Err(e);
+    }
+    Ok(record)
 }
 
 /// Settles a landing that did not finish: every path git had begun to change gets the version
@@ -172,17 +185,21 @@ fn holds(dir: &Path, tip: &str, commit: &str, opts: &GitOptions) -> Result<bool,
     }
 }
 
-/// Makes the record of a landing. It is never pushed, so its author is nobody in particular.
-fn record(dir: &Path, from: &str, to: &str, opts: &GitOptions) -> Result<String, SyncError> {
-    let who = ["AUTHOR", "COMMITTER"]
+/// `opts` for a commit that is never pushed, so its author is nobody in particular.
+pub(super) fn nobody(opts: &GitOptions) -> GitOptions {
+    ["AUTHOR", "COMMITTER"]
         .into_iter()
         .fold(opts.clone(), |opts, role| {
             opts.env(format!("GIT_{role}_NAME"), "dbento")
                 .env(format!("GIT_{role}_EMAIL"), "dbento@potluck.invalid")
-        });
+        })
+}
+
+/// Makes the record of a landing.
+fn record(dir: &Path, from: &str, to: &str, opts: &GitOptions) -> Result<String, SyncError> {
     let tree = format!("{to}^{{tree}}");
     let commit = ["commit-tree", &tree, "-p", from, "-p", to, "-m", "landing"];
-    let made = local(&commit, dir, &who)?;
+    let made = local(&commit, dir, &nobody(opts))?;
     Ok(String::from_utf8_lossy(&made).trim().to_owned())
 }
 
@@ -226,12 +243,12 @@ fn recorded(dir: &Path, opts: &GitOptions) -> Result<Option<Recorded>, SyncError
 }
 
 /// Drops `record`, but not one that took its place.
-fn forget(dir: &Path, record: &str, opts: &GitOptions) -> Result<(), SyncError> {
+pub(super) fn forget(dir: &Path, record: &str, opts: &GitOptions) -> Result<(), SyncError> {
     local(&["update-ref", "-d", JOURNAL, record], dir, opts).map(drop)
 }
 
 /// `opts` for a step that has to finish: no cancel, and the longer time limit.
-fn steady(opts: &GitOptions) -> GitOptions {
+pub(super) fn steady(opts: &GitOptions) -> GitOptions {
     GitOptions {
         cancel: None,
         timeout: opts.network_timeout,
