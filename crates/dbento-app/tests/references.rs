@@ -133,6 +133,31 @@ fn a_sqlite_link_writes_a_stored_number_bare_and_a_stored_text_quoted(cx: &mut T
     });
 }
 
+// Text with a NUL is still a key: both ways of following it reach the one row it names.
+#[gpui_kit::test]
+fn a_sqlite_link_follows_a_key_that_holds_a_nul(cx: &mut TestAppContext) {
+    let fx = fixture(
+        "CREATE TABLE p(id TEXT PRIMARY KEY); \
+         CREATE TABLE c(id INTEGER PRIMARY KEY, pid TEXT REFERENCES p(id)); \
+         INSERT INTO p VALUES ('a' || char(0) || 'b'), ('a'); \
+         INSERT INTO c VALUES (1, 'a' || char(0) || 'b'), (2, 'a');",
+        "",
+    );
+    for (from, to) in [("c", "p"), ("p", "c")] {
+        let m = ready(cx, &fx, from);
+        let filter = m.read_with(cx, |m, _| {
+            let row = (0..2).find(|&r| references(m, Loaded(r))[0].key[0].1 == text("a\0b"));
+            references(m, Loaded(row.unwrap()))[0].filter.clone()
+        });
+        let far = ready(cx, &fx, to);
+        assert!(far.update(cx, |m, cx| m.apply_filter(&filter.unwrap(), cx)));
+        wait_real(cx, "the one row", |cx| {
+            far.read_with(cx, |m, _| !m.running() && m.results()[0].store.rows() == 1)
+        });
+        far.read_with(cx, |m, _| assert_eq!(m.filter_error(), None));
+    }
+}
+
 // The parent's INTEGER affinity applies to an untyped child, so a child storing '5' is found.
 // Rows that refer to no parent are written with foreign keys off.
 #[gpui_kit::test]

@@ -785,16 +785,12 @@ fn a_sorted_sqlite_cursor_writes_only_bytes_that_must_be_a_blob() {
 }
 
 #[test]
-fn sqlite_text_holding_a_nul_is_refused() {
+fn sqlite_text_holding_a_nul_is_spelled_out_up_to_a_bound() {
     let l = lite();
-    assert_eq!(
-        browse_sql(&l, &after("title", false, txt("a\0b"), &[("id", num("7"))])),
-        Err(unkeyable("title"))
-    );
-    assert_eq!(
-        browse_sql(&l, &after("title", false, txt("a"), &[("id", txt("\0"))])),
-        Err(unkeyable("id"))
-    );
+    let past = |t: &str| browse_sql(&l, &after("title", false, txt(t), &[("id", num("7"))]));
+    let sql = past("a\0b").unwrap();
+    assert!(sql.contains("('a' || char(0) || 'b')"), "{sql}");
+    assert_eq!(past(&"\0".repeat(201)), Err(unkeyable("title")));
 }
 
 #[test]
@@ -831,7 +827,8 @@ fn keyset_fits_agrees_with_browse_sql_on_unsorted_sqlite_cursors() {
         (num("inf"), Err(unkeyable("b"))),
         (num("-inf"), Err(unkeyable("b"))),
         (num("1 OR 1=1"), Err(unkeyable("b"))),
-        (txt("a\0b"), Err(unkeyable("b"))),
+        (txt("a\0b"), Ok(())),
+        (txt(&"\0".repeat(201)), Err(unkeyable("b"))),
         (txt(&"a".repeat(8_193)), Err(unkeyable("b"))),
         (SortValue::Null, Err(BrowseError::Keyset)),
     ];

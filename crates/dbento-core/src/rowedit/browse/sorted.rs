@@ -2,7 +2,7 @@
 //! broken by the key in the sort's direction, with NULLs placed where the engine sorts them.
 
 use super::{BrowseError, Sort};
-use crate::introspect::{quote_ident, quote_literal};
+use crate::introspect::{nuls_fit, quote_ident, quote_literal};
 use crate::rowedit::sql::pg_hex;
 use crate::rowedit::target::mysql_bytes;
 use crate::rowedit::{EditColumn, EditTarget};
@@ -373,8 +373,7 @@ pub(super) fn sort_literal(
             }
             quote_literal(engine, t)
         }
-        // SQLite reads a statement only up to its first NUL.
-        (SortValue::Text(t), Engine::Sqlite) if t.contains('\0') => return Err(unkeyable()),
+        (SortValue::Text(t), _) if !nuls_fit(engine, t) => return Err(unkeyable()),
         (SortValue::Text(t), _) => quote_literal(engine, t),
         (SortValue::Number(n), _) if number_ok(n) => n.clone(),
         (SortValue::Bytes(b), Engine::Mysql) if binary() => format!("X'{}'", &pg_hex(b)[2..]),

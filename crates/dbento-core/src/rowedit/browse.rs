@@ -5,7 +5,7 @@ use super::sql::{Affinity, pg_hex, sqlite_affinity};
 use super::{EditTarget, EditValue};
 use crate::Engine;
 use crate::format::{closes_unopened, stops_short};
-use crate::introspect::{quote_ident, quote_literal};
+use crate::introspect::{nuls_fit, quote_ident, quote_literal};
 use crate::ranges::statement_ranges;
 
 mod sorted;
@@ -396,7 +396,8 @@ fn one_statement(engine: Engine, sql: &str) -> Result<(), BrowseError> {
 /// `col = literal AND ...` with quoted columns. On SQLite each literal keeps its value's
 /// storage class (a Number bare, a Text quoted), so an untyped column matches exactly what it
 /// holds; elsewhere a Number is quoted like a Text and the server resolves the column's type.
-/// None when `pairs` is empty or holds a Null, or a value SQLite cannot write as its class.
+/// None when `pairs` is empty or holds a Null, a value SQLite cannot write as its class, or text
+/// with more NULs than the engine can read spelled out.
 pub fn key_filter(engine: Engine, pairs: &[(String, SortValue)]) -> Option<String> {
     if pairs.is_empty() {
         return None;
@@ -409,14 +410,13 @@ pub fn key_filter(engine: Engine, pairs: &[(String, SortValue)]) -> Option<Strin
     Some(terms.join(" AND "))
 }
 
-// The literal `key_filter` writes for `value`, None for a Null or one SQLite cannot write.
+// The literal `key_filter` writes for `value`, None for a Null or one the engine cannot read.
 fn filter_literal(engine: Engine, value: &SortValue) -> Option<String> {
     Some(match (value, engine) {
         (SortValue::Number(n), Engine::Sqlite) => {
             (sorted::number_ok(n) && n.len() <= sorted::MAX_LITERAL).then(|| n.clone())?
         }
-        // SQLite stops reading SQL text at a NUL, so no literal can hold one.
-        (SortValue::Text(t), Engine::Sqlite) if t.contains('\0') => return None,
+        (SortValue::Text(t), _) if !nuls_fit(engine, t) => return None,
         (SortValue::Number(t) | SortValue::Text(t), _) => quote_literal(engine, t),
         (SortValue::Bytes(b), _) => literal(engine, &EditValue::Bytes(b.clone()))?,
         (SortValue::Null, _) => return None,
@@ -591,7 +591,9 @@ fn key_literal(
         SortValue::Number(t) | SortValue::Text(t) if exact => {
             (sorted::exact_number_ok(t) && t.len() <= sorted::MAX_LITERAL).then(|| t.clone())
         }
-        SortValue::Number(t) | SortValue::Text(t) => Some(quote_literal(engine, t)),
+        SortValue::Number(t) | SortValue::Text(t) => {
+            nuls_fit(engine, t).then(|| quote_literal(engine, t))
+        }
         SortValue::Bytes(b) if !exact => literal(engine, &EditValue::Bytes(b.clone())),
         SortValue::Bytes(_) | SortValue::Null => None,
     };

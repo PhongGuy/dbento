@@ -315,9 +315,16 @@ const DUCKDB_EXTRA_KEYWORDS: &[&str] = &[
 /// does a NUL, which a browse filter may not hold. The literal is tagged `_utf8mb4`, since a
 /// converted value has a collation that clashes with a column's.
 /// SQL Server takes `N'..'`, so non-ASCII text survives, and a backslash is plain text.
+/// SQLite, libSQL, DuckDB and SQL Server join a NUL in with their character function, in
+/// parentheses so the text stays one operand.
 /// MongoDB and Redis have no SQL, so their text comes back unchanged. SurrealDB takes `'..'` with
 /// backslash escapes, and DynamoDB and S3 `'..'` with quotes doubled.
 pub fn quote_literal(engine: Engine, text: &str) -> String {
+    if text.contains('\0')
+        && let Some(spelled) = spell_nuls(engine, text)
+    {
+        return spelled;
+    }
     if engine == Engine::Mssql {
         return format!("N'{}'", text.replace('\'', "''"));
     }
@@ -343,6 +350,41 @@ pub fn quote_literal(engine: Engine, text: &str) -> String {
     } else {
         format!("'{quoted}'")
     }
+}
+
+/// The most NULs a filter spells out: SQLite and DuckDB refuse an expression 1000 deep, and each
+/// NUL joins twice.
+pub(crate) const MAX_NULS: usize = 200;
+
+/// Whether `quote_literal` writes `text` in a form `engine` can still parse.
+pub(crate) fn nuls_fit(engine: Engine, text: &str) -> bool {
+    !matches!(engine, Engine::Sqlite | Engine::Libsql | Engine::Duckdb)
+        || text.bytes().filter(|&b| b == 0).count() <= MAX_NULS
+}
+
+// `text` with each NUL joined in by function; None on an engine without that form.
+fn spell_nuls(engine: Engine, text: &str) -> Option<String> {
+    let (mark, nul) = match engine {
+        Engine::Sqlite | Engine::Libsql => ("", " || char(0) || "),
+        Engine::Duckdb => ("", " || chr(0) || "),
+        Engine::Mssql => ("N", " + NCHAR(0) + "),
+        Engine::Postgres
+        | Engine::Mysql
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3 => return None,
+    };
+    let mut parts: Vec<String> = text
+        .split('\0')
+        .map(|part| format!("{mark}'{}'", part.replace('\'', "''")))
+        .collect();
+    // SQL Server cuts joined text at 4000 UTF-16 units unless one side is NVARCHAR(MAX).
+    if engine == Engine::Mssql && text.encode_utf16().count() > 4000 {
+        parts[0] = format!("CAST({} AS NVARCHAR(MAX))", parts[0]);
+    }
+    Some(format!("({})", parts.join(nul)))
 }
 
 /// Postgres folds unquoted names to lower case, so only `[a-z_][a-z0-9_]*` survives bare,
