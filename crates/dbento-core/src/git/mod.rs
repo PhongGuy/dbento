@@ -510,16 +510,33 @@ pub(crate) fn in_the_way(paths: &[String]) -> String {
 }
 
 fn met_before(conflicts: &[String]) -> String {
-    let path = match conflicts {
+    let (there, path) = match conflicts {
         [] => return String::new(),
-        [path] => crate::display_key(path).to_string(),
-        _ => "<path>".to_owned(),
+        [path] => ("is also a conflict", in_command(path)),
+        _ => ("are also conflicts", "<path>".to_owned()),
+    };
+    let (it, has) = if conflicts.len() == 1 {
+        ("it is", "it")
+    } else {
+        ("they are", "them")
     };
     format!(
-        " You and the team also both changed {}: the team's is in place and yours is saved. Settle \
+        " There {there} on {}: here {it} now as the team has {has}, and your side is kept. Settle \
          that with dbento team resolve {path} --keep-mine or --take-theirs.",
         few(conflicts)
     )
+}
+
+/// `path` as a shell takes it, or a placeholder for a name that no quotes make safe in every shell.
+fn in_command(path: &str) -> String {
+    let safe = |c: char| c.is_alphanumeric() || "_./-".contains(c);
+    if path.chars().all(safe) {
+        path.to_owned()
+    } else if path.chars().all(|c| c == ' ' || safe(c)) {
+        format!("\"{path}\"")
+    } else {
+        "<path>".to_owned()
+    }
 }
 
 fn unfinished(paths: &[String], started: bool, reads: bool) -> String {
@@ -630,9 +647,27 @@ fn parse_version(line: &str) -> Option<GitVersion> {
 mod tests {
     #[cfg(unix)]
     use super::lock_in;
-    use super::parse_version;
+    use super::{met_before, parse_version};
     #[cfg(unix)]
     use std::path::PathBuf;
+
+    #[test]
+    fn the_command_for_an_earlier_conflict_can_be_pasted_whatever_the_file_is_called() {
+        let cases: [(&[&str], &str); 5] = [
+            (&["queries/a.sql"], "queries/a.sql"),
+            (&["queries/top 10.sql"], "\"queries/top 10.sql\""),
+            // A name from a teammate must not become a command of its own.
+            (&["queries/$(id).sql"], "<path>"),
+            (&["queries/a;id.sql"], "<path>"),
+            (&["queries/a.sql", "queries/b.sql"], "<path>"),
+        ];
+        for (paths, want) in cases {
+            let paths: Vec<String> = paths.iter().map(|&p| p.to_owned()).collect();
+            let said = met_before(&paths);
+            let command = format!("dbento team resolve {want} --keep-mine or --take-theirs.");
+            assert!(said.ends_with(&command), "{said}");
+        }
+    }
 
     // Unix paths, since only those are absolute there.
     #[cfg(unix)]

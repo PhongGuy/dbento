@@ -934,9 +934,10 @@ mod unix {
         let (paths, kept) = put_back(got);
         assert_eq!(paths, ["queries/q.sql"]);
         assert_eq!(read(&kept, "queries/q.sql").as_deref(), Some("one;\n"));
-        let conflict = " Sync again. You and the team also both changed queries/a.sql: the team's is \
-                        in place and yours is saved. Settle that with dbento team resolve \
-                        queries/a.sql --keep-mine or --take-theirs.";
+        // True as well when one side deleted the file.
+        let conflict = " Sync again. There is also a conflict on queries/a.sql: here it is now as \
+                        the team has it, and your side is kept. Settle that with dbento team \
+                        resolve queries/a.sql --keep-mine or --take-theirs.";
         assert!(said.ends_with(conflict), "{said}");
         assert_eq!(read(&w, "queries/q.sql").as_deref(), Some(old));
         assert_eq!(store(&sb, &w).copies().unwrap(), ["queries/a.sql"]);
