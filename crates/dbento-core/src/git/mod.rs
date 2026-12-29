@@ -307,7 +307,7 @@ pub enum SyncError {
         conflicts: Vec<String>,
     },
     /// Something stands where files are to be brought back, or a log beside a database among them;
-    /// nothing was changed.
+    /// nothing was overwritten.
     #[error(
         "{} {} in the way of the files to bring back. Move or rename {}, then try again. Nothing \
          was overwritten.",

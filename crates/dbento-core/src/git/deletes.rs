@@ -1,7 +1,7 @@
 //! Whether a sync may delete files for the whole team without a word, and bringing them back. A
 //! folder that was moved, unmounted or emptied by accident looks the same as one deleted on purpose.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -15,7 +15,7 @@ use super::land::{Change, Entry, begin, changes, forget, nobody, steady, undo_la
 use super::lock::repo_lock;
 use super::push::Tips;
 use super::shape::{
-    Held, Spot, folders_of, held, is_committable, is_plain_file, paths, pathspec_file, spot, under,
+    Held, Spot, folders_of, held, is_committable, is_plain_file, pathspec_file, spot, under,
 };
 use super::way::{LOGS, Spots, few};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError, run};
@@ -161,23 +161,50 @@ fn is_file(entry: Option<&Entry>) -> bool {
     entry.is_some_and(|e| !e.repository)
 }
 
-/// The ids of the files `all` adds at synced paths, as far as `goes` says that a sync sends them.
-fn added(all: &[Change], goes: impl Fn(&[u8]) -> bool) -> HashSet<&str> {
+/// The files `all` adds at synced paths, as far as `goes` says that a sync sends them, in order.
+fn added(all: &[Change], goes: impl Fn(&[u8]) -> bool) -> Vec<&Change> {
     all.iter()
         .filter(|c| {
             c.old.is_none() && is_file(c.new.as_ref()) && is_synced(&c.path) && goes(&c.path)
         })
-        .filter_map(|c| Some(c.new.as_ref()?.id.as_str()))
         .collect()
 }
 
-/// Whether `c` deletes something whose content is not among `added`. A copy does not stand in for
-/// `dbento.toml`, which works under that name only.
-fn is_lost(c: &Change, added: &HashSet<&str>) -> bool {
-    c.new.is_none()
-        && c.old
-            .as_ref()
-            .is_some_and(|old| c.path == TOML || !added.contains(old.id.as_str()))
+/// Whether `c` takes away what was there: nothing is left, or a repository in place of a file.
+fn is_gone(c: &Change) -> bool {
+    let file = is_file(c.old.as_ref());
+    c.old.is_some() && (c.new.is_none() || (file && !is_file(c.new.as_ref())))
+}
+
+/// Those of `gone`, sorted by path, that did not just move. Each file of `added` stands for one
+/// with its content, which goes by git's own rule for renames, or a pull could take it for another:
+/// one of the same name, else the first. Those that stand for none are left in `added`. Nothing
+/// stands in for `dbento.toml`, which works under that name only.
+fn unmoved<'a>(mut gone: Vec<&'a Change>, added: &mut Vec<&Change>) -> Vec<&'a Change> {
+    gone.sort_unstable_by_key(|c| c.path.as_slice());
+    let mut same: HashMap<&str, Vec<&Change>> = HashMap::new();
+    for c in gone.iter().copied().filter(|c| c.path != TOML) {
+        if let Some(old) = &c.old {
+            same.entry(&old.id).or_default().push(c);
+        }
+    }
+    let mut moved: HashSet<&[u8]> = HashSet::new();
+    added.retain(|to| {
+        let id = to.new.as_ref().map_or("", |new| &new.id);
+        let Some(from) = same.get_mut(id).filter(|from| !from.is_empty()) else {
+            return true;
+        };
+        let named = from.iter().position(|c| name(&c.path) == name(&to.path));
+        moved.insert(&from.remove(named.unwrap_or(0)).path);
+        false
+    });
+    gone.retain(|c| !moved.contains(c.path.as_slice()));
+    gone
+}
+
+/// The last part of `path`.
+fn name(path: &[u8]) -> &[u8] {
+    path.rsplit(|&b| b == b'/').next().unwrap_or(path)
 }
 
 /// The files among `gone` that count, as paths.
@@ -236,6 +263,27 @@ impl Since {
     }
 }
 
+/// The files the folder lacks against `since.base`, sorted. `now` is how it differs from that, and
+/// `theirs` what the team changed. Also what of the added files stands for none of them. The
+/// question and bringing back both go by this, or the one would not settle the other.
+fn missing<'a>(
+    dir: &Path,
+    since: &'a Since,
+    now: &'a [Change],
+    theirs: &HashMap<Vec<u8>, bool>,
+) -> (Vec<&'a Change>, Vec<&'a Change>) {
+    let sent: HashSet<&[u8]> = since.unsent.iter().map(|c| c.path.as_slice()).collect();
+    // A file the team has at that path as well is none the push would add.
+    let mut added = added(now, |path| {
+        theirs.get(path) != Some(&true) && (sent.contains(path) || is_plain_file(dir, path))
+    });
+    // What is staged outside the synced paths is not saved, but what is committed there is sent.
+    let synced = now.iter().filter(|c| is_synced(&c.path));
+    let by_hand = since.unsent.iter().filter(|c| !is_synced(&c.path));
+    let gone = synced.chain(by_hand).filter(|c| is_gone(c)).collect();
+    (unmoved(gone, &mut added), added)
+}
+
 /// Fails with `Unconfirmed` when a save, together with the unsent commits, would leave many of the
 /// team's files deleted, unless the options carry the yes. `head` is the branch's tip and holds
 /// `held`. Touches neither the index nor the folder.
@@ -265,7 +313,7 @@ pub(super) fn before_save(
                 _ => {}
             }
         }
-        if is_file(c.old.as_ref()) && c.new.is_none() {
+        if is_file(c.old.as_ref()) && is_gone(c) {
             away.insert(&c.path);
         }
     }
@@ -276,26 +324,16 @@ pub(super) fn before_save(
 
     let tree = tree_on_disk(dir, opts)?;
     let now = changes(dir, &since.base, &tree, opts)?;
-    let sent: HashSet<&[u8]> = since.unsent.iter().map(|c| c.path.as_slice()).collect();
-    let added = added(&now, |path| sent.contains(path) || is_plain_file(dir, path));
-    // What is staged outside the synced paths is not saved, but what is committed there is sent.
-    let synced = now.iter().filter(|c| is_synced(&c.path));
-    let by_hand = since.unsent.iter().filter(|c| !is_synced(&c.path));
-    let gone: BTreeMap<&[u8], &Change> = synced
-        .chain(by_hand)
-        .filter(|c| is_lost(c, &added))
-        .map(|c| (c.path.as_slice(), c))
-        .collect();
-    if !is_much(&counted(gone.values().copied()), holds) {
-        return Ok(());
-    }
     let theirs = since.theirs(dir, opts)?;
-    if gone.keys().all(|path| theirs.get(*path) == Some(&false)) {
+    let (gone, _) = missing(dir, &since, &now, &theirs);
+    if !is_much(&counted(gone.iter().copied()), holds) {
         return Ok(());
     }
-    let (others, deletes): (Vec<&Change>, Vec<&Change>) = gone
-        .into_values()
-        .partition(|c| theirs.contains_key(&c.path));
+    if gone.iter().all(|c| theirs.get(&c.path) == Some(&false)) {
+        return Ok(());
+    }
+    let (others, deletes): (Vec<&Change>, Vec<&Change>) =
+        gone.into_iter().partition(|c| theirs.contains_key(&c.path));
     confirm(&deletes, &others, opts)
 }
 
@@ -309,8 +347,8 @@ pub(crate) fn before_push(
 ) -> Result<(), SyncError> {
     let (dir, onto) = (binding.dir.as_path(), tips.onto.as_str());
     let all = changes(dir, onto, commit, opts)?;
-    let added = added(&all, |_| true);
-    let gone: Vec<&Change> = all.iter().filter(|c| is_lost(c, &added)).collect();
+    let gone = all.iter().filter(|c| is_gone(c)).collect();
+    let gone = unmoved(gone, &mut added(&all, |_| true));
     let files = counted(gone.iter().copied());
     // An empty folder is the easiest to delete much of.
     if !is_much(&files, [0; 2]) {
@@ -345,9 +383,14 @@ fn confirm(deletes: &[&Change], others: &[&Change], opts: &GitOptions) -> Result
     })
 }
 
-/// Puts every missing file back, under the repository lock: as the branch holds it, or as the
-/// team's tip was last fetched when an unsent commit deleted it. Returns their paths, sorted. With
-/// anything in the way it refuses with `BackBlocked` and changes nothing. Edits elsewhere stay
+/// Puts every missing file back, under the repository lock: as the branch holds it, or, when an
+/// unsent commit deleted it, as it and the team last both had it, so that a pull still merges what
+/// the team did since. Such a file stays gone when the team, as last fetched, deleted it too.
+/// Returns their paths, sorted.
+///
+/// With anything in the way it refuses with `BackBlocked` and changes nothing, but for one case:
+/// where the branch has a folder in place of a missing file, or the other way round, and that is
+/// missing too, everything else comes back first and is then in the way itself. Edits elsewhere stay
 /// unsaved. Stopped halfway, it is as if never begun, or the next sync finishes it.
 pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Vec<String>, SyncError> {
     let dir = binding.dir.as_path();
@@ -357,33 +400,39 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Vec<Str
     let Some(head) = rev(dir, "HEAD", opts)? else {
         return Ok(Vec::new());
     };
-    let since = Since::new(binding, &head, opts)?;
+    let since = Since::new(binding, &head, opts)?.unwrap_or_else(|| Since {
+        base: head.clone(),
+        tip: head.clone(),
+        unsent: Vec::new(),
+    });
     let tree = tree_on_disk(dir, opts)?;
-    let now = changes(dir, &head, &tree, opts)?;
-    let moved = added(&now, |path| is_plain_file(dir, path));
-    let mine: Vec<&[u8]> = now
+    let now = changes(dir, &since.base, &tree, opts)?;
+    let theirs = since.theirs(dir, opts)?;
+    let (gone, added) = missing(dir, &since, &now, &theirs);
+    // Those the branch lacks as well come from the base.
+    let lacks = since.unsent.iter().filter(|c| is_gone(c));
+    let lacks: HashSet<&[u8]> = lacks.map(|c| c.path.as_slice()).collect();
+    let (mut team, mut mine): (Vec<&[u8]>, Vec<&[u8]>) = gone
         .iter()
-        .filter(|c| is_synced(&c.path) && is_lost(c, &moved))
         .map(|c| c.path.as_slice())
-        .collect();
-    let theirs = match &since {
-        Some(since) => deleted_unsent(dir, &head, since, &now, moved, opts)?,
-        None => Vec::new(),
+        .partition(|path| lacks.contains(path));
+    team.retain(|path| theirs.get(*path) != Some(&false));
+    let unsaved = if since.base == head {
+        Vec::new()
+    } else {
+        changes(dir, &head, &tree, opts)?
     };
-    let mut back = [mine, theirs.clone()].concat();
+    mine.extend(only_mine(&unsaved, &now, &gone, added));
+    let mut back = [mine.as_slice(), team.as_slice()].concat();
     if back.is_empty() {
         return Ok(Vec::new());
     }
     back.sort_unstable();
-    let mut blocked = Vec::new();
-    for path in &back {
-        blocked.extend(in_the_way(dir, path)?);
-    }
-    if !blocked.is_empty() {
-        blocked.sort_unstable();
-        blocked.dedup();
-        return Err(SyncError::BackBlocked { paths: blocked });
-    }
+    blocked(dir, &back)?;
+    let held = Spots::new(mine.iter().copied());
+    let (crossed, team): (Vec<&[u8]>, Vec<&[u8]>) =
+        team.into_iter().partition(|path| held.cross(path));
+    back.retain(|path| !crossed.contains(path));
 
     // From here on this goes as a landing that was cut off while it deleted the files: undoing one
     // of those writes what is missing, never over anything, and can be taken up again.
@@ -402,12 +451,11 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Vec<Str
         local(&with_paths(&["reset", "-q", from], &list), dir, aside).map(drop)
     };
     local(&["read-tree", &head], dir, aside)?;
-    let whole = match &since {
-        Some(since) if !theirs.is_empty() => {
-            take(&since.tip, &theirs)?;
-            commit(&head, &with_identity(binding, opts)?)?
-        }
-        _ => head.clone(),
+    let whole = if team.is_empty() {
+        head.clone()
+    } else {
+        take(&since.base, &team)?;
+        commit(&head, &with_identity(binding, opts)?)?
     };
     // What is on disk now has none of them.
     take(&tree, &back)?;
@@ -425,37 +473,43 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Vec<Str
         }
     }
     undo_landing(dir, opts)?;
+    blocked(dir, &crossed)?;
     Ok(back.into_iter().map(lossy).collect())
 }
 
-/// The files the unsent commits deleted that are still missing and that the team's tip holds. `now`
-/// is how the folder differs from `head`, and `moved` the ids of the files it adds.
-fn deleted_unsent<'a>(
-    dir: &Path,
-    head: &str,
-    since: &'a Since,
+/// The missing files of which only the branch has this version. `unsaved` is how the folder differs
+/// from the branch and `now` how from the base, against which it lacks `gone`; `added` is what stands
+/// for none of those.
+fn only_mine<'a>(
+    unsaved: &'a [Change],
     now: &[Change],
-    mut moved: HashSet<&'a str>,
-    opts: &GitOptions,
-) -> Result<Vec<&'a [u8]>, SyncError> {
-    moved.extend(added(&since.unsent, |_| true));
-    let there = now.iter().filter(|c| c.old.is_none());
-    let there: HashSet<&[u8]> = there.map(|c| c.path.as_slice()).collect();
-    let mut lost: Vec<&[u8]> = since
-        .unsent
-        .iter()
-        .filter(|c| is_lost(c, &moved) && !there.contains(c.path.as_slice()))
-        .map(|c| c.path.as_slice())
-        .collect();
-    if lost.is_empty() {
-        return Ok(lost);
+    gone: &[&Change],
+    mut added: Vec<&Change>,
+) -> Vec<&'a [u8]> {
+    let gone: HashSet<&[u8]> = gone.iter().map(|c| c.path.as_slice()).collect();
+    let now: HashMap<&[u8], &Change> = now.iter().map(|c| (c.path.as_slice(), c)).collect();
+    let mine = unsaved.iter().filter(|c| {
+        let path = c.path.as_slice();
+        // One that moved as the base has it is there under its new name.
+        let moved = now.get(path).is_some_and(|b| b.old == c.old);
+        is_synced(path) && is_gone(c) && !gone.contains(path) && !moved
+    });
+    let mine = unmoved(mine.collect(), &mut added);
+    mine.into_iter().map(|c| c.path.as_slice()).collect()
+}
+
+/// Fails with `BackBlocked` when anything stands where the files `back` are to be written.
+fn blocked(dir: &Path, back: &[&[u8]]) -> Result<(), SyncError> {
+    let mut paths = Vec::new();
+    for path in back {
+        paths.extend(in_the_way(dir, path)?);
     }
-    let theirs = since.theirs(dir, opts)?;
-    // Where the branch has a folder in place of a file, or the other way round, the branch wins.
-    let mine = local(&["ls-tree", "-r", "-z", "--name-only", head], dir, opts)?;
-    let mine = Spots::new(paths(&mine));
-    lost.retain(|path| theirs.get(*path) != Some(&false) && !mine.cross(path));
-    Ok(lost)
+    if paths.is_empty() {
+        return Ok(());
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    Err(SyncError::BackBlocked { paths })
 }
 
 /// What stands where a file is to be written at `path`: something there, something other than a

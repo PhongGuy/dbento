@@ -678,8 +678,11 @@ pub fn team_sync(
 }
 
 /// Puts every file of the team's that is missing from the folder bound at or around `dir` back,
-/// deletes already committed but not sent included, without the server. Returns their paths; with
-/// anything in the way it refuses with `BackBlocked` and changes nothing.
+/// deletes already committed but not sent included, without the server. Each comes back as the
+/// branch holds it, or, when an unsent commit deleted it, as the folder and the team last both had
+/// it, so that the next sync merges what the team did since. One the team deleted too stays gone.
+/// Returns their paths; with anything in the way it refuses with `BackBlocked` and overwrites
+/// nothing.
 pub fn team_bring_back(
     paths: &StatePaths,
     dir: &Path,
