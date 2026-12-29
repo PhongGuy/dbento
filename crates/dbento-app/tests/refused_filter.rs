@@ -164,6 +164,31 @@ fn a_refused_hop_within_the_table_keeps_the_applied_rows_and_shows_the_text(
     assert_eq!(filter_text(cx, &o), REFUSED[2].0);
 }
 
+#[gpui_kit::test]
+fn a_refused_hop_brings_a_closed_pane_back_to_say_why(cx: &mut TestAppContext) {
+    for table in ["a", "b"] {
+        let o = on_b(cx);
+        // The first link opens the preview that the next one loads into.
+        follow(cx, &o, "a", "id = 1");
+        let m = o.model(cx);
+        rows(cx, &m, 1);
+        assert!(m.update(cx, |m, cx| m.close_result(0, cx) && m.pane_closed()));
+        cx.run_until_parked();
+        assert!(!present(cx, o.win, "browse-filter"), "the editor has the page");
+        follow(cx, &o, table, REFUSED[2].0);
+        wait_real(cx, "the refusal", |cx| {
+            m.read_with(cx, |m, _| m.filter_error().is_some())
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            label_of(cx, o.win, "browse-filter-error").as_deref(),
+            Some(REFUSED[2].1),
+            "{table}"
+        );
+        assert_eq!(filter_text(cx, &o), REFUSED[2].0, "{table}");
+    }
+}
+
 /// A tab model that runs what its browse asks, as the tab does, and a plain text without one.
 fn model(cx: &mut TestAppContext, fx: &Fx) -> Entity<TabModel> {
     init_tokio(cx);

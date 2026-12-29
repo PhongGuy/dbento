@@ -33,6 +33,7 @@ fn failed(engine: Engine, sql: &str, e: ExecuteError) -> StatementResult {
         session_gen: 0,
         count: CountState::Idle,
         after,
+        closed: false,
     }
 }
 

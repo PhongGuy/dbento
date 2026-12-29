@@ -237,6 +237,11 @@ pub enum SyncError {
         /// The bound branch.
         branch: String,
     },
+    /// Another program changed the repository each time a sync joined the unsent saves.
+    #[error(
+        "another program keeps changing this folder's git history; your saves are kept, sync again"
+    )]
+    Moving,
     /// The server's branch moved on every push attempt.
     #[error("the server kept moving; gave up after {pushes} pushes")]
     Raced {

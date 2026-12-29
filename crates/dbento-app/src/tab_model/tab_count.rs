@@ -128,15 +128,17 @@ impl TabModel {
         if let Some(ix) = self.counting() {
             return CountTool::Counting { ix };
         }
-        let Some((ix, r)) = shown.and_then(|ix| Some((ix, self.results.get(ix)?))) else {
+        let Some((ix, r)) = shown.and_then(|ix| Some((ix, self.open_result(ix)?))) else {
             return CountTool::Off(COUNT_NO_RESULT);
         };
         match self.count_offer_state(ix) {
             Some(Ok(())) => CountTool::Ready {
                 ix,
-                closes: self
-                    .parked_at_cap()
-                    .and_then(|stmt| self.results.iter().position(|r| r.stmt == stmt)),
+                closes: self.parked_at_cap().and_then(|stmt| {
+                    self.results
+                        .iter()
+                        .position(|r| r.stmt == stmt && !r.closed)
+                }),
                 done: if let CountState::Done {
                     rows, at, stale, ..
                 } = r.count
@@ -191,7 +193,7 @@ impl TabModel {
     /// A finished, current total of result `ix`: Done, not stale, and not below the rows
     /// the result already holds.
     pub fn known_total(&self, ix: usize) -> Option<u64> {
-        let r = self.results.get(ix)?;
+        let r = self.open_result(ix)?;
         if let CountState::Done {
             rows, stale: false, ..
         } = r.count
@@ -306,7 +308,7 @@ impl TabModel {
     // Shared gate of `whole_export` and `count_offer`: result `stmt` shows its statement's own
     // rows, came from the open, unfenced session of this epoch, and nothing else holds it.
     pub(super) fn rerunnable(&self, stmt: usize) -> Option<(&StatementResult, Engine)> {
-        let r = self.results.get(stmt)?;
+        let r = self.open_result(stmt)?;
         let plain = !r.store.columns().is_empty()
             && r.plan.is_none()
             && self.key_view.is_none()

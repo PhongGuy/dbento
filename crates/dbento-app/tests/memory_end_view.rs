@@ -17,7 +17,7 @@ use std::time::Duration;
 const NOTE: &str = "Loading stopped: open results reached the memory limit";
 const ROWS_NOTE: &str = "Loading stopped at the auto-load limit of 500,000 rows";
 const HALF_NOTE: &str = "Loading stopped at half the memory budget";
-const FULL_TIP: &str = "Loading does not resume by itself. Close other results or raise the limit, \
+const FULL_TIP: &str = "Loading does not resume by itself. Close results in other tabs or raise the limit, \
     then run the query again.";
 const ROOM_TIP: &str = "There is room again. Run the query again to load more.";
 const OWN_TIP: &str = "Past this limit, rows load only when asked for before the result goes idle.";
@@ -90,7 +90,7 @@ fn the_memory_texts_read_as_the_spec_says() {
     assert_eq!(
         memory_tip(MemoryStop::Script, false).as_deref(),
         Some(
-            "Loading does not resume by itself. Close other results or raise the limit, \
+            "Loading does not resume by itself. Close results in other tabs or raise the limit, \
              then run the script again."
         )
     );

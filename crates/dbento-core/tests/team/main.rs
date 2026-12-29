@@ -16,6 +16,8 @@ mod push;
 mod refusal;
 mod runner;
 mod session;
+#[cfg(unix)]
+mod squash;
 mod stub;
 mod support;
 mod sync;

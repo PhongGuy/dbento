@@ -131,7 +131,7 @@ fn sqlite(sql: &str) -> Option<&'static str> {
 
 /// A token of a statement read by its shape, comments left out.
 #[derive(Clone, Copy, PartialEq)]
-enum Piece<'a> {
+pub(super) enum Piece<'a> {
     Word(&'a [u8]),
     /// A quoted name.
     Quoted,
@@ -141,7 +141,7 @@ enum Piece<'a> {
     Symbol(u8),
 }
 
-fn is_any(word: &[u8], any: &[&str]) -> bool {
+pub(super) fn is_any(word: &[u8], any: &[&str]) -> bool {
     any.iter().any(|w| w.as_bytes().eq_ignore_ascii_case(word))
 }
 
@@ -171,7 +171,7 @@ fn after<'p, 'a>(pieces: &'p [Piece<'a>], words: &[&str]) -> Option<&'p [Piece<'
 }
 
 /// `after`, or all of `pieces` when they start otherwise.
-fn skip<'p, 'a>(pieces: &'p [Piece<'a>], words: &[&str]) -> &'p [Piece<'a>] {
+pub(super) fn skip<'p, 'a>(pieces: &'p [Piece<'a>], words: &[&str]) -> &'p [Piece<'a>] {
     after(pieces, words).unwrap_or(pieces)
 }
 
@@ -189,6 +189,18 @@ fn one_list<'p, 'a>(pieces: &'p [Piece<'a>]) -> Option<&'p [Piece<'a>]> {
         }
     }
     (depth == 0).then_some(inside)
+}
+
+/// The pieces of `text`, DuckDB text past `strip_unicode_spaces`.
+pub(super) fn duckdb_pieces(text: &[u8]) -> Vec<Piece<'_>> {
+    Tokens::new(text)
+        .map(|token| match token {
+            Token::Word(word) => Piece::Word(word),
+            Token::Quoted(_) => Piece::Quoted,
+            Token::Literal => Piece::Literal,
+            Token::Symbol(symbol) => Piece::Symbol(symbol),
+        })
+        .collect()
 }
 
 fn duckdb(sql: &str) -> Option<&'static str> {
@@ -209,14 +221,7 @@ fn duckdb(sql: &str) -> Option<&'static str> {
         "SHOW",
     ];
     let text = strip_unicode_spaces(sql);
-    let pieces: Vec<Piece<'_>> = Tokens::new(&text)
-        .map(|token| match token {
-            Token::Word(word) => Piece::Word(word),
-            Token::Quoted(_) => Piece::Quoted,
-            Token::Literal => Piece::Literal,
-            Token::Symbol(symbol) => Piece::Symbol(symbol),
-        })
-        .collect();
+    let pieces = duckdb_pieces(&text);
     let rest = skip(after(lone(&pieces)?, &["CREATE"])?, &["OR", "REPLACE"]);
     let rest = after(rest, &["TEMP"]).or_else(|| after(rest, &["TEMPORARY"]))?;
     // A view or a macro is not named: making one binds its query, which runs the arguments of
@@ -232,6 +237,21 @@ fn duckdb(sql: &str) -> Option<&'static str> {
     }
     let queries = |p: &Piece<'_>| matches!(p, Piece::Word(w) if is_any(w, &QUERY));
     (!one_list(body)?.iter().any(queries)).then_some(TABLE)
+}
+
+/// The pieces of `sql`, MySQL text; None when the server's version decides what is code.
+pub(super) fn mysql_pieces(sql: &str) -> Option<Vec<Piece<'_>>> {
+    let mut pieces = Vec::new();
+    for lexeme in mysql_lexemes(sql, true) {
+        match lexeme {
+            Lexeme::Code(code) => push_code(&mut pieces, code),
+            Lexeme::Quoted(text) if text.starts_with('`') => pieces.push(Piece::Quoted),
+            Lexeme::Quoted(_) => pieces.push(Piece::Literal),
+            Lexeme::Comment(_) => {}
+            Lexeme::Versioned(_) => return None,
+        }
+    }
+    Some(pieces)
 }
 
 fn mysql(sql: &str) -> Option<&'static str> {
@@ -253,17 +273,7 @@ fn mysql(sql: &str) -> Option<&'static str> {
     if sql.contains('\\') {
         return None;
     }
-    let mut pieces = Vec::new();
-    for lexeme in mysql_lexemes(sql, true) {
-        match lexeme {
-            Lexeme::Code(code) => push_code(&mut pieces, code),
-            Lexeme::Quoted(text) if text.starts_with('`') => pieces.push(Piece::Quoted),
-            Lexeme::Quoted(_) => pieces.push(Piece::Literal),
-            Lexeme::Comment(_) => {}
-            // The server's version decides whether this one is code.
-            Lexeme::Versioned(_) => return None,
-        }
-    }
+    let pieces = mysql_pieces(sql)?;
     let rest = skip(after(lone(&pieces)?, &["CREATE"])?, &["OR", "REPLACE"]);
     let rest = after(rest, &["TEMPORARY", "TABLE"])?;
     // A number can end inside what reads as one word here, as in `1.0SELECT` and `1.e5SELECT`, so
@@ -298,8 +308,9 @@ fn push_code<'a>(pieces: &mut Vec<Piece<'a>>, code: &'a str) {
     }
 }
 
-fn sql_server(sql: &str) -> Option<&'static str> {
-    let pieces: Vec<Piece<'_>> = code_tokens(sql)
+/// The pieces of `sql`, one T-SQL batch.
+pub(super) fn sql_server_pieces(sql: &str) -> Vec<Piece<'_>> {
+    code_tokens(sql)
         .into_iter()
         .filter_map(|(kind, text, _)| match kind {
             TsqlKind::Word => Some(Piece::Word(text.as_bytes())),
@@ -308,7 +319,11 @@ fn sql_server(sql: &str) -> Option<&'static str> {
             TsqlKind::Punct => text.bytes().next().map(Piece::Symbol),
             TsqlKind::Space | TsqlKind::LineComment | TsqlKind::BlockComment => None,
         })
-        .collect();
+        .collect()
+}
+
+fn sql_server(sql: &str) -> Option<&'static str> {
+    let pieces = sql_server_pieces(sql);
     let [Piece::Word(name), body @ ..] = after(lone(&pieces)?, &["CREATE", "TABLE"])? else {
         return None;
     };
