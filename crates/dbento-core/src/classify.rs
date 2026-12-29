@@ -1573,13 +1573,15 @@ const SQLITE_ATOMIC: &[&str] = &[
     "REINDEX", "ANALYZE",
 ];
 
-/// Whether a script is one statement of a kind that runs in a single transaction. CALL, DO and
-/// the CONCURRENTLY forms commit as they go, so a cancel leaves their earlier steps in place.
+/// Whether a script is one statement of a kind that runs in a single transaction, or a COMMIT of
+/// one, which a cancel rolls back. CALL, DO and the CONCURRENTLY forms commit as they go, so a
+/// cancel leaves their earlier steps in place.
 fn pg_is_atomic(parsed: &pg_query::ParseResult) -> bool {
     let [only] = parsed.protobuf.stmts.as_slice() else {
         return false;
     };
     match only.stmt.as_ref().and_then(|n| n.node.as_ref()) {
+        Some(NodeEnum::TransactionStmt(t)) => pg_commits(t),
         Some(
             NodeEnum::SelectStmt(_)
             | NodeEnum::InsertStmt(_)
@@ -1595,6 +1597,24 @@ fn pg_is_atomic(parsed: &pg_query::ParseResult) -> bool {
         Some(NodeEnum::AlterTableStmt(s)) => !s.cmds.iter().any(pg_detaches_partition),
         _ => false,
     }
+}
+
+/// Whether this is a COMMIT or END, with or without AND CHAIN, of the session's own transaction.
+fn pg_commits(t: &pg_query::protobuf::TransactionStmt) -> bool {
+    use pg_query::protobuf::TransactionStmtKind as Kind;
+    matches!(Kind::try_from(t.kind), Ok(Kind::TransStmtCommit))
+}
+
+/// Whether `sql` on Postgres is one COMMIT or END; see `pg_commits`.
+pub(crate) fn is_pg_commit(sql: &str) -> bool {
+    let commit = |parsed: &pg_query::ParseResult| {
+        let [only] = parsed.protobuf.stmts.as_slice() else {
+            return false;
+        };
+        let node = only.stmt.as_ref().and_then(|n| n.node.as_ref());
+        matches!(node, Some(NodeEnum::TransactionStmt(t)) if pg_commits(t))
+    };
+    with_pg_tree(sql, commit).unwrap_or(false)
 }
 
 /// Whether an ALTER TABLE command is a DETACH PARTITION, which may be CONCURRENTLY or FINALIZE.
@@ -2167,6 +2187,9 @@ mod cancel_tests {
                 "DROP INDEX i",
                 "ALTER TABLE t ADD COLUMN b int, DROP COLUMN a",
                 "ALTER TABLE t ATTACH PARTITION p DEFAULT",
+                "COMMIT",
+                "/* c */ end transaction;",
+                "COMMIT WORK AND CHAIN",
             ],
         );
     }
@@ -2183,7 +2206,9 @@ mod cancel_tests {
                 "REINDEX TABLE CONCURRENTLY t",
                 "CLUSTER t",
                 "COPY t FROM '/tmp/x'",
-                "COMMIT",
+                "COMMIT PREPARED 'x'",
+                "PREPARE TRANSACTION 'x'",
+                "INSERT INTO t VALUES (1); COMMIT",
                 "CREATE INDEX CONCURRENTLY i ON t(a)",
                 "DROP INDEX CONCURRENTLY i",
                 "ALTER TABLE t DETACH PARTITION p",

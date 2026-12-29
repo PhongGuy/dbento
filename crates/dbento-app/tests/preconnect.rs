@@ -66,6 +66,23 @@ async fn a_read_only_connection_preconnects_read_only() {
     ));
 }
 
+/// The view may fire the handle before it reads `Connected`, and never one of an ended session.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cancel_handle_is_there_exactly_while_the_session_is_open() {
+    let fx = fixture("", "read_only = true");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    assert!(r.cancel_handle().is_none());
+    r.send(run_cmd(1, MANY, Some(10)));
+    assert!(matches!(next_event(&ev).await, Event::Connected { .. }));
+    assert!(r.cancel_handle().is_some());
+    until_event(&ev, |e| matches!(e, Event::ParkedAtCap { .. })).await;
+    // Cutting a read-only result closes its session.
+    r.send(Command::Stop { run_id: 1 });
+    until_event(&ev, |e| matches!(e, Event::Disconnected { .. })).await;
+    assert!(r.cancel_handle().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_connect_is_reported_and_the_next_run_retries() {
     let fx = fixture("", "");
