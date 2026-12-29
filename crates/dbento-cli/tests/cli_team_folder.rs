@@ -304,6 +304,201 @@ async fn a_read_member_with_a_colliding_edit_is_told_why_nothing_was_pulled() {
     );
 }
 
+const FILES: [&str; 3] = ["queries/a.sql", "queries/b.sql", "queries/c.sql"];
+const ASKED: &str = "Syncing would delete 3 files for the whole team: queries/a.sql, \
+                     queries/b.sql, queries/c.sql. Nothing was sent. Delete them for everyone, or \
+                     bring them back?";
+
+/// A joined folder whose three shared queries are gone.
+async fn emptied() -> Env {
+    let e = joined().await;
+    for path in FILES {
+        write(&e.ws.join(path), &format!("select '{path}';\n"));
+    }
+    let (code, _, stderr) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::remove_dir_all(e.ws.join("queries")).unwrap();
+    e
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// The code `said` offers, once the commands in it read as they should.
+#[track_caller]
+fn offered(said: &str) -> String {
+    let code = said.split("sync --delete ").nth(1).expect(said);
+    let code = code.split('"').next().unwrap().to_owned();
+    assert_eq!(code.len(), 8, "{said}");
+    let hint = format!(
+        "Run \"dbento team sync --delete {code}\" to delete them for everyone, or \"dbento team \
+         sync --bring-back\" to get them back."
+    );
+    assert!(said.contains(&hint), "{said}");
+    code
+}
+
+impl Env {
+    fn origin_files(&self) -> Vec<String> {
+        let list = ["ls-tree", "-r", "--name-only", "main", "queries"];
+        let list = git(&self.bare, &list);
+        list.lines().map(str::to_owned).collect()
+    }
+
+    /// `sync` with `flags`, at a terminal where `answer` is typed when there is one. One that goes
+    /// on for a minute is stopped and has no exit code.
+    async fn sync_and_answer(&self, flags: &[&str], answer: Option<&str>) -> (i32, String, String) {
+        let mut cmd = crate::common::dbento();
+        cmd.env("DBENTO_STATE_DIR", &self.state)
+            .env("DBENTO_TEST_TOKEN_STORE", "memory")
+            .env("DBENTO_TEST_TEAM_TOKEN", &self.tok)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["team", "--workspace", self.ws.to_str().unwrap(), "sync"])
+            .args(flags)
+            .timeout(Duration::from_secs(60));
+        if let Some(answer) = answer {
+            cmd.env("DBENTO_TEST_ASSUME_TTY", "1").write_stdin(answer);
+        }
+        let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_script_s_sync_stops_at_missing_files_until_it_is_given_their_code() {
+    let e = emptied().await;
+    let (code, stdout, stderr) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!(code, 6, "{stderr}");
+    assert!(
+        stderr.starts_with(&format!("error: {ASKED} Run ")),
+        "{stderr}"
+    );
+    assert_eq!(stdout, "");
+    let first = offered(&stderr);
+
+    // Other files are missing by now, so the first code answers nothing.
+    std::fs::remove_file(e.ws.join(".gitignore")).unwrap();
+    let (code, _, stderr) = e.run(Some(&e.tok), &["sync", "--delete", &first]).await;
+    assert_eq!(code, 6, "{stderr}");
+    let old = "The files changed since that code was shown.\nerror: Syncing would delete 4 files";
+    assert!(stderr.starts_with(old), "{stderr}");
+    let second = offered(&stderr);
+    assert_ne!(first, second);
+    assert_eq!(e.origin_files(), FILES);
+
+    let (code, stdout, stderr) = e.run(Some(&e.tok), &["sync", "--delete", &second]).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("synced acme/shared"), "{stdout}");
+    assert_eq!(e.origin_files(), [""; 0]);
+}
+
+#[tokio::test]
+async fn bring_back_restores_the_files_and_syncs_unless_something_is_in_the_way() {
+    let e = emptied().await;
+    write(&e.ws.join("queries/a.sql/own.wal"), "mine\n");
+    write(&e.ws.join("snippets/new.sql"), "new\n");
+    let (code, stdout, stderr) = e.run(Some(&e.tok), &["sync", "--bring-back"]).await;
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(stdout, "", "nothing was synced");
+    assert!(
+        stderr.starts_with("error: queries/a.sql is in the way of the files to bring back."),
+        "{stderr}"
+    );
+    assert!(!origin_has(&e.bare, "snippets/new.sql", "new\n"));
+    std::fs::remove_dir_all(e.ws.join("queries")).unwrap();
+    let (code, stdout, stderr) = e.run(Some(&e.tok), &["sync", "--bring-back"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "brought back 3 files\nsynced acme/shared\n");
+    let query = std::fs::read_to_string(e.ws.join("queries/a.sql")).unwrap();
+    assert_eq!(query, "select 'queries/a.sql';\n");
+    assert_eq!(e.origin_files(), FILES);
+
+    // One file alone would go without a question.
+    std::fs::remove_file(e.ws.join("queries/b.sql")).unwrap();
+    for said in ["brought back 1 file", "nothing to bring back"] {
+        let (code, stdout, stderr) = e.run(Some(&e.tok), &["sync", "--bring-back"]).await;
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout, format!("{said}\nsynced acme/shared\n"));
+    }
+    assert_eq!(e.origin_files(), FILES);
+}
+
+#[tokio::test]
+async fn at_a_terminal_the_sync_asks_and_only_yes_deletes() {
+    let e = emptied().await;
+    for no in ["n\n", "\n"] {
+        let (code, _, stderr) = e.sync_and_answer(&[], Some(no)).await;
+        assert_eq!(code, 6, "{stderr}");
+        let lines = "  queries/a.sql\n  queries/b.sql\n  queries/c.sql\n\
+                     Delete these 3 files for the whole team? [y/N]";
+        assert!(stderr.starts_with(&format!("{ASKED}\n{lines}")), "{stderr}");
+        offered(&stderr);
+        assert_eq!(e.origin_files(), FILES);
+    }
+    let (code, stdout, stderr) = e.sync_and_answer(&[], Some("y\n")).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("synced acme/shared"), "{stdout}");
+    assert_eq!(e.origin_files(), [""; 0]);
+}
+
+#[tokio::test]
+async fn the_answers_exclude_each_other_and_watch() {
+    let e = joined().await;
+    let (code, _, stderr) = e.run(Some(&e.tok), &["sync", "--delete", "3f9a1c2e"]).await;
+    assert_eq!(code, 0, "nothing had to be asked: {stderr}");
+    for flags in [
+        &["--watch", "--delete", "3f9a1c2e"][..],
+        &["--watch", "--bring-back"],
+        &["--bring-back", "--delete", "3f9a1c2e"],
+    ] {
+        let all = [&["sync"][..], flags].concat();
+        let (code, _, stderr) = e.run(Some(&e.tok), &all).await;
+        assert_eq!(code, 3, "{flags:?}: {stderr}");
+    }
+    let (_, help, _) = team(&e.state, None, &["sync", "--help"], "").await;
+    assert!(help.contains("exit code 6"), "{help}");
+}
+
+#[tokio::test]
+async fn keeping_mine_in_an_emptied_folder_asks_about_the_rest() {
+    let e = emptied().await;
+    git(&e.ws, &["checkout", "-q", "HEAD", "--", "queries"]);
+    let mate = e.root.path().join("mate");
+    git(&mate, &["pull", "-q", "--rebase", "origin", "main"]);
+    write(&mate.join("queries/a.sql"), "theirs\n");
+    git(&mate, &["commit", "-q", "-am", "mate"]);
+    git(&mate, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    write(&e.ws.join("queries/a.sql"), "mine\n");
+    assert_eq!(e.run(Some(&e.tok), &["sync"]).await.0, 4);
+    std::fs::remove_dir_all(e.ws.join("queries")).unwrap();
+    let keep = ["resolve", "queries/a.sql", "--keep-mine"];
+    let (code, _, stderr) = e.run(Some(&e.tok), &keep).await;
+    assert_eq!(code, 6, "{stderr}");
+    let asked = "error: Syncing would delete 2 files for the whole team: queries/b.sql, ";
+    assert!(stderr.starts_with(asked), "{stderr}");
+    offered(&stderr);
+    assert_eq!(e.origin_files(), FILES);
+}
+
+#[tokio::test]
+async fn watch_prints_the_question_and_stops() {
+    let e = emptied().await;
+    let (code, _, stderr) = e.sync_and_answer(&["--watch"], None).await;
+    assert_eq!(code, 6, "{stderr}");
+    assert!(stderr.contains(&format!("error: {ASKED} Run ")), "{stderr}");
+    offered(&stderr);
+    assert_eq!(e.origin_files(), FILES);
+}
+
 fn origin_has(bare: &Path, rel: &str, text: &str) -> bool {
     Command::new("git")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")

@@ -11,12 +11,13 @@ use dbento_core::paths::StatePaths;
 use dbento_core::{
     ApiError, BindingRecord, CloneError, ConflictFile, ConflictKind, ConflictStore, FolderSync,
     FolderSyncError, GitError, GitOptions, JoinError, Refusal, Resolution, ServerUrl, SyncError,
-    SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamFile, TeamResolveError, TeamSync,
-    TokenStore, WatchEvent, WorkspaceWatcher, secret_env_var, team_join, team_resolve, team_sync,
-    unpushed,
+    SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile, TeamResolveError,
+    TeamSync, TokenStore, WatchEvent, WorkspaceWatcher, display_key, secret_env_var,
+    team_bring_back, team_join, team_resolve, team_sync, unpushed,
 };
 
 use crate::Exit;
+use crate::confirm::{confirm, stdin_is_terminal};
 use crate::interrupt::Interrupt;
 use crate::team::{api_failed, failed};
 
@@ -91,12 +92,98 @@ pub(crate) fn status(tokens: &dyn TokenStore, paths: &StatePaths, dir: &Path) ->
     Exit::Ok
 }
 
-/// One sync of the folder bound at or around `dir`.
-pub(crate) fn sync(tokens: &dyn TokenStore, paths: &StatePaths, dir: &Path) -> Exit {
-    match team_sync(tokens, paths, dir, &GitOptions::new()) {
-        Ok(done) => print_sync(paths, &done),
-        Err(e) => sync_failed(&e),
+/// What a sync does about missing files of the team's that it would have to ask about.
+pub(crate) enum Answer {
+    /// Asks at a terminal, and stops elsewhere.
+    Ask,
+    /// Deletes those the code was shown for, and asks about any others.
+    Delete(String),
+    /// Puts every missing file back before it syncs.
+    BringBack,
+}
+
+/// One sync of the folder bound at or around `dir`. A yes counts for one try, so whatever goes
+/// missing meanwhile is asked about again.
+pub(crate) async fn sync(
+    tokens: &dyn TokenStore,
+    paths: &StatePaths,
+    dir: &Path,
+    answer: Answer,
+) -> Exit {
+    let mut code = None;
+    match answer {
+        Answer::Ask => {}
+        Answer::Delete(given) => code = Some(given),
+        Answer::BringBack => match team_bring_back(paths, dir, &GitOptions::new()) {
+            Ok(back) => match back.len() {
+                0 => println!("nothing to bring back"),
+                1 => println!("brought back 1 file"),
+                n => println!("brought back {n} files"),
+            },
+            Err(e) => return sync_failed(&e),
+        },
     }
+    let mut base = GitOptions::new();
+    let mut interrupt = None;
+    loop {
+        let e = match team_sync(tokens, paths, dir, &base) {
+            Ok(done) => return print_sync(paths, &done),
+            Err(e) => e,
+        };
+        let FolderSyncError::Sync(SyncError::Unconfirmed { deletes, .. }) = &e else {
+            return sync_failed(&e);
+        };
+        if let Some(code) = code.take() {
+            if code == deletes.code() {
+                base = GitOptions::new().delete_for_everyone(deletes.clone());
+                continue;
+            }
+            eprintln!("The files changed since that code was shown.");
+        }
+        if !stdin_is_terminal() {
+            return unanswered(&e, deletes);
+        }
+        // It takes over the signals for the rest of the process, so once is enough.
+        let interrupt = match interrupt.take().map_or_else(Interrupt::install, Ok) {
+            Ok(installed) => interrupt.insert(installed),
+            Err(e) => return failed(e),
+        };
+        eprintln!("{e}");
+        let files = deletes.paths();
+        for path in &files {
+            eprintln!("  {}", display_key(path));
+        }
+        let question = match files.len() {
+            0 => "Sync anyway?".to_owned(),
+            1 => "Delete this file for the whole team?".to_owned(),
+            n => format!("Delete these {n} files for the whole team?"),
+        };
+        if !confirm(&question, false, interrupt).await {
+            eprintln!("{}", how_to_answer(deletes));
+            return Exit::Unconfirmed;
+        }
+        base = GitOptions::new().delete_for_everyone(deletes.clone());
+    }
+}
+
+/// Prints the question `e` about `deletes` where nobody is there to answer it.
+fn unanswered(e: &dyn std::fmt::Display, deletes: &TeamDeletes) -> Exit {
+    eprintln!("error: {e} {}", how_to_answer(deletes));
+    Exit::Unconfirmed
+}
+
+/// The commands that answer the question about `deletes`.
+fn how_to_answer(deletes: &TeamDeletes) -> String {
+    let (delete, back) = match deletes.paths().len() {
+        0 => ("sync anyway", "them"),
+        1 => ("delete it for everyone", "it"),
+        _ => ("delete them for everyone", "them"),
+    };
+    format!(
+        "Run \"dbento team sync --delete {}\" to {delete}, or \"dbento team sync --bring-back\" to \
+         get {back} back.",
+        deletes.code()
+    )
 }
 
 /// Settles conflicted `rel`; keeping mine syncs right after.
@@ -218,8 +305,8 @@ fn print_conflicts(paths: &StatePaths, dir: &Path, files: &[ConflictFile]) {
     println!("settle each with: dbento team resolve <path> --keep-mine | --take-theirs");
 }
 
-/// Keeps the folder bound at or around `dir` in sync until Ctrl-C, a sign-out or missing git,
-/// printing each new end state.
+/// Keeps the folder bound at or around `dir` in sync until Ctrl-C, a sign-out, missing git or a
+/// question, printing each new end state.
 pub(crate) fn watch(tokens: Arc<dyn TokenStore>, paths: &StatePaths, dir: &Path) -> Exit {
     let data = match TeamFile::new(&paths.team).load() {
         Ok(data) => data,
@@ -278,6 +365,7 @@ pub(crate) fn watch(tokens: Arc<dyn TokenStore>, paths: &StatePaths, dir: &Path)
     match code.load(Ordering::SeqCst) {
         c if c == Exit::SignedOut as i32 => Exit::SignedOut,
         c if c == Exit::Failed as i32 => Exit::Failed,
+        c if c == Exit::Unconfirmed as i32 => Exit::Unconfirmed,
         _ => Exit::Ok,
     }
 }
@@ -345,6 +433,10 @@ impl Printer {
                 );
                 self.code.store(Exit::SignedOut as i32, Ordering::SeqCst);
             }
+            (SyncState::Unconfirmed(deletes), _, _) => {
+                let exit = unanswered(deletes, deletes);
+                self.code.store(exit as i32, Ordering::SeqCst);
+            }
             (SyncState::GitMissing, _, _) => {
                 eprintln!("error: git is not installed");
                 self.code.store(Exit::Failed as i32, Ordering::SeqCst);
@@ -375,6 +467,9 @@ fn sync_failed(e: &FolderSyncError) -> Exit {
         }
         FolderSyncError::Api(api) => api_failed(api),
         FolderSyncError::Sync(SyncError::Git(GitError::Missing)) => git_missing(),
+        FolderSyncError::Sync(asked @ SyncError::Unconfirmed { deletes, .. }) => {
+            unanswered(asked, deletes)
+        }
         _ => failed(e),
     }
 }

@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use dbento_core::file_look::{Look, too_many_files};
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    BindingRecord, ConflictStore, GitOptions, SyncConfig, SyncState, SyncStatus, TeamFile,
-    TeamSync, TokenStore,
+    BindingRecord, ConflictStore, GitOptions, SyncConfig, SyncState, SyncStatus, TeamDeletes,
+    TeamFile, TeamSync, TokenStore,
 };
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Subscription, Task};
 
@@ -259,6 +259,20 @@ impl TeamSession {
     pub fn retry(&self) {
         if let Some(sync) = &self.sync {
             sync.retry();
+        }
+    }
+
+    /// Answers the question `asked` with yes: its files go for the whole team.
+    pub fn delete_for_everyone(&self, asked: &TeamDeletes) {
+        if let Some(sync) = &self.sync {
+            sync.delete_for_everyone(asked.clone());
+        }
+    }
+
+    /// Puts every missing file of the team's back in the folder.
+    pub fn bring_back(&self) {
+        if let Some(sync) = &self.sync {
+            sync.bring_back();
         }
     }
 

@@ -14,7 +14,7 @@ const NAMED: usize = 3;
 
 /// What SQLite adds to a database's name for the log beside it. That may hold rows the database
 /// does not have yet, and beside another database it damages that.
-const LOGS: [&[u8]; 2] = [b"-wal", b"-journal"];
+pub(super) const LOGS: [&[u8]; 2] = [b"-wal", b"-journal"];
 
 /// Paths to look others up against: two meet when they are equal or one is a folder holding the
 /// other, as a local file `x` does against an incoming `x/y`.

@@ -15,6 +15,7 @@ use dbento_core::{
 };
 
 use crate::secret::read_secret;
+use crate::team_folder::Answer;
 use crate::{Exit, team_folder};
 
 #[derive(clap::Subcommand)]
@@ -71,10 +72,21 @@ pub(crate) enum TeamCommand {
     /// Show the folder's team binding, account and sync state, without calling the server.
     Status,
     /// Save, pull and push the folder once.
+    ///
+    /// When many of the team's files, or `dbento.toml`, are missing from the folder, the sync asks
+    /// before it deletes them for the whole team. Without a terminal, and with `--watch`, it stops
+    /// there with exit code 6 and prints the two commands that answer.
     Sync {
         /// Keep syncing on every save and server change until Ctrl-C.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["delete", "bring_back"])]
         watch: bool,
+        /// Delete the missing files for the whole team. The code comes from the question, and
+        /// counts only for the files that one named.
+        #[arg(long, value_name = "CODE", conflicts_with = "bring_back")]
+        delete: Option<String>,
+        /// Put every missing file of the team's back first, a single one too.
+        #[arg(long)]
+        bring_back: bool,
     },
     /// Settle one conflicted path, keeping your saved copy or the server's side.
     Resolve {
@@ -97,7 +109,7 @@ pub(crate) enum TeamCommand {
 
 /// Runs one team command. Every failure is printed here as `error: <message>`, so this never
 /// hands an error back to `main`.
-pub(crate) fn run(workspace: Option<&Path>, cmd: TeamCommand) -> Exit {
+pub(crate) async fn run(workspace: Option<&Path>, cmd: TeamCommand) -> Exit {
     let Some(paths) = StatePaths::from_env() else {
         return failed("cannot find a state directory; set DBENTO_STATE_DIR");
     };
@@ -129,11 +141,22 @@ pub(crate) fn run(workspace: Option<&Path>, cmd: TeamCommand) -> Exit {
             Ok(dir) => team_folder::status(tokens.as_ref(), &paths, &dir),
             Err(e) => failed(e),
         },
-        TeamCommand::Sync { watch } => match folder() {
-            Ok(dir) if watch => team_folder::watch(tokens, &paths, &dir),
-            Ok(dir) => team_folder::sync(tokens.as_ref(), &paths, &dir),
-            Err(e) => failed(e),
-        },
+        TeamCommand::Sync {
+            watch,
+            delete,
+            bring_back,
+        } => {
+            let answer = match delete {
+                Some(code) => Answer::Delete(code),
+                None if bring_back => Answer::BringBack,
+                None => Answer::Ask,
+            };
+            match folder() {
+                Ok(dir) if watch => team_folder::watch(tokens, &paths, &dir),
+                Ok(dir) => team_folder::sync(tokens.as_ref(), &paths, &dir, answer).await,
+                Err(e) => failed(e),
+            }
+        }
         TeamCommand::Resolve {
             path, keep_mine, ..
         } => match folder() {

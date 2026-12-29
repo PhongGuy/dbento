@@ -406,6 +406,8 @@ mod unix {
 
     use dbento_core::{CancelFlag, SAVE_MESSAGE, commit_pending, unpushed};
 
+    use crate::support::{Settled, alone};
+
     /// `case` pattern of the one call that changes the disk.
     const LAND: &str = "*' --no-overwrite-ignore '*";
 
@@ -530,8 +532,14 @@ mod unix {
     }
 
     /// One sync of a copy of `ready` whose call number `at` meets `fault` before or after it did
-    /// its work, then a sound sync.
-    fn one_fault(ready: &Sandbox, route: Route, at: usize, fault: Fault, after: bool) -> Met {
+    /// its work, then a sound sync unless one settled the same disk before.
+    fn one_fault(
+        (ready, settled): (&Sandbox, &Settled),
+        route: Route,
+        at: usize,
+        fault: Fault,
+        after: bool,
+    ) -> Met {
         let sb = ready.copy(&["w", "mate"]);
         let w = sb.path().join("w");
         let work = if after { "\"$real\" \"$@\";" } else { "" };
@@ -572,9 +580,11 @@ mod unix {
         );
         let head = sb.git(&w, &["rev-parse", "--symbolic-full-name", "HEAD"]);
         assert_eq!(head.trim(), "refs/heads/main", "{what}");
-        let next = sync(&sb, &w, &sb.options(), route.role());
-        assert!(next.is_ok(), "{what}, then {next:?}");
-        route.check(&sb, &w, &what);
+        if settled.is_new(&sb, &w) {
+            let next = sync(&sb, &w, &sb.options(), route.role());
+            assert!(next.is_ok(), "{what}, then {next:?}");
+            route.check(&sb, &w, &what);
+        }
         let calls = read(sb.path(), "n").unwrap_or_default();
         let hit = mark.exists();
         let timed = matches!(fault, Fault::TimedOut(_));
@@ -683,9 +693,10 @@ mod unix {
             Route::FastForward | Route::Clean | Route::Reader => 0,
         };
         let (next, runs) = (AtomicUsize::new(skipped), AtomicUsize::new(0));
+        let settled = Settled::default();
         let run = |at, fault, after| {
             runs.fetch_add(1, Ordering::SeqCst);
-            one_fault(&ready, route, at, fault, after)
+            one_fault((&ready, &settled), route, at, fault, after)
         };
         std::thread::scope(|s| {
             for _ in 0..8 {
@@ -718,29 +729,30 @@ mod unix {
         });
         let runs = runs.into_inner();
         println!(
-            "{route:?}: {runs} runs for {} calls, {skipped} shared",
-            calls.len()
+            "{route:?}: {runs} runs for {} calls, {skipped} shared, {} disks",
+            calls.len(),
+            settled.len()
         );
     }
 
     #[test]
     fn no_call_of_a_fast_forward_can_lose_anything() {
-        every_call(Route::FastForward);
+        alone(|| every_call(Route::FastForward));
     }
 
     #[test]
     fn no_call_of_a_clean_pull_can_lose_anything() {
-        every_call(Route::Clean);
+        alone(|| every_call(Route::Clean));
     }
 
     #[test]
     fn no_call_of_a_conflicting_pull_can_lose_anything() {
-        every_call(Route::Conflict);
+        alone(|| every_call(Route::Conflict));
     }
 
     #[test]
     fn no_call_of_a_reader_s_pull_can_lose_anything() {
-        every_call(Route::Reader);
+        alone(|| every_call(Route::Reader));
     }
 
     /// Files as both sides hold them, `HALF` as a landing stopped midway leaves them. My saved
