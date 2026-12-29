@@ -360,3 +360,19 @@ mod duck {
         assert_eq!(told, [true, false, false, false, true]);
     }
 }
+
+/// The parser calls a COMMIT no write, yet a stopped one decides over the whole transaction.
+#[test]
+fn a_stopped_postgres_commit_says_that_nothing_was_saved() {
+    let after = |sql, can_persist| {
+        let end = StatementEnd::Failed(ExecuteError::Cancelled);
+        let pg = Some(Engine::Postgres);
+        Aftermath::of(&end, pg, Some(Writes::No), can_persist, sql)
+    };
+    assert_eq!(after("COMMIT", true), Aftermath::NotSaved);
+    assert!(matches!(
+        after("COMMIT PREPARED 'x'", true),
+        Aftermath::Unsure(_)
+    ));
+    assert_eq!(after("SELECT 1", false), Aftermath::Plain, "a read");
+}

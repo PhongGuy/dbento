@@ -609,7 +609,7 @@ async fn run_script(
                 if let Some(after) =
                     settles_earlier(trail, engine, &e, text, continues, script.failed_settling())
                 {
-                    let unsure = after.and_then(|n| trail.unsure_of(n, engine, &e));
+                    let unsure = after.and_then(|n| trail.unsure_late(n, engine, &e));
                     settled = Some(Late {
                         after,
                         error: e,

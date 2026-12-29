@@ -823,9 +823,12 @@ pub enum WriteFate {
     Unknown,
 }
 
+/// What an unknown outcome of a write leaves to do.
+const WHOLE: &str = "the write may or may not have committed, so check before running it again";
+
 /// Why Dbento ended a session that a late stop could still have hit.
-const ENDED_FOR_STOP: &str =
-    "an earlier stop may still have reached the server and hit a later statement";
+const ENDED_FOR_STOP: &str = "an earlier stop could still arrive and hit what is sent next, so \
+                              this was not sent and the session was ended; try again";
 
 /// The text of `StopPending`: trying again only helps while the cancel can still be seen to land.
 fn stop_pending_text(stranded: bool) -> &'static str {
@@ -1005,8 +1008,6 @@ impl ExecuteError {
     /// stop surely undoes.
     pub fn unsure_write(&self, engine: Engine, sql: &str) -> Option<String> {
         const CHECK: &str = "check before running it again";
-        const WHOLE: &str = "the write may or may not have committed, so check before running it \
-                             again";
         if self.write_fate(engine, sql) != WriteFate::Unknown || self.write_unconfirmed() {
             return None;
         }
@@ -1074,6 +1075,16 @@ impl ExecuteError {
             | ExecuteError::AnswerLost { .. }
             | ExecuteError::IncompleteResult { .. } => None,
         }
+    }
+
+    /// [`unsure_write`](Self::unsure_write) for an error that a later settle or close told, which
+    /// may be another statement's: a stop then proves nothing about a COMMIT.
+    pub(crate) fn unsure_late_write(&self, engine: Engine, sql: &str) -> Option<String> {
+        let stopped = matches!(self, ExecuteError::Cancelled | ExecuteError::Timeout);
+        if stopped && engine == Engine::Postgres && crate::classify::is_pg_commit(sql) {
+            return Some(format!("{}; {WHOLE}", self.message_for(engine)));
+        }
+        self.unsure_write(engine, sql)
     }
 
     /// The whole text for the write `sql` on `engine` when this error is a stop that surely undid
@@ -3191,6 +3202,13 @@ impl Session {
     /// None on other engines.
     pub fn lost_block(&self) -> Option<&'static str> {
         self.unconfirmed.lost_block()
+    }
+
+    /// Why Dbento itself ended the session, when no transaction was lost with it: an earlier stop
+    /// could still have hit the next statement. Always None on engines other than Postgres.
+    pub fn ended_for_stop(&self) -> Option<ExecuteError> {
+        let ended = matches!(&self.inner, SessionInner::Postgres(d) if d.ended_for_stop());
+        ended.then(ExecuteError::ended_for_stop)
     }
 
     /// Opens a transaction block. Refused on an engine without manual transactions, then on a

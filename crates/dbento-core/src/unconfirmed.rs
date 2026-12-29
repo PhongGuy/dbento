@@ -209,11 +209,11 @@ impl Unconfirmed {
     }
 
     /// Passes a driver's answer on, turning the first `SessionClosed` or end for an earlier stop
-    /// after an unconfirmed statement into `WriteUnconfirmed`. `StoppedAtDrainCap` says that the writes were rolled back,
-    /// so it becomes that too while a COMMIT is unconfirmed. What else a lost MySQL block or a
-    /// stopped read-only statement left behind is told as `with_fate` says. An `Ok` changes
-    /// nothing; see `done` and `next`. Nor does a `StopPending`, which tells of no earlier
-    /// statement.
+    /// after an unconfirmed statement into `WriteUnconfirmed`. `StoppedAtDrainCap` says that the
+    /// writes were rolled back, so it becomes that too while a COMMIT is unconfirmed. What else a
+    /// lost MySQL block or a stopped read-only statement left behind is told as `with_fate` says.
+    /// An `Ok` changes nothing; see `done` and `next`. Nor does a `StopPending`, which tells of no
+    /// earlier statement.
     pub(crate) fn seen<T>(&mut self, r: Result<T, ExecuteError>) -> Result<T, ExecuteError> {
         r.map_err(|e| {
             // A stopped statement may run on, and so may one whose value could not be read or the

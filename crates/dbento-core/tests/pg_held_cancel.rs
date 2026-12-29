@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use dbento_core::{
     CancelHandle, Engine, ExecuteError, ExplainMode, ExplainRequest, IntrospectError, Limits,
-    Session, SessionOptions, TxnError, TxnState, explain_request,
+    Session, SessionOptions, TxnError, TxnState, WriteFate, explain_request,
 };
 
 use crate::dropped_first_step::{bounded, closed, polled_once, settled, until};
@@ -228,8 +228,8 @@ const REFUSED: &str = "an earlier stop may still reach the server, so this was n
 const STRANDED: &str = "an earlier stop may still reach the server, so this was not sent; commit \
                         or roll back this transaction";
 
-const ENDED: &str = "the session is closed: an earlier stop may still have reached the server and \
-                     hit a later statement";
+const ENDED: &str = "the session is closed: an earlier stop could still arrive and hit what is \
+                     sent next, so this was not sent and the session was ended; try again";
 
 /// Whether the session ended for a stop that nobody can place, and no transaction was lost with it.
 fn ended_for_the_stop(r: &Result<(), ExecuteError>) -> bool {
@@ -451,40 +451,46 @@ async fn a_cancel_whose_end_is_unknown_leaves_the_transaction_to_be_ended() {
 
 #[tokio::test]
 async fn a_commit_that_an_unknown_cancel_hit_says_so() {
-    bounded(async {
-        let mut held = held_with(soon_unknown()).await;
-        held.holder
-            .batch_execute(
-                "CREATE TABLE d(k int UNIQUE DEFERRABLE INITIALLY DEFERRED); \
+    for how in ["commit()", "COMMIT", "END", "COMMIT AND CHAIN"] {
+        bounded(a_commit_hit_by_an_unknown_cancel(how)).await;
+    }
+}
+
+/// `how` commits a row whose deferred trigger sleeps, and the cancel arrives in that sleep.
+async fn a_commit_hit_by_an_unknown_cancel(how: &str) {
+    let mut held = held_with(soon_unknown()).await;
+    held.holder
+        .batch_execute(
+            "CREATE TABLE d(k int UNIQUE DEFERRABLE INITIALLY DEFERRED); \
                  CREATE FUNCTION wait_there() RETURNS trigger LANGUAGE plpgsql AS \
                  $$BEGIN PERFORM pg_sleep(30); RETURN NULL; END$$; \
                  CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON d DEFERRABLE INITIALLY DEFERRED \
                  FOR EACH ROW EXECUTE FUNCTION wait_there()",
-            )
-            .await
-            .unwrap();
-        held.s.begin().await.unwrap();
-        run_all(&mut held.s, "INSERT INTO d VALUES (1)").await;
-        held.stop_too_late(Gated::Statement).await;
-        let r = only(&mut held.s, "SELECT 1").await;
-        assert!(stranded(&r), "{r:?}");
-        let (fx, proxy, pid) = (&held.fx, &held.proxy, &held.pid);
-        let (r, ()) = tokio::join!(held.s.commit(), async {
-            assert!(
-                backend(fx, pid, "wait_event = 'PgSleep'").await,
-                "the COMMIT never ran its trigger"
-            );
-            proxy.release();
-        });
+        )
+        .await
+        .unwrap();
+    held.s.begin().await.unwrap();
+    run_all(&mut held.s, "INSERT INTO d VALUES (1)").await;
+    held.stop_too_late(Gated::Statement).await;
+    let r = only(&mut held.s, "SELECT 1").await;
+    assert!(stranded(&r), "{r:?}");
+    let (fx, proxy, pid) = (&held.fx, &held.proxy, &held.pid);
+    let (r, ()) = tokio::join!(end(&mut held.s, how), async {
         assert!(
-            matches!(r, Err(TxnError::Session(ExecuteError::Cancelled))),
-            "{r:?}"
+            backend(fx, pid, "wait_event = 'PgSleep'").await,
+            "{how} never ran its trigger"
         );
-        let saved = held.fx.db.scalar("SELECT count(*)::text FROM d").await;
-        assert_eq!(saved.as_deref(), Some("0"));
-        closed(held.s).await.unwrap();
-    })
-    .await;
+        proxy.release();
+    });
+    let e = r.expect_err(how);
+    assert!(matches!(e, ExecuteError::Cancelled), "{how}: {e:?}");
+    let saved = held.fx.db.scalar("SELECT count(*)::text FROM d").await;
+    assert_eq!(saved.as_deref(), Some("0"), "{how}");
+    if how != "commit()" {
+        let fate = e.write_fate(Engine::Postgres, how);
+        assert_eq!(fate, WriteFate::NotSaved, "{how}");
+    }
+    closed(held.s).await.unwrap();
 }
 
 #[tokio::test]

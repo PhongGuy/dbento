@@ -12,10 +12,17 @@ use dbento_app::txn::{
     COMMIT_UNCONFIRMED, COMMIT_UNCONFIRMED_REFUSED, TXN_UNDONE, TXN_UNSURE, WRITE_UNCONFIRMED,
     refused_text,
 };
-use dbento_core::{CancelHandle, ExecuteError, TxnState};
+use dbento_core::{CancelHandle, ExecuteError, SessionOptions, TxnState};
 use std::time::Duration;
 
 const T: &str = "CREATE TABLE t(x);";
+
+/// A table `t` whose rows make their COMMIT sleep.
+const HELD_COMMIT: &str = "CREATE TABLE t(x int); \
+     CREATE FUNCTION hold() RETURNS trigger LANGUAGE plpgsql AS \
+     $$ BEGIN PERFORM pg_sleep(4); RETURN NULL; END $$; \
+     CREATE CONSTRAINT TRIGGER holds AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
+     FOR EACH ROW EXECUTE FUNCTION hold()";
 
 async fn run_done(ev: &async_channel::Receiver<Event>, id: u64) -> Vec<Event> {
     until_event(
@@ -630,6 +637,91 @@ async fn a_postgres_commit_that_fails_says_the_block_was_undone() {
     told_gone(&run_done(&ev, 1).await, TXN_UNDONE, "a deferred check");
 }
 
+/// A COMMIT that the server stopped was rolled back, and the Commit button says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_postgres_commit_that_the_server_stopped_says_that_nothing_was_saved() {
+    let (db, _dir, spec) = pg_spec("").await;
+    let admin = db.admin().await;
+    admin.batch_execute(HELD_COMMIT).await.unwrap();
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(manual_cmd(1, "INSERT INTO t VALUES (1)", false));
+    run_done(&ev, 1).await;
+    r.send(Command::Commit);
+    sleeping_in(&db, "%COMMIT%").await;
+    admin
+        .batch_execute(
+            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+             WHERE application_name = 'dbento' AND datname = current_database()",
+        )
+        .await
+        .unwrap();
+    let (seen, _) = until_event(&ev, |e| matches!(e, Event::TransactionFailed { .. })).await;
+    assert_eq!(
+        txn_failures(&seen),
+        [(
+            "the statement timed out; the transaction was rolled back, so nothing was saved",
+            false
+        )]
+    );
+    assert_eq!(next_report(&ev).await.0, TxnState::Idle);
+    wait_scalar(&db, "SELECT count(*) FROM t", "0").await;
+}
+
+/// Waits 200 ms for a cancel's hang-up in place of a minute.
+fn soon_unknown(options: &mut SessionOptions) {
+    options.bounds.cancel_watch = Some(Duration::from_millis(200));
+}
+
+/// Nothing was open to lose, so whatever meets the end names the stop and no lost transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ended_for_a_stop_never_speaks_of_a_lost_transaction() {
+    const ENDED: &str = "the session is closed: an earlier stop could still arrive and hit what \
+                         is sent next, so this was not sent and the session was ended; try again";
+    for next in ["a manual run", "a run", "a lookup"] {
+        let (db, _dir, spec, relay) = relayed_pg_spec().await;
+        let holder = db.admin().await;
+        holder
+            .batch_execute("CREATE TABLE t(x int); SELECT pg_advisory_lock(42)")
+            .await
+            .unwrap();
+        let tuning = RunnerTuning {
+            options: soon_unknown,
+            ..RunnerTuning::default()
+        };
+        let r = spawn_tuned(&here(), spec, tuning);
+        let ev = r.events();
+        r.send(run_cmd(1, "SELECT pg_advisory_xact_lock_shared(42)", None));
+        let waits = "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'dbento' \
+                     AND datname = current_database() AND wait_event_type = 'Lock'";
+        wait_scalar(&db, waits, "1").await;
+        relay.swallow();
+        r.cancel_handle().unwrap().cancel();
+        relay.swallowed().await;
+        relay.stop_swallowing();
+        holder
+            .batch_execute("SELECT pg_advisory_unlock(42)")
+            .await
+            .unwrap();
+        run_done(&ev, 1).await;
+        r.send(match next {
+            "a manual run" => manual_cmd(2, "SELECT 1", false),
+            "a run" => run_cmd(2, "SELECT 1", None),
+            _ => Command::Target {
+                rel: dbento_core::RelationRef::new("public", "t"),
+            },
+        });
+        let (seen, _) = until_event(&ev, |e| matches!(e, Event::Disconnected { .. })).await;
+        assert_eq!(disconnects(&seen), [ENDED], "{next}: {seen:?}");
+        r.send(run_cmd(3, "SELECT 1", None));
+        assert_eq!(
+            executed(&run_done(&ev, 3).await),
+            [0],
+            "{next}: no new session"
+        );
+    }
+}
+
 /// The CALL committed the block itself before it failed, so nothing may claim a rollback.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_that_committed_and_then_failed_leaves_the_block_unsure() {
@@ -885,17 +977,7 @@ async fn cut_commit(
     Vec<Event>,
 ) {
     let (db, dir, spec, relay) = relayed_pg_spec().await;
-    db.admin()
-        .await
-        .batch_execute(
-            "CREATE TABLE t(x int); \
-             CREATE FUNCTION hold() RETURNS trigger LANGUAGE plpgsql AS \
-             $$ BEGIN PERFORM pg_sleep(4); RETURN NULL; END $$; \
-             CREATE CONSTRAINT TRIGGER holds AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
-             FOR EACH ROW EXECUTE FUNCTION hold()",
-        )
-        .await
-        .unwrap();
+    db.admin().await.batch_execute(HELD_COMMIT).await.unwrap();
     let r = spawn_on(&here(), spec);
     r.send(run_cmd(1, sql, None));
     sleeping_in(&db, "%COMMIT%").await;

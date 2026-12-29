@@ -143,10 +143,17 @@ impl RunTrail {
     /// when none can be named any write that was cut, and with `last` also the last one executed.
     pub fn unsure(&self, engine: Engine, e: &ExecuteError, last: bool) -> Option<String> {
         if let Some(stmt) = self.blamed(e) {
-            return self.unsure_of(stmt, engine, e);
+            return self.unsure_late(stmt, engine, e);
         }
         let mut owed = self.writes.iter().filter(|w| w.cut || last);
-        owed.find_map(|w| e.unsure_write(engine, &w.sql))
+        owed.find_map(|w| e.unsure_late_write(engine, &w.sql))
+    }
+
+    /// As [`unsure_of`](Self::unsure_of), for an error that a settle told after `stmt` and that an
+    /// earlier statement may have left: a stop then keeps a COMMIT in doubt.
+    pub fn unsure_late(&self, stmt: usize, engine: Engine, e: &ExecuteError) -> Option<String> {
+        let write = self.writes.iter().find(|w| w.stmt == stmt)?;
+        e.unsure_late_write(engine, &write.sql)
     }
 
     /// As [`unsure`](Self::unsure), for an error `e` known to be `stmt`'s.
@@ -389,6 +396,27 @@ mod tests {
         // Once it ran to its end no late error is about it.
         reads.executed(3);
         assert_eq!(said(&reads, Engine::Mysql, true), None);
+    }
+
+    /// A settle may tell of an earlier statement, so its stop proves nothing about a COMMIT.
+    #[test]
+    fn a_late_stop_leaves_a_commit_in_doubt_and_its_own_does_not() {
+        let pg = Engine::Postgres;
+        let mut trail = RunTrail::default();
+        trail.executed(0);
+        trail.wrote(0, "COMMIT");
+        for e in [ExecuteError::Cancelled, ExecuteError::Timeout] {
+            let doubt = Some(format!(
+                "{e}; the write may or may not have committed, so check before running it again"
+            ));
+            let mut cut = trail.clone();
+            cut.cut(0);
+            cut.cut(1);
+            assert_eq!(trail.unsure(pg, &e, false), doubt, "blamed");
+            assert_eq!(cut.unsure(pg, &e, false), doubt, "nobody to blame");
+            assert_eq!(trail.unsure_of(0, pg, &e), None, "its own answer");
+            assert!(trail.undone_of(0, pg, &e).is_some(), "its own answer");
+        }
     }
 
     #[test]

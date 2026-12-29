@@ -2885,6 +2885,11 @@ impl PgDriver {
         Arc::clone(&lock(&self.owed).open)
     }
 
+    /// Whether the session was ended because nobody can place an earlier cancel.
+    pub(crate) fn ended_for_stop(&self) -> bool {
+        lock(&self.owed).ended_for_stop
+    }
+
     /// The session's transaction state; see `txn_state`.
     pub(crate) fn transaction_state(&self) -> TxnState {
         txn_state(&self.client, &self.owed, self.read_only)

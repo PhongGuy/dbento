@@ -187,8 +187,11 @@ impl Aftermath {
                 };
                 match e.unsure_write(engine, sql) {
                     Some(text) if can_persist => Aftermath::Unsure(text),
-                    // The engine is sure to undo what it stops, which only a write needs told.
-                    None if e.undone_write(engine, sql).is_some() && writes != Writes::No => {
+                    // The engine is sure to undo what it stops, which only a write needs told, or a
+                    // COMMIT, which is no write itself.
+                    None if e.undone_write(engine, sql).is_some()
+                        && (writes != Writes::No || can_persist) =>
+                    {
                         Aftermath::NotSaved
                     }
                     Some(_) | None => Aftermath::Plain,
