@@ -575,7 +575,7 @@ fn a_tab_left_out_keeps_its_filters_until_its_connection_is_back(cx: &mut TestAp
         .unwrap();
         cx.run_until_parked();
         let left: Vec<_> = session().left_out.into_iter().map(|l| l.tab).collect();
-        assert_eq!(left, [want.clone()], "{start}");
+        assert_eq!(left, std::slice::from_ref(&want), "{start}");
     }
 
     std::fs::write(&toml, declared).unwrap();
