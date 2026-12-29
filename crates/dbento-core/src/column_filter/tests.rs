@@ -94,6 +94,12 @@ fn contains_ignores_case_past_ascii() {
     assert!(text_passes("aab", "aaab"), "a partial match starts over");
     assert!(text_passes("100%", "100% wool"), "no wildcards");
     assert!(!text_passes("a_c", "abc"));
+    // A sigma is written otherwise at the end of a word.
+    assert!(text_passes("\u{39f}\u{3a3}", "\u{39f}\u{3a3}\u{391}"));
+    assert!(text_passes(
+        "\u{3bf}\u{3c3}",
+        "\u{3bb}\u{3cc}\u{3b3}\u{3bf}\u{3c2}"
+    ));
 }
 
 #[test]
@@ -184,6 +190,7 @@ fn order_is_refused_where_text_does_not_sort_like_the_values() {
         (Engine::Mysql, "enum('9','10')", None),
         (Engine::Mysql, "json", None),
         (Engine::Mssql, "datetimeoffset", None),
+        (Engine::Mssql, "uniqueidentifier", None),
         (Engine::Duckdb, "VARCHAR[]", None),
         (Engine::Mongodb, "objectId", None),
         (Engine::Mongodb, "timestamp", None),
@@ -209,7 +216,6 @@ fn order_is_refused_where_text_does_not_sort_like_the_values() {
         (Engine::Mysql, "varchar(20)", None),
         (Engine::Mysql, "datetime", None),
         (Engine::Mssql, "nvarchar", None),
-        (Engine::Mssql, "uniqueidentifier", None),
         (Engine::Duckdb, "TIMESTAMP WITH TIME ZONE", None),
         (Engine::Mongodb, "date", None),
         (Engine::Surrealdb, "datetime", None),
@@ -366,6 +372,8 @@ fn types_whose_cells_are_bytes_under_another_name_refuse_a_value() {
         (Engine::Mssql, "GEOMETRY"),
         (Engine::Mssql, "GEOGRAPHY"),
         (Engine::Mssql, "HIERARCHYID"),
+        (Engine::Mssql, "app.Point"),
+        (Engine::S3, "bytes"),
     ] {
         assert_eq!(
             CellTest::new(&equals, &column(name, None), Some(engine)),
@@ -393,4 +401,227 @@ fn plain_text_says_when_it_always_equals() {
     assert!(!equals(Engine::Mysql, "varchar") && !equals(Engine::Mysql, "blob"));
     // Only a value that reads as a number is asked for here; other text is searched.
     assert!(!equals(Engine::Mongodb, "int") && !equals(Engine::Redis, "string"));
+}
+
+/// Asserts that each cell passes `=` with its own text and sorts strictly after the one before.
+fn sorted(engine: Engine, name: &str, oid: Option<u32>, cells: &[&str]) {
+    let passes = |op, value: &str, cell| {
+        CellTest::new(
+            &ColumnTest::Cmp(op, value.into()),
+            &column(name, oid),
+            Some(engine),
+        )
+        .unwrap()
+        .passes(CellRef::Text(cell), false)
+    };
+    for (i, low) in cells.iter().enumerate() {
+        assert!(passes(Eq, low, low), "{engine:?} {name} = {low}");
+        for high in &cells[i + 1..] {
+            for (op, value, cell, want) in [
+                (Gt, low, high, true),
+                (Ge, low, high, true),
+                (Ne, low, high, true),
+                (Lt, low, high, false),
+                (Le, low, high, false),
+                (Eq, low, high, false),
+                (Lt, high, low, true),
+                (Le, high, low, true),
+                (Gt, high, low, false),
+                (Ge, high, low, false),
+            ] {
+                let got = passes(op, value, cell);
+                assert_eq!(got, want, "{engine:?} {name}: {cell} {op:?} {value}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_ordered_type_sorts_the_cells_its_driver_writes() {
+    let words = ["", "10", "9", "Z", "a", "ab"];
+    for oid in [18, 19, 25, 1043] {
+        sorted(Engine::Postgres, "text", Some(oid), &words);
+    }
+    for (engine, names) in [
+        (
+            Engine::Mysql,
+            ["CHAR", "VARCHAR", "TEXT", "VARCHAR"].as_slice(),
+        ),
+        (
+            Engine::Mssql,
+            &["VARCHAR(20)", "NVARCHAR(MAX)", "TEXT", "NTEXT"],
+        ),
+        (Engine::Duckdb, &["VARCHAR"]),
+        (Engine::Sqlite, &["TEXT", "VARCHAR(20)", "CLOB"]),
+        (Engine::Mongodb, &["string"]),
+        (Engine::Surrealdb, &["string"]),
+        (Engine::Dynamodb, &["S"]),
+        (Engine::S3, &["text"]),
+    ] {
+        for name in names {
+            sorted(engine, name, None, &words);
+        }
+    }
+
+    let dates = ["1969-12-31", "2024-02-29", "2024-10-01"];
+    sorted(Engine::Postgres, "date", Some(1082), &dates);
+    sorted(
+        Engine::Postgres,
+        "date",
+        Some(1082),
+        &["-infinity", "2024-02-29", "infinity"],
+    );
+    for engine in [Engine::Mysql, Engine::Mssql, Engine::Duckdb, Engine::Sqlite] {
+        sorted(engine, "DATE", None, &dates);
+    }
+
+    // A fraction is left out or cut short when it is zero, before an offset too.
+    let trimmed = [
+        "2024-01-02 03:04:05",
+        "2024-01-02 03:04:05.05",
+        "2024-01-02 03:04:05.5",
+        "2024-01-02 03:04:06",
+    ];
+    sorted(Engine::Postgres, "timestamp", Some(1114), &trimmed);
+    for name in ["TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS"] {
+        sorted(Engine::Duckdb, name, None, &trimmed);
+    }
+    let offset = |text: &str| trimmed.map(|cell| format!("{cell}{text}"));
+    for with in [offset("+00"), offset("-05"), offset("+05:30")] {
+        let cells = with.each_ref().map(String::as_str);
+        sorted(Engine::Postgres, "timestamptz", Some(1184), &cells);
+        sorted(Engine::Duckdb, "TIMESTAMP WITH TIME ZONE", None, &cells);
+    }
+    let fixed = [
+        "2024-01-02 03:04:05.000",
+        "2024-01-02 03:04:05.500",
+        "2024-01-02 13:04:05.000",
+    ];
+    for name in ["DATETIME", "SMALLDATETIME", "DATETIME2(3)"] {
+        sorted(Engine::Mssql, name, None, &fixed);
+    }
+    sorted(Engine::Mysql, "DATETIME", None, &fixed);
+    sorted(Engine::Mysql, "TIMESTAMP", None, &fixed);
+    sorted(
+        Engine::Surrealdb,
+        "datetime",
+        None,
+        &[
+            "1969-12-31T23:59:59.500000000Z",
+            "1970-01-01T00:00:00.000000000Z",
+            "1970-01-01T00:00:00.000000001Z",
+        ],
+    );
+    // As plain text the first of these would come last, since a dot sorts before a Z.
+    sorted(
+        Engine::S3,
+        "timestamp",
+        None,
+        &[
+            "2026-11-23T21:47:52Z",
+            "2026-11-23T21:47:52.5Z",
+            "2026-11-23T21:47:53Z",
+        ],
+    );
+    let isodates = [
+        "ISODate('1969-12-31T23:59:59.999Z')",
+        "ISODate('2024-01-02T03:04:05.000Z')",
+        "ISODate('2024-01-02T03:04:05.120Z')",
+    ];
+    for name in ["date", "mixed", "null"] {
+        sorted(Engine::Mongodb, name, None, &isodates);
+    }
+
+    let uuids = [
+        "0a000000-0000-4000-8000-000000000000",
+        "a0000000-0000-4000-8000-000000000000",
+        "b0000000-0000-4000-8000-000000000000",
+    ];
+    sorted(Engine::Postgres, "uuid", Some(2950), &uuids);
+    sorted(Engine::Duckdb, "UUID", None, &uuids);
+    sorted(Engine::Surrealdb, "uuid", None, &uuids);
+    // The char(n) cells carry the spaces that fill them.
+    for (engine, name, oid) in [
+        (Engine::Postgres, "bpchar", Some(1042)),
+        (Engine::Mssql, "CHAR(5)", None),
+        (Engine::Mssql, "NCHAR(5)", None),
+    ] {
+        sorted(engine, name, oid, &["10   ", "9    ", "a    ", "ab   "]);
+    }
+}
+
+#[test]
+fn a_mongodb_date_compares_by_the_text_inside_its_wrapper() {
+    let cell = "ISODate('2026-06-01T10:00:00.000Z')";
+    for name in ["date", "mixed", "null", ""] {
+        let p = |text| passes(Engine::Mongodb, name, text, cell, false);
+        assert!(
+            p(">2026-05-31") && p(">=2026") && p("<2026-06-02"),
+            "{name}"
+        );
+        assert!(!p(">2026-06-02") && !p("<2026-05-31"), "{name}");
+        assert!(p("=2026-06-01T10:00:00.000Z") && !p("!=2026-06-01T10:00:00.000Z"));
+        assert!(
+            p("=ISODate('2026-06-01T10:00:00.000Z')"),
+            "{name}: as shown"
+        );
+        assert!(
+            p("isodate") && p("06-01T10"),
+            "{name}: the whole cell is searched"
+        );
+    }
+    // Text beside the dates keeps its last letter, and text that looks like a date its wrapper.
+    assert!(!passes(Engine::Mongodb, "mixed", "=XYZ", "XY", false));
+    assert!(passes(Engine::Mongodb, "mixed", "=XYZ", "XYZ", false));
+    assert!(passes(Engine::Mongodb, "string", "<J", cell, false));
+    assert!(!passes(
+        Engine::Mongodb,
+        "string",
+        "=2026-06-01T10:00:00.000Z",
+        cell,
+        false
+    ));
+}
+
+#[test]
+fn padding_of_a_sql_server_char_does_not_count() {
+    for name in ["CHAR(5)", "NCHAR(5)"] {
+        let p = |text| passes(Engine::Mssql, name, text, "ab   ", false);
+        assert!(p("=ab") && !p("!=ab") && !p(">ab") && p("<=ab"), "{name}");
+    }
+    assert!(!passes(Engine::Mssql, "NVARCHAR(5)", "=ab", "ab ", false));
+}
+
+#[test]
+fn identifiers_ignore_letter_case() {
+    let (upper, lower) = (
+        "A0000000-0000-4000-8000-00000000000F",
+        "a0000000-0000-4000-8000-00000000000f",
+    );
+    let p = |engine, name, op, value: &str, cell| {
+        passes(engine, name, &format!("{op}{value}"), cell, false)
+    };
+    assert!(p(Engine::Mssql, "UNIQUEIDENTIFIER", "=", lower, upper));
+    assert!(!p(Engine::Mssql, "UNIQUEIDENTIFIER", "!=", lower, upper));
+    for (engine, name) in [(Engine::Duckdb, "UUID"), (Engine::Surrealdb, "uuid")] {
+        assert!(p(engine, name, "=", upper, lower), "{engine:?}");
+        assert!(p(engine, name, ">", "9F", lower), "{engine:?}");
+        assert!(p(engine, name, "<", "B", lower), "{engine:?}");
+    }
+    let test = ColumnTest::Cmp(Eq, upper.into());
+    assert!(
+        CellTest::new(&test, &column("uuid", Some(2950)), Some(Engine::Postgres))
+            .unwrap()
+            .passes(CellRef::Text(lower), false)
+    );
+    // SQLite keeps whatever text was stored and compares it as it is.
+    assert!(!p(Engine::Sqlite, "UUID", "=", upper, lower));
+}
+
+#[test]
+fn the_z_of_a_timestamp_does_not_count() {
+    let p = |text| passes(Engine::S3, "timestamp", text, "2026-11-23T21:47:52Z", false);
+    assert!(p("=2026-11-23T21:47:52") && p("=2026-11-23T21:47:52Z"));
+    assert!(p("<2026-11-23T21:47:52.5Z") && !p(">2026-11-23T21:47:52"));
+    assert!(p("52z"), "the whole cell is searched");
 }

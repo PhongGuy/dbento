@@ -247,8 +247,9 @@ const NUMBER_TYPES: [&str; 27] = [
     "year",
 ];
 /// Base names of types whose cells arrive as bytes on every engine that is not SQLite.
-const BYTES_TYPES: [&str; 8] = [
+const BYTES_TYPES: [&str; 9] = [
     "blob",
+    "bytes",
     "tinyblob",
     "mediumblob",
     "longblob",
@@ -258,7 +259,7 @@ const BYTES_TYPES: [&str; 8] = [
     "image",
 ];
 /// Base names of types whose text sorts like their values.
-const ORDERED_TYPES: [&str; 24] = [
+const ORDERED_TYPES: [&str; 23] = [
     "char",
     "varchar",
     "text",
@@ -282,7 +283,17 @@ const ORDERED_TYPES: [&str; 24] = [
     "timestamp_ms",
     "timestamp_ns",
     "uuid",
-    "uniqueidentifier",
+];
+/// Base names of timestamp types, whose text can end in a `Z`.
+const STAMP_TYPES: [&str; 8] = [
+    "datetime",
+    "datetime2",
+    "smalldatetime",
+    "timestamp",
+    "timestamptz",
+    "timestamp_s",
+    "timestamp_ms",
+    "timestamp_ns",
 ];
 
 /// How a column's cells compare.
@@ -292,14 +303,17 @@ enum Kind {
     Bool,
     /// Bytes, which only the NULL tests read.
     Bytes,
-    /// Text whose trailing spaces do not count.
-    Padded,
     /// Numbers; a column that is not `strict` can hold text beside them.
     Number { strict: bool },
     /// No useful type: numbers when both sides read as one, else text.
     Loose,
     /// Any other text; `ordered` when it sorts like the values it shows.
     Text { ordered: bool },
+}
+
+/// `name`, a lower-case type name, before its arguments and modifiers.
+fn base_name(name: &str) -> &str {
+    name.split(['(', ' ']).next().unwrap_or_default()
 }
 
 impl Kind {
@@ -311,7 +325,7 @@ impl Kind {
         if engine == Some(Engine::Redis) {
             return Kind::Loose;
         }
-        let base = name.split(['(', ' ']).next().unwrap_or_default();
+        let base = base_name(&name);
         if samples_types(engine) {
             Kind::of_sampled(base)
         } else if let Some(oid) = column.pg_type_oid() {
@@ -338,11 +352,10 @@ impl Kind {
         match oid {
             16 => Kind::Bool,
             17 => Kind::Bytes,
-            1042 => Kind::Padded,
             // int8, int2, int4, oid, float4, float8, numeric.
             20 | 21 | 23 | 26 | 700 | 701 | 1700 => Kind::Number { strict: true },
-            // "char", name, text, varchar, date, timestamp, timestamptz, uuid.
-            18 | 19 | 25 | 1043 | 1082 | 1114 | 1184 | 2950 => Kind::Text { ordered: true },
+            // "char", name, text, bpchar, varchar, date, timestamp, timestamptz, uuid.
+            18 | 19 | 25 | 1042 | 1043 | 1082 | 1114 | 1184 | 2950 => Kind::Text { ordered: true },
             _ => Kind::Text { ordered: false },
         }
     }
@@ -361,14 +374,15 @@ impl Kind {
     }
 
     fn of_declared(base: &str, engine: Option<Engine>) -> Kind {
-        let (mysql, mssql) = (engine == Some(Engine::Mysql), engine == Some(Engine::Mssql));
+        let mssql = engine == Some(Engine::Mssql);
         let bytes = BYTES_TYPES.contains(&base)
-            || mysql && matches!(base, "bit" | "geometry" | "vector")
-            || mssql
-                && matches!(
-                    base,
-                    "rowversion" | "geometry" | "geography" | "hierarchyid"
-                );
+            || match base {
+                "bit" | "vector" => engine == Some(Engine::Mysql),
+                "geometry" => mssql || engine == Some(Engine::Mysql),
+                "rowversion" | "geography" | "hierarchyid" => mssql,
+                // A CLR type of the user's own is named with its schema.
+                _ => mssql && base.contains('.'),
+            };
         if base.is_empty() {
             Kind::Loose
         } else if bytes {
@@ -382,6 +396,88 @@ impl Kind {
                 ordered: ORDERED_TYPES.contains(&base),
             }
         }
+    }
+}
+
+/// Which part of a cell's text a comparison reads, and how; a search reads the whole text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// The text as it is.
+    Plain,
+    /// Text filled up with spaces, which do not count.
+    Padded,
+    /// A timestamp without its final `Z`, so one without a fraction sorts before one with it.
+    Stamp,
+    /// The same inside MongoDB's `ISODate('...')`; text without that wrapper as it is.
+    IsoDate,
+    /// A uuid, in either letter case.
+    Uuid,
+}
+
+impl Form {
+    fn of(column: &ColumnInfo, engine: Option<Engine>, kind: Kind) -> Form {
+        let name = column.type_name().to_ascii_lowercase();
+        let base = base_name(&name);
+        if engine == Some(Engine::Mongodb) {
+            // A date can also turn up in a column its first rows gave no type.
+            return if kind == Kind::Loose || base == "date" {
+                Form::IsoDate
+            } else {
+                Form::Plain
+            };
+        }
+        if !matches!(kind, Kind::Text { .. }) {
+            return Form::Plain;
+        }
+        match (column.pg_type_oid(), engine, base) {
+            (Some(1042), _, _) => Form::Padded,
+            (Some(2950), _, _) => Form::Uuid,
+            (Some(_), _, _) => Form::Plain,
+            (None, Some(Engine::Mssql), "char" | "nchar") => Form::Padded,
+            (None, _, base) if STAMP_TYPES.contains(&base) => Form::Stamp,
+            // SQLite stores any text as a uuid and compares it as it is.
+            (None, Some(Engine::Sqlite | Engine::Libsql), _) => Form::Plain,
+            (None, _, "uuid" | "uniqueidentifier") => Form::Uuid,
+            (None, _, _) => Form::Plain,
+        }
+    }
+
+    /// Where `cell` sorts against `value`.
+    fn order(self, cell: &str, value: &str) -> Ordering {
+        match self {
+            Form::Plain => cell.cmp(value),
+            Form::Padded => cell.trim_end_matches(' ').cmp(value.trim_end_matches(' ')),
+            Form::Stamp => unzoned(cell).cmp(unzoned(value)),
+            // The cell says whether it is a date; the value may be typed with or without.
+            Form::IsoDate => match iso_date(cell) {
+                Some(date) => unzoned(date).cmp(unzoned(iso_date(value).unwrap_or(value))),
+                None => cell.cmp(value),
+            },
+            Form::Uuid => {
+                let value = value.bytes().map(|b| b.to_ascii_lowercase());
+                cell.bytes().map(|b| b.to_ascii_lowercase()).cmp(value)
+            }
+        }
+    }
+}
+
+/// The text inside MongoDB's `ISODate('...')`.
+fn iso_date(text: &str) -> Option<&str> {
+    text.strip_prefix("ISODate('")?.strip_suffix("')")
+}
+
+/// A timestamp's text without the `Z` that marks it as UTC.
+fn unzoned(text: &str) -> &str {
+    text.strip_suffix('Z').unwrap_or(text)
+}
+
+/// `text` as a search compares it: lower case, with the sigma that ends a word as any other.
+fn folded(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if lower.contains('\u{3c2}') {
+        lower.replace('\u{3c2}', "\u{3c3}")
+    } else {
+        lower
     }
 }
 
@@ -410,7 +506,7 @@ fn boolean(text: &str) -> Option<bool> {
 enum Ask {
     Null,
     NotNull,
-    /// The lower-case text to find.
+    /// The `folded` text to find.
     Contains(String),
     Bool {
         op: CmpOp,
@@ -427,6 +523,7 @@ enum Ask {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellTest {
     kind: Kind,
+    form: Form,
     ask: Ask,
 }
 
@@ -443,19 +540,11 @@ impl CellTest {
         engine: Option<Engine>,
     ) -> Result<CellTest, FilterTextError> {
         let kind = Kind::of(column, engine);
+        let form = Form::of(column, engine, kind);
+        let ready = |ask| Ok(CellTest { kind, form, ask });
         let (op, value) = match test {
-            ColumnTest::IsNull => {
-                return Ok(CellTest {
-                    kind,
-                    ask: Ask::Null,
-                });
-            }
-            ColumnTest::NotNull => {
-                return Ok(CellTest {
-                    kind,
-                    ask: Ask::NotNull,
-                });
-            }
+            ColumnTest::IsNull => return ready(Ask::Null),
+            ColumnTest::NotNull => return ready(Ask::NotNull),
             ColumnTest::Contains(value) => (None, value.as_str()),
             ColumnTest::Cmp(op, value) => (Some(*op), value.as_str()),
         };
@@ -468,8 +557,7 @@ impl CellTest {
                 if op.orders() {
                     return Err(FilterTextError::OnlyEquals);
                 }
-                let ask = Ask::Bool { op, value };
-                return Ok(CellTest { kind, ask });
+                return ready(Ask::Bool { op, value });
             }
             // Text in a column that is not strict has to be asked for with an operator.
             Kind::Number { strict } if number.is_none() && (strict || op.is_none()) => {
@@ -477,21 +565,19 @@ impl CellTest {
             }
             Kind::Number { .. } => true,
             Kind::Loose => samples_types(engine) && number.is_some(),
-            Kind::Padded | Kind::Text { .. } => false,
+            Kind::Text { .. } => false,
         };
         let Some(op) = op.or(equals.then_some(CmpOp::Eq)) else {
-            let ask = Ask::Contains(value.to_lowercase());
-            return Ok(CellTest { kind, ask });
+            return ready(Ask::Contains(folded(value)));
         };
         if op.orders() && kind == (Kind::Text { ordered: false }) {
             return Err(FilterTextError::OnlyEquals);
         }
-        let ask = Ask::Cmp {
+        ready(Ask::Cmp {
             op,
-            value: kind.compared(value).to_owned(),
+            value: value.to_owned(),
             number,
-        };
-        Ok(CellTest { kind, ask })
+        })
     }
 
     /// Whether a cell passes; `stored_number` as `ResultBatch::is_number` says. NULL and bytes
@@ -505,36 +591,25 @@ impl CellTest {
         };
         match &self.ask {
             Ask::Null | Ask::NotNull => false,
-            Ask::Contains(needle) => text.to_lowercase().contains(needle.as_str()),
+            Ask::Contains(needle) => folded(text).contains(needle.as_str()),
             Ask::Bool { op, value } => boolean(text).is_some_and(|cell| op.holds(cell.cmp(value))),
             Ask::Cmp { op, value, number } => {
-                op.holds(self.kind.order(text, stored_number, value, number.as_ref()))
+                op.holds(self.order(text, stored_number, value, number.as_ref()))
             }
-        }
-    }
-}
-
-impl Kind {
-    /// The part of `text` a comparison reads.
-    fn compared(self, text: &str) -> &str {
-        if self == Kind::Padded {
-            text.trim_end_matches(' ')
-        } else {
-            text
         }
     }
 
     /// Where `cell` sorts against `value`, which reads as `number`.
     fn order(
-        self,
+        &self,
         cell: &str,
         stored_number: bool,
         value: &str,
         number: Option<&OwnedNumber>,
     ) -> Ordering {
-        let as_text = || self.compared(cell).cmp(value);
-        let numeric = stored_number || matches!(self, Kind::Number { .. });
-        if !numeric && self != Kind::Loose {
+        let as_text = || self.form.order(cell, value);
+        let numeric = stored_number || matches!(self.kind, Kind::Number { .. });
+        if !numeric && self.kind != Kind::Loose {
             return as_text();
         }
         match (Number::parse(cell), number) {
@@ -583,10 +658,11 @@ impl<'a> Number<'a> {
             scale: 0,
         };
         if !body.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
-            return match body.to_ascii_lowercase().as_str() {
-                "inf" | "infinity" => Some(special(if negative { -1 } else { 1 })),
-                "nan" => Some(special(2)),
-                _ => None,
+            let is = |word: &str| body.eq_ignore_ascii_case(word);
+            return if is("inf") || is("infinity") {
+                Some(special(if negative { -1 } else { 1 }))
+            } else {
+                is("nan").then(|| special(2))
             };
         }
         let (mantissa, exponent) = match body.split_once(['e', 'E']) {
