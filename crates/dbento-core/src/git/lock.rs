@@ -5,7 +5,7 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{GitError, GitOptions, SyncError, run};
+use super::{CancelFlag, GitError, GitOptions, SyncError, run};
 
 /// A held repository lock, released when dropped or when the process exits.
 #[derive(Debug)]
@@ -16,8 +16,8 @@ pub struct RepoLock {
 }
 
 /// Take the lock of the repository holding `dir`, retrying for up to the options' lock wait.
-/// Another holder for the whole wait is `Busy`; any other failure is an error, never an
-/// unlocked go-ahead.
+/// Another holder for the whole wait is `Busy`, and a cancel ends the wait. Any other failure is
+/// an error, never an unlocked go-ahead.
 pub fn repo_lock(dir: &Path, opts: &GitOptions) -> Result<RepoLock, SyncError> {
     let lock = git_dir(dir, opts)?.join("dbento-team.lock");
     let file = File::options()
@@ -35,6 +35,9 @@ pub fn repo_lock(dir: &Path, opts: &GitOptions) -> Result<RepoLock, SyncError> {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     return Err(SyncError::Busy { lock });
+                }
+                if opts.cancel.as_ref().is_some_and(CancelFlag::is_cancelled) {
+                    return Err(SyncError::Git(GitError::Cancelled));
                 }
                 std::thread::sleep(left.min(Duration::from_millis(50)));
             }

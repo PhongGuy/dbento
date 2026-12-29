@@ -5,6 +5,8 @@
 use std::io;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "team")]
+use dbento_core::CancelFlag;
 use dbento_core::CancelHandle;
 use tokio::sync::watch;
 
@@ -24,12 +26,15 @@ pub(crate) fn press(before: u32) -> Press {
     }
 }
 
+/// What a press runs to stop the work at hand.
+type Stop = Box<dyn Fn() + Send>;
+
 /// Whether the run was interrupted; cloning shares the same state.
 #[derive(Clone)]
 pub(crate) struct Interrupt {
     stopped: watch::Receiver<bool>,
-    /// The statement a press cancels; empty until a session exists.
-    target: Arc<Mutex<Option<CancelHandle>>>,
+    /// How a press stops the work; empty until there is any.
+    target: Arc<Mutex<Option<Stop>>>,
 }
 
 impl Interrupt {
@@ -40,7 +45,7 @@ impl Interrupt {
     /// Install it before connecting, then [`Interrupt::arm`] it with the session's handle.
     pub(crate) fn install() -> io::Result<Interrupt> {
         let (tx, rx) = watch::channel(false);
-        let target: Arc<Mutex<Option<CancelHandle>>> = Arc::default();
+        let target: Arc<Mutex<Option<Stop>>> = Arc::default();
         let armed = Arc::clone(&target);
         let (registered, outcome) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -92,10 +97,8 @@ impl Interrupt {
                         match press(before) {
                             Press::Cancel => {
                                 tx.send_replace(true);
-                                // The statement loop may see the mark and cancel first; the
-                                // two are still one stop.
-                                if let Some(cancel) = lock(&armed).as_ref() {
-                                    cancel.cancel_unless_stopping();
+                                if let Some(stop) = lock(&armed).as_ref() {
+                                    stop();
                                 }
                                 eprintln!("stopping; press Ctrl-C again to exit now");
                             }
@@ -121,7 +124,19 @@ impl Interrupt {
     /// Makes later presses cancel through `cancel`. A press before this only marks the
     /// run stopped, which the statement loop checks before it starts anything.
     pub(crate) fn arm(&self, cancel: CancelHandle) {
-        *lock(&self.target) = Some(cancel);
+        // The statement loop may see the mark and cancel first; the two are still one stop.
+        *lock(&self.target) = Some(Box::new(move || cancel.cancel_unless_stopping()));
+    }
+
+    /// Makes a press set `flag`, at once if there was one already.
+    #[cfg(feature = "team")]
+    pub(crate) fn arm_flag(&self, flag: CancelFlag) {
+        let set = flag.clone();
+        *lock(&self.target) = Some(Box::new(move || set.cancel()));
+        // A press just before the line above found nothing to stop.
+        if self.stopped() {
+            flag.cancel();
+        }
     }
 
     /// One whose press is `press` turning true, for a test that decides when it happens.

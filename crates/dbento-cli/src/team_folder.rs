@@ -9,11 +9,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbento_core::paths::StatePaths;
 use dbento_core::{
-    ApiError, BindingRecord, CloneError, ConflictFile, ConflictKind, ConflictStore, FolderSync,
-    FolderSyncError, GitError, GitOptions, JoinError, Refusal, Resolution, ServerUrl, SyncError,
-    SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile, TeamResolveError,
-    TeamSync, TokenStore, WatchEvent, WorkspaceWatcher, display_key, secret_env_var,
-    team_bring_back, team_join, team_resolve, team_sync, unpushed,
+    ApiError, BindingRecord, CancelFlag, CloneError, ConflictFile, ConflictKind, ConflictStore,
+    FolderSync, FolderSyncError, GitError, GitOptions, JoinError, Refusal, Resolution, ServerUrl,
+    SyncError, SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamDeletes, TeamFile,
+    TeamResolveError, TeamSync, TokenStore, WatchEvent, WorkspaceWatcher, display_key,
+    secret_env_var, team_bring_back, team_join, team_resolve, team_sync, unpushed,
 };
 
 use crate::Exit;
@@ -131,6 +131,14 @@ pub(crate) async fn sync(
             Err(e) => e,
         };
         let FolderSyncError::Sync(SyncError::Unconfirmed { deletes, .. }) = &e else {
+            // Only a Ctrl-C cancels a sync, and its press has said so already.
+            if matches!(
+                e,
+                FolderSyncError::Sync(SyncError::Git(GitError::Cancelled))
+            ) {
+                eprintln!("interrupted");
+                return Exit::Failed;
+            }
             return sync_failed(&e);
         };
         if let Some(code) = code.take() {
@@ -162,7 +170,12 @@ pub(crate) async fn sync(
             eprintln!("{}", how_to_answer(deletes));
             return Exit::Unconfirmed;
         }
-        base = GitOptions::new().delete_for_everyone(deletes.clone());
+        // From here on a first press stops git, as the handler no longer lets it end the process.
+        let stop = CancelFlag::new();
+        interrupt.arm_flag(stop.clone());
+        base = GitOptions::new()
+            .delete_for_everyone(deletes.clone())
+            .cancel(stop);
     }
 }
 

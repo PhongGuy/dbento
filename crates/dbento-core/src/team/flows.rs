@@ -15,7 +15,8 @@ use super::{
 };
 use crate::git::run::{self, Reach};
 use crate::git::{
-    CloneError, GitOptions, SyncError, bring_back, clone, ensure_on_branch, repo_lock, set_up,
+    CloneError, GitError, GitOptions, SyncError, bring_back, clone, ensure_on_branch, repo_lock,
+    set_up,
 };
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
@@ -634,6 +635,8 @@ pub fn team_sync(
     let (binding, outcome) =
         match sync_once(&binding.to_binding(&folder), token.expose(), paths, base) {
             Ok(outcome) => (binding, outcome),
+            // Whoever stopped it is not kept waiting for the server.
+            Err(e @ SyncError::Git(GitError::Cancelled)) => return Err(FolderSyncError::Sync(e)),
             Err(SyncError::Git(e)) => {
                 // Git cannot tell a rejected token or a lost write role from other failures; the
                 // API can. A demotion reruns the cycle once as a reader, so the save stays local.
