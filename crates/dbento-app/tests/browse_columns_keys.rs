@@ -251,7 +251,7 @@ fn the_grid_keeps_its_keys_after_a_field(cx: &mut TestAppContext) {
 fn no_other_binding_takes_a_fields_keys_on_any_system() {
     let rows = keymap::bindings();
     let field = |id: &str| id == "grid.filter" || id.starts_with("column_filter.");
-    assert_eq!(rows.iter().filter(|b| field(b.id)).count(), 11);
+    assert_eq!(rows.iter().filter(|b| field(b.id)).count(), 12);
     for os in [
         OperatingSystem::Linux,
         OperatingSystem::Mac,

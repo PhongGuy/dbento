@@ -7,9 +7,32 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::table::{TableDelegate as _, TableSelection};
 use gpui_kit::{App, AppContext as _, Context, Entity, Focusable as _, WeakEntity, Window};
 
-use super::ResultsPane;
+use super::{ResultView, ResultsPane, displayed};
 use crate::grid::{FieldOpener, data_col};
+use crate::result_body::{ResultBody, result_body};
 use crate::settings_store;
+use crate::tab_model::Discard;
+
+/// A field whose Enter asked for a run, to be opened again on that run's rows.
+pub(super) struct FieldReturn {
+    column: String,
+    /// The run before the one asked for, and in `Wait::Rows` the run itself.
+    run: u64,
+    wait: Wait,
+}
+
+/// What a `FieldReturn` waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// The answer to the discard question of this id.
+    Answer(u64),
+    /// The model to announce the run.
+    Start,
+    /// The tab to start the announced run.
+    Announced,
+    /// The run's columns.
+    Rows,
+}
 
 impl ResultsPane {
     /// The fields' shared input, wired to the drafts and to the setting that hides the row.
@@ -33,6 +56,178 @@ impl ResultsPane {
             .detach();
         }
         input
+    }
+
+    /// Enter in a field: browses with the WHERE bar's text and every field. A text that its
+    /// column does not take runs nothing and shows why, in its field or else under the WHERE bar.
+    pub fn run_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let asked_from = self
+            .open_filter_column(cx)
+            .filter(|_| self.filter_focused(window, cx))
+            .and_then(|col| {
+                let stmt = self.table.read(cx).delegate().stmt;
+                self.model.read(cx).browse_column(stmt, col)
+            })
+            .map(str::to_owned);
+        let text = self.filter.read(cx).value().to_string();
+        let run = self.model.read(cx).run_id();
+        self.forget_field();
+        let ran = self.model.update(cx, |m, cx| m.apply_filters(&text, cx));
+        let m = self.model.read(cx);
+        if let Some(bad) = m.bad_draft().filter(|_| !ran).map(str::to_owned) {
+            if !self.open_field_named(&bad, window, cx) {
+                self.model.update(cx, |m, cx| m.refuse_draft(cx));
+            }
+            return;
+        }
+        let question = m
+            .discard_question()
+            .filter(|q| matches!(q.action, Discard::Filter(..)))
+            .map(|q| q.id);
+        let wait = match question {
+            _ if ran => Wait::Start,
+            Some(id) => Wait::Answer(id),
+            None => return,
+        };
+        self.field_return = asked_from.map(|column| FieldReturn { column, run, wait });
+    }
+
+    /// Opens no field again: the run it waited for was refused.
+    pub fn forget_field(&mut self) {
+        self.field_return = None;
+    }
+
+    /// The discard question was answered with Discard, so the field's run comes now.
+    pub(crate) fn expect_field(&mut self) {
+        if let Some(back) = &mut self.field_return {
+            back.wait = Wait::Start;
+        }
+    }
+
+    /// The tab has heard of a browse run. One it did not start, and does not hold back for a
+    /// table on its way or a value to ask for, will not come.
+    pub(super) fn run_announced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(back) = &mut self.field_return
+            && back.wait == Wait::Start
+        {
+            back.wait = Wait::Announced;
+            self.return_to_field(window, cx);
+        }
+    }
+
+    /// Opens the field Enter was pressed in once its run shows the table's columns, unless the
+    /// focus went elsewhere. A run that ends without them, or another run, forgets the field.
+    pub(super) fn return_to_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(back) = &mut self.field_return else {
+            return;
+        };
+        let m = self.model.read(cx);
+        let (run, loading) = (m.run_id(), m.target_on_its_way().is_some());
+        let waits = match back.wait {
+            Wait::Answer(id) => m.discard_question().is_some_and(|q| q.id == id),
+            Wait::Start | Wait::Announced if run != back.run => {
+                (back.run, back.wait) = (run, Wait::Rows);
+                true
+            }
+            Wait::Start => true,
+            Wait::Announced => loading || m.params_ask().is_some(),
+            Wait::Rows => run == back.run,
+        };
+        if !waits {
+            return self.forget_field();
+        }
+        if back.wait != Wait::Rows {
+            return;
+        }
+        let column = back.column.clone();
+        if self.named_field(&column, cx).is_some() {
+            self.forget_field();
+            if window.focused(cx).is_none() || self.holds_focus(window, cx) {
+                self.open_field_named(&column, window, cx);
+            }
+        } else if !m.running() && !loading {
+            self.forget_field();
+        }
+    }
+
+    /// Keeps the keys on something drawn. The grid's focus, or a closed field's, waits in the
+    /// pane while the run has no columns yet, returns to the grid with them, and goes to the
+    /// WHERE bar when no grid comes.
+    pub(super) fn settle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let m = self.model.read(cx);
+        if m.pane_closed()
+            || self.view() != ResultView::Grid
+            || self.open_filter_column(cx).is_some()
+            || !self.holds_focus(window, cx)
+        {
+            return;
+        }
+        let grid = result_body(m.results(), self.selected) == ResultBody::Grid
+            && displayed(m.results(), self.selected).is_some();
+        let to = if grid {
+            self.table.read(cx).focus_handle(cx)
+        } else if m.running() || m.target_on_its_way().is_some() || !self.shows_filter(cx) {
+            self.keys.clone()
+        } else {
+            self.filter.read(cx).focus_handle(cx)
+        };
+        if !to.is_focused(window) {
+            to.focus(window, cx);
+        }
+    }
+
+    /// Whether the focus is where this pane put it: the grid, the fields' input, open or not, or
+    /// the pane's own handle.
+    fn holds_focus(&self, window: &Window, cx: &App) -> bool {
+        self.keys.is_focused(window)
+            || self.table.read(cx).focus_handle(cx).is_focused(window)
+            || (self.filter_field.read(cx).focus_handle(cx)).is_focused(window)
+    }
+
+    /// Opens the field of the table column `name` with the caret at the end; false when it
+    /// cannot show.
+    fn open_field_named(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((ix, data)) = self.named_field(name, cx) else {
+            return false;
+        };
+        // Enter on the refused field itself leaves the caret where the mistake is.
+        if self.open_filter_column(cx) != Some(data) || !self.filter_focused(window, cx) {
+            self.reveal_filter(ix, data, window, cx);
+        }
+        true
+    }
+
+    /// The table and data column whose drawn field filters `name`.
+    fn named_field(&self, name: &str, cx: &App) -> Option<(usize, usize)> {
+        let table = self.table.read(cx).delegate();
+        let model = self.model.read(cx);
+        if self.view() != ResultView::Grid || model.pane_closed() || !table.filter_row(cx) {
+            return None;
+        }
+        let mut fields = self.filter_fields(cx).into_iter();
+        fields.find(|&(_, data)| model.browse_column(table.stmt, data) == Some(name))
+    }
+
+    /// Shows in the open field what the model holds for it, for a text dropped behind it.
+    pub(super) fn reset_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stmt = self.table.read(cx).delegate().stmt;
+        let Some(text) = self
+            .open_filter_column(cx)
+            .and_then(|col| self.model.read(cx).field_at(stmt, col))
+            .map(|(text, _)| text.to_owned())
+        else {
+            return;
+        };
+        // Writing the same text again would move the caret.
+        if self.filter_field.read(cx).value() != text.as_str() {
+            self.filter_field
+                .update(cx, |s, cx| s.set_value(text, window, cx));
+        }
     }
 
     /// Opens a field from a mouse handler inside the table.

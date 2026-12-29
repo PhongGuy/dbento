@@ -1485,7 +1485,7 @@ impl TabModel {
     }
 
     // The table asked for, or described and not yet shown.
-    fn target_on_its_way(&self) -> Option<&RelationRef> {
+    pub(crate) fn target_on_its_way(&self) -> Option<&RelationRef> {
         let landed = self.target_landed.as_ref().map(|(rel, _)| rel);
         self.target_pending.as_ref().or(landed)
     }

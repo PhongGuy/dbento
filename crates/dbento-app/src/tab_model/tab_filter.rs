@@ -78,6 +78,8 @@ impl TabModel {
             return false;
         }
         if self.bad_draft().is_some() {
+            // An earlier reason under the WHERE bar would stand beside the field's own.
+            self.refusal = None;
             cx.notify();
             return false;
         }
@@ -261,6 +263,19 @@ impl TabModel {
     pub fn bad_draft(&self) -> Option<&str> {
         let columns = self.browse.as_ref()?.target().columns();
         (columns.iter().map(|c| c.name())).find(|name| self.column_field(name).1.is_some())
+    }
+
+    /// Says under the WHERE bar why typed texts cannot be applied, for a pane that cannot show
+    /// the first refused field.
+    pub fn refuse_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &self.browse else {
+            return;
+        };
+        if let Err(refusal) = Refusal::of_misfits(state.target(), &self.typed_filters()) {
+            self.refusal = Some(refusal);
+            self.pane_closed = false;
+            cx.notify();
+        }
     }
 
     // What the fields hold, in table order; a blank field filters nothing. A tab without a browse

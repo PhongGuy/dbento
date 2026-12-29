@@ -2065,9 +2065,14 @@ impl QueryTab {
                             this.mark_saved(cx);
                         }
                     }
-                    Some(Discard::Filter(..)) if !discard => {
-                        this.results.update(cx, |p, cx| p.reset_filter(window, cx));
-                    }
+                    Some(Discard::Filter(..)) => this.results.update(cx, |p, cx| {
+                        if discard {
+                            p.expect_field();
+                        } else {
+                            p.forget_field();
+                            p.reset_filter(window, cx);
+                        }
+                    }),
                     _ => {}
                 }
             });

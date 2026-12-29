@@ -54,8 +54,8 @@ use crate::grid_menu::{
 use crate::keymap::{
     CancelCellEdit, CommitCellEdit, CommitCellEditRight, DeleteRow, EditCell, ExtendDown,
     ExtendEnd, ExtendHome, ExtendLeft, ExtendPageDown, ExtendPageUp, ExtendRight, ExtendUp,
-    FilterNext, FilterPrevious, FilterRevert, FilterStay, FilterToGrid, FindInColumn, RedoEdit,
-    RunStatement, SaveEdits, SaveQuery, ToggleRowInspector, ToggleValuePanel, UndoEdit,
+    FilterApply, FilterNext, FilterPrevious, FilterRevert, FilterStay, FilterToGrid, FindInColumn,
+    RedoEdit, RunStatement, SaveEdits, SaveQuery, ToggleRowInspector, ToggleValuePanel, UndoEdit,
     VALUE_PANEL_LABEL, chip_keys, keys_for,
 };
 use crate::link::ConnectFailure;
@@ -1024,6 +1024,10 @@ pub struct ResultsPane {
     filter: Entity<InputState>,
     /// The input every field of the filter row shares; the delegate says which one is open.
     filter_field: Entity<InputState>,
+    /// The field to open again once the run it asked for shows its rows.
+    field_return: Option<column_filter::FieldReturn>,
+    /// Takes the keys while neither the grid nor the WHERE bar can.
+    keys: FocusHandle,
     /// The in-cell editor's input, reused by every edit; the delegate says where it is open.
     cell_editor: Entity<InputState>,
     /// The open editor's table row and full table column (data + 1).
@@ -1145,20 +1149,27 @@ impl ResultsPane {
         // back, so text typed without Enter never lingers beside rows it did not select. A
         // refused filter stands in the bar to be corrected, wherever it came from.
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("filter rows"));
-        let enter = cx.subscribe_in(&filter, window, |this, input, e: &InputEvent, _, cx| {
+        let enter = cx.subscribe_in(&filter, window, |this, _, e: &InputEvent, window, cx| {
             match e {
-                InputEvent::PressEnter { .. } => {
-                    let text = input.read(cx).value().to_string();
-                    this.model.update(cx, |m, cx| m.apply_filter(&text, cx));
-                }
+                InputEvent::PressEnter { .. } => this.run_filters(window, cx),
                 // The clear X follows whether there is text.
                 InputEvent::Change => cx.notify(),
                 InputEvent::Focus | InputEvent::Blur => {}
             }
         });
         let applied = cx.subscribe_in(&model, window, |this, _, e: &BrowseEvent, window, cx| {
+            if matches!(
+                e,
+                BrowseEvent::Refused(_) | BrowseEvent::Cleared | BrowseEvent::Unavailable(_)
+            ) {
+                this.forget_field();
+            }
             match e {
-                BrowseEvent::Run(_) => this.reset_filter(window, cx),
+                BrowseEvent::Run(_) => {
+                    this.reset_filter(window, cx);
+                    // The tab hears of the run after this pane, so whether it starts shows later.
+                    cx.defer_in(window, |this, window, cx| this.run_announced(window, cx));
+                }
                 // Typed text already stands there, and writing it again would move the caret.
                 BrowseEvent::Refused(text) if this.filter.read(cx).value() != text.as_str() => {
                     this.filter
@@ -1195,6 +1206,8 @@ impl ResultsPane {
             wheel: Rc::default(),
             filter,
             filter_field,
+            field_return: None,
+            keys: cx.focus_handle(),
             cell_editor,
             editing: None,
             inserted: 0,
@@ -1930,7 +1943,7 @@ impl ResultsPane {
     }
 
     /// Puts the applied (or deferred) filter back into the filter input, dropping text typed
-    /// over it.
+    /// over it, and the open field's text back to what the model holds for it.
     pub fn reset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self
             .model
@@ -1940,6 +1953,7 @@ impl ResultsPane {
             .unwrap_or_default();
         self.filter
             .update(cx, |s, cx| s.set_value(text, window, cx));
+        self.reset_field(window, cx);
     }
 
     // While a load counts, one pending repaint at a time keeps the footer's time moving.
@@ -1961,6 +1975,12 @@ impl ResultsPane {
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter.update(cx, |s, cx| s.set_value("", window, cx));
         self.model.update(cx, |m, cx| m.apply_filter("", cx));
+    }
+
+    /// Whether the WHERE row shows: on a browse, and on a table waiting for Run.
+    fn shows_filter(&self, cx: &App) -> bool {
+        let m = self.model.read(cx);
+        m.browse().is_some() || m.deferred_target().is_some()
     }
 
     /// The WHERE row of a browse tab, with the refused filter's error under it.
@@ -3078,6 +3098,8 @@ impl ResultsPane {
                 _ => {}
             }
         }
+        self.return_to_field(window, cx);
+        self.settle_focus(window, cx);
         cx.notify();
     }
 
@@ -3967,11 +3989,7 @@ impl Render for ResultsPane {
             theme.secondary_hover,
         );
         let (mono, mono_size) = (theme.mono_font_family.clone(), theme.mono_font_size);
-        let shows_filter = {
-            let m = self.model.read(cx);
-            m.browse().is_some() || m.deferred_target().is_some()
-        };
-        let filter_row = shows_filter.then(|| self.filter_row(cx));
+        let filter_row = self.shows_filter(cx).then(|| self.filter_row(cx));
         // The staged count matters only by its digits, and a save's changing label not at all, so
         // neither one more edit nor a save makes the strip start over.
         let strip_contents = {
@@ -4814,6 +4832,9 @@ impl Render for ResultsPane {
             .on_action(cx.listener(|this, _: &FindInColumn, window, cx| {
                 this.find_in_column(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &FilterApply, window, cx| {
+                this.run_filters(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &FilterNext, window, cx| {
                 this.step_filter(true, window, cx);
             }))
@@ -4842,6 +4863,8 @@ impl Render for ResultsPane {
                     this.model.update(cx, |m, cx| m.redo(cx));
                 }
             }))
+            // Drawn without a size, so it holds the focus but never takes it from a click.
+            .child(div().track_focus(&self.keys))
             .children(message)
             .when(m.any_open(), |d| {
                 d.child(

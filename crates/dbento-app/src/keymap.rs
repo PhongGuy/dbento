@@ -81,6 +81,8 @@ gpui_kit::actions!(
         SaveEdits,
         /// Opens the filter field of the grid's current column, showing the filter row.
         FindInColumn,
+        /// Browses with the WHERE text and every filter field.
+        FilterApply,
         /// Opens the next column's filter field.
         FilterNext,
         /// Opens the previous column's filter field.
@@ -816,6 +818,14 @@ pub fn bindings() -> Vec<Binding> {
         ),
         // Registered after the kit's `Input` bindings and `QueryTab > Input`, so these win the tie.
         // On macOS the kit's own field keys (ctrl-f, ctrl-b, cmd-up, cmd-down) are other chords.
+        // Ctrl+Enter stays the tab's Run here, as it is in the WHERE bar.
+        row(
+            "column_filter.apply",
+            "enter",
+            || Box::new(FilterApply),
+            Some("ColumnFilter > Input"),
+            Some("Apply the column filter"),
+        ),
         row(
             "column_filter.next",
             "tab",
