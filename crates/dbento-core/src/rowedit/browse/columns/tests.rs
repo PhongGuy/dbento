@@ -549,7 +549,7 @@ fn mysql_conditions_refuse_what_the_server_would_answer_wrongly() {
             ("json", "a", Ok("c LIKE '%a%' ESCAPE '!'")),
             ("inet4", "=10.0.0.1", Ok("c = '10.0.0.1'")),
             ("inet4", "=::1", Err(Bad::Address)),
-            ("inet6", "=10.0.0.1", Ok("c = '10.0.0.1'")),
+            ("inet6", "=10.0.0.1", Ok("c = '::ffff:10.0.0.1'")),
             ("inet6", "=::1/64", Err(Bad::Address)),
             ("uuid", "=abc", Err(Bad::Uuid)),
             ("varchar(20)", ">b", Ok("c > 'b'")),

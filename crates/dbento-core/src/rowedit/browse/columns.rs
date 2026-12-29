@@ -239,10 +239,12 @@ impl Kind {
                 Ok(quoted(&labels[at]))
             }
             Kind::MySet(labels) => Ok(quoted(&set_value(labels, value)?)),
-            Kind::MyAddress { six } => {
-                let host = value.parse::<IpAddr>();
-                quoted_if(host.is_ok_and(|ip| *six || ip.is_ipv4()), Bad::Address)
-            }
+            Kind::MyAddress { six } => match value.parse() {
+                // MariaDB 10.11 reads no plain IPv4 address as an INET6.
+                Ok(IpAddr::V4(ip)) if *six => Ok(quoted(&format!("::ffff:{ip}"))),
+                Ok(ip) => quoted_if(*six || ip.is_ipv4(), Bad::Address),
+                Err(_) => Err(Bad::Address),
+            },
             Kind::Text | Kind::LiteAny => Ok(quoted(value)),
             Kind::Bytes => Err(Bad::Bytes),
             Kind::Other => Err(Bad::NoCompare),

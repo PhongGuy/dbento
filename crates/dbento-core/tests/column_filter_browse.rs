@@ -356,7 +356,7 @@ async fn mysql_keys_of_every_type_page_behind_an_open_where_text() {
             ("VARCHAR(9)", ["a", "B", "it''s"]),
         ];
         if label.starts_with("mariadb") {
-            keys.push(("INET6", ["::1", "10.0.0.1", "fe80::1"]));
+            keys.push(("INET6", ["::1", "::ffff:10.0.0.1", "fe80::1"]));
         }
         let mut s = fx.session(SessionOptions::default()).await;
         for (n, (ty, [a, b, c])) in keys.into_iter().enumerate() {
