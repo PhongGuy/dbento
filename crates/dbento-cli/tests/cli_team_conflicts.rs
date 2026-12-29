@@ -145,7 +145,7 @@ async fn sync_and_status_list_every_open_conflict_with_its_copy_and_commands_tha
     }
 
     let (code, left, stderr) = e.paste(after(&status, "keep yours")[0]).await;
-    assert_eq!(code, 0, "the other one is only listed: {stderr}");
+    assert_eq!(code, 4, "the other one is still open: {stderr}");
     assert_eq!(versions(&left), ["mine 10\n"]);
     assert_eq!(e.origin_show(A), "mine a\n");
     let (code, left, stderr) = e.paste(after(&left, "keep both")[0]).await;
@@ -227,7 +227,7 @@ async fn a_file_that_changed_again_and_two_versions_are_settled_with_the_printed
         "theirs two\n"
     );
     let (code, left, stderr) = e.paste(after(&stderr, "replace it")[0]).await;
-    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(code, 4, "the newer one is still open: {stderr}");
     assert_eq!(e.origin_show(A), "one\n");
     assert_eq!(versions(&left), ["two\n"]);
 
@@ -355,8 +355,9 @@ async fn a_saved_conflict_that_cannot_be_read_is_an_error_beside_the_others() {
     let status = e.status().await;
     named(&status);
     assert_eq!(versions(&status), ["mine 10\n"]);
-    let (code, _, stderr) = e.paste(after(&status, "keep yours")[0]).await;
-    assert_eq!(code, 0, "{stderr}");
+    let (code, stdout, stderr) = e.paste(after(&status, "keep yours")[0]).await;
+    assert_eq!((code, stdout.as_str()), (1, "synced acme/shared\n"));
+    named(&stderr);
     assert_eq!(e.origin_show(B), "mine 10\n");
 
     // The same goes for a store that cannot be read at all.
@@ -367,6 +368,41 @@ async fn a_saved_conflict_that_cannot_be_read_is_an_error_beside_the_others() {
     let unread = "error: cannot read the saved conflicts: ";
     assert!(stderr.contains(unread), "{stderr}");
     assert!(e.status().await.contains(unread));
+}
+
+#[tokio::test]
+async fn a_settled_conflict_exits_as_a_sync_does_while_another_is_left() {
+    let e = joined().await;
+    e.clash(A, Some("mine\n"), "theirs\n").await;
+    let drop = ["resolve", B, "--take-theirs"];
+    let kept = "kept queries/top 10.sql as it is in the folder; deleted your saved version\n";
+
+    // The other one is open.
+    e.clash(B, Some("mine 10\n"), "theirs 10\n").await;
+    let (code, left, stderr) = e.run(Some(&e.tok), &drop).await;
+    assert_eq!((code, stderr.as_str()), (4, kept), "{left}");
+    assert_eq!(versions(&left), ["mine\n"]);
+    assert_eq!(e.sync().await.0, 4);
+
+    // The other one cannot be read.
+    e.clash(B, Some("mine 11\n"), "theirs 11\n").await;
+    let about = e.ws.join(".git/dbento-conflicts/1/about");
+    let whole = std::fs::read(&about).unwrap();
+    write(&about, "both_changed\n-\n");
+    let (code, left, stderr) = e.run(Some(&e.tok), &drop).await;
+    assert_eq!((code, left.as_str()), (1, ""), "{stderr}");
+    let error = stderr.strip_prefix(kept).unwrap_or_default();
+    assert!(
+        error.contains("dbento-conflicts/1 cannot be read"),
+        "{stderr}"
+    );
+    assert_eq!(e.sync().await.0, 1);
+
+    // Nothing else is left.
+    std::fs::write(&about, whole).unwrap();
+    let last = ["resolve", A, "--take-theirs"];
+    let (code, left, stderr) = e.run(Some(&e.tok), &last).await;
+    assert_eq!((code, left.as_str()), (0, ""), "{stderr}");
 }
 
 #[tokio::test]
@@ -418,22 +454,24 @@ async fn status_shows_no_failure_from_before_the_last_good_sync() {
 }
 
 #[tokio::test]
-async fn the_help_of_sync_names_every_exit_code() {
+async fn the_help_of_sync_and_resolve_names_every_exit_code() {
     let e = joined().await;
-    let (code, help, _) = e.run(None, &["sync", "--help"]).await;
-    assert_eq!(code, 0);
-    let codes = help.split("Exit codes:").nth(1).unwrap_or_default();
-    for (code, means) in [
-        ("0", "in sync"),
-        ("1", "failed"),
-        ("2", "refused"),
-        ("3", "command line"),
-        ("4", "conflict"),
-        ("5", "signed out"),
-        ("6", "missing"),
-    ] {
-        let line = codes.lines().find(|l| l.trim().starts_with(code));
-        assert!(line.is_some_and(|l| l.contains(means)), "{code}: {help}");
+    for (command, well) in [("sync", "in sync"), ("resolve", "settled")] {
+        let (code, help, _) = e.run(None, &[command, "--help"]).await;
+        assert_eq!(code, 0);
+        let codes = help.split("Exit codes:").nth(1).unwrap_or_default();
+        for (code, means) in [
+            ("0", well),
+            ("1", "failed"),
+            ("2", "refused"),
+            ("3", "command line"),
+            ("4", "conflict"),
+            ("5", "signed out"),
+            ("6", "missing"),
+        ] {
+            let line = codes.lines().find(|l| l.trim().starts_with(code));
+            assert!(line.is_some_and(|l| l.contains(means)), "{code}: {help}");
+        }
     }
 }
 

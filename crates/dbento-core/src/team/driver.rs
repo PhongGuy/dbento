@@ -23,7 +23,8 @@ use super::told::Told;
 use super::{Binding, OpenConflict, Role, SyncOutcome, git_text, sync_steps};
 use crate::git::{
     CancelFlag, GitError, GitOptions, SAVE_MESSAGE, SyncError, TeamDeletes, bring_back,
-    commit_pending, ensure_on_branch, git_available_with, remote_tip, repo_lock, unpushed,
+    commit_pending, ensure_on_branch, git_available_with, open_question, remote_tip, repo_lock,
+    unpushed,
 };
 use crate::paths::StatePaths;
 
@@ -392,6 +393,7 @@ impl Driver {
                 }
                 Action::Look => {
                     self.look();
+                    self.look_for_missing();
                     continue;
                 }
                 Action::Poll => {
@@ -519,6 +521,15 @@ impl Driver {
         }
         self.record_failure();
         self.show();
+    }
+
+    /// Lets a sync run once nothing is left to ask about the missing files, as if the folder
+    /// watcher had told that they are back. While the question stands, or when that cannot be told
+    /// now, everything stays as it is.
+    fn look_for_missing(&mut self) {
+        if self.machine.asking() && matches!(open_question(&self.binding, &self.git), Ok(None)) {
+            self.machine.on(Input::Changed, Instant::now());
+        }
     }
 
     /// Brings the team file up to date with a failure that came or went.

@@ -131,8 +131,8 @@ pub(crate) enum Answer {
     BringBack,
 }
 
-/// One sync of the folder bound at or around `dir`, and then every conflict still open. One that
-/// went well exits with `Conflicted` when there is any, and with `Failed` when one cannot be read.
+/// One sync of the folder bound at or around `dir`, and then every conflict still open, which
+/// [`Listed::exit`](crate::team_conflicts::Listed::exit) counts in.
 pub(crate) async fn sync(
     tokens: &dyn TokenStore,
     paths: &StatePaths,
@@ -150,11 +150,7 @@ pub(crate) async fn sync(
     // Outside a team workspace the error has said so, and nothing is listed.
     let listed = list(paths, dir, &git);
     listed.print(&commands);
-    match done.unwrap_or(Exit::Failed) {
-        Exit::Ok | Exit::Conflicted if !listed.errors.is_empty() => Exit::Failed,
-        Exit::Ok if !listed.open.is_empty() => Exit::Conflicted,
-        exit => exit,
-    }
+    listed.exit(done.unwrap_or(Exit::Failed))
 }
 
 /// The commands for the folder bound at or around `dir`.
@@ -280,8 +276,8 @@ fn named(command: &str) -> String {
     format!("{mark}{command}{mark}")
 }
 
-/// Settles the conflict on `rel`, or the one whose code `how` has, and lists those that are left;
-/// keeping mine or both syncs right after.
+/// Settles the conflict on `rel`, or the one whose code `how` has, and lists those that are left,
+/// which count for the exit code as they do after a sync; keeping mine or both syncs right after.
 pub(crate) fn resolve(
     tokens: &dyn TokenStore,
     paths: &StatePaths,
@@ -337,8 +333,9 @@ pub(crate) fn resolve(
             };
         }
     };
-    list(paths, dir, &base).print(&commands);
-    exit
+    let left = list(paths, dir, &base);
+    left.print(&commands);
+    left.exit(exit)
 }
 
 /// Forgets the binding of the folder at or around `dir`; the files and history stay.
