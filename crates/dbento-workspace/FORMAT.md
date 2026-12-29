@@ -670,8 +670,9 @@ asks. It does so when these are missing, or are here with 0 bytes while the team
 - two or more files that are at least half of the team's files in one of the two folders.
 
 Without `.gitignore`, your own files that it kept on this machine would be sent as well. The question
-names them, and nothing of them is saved before you answer. A file that you only shortened never
-counts, nor does one that the team has empty already.
+names them, and nothing of them is saved before you answer. When there are any it asks too if a
+`.gitignore` further down, such as `queries/.gitignore`, is gone or empty, or one that the team does
+not have. A file that you only shortened never counts, nor does one that the team has empty already.
 
 Deletes that an earlier sync saved but could not send count too. A file that only moved or was
 renamed within these folders is not missing, nor is one that git was told not to look at. A file
@@ -683,9 +684,10 @@ everyone, or bring them back. If the team changed or deleted some of them meanwh
 the team has them. In a script, the sync stops with exit code 6 and prints the two commands:
 `dbento team sync --delete <CODE>`, where the code stands for just these files, and
 `dbento team sync --bring-back`, which puts every missing file and the text of every emptied one
-back, even one that needs no question. One that the team deleted as well stays gone. If something
-stands in the place of a missing file, such as a folder of that name, it says so, and you move that
-away first.
+back, even one that needs no question. One that the team deleted as well stays gone, but for a
+`.gitignore` that kept files here. If such files were saved for the team but not sent yet, they stay
+on this machine again, and it names them. If something stands in the place of a missing file, such as
+a folder of that name, it says so, and you move that away first.
 
 Fewer files are deleted or emptied without a question. That goes for the only file of a folder, for
 several small deletes in a row once each was sent, and for the few files still missing from a folder

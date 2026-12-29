@@ -31,7 +31,7 @@ pub(super) struct Entry {
 }
 
 /// One path two commits hold differently; `None` where one does not have it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Change {
     /// The path relative to the workspace, `/`-separated, as git's bytes.
     pub(super) path: Vec<u8>,

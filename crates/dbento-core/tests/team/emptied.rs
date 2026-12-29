@@ -4,15 +4,16 @@
 use std::fs;
 use std::path::Path;
 
-use dbento_core::{SyncError, SyncOutcome};
+use dbento_core::{GitOptions, SyncError, SyncOutcome};
 
 use crate::deletes::{
-    A, B, C, D, E, FIVE, TOML, all_back, asks, bring_back, five, has, origin, publish, question,
-    remove, sync, synced, team,
+    A, B, C, D, E, FIVE, TOML, all_back, asks, bring_all_back, bring_back, five, has, origin,
+    publish, question, remove, sync, synced, team,
 };
 use crate::support::{Sandbox, read, write};
 
 const RULES: &str = ".gitignore";
+const INNER: &str = "queries/.gitignore";
 const OWN: &str = "queries/private/own.sql";
 
 /// Leaves `paths` without a byte.
@@ -45,6 +46,27 @@ fn lose_rules(w: &Path, by_emptying: bool) {
     } else {
         remove(w, &[RULES]);
     }
+}
+
+/// Answers the question about the lost `.gitignore` of `w` with yes while origin is out of reach, so
+/// that `follows` are saved but not sent.
+fn yes_offline(sb: &Sandbox, w: &Path, paths: &[&str], follows: &[&str]) {
+    let asked = asks(sb, w, &sb.options(), paths);
+    assert_eq!(asked.follows(), follows, "{asked}");
+    let yes = sb.options().delete_for_everyone(asked);
+    offline(sb, w, &yes);
+    for path in follows {
+        assert_eq!(sb.git(w, &["ls-files", path]).trim(), *path, "it is saved");
+    }
+}
+
+/// A sync that saves and then does not reach origin.
+fn offline(sb: &Sandbox, w: &Path, opts: &GitOptions) {
+    let (origin, away) = (sb.path().join("origin.git"), sb.path().join("off.git"));
+    fs::rename(&origin, &away).unwrap();
+    let got = sync(sb, w, opts);
+    fs::rename(&away, &origin).unwrap();
+    assert!(matches!(got, Err(SyncError::Git(_))), "{got:?}");
 }
 
 /// Whether git in `w` has stored the text that `rel` has on disk.
@@ -447,6 +469,229 @@ fn a_file_with_text_or_a_log_beside_it_is_in_the_way() {
     assert_eq!(sb.origin_show("queries/x.db3").as_deref(), Some("data\n"));
 }
 
+#[test]
+fn a_private_file_lost_after_an_offline_yes_has_its_text_here_and_nowhere_else() {
+    for now in [None, Some(""), Some("newer\n")] {
+        let sb = Sandbox::new();
+        let w = with_rules(&sb);
+        remove(&w, &[RULES]);
+        yes_offline(&sb, &w, &[RULES], &[OWN]);
+        match now {
+            None => remove(&w, &[OWN]),
+            Some(text) => write(&w, OWN, text),
+        }
+        asks(&sb, &w, &sb.options(), &[RULES]);
+        let edited = now.is_some_and(|text| !text.is_empty());
+        let back: &[&str] = if edited { &[RULES] } else { &[RULES, OWN] };
+        let told = bring_all_back(&sb, &w, &sb.options()).unwrap();
+        assert_eq!(told.paths, back, "{now:?}");
+        assert_eq!(told.kept_here, [OWN], "{now:?}");
+        let text = if edited { "newer\n" } else { "my own\n" };
+        assert_eq!(read(&w, OWN).as_deref(), Some(text), "{now:?}");
+        assert_eq!(sb.git(&w, &["ls-files", OWN]), "", "{now:?}: still shared");
+        assert_eq!(sb.git(&w, &["status", "--porcelain"]), "", "{now:?}");
+        synced(&sb, &w);
+        synced(&sb, &w);
+        assert!(has(&sb, &[RULES]) && !has(&sb, &[OWN]), "{now:?}");
+        assert!(!sb.origin_objects().contains(OWN), "{now:?}");
+        assert_eq!(read(&w, OWN).as_deref(), Some(text), "{now:?}");
+    }
+}
+
+#[test]
+fn a_file_shared_on_purpose_outside_the_synced_paths_stays_shared() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    write(&w, RULES, "queries/private/\nnotes/\n");
+    publish(&sb, &w);
+    write(&w, OWN, "my own\n");
+    write(&w, "notes/x.txt", "for all\n");
+    sb.git(&w, &["add", "-f", "notes/x.txt"]);
+    sb.git(&w, &["commit", "-qm", "by hand"]);
+    remove(&w, &[RULES]);
+    yes_offline(&sb, &w, &[RULES], &[OWN]);
+    asks(&sb, &w, &sb.options(), &[RULES]);
+    let told = bring_all_back(&sb, &w, &sb.options()).unwrap();
+    assert_eq!(told.paths, [RULES]);
+    assert_eq!(told.kept_here, [OWN]);
+    synced(&sb, &w);
+    assert!(has(&sb, &[RULES, "notes/x.txt"]) && !has(&sb, &[OWN]));
+    assert_eq!(read(&w, OWN).as_deref(), Some("my own\n"));
+}
+
+/// A `.gitignore` in `queries` that keeps `queries/private/` here, and none at the top.
+fn with_inner_rules(sb: &Sandbox) -> std::path::PathBuf {
+    let w = five(sb);
+    write(&w, INNER, "private/\n");
+    publish(sb, &w);
+    write(&w, OWN, "my own\n");
+    w
+}
+
+#[test]
+fn a_lost_gitignore_further_down_names_what_it_kept_here() {
+    for by_emptying in [false, true] {
+        for more in [&[][..], &FIVE[..4]] {
+            for back in [false, true] {
+                let sb = Sandbox::new();
+                let w = with_inner_rules(&sb);
+                let gone = [&[INNER][..], more].concat();
+                if by_emptying {
+                    blank(&w, &gone);
+                } else {
+                    remove(&w, &gone);
+                }
+                let asked = asks(&sb, &w, &sb.options(), &gone);
+                assert_eq!(asked.follows(), [OWN], "{asked}");
+                assert!(!is_stored(&sb, &w, OWN), "{asked}");
+                if more.is_empty() {
+                    let lost = if by_emptying {
+                        "queries/.gitignore is empty here, and syncing would empty it"
+                    } else {
+                        "Syncing would delete queries/.gitignore"
+                    };
+                    let back = if by_emptying { "its text" } else { "it" };
+                    let says = format!(
+                        "{lost} for the whole team. queries/private/own.sql, which it kept on this \
+                         machine, would be sent too. Nothing was sent. Sync anyway, or bring {back} \
+                         back?"
+                    );
+                    assert_eq!(asked.to_string(), says);
+                }
+                if back {
+                    assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), gone);
+                    all_back(&sb, &w, &gone);
+                } else {
+                    let yes = sb.options().delete_for_everyone(asked);
+                    assert_eq!(sync(&sb, &w, &yes).unwrap(), SyncOutcome::Synced);
+                }
+                synced(&sb, &w);
+                assert_eq!(has(&sb, &[OWN]), !back);
+                assert_eq!(read(&w, OWN).as_deref(), Some("my own\n"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lost_gitignore_further_down_that_kept_nothing_here_goes() {
+    let sb = Sandbox::new();
+    let w = with_inner_rules(&sb);
+    remove(&w, &[INNER, OWN]);
+    synced(&sb, &w);
+    assert!(!has(&sb, &[INNER]));
+}
+
+#[test]
+fn files_only_a_lost_gitignore_kept_here_ask_though_the_team_loses_nothing() {
+    enum Team {
+        NeverHadIt,
+        Deleted,
+        Emptied,
+    }
+    for team in [Team::NeverHadIt, Team::Deleted, Team::Emptied] {
+        for saved in [false, true] {
+            for back in [false, true] {
+                let sb = Sandbox::new();
+                let w = if matches!(team, Team::NeverHadIt) {
+                    // Known to the branch alone. Once that has lost it too, nobody can tell.
+                    if saved {
+                        continue;
+                    }
+                    let w = five(&sb);
+                    write(&w, RULES, "queries/private/\n");
+                    write(&w, OWN, "my own\n");
+                    offline(&sb, &w, &sb.options());
+                    w
+                } else {
+                    with_rules(&sb)
+                };
+                let mate = sb.clone_as("mate");
+                // An empty one and none are a conflict, which is not what this is about.
+                if matches!(team, Team::Deleted) {
+                    remove(&w, &[RULES]);
+                } else {
+                    blank(&w, &[RULES]);
+                }
+                if saved {
+                    yes_offline(&sb, &w, &[RULES], &[OWN]);
+                }
+                let says = match team {
+                    Team::NeverHadIt => {
+                        ".gitignore is empty here. queries/private/own.sql, which it kept on this \
+                         machine, would be sent. Nothing was sent. Sync anyway, or bring it back?"
+                    }
+                    Team::Deleted => {
+                        asks(&sb, &w, &sb.options(), &[RULES]);
+                        sb.teammate(&mate, RULES, None);
+                        ".gitignore is missing here. The team changed or deleted it since, so \
+                         syncing deletes nothing and keeps the team's version. \
+                         queries/private/own.sql, which .gitignore kept on this machine, would be \
+                         sent too. Nothing was sent. Sync anyway, or bring the file back?"
+                    }
+                    Team::Emptied => {
+                        asks(&sb, &w, &sb.options(), &[RULES]);
+                        sb.teammate(&mate, RULES, Some(""));
+                        ".gitignore is empty here. queries/private/own.sql, which it kept on this \
+                         machine, would be sent. Nothing was sent. Sync anyway, or bring it back?"
+                    }
+                };
+                let asked = asks(&sb, &w, &sb.options(), &[]);
+                assert_eq!(asked.to_string(), says);
+                assert_eq!(asked.follows(), [OWN]);
+                assert_eq!(asked.missing(), 1);
+                assert!(!asked.only_deletes());
+                assert!(!has(&sb, &[OWN]));
+                if back {
+                    assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), [RULES]);
+                    assert_eq!(read(&w, RULES).as_deref(), Some("queries/private/\n"));
+                } else {
+                    let yes = sb.options().delete_for_everyone(asked);
+                    assert_eq!(sync(&sb, &w, &yes).unwrap(), SyncOutcome::Synced);
+                }
+                synced(&sb, &w);
+                assert_eq!(read(&w, OWN).as_deref(), Some("my own\n"));
+                if !back {
+                    assert!(has(&sb, &[OWN]));
+                } else if matches!(team, Team::NeverHadIt) {
+                    assert!(has(&sb, &[RULES]) && !has(&sb, &[OWN]));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_another_gitignore_let_through_is_not_said_to_be_kept_here() {
+    let sb = Sandbox::new();
+    let w = five(&sb);
+    write(&w, INNER, "!*.sql\n");
+    publish(&sb, &w);
+    write(&w, RULES, "*.sql\n*.txt\n");
+    publish(&sb, &w);
+    write(&w, "queries/new.sql", "new\n");
+    write(&w, "queries/mine.txt", "mine\n");
+    remove(&w, &[RULES]);
+    let asked = asks(&sb, &w, &sb.options(), &[RULES]);
+    assert_eq!(asked.follows(), ["queries/mine.txt"]);
+}
+
+#[test]
+fn a_file_an_unsent_edit_of_the_rules_let_go_needs_no_second_question() {
+    let sb = Sandbox::new();
+    let w = with_rules(&sb);
+    write(&w, "queries/x.tmp", "mine\n");
+    write(&w, RULES, "*.tmp\n");
+    offline(&sb, &w, &sb.options());
+    remove(&w, &[RULES]);
+    let asked = asks(&sb, &w, &sb.options(), &[RULES]);
+    assert_eq!(asked.follows(), ["queries/x.tmp"]);
+    let yes = sb.options().delete_for_everyone(asked);
+    assert_eq!(sync(&sb, &w, &yes).unwrap(), SyncOutcome::Synced);
+    synced(&sb, &w);
+    assert!(has(&sb, &[OWN, "queries/x.tmp"]));
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -510,6 +755,22 @@ mod unix {
     }
 
     #[test]
+    fn rules_further_down_that_vanish_during_the_save_are_asked_about_too() {
+        let sb = Sandbox::new();
+        let w = with_inner_rules(&sb);
+        write(&w, A, "edited\n");
+        let once = sb.path().join("once");
+        let body = format!(
+            "case \" $* \" in *' add -u '*) [ -e '{0}' ] || {{ : > '{0}'; rm -f {INNER}; }};; esac\n\
+             exec \"$real\" \"$@\"",
+            once.display()
+        );
+        let asked = question(&sb, &w, &sb.wrapped(&body), &[INNER]);
+        assert_eq!(asked.follows(), [OWN]);
+        assert!(!is_stored(&sb, &w, OWN));
+    }
+
+    #[test]
     fn a_private_file_made_after_the_yes_is_asked_about() {
         let sb = Sandbox::new();
         let w = with_rules(&sb);
@@ -542,6 +803,17 @@ mod unix {
 
     #[test]
     fn bringing_text_back_stopped_at_any_call_loses_nothing() {
+        stopped_at_any_call(false);
+    }
+
+    #[test]
+    fn a_private_text_coming_back_is_safe_wherever_it_stops() {
+        stopped_at_any_call(true);
+    }
+
+    /// Bringing back five emptied files and a `.gitignore`, and with `own` the emptied file that
+    /// this kept here, cut off before and after each git call.
+    fn stopped_at_any_call(own: bool) {
         let ready = Sandbox::new();
         let w = with_rules(&ready);
         remove(&w, &[RULES]);
@@ -549,7 +821,14 @@ mod unix {
         ready.git(&w, &["add", "-A", "queries/private/own.sql"]);
         ready.git(&w, &["commit", "-qam", "by hand"]);
         blank(&w, &FIVE);
+        if own {
+            blank(&w, &[OWN]);
+        }
         let gone = [&[RULES][..], &FIVE].concat();
+        // The text of the private file may be there from the first try.
+        let shared = |back: Vec<String>| -> Vec<String> {
+            back.into_iter().filter(|path| path != OWN).collect()
+        };
         let gone_from = |sb: &Sandbox, at: usize, after: bool| {
             let work = if after { "\"$real\" \"$@\";" } else { "" };
             sb.wrapped(&format!(
@@ -562,7 +841,7 @@ mod unix {
         let count = ready.copy(&["w"]);
         let opts = gone_from(&count, usize::MAX >> 1, false);
         let back = bring_back(&count, &count.path().join("w"), &opts);
-        assert_eq!(back.unwrap(), gone);
+        assert_eq!(shared(back.unwrap()), gone, "in one go");
         let calls: usize = read(count.path(), "n").unwrap().trim().parse().unwrap();
         let (mut asked, mut finished) = (0, 0);
         for at in 1..=calls {
@@ -574,7 +853,8 @@ mod unix {
                 match sync(&sb, &w, &sb.options()) {
                     Err(SyncError::Unconfirmed { .. }) => {
                         asked += 1;
-                        assert_eq!(bring_back(&sb, &w, &sb.options()).unwrap(), gone, "{what}");
+                        let back = bring_back(&sb, &w, &sb.options()).unwrap();
+                        assert_eq!(shared(back), gone, "{what}");
                         synced(&sb, &w);
                     }
                     Ok(SyncOutcome::Synced) => finished += 1,

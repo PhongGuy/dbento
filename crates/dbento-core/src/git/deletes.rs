@@ -18,7 +18,7 @@ use super::land::{
 };
 use super::lock::repo_lock;
 use super::push::Tips;
-use super::rules::{GITIGNORE, OldRules};
+use super::rules::{GITIGNORE, OldRules, is_rules};
 use super::shape::{
     Held, Left, Spot, check_shapes, folders_of, held, is_empty_id, is_plain_file, left,
     pathspec_file, spot, under,
@@ -50,8 +50,20 @@ pub struct TeamDeletes {
     others: Vec<Vec<u8>>,
     /// Those of both lists that are here, but empty.
     emptied: BTreeSet<Vec<u8>>,
-    /// The user's own files that only the lost `.gitignore` kept here, sorted.
+    /// In a box, as every error of a sync has room for this.
+    sends: Box<Sends>,
+}
+
+/// The new files a sync would send for want of a `.gitignore`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Sends {
+    /// The user's own files that only a lost `.gitignore` kept here, sorted.
     follows: Vec<Vec<u8>>,
+    /// With any of those, every `.gitignore` that is lost, sorted.
+    rules: Vec<Vec<u8>>,
+    /// The user's files that go as an unsent edit of the rules let them, though the team's rules
+    /// hide them.
+    let_go: Vec<Vec<u8>>,
 }
 
 impl TeamDeletes {
@@ -70,24 +82,33 @@ impl TeamDeletes {
             .collect()
     }
 
-    /// The user's own files that `.gitignore` kept on this machine and that the sync would send, as
-    /// that is gone or empty; relative to the workspace, `/`-separated and sorted.
+    /// The user's own files that a `.gitignore` kept on this machine and that the sync would send,
+    /// as that is gone or empty; relative to the workspace, `/`-separated and sorted.
     pub fn follows(&self) -> Vec<String> {
-        self.follows.iter().map(|path| lossy(path)).collect()
+        self.sends.follows.iter().map(|path| lossy(path)).collect()
     }
 
     /// Whether a yes does nothing but delete files for the team. Otherwise it is to sync anyway.
     pub fn only_deletes(&self) -> bool {
         !self.deletes.is_empty()
-            && self.follows.is_empty()
+            && self.sends.follows.is_empty()
             && !self.rules_alone()
             && self.emptied().is_empty()
     }
 
     /// How many files are missing or empty here in all, those the team changed or deleted since
-    /// included.
+    /// included, and with [`follows`](TeamDeletes::follows) a `.gitignore` the team does not have.
     pub fn missing(&self) -> usize {
-        self.deletes.len() + self.others.len()
+        self.deletes.len() + self.others.len() + self.unlisted().len()
+    }
+
+    /// Every lost `.gitignore` that is neither the team's loss nor the team's own change.
+    fn unlisted(&self) -> Vec<&[u8]> {
+        let listed = |path: &Vec<u8>| {
+            self.others.contains(path) || self.deletes.iter().any(|(deleted, _)| deleted == path)
+        };
+        let rules = self.sends.rules.iter().filter(|path| !listed(path));
+        rules.map(Vec::as_slice).collect()
     }
 
     /// Whether the team would lose the rules of its `.gitignore`.
@@ -117,10 +138,10 @@ impl TeamDeletes {
             all.update(b"\0");
         }
         // Without any the code stays the one older versions print.
-        if !self.follows.is_empty() {
+        if !self.sends.follows.is_empty() {
             all.update(b"\0");
         }
-        for path in &self.follows {
+        for path in &self.sends.follows {
             all.update(path);
             all.update(b"\0");
         }
@@ -135,15 +156,27 @@ impl TeamDeletes {
             deletes: deletes.iter().map(id).collect(),
             others: others.iter().map(|p| p.as_bytes().to_vec()).collect(),
             emptied: BTreeSet::new(),
-            follows: Vec::new(),
+            sends: Box::default(),
         }
     }
 
-    /// The same with `emptied` of its files empty rather than gone, and `follows` sent as well.
+    /// The same with `emptied` of its files empty rather than gone, and `follows` sent as well for
+    /// want of the top `.gitignore`.
     #[cfg(test)]
     fn with(mut self, emptied: &[&str], follows: &[&str]) -> TeamDeletes {
         self.emptied = emptied.iter().map(|p| p.as_bytes().to_vec()).collect();
-        self.follows = follows.iter().map(|p| p.as_bytes().to_vec()).collect();
+        self.sends.follows = follows.iter().map(|p| p.as_bytes().to_vec()).collect();
+        if follows.is_empty() {
+            self
+        } else {
+            self.losing(&[GITIGNORE])
+        }
+    }
+
+    /// The same with `rules` as every lost `.gitignore`.
+    #[cfg(test)]
+    fn losing(mut self, rules: &[&str]) -> TeamDeletes {
+        self.sends.rules = rules.iter().map(|p| p.as_bytes().to_vec()).collect();
         self
     }
 }
@@ -165,7 +198,20 @@ impl fmt::Display for TeamDeletes {
                 _ => write!(f, "{all} files are {here} here. ")?,
             }
         }
-        if paths.is_empty() {
+        let unlisted = self.unlisted();
+        if paths.is_empty() && others == 0 {
+            let here = match self.emptied.len() {
+                0 => "gone",
+                n if n == all => "empty",
+                _ => "gone or empty",
+            };
+            match unlisted[..] {
+                [only] => write!(f, "{} is {here} here. ", few(&[lossy(only)]))?,
+                _ => write!(f, "{all} {GITIGNORE} files are {here} here. ")?,
+            }
+        } else if paths.is_empty() && !unlisted.is_empty() {
+            f.write_str("What the team changed or deleted since stays as the team has it. ")?;
+        } else if paths.is_empty() {
             let (them, versions) = if others == 1 {
                 ("it", "version")
             } else {
@@ -216,17 +262,33 @@ impl fmt::Display for TeamDeletes {
             )?;
         }
         let follows = self.follows();
-        let it = if self.loses_rules() { "it" } else { GITIGNORE };
+        let it = match &self.sends.rules[..] {
+            [only] => {
+                let alone = all == 1 && others == 0;
+                let told = alone || (only == GITIGNORE.as_bytes() && self.loses_rules());
+                if told {
+                    "it".to_owned()
+                } else {
+                    few(&[lossy(only)])
+                }
+            }
+            _ => format!("the lost {GITIGNORE} files"),
+        };
+        let too = if paths.is_empty() && others == 0 {
+            ""
+        } else {
+            " too"
+        };
         match follows.len() {
             0 => {}
             1 => write!(
                 f,
-                "{}, which {it} kept on this machine, would be sent too. ",
+                "{}, which {it} kept on this machine, would be sent{too}. ",
                 few(&follows)
             )?,
             n => write!(
                 f,
-                "{n} files {it} kept on this machine would be sent too: {}. ",
+                "{n} files {it} kept on this machine would be sent{too}: {}. ",
                 few(&follows)
             )?,
         }
@@ -431,6 +493,23 @@ impl Since {
         let theirs = theirs.into_iter().map(|c| (c.path, c.new));
         Ok(theirs.collect())
     }
+
+    /// How the folder, whose files make `tree`, differs from the branch's tip `head`, where `now` is
+    /// how it differs from the base.
+    fn unsaved(
+        &self,
+        dir: &Path,
+        head: &str,
+        tree: &str,
+        now: &[Change],
+        opts: &GitOptions,
+    ) -> Result<Vec<Change>, SyncError> {
+        if self.base == head {
+            Ok(now.to_vec())
+        } else {
+            changes(dir, head, tree, opts)
+        }
+    }
 }
 
 /// Each path the team changed, with what it has there now.
@@ -469,7 +548,7 @@ fn missing<'a>(
     (unmoved(gone.collect(), &mut added), added)
 }
 
-/// What a yes lets a save send because the folder has lost its `.gitignore`.
+/// What a save may send though the folder has lost rules.
 pub(super) struct Agreed {
     /// The rules that are lost.
     pub(super) rules: OldRules,
@@ -477,25 +556,58 @@ pub(super) struct Agreed {
     pub(super) follows: Vec<Vec<u8>>,
 }
 
-/// The files `all` adds that are among `hidden` and that a sync sends, as `goes` says.
-fn new_and_hidden(
-    all: &[Change],
-    hidden: &[Vec<u8>],
-    goes: impl Fn(&[u8]) -> bool,
-) -> Vec<Vec<u8>> {
-    let hidden: HashSet<&[u8]> = hidden.iter().map(Vec::as_slice).collect();
-    all.iter()
-        .filter(|c| c.old.is_none() && is_file(c.new.as_ref()))
-        .map(|c| &c.path)
-        .filter(|path| hidden.contains(path.as_slice()) && goes(path))
-        .cloned()
-        .collect()
+/// The files `all` adds that a save takes, as far as `goes` says that they are sent.
+fn new_paths(all: &[Change], goes: impl Fn(&[u8]) -> bool) -> Vec<&[u8]> {
+    let new = added(all, goes).into_iter();
+    new.map(|c| c.path.as_slice()).collect()
+}
+
+/// What goes that `rules`, lost by the folder, kept here: the files `freed`, which are not in the
+/// tree yet, and those that `now` adds. One added on purpose outside the synced paths never was
+/// kept.
+fn sends(
+    dir: &Path,
+    since: &Since,
+    now: &[Change],
+    theirs: &Theirs,
+    (rules, freed): (&OldRules, Vec<Vec<u8>>),
+    opts: &GitOptions,
+) -> Result<Sends, SyncError> {
+    // What an earlier yes saved already, or was added by hand, goes as well as what is new.
+    let sent: HashSet<&[u8]> = since.unsent.iter().map(|c| c.path.as_slice()).collect();
+    let new = new_paths(now, |path| {
+        !team_has(theirs, path) && (sent.contains(path) || is_plain_file(dir, path))
+    });
+    let let_go = rules.let_go(dir, &new, opts)?;
+    let mut follows = rules.kept(dir, &new, opts)?;
+    follows.extend(freed);
+    follows.sort_unstable();
+    follows.dedup();
+    let mut lost = Vec::new();
+    if !follows.is_empty() {
+        lost.extend(rules.lost.iter().map(|lost| lost.path.clone()));
+    }
+    Ok(Sends {
+        follows,
+        rules: lost,
+        let_go,
+    })
+}
+
+/// Drops the lost rules that git still goes by, as the index has them where a sparse checkout has no
+/// file. `unsaved` is how the folder differs from the branch.
+fn really_lost(rules: Option<OldRules>, unsaved: &[Change]) -> Option<OldRules> {
+    let mut rules = rules?;
+    let gone = |path: &Vec<u8>| unsaved.iter().any(|c| c.path == *path && is_gone(c));
+    rules.lost.retain(|lost| lost.committed || gone(&lost.path));
+    Some(rules).filter(|rules| !rules.lost.is_empty())
 }
 
 /// Fails with `Unconfirmed` when a save, together with the unsent commits, would leave many of the
-/// team's files deleted or empty, or its `.gitignore`, unless the options carry the yes. `head` is
-/// the branch's tip and holds `held`. Touches neither the index nor the folder, and stores nothing
-/// of a new file that the lost `.gitignore` hides. Returns what a yes to losing that covers.
+/// team's files deleted or empty, or its `.gitignore`, or would send a file that a lost `.gitignore`
+/// kept here, unless the options carry the yes. `head` is the branch's tip and holds `held`. Touches
+/// neither the index nor the folder, and stores nothing of a new file that lost rules hide. Returns
+/// those with what may go without them.
 pub(super) fn before_save(
     binding: &Binding,
     head: &str,
@@ -532,33 +644,29 @@ pub(super) fn before_save(
         }
     }
     let away: Vec<&[u8]> = away.into_iter().collect();
-    if !is_much(&away, holds) {
+    if !is_much(&away, holds) && !away.iter().any(|path| is_rules(path)) {
         return Ok(None);
     }
 
     let rules = OldRules::lost(dir, head, &since.base, opts)?;
     let disk = on_disk_now(dir, rules.as_ref(), opts)?;
     let now = changes(dir, &since.base, &disk.tree, opts)?;
+    let unsaved = since.unsaved(dir, head, &disk.tree, &now, opts)?;
+    let rules = really_lost(rules, &unsaved);
     let theirs = since.theirs(dir, opts)?;
+    let sends = match &rules {
+        Some(rules) => sends(dir, &since, &now, &theirs, (rules, disk.freed), opts)?,
+        None => Sends::default(),
+    };
     let (gone, _) = missing(dir, &since, &now, &theirs);
-    if !is_much(&counted(gone.iter().copied()), holds) {
-        return Ok(None);
+    let loses = is_much(&counted(gone.iter().copied()), holds)
+        && !gone.iter().all(|c| team_deleted(&theirs, &c.path));
+    if loses || !sends.follows.is_empty() {
+        let (others, deletes): (Vec<&Change>, Vec<&Change>) =
+            gone.into_iter().partition(|c| theirs.contains_key(&c.path));
+        confirm(&deletes, &others, rules.as_ref(), &sends, opts)?;
     }
-    if gone.iter().all(|c| team_deleted(&theirs, &c.path)) {
-        return Ok(None);
-    }
-    let (others, deletes): (Vec<&Change>, Vec<&Change>) =
-        gone.into_iter().partition(|c| theirs.contains_key(&c.path));
-    // What an earlier yes saved already, or was added by hand, goes as well as what is new.
-    let sent: HashSet<&[u8]> = since.unsent.iter().map(|c| c.path.as_slice()).collect();
-    let mut follows = disk.freed;
-    follows.extend(new_and_hidden(&now, &disk.hidden, |path| {
-        !team_has(&theirs, path)
-            && (sent.contains(path) || (is_synced(path) && is_plain_file(dir, path)))
-    }));
-    follows.sort_unstable();
-    follows.dedup();
-    confirm(&deletes, &others, &follows, opts)?;
+    let follows = sends.follows;
     Ok(rules.map(|rules| Agreed { rules, follows }))
 }
 
@@ -607,27 +715,45 @@ pub(crate) fn before_push(
     let gone = all.iter().filter(|c| is_gone(c)).collect();
     let gone = unmoved(gone, &mut added(&all, |_| true));
     let files = counted(gone.iter().copied());
+    let lost = all.iter().filter_map(|c| {
+        let old = c.old.as_ref().filter(|old| !old.repository)?;
+        let rules = is_synced(&c.path) && is_rules(&c.path) && !is_empty_id(&old.id);
+        (rules && is_gone(c)).then(|| (c.path.as_slice(), old.id.as_str(), c.is_emptied()))
+    });
+    let lost: Vec<_> = lost.collect();
     // An empty folder is the easiest to delete much of.
-    if !is_much(&files, [0; 2]) {
+    let mut loses = is_much(&files, [0; 2]);
+    if lost.is_empty() && !loses {
         return Ok(());
     }
-    let held = held(dir, onto, &FOLDERS, opts)?;
-    let held = held.iter().filter(|h| !h.is_repository());
-    if !is_much(&files, per_folder(held.map(|h| h.path.as_slice()))) {
+    if loses {
+        let held = held(dir, onto, &FOLDERS, opts)?;
+        let held = held.iter().filter(|h| !h.is_repository());
+        loses = is_much(&files, per_folder(held.map(|h| h.path.as_slice())));
+    }
+    let rules = if lost.is_empty() {
+        None
+    } else {
+        Some(OldRules::of(dir, lost, opts)?)
+    };
+    let mut sends = Sends::default();
+    if let Some(rules) = &rules {
+        sends.follows = rules.kept(dir, &new_paths(&all, |_| true), opts)?;
+        sends.follows.sort_unstable();
+        // The yes was given where the branch's own rules were known, and those had let these go.
+        if let Some(yes) = &opts.delete {
+            sends
+                .follows
+                .retain(|path| !yes.sends.let_go.contains(path));
+        }
+        if !sends.follows.is_empty() {
+            sends.rules = rules.lost.iter().map(|lost| lost.path.clone()).collect();
+        }
+    }
+    if !loses && sends.follows.is_empty() {
         return Ok(());
     }
-    let rules = gone.iter().find(|c| c.path == GITIGNORE.as_bytes());
-    let rules = rules.and_then(|c| c.old.as_ref());
-    let mut follows = Vec::new();
-    if let Some(old) = rules.filter(|old| !old.repository && !is_empty_id(&old.id)) {
-        let rules = OldRules::of(dir, &old.id, opts)?;
-        let scratch = tempfile::tempdir()?;
-        let aside = &opts.aside(scratch.path().join("index"));
-        local(&["read-tree", commit], dir, aside)?;
-        follows = new_and_hidden(&all, &rules.hidden(dir, aside)?, |_| true);
-        follows.sort_unstable();
-    }
-    confirm(&gone, &[], &follows, opts)
+    confirm(&gone, &[], rules.as_ref(), &sends, opts)
 }
 
 /// Fails with the question unless the options answer it with yes. That covers the files it named, as
@@ -635,7 +761,8 @@ pub(crate) fn before_push(
 fn confirm(
     deletes: &[&Change],
     others: &[&Change],
-    follows: &[Vec<u8>],
+    rules: Option<&OldRules>,
+    sends: &Sends,
     opts: &GitOptions,
 ) -> Result<(), SyncError> {
     let id = |c: &Change| {
@@ -644,16 +771,23 @@ fn confirm(
             .map_or_else(String::new, |old| old.id.clone())
     };
     let emptied = deletes.iter().chain(others).filter(|c| c.is_emptied());
-    let emptied = emptied.map(|c| c.path.clone()).collect();
+    let mut emptied: BTreeSet<Vec<u8>> = emptied.map(|c| c.path.clone()).collect();
+    if let Some(rules) = rules.filter(|_| !sends.follows.is_empty()) {
+        let empty = rules.lost.iter().filter(|lost| lost.empty);
+        emptied.extend(empty.map(|lost| lost.path.clone()));
+    }
     let deletes = TeamDeletes {
         deletes: deletes.iter().map(|c| (c.path.clone(), id(c))).collect(),
         others: others.iter().map(|c| c.path.clone()).collect(),
         emptied,
-        follows: follows.to_vec(),
+        sends: Box::new(sends.clone()),
     };
     if let Some(yes) = &opts.delete
         && yes.deletes == deletes.deletes
-        && follows.iter().all(|path| yes.follows.contains(path))
+        && sends
+            .follows
+            .iter()
+            .all(|path| yes.sends.follows.contains(path))
     {
         return Ok(());
     }
@@ -663,25 +797,40 @@ fn confirm(
     })
 }
 
+/// What [`team_bring_back`](crate::team_bring_back) did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BroughtBack {
+    /// The files that are back, relative to the workspace, `/`-separated and sorted.
+    pub paths: Vec<String>,
+    /// The user's own files that were saved for the team but not sent yet, and that stay on this
+    /// machine after all, as the `.gitignore` that hides them is back. In the same form.
+    pub kept_here: Vec<String>,
+}
+
 /// Puts every missing file back, and the text of every one that is empty here, under the repository
 /// lock: as the branch holds it, or, when an unsent commit took it away, as it and the team last
 /// both had it, so that a pull still merges what the team did since. Such a file stays gone when the
-/// team, as last fetched, deleted it too. Where an unsent commit took `.gitignore` away, the new
-/// files it hides leave the unsent commits as well and stay in the folder. Returns the paths of the
-/// files that are back, sorted.
+/// team, as last fetched, deleted it too, but for a `.gitignore` that kept files here: those would go
+/// otherwise. Where an unsent commit took a `.gitignore` away, the new files it hides leave the
+/// unsent commits as well and stay in the folder, or come back there first.
 ///
 /// With anything in the way it refuses with `BackBlocked` and changes nothing, but for two cases.
 /// Where the branch has a folder in place of a missing file, or the other way round, and that is
 /// missing too, everything else comes back first and is then in the way itself. A file written to
 /// while this runs stays, and is named once the others are back. Edits elsewhere stay unsaved.
 /// Stopped halfway, it is as if never begun, or the next sync finishes it.
-pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Vec<String>, SyncError> {
+pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<BroughtBack, SyncError> {
+    let nothing = BroughtBack {
+        paths: Vec::new(),
+        kept_here: Vec::new(),
+    };
     let dir = binding.dir.as_path();
     let _lock = repo_lock(dir, opts)?;
     ensure_on_branch(binding, opts)?;
     undo_landing(dir, opts)?;
     let Some(head) = rev(dir, "HEAD", opts)? else {
-        return Ok(Vec::new());
+        return Ok(nothing);
     };
     let since = Since::new(binding, &head, opts)?.unwrap_or_else(|| Since {
         base: head.clone(),
@@ -702,30 +851,51 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Vec<Str
         .map(|c| c.path.as_slice())
         .partition(|path| lacks.contains(path));
     team.retain(|path| !team_deleted(&theirs, path));
-    let unsaved = if since.base == head {
-        Vec::new()
-    } else {
-        changes(dir, &head, &tree, opts)?
-    };
-    mine.extend(only_mine(&unsaved, &now, &gone, added));
+    let unsaved = since.unsaved(dir, &head, &tree, &now, opts)?;
+    let rules = really_lost(rules, &unsaved);
+    let mut private = Vec::new();
+    if let Some(rules) = &rules {
+        // A save after a yes took these into the branch, and with the rules back they are to stay
+        // here again.
+        private = rules.kept_till_committed(dir, &new_paths(&since.unsent, |_| true), opts)?;
+        let sends = sends(dir, &since, &now, &theirs, (rules, disk.freed), opts)?;
+        // Even the rules the team has no more: without them the question would not end.
+        if !sends.follows.is_empty() || !private.is_empty() {
+            for lost in &rules.lost {
+                let side = if lost.committed { &mut team } else { &mut mine };
+                if !side.contains(&lost.path.as_slice()) {
+                    side.push(&lost.path);
+                }
+            }
+        }
+    }
+    let private: Vec<&[u8]> = private.iter().map(Vec::as_slice).collect();
+    if since.base != head {
+        let known: HashSet<&[u8]> = mine.iter().chain(&private).copied().collect();
+        let more = only_mine(&unsaved, &now, &gone, added).into_iter();
+        mine.extend(more.filter(|path| !known.contains(path)));
+    }
+    // Of the private ones only the branch has the text of those that are gone or empty by now.
+    let mut texts: Vec<&[u8]> = unsaved
+        .iter()
+        .filter(|c| is_gone(c) && left(dir, &c.path) != Left::Something)
+        .map(|c| c.path.as_slice())
+        .collect();
+    texts.retain(|path| private.contains(path));
     let mut back = [mine.as_slice(), team.as_slice()].concat();
     if back.is_empty() {
-        return Ok(Vec::new());
+        return Ok(nothing);
     }
     back.sort_unstable();
     // Only what the tree has empty: by that the record tells such a file from the user's.
     let emptied = now.iter().chain(&unsaved).filter(|c| c.is_emptied());
     let emptied: HashSet<&[u8]> = emptied.map(|c| c.path.as_slice()).collect();
-    blocked(dir, &back, &emptied, Vec::new())?;
-    // A save after a yes took the private files into the branch, and with the rules back they are to
-    // stay here again.
-    let private = match &rules {
-        Some(rules) if rules.committed && back.contains(&GITIGNORE.as_bytes()) => {
-            new_and_hidden(&since.unsent, &disk.hidden, |_| true)
-        }
-        _ => Vec::new(),
-    };
-    let private: Vec<&[u8]> = private.iter().map(Vec::as_slice).collect();
+    blocked(
+        dir,
+        &[back.as_slice(), &texts].concat(),
+        &emptied,
+        Vec::new(),
+    )?;
     let held = Spots::new(mine.iter().copied());
     let (crossed, team): (Vec<&[u8]>, Vec<&[u8]>) =
         team.into_iter().partition(|path| held.cross(path));
@@ -748,6 +918,16 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Vec<Str
         local(&with_paths(&["reset", "-q", from], &list), dir, aside).map(drop)
     };
     local(&["read-tree", &head], dir, aside)?;
+    if !texts.is_empty() {
+        // First of all and on its own: the branch lets go of these texts only once they are here.
+        take(&tree, &texts)?;
+        let without = commit(&head, &nobody(opts))?;
+        begin(binding, &head, &without, opts)?;
+        let stayed = take_back(dir, opts)?;
+        let stayed = stayed.iter().map(|path| lossy(path)).collect();
+        blocked(dir, &[], &HashSet::new(), stayed)?;
+        take(&head, &texts)?;
+    }
     let from_base = [team.as_slice(), private.as_slice()].concat();
     let whole = if from_base.is_empty() {
         head.clone()
@@ -757,7 +937,7 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Vec<Str
     };
     if !private.is_empty() {
         // Before the branch moves: left in the index, they would count as added by hand.
-        let list = pathspec_file(private)?;
+        let list = pathspec_file(private.iter().copied())?;
         let reset = with_paths(&["reset", "-q", &since.base], &list);
         local(&reset, dir, opts)?;
     }
@@ -779,7 +959,12 @@ pub(crate) fn bring_back(binding: &Binding, opts: &GitOptions) -> Result<Vec<Str
     let stayed = take_back(dir, opts)?;
     let stayed = stayed.iter().map(|path| lossy(path)).collect();
     blocked(dir, &crossed, &HashSet::new(), stayed)?;
-    Ok(back.into_iter().map(lossy).collect())
+    back.extend(texts);
+    back.sort_unstable();
+    Ok(BroughtBack {
+        paths: back.into_iter().map(lossy).collect(),
+        kept_here: private.into_iter().map(lossy).collect(),
+    })
 }
 
 /// The missing files of which only the branch has this version. `unsaved` is how the folder differs
@@ -1151,6 +1336,47 @@ mod tests {
             assert_eq!(asked.to_string(), says);
             let yes = says.contains("Delete it for everyone") || says.contains("Delete them for");
             assert_eq!(asked.only_deletes(), yes, "{says}");
+        }
+    }
+
+    #[test]
+    fn the_question_names_the_lost_rules_whoever_had_them() {
+        let asked = |deletes, others, rules: &[&str]| {
+            TeamDeletes::for_tests(deletes, others)
+                .with(&["q/.gitignore"], &["p/1"])
+                .losing(rules)
+        };
+        for (asked, missing, says) in [
+            (
+                asked(&[], &[], &["q/.gitignore"]),
+                1,
+                "q/.gitignore is empty here. p/1, which it kept on this machine, would be sent. \
+                 Nothing was sent. Sync anyway, or bring it back?",
+            ),
+            (
+                asked(&[], &[], &[".gitignore", "q/.gitignore"]),
+                2,
+                "2 .gitignore files are gone or empty here. p/1, which the lost .gitignore files \
+                 kept on this machine, would be sent. Nothing was sent. Sync anyway, or bring them \
+                 back?",
+            ),
+            (
+                asked(&["q/a"], &[], &["q/.gitignore"]),
+                2,
+                "Syncing would delete q/a for the whole team. p/1, which q/.gitignore kept on this \
+                 machine, would be sent too. Nothing was sent. Sync anyway, or bring them back?",
+            ),
+            (
+                asked(&[], &["q/a"], &["q/.gitignore"]),
+                2,
+                "2 files are missing or empty here. What the team changed or deleted since stays as \
+                 the team has it. p/1, which q/.gitignore kept on this machine, would be sent too. \
+                 Nothing was sent. Sync anyway, or bring the files back?",
+            ),
+        ] {
+            assert_eq!(asked.to_string(), says);
+            assert_eq!(asked.missing(), missing, "{says}");
+            assert!(!asked.only_deletes(), "{says}");
         }
     }
 

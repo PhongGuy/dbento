@@ -493,6 +493,23 @@ async fn a_lost_gitignore_and_emptied_files_ask_to_sync_anyway() {
     assert!(stderr.starts_with(&format!("{asked}\n{lines}")), "{stderr}");
     assert!(origin_has(&e.bare, ".gitignore", rules));
 
+    // Saved but not taken by the server, the private file can still be kept back.
+    e.on_push("exit 1");
+    let (code, _, stderr) = e.run(Some(&e.tok), &["sync", "--delete", &yes]).await;
+    assert_ne!(code, 0);
+    let saved = git(&e.ws, &["ls-files", "queries/private"]);
+    assert_eq!(saved, "queries/private/own.sql\n", "{stderr}");
+    e.on_push("exit 0");
+    let (code, stdout, stderr) = e.run(Some(&e.tok), &["sync", "--bring-back"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    let told = "brought back 2 files\n\
+                no longer to be sent, as .gitignore is back: queries/private/own.sql\n";
+    assert!(stdout.starts_with(told), "{stdout}");
+    let list = git(&e.bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(!list.contains("own.sql"), "{list}");
+
+    std::fs::remove_file(e.ws.join(".gitignore")).unwrap();
+    write(&e.ws.join("queries/a.sql"), "");
     let (code, _, stderr) = e.run(Some(&e.tok), &["sync", "--delete", &yes]).await;
     assert_eq!(code, 0, "{stderr}");
     assert!(origin_has(&e.bare, "queries/a.sql", ""));

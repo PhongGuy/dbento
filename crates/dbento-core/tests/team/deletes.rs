@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dbento_core::{
-    BindingRecord, FolderSyncError, GitOptions, Role, StatePaths, SyncError, SyncOutcome,
-    TeamDeletes, TeamFile, sync_once, team_bring_back, team_question,
+    BindingRecord, BroughtBack, FolderSyncError, GitOptions, Role, StatePaths, SyncError,
+    SyncOutcome, TeamDeletes, TeamFile, sync_once, team_bring_back, team_question,
 };
 
 use crate::support::{Sandbox, binding, read, write};
@@ -134,6 +134,15 @@ pub(crate) fn bring_back(
     w: &Path,
     opts: &GitOptions,
 ) -> Result<Vec<String>, SyncError> {
+    bring_all_back(sb, w, opts).map(|back| back.paths)
+}
+
+/// All that bringing back tells.
+pub(crate) fn bring_all_back(
+    sb: &Sandbox,
+    w: &Path,
+    opts: &GitOptions,
+) -> Result<BroughtBack, SyncError> {
     let paths = StatePaths::in_dir(&sb.path().join("state"));
     let server = "https://potluck.test";
     let git = "https://potluck.test/git/t/w.git";

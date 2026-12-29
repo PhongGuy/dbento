@@ -27,7 +27,7 @@ pub(crate) use clone::set_up;
 pub use clone::{CloneError, clone};
 pub use commit::commit_pending;
 pub(crate) use commit::{ensure_on_branch, is_synced};
-pub use deletes::TeamDeletes;
+pub use deletes::{BroughtBack, TeamDeletes};
 pub(crate) use deletes::{before_push, bring_back, open_question};
 pub(crate) use land::{land, undo_landing};
 pub(crate) use lock::git_dir;

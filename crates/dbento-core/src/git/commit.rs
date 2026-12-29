@@ -8,7 +8,7 @@ use std::path::Path;
 
 use super::deletes::before_save;
 use super::land::undo_landing;
-use super::rules::{GITIGNORE, OldRules, has_rules};
+use super::rules::{GITIGNORE, OldRules, has_rules, is_rules};
 use super::shape::{
     Held, check_shapes, held, is_committable, is_plain_file, missing_or_readable, on_disk, paths,
     pathspec_file, to_name, under,
@@ -75,7 +75,10 @@ pub fn commit_pending(
     if !held.is_empty() {
         undo_deletes(dir, opts)?;
     }
-    let ruled = has_rules(dir);
+    let rules = held.iter().map(|h| h.path.as_slice());
+    let rules = rules.filter(|path| is_rules(path) && *path != GITIGNORE.as_bytes());
+    let mut ruled: Vec<&[u8]> = rules.chain([GITIGNORE.as_bytes()]).collect();
+    ruled.retain(|path| has_rules(dir, path));
     let agreed = match &head {
         Some(head) => before_save(binding, head, &held, opts)?,
         None => None,
@@ -93,22 +96,23 @@ pub fn commit_pending(
         let update = [&["add", "-u", "--"], known.as_slice()].concat();
         local(&update, dir, opts)?;
     }
-    let new = new_files(dir, &usable, None, opts)?;
-    // Without its rules the list has files of the user's that nobody was asked about. The next round
+    let new = new_files(dir, &usable, opts)?;
+    // Without the rules the list has files of the user's that nobody was asked about. The next round
     // of the sync asks.
-    if !has_rules(dir) {
-        let mut unasked = Vec::new();
-        if ruled {
-            unasked.push(GITIGNORE.to_owned());
-        } else if let Some(agreed) = &agreed {
-            let kept = new_files(dir, &usable, Some(&agreed.rules), opts)?;
-            let fine: HashSet<&Vec<u8>> = kept.iter().chain(&agreed.follows).collect();
-            let more = new.iter().filter(|path| !fine.contains(path));
-            unasked.extend(more.map(|p| String::from_utf8_lossy(p).into_owned()));
-        }
-        if !unasked.is_empty() {
-            return Err(SyncError::Unsaved { paths: unasked });
-        }
+    ruled.retain(|path| !has_rules(dir, path));
+    let mut unasked: Vec<Vec<u8>> = ruled.into_iter().map(<[u8]>::to_vec).collect();
+    if let (true, Some(agreed)) = (unasked.is_empty(), &agreed) {
+        let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
+        unasked = agreed.rules.kept(dir, &all, opts)?;
+        unasked.retain(|path| !agreed.follows.contains(path));
+    }
+    if !unasked.is_empty() {
+        let paths = unasked
+            .iter()
+            .map(|p| String::from_utf8_lossy(p).into_owned());
+        return Err(SyncError::Unsaved {
+            paths: paths.collect(),
+        });
     }
     if new.is_empty() {
         return commit_staged(binding, message, &held, &usable, opts);
@@ -159,8 +163,6 @@ pub(super) struct OnDisk {
     /// The new files that only the lost rules kept here: a save would take them, and the tree is
     /// without them.
     pub(super) freed: Vec<Vec<u8>>,
-    /// The files of the tree that the lost rules match.
-    pub(super) hidden: Vec<Vec<u8>>,
 }
 
 /// What a save would commit, told by way of a copy of the index. With the `rules` the folder has
@@ -199,26 +201,22 @@ pub(super) fn on_disk_now(
         )?;
     }
     let usable = usable(dir);
-    let new = new_files(dir, &usable, rules, aside)?;
+    let mut new = new_files(dir, &usable, aside)?;
     let mut freed = Vec::new();
-    if rules.is_some() {
-        let ruled: HashSet<&Vec<u8>> = new.iter().collect();
-        freed = new_files(dir, &usable, None, aside)?;
-        freed.retain(|path| !ruled.contains(path));
+    if let Some(rules) = rules {
+        let all: Vec<&[u8]> = new.iter().map(Vec::as_slice).collect();
+        freed = rules.kept(dir, &all, opts)?;
+        let kept: HashSet<&Vec<u8>> = freed.iter().collect();
+        new.retain(|path| !kept.contains(path));
     }
     if !new.is_empty() {
         let list = pathspec_file(new.iter().map(Vec::as_slice))?;
         local(&with_paths(&["add"], &list), dir, aside)?;
     }
-    let hidden = match rules {
-        Some(rules) => rules.hidden(dir, aside)?,
-        None => Vec::new(),
-    };
     let tree = local(&["write-tree"], dir, aside)?;
     Ok(OnDisk {
         tree: String::from_utf8_lossy(&tree).trim().to_owned(),
         freed,
-        hidden,
     })
 }
 
@@ -290,24 +288,15 @@ fn undo_deletes(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
     Ok(())
 }
 
-/// The regular files below `roots` that neither git holds nor its rules or `rules` hide and that may
-/// leave this machine.
-fn new_files(
-    dir: &Path,
-    roots: &[&str],
-    rules: Option<&OldRules>,
-    opts: &GitOptions,
-) -> Result<Vec<Vec<u8>>, SyncError> {
-    let list = ["ls-files", "-z", "--others", "--exclude-standard"];
-    let mut list: Vec<OsString> = list.map(OsString::from).to_vec();
-    // Of the rules for the whole folder git goes by the last named, so these stand above its own
-    // files as those of `.gitignore` did.
-    list.extend(rules.map(OldRules::arg));
+/// The regular files below `roots` that git neither holds nor ignores and that may leave this
+/// machine.
+fn new_files(dir: &Path, roots: &[&str], opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
+    let mut list = vec!["ls-files", "-z", "--others", "--exclude-standard"];
     for pattern in ALWAYS_LOCAL {
-        list.extend(["-x", pattern].map(OsString::from));
+        list.extend(["-x", pattern]);
     }
-    list.push("--".into());
-    list.extend(roots.iter().map(OsString::from));
+    list.push("--");
+    list.extend(roots);
     let out = local(&list, dir, opts)?;
     Ok(paths(&out)
         .filter(|path| is_plain_file(dir, path))

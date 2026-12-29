@@ -174,11 +174,17 @@ async fn sync_once(
         Answer::Ask => {}
         Answer::Delete(given) => code = Some(given),
         Answer::BringBack => match team_bring_back(paths, dir, &GitOptions::new()) {
-            Ok(back) => match back.len() {
-                0 => println!("nothing to bring back"),
-                1 => println!("brought back 1 file"),
-                n => println!("brought back {n} files"),
-            },
+            Ok(back) => {
+                match back.paths.len() {
+                    0 => println!("nothing to bring back"),
+                    1 => println!("brought back 1 file"),
+                    n => println!("brought back {n} files"),
+                }
+                for path in &back.kept_here {
+                    let path = display_key(path);
+                    println!("no longer to be sent, as .gitignore is back: {path}");
+                }
+            }
             Err(e) => return Some(sync_failed(&e, commands)),
         },
     }
