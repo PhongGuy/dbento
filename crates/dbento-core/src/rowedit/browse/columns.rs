@@ -2,14 +2,18 @@
 //! the SQL only as a [`SqlLiteral`], so it is always a checked number or quoted text.
 
 use std::iter;
+use std::net::IpAddr;
 
 use super::BrowseError;
+use super::sorted::mysql_base;
+use super::tail::Tail;
 use crate::Engine;
 use crate::column_filter::{
     CmpOp, ColumnFilter, ColumnTest, FilterTextError as Bad, parse_column_filter,
 };
 use crate::introspect::quote_ident;
 use crate::rowedit::sql::{Affinity, sqlite_affinity};
+use crate::rowedit::target::mysql_bytes;
 use crate::rowedit::{EditColumn, EditTarget};
 
 mod dates;
@@ -42,6 +46,18 @@ enum Kind {
     },
     Text,
     Bytes,
+    /// The MySQL types that hold other values than the Postgres ones named alike.
+    MyDate,
+    MyTime,
+    MyDateTime,
+    MyYear,
+    /// A MySQL ENUM: a label matches in any case and none is before another.
+    MyEnum(Vec<String>),
+    MySet(Vec<String>),
+    /// A MariaDB address, which has no prefix length.
+    MyAddress {
+        six: bool,
+    },
     /// Any type not listed: searched as text, never compared.
     Other,
     /// A SQLite column declared to hold numbers. Like every SQLite column it may hold anything.
@@ -62,8 +78,9 @@ impl Kind {
             Engine::Postgres if !column.labels().is_empty() => Kind::Enum(column.labels().to_vec()),
             Engine::Postgres => Kind::postgres(column.cast_type()),
             Engine::Sqlite => Kind::sqlite(column.meta().type_name()),
-            Engine::Mysql
-            | Engine::Mssql
+            Engine::Mysql if mysql_bytes(column.meta()) => Kind::Bytes,
+            Engine::Mysql => Kind::mysql(column.meta().type_name()),
+            Engine::Mssql
             | Engine::Duckdb
             | Engine::Mongodb
             | Engine::Surrealdb
@@ -101,6 +118,38 @@ impl Kind {
         }
     }
 
+    fn mysql(ty: &str) -> Kind {
+        let int = |bits: u32| {
+            let values = 1_i128 << bits;
+            if ty.to_ascii_lowercase().contains(" unsigned") {
+                Kind::integer(0, values - 1)
+            } else {
+                Kind::integer(-values / 2, values / 2 - 1)
+            }
+        };
+        match mysql_base(ty).to_ascii_lowercase().as_str() {
+            "tinyint" => int(8),
+            "smallint" => int(16),
+            "mediumint" => int(24),
+            "int" | "integer" => int(32),
+            "bigint" => int(64),
+            "decimal" | "numeric" => Kind::Decimal,
+            "float" => Kind::Float { single: true },
+            "double" => Kind::Float { single: false },
+            "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => Kind::Text,
+            "date" => Kind::MyDate,
+            "time" => Kind::MyTime,
+            "datetime" | "timestamp" => Kind::MyDateTime,
+            "year" => Kind::MyYear,
+            "uuid" => Kind::Uuid,
+            "inet4" => Kind::MyAddress { six: false },
+            "inet6" => Kind::MyAddress { six: true },
+            "enum" => mysql_labels(ty).map_or(Kind::Other, Kind::MyEnum),
+            "set" => mysql_labels(ty).map_or(Kind::Other, Kind::MySet),
+            _ => Kind::Other,
+        }
+    }
+
     fn integer(min: impl Into<i128>, max: impl Into<i128>) -> Kind {
         Kind::Integer {
             min: min.into(),
@@ -124,7 +173,11 @@ impl Kind {
     }
 
     /// Whether plain text asks for equality rather than a search.
-    fn plain_equals(&self) -> bool {
+    fn plain_equals(&self, engine: Engine) -> bool {
+        // MySQL shows a FLOAT rounded, so the shown value may equal no row.
+        if engine == Engine::Mysql && *self == (Kind::Float { single: true }) {
+            return false;
+        }
         matches!(
             self,
             Kind::Integer { .. }
@@ -136,14 +189,23 @@ impl Kind {
     }
 
     /// Refuses a value the column's type cannot hold or, on SQLite, cannot order.
-    fn literal(&self, engine: Engine, op: CmpOp, value: &str) -> Result<SqlLiteral, Bad> {
-        let quoted = |text: &str| SqlLiteral::quoted(engine, text);
+    fn literal(&self, tail: Tail, op: CmpOp, value: &str) -> Result<SqlLiteral, Bad> {
+        let mysql = tail.engine() == Engine::Mysql;
+        let quoted = |text: &str| SqlLiteral::quoted(tail, text);
+        // MySQL compares a quoted number as a double; the others read it as the column's type.
+        let numeric = |number: Number| {
+            if mysql {
+                SqlLiteral::bare(number)
+            } else {
+                quoted(number.as_str())
+            }
+        };
         let quoted_if = |ok: bool, reason: Bad| ok.then(|| quoted(value)).ok_or(reason);
         match self {
-            Kind::Integer { min, max } => Ok(quoted(integer(value, *min, *max)?.as_str())),
-            Kind::Decimal | Kind::Float { .. } if not_finite(value) => Ok(quoted(value)),
-            Kind::Decimal => Ok(quoted(decimal(value)?.as_str())),
-            Kind::Float { single } => Ok(quoted(float(value, *single)?.as_str())),
+            Kind::Integer { min, max } => integer(value, *min, *max).map(numeric),
+            Kind::Decimal | Kind::Float { .. } if !mysql && not_finite(value) => Ok(quoted(value)),
+            Kind::Decimal => decimal(value).map(numeric),
+            Kind::Float { single } => float(value, *single).map(numeric),
             Kind::Bool => bool_word(value).map(quoted).ok_or(Bad::NotABoolean),
             Kind::Date => quoted_if(dates::date(value), Bad::Date),
             Kind::Time => quoted_if(dates::time(value), Bad::Time),
@@ -151,6 +213,20 @@ impl Kind {
             Kind::Uuid => uuid(value).map(|u| quoted(&u)).ok_or(Bad::Uuid),
             Kind::Enum(labels) => quoted_if(labels.iter().any(|l| l == value), Bad::Label),
             Kind::Address { network } => quoted_if(address(value, *network), Bad::Address),
+            Kind::MyDate => quoted_if(dates::my_date(value), Bad::Date),
+            Kind::MyTime => quoted_if(dates::my_time(value), Bad::Time),
+            Kind::MyDateTime => quoted_if(dates::my_datetime(value), Bad::DateTime),
+            Kind::MyYear => quoted_if(dates::my_year(value), Bad::Year),
+            Kind::MyEnum(_) | Kind::MySet(_) if op.orders() => Err(Bad::OnlyEquals),
+            Kind::MyEnum(labels) => {
+                let at = label_at(labels, value).ok_or(Bad::Label)?;
+                Ok(quoted(&labels[at]))
+            }
+            Kind::MySet(labels) => Ok(quoted(&set_value(labels, value)?)),
+            Kind::MyAddress { six } => {
+                let host = value.parse::<IpAddr>();
+                quoted_if(host.is_ok_and(|ip| *six || ip.is_ipv4()), Bad::Address)
+            }
             Kind::Text | Kind::LiteAny => Ok(quoted(value)),
             Kind::Bytes => Err(Bad::Bytes),
             Kind::Other => Err(Bad::NoCompare),
@@ -174,6 +250,10 @@ impl Kind {
             (false, Bad::Bytes)
         } else if matches!(self, Kind::Date | Kind::Time | Kind::Timestamp { .. }) {
             (dates::searchable(text), Bad::DateSearch)
+        } else if matches!(self, Kind::MyDate | Kind::MyTime | Kind::MyDateTime) {
+            (dates::my_searchable(text), Bad::DateSearch)
+        } else if *self == Kind::MyYear {
+            (text.chars().all(|c| c.is_ascii_digit()), Bad::Year)
         } else if *self == Kind::Uuid {
             let hex = |c: char| c.is_ascii_hexdigit() || c == '-';
             (text.chars().all(hex), Bad::Uuid)
@@ -182,6 +262,59 @@ impl Kind {
         };
         found.then_some(()).ok_or(reason)
     }
+}
+
+/// The labels of `enum(…)` and `set(…)`, read from the type name; None for another shape. The
+/// server doubles a quote in a label and writes a backslash, a line break and a NUL as escapes.
+fn mysql_labels(ty: &str) -> Option<Vec<String>> {
+    let (_, list) = ty.split_once('(')?;
+    let mut chars = list.strip_suffix(')')?.chars().peekable();
+    let mut labels = Vec::new();
+    loop {
+        chars.next_if_eq(&'\'')?;
+        let mut label = String::new();
+        loop {
+            label.push(match chars.next()? {
+                '\'' if chars.next_if_eq(&'\'').is_none() => break,
+                '\\' => match chars.next()? {
+                    '\\' => '\\',
+                    'n' => '\n',
+                    'r' => '\r',
+                    '0' => '\0',
+                    _ => return None,
+                },
+                c => c,
+            });
+        }
+        labels.push(label);
+        match chars.next() {
+            None => return Some(labels),
+            Some(',') => {}
+            Some(_) => return None,
+        }
+    }
+}
+
+/// Where in `labels` the one that `value` names stands: the exact label, or else one that differs
+/// only in case.
+fn label_at(labels: &[String], value: &str) -> Option<usize> {
+    let lower = value.to_lowercase();
+    let exact = labels.iter().position(|l| l == value);
+    exact.or_else(|| labels.iter().position(|l| l.to_lowercase() == lower))
+}
+
+/// The labels `value` names between its commas, in declared order, the only one a SET is stored in.
+fn set_value(labels: &[String], value: &str) -> Result<String, Bad> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    let mut named = (value.split(','))
+        .map(|part| label_at(labels, part.trim()).ok_or(Bad::Label))
+        .collect::<Result<Vec<usize>, Bad>>()?;
+    named.sort_unstable();
+    named.dedup();
+    let named: Vec<&str> = named.into_iter().map(|at| labels[at].as_str()).collect();
+    Ok(named.join(","))
 }
 
 fn integer(value: &str, min: i128, max: i128) -> Result<Number, Bad> {
@@ -217,23 +350,22 @@ fn float(value: &str, single: bool) -> Result<Number, Bad> {
 pub(super) fn condition(
     target: &EditTarget,
     filter: &ColumnFilter,
+    tail: Tail,
 ) -> Result<Option<String>, BrowseError> {
     let name = || filter.column().to_owned();
     let column = target
         .column(filter.column())
         .ok_or_else(|| BrowseError::UnknownFilter { column: name() })?;
     parse_column_filter(filter.text())
-        .and_then(|test| {
-            test.map(|t| written(target.engine(), column, t))
-                .transpose()
-        })
+        .and_then(|test| test.map(|t| written(tail, column, t)).transpose())
         .map_err(|reason| BrowseError::ColumnFilter {
             column: name(),
             reason,
         })
 }
 
-fn written(engine: Engine, column: &EditColumn, test: ColumnTest) -> Result<String, Bad> {
+fn written(tail: Tail, column: &EditColumn, test: ColumnTest) -> Result<String, Bad> {
+    let engine = tail.engine();
     let kind = Kind::of(engine, column);
     let name = quote_ident(engine, column.name());
     // Postgres calls a composite of NULL fields NULL and one with some of them not `NOT NULL`. Only
@@ -246,30 +378,34 @@ fn written(engine: Engine, column: &EditColumn, test: ColumnTest) -> Result<Stri
     match test {
         ColumnTest::IsNull => Ok(format!("{name} {null}")),
         ColumnTest::NotNull => Ok(format!("{name} {not_null}")),
-        ColumnTest::Cmp(op, value) => compare(engine, &kind, column, op, &value),
-        ColumnTest::Contains(value) if kind.plain_equals() => {
+        ColumnTest::Cmp(op, value) => compare(tail, &kind, column, op, &value),
+        ColumnTest::Contains(value) if kind.plain_equals(engine) => {
             // A SQLite number column may hold `abc`, but only `=abc` asks for it.
             if kind == Kind::LiteNumber && Number::read(&value).is_none() {
                 return Err(Bad::NotANumber);
             }
-            compare(engine, &kind, column, CmpOp::Eq, &value)
+            compare(tail, &kind, column, CmpOp::Eq, &value)
         }
         ColumnTest::Contains(value) => {
             kind.searchable(&value)?;
-            Ok(search(engine, &kind, &name, &value))
+            Ok(search(tail, &kind, &name, &value))
         }
     }
 }
 
 fn compare(
-    engine: Engine,
+    tail: Tail,
     kind: &Kind,
     column: &EditColumn,
     op: CmpOp,
     value: &str,
 ) -> Result<String, Bad> {
-    let name = quote_ident(engine, column.name());
-    let literal = kind.literal(engine, op, value)?;
+    let name = quote_ident(tail.engine(), column.name());
+    let literal = kind.literal(tail, op, value)?;
+    // As a FLOAT, since the bare number is a decimal or a double that no FLOAT equals.
+    if tail.engine() == Engine::Mysql && *kind == (Kind::Float { single: true }) {
+        return Ok(format!("{name} {} CAST({literal} AS FLOAT)", op.sql()));
+    }
     // Without an affinity a column may hold 5, '5' and '+5', and the text may be the one typed.
     if *kind == Kind::LiteLoose
         && !op.orders()
@@ -278,7 +414,7 @@ fn compare(
         let word = if op == CmpOp::Eq { "IN" } else { "NOT IN" };
         let mut texts = vec![number.as_str(), value];
         texts.dedup();
-        let texts = texts.into_iter().map(|t| SqlLiteral::quoted(engine, t));
+        let texts = texts.into_iter().map(|t| SqlLiteral::quoted(tail, t));
         let held: Vec<String> = iter::once(literal)
             .chain(texts)
             .map(|l| l.to_string())
@@ -288,7 +424,7 @@ fn compare(
     // A stored time follows a space or a `T`, which order apart, so both sides are read with a
     // space. A day alone orders rightly against either and leaves the column to its index.
     if *kind == Kind::LiteDate && op.orders() && value.contains([' ', 'T']) {
-        let literal = SqlLiteral::quoted(engine, &value.replace('T', " "));
+        let literal = SqlLiteral::quoted(tail, &value.replace('T', " "));
         // `replace` would turn a stored number into text, which orders among the dates.
         let spaced = format!(
             "CASE typeof({name}) WHEN 'text' THEN replace({name}, 'T', ' ') ELSE {name} END"
@@ -306,7 +442,7 @@ fn compare(
 }
 
 /// The case-insensitive search over the text the grid shows for the column.
-fn search(engine: Engine, kind: &Kind, name: &str, value: &str) -> String {
+fn search(tail: Tail, kind: &Kind, name: &str, value: &str) -> String {
     let mut pattern = String::from("%");
     for c in value.chars() {
         // `!` escapes, since a backslash would mean one thing in the literal and another in LIKE.
@@ -316,8 +452,8 @@ fn search(engine: Engine, kind: &Kind, name: &str, value: &str) -> String {
         pattern.push(c);
     }
     pattern.push('%');
-    let pattern = SqlLiteral::quoted(engine, &pattern);
-    let (term, like) = match (engine, kind) {
+    let pattern = SqlLiteral::quoted(tail, &pattern);
+    let (term, like) = match (tail.engine(), kind) {
         (Engine::Postgres, Kind::Text) => (name.to_owned(), "ILIKE"),
         // As text an inet always names its prefix length, which the grid leaves out for a host.
         (Engine::Postgres, Kind::Address { network: false }) => {
@@ -333,11 +469,11 @@ impl EditTarget {
     /// Whether plain text in `column`'s filter field asks for equality rather than a search.
     pub fn filter_equals(&self, column: &str) -> bool {
         self.column(column)
-            .is_some_and(|c| Kind::of(self.engine(), c).plain_equals())
+            .is_some_and(|c| Kind::of(self.engine(), c).plain_equals(self.engine()))
     }
 
     /// Why `filter` cannot filter this target, checked as `browse_sql` checks it.
     pub fn check_column_filter(&self, filter: &ColumnFilter) -> Result<(), BrowseError> {
-        condition(self, filter).map(drop)
+        condition(self, filter, Tail::plain(self.engine())).map(drop)
     }
 }

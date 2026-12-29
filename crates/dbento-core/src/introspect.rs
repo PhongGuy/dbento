@@ -329,8 +329,7 @@ pub fn quote_literal(engine: Engine, text: &str) -> String {
         return format!("N'{}'", text.replace('\'', "''"));
     }
     if engine == Engine::Mysql && text.contains(['\\', '\0']) {
-        let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
-        return format!("_utf8mb4 X'{hex}'");
+        return mysql_hex(text);
     }
     if matches!(engine, Engine::Mongodb | Engine::Redis) {
         return text.to_owned();
@@ -350,6 +349,12 @@ pub fn quote_literal(engine: Engine, text: &str) -> String {
     } else {
         format!("'{quoted}'")
     }
+}
+
+/// `text` as a MySQL string literal that reads the same in every session, whatever it holds.
+pub(crate) fn mysql_hex(text: &str) -> String {
+    let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("_utf8mb4 X'{hex}'")
 }
 
 /// The most NULs a filter spells out: SQLite and DuckDB refuse an expression 1000 deep, and each

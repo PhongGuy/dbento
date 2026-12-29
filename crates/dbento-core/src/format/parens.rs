@@ -41,6 +41,54 @@ pub(crate) fn stops_short(engine: Engine, sql: &str) -> bool {
         || (matches!(engine, Engine::Sqlite | Engine::Libsql) && lex_sqlite(sql).is_none())
 }
 
+/// Whether some session of `engine` reads `sql` to its end with a quote or comment still open. The
+/// engines not named read a text one way in every session.
+pub(crate) fn open_somewhere(engine: Engine, sql: &str) -> bool {
+    match engine {
+        Engine::Mysql => MysqlQuotes::ALL
+            .iter()
+            .any(|&quotes| !lex_mysql(sql, quotes).1),
+        Engine::Postgres => lex_escaped(sql, sql.len()).is_none(),
+        Engine::Sqlite
+        | Engine::Libsql
+        | Engine::Duckdb
+        | Engine::Mssql
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3 => false,
+    }
+}
+
+/// Whether nothing in `sql` but the quotes around its strings and names could open or close a quote
+/// or comment in some session, or hide such a quote. False for a text that does not lex.
+pub(crate) fn tokens_hold_no_marks(engine: Engine, sql: &str) -> bool {
+    const PAIRS: [&str; 3] = ["--", "/*", "*/"];
+    let marks = ['\'', '"', '`', '\\', '[', ']', '#', '$'];
+    let bare = |text: &str| !text.contains(marks) && !PAIRS.iter().any(|p| text.contains(p));
+    lex(engine, sql).is_some_and(|toks| {
+        toks.iter().all(|t| {
+            let text = &sql[t.range.clone()];
+            // A string's prefix, as in `E'…'`, stands before the quote that opens it.
+            let inside = match t.kind {
+                Kind::String | Kind::QuotedIdent => text
+                    .find(['\'', '"', '`'])
+                    .and_then(|open| text.get(open + 1..text.len() - 1)),
+                Kind::Space
+                | Kind::LineComment
+                | Kind::BlockComment
+                | Kind::Word
+                | Kind::Number
+                | Kind::Param
+                | Kind::Punct
+                | Kind::Op => Some(text),
+            };
+            inside.is_some_and(bare)
+        })
+    })
+}
+
 /// How many parentheses `tokens` leave open; None when one closes that they did not open.
 fn left_open<'a>(tokens: impl IntoIterator<Item = &'a str>) -> Option<usize> {
     tokens

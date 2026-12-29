@@ -4,17 +4,16 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use crate::Engine;
-use crate::introspect::quote_literal;
 use crate::rowedit::browse::sorted::number_ok;
+use crate::rowedit::browse::tail::Tail;
 
 /// A value as SQL text: a checked number or a quoted text.
 pub(super) struct SqlLiteral(String);
 
 impl SqlLiteral {
-    /// `text` quoted for `engine`, whatever it holds.
-    pub(super) fn quoted(engine: Engine, text: &str) -> SqlLiteral {
-        SqlLiteral(quote_literal(engine, text))
+    /// `text` as a text literal of `tail`, whatever it holds.
+    pub(super) fn quoted(tail: Tail, text: &str) -> SqlLiteral {
+        SqlLiteral(tail.literal(text))
     }
 
     /// `number` without quotes.

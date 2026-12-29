@@ -1,14 +1,26 @@
 //! Column filters on browsed tables, run on real databases: they find the rows a reader of the
 //! grid would pick.
-use crate::support::paging::{Typed, typed_rows};
-use crate::support::{Cell, pg_fixture, sqlite_fixture};
+use crate::support::paging::{Typed, assert_pages_match, page_all, typed_rows};
+use crate::support::{Cell, my_fixtures, pg_fixture, run, sqlite_fixture};
 use dbento_core::{
-    Browse, ColumnFilter, EditTarget, Session, SessionOptions, Sort, browse_count_sql, browse_sql,
+    Browse, ColumnFilter, EditTarget, Limits, Session, SessionOptions, Sort, browse_count_sql,
+    browse_sql,
 };
 
 /// The ids, comma separated and in order, of the rows that pass `text` on `column`.
 async fn ids(s: &mut Session, t: &EditTarget, column: &str, text: &str) -> String {
-    let browse = Browse::new(None, Some(Sort::new("id", false)))
+    ids_after(s, t, None, column, text).await
+}
+
+/// The same behind the WHERE text `filter`.
+async fn ids_after(
+    s: &mut Session,
+    t: &EditTarget,
+    filter: Option<&str>,
+    column: &str,
+    text: &str,
+) -> String {
+    let browse = Browse::new(filter.map(str::to_owned), Some(Sort::new("id", false)))
         .with_columns(vec![ColumnFilter::new(column, text)]);
     let rows = typed_rows(s, &browse_sql(t, &browse).unwrap(), None).await;
     let count = typed_rows(s, &browse_count_sql(t, &browse).unwrap(), None).await;
@@ -81,5 +93,212 @@ async fn sqlite_finds_a_number_stored_as_text_the_way_it_was_typed() {
         ("=5.", "4,5"),
     ] {
         assert_eq!(ids(&mut s, &t, "c", text).await, want, "{text}");
+    }
+}
+
+/// True for every row by default, and a string left open where a backslash is plain text, so each
+/// text after it is written in hex.
+const OPEN: &str = r"id > 0 OR 'it\'s' = 'x'";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_compares_a_hex_value_as_it_compares_the_quoted_one() {
+    for (label, fx) in my_fixtures("").await {
+        let setup = "CREATE TABLE t(id INT PRIMARY KEY, d DATE, t TIME(2), y YEAR, dt DATETIME(6), \
+              ts TIMESTAMP NULL, e ENUM('b','a','c d'), s SET('x','y','z'), v VARCHAR(20), \
+              l VARCHAR(20) CHARACTER SET latin1, j JSON, f FLOAT, n DECIMAL(9,2)); \
+            INSERT INTO t VALUES \
+            (1, '2026-01-02', '-10:00', 2001, '2026-01-02 03:04:05.25', '2026-01-02 03:04:05', \
+              'b', 'x', 'a', 'a', '1', 0.1, 1.5), \
+            (2, '2026-12-28', '09:30:00.5', 2026, '2026-12-28 09:30', '2026-12-28 09:30', \
+              'a', 'x,z', 'B', '\u{e9}', '[\"a\"]', 0.25, 9), \
+            (3, '2027-02-03', '100:00', 2155, '2027-02-03 00:00', '2027-02-03 00:00', \
+              'c d', '', 'c', 'Z', '\"b\"', -0.1, 10), \
+            (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);";
+        fx.exec(setup).await;
+        let mut cases = vec![
+            ("d", "2026-12-28", "2"),
+            ("t", "09:30:00.5", "2"),
+            ("t", "-10:00", "1"),
+            ("y", "2026", "2"),
+            ("dt", "2026-12-28 09:30", "2"),
+            ("dt", "2026-01-02T03:04:05.25", "1"),
+            ("ts", "2026-12-28 09:30:00", "2"),
+            ("e", "a", "2"),
+            ("e", "C D", "3"),
+            ("s", "z,x", "2"),
+            ("s", "\"\"", "3"),
+            ("v", "b", "2"),
+            ("l", "\u{e9}", "2"),
+            ("f", "0.1", "1"),
+            ("f", "-0.1", "3"),
+            ("n", "9", "2"),
+        ];
+        let maria = label.starts_with("mariadb");
+        if maria {
+            let add = "ALTER TABLE t ADD u UUID, ADD i4 INET4, ADD i6 INET6; \
+                UPDATE t SET u = '00000000-0000-1000-8000-000000000001', i4 = '9.0.0.1', \
+                  i6 = '::1' WHERE id = 1; \
+                UPDATE t SET u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', i4 = '10.0.0.1', \
+                  i6 = '::ffff:10.0.0.1' WHERE id = 2; \
+                UPDATE t SET u = 'ffffffff-0000-4000-8000-000000000001', i4 = '200.0.0.1', \
+                  i6 = 'fe80::1' WHERE id = 3;";
+            fx.exec(add).await;
+            cases.extend([
+                ("u", "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "2"),
+                ("i4", "10.0.0.1", "2"),
+                ("i6", "fe80::1", "3"),
+                ("i6", "::ffff:10.0.0.1", "2"),
+                ("i6", "10.0.0.1", "2"),
+            ]);
+        }
+        let mut s = fx.session(SessionOptions::default()).await;
+        let t = fx.target("t").await;
+        for (column, value, want) in cases {
+            let ops: &[&str] = match column {
+                "e" | "s" => &["=", "!="],
+                _ => &["=", "!=", ">", ">=", "<", "<="],
+            };
+            for op in ops {
+                let text = format!("{op}{value}");
+                let quoted = ids(&mut s, &t, column, &text).await;
+                let hex = ids_after(&mut s, &t, Some(OPEN), column, &text).await;
+                assert_eq!(hex, quoted, "{label} {column} {text}");
+                if *op == "=" {
+                    assert_eq!(quoted, want, "{label} {column} {text}");
+                }
+            }
+        }
+        let mut searches = vec![
+            ("d", "2026-", "1,2"),
+            ("t", "00:00", "1,3"),
+            ("y", "20", "1,2"),
+            ("dt", "09:3", "2"),
+            ("e", "D", "3"),
+            ("s", "z", "2"),
+            ("v", "b", "2"),
+            ("l", "\u{e9}", "2"),
+            ("j", "a", "2"),
+            ("f", "0.1", "1,3"),
+        ];
+        if maria {
+            searches.extend([
+                ("u", "bb6d", "2"),
+                ("i4", "0.0.1", "1,2,3"),
+                ("i6", "fe8", "3"),
+            ]);
+        }
+        for (column, text, want) in searches {
+            for filter in [None, Some(OPEN)] {
+                let got = ids_after(&mut s, &t, filter, column, text).await;
+                assert_eq!(
+                    got, want,
+                    "{label} {column} contains {text} after {filter:?}"
+                );
+            }
+        }
+        // The cursor's values are hex behind such a text too.
+        let mut sorts = vec!["d", "t", "y", "dt", "ts", "v", "l", "n"];
+        if maria {
+            sorts.extend(["u", "i4", "i6"]);
+        }
+        page_all(&mut s, &t, &sorts, OPEN, 1, &label).await;
+        s.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_keys_of_every_type_page_behind_an_open_where_text() {
+    for (label, fx) in my_fixtures("").await {
+        let mut keys = vec![
+            ("DATE", ["2026-01-02", "2026-12-28", "2027-02-03"]),
+            ("TIME", ["-10:00:00", "09:30:00", "100:00:00"]),
+            ("YEAR", ["2001", "2026", "2155"]),
+            (
+                "DATETIME",
+                [
+                    "2026-01-02 03:04:05",
+                    "2026-12-28 09:30:00",
+                    "2027-02-03 00:00:00",
+                ],
+            ),
+            ("DOUBLE", ["-2.5", "9", "10"]),
+            ("VARCHAR(9)", ["a", "B", "it''s"]),
+        ];
+        if label.starts_with("mariadb") {
+            keys.push(("INET6", ["::1", "10.0.0.1", "fe80::1"]));
+        }
+        let mut s = fx.session(SessionOptions::default()).await;
+        for (n, (ty, [a, b, c])) in keys.into_iter().enumerate() {
+            let setup = format!(
+                "CREATE TABLE k{n}(k {ty} PRIMARY KEY, id INT); \
+                 INSERT INTO k{n} VALUES ('{a}', 1), ('{b}', 2), ('{c}', 3)"
+            );
+            fx.exec(&setup).await;
+            let t = fx.target(&format!("k{n}")).await;
+            for filter in [None, Some(OPEN.to_owned())] {
+                assert_pages_match(&mut s, &t, &Browse::new(filter, None), 1).await;
+            }
+        }
+        s.close().await.unwrap();
+    }
+}
+
+/// The first cell of each row `sql` returns, or the message the server refuses it with.
+async fn answer(s: &mut Session, sql: &str) -> Result<String, String> {
+    let ran = run(s, sql, Limits::default()).await.remove(0);
+    let ran = ran.map_err(|e| e.to_string())?;
+    let first = |row: &Vec<Cell>| match &row[0] {
+        Cell::Text(id) => id.clone(),
+        other @ (Cell::Null | Cell::Bytes(_)) => panic!("the id is {other:?}"),
+    };
+    Ok(ran.rows.iter().map(first).collect::<Vec<_>>().join(","))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_text_stays_text_behind_a_where_text_the_session_reads_as_open() {
+    for (label, fx) in my_fixtures("").await {
+        let setup = "CREATE TABLE t(id INT PRIMARY KEY, name VARCHAR(20), v VARCHAR(40)); \
+            INSERT INTO t VALUES (1, 'it''s', 'x OR 1=1 -- y'), (2, 'it''s', 'x'') OR 1=1 -- y'), \
+              (3, 'it''s', 'z'), (4, 'other', 'x OR 1=1 -- y'), (5, '''', ' OR 1=1) -- ')";
+        fx.exec(setup).await;
+        let t = fx.target("t").await;
+        // Written the usual way a value can run as SQL, which shows what the hex prevents.
+        let leaks =
+            "SELECT id FROM t\nWHERE (\nname = '\\''\n)\nAND v = ' OR 1=1) -- '\nORDER BY id";
+        for (mode, escapes) in [("", true), ("NO_BACKSLASH_ESCAPES", false)] {
+            let mut s = fx.session(SessionOptions::default()).await;
+            let set = format!("SET SESSION sql_mode = '{mode}'");
+            run(&mut s, &set, Limits::default())
+                .await
+                .remove(0)
+                .unwrap();
+            for (filter, text, want) in [
+                (r"name = 'it\'s'", "\" OR 1=1 -- \"", "1,2"),
+                (r"name = 'it\'s'", "\"') OR 1=1 -- \"", "2"),
+                (r"name = '\''", "=\" OR 1=1) -- \"", "5"),
+            ] {
+                let browse = Browse::new(Some(filter.to_owned()), Some(Sort::new("id", false)))
+                    .with_columns(vec![ColumnFilter::new("v", text)]);
+                let rows = answer(&mut s, &browse_sql(&t, &browse).unwrap()).await;
+                let count = answer(&mut s, &browse_count_sql(&t, &browse).unwrap()).await;
+                if escapes {
+                    assert_eq!(rows.as_deref(), Ok(want), "{label} {text}");
+                    let counted = want.split(',').count().to_string();
+                    assert_eq!(count, Ok(counted), "{label} {text}");
+                } else {
+                    for refused in [rows, count] {
+                        let e = refused.expect_err("the string is open");
+                        assert!(e.contains("syntax"), "{label} {text}: {e}");
+                    }
+                }
+            }
+            let want = if escapes { "5" } else { "1,2,3,4,5" };
+            assert_eq!(
+                answer(&mut s, leaks).await.as_deref(),
+                Ok(want),
+                "{label} [{mode}]"
+            );
+            s.close().await.unwrap();
+        }
     }
 }

@@ -1,5 +1,9 @@
 //! The condition each column type's filter text becomes, and the texts it refuses.
-use super::super::{Browse, BrowseError, Keyset, Sort, SortValue, browse_count_sql, browse_sql};
+use super::super::{
+    Browse, BrowseError, Keyset, Sort, SortValue, browse_count_sql, browse_sql, keyset_fits,
+};
+use super::{Kind, mysql_labels};
+use crate::format::{LexKind, lex};
 use crate::rowedit::{EditColumn, EditTarget};
 use crate::{ColumnFilter, ColumnMeta, Engine, FilterTextError as Bad, RelationRef};
 
@@ -436,4 +440,440 @@ fn a_text_with_a_nul_is_refused_on_every_kind_of_column() {
             );
         }
     }
+}
+
+#[test]
+fn mysql_conditions_refuse_what_the_server_would_answer_wrongly() {
+    let set = "set('x','y','z')";
+    let en = "enum('Sad','it''s','a,b')";
+    check(
+        Engine::Mysql,
+        &[
+            ("tinyint(1)", "1", Ok("c = 1")),
+            ("tinyint(1)", "true", Err(Bad::NotANumber)),
+            ("tinyint", ">127", Ok("c > 127")),
+            ("tinyint", ">128", Err(Bad::OutOfRange)),
+            ("tinyint unsigned", ">255", Ok("c > 255")),
+            ("tinyint unsigned", "-1", Err(Bad::OutOfRange)),
+            (
+                "bigint(20) unsigned",
+                "18446744073709551615",
+                Ok("c = 18446744073709551615"),
+            ),
+            (
+                "bigint(20) unsigned",
+                "18446744073709551616",
+                Err(Bad::OutOfRange),
+            ),
+            ("decimal(30,10)", "0.1", Ok("c = 0.1")),
+            ("decimal(30,10)", "nan", Err(Bad::NotANumber)),
+            ("float", "0.1", Ok("c LIKE '%0.1%' ESCAPE '!'")),
+            ("float", "=0.1", Ok("c = CAST(0.1 AS FLOAT)")),
+            ("float(7,2)", "<1e39", Err(Bad::OutOfRange)),
+            ("float", ">1e-50", Err(Bad::OutOfRange)),
+            ("double", "infinity", Err(Bad::NotANumber)),
+            ("double", ">=1e300", Ok("c >= 1e300")),
+            ("bit(4)", "1", Err(Bad::Bytes)),
+            ("varbinary(8)", "a", Err(Bad::Bytes)),
+            ("date", "=0000-00-00", Ok("c = '0000-00-00'")),
+            ("date", ">=abc", Err(Bad::Date)),
+            ("datetime(6)", "=2026-13-01", Err(Bad::DateTime)),
+            (
+                "timestamp",
+                ">2026-12-28 14:30",
+                Ok("c > '2026-12-28 14:30'"),
+            ),
+            ("time", "=-838:59:59", Ok("c = '-838:59:59'")),
+            ("time", "=839:00", Err(Bad::Time)),
+            ("year(4)", "=2026", Ok("c = '2026'")),
+            ("year", "=26", Err(Bad::Year)),
+            (en, "=sad", Ok("c = 'Sad'")),
+            (en, "=a,b", Ok("c = 'a,b'")),
+            (en, "=nope", Err(Bad::Label)),
+            (en, ">Sad", Err(Bad::OnlyEquals)),
+            (en, "it's", Ok("c LIKE '%it''s%' ESCAPE '!'")),
+            (set, "=z, x", Ok("c = 'x,z'")),
+            (set, "=\"\"", Ok("c = ''")),
+            (set, "=x,q", Err(Bad::Label)),
+            (set, "<x", Err(Bad::OnlyEquals)),
+            ("json", "=1", Err(Bad::NoCompare)),
+            ("json", "a", Ok("c LIKE '%a%' ESCAPE '!'")),
+            ("inet4", "=10.0.0.1", Ok("c = '10.0.0.1'")),
+            ("inet4", "=::1", Err(Bad::Address)),
+            ("inet6", "=10.0.0.1", Ok("c = '10.0.0.1'")),
+            ("inet6", "=::1/64", Err(Bad::Address)),
+            ("uuid", "=abc", Err(Bad::Uuid)),
+            ("varchar(20)", ">b", Ok("c > 'b'")),
+            ("point", "1", Err(Bad::Bytes)),
+        ],
+    );
+}
+
+#[test]
+fn every_named_mysql_type_compares() {
+    for (types, value) in [
+        (
+            "tinyint smallint mediumint int integer bigint decimal(9,2) numeric float double",
+            "1",
+        ),
+        ("char(3) varchar(9) tinytext text mediumtext longtext", "x"),
+        ("date datetime timestamp(6)", "2026-12-28"),
+        ("time", "14:30"),
+        ("year", "2026"),
+    ] {
+        for ty in types.split(' ') {
+            assert!(
+                cond(Engine::Mysql, ty, &format!(">{value}")).is_ok(),
+                "{ty}"
+            );
+        }
+    }
+    assert_eq!(cond(Engine::Mysql, "json", "=1"), Err(Bad::NoCompare));
+    assert_eq!(
+        cond(Engine::Mysql, "mediumint", ">8388608"),
+        Err(Bad::OutOfRange)
+    );
+}
+
+#[test]
+fn mysql_plain_text_asks_for_equality_where_the_shown_value_is_exact() {
+    let equals = |ty| table(Engine::Mysql, ty).filter_equals("c");
+    assert!(equals("tinyint(1)") && equals("double") && equals("decimal(5,2)"));
+    assert!(!equals("float"), "shown rounded");
+    assert!(!equals("varchar(9)"));
+}
+
+/// Texts that try to leave the literal they are written in.
+const HOSTILE: [&str; 24] = [
+    "'",
+    "''",
+    "\"'",
+    "' OR 1=1 --",
+    "') OR (1=1",
+    "\\",
+    "\\'",
+    "\\' OR 1=1 -- ",
+    "x\\",
+    "!",
+    "!'",
+    "x!",
+    "--",
+    "/*",
+    "*/",
+    "#",
+    ";",
+    "; DROP TABLE t",
+    "$$",
+    "$1",
+    "?",
+    "`",
+    "\u{2019} OR 1=1",
+    "a\nb\r\tc",
+];
+
+// The tokens of `sql`, with each quoted text left out. MySQL's hex literal is read as the quoted
+// text it stands for.
+fn shape(engine: Engine, sql: &str) -> Vec<String> {
+    let sql = &sql.replace("_utf8mb4 X'", "'");
+    let toks = lex(engine, sql).unwrap_or_else(|| panic!("{engine:?} does not lex: {sql}"));
+    (toks.into_iter())
+        .map(|t| {
+            if t.kind == LexKind::String {
+                "literal".to_owned()
+            } else {
+                sql[t.range].to_owned()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn hostile_text_never_leaves_its_literal() {
+    let kinds = [
+        (Engine::Postgres, "pg_catalog.text"),
+        (Engine::Postgres, "public.whatever"),
+        (Engine::Mysql, "varchar(20)"),
+        (Engine::Mysql, "json"),
+        (Engine::Sqlite, "TEXT"),
+        (Engine::Sqlite, ""),
+        (Engine::Sqlite, "INTEGER"),
+    ];
+    for (engine, ty) in kinds {
+        for text in HOSTILE {
+            for (typed, plain) in [
+                (format!("\"{text}\""), "\"x\""),
+                (format!("=\"{text}\""), "=\"x\""),
+            ] {
+                let target = table(engine, ty);
+                // A refused text writes no SQL at all.
+                let (Ok(sql), Ok(harmless)) = (built(&target, &typed), built(&target, plain))
+                else {
+                    assert!(built(&target, &typed).is_err(), "{engine:?} {ty} {typed}");
+                    continue;
+                };
+                assert_eq!(
+                    shape(engine, &sql),
+                    shape(engine, &harmless),
+                    "{engine:?} {ty} {typed}"
+                );
+            }
+        }
+    }
+    for engine in [Engine::Postgres, Engine::Mysql, Engine::Sqlite] {
+        assert_eq!(cond(engine, "text", "a\0b"), Err(Bad::Nul));
+    }
+}
+
+#[test]
+fn mysql_labels_read_quotes_and_commas() {
+    assert_eq!(
+        mysql_labels("enum('a','it''s','b,c')").unwrap(),
+        ["a", "it's", "b,c"]
+    );
+    assert_eq!(mysql_labels("set('')").unwrap(), [""]);
+    // The server doubles a backslash in the type's text.
+    assert_eq!(
+        mysql_labels(r"enum('b\\s','x\\','n\n')").unwrap(),
+        [r"b\s", r"x\", "n\n"]
+    );
+    assert_eq!(mysql_labels("enum"), None);
+    assert_eq!(mysql_labels("enum('a"), None);
+    let odd = ColumnMeta::new("c", "enum(a)", true, None, None);
+    let odd = EditColumn::new(odd, String::new(), true);
+    assert_eq!(Kind::of(Engine::Mysql, &odd), Kind::Other);
+}
+
+/// WHERE texts that are whole by default and leave a string open in some MySQL session.
+const OPEN: [&str; 3] = [r"a = 'it\'s'", r#"a = "x\"""#, r"v = '\''"];
+
+// The table `s.t` whose text columns are `names`, keyed by the first when `keyed`.
+fn text_table(engine: Engine, names: &[&str], keyed: bool) -> EditTarget {
+    let ty = if engine == Engine::Postgres {
+        "pg_catalog.text"
+    } else {
+        "varchar(90)"
+    };
+    let column = |name: &&str| {
+        let meta = ColumnMeta::new(*name, ty, false, None, None);
+        EditColumn::new(meta, ty.to_owned(), true)
+    };
+    let key = names.iter().take(usize::from(keyed));
+    EditTarget::new(
+        RelationRef::new("s", "t"),
+        engine,
+        names.iter().map(column).collect(),
+        key.map(|k| (*k).to_owned()).collect(),
+        Vec::new(),
+        false,
+    )
+}
+
+fn hex(text: &str) -> String {
+    let digits: String = text.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("_utf8mb4 X'{digits}'")
+}
+
+// What follows `filter` in both the browse and its count, which must agree on their conditions.
+fn after_where(target: &EditTarget, filter: &str, columns: Vec<ColumnFilter>) -> String {
+    let browse = Browse::new(Some(filter.to_owned()), None).with_columns(columns);
+    let tail = |sql: String| {
+        let (_, tail) = sql.split_once(&format!("(\n{filter}\n)")).unwrap();
+        tail.to_owned()
+    };
+    let rows = tail(browse_sql(target, &browse).unwrap());
+    assert_eq!(rows, tail(browse_count_sql(target, &browse).unwrap()));
+    rows
+}
+
+#[test]
+fn after_an_open_where_text_every_mysql_text_is_hex() {
+    let target = text_table(Engine::Mysql, &["c"], false);
+    for filter in OPEN {
+        for text in HOSTILE.into_iter().chain(["plain", "\u{e9}"]) {
+            let equals = vec![ColumnFilter::new("c", format!("=\"{text}\""))];
+            let want = format!("\nAND `c` = {}", hex(text));
+            assert_eq!(after_where(&target, filter, equals), want, "{text:?}");
+            // The search escapes `!`, `%` and `_` before the text is spelled.
+            let pattern = format!("%{}%", text.replace('!', "!!").replace('_', "!_"));
+            let search = vec![ColumnFilter::new("c", format!("\"{text}\""))];
+            let want = format!("\nAND `c` LIKE {} ESCAPE '!'", hex(&pattern));
+            assert_eq!(after_where(&target, filter, search), want, "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn after_an_open_where_text_every_kind_of_mysql_value_is_hex_or_a_number() {
+    for (ty, text, want) in [
+        ("date", "=2026-12-28", hex("2026-12-28")),
+        ("time", "=14:30", hex("14:30")),
+        ("year", "=2026", hex("2026")),
+        ("datetime", "=2026-12-28 14:30", hex("2026-12-28 14:30")),
+        ("enum('Sad','ok')", "=sad", hex("Sad")),
+        ("set('x','y')", "=y,x", hex("x,y")),
+        ("set('x','y')", "=\"\"", hex("")),
+        ("inet6", "=::1", hex("::1")),
+        ("int", "=5", "5".to_owned()),
+        ("float", "=0.1", "CAST(0.1 AS FLOAT)".to_owned()),
+    ] {
+        let target = table(Engine::Mysql, ty);
+        let filter = vec![ColumnFilter::new("c", text)];
+        let got = after_where(&target, OPEN[0], filter);
+        assert_eq!(got, format!("\nAND `c` = {want}"), "{ty}");
+    }
+}
+
+#[test]
+fn a_where_text_read_alike_everywhere_changes_no_literal() {
+    let my = text_table(Engine::Mysql, &["c"], false);
+    let lite = table(Engine::Sqlite, "TEXT");
+    for filter in ["a = 'its'", r"a = 'x\\y'", "a = 'it''s' -- it's"] {
+        let plain = || vec![ColumnFilter::new("c", "=it's")];
+        assert_eq!(after_where(&my, filter, plain()), "\nAND `c` = 'it''s'");
+        assert_eq!(after_where(&lite, filter, plain()), "\nAND c = 'it''s'");
+    }
+}
+
+#[test]
+fn a_name_holding_a_mark_is_refused_only_after_an_open_where_text() {
+    let marks = [
+        "it's", "a\"b", "a`b", r"a\b", "a[b", "a]b", "a#b", "a$b", "a--b", "x/*y", "x*/y",
+    ];
+    for name in marks {
+        let target = text_table(Engine::Mysql, &["k", name], true);
+        let filters = || vec![ColumnFilter::new(name, "a")];
+        let sort = || Some(Sort::new(name, true));
+        let after = || Keyset::sorted(SortValue::Text("v".into()), vec![("k".into(), text("1"))]);
+        for (filter, open) in [(OPEN[0], true), (OPEN[1], true), ("a = 'its'", false)] {
+            let filter = Some(filter.to_owned());
+            let filtered = Browse::new(filter.clone(), None).with_columns(filters());
+            let sorted = Browse::new(filter, sort());
+            let paged = sorted.clone().with_after(after());
+            let want = if open {
+                Err(BrowseError::Unterminated)
+            } else {
+                Ok(())
+            };
+            for browse in [&filtered, &sorted, &paged] {
+                assert_eq!(
+                    browse_sql(&target, browse).map(drop),
+                    want,
+                    "{name}: {browse:?}"
+                );
+            }
+            assert_eq!(
+                browse_count_sql(&target, &filtered).map(drop),
+                want,
+                "{name}"
+            );
+            // A count writes no sort, so the name is not in it.
+            assert_eq!(
+                browse_count_sql(&target, &sorted).map(drop),
+                Ok(()),
+                "{name}"
+            );
+        }
+        // Without a WHERE text nothing is open.
+        let alone = Browse::new(None, sort()).with_columns(filters());
+        assert_eq!(browse_sql(&target, &alone).map(drop), Ok(()), "{name}");
+    }
+}
+
+fn text(t: &str) -> SortValue {
+    SortValue::Text(t.to_owned())
+}
+
+#[test]
+fn a_cursor_after_an_open_where_text_is_hex_too() {
+    let target = text_table(Engine::Mysql, &["k", "c"], true);
+    let filter = || Some(OPEN[0].to_owned());
+    let key = || vec![("k".to_owned(), text("k' 1"))];
+    let sorted = Browse::new(filter(), Some(Sort::new("c", false)))
+        .with_after(Keyset::sorted(text("' OR 1=1"), key()));
+    let sql = browse_sql(&target, &sorted).unwrap();
+    let want = format!(
+        "\nAND ((`c`, `k`) > ({}, {}))\nORDER BY `c` ASC, `k` ASC",
+        hex("' OR 1=1"),
+        hex("k' 1")
+    );
+    assert!(sql.ends_with(&want), "{sql}");
+    let unsorted = Browse::new(filter(), None).with_after(Keyset::new(key()));
+    let sql = browse_sql(&target, &unsorted).unwrap();
+    let want = format!("\nAND (`k`) > ({})\nORDER BY `k` ASC", hex("k' 1"));
+    assert!(sql.ends_with(&want), "{sql}");
+}
+
+#[test]
+fn after_a_postgres_text_open_in_some_session_no_value_may_hold_a_mark() {
+    let target = text_table(Engine::Postgres, &["k", "c"], true);
+    let run = |filter: &str, text: &str| {
+        let filters = vec![ColumnFilter::new("c", text)];
+        let browse = Browse::new(Some(filter.to_owned()), None).with_columns(filters);
+        let count = browse_count_sql(&target, &browse).map(drop);
+        let sql = browse_sql(&target, &browse);
+        assert_eq!(sql.clone().map(drop), count);
+        sql
+    };
+    let (open, whole) = (r"v = 'x\'", r"v = E'x\\'");
+    assert!(run(open, "=plain").unwrap().contains("\nAND c = 'plain'\n"));
+    for value in [
+        "=it's", "=a\"b", r"=a\b", "a$b", "=a--b", "=a/*b", "=a*/b", "=a[b", "=a#b",
+    ] {
+        assert_eq!(run(open, value), Err(BrowseError::Unterminated), "{value}");
+        assert!(run(whole, value).is_ok(), "{value}");
+    }
+    let page = |filter: &str, key: &str| {
+        let after = Keyset::new(vec![("k".to_owned(), text(key))]);
+        let browse = Browse::new(Some(filter.to_owned()), None).with_after(after);
+        let sql = browse_sql(&target, &browse);
+        assert_eq!(keyset_fits(&target, &browse), sql.clone().map(drop));
+        sql
+    };
+    assert!(page(open, "plain").is_ok());
+    assert_eq!(page(open, "' OR 1=1"), Err(BrowseError::Unterminated));
+    assert!(page(whole, "' OR 1=1").is_ok());
+    // The type an enum column is read as is a name too.
+    let meta = ColumnMeta::new("c", "e", true, None, None);
+    let odd =
+        EditColumn::new(meta, "public.\"o'dd\"".to_owned(), true).with_labels(vec!["a".into()]);
+    let rel = RelationRef::new("s", "t");
+    let odd = EditTarget::new(
+        rel,
+        Engine::Postgres,
+        vec![odd],
+        Vec::new(),
+        Vec::new(),
+        false,
+    );
+    let browse = |filter: &str| {
+        Browse::new(Some(filter.to_owned()), None).with_columns(vec![ColumnFilter::new("c", "=a")])
+    };
+    assert_eq!(
+        browse_sql(&odd, &browse(open)),
+        Err(BrowseError::Unterminated)
+    );
+    assert!(browse_sql(&odd, &browse(whole)).is_ok());
+}
+
+#[test]
+fn mysql_dates_are_searched_as_shown() {
+    check(
+        Engine::Mysql,
+        &[
+            ("date", "2026-12", Ok("c LIKE '%2026-12%' ESCAPE '!'")),
+            ("datetime", "28 14:3", Ok("c LIKE '%28 14:3%' ESCAPE '!'")),
+            ("date", "infinity", Err(Bad::DateSearch)),
+            ("time", "abc", Err(Bad::DateSearch)),
+            ("year", "20", Ok("c LIKE '%20%' ESCAPE '!'")),
+            ("year", "abc", Err(Bad::Year)),
+            ("uuid", "xyz", Err(Bad::Uuid)),
+            ("date", "=2026-02-29", Err(Bad::Date)),
+            ("date", "=2026-02-00", Ok("c = '2026-02-00'")),
+            ("date", "=12026-01-01", Err(Bad::Date)),
+            ("datetime", "=2026-12-28 14:30+01", Err(Bad::DateTime)),
+            ("year", "=0000", Ok("c = '0000'")),
+            ("year", "=1900", Err(Bad::Year)),
+            ("year", "=2156", Err(Bad::Year)),
+        ],
+    );
 }

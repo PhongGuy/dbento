@@ -10,12 +10,14 @@ use crate::{ColumnFilter, Engine, FilterTextError};
 
 mod columns;
 mod sorted;
+mod tail;
 #[cfg(test)]
 mod tests;
 
 use sorted::Continue;
 pub(crate) use sorted::number_ok;
 pub use sorted::{SortValue, keyset_refusal};
+use tail::Tail;
 
 /// How a target is browsed: an optional WHERE filter and an optional sort.
 #[non_exhaustive]
@@ -135,7 +137,8 @@ pub enum BrowseError {
     #[error("the filter must stay inside one statement")]
     MultipleStatements,
     /// The filter leaves a comment, quoted text or dollar quote open, or the engine may stop reading
-    /// inside it: it holds a NUL or, on SQLite, a token that never ends.
+    /// inside it: it holds a NUL or, on SQLite, a token that never ends. Also when only some session
+    /// reads it as left open, and a name or value written after it could close it there.
     #[error("the filter leaves a comment or quoted text open")]
     Unterminated,
     /// The filter closes a parenthesis it did not open, so rows could pass around the conditions
@@ -191,10 +194,11 @@ pub enum BrowseError {
 pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, BrowseError> {
     let engine = target.engine();
     let ident = |name: &str| quote_ident(engine, name);
+    let tail = Tail::of(engine, browse);
     let keyset = browse
         .after
         .as_ref()
-        .map(|k| keyset_condition(target, browse, k))
+        .map(|k| keyset_condition(target, browse, k, tail))
         .transpose()?;
     let loc = matches!(keyset, Some(Continue::Union(_))).then(|| locator_name(target));
     let order = browse_order(target, browse, loc.as_deref())?;
@@ -202,6 +206,8 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         // Only a target with a rowid tiebreak continues through a union.
         let alias = target.row_tiebreak().ok_or(BrowseError::Keyset)?;
         let sql = wrapped_union(target, browse, alias, loc, branches, &order)?;
+        // Its branches repeat the WHERE text, so no part of it could be judged as the tail. SQLite,
+        // its only engine, has no text that is open somewhere.
         contained(engine, &sql, browse)?;
         return Ok(sql);
     }
@@ -215,8 +221,10 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         sql.push_str(&format!("{}.", qualified(target)));
     }
     sql.push_str("*\n");
-    let (from, joiner) = from_where(target, browse)?;
-    sql.push_str(&from);
+    let from = from_where(target, browse, tail)?;
+    let joiner = from.joiner;
+    let tail_at = sql.len() + from.tail_at;
+    sql.push_str(&from.sql);
     if let Some(Continue::Where(keyset)) = keyset {
         sql.push_str(&format!("\n{joiner} {keyset}"));
     }
@@ -224,6 +232,7 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         sql.push_str(&format!("\nORDER BY {}", order.join(", ")));
     }
     contained(engine, &sql, browse)?;
+    tail.check(&sql[tail_at..])?;
     Ok(sql)
 }
 
@@ -308,7 +317,9 @@ fn wrapped_union(
     order: &[String],
 ) -> Result<String, BrowseError> {
     let engine = target.engine();
-    let (from, joiner) = from_where(target, browse)?;
+    let Source {
+        sql: from, joiner, ..
+    } = from_where(target, browse, Tail::of(engine, browse))?;
     let head = format!(
         "SELECT {} AS {}, *\n{from}",
         quote_ident(engine, alias),
@@ -337,9 +348,11 @@ fn wrapped_union(
 /// `SELECT count(*)` over the rows [`browse_sql`] would show, with its filter checked the same
 /// way; locators, sort and keyset change no count, so they are left out.
 pub fn browse_count_sql(target: &EditTarget, browse: &Browse) -> Result<String, BrowseError> {
-    let (from, _) = from_where(target, browse)?;
-    let sql = format!("SELECT count(*)\n{from}");
+    let tail = Tail::of(target.engine(), browse);
+    let from = from_where(target, browse, tail)?;
+    let sql = format!("SELECT count(*)\n{}", from.sql);
     contained(target.engine(), &sql, browse)?;
+    tail.check(&from.sql[from.tail_at..])?;
     Ok(sql)
 }
 
@@ -359,24 +372,39 @@ fn qualified(target: &EditTarget) -> String {
     )
 }
 
-/// `FROM [ONLY ]<target>` with the browse's filter and column filters as a `WHERE`, and the word
-/// that joins one more condition. The filter goes in untrimmed on its own lines so a trailing
-/// `--` comment ends before `)`.
-fn from_where(target: &EditTarget, browse: &Browse) -> Result<(String, &'static str), BrowseError> {
+/// What [`from_where`] wrote.
+struct Source {
+    sql: String,
+    /// The word that joins one more condition.
+    joiner: &'static str,
+    /// Where in `sql` the text after the browse's filter starts.
+    tail_at: usize,
+}
+
+/// `FROM [ONLY ]<target>` with the browse's filter and column filters as a `WHERE`. The filter
+/// goes in untrimmed on its own lines so a trailing `--` comment ends before `)`.
+fn from_where(target: &EditTarget, browse: &Browse, tail: Tail) -> Result<Source, BrowseError> {
     let only = if target.only() { "ONLY " } else { "" };
     let mut sql = format!("FROM {only}{}", qualified(target));
     let mut joiner = "WHERE";
+    let mut tail_at = sql.len();
     if let Some(filter) = filter(browse) {
-        sql.push_str(&format!("\nWHERE (\n{filter}\n)"));
+        sql.push_str(&format!("\nWHERE (\n{filter}"));
+        tail_at = sql.len();
+        sql.push_str("\n)");
         joiner = "AND";
     }
     for filter in &browse.columns {
-        if let Some(condition) = columns::condition(target, filter)? {
+        if let Some(condition) = columns::condition(target, filter, tail)? {
             sql.push_str(&format!("\n{joiner} {condition}"));
             joiner = "AND";
         }
     }
-    Ok((sql, joiner))
+    Ok(Source {
+        sql,
+        joiner,
+        tail_at,
+    })
 }
 
 /// The refusal [`browse_sql`] gives `filter` on an `engine` target, checked before a table is
@@ -546,7 +574,13 @@ fn collation_name(collation: Option<&str>) -> String {
 /// Cheap enough to call on every frame.
 pub fn keyset_fits(target: &EditTarget, browse: &Browse) -> Result<(), BrowseError> {
     match &browse.after {
-        Some(keyset) => keyset_condition(target, browse, keyset).map(drop),
+        Some(keyset) => {
+            let tail = Tail::of(target.engine(), browse);
+            match keyset_condition(target, browse, keyset, tail)? {
+                Continue::Where(sql) => tail.check(&sql),
+                Continue::Union(_) => Ok(()),
+            }
+        }
         None => Ok(()),
     }
 }
@@ -559,10 +593,11 @@ fn keyset_condition(
     target: &EditTarget,
     browse: &Browse,
     keyset: &Keyset,
+    tail: Tail,
 ) -> Result<Continue, BrowseError> {
     let pairs = match (&keyset.cursor, &browse.sort) {
         (Cursor::Sorted { value, key }, Some(sort)) => {
-            return sorted::sorted_condition(target, sort, value, key);
+            return sorted::sorted_condition(target, sort, value, key, tail);
         }
         (Cursor::Key(key), None) => key,
         _ => return Err(BrowseError::Keyset),
@@ -586,7 +621,7 @@ fn keyset_condition(
     }
     let literals = pairs
         .iter()
-        .map(|(c, v)| Ok(target.key_value(c, key_literal(target, c, v)?)))
+        .map(|(c, v)| Ok(target.key_value(c, key_literal(target, c, v, tail)?)))
         .collect::<Result<Vec<_>, BrowseError>>()?;
     let columns: Vec<String> = pairs
         .iter()
@@ -606,10 +641,11 @@ fn key_literal(
     target: &EditTarget,
     column: &str,
     value: &SortValue,
+    tail: Tail,
 ) -> Result<String, BrowseError> {
     let engine = target.engine();
     if engine == Engine::Sqlite {
-        return sorted::sort_literal(target, value, column)?.ok_or(BrowseError::Keyset);
+        return sorted::sort_literal(target, value, column, tail)?.ok_or(BrowseError::Keyset);
     }
     let exact = engine == Engine::Mysql
         && target
@@ -619,9 +655,7 @@ fn key_literal(
         SortValue::Number(t) | SortValue::Text(t) if exact => {
             (sorted::exact_number_ok(t) && t.len() <= sorted::MAX_LITERAL).then(|| t.clone())
         }
-        SortValue::Number(t) | SortValue::Text(t) => {
-            nuls_fit(engine, t).then(|| quote_literal(engine, t))
-        }
+        SortValue::Number(t) | SortValue::Text(t) => nuls_fit(engine, t).then(|| tail.literal(t)),
         SortValue::Bytes(b) if !exact => literal(engine, &EditValue::Bytes(b.clone())),
         SortValue::Bytes(_) | SortValue::Null => None,
     };

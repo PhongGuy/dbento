@@ -63,6 +63,50 @@ fn endless(text: &str) -> bool {
     unsigned.eq_ignore_ascii_case("infinity")
 }
 
+/// A MySQL date: `2026-12-28`, or one whose year, month or day is zero.
+pub(super) fn my_date(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('-').collect();
+    let [year, month, day] = parts[..] else {
+        return false;
+    };
+    let (Some(year), Some(month), Some(day)) =
+        (number(year, 4, 4), number(month, 1, 2), number(day, 1, 2))
+    else {
+        return false;
+    };
+    let last = match (year, month) {
+        (_, 0) => 31,
+        // To MySQL the year zero is no leap year.
+        (0, 2) => 28,
+        _ => days_in(year, month),
+    };
+    month <= 12 && day <= last
+}
+
+/// A MySQL DATETIME or TIMESTAMP: a date, or a date and a time after a space or a `T`.
+pub(super) fn my_datetime(text: &str) -> bool {
+    match text.split_once([' ', 'T']) {
+        Some((date, time)) => my_date(date) && clock(time),
+        None => my_date(text),
+    }
+}
+
+/// A MySQL TIME, which is a span: `14:30[:05[.25]]` to 838 hours, either way.
+pub(super) fn my_time(text: &str) -> bool {
+    clock_to(text.strip_prefix('-').unwrap_or(text), 838)
+}
+
+/// A MySQL YEAR: four digits, 1901 to 2155 or 0000.
+pub(super) fn my_year(text: &str) -> bool {
+    number(text, 4, 4).is_some_and(|y| y == 0 || (1901..=2155).contains(&y))
+}
+
+/// Whether some MySQL date or time may contain `text` as it is shown.
+pub(super) fn my_searchable(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii_digit() || "-:. ".contains(c))
+}
+
 // A real day of a year from 1 to `last_year`.
 fn day(text: &str, last_year: u32) -> bool {
     let parts: Vec<&str> = text.split('-').collect();
@@ -91,14 +135,20 @@ fn days_in(year: u32, month: u32) -> u32 {
 
 // `H:MM[:SS[.f{1,6}]]` before midnight.
 fn clock(text: &str) -> bool {
+    clock_to(text, 23)
+}
+
+// The same with hours up to `last_hour`, in no more digits than that has.
+fn clock_to(text: &str, last_hour: u32) -> bool {
+    let digits = if last_hour > 99 { 3 } else { 2 };
     let mut parts = text.splitn(3, ':');
-    let hour = parts.next().and_then(|t| number(t, 1, 2));
+    let hour = parts.next().and_then(|t| number(t, 1, digits));
     let minute = parts.next().and_then(|t| number(t, 2, 2));
     let second = parts.next().is_none_or(|t| {
         let (whole, fraction) = t.split_once('.').unwrap_or((t, "0"));
         number(whole, 2, 2).is_some_and(|s| s < 60) && number(fraction, 1, 6).is_some()
     });
-    hour.is_some_and(|h| h < 24) && minute.is_some_and(|m| m < 60) && second
+    hour.is_some_and(|h| h <= last_hour) && minute.is_some_and(|m| m < 60) && second
 }
 
 // `Z` or `±H[H][:MM]`, short of the 16 hours Postgres stops at.
