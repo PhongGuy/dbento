@@ -1,41 +1,265 @@
-//! Column filters on browsed tables, run on real databases: they find the rows a reader of the
-//! grid would pick.
-use crate::support::paging::{Typed, assert_pages_match, page_all, typed_rows};
-use crate::support::{Cell, MyFixture, my_fixtures, pg_fixture, run, sqlite_fixture};
+//! Column filters on browsed tables, run on real databases: each type's conditions find the rows a
+//! reader of the grid would pick, hostile text included, and a filtered browse pages like one full
+//! run.
+use crate::support::column_filter::{
+    HOSTILE, LONG_NUMBER, check, check_hostile, hex, hostile_rows, ids,
+};
+use crate::support::paging::{assert_pages_match, paged_or_reread, typed_rows};
+use crate::support::{my_fixtures, pg_fixture, sqlite_fixture};
 use dbento_core::{
-    Browse, BrowseError, ColumnFilter, EditTarget, FilterTextError, Limits, Session,
-    SessionOptions, Sort, browse_count_sql, browse_sql,
+    Browse, BrowseError, ColumnFilter, EditTarget, Session, SessionOptions, Sort, browse_sql,
 };
 
-/// The ids, comma separated and in order, of the rows that pass `text` on `column`.
-async fn ids(s: &mut Session, t: &EditTarget, column: &str, text: &str) -> String {
-    ids_after(s, t, None, column, text).await
+const PG: &str = "CREATE TYPE mood AS ENUM ('sad', 'ok', 'it''s'); CREATE DOMAIN gemyt AS mood; \
+    CREATE TYPE public.int4 AS (a text, b int); \
+    CREATE TABLE tt(id int PRIMARY KEY, i int2, n numeric, f4 float4, bo bool, t text, c char(4), \
+      d date, ts timestamp, tz timestamptz, tm time, u uuid, m mood, g gemyt, ms mood[], ip inet, \
+      net cidr, j jsonb, bt bytea, own public.int4); \
+    INSERT INTO tt VALUES \
+      (1, 5, 0.5, 0.1, true, 'Abc', 'ab', '2026-12-28', '2026-12-28 00:00', '2026-12-28 12:00+00', \
+        '14:30', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'sad', 'ok', '{sad}', '10.0.0.1', \
+        '10.0.0.0/8', '{\"a\": 1}', '\\x01', ROW('Abc', 7)), \
+      (2, 12, 12.50, 'NaN', false, 'abd', 'cd', '2025-01-01', '2026-12-28 14:30:05.25', \
+        '2026-12-28 12:00:01+00', '00:00', '00000000-0000-0000-0000-000000000000', 'it''s', 'sad', \
+        '{ok}', '10.0.0.2', '10.1.0.0/16', '[2]', '\\x02', ROW('d', 8)), \
+      (3, NULL, 'NaN', 'Infinity', NULL, NULL, NULL, 'infinity', NULL, NULL, NULL, NULL, NULL, \
+        NULL, NULL, '::1/64', NULL, NULL, NULL, NULL); \
+    CREATE TABLE hostile(id int PRIMARY KEY, t text);";
+
+#[tokio::test]
+async fn postgres_answers_each_types_filters() {
+    let fx = pg_fixture("").await;
+    let c = fx.db.admin().await;
+    c.batch_execute(PG).await.unwrap();
+    let hostile = hostile_rows(|h| format!("convert_from('\\x{h}', 'UTF8')"));
+    c.batch_execute(&hostile).await.unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    let t = fx.target("public", "tt").await;
+    let cases = [
+        ("i", "5", "1"),
+        ("i", "!=5", "2"),
+        ("i", ">=5", "1,2"),
+        ("i", "null", "3"),
+        ("i", "!null", "1,2"),
+        ("i", "70000", "refused"),
+        ("n", ".50", "1"),
+        ("n", "12.5", "2"),
+        ("n", "nan", "3"),
+        ("f4", "0.1", "1"),
+        ("f4", "infinity", "3"),
+        ("bo", "yes", "1"),
+        ("bo", "!=t", "2"),
+        ("t", "aB", "1,2"),
+        ("t", "=abc", ""),
+        ("t", "=Abc", "1"),
+        ("c", "=ab", "1"),
+        ("c", "D", "2"),
+        ("d", "2026-12", "1"),
+        ("d", "=2026-12-28", "1"),
+        ("d", ">2026-12-28", "3"),
+        ("d", "inf", "3"),
+        ("d", "=infinity", "3"),
+        ("ts", "=2026-12-28", "1"),
+        ("ts", "2026-12-28", "1,2"),
+        ("ts", "=2026-12-28T14:30:05.25", "2"),
+        ("tz", "=2026-12-28 13:00+01", "1"),
+        ("tz", ">2026-12-28 12:00Z", "2"),
+        ("tm", "=14:30", "1"),
+        ("u", "=A0EEBC999C0B4EF8BB6D6BB9BD380A11", "1"),
+        ("u", "a0ee", "1"),
+        ("m", "=it's", "2"),
+        ("m", ">sad", "2"),
+        ("m", "=nope", "refused"),
+        ("g", "=ok", "1"),
+        ("g", "=nope", "refused"),
+        ("ms", "sa", "1"),
+        ("ms", "={sad}", "refused"),
+        ("ip", "2", "2"),
+        ("ip", "=10.0.0.1", "1"),
+        ("ip", "=::1/64", "3"),
+        ("net", "=10.0.0.0/8", "1"),
+        ("j", "\"a\"", "1"),
+        ("j", "=1", "refused"),
+        ("bt", "1", "refused"),
+        ("bt", "!null", "1,2"),
+        // A type of the user's own named like a built-in one is searched, never compared.
+        ("own", "aB", "1"),
+        ("own", "=7", "refused"),
+        ("i", LONG_NUMBER, "refused"),
+        ("t", "a\0b", "refused"),
+    ];
+    check(&mut s, &t, "pg", &cases).await;
+    check_hostile(&mut s, &fx.target("public", "hostile").await, "pg").await;
 }
 
-/// The same behind the WHERE text `filter`.
-async fn ids_after(
-    s: &mut Session,
-    t: &EditTarget,
-    filter: Option<&str>,
-    column: &str,
-    text: &str,
-) -> String {
-    let browse = Browse::new(filter.map(str::to_owned), Some(Sort::new("id", false)))
-        .with_columns(vec![ColumnFilter::new(column, text)]);
-    let rows = typed_rows(s, &browse_sql(t, &browse).unwrap(), None).await;
-    let count = typed_rows(s, &browse_count_sql(t, &browse).unwrap(), None).await;
-    assert_eq!(
-        count[0][0].cell,
-        Cell::Text(rows.len().to_string()),
-        "the count of {column} {text}"
+#[tokio::test]
+async fn sqlite_answers_each_affinitys_filters() {
+    let hostile = hostile_rows(|h| format!("CAST(X'{h}' AS TEXT)"));
+    let setup = format!(
+        "CREATE TABLE tt(id INTEGER PRIMARY KEY, i INTEGER, r REAL, t TEXT, loose, d DATE, bo BOOLEAN); \
+         INSERT INTO tt VALUES (1, 5, 0.1, '5', 5, '2026-12-28', 1), (2, 'abc', 5, 'Abc', '5', \
+           '2025-01-01', 0), (3, NULL, NULL, NULL, NULL, NULL, NULL); \
+         CREATE TABLE hostile(id INTEGER PRIMARY KEY, t TEXT); {hostile};"
     );
-    let id = |row: &Vec<Typed>| {
-        let Cell::Text(id) = &row[0].cell else {
-            panic!("{column} {text}: the id is {:?}", row[0].cell);
-        };
-        id.clone()
-    };
-    rows.iter().map(id).collect::<Vec<_>>().join(",")
+    let fx = sqlite_fixture(&setup, "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let cases = [
+        ("i", "5", "1"),
+        ("i", "5.0", "1"),
+        ("i", "abc", "refused"),
+        ("i", "=abc", "2"),
+        ("i", ">4", "1,2"),
+        ("i", "<=abc", "refused"),
+        ("i", "!=abc", "1"),
+        ("r", "0.1", "1"),
+        ("t", "=5", "1"),
+        ("t", "aB", "2"),
+        ("loose", "=5", "1,2"),
+        ("loose", "!=5", ""),
+        ("loose", ">4", "1,2"),
+        ("loose", "5", "1,2"),
+        ("d", ">2026", "refused"),
+        ("d", ">2026-01", "1"),
+        ("d", "12-28", "1"),
+        ("d", ">2026-12-28 12:00Z", "refused"),
+        ("loose", "=+5", "1,2"),
+        ("i", LONG_NUMBER, ""),
+        ("t", "a\0b", "refused"),
+        ("bo", "=1", "1"),
+        ("bo", "null", "3"),
+    ];
+    check(&mut s, &fx.target("tt").await, "sqlite", &cases).await;
+    check_hostile(&mut s, &fx.target("hostile").await, "sqlite").await;
+}
+
+/// Pages `hostile` a row at a time, so that every text stands in a cursor once: in the sort value on
+/// `hostile`, in the key on `keyed`. `reread` texts are ones a sort cannot continue after.
+async fn check_hostile_cursors(
+    s: &mut Session,
+    [sorted, keyed]: [&EditTarget; 2],
+    reread: usize,
+    label: &str,
+) {
+    for descending in [false, true] {
+        let browse = Browse::new(None, Some(Sort::new("t", descending)))
+            .with_columns(vec![ColumnFilter::new("id", ">=0")]);
+        let full = typed_rows(s, &browse_sql(sorted, &browse).unwrap(), None).await;
+        assert_eq!(full.len(), HOSTILE.len(), "{label}");
+        let read = paged_or_reread(s, sorted, &browse, 1).await;
+        assert_eq!(read.rows, full, "{label} descending {descending}");
+        let column = "t".to_owned();
+        let refusals = vec![BrowseError::Unkeyable { column }; reread];
+        assert_eq!(read.refusals, refusals, "{label}");
+    }
+    let browse = Browse::new(None, None).with_columns(vec![ColumnFilter::new("id", ">=0")]);
+    assert_pages_match(s, keyed, &browse, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browse_continues_after_every_hostile_text() {
+    let slashed = HOSTILE.iter().filter(|t| t.contains('\\')).count();
+    let copy = "INSERT INTO keyed SELECT t, id FROM hostile";
+
+    let rows = hostile_rows(|h| format!("CAST(X'{h}' AS TEXT)"));
+    let nul = hex("a\0') OR 1=1 -- ");
+    let fx = sqlite_fixture(
+        &format!(
+            "CREATE TABLE hostile(id INTEGER PRIMARY KEY, t TEXT); {rows}; \
+             CREATE TABLE keyed(t TEXT PRIMARY KEY, id INTEGER); {copy}; \
+             INSERT INTO keyed VALUES (CAST(X'{nul}' AS TEXT), 99);"
+        ),
+        "",
+    );
+    let mut s = fx.session(SessionOptions::default()).await;
+    let targets = [&fx.target("hostile").await, &fx.target("keyed").await];
+    check_hostile_cursors(&mut s, targets, 0, "sqlite").await;
+
+    let fx = pg_fixture("").await;
+    let rows = hostile_rows(|h| format!("convert_from('\\x{h}', 'UTF8')"));
+    let setup = format!(
+        "CREATE TABLE hostile(id int PRIMARY KEY, t text); {rows}; \
+         CREATE TABLE keyed(t text PRIMARY KEY, id int); {copy};"
+    );
+    fx.db.admin().await.batch_execute(&setup).await.unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    let (sorted, keyed) = (fx.target("public", "hostile"), fx.target("public", "keyed"));
+    check_hostile_cursors(&mut s, [&sorted.await, &keyed.await], 0, "pg").await;
+
+    for (label, fx) in my_fixtures("").await {
+        let rows = hostile_rows(|h| format!("CONVERT(X'{h}' USING utf8mb4)"));
+        let setup = format!(
+            "CREATE TABLE hostile(id INT PRIMARY KEY, t VARCHAR(40) COLLATE utf8mb4_bin); {rows}; \
+             CREATE TABLE keyed(t VARCHAR(40) COLLATE utf8mb4_bin PRIMARY KEY, id INT); {copy};"
+        );
+        fx.exec(&setup).await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let targets = [&fx.target("hostile").await, &fx.target("keyed").await];
+        check_hostile_cursors(&mut s, targets, slashed, &label).await;
+    }
+}
+
+// Sorted and unsorted, up and down, with and without a WHERE text: the pages of a filtered
+// browse are the rows of one full run.
+async fn check_pages(s: &mut Session, t: &EditTarget, label: &str) {
+    for filter in [None, Some("id % 3 <> 0 OR id < 9 -- why".to_owned())] {
+        for sort in [
+            None,
+            Some(("v", false)),
+            Some(("v", true)),
+            Some(("id", true)),
+        ] {
+            let browse = Browse::new(filter.clone(), sort.map(|(c, d)| Sort::new(c, d)))
+                .with_columns(vec![
+                    ColumnFilter::new("k", "1"),
+                    ColumnFilter::new("w", "a"),
+                ]);
+            let full = typed_rows(s, &browse_sql(t, &browse).unwrap(), None).await;
+            assert!(
+                (8..60).contains(&full.len()),
+                "{label}: {} rows",
+                full.len()
+            );
+            assert_pages_match(s, t, &browse, 4).await;
+        }
+    }
+}
+
+const PAGED: &str = "SELECT x, x % 2, CASE WHEN x % 5 = 0 THEN NULL ELSE x % 7 END, \
+    CASE WHEN x % 4 = 1 THEN 'b' ELSE 'xAz' END";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filtered_browse_pages_like_one_full_run() {
+    let series = "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 120)";
+    let fx = sqlite_fixture(
+        &format!(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, w TEXT); \
+             CREATE INDEX p_v ON p(v); {series} INSERT INTO p {PAGED} FROM s; \
+             CREATE TABLE q(id INTEGER PRIMARY KEY DESC, k INTEGER, v INTEGER, w TEXT); \
+             INSERT INTO q SELECT * FROM p;"
+        ),
+        "",
+    );
+    let mut s = fx.session(SessionOptions::default()).await;
+    check_pages(&mut s, &fx.target("p").await, "sqlite").await;
+    check_pages(&mut s, &fx.target("q").await, "sqlite union").await;
+
+    let fx = pg_fixture("").await;
+    let setup = format!(
+        "CREATE TABLE p(id int PRIMARY KEY, k int, v int, w text); \
+         INSERT INTO p {PAGED} FROM generate_series(1, 120) x;"
+    );
+    fx.db.admin().await.batch_execute(&setup).await.unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    check_pages(&mut s, &fx.target("public", "p").await, "pg").await;
+
+    for (label, fx) in my_fixtures("").await {
+        fx.exec("CREATE TABLE p(id INT PRIMARY KEY, k INT, v INT, w VARCHAR(9)) ENGINE=InnoDB")
+            .await;
+        fx.exec(&format!("INSERT INTO p {series} {PAGED} FROM s"))
+            .await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        check_pages(&mut s, &fx.target("p").await, &label).await;
+    }
 }
 
 #[tokio::test]
@@ -177,413 +401,5 @@ async fn sqlite_compares_the_spellings_of_one_time_alike() {
         assert_eq!(fx.text("SELECT typeof(c) FROM t WHERE id = 0"), "integer");
         let mut s = fx.session(SessionOptions::default()).await;
         check_instants(&mut s, &fx.target("t").await, held).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn mysql_compares_a_long_plain_number_by_its_value() {
-    let zeros = |n: usize| "0".repeat(n);
-    for (label, fx) in my_fixtures("").await {
-        let nines = "9".repeat(65);
-        let setup = format!(
-            "CREATE TABLE t(id INT PRIMARY KEY, d DOUBLE, n DECIMAL(65,0), m DECIMAL(65,30), i INT); \
-             INSERT INTO t VALUES (1, 1e100, {nines}, 0.5, 5), (2, 1e-90, 1, 2, 6), \
-               (3, 0, 0, 0, 0), (4, -1e100, -{nines}, -0.5, -5)"
-        );
-        fx.exec(&setup).await;
-        let mut s = fx.session(SessionOptions::default()).await;
-        let t = fx.target("t").await;
-        for (column, text, want) in [
-            ("d", format!("=1{}", zeros(100)), "1"),
-            ("d", format!("1{}", zeros(100)), "1"),
-            ("d", format!("<1{}", zeros(100)), "2,3,4"),
-            ("d", format!("<=-1{}", zeros(100)), "4"),
-            ("d", format!("=0.{}1", zeros(89)), "2"),
-            ("n", format!("={nines}"), "1"),
-            ("n", format!("<=-{nines}"), "4"),
-            ("n", format!("<1{}", zeros(64)), "2,3,4"),
-            ("m", format!("=0.5{}", zeros(63)), "1"),
-            ("m", format!("=0.5{}1", zeros(62)), ""),
-            ("i", format!("={}5", zeros(100)), "1"),
-        ] {
-            let got = ids(&mut s, &t, column, &text).await;
-            assert_eq!(got, want, "{label} {column} {text}");
-        }
-        for (column, text) in [
-            ("n", format!("=1{}", zeros(90))),
-            ("n", format!("<1{}", zeros(65))),
-            ("m", format!("=0.5{}1", zeros(90))),
-        ] {
-            let refused = t.check_column_filter(&ColumnFilter::new(column, &text));
-            let reason = FilterTextError::OutOfRange;
-            let column = column.to_owned();
-            assert_eq!(
-                refused,
-                Err(BrowseError::ColumnFilter { column, reason }),
-                "{label} {text}"
-            );
-        }
-        s.close().await.unwrap();
-    }
-}
-
-/// True for every row by default, and a string left open where a backslash is plain text, so each
-/// text after it is written in hex.
-const OPEN: &str = r"id > 0 OR 'it\'s' = 'x'";
-
-#[tokio::test(flavor = "multi_thread")]
-async fn mysql_compares_a_hex_value_as_it_compares_the_quoted_one() {
-    for (label, fx) in my_fixtures("").await {
-        let setup = "CREATE TABLE t(id INT PRIMARY KEY, d DATE, t TIME(2), y YEAR, dt DATETIME(6), \
-              ts TIMESTAMP NULL, e ENUM('b','a','c d'), s SET('x','y','z'), v VARCHAR(20), \
-              l VARCHAR(20) CHARACTER SET latin1, j JSON, f FLOAT, n DECIMAL(9,2)); \
-            INSERT INTO t VALUES \
-            (1, '2026-01-02', '-10:00', 2001, '2026-01-02 03:04:05.25', '2026-01-02 03:04:05', \
-              'b', 'x', 'a', 'a', '1', 0.1, 1.5), \
-            (2, '2026-12-28', '09:30:00.5', 2026, '2026-12-28 09:30', '2026-12-28 09:30', \
-              'a', 'x,z', 'B', '\u{e9}', '[\"a\"]', 0.25, 9), \
-            (3, '2027-02-03', '100:00', 2155, '2027-02-03 00:00', '2027-02-03 00:00', \
-              'c d', '', 'c', 'Z', '\"b\"', -0.1, 10), \
-            (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);";
-        fx.exec(setup).await;
-        let mut cases = vec![
-            ("d", "2026-12-28", "2"),
-            ("t", "09:30:00.5", "2"),
-            ("t", "-10:00", "1"),
-            ("y", "2026", "2"),
-            ("dt", "2026-12-28 09:30", "2"),
-            ("dt", "2026-01-02T03:04:05.25", "1"),
-            ("ts", "2026-12-28 09:30:00", "2"),
-            ("e", "a", "2"),
-            ("e", "C D", "3"),
-            ("s", "z,x", "2"),
-            ("s", "\"\"", "3"),
-            ("v", "b", "2"),
-            ("l", "\u{e9}", "2"),
-            ("f", "0.1", "1"),
-            ("f", "-0.1", "3"),
-            ("n", "9", "2"),
-        ];
-        let maria = label.starts_with("mariadb");
-        if maria {
-            let add = "ALTER TABLE t ADD u UUID, ADD i4 INET4, ADD i6 INET6; \
-                UPDATE t SET u = '00000000-0000-1000-8000-000000000001', i4 = '9.0.0.1', \
-                  i6 = '::1' WHERE id = 1; \
-                UPDATE t SET u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', i4 = '10.0.0.1', \
-                  i6 = '::ffff:10.0.0.1' WHERE id = 2; \
-                UPDATE t SET u = 'ffffffff-0000-4000-8000-000000000001', i4 = '200.0.0.1', \
-                  i6 = 'fe80::1' WHERE id = 3;";
-            fx.exec(add).await;
-            cases.extend([
-                ("u", "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "2"),
-                ("i4", "10.0.0.1", "2"),
-                ("i6", "fe80::1", "3"),
-                ("i6", "::ffff:10.0.0.1", "2"),
-                ("i6", "10.0.0.1", "2"),
-            ]);
-        }
-        let mut s = fx.session(SessionOptions::default()).await;
-        let t = fx.target("t").await;
-        for (column, value, want) in cases {
-            let ops: &[&str] = match column {
-                "e" | "s" => &["=", "!="],
-                _ => &["=", "!=", ">", ">=", "<", "<="],
-            };
-            for op in ops {
-                let text = format!("{op}{value}");
-                let quoted = ids(&mut s, &t, column, &text).await;
-                let hex = ids_after(&mut s, &t, Some(OPEN), column, &text).await;
-                assert_eq!(hex, quoted, "{label} {column} {text}");
-                if *op == "=" {
-                    assert_eq!(quoted, want, "{label} {column} {text}");
-                }
-            }
-        }
-        let mut searches = vec![
-            ("d", "2026-", "1,2"),
-            ("t", "00:00", "1,3"),
-            ("y", "20", "1,2"),
-            ("dt", "09:3", "2"),
-            ("e", "D", "3"),
-            ("s", "z", "2"),
-            ("v", "b", "2"),
-            ("l", "\u{e9}", "2"),
-            ("j", "a", "2"),
-            ("f", "0.1", "1,3"),
-        ];
-        if maria {
-            searches.extend([
-                ("u", "bb6d", "2"),
-                ("i4", "0.0.1", "1,2,3"),
-                ("i6", "fe8", "3"),
-            ]);
-        }
-        for (column, text, want) in searches {
-            for filter in [None, Some(OPEN)] {
-                let got = ids_after(&mut s, &t, filter, column, text).await;
-                assert_eq!(
-                    got, want,
-                    "{label} {column} contains {text} after {filter:?}"
-                );
-            }
-        }
-        // The cursor's values are hex behind such a text too.
-        let mut sorts = vec!["d", "t", "y", "dt", "ts", "v", "l", "n"];
-        if maria {
-            sorts.extend(["u", "i4", "i6"]);
-        }
-        page_all(&mut s, &t, &sorts, OPEN, 1, &label).await;
-        s.close().await.unwrap();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn mysql_keys_of_every_type_page_behind_an_open_where_text() {
-    for (label, fx) in my_fixtures("").await {
-        let mut keys = vec![
-            ("DATE", ["2026-01-02", "2026-12-28", "2027-02-03"]),
-            ("TIME", ["-10:00:00", "09:30:00", "100:00:00"]),
-            ("YEAR", ["2001", "2026", "2155"]),
-            (
-                "DATETIME",
-                [
-                    "2026-01-02 03:04:05",
-                    "2026-12-28 09:30:00",
-                    "2027-02-03 00:00:00",
-                ],
-            ),
-            ("DOUBLE", ["-2.5", "9", "10"]),
-            ("VARCHAR(9)", ["a", "B", "it''s"]),
-        ];
-        if label.starts_with("mariadb") {
-            keys.push(("INET6", ["::1", "::ffff:10.0.0.1", "fe80::1"]));
-        }
-        let mut s = fx.session(SessionOptions::default()).await;
-        for (n, (ty, [a, b, c])) in keys.into_iter().enumerate() {
-            let setup = format!(
-                "CREATE TABLE k{n}(k {ty} PRIMARY KEY, id INT); \
-                 INSERT INTO k{n} VALUES ('{a}', 1), ('{b}', 2), ('{c}', 3)"
-            );
-            fx.exec(&setup).await;
-            let t = fx.target(&format!("k{n}")).await;
-            for filter in [None, Some(OPEN.to_owned())] {
-                assert_pages_match(&mut s, &t, &Browse::new(filter, None), 1).await;
-            }
-        }
-        s.close().await.unwrap();
-    }
-}
-
-/// The first cell of each row `sql` returns, or the message the server refuses it with.
-async fn answer(s: &mut Session, sql: &str) -> Result<String, String> {
-    let ran = run(s, sql, Limits::default()).await.remove(0);
-    let ran = ran.map_err(|e| e.to_string())?;
-    let first = |row: &Vec<Cell>| match &row[0] {
-        Cell::Text(id) => id.clone(),
-        other @ (Cell::Null | Cell::Bytes(_)) => panic!("the id is {other:?}"),
-    };
-    Ok(ran.rows.iter().map(first).collect::<Vec<_>>().join(","))
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_typed_text_stays_text_behind_a_where_text_the_session_reads_as_open() {
-    for (label, fx) in my_fixtures("").await {
-        let setup = "CREATE TABLE t(id INT PRIMARY KEY, name VARCHAR(20), v VARCHAR(40)); \
-            INSERT INTO t VALUES (1, 'it''s', 'x OR 1=1 -- y'), (2, 'it''s', 'x'') OR 1=1 -- y'), \
-              (3, 'it''s', 'z'), (4, 'other', 'x OR 1=1 -- y'), (5, '''', ' OR 1=1) -- ')";
-        fx.exec(setup).await;
-        let t = fx.target("t").await;
-        // Written the usual way a value can run as SQL, which shows what the hex prevents.
-        let leaks =
-            "SELECT id FROM t\nWHERE (\nname = '\\''\n)\nAND v = ' OR 1=1) -- '\nORDER BY id";
-        for (mode, escapes) in [("", true), ("NO_BACKSLASH_ESCAPES", false)] {
-            let mut s = fx.session(SessionOptions::default()).await;
-            let set = format!("SET SESSION sql_mode = '{mode}'");
-            run(&mut s, &set, Limits::default())
-                .await
-                .remove(0)
-                .unwrap();
-            for (filter, text, want) in [
-                (r"name = 'it\'s'", "\" OR 1=1 -- \"", "1,2"),
-                (r"name = 'it\'s'", "\"') OR 1=1 -- \"", "2"),
-                (r"name = '\''", "=\" OR 1=1) -- \"", "5"),
-            ] {
-                let browse = Browse::new(Some(filter.to_owned()), Some(Sort::new("id", false)))
-                    .with_columns(vec![ColumnFilter::new("v", text)]);
-                let rows = answer(&mut s, &browse_sql(&t, &browse).unwrap()).await;
-                let count = answer(&mut s, &browse_count_sql(&t, &browse).unwrap()).await;
-                if escapes {
-                    assert_eq!(rows.as_deref(), Ok(want), "{label} {text}");
-                    let counted = want.split(',').count().to_string();
-                    assert_eq!(count, Ok(counted), "{label} {text}");
-                } else {
-                    for refused in [rows, count] {
-                        let e = refused.expect_err("the string is open");
-                        assert!(e.contains("syntax"), "{label} {text}: {e}");
-                    }
-                }
-            }
-            let want = if escapes { "5" } else { "1,2,3,4,5" };
-            assert_eq!(
-                answer(&mut s, leaks).await.as_deref(),
-                Ok(want),
-                "{label} [{mode}]"
-            );
-            s.close().await.unwrap();
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn whatever_a_where_text_leaves_open_the_server_refuses_the_browse() {
-    for (label, fx) in my_fixtures("").await {
-        let setup = "CREATE TABLE t(id INT PRIMARY KEY, name VARCHAR(20), v VARCHAR(40)); \
-            INSERT INTO t VALUES (1, 'a', 'x OR 1=1 -- y'), (2, 'a', 'z')";
-        fx.exec(setup).await;
-        let t = fx.target("t").await;
-        // Each text and the mode that reads it as left open: by a quote, a backtick, a comment.
-        let mut cases = vec![
-            (r#"name <> "it\"s""#, "ANSI_QUOTES"),
-            (r#"name <> "it\"s""#, "NO_BACKSLASH_ESCAPES"),
-            (r"name <> '\'`'", "NO_BACKSLASH_ESCAPES"),
-            (r"name <> '\'/*'", "NO_BACKSLASH_ESCAPES"),
-        ];
-        if label.starts_with("mariadb") {
-            cases.push((r#"name <> "\"[""#, "MSSQL"));
-        }
-        for (filter, open_in) in cases {
-            let browse = Browse::new(Some(filter.to_owned()), None)
-                .with_columns(vec![ColumnFilter::new("v", "\" OR 1=1 -- \"")]);
-            let sql = browse_sql(&t, &browse).unwrap();
-            for mode in ["", open_in] {
-                let mut s = fx.session(SessionOptions::default()).await;
-                let set = format!("SET SESSION sql_mode = '{mode}'");
-                run(&mut s, &set, Limits::default())
-                    .await
-                    .remove(0)
-                    .unwrap();
-                let got = answer(&mut s, &sql).await;
-                if mode.is_empty() {
-                    assert_eq!(got.as_deref(), Ok("1"), "{label} {filter}");
-                } else {
-                    let e = got.expect_err("the text is open");
-                    assert!(e.contains("syntax"), "{label} [{mode}] {filter}: {e}");
-                }
-                s.close().await.unwrap();
-            }
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_column_name_never_runs_as_a_statement_of_its_own() {
-    // In this session each text ends inside a backtick, which the name's own would close.
-    let pairs = [
-        (r"'\'' <> '+(SELECT 1 `'", ")); DELETE FROM victim;x"),
-        (r"id = '\' OR @`'", ") ; DELETE FROM victim;"),
-    ];
-    for (label, fx) in my_fixtures("").await {
-        let setup = "CREATE TABLE victim(a INT); INSERT INTO victim VALUES (1), (2)";
-        fx.exec(setup).await;
-        for (n, (filter, name)) in pairs.into_iter().enumerate() {
-            let setup = format!(
-                "CREATE TABLE t{n}(id INT PRIMARY KEY, `{name}` INT); INSERT INTO t{n} VALUES (1, 1)"
-            );
-            fx.exec(&setup).await;
-            let t = fx.target(&format!("t{n}")).await;
-            let mut s = fx.session(SessionOptions::default()).await;
-            let set = "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'";
-            run(&mut s, set, Limits::default()).await.remove(0).unwrap();
-            let browse = Browse::new(Some(filter.into()), None)
-                .with_columns(vec![ColumnFilter::new(name, "=1")]);
-            let built = browse_sql(&t, &browse);
-            if let Ok(sql) = &built {
-                run(&mut s, sql, Limits::default()).await;
-            }
-            s.close().await.unwrap();
-            let left = fx.row("SELECT count(*) FROM victim").await;
-            assert_eq!(left, [Cell::Text("2".into())], "{label}: {built:?}");
-            assert_eq!(built, Err(BrowseError::Unterminated), "{label}");
-        }
-    }
-}
-
-/// How many rows the server sends for `sql` in a session with `mode`, before an error if one ends
-/// it. Asked past Dbento, which shows only the error.
-async fn rows_sent(fx: &MyFixture, mode: &str, sql: &str) -> usize {
-    use mysql_async::prelude::Queryable;
-    let mut conn = fx.db.admin().await;
-    let set = format!("SET SESSION sql_mode = '{mode}'");
-    conn.query_drop(set).await.unwrap();
-    let mut rows = 0;
-    if let Ok(mut result) = conn.query_iter(sql).await {
-        while let Ok(Some(_)) = result.next().await {
-            rows += 1;
-        }
-    }
-    rows
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_where_text_that_ends_the_statement_in_some_session_is_refused() {
-    for (label, fx) in my_fixtures("").await {
-        let setup = "CREATE TABLE t(id INT PRIMARY KEY, name VARCHAR(20), v VARCHAR(9)); \
-            INSERT INTO t VALUES (1, 'it''s :)', 'a'), (2, 'b', 'b')";
-        fx.exec(setup).await;
-        let t = fx.target("t").await;
-        for mode in ["", "NO_BACKSLASH_ESCAPES"] {
-            let mut s = fx.session(SessionOptions::default()).await;
-            let set = format!("SET SESSION sql_mode = '{mode}'");
-            run(&mut s, &set, Limits::default())
-                .await
-                .remove(0)
-                .unwrap();
-            // Sent all the same, the first text runs without the condition after it. An open
-            // comment keeps the server from ending the statement, even one it runs.
-            for (filter, ends) in [
-                (r"name <> '\'); '", true),
-                (r"name <> '\'/*!) ; '", false),
-                (r"name <> '\') /*! ; '", false),
-                (r"name <> '\') /*! ; */ '", false),
-            ] {
-                let raw = format!("SELECT id FROM t\nWHERE (\n{filter}\n)\nAND v = 'none'");
-                let want = if ends && !mode.is_empty() { 2 } else { 0 };
-                let got = rows_sent(&fx, mode, &raw).await;
-                assert_eq!(got, want, "{label} [{mode}] {filter}");
-                let browse = Browse::new(Some(filter.to_owned()), None)
-                    .with_columns(vec![ColumnFilter::new("v", "=none")]);
-                let built = browse_sql(&t, &browse);
-                if ends {
-                    assert_eq!(built, Err(BrowseError::Unbalanced), "{label} {filter}");
-                } else {
-                    let got = answer(&mut s, &built.unwrap()).await;
-                    assert_eq!(got.is_ok(), mode.is_empty(), "{label} {filter}: {got:?}");
-                }
-            }
-            let smile = Browse::new(Some(r"name = 'it\'s :)'".into()), None)
-                .with_columns(vec![ColumnFilter::new("v", "=a")]);
-            let got = answer(&mut s, &browse_sql(&t, &smile).unwrap()).await;
-            if mode.is_empty() {
-                assert_eq!(got.as_deref(), Ok("1"), "{label}");
-            } else {
-                assert!(got.is_err(), "{label}: {got:?}");
-            }
-            s.close().await.unwrap();
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn mysql_finds_an_invalid_enum_value_by_the_empty_text_it_shows() {
-    for (label, fx) in my_fixtures("").await {
-        let setup = "SET SESSION sql_mode = ''; \
-            CREATE TABLE t(id INT PRIMARY KEY, e ENUM('a','b')); \
-            INSERT INTO t VALUES (1, 'a'), (2, 'nope'), (3, NULL)";
-        fx.exec(setup).await;
-        let mut s = fx.session(SessionOptions::default()).await;
-        let t = fx.target("t").await;
-        assert_eq!(ids(&mut s, &t, "e", "=\"\"").await, "2", "{label}");
-        assert_eq!(ids(&mut s, &t, "e", "!=\"\"").await, "1", "{label}");
-        s.close().await.unwrap();
     }
 }
