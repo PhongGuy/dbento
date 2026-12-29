@@ -62,10 +62,10 @@ pub(crate) fn open_somewhere(engine: Engine, sql: &str) -> bool {
 }
 
 /// Whether nothing in `sql` but the quotes around its strings and names could open or close a quote
-/// or comment in some session, or hide such a quote. False for a text that does not lex.
+/// or comment in some session, hide such a quote or end the statement. False for a text that does not lex.
 pub(crate) fn tokens_hold_no_marks(engine: Engine, sql: &str) -> bool {
     const PAIRS: [&str; 3] = ["--", "/*", "*/"];
-    let marks = ['\'', '"', '`', '\\', '[', ']', '#', '$'];
+    let marks = ['\'', '"', '`', '\\', '[', ']', '#', '$', ';'];
     let bare = |text: &str| !text.contains(marks) && !PAIRS.iter().any(|p| text.contains(p));
     lex(engine, sql).is_some_and(|toks| {
         toks.iter().all(|t| {

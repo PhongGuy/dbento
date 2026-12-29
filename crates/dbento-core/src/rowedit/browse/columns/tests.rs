@@ -737,13 +737,15 @@ fn a_where_text_read_alike_everywhere_changes_no_literal() {
 #[test]
 fn a_name_holding_a_mark_is_refused_only_after_an_open_where_text() {
     let marks = [
-        "it's", "a\"b", "a`b", r"a\b", "a[b", "a]b", "a#b", "a$b", "a--b", "x/*y", "x*/y",
+        "it's", "a\"b", "a`b", r"a\b", "a[b", "a]b", "a#b", "a$b", "a--b", "x/*y", "x*/y", "a;b",
     ];
     for name in marks {
         let target = text_table(Engine::Mysql, &["k", name], true);
         let filters = || vec![ColumnFilter::new(name, "a")];
         let sort = || Some(Sort::new(name, true));
         let after = || Keyset::sorted(SortValue::Text("v".into()), vec![("k".into(), text("1"))]);
+        let keyed = text_table(Engine::Mysql, &[name], true);
+        let past = || Keyset::new(vec![(name.to_owned(), text("1"))]);
         for (filter, open) in [(OPEN[0], true), (OPEN[1], true), ("a = 'its'", false)] {
             let filter = Some(filter.to_owned());
             let filtered = Browse::new(filter.clone(), None).with_columns(filters());
@@ -760,6 +762,11 @@ fn a_name_holding_a_mark_is_refused_only_after_an_open_where_text() {
                     want,
                     "{name}: {browse:?}"
                 );
+            }
+            for after in [None, Some(past())] {
+                let mut browse = Browse::new(sorted.filter.clone(), None);
+                browse.after = after;
+                assert_eq!(browse_sql(&keyed, &browse).map(drop), want, "key {name}");
             }
             assert_eq!(
                 browse_count_sql(&target, &filtered).map(drop),
@@ -817,7 +824,7 @@ fn after_a_postgres_text_open_in_some_session_no_value_may_hold_a_mark() {
     let (open, whole) = (r"v = 'x\'", r"v = E'x\\'");
     assert!(run(open, "=plain").unwrap().contains("\nAND c = 'plain'\n"));
     for value in [
-        "=it's", "=a\"b", r"=a\b", "a$b", "=a--b", "=a/*b", "=a*/b", "=a[b", "=a#b",
+        "=it's", "=a\"b", r"=a\b", "a$b", "=a--b", "=a/*b", "=a*/b", "=a[b", "=a#b", "=a;b",
     ] {
         assert_eq!(run(open, value), Err(BrowseError::Unterminated), "{value}");
         assert!(run(whole, value).is_ok(), "{value}");

@@ -3,8 +3,8 @@
 use crate::support::paging::{Typed, assert_pages_match, page_all, typed_rows};
 use crate::support::{Cell, my_fixtures, pg_fixture, run, sqlite_fixture};
 use dbento_core::{
-    Browse, ColumnFilter, EditTarget, Limits, Session, SessionOptions, Sort, browse_count_sql,
-    browse_sql,
+    Browse, BrowseError, ColumnFilter, EditTarget, Limits, Session, SessionOptions, Sort,
+    browse_count_sql, browse_sql,
 };
 
 /// The ids, comma separated and in order, of the rows that pass `text` on `column`.
@@ -300,5 +300,73 @@ async fn a_typed_text_stays_text_behind_a_where_text_the_session_reads_as_open()
             );
             s.close().await.unwrap();
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_a_where_text_leaves_open_the_server_refuses_the_browse() {
+    for (label, fx) in my_fixtures("").await {
+        let setup = "CREATE TABLE t(id INT PRIMARY KEY, name VARCHAR(20), v VARCHAR(40)); \
+            INSERT INTO t VALUES (1, 'a', 'x OR 1=1 -- y'), (2, 'a', 'z')";
+        fx.exec(setup).await;
+        let t = fx.target("t").await;
+        // Each text and the mode that reads it as left open: by a quote, a backtick, a comment.
+        let mut cases = vec![
+            (r#"name <> "it\"s""#, "ANSI_QUOTES"),
+            (r#"name <> "it\"s""#, "NO_BACKSLASH_ESCAPES"),
+            (r"name <> '\'`'", "NO_BACKSLASH_ESCAPES"),
+            (r"name <> '\'/*'", "NO_BACKSLASH_ESCAPES"),
+        ];
+        if label.starts_with("mariadb") {
+            cases.push((r#"name <> "\"[""#, "MSSQL"));
+        }
+        for (filter, open_in) in cases {
+            let browse = Browse::new(Some(filter.to_owned()), None)
+                .with_columns(vec![ColumnFilter::new("v", "\" OR 1=1 -- \"")]);
+            let sql = browse_sql(&t, &browse).unwrap();
+            for mode in ["", open_in] {
+                let mut s = fx.session(SessionOptions::default()).await;
+                let set = format!("SET SESSION sql_mode = '{mode}'");
+                run(&mut s, &set, Limits::default())
+                    .await
+                    .remove(0)
+                    .unwrap();
+                let got = answer(&mut s, &sql).await;
+                if mode.is_empty() {
+                    assert_eq!(got.as_deref(), Ok("1"), "{label} {filter}");
+                } else {
+                    let e = got.expect_err("the text is open");
+                    assert!(e.contains("syntax"), "{label} [{mode}] {filter}: {e}");
+                }
+                s.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_name_never_runs_as_a_statement_of_its_own() {
+    for (label, fx) in my_fixtures("").await {
+        let name = ")); DELETE FROM victim;x";
+        let setup = format!(
+            "CREATE TABLE victim(a INT); INSERT INTO victim VALUES (1), (2); \
+             CREATE TABLE t(id INT PRIMARY KEY, `{name}` INT); INSERT INTO t VALUES (1, 1)"
+        );
+        fx.exec(&setup).await;
+        let t = fx.target("t").await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let set = "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'";
+        run(&mut s, set, Limits::default()).await.remove(0).unwrap();
+        // In this session the text ends inside a backtick, which the name's own would close.
+        let browse = Browse::new(Some(r"'\'' <> '+(SELECT 1 `'".into()), None)
+            .with_columns(vec![ColumnFilter::new(name, "=1")]);
+        let built = browse_sql(&t, &browse);
+        if let Ok(sql) = &built {
+            run(&mut s, sql, Limits::default()).await;
+        }
+        s.close().await.unwrap();
+        let left = fx.row("SELECT count(*) FROM victim").await;
+        assert_eq!(left, [Cell::Text("2".into())], "{label}: {built:?}");
+        assert_eq!(built, Err(BrowseError::Unterminated), "{label}");
     }
 }

@@ -45,7 +45,8 @@ impl Tail {
     /// or name in `sql` holds a mark.
     pub(super) fn check(self, sql: &str) -> Result<(), BrowseError> {
         // Dbento's own quotes come in pairs. When they hold no mark, whatever the text left open is
-        // still open at the end, so the server refuses the statement instead of running a value.
+        // still open at the end, so the server refuses the statement instead of running a value. A
+        // `;` counts as a mark, since MySQL runs what stands before it on its own.
         if self.open && !tokens_hold_no_marks(self.engine, sql) {
             return Err(BrowseError::Unterminated);
         }
