@@ -1461,7 +1461,7 @@ const LOST: &str = "the session closed; a transaction not yet committed is lost"
 /// Why a Commit or Rollback that raised no error still failed: the state after it is unknown.
 const END_UNCONFIRMED: &str = "the session cannot tell whether the transaction ended";
 /// Added to a stopped Commit that the server surely rolled back.
-const COMMIT_UNDONE: &str = "the transaction was rolled back, so nothing was saved";
+const COMMIT_UNDONE: &str = "the transaction was rolled back, so nothing in it was saved";
 /// Why a Commit that waited on a write was not sent: the write did not finish.
 pub const NOT_COMMITTED: &str = "Commit not sent: the last statement did not finish. Check the transaction, then commit or roll back.";
 /// Added to a SQLite commit that failed while another tab's read still held the file.

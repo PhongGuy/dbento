@@ -660,7 +660,7 @@ async fn a_postgres_commit_that_the_server_stopped_says_that_nothing_was_saved()
     assert_eq!(
         txn_failures(&seen),
         [(
-            "the statement timed out; the transaction was rolled back, so nothing was saved",
+            "the statement timed out; the transaction was rolled back, so nothing in it was saved",
             false
         )]
     );
