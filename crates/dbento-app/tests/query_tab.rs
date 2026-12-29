@@ -615,7 +615,7 @@ fn a_key_tab_offers_no_run_or_save(cx: &mut TestAppContext) {
     }
     cx.update_window(o.win, |_, w, cx| {
         o.shell
-            .update(cx, |s, cx| s.open_key(0, 0, b"k".to_vec(), w, cx))
+            .update(cx, |s, cx| s.open_key("lite", 0, b"k".to_vec(), w, cx))
     })
     .unwrap();
     cx.run_until_parked();

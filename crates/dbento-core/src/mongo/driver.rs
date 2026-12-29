@@ -22,8 +22,8 @@ use super::catalog;
 use super::classify::mongo_classification;
 use super::columns::decode;
 use super::exec::{
-    command_error, proving_refusals, read_preference, refused_with, reply_failure, rows_affected,
-    sendable, write_failure,
+    command_error, command_failure, proving_refusals, read_preference, refused_with, reply_failure,
+    rows_affected, sendable, write_failure,
 };
 use super::parse::{MongoMethod, MongoOp, MongoStatement, SyntaxError, parse_script};
 use super::stream::{MongoStream, counted, is_cursor, with_batch_size};
@@ -71,7 +71,8 @@ pub(crate) struct Shared {
     drain: Duration,
     /// A write's first step that runs on after its execute stopped waiting for it.
     pending: Mutex<Option<Pending>>,
-    /// That write's failure, which the next settle or close reports once.
+    /// That write's failure, or one a dropped stream had yet to tell; the next settle or close
+    /// reports it once.
     owed: Mutex<Option<ExecuteError>>,
 }
 
@@ -246,7 +247,7 @@ impl Shared {
         match ended {
             Ok(outcome) => {
                 if let Err(failure) = outcome {
-                    lock(&self.owed).get_or_insert(failure);
+                    self.owe(failure);
                 }
                 Ok(())
             }
@@ -268,6 +269,11 @@ impl Shared {
             return Err(own.unwrap_or(ExecuteError::SessionClosed));
         }
         Ok(())
+    }
+
+    /// Keeps a failure nobody read, unless an older one is still owed.
+    pub(super) fn owe(&self, failure: ExecuteError) {
+        lock(&self.owed).get_or_insert(failure);
     }
 
     /// The failure a parked write left, once.
@@ -662,6 +668,7 @@ async fn reply_rows(
     writes: Writes,
 ) -> Result<(Vec<ColumnInfo>, MongoStream), ExecuteError> {
     let shared = &script.shared;
+    let mut failure = None;
     let document = if let MongoOp::Method {
         method: MongoMethod::CountDocuments,
         ..
@@ -685,27 +692,66 @@ async fn reply_rows(
     } else {
         let call = command_call(script, statement, writes)?;
         let op = statement.op.clone();
-        let step = async move { shown(&op, call.await?) };
-        script
-            .cancel
-            .guard(shared.first_step(writes, step))
-            .await??
+        // A step left running reports only an `Err`, so a failure inside the reply is one, and
+        // the reply it belongs to comes back beside it.
+        let kept = Arc::new(Mutex::new(None));
+        let keep = Arc::clone(&kept);
+        let step = async move {
+            let (document, failure) = told(&op, call.await?, writes)?;
+            match failure {
+                Some(failure) => {
+                    *lock(&keep) = document;
+                    Err(failure)
+                }
+                None => Ok(document),
+            }
+        };
+        let answer = script.cancel.guard(shared.first_step(writes, step)).await?;
+        match answer {
+            Ok(document) => document,
+            Err(e) => {
+                let document = lock(&kept).take();
+                if document.is_none() {
+                    return Err(e);
+                }
+                failure = Some(e);
+                document
+            }
+        }
     };
-    let document = document
+    let row = document
         .map(|d| RawDocumentBuf::try_from(&d))
         .transpose()
-        .map_err(|e| ExecuteError::database("driver", e.to_string()))?;
-    MongoStream::reply(
-        document,
-        limits,
-        writes,
-        Arc::clone(shared),
-        Arc::clone(&script.cancel),
-    )
+        .map_err(|e| ExecuteError::database("driver", e.to_string()));
+    let opened = row.and_then(|row| {
+        let (shared, cancel) = (Arc::clone(shared), Arc::clone(&script.cancel));
+        MongoStream::reply(row, limits, writes, shared, cancel)
+    });
+    // What became of the write matters more than a reply that cannot be shown.
+    match (opened, failure) {
+        (Ok((columns, stream)), Some(failure)) => Ok((columns, stream.failing(failure))),
+        (Err(_), Some(failure)) => Err(failure),
+        (opened, None) => opened,
+    }
+}
+
+/// The document `reply` shows, and the failure inside it that a `db.runCommand` tells after that
+/// document. A command that cannot write shows its reply whatever its fields are called.
+fn told(
+    op: &MongoOp,
+    reply: Document,
+    writes: Writes,
+) -> Result<(Option<Document>, Option<ExecuteError>), ExecuteError> {
+    let failure = match op {
+        MongoOp::RunCommand(_) if writes == Writes::No => return Ok((Some(reply), None)),
+        MongoOp::RunCommand(command) => command_failure(command, &reply, writes),
+        MongoOp::Use(_) | MongoOp::Method { .. } => None,
+    };
+    Ok((shown(op, reply)?, failure))
 }
 
 /// What `reply` shows as a row, if anything. A shell method fails on a failure inside an `ok: 1`
-/// reply, while `db.runCommand` shows that reply as mongosh does, except a timeout.
+/// reply, while `db.runCommand` shows that reply before it fails, except on a timeout.
 fn shown(op: &MongoOp, mut reply: Document) -> Result<Option<Document>, ExecuteError> {
     use MongoMethod::*;
     let failure = reply_failure(&reply);

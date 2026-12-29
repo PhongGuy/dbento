@@ -129,6 +129,27 @@ fn a_gone_connection_says_so_without_reconnect(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_connection_removed_under_the_reconnect_question_says_so(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    rewrite(&o.fx, "statement_timeout = \"5s\"", "");
+    reload(cx, o.win);
+    click(cx, &o, "conn-reconnect");
+    wait_real(cx, "the question", |cx| present(cx, o.win, "reconnect-ok"));
+    std::fs::write(
+        o.fx.dir.path().join("dbento.toml"),
+        "dbento = 1\n[connections.other]\nengine = \"sqlite\"\npath = \"data/app.db\"\n",
+    )
+    .unwrap();
+    support::files_changed(cx, &o);
+    click(cx, &o, "reconnect-ok");
+    assert_eq!(
+        label_of(cx, o.win, "notice").as_deref(),
+        Some("lite is no longer in this workspace, so nothing was opened.")
+    );
+    assert_eq!(tab_state(cx, &o), ConnState::Gone);
+}
+
+#[gpui_kit::test]
 fn reconnect_asks_then_restarts_the_runner_on_the_new_settings(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     o.run(cx, "SELECT 1");

@@ -154,16 +154,172 @@ async fn a_numeric_multi_is_refused_by_the_server_so_it_needs_no_flag() {
 }
 
 #[tokio::test]
-async fn run_command_shows_a_write_error_as_a_reply_row() {
+async fn run_command_shows_a_write_error_as_a_reply_row_and_then_fails() {
     let fx = mg("").await;
     let mut s = fx.session(Writer, SessionOptions::default()).await;
     let insert = "db.runCommand({insert: 'many', documents: [{_id: 1}]})";
-    let ran = read(&mut s, insert).await;
+    let (columns, rows, e) = row_then_error(&mut s, insert, Limits::default()).await;
+    assert!(columns.iter().any(|n| n == "writeErrors"), "{columns:?}");
+    assert_eq!(rows, 1, "the reply comes first");
+    let text = e.to_string();
     assert!(
-        ran.columns.iter().any(|(n, _)| n == "writeErrors"),
-        "{:?}",
-        ran.columns
+        text.starts_with("operation 1 of 1 failed: E11000"),
+        "{text}"
     );
+    assert_eq!(code_of(e), "11000");
+}
+
+/// The columns, the rows and the error of a statement whose stream opens and then fails.
+async fn row_then_error(
+    s: &mut Session,
+    text: &str,
+    limits: Limits,
+) -> (Vec<String>, usize, ExecuteError) {
+    let mut script = s.script(text);
+    let p = script.next().await.unwrap().unwrap();
+    let mut stream = p.execute(limits).await.unwrap();
+    let columns = stream.columns().iter().map(|c| c.name().to_owned());
+    let (columns, mut rows) = (columns.collect(), 0);
+    loop {
+        match stream.next_batch().await {
+            Ok(Some(batch)) => rows += batch.len(),
+            Ok(None) => panic!("{text}: no error, {:?}", stream.outcome()),
+            Err(e) => return (columns, rows, e),
+        }
+    }
+}
+
+/// A `bulkWrite` of `ops` into the fixture's `w`, with `more` options.
+fn bulk(db: &MgDb, ops: &str, more: &str) -> String {
+    format!(
+        "db.getSiblingDB('admin').runCommand({{bulkWrite: 1, ops: [{ops}], \
+         nsInfo: [{{ns: '{}.w'}}]{more}}})",
+        db.database()
+    )
+}
+
+fn insert_ops(ids: &[i32]) -> String {
+    let op = |id| format!("{{insert: 0, document: {{_id: {id}}}}}");
+    ids.iter().map(op).collect::<Vec<_>>().join(", ")
+}
+
+#[tokio::test]
+async fn an_ordered_bulk_write_that_stops_halfway_fails_after_its_reply() {
+    let fx = mg("").await;
+    let mut s = fx.session(Writer, SessionOptions::default()).await;
+    let text = bulk(&fx.db, &insert_ops(&[1, 2, 1, 3, 4]), "");
+    let (columns, rows, e) = row_then_error(&mut s, &text, Limits::default()).await;
+    assert!(columns.iter().any(|n| n == "nErrors"), "{columns:?}");
+    assert_eq!(rows, 1, "the reply comes first");
+    assert!(e.write_unconfirmed(), "{e:?}");
+    let told = e.to_string();
+    let start = "operation 3 of 5 failed, so the 2 after it did not run: E11000";
+    assert!(told.starts_with(start), "{told}");
+    assert!(
+        told.contains("the server reported 2 inserted, which may be inexact"),
+        "{told}"
+    );
+    assert_eq!(fx.db.count("w").await, 2, "the two before it stay");
+    s.settle().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unordered_bulk_write_counts_its_failures() {
+    let fx = mg("").await;
+    let mut s = fx.session(Writer, SessionOptions::default()).await;
+    let ops = insert_ops(&[1, 1, 2, 2, 3]);
+    let text = bulk(&fx.db, &ops, ", ordered: false");
+    let (_, _, e) = row_then_error(&mut s, &text, Limits::default()).await;
+    let told = e.to_string();
+    let start = "2 of 5 operations failed, the first is operation 2: E11000";
+    assert!(told.starts_with(start), "{told}");
+    assert_eq!(fx.db.count("w").await, 3, "every other operation ran");
+}
+
+#[tokio::test]
+async fn a_bulk_write_fails_whatever_part_of_its_answer_comes_first() {
+    let fx = mg("").await;
+    let mut s = fx.session(Writer, SessionOptions::default()).await;
+    let text = bulk(&fx.db, &insert_ops(&[1, 1]), ", errorsOnly: true");
+    let (_, _, e) = row_then_error(&mut s, &text, Limits::default()).await;
+    let told = e.to_string();
+    assert!(
+        told.starts_with("operation 2 of 2 failed: E11000"),
+        "{told}"
+    );
+    let text = bulk(&fx.db, &insert_ops(&[5, 6, 5]), ", cursor: {batchSize: 1}");
+    let (_, _, e) = row_then_error(&mut s, &text, Limits::default()).await;
+    let told = e.to_string();
+    let start = "1 of 3 operations failed; the server did not send the error in its first batch";
+    assert!(told.starts_with(start), "{told}");
+    assert_eq!(code_of(e), "bulkWrite");
+    assert_eq!(fx.db.count("w").await, 3);
+}
+
+#[tokio::test]
+async fn a_limit_that_cuts_the_reply_keeps_the_failure() {
+    let fx = mg("").await;
+    let mut s = fx.session(Writer, SessionOptions::default()).await;
+    let insert = "db.runCommand({insert: 'many', documents: [{_id: 1}]})";
+    let mut bytes = Limits::default();
+    bytes.max_bytes = Some(0);
+    for limits in [parked(0), bytes] {
+        let (_, rows, e) = row_then_error(&mut s, insert, limits).await;
+        assert_eq!(rows, 0, "the limit left no room for the reply");
+        assert_eq!(code_of(e), "11000");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_run_command_stops_the_script() {
+    let fx = mg("").await;
+    let mut s = fx.session(Writer, SessionOptions::default()).await;
+    let script =
+        "db.runCommand({insert: 'many', documents: [{_id: 1}]});\ndb.w.insertOne({_id: 1})";
+    let ran = support::run(&mut s, script, Limits::default()).await;
+    assert_eq!(ran.len(), 1, "the insert after it is never run");
+    assert!(ran[0].is_err(), "the command failed");
+    assert_eq!(fx.db.count("w").await, 0);
+}
+
+#[tokio::test]
+async fn a_failure_left_unread_is_told_at_the_settle() {
+    let fx = mg("").await;
+    let mut s = fx.session(Writer, SessionOptions::default()).await;
+    {
+        let mut script = s.script("db.runCommand({insert: 'many', documents: [{_id: 1}]})");
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(Limits::default()).await.unwrap();
+        let row = stream.next_batch().await.unwrap();
+        assert_eq!(row.map(|b| b.len()), Some(1), "the reply");
+    }
+    assert_eq!(code_of(s.settle().await.unwrap_err()), "11000");
+    s.settle().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stop_during_the_write_tells_its_failure_at_the_settle() {
+    let fx = mg("").await;
+    let mut s = fx.session(Writer, SessionOptions::default()).await;
+    let handle = s.cancel_handle();
+    let stop = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        handle.cancel();
+    });
+    // The first operation takes a second, so the Stop comes before the second one fails.
+    let slow = "db.runCommand({update: 'many', updates: [\
+                {q: {_id: 1, $where: 'sleep(1000) || true'}, u: {$set: {z: 1}}}, \
+                {q: {_id: 2}, u: {$set: {_id: 1}}}]})";
+    assert!(matches!(
+        failure(&mut s, slow).await,
+        ExecuteError::Cancelled
+    ));
+    stop.await.unwrap();
+    let told = s.settle().await.unwrap_err();
+    assert!(told.write_unconfirmed(), "{told:?}");
+    let text = told.to_string();
+    assert!(text.starts_with("operation 2 of 2 failed: "), "{text}");
+    assert!(text.contains("reported 1 document written"), "{text}");
 }
 
 #[tokio::test]

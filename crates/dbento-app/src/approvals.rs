@@ -7,9 +7,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, TargetMatch,
-    Unguarded, Verdict, Workspace, Writes, display_sql, has_hidden_sql_chars, statement_label,
+    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, GrantState,
+    TargetMatch, Unguarded, Verdict, Workspace, Writes, display_sql, has_hidden_sql_chars,
+    statement_label,
 };
+use futures_util::future::{Either, select};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -18,9 +20,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Placement, WindowExt, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Bounds, ClickEvent, Div, FocusHandle, InteractiveElement, ParentElement,
-    Pixels, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
-    div, point, px,
+    App, AppContext as _, Bounds, ClickEvent, DispatchPhase, Div, FocusHandle, InteractiveElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, TestSupportExt, Window, canvas, div, point, px,
 };
 
 use crate::confirm::{DIALOG_WIDTH, HIDDEN_NOTE, capped, capped_top, footer, frame, title_row};
@@ -65,9 +67,65 @@ pub struct Shown {
     pub unknown: bool,
     /// The connection resolves, but to another target than the request's.
     pub changed: bool,
+    /// The settings are the request's, but only a session can tell what they reach now.
+    pub needs_session: bool,
+    /// Whether the connection is read-only now, which refuses the call whatever its target.
+    pub read_only: bool,
+    /// What became of the approval, once one was given.
+    pub grant: GrantState,
     /// The same call was approved for another target, with that approval given or used within the
     /// hour.
     pub approved_elsewhere: bool,
+}
+
+/// Where a request's connection stands against the target its approval covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// It still is that target.
+    Same,
+    /// It is another target now, or has other settings.
+    Changed,
+    /// It cannot be found, or its workspace cannot be opened.
+    Gone,
+    /// It is read-only now, so no write may run on it.
+    ReadOnly,
+    /// Its settings are the same, and only a session can tell what it reaches.
+    NeedsSession,
+}
+
+impl Shown {
+    /// Where the connection stood at this reading. A used approval ran on the target it was for,
+    /// so what the connection became since says nothing about it.
+    pub fn standing(&self) -> Standing {
+        let ran = matches!(self.grant, GrantState::Ran | GrantState::Failed);
+        // A call that only took the approval has yet to open the session that settles it.
+        let taken = self.grant == GrantState::Started && !self.needs_session;
+        if ran || taken {
+            Standing::Same
+        } else if self.unknown {
+            Standing::Gone
+        } else if self.read_only {
+            Standing::ReadOnly
+        } else if self.changed {
+            Standing::Changed
+        } else if self.needs_session {
+            Standing::NeedsSession
+        } else {
+            Standing::Same
+        }
+    }
+}
+
+/// The standing `read` finds, or `last` when it fails or `cap` ends first, as on a hung path.
+pub async fn standing_after(
+    read: impl Future<Output = Option<Shown>>,
+    cap: impl Future<Output = ()>,
+    last: Standing,
+) -> Standing {
+    match select(std::pin::pin!(read), std::pin::pin!(cap)).await {
+        Either::Left((shown, _)) => shown.map_or(last, |s| s.standing()),
+        Either::Right(_) => last,
+    }
 }
 
 /// The oldest pending request under `dir` (pruning as `pending()` does), or None when there
@@ -94,12 +152,12 @@ fn shown(store: &ApprovalStore, request: ApprovalRequest) -> Shown {
         .and_then(|ws| ws.connection(request.connection()).map(|c| c.into_owned()));
     let unknown = current.is_none();
     // What only a session can tell is not a known change; the run's own session settles it.
-    let changed = current.as_ref().is_some_and(|c| {
-        !matches!(
-            request.target().compare(&ApprovalTarget::of(c)),
-            TargetMatch::Same | TargetMatch::NeedsSession
-        )
-    });
+    let found = (current.as_ref()).map(|c| request.target().compare(&ApprovalTarget::of(c)));
+    let needs_session = found == Some(TargetMatch::NeedsSession);
+    let changed = found.is_some_and(|m| m != TargetMatch::Same) && !needs_session;
+    let read_only = current.as_ref().is_some_and(|c| c.read_only());
+    // Read after the connection: a grant still unused here was not used on what was read above.
+    let grant = store.grant_state(request.id());
     let (engine, color, production) = match current {
         Some(c) if !changed => (Some(c.engine()), c.effective_color(), c.is_production()),
         _ => (None, None, true),
@@ -113,6 +171,9 @@ fn shown(store: &ApprovalStore, request: ApprovalRequest) -> Shown {
         production,
         unknown,
         changed,
+        needs_session,
+        read_only,
+        grant,
     }
 }
 
@@ -253,13 +314,39 @@ pub fn approve_is_danger(production: bool, unguarded: &[Unguarded]) -> bool {
     production || !unguarded.is_empty()
 }
 
-/// The notice shown once an Approve is recorded: a waiting call runs it, otherwise the AI retries.
-pub fn approved_notice() -> Notice {
+/// The notice shown once an Approve is recorded: what a waiting call does with it, given where the
+/// connection stands, and when the AI has to ask or try again.
+pub fn approved_notice(standing: Standing) -> Notice {
+    approval_notice("Approved", standing)
+}
+
+// `lead` says who approved; the rest follows from the standing alone.
+fn approval_notice(lead: &str, standing: Standing) -> Notice {
+    let (rest, kind) = match standing {
+        Standing::Same => (
+            ". A waiting AI call runs it now; otherwise ask your AI to retry the same call.",
+            NoticeKind::Success,
+        ),
+        Standing::NeedsSession => (
+            ". A waiting AI call runs it only if the connection still reaches the target you approved. If no call is waiting, ask your AI to retry the same call.",
+            NoticeKind::Success,
+        ),
+        Standing::ReadOnly => (
+            ", but the connection is read-only now, so the AI cannot write to it.",
+            NoticeKind::Warning,
+        ),
+        Standing::Changed => (
+            ", but the connection has changed since the AI asked, and the approval does not cover it as it is now. The AI has to ask again.",
+            NoticeKind::Warning,
+        ),
+        Standing::Gone => (
+            ", but the connection cannot be found or its workspace cannot be opened, so the AI cannot run this now.",
+            NoticeKind::Warning,
+        ),
+    };
     Notice {
-        text:
-            "Approved. A waiting AI call runs it now; otherwise ask your AI to retry the same call."
-                .to_owned(),
-        kind: NoticeKind::Success,
+        text: format!("{lead}{rest}"),
+        kind,
     }
 }
 
@@ -278,13 +365,13 @@ pub fn denied_notice(reason_given: bool) -> Notice {
 }
 
 /// The notice for a request another window answered first. It names a side only when the
-/// store recorded one, so it never says approved for a denial or the reverse.
-pub fn answered_elsewhere_notice(verdict: Verdict) -> Notice {
+/// store recorded one, so it never says approved for a denial or the reverse. Only an approval
+/// speaks of the connection, by its `standing`.
+pub fn answered_elsewhere_notice(verdict: Verdict, standing: Standing) -> Notice {
     let (text, kind) = match verdict {
-        Verdict::Approved => (
-            "Already approved in another window. A waiting AI call runs it now; otherwise ask your AI to retry the same call.",
-            NoticeKind::Success,
-        ),
+        Verdict::Approved => {
+            return approval_notice("Already approved in another window", standing);
+        }
         Verdict::Denied => ("Already denied in another window.", NoticeKind::Info),
         Verdict::Withdrawn => (
             "The AI stopped waiting, so the request closed. If it asks again, a new request appears.",
@@ -389,8 +476,9 @@ impl Asked {
 
 // Holds the answers back for ANSWER_HOLD after anything that could put a button, or a new
 // meaning, under a press already on its way. Only a press begun and ended outside a hold answers.
-#[derive(Default)]
 struct Hold {
+    // The dialog's content: focus inside it is focus the user can see here.
+    content: FocusHandle,
     buttons: Cell<Option<Bounds<Pixels>>>,
     since: Cell<Option<Instant>>,
     // Whether the mouse press in progress may answer.
@@ -398,13 +486,40 @@ struct Hold {
     // The same for Enter and Space while down, each from its first key down to its key up. Not
     // every platform marks a repeat, so a key already in here is one.
     keys: RefCell<HashMap<String, bool>>,
+    // When each key that could not answer was let go. X11 can split a repeat into an up and a
+    // later down, so the key going down again soon is still the old press.
+    let_go: RefCell<HashMap<String, Instant>>,
     // What the key just let go may do, for the click that follows its key up.
     released: Cell<bool>,
+    // Whether the next Enter or Space is void however late it comes: after an arrival, a key held
+    // elsewhere can start to repeat here only once the hold is over.
+    first_void: Cell<bool>,
     focus: RefCell<Option<FocusHandle>>,
+    inside: Cell<bool>,
+    // Whether the focus was on something else on screen, as in a dialog on top. When that one
+    // closes it covers nothing more at once, but the focus comes back only a moment later.
+    outside: Cell<bool>,
     active: Cell<bool>,
 }
 
 impl Hold {
+    fn new(content: FocusHandle) -> Hold {
+        Hold {
+            content,
+            buttons: Cell::default(),
+            since: Cell::default(),
+            mouse: Cell::default(),
+            keys: RefCell::default(),
+            let_go: RefCell::default(),
+            released: Cell::default(),
+            first_void: Cell::default(),
+            focus: RefCell::default(),
+            inside: Cell::default(),
+            outside: Cell::default(),
+            active: Cell::default(),
+        }
+    }
+
     fn restart(&self, now: Instant) {
         self.since.set(Some(now));
         self.mouse.set(false);
@@ -425,17 +540,33 @@ impl Hold {
         }
     }
 
-    // Takes the focus and the window's state at each paint; both changes repaint. A mouse press
-    // moves the focus itself, so only a window gone inactive voids that one.
-    fn watch(&self, focus: Option<FocusHandle>, active: bool) {
-        let left = self.active.replace(active) && !active;
+    // Takes the focus and the window's state, at each paint and before each press is judged.
+    // The window becoming active, the focus coming in, or the focus leaving what was on top is
+    // an arrival: the dialog must be read before anything answers it.
+    fn watch(&self, window: &Window, cx: &App) {
+        let (focus, active) = (window.focused(cx), window.is_window_active());
+        let inside = self.content.contains_focused(window, cx);
+        let was_active = self.active.replace(active);
+        let entered = !self.inside.replace(inside) && inside;
+        let on_screen = focus.as_ref().is_some_and(|f| f.is_rendered(window));
+        let outside = on_screen && !inside;
+        let uncovered = self.outside.replace(outside) && !outside;
+        let moved = *self.focus.borrow() != focus;
+        self.focus.replace(focus);
+        let left = was_active && !active;
         if left {
             self.mouse.set(false);
         }
-        if left || *self.focus.borrow() != focus {
+        if left || moved {
             self.void_keys();
         }
-        self.focus.replace(focus);
+        if (active && !was_active) || entered || uncovered {
+            self.first_void.set(true);
+            self.restart(cx.background_executor().now());
+        } else if inside && moved {
+            // A focus the user moved within the dialog shows that they are here.
+            self.first_void.set(false);
+        }
     }
 
     fn over(&self, now: Instant) -> bool {
@@ -444,27 +575,47 @@ impl Hold {
             .is_some_and(|since| now.duration_since(since) >= ANSWER_HOLD)
     }
 
-    fn mouse_down(&self, now: Instant) {
-        self.mouse.set(self.over(now));
+    // A press on the buttons, by any mouse button.
+    fn mouse_down(&self, button: MouseButton, now: Instant) {
+        self.mouse
+            .set(button == MouseButton::Left && self.over(now));
     }
 
-    fn key_down(&self, key: &str, now: Instant) {
-        if matches!(key, "enter" | "space") {
-            let live = self.over(now);
-            self.keys.borrow_mut().entry(key.to_owned()).or_insert(live);
+    // A press anywhere in the window. Only the left button answers, so any other one going down
+    // ends the press in progress.
+    fn pressed(&self, button: MouseButton) {
+        if button != MouseButton::Left {
+            self.mouse.set(false);
         }
     }
 
-    fn key_up(&self, key: &str) {
-        let live = self.keys.borrow_mut().remove(key);
-        self.released.set(live.unwrap_or(false));
+    // `repeat` is the platform's own word that the key was already down.
+    fn key_down(&self, key: &str, repeat: bool, now: Instant) {
+        if !matches!(key, "enter" | "space") {
+            return;
+        }
+        let first = self.first_void.take();
+        let split =
+            (self.let_go.borrow().get(key)).is_some_and(|up| now.duration_since(*up) < ANSWER_HOLD);
+        let live = self.over(now) && !first && !split && !repeat;
+        self.keys.borrow_mut().entry(key.to_owned()).or_insert(live);
+    }
+
+    fn key_up(&self, key: &str, now: Instant) {
+        let live = self.keys.borrow_mut().remove(key) == Some(true);
+        self.released.set(live);
+        if !live {
+            self.let_go.borrow_mut().insert(key.to_owned(), now);
+        }
     }
 
     fn lets_answer(&self, click: &ClickEvent, now: Instant) -> bool {
         let live = match click {
-            ClickEvent::Mouse(_) => self.mouse.take(),
+            // The button that came up may not be the one that went down.
+            ClickEvent::Mouse(_) => self.mouse.take() && click.standard_click(),
             ClickEvent::Keyboard(_) => self.released.take(),
-            ClickEvent::Touch(_) => true,
+            // A tap has no press to judge.
+            ClickEvent::Touch(_) => false,
         };
         live && self.over(now)
     }
@@ -473,7 +624,7 @@ impl Hold {
 /// Opens the modal; `answer` yields the user's decision once. `shown`, `queued` (the pending
 /// requests, this one included) and `deadline` (when a waiting AI call gives up) are read at every
 /// paint, so later readings show. Past the deadline the answers are disabled, and for
-/// [`ANSWER_HOLD`] after a move they are ignored.
+/// [`ANSWER_HOLD`] after a move, or after the window or the focus arrives here, they are ignored.
 pub fn ask_approval(
     shown: Rc<RefCell<Shown>>,
     queued: impl Fn(&App) -> usize + 'static,
@@ -507,7 +658,7 @@ pub fn ask_approval(
         .file_name()
         .map_or(path.clone(), |n| one_line(&n.to_string_lossy()).into());
     let content_focus = focus.clone();
-    let hold = Rc::new(Hold::default());
+    let hold = Rc::new(Hold::new(focus.clone()));
     let body = ScrollHandle::new();
     let warned_before = Cell::new([false; 3]);
     // Built once and shared, since the frame takes a fresh content builder at every paint.
@@ -519,7 +670,7 @@ pub fn ask_approval(
             // The connection's name comes from the request, so it can carry hidden characters too.
             let connection: SharedString = one_line(&now.headline).into();
             drop(now);
-            hold.watch(window.focused(cx), window.is_window_active());
+            hold.watch(window, cx);
             // A warning that appears must be seen before the next answer, so it comes into view.
             let warned = [production, changed || unknown, again];
             let before = warned_before.replace(warned);
@@ -551,6 +702,7 @@ pub fn ask_approval(
                     .h(px(32.))
                     .disabled(done)
                     .on_click(move |click, window, cx| {
+                        hold.watch(window, cx);
                         if !hold.lets_answer(click, cx.background_executor().now()) {
                             return;
                         }
@@ -568,7 +720,7 @@ pub fn ask_approval(
                         window.close_dialog(cx);
                     })
             };
-            let [mouse, key_down, key_up, layout] = [(); 4].map(|()| Rc::clone(&hold));
+            let [mouse, pressed, key_down, key_up, layout] = [(); 5].map(|()| Rc::clone(&hold));
             let queued = queued(cx);
             let queue: Option<SharedString> = (queued > 1).then(|| format!("1 of {queued}").into());
             let theme = cx.theme();
@@ -610,11 +762,34 @@ pub fn ask_approval(
                     .track_focus(&content_focus)
                     // Over the whole dialog, so a key held before the focus reached a button is
                     // known when it repeats there.
-                    .capture_key_down(move |event, _, cx| {
+                    .capture_key_down(move |event, window, cx| {
+                        key_down.watch(window, cx);
                         let now = cx.background_executor().now();
-                        key_down.key_down(&event.keystroke.key, now);
+                        key_down.key_down(&event.keystroke.key, event.is_held, now);
                     })
-                    .capture_key_up(move |event, _, _| key_up.key_up(&event.keystroke.key))
+                    .capture_key_up(move |event, window, cx| {
+                        key_up.watch(window, cx);
+                        let now = cx.background_executor().now();
+                        key_up.key_up(&event.keystroke.key, now);
+                    })
+                    // Takes no space; its paint listens for presses in the whole window.
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, (), window, _| {
+                                let pressed = Rc::clone(&pressed);
+                                window.on_mouse_event(
+                                    move |event: &MouseDownEvent, phase, _, _| {
+                                        if phase == DispatchPhase::Capture {
+                                            pressed.pressed(event.button);
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .size_0(),
+                    )
                     .flex_1()
                     .min_h_0()
                     .child(
@@ -740,8 +915,10 @@ pub fn ask_approval(
                                     .relative()
                                     .flex_none()
                                     .gap_2()
-                                    .capture_any_mouse_down(move |_, _, cx| {
-                                        mouse.mouse_down(cx.background_executor().now());
+                                    .capture_any_mouse_down(move |event, window, cx| {
+                                        mouse.watch(window, cx);
+                                        let now = cx.background_executor().now();
+                                        mouse.mouse_down(event.button, now);
                                     })
                                     .child(
                                         ui::secondary(answer("approval-deny", Decision::Deny))
@@ -798,7 +975,19 @@ fn line_caption(shown: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::line_caption;
+    use super::{ClickEvent, Hold, line_caption};
+    use gpui_kit::{TestAppContext, TouchClickEvent};
+
+    // No platform sends a tap yet, so it cannot come through a window.
+    #[gpui_kit::test]
+    fn a_tap_answers_nothing(cx: &mut TestAppContext) {
+        let hold = Hold::new(cx.update(|cx| cx.focus_handle()));
+        let now = cx.executor().now();
+        hold.since.set(now.checked_sub(super::ANSWER_HOLD));
+        hold.mouse.set(true);
+        let tap = ClickEvent::Touch(TouchClickEvent::default());
+        assert!(!hold.lets_answer(&tap, now), "a tap has no press to judge");
+    }
 
     #[test]
     fn a_trailing_newline_adds_no_line() {
