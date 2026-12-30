@@ -63,11 +63,6 @@ pub enum LeftOutWhy {
         /// Whether it leaves files with an ordinary name alone, so that it looks like a choice.
         narrow: bool,
     },
-    /// A name on their path is one that Dbento keeps here, though they are saved queries.
-    Name {
-        /// The names Dbento keeps here, such as `*-journal`.
-        pattern: String,
-    },
     /// They are links.
     Link,
     /// The folders are git repositories of their own.
@@ -147,23 +142,6 @@ impl fmt::Display for LeftOut {
                     self.paths.len(),
                     display_key(file),
                     display_key(pattern),
-                )
-            }
-            LeftOutWhy::Name { pattern } => {
-                let (stay, each) = if one {
-                    ("file stays", "it")
-                } else {
-                    ("files stay", "each")
-                };
-                write!(
-                    f,
-                    "{} {stay} on this machine: {named}. Dbento keeps names that match \"{}\" here, as \
-                     databases and keys do. To share {them}, run git add -f on {each}, then sync. To \
-                     avoid this, rename the connection in Dbento, or the folder if it belongs to no \
-                     connection. To keep {them} here without this note, {}.",
-                    self.paths.len(),
-                    display_key(pattern),
-                    silence()
                 )
             }
             LeftOutWhy::Link => {
@@ -309,20 +287,21 @@ pub(super) struct Rule {
 }
 
 impl Rule {
-    /// The pattern of Dbento's own that this is, wherever in the workspace it stands: a join writes
-    /// them, so nobody chose it.
-    fn is_ours(&self) -> Option<&'static str> {
-        let ours = ALWAYS_LOCAL.into_iter();
-        let mut ours = ours.filter(|pattern| pattern.as_bytes() == self.pattern);
-        ours.next().filter(|_| self.may_be_shared())
+    /// Whether this is one of Dbento's own patterns.
+    fn is_ours(&self) -> bool {
+        let is = |pattern: &&str| pattern.as_bytes() == self.pattern;
+        ALWAYS_LOCAL.iter().any(is)
+    }
+
+    /// Whether it is that wherever in the workspace: a join writes them, so nobody chose it.
+    fn is_ours_and_shared(&self) -> bool {
+        self.is_ours() && self.may_be_shared()
     }
 
     /// Whether a join wrote it: one of Dbento's own patterns in the `.gitignore` of the workspace, or
     /// for a reader in the file `exclude`.
     fn is_of_a_join(&self, exclude: &[u8]) -> bool {
-        let is_ours = |pattern: &&str| pattern.as_bytes() == self.pattern;
-        ALWAYS_LOCAL.iter().any(is_ours)
-            && (self.file == GITIGNORE.as_bytes() || self.file == exclude)
+        self.is_ours() && (self.file == GITIGNORE.as_bytes() || self.file == exclude)
     }
 
     /// Whether the team may have it: only a `.gitignore` inside the workspace is ever synced.
@@ -389,7 +368,6 @@ pub(crate) fn left_out(
         .retain(|path| rules.get(path).is_none_or(is_loud));
 
     let mut by_rule: BTreeMap<(bool, Rule), Vec<Vec<u8>>> = BTreeMap::new();
-    let mut by_name: BTreeMap<&str, Vec<Vec<u8>>> = BTreeMap::new();
     // Links and repositories, each with the rule that hides it.
     let mut odd_ones: Vec<(LeftOutWhy, &[u8], Option<Rule>)> = Vec::new();
     let ignored = if all || below.has_our_name || !broad.is_empty() {
@@ -409,7 +387,7 @@ pub(crate) fn left_out(
         let kind = kind(path);
         let is_news = kind.is_some_and(|kind| broad.contains(&(kind, &rule)));
         if let Some(why) = odd_one(dir, path) {
-            if is_news || rule.is_ours().is_some() || (kind.is_none() && is_loud(&rule)) {
+            if is_news || rule.is_ours_and_shared() || (kind.is_none() && is_loud(&rule)) {
                 odd_ones.push((why, bare(path), Some(rule)));
             }
             continue;
@@ -417,9 +395,9 @@ pub(crate) fn left_out(
         if !is_plain_file(dir, path) {
             continue;
         }
-        if let (Some(_), Some(ours)) = (kind, rule.is_ours()) {
-            by_name.entry(ours).or_default().push(path.into());
-        } else if is_news || (all && kind.is_some()) {
+        // The question of a sync tells of these.
+        let is_asked_about = kind.is_some() && rule.is_of_a_join(b"");
+        if !is_asked_about && (is_news || (all && kind.is_some())) {
             by_rule
                 .entry((!is_news, rule))
                 .or_default()
@@ -457,7 +435,7 @@ pub(crate) fn left_out(
     staged.retain(|path| !shared.contains(*path));
     odd_ones.retain(|(_, _, rule)| {
         let rule = rule.as_ref();
-        rule.is_none_or(|rule| rule.is_ours().is_some() || shared.contains(&rule.file))
+        rule.is_none_or(|rule| rule.is_ours_and_shared() || shared.contains(&rule.file))
     });
 
     let mut left: Vec<Kept> = Vec::new();
@@ -492,18 +470,6 @@ pub(crate) fn left_out(
                 ..Kept::new(why, files)
             });
         }
-    }
-    for path in &visible {
-        if let Some(ours) = our_name(path)
-            && kind(path).is_some()
-            && is_plain_file(dir, path)
-        {
-            by_name.entry(ours).or_default().push(path.to_vec());
-        }
-    }
-    for (pattern, files) in by_name {
-        let pattern = pattern.to_owned();
-        left.push(Kept::new(LeftOutWhy::Name { pattern }, files));
     }
     for path in visible.iter().chain(&staged) {
         if let Some(why) = odd_one(dir, path) {

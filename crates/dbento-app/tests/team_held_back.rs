@@ -44,8 +44,8 @@ fn text(cx: &mut TestAppContext, s: &TeamStarted) -> Option<String> {
 fn keep_says_what_becomes_of_new_files_until_that_is_read(cx: &mut TestAppContext) {
     let (fx, s, view) = asked(cx, 2);
     let said = "2 files stay on this machine for now: queries/private/own.sql, \
-                queries/private/x1.sql. No rule hides them any more. Share them with the team, or \
-                keep them here?";
+                queries/private/x1.sql. They were left out of the sync until now. Share them with \
+                the team, or keep them here?";
     assert_eq!(text(cx, &s).as_deref(), Some(said));
     let chip = label_of(cx, s.win, "team-status");
     assert_eq!(chip.as_deref(), Some("Synced, 2 only here"));
@@ -70,6 +70,26 @@ fn keep_says_what_becomes_of_new_files_until_that_is_read(cx: &mut TestAppContex
     for path in [OWN, "queries/private/later.sql"] {
         assert_eq!(fx.origin_show(path), None, "{path}");
     }
+}
+
+#[gpui_kit::test]
+fn a_query_kept_here_by_the_name_of_its_folder(cx: &mut TestAppContext) {
+    let fx = team_fx("write");
+    let path = "queries/trade-journal/a.sql";
+    write(&fx.ws, path, "one\n");
+    let s = team_started(cx, &fx);
+    ask(cx, &s);
+    let said = "queries/trade-journal/a.sql stays on this machine for now. It was left out of the \
+                sync until now. Dbento keeps queries/trade-journal/ here because its name ends like \
+                a database file. Renaming the folder ends this question. Share it with the team, or \
+                keep it here?";
+    assert_eq!(text(cx, &s).as_deref(), Some(said));
+    assert!(!present(cx, s.win, "team-left-out"), "told once");
+    click_id(cx, s.win, "team-held-back-keep");
+    wait_view(cx, &s, "kept", |v| v.held_back.is_none());
+    let kept = "Kept here. New queries in queries/trade-journal/ are asked about again.";
+    assert_eq!(text(cx, &s).as_deref(), Some(kept));
+    assert_eq!(fx.origin_show(path), None);
 }
 
 #[gpui_kit::test]

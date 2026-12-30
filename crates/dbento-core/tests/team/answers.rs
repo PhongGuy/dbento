@@ -1029,6 +1029,67 @@ mod named {
         }
     }
 
+    #[test]
+    fn the_question_says_why_and_the_answer_what_comes_next() {
+        let sb = Sandbox::new();
+        let w = trade(&sb, "queries/private/\n*-journal\n*-wal\n");
+        stays(&sb, &w, &[J]);
+        assert_eq!(
+            question(&sb, &w).to_string(),
+            "queries/trade-journal/a.sql stays on this machine for now. It was left out of the sync \
+             until now. Dbento keeps queries/trade-journal/ here because its name ends like a \
+             database file. Renaming the connection ends this question. Share it with the team, or \
+             keep it here?"
+        );
+        assert_eq!(question(&sb, &w).add_command(), "git add -f");
+        // The folder that counts is the one with the name, not the one the query is in.
+        write(&w, "queries/trade-journal/sub/b.sql", "two\n");
+        write(&w, "queries/pg/old-wal/c.sql", "three\n");
+        stays(
+            &sb,
+            &w,
+            &[
+                "queries/pg/old-wal/c.sql",
+                J,
+                "queries/trade-journal/sub/b.sql",
+            ],
+        );
+        assert_eq!(
+            question(&sb, &w).to_string(),
+            "3 files stay on this machine for now: queries/pg/old-wal/c.sql, \
+             queries/trade-journal/a.sql and 1 more. They were left out of the sync until now. \
+             Dbento keeps queries/pg/old-wal/ and 1 more folder here because their names end like a \
+             database file. Renaming them ends this question. Share them with the team, or keep \
+             them here?"
+        );
+        assert_eq!(
+            kept(&sb, &w),
+            "Kept here. New queries in queries/pg/old-wal/, queries/trade-journal/ are asked about \
+             again."
+        );
+
+        write(&w, OWN, "my own\n");
+        write(&w, "queries/x.local.sql", "mine\n");
+        write(&w, RULES, "queries/private/\n*-journal\n*.local.sql\n");
+        synced(&sb, &w);
+        write(&w, RULES, "*-journal\n");
+        write(&w, J2, "two\n");
+        stays(&sb, &w, &[OWN, J2, "queries/x.local.sql"]);
+        let said = question(&sb, &w).to_string();
+        assert!(
+            said.contains("Dbento keeps queries/trade-journal/ here"),
+            "{said}"
+        );
+        assert_eq!(
+            kept(&sb, &w),
+            "Kept here. New files in queries/private/ stay here too, and new queries in \
+             queries/trade-journal/ are asked about again; other new files go to the team."
+        );
+        stays(&sb, &w, &[]);
+        write(&w, "queries/trade-journal/later.sql", "later\n");
+        stays(&sb, &w, &["queries/trade-journal/later.sql"]);
+    }
+
     /// Puts something else in the place of the query [`J`]: a folder, a link or a repository.
     #[cfg(unix)]
     const SWAPS: [&str; 3] = [

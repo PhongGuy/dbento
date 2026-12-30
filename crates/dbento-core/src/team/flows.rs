@@ -1030,9 +1030,9 @@ fn look_for_left_out(
     left_out(&bound(paths, dir)?, opts, all).map_err(FolderSyncError::Sync)
 }
 
-/// The files that a rule kept on this machine and that syncing the folder bound at or around `dir`
-/// still leaves here though the rule is gone, as nobody has said yet whether they go to the team.
-/// `None` for a reader, who sends nothing. It goes by what the last sync noted, without the lock and
+/// The files that syncing the folder bound at or around `dir` left out until now and could send, as
+/// nobody has said yet whether they go to the team: a rule hid them until it went, only the name of
+/// their folder keeps them here, or they were in a repository of their own. `None` for a reader, who sends nothing. It goes by what the last sync noted, without the lock and
 /// the server, and changes nothing. Ask it only once [`team_question`] has nothing to ask.
 pub fn team_held_back(
     paths: &StatePaths,
@@ -1043,7 +1043,7 @@ pub fn team_held_back(
 }
 
 /// The files that syncing the folder bound at or around `dir` leaves here as the user has kept them
-/// with [`team_keep_here`], though no rule hides them; as [`team_held_back`] otherwise. Changing one's
+/// with [`team_keep_here`], though it could send them; as [`team_held_back`] otherwise. Changing one's
 /// mind is [`GitOptions::share`] with this.
 pub fn team_kept(
     paths: &StatePaths,
@@ -1065,7 +1065,8 @@ pub fn team_unsent(
 }
 
 /// Answers [`team_held_back`] with no: its files stay on this machine for good, and so does every
-/// other in a folder of the user's own that was private. Those of [`team_unsent`] leave the save and
+/// other in a folder of the user's own that was private, but for one that only the name of its folder
+/// keeps here. Those of [`team_unsent`] leave the save and
 /// stay as well. `None` when there are neither. It sends nothing.
 pub fn team_keep_here(
     paths: &StatePaths,

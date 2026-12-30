@@ -638,7 +638,13 @@ In a team workspace the folder is synced like `queries/`. If `.gitignore` exclud
 it stay out of the sync, while files the team already tracks still follow. New databases, their side
 files and keys stay out whatever `.gitignore` says: `*.db`, `*.db3`, `*.sqlite`, `*.sqlite3`,
 `*.duckdb`, `*.wal`, `*-wal`, `*-shm`, `*-journal`, `*.pem`, `*.key`, `*.p12`, `*.pfx` and
-`.dbento-export-*`. To share one, add it once with `git add -f` and commit it. Keep private files
+`.dbento-export-*`. To share one, add it once with `git add -f` and commit it.
+
+These patterns match folders too, such as `queries/trade-journal/` of a connection `trade-journal`. A
+sync asks about the saved queries in such a folder and sends them after a yes; later edits follow,
+and a new query there is asked about again. Every other file in it goes only by `git add -f`, and
+`git status` shows the folder as ignored. Renaming the connection makes it an ordinary folder. To
+keep it to yourself without the question, add the folder to `.git/info/exclude`. Keep private files
 outside `snippets/`. Nothing looks for secrets in snippets, so never write one there. A new link
 inside these folders stays on your machine.
 

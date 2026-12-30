@@ -117,6 +117,11 @@ pub(super) struct Note {
     sent: BTreeMap<Vec<u8>, Sent>,
 }
 
+/// The folder `path` as a text names it, with a `/` at its end.
+fn shown(path: &[u8]) -> String {
+    format!("{}/", String::from_utf8_lossy(path))
+}
+
 /// `path` without a trailing `/` and without regard to case.
 fn folded(path: &[u8]) -> Vec<u8> {
     let path = path.strip_suffix(b"/").unwrap_or(path);
@@ -200,10 +205,10 @@ impl Note {
     /// The user keeps `files` here, which open entries cover. A folder of their own is kept whole, with
     /// what will ever be in it. Of a common one only the files are, and its entry goes, which the
     /// second value tells.
-    fn keep(&mut self, files: &[Vec<u8>], common: &Common) -> (KeptHere, bool) {
+    fn keep(&mut self, files: &Askable, common: &Common) -> (KeptHere, bool) {
         let mut kept = KeptHere::default();
         let mut gone = BTreeSet::new();
-        for file in files {
+        for file in &files.all {
             let (key, mut whole) = (folded(file), false);
             for (_, folder) in folders_of(&key) {
                 let Some(entry) = self.entries.get_mut(folder) else {
@@ -231,7 +236,10 @@ impl Note {
             }
             if !whole {
                 self.put(file.clone(), Answer::Kept);
-                kept.files = true;
+                match named_folder(file).filter(|_| files.by_name.contains(file)) {
+                    Some(folder) => drop(kept.named.insert(shown(folder))),
+                    None => kept.files = true,
+                }
             } else if let Some(entry) = self.entries.get_mut(&key) {
                 entry.answer = Answer::Kept;
             }
@@ -395,13 +403,18 @@ impl Note {
 }
 
 /// The folders where Dbento itself puts queries: a new file there is meant for the team.
-struct Common(BTreeSet<Vec<u8>>);
+struct Common {
+    all: BTreeSet<Vec<u8>>,
+    /// Those that have the name of a connection.
+    connections: BTreeSet<Vec<u8>>,
+}
 
 impl Common {
     /// Those of the workspace `dir`: the roots, and one for each connection it has now and for each
     /// database that such a one names. Without a `dbento.toml` that can be read, the roots alone.
     fn of(dir: &Path) -> Common {
         let mut all = BTreeSet::from([b"queries".to_vec(), b"snippets".to_vec()]);
+        let mut connections = BTreeSet::new();
         let ws = Workspace::open(dir).ok();
         for connection in ws.iter().flat_map(|ws| ws.connections()) {
             let folder = format!("queries/{}", connection.name());
@@ -412,14 +425,15 @@ impl Common {
                         .map(|n| folded(format!("{folder}/{n}").as_bytes())),
                 );
             }
-            all.insert(folded(folder.as_bytes()));
+            connections.insert(folded(folder.as_bytes()));
         }
-        Common(all)
+        all.extend(connections.iter().cloned());
+        Common { all, connections }
     }
 
     /// Whether the [`folded`] path `folder` is one.
     fn has(&self, folder: &[u8]) -> bool {
-        self.0.contains(folder)
+        self.all.contains(folder)
     }
 }
 
@@ -429,22 +443,35 @@ impl Common {
 pub struct KeptHere {
     /// The folders kept whole, each with a `/` at its end.
     own: BTreeSet<String>,
-    /// Whether there are files that are kept by themselves.
+    /// The folders whose name keeps new files here too, in the same form: their queries that were
+    /// there are kept one by one.
+    named: BTreeSet<String>,
+    /// Whether there are other files that are kept by themselves.
     files: bool,
 }
 
 impl fmt::Display for KeptHere {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let own: Vec<String> = self.own.iter().cloned().collect();
-        let own = few(&own);
-        match (self.own.is_empty(), self.files) {
-            (true, _) => f.write_str("Kept here. New files go to the team."),
-            (false, false) => write!(f, "Kept here. New files in {own} stay here too."),
-            (false, true) => write!(
+        let list = |folders: &BTreeSet<String>| {
+            let folders: Vec<String> = folders.iter().cloned().collect();
+            few(&folders)
+        };
+        let (own, named) = (list(&self.own), list(&self.named));
+        match (self.own.is_empty(), self.named.is_empty()) {
+            (true, true) => return f.write_str("Kept here. New files go to the team."),
+            (false, true) => write!(f, "Kept here. New files in {own} stay here too")?,
+            (true, false) => write!(f, "Kept here. New queries in {named} are asked about again")?,
+            (false, false) => write!(
                 f,
-                "Kept here. New files in {own} stay here too; other new files go to the team."
-            ),
+                "Kept here. New files in {own} stay here too, and new queries in {named} are asked \
+                 about again"
+            )?,
         }
+        f.write_str(if self.files {
+            "; other new files go to the team."
+        } else {
+            "."
+        })
     }
 }
 
@@ -459,18 +486,82 @@ enum Stand {
     Unsent,
 }
 
-/// Files that a rule kept on this machine and that no rule hides any more. A sync leaves them here
-/// until the user has said whether they go to the team, or for good once the user keeps them. Its text
-/// is the question, or tells that they are kept or on their way.
+/// Folders that Dbento keeps here since their names end like a database file, each with a `/` at its
+/// end and whether it is a connection's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Named(BTreeMap<String, bool>);
+
+impl Named {
+    /// Those of `files` in the workspace `dir`.
+    fn of<'a>(dir: &Path, files: impl Iterator<Item = &'a Vec<u8>>) -> Named {
+        let folders: BTreeSet<&[u8]> = files.filter_map(|path| named_folder(path)).collect();
+        if folders.is_empty() {
+            return Named::default();
+        }
+        let common = Common::of(dir);
+        let is_connection = |folder: &[u8]| common.connections.contains(&folded(folder));
+        let all = folders.into_iter();
+        Named(all.map(|f| (shown(f), is_connection(f))).collect())
+    }
+}
+
+/// Why they stay and how to end the question, or nothing where there are none.
+impl fmt::Display for Named {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<String> = self.0.keys().cloned().collect();
+        let named = match names.len() {
+            0 => return Ok(()),
+            1 => first(&names, 1),
+            2 => format!("{} folder", first(&names, 1)),
+            _ => format!("{} folders", first(&names, 1)),
+        };
+        let is_one = names.len() == 1;
+        let ends = if is_one {
+            "its name ends"
+        } else {
+            "their names end"
+        };
+        let any = |is: bool| self.0.values().any(|connection| *connection == is);
+        let what = match (any(true), any(false)) {
+            (true, true) => "them",
+            (true, false) if is_one => "the connection",
+            (true, false) => "their connections",
+            (false, _) if is_one => "the folder",
+            (false, _) => "the folders",
+        };
+        write!(
+            f,
+            "Dbento keeps {named} here because {ends} like a database file. Renaming {what} ends \
+             this question. "
+        )
+    }
+}
+
+/// Files that a sync leaves on this machine though it could send them: a rule hid them until it went,
+/// they are saved queries in a folder with a name that Dbento keeps here, or were in a repository of
+/// their own. They stay until the user has said whether they go to the team, or for good once the user
+/// keeps them. Its text is the question, or tells that they are kept or on their way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HeldBack {
     /// Sorted, and never empty.
     files: Vec<Vec<u8>>,
     stand: Stand,
+    /// The folders whose names keep some of them here.
+    named: Named,
 }
 
 impl HeldBack {
+    /// The command that adds some of the files in git by themselves, but for their names: git takes
+    /// one that a rule still hides only by force.
+    pub fn add_command(&self) -> &'static str {
+        if self.named.0.is_empty() {
+            "git add"
+        } else {
+            "git add -f"
+        }
+    }
+
     /// The files relative to the workspace, `/`-separated and sorted.
     pub fn paths(&self) -> Vec<String> {
         let paths = self.files.iter().map(|path| String::from_utf8_lossy(path));
@@ -497,13 +588,15 @@ impl fmt::Display for HeldBack {
             (Stand::Kept, n) => write!(f, "kept here by you: {n} files"),
             (Stand::Asked, 1) => write!(
                 f,
-                "{named} stays on this machine for now. No rule hides it any more. Share it with \
-                 the team, or keep it here?"
+                "{named} stays on this machine for now. It was left out of the sync until now. \
+                 {}Share it with the team, or keep it here?",
+                self.named
             ),
             (Stand::Asked, n) => write!(
                 f,
-                "{n} files stay on this machine for now: {named}. No rule hides them any more. \
-                 Share them with the team, or keep them here?"
+                "{n} files stay on this machine for now: {named}. They were left out of the sync \
+                 until now. {}Share them with the team, or keep them here?",
+                self.named
             ),
             (Stand::Unsent, 1) => write!(
                 f,
@@ -533,14 +626,20 @@ pub(crate) fn kept(binding: &Binding, opts: &GitOptions) -> Result<Option<HeldBa
     with_answer(binding, Answer::Kept, opts)
 }
 
-/// Every new file that an answer may be about, sorted: those that a save would take, and the queries
-/// that only the name of their folder keeps here.
-fn askable(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
-    let mut all = sendable(dir, opts)?;
-    all.extend(by_name(dir, opts)?);
+/// The new files that an answer may be about.
+struct Askable {
+    /// Those that a save would take, and those of `by_name`, sorted.
+    all: Vec<Vec<u8>>,
+    /// The saved queries that only the name of their folder keeps here.
+    by_name: Vec<Vec<u8>>,
+}
+
+fn askable(dir: &Path, opts: &GitOptions) -> Result<Askable, SyncError> {
+    let (mut all, by_name) = (sendable(dir, opts)?, by_name(dir, opts)?);
+    all.extend(by_name.iter().cloned());
     all.sort_unstable();
     all.dedup();
-    Ok(all)
+    Ok(Askable { all, by_name })
 }
 
 fn with_answer(
@@ -559,7 +658,8 @@ fn with_answer(
     // First the files, then the note, so that it knows of all that was moved up to then.
     let files = askable(dir, opts)?;
     let note = read(dir, opts)?;
-    let mut files = note.those_of(&files, answer);
+    let by_name = files.by_name;
+    let mut files = note.those_of(&files.all, answer);
     // A `keep_here` that was cut short may leave one out of the index that is still in the save.
     let unsent = note.unsent(binding, opts)?;
     files.retain(|path| !unsent.contains(path));
@@ -567,7 +667,15 @@ fn with_answer(
         Answer::Open => Stand::Asked,
         Answer::Kept => Stand::Kept,
     };
-    Ok(Some(HeldBack { files, stand }).filter(|held| !held.files.is_empty()))
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let named = Named::of(dir, files.iter().filter(|path| by_name.contains(path)));
+    Ok(Some(HeldBack {
+        files,
+        stand,
+        named,
+    }))
 }
 
 /// The files that the user has shared and that are saved for the team, but not sent yet: the next sync
@@ -579,8 +687,12 @@ pub(crate) fn unsent(binding: &Binding, opts: &GitOptions) -> Result<Option<Held
     }
     let files = read(&binding.dir, opts)?.unsent(binding, opts)?;
     let files: Vec<Vec<u8>> = files.into_iter().collect();
-    let stand = Stand::Unsent;
-    Ok(Some(HeldBack { files, stand }).filter(|held| !held.files.is_empty()))
+    let held = HeldBack {
+        files,
+        stand: Stand::Unsent,
+        named: Named::default(),
+    };
+    Ok(Some(held).filter(|held| !held.files.is_empty()))
 }
 
 /// Stages the file at `path`, which the user has chosen for the team, where an entry would hold it
@@ -731,11 +843,12 @@ pub(crate) fn keep_here(
         }
         book.note.sent.retain(|path, _| !unsent.contains(path));
     }
-    let mut asked = book.note.those_of(&askable(dir, opts)?, Answer::Open);
-    asked.retain(|path| !unsent.contains(path));
-    asked.extend(unsent);
-    asked.sort_unstable();
-    if asked.is_empty() {
+    let mut asked = askable(dir, opts)?;
+    asked.all = book.note.those_of(&asked.all, Answer::Open);
+    asked.all.retain(|path| !unsent.contains(path));
+    asked.all.extend(unsent);
+    asked.all.sort_unstable();
+    if asked.all.is_empty() {
         book.save()?;
         return Ok(None);
     }
@@ -1205,7 +1318,7 @@ impl Notebook {
         let dir = binding.dir.as_path();
         let ends = there.values().any(|how| *how == Sent::Yes);
         let asked = if ends {
-            self.note.those_of(&askable(dir, opts)?, Answer::Open)
+            self.note.those_of(&askable(dir, opts)?.all, Answer::Open)
         } else {
             Vec::new()
         };
@@ -1479,12 +1592,13 @@ mod tests {
         let held = |paths: &[&str]| HeldBack {
             files: paths.iter().map(|p| p.as_bytes().to_vec()).collect(),
             stand: Stand::Asked,
+            named: Named::default(),
         };
         let one = held(&["queries/private/a.sql"]);
         assert_eq!(
             one.to_string(),
-            "queries/private/a.sql stays on this machine for now. No rule hides it any more. Share \
-             it with the team, or keep it here?"
+            "queries/private/a.sql stays on this machine for now. It was left out of the sync until \
+             now. Share it with the team, or keep it here?"
         );
         let two = held(&["q/a", "q/b"]);
         assert!(two.to_string().contains(": q/a, q/b. "), "{two}");
@@ -1496,11 +1610,98 @@ mod tests {
         assert_eq!(
             three.to_string(),
             "3 files stay on this machine for now: queries/private/a.sql, queries/private/b.sql and \
-             1 more. No rule hides them any more. Share them with the team, or keep them here?"
+             1 more. They were left out of the sync until now. Share them with the team, or keep \
+             them here?"
         );
         assert_eq!(three.code().len(), 8);
         assert_ne!(two.code(), held(&["q/a"]).code());
         assert_ne!(two.code(), held(&["q/a", "q/c"]).code());
+    }
+
+    #[test]
+    fn the_question_says_which_names_keep_files_here_and_what_ends_that() {
+        let said = |folders: &[(&str, bool)]| {
+            let named = folders.iter().map(|(name, is)| ((*name).to_owned(), *is));
+            Named(named.collect()).to_string()
+        };
+        let (a, b, c) = ("queries/a-wal/", "queries/b-shm/", "queries/c-journal/");
+        for (folders, text) in [
+            (&[][..], ""),
+            (
+                &[(c, true)],
+                "Dbento keeps queries/c-journal/ here because its name ends like a database file. \
+                 Renaming the connection ends this question. ",
+            ),
+            (
+                &[(c, false)],
+                "Dbento keeps queries/c-journal/ here because its name ends like a database file. \
+                 Renaming the folder ends this question. ",
+            ),
+            (
+                &[(a, true), (b, true)],
+                "Dbento keeps queries/a-wal/ and 1 more folder here because their names end like a \
+                 database file. Renaming their connections ends this question. ",
+            ),
+            (
+                &[(a, true), (b, true), (c, true)],
+                "Dbento keeps queries/a-wal/ and 2 more folders here because their names end like a \
+                 database file. Renaming their connections ends this question. ",
+            ),
+            (
+                &[(a, false), (b, false), (c, false)],
+                "Dbento keeps queries/a-wal/ and 2 more folders here because their names end like a \
+                 database file. Renaming the folders ends this question. ",
+            ),
+            (
+                &[(a, false), (b, true)],
+                "Dbento keeps queries/a-wal/ and 1 more folder here because their names end like a \
+                 database file. Renaming them ends this question. ",
+            ),
+        ] {
+            assert_eq!(said(folders), text);
+        }
+    }
+
+    #[test]
+    fn what_was_kept_says_what_becomes_of_new_files() {
+        let set = |all: &[&str]| all.iter().map(|f| (*f).to_owned()).collect();
+        let said = |own: &[&str], named: &[&str], files| {
+            let (own, named) = (set(own), set(named));
+            KeptHere { own, named, files }.to_string()
+        };
+        let (own, named) = (&["queries/private/"][..], &["queries/trade-journal/"][..]);
+        for (kept, text) in [
+            (said(&[], &[], true), "New files go to the team."),
+            (
+                said(own, &[], false),
+                "New files in queries/private/ stay here too.",
+            ),
+            (
+                said(own, &[], true),
+                "New files in queries/private/ stay here too; other new files go to the team.",
+            ),
+            (
+                said(&[], named, false),
+                "New queries in queries/trade-journal/ are asked about again.",
+            ),
+            (
+                said(&[], named, true),
+                "New queries in queries/trade-journal/ are asked about again; other new files go to \
+                 the team.",
+            ),
+            (
+                said(own, named, false),
+                "New files in queries/private/ stay here too, and new queries in \
+                 queries/trade-journal/ are asked about again.",
+            ),
+            (
+                said(own, named, true),
+                "New files in queries/private/ stay here too, and new queries in \
+                 queries/trade-journal/ are asked about again; other new files go to the team.",
+            ),
+        ] {
+            assert_eq!(kept, format!("Kept here. {text}"));
+        }
     }
 
     #[test]
