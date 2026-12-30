@@ -282,9 +282,18 @@ async fn dismissed(theme: &str) {
     })
     .await;
 
-    // The account cannot be taken out of a file that is a folder.
+    // The account cannot be taken out of a file that is a folder. The app writes the file only under
+    // this lock, so it puts none there in between.
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.state.join("team.json.lock"))
+        .unwrap();
+    lock.lock().unwrap();
     std::fs::remove_file(t.state.join("team.json")).unwrap();
     std::fs::create_dir(t.state.join("team.json")).unwrap();
+    drop(lock);
     pilot.ok("key", json!({ "keys": "ctrl-shift-p" })).await;
     until(&pilot, "the palette", |tr| {
         find_node(tr, "palette").is_some()
