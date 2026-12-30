@@ -32,6 +32,7 @@ pub mod exit;
 pub mod explorer;
 pub mod export;
 pub mod export_dialog;
+pub mod file_lock;
 pub mod format;
 pub mod grid;
 pub mod grid_menu;

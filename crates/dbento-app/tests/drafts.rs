@@ -124,7 +124,7 @@ fn removing_a_missing_draft_is_fine() {
 #[test]
 fn a_superseded_write_does_nothing() {
     let (_dir, drafts) = store();
-    let slot = DraftSlot::new(drafts.clone(), Drafts::new_id());
+    let slot = DraftSlot::new(drafts.clone(), Drafts::new_id(), None);
     let stale = slot.write_later(draft(slot.id(), "SELECT old"));
     let remove = slot.remove_later();
     remove().unwrap();
@@ -140,7 +140,7 @@ fn a_superseded_write_does_nothing() {
 #[test]
 fn a_draft_already_on_disk_is_not_written_again() {
     let (_dir, drafts) = store();
-    let slot = DraftSlot::new(drafts.clone(), Drafts::new_id());
+    let slot = DraftSlot::new(drafts.clone(), Drafts::new_id(), None);
     let at = |saved_at_ms, sql: &str, label| {
         let d = draft(slot.id(), sql).with_label(label);
         Draft { saved_at_ms, ..d }

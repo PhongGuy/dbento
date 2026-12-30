@@ -2377,7 +2377,11 @@ impl Shell {
             model
         });
         let sidebar = self.sidebar.as_ref().map(Entity::downgrade);
-        let draft = DraftSlot::new(Drafts::new(self.services.paths.drafts.clone()), draft_id);
+        let draft = DraftSlot::new(
+            Drafts::new(self.services.paths.drafts.clone()),
+            draft_id,
+            None,
+        );
         let height = self.editor_height.map(px);
         let snippets = self.snippet_store.clone();
         let focus = window.focused(cx);

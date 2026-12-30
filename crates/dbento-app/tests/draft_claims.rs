@@ -1,0 +1,186 @@
+//! Claims on drafts between processes, here two owners over one folder: a lock is held by the
+//! open file, so a second owner in this process is kept out as another process would be.
+use dbento_app::drafts::claim::{Claim, DraftOwner};
+use dbento_app::drafts::{Draft, DraftSlot, Drafts};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+struct Two {
+    _dir: tempfile::TempDir,
+    folder: PathBuf,
+    a: Drafts,
+    b: Drafts,
+}
+fn two() -> Two {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("drafts");
+    let owned = || Drafts::with_owner(folder.clone(), Arc::new(DraftOwner::default()));
+    let (a, b) = (owned(), owned());
+    Two {
+        _dir: dir,
+        folder,
+        a,
+        b,
+    }
+}
+impl Two {
+    fn lock(&self, id: &str) -> PathBuf {
+        self.folder.join(format!("{id}.lock"))
+    }
+}
+fn draft(id: &str, sql: &str) -> Draft {
+    Draft::new(id, Path::new("/ws"), "lite", None, sql)
+}
+fn is_busy(d: &Drafts, id: &str) -> bool {
+    matches!(d.claim(id), Claim::Busy)
+}
+fn is_free(d: &Drafts, id: &str) -> bool {
+    matches!(d.claim(id), Claim::Held(_))
+}
+
+#[test]
+fn a_held_draft_is_busy_to_others_and_free_after_the_release() {
+    let t = two();
+    let held = t.a.claim("d0");
+    assert!(matches!(held, Claim::Held(_)));
+    assert!(is_busy(&t.b, "d0"));
+    assert!(is_free(&t.b, "d1"), "another draft is another lock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(t.lock("d0"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    drop(held);
+    assert!(!t.lock("d0").exists(), "a release leaves no file");
+    assert!(is_free(&t.b, "d0"));
+}
+
+#[test]
+fn an_owner_that_claims_again_gets_the_claim_it_has() {
+    let t = two();
+    let (first, again) = (t.a.claim("d0").held(), t.a.claim("d0").held());
+    let (first, again) = (first.unwrap(), again.unwrap());
+    assert!(Arc::ptr_eq(&first, &again));
+    drop(first);
+    assert!(is_busy(&t.b, "d0"), "the other clone still holds it");
+    drop(again);
+    assert!(is_free(&t.b, "d0"));
+}
+
+#[test]
+fn a_pending_write_keeps_the_claim() {
+    let t = two();
+    let claim = t.a.claim("d0").held();
+    let slot = DraftSlot::new(t.a.clone(), "d0".into(), claim);
+    let older = slot.write_later(draft("d0", "SELECT 1"));
+    let write = slot.write_later(draft("d0", "SELECT 2"));
+    drop(slot);
+    assert!(is_busy(&t.b, "d0"), "the tab is gone, its write is not");
+    write().unwrap();
+    assert!(is_busy(&t.b, "d0"), "one more is queued");
+    older().unwrap();
+    assert!(is_free(&t.b, "d0"));
+    assert_eq!(t.b.load(Path::new("/ws"))[0].sql, "SELECT 2");
+}
+
+#[test]
+fn a_release_racing_a_claim_never_gives_two_owners() {
+    let t = two();
+    let (owned, wins) = (AtomicBool::new(false), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            // Threads of one owner share its claims, so each gets an owner of its own.
+            let own = Drafts::with_owner(t.folder.clone(), Arc::new(DraftOwner::default()));
+            let (owned, wins) = (&owned, &wins);
+            s.spawn(move || {
+                for _ in 0..2000 {
+                    let claim = own.claim("d0");
+                    assert!(!matches!(claim, Claim::Unprotected), "locks do work here");
+                    if let Some(claim) = claim.held() {
+                        assert!(!owned.swap(true, Ordering::SeqCst), "two owners");
+                        wins.fetch_add(1, Ordering::SeqCst);
+                        owned.store(false, Ordering::SeqCst);
+                        drop(claim);
+                    }
+                }
+            });
+        }
+    });
+    assert!(wins.load(Ordering::SeqCst) > 0);
+    assert!(is_free(&t.a, "d0"), "nothing stays locked");
+}
+
+#[test]
+fn one_owner_dropping_and_claiming_on_two_threads_never_locks_itself_out() {
+    let t = two();
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                for _ in 0..2000 {
+                    assert!(is_free(&t.a, "d0"), "its own claim kept it out");
+                }
+            });
+        }
+    });
+    assert!(!t.lock("d0").exists());
+}
+
+#[test]
+fn a_lock_file_that_cannot_be_opened_is_busy_and_one_that_cannot_be_made_is_unprotected() {
+    let t = two();
+    std::fs::create_dir_all(t.lock("d0")).unwrap();
+    assert!(is_busy(&t.a, "d0"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(t.folder.join("aim"), t.lock("d1")).unwrap();
+        assert!(is_busy(&t.a, "d1"), "a link is not followed");
+        assert!(!t.folder.join("aim").exists());
+    }
+    let nowhere = t.folder.join("file");
+    std::fs::write(&nowhere, "").unwrap();
+    let store = Drafts::with_owner(nowhere, Arc::new(DraftOwner::default()));
+    assert!(matches!(store.claim("d0"), Claim::Unprotected));
+    assert!(!store.new_slot().id().is_empty(), "a tab still opens");
+    assert!(matches!(t.a.claim("../x"), Claim::Unprotected), "no file");
+}
+
+#[test]
+fn a_sweep_takes_only_the_locks_nobody_holds_and_no_draft_needs() {
+    let t = two();
+    let held = t.a.claim("held");
+    for id in ["left", "drafted"] {
+        std::fs::write(t.lock(id), "").unwrap();
+    }
+    std::fs::write(t.folder.join("Not An Id.lock"), "").unwrap();
+    t.b.write(&draft("drafted", "SELECT 1")).unwrap();
+    t.b.sweep();
+    assert!(t.lock("held").exists());
+    assert!(is_busy(&t.b, "held"));
+    assert!(!t.lock("left").exists());
+    assert!(t.lock("drafted").exists());
+    assert!(t.folder.join("Not An Id.lock").exists());
+    t.a.sweep();
+    assert!(is_busy(&t.b, "held"), "its owner's own sweep");
+    drop(held);
+}
+
+#[test]
+fn claiming_many_goes_without_claims_once_the_time_is_out() {
+    let t = two();
+    let held = t.a.claim("d1");
+    let ids = || ["d0", "d1", "d2"].map(String::from).to_vec();
+    let got = t.b.claim_all(ids(), Duration::from_secs(60));
+    assert!(got.free["d0"].is_some() && got.free["d2"].is_some());
+    assert_eq!(got.busy, ["d1"]);
+    drop(got.free);
+    let got = t.b.claim_all(ids(), Duration::ZERO);
+    assert_eq!(got.free.len(), 3);
+    assert!(got.free.values().all(Option::is_none));
+    drop(held);
+}

@@ -9,8 +9,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::drafts::claim::{DraftClaim, DraftOwner};
+use crate::file_lock::private_dir;
 use crate::persist::save_json;
 use crate::quit_save::report;
+
+pub mod claim;
 
 /// How long a tab's text must rest before its draft is written.
 pub const DRAFT_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -82,16 +86,22 @@ impl Draft {
     }
 }
 
-/// The drafts folder.
-#[derive(Debug, Clone, PartialEq)]
+/// The drafts folder, as one process sees it.
+#[derive(Debug, Clone)]
 pub struct Drafts {
     dir: PathBuf,
+    owner: Arc<DraftOwner>,
 }
 
 impl Drafts {
-    /// Drafts kept in `dir`, which is created on the first write.
+    /// Drafts kept in `dir`, which is created on the first claim or write.
     pub fn new(dir: PathBuf) -> Drafts {
-        Drafts { dir }
+        Drafts::with_owner(dir, DraftOwner::process())
+    }
+
+    /// As `new`, claiming for `owner`: to every other owner its claims are another process's.
+    pub fn with_owner(dir: PathBuf, owner: Arc<DraftOwner>) -> Drafts {
+        Drafts { dir, owner }
     }
 
     /// A fresh draft id, unique within and across runs, made only of `[0-9a-f-]`.
@@ -115,11 +125,7 @@ impl Drafts {
     /// `InvalidInput`.
     pub fn write(&self, draft: &Draft) -> io::Result<()> {
         let path = self.path_of(&draft.id).ok_or_else(invalid_id)?;
-        let mut folder = std::fs::DirBuilder::new();
-        folder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
-        folder.create(&self.dir)?;
+        private_dir(&self.dir)?;
         // save_json's temporary file is 0600 and its rename replaces a link, never follows it.
         save_json(&path, draft)?;
         // Sync the folder so the rename itself survives a crash. The draft is already in place,
@@ -131,17 +137,25 @@ impl Drafts {
         Ok(())
     }
 
+    /// When draft `id` was made, None when it cannot be read.
+    pub fn saved_at_ms(&self, id: &str) -> Option<u64> {
+        self.read(id).map(|d| d.saved_at_ms)
+    }
+
+    fn read(&self, id: &str) -> Option<Draft> {
+        let text = self.path_of(id).and_then(|path| read_regular(&path))?;
+        serde_json::from_str(&text).ok()
+    }
+
     // Whether the file of `draft` already holds all of it but the time it was made.
     fn holds(&self, draft: &Draft) -> bool {
-        let file = self.path_of(&draft.id).and_then(|path| read_regular(&path));
-        file.and_then(|text| serde_json::from_str::<Draft>(&text).ok())
-            .is_some_and(|kept| {
-                let saved_at_ms = draft.saved_at_ms;
-                Draft {
-                    saved_at_ms,
-                    ..kept
-                } == *draft
-            })
+        self.read(&draft.id).is_some_and(|kept| {
+            let saved_at_ms = draft.saved_at_ms;
+            Draft {
+                saved_at_ms,
+                ..kept
+            } == *draft
+        })
     }
 
     /// Removes draft `id`; a missing file is Ok. An invalid id is `InvalidInput`.
@@ -181,16 +195,19 @@ pub struct DraftSlot {
     id: String,
     latest: Arc<AtomicU64>,
     io: Arc<Mutex<()>>,
+    // Kept by every operation too, so the draft is given up only after its last write.
+    _claim: Option<Arc<DraftClaim>>,
 }
 
 impl DraftSlot {
-    /// The slot of draft `id` in `drafts`.
-    pub fn new(drafts: Drafts, id: String) -> DraftSlot {
+    /// The slot of draft `id` in `drafts`, owned through `claim`; None where locks do not work.
+    pub fn new(drafts: Drafts, id: String, claim: Option<Arc<DraftClaim>>) -> DraftSlot {
         DraftSlot {
             drafts,
             id,
             latest: Arc::default(),
             io: Arc::default(),
+            _claim: claim,
         }
     }
 
@@ -220,6 +237,8 @@ impl DraftSlot {
         let me = self.latest.fetch_add(1, Ordering::SeqCst) + 1;
         let this = self.clone();
         move || {
+            // Taken whole: a closure that names only some fields leaves the claim behind.
+            let this = this;
             // The check and the file operation share one lock, so a newer operation cannot
             // finish between them and then be undone.
             let _io = this.io.lock().unwrap_or_else(|e| e.into_inner());

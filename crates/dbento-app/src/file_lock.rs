@@ -1,0 +1,279 @@
+//! Locks on files that keep other processes out. The kernel frees one when its process ends.
+//! Asking for a lock can block for good on a network disk, so a helper thread asks.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+// How often a held lock is asked for again.
+const POLL: Duration = Duration::from_millis(10);
+// How often one try starts over when the lock file is swapped or deleted under it.
+const TRIES: usize = 8;
+
+type Take = fn(&Path) -> io::Result<Option<File>>;
+
+/// The answer to asking for a lock.
+#[derive(Debug)]
+pub enum Locked {
+    /// The lock is held until the file is closed.
+    Held(File),
+    /// Another process holds it, or its file is there but cannot be opened to find out.
+    Busy,
+    /// Locks do not work here, or no answer came in time.
+    Unavailable(io::Error),
+}
+
+/// Asks for locks one at a time. While a request it gave up on still hangs it asks for nothing
+/// more, so at most one thread hangs.
+#[derive(Debug)]
+pub struct Locker {
+    take: Take,
+    stuck: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Default for Locker {
+    fn default() -> Locker {
+        Locker {
+            take,
+            stuck: Mutex::default(),
+        }
+    }
+}
+
+impl Locker {
+    /// Locks the file at `path`, made as an empty 0600 file, its folder too, when missing. A lock
+    /// another process holds is asked for again until `wait` has passed. Without any answer
+    /// within `limit` it is `Unavailable`, and a lock that comes later is freed at once.
+    pub fn lock_within(&self, path: &Path, wait: Duration, limit: Duration) -> Locked {
+        let start = Instant::now();
+        let mut stuck = self.stuck.lock().unwrap_or_else(PoisonError::into_inner);
+        stuck.take_if(|asking| asking.is_finished());
+        if stuck.is_some() || limit.is_zero() {
+            return Locked::Unavailable(io::ErrorKind::TimedOut.into());
+        }
+        let (tell, told) = mpsc::channel();
+        let (take, path) = (self.take, path.to_path_buf());
+        let asking = thread::Builder::new()
+            .name("dbento-file-lock".into())
+            .spawn(move || {
+                loop {
+                    let taken = take(&path);
+                    let busy = matches!(taken, Ok(None));
+                    // Nobody listens after the limit, and the answer is dropped with its lock.
+                    if tell.send(taken).is_err() || !busy {
+                        return;
+                    }
+                    thread::sleep(POLL);
+                }
+            });
+        let asking = match asking {
+            Ok(asking) => asking,
+            Err(e) => return Locked::Unavailable(e),
+        };
+        let mut busy = false;
+        loop {
+            match told.recv_timeout(limit.saturating_sub(start.elapsed())) {
+                Ok(Ok(Some(file))) => return Locked::Held(file),
+                Ok(Ok(None)) if start.elapsed() >= wait => return Locked::Busy,
+                Ok(Ok(None)) => busy = true,
+                Ok(Err(e)) => return Locked::Unavailable(e),
+                Err(_) if busy => return Locked::Busy,
+                Err(_) => {
+                    *stuck = Some(asking);
+                    return Locked::Unavailable(io::ErrorKind::TimedOut.into());
+                }
+            }
+        }
+    }
+}
+
+/// Creates `dir` and its parents where missing, open to this user only.
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+    let mut folder = std::fs::DirBuilder::new();
+    folder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder.create(dir)
+}
+
+/// Deletes the file at `path` and frees its lock, `file`.
+pub(crate) fn release(file: File, path: &Path) {
+    // Deleted while still locked, so whoever opened it before finds that out and starts over.
+    #[cfg(unix)]
+    {
+        if is_at(&file, path) {
+            let _ = std::fs::remove_file(path);
+        }
+        // A child process being started may hold a copy of the handle for a moment.
+        let _ = file.unlock();
+    }
+    // An open file cannot be deleted here, so it goes after the close, unless another has it.
+    #[cfg(not(unix))]
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+// Opens and locks the file at `path`, None when another process has it. An error means that
+// locks do not work here or that the process is out of file handles.
+fn take(path: &Path) -> io::Result<Option<File>> {
+    if let Some(dir) = path.parent() {
+        private_dir(dir)?;
+    }
+    let mut failed = None;
+    for _ in 0..TRIES {
+        let (file, made) = match open(path) {
+            Ok(Some(opened)) => opened,
+            // Its owner deleted it just now, so somebody is using it.
+            Ok(None) => {
+                failed = None;
+                continue;
+            }
+            Err(e) if out_of_handles(&e) => return Err(e),
+            Err(_) if std::fs::symlink_metadata(path).is_ok() => return Ok(None),
+            Err(e) => {
+                failed = Some(e);
+                continue;
+            }
+        };
+        failed = None;
+        match file.try_lock() {
+            Ok(()) if is_at(&file, path) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) if is_at(&file, path) => return Ok(None),
+            // Its owner deleted it after the open, so this lock guards nothing.
+            Ok(()) | Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(TryLockError::Error(e)) => {
+                drop(file);
+                if made {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(e);
+            }
+        }
+    }
+    failed.map_or(Ok(None), Err)
+}
+
+// The lock file, opened for writing as NFS wants it for an exclusive lock, and whether this
+// call created it; None when it was there and is gone again. A link is refused and a FIFO
+// never blocks.
+fn open(path: &Path) -> io::Result<Option<(File, bool)>> {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    // Shared for reading and writing but not for deleting, so a release cannot delete the file
+    // while another process has it open.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0x1 | 0x2);
+    match options.clone().create_new(true).open(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match options.open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            opened => opened.map(|file| Some((file, false))),
+        },
+        made => made.map(|file| Some((file, true))),
+    }
+}
+
+// Whether `path` still names `file`: on Unix an owner deletes the file while others may have it
+// open, and a lock on a deleted file keeps nobody out.
+#[cfg(unix)]
+fn is_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (file.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_at(_: &File, _: &Path) -> bool {
+    true
+}
+
+fn out_of_handles(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EMFILE, libc::ENFILE];
+    // ERROR_TOO_MANY_OPEN_FILES
+    #[cfg(not(unix))]
+    let codes = [4];
+    e.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    fn slow(path: &Path) -> io::Result<Option<File>> {
+        thread::sleep(Duration::from_millis(500));
+        take(path)
+    }
+
+    #[test]
+    fn a_lock_that_does_not_answer_is_given_up_and_freed_when_it_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.lock");
+        let slow = Locker {
+            take: slow,
+            ..Locker::default()
+        };
+        let limit = Duration::from_millis(50);
+        let late = slow.lock_within(&path, Duration::ZERO, limit);
+        assert!(matches!(late, Locked::Unavailable(_)));
+        // The next one is not asked for at all, so it does not wait either.
+        let start = Instant::now();
+        let next = slow.lock_within(&path, Duration::ZERO, LONG);
+        assert!(matches!(next, Locked::Unavailable(_)));
+        assert!(start.elapsed() < Duration::from_millis(400));
+        let start = Instant::now();
+        while !path.exists()
+            || slow
+                .stuck
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|a| !a.is_finished())
+        {
+            assert!(start.elapsed() < LONG, "the late request never ended");
+            thread::sleep(POLL);
+        }
+        let again = slow.lock_within(&path, Duration::ZERO, LONG);
+        assert!(matches!(again, Locked::Held(_)), "{again:?}");
+    }
+
+    #[test]
+    fn a_held_lock_is_waited_for_as_long_as_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/a.lock");
+        let (a, b) = (Locker::default(), Locker::default());
+        let Locked::Held(file) = a.lock_within(&path, Duration::ZERO, LONG) else {
+            panic!("a free lock");
+        };
+        let now = b.lock_within(&path, Duration::ZERO, LONG);
+        assert!(matches!(now, Locked::Busy), "{now:?}");
+        let wait = Duration::from_millis(60);
+        let start = Instant::now();
+        let still = b.lock_within(&path, wait, wait);
+        assert!(matches!(still, Locked::Busy), "{still:?}");
+        assert!(start.elapsed() >= wait);
+        thread::scope(|s| {
+            s.spawn(move || {
+                thread::sleep(wait);
+                drop(file);
+            });
+            let freed = b.lock_within(&path, LONG, LONG);
+            assert!(matches!(freed, Locked::Held(_)), "{freed:?}");
+        });
+    }
+}
