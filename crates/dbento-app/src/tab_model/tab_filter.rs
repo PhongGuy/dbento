@@ -464,7 +464,8 @@ impl TabModel {
         let same = (self.browse.as_ref())
             .is_some_and(|b| b.target().relation() == next.target().relation());
         self.drop_questions(|a| match a {
-            Discard::Run(..) | Discard::Explain(_) => true,
+            Discard::Run(..) | Discard::Explain(_) | Discard::Rerun(_) => true,
+            Discard::SortLoaded(..) => true,
             Discard::Filter(..) | Discard::Sort(_) | Discard::SetSort(_) => !same,
             Discard::Edit | Discard::Close(_) | Discard::Open(_) => false,
         });

@@ -7,10 +7,10 @@ use std::io::{Seek as _, Write as _};
 use std::path::Path;
 
 use super::ahead::not_ahead;
-use super::commit::{ALWAYS_LOCAL, failed, local};
+use super::commit::{ALWAYS_LOCAL, failed, local, sendable};
 use super::private::read;
-use super::rules::is_rules;
-use super::shape::{found, is_plain_file, missing_or_readable, on_disk, paths, under};
+use super::rules::{GITIGNORE, is_rules};
+use super::shape::{folders_of, found, is_plain_file, missing_or_readable, on_disk, paths, under};
 use super::way::few;
 use super::{Found, GitOptions, SyncError, run};
 use crate::team::{Binding, Role};
@@ -62,11 +62,6 @@ pub enum LeftOutWhy {
         pattern: String,
         /// Whether it leaves files with an ordinary name alone, so that it looks like a choice.
         narrow: bool,
-    },
-    /// A name on their path is one that Dbento keeps here, though they are saved queries.
-    Name {
-        /// The names Dbento keeps here, such as `*-journal`.
-        pattern: String,
     },
     /// They are links.
     Link,
@@ -147,23 +142,6 @@ impl fmt::Display for LeftOut {
                     self.paths.len(),
                     display_key(file),
                     display_key(pattern),
-                )
-            }
-            LeftOutWhy::Name { pattern } => {
-                let (stay, each) = if one {
-                    ("file stays", "it")
-                } else {
-                    ("files stay", "each")
-                };
-                write!(
-                    f,
-                    "{} {stay} on this machine: {named}. Dbento keeps names that match \"{}\" here, as \
-                     databases and keys do. To share {them}, run git add -f on {each}, then sync. To \
-                     avoid this, rename the connection in Dbento, or the folder if it belongs to no \
-                     connection. To keep {them} here without this note, {}.",
-                    self.paths.len(),
-                    display_key(pattern),
-                    silence()
                 )
             }
             LeftOutWhy::Link => {
@@ -309,12 +287,21 @@ pub(super) struct Rule {
 }
 
 impl Rule {
-    /// The pattern of Dbento's own that this is, wherever in the workspace it stands: a join writes
-    /// them, so nobody chose it.
-    fn is_ours(&self) -> Option<&'static str> {
-        let ours = ALWAYS_LOCAL.into_iter();
-        let mut ours = ours.filter(|pattern| pattern.as_bytes() == self.pattern);
-        ours.next().filter(|_| self.may_be_shared())
+    /// Whether this is one of Dbento's own patterns.
+    fn is_ours(&self) -> bool {
+        let is = |pattern: &&str| pattern.as_bytes() == self.pattern;
+        ALWAYS_LOCAL.iter().any(is)
+    }
+
+    /// Whether it is that wherever in the workspace: a join writes them, so nobody chose it.
+    fn is_ours_and_shared(&self) -> bool {
+        self.is_ours() && self.may_be_shared()
+    }
+
+    /// Whether a join wrote it: one of Dbento's own patterns in the `.gitignore` of the workspace, or
+    /// for a reader in the file `exclude`.
+    fn is_of_a_join(&self, exclude: &[u8]) -> bool {
+        self.is_ours() && (self.file == GITIGNORE.as_bytes() || self.file == exclude)
     }
 
     /// Whether the team may have it: only a `.gitignore` inside the workspace is ever synced.
@@ -381,7 +368,6 @@ pub(crate) fn left_out(
         .retain(|path| rules.get(path).is_none_or(is_loud));
 
     let mut by_rule: BTreeMap<(bool, Rule), Vec<Vec<u8>>> = BTreeMap::new();
-    let mut by_name: BTreeMap<&str, Vec<Vec<u8>>> = BTreeMap::new();
     // Links and repositories, each with the rule that hides it.
     let mut odd_ones: Vec<(LeftOutWhy, &[u8], Option<Rule>)> = Vec::new();
     let ignored = if all || below.has_our_name || !broad.is_empty() {
@@ -401,7 +387,7 @@ pub(crate) fn left_out(
         let kind = kind(path);
         let is_news = kind.is_some_and(|kind| broad.contains(&(kind, &rule)));
         if let Some(why) = odd_one(dir, path) {
-            if is_news || rule.is_ours().is_some() || (kind.is_none() && is_loud(&rule)) {
+            if is_news || rule.is_ours_and_shared() || (kind.is_none() && is_loud(&rule)) {
                 odd_ones.push((why, bare(path), Some(rule)));
             }
             continue;
@@ -409,9 +395,9 @@ pub(crate) fn left_out(
         if !is_plain_file(dir, path) {
             continue;
         }
-        if let (Some(_), Some(ours)) = (kind, rule.is_ours()) {
-            by_name.entry(ours).or_default().push(path.into());
-        } else if is_news || (all && kind.is_some()) {
+        // The question of a sync tells of these.
+        let is_asked_about = kind.is_some() && rule.is_of_a_join(b"");
+        if !is_asked_about && (is_news || (all && kind.is_some())) {
             by_rule
                 .entry((!is_news, rule))
                 .or_default()
@@ -449,7 +435,7 @@ pub(crate) fn left_out(
     staged.retain(|path| !shared.contains(*path));
     odd_ones.retain(|(_, _, rule)| {
         let rule = rule.as_ref();
-        rule.is_none_or(|rule| rule.is_ours().is_some() || shared.contains(&rule.file))
+        rule.is_none_or(|rule| rule.is_ours_and_shared() || shared.contains(&rule.file))
     });
 
     let mut left: Vec<Kept> = Vec::new();
@@ -484,18 +470,6 @@ pub(crate) fn left_out(
                 ..Kept::new(why, files)
             });
         }
-    }
-    for path in &visible {
-        if let Some(ours) = our_name(path)
-            && kind(path).is_some()
-            && is_plain_file(dir, path)
-        {
-            by_name.entry(ours).or_default().push(path.to_vec());
-        }
-    }
-    for (pattern, files) in by_name {
-        let pattern = pattern.to_owned();
-        left.push(Kept::new(LeftOutWhy::Name { pattern }, files));
     }
     for path in visible.iter().chain(&staged) {
         if let Some(why) = odd_one(dir, path) {
@@ -543,10 +517,92 @@ pub(crate) fn left_out(
     Ok(left.into_iter().map(|found| found.told(&exclude)).collect())
 }
 
+/// The saved queries that git does not hold and that stay here by nothing but the name of a folder,
+/// which one of Dbento's own patterns matches. What a line of the user's own hides is not among them.
+/// Asks git nothing while there is no such folder.
+pub(super) fn by_name(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, SyncError> {
+    let mut below = Below::default();
+    if missing_or_readable(&dir.join(QUERIES)) {
+        below.look(dir, QUERIES.into());
+    }
+    if !below.has_our_name {
+        return Ok(Vec::new());
+    }
+    let new = local(&["ls-files", "-z", "-o", "--", QUERIES], dir, opts)?;
+    let is_one = |path: &&[u8]| {
+        named_folder(path).is_some() && kind(path).is_some() && is_plain_file(dir, path)
+    };
+    let mut found: Vec<&[u8]> = paths(&new).filter(is_one).collect();
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let exclude = exclude_file(dir, opts)?;
+    // Where no rule hides one, the patterns that a save always adds may still keep it here.
+    if retain_hidden_by_a_join(dir, &mut found, &exclude, &[&exclude], opts)? {
+        let free: HashSet<Vec<u8>> = sendable(dir, opts)?.into_iter().collect();
+        found.retain(|path| !free.contains(*path));
+    }
+    Ok(found.into_iter().map(<[u8]>::to_vec).collect())
+}
+
+/// Leaves in `files` those that no rule of the user's own hides, neither the one that git goes by nor
+/// any in the files `own`, which a line of Dbento's may cover up. Tells whether no rule at all hides
+/// one of them.
+fn retain_hidden_by_a_join(
+    dir: &Path,
+    files: &mut Vec<&[u8]>,
+    exclude: &[u8],
+    own: &[&[u8]],
+    opts: &GitOptions,
+) -> Result<bool, SyncError> {
+    if files.is_empty() {
+        return Ok(false);
+    }
+    let rules = hidden(dir, files.iter().copied(), opts)?;
+    files.retain(|path| {
+        let rule = rules.get(*path);
+        rule.is_none_or(|rule| rule.is_of_a_join(exclude))
+    });
+    if !files.is_empty() {
+        let silent = hidden_by_own_lines(dir, own, opts)?;
+        files.retain(|path| !silent.contains(*path));
+    }
+    Ok(files.iter().any(|path| !rules.contains_key(*path)))
+}
+
+/// Leaves in `files` those that no rule of the user's own hides, in the workspace's `.gitignore`
+/// either.
+pub(super) fn retain_not_private(
+    dir: &Path,
+    files: &mut Vec<&[u8]>,
+    opts: &GitOptions,
+) -> Result<(), SyncError> {
+    if !files.is_empty() {
+        let exclude = exclude_file(dir, opts)?;
+        let own = [exclude.as_slice(), GITIGNORE.as_bytes()];
+        retain_hidden_by_a_join(dir, files, &exclude, &own, opts)?;
+    }
+    Ok(())
+}
+
+/// The outermost folder of `path` whose own name matches one of Dbento's patterns, in any case, as
+/// git may ignore that.
+pub(super) fn named_folder(path: &[u8]) -> Option<&[u8]> {
+    let mut folders = folders_of(path).map(|(_, folder)| folder);
+    folders.find(|folder| {
+        let name = folder.rsplit(|&b| b == b'/').next();
+        name.is_some_and(is_our_name)
+    })
+}
+
+fn is_our_name(name: &[u8]) -> bool {
+    our_name(&name.to_ascii_lowercase()).is_some()
+}
+
 /// What a walk below `queries` finds that git tells nothing of.
 #[derive(Default)]
 struct Below {
-    /// Whether a folder has a name that Dbento keeps here.
+    /// Whether a folder has a name that Dbento keeps here, in any case.
     has_our_name: bool,
     unreadable: Vec<Vec<u8>>,
 }
@@ -571,7 +627,7 @@ impl Below {
                     continue;
                 }
                 let name = entry.file_name();
-                self.has_our_name |= our_name(name.as_encoded_bytes()).is_some();
+                self.has_our_name |= is_our_name(name.as_encoded_bytes());
                 if entry.path().join(".git").symlink_metadata().is_err() {
                     due.push([&at, b"/".as_slice(), name.as_encoded_bytes()].concat());
                 }
@@ -643,8 +699,76 @@ fn silent(dir: &Path, exclude: &[u8], opts: &GitOptions) -> Result<HashSet<Vec<u
     if std::fs::File::open(on_disk(dir, exclude)).is_err() {
         return Ok(HashSet::new());
     }
+    hidden_by(dir, &on_disk(Path::new(""), exclude), opts)
+}
+
+/// What the user's own lines in the rules `files` hide by themselves: what a join wrote there is no
+/// choice of theirs.
+fn hidden_by_own_lines(
+    dir: &Path,
+    files: &[&[u8]],
+    opts: &GitOptions,
+) -> Result<HashSet<Vec<u8>>, SyncError> {
+    // As for `silent`, a file that cannot be read has no lines, to git too.
+    let texts = files
+        .iter()
+        .filter_map(|at| std::fs::read(on_disk(dir, at)).ok());
+    let texts: Vec<Vec<u8>> = texts.collect();
+    let lines = texts.iter().flat_map(|text| {
+        let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+        text.split(|&b| b == b'\n')
+    });
+    let own: Vec<&[u8]> = lines.filter(|line| !is_line_of_a_join(line)).collect();
+    if own
+        .iter()
+        .all(|line| line.is_empty() || line.starts_with(b"#"))
+    {
+        return Ok(HashSet::new());
+    }
+    let mut copy = tempfile::NamedTempFile::new()?;
+    copy.write_all(&own.join(&b'\n'))?;
+    copy.flush()?;
+    hidden_by(dir, copy.path(), opts)
+}
+
+/// Whether any rule but those of a join may hide something in `folder`, which is right below
+/// `queries`. A `.gitignore` anywhere on the way counts as one that does.
+pub(super) fn has_own_rules(
+    dir: &Path,
+    folder: &[u8],
+    opts: &GitOptions,
+) -> Result<bool, SyncError> {
+    if dir.join(QUERIES).join(GITIGNORE).symlink_metadata().is_ok() {
+        return Ok(true);
+    }
+    let folder_name = String::from_utf8_lossy(folder);
+    let list = ["ls-files", "-z", "-c", "-o", "--", &folder_name];
+    if paths(&local(&list, dir, opts)?).any(is_rules) {
+        return Ok(true);
+    }
+    let exclude = exclude_file(dir, opts)?;
+    // The later file wins, as it does in git.
+    let files = [exclude.as_slice(), GITIGNORE.as_bytes()];
+    let hidden = hidden_by_own_lines(dir, &files, opts)?;
+    Ok(hidden.iter().any(|path| under(path, folder)))
+}
+
+/// Whether git reads `line` as one of [`ALWAYS_LOCAL`]: without the end of a Windows line, and then
+/// without spaces at its end.
+fn is_line_of_a_join(line: &[u8]) -> bool {
+    let mut line = line.strip_suffix(b"\r").unwrap_or(line);
+    while let Some(rest) = line.strip_suffix(b" ") {
+        line = rest;
+    }
+    ALWAYS_LOCAL
+        .iter()
+        .any(|pattern| pattern.as_bytes() == line)
+}
+
+/// What the rules in the file `rules` hide by themselves.
+fn hidden_by(dir: &Path, rules: &Path, opts: &GitOptions) -> Result<HashSet<Vec<u8>>, SyncError> {
     let mut from = std::ffi::OsString::from("--exclude-from=");
-    from.push(on_disk(Path::new(""), exclude));
+    from.push(rules);
     // With `-c` for what was staged by hand.
     let mut list: Vec<std::ffi::OsString> = ["ls-files", "-z", "-c", "-o", "-i"]
         .map(Into::into)

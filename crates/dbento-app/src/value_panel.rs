@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use dbento_core::{CellRef, EditValue};
+use dbento_core::{CellRef, EditValue, display_key};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -20,6 +20,7 @@ use crate::export::land_error_text;
 use crate::objects::size_words;
 use crate::open_work::{self, Work};
 use crate::query_tab::QueryTab;
+use crate::record::row_title;
 use crate::results_pane::{CursorCell, filter_mark};
 use crate::scroll::scroll_list;
 use crate::shell::panel_box;
@@ -58,17 +59,19 @@ fn shown_cell<'a>(m: &'a TabModel, at: &CursorCell) -> Option<CellRef<'a>> {
     }
 }
 
-/// The local sort of `at`'s result and the loaded row that `at` shows, which rows arriving under
-/// a sort can change.
-fn standing(m: &TabModel, at: &CursorCell) -> (Option<(usize, bool)>, Option<u64>) {
+/// What puts a loaded row at a position: the filter in force, the local sort and that very row.
+type Standing = (Option<u64>, Option<(usize, bool)>, Option<u64>);
+
+/// The [`Standing`] of `at`. Rows arriving under a sort can change its row alone.
+fn standing(m: &TabModel, at: &CursorCell) -> Standing {
     let Some(store) = m.results().get(at.stmt).map(|r| &r.store) else {
-        return (None, None);
+        return (None, None, None);
     };
     let loaded = match at.row {
         GridRow::Loaded(row) => store.loaded_row(row),
         GridRow::Inserted(_) => None,
     };
-    (store.local_sort(), loaded)
+    (filter_mark(m, at.stmt), store.local_sort(), loaded)
 }
 
 /// Why the model will not let the panel change the cell at `at`, or None.
@@ -120,6 +123,13 @@ struct Target {
     at: CursorCell,
     run: u64,
     row_id: Option<u64>,
+}
+
+// The cell a Save to file began on, and what its failure calls it.
+struct Saved {
+    target: Target,
+    stood: Standing,
+    place: String,
 }
 
 // A cell's identity, cheap to compare on every notify: the run, the filter the shown rows follow
@@ -589,9 +599,24 @@ impl ValuePanel {
             (None, GridRow::Inserted(ix)) => model.read(cx).edits().new_row_id(ix),
             (None, GridRow::Loaded(_)) => None,
         };
-        let stood = standing(model.read(cx), &at);
         self.file_error = None;
         cx.notify();
+        let run = key.run;
+        // Named now, since the result may be gone by the time the save fails.
+        let m = model.read(cx);
+        let column = (m.results().get(at.stmt))
+            .and_then(|r| r.store.columns().get(at.col))
+            .map_or("", |c| c.name());
+        let saved = Saved {
+            target: Target {
+                model: model.entity_id(),
+                at,
+                run,
+                row_id,
+            },
+            stood: standing(m, &at),
+            place: format!("{}, {}", display_key(column), row_title(at.row)),
+        };
         let dir = model.read(cx).spec().workspace.dir().to_path_buf();
         let reply = cx.prompt_for_new_path(&dir, Some(name));
         cx.spawn_in(window, async move |this, cx| {
@@ -601,22 +626,23 @@ impl ValuePanel {
                 Ok(Err(e)) => {
                     let why = format!("Could not save the file: {e}");
                     let _ = this.update_in(cx, |this, window, cx| {
-                        this.save_failed(this.generation, why, window, cx);
+                        this.save_failed(&saved, why, window, cx);
                     });
                     return;
                 }
             };
             // The shown value may be a staged edit, which only the model's thread can read.
             let copy = model.read_with(cx, |m, _| {
-                let same = m.run_id() == key.run
-                    && filter_mark(m, at.stmt) == key.filter
-                    && standing(m, &at) == stood;
-                let row = draft_row(m, at.row, row_id).filter(|_| same)?;
+                let row = draft_row(m, at.row, row_id).filter(|_| {
+                    m.run_id() == run
+                        && filter_mark(m, at.stmt) == key.filter
+                        && standing(m, &at) == saved.stood
+                })?;
                 shown_cell(m, &CursorCell { row, ..at }).map(whole_copy)
             });
             let Some(copy) = copy else {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.save_failed(this.generation, RESULT_CHANGED.to_owned(), window, cx);
+                    this.save_failed(&saved, RESULT_CHANGED.to_owned(), window, cx);
                 });
                 return;
             };
@@ -625,9 +651,8 @@ impl ValuePanel {
                 |f| f.to_string_lossy().into_owned(),
             );
             // The write outlives the tab and the panel's cell, but not the window.
-            let Ok((at, held)) = this.update_in(cx, |this, window, cx| {
-                let work = Work::ValueFile(file.clone());
-                (this.generation, open_work::hold(work, |_| true, window, cx))
+            let Ok(held) = this.update_in(cx, |_, window, cx| {
+                open_work::hold(Work::ValueFile(file.clone()), |_| true, window, cx)
             }) else {
                 return;
             };
@@ -650,7 +675,7 @@ impl ValuePanel {
                     };
                     ui::notice(window, cx, notice);
                 }
-                Err(why) => this.save_failed(at, why, window, cx),
+                Err(why) => this.save_failed(&saved, why, window, cx),
             });
         })
         .detach();
@@ -751,14 +776,46 @@ impl ValuePanel {
             && draft_row(m, d.at.row, d.row_id) == draft_row(m, target.at.row, target.row_id)
     }
 
-    // Says why a save begun on generation `at` failed: on the error line while the panel still
-    // shows that value, else in a notice.
-    fn save_failed(&mut self, at: u64, why: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open && self.generation == at {
+    // Says why saving the cell `saved` failed: under the value while the panel still shows that
+    // cell of that result, or nothing since its row went; else in a notice naming it.
+    fn save_failed(
+        &mut self,
+        saved: &Saved,
+        why: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open && self.still_on(saved, cx) {
             return self.file_failed(why, cx);
         }
-        let kind = ui::NoticeKind::Warning;
-        ui::notice(window, cx, ui::Notice { text: why, kind });
+        let notice = ui::Notice {
+            text: format!("{why} ({})", saved.place),
+            kind: ui::NoticeKind::Warning,
+        };
+        ui::notice(window, cx, notice);
+    }
+
+    // Whether the panel is where it was when `saved` was: on that very cell, found by id on an
+    // inserted row, or empty because that row is gone from the same result.
+    fn still_on(&self, saved: &Saved, cx: &App) -> bool {
+        let Target {
+            model: asked,
+            at: was,
+            run,
+            row_id,
+        } = saved.target;
+        let Some(model) = self.followed_model(cx) else {
+            return false;
+        };
+        let m = model.read(cx);
+        if model.entity_id() != asked || m.run_id() != run || standing(m, &was) != saved.stood {
+            return false;
+        }
+        let row = draft_row(m, was.row, row_id);
+        match self.showing {
+            None => row.is_none(),
+            Some(at) => row.is_some_and(|row| at == CursorCell { row, ..was }),
+        }
     }
 
     // Shows why a Save or Replace from file did nothing.

@@ -46,8 +46,8 @@ async fn a_sync_and_the_status_ask_and_a_no_is_kept() {
     let ws = e.ws.display();
     let share = code_in(&stdout);
     let asked = format!(
-        "2 files stay on this machine for now: {OWN}, {TWO}. No rule hides them any more. Share \
-         them with the team, or keep them here?\n  {OWN}\n  {TWO}\n\
+        "2 files stay on this machine for now: {OWN}, {TWO}. They were left out of the sync \
+         until now. Share them with the team, or keep them here?\n  {OWN}\n  {TWO}\n\
          Run \"dbento team --workspace {ws} sync --share {share}\" to share them, or \
          \"dbento team --workspace {ws} sync --keep-here\" to keep them here.\n\
          To share only some of them, add those with \"git add\", then sync.\n"
@@ -88,7 +88,7 @@ async fn a_sync_and_the_status_ask_and_a_no_is_kept() {
 async fn a_code_counts_only_for_the_files_it_was_shown_for() {
     let e = asking().await;
     let (_, stdout, _) = e.sync_with(&[]).await;
-    let (old, one) = (code_in(&stdout), "No rule hides it any more.");
+    let (old, one) = (code_in(&stdout), "It was left out of the sync until now.");
     assert!(stdout.contains(one), "{stdout}");
     e.write(TWO, "two\n");
     e.write("queries/new.sql", "new\n");
@@ -126,6 +126,45 @@ async fn one_file_and_a_common_folder() {
     let status = e.status().await;
     assert!(status.contains("kept here by you: 1 file; "), "{status}");
     assert!(status.contains(" shares it\n"), "{status}");
+}
+
+#[tokio::test]
+async fn queries_kept_here_by_the_name_of_their_folder() {
+    let e = joined().await;
+    let (one, two) = ("queries/trade-journal/a.sql", "queries/trade-journal/b.sql");
+    e.write(one, "one\n");
+    e.write(two, "two\n");
+    let (code, stdout, stderr) = e.sync_with(&[]).await;
+    assert_eq!(code, 0, "{stderr}");
+    let ws = e.ws.display();
+    let share = code_in(&stdout);
+    let asked = format!(
+        "2 files stay on this machine for now: {one}, {two}. They were left out of the sync until \
+         now. Dbento keeps queries/trade-journal/ here because its name looks like that of a \
+         private file, such as a database or a key. If you rename the folder, everything in it but \
+         databases and keys goes to the team, also what you kept. Share them with the team, or keep them here?\n  \
+         {one}\n  {two}\n\
+         Run \"dbento team --workspace {ws} sync --share {share}\" to share them, or \
+         \"dbento team --workspace {ws} sync --keep-here\" to keep them here.\n\
+         To share only some of them, add those with \"git add -f\", then sync.\n"
+    );
+    assert_eq!(stdout, format!("synced acme/shared\n{asked}"));
+    let status = e.status().await;
+    assert!(status.ends_with(&format!("\n{asked}")), "{status}");
+    git(&e.ws, &["add", "-f", two]);
+    let (code, _, stderr) = e.sync_with(&["--keep-here"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        e.sent(),
+        format!("{two}\n"),
+        "the advice shares just that one"
+    );
+    let status = e.status().await;
+    assert_eq!(status.matches(one).count(), 1, "{status}");
+    assert!(status.contains("kept here by you: 1 file; "), "{status}");
+    let (code, stdout, stderr) = e.sync_with(&["--share", &code_in(&status)]).await;
+    assert_eq!((code, &*stdout), (0, "synced acme/shared\n"), "{stderr}");
+    assert_eq!(e.origin_show(one), "one\n");
 }
 
 #[tokio::test]

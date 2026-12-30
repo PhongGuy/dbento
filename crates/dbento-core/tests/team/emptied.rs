@@ -826,7 +826,7 @@ fn one_yes_is_enough_where_only_rules_the_team_never_had_hid_the_moved_query() {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use crate::support::{Settled, alone, at_every_call};
+    use crate::support::{Settled, alone_wrapped, at_every_call};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     #[test]
@@ -956,12 +956,12 @@ mod unix {
 
     #[test]
     fn bringing_text_back_stopped_at_any_call_loses_nothing() {
-        alone(|| stopped_at_any_call(false));
+        alone_wrapped(|| stopped_at_any_call(false));
     }
 
     #[test]
     fn a_private_text_coming_back_is_safe_wherever_it_stops() {
-        alone(|| stopped_at_any_call(true));
+        alone_wrapped(|| stopped_at_any_call(true));
     }
 
     /// Bringing back five emptied files and a `.gitignore`, and with `own` the emptied file that

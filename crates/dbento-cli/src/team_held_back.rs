@@ -1,4 +1,4 @@
-//! How `dbento team` asks about the files that a rule kept on this machine until it went.
+//! How `dbento team` asks about the files that a sync left on this machine until now.
 
 use std::path::Path;
 
@@ -146,7 +146,8 @@ pub(crate) fn ask(held: &HeldBack, commands: &Commands) {
 /// Both answers are for all of `held`, so with several it says how to share a few.
 fn only_some(held: &HeldBack) {
     if held.paths().len() > 1 {
-        println!("To share only some of them, add those with \"git add\", then sync.");
+        let add = held.add_command();
+        println!("To share only some of them, add those with \"{add}\", then sync.");
     }
 }
 

@@ -78,3 +78,38 @@ fn a_mysql_table_that_cannot_be_edited_names_why_and_keeps_its_links(cx: &mut Te
         );
     });
 }
+
+// The load clears the chip for its own table, so a table that stays gets its reason back.
+#[gpui_kit::test]
+fn a_hop_that_did_not_open_keeps_the_reason_the_table_cannot_be_edited(cx: &mut TestAppContext) {
+    support::init(cx);
+    support::init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let db = rt.block_on(dbento_testkit::mysql_db());
+    let (_dir, spec) = support::my_spec(&db, "");
+    let m = cx.new(|_| TabModel::new(spec));
+    cx.update(|cx| {
+        cx.subscribe(&m, |m, e: &dbento_app::browse::BrowseEvent, cx| {
+            if let dbento_app::browse::BrowseEvent::Run(sql) = e {
+                let sql = sql.clone();
+                m.update(cx, |m, cx| m.run(sql, cx));
+            }
+        })
+        .detach();
+    });
+    m.update(cx, |m, cx| m.run("CREATE TABLE n (x INT)".into(), cx));
+    wait_real(cx, "the setup", |cx| m.read_with(cx, |m, _| !m.running()));
+    browse(cx, &m, RelationRef::new(db.database(), "n"));
+    let why = m.read_with(cx, |m, _| m.not_editable().map(str::to_owned));
+    assert!(why.is_some(), "it has no key");
+    m.update(cx, |m, cx| {
+        m.load_target(RelationRef::new(db.database(), "gone"), cx);
+        m.stay_if_unfound();
+    });
+    wait_real(cx, "the reason", |cx| {
+        m.read_with(cx, |m, _| m.notice().is_some())
+    });
+    let after = m.read_with(cx, |m, _| m.not_editable().map(str::to_owned));
+    assert_eq!(after, why);
+}
