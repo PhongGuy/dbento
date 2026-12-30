@@ -3,14 +3,16 @@ use crate::support;
 use crate::support::filter::pane;
 use crate::support::loaded_filter::{arrive, firsts, narrow, queried, queried_with};
 use crate::support::{
-    MANY, Opened, click_id, fixture, grid_table, label_of, opened, present, spec, wait_real,
+    MANY, Opened, click_id, fixture, grid_table, has_tip, hover, label_of, opened, present, resize,
+    spec, wait_real,
 };
 use dbento_app::grid_menu::{GridTarget, menu_sections};
 use dbento_app::results::ResultStore;
 use dbento_app::results_pane::sorting_in_text;
 use dbento_app::tab_model::{AutoPause, SORTING_IN_DELAY, TabModel};
 use gpui_kit::component::table::TableSelection;
-use gpui_kit::{AppContext as _, Context, Entity, TestAppContext};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Context, Entity, TestAppContext, px};
 use std::time::Duration;
 
 /// Two rows as a stream brings them, one above and one between the three loaded rows, and the job
@@ -310,17 +312,78 @@ fn the_footer_names_waiting_rows_only_once_they_have_waited(cx: &mut TestAppCont
     assert_eq!(line(cx), None);
 }
 
+/// A parked, sorted result, whose footer is the busiest one: the line is whole at every width, as
+/// its words or as an icon that still says them.
+#[gpui_kit::test]
+fn the_waiting_rows_line_is_whole_at_every_width(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, MANY);
+    wait_real(cx, "the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    sort(cx, &m, Some(true));
+    m.update(cx, |m, cx| {
+        arrive(m, "SELECT 5000 AS x");
+        m.time_waiting(cx);
+    });
+    cx.executor().advance_clock(SORTING_IN_DELAY);
+    let text = "1 loaded row is being sorted in";
+    let mut icons = Vec::new();
+    for w in [2_400., 1_280., 900., 700., 480.] {
+        resize(cx, &o, w);
+        assert_eq!(label_of(cx, o.win, LINE).as_deref(), Some(text), "{w} px");
+        let [line, items, footer] = [LINE, "footer-items", "result-footer"].map(|id| {
+            cx.update_window(o.win, |_, w, cx| {
+                w.render_frame(cx);
+                w.find(id).bounds()
+            })
+            .unwrap()
+        });
+        assert!(
+            line.size.width > px(8.)
+                && line.left() >= items.left() - px(0.5)
+                && line.right() <= items.right() + px(0.5)
+                && line.top() >= footer.top()
+                && line.bottom() <= footer.bottom(),
+            "at {w} px {line:?} is cut by {items:?} in {footer:?}"
+        );
+        if line.size.width <= px(14.) {
+            assert!(has_tip(cx, &o, LINE), "the icon at {w} px says its words");
+            assert_eq!(label_of(cx, o.win, "tooltip-text").as_deref(), Some(text));
+            hover(cx, o.win, "result-grid");
+            icons.push(w);
+        }
+    }
+    assert!(
+        icons.contains(&480.) && !icons.contains(&2_400.),
+        "{icons:?}"
+    );
+}
+
 #[gpui_kit::test]
 fn a_job_that_lands_at_once_never_reaches_the_footer(cx: &mut TestAppContext) {
     let o = queried(cx);
     let m = o.model(cx);
     sort(cx, &m, Some(true));
-    for _ in 0..4 {
+    let mut looks = 0;
+    for _ in 0..10 {
         m.update(cx, two_more);
-        cx.executor().advance_clock(SORTING_IN_DELAY / 2);
+        // Each task on its own, so that the footer is seen between the arrival and the landing.
+        while waiting(cx, &m) > 0 {
+            let drawn = cx.update_window(o.win, |_, w, cx| {
+                w.render_frame(cx);
+                w.try_find(LINE).is_some()
+            });
+            assert!(!drawn.unwrap(), "the wait has only begun");
+            looks += 1;
+            assert!(cx.executor().tick(), "a job is on its way");
+        }
         cx.run_until_parked();
         assert_eq!(label_of(cx, o.win, LINE), None);
     }
+    assert!(looks > 10, "{looks} looks while rows waited");
 }
 
 #[gpui_kit::test]
@@ -351,6 +414,17 @@ fn a_new_run_ends_the_wait_the_footer_names(cx: &mut TestAppContext) {
     o.run(cx, support::loaded_filter::QUERY);
     o.idle(cx);
     assert!(!present(cx, o.win, LINE));
+    // Rows that wait in the new run have a wait of their own.
+    sort(cx, &m, Some(true));
+    late(cx, &m);
+    m.update(cx, TabModel::time_waiting);
+    cx.executor()
+        .advance_clock(SORTING_IN_DELAY - Duration::from_millis(1));
+    cx.run_until_parked();
+    assert!(!present(cx, o.win, LINE), "too early");
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert!(present(cx, o.win, LINE));
 }
 
 #[test]

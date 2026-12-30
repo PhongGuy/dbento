@@ -17,7 +17,6 @@ pub const SORTING_IN_DELAY: Duration = Duration::from_millis(300);
 
 /// A sorted result of which rows have waited for their place without a break.
 pub(super) struct SortingIn {
-    run: u64,
     stmt: usize,
     /// They have for [`SORTING_IN_DELAY`].
     long: bool,
@@ -247,11 +246,11 @@ impl TabModel {
     /// Times how long rows of sorted results wait for their place; [`Self::search_new`] calls it,
     /// so a landing that leaves none waiting ends the wait.
     pub fn time_waiting(&mut self, cx: &mut Context<Self>) {
-        let run = self.run_id;
         let waits =
             |m: &Self, stmt: usize| (m.results.get(stmt)).is_some_and(|r| r.store.unplaced() > 0);
         let mut known = std::mem::take(&mut self.sorting_in);
-        known.retain(|w| w.run == run && waits(self, w.stmt));
+        // A new run starts with no row waiting, so what an earlier one left ends here as well.
+        known.retain(|w| waits(self, w.stmt));
         for stmt in 0..self.results.len() {
             if !waits(self, stmt) || known.iter().any(|w| w.stmt == stmt) {
                 continue;
@@ -267,7 +266,6 @@ impl TabModel {
                 });
             });
             known.push(SortingIn {
-                run,
                 stmt,
                 long: false,
                 _timer: timer,
@@ -280,7 +278,7 @@ impl TabModel {
     /// [`SORTING_IN_DELAY`] without a break; None before, so that quick jobs show nothing.
     pub fn sorting_in(&self, stmt: usize) -> Option<u64> {
         let mut waits = self.sorting_in.iter();
-        let long = waits.any(|w| w.long && w.run == self.run_id && w.stmt == stmt);
+        let long = waits.any(|w| w.long && w.stmt == stmt);
         let waiting = self.results.get(stmt)?.store.unplaced();
         (long && waiting > 0).then_some(waiting)
     }
