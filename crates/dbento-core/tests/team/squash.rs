@@ -8,7 +8,7 @@ use dbento_core::{
     GitOptions, StatePaths, SyncError, SyncOutcome, push, squash_unpushed, sync_once, unpushed,
 };
 
-use crate::support::{Sandbox, binding, read, real_git, write};
+use crate::support::{Sandbox, alone_wrapped, binding, read, write};
 
 fn commit_all(sb: &Sandbox, dir: &std::path::Path) {
     sb.git(dir, &["add", "-A"]);
@@ -37,13 +37,12 @@ fn two_saves(cancel_out: bool) -> (Sandbox, PathBuf) {
 /// Options whose git counts its calls in `n` and runs `act` when `when` holds, before the call.
 fn acting(sb: &Sandbox, when: &str, act: &str) -> GitOptions {
     let body = format!(
-        "real='{}'; P='{}'\nn=0; [ -e \"$P/n\" ] && read -r n < \"$P/n\"; n=$((n+1))\n\
+        "P='{}'\nn=0; [ -e \"$P/n\" ] && read -r n < \"$P/n\"; n=$((n+1))\n\
          echo $n > \"$P/n\"\nif {when}; then echo \"$*\" > \"$P/which\"; {act}; fi\n\
          exec \"$real\" \"$@\"",
-        real_git().display(),
         sb.path().display()
     );
-    sb.options().env("PATH", sb.fake_git("acting", &body))
+    sb.wrapped(&body)
 }
 
 /// The teammate pushes and another program here fetches.
@@ -53,9 +52,10 @@ const COMMIT: &str = "(echo $n >> queries/hand.sql; \"$real\" add queries/hand.s
                       user.name=T -c user.email=t@x commit -qm hand queries/hand.sql) >&2";
 
 /// Squashes and pushes as a sync does, with `act` just before git call number `at` of the squash,
-/// then syncs. Returns how many calls the squash made.
-fn squash_with(cancel_out: bool, act: &str, at: usize) -> usize {
-    let (sb, w) = two_saves(cancel_out);
+/// then syncs, all in a twin of `ready`. Returns how many calls the squash made.
+fn squash_with(ready: &Sandbox, cancel_out: bool, act: &str, at: usize) -> usize {
+    let sb = ready.twin(&["mate", "w"]);
+    let w = sb.path().join("w");
     let b = binding(&w);
     let opts = acting(&sb, &format!("[ $n = {at} ]"), act);
     let squashed = squash_unpushed(&b, &opts);
@@ -102,11 +102,12 @@ fn squash_with(cancel_out: bool, act: &str, at: usize) -> usize {
 fn at_every_call(act: &str) {
     let mut lost = Vec::new();
     for cancel_out in [false, true] {
-        let calls = squash_with(cancel_out, act, 0);
+        let ready = &two_saves(cancel_out).0;
+        let calls = squash_with(ready, cancel_out, act, 0);
         assert!(calls >= 8, "{calls} calls");
         std::thread::scope(|s| {
             let runs: Vec<_> = (1..=calls)
-                .map(|at| s.spawn(move || squash_with(cancel_out, act, at)))
+                .map(|at| s.spawn(move || squash_with(ready, cancel_out, act, at)))
                 .collect();
             for (at, run) in runs.into_iter().enumerate() {
                 if run.join().is_err() {
@@ -120,12 +121,12 @@ fn at_every_call(act: &str) {
 
 #[test]
 fn a_fetch_during_the_squash_never_takes_a_teammate_s_query_away() {
-    at_every_call(FETCH);
+    alone_wrapped(|| at_every_call(FETCH));
 }
 
 #[test]
 fn a_commit_made_during_the_squash_stays_and_is_sent() {
-    at_every_call(COMMIT);
+    alone_wrapped(|| at_every_call(COMMIT));
 }
 
 /// The first look at a tree is in the middle of the squash.

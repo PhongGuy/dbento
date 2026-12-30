@@ -91,7 +91,9 @@ pub(crate) fn stays(sb: &Sandbox, w: &Path, paths: &[&str]) {
     }
 }
 
-fn reads(sb: &Sandbox, w: &Path) {
+/// A sync of `w` by a member who may only read.
+#[track_caller]
+pub(crate) fn reads(sb: &Sandbox, w: &Path) {
     let paths = StatePaths::in_dir(&sb.path().join("state"));
     let reader = binding(w).with_role(Role::Read);
     let got = sync_once(&reader, "plk_testtoken123", &paths, &sb.options());
@@ -606,8 +608,8 @@ fn a_held_file_never_passes_for_a_team_file_that_moved() {
 #[cfg(unix)]
 #[test]
 fn a_sync_stopped_at_any_call_never_sends_a_private_file() {
-    use crate::support::{Settled, alone, at_every_call};
-    alone(|| {
+    use crate::support::{Settled, alone_wrapped, at_every_call};
+    alone_wrapped(|| {
         let ready = Sandbox::new();
         let w = hidden(&ready);
         let mate = ready.clone_as("mate");
@@ -690,7 +692,18 @@ mod renamed {
     }
 
     fn rename(sb: &Sandbox, w: &Path) {
-        let plan = plan(w);
+        rename_from(sb, w, "lite", "next");
+    }
+
+    /// Renames the connection `old` of `w` to `new`, as the app does.
+    fn rename_from(sb: &Sandbox, w: &Path, old: &str, new: &str) {
+        let ws = Workspace::open(w).unwrap();
+        let edit = Edit::PutConnection {
+            previous: Some(old.into()),
+            name: new.into(),
+            spec: ws.connection_spec(old).unwrap(),
+        };
+        let plan = plan_edit(&ws, &edit).unwrap();
         let hold = carry(sb, w, &plan, &sb.options()).unwrap();
         plan.apply().unwrap();
         plan.move_queries().unwrap();
@@ -944,19 +957,380 @@ mod renamed {
         write(&w, JOURNAL, "my own\n");
         synced(&sb, &w);
         assert!(!has(&sb, &["queries/my-journal/all.sql"]), "the set-up");
-        let ws = Workspace::open(&w).unwrap();
-        let edit = Edit::PutConnection {
-            previous: Some("my-journal".into()),
-            name: "next".into(),
-            spec: ws.connection_spec("my-journal").unwrap(),
-        };
-        let plan = plan_edit(&ws, &edit).unwrap();
-        let hold = carry(&sb, &w, &plan, &sb.options()).unwrap();
-        plan.apply().unwrap();
-        plan.move_queries().unwrap();
-        drop(hold);
-        stays(&sb, &w, &[NEW]);
-        assert!(has(&sb, &["queries/next/all.sql"]));
+        rename_from(&sb, &w, "my-journal", "next");
+        // Nobody has said yet that the other query goes either.
+        stays(&sb, &w, &["queries/next/all.sql", NEW]);
+        let asked = team_held_back(&bind(&sb, &w, "write"), &w, &sb.options());
+        let yes = sb.options().share(asked.unwrap().unwrap());
+        sync(&sb, &w, &yes).unwrap();
+        assert!(has(&sb, &["queries/next/all.sql", NEW]));
+        stays(&sb, &w, &[]);
+    }
+
+    const SIDE: &str = "*.db\n*-journal\n*-wal\n*-shm\n";
+
+    /// A synced workspace whose only connection is `name`, with the rules `rules`.
+    fn called(sb: &Sandbox, rules: &str, name: &str) -> PathBuf {
+        let w = ruled(sb, rules);
+        write(
+            &w,
+            "dbento.toml",
+            &LITE.replace(".lite]", &format!(".{name}]")),
+        );
+        synced(sb, &w);
+        w
+    }
+
+    /// The files the team has in the folder `folder` of `queries/`, by their names.
+    fn team_has(sb: &Sandbox, folder: &str) -> Vec<String> {
+        let folder = format!("queries/{folder}/");
+        let all = crate::deletes::origin(sb).into_iter();
+        all.filter_map(|path| path.strip_prefix(&folder).map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn what_only_the_old_name_kept_here_is_asked_about_under_the_new_one() {
+        for rules in [SIDE, "*.tmp\n"] {
+            for shared in [true, false] {
+                let sb = Sandbox::new();
+                let w = called(&sb, rules, "trade-journal");
+                let old = |name: &str| format!("queries/trade-journal/{name}");
+                if shared {
+                    write(&w, &old("shared.sql"), "the team's\n");
+                    sb.git(&w, &["add", "-f", &old("shared.sql")]);
+                }
+                synced(&sb, &w);
+                for name in ["ledger", "notes.txt", "LEDGER.DB", "sub/new.sql", "x.db"] {
+                    write(&w, &old(name), &format!("{name}\n"));
+                }
+                rename_from(&sb, &w, "trade-journal", "live");
+                let new = |name: &str| format!("queries/live/{name}");
+                let waits = ["LEDGER.DB", "ledger", "notes.txt", "sub/new.sql"].map(new);
+                let waits = waits.each_ref().map(String::as_str);
+                for _ in 0..2 {
+                    stays(&sb, &w, &waits);
+                    let team: &[&str] = if shared { &["shared.sql"] } else { &[] };
+                    assert_eq!(team_has(&sb, "live"), team, "{rules}");
+                    assert_eq!(team_has(&sb, "trade-journal"), [""; 0]);
+                }
+                // A teammate gets no more than that.
+                let mate = sb.clone_as("mate");
+                synced(&sb, &mate);
+                assert_eq!(read(&mate, &new("shared.sql")).is_some(), shared);
+                assert_eq!(read(&mate, &new("ledger")), None);
+                let asked = team_held_back(&bind(&sb, &w, "write"), &w, &sb.options());
+                sync(&sb, &w, &sb.options().share(asked.unwrap().unwrap())).unwrap();
+                assert!(has(&sb, &waits) && !has(&sb, &[&new("x.db")]));
+                stays(&sb, &w, &[]);
+            }
+        }
+    }
+
+    #[test]
+    fn once_a_connection_is_renamed_only_what_was_there_is_asked_about() {
+        for rules in [SIDE, "*.tmp\n"] {
+            for shared in [true, false] {
+                let sb = Sandbox::new();
+                let w = called(&sb, rules, "trade-journal");
+                let (old, new) = (
+                    |name: &str| format!("queries/trade-journal/{name}"),
+                    |name: &str| format!("queries/live/{name}"),
+                );
+                if shared {
+                    write(&w, &old("shared.sql"), "the team's\n");
+                    sb.git(&w, &["add", "-f", &old("shared.sql")]);
+                }
+                write(&w, &old("kept.sql"), "kept\n");
+                stays(&sb, &w, &[&old("kept.sql")]);
+                let paths = bind(&sb, &w, "write");
+                team_keep_here(&paths, &w, &sb.options()).unwrap().unwrap();
+                write(&w, &old("open.sql"), "open\n");
+                stays(&sb, &w, &[&old("open.sql")]);
+                rename_from(&sb, &w, "trade-journal", "live");
+                write(&w, &new("later.sql"), "later\n");
+                for _ in 0..2 {
+                    stays(&sb, &w, &[&new("open.sql")]);
+                    assert!(has(&sb, &[&new("later.sql")]), "{rules} {shared}");
+                }
+                let kept = dbento_core::team_kept(&paths, &w, &sb.options()).unwrap();
+                assert_eq!(kept.unwrap().paths(), [new("kept.sql")]);
+                assert!(!has(&sb, &[&new("kept.sql")]));
+                let asked = team_held_back(&paths, &w, &sb.options()).unwrap().unwrap();
+                sync(&sb, &w, &sb.options().share(asked)).unwrap();
+                assert!(has(&sb, &[&new("open.sql")]));
+                stays(&sb, &w, &[]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_of_the_user_s_inside_such_a_folder_makes_new_files_wait_after_the_rename() {
+        let own = "queries/trade-journal/private/\n";
+        for (at, text) in [
+            (RULES, format!("{SIDE}{own}")),
+            (RULES, format!("{own}{SIDE}")),
+            (".git/info/exclude", own.to_owned()),
+            ("queries/.gitignore", "trade-journal/private/\n".to_owned()),
+            ("queries/trade-journal/.gitignore", "private/\n".to_owned()),
+        ] {
+            let sb = Sandbox::new();
+            let w = called(&sb, SIDE, "trade-journal");
+            write(&w, at, &text);
+            write(&w, "queries/trade-journal/private/own.sql", "my own\n");
+            synced(&sb, &w);
+            rename_from(&sb, &w, "trade-journal", "live");
+            if at == "queries/trade-journal/.gitignore" {
+                fs::remove_file(w.join("queries/live/.gitignore")).unwrap();
+            }
+            write(&w, "queries/live/private/later.sql", "my own too\n");
+            synced(&sb, &w);
+            for name in ["own.sql", "later.sql"] {
+                let path = format!("queries/live/private/{name}");
+                assert!(held(&sb, &w).contains(&path), "{at}: {name}");
+                assert!(!has(&sb, &[&path]), "{at}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_team_s_files_follow_to_a_name_that_is_kept_here_and_back() {
+        // Enough files that a sync would ask if they passed for deleted.
+        let files: Vec<String> = (0..6).map(|n| format!("{n}.sql")).collect();
+        for rules in [SIDE, "*.tmp\n"] {
+            for synced_between in [true, false] {
+                let sb = Sandbox::new();
+                let w = called(&sb, rules, "pg");
+                for name in &files {
+                    write(&w, &format!("queries/pg/{name}"), &format!("{name}\n"));
+                }
+                synced(&sb, &w);
+                let mate = sb.clone_as("mate");
+                write(&w, "queries/pg/mine.sql", "mine\n");
+                write(&w, "queries/pg/notes.txt", "mine too\n");
+                rename_from(&sb, &w, "pg", "trade-journal");
+                if synced_between {
+                    for _ in 0..2 {
+                        stays(&sb, &w, &["queries/trade-journal/mine.sql"]);
+                        assert_eq!(team_has(&sb, "trade-journal"), files, "{rules}");
+                        assert_eq!(team_has(&sb, "pg"), [""; 0]);
+                    }
+                    write(&w, "queries/trade-journal/0.sql", "edited\n");
+                    synced(&sb, &w);
+                    synced(&sb, &mate);
+                    let theirs = read(&mate, "queries/trade-journal/0.sql");
+                    assert_eq!(theirs.as_deref(), Some("edited\n"));
+                    assert_eq!(read(&mate, "queries/pg/0.sql"), None);
+                }
+                rename_from(&sb, &w, "trade-journal", "pg");
+                stays(&sb, &w, &["queries/pg/mine.sql", "queries/pg/notes.txt"]);
+                assert_eq!(team_has(&sb, "pg"), files, "{rules}");
+                assert_eq!(team_has(&sb, "trade-journal"), [""; 0]);
+                synced(&sb, &mate);
+                assert!(read(&mate, "queries/pg/5.sql").is_some());
+                assert_eq!(read(&mate, "queries/pg/mine.sql"), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_database_the_team_has_follows_its_connection_and_mine_beside_it_does_not() {
+        let sb = Sandbox::new();
+        let w = called(&sb, SIDE, "pg");
+        write(&w, "queries/pg/seed.db", "rows\n");
+        sb.git(&w, &["add", "-f", "queries/pg/seed.db"]);
+        synced(&sb, &w);
+        write(&w, "queries/pg/own.db", "my rows\n");
+        rename_from(&sb, &w, "pg", "next");
+        stays(&sb, &w, &[]);
+        assert_eq!(team_has(&sb, "next"), ["seed.db"]);
+        assert_eq!(team_has(&sb, "pg"), [""; 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_rename_after_a_stopped_save_takes_the_team_s_files_along() {
+        let sb = Sandbox::new();
+        let w = called(&sb, SIDE, "pg");
+        write(&w, "queries/pg/a.sql", "the team's\n");
+        synced(&sb, &w);
+        rename_from(&sb, &w, "pg", "trade-journal");
+        let gone = "case \" $* \" in *' update-index --add '*) \"$real\" \"$@\"; \
+                    [ -n \"$GIT_INDEX_FILE\" ] || touch \"$fake/off\"; exit 0;; esac\n\
+                    [ -e \"$fake/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+        sync(&sb, &w, &sb.wrapped(gone)).unwrap_err();
+        let staged = sb.git(&w, &["diff", "--cached", "--name-only", "--no-renames"]);
+        assert!(
+            staged.contains("trade-journal/a.sql"),
+            "the set-up: {staged}"
+        );
+        rename_from(&sb, &w, "trade-journal", "other-wal");
+        stays(&sb, &w, &[]);
+        assert_eq!(team_has(&sb, "other-wal"), ["a.sql"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_rename_right_after_the_commit_takes_the_team_s_files_along() {
+        let sb = Sandbox::new();
+        let w = called(&sb, SIDE, "pg");
+        write(&w, "queries/pg/a.sql", "the team's\n");
+        synced(&sb, &w);
+        rename_from(&sb, &w, "pg", "trade-journal");
+        // The note still has the first rename.
+        let gone = "case \" $* \" in *' commit '*) \"$real\" \"$@\"; touch \"$fake/off\"; exit 0;; \
+                    esac\n[ -e \"$fake/off\" ] && exit 143\nexec \"$real\" \"$@\"";
+        sync(&sb, &w, &sb.wrapped(gone)).unwrap_err();
+        let saved = sb.git(&w, &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(saved.contains("trade-journal/a.sql"), "the set-up: {saved}");
+        rename_from(&sb, &w, "trade-journal", "other-wal");
+        stays(&sb, &w, &[]);
+        assert_eq!(team_has(&sb, "other-wal"), ["a.sql"]);
+    }
+
+    #[test]
+    fn my_file_under_a_name_that_a_rename_left_never_goes_unasked() {
+        let mine = "queries/trade-journal/a.sql";
+        for last in ["pg", "live"] {
+            for (synced_between, keeps) in
+                [(false, true), (false, false), (true, true), (true, false)]
+            {
+                let case = format!("{last}, {synced_between}, {keeps}");
+                let sb = Sandbox::new();
+                let w = called(&sb, SIDE, "pg");
+                for name in ["a.sql", "b.sql", "c.sql"] {
+                    write(&w, &format!("queries/pg/{name}"), "the team's\n");
+                }
+                synced(&sb, &w);
+                for (from, to) in [("pg", "trade-journal"), ("trade-journal", last)] {
+                    rename_from(&sb, &w, from, to);
+                    if synced_between {
+                        synced(&sb, &w);
+                    }
+                }
+                write(&w, mine, "my own\n");
+                stays(&sb, &w, &[mine]);
+                if keeps {
+                    let paths = bind(&sb, &w, "write");
+                    team_keep_here(&paths, &w, &sb.options()).unwrap().unwrap();
+                }
+                let left: &[&str] = if keeps { &[] } else { &[mine] };
+                // Then nothing is left where the team's file came from.
+                for name in ["pg", "live"] {
+                    let _ = fs::remove_file(w.join(format!("queries/{name}/a.sql")));
+                }
+                for _ in 0..2 {
+                    synced(&sb, &w);
+                    assert_eq!(held(&sb, &w), left, "{case}");
+                    assert!(!has(&sb, &[mine]), "{case}");
+                }
+                assert_eq!(team_has(&sb, last), ["b.sql", "c.sql"], "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_of_the_user_s_holds_for_what_moves_below_it() {
+        for (name, at, rules) in [
+            ("scratch", RULES, "queries/scratch/\n"),
+            ("scratch", ".git/info/exclude", "queries/scratch/\n"),
+            ("scratch-wal", RULES, "queries/scratch-wal/\n*-wal\n"),
+            ("scratch-wal", ".git/info/exclude", "queries/scratch-wal/\n"),
+        ] {
+            let sb = Sandbox::new();
+            let w = called(&sb, SIDE, "pg");
+            write(&w, at, rules);
+            write(&w, "queries/pg/a.sql", "the team's\n");
+            synced(&sb, &w);
+            rename_from(&sb, &w, "pg", name);
+            let there = format!("queries/{name}/a.sql");
+            write(&w, &there, "edited in private\n");
+            for _ in 0..2 {
+                synced(&sb, &w);
+                assert!(!has(&sb, &[&there]), "{at}: {name}");
+                assert!(w.join(&there).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_folder_in_such_a_folder_is_not_private_after_the_rename() {
+        for shared in [false, true] {
+            let sb = Sandbox::new();
+            let w = called(&sb, SIDE, "trade-journal");
+            if shared {
+                write(&w, "queries/trade-journal/shared.sql", "the team's\n");
+                sb.git(&w, &["add", "-f", "queries/trade-journal/shared.sql"]);
+            }
+            write(&w, "queries/trade-journal/sub/own.sql", "mine\n");
+            synced(&sb, &w);
+            rename_from(&sb, &w, "trade-journal", "live");
+            write(&w, "queries/live/sub/later.sql", "later\n");
+            stays(&sb, &w, &["queries/live/sub/own.sql"]);
+            assert!(has(&sb, &["queries/live/sub/later.sql"]), "{shared}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn renames_among_side_names_ask_the_same_and_lose_nothing() {
+        for names in [
+            &["a-journal", "b-wal"][..],
+            &["a-journal", "b-wal", "c-shm"],
+            &["a-journal", "a-JOURNAL"],
+        ] {
+            let sb = Sandbox::new();
+            let w = called(&sb, SIDE, names[0]);
+            let at = |name: &str, file: &str| format!("queries/{name}/{file}");
+            write(&w, &at(names[0], "shared.sql"), "the team's\n");
+            sb.git(&w, &["add", "-f", &at(names[0], "shared.sql")]);
+            write(&w, &at(names[0], "own.sql"), "mine\n");
+            write(&w, &at(names[0], "ledger"), "mine\n");
+            synced(&sb, &w);
+            for pair in names.windows(2) {
+                rename_from(&sb, &w, pair[0], pair[1]);
+            }
+            let last = names[names.len() - 1];
+            synced(&sb, &w);
+            assert!(held(&sb, &w).contains(&at(last, "own.sql")), "{names:?}");
+            assert_eq!(team_has(&sb, last), ["shared.sql"], "{names:?}");
+            assert_eq!(team_has(&sb, names[0]), [""; 0]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_team_s_file_that_became_a_link_after_the_rename_is_not_followed() {
+        let sb = Sandbox::new();
+        let w = called(&sb, SIDE, "pg");
+        for name in ["a.sql", "b.sql", "c.sql"] {
+            write(&w, &format!("queries/pg/{name}"), "the team's\n");
+        }
+        synced(&sb, &w);
+        rename_from(&sb, &w, "pg", "trade-journal");
+        let link = w.join("queries/trade-journal/a.sql");
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", &link).unwrap();
+        stays(&sb, &w, &[]);
+        assert_eq!(team_has(&sb, "trade-journal"), ["b.sql", "c.sql"]);
+        assert!(link.is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_that_fails_leaves_the_followers_for_the_next_sync() {
+        let sb = Sandbox::new();
+        let w = called(&sb, SIDE, "pg");
+        write(&w, "queries/pg/a.sql", "the team's\n");
+        synced(&sb, &w);
+        rename_from(&sb, &w, "pg", "trade-journal");
+        let body = "case \" $* \" in *' commit '*) exit 1;; esac\nexec \"$real\" \"$@\"";
+        sync(&sb, &w, &sb.wrapped(body)).unwrap_err();
+        let staged = sb.git(&w, &["diff", "--cached", "--name-only"]);
+        assert!(!staged.contains("trade-journal"), "{staged}");
+        stays(&sb, &w, &[]);
+        assert_eq!(team_has(&sb, "trade-journal"), ["a.sql"]);
+        assert_eq!(team_has(&sb, "pg"), [""; 0]);
     }
 
     #[cfg(unix)]
