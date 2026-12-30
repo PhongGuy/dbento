@@ -4,9 +4,8 @@
 
 use super::known_hosts::{self, Identity, KnownFile, Verdict};
 use super::prompt::SshPrompter;
-use super::{
-    HostKey, HostKeyStatus, ResolvedSsh, SshHome, SshHop, SshResolveError, auth, resolve_ssh,
-};
+use super::resolve::resolve_ungated;
+use super::{HostKey, HostKeyStatus, ResolvedSsh, SshHome, SshHop, SshResolveError, auth};
 use crate::paths::StatePaths;
 use crate::pool::Reusable;
 use crate::proxy_route::{PROXY_CONNECT_TIMEOUT, ProxyRoute};
@@ -496,6 +495,7 @@ impl SshChainCheck {
         SshLink::open(conn, resolved, env, secrets, None)
             .await
             .map(SshChainCheck)
+            .map_err(|e| e.withheld(conn))
     }
 
     /// [`SshChainCheck::open`] with `prompter` answering keyboard-interactive questions.
@@ -510,6 +510,7 @@ impl SshChainCheck {
         SshLink::open(conn, resolved, env, secrets, Some(&prompter))
             .await
             .map(SshChainCheck)
+            .map_err(|e| e.withheld(conn))
     }
 
     /// Opens a channel to `host`:`port` on the final session, writes `send` and returns the
@@ -549,9 +550,12 @@ pub async fn ssh_channel_check(
     host: &str,
     port: u16,
 ) -> Result<(), ConnectError> {
-    let resolved = resolved(ws, conn, env)?;
-    let link = SshLink::open(conn, &resolved, env, secrets, None).await?;
-    link.channel(host, port).await.map(drop)
+    let opened = async {
+        let resolved = resolved(ws, conn, env)?;
+        let link = SshLink::open(conn, &resolved, env, secrets, None).await?;
+        link.channel(host, port).await.map(drop)
+    };
+    opened.await.map_err(|e: ConnectError| e.withheld(conn))
 }
 
 /// Walks the route outermost first and judges each server's key by the same rules as
@@ -563,7 +567,7 @@ pub async fn probe_host_key(
     env: &SshEnv,
     secrets: &SshSecrets,
 ) -> Result<HostKeyStatus, ConnectError> {
-    let resolved = resolved(ws, conn, env)?;
+    let resolved = resolved(ws, conn, env).map_err(|e| e.withheld(conn))?;
     // A key the gate refused comes back as its refusal error, which the probe reports as a
     // status; only a failure unrelated to the key stays an error.
     let probed = async {
@@ -582,7 +586,7 @@ pub async fn probe_host_key(
         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
         Ok::<_, ConnectError>(())
     };
-    match probed.await {
+    match probed.await.map_err(|e| e.withheld(conn)) {
         Ok(()) => Ok(HostKeyStatus::Trusted),
         Err(ConnectError::SshHostKeyUnknown { key, .. }) => Ok(HostKeyStatus::Unknown(key)),
         Err(ConnectError::SshHostKeyChanged {
@@ -767,8 +771,11 @@ pub(crate) fn resolved(
     conn: &ConnectionConfig,
     env: &SshEnv,
 ) -> Result<ResolvedSsh, ConnectError> {
-    resolve_ssh(conn, ws.dir(), env.home()).map_err(|e| match e {
+    // The kinds are told apart here, and the caller's gate then withholds their words.
+    resolve_ungated(conn, ws.dir(), env.home()).map_err(|e| match e {
+        SshResolveError::LoginInField { field } => ConnectError::LoginInField { field },
         SshResolveError::Unsupported { .. }
+        | SshResolveError::Withheld { .. }
         | SshResolveError::Jump { .. }
         | SshResolveError::NoSsh => ConnectError::SshUnsupported {
             message: e.to_string(),
