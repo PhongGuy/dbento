@@ -321,3 +321,22 @@ mod dynamo {
         assert!(!of(signed("eu-west-1", AwsWho::Rotating)).is_known());
     }
 }
+
+#[test]
+fn a_route_is_masked_only_with_a_flagged_field() {
+    let (_d, store) = store();
+    // The `:` came from the user's own SSH config; nothing in dbento.toml is flagged.
+    let r = through(&["o:p@one:22"], "ops:team@bastion:22", None);
+    assert_eq!(
+        store.target_of(&tunnelled(), &r).unwrap().display(),
+        "u@db:5432/d through o:p@one:22, ops:team@bastion:22"
+    );
+    let flagged = conn(
+        "engine = \"postgres\"\nhost = \"db\"\nuser = \"u\"\ndatabase = \"d\"\n\
+         ssh = { host = \"bastion\", user = \"ops:team\" }",
+    );
+    assert_eq!(
+        store.target_of(&flagged, &r).unwrap().display(),
+        "u@db:5432/d through (withheld)@one:22, (withheld)@bastion:22 (withheld: `ssh.user` of `c` in dbento.toml)"
+    );
+}

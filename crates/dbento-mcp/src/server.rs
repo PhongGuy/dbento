@@ -9,9 +9,9 @@ use std::time::Duration;
 use dbento_core::ai_policy::{AiTuningPolicy, WorkspacePolicy};
 use dbento_core::{
     ColumnMeta, ConnectionConfig, Databases, Engine, EnvTargets, FileEnvTargets, HintAudience,
-    RelationKind, RelationRef, SecretStore, SessionOptions, SshEnv, SshSecrets, StatePaths,
-    Workspace, ai_session_secrets, connect, proxy_secret_for, resolve_key_passphrase,
-    secret_hint_for, ssh_secrets_for,
+    LoginFieldKind, RelationKind, RelationRef, SecretStore, SessionOptions, SshEnv, SshSecrets,
+    StatePaths, Workspace, ai_session_secrets, connect, proxy_secret_for, resolve_key_passphrase,
+    secret_hint_for, shown_field, ssh_secrets_for,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
@@ -168,7 +168,9 @@ impl ConnectionInfo {
             read_only_enforcement,
             session,
             production: c.is_production(),
-            folder: c.folder().map(ToString::to_string),
+            folder: c
+                .folder()
+                .map(|f| shown_field(LoginFieldKind::Name, f.as_str()).into_owned()),
             parent: c.parent().map(ToOwned::to_owned),
             databases: c.databases().map(|d| match d {
                 Databases::All => "all",

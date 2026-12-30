@@ -14,7 +14,7 @@ fn forced() -> SessionOptions {
 
 fn open_message(e: Result<Session, ConnectError>) -> String {
     match e {
-        Err(ConnectError::Open { message }) => message,
+        Err(ConnectError::Open { message, .. }) => message,
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("connected"),
     }

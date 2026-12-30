@@ -6,7 +6,9 @@
 
 use super::jump::{build_chain, parse_entries};
 use super::{config_read, openssh, ssh_g};
+use crate::session::withheld::{SSH_SETTINGS, first_flagged};
 use crate::workspace::{ConnectionConfig, JumpSpec, SshAuth, SshConfig, Workspace};
+use dbento_workspace::{FieldKind, shown};
 use ssh2_config::{HostParams, SshConfig as OpenSshConfig};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -265,11 +267,61 @@ pub enum SshResolveError {
         /// `ssh.host` as written.
         alias: String,
     },
+    /// `ssh.host` holds what looks like a login, which `ssh` would never look up.
+    #[error(
+        "`{field}` looks like it holds a login. Keep only the address there; a password belongs in the keychain, never in dbento.toml."
+    )]
+    LoginInField {
+        /// The field's key in `dbento.toml`, never its value.
+        field: &'static str,
+    },
+    /// Any other failure on a connection with a field that may hold a login: `ssh` and its config
+    /// may repeat that field, so nothing they said is shown.
+    #[error("{reason} {}", crate::session::withheld::because(field))]
+    Withheld {
+        /// The flagged field's key in `dbento.toml`, never its value.
+        field: &'static str,
+        /// What failed, in fixed words.
+        reason: &'static str,
+    },
+}
+
+impl SshResolveError {
+    /// This error as `conn` may show it: unchanged, or without its words when a field is flagged.
+    fn withheld(self, conn: &ConnectionConfig) -> SshResolveError {
+        let Some(field) = first_flagged(conn) else {
+            return self;
+        };
+        match self {
+            SshResolveError::NoSsh
+            | SshResolveError::LoginInField { .. }
+            | SshResolveError::Withheld { .. } => self,
+            SshResolveError::Unsupported { .. }
+            | SshResolveError::Config { .. }
+            | SshResolveError::OpenSsh { .. }
+            | SshResolveError::Jump { .. }
+            | SshResolveError::BadHost { .. } => SshResolveError::Withheld {
+                field,
+                reason: SSH_SETTINGS,
+            },
+        }
+    }
 }
 
 /// Merges `conn`'s `ssh` table with `home`'s `~/.ssh/config`, failing closed on any construct
-/// dbento cannot honour. Relative key paths are read against `ws_dir`.
+/// dbento cannot honour. Relative key paths are read against `ws_dir`. While a field of `conn` may
+/// hold a login, no error quotes `ssh` or its config.
 pub fn resolve_ssh(
+    conn: &ConnectionConfig,
+    ws_dir: &Path,
+    home: &SshHome,
+) -> Result<ResolvedSsh, SshResolveError> {
+    resolve_ungated(conn, ws_dir, home).map_err(|e| e.withheld(conn))
+}
+
+/// [`resolve_ssh`] with its errors as they come, for a caller that tells their kinds apart and
+/// withholds their words itself.
+pub(crate) fn resolve_ungated(
     conn: &ConnectionConfig,
     ws_dir: &Path,
     home: &SshHome,
@@ -505,8 +557,13 @@ fn resolve_with_openssh(
     let deadline = Instant::now() + budget;
     let alias = ssh.host();
     if !openssh::valid_alias(alias) {
-        return Err(SshResolveError::BadHost {
-            alias: alias.to_owned(),
+        let holds_login = shown(FieldKind::SshHost, alias) != alias;
+        return Err(if holds_login {
+            SshResolveError::LoginInField { field: "ssh.host" }
+        } else {
+            SshResolveError::BadHost {
+                alias: alias.to_owned(),
+            }
         });
     }
     let failed = |alias: &str, message: String| SshResolveError::OpenSsh {
@@ -636,8 +693,9 @@ pub fn ssh_warnings(ws: &Workspace, home: &SshHome) -> Vec<String> {
             let path = Path::new(written);
             (path.is_absolute() && !path.starts_with(&home.dir)).then(|| {
                 format!(
-                    "connection `{}`: ssh identity_file `{written}` is an absolute path outside the home directory, so it will not resolve on another machine; use a path under ~/ instead",
-                    conn.name()
+                    "connection `{}`: ssh identity_file `{}` is an absolute path outside the home directory, so it will not resolve on another machine; use a path under ~/ instead",
+                    conn.name(),
+                    shown(FieldKind::Path, written)
                 )
             })
         })
@@ -696,6 +754,65 @@ pub(super) fn expand_key(written: &str, home: &SshHome, ws_dir: &Path) -> PathBu
     match written.strip_prefix("~/") {
         Some(rest) => home.dir.join(rest),
         None => ws_dir.join(written),
+    }
+}
+
+#[cfg(test)]
+mod withheld_tests {
+    use super::SshResolveError as E;
+    use crate::{ConnectionConfig, Workspace};
+    use std::path::{Path, PathBuf};
+
+    fn conn(user: &str) -> ConnectionConfig {
+        let text = format!(
+            "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"{user}\"\nssh = {{ host = \"b\" }}\n"
+        );
+        let ws = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text);
+        ws.unwrap_or_else(|e| panic!("{e}"))
+            .declared("c")
+            .unwrap_or_else(|| panic!("c is declared"))
+            .clone()
+    }
+
+    #[test]
+    fn no_resolve_error_keeps_its_message() {
+        let c = || "u:hunter2@h".to_owned();
+        let told = [
+            E::Unsupported {
+                alias: c(),
+                construct: "Match",
+                file: c().into(),
+                by_ssh: false,
+            },
+            E::Config {
+                path: c().into(),
+                line: Some(1),
+                keyword: Some(c()),
+                message: c(),
+            },
+            E::OpenSsh {
+                alias: c(),
+                program: c().into(),
+                message: c(),
+            },
+            E::Jump {
+                alias: c(),
+                message: c(),
+            },
+            E::BadHost { alias: c() },
+        ];
+        for e in told {
+            assert_eq!(e.clone().withheld(&conn("app")), e, "nothing is flagged");
+            let shown = e.withheld(&conn("app:hunter2"));
+            assert_eq!(
+                shown.to_string(),
+                "the SSH settings could not be read. The error message is withheld, because `user` may hold a password."
+            );
+            assert!(!format!("{shown:?}").contains("hunter2"), "{shown:?}");
+        }
+        for e in [E::NoSsh, E::LoginInField { field: "ssh.host" }] {
+            assert_eq!(e.clone().withheld(&conn("app:hunter2")), e);
+        }
     }
 }
 

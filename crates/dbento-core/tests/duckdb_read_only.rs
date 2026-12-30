@@ -137,7 +137,7 @@ async fn an_untrusted_read_only_open_beside_a_writer_is_refused() {
     let fx = duckdb_fixture(SETUP, "");
     let w = fx.session(SessionOptions::default()).await;
     match fx.try_session_of("duck", forced(false)).await {
-        Err(ConnectError::Open { message }) => {
+        Err(ConnectError::Open { message, .. }) => {
             assert!(
                 message.contains("already open read-write in this process"),
                 "{message}"
