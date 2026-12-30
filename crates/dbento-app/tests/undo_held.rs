@@ -147,8 +147,49 @@ fn undo_in_the_inspector_names_the_grids_open_cell(cx: &mut TestAppContext) {
     assert!(opens.unwrap(), "the cell editor opens");
     step_in(cx, &o, &form, Box::new(UndoEdit));
     let says = notice(cx, &o).unwrap_or_default();
-    assert!(says.contains("the open field \"name\"."), "{says}");
+    assert_eq!(
+        says,
+        "Undo waits for the open field \"name\". Stage it or press Escape in it first."
+    );
     assert_eq!(staged(cx, &o), 1);
+}
+
+// Only text that cannot be staged needs correcting, and only the first field named decides.
+#[gpui_kit::test]
+fn text_that_could_be_staged_is_not_called_wrong(cx: &mut TestAppContext) {
+    let o = browsing(cx, T);
+    stage(cx, &o);
+    let form = inspect(cx, &o);
+    for (col, name, text) in [(1usize, "name", "q"), (2, "pic", "\\x0a")] {
+        click_id(cx, o.win, ("inspector-value", col));
+        type_text(cx, &o, text);
+        step_in(cx, &o, &form, Box::new(UndoEdit));
+        let says = format!(
+            "Undo waits for the open field \"{name}\". Stage it or press Escape in it first."
+        );
+        assert_eq!(notice(cx, &o), Some(says));
+        cx.update_window(o.win, |_, w, cx| {
+            form.update(cx, |f, cx| f.finish_edit(false, w, cx))
+        })
+        .unwrap();
+    }
+    assert_eq!(staged(cx, &o), 1);
+
+    click_id(cx, o.win, ("inspector-value", 2usize));
+    type_text(cx, &o, "zz");
+    let pane = pane(cx, &o);
+    let opens = cx.update_window(o.win, |_, w, cx| {
+        pane.update(cx, |p, cx| p.begin_edit(1, 2, w, cx))
+    });
+    assert!(opens.unwrap(), "the cell editor opens");
+    step_in(cx, &o, &form, Box::new(UndoEdit));
+    assert_eq!(
+        notice(cx, &o).as_deref(),
+        Some(
+            "Undo waits for the open field \"name\" and 1 more. Stage them or press Escape in \
+             them first."
+        )
+    );
 }
 
 #[gpui_kit::test]

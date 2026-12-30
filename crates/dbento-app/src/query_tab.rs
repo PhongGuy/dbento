@@ -2035,7 +2035,7 @@ impl QueryTab {
         self.discarding = Some(id);
         let spec = Ask {
             title: title.into(),
-            detail: Some("They have not been saved to the database.".into()),
+            detail: Some("Not saved to the database yet.".into()),
             sql: None,
             language: "sql",
             choices: vec![
