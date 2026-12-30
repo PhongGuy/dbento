@@ -717,7 +717,9 @@ impl CellTest {
             Form::Stamp(_) => FilterTimes::Stamp,
             Form::IsoDate if kind != Kind::Loose => FilterTimes::Stamp,
             _ if lite && (base == "date" || STAMP_TYPES.contains(&base)) => FilterTimes::Text,
-            _ => FilterTimes::None,
+            Form::Plain | Form::Padded | Form::IsoDate | Form::AmongText | Form::Uuid => {
+                FilterTimes::None
+            }
         };
         let text = matches!(kind, Kind::Text { .. } | Kind::Loose);
         FilterAccepts {

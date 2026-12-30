@@ -669,7 +669,14 @@ fn a_timestamp_reads_a_space_and_a_t_alike_and_missing_parts_as_zero() {
         Engine::Mongodb => format!("ISODate('{day}T{time}.000Z')"),
         Engine::Surrealdb => format!("{day}T{time}.000000000Z"),
         Engine::S3 => format!("{day}T{time}Z"),
-        _ => format!("{day} {time}"),
+        Engine::Postgres
+        | Engine::Sqlite
+        | Engine::Mysql
+        | Engine::Mssql
+        | Engine::Duckdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::Libsql => format!("{day} {time}"),
     };
     let lettered = [
         Clock(Engine::Mongodb, "date", None),
