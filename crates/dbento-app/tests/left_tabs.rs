@@ -7,9 +7,13 @@ use dbento_app::app::{AppPaths, LeftOutTab, SavedState, TabState, TableState, Wo
 use dbento_app::connection_dialog::Field;
 use dbento_app::drafts::{Draft, Drafts};
 use dbento_app::launch::Target;
+use dbento_app::palette::PaletteCommand;
 use dbento_app::persist::{load_json, save_json};
-use dbento_app::restore::{left_out, left_out_notice, plan_restore, rename_left_out};
-use dbento_app::shell::Shell;
+use dbento_app::restore::{
+    discard_question, left_out, left_out_notice, plan_restore, rename_left_out,
+};
+use dbento_app::shell::{STALE_DIALOG, Shell};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 fn tab(conn: &str, draft: &str, number: Option<usize>) -> TabState {
@@ -99,32 +103,67 @@ fn the_notice_counts_what_is_new_and_names_three_connections() {
         says(&["orders"]).as_deref(),
         Some(
             "1 tab was left closed because the connection \"orders\" is not in this workspace. \
-             It comes back when the connection does."
+             It comes back when the connection does. To discard it, use \"Discard left-closed \
+             tabs\" in the command palette."
         )
     );
     assert_eq!(
         says(&["orders", "orders"]).as_deref(),
         Some(
             "2 tabs were left closed because the connection \"orders\" is not in this workspace. \
-             They come back when it does."
+             They come back when it does. To discard them, use \"Discard left-closed tabs\" in \
+             the command palette."
         )
     );
     assert_eq!(
         says(&["a", "b", "a"]).as_deref(),
         Some(
             "3 tabs were left closed because the connections \"a\" and \"b\" are not in this \
-             workspace. They come back when their connections do."
+             workspace. They come back when their connections do. To discard them, use \
+             \"Discard left-closed tabs\" in the command palette."
         )
     );
     assert_eq!(
         says(&["a", "b", "c", "d", "e"]).as_deref(),
         Some(
             "5 tabs were left closed because the connections \"a\", \"b\", \"c\" and 2 more are \
-             not in this workspace. They come back when their connections do."
+             not in this workspace. They come back when their connections do. To discard them, \
+             use \"Discard left-closed tabs\" in the command palette."
         )
     );
     let odd = says(&["a\n\u{202e}b"]).unwrap();
     assert!(odd.contains("\"a\\u{a}\\u{202e}b\""), "{odd}");
+}
+
+#[test]
+fn the_question_counts_the_tabs_and_names_three_connections() {
+    let asks = |conns: &[&str]| {
+        let tabs: Vec<_> = conns.iter().map(|c| left(c, "d", true)).collect();
+        discard_question(&tabs)
+    };
+    let says = |title: &str, detail: &str| Some((title.to_owned(), detail.to_owned()));
+    assert_eq!(asks(&[]), None);
+    assert_eq!(
+        asks(&["a"]),
+        says(
+            "Discard 1 closed tab?",
+            "The connection \"a\" is not in this workspace. Any unsaved SQL and table filters in \
+             this tab are deleted for good. Saved query files are kept."
+        )
+    );
+    assert_eq!(
+        asks(&["a", "b", "a"]),
+        says(
+            "Discard 3 closed tabs?",
+            "The connections \"a\" and \"b\" are not in this workspace. Any unsaved SQL and \
+             table filters in these tabs are deleted for good. Saved query files are kept."
+        )
+    );
+    let (_, many) = asks(&["a", "b", "c", "d", "e\u{202e}"]).unwrap();
+    let names = "The connections \"a\", \"b\", \"c\" and 2 more are not";
+    assert!(many.starts_with(names), "{many}");
+    let (_, odd) = asks(&["a\u{202e}b"]).unwrap();
+    assert!(odd.contains("\"a\\u{202e}b\""), "{odd}");
 }
 
 #[test]
@@ -156,7 +195,8 @@ fn an_old_session_loads_and_one_with_nothing_left_out_writes_no_new_key() {
 const LITE: &str = "[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\n";
 const ORDERS: &str = "[connections.orders]\nengine = \"sqlite\"\npath = \"orders.db\"\n";
 const ONE: &str = "1 tab was left closed because the connection \"orders\" is not in this \
-                   workspace. It comes back when the connection does.";
+                   workspace. It comes back when the connection does. To discard it, use \
+                   \"Discard left-closed tabs\" in the command palette.";
 
 struct App {
     dir: tempfile::TempDir,
@@ -203,6 +243,38 @@ impl App {
         if present(cx, self.win, "discard-close") {
             click_id(cx, self.win, "discard-close");
         }
+    }
+    // Chooses "Discard left-closed tabs" as the palette does.
+    fn discard(&self, cx: &mut TestAppContext) {
+        let shell = self.shell.clone();
+        cx.update_window(self.win, |_, w, cx| {
+            shell.update(cx, |s, cx| {
+                s.run_palette_command(PaletteCommand::DiscardLeftTabs, w, cx)
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    fn reload(&self, cx: &mut TestAppContext, conns: &[&str]) {
+        declare(self.dir.path(), conns);
+        let shell = self.shell.clone();
+        cx.update_window(self.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.reload_workspace(w, cx))
+        })
+        .unwrap();
+        settle_reload(cx, &shell);
+    }
+    // The draft ids of the tabs the saved session carries closed.
+    fn left(&self) -> Vec<String> {
+        let left = self.saved().left_out;
+        left.into_iter().map(|l| l.tab.draft).collect()
+    }
+    // The ids of the workspace's drafts on disk, sorted.
+    fn kept(&self) -> Vec<String> {
+        let drafts = self.drafts().load(&self.root());
+        let mut ids: Vec<_> = drafts.into_iter().map(|d| d.id).collect();
+        ids.sort();
+        ids
     }
     fn switch(&self, cx: &mut TestAppContext, dir: &Path) {
         let (shell, dir) = (self.shell.clone(), dir.to_path_buf());
@@ -455,4 +527,147 @@ fn another_workspace_carries_none_of_them(cx: &mut TestAppContext) {
     let there = std::fs::canonicalize(other.path()).unwrap();
     assert!(s.session(&there).unwrap().left_out.is_empty());
     assert_eq!(a.saved().left_out.len(), 1);
+}
+
+const DISCARD: &str = "discard-left-tabs";
+const KEEP: &str = "keep-left-tabs";
+const NONE_LEFT: &str = "No left-closed tabs to discard.";
+
+// Two tabs left closed on `orders`, and `d2` open on `lite`.
+fn two_left(cx: &mut TestAppContext) -> App {
+    let tabs = vec![
+        tab("orders", "d0", Some(1)),
+        tab("orders", "d1", Some(2)),
+        tab("lite", "d2", Some(3)),
+    ];
+    let drafts = [
+        ("d0", "orders", "SELECT 0", None),
+        ("d1", "orders", "SELECT 1", None),
+        ("d2", "lite", "SELECT 2", None),
+    ];
+    app(cx, &[LITE], tabs, 2, &drafts)
+}
+
+#[gpui_kit::test]
+fn the_notice_names_the_command(cx: &mut TestAppContext) {
+    let label = PaletteCommand::DiscardLeftTabs.label();
+    assert_eq!(label, "Discard left-closed tabs\u{2026}");
+    assert!(PaletteCommand::ALL.contains(&PaletteCommand::DiscardLeftTabs));
+    let a = app(cx, &[LITE], vec![tab("orders", "d0", None)], 0, &[]);
+    let says = a.notice(cx).unwrap_or_default();
+    let named = format!("\"{}\"", label.trim_end_matches('\u{2026}'));
+    assert!(says.contains(&named), "{says}");
+}
+
+#[gpui_kit::test]
+fn discarding_left_tabs_removes_their_drafts_and_they_stay_gone(cx: &mut TestAppContext) {
+    let mut a = two_left(cx);
+    let q = a.dir.path().join("queries/orders/q.sql");
+    std::fs::create_dir_all(q.parent().unwrap()).unwrap();
+    std::fs::write(&q, "SELECT 'saved'").unwrap();
+    a.discard(cx);
+    let detail = label_of(cx, a.win, "confirm-detail").unwrap_or_default();
+    assert!(detail.contains("\"orders\" is not in"), "{detail}");
+    assert_eq!(
+        a.kept(),
+        ["d0", "d1", "d2"],
+        "nothing goes before the answer"
+    );
+    click_id(cx, a.win, DISCARD);
+    assert!(a.left().is_empty());
+    assert_eq!(a.kept(), ["d2"], "the open tab keeps its draft");
+    assert!(q.exists(), "saved queries stay");
+    assert_eq!(a.tabs(cx).len(), 1);
+    a.discard(cx);
+    assert!(!present(cx, a.win, DISCARD), "nothing is left to ask about");
+    assert_eq!(a.notice(cx).as_deref(), Some(NONE_LEFT));
+    a.restart(cx, &[LITE, ORDERS]);
+    let texts: Vec<_> = a.tabs(cx).into_iter().map(|t| t.1).collect();
+    assert_eq!(texts, ["SELECT 2"]);
+}
+
+#[gpui_kit::test]
+fn keep_discards_nothing(cx: &mut TestAppContext) {
+    let a = two_left(cx);
+    let nothing_gone = |a: &App| {
+        assert_eq!(a.left(), ["d0", "d1"]);
+        assert_eq!(a.kept(), ["d0", "d1", "d2"]);
+    };
+    a.discard(cx);
+    click_id(cx, a.win, KEEP);
+    assert!(!present(cx, a.win, "confirm-dialog"));
+    nothing_gone(&a);
+    for key in ["escape", "enter"] {
+        a.discard(cx);
+        assert!(present(cx, a.win, DISCARD), "{key}");
+        cx.update_window(a.win, |_, w, cx| w.press(key, cx))
+            .unwrap();
+        assert!(!present(cx, a.win, "confirm-dialog"), "{key}");
+        nothing_gone(&a);
+    }
+}
+
+#[gpui_kit::test]
+fn a_connection_back_while_asking_keeps_its_tabs(cx: &mut TestAppContext) {
+    let tabs = vec![tab("orders", "d0", None), tab("gone", "d1", None)];
+    let drafts = [
+        ("d0", "orders", "SELECT 0", None),
+        ("d1", "gone", "SELECT 1", None),
+    ];
+    let mut a = app(cx, &[LITE], tabs, 0, &drafts);
+    a.discard(cx);
+    assert!(present(cx, a.win, DISCARD));
+    a.reload(cx, &[LITE, ORDERS]);
+    click_id(cx, a.win, DISCARD);
+    assert_eq!(a.left(), ["d0"]);
+    assert_eq!(a.kept(), ["d0"]);
+    a.discard(cx);
+    assert!(!present(cx, a.win, DISCARD), "orders resolves");
+    assert_eq!(a.notice(cx).as_deref(), Some(NONE_LEFT));
+    a.restart(cx, &[LITE, ORDERS]);
+    assert_eq!(a.tabs(cx)[0].1, "SELECT 0");
+}
+
+#[gpui_kit::test]
+fn another_workspace_while_asking_discards_nothing(cx: &mut TestAppContext) {
+    let a = two_left(cx);
+    let other = tempfile::tempdir().unwrap();
+    declare(other.path(), &[LITE]);
+    a.discard(cx);
+    assert!(present(cx, a.win, DISCARD));
+    a.switch(cx, other.path());
+    click_id(cx, a.win, DISCARD);
+    assert_eq!(a.notice(cx).as_deref(), Some(STALE_DIALOG));
+    assert_eq!(a.left(), ["d0", "d1"]);
+    assert_eq!(a.kept(), ["d0", "d1", "d2"]);
+}
+
+#[gpui_kit::test]
+fn a_left_tab_without_a_draft_is_discarded(cx: &mut TestAppContext) {
+    let mut a = app(cx, &[LITE], vec![tab("orders", "d0", Some(1))], 0, &[]);
+    assert_eq!(a.left(), ["d0"]);
+    a.discard(cx);
+    click_id(cx, a.win, DISCARD);
+    assert!(a.left().is_empty());
+    a.restart(cx, &[LITE, ORDERS]);
+    assert!(a.tabs(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_draft_that_cannot_be_removed_keeps_its_tab(cx: &mut TestAppContext) {
+    let a = two_left(cx);
+    // A folder in the draft's place is the one failure every platform gives.
+    let stuck = a.drafts().path_of("d0").unwrap();
+    std::fs::remove_file(&stuck).unwrap();
+    std::fs::create_dir(&stuck).unwrap();
+    a.discard(cx);
+    click_id(cx, a.win, DISCARD);
+    let one = "1 closed tab could not be discarded.";
+    assert_eq!(a.notice(cx).as_deref(), Some(one));
+    assert_eq!(a.left(), ["d0"], "the other one is gone");
+    assert_eq!(a.kept(), ["d2"]);
+    std::fs::remove_dir(&stuck).unwrap();
+    a.discard(cx);
+    click_id(cx, a.win, DISCARD);
+    assert!(a.left().is_empty(), "a second try takes it");
 }

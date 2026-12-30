@@ -142,6 +142,7 @@ use crate::workspace_reload::{
     labelled_diff,
 };
 
+mod left_tabs;
 mod replace;
 use replace::{OPENING, field_detail, script_text, settle_all};
 
@@ -3165,6 +3166,7 @@ impl Shell {
             C::ToggleValuePanel => self.toggle_value_panel(cx),
             C::CycleAppearance => self.cycle_appearance(cx),
             C::OpenSettings => self.open_settings(window, cx),
+            C::DiscardLeftTabs => self.discard_left_tabs(window, cx),
             C::JoinTeamWorkspace => self.open_team_dialog(TeamDialogMode::Join, window, cx),
             C::TeamSignOut => self.team_sign_out(window, cx),
             C::CheckForUpdates => updates::check_now(cx),

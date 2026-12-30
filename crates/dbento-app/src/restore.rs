@@ -140,34 +140,75 @@ pub fn left_out_notice(left: &[LeftOutTab]) -> Option<String> {
     let new: Vec<&str> = (left.iter().filter(|l| !l.told))
         .map(|l| l.tab.connection.as_str())
         .collect();
-    let mut names: Vec<String> = Vec::new();
-    for conn in &new {
-        // A name is the user's text, so hidden characters in it show as escapes.
-        let name = format!("\"{}\"", display_key(conn));
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    let conns = names.len();
-    if conns > 3 {
-        names.truncate(3);
-        names.push(format!("{} more", conns - 3));
-    }
-    let list = ui::and_list(&names)?;
+    let (why, conns) = missing(&new)?;
     let left = match new.len() {
         1 => "1 tab was left closed".to_owned(),
         n => format!("{n} tabs were left closed"),
-    };
-    let why = match conns {
-        1 => format!("the connection {list} is not in this workspace"),
-        _ => format!("the connections {list} are not in this workspace"),
     };
     let back = match (new.len(), conns) {
         (1, _) => "It comes back when the connection does.",
         (_, 1) => "They come back when it does.",
         _ => "They come back when their connections do.",
     };
-    Some(format!("{left} because {why}. {back}"))
+    let them = if new.len() == 1 { "it" } else { "them" };
+    Some(format!(
+        "{left} because the {why}. {back} To discard {them}, use \"Discard left-closed tabs\" in \
+         the command palette."
+    ))
+}
+
+// Says the connections `conns` names are not here, up to three by name, and counts them; None
+// for none.
+fn missing(conns: &[&str]) -> Option<(String, usize)> {
+    let mut names: Vec<String> = Vec::new();
+    for conn in conns {
+        // A name is the user's text, so hidden characters in it show as escapes.
+        let name = format!("\"{}\"", display_key(conn));
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let count = names.len();
+    if count > 3 {
+        names.truncate(3);
+        names.push(format!("{} more", count - 3));
+    }
+    let list = ui::and_list(&names)?;
+    let why = match count {
+        1 => format!("connection {list} is not in this workspace"),
+        _ => format!("connections {list} are not in this workspace"),
+    };
+    Some((why, count))
+}
+
+/// The tabs of `left` a discard takes: those whose connection does not resolve now.
+pub fn discardable(left: &[LeftOutTab], resolves: impl Fn(&str) -> bool) -> Vec<LeftOutTab> {
+    let gone = left.iter().filter(|l| !resolves(&l.tab.connection));
+    gone.cloned().collect()
+}
+
+/// The title and detail that ask before the tabs of `left` are discarded; None for none.
+pub fn discard_question(left: &[LeftOutTab]) -> Option<(String, String)> {
+    let conns: Vec<&str> = left.iter().map(|l| l.tab.connection.as_str()).collect();
+    let (why, _) = missing(&conns)?;
+    let (title, these) = match left.len() {
+        1 => ("Discard 1 closed tab?".to_owned(), "this tab"),
+        n => (format!("Discard {n} closed tabs?"), "these tabs"),
+    };
+    let detail = format!(
+        "The {why}. Any unsaved SQL and table filters in {these} are deleted for good. \
+         Saved query files are kept."
+    );
+    Some((title, detail))
+}
+
+/// The warning for `n` tabs whose drafts could not be removed; None for none.
+pub fn not_discarded(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("1 closed tab could not be discarded.".to_owned()),
+        n => Some(format!("{n} closed tabs could not be discarded.")),
+    }
 }
 
 /// Points the tabs of `left` on connection `old`, or on a database of it, at `new`, as a
