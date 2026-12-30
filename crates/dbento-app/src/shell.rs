@@ -144,13 +144,15 @@ use crate::workspace_reload::{
 };
 
 mod at_stake;
+mod end_tabs;
 mod focus;
 mod left_tabs;
 mod quit;
 mod replace;
 use at_stake::{Leaving, Stakes};
+use end_tabs::TabClose;
 use focus::FocusRepair;
-use replace::{OPENING, field_detail, script_text, settle, settle_all};
+use replace::{Exit, OPENING, script_text};
 
 /// The database a Postgres Test opens when the form names none: every server has it.
 const TEST_DATABASE_POSTGRES: &str = crate::connection_dialog::POSTGRES_DATABASE;
@@ -816,10 +818,11 @@ pub struct Shell {
     txn_quit_rollback: bool,
     // The next close request skips the transaction question; closing rolls back instead.
     txn_waived: bool,
-    // The file the operating system asked to open, waiting on the question whose serial is
-    // `os_open_question`; a later request while that question is up replaces the path.
+    // The transaction question is about the file in `os_open_pending`.
+    txn_os_open: bool,
+    // The file the operating system asked to open, waiting on a question that says `os_open` or
+    // on the transaction question; a later request while either is up replaces the path.
     os_open_pending: Option<PathBuf>,
-    os_open_question: Option<u64>,
     close_confirmed: bool,
     // What Close on the window close question agreed to lose, until the close it starts reads it.
     close_agreed: Option<Stakes>,
@@ -1136,8 +1139,8 @@ impl Shell {
             txn_asking: false,
             txn_quit_rollback: false,
             txn_waived: false,
+            txn_os_open: false,
             os_open_pending: None,
-            os_open_question: None,
             close_confirmed: false,
             close_agreed: None,
             form_dialog: DialogSlot::default(),
@@ -1232,7 +1235,8 @@ impl Shell {
         let waived = std::mem::take(&mut self.txn_waived) || self.txn_quit_rollback;
         let open = open_txns(self.tabs.iter(), cx);
         if !waived && !open.is_empty() {
-            self.ask_txn(open, QUIT_ACTION, window, cx, |shell, window, cx| {
+            self.ask_txn(open, QUIT_ACTION, window, cx, move |shell, window, cx| {
+                shell.close_agreed = agreed;
                 shell.title_close(window, cx)
             });
             return false;
@@ -1349,6 +1353,7 @@ impl Shell {
         self.asking = Some(Question {
             serial,
             window_close: false,
+            os_open: false,
             dialog,
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -3540,85 +3545,9 @@ impl Shell {
     /// open transaction is committed or rolled back before any of that. An edited saved
     /// query is offered Save, which writes the file and closes only once it is written.
     pub fn close_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(ix) else {
-            return;
-        };
-        // An open transaction is settled first; the close then asks its own questions again.
-        if txn_open(tab, cx) {
-            let id = tab.entity_id();
-            return self.ask_txn(
-                vec![tab.clone()],
-                "Closing the tab",
-                window,
-                cx,
-                move |shell, window, cx| {
-                    if let Some(ix) = shell.tabs.iter().position(|t| t.entity_id() == id) {
-                        shell.close_tab_at(ix, window, cx);
-                    }
-                },
-            );
+        if let Some(tab) = self.tabs.get(ix) {
+            self.close_tab_asked(tab.entity_id(), None, window, cx);
         }
-        let fields = settle_all(std::iter::once(tab), window, cx);
-        let fields = field_detail("Closing the tab", fields);
-        let edited = tab.read(cx).edited(cx);
-        let binding = binding_of(tab, cx);
-        // Closing a tab answers its open apply prompt with a roll back, so it asks nothing more.
-        let staged = if tab.read(cx).apply_dialog_open() {
-            0
-        } else {
-            staged_count(tab, cx)
-        };
-        let running = running_detail("Closing", &running_titles(std::iter::once(tab), cx));
-        let unsaved = edited.then(|| unsaved_detail(binding.as_ref()));
-        let drafts = draft_detail(
-            "Closing the tab",
-            self.value_panel.read(cx).drafts_for(tab.entity_id()),
-        );
-        let rest = [drafts, fields, running, unsaved];
-        if staged == 0 && rest.iter().all(Option::is_none) {
-            return self.remove_tab(ix, window, cx);
-        }
-        let save = edited && binding.is_some();
-        // Beside Save, the button names what happens to the SQL that Save would write.
-        let (title, go) = match staged {
-            0 if save => ("Close this tab?".to_owned(), "Discard"),
-            0 => ("Close this tab?".to_owned(), "Close"),
-            n => (discard_title(n), "Discard"),
-        };
-        let drops = (staged > 0).then(|| discard_drops("Closing the tab", staged));
-        let detail = (drops.into_iter())
-            .chain(rest.into_iter().flatten())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let id = tab.entity_id();
-        self.ask_or_save(
-            title,
-            detail,
-            Answers { keep: "Keep", go },
-            save,
-            window,
-            cx,
-            move |shell, save, window, cx| {
-                // Other tabs may have closed meanwhile, so find this one again by identity.
-                let Some(ix) = shell.tabs.iter().position(|t| t.entity_id() == id) else {
-                    return;
-                };
-                if save {
-                    let tab = shell.tabs[ix].clone();
-                    let Some(binding) = binding_of(&tab, cx) else {
-                        return;
-                    };
-                    shell.save_bound(&tab, &binding, window, cx);
-                    // A failed write or a conflict question leaves the SQL edited and the tab open.
-                    if tab.read(cx).edited(cx) {
-                        return;
-                    }
-                }
-                if let Some(ix) = shell.tabs.iter().position(|t| t.entity_id() == id) {
-                    shell.remove_tab(ix, window, cx);
-                }
-            },
-        );
     }
 
     /// Closes every tab except `keep` (all with None), asking once when any closing tab holds
@@ -3629,81 +3558,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let closing: Vec<&Entity<QueryTab>> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(ix, _)| Some(*ix) != keep)
-            .map(|(_, t)| t)
-            .collect();
-        // As in `close_tab_at`, open transactions are settled first and the close starts over.
-        let open = open_txns(closing.iter().copied(), cx);
-        if !open.is_empty() {
-            let keep_id = keep.and_then(|ix| self.tabs.get(ix)).map(|t| t.entity_id());
-            return self.ask_txn(
-                open,
-                "Closing these tabs",
-                window,
-                cx,
-                move |shell, w, cx| {
-                    let keep =
-                        keep_id.and_then(|id| shell.tabs.iter().position(|t| t.entity_id() == id));
-                    if keep_id.is_none() || keep.is_some() {
-                        shell.close_tabs_except(keep, w, cx);
-                    }
-                },
-            );
-        }
-        let fields = settle_all(closing.iter().copied(), window, cx);
-        let running = running_titles(closing.iter().copied(), cx);
-        // As in `close_tab_at`, a tab whose apply prompt is open rolls back without asking.
-        let staged: usize = closing
-            .iter()
-            .filter(|t| !t.read(cx).apply_dialog_open())
-            .map(|t| staged_count(t, cx))
-            .sum();
-        let edited = closing.iter().filter(|t| t.read(cx).edited(cx)).count();
-        let ids: Vec<EntityId> = closing.iter().map(|t| t.entity_id()).collect();
         let keep = keep.and_then(|ix| self.tabs.get(ix)).map(|t| t.entity_id());
-        let panel = self.value_panel.read(cx);
-        let drafts: usize = ids.iter().map(|id| panel.drafts_for(*id)).sum();
-        if staged + edited + drafts + fields == 0 && running.is_empty() {
-            return self.remove_tabs(&ids, keep, window, cx);
-        }
-        let (ask, verb) = match closing.len() {
-            1 => ("Close this tab?", "Closing the tab"),
-            _ => ("Close these tabs?", "Closing the tabs"),
-        };
-        let (title, go) = match staged {
-            0 => (ask.to_owned(), "Close"),
-            n => (discard_title(n), "Discard"),
-        };
-        let drops = (staged > 0).then(|| discard_drops(verb, staged));
-        let unsaved = match edited {
-            0 => None,
-            1 => Some("1 closing tab has SQL not saved anywhere.".to_owned()),
-            n => Some(format!("{n} closing tabs have SQL not saved anywhere.")),
-        };
-        let (drafts, fields) = (draft_detail(verb, drafts), field_detail(verb, fields));
-        let detail = [
-            drops,
-            drafts,
-            fields,
-            running_detail(verb, &running),
-            unsaved,
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
-        self.ask_once(
-            title,
-            detail,
-            Answers { keep: "Keep", go },
-            window,
-            cx,
-            move |shell, window, cx| shell.remove_tabs(&ids, keep, window, cx),
-        );
+        let ids = self.tabs.iter().map(|t| t.entity_id());
+        let ids = ids.filter(|id| Some(*id) != keep).collect();
+        self.close_tabs_asked(TabClose { ids, keep }, None, window, cx);
     }
 
     /// Drops the results of every tab but `keep` (all with None), keeping each tab, its SQL
@@ -4167,26 +4025,22 @@ impl Shell {
             if std::fs::canonicalize(dir).is_ok_and(|real| real == ws.dir()) {
                 return;
             }
-            if let Err(e) = Workspace::open(dir) {
-                self.refresh_recents();
-                cx.notify();
-                return show_error("Cannot open workspace", e.to_string(), window, cx);
+            if self.cannot_open(dir, window, cx) {
+                return;
             }
         }
         let verb = match target {
             Some(_) => "Switching workspaces",
             None => "Closing the workspace",
         };
-        // Open transactions are settled first; the switch then starts over and asks the rest.
-        let open = open_txns(self.tabs.iter(), cx);
-        if !open.is_empty() {
-            return self.ask_txn(open, verb, window, cx, move |shell, window, cx| {
-                shell.switch_to(target, window, cx)
-            });
-        }
-        self.guard_discard(verb, window, cx, move |shell, window, cx| {
-            shell.enter(target, window, cx);
-        });
+        let exit = Exit {
+            verb,
+            dir: self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()),
+            into: target.clone(),
+            os_open: false,
+            then: Box::new(move |shell, window, cx| shell.enter(target, window, cx)),
+        };
+        self.leave_workspace_for(exit, None, window, cx);
     }
 
     /// Opens `path`, handed over by the operating system, without dropping work silently:
@@ -4216,10 +4070,11 @@ impl Shell {
         if open.is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|real| real == canonical)) {
             return;
         }
-        // Only the question this method asked takes a newer path; any other question on
-        // screen keeps the user's attention and the request is dropped.
-        if let Some(q) = &self.asking {
-            if Some(q.serial) == self.os_open_question {
+        // Only a question this method asked takes a newer path; any other question on screen
+        // keeps the user's attention and the request is dropped.
+        let asking = self.asking.as_ref().map(|q| q.os_open);
+        if let Some(ours) = asking.or(self.txn_asking.then_some(self.txn_os_open)) {
+            if ours {
                 self.os_open_pending = Some(canonical);
             } else {
                 eprintln!(
@@ -4229,26 +4084,20 @@ impl Shell {
             }
             return;
         }
-        // Open transactions are settled first, as for a workspace switch; the request then
-        // starts over and asks the rest.
-        let open = open_txns(self.tabs.iter(), cx);
-        if !open.is_empty() {
-            return self.ask_txn(open, OPENING, window, cx, move |shell, window, cx| {
-                shell.open_requested(canonical, window, cx)
-            });
-        }
         // No question is up, so whatever an earlier one left behind (its Keep) is stale.
-        self.os_open_question = None;
         self.os_open_pending = Some(canonical);
-        self.guard_discard(OPENING, window, cx, |shell, window, cx| {
-            shell.os_open_question = None;
-            if let Some(p) = shell.os_open_pending.take() {
-                shell.open_file(p, window, cx);
-            }
-        });
-        if self.os_open_pending.is_some() {
-            self.os_open_question = self.asking.as_ref().map(|q| q.serial);
-        }
+        let exit = Exit {
+            verb: OPENING,
+            dir: self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()),
+            into: None,
+            os_open: true,
+            then: Box::new(|shell, window, cx| {
+                if let Some(path) = shell.os_open_pending.take() {
+                    shell.open_file(path, window, cx);
+                }
+            }),
+        };
+        self.leave_workspace_for(exit, None, window, cx);
     }
 
     fn enter(&mut self, target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
@@ -4959,6 +4808,7 @@ impl Shell {
             cx,
         );
         self.txn_asking = true;
+        self.txn_os_open = false;
         for tab in &tabs {
             let model = tab.read(cx).model().clone();
             model.update(cx, |m, cx| m.hold_txn(true, cx));
@@ -6537,59 +6387,7 @@ impl Shell {
         let Some(dir) = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()) else {
             return;
         };
-        // Open transactions on `conn` are settled first; the disconnect then starts over.
-        let on_conn = self
-            .tabs
-            .iter()
-            .filter(|t| runs_on(&t.read(cx).model().read(cx).spec().connection, conn));
-        let open = open_txns(on_conn, cx);
-        if !open.is_empty() {
-            let conn = conn.to_owned();
-            return self.ask_txn(open, "Disconnecting", window, cx, move |shell, w, cx| {
-                if shell.still_in(&dir, STALE_DIALOG, w, cx) {
-                    shell.disconnect(&conn, w, cx);
-                }
-            });
-        }
-        let ask = (format!("Disconnect {conn}?"), "Disconnect");
-        let Some((title, go, detail)) = self.retire_question(conn, ask, "Disconnecting", cx) else {
-            return self.disconnect_now(conn, cx);
-        };
-        let conn = conn.to_owned();
-        let answers = Answers { keep: "Keep", go };
-        self.ask_once(title, detail, answers, window, cx, move |shell, w, cx| {
-            if shell.still_in(&dir, STALE_DIALOG, w, cx) {
-                shell.disconnect_now(&conn, cx);
-            }
-        });
-    }
-
-    // The question before `verb` retires `conn`'s sessions, as title, button and detail, when a
-    // tab on it holds staged edits or runs a statement; `plain` is the title and button without
-    // staged edits.
-    fn retire_question(
-        &self,
-        conn: &str,
-        plain: (String, &'static str),
-        verb: &str,
-        cx: &App,
-    ) -> Option<(String, &'static str, String)> {
-        let on_conn: Vec<&Entity<QueryTab>> = self
-            .tabs
-            .iter()
-            .filter(|t| runs_on(&t.read(cx).model().read(cx).spec().connection, conn))
-            .collect();
-        let staged: usize = on_conn.iter().map(|t| staged_count(t, cx)).sum();
-        let running = running_titles(on_conn.into_iter(), cx);
-        if staged == 0 && running.is_empty() {
-            return None;
-        }
-        let ((title, go), mut parts) = match staged {
-            0 => (plain, Vec::new()),
-            n => ((discard_title(n), "Discard"), vec![discard_drops(verb, n)]),
-        };
-        parts.extend(running_detail(verb, &running));
-        Some((title, go, parts.join(" ")))
+        self.disconnect_asked(dir, conn.to_owned(), None, window, cx);
     }
 
     // Retires every runner on `conn` or its children and their catalog sessions, draining each
@@ -6791,34 +6589,9 @@ impl Shell {
     /// on success reconnects every tab writable and remembers the unlock. A refused probe
     /// reconnects the tabs read-only and says why. Nothing while an unlock is already running.
     pub fn unlock_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(file) = self.file.as_ref().filter(|f| !f.writable) else {
-            return;
-        };
-        let Some(ws) = self.workspace.clone() else {
-            return;
-        };
-        let Some(conn) = ws.connections().first().map(|c| c.name().to_owned()) else {
-            return;
-        };
-        if self.unlocking || self.closing {
-            return;
+        if let Some(dir) = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()) {
+            self.unlock_asked(dir, None, window, cx);
         }
-        let ask = (format!("Unlock {}?", display_name(&file.path)), "Unlock");
-        let Some((title, go, detail)) = self.retire_question(&conn, ask, "Unlocking", cx) else {
-            return self.unlock_now(&conn, window, cx);
-        };
-        self.ask_once(
-            title,
-            detail,
-            Answers { keep: "Keep", go },
-            window,
-            cx,
-            move |shell, window, cx| {
-                if shell.still_in(ws.dir(), STALE_DIALOG, window, cx) {
-                    shell.unlock_now(&conn, window, cx);
-                }
-            },
-        );
     }
 
     // Retires the file's sessions and probes the file once every one has closed, so no lease
@@ -10065,11 +9838,6 @@ fn display_name(path: &Path) -> String {
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
-// How many edits `tab` has staged, its apply prompt's held ones included.
-fn staged_count(tab: &Entity<QueryTab>, cx: &App) -> usize {
-    tab.read(cx).model().read(cx).edits().len()
-}
-
 // Each recent file with whether it is missing now, as when its drive is unmounted.
 fn recent_file_status(files: &[RecentFile]) -> Vec<(RecentFile, bool)> {
     files
@@ -10135,17 +9903,6 @@ fn txn_question(action: &str, titles: &[String]) -> (String, String) {
     };
     let detail = format!("{action} ends the session of {names}. Commit or roll back {its} first?");
     (title, detail)
-}
-
-// The titles of the tabs whose statement would be cancelled: one executing (fetching past
-// its cap included) or a write draining. A result parked on its rows has them on screen.
-fn running_titles<'a>(tabs: impl Iterator<Item = &'a Entity<QueryTab>>, cx: &App) -> Vec<String> {
-    tabs.filter(|t| {
-        let m = t.read(cx).model().read(cx);
-        m.running() || m.settling()
-    })
-    .map(|t| t.read(cx).title())
-    .collect()
 }
 
 // The question's sentence naming the tabs whose statements `action` cancels: both of two,
@@ -10233,6 +9990,8 @@ fn draft_detail(verb: &str, n: usize) -> Option<String> {
 struct Question {
     serial: u64,
     window_close: bool,
+    // The file in `os_open_pending` waits on it.
+    os_open: bool,
     dialog: confirm::Asked,
 }
 

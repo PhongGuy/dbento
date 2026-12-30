@@ -74,7 +74,7 @@ fn folder(cx: &mut TestAppContext, o: &Opened) -> PathBuf {
         .read_with(cx, |s, _| s.workspace().unwrap().dir().to_path_buf())
 }
 /// Parks a long read of `m` at its row cap and exports the whole of it to `out`.
-fn export_whole(cx: &mut TestAppContext, m: &Entity<TabModel>, out: PathBuf) {
+pub(crate) fn export_whole(cx: &mut TestAppContext, m: &Entity<TabModel>, out: PathBuf) {
     m.update(cx, |m, cx| {
         m.set_max_rows(Some(1_000));
         m.run(HUGE.into(), cx);
