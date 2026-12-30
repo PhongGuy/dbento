@@ -694,7 +694,8 @@ pub fn secret_hint_for(
     if !conn.engine().capabilities().password
         || !matches!(conn.secret_source(), SecretSource::Keychain)
         // A password stored now would be bound to the host that is about to be corrected.
-        || crate::session::has_host_to_correct(conn)
+        || (conn.login_fields().iter())
+            .any(|field| matches!(field.key(), "host" | "proxy.host" | "ssh.host"))
     {
         return None;
     }

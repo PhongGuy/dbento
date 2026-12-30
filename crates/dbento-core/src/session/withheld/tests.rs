@@ -382,16 +382,12 @@ fn a_withheld_sign_in_names_the_jump_host_and_the_secret() {
     let hop = auth(Some((1, 2)), vec!["--ssh-password"]).withheld(&conn);
     assert_eq!(
         hop.to_string(),
-        format!(
-            "SSH login failed: on jump host 1 of 2, the error message is withheld, because `user` may hold a password. Set it with `dbento secret set --ssh-password --jump 1 pg`"
-        )
+        "SSH login failed: on jump host 1 of 2, the error message is withheld, because `user` may hold a password. To store the SSH password, run `dbento secret set --ssh-password --jump 1 pg`"
     );
     let server = auth(None, vec!["--ssh-password", "--ssh-key-passphrase"]).withheld(&conn);
     assert_eq!(
         server.to_string(),
-        format!(
-            "SSH login failed: the error message is withheld, because `user` may hold a password. Set it with `dbento secret set pg --ssh-password`. Set it with `dbento secret set pg --ssh-key-passphrase`"
-        )
+        "SSH login failed: the error message is withheld, because `user` may hold a password. To store the SSH password, run `dbento secret set pg --ssh-password`. To store the SSH key passphrase, run `dbento secret set pg --ssh-key-passphrase`"
     );
 }
 

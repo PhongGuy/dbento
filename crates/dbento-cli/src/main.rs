@@ -735,6 +735,7 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                         jump,
                         &extra,
                     )?;
+                    secret::refuse_bad_host(&ws, &conn, secret::ssh_home().as_ref())?;
                     if let (Some(selector), Some(which)) = (jump, slot.jump()) {
                         set_jump_secret(&ws, &conn, which, &selector)?;
                         return Ok(Exit::Ok);
@@ -838,6 +839,7 @@ async fn pin_secret(ws: &Workspace, conn: &str, yes: bool) -> anyhow::Result<Exi
     let store = secret::store();
     let ssh = ssh::ssh_env();
     let env = |v: &str| std::env::var(v).ok();
+    secret::refuse_bad_host(ws, conn, ssh.as_ref().map(dbento_core::SshEnv::home))?;
     let plan = secret::plan_pin(
         ws,
         conn,

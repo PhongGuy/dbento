@@ -80,7 +80,8 @@ async fn a_refused_host_leaves_no_trace_once_corrected() {
         )
     };
     let tunnelled = |host: &str| format!("host = \"db\"\nssh = {{ host = \"{host}\" }}");
-    let ways: [(&str, &dyn Fn(&str) -> String); 3] = [
+    type Way<'a> = &'a dyn Fn(&str) -> String;
+    let ways: [(&str, Way); 3] = [
         ("host", &direct),
         ("proxy.host", &proxied),
         ("ssh.host", &tunnelled),
@@ -123,6 +124,21 @@ async fn a_refused_host_leaves_no_trace_once_corrected() {
         if field != "ssh.host" {
             secrets(&flagged).unwrap();
         }
+    }
+}
+
+#[test]
+fn a_flagged_host_behind_ssh_or_a_proxy_hints_at_no_password() {
+    for way in [
+        "ssh = { host = \"b\" }",
+        "proxy = { type = \"http\", host = \"p\", port = 1 }",
+    ] {
+        let ws = workspace(&format!(
+            "engine = \"postgres\"\nhost = \"me:hunter2@db\"\nuser = \"me\"\ndatabase = \"shop\"\n{way}"
+        ));
+        let conn = ws.declared("c").unwrap();
+        let hint = secret_hint_for(&ws, conn, &MemoryStore::new(), HintAudience::Cli);
+        assert_eq!(hint, None, "{way}");
     }
 }
 

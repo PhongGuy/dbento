@@ -157,6 +157,47 @@ fn a_corrected_host_connects_with_no_more_ado() {
     assert!(said.contains("cannot open the database"), "{said}");
 }
 
+/// What `secret set` stored or `secret pin` recorded now would stay bound to the bad host.
+#[test]
+fn a_host_that_holds_a_login_takes_no_secret() {
+    let body = "engine = \"postgres\"\nuser = \"u\"\ndatabase = \"d\"\n";
+    let proxy = |host: &str| {
+        format!("proxy = {{ type = \"http\", host = \"{host}\", port = 1, user = \"p\" }}")
+    };
+    let toml = format!(
+        "dbento = 1\n[connections.direct]\n{body}host = \"u:{CANARY}@h\"\n[connections.proxied]\n{body}host = \"h\"\n{}\n[connections.fine]\n{body}host = \"h\"\n",
+        proxy(&format!("u:{CANARY}@p"))
+    );
+    let c = Cli::new(&toml);
+    let env = [
+        ("DBENTO_SECRET_DIRECT", "typed"),
+        ("DBENTO_SECRET_PROXIED", "typed"),
+        ("DBENTO_PROXY_PASSWORD_PROXIED", "typed"),
+    ];
+    for (name, field) in [("direct", "host"), ("proxied", "proxy.host")] {
+        for args in [
+            &["secret", "set", name][..],
+            &["secret", "set", name, "--proxy-password"],
+            &["secret", "pin", name, "--yes"],
+        ] {
+            let said = c.says(args, "typed\n", &env);
+            assert!(
+                said.contains(&format!(
+                    "`{field}` looks like it holds a login. Keep only the address there; a password belongs in the keychain, never in dbento.toml."
+                )),
+                "{said}"
+            );
+        }
+    }
+    let recorded = texts_under(c.state.path());
+    assert!(
+        !recorded.iter().any(|t| t.contains("DBENTO_")),
+        "{recorded:?}"
+    );
+    let fine = c.says(&["secret", "set", "fine"], "typed\n", &[]);
+    assert!(fine.contains("the keychain is unavailable"), "{fine}");
+}
+
 // The commands run as blocking children, so the SSH servers need threads of their own.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ssh_servers_question_never_reaches_stderr() {

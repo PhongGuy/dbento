@@ -24,7 +24,7 @@ pub use dbento_workspace::{
     shown as shown_field,
 };
 #[doc(hidden)]
-pub use session::withheld::login_shown;
+pub use session::{refuse_login_host, withheld::login_shown};
 
 mod folder;
 pub use folder::{FolderPath, FolderPathError, WorkspaceItem};

@@ -1610,7 +1610,8 @@ pub(crate) fn has_host_to_correct(conn: &ConnectionConfig) -> bool {
 
 /// Refuses a login in a host that this machine would look up itself, where it can never work. A
 /// socket path, or a host that SSH or a proxy looks up, may work and is only masked.
-fn refuse_login_host(conn: &ConnectionConfig) -> Result<(), ConnectError> {
+#[doc(hidden)]
+pub fn refuse_login_host(conn: &ConnectionConfig) -> Result<(), ConnectError> {
     let direct = conn.ssh().is_none()
         && conn.proxy().is_none()
         && conn.host().is_some_and(|host| !host.starts_with('/'));

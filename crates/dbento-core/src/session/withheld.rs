@@ -115,7 +115,7 @@ impl ConnectError {
                 let mut message = format!("{place}the {}", why_withheld(field));
                 let advice: Vec<String> = missing
                     .iter()
-                    .map(|flag| crate::ssh::set_with(conn.secret_owner(), hop, flag))
+                    .map(|flag| crate::ssh::how_to_store(conn.secret_owner(), hop, flag))
                     .collect();
                 if !advice.is_empty() {
                     message.push(' ');

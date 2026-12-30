@@ -7,7 +7,7 @@ use crate::{
 
 mod agent_target;
 mod auth;
-pub(crate) use auth::set_with;
+pub(crate) use auth::how_to_store;
 mod config_read;
 mod jump;
 mod kbd;
