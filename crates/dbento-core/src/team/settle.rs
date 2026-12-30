@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 use super::conflicts::{ConflictStore, Moving, Put, Saved, There, code_on_disk};
 use super::flows::{Resolution, Settle, TeamResolveError};
 use crate::git::{
-    GitOptions, SyncError, folders_of, hold_on_disk, on_disk, repo_lock, undo_landing,
+    GitOptions, SyncError, folders_of, hold_on_disk, on_disk, repo_lock, stage, undo_landing,
 };
 use crate::paths::StatePaths;
 use crate::{LandError, Landing, Over, refuse_database};
@@ -79,8 +79,8 @@ pub(super) fn settle_steps(
         saved: &saved,
         opts,
     };
-    match how.choice {
-        Resolution::TakeTheirs => {}
+    let chosen = match how.choice {
+        Resolution::TakeTheirs => None,
         Resolution::KeepMine => {
             // Half of a stopped pull is no text the user should be asked about.
             undo_landing(folder, opts).map_err(|e| {
@@ -91,8 +91,13 @@ pub(super) fn settle_steps(
                 }
             })?;
             settling.keep_mine(how.replace.as_deref(), steps)?;
+            (!saved.deleted).then(|| saved.path.clone())
         }
-        Resolution::KeepBoth => settling.keep_both()?,
+        Resolution::KeepBoth => Some(settling.keep_both()?),
+    };
+    // In a folder that was private it would pass for a file nobody has said anything about.
+    if let Some(path) = chosen {
+        stage(folder, &path, opts).map_err(git)?;
     }
     store.forget(&saved).map_err(io_error)
 }
@@ -305,8 +310,8 @@ impl Settling<'_> {
     }
 
     /// Saves mine under the first free name beside the file, or beside the first folder above it
-    /// that is none any more.
-    fn keep_both(&self) -> Result<(), TeamResolveError> {
+    /// that is none any more. Returns the new path.
+    fn keep_both(&self) -> Result<Vec<u8>, TeamResolveError> {
         let path = self.saved.path.as_slice();
         if self.saved.deleted || ROOT_FILES.contains(&path) {
             return Err(TeamResolveError::OnlyOne(self.rel.to_owned()));
@@ -332,10 +337,10 @@ impl Settling<'_> {
             self.real_folder(&below)?;
             match landing.land() {
                 Err(LandError::Exists { .. }) => {}
-                landed => return landed.map_err(|e| self.kept(e)),
+                landed => return landed.map(|()| name).map_err(|e| self.kept(e)),
             }
         }
-        Ok(())
+        Err(TeamResolveError::OnlyOne(self.rel.to_owned()))
     }
 
     /// Whether `there` is what the pull put at the path.

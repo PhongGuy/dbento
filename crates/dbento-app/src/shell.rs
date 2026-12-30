@@ -17,15 +17,15 @@ use dbento_core::{
     AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ColumnFilter,
     ConnectionSpec, Decision, Edit, EditError, EditPlan, EditTarget, Engine, EnvUse, FileKind,
     FileOpenError, FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey,
-    ObjectRef, OpenConflict, OpenError, ProxyFollow, QueryFileError, QueryLanguage, RelationKind,
-    RelationRef, RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl,
+    ObjectRef, OpenConflict, OpenError, PrivateHold, ProxyFollow, QueryFileError, QueryLanguage,
+    RelationKind, RelationRef, RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl,
     SessionOptions, Sort, Verdict, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher,
     WriteError, ai_follow, ai_guidance, apply_ai_follow, apply_proxy_follow, bind_ca,
     bind_key_from_disk, connect, display_key, file_session_dir, file_workspace,
     migrate_legacy_passwords, move_secret, plan_edit, probe_writable, proxy_follow,
     proxy_secret_for, read_ca, read_text_file, resolve_key_passphrase, resolve_secret,
     secret_env_var, secret_renames, seen_text, seen_workspace, sniff, suggested_file_name,
-    team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
+    team_carry_private, team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -5761,7 +5761,7 @@ impl Shell {
         let plan = match self.write_edit(&edit, window, cx) {
             Written::Failed => return false,
             Written::Unchanged => return true,
-            Written::Done(plan) => *plan,
+            Written::Done(plan, _) => *plan,
         };
         // Remapped first, so installing keeps each collapsed folder under its new path.
         if let Some(sidebar) = &self.sidebar {
@@ -5791,6 +5791,13 @@ impl Shell {
         if plan.new_text() == ws.source_text() {
             return Written::Unchanged;
         }
+        let hold = match hold_private(&plan, cx) {
+            Ok(hold) => hold,
+            Err(says) => {
+                show_error("Connection not renamed", says, window, cx);
+                return Written::Failed;
+            }
+        };
         if let Err(e) = plan.apply() {
             if matches!(e, WriteError::Changed) {
                 self.ask_reload(e.to_string(), window, cx);
@@ -5799,7 +5806,7 @@ impl Shell {
             }
             return Written::Failed;
         }
-        Written::Done(Box::new(plan))
+        Written::Done(Box::new(plan), hold)
     }
 
     // A file changed on disk since load: the edit is dropped and Reload installs what is there.
@@ -6117,9 +6124,10 @@ impl Shell {
                     );
                     return;
                 };
-                if let Written::Done(plan) = shell.write_edit(&edit, window, cx) {
+                if let Written::Done(plan, hold) = shell.write_edit(&edit, window, cx) {
                     let typed = (None, None, None, None, Vec::new(), None);
-                    shell.finish_connection_write(base, &old, &name, *plan, typed, window, cx);
+                    let plan = (*plan, hold);
+                    shell.finish_connection_write(base, &old, &name, plan, typed, window, cx);
                 }
             });
         })
@@ -7484,15 +7492,16 @@ impl Shell {
                 .then_some(ErrorAt::Field(Field::Name));
                 (at, edit_error_text(&e), false)
             })?;
+            let hold = hold_private(&plan, cx).map_err(|says| (None, says, false))?;
             plan.apply()
                 .map_err(|e| (None, e.to_string(), matches!(e, WriteError::Changed)))?;
-            Ok((name, plan))
+            Ok((name, plan, hold))
         });
         match written {
             Err((at, says, stale)) => {
                 form.update(cx, |f, cx| f.set_error_at(at, Some(says), stale, cx));
             }
-            Ok((name, plan)) => {
+            Ok((name, plan, hold)) => {
                 // Read before the form closes, which clears the password field.
                 let password = form.read(cx).password(cx);
                 let key_passphrase = form.read(cx).key_passphrase(cx);
@@ -7509,7 +7518,7 @@ impl Shell {
                     hops,
                     proxy_password,
                 );
-                self.finish_connection_write(ws, &old_name, &name, plan, typed, window, cx);
+                self.finish_connection_write(ws, &old_name, &name, (plan, hold), typed, window, cx);
             }
         }
     }
@@ -7517,14 +7526,15 @@ impl Shell {
     // After a connection edit from `base` is written: a rename moves `queries/<old>/` before
     // install (a failed move keeps the rename and says so), the form closes, and the keychain
     // follows off the UI thread. `typed` holds the DB and SSH passwords and key passphrases, the
-    // secrets typed for each jump host, and the proxy password.
+    // secrets typed for each jump host, and the proxy password. `hold` keeps a sync away from the
+    // private queries until they have moved.
     #[allow(clippy::too_many_arguments)]
     fn finish_connection_write(
         &mut self,
         base: Arc<Workspace>,
         old_name: &str,
         name: &str,
-        plan: EditPlan,
+        (plan, hold): (EditPlan, PrivateHold),
         typed: TypedSecrets,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -7538,6 +7548,7 @@ impl Shell {
             .renamed_connection()
             .map(|(old, new)| (old.to_owned(), new.to_owned()));
         let moved = renamed.as_ref().map(|_| plan.move_queries());
+        drop(hold);
         let folder = renamed.as_ref().filter(|_| matches!(moved, Some(Err(_))));
         let folder =
             folder.map(|(old, new)| format!("Move queries/{old} to queries/{new} by hand."));
@@ -7874,7 +7885,7 @@ impl Shell {
         };
         let plan = match form {
             None => match self.write_edit(&edit, window, cx) {
-                Written::Done(plan) => *plan,
+                Written::Done(plan, _) => *plan,
                 Written::Failed | Written::Unchanged => return,
             },
             Some(form) => match plan_and_write(&ws, &edit) {
@@ -9149,6 +9160,7 @@ impl Render for Shell {
                 self.team()
                     .and_then(|t| team_view::conflict_banners(&cx.entity(), t, cx)),
             )
+            .children(self.team().and_then(|t| team_view::held_back_row(t, cx)))
             .children(self.team().and_then(|t| team_view::left_out_rows(t, cx)))
             .children(update_banner::banner(&cx.entity(), window, cx))
             .child(
@@ -10120,7 +10132,7 @@ enum FormStart {
 enum Written {
     Failed,
     Unchanged,
-    Done(Box<EditPlan>),
+    Done(Box<EditPlan>, PrivateHold),
 }
 
 // The refusal to rename or delete a connection an open tab runs on.
@@ -10129,6 +10141,21 @@ const IN_USE: &str = "Close its tabs first";
 // The rename dialog's hint: the name rule, and why it is stricter than a folder's.
 const NAME_RULE_HINT: &str = "New name, in letters, digits, - and _ only. It also names the \
     connection's password variable, so it is stricter than a folder name.";
+
+// Before a rename is written: notes that private queries stay private under the new name, and keeps
+// syncs from judging them until the hold is dropped. The error says why nothing may be renamed.
+fn hold_private(plan: &EditPlan, cx: &gpui_kit::App) -> Result<PrivateHold, String> {
+    let Some(hooks) = team::hooks(cx) else {
+        return Ok(PrivateHold::none());
+    };
+    let hold = team_carry_private(hooks.paths(), plan, hooks.git_options());
+    hold.map_err(|e| {
+        format!(
+            "Nothing was renamed, as Dbento could not note which saved queries stay on this \
+             machine. Settle this, then rename again: {e}"
+        )
+    })
+}
 
 // An edit's refusal as the dialogs show it, the name rule in plain words.
 fn edit_error_text(e: &EditError) -> String {

@@ -19,12 +19,13 @@ use super::{
 };
 use crate::git::run::{self, Reach};
 use crate::git::{
-    BroughtBack, CloneError, GitError, GitOptions, LeftOut, SyncError, TeamDeletes, bring_back,
-    clone, ensure_on_branch, left_out, open_question, set_up,
+    BroughtBack, CloneError, GitError, GitOptions, HeldBack, KeptHere, LeftOut, PrivateHold,
+    SyncError, TeamDeletes, bring_back, carry, clone, ensure_on_branch, held_back, keep_here, kept,
+    left_out, open_question, set_up, unsent,
 };
 use crate::paths::StatePaths;
 use crate::secrets::SecretError;
-use crate::{SecretRename, Workspace, secret_renames};
+use crate::{EditPlan, SecretRename, Workspace, secret_renames};
 
 /// What to tell a member the server no longer lists.
 pub(super) const NO_ACCESS: &str = "You no longer have access to this workspace on the server. Ask \
@@ -533,14 +534,14 @@ pub enum TeamResolveError {
         copies: Vec<Option<PathBuf>>,
     },
     /// A folder took the file's place; nothing was changed.
-    #[error("{path} is a folder now. Move or rename it and try again{}.", or_both(second_name(path).as_deref()))]
+    #[error("{path} is a folder now. Move it out of the workspace and try again{}.", or_both(second_name(path).as_deref()))]
     FolderThere {
         /// The path asked about.
         path: String,
     },
     /// A folder above the path is a file now; nothing was changed.
     #[error(
-        "{folder} is a file now, not a folder. Move or rename it and try again{}.",
+        "{folder} is a file now, not a folder. Move it out of the workspace and try again{}.",
         or_both(both.as_deref())
     )]
     FileThere {
@@ -1026,11 +1027,85 @@ fn look_for_left_out(
     opts: &GitOptions,
     all: bool,
 ) -> Result<Vec<LeftOut>, FolderSyncError> {
+    left_out(&bound(paths, dir)?, opts, all).map_err(FolderSyncError::Sync)
+}
+
+/// The files that a rule kept on this machine and that syncing the folder bound at or around `dir`
+/// still leaves here though the rule is gone, as nobody has said yet whether they go to the team.
+/// `None` for a reader, who sends nothing. It goes by what the last sync noted, without the lock and
+/// the server, and changes nothing. Ask it only once [`team_question`] has nothing to ask.
+pub fn team_held_back(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+) -> Result<Option<HeldBack>, FolderSyncError> {
+    held_back(&bound(paths, dir)?, opts).map_err(FolderSyncError::Sync)
+}
+
+/// The files that syncing the folder bound at or around `dir` leaves here as the user has kept them
+/// with [`team_keep_here`], though no rule hides them; as [`team_held_back`] otherwise. Changing one's
+/// mind is [`GitOptions::share`] with this.
+pub fn team_kept(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+) -> Result<Option<HeldBack>, FolderSyncError> {
+    kept(&bound(paths, dir)?, opts).map_err(FolderSyncError::Sync)
+}
+
+/// The files that the user has shared with [`GitOptions::share`], or added in git by themselves, and
+/// that are saved but not sent yet, as after a sync without the server. The next sync sends them
+/// unless [`team_keep_here`] takes them back; as [`team_held_back`] otherwise.
+pub fn team_unsent(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+) -> Result<Option<HeldBack>, FolderSyncError> {
+    unsent(&bound(paths, dir)?, opts).map_err(FolderSyncError::Sync)
+}
+
+/// Answers [`team_held_back`] with no: its files stay on this machine for good, and so does every
+/// other in a folder of the user's own that was private. Those of [`team_unsent`] leave the save and
+/// stay as well. `None` when there are neither. It sends nothing.
+pub fn team_keep_here(
+    paths: &StatePaths,
+    dir: &Path,
+    opts: &GitOptions,
+) -> Result<Option<KeptHere>, FolderSyncError> {
+    keep_here(&bound(paths, dir)?, opts).map_err(FolderSyncError::Sync)
+}
+
+/// The binding of the folder bound at or around `dir`.
+fn bound(paths: &StatePaths, dir: &Path) -> Result<super::Binding, FolderSyncError> {
     let data = TeamFile::new(&paths.team)
         .load()
         .map_err(FolderSyncError::File)?;
     let (folder, record) = data.binding_for(dir).ok_or(FolderSyncError::NotBound)?;
-    left_out(&record.to_binding(&folder), opts, all).map_err(FolderSyncError::Sync)
+    Ok(record.to_binding(&folder))
+}
+
+/// Notes, before a rename is applied, that the private queries of `plan`'s connection stay here under
+/// the new name too. Hold the result until [`EditPlan::move_queries`] is done; after an error do
+/// neither, or they could be sent. It waits only a short while for a sync that runs.
+pub fn team_carry_private(
+    paths: &StatePaths,
+    plan: &EditPlan,
+    opts: &GitOptions,
+) -> Result<PrivateHold, FolderSyncError> {
+    let Some((old, new)) = plan.renamed_connection() else {
+        return Ok(PrivateHold::none());
+    };
+    let dir = plan.workspace().dir();
+    let data = TeamFile::new(&paths.team)
+        .load()
+        .map_err(FolderSyncError::File)?;
+    match data.binding_for(dir) {
+        // A workspace somewhere inside a bound folder is not what that syncs.
+        Some((folder, _)) if fs::canonicalize(dir).is_ok_and(|dir| dir == folder) => {
+            carry(&folder, old, new, opts).map_err(FolderSyncError::Sync)
+        }
+        _ => Ok(PrivateHold::none()),
+    }
 }
 
 /// Settles one conflict on `rel` in the folder bound at or around `dir`, as `how` says, and
