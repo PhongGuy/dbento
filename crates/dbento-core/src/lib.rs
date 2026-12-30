@@ -186,7 +186,8 @@ pub use introspect::{
 mod classify;
 mod column_filter;
 pub use column_filter::{
-    CmpOp, ColumnFilter, ColumnTest, FilterTextError, MAX_FILTER_TEXT, parse_column_filter,
+    CellTest, CmpOp, ColumnFilter, ColumnTest, FilterAccepts, FilterTextError, FilterTimes,
+    MAX_FILTER_TEXT, parse_column_filter,
 };
 mod parse_stack;
 pub use classify::{changes_session, ends_with_session, leading_keyword, makes_only_temporary};

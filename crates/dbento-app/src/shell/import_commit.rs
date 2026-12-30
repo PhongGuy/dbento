@@ -4,6 +4,7 @@
 use super::at_stake::named;
 use super::*;
 use crate::open_work::Commit;
+use futures_util::future::select_all;
 
 // The answers one wait has not got: imports whose Commit failed, and those still silent.
 #[derive(Default)]
@@ -13,29 +14,45 @@ struct Unconfirmed {
 }
 
 impl Unconfirmed {
-    // Waits for every commit of `sent` under the one `cap`; once it fires, the rest are read
-    // without waiting.
-    async fn after(sent: Vec<Commit>, cap: impl Future<Output = ()>) -> Self {
+    // Waits for every commit of `sent` under the one `cap`. The first that fails ends the wait,
+    // since the close is off then: those still on their way are left for the next close.
+    async fn after(mut sent: Vec<Commit>, cap: impl Future<Output = ()>) -> Self {
         let mut cap = std::pin::pin!(cap);
         let (mut capped, mut left) = (false, Self::default());
-        for Commit { id, table, ended } in sent {
-            if !capped {
-                match select(std::pin::pin!(ended.recv()), cap.as_mut()).await {
-                    Either::Left((Ok(true), _)) => continue,
-                    Either::Left(_) => {
-                        left.failed.push(table);
-                        continue;
+        loop {
+            let mut open = Vec::new();
+            for commit in sent {
+                match commit.ended.try_recv() {
+                    Ok(true) => {}
+                    Ok(false) | Err(async_channel::TryRecvError::Closed) => {
+                        left.failed.push(commit.table);
                     }
-                    Either::Right(_) => capped = true,
+                    Err(async_channel::TryRecvError::Empty) => open.push(commit),
                 }
             }
-            match ended.try_recv() {
-                Ok(true) => {}
-                Ok(false) | Err(async_channel::TryRecvError::Closed) => left.failed.push(table),
-                Err(async_channel::TryRecvError::Empty) => left.silent.push((id, table)),
+            if !left.failed.is_empty() || open.is_empty() {
+                return left;
             }
+            if capped {
+                left.silent = open.into_iter().map(|c| (c.id, c.table)).collect();
+                return left;
+            }
+            let answers = open.iter().map(|c| Box::pin(c.ended.recv()));
+            let first = match select(select_all(answers), cap.as_mut()).await {
+                Either::Left(((answer, ix, _), _)) => Some((answer, ix)),
+                Either::Right(_) => None,
+            };
+            match first {
+                Some((answer, ix)) => {
+                    let commit = open.remove(ix);
+                    if answer != Ok(true) {
+                        left.failed.push(commit.table);
+                    }
+                }
+                None => capped = true,
+            }
+            sent = open;
         }
-        left
     }
 
     // Why the close did not go ahead; None when every commit was confirmed.
@@ -68,8 +85,8 @@ fn its(n: usize) -> &'static str {
 
 impl Shell {
     /// Whether the close must first wait for imports whose Commit was sent. The wait then starts
-    /// the close over with what was `agreed` and `waived`; one unconfirmed Commit keeps the
-    /// window open, and one that never answered no longer holds up the next close.
+    /// the close over with what was `agreed` and `waived`; one failed Commit keeps the window open
+    /// at once, and one that never answered no longer holds up the next close.
     pub(super) fn waits_for_commits(
         &mut self,
         agreed: Option<Stakes>,
@@ -96,7 +113,7 @@ impl Shell {
                 let detail = left.detail();
                 (shell.commits_waived).extend(left.silent.into_iter().map(|(id, _)| id));
                 match detail {
-                    Some(detail) => show_error("Commit not confirmed", detail, window, cx),
+                    Some(detail) => shell.tell_error("Commit not confirmed", detail, window, cx),
                     None => {
                         shell.txn_waived = waived;
                         shell.close_agreed = agreed;

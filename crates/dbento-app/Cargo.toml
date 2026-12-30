@@ -79,7 +79,7 @@ dbento-testkit = { path = "../dbento-testkit", features = ["duckdb", "mongodb", 
 [package.metadata.packager]
 productName = "Dbento"
 identifier = "dev.dbento.app"
-description = "A native database client for Postgres and SQLite"
+description = "A native database client for SQL and NoSQL databases"
 longDescription = "Dbento keeps connections and saved queries as plain files in a workspace folder, ready for git, with secrets in the OS keychain."
 authors = ["The Dbento authors"]
 category = "DeveloperTool"

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::export::{ExportFormat, ExportFormatKind, InsertTarget};
 use dbento_core::{
-    ColumnInfo, EditValue, Engine, EnvUse, Outcome, RelationKind, RelationRef, Sort,
+    ColumnInfo, EditValue, Engine, EnvUse, Outcome, RelationKind, RelationRef, Sort, display_key,
     named_source_columns, quote_ident,
 };
 use gpui_kit::ClipboardItem;
@@ -63,10 +63,10 @@ use crate::open_work::{self, Work};
 use crate::plan_view::PlanView;
 use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
-use crate::record_form::{OpenField, RecordForm, held_line};
+use crate::record_form::{OpenField, ROWS_CHANGED, RecordForm, held_line, say_dropped};
 use crate::result_body::{
     ErrorView, ResultBody, Unloaded, body_subject, changed_rows, code_label, dml_text, empty_text,
-    error_copy_text, error_view_timed, jump_target, result_body,
+    error_copy_text, error_view_timed, jump_target, none_match, result_body,
 };
 use crate::results::{OwnLimit, ResultStore};
 use crate::runner::{PARK_AT_CAP, StatementEnd, StopReason};
@@ -235,6 +235,48 @@ pub fn row_count(n: u64, more: bool) -> String {
         true => format!("{}+ rows", group_digits(n)),
         false => format_rows(n),
     }
+}
+
+/// Whether rows may exist that are not loaded: no end yet, truncated or stopped.
+pub fn rest_unsearched(end: Option<&StatementEnd>) -> bool {
+    match end {
+        None
+        | Some(
+            StatementEnd::Truncated(_) | StatementEnd::Stopped { .. } | StatementEnd::Failed(_),
+        ) => true,
+        Some(StatementEnd::Complete(_) | StatementEnd::Skipped | StatementEnd::Planned) => false,
+    }
+}
+
+/// "1,000 loaded rows".
+pub(crate) fn loaded_rows(n: u64) -> String {
+    let noun = if n == 1 { "row" } else { "rows" };
+    format!("{} loaded {noun}", group_digits(n))
+}
+
+// Drawn at every footer level: it is what keeps a count of the loaded rows honest.
+const REST_WORDS: &str = ", the rest is not searched";
+
+/// What the column filters left of the `searched` loaded rows: "12 of 1,000 loaded rows match",
+/// with ", the rest is not searched" when `rest`.
+pub fn match_text(shown: u64, searched: u64, rest: bool) -> String {
+    let verb = if searched == 1 { "matches" } else { "match" };
+    let rest = if rest { REST_WORDS } else { "" };
+    format!("{} {verb}{rest}", match_short(shown, searched))
+}
+
+/// [`match_text`] from the first footer level: "12 of 1,000 loaded rows".
+pub fn match_short(shown: u64, searched: u64) -> String {
+    format!("{} of {}", group_digits(shown), loaded_rows(searched))
+}
+
+/// [`match_text`] once the footer is compact, in place of the row count: "12 of 1,000 loaded".
+pub fn match_compact(shown: u64, searched: u64) -> String {
+    format!(
+        "{} of {} loaded",
+        group_digits(shown),
+        group_digits(searched)
+    )
 }
 
 /// The one phrase for rows past those loaded.
@@ -603,6 +645,7 @@ pub fn auto_pause_text(p: AutoPause) -> String {
         AutoPause::Rows(n) => format!("Auto-load paused at {} rows", group_digits(n)),
         AutoPause::Memory => "Auto-load paused at half the memory budget".into(),
         AutoPause::LocalSort => "Auto-load paused while sorted locally".into(),
+        AutoPause::LocalFilter => "Auto-load paused while columns are filtered".into(),
         AutoPause::Total { held, cap } => format!(
             "Auto-load paused: open results hold {} of the {} limit for all results. \
              Close results in other tabs or raise the limit.",
@@ -619,7 +662,9 @@ pub fn auto_pause_short(p: AutoPause) -> String {
             "Paused at the {} memory limit",
             crate::objects::size_words(cap)
         ),
-        AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => "auto-load paused".into(),
+        AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort | AutoPause::LocalFilter => {
+            "auto-load paused".into()
+        }
     }
 }
 
@@ -630,7 +675,9 @@ pub fn auto_pause_compact(p: AutoPause) -> Option<String> {
         AutoPause::Total { cap, .. } => {
             Some(format!("Paused at {}", crate::objects::size_words(cap)))
         }
-        AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => None,
+        AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort | AutoPause::LocalFilter => {
+            None
+        }
     }
 }
 
@@ -1025,6 +1072,8 @@ pub struct ResultsPane {
     built_view: Option<ColumnView>,
     /// The shown result's local sort when the grid last drew it.
     built_sort: Option<(usize, bool)>,
+    /// The filter the shown rows followed at the last sync.
+    built_mark: Option<u64>,
     /// The model's count of fresh runs when the grid last placed itself for one.
     built_fresh: u64,
     /// The table's vertical scroll handle, which the wheel layer eases notches into.
@@ -1041,12 +1090,21 @@ pub struct ResultsPane {
     filter_field: Entity<InputState>,
     /// The field to open again once the run it asked for shows its rows.
     field_return: Option<column_filter::FieldReturn>,
+    /// The field whose Enter was refused over loaded rows.
+    refused_field: Option<column_filter::RefusedField>,
+    /// The cell, row and table column, that Down in a field marked while the field's text was
+    /// still to change the rows; None once they changed or a field opens.
+    left_to: Option<(usize, usize)>,
+    /// Whether the shown result's fields asked the database at the last sync.
+    built_browses: bool,
     /// Takes the keys while neither the grid nor the WHERE bar can.
     keys: FocusHandle,
     /// The in-cell editor's input, reused by every edit; the delegate says where it is open.
     cell_editor: Entity<InputState>,
     /// The open editor's table row and full table column (data + 1).
     editing: Option<(usize, usize)>,
+    /// The open cell's column name, and its text as it opened, so one left as it was holds nothing.
+    cell_opened: (String, SharedString),
     /// The inserted-row count `sync` last saw; a change moves every loaded row.
     inserted: usize,
     /// Where the last right-click on the grid landed: a cell, a header or below the rows.
@@ -1236,6 +1294,7 @@ impl ResultsPane {
             built: None,
             built_view: None,
             built_sort: None,
+            built_mark: None,
             built_fresh,
             scroll_handle,
             wheel: Rc::default(),
@@ -1244,9 +1303,13 @@ impl ResultsPane {
             typed_where: None,
             filter_field,
             field_return: None,
+            refused_field: None,
+            left_to: None,
+            built_browses: false,
             keys: cx.focus_handle(),
             cell_editor,
             editing: None,
+            cell_opened: Default::default(),
             inserted: 0,
             menu_target,
             tab_menu_target: None,
@@ -1326,18 +1389,26 @@ impl ResultsPane {
         self.select_single = Some((self.model.read(cx).run_id(), row));
     }
 
+    /// Selects no row for a hop whose table did not open.
+    pub fn forget_landed(&mut self) {
+        self.select_single = None;
+    }
+
     /// The record view's form.
     pub fn record_form(&self) -> &Entity<RecordForm> {
         &self.record
     }
 
-    /// Record starts on the grid's selected row (0 when none) and finishes an open cell editor.
+    /// Record starts on the grid's selected row (0 when none) and finishes an open cell editor; one
+    /// that stays open keeps the grid, where it is drawn.
     pub fn set_view(&mut self, view: ResultView, window: &mut Window, cx: &mut Context<Self>) {
         // The active view stays as it is, on its row; Plan is never set, only shown.
         if view == self.view || view == ResultView::Plan {
             return;
         }
-        self.finish_edit(true, false, window, cx);
+        if !self.finish_edit(true, false, window, cx) {
+            return;
+        }
         self.close_filter_field(window, cx);
         self.record.update(cx, |f, cx| f.stage_open(window, cx));
         match view {
@@ -1386,7 +1457,12 @@ impl ResultsPane {
                 let (stmt, row) = self.record.read(cx).shown();
                 (row < self.record_rows(stmt, cx)).then_some(row)
             }
-            ResultView::Grid => self.grid_row_selected(cx),
+            // The kit's selection is not bounded by the rows shown.
+            ResultView::Grid => {
+                let stmt = self.table.read(cx).delegate().stmt;
+                self.grid_row_selected(cx)
+                    .filter(|&row| row < self.record_rows(stmt, cx))
+            }
             ResultView::Plan => None,
         }
     }
@@ -1409,7 +1485,7 @@ impl ResultsPane {
         let store = &m.open_result(stmt)?.store;
         let row = record_at(m, stmt, row);
         let exists = match row {
-            GridRow::Loaded(r) => r < store.rows(),
+            GridRow::Loaded(r) => r < store.shown(),
             GridRow::Inserted(ix) => ix < m.edits().inserted(),
         };
         (exists && col < store.columns().len()).then_some(CursorCell { stmt, row, col })
@@ -1573,7 +1649,8 @@ impl ResultsPane {
             .update(cx, |m, cx| m.set_column_widths(stmt, &changed, cx));
     }
 
-    /// The rows the grid shows for result `stmt`: loaded, plus inserted on the browse result.
+    /// The rows the grid shows for result `stmt`: the loaded ones the column filters leave, plus
+    /// inserted on the browse result.
     fn record_rows(&self, stmt: usize, cx: &App) -> usize {
         let m = self.model.read(cx);
         let inserted = if stmt == 0 && m.browse_result() {
@@ -1583,7 +1660,7 @@ impl ResultsPane {
         };
         m.results()
             .get(stmt)
-            .map_or(0, |r| r.store.rows() as usize + inserted)
+            .map_or(0, |r| r.store.shown() as usize + inserted)
     }
 
     /// The in-cell editor's input.
@@ -1618,29 +1695,43 @@ impl ResultsPane {
         let Some(text) = m.cell_text_at(m.grid_row(row), data) else {
             return false;
         };
-        if self.editing.is_some() {
-            self.finish_edit(true, false, window, cx);
+        let column = m.results()[0].store.columns().get(data);
+        let name = column.map_or_else(String::new, |c| display_key(c.name()));
+        if !self.finish_edit(true, false, window, cx) {
+            return false;
         }
-        self.cell_editor.update(cx, |s, cx| {
+        let opened = self.cell_editor.update(cx, |s, cx| {
             s.set_value(text, window, cx);
             s.focus(window, cx);
             s.select_all(window, cx);
+            s.value()
         });
+        self.cell_opened = (name, opened);
         self.set_editing(Some((row, col)), cx);
         true
     }
 
     /// Closes the editor, staging its text when `stage`; `right` then selects the next cell.
+    /// Changed text that cannot be staged keeps it open with a notice. Returns whether it closed.
     pub fn finish_edit(
         &mut self,
         stage: bool,
         right: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some((row, col)) = self.editing else {
-            return;
+            return true;
         };
+        if stage && self.held_cell(cx).is_some() {
+            let name = &self.cell_opened.0;
+            let text = format!(
+                "The text typed in \"{name}\" cannot be staged now. Press Escape in it to drop it."
+            );
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+            return false;
+        }
         // Cleared first, so the selection events below no longer see an open editor.
         self.set_editing(None, cx);
         if stage && let Some(data) = data_col(col) {
@@ -1660,6 +1751,7 @@ impl ResultsPane {
                 }
             });
         }
+        true
     }
 
     /// Marks the selection's rows deleted, every row of a range as one undo step.
@@ -1693,7 +1785,7 @@ impl ResultsPane {
             TableSelection::None | TableSelection::Column(_) => return None,
         };
         let live = match m.grid_row(row) {
-            GridRow::Loaded(r) => r < m.results()[0].store.rows(),
+            GridRow::Loaded(r) => r < m.results()[0].store.shown(),
             GridRow::Inserted(ix) => ix < m.edits().inserted(),
         };
         live.then_some((row, col))
@@ -1750,6 +1842,7 @@ impl ResultsPane {
     /// Records the editor's place on the pane and in the delegate, which renders it.
     fn set_editing(&mut self, at: Option<(usize, usize)>, cx: &mut Context<Self>) {
         self.editing = at;
+        self.note_cell(at.is_some(), cx);
         let input = self.cell_editor.clone();
         self.table.update(cx, |t, cx| {
             t.delegate_mut().editing = at.map(|(r, c)| (r, c, input));
@@ -1907,7 +2000,9 @@ impl ResultsPane {
         let Some((row, col)) = self.editing else {
             return;
         };
-        self.finish_edit(true, false, window, cx);
+        if !self.finish_edit(true, false, window, cx) {
+            return;
+        }
         let count = self.table.read(cx).delegate().columns_count(cx);
         // Steps run over visible columns, while the editor opens on full ones. Only the final
         // cell is selected: a passing selection would stage the new editor.
@@ -1962,11 +2057,14 @@ impl ResultsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<OpenField> {
-        self.finish_edit(true, false, window, cx);
+        let cell = self.held_cell(cx);
+        if cell.is_none() {
+            self.close_cell(true, window, cx);
+        }
         let forms: Vec<_> = self.forms().collect();
-        (forms.iter())
-            .filter_map(|form| form.update(cx, |f, cx| f.settle(window, cx)))
-            .collect()
+        let fields =
+            (forms.iter()).filter_map(|form| form.update(cx, |f, cx| f.settle(window, cx)));
+        cell.into_iter().chain(fields).collect()
     }
 
     /// Whether the cell editor or any form's field is open; history steps wait for it.
@@ -2050,44 +2148,15 @@ impl ResultsPane {
         let pane = cx.entity().downgrade();
         let dim = theme::dim(cx);
         let theme = cx.theme();
-        let (border, accent, danger, muted) = (
-            theme.border,
-            theme.primary,
-            theme.danger,
-            theme.muted_foreground,
-        );
+        let (border, accent, muted) = (theme.border, theme.primary, theme.muted_foreground);
         let (mono, mono_size, raised) = (
             theme.mono_font_family.clone(),
             theme.mono_font_size,
             theme.popover,
         );
         let error = self.model.read(cx).filter_error().map(|e| {
-            div()
-                .flex()
-                .flex_none()
-                .items_start()
-                .gap_2()
-                .px_3()
-                .py_0p5()
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .id("browse-filter-error")
-                        .aria_label(e.to_owned())
-                        .test_support()
-                        // As tall as the button beside it, so a reason of one line is level
-                        // with its words.
-                        .flex()
-                        .flex_1()
-                        .items_center()
-                        .min_h(ui::TOOL_HEIGHT)
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(danger)
-                        .child(div().min_w_0().child(e.to_owned())),
-                )
-                .children(self.remove_misfits_button(cx))
+            let remedy = self.remove_misfits_button(cx);
+            column_filter::refusal_strip("browse-filter-error", e.to_owned(), remedy, cx)
         });
         let row = div()
             .id("browse-filter")
@@ -2212,13 +2281,16 @@ impl ResultsPane {
     /// reconnect keeps its own column names. A notice says why nothing was copied.
     pub fn copy_selection_as_insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let stmt = self.table.read(cx).delegate().stmt;
+        let mark = filter_mark(self.model.read(cx), stmt);
         self.with_insert_columns(
             stmt,
             window,
             cx,
             move |p, engine, table, names, window, cx| {
-                // The copy reads the grid's selection, which another shown result does not hold.
-                if p.table.read(cx).delegate().stmt == stmt {
+                // The copy reads the grid's selection, which another shown result does not hold
+                // and which names other rows once the filter changed.
+                let same = filter_mark(p.model.read(cx), stmt) == mark;
+                if same && p.table.read(cx).delegate().stmt == stmt {
                     p.finish_insert_copy(engine, table, names, window, cx);
                 }
             },
@@ -2351,23 +2423,24 @@ impl ResultsPane {
     /// Asks which rows and format, then for a file in the workspace folder, and writes result
     /// `stmt` there in the format the file's extension asks for (`export::export_kind`, else the
     /// picked one); a `.sql` file names its INSERT columns as Copy as INSERT does first. The
-    /// loaded rows are written as they are; the whole result runs the statement again through
+    /// loaded rows are written as they are shown; the whole result runs the statement again through
     /// the tab model, whose strip shows progress. A notice says how it went.
     fn export_result(&mut self, stmt: usize, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
         let Some(loaded_rows) = m
             .open_result(stmt)
             .filter(|r| !r.store.columns().is_empty())
-            .map(|r| r.store.rows())
+            .map(|r| r.store.shown())
         else {
             return;
         };
         let insert = insert_table(m, stmt).is_some_and(|(e, _)| InsertTarget::supports(e));
-        let run = m.run_id();
+        let picked = Picked::new(m, stmt);
         let ask = ExportAsk {
             insert,
             initial: ExportFormatKind::Csv,
             loaded_rows,
+            filtered: picked.mark.is_some(),
             whole: m.whole_export(stmt),
         };
         let answer = ask_export(ask, window, cx);
@@ -2377,12 +2450,11 @@ impl ResultsPane {
                 return;
             };
             let _ = this.update_in(cx, |p, window, cx| {
-                let m = p.model.read(cx);
-                if m.run_id() != run || m.open_result(stmt).is_none() {
+                if !picked.holds(p.model.read(cx), choice.whole) {
                     return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
                 }
                 if choice.kind != ExportFormatKind::Insert {
-                    return p.save_export(stmt, run, choice, None, window, cx);
+                    return p.save_export(picked, choice, None, window, cx);
                 }
                 // INSERT names its columns before the file is asked for, so a result that maps
                 // none says so without a dialog; a run replacing it meanwhile drops it silently.
@@ -2393,7 +2465,7 @@ impl ResultsPane {
                     move |p, engine, relation, columns, window, cx| {
                         let target = insert_target(engine, &relation);
                         match InsertTarget::new(engine, relation, columns) {
-                            Some(t) => p.save_export(stmt, run, choice, Some(t), window, cx),
+                            Some(t) => p.save_export(picked, choice, Some(t), window, cx),
                             None => warn(
                                 format!(
                                     "Nothing exported: no column of the result comes from {target}"
@@ -2410,14 +2482,13 @@ impl ResultsPane {
         .detach();
     }
 
-    /// Asks where to save result `stmt` of run `run`, suggesting a name for the chosen kind,
+    /// Asks where to save the `picked` result, suggesting a name for the chosen kind,
     /// then exports the chosen rows in the format the chosen name's extension gives, else that
     /// kind. A name that asks for INSERT uses `insert` when it was resolved already, else
     /// resolves it now.
     fn save_export(
         &mut self,
-        stmt: usize,
-        run: u64,
+        picked: Picked,
         choice: ExportChoice,
         insert: Option<InsertTarget>,
         window: &mut Window,
@@ -2429,7 +2500,11 @@ impl ResultsPane {
             escape_formulas: escape,
         } = choice;
         let m = self.model.read(cx);
-        let table = insert_table(m, stmt).map(|(_, t)| t.name().to_owned());
+        // Naming the columns of an INSERT took a while, so no file is asked for in vain.
+        if !picked.holds(m, whole) {
+            return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
+        }
+        let table = insert_table(m, picked.stmt).map(|(_, t)| t.name().to_owned());
         let name = export_file_name(table.as_deref(), kind);
         let reply = cx.prompt_for_new_path(m.spec().workspace.dir(), Some(&name));
         cx.spawn_in(window, async move |this, cx| {
@@ -2447,34 +2522,35 @@ impl ResultsPane {
                     Some(format) => format,
                     None => match insert {
                         Some(target) => ExportFormat::Insert(target),
-                        None => return p.export_as_insert(stmt, run, path, whole, window, cx),
+                        None => return p.export_as_insert(picked, path, whole, window, cx),
                     },
                 };
                 if whole {
-                    p.export_whole(stmt, run, path, format, escape, window, cx);
+                    p.export_whole(picked, path, format, escape, window, cx);
                 } else {
-                    p.export_loaded(stmt, run, path, format, escape, window, cx);
+                    p.export_loaded(picked, path, format, escape, window, cx);
                 }
             });
         })
         .detach();
     }
 
-    /// Exports result `stmt` of run `run` to `path` as SQL INSERT into its single table, once
-    /// its columns are named. A run that replaced the result while the dialog was open fails it
-    /// as it fails every format; one that replaces it while the columns are named drops it
-    /// silently, as Copy as INSERT does. A result with no table, or none of its columns, says so.
+    /// Exports the `picked` result to `path` as SQL INSERT into its single table, once its
+    /// columns are named. A run or filter that replaced its rows while the dialog was open fails it
+    /// as it fails every format, and so does a filter that changes while the columns are named; a
+    /// run that starts then drops it silently, as Copy as INSERT does. A result with no table, or
+    /// none of its columns, says so.
     fn export_as_insert(
         &mut self,
-        stmt: usize,
-        run: u64,
+        picked: Picked,
         path: PathBuf,
         whole: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let stmt = picked.stmt;
         let m = self.model.read(cx);
-        if m.run_id() != run || m.open_result(stmt).is_none() {
+        if !picked.holds(m, whole) {
             return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
         }
         let file = file_label(&path);
@@ -2495,9 +2571,9 @@ impl ResultsPane {
                     Some(t) => {
                         let format = ExportFormat::Insert(t);
                         if whole {
-                            p.export_whole(stmt, run, path, format, false, window, cx);
+                            p.export_whole(picked, path, format, false, window, cx);
                         } else {
-                            p.export_loaded(stmt, run, path, format, false, window, cx);
+                            p.export_loaded(picked, path, format, false, window, cx);
                         }
                     }
                     None => warn(
@@ -2511,14 +2587,12 @@ impl ResultsPane {
         );
     }
 
-    /// Starts the whole-result export of result `stmt` of run `run` to `path` as `format`; the
+    /// Starts the whole-result export of the `picked` result to `path` as `format`; the
     /// strip then shows its progress and `sync` its notice. A result that can no longer run
     /// again (its session closed, another export started) says so instead.
-    #[allow(clippy::too_many_arguments)]
     fn export_whole(
         &mut self,
-        stmt: usize,
-        run: u64,
+        picked: Picked,
         path: PathBuf,
         format: ExportFormat,
         escape_formulas: bool,
@@ -2526,8 +2600,9 @@ impl ResultsPane {
         cx: &mut Context<Self>,
     ) {
         let file = file_label(&path);
+        let stmt = picked.stmt;
         let m = self.model.read(cx);
-        if m.run_id() != run || m.open_result(stmt).is_none() {
+        if !picked.holds(m, true) {
             return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
         }
         let engine = m.whole_export(stmt).map(|w| w.engine);
@@ -2544,14 +2619,12 @@ impl ResultsPane {
         }
     }
 
-    /// Writes a snapshot of result `stmt`'s loaded rows to `path` as `format` off the main
-    /// thread, so a large result never stalls the window; a run that replaced the rows since
-    /// `run` fails it.
-    #[allow(clippy::too_many_arguments)]
+    /// Writes a snapshot of the `picked` result's shown rows to `path` as `format` off the main
+    /// thread, so a large result never stalls the window; a run or filter that replaced the rows
+    /// since they were picked fails it.
     fn export_loaded(
         &mut self,
-        stmt: usize,
-        run: u64,
+        picked: Picked,
         path: PathBuf,
         format: ExportFormat,
         escape_formulas: bool,
@@ -2560,10 +2633,11 @@ impl ResultsPane {
     ) {
         let file = file_label(&path);
         // A parked stream can Fetch all; a cut-short end or rows still arriving leave rows out too.
+        let stmt = picked.stmt;
         let m = self.model.read(cx);
         let Some(store) = m
             .open_result(stmt)
-            .filter(|_| m.run_id() == run)
+            .filter(|_| picked.holds(m, false))
             .map(|r| &r.store)
         else {
             return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
@@ -2571,9 +2645,15 @@ impl ResultsPane {
         let rest = match (m.cap_view(stmt), store.end()) {
             (Some(CapView::Parked { .. }), _) => Rest::Fetchable,
             (_, None | Some(StatementEnd::Truncated(_))) => Rest::Withheld,
+            // The footer says that the filters did not search it, so this does too.
+            (_, end) if store.is_filtered() && rest_unsearched(end) => Rest::Withheld,
             _ => Rest::None,
         };
         let whole = m.whole_export(stmt).is_some();
+        let left_out = store
+            .is_filtered()
+            .then(|| store.searched() - store.shown());
+        let unsearched = store.unsearched();
         let store = store.snapshot();
         let held = open_work::hold(Work::LoadedExport(file.clone()), |_| true, window, cx);
         cx.spawn_in(window, async move |_, cx| {
@@ -2591,8 +2671,11 @@ impl ResultsPane {
                         whole,
                         sheet_full: w.sheet_full,
                         cells_cut: w.cells_cut,
+                        left_out,
+                        unsearched,
                     };
-                    let complete = rest == Rest::None && !w.sheet_full && w.cells_cut == 0;
+                    let complete =
+                        rest == Rest::None && unsearched == 0 && !w.sheet_full && w.cells_cut == 0;
                     ui::Notice {
                         text: export_notice(&done, &file),
                         kind: if complete {
@@ -2613,10 +2696,11 @@ impl ResultsPane {
         .detach();
     }
 
-    /// The run and inserted-row count that fix which row each table row shows.
-    fn row_layout(&self, cx: &Context<Self>) -> (u64, usize) {
+    /// The run, filter and inserted-row count that fix which row each table row shows.
+    fn row_layout(&self, cx: &Context<Self>) -> RowLayout {
         let m = self.model.read(cx);
-        (m.run_id(), m.edits().inserted())
+        let mark = filter_mark(m, self.table.read(cx).delegate().stmt);
+        (m.run_id(), mark, m.edits().inserted())
     }
 
     /// Capture-phase mouse down on the grid: clears the menu target, and on a right-click
@@ -2756,7 +2840,7 @@ impl ResultsPane {
     }
 
     /// Runs menu item `id` on `target`, after staging an open editor; nothing runs once a
-    /// re-run or a changed inserted-row count has moved the rows under the open menu.
+    /// re-run, a filter or a changed inserted-row count has moved the rows under the open menu.
     fn menu_action(
         &mut self,
         id: &str,
@@ -2765,7 +2849,10 @@ impl ResultsPane {
         cx: &mut Context<Self>,
     ) {
         self.unpin_menu_cell(cx);
-        self.finish_edit(true, false, window, cx);
+        // A cell whose text cannot be staged stays open; an entry that would drop it asks.
+        if self.held_cell(cx).is_none() {
+            self.finish_edit(true, false, window, cx);
+        }
         if self.row_layout(cx) != target.layout {
             return;
         }
@@ -3026,15 +3113,23 @@ impl ResultsPane {
         }
     }
 
-    /// Closes the editor without staging; the dropped input is no longer rendered, so the
-    /// grid takes its focus back, or arrows, F2, Delete and Ctrl+S would reach nothing.
-    fn drop_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes the editor without staging, and says `why` when its text had changed. The dropped input
+    /// is no longer rendered, so the grid takes its focus back, or arrows, F2, Delete and Ctrl+S
+    /// would reach nothing.
+    fn drop_editor(&mut self, why: &str, window: &mut Window, cx: &mut Context<Self>) {
         let editor_focused = self
             .cell_editor
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        if self.editing.take().is_some() && editor_focused {
+        if self.editing.take().is_none() {
+            return;
+        }
+        if self.cell_editor.read(cx).value() != self.cell_opened.1 {
+            say_dropped(&self.cell_opened.0, why, window, cx);
+        }
+        self.note_cell(false, cx);
+        if editor_focused {
             self.table.read(cx).focus_handle(cx).focus(window, cx);
         }
     }
@@ -3049,7 +3144,7 @@ impl ResultsPane {
             self.drop_record_edit(window, cx);
             self.follow_record_row(self.inserted, inserted, window, cx);
             self.inserted = inserted;
-            self.drop_editor(window, cx);
+            self.drop_editor(ROWS_CHANGED, window, cx);
             self.table.update(cx, |t, cx| {
                 t.delegate_mut().selection = TableSelection::None;
                 t.delegate_mut().range = None;
@@ -3098,7 +3193,8 @@ impl ResultsPane {
         });
         // The menu acts on the run and result it opened over, so either changing closes it.
         let result = |k: Option<(u64, usize, usize, bool)>| k.map(|(run, ix, ..)| (run, ix));
-        if result(key) != result(self.built) {
+        let switched = result(key) != result(self.built);
+        if switched {
             self.close_grid_menu(window, cx);
             self.close_filter_field(window, cx);
             // Results share one scroll offset, so a switched-to result has not scrolled: mark
@@ -3110,7 +3206,7 @@ impl ResultsPane {
             self.built = key;
             // The note belongs to the result it was raised on; a run or another result drops it.
             self.readonly = None;
-            self.drop_editor(window, cx);
+            self.drop_editor(ROWS_CHANGED, window, cx);
             self.drop_record_edit(window, cx);
             let stmt = key.map_or(usize::MAX, |(_, ix, ..)| ix);
             self.table.update(cx, |t, cx| {
@@ -3123,8 +3219,13 @@ impl ResultsPane {
                 t.refresh(cx);
             });
         }
-        // Editing the SQL can end the browse without a run, and the filter row goes with it.
-        if !self.table.read(cx).delegate().filter_row(cx) {
+        // Editing the SQL can end the browse without a run. Its fields then turn into ones over the
+        // loaded rows, so a text typed for the database may not go on in the open one.
+        let browses = key.is_some_and(|(_, ix, ..)| self.model.read(cx).asks_database(ix));
+        let turned = std::mem::replace(&mut self.built_browses, browses) != browses;
+        // A result that fails after its first rows shows its error in the grid's place.
+        let drawn = self.draws_grid(cx) && self.table.read(cx).delegate().filter_row(cx);
+        if turned || !drawn {
             self.close_filter_field(window, cx);
         }
         // A hidden, shown, fitted or dragged column rebuilds the kit's columns; a changed set of
@@ -3138,7 +3239,8 @@ impl ResultsPane {
                 if open.is_some_and(|col| self.table_col(col + 1, cx).is_none()) {
                     self.close_filter_field(window, cx);
                 }
-                self.drop_editor(window, cx);
+                self.forget_hidden_refusal(cx);
+                self.drop_editor("the shown columns changed", window, cx);
             }
             self.table.update(cx, |t, cx| {
                 if moved {
@@ -3154,7 +3256,7 @@ impl ResultsPane {
         let sort = key.and_then(|(_, ix, ..)| self.model.read(cx).results()[ix].store.local_sort());
         if sort != self.built_sort {
             self.built_sort = sort;
-            self.drop_editor(window, cx);
+            self.drop_editor(ROWS_CHANGED, window, cx);
             self.drop_record_edit(window, cx);
             self.table.update(cx, |t, cx| {
                 t.delegate_mut().selection = TableSelection::None;
@@ -3163,11 +3265,35 @@ impl ResultsPane {
                 t.clear_selection(cx);
             });
         }
+        // Another filter shows other rows: nothing picked among the rows before may act on them,
+        // and the grid has not scrolled. A switched-to result starts clean above.
+        let mark = key.and_then(|(_, ix, ..)| filter_mark(self.model.read(cx), ix));
+        let refiltered = std::mem::replace(&mut self.built_mark, mark) != mark && !switched;
+        if refiltered {
+            let marked = self.table.read(cx).selection();
+            let left_to = self.left_to.take();
+            let left_to = left_to.filter(|&(row, col)| marked == TableSelection::Cell(row, col));
+            self.close_grid_menu(window, cx);
+            self.drop_editor(ROWS_CHANGED, window, cx);
+            self.drop_record_edit(window, cx);
+            self.table.update(cx, |t, cx| {
+                t.delegate_mut().selection = TableSelection::None;
+                t.delegate_mut().range = None;
+                t.delegate_mut().editing = None;
+                t.clear_selection(cx);
+            });
+            // The text Down applied shows other rows, so its cell is marked again from the top.
+            if let Some((_, col)) = left_to {
+                self.mark_left(0, col, cx);
+            }
+            let y = f32::from(self.scroll_handle.offset().y);
+            self.model.update(cx, |m, _| m.hold_auto_load(y));
+        }
         // The record view follows the displayed result and stays on one of its rows.
         if self.view == ResultView::Record {
             let stmt = key.map_or(0, |(_, ix, ..)| ix);
             let (_, row) = self.record.read(cx).shown();
-            let row = if restarted { 0 } else { row };
+            let row = if restarted || refiltered { 0 } else { row };
             let rows = self.record_rows(stmt, cx);
             let row = if rows > 0 { row.min(rows - 1) } else { row };
             self.record
@@ -3193,7 +3319,7 @@ impl ResultsPane {
             .select_single
             .filter(|&(run, _)| m.run_id() != run && !m.running());
         if let Some((_, row)) = landed {
-            let rows = m.results().first().map_or(0, |r| r.store.rows());
+            let rows = m.results().first().map_or(0, |r| r.store.shown());
             self.select_single = None;
             match row {
                 Some(row) if (row as u64) < rows => self.select_row(row, window, cx),
@@ -3259,21 +3385,31 @@ impl ResultsPane {
 
 impl ResultsPane {
     /// Why the grid is empty, over its body: just below a header of height `header` when the
-    /// result has columns, else centred; a filtered browse adds Clear filter.
+    /// result has columns, else centred, with the button that clears what hides the rows. Read
+    /// out as it changes unless the footer `counted` the hidden rows, which says it already.
     fn empty_overlay(
         &self,
         text: String,
         header: Option<Pixels>,
-        clearable: bool,
+        clears: Option<Clears>,
+        counted: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let clear = clearable.then(|| {
+        let clear = clears.map(|clears| {
+            let label = match clears {
+                Clears::Browse => "Clear filter",
+                Clears::Loaded(_) => "Clear column filters",
+            };
             Button::new("result-clear-filter")
                 .ghost()
                 .xsmall()
                 .h(ui::TOOL_HEIGHT)
-                .label("Clear filter")
-                .on_click(cx.listener(|this, e, window, cx| this.clear_all_filters(e, window, cx)))
+                .label(label)
+                .accessibility_label(label)
+                .on_click(cx.listener(move |this, e, window, cx| match clears {
+                    Clears::Browse => this.clear_all_filters(e, window, cx),
+                    Clears::Loaded(stmt) => this.clear_loaded(stmt, e, window, cx),
+                }))
         });
         div()
             .absolute()
@@ -3293,7 +3429,10 @@ impl ResultsPane {
             .child(
                 message_text(text.clone())
                     .id("result-empty")
-                    .role(Role::Status)
+                    .map(|d| match counted {
+                        true => d.role(Role::Label).aria_value(text.clone()),
+                        false => d.role(Role::Status),
+                    })
                     .aria_label(text)
                     .test_support(),
             )
@@ -3779,12 +3918,12 @@ impl ResultsPane {
     }
 
     /// The strip's Export button over the displayed result; disabled, like the menu's Export,
-    /// while it has no rows.
+    /// while it shows no rows.
     fn export_button(&self, narrow: bool, cx: &Context<Self>) -> AnyElement {
         let stmt = self.displayed(cx);
         let rows = stmt
             .and_then(|ix| self.model.read(cx).results().get(ix))
-            .is_some_and(|r| r.store.rows() > 0);
+            .is_some_and(|r| r.store.shown() > 0);
         icon_button("result-export", ui::Icons::Download, "Export", rows, cx)
             .when(narrow, |b| b.w(NARROW_BUTTON))
             .tooltip("Export")
@@ -3837,11 +3976,11 @@ impl ResultsPane {
             return None;
         }
         let m = self.model.read(cx);
-        let loaded = m.results().get(stmt).map_or(0, |r| r.store.rows());
+        let total = m.results().get(stmt).map_or(0, |r| r.store.shown());
         let at = record_at(m, stmt, row);
-        let text = record_position(at, loaded);
+        let text = record_position(at, total);
         let shown = match (last, at) {
-            (true, GridRow::Loaded(row)) => format!("{}/{loaded}", row + 1),
+            (true, GridRow::Loaded(row)) => format!("{}/{total}", row + 1),
             (true, GridRow::Inserted(_)) | (false, _) => text.clone(),
         };
         let dim = theme::dim(cx);
@@ -4121,6 +4260,7 @@ impl Render for ResultsPane {
         let strip_level = self.strip.level_for(strip_contents);
         let strip_narrow = strip_level >= STRIP_LEVELS;
         let (edit_strip, banner) = (self.edit_strip(strip_level, cx), self.edit_banner(cx));
+        let field_error = self.field_error_line(cx);
         let kept = self.kept_band(cx);
         let export = self.export_button(strip_narrow, cx);
         let value_panel = self.value_panel_button(strip_narrow, cx);
@@ -4295,8 +4435,18 @@ impl Render for ResultsPane {
         let plan_shown = self.plan.as_ref().map(|(_, v)| v.clone());
         let header_shown = body_subject(results, self.selected)
             .is_some_and(|ix| !results[ix].store.columns().is_empty());
-        let clearable =
-            m.any_open() && (column_filters > 0 || filter.is_some_and(|f| !f.is_empty()));
+        // Loaded rows that are all hidden come back by clearing what hides them, not the browse.
+        let hidden = current.filter(|&ix| none_match(&results[ix].store));
+        let clears = match hidden {
+            Some(ix) => Some(Clears::Loaded(ix)),
+            None if m.any_open()
+                && (column_filters > 0 || filter.is_some_and(|f| !f.is_empty())) =>
+            {
+                Some(Clears::Browse)
+            }
+            None => None,
+        };
+        let counted = hidden.is_some();
         // A timeout names the connection's configured limit, read as it stands now.
         let spec = m.spec();
         let timeout = spec
@@ -4416,6 +4566,17 @@ impl Render for ResultsPane {
                 }
                 _ => None,
             };
+            // A failure, a write or a statement that never ran has no rows to count.
+            let counts_rows = !failed && status.is_none() && plan_shown.is_none();
+            let (shown_rows, searched) = (r.store.shown(), r.store.searched());
+            // Rows can wait for their search after the end, too.
+            let waiting = r.store.unsearched() > 0;
+            let rest = waiting || rest_unsearched(r.store.end());
+            // The record view shows a failed result's rows, so there the filter still counts.
+            let shows_rows =
+                counts_rows || (failed && plan_shown.is_none() && self.view == ResultView::Record);
+            let matching = (shows_rows && r.store.rows() > 0 && r.store.is_filtered())
+                .then(|| match_text(shown_rows, searched, rest));
             // The footer's level holds while its shape does; a new shape measures from the top.
             let mut h = DefaultHasher::new();
             (
@@ -4429,12 +4590,24 @@ impl Render for ResultsPane {
             // shape.
             let pause_kind = m.auto_load_paused(ix).map(|p| match p {
                 AutoPause::Total { cap, .. } => AutoPause::Total { held: 0, cap },
-                AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => p,
+                AutoPause::Rows(_)
+                | AutoPause::Memory
+                | AutoPause::LocalSort
+                | AutoPause::LocalFilter => p,
             });
             format!("{pause_kind:?}{cap:?}").hash(&mut h);
             m.ledger().is_full().hash(&mut h);
             r.after.hash(&mut h);
             stage.hash(&mut h);
+            // The counts matter only by their digits, or every batch would start the level over.
+            matching
+                .is_some()
+                .then(|| {
+                    let digits = (shown_rows.checked_ilog10(), searched.checked_ilog10());
+                    let filters = r.store.column_filters().count();
+                    (digits, filters, rest)
+                })
+                .hash(&mut h);
             note.as_ref().map(|(text, ..)| text).hash(&mut h);
             (
                 self.view == ResultView::Record,
@@ -4706,8 +4879,6 @@ impl Render for ResultsPane {
                         .into_any_element(),
                 )
             });
-            // A failure, a write or a statement that never ran has no rows to count.
-            let counts_rows = !failed && status.is_none() && plan_shown.is_none();
             // A compact footer moves the time and capacity to the row count's tooltip; without a
             // row count to carry them they stay until the last level.
             let off_line = last || (compact && counts_rows);
@@ -4724,6 +4895,58 @@ impl Render for ResultsPane {
                     (!words.is_empty()).then(|| SharedString::from(words.join("\n")))
                 })
                 .flatten();
+            // Beside "12 of 1,000 loaded, the rest is not searched" a compact footer has no room
+            // for the row count, so it moves to that text's tooltip with the time.
+            let row_count_shown = counts_rows && !(compact && matching.is_some());
+            let clear_loaded = matching
+                .is_some()
+                .then(|| self.loaded_filters_chip(ix, compact, cx))
+                .flatten();
+            let settled = !m.running() && !waiting;
+            let matches = matching.map(|text| {
+                let words = match level {
+                    0 => match_text(shown_rows, searched, false),
+                    1 => match_short(shown_rows, searched),
+                    _ => match_compact(shown_rows, searched),
+                };
+                let mut tip = text.clone();
+                if compact && counts_rows {
+                    for line in [Some(rows.as_str()), moved.as_deref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        tip = format!("{tip}\n{line}");
+                    }
+                }
+                div()
+                    .id("column-filter-matches")
+                    // A status is read out as it changes, which a stream would do for every batch.
+                    .role(if settled { Role::Status } else { Role::Label })
+                    .accessibility_id("column-filter-matches")
+                    .aria_value(text.clone())
+                    .aria_label(text)
+                    .test_support()
+                    // On a line of its own it wraps under a large font rather than being cut.
+                    .map(|d| match last {
+                        true => d.min_w_0().flex_initial().flex_wrap(),
+                        false => d.flex_none().whitespace_nowrap(),
+                    })
+                    .flex()
+                    .text_color(fg)
+                    .tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
+                    .child(words)
+                    .when(rest, |d| {
+                        let rest = div().id("column-filter-rest").test_support();
+                        d.child(rest.child(REST_WORDS))
+                    })
+            });
+            // The last level has no room for both between its buttons, and a cut count would hide
+            // how little was searched, so there they get a line of their own.
+            let (matches, clear_loaded, own_line) = if last {
+                (None, None, matches.map(|count| (count, clear_loaded)))
+            } else {
+                (matches, clear_loaded, None)
+            };
             let capacity = capacity_words.filter(|_| !off_line).map(|t| {
                 div()
                     .id("footer-capacity")
@@ -4781,7 +5004,7 @@ impl Render for ResultsPane {
                                     false => d.gap_3().flex_none(),
                                     true => d.gap_1().flex_initial().min_w_0().overflow_hidden(),
                                 })
-                                .when(counts_rows, |d| {
+                                .when(row_count_shown, |d| {
                                     d.child(
                                         div()
                                             .flex()
@@ -4813,6 +5036,7 @@ impl Render for ResultsPane {
                                 })
                                 .children(count)
                                 .children(local_sort)
+                                .children(matches)
                                 // At the last level the edit strip's own count has to do.
                                 .children(pending.filter(|_| !last).map(|text| {
                                     div()
@@ -4853,6 +5077,7 @@ impl Render for ResultsPane {
                                 .children(auto_paused),
                         )
                         // Buttons sit outside the clipped group so they stay whole; only text clips.
+                        .children(clear_loaded)
                         .children(fill)
                         .children(fetch)
                         .children(resume)
@@ -4873,13 +5098,24 @@ impl Render for ResultsPane {
                 .id("result-footer")
                 .test_support()
                 .flex()
+                .flex_col()
                 .flex_none()
-                .h(px(32.))
                 .overflow_hidden()
                 .border_t_1()
                 .border_color(border)
                 .text_xs()
-                .child(row)
+                .children(own_line.map(|(count, clear)| {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .min_h(px(28.))
+                        .px_1()
+                        .child(count)
+                        .children(clear)
+                }))
+                .child(div().flex().flex_none().h(px(31.)).child(row))
                 // The row prepaints first, so its width is known when the footer's is.
                 .on_prepaint(move |bounds, _, cx| {
                     let Some(row) = fits.get() else { return };
@@ -4971,7 +5207,7 @@ impl Render for ResultsPane {
                 this.revert_filter(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FilterToGrid, window, cx| {
-                this.close_filter_field(window, cx);
+                this.leave_to_grid(window, cx);
             }))
             .on_action(|_: &FilterStay, _, _| {})
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| {
@@ -5056,6 +5292,7 @@ impl Render for ResultsPane {
             .children(banner)
             .children(readonly)
             .children(where_bar)
+            .children(field_error)
             .children(kept)
             .map(|d| match (plan_shown.clone(), self.view) {
                 (Some(plan), _) => d.child(div().flex_1().min_h_0().child(plan)),
@@ -5101,7 +5338,7 @@ impl Render for ResultsPane {
                                 })
                                 .children(empty.map(|text| {
                                     let header = header_shown.then_some(header_height);
-                                    self.empty_overlay(text, header, clearable, cx)
+                                    self.empty_overlay(text, header, clears, counted, cx)
                                 })),
                         })
                         .children(self.grid_popup.as_ref().map(|(menu, at, ..)| {
@@ -5157,6 +5394,15 @@ fn status_body(id: &'static str, text: String) -> impl IntoElement {
         .child(message_text(text).id("result-message-text").test_support())
 }
 
+/// What the button under an empty grid's text takes away.
+#[derive(Clone, Copy)]
+enum Clears {
+    /// Every filter of the browse, the WHERE text included.
+    Browse,
+    /// The column filters over the loaded rows of this result.
+    Loaded(usize),
+}
+
 /// What the plan view was built from; any change rebuilds it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PlanKey {
@@ -5167,11 +5413,45 @@ struct PlanKey {
     waiting: bool,
 }
 
+/// What fixes which row each table row shows: `ResultsPane::row_layout`.
+type RowLayout = (u64, Option<u64>, usize);
+
+/// The filter the shown rows of result `stmt` follow.
+pub(crate) fn filter_mark(m: &TabModel, stmt: usize) -> Option<u64> {
+    m.results().get(stmt)?.store.filter_mark()
+}
+
+/// The result an export was asked for and the filter its rows followed then.
+#[derive(Clone, Copy)]
+struct Picked {
+    stmt: usize,
+    run: u64,
+    mark: Option<u64>,
+}
+
+impl Picked {
+    fn new(m: &TabModel, stmt: usize) -> Self {
+        Picked {
+            stmt,
+            run: m.run_id(),
+            mark: filter_mark(m, stmt),
+        }
+    }
+
+    /// Whether `m` still holds that result and, unless the `whole` one runs again, still shows
+    /// the rows that were picked.
+    fn holds(self, m: &TabModel, whole: bool) -> bool {
+        m.run_id() == self.run
+            && m.open_result(self.stmt).is_some()
+            && (whole || filter_mark(m, self.stmt) == self.mark)
+    }
+}
+
 /// Where a context menu opened and the row layout it saw.
 #[derive(Clone, Copy)]
 struct MenuTarget {
     grid: GridTarget,
-    layout: (u64, usize),
+    layout: RowLayout,
 }
 
 /// The glyph a grid menu item leads with, by its id.

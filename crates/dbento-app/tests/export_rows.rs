@@ -135,6 +135,8 @@ fn the_notice_says_what_was_left_out() {
         whole: false,
         sheet_full: false,
         cells_cut: 0,
+        left_out: None,
+        unsearched: 0,
     };
     assert_eq!(
         export_notice(&done(2, Rest::None), "rows.json"),
@@ -154,6 +156,8 @@ fn the_notice_says_what_was_left_out() {
         whole: false,
         sheet_full: true,
         cells_cut: 0,
+        left_out: None,
+        unsearched: 0,
     };
     assert_eq!(
         export_notice(&full, "big.xlsx"),
@@ -165,6 +169,8 @@ fn the_notice_says_what_was_left_out() {
         whole: false,
         sheet_full: false,
         cells_cut: 3,
+        left_out: None,
+        unsearched: 0,
     };
     assert_eq!(
         export_notice(&cut, "r.xlsx"),
@@ -194,6 +200,8 @@ fn a_partial_export_points_at_whole_result_when_it_is_offered() {
         whole: true,
         sheet_full: false,
         cells_cut: 0,
+        left_out: None,
+        unsearched: 0,
     };
     let more = "Exported the 1,000 loaded rows to o.csv; the result has more. \
         Pick Whole result in Export to write everything.";
@@ -452,4 +460,31 @@ fn two_exports_to_one_file_leave_one_of_them_whole() {
         assert!(whole.contains(&text), "torn");
     }
     assert_eq!(names(dir.path()), ["out.csv"], "no temp file left");
+}
+
+#[test]
+fn the_notice_of_a_filtered_export_counts_what_was_left_out() {
+    let done = |rows, left_out, rest| Done {
+        rows,
+        rest,
+        whole: false,
+        sheet_full: false,
+        cells_cut: 0,
+        left_out: Some(left_out),
+        unsearched: 0,
+    };
+    assert_eq!(
+        export_notice(&done(12, 988, Rest::None), "x.csv"),
+        "Exported 12 filtered rows to x.csv; the column filters left out 988 loaded rows."
+    );
+    assert_eq!(
+        export_notice(&done(1, 1, Rest::Fetchable), "x.csv"),
+        "Exported 1 filtered row to x.csv; the column filters left out 1 loaded row. \
+         More rows are not loaded."
+    );
+    assert_eq!(
+        export_notice(&done(3, 0, Rest::Withheld), "x.csv"),
+        "Exported 3 filtered rows to x.csv; the column filters left out 0 loaded rows. \
+         More rows are not loaded."
+    );
 }

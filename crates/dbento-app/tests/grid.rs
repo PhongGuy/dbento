@@ -149,10 +149,10 @@ fn rendered_rows_step_28_px_and_the_header_matches(cx: &mut TestAppContext) {
         w.render_frame(cx);
         let (a, b) = (w.find("cell-0-0").bounds(), w.find("cell-1-0").bounds());
         assert_eq!(b.top() - a.top(), gpui_kit::px(28.));
-        // The kit draws the header's hairline inside its 28 px row, so its pitch is measured
+        // The kit draws the header's hairline inside its two 28 px rows, so its pitch is measured
         // from the header's top to the first row rather than from the label's box.
         let head = w.find(("result-col", 0usize)).bounds();
-        assert_eq!(a.top() - head.top(), gpui_kit::px(28.));
+        assert_eq!(a.top() - head.top(), gpui_kit::px(56.));
     })
     .unwrap();
 }

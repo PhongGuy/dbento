@@ -1,6 +1,7 @@
 //! A statement's result rows, kept as the batches core delivered them.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -8,6 +9,10 @@ use dbento_core::{CellRef, ColumnInfo, DocumentRef, ResultBatch};
 
 use crate::grid::{cell_display, is_numeric};
 use crate::runner::StatementEnd;
+
+mod row_filter;
+use row_filter::{Awaited, Passed};
+pub use row_filter::{ColumnField, FilterScan};
 
 /// Rows past which auto-load pauses. Set where frame time and memory stay in budget at 500k
 /// wide rows; see the load-on-scroll ceiling research note.
@@ -117,6 +122,12 @@ pub struct ResultStore {
     end: Option<StatementEnd>,
     /// While locally sorted: the data column, descending, and the loaded row each shown row reads.
     local: Option<LocalSort>,
+    /// The filter fields by column index, since names can repeat; blank ones may linger until
+    /// the next scan is asked for.
+    fields: BTreeMap<usize, ColumnField>,
+    /// While filtered: which rows pass, and the loaded row each shown row reads.
+    passed: Option<Passed>,
+    awaited: Option<Awaited>,
     ledger: ResultLedger,
     /// What this store has charged to `ledger`; `settle` moves it to `heap_bytes()`.
     charged: usize,
@@ -139,10 +150,19 @@ impl Window {
     }
 }
 
+#[derive(Clone)]
 struct LocalSort {
     col: usize,
     descending: bool,
-    order: Vec<u32>,
+    /// Shared with the scan that filters it on another thread.
+    order: Arc<Vec<u32>>,
+}
+
+impl LocalSort {
+    /// The data column and whether it runs descending, which name the order.
+    fn by(&self) -> (usize, bool) {
+        (self.col, self.descending)
+    }
 }
 
 impl ResultStore {
@@ -163,6 +183,9 @@ impl ResultStore {
             sample_chars: Vec::new(),
             end: None,
             local: None,
+            fields: BTreeMap::new(),
+            passed: None,
+            awaited: None,
             ledger: ledger.clone(),
             charged: 0,
             released: None,
@@ -187,7 +210,8 @@ impl ResultStore {
     }
 
     /// Appends `batch`; an empty batch is ignored so every kept batch owns at least one row, and
-    /// after `release_rows` one is only counted.
+    /// after `release_rows` one is only counted. Under a column filter its rows stay hidden until
+    /// a scan by `catch_up` has landed.
     pub fn push(&mut self, batch: ResultBatch) {
         if batch.is_empty() {
             return;
@@ -216,7 +240,7 @@ impl ResultStore {
                 .into_iter()
                 .peekable();
             let mut merged = Vec::with_capacity(local.order.len() + fresh.len());
-            for row in local.order {
+            for &row in local.order.iter() {
                 let key = self.key(row.into(), col, typed);
                 while let Some((_, next)) =
                     fresh.next_if(|(k, _)| compare(k, &key, descending).is_lt())
@@ -226,20 +250,21 @@ impl ResultStore {
                 merged.push(row);
             }
             merged.extend(fresh.map(|(_, row)| row));
-            local.order = merged;
+            local.order = Arc::new(merged);
             self.local = Some(local);
         }
         self.settle();
     }
 
     /// Puts `batch`, whose rows run oldest first, above every shown row, newest on top.
-    /// Clears a local sort. An empty batch is ignored.
+    /// Clears a local sort and the column filters. An empty batch is ignored.
     pub fn push_newest(&mut self, batch: ResultBatch) {
         if batch.is_empty() {
             return;
         }
         self.sample_first(&batch);
         self.local = None;
+        self.clear_column_filters();
         self.rows += batch.len() as u64;
         self.heap_bytes += batch.heap_bytes();
         self.windows.insert(
@@ -257,7 +282,7 @@ impl ResultStore {
     /// Drops shown rows from the bottom until at most `max_rows` remain and the kept batch
     /// heap is at most `max_bytes`; the top batch is never dropped whole, so the heap may
     /// stay over `max_bytes` by that one batch. Returns the rows dropped; clears a local sort
-    /// when it drops any.
+    /// and the column filters when it drops any.
     pub fn trim_oldest(&mut self, max_rows: u64, max_bytes: usize) -> u64 {
         let before = self.rows;
         // Bytes go first, in whole batches, since a shrunk window keeps its batch's memory.
@@ -282,6 +307,7 @@ impl ResultStore {
         let dropped = before - self.rows;
         if dropped > 0 {
             self.local = None;
+            self.clear_column_filters();
         }
         self.settle();
         dropped
@@ -333,24 +359,26 @@ impl ResultStore {
             .sorted_keys(0..self.rows, col, descending)
             .into_iter()
             .map(|(_, row)| row)
-            .collect();
+            .collect::<Vec<_>>();
         self.local = Some(LocalSort {
             col,
             descending,
-            order,
+            order: Arc::new(order),
         });
+        self.rebuild_shown();
         self.settle();
     }
 
     /// Restores loaded order.
     pub fn clear_local_sort(&mut self) {
         self.local = None;
+        self.rebuild_shown();
         self.settle();
     }
 
     /// (data column, descending) while sorted.
     pub fn local_sort(&self) -> Option<(usize, bool)> {
-        self.local.as_ref().map(|l| (l.col, l.descending))
+        self.local.as_ref().map(LocalSort::by)
     }
 
     /// Loaded rows `rows` with their keys in sort order; each key is computed once.
@@ -393,13 +421,15 @@ impl ResultStore {
         self.rows
     }
 
-    /// The heap bytes owned by the kept batches and any local sort order; 0 for a new store.
+    /// The heap bytes owned by the kept batches, any local sort order and any column
+    /// filter; 0 for a new store.
     pub fn heap_bytes(&self) -> usize {
         self.heap_bytes
             + self
                 .local
                 .as_ref()
                 .map_or(0, |l| l.order.capacity() * size_of::<u32>())
+            + self.filter_bytes()
     }
 
     /// The widest `grid::cell_display` text of column `col` in the first non-empty batch, in
@@ -420,7 +450,7 @@ impl ResultStore {
             .unwrap_or(0)
     }
 
-    /// The cell at `row`, `col`, or `None` when either is out of range.
+    /// The cell at shown row `row`, `col`, or `None` when either is out of range.
     pub fn cell(&self, row: u64, col: usize) -> Option<CellRef<'_>> {
         if col >= self.columns.len() {
             return None;
@@ -428,8 +458,8 @@ impl ResultStore {
         self.loaded_cell(self.loaded_row(row)?, col)
     }
 
-    /// The stored document of shown row `row`, following a local sort; None for SQL engines or
-    /// past the loaded rows.
+    /// The stored document of shown row `row`, following a local sort and the column filters;
+    /// None for SQL engines or past the shown rows.
     pub fn document(&self, row: u64) -> Option<DocumentRef<'_>> {
         let (ix, r) = self.batch_of(self.loaded_row(row)?)?;
         self.batches[ix].document(r)
@@ -443,18 +473,22 @@ impl ResultStore {
             .is_some_and(|(batch, r)| batch.is_number(r, col))
     }
 
-    /// The loaded row that shown row `row` reads under any local sort; None past the loaded rows.
-    fn loaded_row(&self, row: u64) -> Option<u64> {
-        if row >= self.rows {
+    /// The loaded row that shown row `row` reads under any column filter and local sort; None
+    /// past the shown rows.
+    pub(crate) fn loaded_row(&self, row: u64) -> Option<u64> {
+        if row >= self.shown() {
             return None;
         }
-        Some(match &self.local {
-            Some(l) => u64::from(l.order[row as usize]),
-            None => row,
-        })
+        // The filter's order already follows the local sort.
+        let order = match (&self.passed, &self.local) {
+            (Some(passed), _) => &passed.order,
+            (None, Some(local)) => &local.order,
+            (None, None) => return Some(row),
+        };
+        order.get(row as usize).copied().map(u64::from)
     }
 
-    /// The cell at loaded row `row`, ignoring any local sort.
+    /// The cell at loaded row `row`, ignoring any local sort and filter.
     fn loaded_cell(&self, row: u64, col: usize) -> Option<CellRef<'_>> {
         self.locate(row, col).map(|(batch, r)| batch.cell(r, col))
     }
@@ -483,10 +517,11 @@ impl ResultStore {
         ))
     }
 
-    /// The rows loaded so far, in the current local order, as a store another thread may own;
-    /// it shares the batches, and later pushes or sorts leave it as it was. How the statement
-    /// ended is not carried over. It is charged to a fresh ledger of its own, so it never
-    /// counts against the shared total.
+    /// The rows loaded so far, in the current local order and under the column filters in
+    /// force, as a store another thread may own; it shares the batches, and later pushes, sorts
+    /// or filters leave it as it was. How the statement ended and the filters' texts are not
+    /// carried over. It is charged to a fresh ledger of its own, so it never counts against the
+    /// shared total.
     pub fn snapshot(&self) -> ResultStore {
         let mut copy = ResultStore {
             columns: Arc::clone(&self.columns),
@@ -497,11 +532,11 @@ impl ResultStore {
             heap_bytes: self.heap_bytes,
             sample_chars: self.sample_chars.clone(),
             end: None,
-            local: self.local.as_ref().map(|l| LocalSort {
-                col: l.col,
-                descending: l.descending,
-                order: l.order.clone(),
-            }),
+            local: self.local.clone(),
+            // A text can be ahead of the rows while a scan is on its way.
+            fields: BTreeMap::new(),
+            passed: self.passed.clone(),
+            awaited: None,
             ledger: ResultLedger::new(),
             charged: 0,
             released: None,
@@ -510,14 +545,17 @@ impl ResultStore {
         copy
     }
 
-    /// Drops every row and the local sort for good, gives their bytes back to the ledger and
-    /// keeps none of the rows still to come; the columns and the end stay.
+    /// Drops every row, the local sort and the column filters for good, gives their bytes back
+    /// to the ledger and keeps none of the rows still to come; the columns and the end stay.
     pub fn release_rows(&mut self) {
         self.released.get_or_insert(self.rows);
         self.batches = Vec::new();
         self.windows = Vec::new();
         self.starts = Vec::new();
         self.local = None;
+        self.fields.clear();
+        self.passed = None;
+        self.awaited = None;
         self.rows = 0;
         self.heap_bytes = 0;
         self.settle();
