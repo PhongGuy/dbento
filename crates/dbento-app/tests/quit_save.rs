@@ -217,6 +217,10 @@ impl Launcher for DraftsAtLaunch {
         self.note();
         Ok(())
     }
+    fn start_again(&self) -> std::io::Result<()> {
+        self.note();
+        Ok(())
+    }
 }
 
 #[gpui_kit::test]

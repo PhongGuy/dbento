@@ -230,6 +230,8 @@ pub trait Launcher {
     fn restart(&self, path: &Path) -> std::io::Result<()>;
     /// Starts the installer `program` with `args` now.
     fn start_installer(&self, program: &Path, args: &[OsString]) -> std::io::Result<()>;
+    /// Starts the program this process runs from again, now.
+    fn start_again(&self) -> std::io::Result<()>;
 }
 
 /// The launcher that starts real processes.
@@ -256,6 +258,10 @@ impl Launcher for SystemLauncher {
     fn start_installer(&self, program: &Path, args: &[OsString]) -> std::io::Result<()> {
         Command::new(program).args(args).spawn().map(drop)
     }
+
+    fn start_again(&self) -> std::io::Result<()> {
+        Command::new(std::env::current_exe()?).spawn().map(drop)
+    }
 }
 
 // The launcher of a build that never installs: nothing is started.
@@ -266,6 +272,9 @@ impl Launcher for NoLauncher {
         Ok(())
     }
     fn start_installer(&self, _: &Path, _: &[OsString]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn start_again(&self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -367,7 +376,8 @@ impl UpdateHooks {
 
     /// The checker over `build_config(Product::App)`; none when this build is not configured.
     /// A configuration that is present but invalid gives a checker that reports why. The
-    /// stager and the sweeper are added only when the app owns its install (AppImage, `.app` or NSIS).
+    /// stager and the sweeper are added only when the app owns its install (AppImage, `.app`
+    /// or NSIS).
     pub fn real() -> Self {
         let cfg = match update::build_config(Product::App) {
             Ok(cfg) => cfg,
@@ -1008,9 +1018,10 @@ struct Installed {
 }
 impl Global for Installed {}
 
-/// Creates the global [`Updates`], sweeps after an unfinished update, and starts the schedule: every POLL_INTERVAL, starting at once, a
-/// check runs if due. A tick before the settings store exists is skipped, so no check goes
-/// out before the user's `check_for_updates` is read. A second call returns the installed one.
+/// Creates the global [`Updates`], sweeps after an unfinished update, and starts the schedule:
+/// every POLL_INTERVAL, starting at once, a check runs if due. A tick before the settings store
+/// exists is skipped, so no check goes out before the user's `check_for_updates` is read. A
+/// second call returns the installed one.
 pub fn install(state_path: Option<PathBuf>, hooks: UpdateHooks, cx: &mut App) -> Entity<Updates> {
     if let Some(updates) = global(cx) {
         return updates;
@@ -1066,8 +1077,10 @@ fn unix_secs(time: SystemTime) -> u64 {
 /// Installs the armed release; nothing when none is armed. Dbento starts again only after the
 /// close that [`download_and_restart`] began. A signal, or a quit around an open window such as
 /// a logout's, installs without a restart, but discards a release that needs the Windows
-/// installer. If the install fails where Dbento would have started again, the app that is still
-/// there starts instead; it offers the release anew and installs nothing by itself. It runs while the app quits, so it touches no window and works synchronously.
+/// installer. If the install fails, or that installer does not start, where Dbento would have
+/// started again, the app that is still there starts instead; it offers the release anew and
+/// installs nothing by itself. This runs while the app quits, so it touches no window and works
+/// synchronously.
 pub fn quit_install(cx: &mut App) {
     let Some(updates) = global(cx) else {
         return;
@@ -1090,22 +1103,35 @@ pub fn quit_install(cx: &mut App) {
         prepared.discard();
         return;
     }
-    let old = prepared.installed_app();
+    let (old, runs_installer) = (prepared.installed_app(), prepared.runs_installer());
     let installed = prepared.install();
-    // Asked again: a signal during the install ends the session the app would start in.
-    let again = restart && closed && exit::signalled().is_none();
+    // Asked anew each time: a signal ends the session the app would start in.
+    let again = || restart && closed && exit::signalled().is_none();
+    // The old program was not touched, and with no installer there is nothing to wait for.
+    let start_again = || {
+        if again()
+            && let Err(e) = launcher.start_again()
+        {
+            report(&format!("update relaunch: {e}"));
+        }
+    };
     let relaunch = match installed {
-        Ok(relaunch) if again => relaunch,
+        Ok(relaunch) if again() => relaunch,
         Ok(relaunch) => relaunch.without_restart(),
         Err(e) => {
             report(&format!("update install: {e}"));
-            old.filter(|app| again && app.exists())
+            if runs_installer {
+                return start_again();
+            }
+            old.filter(|app| again() && app.exists())
                 .map_or(Relaunch::Nothing, Relaunch::Restart)
         }
     };
     let launched = match relaunch {
         Relaunch::Restart(path) => launcher.restart(&path),
-        Relaunch::Installer { program, args } => launcher.start_installer(&program, &args),
+        Relaunch::Installer { program, args } => launcher
+            .start_installer(&program, &args)
+            .inspect_err(|_| start_again()),
         Relaunch::Nothing => Ok(()),
         _ => Ok(()),
     };

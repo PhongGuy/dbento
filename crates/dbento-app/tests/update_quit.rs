@@ -43,6 +43,8 @@ fn exit_within(child: &mut Child) -> Option<ExitStatus> {
 #[derive(Default)]
 struct Recorder {
     calls: RefCell<Vec<String>>,
+    /// The system refuses to start the installer.
+    refuses: Cell<bool>,
 }
 impl Launcher for Recorder {
     fn restart(&self, path: &Path) -> std::io::Result<()> {
@@ -55,6 +57,13 @@ impl Launcher for Recorder {
         self.calls
             .borrow_mut()
             .push(format!("installer {} {args:?}", program.display()));
+        if self.refuses.get() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+    fn start_again(&self) -> std::io::Result<()> {
+        self.calls.borrow_mut().push("the running app".into());
         Ok(())
     }
 }
@@ -561,6 +570,45 @@ fn a_failed_install_after_download_and_restart_starts_the_old_app(cx: &mut TestA
     assert_eq!((offered, armed, staged.get()), (true, false, 0));
 }
 
+fn armed_installer(cx: &mut TestAppContext) -> ArmedApp {
+    let dir = tempfile::tempdir().unwrap();
+    let s = stages(InstallKind::WindowsNsis, "nsis", dir.path());
+    ArmedApp::over(cx, dir, s)
+}
+
+#[gpui_kit::test]
+fn a_refused_installer_after_download_and_restart_starts_the_app_again(cx: &mut TestAppContext) {
+    let old = armed_installer(cx);
+    old.launched.refuses.set(true);
+    close_window(cx);
+    cx.quit();
+    let calls = calls(&old.launched);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].starts_with("installer "), "{calls:?}");
+    assert_eq!(calls[1], "the running app");
+}
+
+// As when a virus scanner takes the installer away after the download.
+#[gpui_kit::test]
+fn a_missing_installer_after_download_and_restart_starts_the_app_again(cx: &mut TestAppContext) {
+    let old = armed_installer(cx);
+    spoil(&old);
+    close_window(cx);
+    cx.quit();
+    assert_eq!(calls(&old.launched), ["the running app"]);
+}
+
+#[gpui_kit::test]
+fn a_refused_installer_after_a_close_by_hand_starts_nothing(cx: &mut TestAppContext) {
+    let old = armed_installer(cx);
+    old.launched.refuses.set(true);
+    cx.update(updates::closing_by_hand);
+    cx.quit();
+    let calls = calls(&old.launched);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("installer "), "{calls:?}");
+}
+
 #[gpui_kit::test]
 fn a_failed_install_after_another_quit_starts_nothing(cx: &mut TestAppContext) {
     let old = ArmedApp::armed(cx);
@@ -761,7 +809,9 @@ fn staging_a_release_first_removes_what_an_earlier_one_left() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("Dbento.AppImage");
     std::fs::write(&image, "old image").unwrap();
-    let stale = dir.path().join("dbento-update-98.0.0.AppImage.part");
+    let stale = dir
+        .path()
+        .join("dbento-update-98.0.0-42-1a2b-0.AppImage.part");
     let file = std::fs::File::create(&stale).unwrap();
     file.set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
         .unwrap();

@@ -200,6 +200,9 @@ impl dbento_app::updates::Launcher for Noted {
     fn start_installer(&self, _: &Path, _: &[std::ffi::OsString]) -> std::io::Result<()> {
         std::fs::write(&self.0, "installer")
     }
+    fn start_again(&self) -> std::io::Result<()> {
+        std::fs::write(&self.0, "again")
+    }
 }
 
 /// The app with a release armed over the AppImage in its folder; with a file `close` there it
