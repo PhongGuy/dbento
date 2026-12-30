@@ -35,7 +35,7 @@ async fn signs_in(t: &Tunnel, net: &SshNet, env: SshEnv, what: &str) {
 
 async fn refused(t: &Tunnel, net: &SshNet, env: SshEnv) -> String {
     match t.connect(net, env, SshSecrets::default()).await {
-        Err(ConnectError::SshAuth { message }) => message,
+        Err(ConnectError::SshAuth { message, .. }) => message,
         other => panic!("expected a sign-in failure: {:?}", other.err()),
     }
 }

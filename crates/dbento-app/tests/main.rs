@@ -199,6 +199,8 @@ mod libsql_form;
 mod libsql_labels;
 mod link_state;
 mod local_sort;
+mod login_block;
+mod login_canary;
 mod lone_schema;
 mod look;
 mod memory_end;
@@ -354,6 +356,7 @@ mod stalled_stream;
 mod start;
 mod start_card;
 mod start_notices;
+mod state_cleaning;
 mod state_dir;
 mod state_lock;
 #[cfg(target_os = "linux")]

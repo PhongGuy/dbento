@@ -85,7 +85,7 @@ async fn a_bad_key_fails_open_without_the_secret_and_a_denied_ping_connects() {
     )
     .await
     {
-        Err(ConnectError::Open { message }) => assert!(
+        Err(ConnectError::Open { message, .. }) => assert!(
             message.contains("UnrecognizedClientException") && !message.contains(SECRET),
             "{message}"
         ),

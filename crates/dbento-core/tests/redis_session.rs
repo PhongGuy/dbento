@@ -27,7 +27,7 @@ async fn a_wrong_password_is_open_and_never_echoed() {
         .session_for(&login, wrong, SessionOptions::default())
         .await
     {
-        Err(ConnectError::Open { message }) => {
+        Err(ConnectError::Open { message, .. }) => {
             assert!(message.contains("WRONGPASS"), "{message}");
             assert!(!message.contains(wrong), "{message}");
         }
@@ -97,7 +97,9 @@ async fn a_user_without_command_cannot_connect() {
         .create_user("nocmd", "~* &* -@all +@read +hello +client|setinfo")
         .await;
     match fx.session_for(&name, &pw, SessionOptions::default()).await {
-        Err(ConnectError::Open { message }) => assert!(message.contains("+command"), "{message}"),
+        Err(ConnectError::Open { message, .. }) => {
+            assert!(message.contains("+command"), "{message}")
+        }
         other => panic!("{:?}", other.err()),
     }
 }
@@ -116,7 +118,7 @@ async fn an_unreachable_server_is_named() {
     )
     .await
     {
-        Err(ConnectError::Open { message }) => {
+        Err(ConnectError::Open { message, .. }) => {
             assert!(message.contains("127.0.0.1:1"), "{message}")
         }
         other => panic!("{:?}", other.err()),

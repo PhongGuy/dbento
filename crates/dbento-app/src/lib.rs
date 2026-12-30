@@ -50,6 +50,7 @@ pub mod keys;
 pub mod labels;
 pub mod launch;
 pub mod link;
+mod login_block;
 pub mod memory_trim;
 pub mod message_view;
 mod mongo_completion;

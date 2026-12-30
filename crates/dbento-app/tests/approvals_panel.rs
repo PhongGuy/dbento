@@ -707,3 +707,20 @@ fn a_row_keeps_its_own_deadline_when_another_row_goes(cx: &mut TestAppContext) {
         "the remaining row shows no deadline of the row that went"
     );
 }
+
+#[gpui_kit::test]
+fn a_row_names_the_connection_of_a_masked_target(cx: &mut TestAppContext) {
+    let toml = "dbento = 1\n[connections.shop]\nengine = \"postgres\"\nhost = \"h\"\nuser = \"u\"\ndatabase = \"app:hunter2@h\"\n";
+    let s = started(cx, toml);
+    click_id(cx, s.win, "rail-approvals");
+    let target = crate::support::approval_target(s.dir.path(), "shop");
+    let r = ApprovalRequest::new(s.dir.path(), "shop", target, SQL, Writes::Yes, vec![]);
+    store(&s).request(&r).unwrap();
+    tick(cx);
+    assert_eq!(
+        label_of(cx, s.win, ("approvals-pending", 0usize)).as_deref(),
+        Some(
+            "shop \u{b7} u@h:5432/(withheld) (withheld: `database` of `shop` in dbento.toml) \u{b7} INSERT INTO t VALUES (1)"
+        )
+    );
+}

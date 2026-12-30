@@ -44,7 +44,7 @@ async fn a_wrong_or_missing_password_is_an_ssh_auth_error() {
         .channel(&password("wrong"), net.db_host(), net.db_port())
         .await
     {
-        Err(ConnectError::SshAuth { message }) => {
+        Err(ConnectError::SshAuth { message, .. }) => {
             assert!(message.contains("password"), "{message}")
         }
         other => panic!("{other:?}"),
@@ -53,7 +53,7 @@ async fn a_wrong_or_missing_password_is_an_ssh_auth_error() {
         .channel(&SshSecrets::default(), net.db_host(), net.db_port())
         .await
     {
-        Err(ConnectError::SshAuth { message }) => {
+        Err(ConnectError::SshAuth { message, .. }) => {
             assert!(
                 message.contains("dbento secret set pg --ssh-password"),
                 "{message}"

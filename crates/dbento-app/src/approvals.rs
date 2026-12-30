@@ -1,5 +1,6 @@
 //! The approvals dialog: one MCP write at a time, shown in full, answered only by its buttons.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -7,9 +8,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Engine, GrantState,
-    TargetMatch, Unguarded, Verdict, Workspace, Writes, display_sql, has_hidden_sql_chars,
-    statement_label,
+    ApprovalRequest, ApprovalStore, ApprovalTarget, Color, ConnectionConfig, Decision, Engine,
+    GrantState, TargetMatch, Unguarded, Verdict, Workspace, Writes, display_sql,
+    has_hidden_sql_chars, statement_label,
 };
 use futures_util::future::{Either, select};
 use gpui_kit::base::ElementExt as _;
@@ -147,9 +148,11 @@ fn shown(store: &ApprovalStore, request: ApprovalRequest) -> Shown {
     // The tag comes from the request's own workspace. A name it cannot resolve, a workspace that
     // will not open, or a connection now bound to another target fails closed: its current tag
     // says nothing about the target the request names, so it reads as production.
-    let current = Workspace::open(request.workspace())
-        .ok()
-        .and_then(|ws| ws.connection(request.connection()).map(|c| c.into_owned()));
+    let current = connection_of(&request);
+    let request = match &current {
+        Some(conn) => request.shown_for(conn),
+        None => request,
+    };
     let unknown = current.is_none();
     // What only a session can tell is not a known change; the run's own session settles it.
     let found = (current.as_ref()).map(|c| request.target().compare(&ApprovalTarget::of(c)));
@@ -180,13 +183,26 @@ fn shown(store: &ApprovalStore, request: ApprovalRequest) -> Shown {
 /// Pending requests under `dir` (pruning as `pending()` does); empty when the folder cannot
 /// be opened. Blocking: call it off the main thread.
 pub fn pending_requests(dir: &Path) -> Vec<ApprovalRequest> {
-    ApprovalStore::open(dir).map_or_else(|_| Vec::new(), |store| store.pending())
+    let Ok(store) = ApprovalStore::open(dir) else {
+        return Vec::new();
+    };
+    let shown = |r: ApprovalRequest| match connection_of(&r) {
+        Some(conn) => r.shown_for(&conn),
+        None => r,
+    };
+    store.pending().into_iter().map(shown).collect()
+}
+
+/// The connection `request` names, as its workspace has it now.
+fn connection_of(request: &ApprovalRequest) -> Option<ConnectionConfig> {
+    let ws = Workspace::open(request.workspace()).ok()?;
+    ws.connection(request.connection()).map(Cow::into_owned)
 }
 
 /// How many requests under `dir` are pending, or 0 when the folder cannot be opened.
 /// Blocking: call it off the main thread.
 pub fn pending_count(dir: &Path) -> usize {
-    pending_requests(dir).len()
+    ApprovalStore::open(dir).map_or(0, |store| store.pending().len())
 }
 
 /// Which `dbento` the connect command names.

@@ -603,7 +603,7 @@ fn a_hop_reads_its_variable_without_a_keychain_entry_and_pins_its_login() {
     );
     assert_eq!(
         rec.trusted(BASTION_VAR).unwrap(),
-        vec![EnvTarget::jump(&r.jumps[0]).digest()]
+        vec![EnvTarget::jump(conn, &r.jumps[0]).digest()]
     );
     assert!(
         rec.trusted("DBENTO_SSH_JUMP_PASSWORD_INNER")
@@ -664,7 +664,7 @@ fn a_hop_variable_sent_to_another_login_is_refused_without_showing_it() {
     assert!(!format!("{e} {e:?}").contains("hop-Secret-7"));
     assert_eq!(
         rec.trusted(BASTION_VAR).unwrap(),
-        vec![EnvTarget::jump(&r.jumps[0]).digest()]
+        vec![EnvTarget::jump(conn, &r.jumps[0]).digest()]
     );
 }
 
@@ -683,7 +683,7 @@ fn two_hops_sharing_an_alias_pin_the_first_and_refuse_the_second() {
     );
     assert_eq!(
         rec.trusted(BASTION_VAR).unwrap(),
-        vec![EnvTarget::jump(&r.jumps[0]).digest()]
+        vec![EnvTarget::jump(conn, &r.jumps[0]).digest()]
     );
 }
 

@@ -64,7 +64,7 @@ async fn a_forged_or_expired_token_is_refused_without_echoing_it() {
         )
         .await;
         match got {
-            Err(ConnectError::Open { message }) => {
+            Err(ConnectError::Open { message, .. }) => {
                 assert!(
                     message.contains(word) && !message.contains(&token),
                     "{message}"

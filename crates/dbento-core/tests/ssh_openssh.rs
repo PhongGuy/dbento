@@ -158,6 +158,56 @@ fn an_alias_ssh_would_read_as_options_or_a_user_is_refused_before_ssh_runs() {
 }
 
 #[test]
+fn a_login_in_ssh_host_is_refused_before_ssh_runs() {
+    for alias in [
+        "ops:hunter2@b",
+        "ssh://ops:hunter2@b:99",
+        "ops%3Ahunter2%40b",
+    ] {
+        let fake = Fake::new(&g("x", "u", 22), &g("x", "u", 22), "");
+        let r = resolve(
+            &conn(&format!("[connections.c.ssh]\nhost = \"{alias}\"\n")),
+            &fake.home(None),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e, SshResolveError::LoginInField { field: "ssh.host" });
+        assert_eq!(
+            e.to_string(),
+            "`ssh.host` looks like it holds a login. Keep only the address there; a password belongs in the keychain, never in dbento.toml."
+        );
+        assert!(fake.calls().is_empty(), "ssh must not run for {alias}");
+    }
+}
+
+#[test]
+fn me_at_bastion_keeps_its_error() {
+    let fake = Fake::new(&g("x", "u", 22), &g("x", "u", 22), "");
+    let c = conn("[connections.c.ssh]\nhost = \"me@bastion\"\n");
+    let e = resolve(&c, &fake.home(None)).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "ssh host `me@bastion` may hold only letters, digits, `.`, `-`, `_` and `:`, and must not start with `-`"
+    );
+}
+
+#[test]
+fn a_failing_ssh_that_repeats_the_user_is_not_quoted() {
+    let fake = Fake::new(
+        &g("x", "u", 22),
+        &g("x", "u", 22),
+        "echo \"no such user: $*\" >&2\nexit 255",
+    );
+    let c = conn("[connections.c.ssh]\nhost = \"jump\"\nuser = \"ops:hunter2\"\n");
+    let e = resolve(&c, &fake.home(None)).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "the SSH settings could not be read. The error message is withheld, because `ssh.user` may hold a password."
+    );
+    assert!(!format!("{e:?}").contains("hunter2"), "{e:?}");
+    assert!(!fake.calls().is_empty(), "ssh ran and spoke");
+}
+
+#[test]
 fn a_failing_ssh_refuses_and_never_falls_back_to_the_parser() {
     let fake = Fake::new(
         &g("x", "u", 22),

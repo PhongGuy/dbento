@@ -1,6 +1,7 @@
 // Pins behaviours added after review: strict root keys and case-insensitive query files.
 use dbento_workspace::{OpenError, Workspace};
 use std::fs;
+use std::path::Path;
 
 #[test]
 fn a_misspelled_top_level_key_is_an_open_error() {
@@ -60,4 +61,67 @@ fn a_statement_timeout_of_zero_or_beyond_i32_milliseconds_is_invalid() {
     )
     .unwrap();
     Workspace::open(dir.path()).expect("the largest timeout Postgres accepts");
+}
+
+#[test]
+fn each_engine_masks_its_target() {
+    let server = "host = \"h\"\nuser = \"u:hunter2\"\ndatabase = \"x:hunter2@h\"";
+    let cases = [
+        (
+            format!("engine = \"postgres\"\n{server}"),
+            "(withheld)@h:5432/(withheld)",
+        ),
+        (
+            format!("engine = \"mysql\"\n{server}"),
+            "(withheld)@h:3306/(withheld)",
+        ),
+        (
+            format!("engine = \"mssql\"\n{server}"),
+            "(withheld)@h:1433/(withheld)",
+        ),
+        (
+            "engine = \"mysql\"\nhost = \"x:hunter2@h\"\nuser = \"u\"".to_owned(),
+            "u@(withheld):3306",
+        ),
+        (
+            format!(
+                "engine = \"surrealdb\"\n{server}\nnamespace = \"x:hunter2@h\"\nauth_level = \"root\""
+            ),
+            "(withheld)@h:8000/(withheld)/(withheld)",
+        ),
+        (
+            "engine = \"redis\"\nhost = \"x:hunter2@h\"\nuser = \"u:hunter2\"".to_owned(),
+            "(withheld)@(withheld):6379/0",
+        ),
+        (
+            "engine = \"sqlite\"\npath = \"//u:hunter2@h\"".to_owned(),
+            "(withheld)",
+        ),
+        (
+            "engine = \"duckdb\"\npath = \"md://u:hunter2@h\"".to_owned(),
+            "(withheld)",
+        ),
+        (
+            "engine = \"mongodb\"\nuri = \"mongodb://u%3Ahunter2@h/d\"".to_owned(),
+            "mongodb://(withheld)@h/d",
+        ),
+        (
+            "engine = \"s3\"\nregion = \"u:hunter2@h\"\nprofile = \"u:hunter2@h\"".to_owned(),
+            "(withheld) via profile (withheld)",
+        ),
+        (
+            "engine = \"dynamodb\"\nprofile = \"u:hunter2@h\"".to_owned(),
+            "(region from profile or environment) via profile (withheld)",
+        ),
+    ];
+    for (body, expected) in cases {
+        let text = format!("dbento = 1\n[connections.c]\n{body}\n");
+        let ws = Workspace::from_text("/w".into(), Path::new("/w/dbento.toml"), &text)
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+        assert_eq!(
+            ws.declared("c").unwrap().display_target(),
+            expected,
+            "{body}"
+        );
+    }
 }

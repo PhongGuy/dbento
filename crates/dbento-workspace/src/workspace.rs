@@ -2965,69 +2965,75 @@ impl ConnectionConfig {
     /// DynamoDB and S3, with `(region from environment)` for a missing region (`(region from
     /// profile or environment)` with a profile) and ` via profile <name>` after a profile, and
     /// `host[:port][/path]` for libsql, the port only when not the scheme's default.
+    /// A part that may hold a login reads `(withheld)`.
     pub fn display_target(&self) -> String {
+        use crate::login_field::{FieldKind, shown};
+        let text = |kind, value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|v| shown(kind, v).into_owned())
+                .unwrap_or_default()
+        };
+        let name = |value| text(FieldKind::Name, value);
+        let (user, host) = (
+            text(FieldKind::User, &self.user),
+            text(FieldKind::Host, &self.host),
+        );
+        // The engines whose user is optional leave its `@` out too.
+        let at = || {
+            self.user
+                .as_ref()
+                .map_or_else(String::new, |_| format!("{user}@"))
+        };
         match self.engine {
-            Engine::Sqlite | Engine::Duckdb => self.path.clone().unwrap_or_default(),
+            Engine::Sqlite | Engine::Duckdb => text(FieldKind::Path, &self.path),
             Engine::Mysql | Engine::Mssql => {
                 let default_port = if self.engine == Engine::Mysql {
                     3306
                 } else {
                     1433
                 };
-                let mut target = format!(
-                    "{}@{}:{}",
-                    self.user.as_deref().unwrap_or_default(),
-                    self.host.as_deref().unwrap_or_default(),
-                    self.port.unwrap_or(default_port),
-                );
-                if let Some(db) = &self.database {
+                let mut target = format!("{user}@{host}:{}", self.port.unwrap_or(default_port),);
+                if self.database.is_some() {
                     target.push('/');
-                    target.push_str(db);
+                    target.push_str(&name(&self.database));
                 }
                 target
             }
             Engine::Postgres => format!(
-                "{}@{}:{}/{}",
-                self.user.as_deref().unwrap_or_default(),
-                self.host.as_deref().unwrap_or_default(),
+                "{user}@{host}:{}/{}",
                 self.port.unwrap_or(5432),
-                self.database.as_deref().unwrap_or_default(),
+                name(&self.database),
             ),
-            Engine::Mongodb => self.uri.clone().unwrap_or_default(),
+            Engine::Mongodb => text(FieldKind::Uri, &self.uri),
             Engine::Surrealdb => format!(
-                "{}{}:{}/{}/{}",
-                self.user
-                    .as_deref()
-                    .map(|u| format!("{u}@"))
-                    .unwrap_or_default(),
-                self.host.as_deref().unwrap_or_default(),
+                "{}{host}:{}/{}/{}",
+                at(),
                 self.port.unwrap_or(8000),
-                self.namespace.as_deref().unwrap_or_default(),
-                self.database.as_deref().unwrap_or_default(),
+                name(&self.namespace),
+                name(&self.database),
             ),
             Engine::Redis => format!(
-                "{}{}:{}/{}",
-                self.user
-                    .as_deref()
-                    .map(|u| format!("{u}@"))
-                    .unwrap_or_default(),
-                self.host.as_deref().unwrap_or_default(),
+                "{}{host}:{}/{}",
+                at(),
                 self.port.unwrap_or(6379),
-                self.database.as_deref().unwrap_or("0"),
+                shown(FieldKind::Name, self.database.as_deref().unwrap_or("0")),
             ),
             Engine::Dynamodb | Engine::S3 => {
-                let region = self.region.as_deref().unwrap_or(if self.profile.is_some() {
-                    "(region from profile or environment)"
-                } else {
-                    "(region from environment)"
-                });
+                let region = match &self.region {
+                    Some(_) => name(&self.region),
+                    None if self.profile.is_some() => {
+                        "(region from profile or environment)".to_owned()
+                    }
+                    None => "(region from environment)".to_owned(),
+                };
                 let mut target = match &self.endpoint {
                     Some(endpoint) => format!("{region} at {endpoint}"),
-                    None => region.to_owned(),
+                    None => region,
                 };
-                if let Some(profile) = &self.profile {
+                if self.profile.is_some() {
                     target.push_str(" via profile ");
-                    target.push_str(profile);
+                    target.push_str(&name(&self.profile));
                 }
                 target
             }
@@ -3037,6 +3043,12 @@ impl ConnectionConfig {
                 .and_then(crate::libsql_url::display)
                 .unwrap_or_default(),
         }
+    }
+
+    /// `path` as written, before it is resolved against the workspace.
+    #[doc(hidden)]
+    pub fn written_path(&self) -> Option<&str> {
+        self.path.as_deref()
     }
 
     /// Where the secret comes from; SQLite connections have none.

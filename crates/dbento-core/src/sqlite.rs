@@ -299,9 +299,9 @@ impl Driver for SqliteDriver {
             bounds,
             ..
         } = params;
-        let path = conn.sqlite_path().ok_or_else(|| ConnectError::Open {
-            message: "the connection has no database path".to_owned(),
-        })?;
+        let path = conn
+            .sqlite_path()
+            .ok_or_else(|| ConnectError::open("the connection has no database path"))?;
         // The open runs on the worker so the connection never crosses threads.
         let path = path.to_owned();
         let hidden = conn.ai().filter(|_| ai).map(|a| a.hidden().to_vec());
@@ -354,12 +354,10 @@ impl Driver for SqliteDriver {
                     Err(e) => drop(opened_tx.send(Err(e))),
                 }
             })
-            .map_err(|e| ConnectError::Open {
-                message: e.to_string(),
-            })?;
-        let (cancel, file) = opened_rx.await.map_err(|_| ConnectError::Open {
-            message: "the SQLite worker stopped while opening".to_owned(),
-        })??;
+            .map_err(|e| ConnectError::open(e.to_string()))?;
+        let (cancel, file) = opened_rx
+            .await
+            .map_err(|_| ConnectError::open("the SQLite worker stopped while opening"))??;
         Ok(SqliteDriver {
             requests,
             timeout,
@@ -851,9 +849,7 @@ fn open(
         OpenFlags::SQLITE_OPEN_READ_WRITE
     };
     let flags = mode | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let open_error = |e: rusqlite::Error| ConnectError::Open {
-        message: e.to_string(),
-    };
+    let open_error = |e: rusqlite::Error| ConnectError::open(e.to_string());
     let mut conn = Connection::open_with_flags(path, flags).map_err(open_error)?;
     let guard = PragmaGuard::install(&mut conn, read_only, untrusted_file, hidden, watch)
         .map_err(open_error)?;
@@ -879,9 +875,7 @@ fn install_stops(
     cancel: &Arc<SqliteCancel>,
     busy: Duration,
 ) -> Result<(), ConnectError> {
-    let open_error = |e: rusqlite::Error| ConnectError::Open {
-        message: e.to_string(),
-    };
+    let open_error = |e: rusqlite::Error| ConnectError::open(e.to_string());
     // A bare `count(*)` over a table runs as one opcode the handler never sees, so a stop
     // lands only after it.
     let (slot, stop_cancel) = (Arc::clone(armed), Arc::clone(cancel));
@@ -927,9 +921,7 @@ fn install_commit_watch(conn: &mut Connection, committed: &Committed) -> Result<
         raised.store(true, Ordering::SeqCst);
         false
     }))
-    .map_err(|e| ConnectError::Open {
-        message: e.to_string(),
-    })
+    .map_err(|e| ConnectError::open(e.to_string()))
 }
 
 /// What the worker shares with the session's handles and the connection's hooks.

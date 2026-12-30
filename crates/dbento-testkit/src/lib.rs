@@ -27,6 +27,7 @@ use tokio_postgres::{Client, Config, NoTls, config::Host};
 /// The connection [`PgDb::admin`] gives.
 pub use tokio_postgres::Client as PgClient;
 
+mod canary;
 mod connect_proxy;
 #[cfg(feature = "duckdb")]
 mod duck;
@@ -45,6 +46,7 @@ mod mssql;
 mod my_proxy;
 mod my_ways;
 mod mysql;
+mod planted_ssh;
 pub mod potluck;
 #[cfg(feature = "redis")]
 mod redis;
@@ -59,6 +61,10 @@ mod sshd_kbd;
 mod surreal;
 #[cfg(feature = "redis")]
 pub use self::redis::*;
+pub use canary::{
+    CANARY, CANARY_SECRET, CANARY_SECRET_VARS, CanaryField, canary_fields, canary_toml,
+    closed_port, holds_canary, texts_under,
+};
 pub use connect_proxy::ConnectProxy;
 #[cfg(feature = "duckdb")]
 pub use duck::duckdb_file;
@@ -77,6 +83,7 @@ pub use mssql::*;
 pub use my_proxy::*;
 pub use my_ways::*;
 pub use mysql::*;
+pub use planted_ssh::PlantedSsh;
 #[cfg(feature = "s3")]
 pub use s3::*;
 #[cfg(unix)]
