@@ -1,195 +1,219 @@
-//! Timings of column filters over many loaded rows; run by hand on a release build.
-use crate::support::filter::FIELD;
-use crate::support::loaded_filter::{rest, shown};
-use crate::support::{Opened, batches, click_id, opened, wait_real};
-use dbento_app::results::{FilterScan, ResultStore};
-use dbento_app::tab_model::FILTER_DEBOUNCE;
-use dbento_core::Engine;
+//! The longest single blocks of the main thread under column filters over many loaded rows; run
+//! by hand on a release build.
+use crate::support::filter::{FIELD, open_field};
+use crate::support::loaded_filter::{narrow, rest, shown};
+use crate::support::{Opened, batches, click_id, opened};
+use dbento_app::runner::Event;
+use dbento_app::tab_model::{FILTER_DEBOUNCE, TabModel};
+use dbento_core::ResultBatch;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AppContext as _, Context, TestAppContext};
 use std::time::{Duration, Instant};
 
 const ROWS: u64 = 500_000;
-const SAMPLES: usize = 40;
+const REPEATS: usize = 20;
+const BURST: usize = 10;
+/// The longest the main thread may be kept in one frame.
+const FRAME: Duration = Duration::from_micros(6_900);
+/// The columns of [`rows`] after `k`, which stands in no order and is the one sorted by.
+const NAME: usize = 1;
+const DOC: usize = 2;
 
-/// `rows` rows from `first` on: an id, a text and a JSON document padded with `pad` characters.
-fn wide(first: u64, rows: u64, pad: usize) -> String {
+/// `count` rows from `first` on. About half, in no pattern a processor could guess, have a name
+/// with "even" and a doc whose `chars` Cyrillic letters end in "КОНЕЦ", found by reading it all.
+fn rows(first: u64, count: u64, chars: usize) -> String {
+    let picked = "(x * 7919 % 1000003) * (x * 104729 % 999983) / 64 % 2";
     format!(
         "WITH RECURSIVE r(x) AS (SELECT {first} UNION ALL SELECT x + 1 FROM r WHERE x < {last}) \
-         SELECT x AS id, 'item ' || (x * 7919 % {ROWS}) AS name, \
-         json_object('n', x, 'city', 'town ' || x, 'pad', hex(zeroblob({half}))) AS doc FROM r",
-        last = first + rows - 1,
-        half = pad / 2,
+         SELECT x * 48271 % 1000003 AS k, iif({picked}, 'even ', 'odd ') || x AS name, \
+         replace(hex(zeroblob({half})), '0', 'Ж') || iif({picked}, 'КОНЕЦ', 'ДАЛЬШЕ') AS doc \
+         FROM r",
+        last = first + count - 1,
+        half = chars / 2,
     )
 }
-fn ask(s: &mut ResultStore, col: usize, text: &str) -> FilterScan {
-    s.set_column_text(col, text, Some(Engine::Sqlite));
-    s.filter_scan().expect("another filter than before")
-}
+
+/// Prints the median and the worst of `times`; a missed budget is said and stops nothing.
 fn report(what: &str, mut times: Vec<Duration>) {
     times.sort();
-    let at = |part: usize| times[(times.len() * part).div_ceil(100) - 1];
+    let Some(worst) = times.last() else {
+        return println!("{what:<54} no sample");
+    };
+    let median = times[times.len() / 2];
+    let verdict = if *worst > FRAME { "OVER" } else { "ok" };
     println!(
-        "{what:<44} n {:>3}  p50 {:>9.3?}  p95 {:>9.3?}  max {:>9.3?}",
+        "{what:<54} n {:>3}  median {median:>9.3?}  worst {worst:>9.3?}  {verdict}",
         times.len(),
-        at(50),
-        at(95),
-        at(100)
     );
 }
 
-#[test]
-#[ignore = "measurement for the loaded filter scan note"]
-fn scan_land_push_and_stop() {
-    if cfg!(debug_assertions) {
-        panic!("numbers count from a release build only");
-    }
-    let (columns, loaded) = batches(&wide(1, ROWS, 1_000));
-    let mut s = ResultStore::new(columns);
-    for b in loaded {
-        s.push(b);
-    }
-    assert_eq!(s.rows(), ROWS);
-    // One batch as large as the reader makes them.
-    let (_, big) = batches(&wide(1, 1_000, 8_200));
-    let big = big.into_iter().max_by_key(|b| b.heap_bytes()).unwrap();
-    println!(
-        "the large batch: {} rows, {} bytes",
-        big.len(),
-        big.heap_bytes()
-    );
-
-    for sorted in [false, true] {
-        if sorted {
-            s.sort_local(1, false);
-        }
-        for (case, col, text, matches) in [
-            ("id, none", 0, "=0", 0),
-            ("id, few", 0, "<=50", 50),
-            ("id, all", 0, "!null", ROWS),
-            ("name, few", 1, "item 49999", 11),
-            ("doc, few", 2, "town 49999", 11),
-        ] {
-            let (mut scans, mut lands) = (Vec::new(), Vec::new());
-            for _ in 0..SAMPLES {
-                s.clear_column_filters();
-                let scan = ask(&mut s, col, text);
-                let at = Instant::now();
-                let done = scan.run().unwrap();
-                scans.push(at.elapsed());
-                let at = Instant::now();
-                s.land_filter(done);
-                lands.push(at.elapsed());
-                assert_eq!(s.shown(), matches, "{case}");
-            }
-            report(&format!("scan, {case}, sorted {sorted}"), scans);
-            report(&format!("land, {case}, sorted {sorted}"), lands);
-        }
-    }
-    s.clear_column_filters();
-    s.clear_local_sort();
-
-    // Stop: from the clear that raises the flag to the scan's return on its own thread.
-    let mut stops = Vec::new();
-    for sample in 0..SAMPLES {
-        let scan = ask(&mut s, 2, "nowhere at all");
-        let worker = std::thread::spawn(move || (scan.run().is_none(), Instant::now()));
-        std::thread::sleep(Duration::from_millis(1 + sample as u64 % 10));
-        let at = Instant::now();
-        s.clear_column_filters();
-        let (stopped, end) = worker.join().unwrap();
-        assert!(stopped, "the scan ended before it was stopped: sleep less");
-        stops.push(end.saturating_duration_since(at));
-    }
-    report("stop, doc", stops);
-
-    // Every push starts from the same rows, on a copy that shares the batches.
-    for (what, sorted, col, text, matches) in [
-        ("push, no filter", false, 2, "", ROWS),
-        ("push, doc filter", false, 2, "town 7", 11_111),
-        ("push, sorted, no filter", true, 0, "", ROWS),
-        ("push, sorted, every row matches", true, 0, "!null", ROWS),
-    ] {
-        s.clear_column_filters();
-        if sorted {
-            s.sort_local(1, false);
-        }
-        if !text.is_empty() {
-            let done = ask(&mut s, col, text).run().unwrap();
-            s.land_filter(done);
-        }
-        assert_eq!((s.rows(), s.shown()), (ROWS, matches), "{what}");
-        let mut pushes = Vec::new();
-        for _ in 0..SAMPLES {
-            let (mut onto, b) = (s.snapshot(), big.clone());
-            let at = Instant::now();
-            onto.push(b);
-            pushes.push(at.elapsed());
-            assert_eq!(onto.rows(), ROWS + big.len() as u64);
-        }
-        report(what, pushes);
-    }
+/// What the pump does with a batch: the store takes it, and a search is asked for.
+fn pump(m: &mut TabModel, batch: ResultBatch, cx: &mut Context<TabModel>) {
+    m.apply(Event::Batch {
+        run_id: m.run_id(),
+        stmt: 0,
+        batch,
+    });
+    m.search_new(cx);
+    cx.notify();
 }
 
-/// Ends the rest and times the one step that lands the answer; None when the rows already follow.
-/// A test window draws as soon as it is dirty, so that step holds the first frame too.
+/// A new run holding `base` below its own first row, sorted by `k` when `sorted`.
+fn start(cx: &mut TestAppContext, o: &Opened, base: &[ResultBatch], sorted: bool) {
+    o.run(cx, &rows(1, 1, 100));
+    o.idle(cx);
+    o.model(cx).update(cx, |m, cx| {
+        for batch in base {
+            pump(m, batch.clone(), cx);
+        }
+        if sorted {
+            assert!(m.sort_loaded(0, 0, Some(false), cx), "sorted");
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(shown(cx, o), ROWS);
+}
+
+/// The filter in force and how many rows it searched: a landing changes one of them.
+fn state(cx: &mut TestAppContext, o: &Opened) -> (Option<u64>, u64) {
+    o.model(cx).read_with(cx, |m, _| {
+        let s = &m.results()[0].store;
+        (s.filter_mark(), s.searched())
+    })
+}
+
+/// Runs tasks until a scan lands and times that one step; None when none is on its way. Scans run
+/// on this thread too, but in steps of their own. A test window draws as soon as it is dirty, so
+/// the step holds the first frame as well.
 fn landing(cx: &mut TestAppContext, o: &Opened) -> Option<Duration> {
-    let m = o.model(cx);
-    let mark = |cx: &mut TestAppContext| m.read_with(cx, |m, _| m.results()[0].store.filter_mark());
-    let before = mark(cx);
-    cx.executor().advance_clock(FILTER_DEBOUNCE);
+    let before = state(cx, o);
     loop {
         let at = Instant::now();
         if !cx.executor().tick() {
             return None;
         }
         let took = at.elapsed();
-        if mark(cx) != before {
-            cx.run_until_parked();
+        if state(cx, o) != before {
             return Some(took);
         }
     }
 }
 
+/// One case: its name, the column filtered, a search half the rows pass, and two texts to type
+/// that do the same, the second a letter longer.
+struct Case {
+    letters: &'static str,
+    col: usize,
+    whole: &'static str,
+    short: &'static str,
+    letter: &'static str,
+}
+
+/// Rows arrive under a filter: one small batch at a time, then ten large ones at once.
+fn arriving(
+    cx: &mut TestAppContext,
+    o: &Opened,
+    (what, case): (&str, &Case),
+    small: &ResultBatch,
+    large: &[ResultBatch],
+) {
+    let m = o.model(cx);
+    narrow(cx, &m, 0, case.col, case.whole);
+    let half = ROWS * 9 / 20..ROWS * 11 / 20;
+    assert!(half.contains(&shown(cx, o)), "{} rows", shown(cx, o));
+    let mut lands = Vec::new();
+    for _ in 0..REPEATS {
+        m.update(cx, |m, cx| pump(m, small.clone(), cx));
+        lands.extend(landing(cx, o));
+        cx.run_until_parked();
+    }
+    report(&format!("landing of a catch-up, {what}"), lands);
+    let (mut pumps, mut lands) = (Vec::new(), Vec::new());
+    for _ in 0..REPEATS / BURST {
+        for batch in large.to_vec() {
+            let at = Instant::now();
+            m.update(cx, |m, cx| pump(m, batch, cx));
+            pumps.push(at.elapsed());
+        }
+        while let Some(took) = landing(cx, o) {
+            lands.push(took);
+        }
+    }
+    let waiting = m.read_with(cx, |m, _| m.results()[0].store.unsearched());
+    assert_eq!(waiting, 0, "every row was searched");
+    report(&format!("pump with a batch of the burst, {what}"), pumps);
+    report(&format!("landing in the burst, {what}"), lands);
+}
+
+/// Someone types a letter in a field and takes it back, over and over.
+fn typing(cx: &mut TestAppContext, o: &Opened, (what, case): (&str, &Case)) {
+    click_id(cx, o.win, (FIELD, case.col));
+    assert_eq!(open_field(cx, o), Some(case.col));
+    cx.simulate_input(o.win, case.short);
+    rest(cx);
+    let (mut keys, mut lands) = (Vec::new(), Vec::new());
+    for repeat in 0..REPEATS {
+        let at = Instant::now();
+        cx.update_window(o.win, |_, w, cx| {
+            if repeat % 2 == 0 {
+                w.input(case.letter, cx);
+            } else {
+                w.press("backspace", cx);
+            }
+            w.render_frame(cx);
+        })
+        .unwrap();
+        keys.push(at.elapsed());
+        cx.executor().advance_clock(FILTER_DEBOUNCE);
+        lands.extend(landing(cx, o));
+        cx.run_until_parked();
+    }
+    assert_eq!(lands.len(), REPEATS, "each letter filtered anew");
+    report(&format!("key in a field, {what}"), keys);
+    report(&format!("landing of a new filter, {what}"), lands);
+}
+
 #[gpui_kit::test]
-#[ignore = "measurement for the loaded filter scan note"]
-fn frames_while_typing(cx: &mut TestAppContext) {
+#[ignore = "measurement: the longest main-thread blocks of the loaded filters"]
+fn main_thread_blocks_at_500_000_rows(cx: &mut TestAppContext) {
     if cfg!(debug_assertions) {
         panic!("numbers count from a release build only");
     }
+    let begun = Instant::now();
+    let base = batches(&rows(2, ROWS - 1, 100)).1;
+    let small = batches(&rows(ROWS + 1, 1_000, 100)).1.remove(0);
+    let mut large = batches(&rows(ROWS + 1, 12_000, 4_200)).1;
+    large.truncate(BURST);
+    assert_eq!(large.len(), BURST);
+    assert!(large.iter().all(|b| b.heap_bytes() >= 8 << 20));
+    println!("fixture after {:.1?}", begun.elapsed());
+
     let o = opened(cx, "", "", 0);
-    let m = o.model(cx);
-    m.update(cx, |m, _| m.set_max_rows(None));
-    // Shorter documents, so the result stays under its memory budget.
-    o.run(cx, &wide(1, ROWS, 100));
-    wait_real(cx, "the first rows", |cx| {
-        m.read_with(cx, |m, _| m.has_more())
-    });
-    m.update(cx, |m, cx| {
-        m.fetch_all();
-        cx.notify();
-    });
-    wait_real(cx, "every row", |cx| {
-        m.read_with(cx, |m, _| m.results()[0].store.end().is_some())
-    });
-    assert_eq!(shown(cx, &o), ROWS);
-    click_id(cx, o.win, (FIELD, 1usize));
-    let (mut keys, mut landed) = (Vec::new(), Vec::new());
-    for _ in 0..5 {
-        for key in ["i", "t", "e", "m", " ", "4", "9"] {
-            let at = Instant::now();
-            cx.update_window(o.win, |_, w, cx| {
-                w.input(key, cx);
-                w.render_frame(cx);
-            })
-            .unwrap();
-            keys.push(at.elapsed());
-            landed.extend(landing(cx, &o));
+    let cases = [
+        Case {
+            letters: "ASCII",
+            col: NAME,
+            whole: "even",
+            short: "e",
+            letter: "v",
+        },
+        Case {
+            letters: "Cyrillic",
+            col: DOC,
+            whole: "конец",
+            short: "к",
+            letter: "о",
+        },
+    ];
+    for sorted in [false, true] {
+        let order = if sorted { "sorted" } else { "plain" };
+        for case in &cases {
+            let what = format!("{}, {order}", case.letters);
+            start(cx, &o, &base, sorted);
+            typing(cx, &o, (&what, case));
+            start(cx, &o, &base, sorted);
+            arriving(cx, &o, (&what, case), &small, &large);
         }
-        assert!(shown(cx, &o) < ROWS);
-        cx.simulate_keystrokes(o.win, "secondary-a backspace");
-        rest(cx);
     }
-    report("frame with a key", keys);
-    report("landing and its first frame", landed);
+    println!("total {:.1?}", begun.elapsed());
 }
