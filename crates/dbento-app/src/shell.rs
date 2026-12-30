@@ -1513,7 +1513,10 @@ impl Shell {
                 let file = Arc::clone(&file);
                 cx.background_spawn(async move { save_state(&file) }).await;
             }
-            let _ = this.update(cx, |s, _| s.saving = false);
+            let _ = this.update(cx, |s, _| {
+                s.saving = false;
+                s.sharing.session_written();
+            });
         })
         .detach();
     }
@@ -2469,6 +2472,10 @@ impl Shell {
                 this.download_object(&name, key.clone(), window, cx);
             }
             QueryTabEvent::DiscardSettled => this.open_waiting(window, cx),
+            QueryTabEvent::DraftMoved => {
+                this.follow_drafts(cx);
+                this.tell_moved(window, cx);
+            }
         });
         // A filter, a sort or leaving the browse changes what the session restores.
         let weak = tab.downgrade();
@@ -3840,7 +3847,7 @@ impl Shell {
         if tab.read(cx).apply_dialog_open() {
             window.close_dialog(cx);
         }
-        tab.update(cx, |t, cx| t.discard_draft(cx));
+        self.leave_draft(&tab, cx);
         drop(self.tab_observes.remove(ix));
         let model = tab.read(cx).model().clone();
         let closing = model.update(cx, |m, cx| m.close(cx));
@@ -7950,6 +7957,8 @@ impl Shell {
         };
         let store = self.draft_store();
         let (session, drafts, claims) = (mine.session.as_ref(), mine.drafts, mine.claims);
+        let mut read: HashMap<String, Draft> =
+            (drafts.iter()).map(|d| (d.id.clone(), d.clone())).collect();
         // A child is not declared, so every saved, left-out or drafted name that resolves now
         // joins the declared ones; a child the parent no longer lists stays out.
         let mut owned: Vec<String> = ws
@@ -7995,7 +8004,8 @@ impl Shell {
         let first = self.tabs.len();
         for restored in plan {
             let claim = claims.get(&restored.draft).cloned().flatten();
-            let draft = DraftSlot::new(store.clone(), restored.draft.clone(), claim);
+            let (id, base) = (restored.draft.clone(), read.remove(&restored.draft));
+            let draft = DraftSlot::read(store.clone(), id, claim, base);
             let Some(tab) = self.push_tab(&restored.connection, draft, window, cx) else {
                 self.sharing.claimed.remove(&restored.draft);
                 refused = true;

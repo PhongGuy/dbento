@@ -45,7 +45,8 @@ pub fn only_mine(session: &WorkspaceSession, mine: impl Fn(&str) -> bool) -> Wor
 /// Adds to `ours` the tabs of `saved`, the session it replaces, that are another window's: those
 /// `ours` does not list and whose id is not in `claimed`, the ids this window has had. They go
 /// last, so `ours.active` still names the same tab; without a tab of its own `ours` leaves the
-/// saved active one.
+/// saved active one. Of the tabs `ours` left closed, the file decides about those not in
+/// `claimed`: another window may have opened or closed them since.
 pub fn keep_others(
     ours: &mut WorkspaceSession,
     saved: Option<&WorkspaceSession>,
@@ -54,6 +55,16 @@ pub fn keep_others(
     let Some(saved) = saved else {
         return;
     };
+    ours.left_out.retain_mut(|l| {
+        let id = &l.tab.draft;
+        if claimed.contains(id) {
+            return true;
+        }
+        let open = saved.tabs.iter().any(|t| t.draft == *id);
+        let closed = saved.left_out.iter().find(|s| s.tab.draft == *id);
+        l.told |= closed.is_some_and(|s| s.told);
+        closed.is_some() && !open
+    });
     let listed: HashSet<String> = entries(ours).map(|t| t.draft.clone()).collect();
     let theirs = |t: &TabState| !claimed.contains(&t.draft) && !listed.contains(&t.draft);
     if ours.tabs.is_empty() {
@@ -75,6 +86,22 @@ pub fn in_use(n: usize) -> Option<String> {
     Some(format!(
         "{tabs} open in another Dbento window, so {them} not opened here."
     ))
+}
+
+/// The notice for `n` tabs whose text went to a draft of its own, since another window had
+/// changed theirs; `title` names a single one. None for none.
+pub fn kept_apart(n: usize, title: &str) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(format!(
+            "\"{title}\" was changed in another Dbento window, so the text here is kept as a tab \
+             of its own."
+        )),
+        n => Some(format!(
+            "{n} tabs were changed in another Dbento window, so their text here is kept in tabs \
+             of their own."
+        )),
+    }
 }
 
 /// The notice for `n` tabs a discard left alone because another window has them; None for none.

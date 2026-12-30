@@ -3,18 +3,21 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::drafts::claim::{DraftClaim, DraftOwner};
+use crate::drafts::claim::DraftOwner;
 use crate::file_lock::private_dir;
 use crate::persist::save_json;
 use crate::quit_save::report;
 
+pub use slot::{DraftSlot, Dropped};
+
 pub mod claim;
+mod slot;
 
 /// How long a tab's text must rest before its draft is written.
 pub const DRAFT_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -86,6 +89,13 @@ impl Draft {
     }
 }
 
+// The file of one draft at one moment.
+enum OnDisk {
+    Missing,
+    Draft(Draft),
+    Unreadable,
+}
+
 /// The drafts folder, as one process sees it.
 #[derive(Debug, Clone)]
 pub struct Drafts {
@@ -147,15 +157,16 @@ impl Drafts {
         serde_json::from_str(&text).ok()
     }
 
-    // Whether the file of `draft` already holds all of it but the time it was made.
-    fn holds(&self, draft: &Draft) -> bool {
-        self.read(&draft.id).is_some_and(|kept| {
-            let saved_at_ms = draft.saved_at_ms;
-            Draft {
-                saved_at_ms,
-                ..kept
-            } == *draft
-        })
+    // What the file of draft `id` holds now.
+    fn on_disk(&self, id: &str) -> OnDisk {
+        if let Some(draft) = self.read(id) {
+            return OnDisk::Draft(draft);
+        }
+        let there = self.path_of(id).map(std::fs::symlink_metadata);
+        match there {
+            Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => OnDisk::Missing,
+            _ => OnDisk::Unreadable,
+        }
     }
 
     /// Removes draft `id`; a missing file is Ok. An invalid id is `InvalidInput`.
@@ -184,69 +195,6 @@ impl Drafts {
             .collect();
         drafts.sort_by_key(|d| d.saved_at_ms);
         drafts
-    }
-}
-
-/// One tab's handle on its draft, ordering its writes and removals: each operation takes a
-/// number when made, and one that runs after a later operation was made does nothing.
-#[derive(Clone)]
-pub struct DraftSlot {
-    drafts: Drafts,
-    id: String,
-    latest: Arc<AtomicU64>,
-    io: Arc<Mutex<()>>,
-    // Kept by every operation too, so the draft is given up only after its last write.
-    _claim: Option<Arc<DraftClaim>>,
-}
-
-impl DraftSlot {
-    /// The slot of draft `id` in `drafts`, owned through `claim`; None where locks do not work.
-    pub fn new(drafts: Drafts, id: String, claim: Option<Arc<DraftClaim>>) -> DraftSlot {
-        DraftSlot {
-            drafts,
-            id,
-            latest: Arc::default(),
-            io: Arc::default(),
-            _claim: claim,
-        }
-    }
-
-    /// The draft id.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// An operation that writes `draft` unless a later one was made before it runs, or its file
-    /// already holds it: a write waits for the disk, and a quit has only so long.
-    pub fn write_later(&self, draft: Draft) -> impl FnOnce() -> io::Result<()> + Send + 'static {
-        self.op(move |drafts, _| match drafts.holds(&draft) {
-            true => Ok(()),
-            false => drafts.write(&draft),
-        })
-    }
-
-    /// An operation that removes the draft unless a later one was made before it runs.
-    pub fn remove_later(&self) -> impl FnOnce() -> io::Result<()> + Send + 'static {
-        self.op(|drafts, id| drafts.remove(id))
-    }
-
-    fn op(
-        &self,
-        f: impl FnOnce(&Drafts, &str) -> io::Result<()> + Send + 'static,
-    ) -> impl FnOnce() -> io::Result<()> + Send + 'static {
-        let me = self.latest.fetch_add(1, Ordering::SeqCst) + 1;
-        let this = self.clone();
-        move || {
-            // Taken whole: a closure that names only some fields leaves the claim behind.
-            let this = this;
-            // The check and the file operation share one lock, so a newer operation cannot
-            // finish between them and then be undone.
-            let _io = this.io.lock().unwrap_or_else(|e| e.into_inner());
-            if this.latest.load(Ordering::SeqCst) != me {
-                return Ok(());
-            }
-            f(&this.drafts, &this.id)
-        }
     }
 }
 

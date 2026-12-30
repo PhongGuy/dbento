@@ -2,18 +2,20 @@
 //! Asking for a lock can block for good on a network disk, so a helper thread asks.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use std::{fmt, io};
+
+use crate::quit_save::report;
 
 // How often a held lock is asked for again.
 const POLL: Duration = Duration::from_millis(10);
 // How often one try starts over when the lock file is swapped or deleted under it.
 const TRIES: usize = 8;
 
-type Take = fn(&Path) -> io::Result<Option<File>>;
+type Take = Arc<dyn Fn(&Path) -> io::Result<Option<File>> + Send + Sync>;
 
 /// The answer to asking for a lock.
 #[derive(Debug)]
@@ -22,40 +24,54 @@ pub enum Locked {
     Held(File),
     /// Another process holds it, or its file is there but cannot be opened to find out.
     Busy,
-    /// Locks do not work here, or no answer came in time.
+    /// Locks do not work here, or the process is out of file handles.
     Unavailable(io::Error),
+    /// Nothing is known: no answer came in time, or an earlier request still hangs.
+    NoAnswer,
 }
 
 /// Asks for locks one at a time. While a request it gave up on still hangs it asks for nothing
 /// more, so at most one thread hangs.
-#[derive(Debug)]
 pub struct Locker {
     take: Take,
     stuck: Mutex<Option<JoinHandle<()>>>,
 }
 
+impl fmt::Debug for Locker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Locker").finish_non_exhaustive()
+    }
+}
+
 impl Default for Locker {
     fn default() -> Locker {
-        Locker {
-            take,
-            stuck: Mutex::default(),
-        }
+        Locker::with_try(try_take)
     }
 }
 
 impl Locker {
+    /// A locker that asks through `ask` in place of [`try_take`], as a slow disk's stand-in.
+    pub fn with_try(
+        ask: impl Fn(&Path) -> io::Result<Option<File>> + Send + Sync + 'static,
+    ) -> Locker {
+        Locker {
+            take: Arc::new(ask),
+            stuck: Mutex::default(),
+        }
+    }
+
     /// Locks the file at `path`, made as an empty 0600 file, its folder too, when missing. A lock
     /// another process holds is asked for again until `wait` has passed. Without any answer
-    /// within `limit` it is `Unavailable`, and a lock that comes later is freed at once.
+    /// within `limit` it is `NoAnswer`, and a lock that comes later is freed at once.
     pub fn lock_within(&self, path: &Path, wait: Duration, limit: Duration) -> Locked {
         let start = Instant::now();
         let mut stuck = self.stuck.lock().unwrap_or_else(PoisonError::into_inner);
         stuck.take_if(|asking| asking.is_finished());
         if stuck.is_some() || limit.is_zero() {
-            return Locked::Unavailable(io::ErrorKind::TimedOut.into());
+            return Locked::NoAnswer;
         }
         let (tell, told) = mpsc::channel();
-        let (take, path) = (self.take, path.to_path_buf());
+        let (take, path) = (Arc::clone(&self.take), path.to_path_buf());
         let asking = thread::Builder::new()
             .name("dbento-file-lock".into())
             .spawn(move || {
@@ -63,7 +79,7 @@ impl Locker {
                     let taken = take(&path);
                     let busy = matches!(taken, Ok(None));
                     // Nobody listens after the limit, and the answer is dropped with its lock.
-                    if tell.send(taken).is_err() || !busy {
+                    if tell.send(taken).is_err() || !busy || start.elapsed() >= wait {
                         return;
                     }
                     thread::sleep(POLL);
@@ -71,7 +87,10 @@ impl Locker {
             });
         let asking = match asking {
             Ok(asking) => asking,
-            Err(e) => return Locked::Unavailable(e),
+            Err(e) => {
+                report(&format!("cannot ask for a file lock: {e}"));
+                return Locked::NoAnswer;
+            }
         };
         let mut busy = false;
         loop {
@@ -83,7 +102,7 @@ impl Locker {
                 Err(_) if busy => return Locked::Busy,
                 Err(_) => {
                     *stuck = Some(asking);
-                    return Locked::Unavailable(io::ErrorKind::TimedOut.into());
+                    return Locked::NoAnswer;
                 }
             }
         }
@@ -118,9 +137,9 @@ pub(crate) fn release(file: File, path: &Path) {
     }
 }
 
-// Opens and locks the file at `path`, None when another process has it. An error means that
-// locks do not work here or that the process is out of file handles.
-fn take(path: &Path) -> io::Result<Option<File>> {
+/// Opens and locks the file at `path`, None when another process has it. An error means that
+/// locks do not work here or that the process is out of file handles.
+pub fn try_take(path: &Path) -> io::Result<Option<File>> {
     if let Some(dir) = path.parent() {
         private_dir(dir)?;
     }
@@ -215,26 +234,21 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(20);
 
-    fn slow(path: &Path) -> io::Result<Option<File>> {
-        thread::sleep(Duration::from_millis(500));
-        take(path)
-    }
-
     #[test]
     fn a_lock_that_does_not_answer_is_given_up_and_freed_when_it_comes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.lock");
-        let slow = Locker {
-            take: slow,
-            ..Locker::default()
-        };
+        let slow = Locker::with_try(|path| {
+            thread::sleep(Duration::from_millis(500));
+            try_take(path)
+        });
         let limit = Duration::from_millis(50);
         let late = slow.lock_within(&path, Duration::ZERO, limit);
-        assert!(matches!(late, Locked::Unavailable(_)));
+        assert!(matches!(late, Locked::NoAnswer));
         // The next one is not asked for at all, so it does not wait either.
         let start = Instant::now();
         let next = slow.lock_within(&path, Duration::ZERO, LONG);
-        assert!(matches!(next, Locked::Unavailable(_)));
+        assert!(matches!(next, Locked::NoAnswer));
         assert!(start.elapsed() < Duration::from_millis(400));
         let start = Instant::now();
         while !path.exists()
@@ -250,6 +264,20 @@ mod tests {
         }
         let again = slow.lock_within(&path, Duration::ZERO, LONG);
         assert!(matches!(again, Locked::Held(_)), "{again:?}");
+    }
+
+    #[test]
+    fn a_held_lock_is_asked_for_once_without_a_wait() {
+        let asked = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&asked);
+        let locker = Locker::with_try(move |_| {
+            *count.lock().unwrap() += 1;
+            Ok(None)
+        });
+        let busy = locker.lock_within(Path::new("a.lock"), Duration::ZERO, LONG);
+        assert!(matches!(busy, Locked::Busy), "{busy:?}");
+        thread::sleep(POLL * 10);
+        assert_eq!(*asked.lock().unwrap(), 1);
     }
 
     #[test]

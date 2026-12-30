@@ -109,13 +109,13 @@ impl Shell {
             if matches!(claim, Claim::Busy) {
                 in_use += 1;
                 // Its entry in the session is the other window's now.
-                self.sharing.claimed.remove(&tab.draft);
                 self.left_out.retain(|l| l.tab.draft != tab.draft);
                 continue;
             }
-            // The question did not say that nothing can tell, so nothing is deleted on a guess.
-            if !told && matches!(claim, Claim::Unprotected) && drafts.path_of(&tab.draft).is_some()
-            {
+            // Nothing is deleted on a guess, unless the question said that nothing can tell.
+            let guess = matches!(claim, Claim::Unprotected) && !told;
+            let unknown = guess && drafts.path_of(&tab.draft).is_some();
+            if unknown || matches!(claim, Claim::NoAnswer) {
                 failed += 1;
                 continue;
             }
@@ -126,6 +126,8 @@ impl Shell {
                 changed += 1;
                 continue;
             }
+            // From here its entry is this window's to drop.
+            self.sharing.claimed.insert(tab.draft.clone());
             // An id that names no file has no draft to remove.
             let removed = match drafts.path_of(&tab.draft) {
                 Some(_) => drafts.remove(&tab.draft),
@@ -159,13 +161,13 @@ impl Shell {
     }
 }
 
-// Whether nothing can tell if another window has `tabs` open. One tab that is not in use answers
-// for all, since the lock files share a folder.
+// Whether locks do not work, so nothing can tell if another window has `tabs` open. One tab that
+// is not in use answers for all, since the lock files share a folder.
 fn unprotected(store: &Drafts, tabs: &[LeftOutTab]) -> bool {
     let ids = tabs.iter().map(|l| &l.tab.draft);
     let mut claims = ids
         .filter(|id| store.path_of(id).is_some())
         .map(|id| store.claim(id));
-    let told = claims.find(|c| !matches!(c, Claim::Busy));
+    let told = claims.find(|c| !matches!(c, Claim::Busy | Claim::NoAnswer));
     matches!(told, Some(Claim::Unprotected))
 }

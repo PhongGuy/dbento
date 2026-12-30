@@ -25,6 +25,8 @@ pub enum Claim {
     Busy,
     /// Locks do not work here, so nobody can tell; the draft is used as if it were free.
     Unprotected,
+    /// The disk did not answer in time; asking again may.
+    NoAnswer,
 }
 
 impl Claim {
@@ -32,7 +34,7 @@ impl Claim {
     pub fn held(self) -> Option<Arc<DraftClaim>> {
         match self {
             Claim::Held(claim) => Some(claim),
-            Claim::Busy | Claim::Unprotected => None,
+            Claim::Busy | Claim::Unprotected | Claim::NoAnswer => None,
         }
     }
 }
@@ -80,6 +82,14 @@ struct Lock {
 }
 
 impl DraftOwner {
+    /// An owner of its own that asks for its locks through `locker`.
+    pub fn with_locker(locker: Locker) -> DraftOwner {
+        DraftOwner {
+            held: Mutex::default(),
+            locker,
+        }
+    }
+
     /// The owner every window of this process shares.
     pub(super) fn process() -> Arc<DraftOwner> {
         static OWNER: LazyLock<Arc<DraftOwner>> = LazyLock::new(Arc::default);
@@ -101,6 +111,7 @@ impl DraftOwner {
             None => match self.locker.lock_within(&path, Duration::ZERO, limit) {
                 Locked::Held(file) => file,
                 Locked::Busy => return Claim::Busy,
+                Locked::NoAnswer => return Claim::NoAnswer,
                 Locked::Unavailable(e) => {
                     static TOLD: Once = Once::new();
                     TOLD.call_once(|| report(&format!("cannot lock drafts: {e}")));
@@ -132,6 +143,8 @@ pub struct Claims {
     pub free: HashMap<String, Option<Arc<DraftClaim>>>,
     /// The drafts another process owns.
     pub busy: Vec<String>,
+    /// The drafts nothing is known about, since the disk did not answer in time.
+    pub silent: Vec<String>,
 }
 
 impl Drafts {
@@ -148,14 +161,15 @@ impl Drafts {
         }
     }
 
-    /// Claims `ids` in order, all within `limit`: those a slow disk leaves no time for are
-    /// `Unprotected`, so the caller is never held up for longer.
+    /// Claims `ids` in order, all within `limit`: a slow disk leaves the rest silent rather than
+    /// hold up the caller for longer.
     pub fn claim_all(&self, ids: Vec<String>, limit: Duration) -> Claims {
         let start = Instant::now();
         let mut claims = Claims::default();
         for id in ids {
             match self.claim_within(&id, limit.saturating_sub(start.elapsed())) {
                 Claim::Busy => claims.busy.push(id),
+                Claim::NoAnswer => claims.silent.push(id),
                 claim @ (Claim::Held(_) | Claim::Unprotected) => {
                     claims.free.insert(id, claim.held());
                 }
@@ -164,19 +178,25 @@ impl Drafts {
         claims
     }
 
-    /// The slot of a new draft under an id of its own. It is unprotected rather than missing
-    /// when no lock can be had, since a tab always opens.
+    /// The slot of a new draft under an id of its own. It is unclaimed rather than missing when
+    /// no lock can be had, since a tab always opens.
     pub fn new_slot(&self) -> DraftSlot {
+        let (id, claim) = self.new_claimed();
+        DraftSlot::new(self.clone(), id, claim)
+    }
+
+    /// A new id and its claim, None when no lock can be had.
+    pub(super) fn new_claimed(&self) -> (String, Option<Arc<DraftClaim>>) {
         for _ in 0..NEW_IDS {
             let id = Drafts::new_id();
             match self.claim(&id) {
                 Claim::Busy => {}
-                claim @ (Claim::Held(_) | Claim::Unprotected) => {
-                    return DraftSlot::new(self.clone(), id, claim.held());
+                claim @ (Claim::Held(_) | Claim::Unprotected | Claim::NoAnswer) => {
+                    return (id, claim.held());
                 }
             }
         }
-        DraftSlot::new(self.clone(), Drafts::new_id(), None)
+        (Drafts::new_id(), None)
     }
 
     /// Deletes the lock files a crash or a signal left behind: those no process holds and whose

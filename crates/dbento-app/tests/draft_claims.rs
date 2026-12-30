@@ -1,7 +1,7 @@
 //! Claims on drafts between processes, here two owners over one folder: a lock is held by the
 //! open file, so a second owner in this process is kept out as another process would be.
 use dbento_app::drafts::claim::{Claim, DraftOwner};
-use dbento_app::drafts::{Draft, DraftSlot, Drafts};
+use dbento_app::drafts::{Draft, DraftSlot, Drafts, Dropped};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -78,8 +78,8 @@ fn a_pending_write_keeps_the_claim() {
     let t = two();
     let claim = t.a.claim("d0").held();
     let slot = DraftSlot::new(t.a.clone(), "d0".into(), claim);
-    let older = slot.write_later(draft("d0", "SELECT 1"));
-    let write = slot.write_later(draft("d0", "SELECT 2"));
+    let older = slot.write_later(draft("d0", "SELECT 1"), false);
+    let write = slot.write_later(draft("d0", "SELECT 2"), false);
     drop(slot);
     assert!(is_busy(&t.b, "d0"), "the tab is gone, its write is not");
     write().unwrap();
@@ -171,7 +171,7 @@ fn a_sweep_takes_only_the_locks_nobody_holds_and_no_draft_needs() {
 }
 
 #[test]
-fn claiming_many_goes_without_claims_once_the_time_is_out() {
+fn claiming_many_leaves_the_rest_silent_once_the_time_is_out() {
     let t = two();
     let held = t.a.claim("d1");
     let ids = || ["d0", "d1", "d2"].map(String::from).to_vec();
@@ -180,7 +180,44 @@ fn claiming_many_goes_without_claims_once_the_time_is_out() {
     assert_eq!(got.busy, ["d1"]);
     drop(got.free);
     let got = t.b.claim_all(ids(), Duration::ZERO);
-    assert_eq!(got.free.len(), 3);
-    assert!(got.free.values().all(Option::is_none));
+    assert_eq!(got.silent, ids(), "nothing says any of them is free");
+    assert!(got.free.is_empty() && got.busy.is_empty());
     drop(held);
+}
+
+#[test]
+fn an_unclaimed_slot_claims_its_draft_when_it_may_ask() {
+    let t = two();
+    let base = draft("d0", "SELECT 1");
+    t.a.write(&base).unwrap();
+    let slot = DraftSlot::read(t.a.clone(), "d0".into(), None, Some(base));
+    slot.write_later(draft("d0", "SELECT 2"), false)().unwrap();
+    assert!(
+        !slot.claimed() && is_free(&t.b, "d0"),
+        "a quit does not ask"
+    );
+    slot.write_later(draft("d0", "SELECT 3"), true)().unwrap();
+    assert!(slot.claimed() && is_busy(&t.b, "d0"));
+}
+
+#[test]
+fn an_unclaimed_slot_leaves_a_draft_another_process_owns() {
+    let t = two();
+    let base = draft("d0", "SELECT 1");
+    t.a.write(&base).unwrap();
+    let _held = t.b.claim("d0");
+    let mut slot = DraftSlot::read(t.a.clone(), "d0".into(), None, Some(base.clone()));
+    let kept = slot.remove_later(base, true)().unwrap();
+    assert_eq!(kept, Dropped::Kept);
+    slot.write_later(draft("d0", "SELECT 2"), true)().unwrap();
+    assert_eq!(slot.follow().as_deref(), Some("d0"));
+    assert!(
+        slot.claimed() && is_busy(&t.b, slot.id()),
+        "the new one is its own"
+    );
+    let mut sqls: Vec<_> = (t.a.load(Path::new("/ws")).into_iter())
+        .map(|d| d.sql)
+        .collect();
+    sqls.sort();
+    assert_eq!(sqls, ["SELECT 1", "SELECT 2"]);
 }

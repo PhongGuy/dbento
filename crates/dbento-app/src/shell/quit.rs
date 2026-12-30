@@ -37,6 +37,7 @@ impl Shell {
                 }));
             }
         }
+        jobs.extend(self.leaving_jobs());
         if let Some(window) = window {
             self.save_layout(window, cx);
         }
@@ -48,7 +49,12 @@ impl Shell {
 
     /// Writes every tab's draft, then runs `rest`, all within `WRITE_LIMIT`; the tabs with text to
     /// keep whose draft is not known to be on disk by then.
-    pub(super) fn write_drafts(&self, rest: Vec<Job>, cx: &mut Context<Self>) -> Vec<EntityId> {
+    pub(super) fn write_drafts(
+        &mut self,
+        rest: Vec<Job>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<EntityId> {
         let (kept, ended) = mpsc::channel();
         let (mut jobs, mut wanted): (Vec<Job>, _) = (Vec::new(), Vec::new());
         for tab in &self.tabs {
@@ -66,12 +72,15 @@ impl Shell {
                 Err(e) => report(&format!("cannot save or remove a draft: {e}")),
             }));
         }
+        jobs.extend(self.leaving_jobs());
         jobs.extend(rest);
         if !run_bounded(jobs, WRITE_LIMIT) {
             report("the last changes were not all written in time");
         }
         let kept: Vec<EntityId> = ended.try_iter().collect();
         wanted.retain(|id| !kept.contains(id));
+        self.follow_drafts(cx);
+        self.tell_moved(window, cx);
         wanted
     }
 
@@ -117,7 +126,7 @@ impl Shell {
             None => {}
         }
         let state = Arc::clone(&self.state_file);
-        let unkept = self.write_drafts(vec![Box::new(move || save_state(&state))], cx);
+        let unkept = self.write_drafts(vec![Box::new(move || save_state(&state))], window, cx);
         let now = self.texts(cx);
         let typed = |t: &&TabText| unkept.contains(&t.0) && !self.closing_texts.contains(t);
         let lost: Vec<&str> = now

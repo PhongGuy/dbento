@@ -199,7 +199,7 @@ impl Shell {
         let fields: Vec<_> = (self.tabs.iter())
             .map(|tab| settle(tab, window, cx))
             .collect();
-        let unkept = self.write_drafts(Vec::new(), cx);
+        let unkept = self.write_drafts(Vec::new(), window, cx);
         let tabs = (self.tabs.iter().zip(fields))
             .map(|(tab, fields)| {
                 let mut risk = self.tab_risk(tab, fields, cx);

@@ -2,17 +2,20 @@
 //! discarded here, and stays in the saved session. A claim the test holds is the other process.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::support::{click_id, label_of, present, services, start, wait_real};
 use dbento_app::app::{AppPaths, LeftOutTab, SavedState, TabState, WorkspaceSession};
 use dbento_app::drafts::claim::{Claim, DraftOwner};
-use dbento_app::drafts::{Draft, Drafts};
+use dbento_app::drafts::{DRAFT_DEBOUNCE, Draft, Drafts};
+use dbento_app::file_lock::{Locker, try_take};
 use dbento_app::launch::Target;
 use dbento_app::palette::PaletteCommand;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::session_share::{
-    cannot_tell, in_use, keep_others, kept_changed, kept_in_use, listed_ids, only_mine, state_at,
+    cannot_tell, in_use, keep_others, kept_apart, kept_changed, kept_in_use, listed_ids, only_mine,
+    state_at,
 };
 use dbento_app::shell::Shell;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
@@ -111,9 +114,12 @@ impl Disk {
         claim
     }
     fn launch(&self, cx: &mut TestAppContext) -> App {
+        self.launch_on(cx, self.dir.path())
+    }
+    fn launch_on(&self, cx: &mut TestAppContext, dir: &Path) -> App {
         crate::support::init(cx);
         crate::support::init_tokio(cx);
-        let target = Some(Target::Workspace(self.dir.path().into()));
+        let target = Some(Target::Workspace(dir.into()));
         let (win, shell) = start(cx, services(self.files.path()), target).unwrap();
         assert!(present(cx, win, "connection-list"), "the workspace opens");
         App { win, shell }
@@ -152,6 +158,11 @@ impl App {
             s.run_palette_command(PaletteCommand::DiscardLeftTabs, w, cx)
         });
     }
+    fn set(&self, cx: &mut TestAppContext, ix: usize, sql: &str) {
+        self.act(cx, |s, w, cx| {
+            s.tabs()[ix].update(cx, |t, cx| t.set_sql(sql, w, cx))
+        });
+    }
     fn new_tab(&self, cx: &mut TestAppContext) {
         self.act(cx, |s, w, cx| s.open_connection_named("lite", w, cx));
     }
@@ -161,6 +172,240 @@ fn pass(cx: &mut TestAppContext, ms: u64) {
         cx.executor().advance_clock(Duration::from_millis(250));
         cx.run_until_parked();
     }
+}
+
+/// A disk that holds back its answers about locks until `open`, once `quick` were given.
+struct Gate {
+    open: AtomicBool,
+    quick: AtomicUsize,
+}
+impl Gate {
+    fn new(quick: usize) -> Arc<Gate> {
+        Arc::new(Gate {
+            open: AtomicBool::new(false),
+            quick: AtomicUsize::new(quick),
+        })
+    }
+    fn owner(self: &Arc<Self>) -> Arc<DraftOwner> {
+        let gate = Arc::clone(self);
+        Arc::new(DraftOwner::with_locker(Locker::with_try(move |path| {
+            let spend = |n: usize| n.checked_sub(1);
+            let (set, get) = (Ordering::SeqCst, Ordering::SeqCst);
+            if gate.quick.try_update(set, get, spend).is_err() {
+                while !gate.open.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            try_take(path)
+        })))
+    }
+}
+/// Opens its gate when the test ends, so no helper thread waits on.
+struct Opens(Arc<Gate>);
+impl Drop for Opens {
+    fn drop(&mut self) {
+        self.0.open.store(true, Ordering::SeqCst);
+    }
+}
+
+// A window on `d`, come from another workspace, that claims drafts through `gate`.
+fn launch_slow(cx: &mut TestAppContext, d: &Disk, gate: &Arc<Gate>) -> App {
+    let first = disk(&[]);
+    let a = d.launch_on(cx, first.dir.path());
+    let (dir, owner) = (d.dir.path().to_path_buf(), gate.owner());
+    a.act(cx, |s, w, cx| {
+        s.claim_drafts_as(owner);
+        s.switch_workspace(dir, w, cx);
+    });
+    a
+}
+
+#[test]
+fn a_tab_left_closed_is_saved_as_the_file_has_it() {
+    let file = |id: &str| TabState {
+        file: Some("queries/a.sql".into()),
+        ..tab("b", id)
+    };
+    let untold = |id: &str| LeftOutTab {
+        told: false,
+        ..closed("b", id)
+    };
+    let old = session(
+        vec![file("opened"), tab("b", "first")],
+        Some(0),
+        vec![closed("b", "still")],
+    );
+    let left = ["opened", "still", "shut", "first"].map(untold).to_vec();
+    let mut ours = session(vec![tab("a", "mine")], Some(0), left.clone());
+    let claimed = ["mine", "first"].map(String::from).into();
+    keep_others(&mut ours, Some(&old), &claimed);
+    assert_eq!(ids(&ours), (vec!["mine", "opened"], vec!["still", "first"]));
+    assert_eq!(ours.tabs[1], file("opened"), "the other window's entry");
+    assert!(ours.left_out[0].told, "told in either");
+    let mut alone = session(vec![], None, left);
+    keep_others(&mut alone, None, &claimed);
+    assert_eq!(alone.left_out.len(), 4, "no session to go by");
+}
+
+#[gpui_kit::test]
+fn what_another_window_did_with_a_left_closed_tab_stands(cx: &mut TestAppContext) {
+    let d = disk(&[("orders", "d0"), ("orders", "d1"), ("lite", "d2")]);
+    let a = d.launch(cx);
+    assert_eq!(ids(&d.saved()), (vec!["d2"], vec!["d0", "d1"]));
+    // The other window has `orders`: it opened d0 with a file and closed d1 for good.
+    let opened = TabState {
+        file: Some("queries/a.sql".into()),
+        ..tab("orders", "d0")
+    };
+    d.change(|s| {
+        s.left_out.clear();
+        s.tabs.push(opened.clone());
+    });
+    a.new_tab(cx);
+    let saved = d.saved();
+    assert!(saved.tabs.contains(&opened), "{saved:?}");
+    assert!(saved.left_out.is_empty(), "{saved:?}");
+}
+
+#[gpui_kit::test]
+fn a_discarded_tab_stays_discarded_over_later_saves(cx: &mut TestAppContext) {
+    let d = disk(&[("orders", "d0"), ("lite", "d1")]);
+    let a = d.launch(cx);
+    a.discard(cx);
+    click_id(cx, a.win, DISCARD);
+    a.new_tab(cx);
+    let saved = d.saved();
+    assert!(saved.left_out.is_empty(), "{saved:?}");
+    assert!(!ids(&saved).0.contains(&"d0"), "{saved:?}");
+}
+
+#[gpui_kit::test]
+fn a_tab_whose_lock_gets_no_answer_waits_and_then_opens(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0")]);
+    let gate = Gate::new(0);
+    let _opens = Opens(Arc::clone(&gate));
+    let a = launch_slow(cx, &d, &gate);
+    assert!(a.sqls(cx).is_empty(), "nobody said it is free");
+    pass(cx, 3000);
+    assert!(a.sqls(cx).is_empty());
+    pass(cx, 1000);
+    assert_eq!(a.sqls(cx), ["SELECT 'd0'"]);
+    assert_eq!(a.notice(cx), None);
+    // The disk answers again, so the next draft write claims it.
+    gate.open.store(true, Ordering::SeqCst);
+    wait_real(cx, "the late claim", |cx| {
+        a.set(cx, 0, "SELECT 1");
+        cx.executor().advance_clock(DRAFT_DEBOUNCE);
+        cx.run_until_parked();
+        matches!(d.other.claim("d0"), Claim::Busy)
+    });
+}
+
+#[gpui_kit::test]
+fn closing_an_unclaimed_tab_asks_who_has_its_draft(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1")]);
+    let gate = Gate::new(0);
+    let _opens = Opens(Arc::clone(&gate));
+    let a = launch_slow(cx, &d, &gate);
+    pass(cx, 4000);
+    assert_eq!(a.sqls(cx).len(), 2);
+    let _other = d.hold("d0");
+    gate.open.store(true, Ordering::SeqCst);
+    // Long enough for the request that hung to end.
+    std::thread::sleep(Duration::from_millis(200));
+    a.act(cx, |s, w, cx| {
+        let all: Vec<_> = s.tabs().iter().map(|t| t.entity_id()).collect();
+        s.remove_tabs(&all, None, w, cx);
+    });
+    wait_real(cx, "the free draft to go", |_| !d.has("d1"));
+    assert!(d.has("d0"), "the other window has it");
+}
+
+#[gpui_kit::test]
+fn a_tab_in_use_stays_closed_when_the_disk_stops_answering(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0")]);
+    let _other = d.hold("d0");
+    let gate = Gate::new(1);
+    let _opens = Opens(Arc::clone(&gate));
+    let a = launch_slow(cx, &d, &gate);
+    pass(cx, 4000);
+    assert!(a.sqls(cx).is_empty());
+    assert_eq!(a.notice(cx), in_use(1));
+}
+
+#[gpui_kit::test]
+fn a_quit_leaves_a_draft_another_dbento_changed(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0")]);
+    let a = d.launch(cx);
+    d.write("lite", "d0", "SELECT 'newer'");
+    let tab = a.shell.read_with(cx, |s, _| s.tabs()[0].clone());
+    cx.update_window(a.win, |_, w, cx| {
+        tab.update(cx, |t, cx| t.set_sql("SELECT 'old'", w, cx))
+    })
+    .unwrap();
+    cx.quit();
+    let mut kept: Vec<_> = (d.other.load(&d.root()).into_iter())
+        .map(|d| d.sql)
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["SELECT 'newer'", "SELECT 'old'"]);
+}
+
+#[gpui_kit::test]
+fn a_draft_another_dbento_changed_gives_this_text_a_tab_of_its_own(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0")]);
+    let a = d.launch(cx);
+    d.write("lite", "d0", "SELECT 'newer'");
+    a.set(cx, 0, "SELECT 'ours'");
+    pass(cx, 500);
+    let title = a.shell.read_with(cx, |s, cx| s.tabs()[0].read(cx).title());
+    assert_eq!(a.notice(cx), kept_apart(1, &title));
+    let id = a.shell.read_with(cx, |s, cx| {
+        let id = s.tabs()[0].read(cx).draft_id().map(str::to_owned);
+        id.unwrap()
+    });
+    assert_ne!(id, "d0");
+    assert_eq!(ids(&d.saved()).0, [&id, "d0"], "both come back");
+    let sql = |id: &str| {
+        let all = d.other.load(&d.root());
+        all.into_iter().find(|d| d.id == id).map(|d| d.sql)
+    };
+    assert_eq!(sql("d0").as_deref(), Some("SELECT 'newer'"));
+    assert_eq!(sql(&id).as_deref(), Some("SELECT 'ours'"));
+}
+
+#[gpui_kit::test]
+fn closing_a_tab_keeps_a_draft_another_dbento_changed(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0")]);
+    let a = d.launch(cx);
+    d.write("lite", "d0", "SELECT 'newer'");
+    a.act(cx, |s, w, cx| {
+        s.remove_tabs(&[s.tabs()[0].entity_id()], None, w, cx)
+    });
+    assert!(a.sqls(cx).is_empty());
+    assert!(d.has("d0"));
+    assert_eq!(ids(&d.saved()).0, ["d0"]);
+}
+
+#[gpui_kit::test]
+fn a_closed_tab_is_given_up_only_once_the_session_is_written(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0")]);
+    let a = d.launch(cx);
+    cx.update_window(a.win, |_, w, cx| {
+        a.shell.update(cx, |s, cx| {
+            s.remove_tabs(&[s.tabs()[0].entity_id()], None, w, cx)
+        });
+    })
+    .unwrap();
+    let at_once = d.other.claim("d0");
+    let listed = !d.saved().tabs.is_empty();
+    assert!(listed, "the session is written behind the close");
+    assert!(matches!(at_once, Claim::Busy));
+    wait_real(cx, "the tab to be given up", |cx| {
+        present(cx, a.win, "connection-list");
+        matches!(d.other.claim("d0"), Claim::Held(_))
+    });
+    assert!(d.saved().tabs.is_empty());
 }
 
 #[test]
@@ -230,6 +475,17 @@ fn the_notices_read_right_for_one_tab_and_for_many() {
         says(kept_changed(2)),
         "2 tabs were changed in another Dbento window and were kept."
     );
+    assert_eq!(
+        says(kept_apart(1, "Query 1")),
+        "\"Query 1\" was changed in another Dbento window, so the text here is kept as a tab of \
+         its own."
+    );
+    assert_eq!(
+        says(kept_apart(2, "Query 1")),
+        "2 tabs were changed in another Dbento window, so their text here is kept in tabs of \
+         their own."
+    );
+    assert_eq!(kept_apart(0, ""), None);
     assert!(cannot_tell(1).ends_with("window uses it."));
     assert!(cannot_tell(2).ends_with("window uses them."));
 }
