@@ -537,14 +537,14 @@ pub enum TeamResolveError {
         copies: Vec<Option<PathBuf>>,
     },
     /// A folder took the file's place; nothing was changed.
-    #[error("{path} is a folder now. Move or rename it and try again{}.", or_both(second_name(path).as_deref()))]
+    #[error("{path} is a folder now. Move it out of the workspace and try again{}.", or_both(second_name(path).as_deref()))]
     FolderThere {
         /// The path asked about.
         path: String,
     },
     /// A folder above the path is a file now; nothing was changed.
     #[error(
-        "{folder} is a file now, not a folder. Move or rename it and try again{}.",
+        "{folder} is a file now, not a folder. Move it out of the workspace and try again{}.",
         or_both(both.as_deref())
     )]
     FileThere {

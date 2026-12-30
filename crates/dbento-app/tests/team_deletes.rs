@@ -83,7 +83,7 @@ fn a_blocked_bring_back_says_what_is_in_the_way_and_can_be_tried_again(cx: &mut 
         assert_eq!(
             label(cx, "team-deletes-text").as_deref(),
             Some(
-                "queries is in the way of the files to bring back. Move or rename it, then try \
+                "queries is in the way of the files to bring back. Move it out of the workspace, then try \
                  again. Nothing was overwritten."
             ),
             "after {id}"

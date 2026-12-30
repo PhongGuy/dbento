@@ -806,7 +806,7 @@ fn an_ignored_database_comes_back_too_and_whatever_is_in_the_way_stays() {
         assert_eq!(
             got.to_string(),
             format!(
-                "{named} is in the way of the files to bring back. Move or rename it, then try \
+                "{named} is in the way of the files to bring back. Move it out of the workspace, then try \
                  again. Nothing was overwritten."
             )
         );

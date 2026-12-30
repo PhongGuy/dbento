@@ -346,8 +346,8 @@ pub enum SyncError {
     /// Something stands where files are to be brought back, or a log beside a database among them;
     /// nothing was overwritten.
     #[error(
-        "{} {} in the way of the files to bring back. Move or rename {}, then try again. Nothing \
-         was overwritten.",
+        "{} {} in the way of the files to bring back. Move {} out of the workspace, then try again. \
+         Nothing was overwritten.",
         few(paths),
         if paths.len() == 1 { "is" } else { "are" },
         if paths.len() == 1 { "it" } else { "them" }
@@ -578,7 +578,9 @@ pub(crate) fn in_the_way(paths: &[String]) -> String {
     } else {
         format!("The team added files where you have your own: {both}.")
     };
-    format!("{what} Rename or move yours, then sync again. Nothing was overwritten")
+    // A sync leaves only its own kind of file untouched here: one that it never sends. Under another
+    // name in the workspace it could be sent.
+    format!("{what} Move yours out of the workspace, then sync again. Nothing was overwritten")
 }
 
 fn flagged_rules(

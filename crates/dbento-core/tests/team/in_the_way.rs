@@ -64,7 +64,7 @@ fn in_the_way(own: &str, role: Role) -> String {
         _ => "; your saved changes are sent after that",
     };
     format!(
-        "The team added {own}, and you already have your own {own}. Rename or move yours, then \
+        "The team added {own}, and you already have your own {own}. Move yours out of the workspace, then \
          sync again. Nothing was overwritten{sent}."
     )
 }
@@ -134,7 +134,7 @@ fn many_files_in_the_way_are_counted_and_shown_safely() {
     let got = said(sync(&sb, &w, &sb.options(), Role::Write));
     let names = "a.db, b\\u{202e}.db, c.txt and 2 more";
     let want = format!(
-        "The team added files where you have your own: {names}. Rename or move yours, then sync \
+        "The team added files where you have your own: {names}. Move yours out of the workspace, then sync \
          again. Nothing was overwritten; your saved changes are sent after that."
     );
     assert_eq!(got, want);

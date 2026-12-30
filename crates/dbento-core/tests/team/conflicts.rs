@@ -319,7 +319,7 @@ fn a_folder_where_my_file_was_stops_keep_mine_but_not_keep_both() {
     let got = t.settle("queries/d", keep_mine()).unwrap_err();
     assert_eq!(
         got.to_string(),
-        "queries/d is a folder now. Move or rename it and try again, or use Keep both to save \
+        "queries/d is a folder now. Move it out of the workspace and try again, or use Keep both to save \
          yours as queries/d_mine."
     );
     t.settle("queries/d", keep_both()).unwrap();
@@ -337,7 +337,7 @@ fn a_file_where_my_folder_was_stops_keep_mine_but_not_keep_both() {
     let got = t.settle("queries/d/m.sql", keep_mine()).unwrap_err();
     assert_eq!(
         got.to_string(),
-        "queries/d is a file now, not a folder. Move or rename it and try again, or use Keep both \
+        "queries/d is a file now, not a folder. Move it out of the workspace and try again, or use Keep both \
          to save yours as queries/d_m_mine.sql."
     );
     assert_eq!(t.saved("queries/d/m.sql"), texts(&["mine\n"]));

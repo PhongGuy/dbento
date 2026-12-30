@@ -853,7 +853,7 @@ mod unix {
             let got = bring_back(&sb, &w, &sb.wrapped(&body)).unwrap_err();
             assert_eq!(
                 got.to_string(),
-                "queries/a.sql is in the way of the files to bring back. Move or rename it, then \
+                "queries/a.sql is in the way of the files to bring back. Move it out of the workspace, then \
                  try again. Nothing was overwritten.",
                 "{text:?} at {at}"
             );
