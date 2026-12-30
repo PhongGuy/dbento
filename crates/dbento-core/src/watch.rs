@@ -1,10 +1,10 @@
 //! Watching a workspace folder for outside changes.
 //!
-//! `dbento.toml` is watched through a non-recursive watch on the folder, `queries/` through a
-//! recursive one and `snippets/` through a non-recursive one of its own. A debounced batch asks
-//! for a reread when it touches any of them; everything else in the folder (temp files, `.git`)
-//! is ignored, and a rescan notice always counts. Only `snippets/` may fail to be watched
-//! without ending the rest.
+//! `dbento.toml` and `.gitignore` are watched through a non-recursive watch on the folder,
+//! `queries/` through a recursive one and `snippets/` through a non-recursive one of its own. A
+//! debounced batch asks for a reread when it touches any of them; everything else in the folder
+//! (temp files, `.git`) is ignored, and a rescan notice always counts. Only `snippets/` may fail to
+//! be watched without ending the rest.
 
 use notify_debouncer_full::notify::{
     Error as NotifyError, ErrorKind, EventKind, RecommendedWatcher, RecursiveMode,
@@ -27,7 +27,8 @@ pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WatchEvent {
-    /// `dbento.toml` or something under `queries/` or in `snippets/` changed; reread it.
+    /// `dbento.toml`, `.gitignore` or something under `queries/` or in `snippets/` changed; reread
+    /// it.
     Changed,
     /// Watching `snippets/` stopped working, or works again; everything else is still watched.
     SnippetsWatch {
@@ -321,11 +322,12 @@ fn replaces(events: &[DebouncedEvent], dir: &Path) -> bool {
         .any(|e| !matches!(e.kind, EventKind::Access(_)) && e.paths.iter().any(|p| p == dir))
 }
 
-// A rescan notice, or any non-access event on dbento.toml, on either folder or below one.
+// A rescan notice, or any non-access event on dbento.toml, on either folder or below one, or on
+// .gitignore, which a team's sync goes by.
 fn batch_counts(root: &Path, events: &[DebouncedEvent]) -> bool {
-    let toml = root.join("dbento.toml");
+    let files = [root.join("dbento.toml"), root.join(".gitignore")];
     let folders = [root.join("queries"), root.join("snippets")];
-    let counts = |p: &PathBuf| *p == toml || folders.iter().any(|dir| p.starts_with(dir));
+    let counts = |p: &PathBuf| files.contains(p) || folders.iter().any(|dir| p.starts_with(dir));
     events.iter().any(|e| {
         e.need_rescan() || (!matches!(e.kind, EventKind::Access(_)) && e.paths.iter().any(counts))
     })
@@ -419,6 +421,12 @@ mod tests {
             counts(ev(EventKind::Create(CreateKind::Folder), &q)),
             "queries itself"
         );
+        for kind in [
+            EventKind::Modify(ModifyKind::Any),
+            EventKind::Remove(RemoveKind::File),
+        ] {
+            assert!(counts(ev(kind, &root.join(".gitignore"))), "the rules");
+        }
         assert!(
             counts(ev(EventKind::Create(CreateKind::File), &q.join("a/b.sql"))),
             "deep in queries"

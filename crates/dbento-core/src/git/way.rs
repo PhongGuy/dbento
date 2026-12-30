@@ -4,13 +4,13 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use super::commit::{is_synced, local, with_paths};
-use super::land::{Change, changes};
-use super::shape::{Spot, folders_of, paths, pathspec_file, spot};
+use super::land::{Change, Entry, changes};
+use super::shape::{Spot, folders_of, on_disk, paths, pathspec_file, spot};
 use super::{GitOptions, SyncError};
 use crate::team::{Binding, Role};
 
 /// How many paths a message names before it counts the rest.
-const NAMED: usize = 3;
+pub(super) const NAMED: usize = 3;
 
 /// What SQLite adds to a database's name for the log beside it. That may hold rows the database
 /// does not have yet, and beside another database it damages that.
@@ -162,8 +162,8 @@ fn flagged(
 pub(super) struct Flags {
     /// Those with skip-worktree, as a sparse checkout sets it.
     pub(super) sparse: HashSet<Vec<u8>>,
-    /// Those with assume-unchanged alone.
-    unwatched: HashSet<Vec<u8>>,
+    /// Those with assume-unchanged.
+    pub(super) unwatched: HashSet<Vec<u8>>,
 }
 
 pub(super) fn flags(dir: &Path, opts: &GitOptions) -> Result<Flags, SyncError> {
@@ -177,7 +177,8 @@ pub(super) fn flags(dir: &Path, opts: &GitOptions) -> Result<Flags, SyncError> {
         let Some(path) = entry.get(2..) else { continue };
         if entry[0].eq_ignore_ascii_case(&b'S') {
             flags.sparse.insert(path.to_vec());
-        } else if entry[0].is_ascii_lowercase() {
+        }
+        if entry[0].is_ascii_lowercase() {
             flags.unwatched.insert(path.to_vec());
         }
     }
@@ -206,6 +207,22 @@ fn in_the_way(dir: &Path, changes: &[Change], opts: &GitOptions) -> Result<Vec<S
             && !mine.contains(&folded(&c.path))
             && !folders_of(&c.path).any(|(_, folder)| mine.contains(&folded(folder)))
         {
+            taken.push(String::from_utf8_lossy(&c.path).into_owned());
+        }
+    }
+    // Git tells nothing of what stands at the path of a repository, and writes over it: neither my
+    // own file there, nor the repository's files where a file or folder of the team takes its place.
+    for c in rest {
+        let goes = |entry: &Option<Entry>| entry.as_ref().is_some_and(|e| e.repository);
+        if !goes(&c.old) || !incoming.meet(&c.path) {
+            continue;
+        }
+        let lost = match spot(dir, &c.path)? {
+            Spot::File | Spot::Other => true,
+            Spot::Folder => !goes(&c.new) && on_disk(dir, &c.path).read_dir()?.next().is_some(),
+            Spot::Missing => false,
+        };
+        if lost {
             taken.push(String::from_utf8_lossy(&c.path).into_owned());
         }
     }

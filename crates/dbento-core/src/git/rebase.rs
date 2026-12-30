@@ -67,6 +67,9 @@ pub enum ConflictKind {
     DeletedLocally,
     /// The remote deleted a file the local side changed; the local bytes are kept as a copy.
     DeletedRemotely,
+    /// A repository inside the workspace whose commit id the local side changed, or removed while
+    /// the remote moved it. The remote's side stays, and the copy holds the local commit id.
+    Submodule,
 }
 
 /// Save pending workspace changes, fetch the bound branch from `origin` and bring the local
@@ -149,6 +152,8 @@ pub(crate) fn pull(
         } in &conflicts
         {
             let mine = match mine {
+                // The commit is in the repository there, not in this one.
+                Some(id) if *kind == ConflictKind::Submodule => Some(format!("{id}\n").into()),
                 Some(id) => Some(local(&["cat-file", "blob", id], dir, opts)?),
                 None => None,
             };
@@ -209,7 +214,7 @@ struct Conflict {
     /// The path relative to the workspace, `/`-separated, as git's bytes.
     path: Vec<u8>,
     kind: ConflictKind,
-    /// The blob of the local side, `None` when that side deleted it.
+    /// The blob of the local side, or a repository's commit id, `None` when that side deleted it.
     mine: Option<String>,
     /// What the server's side has there.
     put: Put,
@@ -385,9 +390,10 @@ fn by_path(
     let my_changes = changes(dir, &sides.base, &sides.mine, aside)?;
     let their_changes = changes(dir, &sides.base, &sides.theirs, aside)?;
     let id = |entry: &Option<Entry>| entry.as_ref().map(|e| e.id.clone());
-    let theirs: HashMap<&[u8], Option<String>> = their_changes
+    let is_repository = |entry: &Option<Entry>| entry.as_ref().is_some_and(|e| e.repository);
+    let theirs: HashMap<&[u8], &Option<Entry>> = their_changes
         .iter()
-        .map(|c| (c.path.as_slice(), id(&c.new)))
+        .map(|c| (c.path.as_slice(), &c.new))
         .collect();
     let there = their_changes.iter().filter(|c| c.new.is_some());
     let there = Spots::new(there.map(|c| c.path.as_slice()));
@@ -398,8 +404,17 @@ fn by_path(
             continue;
         }
         let mine = id(&change.new);
+        // I made room where the team put a file for the repository, so theirs is all there is.
+        if mine.is_none()
+            && is_repository(&change.old)
+            && theirs
+                .get(path)
+                .is_some_and(|theirs| theirs.is_some() && !is_repository(theirs))
+        {
+            continue;
+        }
         let kind = match theirs.get(path) {
-            Some(theirs) if *theirs == mine => continue,
+            Some(theirs) if id(theirs) == mine => continue,
             _ if mine.is_some() && there.cross(path) => ConflictKind::BothChanged,
             None => {
                 restore.push(path);
@@ -409,12 +424,24 @@ fn by_path(
             Some(None) => ConflictKind::DeletedRemotely,
             Some(Some(_)) => ConflictKind::BothChanged,
         };
-        let put = theirs.get(path).cloned().flatten();
+        let put = theirs.get(path).copied().and_then(Option::as_ref);
+        // Mine is a commit id, or the delete of what the team has as one: neither is a file.
+        let of_repository =
+            is_repository(&change.new) || (mine.is_none() && put.is_some_and(|put| put.repository));
+        let kind = if of_repository {
+            ConflictKind::Submodule
+        } else {
+            kind
+        };
         conflicts.push(Conflict {
             path: path.to_vec(),
             kind,
             mine,
-            put: put.map_or(Put::Nothing, Put::Id),
+            put: match put {
+                Some(put) if put.repository => Put::Repository(put.id.clone()),
+                Some(put) => Put::Id(put.id.clone()),
+                None => Put::Nothing,
+            },
         });
     }
     local(&["read-tree", &sides.theirs], dir, aside)?;

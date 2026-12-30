@@ -12,13 +12,9 @@ use super::lock::git_dir;
 use super::{GitError, GitOptions, SyncError, commit_pending, run};
 use crate::team::{Binding, Role};
 
-/// What a joined workspace keeps out of git: local databases, their side files and keys.
-const JOIN_GITIGNORE: &str = "*.db\n*.sqlite\n*.sqlite3\n*.duckdb\n*-wal\n*-shm\n*-journal\n\
-                              *.pem\n*.key\n*.p12\n*.pfx\n";
-
-/// [`JOIN_GITIGNORE`] and what a save leaves out anyway, one pattern a line.
+/// What a save leaves out anyway, one pattern a line, so that git and other tools leave it out too.
 fn join_gitignore() -> String {
-    format!("{JOIN_GITIGNORE}{}\n", ALWAYS_LOCAL.join("\n"))
+    format!("{}\n", ALWAYS_LOCAL.join("\n"))
 }
 
 /// Why a team workspace could not be cloned.

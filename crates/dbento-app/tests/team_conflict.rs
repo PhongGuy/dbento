@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use dbento_app::explorer::part_id;
 use dbento_app::team::TeamView;
-use dbento_app::team_view::{CONFLICTS_HEIGHT, conflict_key, conflict_text};
+use dbento_app::team_view::{CONFLICTS_HEIGHT, commands_to_copy, conflict_key, conflict_text};
 use dbento_app::workspace_reload::{disk_diff, labelled_diff};
 use dbento_core::{ConflictKind, OpenConflict, SyncState, parse_refusal};
 use gpui_kit::test::TestWindowExt as _;
@@ -657,4 +657,176 @@ fn the_banner_is_centred_on_one_line_and_wrapped(cx: &mut TestAppContext) {
     assert!(three > one, "a line for each: {three}");
     let narrow = centred_banner(cx, s.win, 560., row, &texts, &buttons);
     assert!(narrow > three, "it wraps: {narrow}");
+}
+
+#[gpui_kit::test]
+fn a_submodule_both_sides_moved_has_the_commands_to_copy_and_got_it(cx: &mut TestAppContext) {
+    // Git never looks up the commits of a repository that is not checked out.
+    let ids = ["1", "2", "3"].map(|n| n.repeat(40));
+    let fx = team_fx("write");
+    let point = |repo: &Path, id: &str| {
+        let entry = format!("160000,{id},lib");
+        let add = ["update-index", "--add", "--cacheinfo", &entry];
+        fx.origin.git(repo, &add);
+        fx.origin.git(repo, &["commit", "-qm", "point"]);
+    };
+    let mate = fx.origin.clone_to("submodule-mate");
+    point(&mate, &ids[0]);
+    fx.origin.git(&mate, &["push", "-q", "origin", "main"]);
+    fx.origin
+        .git(&fx.ws, &["pull", "-q", "--ff-only", "origin", "main"]);
+    point(&fx.ws, &ids[1]);
+    point(&mate, &ids[2]);
+    fx.origin.git(&mate, &["push", "-q", "origin", "main"]);
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "conflicted", |v| {
+        !v.conflicts.is_empty() && v.state == SyncState::Synced
+    });
+    let want = format!(
+        "lib is a git repository inside this one, and you and the team moved it to different \
+         commits. The team's 3333333 is taken; yours was 2222222. To use yours, run git \
+         update-index --cacheinfo \"160000,{},lib\", then git commit -m \"Move lib\" in the \
+         workspace folder, sync, then press Got it. The commit also takes whatever else is staged.",
+        ids[1]
+    );
+    let says = label(cx, &s, "team-conflict-text", 0);
+    assert_eq!(says.as_deref(), Some(want.as_str()));
+    let button = label(cx, &s, "team-conflict-reload", 0);
+    assert_eq!(button.as_deref(), Some("Got it"));
+    for part in [
+        "team-conflict-compare",
+        "team-conflict-both",
+        "team-conflict-keep",
+        "team-conflict-copy",
+        "team-conflict-copy-path",
+    ] {
+        let id = id(cx, &s, part, 0);
+        assert!(!present(cx, s.win, id), "{part}");
+    }
+    // They work wherever they are pasted, so they name the folder.
+    let folder = dunce::simplified(&fx.ws).display().to_string();
+    let commands = |id: &str, folder: &str| {
+        format!(
+            "git -C \"{folder}\" update-index --cacheinfo \"160000,{id},lib\"\n\
+             git -C \"{folder}\" commit -m \"Move lib\""
+        )
+    };
+    let copy = label(cx, &s, "team-conflict-copy-commands", 0);
+    assert_eq!(copy.as_deref(), Some("Copy commands"));
+    click(cx, &s, "team-conflict-copy-commands", 0);
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied, Some(commands(&ids[1], &folder)));
+    assert_eq!(conflicts(cx, &s).len(), 1, "copying settles nothing");
+    let moved = conflicts(cx, &s)[0].submodule.clone().unwrap();
+    let root = if cfg!(windows) { "C:\\" } else { "/" };
+    let spaced = format!("{root}my team");
+    assert_eq!(
+        commands_to_copy(&moved, Path::new(&spaced)),
+        Some(commands(&ids[1], &spaced))
+    );
+    // No quotes keep a shell from reading these, and one would mean another folder elsewhere.
+    for folder in ["$(id)", "a\"b", "a`id`", "a%b", "it's", "a\nb"] {
+        let folder = format!("{root}{folder}");
+        assert_eq!(
+            commands_to_copy(&moved, Path::new(&folder)),
+            None,
+            "{folder}"
+        );
+    }
+    assert_eq!(
+        commands_to_copy(&moved, Path::new("team")),
+        None,
+        "relative"
+    );
+    // The team moves it once more, and then puts a file there.
+    point(&mate, &"4".repeat(40));
+    fx.origin.git(&mate, &["push", "-q", "origin", "main"]);
+    let retry = |cx: &mut TestAppContext| {
+        s.shell
+            .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).retry());
+        wait_view(cx, &s, "a changed row", |v| {
+            v.state == SyncState::Synced && v.conflicts.iter().any(|c| c.changed)
+        });
+    };
+    retry(cx);
+    let says = label(cx, &s, "team-conflict-text", 0).unwrap();
+    assert!(
+        says.contains("It is at 4444444 now, changed since this conflict"),
+        "{says}"
+    );
+    fx.origin
+        .git(&mate, &["update-index", "--force-remove", "lib"]);
+    fx.origin.git(&mate, &["commit", "-qm", "gone"]);
+    fx.origin.git(&mate, &["push", "-q", "origin", "main"]);
+    s.shell
+        .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).retry());
+    wait_real(cx, "the row to tell that it is gone", |cx| {
+        label(cx, &s, "team-conflict-text", 0).is_some_and(|t| t.contains("Nothing is there now"))
+    });
+    let says = label(cx, &s, "team-conflict-text", 0).unwrap();
+    let copy = id(cx, &s, "team-conflict-copy-commands", 0);
+    assert!(!present(cx, s.win, copy), "no command is left to copy");
+    assert!(
+        says.contains("git submodule add --force") && says.contains(&ids[1]),
+        "{says}"
+    );
+    assert!(says.ends_with("then press Got it."), "{says}");
+    std::fs::write(mate.join("lib"), "team\n").unwrap();
+    fx.origin.git(&mate, &["add", "lib"]);
+    fx.origin.git(&mate, &["commit", "-qm", "a file"]);
+    fx.origin.git(&mate, &["push", "-q", "origin", "main"]);
+    s.shell
+        .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).retry());
+    wait_real(cx, "the row to tell of the file", |cx| {
+        label(cx, &s, "team-conflict-text", 0).is_some_and(|t| t.contains("A file is there now"))
+    });
+    let says = label(cx, &s, "team-conflict-text", 0).unwrap();
+    assert!(
+        says.contains("move what is there away and commit that, add the repository again"),
+        "{says}"
+    );
+    click(cx, &s, "team-conflict-reload", 0);
+    wait_view(cx, &s, "no conflict", |v| v.conflicts.is_empty());
+}
+
+#[gpui_kit::test]
+fn a_file_of_the_team_where_i_removed_a_submodule_is_not_called_mine(cx: &mut TestAppContext) {
+    let fx = team_fx("write");
+    let git = |repo: &Path, args: &[&str]| drop(fx.origin.git(repo, args));
+    let point = |repo: &Path, id: &str| {
+        let entry = format!("160000,{},lib", id.repeat(40));
+        git(repo, &["update-index", "--add", "--cacheinfo", &entry]);
+        git(repo, &["commit", "-qm", "point"]);
+    };
+    let gone = |repo: &Path| {
+        git(repo, &["update-index", "--force-remove", "lib"]);
+        git(repo, &["commit", "-qm", "gone"]);
+        let _ = std::fs::remove_dir(repo.join("lib"));
+    };
+    let mate = fx.origin.clone_to("submodule-mate");
+    let push = ["push", "-q", "origin", "main"];
+    point(&mate, "1");
+    git(&mate, &push);
+    git(&fx.ws, &["pull", "-q", "--ff-only", "origin", "main"]);
+    gone(&fx.ws);
+    point(&mate, "3");
+    git(&mate, &push);
+    let s = team_started(cx, &fx);
+    wait_view(cx, &s, "conflicted", |v| {
+        !v.conflicts.is_empty() && v.state == SyncState::Synced
+    });
+    gone(&mate);
+    std::fs::write(mate.join("lib"), "team\n").unwrap();
+    git(&mate, &["add", "lib"]);
+    git(&mate, &["commit", "-qm", "a file"]);
+    git(&mate, &push);
+    s.shell
+        .read_with(cx, |sh, cx| sh.team().unwrap().read(cx).retry());
+    wait_view(cx, &s, "a changed row", |v| {
+        v.state == SyncState::Synced && v.conflicts.iter().any(|c| c.changed)
+    });
+    let want = "lib is a git repository inside this one, and you removed it while the team moved \
+                it. A file is there now, and the repository is removed as you had it. Press Got it.";
+    let says = label(cx, &s, "team-conflict-text", 0);
+    assert_eq!(says.as_deref(), Some(want));
 }
