@@ -8,6 +8,10 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod edit;
+pub use edit::{EditPolicyError, PolicyEdit, edit_ai_policy};
+#[cfg(test)]
+mod edit_tests;
 mod export;
 pub use export::*;
 #[cfg(test)]
@@ -294,47 +298,10 @@ impl AiTuningPolicy {
     /// any other file that is not a usable version 1 policy is an error. Unknown fields are
     /// ignored.
     pub fn read(path: &Path) -> Result<AiTuningPolicy, ReadPolicyError> {
-        let io = |source: std::io::Error| ReadPolicyError::Io {
-            path: path.to_path_buf(),
-            source,
-        };
-        let file = match open_no_block(path, true) {
-            Ok(Some(file)) => file,
-            Ok(None) => return Ok(AiTuningPolicy::default()),
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                return Err(ReadPolicyError::NotAFile {
-                    path: path.to_path_buf(),
-                });
-            }
-            Err(e) => return Err(io(e)),
-        };
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io)?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(ReadPolicyError::TooLarge {
-                path: path.to_path_buf(),
-            });
+        match read_bytes(path)? {
+            Some(bytes) => parse(path, &bytes),
+            None => Ok(AiTuningPolicy::default()),
         }
-        let raw: RawFile =
-            serde_json::from_slice(&bytes).map_err(|e| ReadPolicyError::Malformed {
-                path: path.to_path_buf(),
-                message: e.to_string(),
-            })?;
-        if raw.v != VERSION {
-            return Err(ReadPolicyError::Version {
-                path: path.to_path_buf(),
-                found: raw.v,
-            });
-        }
-        Ok(AiTuningPolicy {
-            workspaces: raw
-                .workspaces
-                .into_iter()
-                .map(|(dir, w)| (dir, WorkspacePolicy::from(w)))
-                .collect(),
-        })
     }
 
     /// Reads the policy at `path`. A missing, unreadable, oversized, malformed or other-version
@@ -387,6 +354,60 @@ impl AiTuningPolicy {
             v: VERSION,
             workspaces,
         }
+    }
+}
+
+/// The bytes of the policy at `path`, cut just past the most a policy may hold; `None` when
+/// there is no file.
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, ReadPolicyError> {
+    let io = |source: std::io::Error| ReadPolicyError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = match open_no_block(path, true) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            return Err(ReadPolicyError::NotAFile {
+                path: path.to_path_buf(),
+            });
+        }
+        Err(e) => return Err(io(e)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    Ok(Some(bytes))
+}
+
+/// The policy `bytes` hold; `path` only names the file in an error.
+fn parse(path: &Path, bytes: &[u8]) -> Result<AiTuningPolicy, ReadPolicyError> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(ReadPolicyError::TooLarge {
+            path: path.to_path_buf(),
+        });
+    }
+    let raw: RawFile = serde_json::from_slice(bytes).map_err(|e| malformed(path, &e))?;
+    if raw.v != VERSION {
+        return Err(ReadPolicyError::Version {
+            path: path.to_path_buf(),
+            found: raw.v,
+        });
+    }
+    Ok(AiTuningPolicy {
+        workspaces: raw
+            .workspaces
+            .into_iter()
+            .map(|(dir, w)| (dir, WorkspacePolicy::from(w)))
+            .collect(),
+    })
+}
+
+fn malformed(path: &Path, why: &dyn std::fmt::Display) -> ReadPolicyError {
+    ReadPolicyError::Malformed {
+        path: path.to_path_buf(),
+        message: why.to_string(),
     }
 }
 

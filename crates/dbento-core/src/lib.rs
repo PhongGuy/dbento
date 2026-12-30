@@ -99,9 +99,9 @@ pub mod ddl;
 
 pub mod ai_policy;
 pub use ai_policy::{
-    AiTuningPolicy, AppendAuditError, AuditOutcome, Limit, LogOutcome, ReadLogError,
-    ReadPolicyError, SavePolicyError, TuningAudit, TuningLogEntry, WorkspacePolicy,
-    append_tuning_audit, read_tuning_log,
+    AiTuningPolicy, AppendAuditError, AuditOutcome, EditPolicyError, Limit, LogOutcome, PolicyEdit,
+    ReadLogError, ReadPolicyError, SavePolicyError, TuningAudit, TuningLogEntry, WorkspacePolicy,
+    append_tuning_audit, edit_ai_policy, read_tuning_log,
 };
 
 mod legacy_secret;
