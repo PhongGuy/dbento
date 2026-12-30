@@ -1,7 +1,7 @@
 //! Claims on drafts between processes, here two owners over one folder: a lock is held by the
 //! open file, so a second owner in this process is kept out as another process would be.
 use dbento_app::drafts::claim::{Claim, DraftOwner};
-use dbento_app::drafts::{Draft, DraftSlot, Drafts, Dropped};
+use dbento_app::drafts::{Draft, DraftSlot, Drafts, Dropped, Moved, Why};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -210,7 +210,12 @@ fn an_unclaimed_slot_leaves_a_draft_another_process_owns() {
     let kept = slot.remove_later(base, true)().unwrap();
     assert_eq!(kept, Dropped::Kept);
     slot.write_later(draft("d0", "SELECT 2"), true)().unwrap();
-    assert_eq!(slot.follow().as_deref(), Some("d0"));
+    let old = Moved {
+        id: "d0".into(),
+        why: Why::Changed,
+        ours: false,
+    };
+    assert_eq!(slot.follow(), Some(old));
     assert!(
         slot.claimed() && is_busy(&t.b, slot.id()),
         "the new one is its own"
@@ -220,4 +225,26 @@ fn an_unclaimed_slot_leaves_a_draft_another_process_owns() {
         .collect();
     sqls.sort();
     assert_eq!(sqls, ["SELECT 1", "SELECT 2"]);
+}
+
+#[test]
+fn an_unreadable_draft_is_this_process_s_to_forget_unless_another_has_it() {
+    let t = two();
+    t.a.write(&draft("d0", "SELECT 1")).unwrap();
+    let d0 = t.a.path_of("d0").unwrap();
+    std::fs::write(&d0, "{").unwrap();
+    let moved = |why, ours| {
+        let id = "d0".to_owned();
+        Some(Moved { id, why, ours })
+    };
+    let write = || {
+        let mut slot = DraftSlot::new(t.a.clone(), "d0".into(), None);
+        slot.write_later(draft("d0", "SELECT 2"), true)().unwrap();
+        slot.follow()
+    };
+    assert_eq!(write(), moved(Why::Unreadable, true));
+    let held = t.b.claim("d0");
+    assert_eq!(write(), moved(Why::Changed, false));
+    drop(held);
+    assert_eq!(std::fs::read(&d0).unwrap(), b"{");
 }

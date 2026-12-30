@@ -14,7 +14,7 @@ use crate::file_lock::private_dir;
 use crate::persist::save_json;
 use crate::quit_save::report;
 
-pub use slot::{DraftSlot, Dropped};
+pub use slot::{DraftSlot, Dropped, Moved, Why};
 
 pub mod claim;
 mod slot;
@@ -153,20 +153,22 @@ impl Drafts {
     }
 
     fn read(&self, id: &str) -> Option<Draft> {
-        let text = self.path_of(id).and_then(|path| read_regular(&path))?;
-        serde_json::from_str(&text).ok()
+        let path = self.path_of(id)?;
+        twice(|| read_draft(&path))
     }
 
     // What the file of draft `id` holds now.
     fn on_disk(&self, id: &str) -> OnDisk {
-        if let Some(draft) = self.read(id) {
-            return OnDisk::Draft(draft);
-        }
-        let there = self.path_of(id).map(std::fs::symlink_metadata);
-        match there {
-            Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => OnDisk::Missing,
-            _ => OnDisk::Unreadable,
-        }
+        let Some(path) = self.path_of(id) else {
+            return OnDisk::Unreadable;
+        };
+        let now = twice(|| match read_draft(&path) {
+            Some(draft) => Some(OnDisk::Draft(draft)),
+            None => (std::fs::symlink_metadata(&path).err())
+                .filter(|e| e.kind() == io::ErrorKind::NotFound)
+                .map(|_| OnDisk::Missing),
+        });
+        now.unwrap_or(OnDisk::Unreadable)
     }
 
     /// Removes draft `id`; a missing file is Ok. An invalid id is `InvalidInput`.
@@ -188,8 +190,8 @@ impl Drafts {
             .filter_map(|entry| {
                 let name = entry.ok()?.file_name().into_string().ok()?;
                 let id = name.strip_suffix(".json").filter(|id| valid_id(id))?;
-                read_regular(&self.dir.join(&name))
-                    .and_then(|text| serde_json::from_str::<Draft>(&text).ok())
+                let path = self.dir.join(&name);
+                twice(|| read_draft(&path))
                     .filter(|d| d.v == VERSION && d.id == id && d.workspace == workspace)
             })
             .collect();
@@ -213,6 +215,15 @@ fn since_epoch() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
+}
+
+// Asks `read` once more when it fails, since a disk may fail once and be fine again.
+fn twice<T>(mut read: impl FnMut() -> Option<T>) -> Option<T> {
+    read().or_else(read)
+}
+
+fn read_draft(path: &Path) -> Option<Draft> {
+    serde_json::from_str(&read_regular(path)?).ok()
 }
 
 // Reads `path` only when it is a regular file both before and after the open. As in core's
@@ -246,4 +257,22 @@ fn read_regular(path: &Path) -> Option<String> {
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
     Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::twice;
+
+    #[test]
+    fn a_failed_read_is_tried_once_more() {
+        for (works_at, got, tries) in [(1, Some(1), 1), (2, Some(2), 2), (3, None, 2)] {
+            let mut n = 0;
+            let read = || {
+                n += 1;
+                (n >= works_at).then_some(n)
+            };
+            assert_eq!(twice(read), got);
+            assert_eq!(n, tries);
+        }
+    }
 }

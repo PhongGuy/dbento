@@ -104,6 +104,37 @@ pub fn kept_apart(n: usize, title: &str) -> Option<String> {
     }
 }
 
+/// The notice for `n` tabs whose text went to a new draft, since the file of theirs could not be
+/// read; `title` names a single one. None for none.
+pub fn unread_apart(n: usize, title: &str) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(format!(
+            "The saved text of \"{title}\" could not be read. Its file was left as it is, and the \
+             text here is saved in a new one."
+        )),
+        n => Some(format!(
+            "The saved text of {n} tabs could not be read. Their files were left as they are, and \
+             the text here is saved in new ones."
+        )),
+    }
+}
+
+/// The notice for `n` closed tabs whose draft files stay, since they could not be read; `title`
+/// names a single one. None for none.
+pub fn unread_closed(n: usize, title: &str) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(format!(
+            "The saved text of \"{title}\" could not be read, so its file was left as it is."
+        )),
+        n => Some(format!(
+            "The saved text of {n} closed tabs could not be read, so their files were left as they \
+             are."
+        )),
+    }
+}
+
 /// The notice for `n` tabs a discard left alone because another window has them; None for none.
 pub fn kept_in_use(n: usize) -> Option<String> {
     match n {

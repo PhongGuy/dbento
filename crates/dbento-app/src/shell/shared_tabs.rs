@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use super::*;
-use crate::drafts::Dropped;
 use crate::drafts::claim::{DraftClaim, DraftOwner};
+use crate::drafts::{Dropped, Moved, Why};
 use crate::quit_save::{Job, report};
 use crate::session_share::{
-    entries, in_use, keep_others, kept_apart, listed_ids, only_mine, state_at,
+    entries, in_use, keep_others, kept_apart, listed_ids, only_mine, state_at, unread_apart,
+    unread_closed,
 };
 
 /// How often tabs in use are asked for again.
@@ -39,8 +40,10 @@ pub(super) struct Sharing {
     // Unclaimed drafts of closed tabs, with their text, until their removal has run.
     leaving: Vec<(u64, DraftSlot, Draft)>,
     leaves: u64,
-    // The tabs whose text went to a new draft since the last notice.
-    moved: Vec<String>,
+    // The tabs whose text went to a new draft since the last notice, and why.
+    moved: Vec<(String, Why)>,
+    // The closed tabs whose draft could not be read, since the last notice.
+    unread: Vec<String>,
     // Who this window claims drafts as, None for the process.
     owner: Option<Arc<DraftOwner>>,
 }
@@ -98,17 +101,28 @@ impl Shell {
     }
 
     /// Removes the draft of `tab`, which is closing, unless another Dbento changed it.
-    pub(super) fn leave_draft(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) {
+    pub(super) fn leave_draft(
+        &mut self,
+        tab: &Entity<QueryTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.follow_draft(tab, cx);
         let Some((slot, text)) = tab.update(cx, |t, cx| t.leave_draft(cx)) else {
             return;
         };
+        let title = tab.read(cx).title();
         self.sharing.held.push(slot.clone());
         if slot.claimed() {
             match slot.remove_later(text, false)() {
                 Ok(Dropped::Gone) => {}
                 // Whoever changed it may have the tab, so its entry stays in the session.
                 Ok(Dropped::Kept) => drop(self.sharing.claimed.remove(slot.id())),
+                Ok(Dropped::Unreadable) => {
+                    self.sharing.unread.push(title);
+                    // Later, so closing many tabs gives one notice.
+                    cx.defer_in(window, |s, window, cx| s.tell_moved(window, cx));
+                }
                 Err(e) => report(&format!("cannot remove a draft: {e}")),
             }
             return;
@@ -118,12 +132,18 @@ impl Shell {
         self.sharing.leaves += 1;
         let (n, remove) = (self.sharing.leaves, slot.remove_later(text.clone(), true));
         self.sharing.leaving.push((n, slot, text));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let removed = cx.background_spawn(async move { remove() }).await;
-            if let Err(e) = removed {
+            if let Err(e) = &removed {
                 report(&format!("cannot remove a draft: {e}"));
             }
-            let _ = this.update(cx, |s, _| s.sharing.leaving.retain(|l| l.0 != n));
+            let _ = this.update_in(cx, |s, window, cx| {
+                s.sharing.leaving.retain(|l| l.0 != n);
+                if matches!(removed, Ok(Dropped::Unreadable)) {
+                    s.sharing.unread.push(title);
+                    s.tell_moved(window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -142,25 +162,26 @@ impl Shell {
         leaving.map(job).collect()
     }
 
-    // Whether the text of `tab` went to a new draft, which is this window's from now on. The old
-    // one is not, so its entry stays in the session.
-    fn follow_draft(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) -> bool {
-        let Some(old) = tab.update(cx, |t, _| t.follow_draft()) else {
-            return false;
-        };
-        self.sharing.claimed.remove(&old);
+    // Why the text of `tab` went to a new draft, which is this window's from now on; None when it
+    // did not. The old one's entry stays in the session, unless it was this window's and nobody
+    // could read it: that would only bring back an empty tab.
+    fn follow_draft(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) -> Option<Why> {
+        let Moved { id, why, ours } = tab.update(cx, |t, _| t.follow_draft())?;
+        if !(ours && why == Why::Unreadable) {
+            self.sharing.claimed.remove(&id);
+        }
         let new = tab.read(cx).draft_id().map(str::to_owned);
         self.sharing.claimed.extend(new);
-        true
+        Some(why)
     }
 
     /// Takes over every new draft a tab's text went to and saves the session with them.
     pub(super) fn follow_drafts(&mut self, cx: &mut Context<Self>) {
         let mut moved = false;
         for tab in self.tabs.clone() {
-            if self.follow_draft(&tab, cx) {
+            if let Some(why) = self.follow_draft(&tab, cx) {
                 moved = true;
-                self.sharing.moved.push(tab.read(cx).title());
+                self.sharing.moved.push((tab.read(cx).title(), why));
             }
         }
         if moved {
@@ -168,11 +189,25 @@ impl Shell {
         }
     }
 
-    /// Says which tabs had their text go to a new draft, once for each.
+    /// Says which tabs had their text go to a new draft, and which closed ones left a file that
+    /// could not be read, once for each.
     pub(super) fn tell_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let moved = std::mem::take(&mut self.sharing.moved);
-        let title = moved.first().map_or("", String::as_str);
-        if let Some(text) = kept_apart(moved.len(), title) {
+        let of = |why| {
+            let tabs = moved.iter().filter(move |m| m.1 == why);
+            tabs.map(|m| m.0.clone()).collect::<Vec<_>>()
+        };
+        let unread = std::mem::take(&mut self.sharing.unread);
+        let told = [
+            (of(Why::Changed), kept_apart as fn(usize, &str) -> _),
+            (of(Why::Unreadable), unread_apart),
+            (unread, unread_closed),
+        ];
+        for (tabs, text) in told {
+            let title = tabs.first().map_or("", String::as_str);
+            let Some(text) = text(tabs.len(), title) else {
+                continue;
+            };
             let kind = ui::NoticeKind::Info;
             ui::notice(window, cx, ui::Notice { text, kind });
         }
@@ -250,8 +285,10 @@ impl Shell {
         let session = self.session_on_disk(dir);
         mine.drafts = store.load(dir);
         // Those that wait and are still listed, and those another window has listed only since.
+        // This window's own left-closed tabs are neither, though it no longer claims them.
         for id in listed_ids(session.as_ref(), &mine.drafts) {
-            if !self.sharing.claimed.contains(&id) {
+            let left = self.left_out.iter().any(|l| l.tab.draft == id);
+            if !left && !self.sharing.claimed.contains(&id) {
                 let used = waiting.get(&id).copied().unwrap_or(true);
                 self.sharing.waiting.insert(id, used);
             }

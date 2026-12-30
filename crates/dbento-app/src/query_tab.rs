@@ -40,7 +40,7 @@ use crate::carriage_return::{Code, ReturnMarks};
 use crate::comment::toggle_line_comments;
 use crate::completion_popup::{CompletionPopup, ExpandSnippet};
 use crate::confirm::{Ask, Choice, ask_closable, ask_on};
-use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftSlot};
+use crate::drafts::{DRAFT_DEBOUNCE, Draft, DraftSlot, Moved};
 use crate::editor_completion::SqlCompletionProvider;
 use crate::editor_snippets::EditorSnippets;
 use crate::format::format_edit;
@@ -758,7 +758,7 @@ pub enum QueryTabEvent {
     DownloadObject(ObjectKey),
     /// The tab's discard question left the screen.
     DiscardSettled,
-    /// Another Dbento changed the tab's draft, so its text went to a new one.
+    /// The tab's text went to a new draft, since its own had to be left alone.
     DraftMoved,
 }
 
@@ -1322,9 +1322,9 @@ impl QueryTab {
         Some((slot, text))
     }
 
-    /// Takes over the draft a write went to when another Dbento had changed this tab's own; the
-    /// id given up, None when nothing changed.
-    pub(crate) fn follow_draft(&mut self) -> Option<String> {
+    /// Takes over the new draft a write went to when it had to leave this tab's own alone; the
+    /// one given up, None when nothing changed.
+    pub(crate) fn follow_draft(&mut self) -> Option<Moved> {
         self.draft.as_mut()?.follow()
     }
 

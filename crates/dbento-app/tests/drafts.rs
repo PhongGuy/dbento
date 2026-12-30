@@ -1,4 +1,4 @@
-use dbento_app::drafts::{Draft, DraftSlot, Drafts, Dropped};
+use dbento_app::drafts::{Draft, DraftSlot, Drafts, Dropped, Moved, Why};
 use std::fs;
 use std::path::Path;
 
@@ -179,13 +179,21 @@ fn json(sql: &str) -> String {
 
 #[test]
 fn a_write_never_replaces_a_text_the_slot_does_not_know() {
-    for theirs in [json("SELECT theirs"), "{".to_owned()] {
+    for (theirs, why) in [
+        (json("SELECT theirs"), Why::Changed),
+        ("{".to_owned(), Why::Unreadable),
+    ] {
         let (_dir, drafts) = store();
         let mut slot = changed(&drafts, &theirs);
         let d0 = drafts.path_of("d0").unwrap();
         slot.write_later(draft("d0", "SELECT ours"), false)().unwrap();
         assert_eq!(fs::read_to_string(&d0).unwrap(), theirs);
-        assert_eq!(slot.follow().as_deref(), Some("d0"));
+        let old = Moved {
+            id: "d0".into(),
+            why,
+            ours: false,
+        };
+        assert_eq!(slot.follow(), Some(old), "nobody asked who has it");
         assert_eq!(slot.follow(), None, "told once");
         let new = slot.id().to_owned();
         assert_ne!(new, "d0");
@@ -212,13 +220,33 @@ fn a_write_takes_a_file_that_is_as_it_was_or_already_holds_the_text() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_write_that_landed_though_it_failed_is_known_to_the_next() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_dir, drafts) = store();
+    let mut slot = changed(&drafts, &json("SELECT base"));
+    let d0 = drafts.path_of("d0").unwrap();
+    let mode = |mode| {
+        fs::set_permissions(d0.parent().unwrap(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o500);
+    let written = slot.write_later(draft("d0", "SELECT 1"), false)();
+    mode(0o700);
+    assert!(written.is_err());
+    fs::write(&d0, json("SELECT 1")).unwrap();
+    slot.write_later(draft("d0", "SELECT 2"), false)().unwrap();
+    assert_eq!(slot.follow(), None);
+    assert_eq!(sqls(&drafts.load(Path::new("/ws"))), ["SELECT 2"]);
+}
+
 #[test]
 fn a_removal_keeps_a_text_the_slot_does_not_know() {
     let (_dir, drafts) = store();
     let base = json("SELECT base");
     for (now, dropped) in [
         (json("SELECT theirs"), Dropped::Kept),
-        ("{".to_owned(), Dropped::Kept),
+        ("{".to_owned(), Dropped::Unreadable),
         (json("SELECT ours"), Dropped::Gone),
         (base, Dropped::Gone),
     ] {
@@ -226,7 +254,7 @@ fn a_removal_keeps_a_text_the_slot_does_not_know() {
         let got = slot.remove_later(draft("d0", "SELECT ours"), false)().unwrap();
         assert_eq!(got, dropped, "{now}");
         let there = drafts.path_of("d0").unwrap().exists();
-        assert_eq!(there, dropped == Dropped::Kept, "{now}");
+        assert_eq!(there, dropped != Dropped::Gone, "{now}");
     }
 }
 

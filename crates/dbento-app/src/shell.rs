@@ -3847,7 +3847,7 @@ impl Shell {
         if tab.read(cx).apply_dialog_open() {
             window.close_dialog(cx);
         }
-        self.leave_draft(&tab, cx);
+        self.leave_draft(&tab, window, cx);
         drop(self.tab_observes.remove(ix));
         let model = tab.read(cx).model().clone();
         let closing = model.update(cx, |m, cx| m.close(cx));

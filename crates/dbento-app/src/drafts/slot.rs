@@ -15,6 +15,36 @@ pub enum Dropped {
     Gone,
     /// It holds a text of another Dbento, so it stays.
     Kept,
+    /// Its file cannot be read, so it stays.
+    Unreadable,
+}
+
+/// Why a text went to a new draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// The old one holds a text of another Dbento, or is another's by now.
+    Changed,
+    /// The file of the old one cannot be read.
+    Unreadable,
+}
+
+/// The draft a slot gave up when its text went to a new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    /// The id of the draft given up.
+    pub id: String,
+    /// Why it was given up.
+    pub why: Why,
+    /// Whether no other process had it, so it is this one's to forget.
+    pub ours: bool,
+}
+
+// Who has a draft.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Us,
+    Them,
+    Unknown,
 }
 
 /// A tab's draft, ordering its writes and removals: each operation takes a number when made,
@@ -31,14 +61,22 @@ pub struct DraftSlot {
     // given up only after its last write.
     io: Arc<Mutex<Own>>,
     // The new id the window has not heard of. Apart from `io`, so asking never waits for a disk.
-    moved: Arc<Mutex<Option<String>>>,
+    moved: Arc<Mutex<Option<(String, Moved)>>>,
 }
 
 struct Own {
     id: String,
     // What the file held when last read or written, None for nothing.
     base: Option<Draft>,
+    // What a failed write tried to put there: a network disk may fail one that did land.
+    tried: Option<Draft>,
     claim: Option<Arc<DraftClaim>>,
+}
+
+impl Own {
+    fn knows(&self, found: &Draft) -> bool {
+        [&self.base, &self.tried].contains(&&Some(found.clone()))
+    }
 }
 
 impl DraftSlot {
@@ -57,6 +95,7 @@ impl DraftSlot {
         let own = Own {
             id: id.clone(),
             base: base.map(untimed),
+            tried: None,
             claim,
         };
         DraftSlot {
@@ -79,9 +118,10 @@ impl DraftSlot {
     }
 
     /// Takes over the id of a new draft a write went to; the one given up, None without a move.
-    pub fn follow(&mut self) -> Option<String> {
-        let new = lock(&self.moved).take()?;
-        Some(std::mem::replace(&mut self.id, new))
+    pub fn follow(&mut self) -> Option<Moved> {
+        let (new, old) = lock(&self.moved).take()?;
+        self.id = new;
+        Some(old)
     }
 
     /// Whether the draft is known to be claimed; false while an operation is under way.
@@ -130,47 +170,57 @@ impl DraftSlot {
     }
 
     fn write(&self, own: &mut Own, draft: Draft, ask: bool) -> io::Result<()> {
-        let theirs = ask && self.taken(own);
+        let owner = self.owner(own, ask);
         let mut draft = Draft {
             id: own.id.clone(),
             ..draft
         };
         let text = untimed(draft.clone());
-        let free = !theirs
-            && match self.drafts.on_disk(&own.id) {
-                OnDisk::Missing => true,
-                OnDisk::Draft(d) => {
-                    let d = untimed(d);
-                    if d == text {
-                        own.base = Some(d);
-                        return Ok(());
-                    }
-                    own.base.as_ref() == Some(&d)
+        let why = match self.drafts.on_disk(&own.id) {
+            _ if owner == Owner::Them => Some(Why::Changed),
+            OnDisk::Missing => None,
+            OnDisk::Draft(d) => {
+                let d = untimed(d);
+                if d == text {
+                    own.base = Some(d);
+                    return Ok(());
                 }
-                OnDisk::Unreadable => false,
-            };
-        if free {
+                (!own.knows(&d)).then_some(Why::Changed)
+            }
+            OnDisk::Unreadable => Some(Why::Unreadable),
+        };
+        let Some(why) = why else {
+            own.tried = Some(text);
             self.drafts.write(&draft)?;
-            own.base = Some(text);
+            own.base = own.tried.take();
             return Ok(());
-        }
+        };
         let (id, claim) = match ask {
             true => self.drafts.new_claimed(),
             false => (Drafts::new_id(), None),
         };
         draft.id.clone_from(&id);
         self.drafts.write(&draft)?;
-        *own = Own {
+        let new = Own {
             id: id.clone(),
             base: Some(untimed(draft)),
+            tried: None,
             claim,
         };
-        *lock(&self.moved) = Some(id);
+        let old = Moved {
+            id: std::mem::replace(own, new).id,
+            why,
+            ours: owner == Owner::Us,
+        };
+        // The window may not have followed an earlier move yet; it knows only the first id.
+        let mut moved = lock(&self.moved);
+        let old = moved.take().map_or(old, |(_, first)| first);
+        *moved = Some((id, old));
         Ok(())
     }
 
     fn remove(&self, own: &mut Own, text: Draft, ask: bool) -> io::Result<Dropped> {
-        if ask && self.taken(own) {
+        if self.owner(own, ask) == Owner::Them {
             return Ok(Dropped::Kept);
         }
         let text = Draft {
@@ -179,10 +229,10 @@ impl DraftSlot {
         };
         match self.drafts.on_disk(&own.id) {
             OnDisk::Missing => {}
-            OnDisk::Unreadable => return Ok(Dropped::Kept),
+            OnDisk::Unreadable => return Ok(Dropped::Unreadable),
             OnDisk::Draft(d) => {
                 let d = untimed(d);
-                if d != text && own.base.as_ref() != Some(&d) {
+                if d != text && !own.knows(&d) {
                     return Ok(Dropped::Kept);
                 }
                 self.drafts.remove(&own.id)?;
@@ -192,16 +242,21 @@ impl DraftSlot {
         Ok(Dropped::Gone)
     }
 
-    // Claims an unclaimed draft; whether another process turns out to own it.
-    fn taken(&self, own: &mut Own) -> bool {
+    // Who has the draft; an unclaimed one is claimed now if it may `ask`. Where locks do not work
+    // it counts as this process's.
+    fn owner(&self, own: &mut Own, ask: bool) -> Owner {
         if own.claim.is_some() {
-            return false;
+            return Owner::Us;
+        }
+        if !ask {
+            return Owner::Unknown;
         }
         match self.drafts.claim(&own.id) {
-            Claim::Busy => true,
-            claim @ (Claim::Held(_) | Claim::Unprotected | Claim::NoAnswer) => {
+            Claim::Busy => Owner::Them,
+            Claim::NoAnswer => Owner::Unknown,
+            claim @ (Claim::Held(_) | Claim::Unprotected) => {
                 own.claim = claim.held();
-                false
+                Owner::Us
             }
         }
     }

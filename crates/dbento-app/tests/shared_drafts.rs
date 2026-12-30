@@ -15,7 +15,7 @@ use dbento_app::palette::PaletteCommand;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::session_share::{
     cannot_tell, in_use, keep_others, kept_apart, kept_changed, kept_in_use, listed_ids, only_mine,
-    state_at,
+    state_at, unread_apart, unread_closed,
 };
 use dbento_app::shell::Shell;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
@@ -375,6 +375,57 @@ fn a_draft_another_dbento_changed_gives_this_text_a_tab_of_its_own(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn a_left_closed_tab_is_listed_once_after_a_recheck(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0"), ("lite", "d1"), ("orders", "d2")]);
+    let other = d.hold("d0");
+    let a = d.launch(cx);
+    assert_eq!(a.sqls(cx), ["SELECT 'd1'"]);
+    drop(other);
+    pass(cx, 4500);
+    assert_eq!(a.sqls(cx).len(), 2);
+    a.new_tab(cx);
+    assert_eq!(ids(&d.saved()).1, ["d2"]);
+    assert_ne!(a.notice(cx), in_use(1), "no other window has it");
+}
+
+#[gpui_kit::test]
+fn an_unreadable_draft_is_left_alone_and_its_tab_does_not_come_back(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0")]);
+    let d0 = d.other.path_of("d0").unwrap();
+    std::fs::write(&d0, "{").unwrap();
+    let a = d.launch(cx);
+    let title =
+        |cx: &mut TestAppContext| a.shell.read_with(cx, |s, cx| s.tabs()[0].read(cx).title());
+    a.set(cx, 0, "SELECT 'ours'");
+    pass(cx, 500);
+    let name = title(cx);
+    assert_eq!(a.notice(cx), unread_apart(1, &name));
+    let saved = d.saved();
+    assert_eq!(saved.tabs.len(), 1, "{saved:?}");
+    assert_ne!(saved.tabs[0].draft, "d0");
+    a.act(cx, |s, w, cx| {
+        s.remove_tabs(&[s.tabs()[0].entity_id()], None, w, cx)
+    });
+    assert!(d.saved().tabs.is_empty());
+    assert_eq!(std::fs::read(&d0).unwrap(), b"{");
+}
+
+#[gpui_kit::test]
+fn closing_a_tab_whose_draft_is_unreadable_leaves_only_the_file(cx: &mut TestAppContext) {
+    let d = disk(&[("lite", "d0")]);
+    let d0 = d.other.path_of("d0").unwrap();
+    std::fs::write(&d0, "{").unwrap();
+    let a = d.launch(cx);
+    let name = a.shell.read_with(cx, |s, cx| s.tabs()[0].read(cx).title());
+    a.act(cx, |s, w, cx| {
+        s.remove_tabs(&[s.tabs()[0].entity_id()], None, w, cx)
+    });
+    assert_eq!(a.notice(cx), unread_closed(1, &name));
+    assert!(d.saved().tabs.is_empty());
+    assert_eq!(std::fs::read(&d0).unwrap(), b"{");
+}
+
+#[gpui_kit::test]
 fn closing_a_tab_keeps_a_draft_another_dbento_changed(cx: &mut TestAppContext) {
     let d = disk(&[("lite", "d0")]);
     let a = d.launch(cx);
@@ -486,6 +537,25 @@ fn the_notices_read_right_for_one_tab_and_for_many() {
          their own."
     );
     assert_eq!(kept_apart(0, ""), None);
+    assert_eq!(
+        says(unread_apart(1, "Query 1")),
+        "The saved text of \"Query 1\" could not be read. Its file was left as it is, and the \
+         text here is saved in a new one."
+    );
+    assert_eq!(
+        says(unread_apart(2, "Query 1")),
+        "The saved text of 2 tabs could not be read. Their files were left as they are, and the \
+         text here is saved in new ones."
+    );
+    assert_eq!(
+        says(unread_closed(1, "Query 1")),
+        "The saved text of \"Query 1\" could not be read, so its file was left as it is."
+    );
+    assert_eq!(
+        says(unread_closed(2, "Query 1")),
+        "The saved text of 2 closed tabs could not be read, so their files were left as they are."
+    );
+    assert_eq!((unread_apart(0, ""), unread_closed(0, "")), (None, None));
     assert!(cannot_tell(1).ends_with("window uses it."));
     assert!(cannot_tell(2).ends_with("window uses them."));
 }
