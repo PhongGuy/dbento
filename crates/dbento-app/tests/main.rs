@@ -256,6 +256,7 @@ mod quit_history;
 mod quit_save;
 #[cfg(target_os = "linux")]
 mod quit_signals;
+mod rail;
 mod readonly_note;
 mod recent_tabs;
 mod reconnect;

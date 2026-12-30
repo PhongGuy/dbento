@@ -31,7 +31,7 @@ use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::base::{ObservedElement, ResizeHandleRenderer, ResizeHandleState};
+use gpui_kit::base::{ResizeHandleRenderer, ResizeHandleState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
@@ -45,8 +45,8 @@ use gpui_kit::{
     ClipboardItem, Context, Decorations, DismissEvent, Div, ElementId, Entity, EntityId,
     FocusHandle, Focusable as _, FontWeight, InteractiveElement, IntoElement,
     ModifiersChangedEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Render, Role,
-    ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, StyleRefinement,
-    Styled, Subscription, Task, TestSupportExt, WeakEntity, Window, canvas, div, img, px,
+    ScrollHandle, SharedString, Size, StatefulInteractiveElement, StyleRefinement, Styled,
+    Subscription, Task, TestSupportExt, WeakEntity, Window, canvas, div, img, px,
     transparent_black,
 };
 
@@ -104,6 +104,7 @@ use crate::query_files::{ask_name, name_problem, query_rel, save_target};
 use crate::query_tab::{
     FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, notify_after_frame, toolbar_level,
 };
+use crate::rail::{self, Entry, Rail, Shows, Used};
 use crate::recent_tabs::Recent;
 use crate::rename_secret::{
     Listed, OldList, Probed, adopt_held, env_lines, env_notice, left_behind_text, move_ask,
@@ -891,6 +892,9 @@ pub struct Shell {
     // This session's recorded answers, newest first, and the dock panel that lists both.
     approvals_decided: Vec<SessionDecision>,
     approvals_panel: Entity<ApprovalsPanel>,
+    // The icon side bar, drawn while a workspace is open.
+    rail: Entity<Rail>,
+    _rail_events: Subscription,
     // The definition dock's panel, never saved as the open dock.
     definition_panel: Entity<DefinitionPanel>,
     _definition_events: Subscription,
@@ -1050,6 +1054,20 @@ impl Shell {
                 DefinitionPanelEvent::Close => this.set_dock(Dock::Closed, cx),
             },
         );
+        let rail = cx.new(|cx| Rail::new(window, cx));
+        let rail_events =
+            cx.subscribe_in(
+                &rail,
+                window,
+                |this, _, Used(entry), window, cx| match entry {
+                    Entry::Explorer => this.focus_filter(window, cx),
+                    Entry::Queries => this.open_query(window, cx),
+                    Entry::History => this.toggle_history(cx),
+                    Entry::Approvals => this.toggle_approvals(cx),
+                    Entry::Settings => this.open_settings(window, cx),
+                    Entry::Theme => this.cycle_appearance(cx),
+                },
+            );
         let approvals_panel = cx.new(ApprovalsPanel::new);
         // Same path as the rail toggle, so the X and the rail close the dock alike.
         let approvals_events = cx.subscribe(&approvals_panel, |this, _, event, cx| match event {
@@ -1184,6 +1202,8 @@ impl Shell {
             approvals_waiting: Vec::new(),
             approvals_deadlines: HashMap::new(),
             approvals_decided: Vec::new(),
+            rail,
+            _rail_events: rail_events,
             approvals_panel,
             _approvals_panel_events: approvals_events,
             definition_panel,
@@ -1645,6 +1665,11 @@ impl Shell {
     /// Shows the history panel when hidden (closing the inspector), else hides it; saved.
     pub fn toggle_history(&mut self, cx: &mut Context<Self>) {
         self.toggle_dock(Dock::History, cx);
+    }
+
+    /// The icon side bar, drawn while a workspace is open.
+    pub fn rail(&self) -> &Entity<Rail> {
+        &self.rail
     }
 
     /// The row inspector.
@@ -8909,7 +8934,7 @@ impl Render for Shell {
             Dock::Value => Some(self.value_panel.clone().into()),
         };
         let sides = if docked.is_some() { 2. } else { 1. };
-        let split_width = content_size(window).width - RAIL_WIDTH - GUTTER;
+        let split_width = content_size(window).width - rail::WIDTH - GUTTER;
         let side_max = ((split_width - MIN_TAB_AREA) / sides).max(PANEL_MIN);
         // The gutters are padding inside the resizable panels, every gap on the tab area's
         // side, so the sidebar box is its panel's saved width and each resize handle stays on
@@ -8974,8 +8999,18 @@ impl Render for Shell {
             None => self.welcome(cx).into_any_element(),
         };
         // Only a workspace has panels to switch, so the welcome view has no rail.
-        let rail = self.sidebar.as_ref().map(|_| self.rail(cx));
+        let rail = self.sidebar.as_ref().map(|_| self.rail.clone());
         let rail_shown = rail.is_some();
+        let shows = Shows {
+            open: match self.dock {
+                Dock::History => Some(Entry::History),
+                Dock::Approvals => Some(Entry::Approvals),
+                Dock::Closed | Dock::Inspector | Dock::Definition | Dock::Value => None,
+            },
+            waiting: self.approvals_waiting.len(),
+            appearance: self.appearance,
+        };
+        self.rail.update(cx, |rail, cx| rail.show(shows, cx));
         div()
             .id("shell")
             .test_support()
@@ -9223,109 +9258,6 @@ impl Shell {
             // The title bar starts a window move on a press, which a click here must not do.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.open_palette(Mode::All, window, cx)))
-    }
-
-    // The activity rail: one button per panel or picker, each calling what its key calls,
-    // with Appearance pinned to the bottom group (where room is left for more).
-    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let appearance = format!("Appearance: {}", self.appearance.label());
-        div()
-            .flex_none()
-            .w(RAIL_WIDTH)
-            .h_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .py(GUTTER)
-            .gap_1()
-            .child(
-                rail_button("rail-explorer", Icons::Database, "Explorer", None, true, cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.focus_filter(window, cx))),
-            )
-            .child(
-                rail_button(
-                    "rail-queries",
-                    Icons::FileCode,
-                    "Saved queries",
-                    keys_for(&OpenQuery, cx),
-                    false,
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.open_query(window, cx))),
-            )
-            .child(
-                rail_button(
-                    "history-toggle",
-                    Icons::Clock,
-                    "History",
-                    keys_for(&ToggleHistory, cx),
-                    self.dock == Dock::History,
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
-            )
-            .child(self.approvals_button(cx))
-            .child(div().flex_1())
-            .child(
-                rail_button(
-                    "rail-settings",
-                    Icons::Settings,
-                    "Settings",
-                    keys_for(&OpenSettings, cx),
-                    false,
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-            )
-            .child(
-                rail_button(
-                    "rail-appearance",
-                    theme::appearance_icon(self.appearance),
-                    appearance,
-                    keys_for(&theme::CycleAppearance, cx),
-                    false,
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.cycle_appearance(cx))),
-            )
-    }
-
-    // The MCP approvals button, toggling its panel, with an accent badge counting the pending
-    // requests at its top right while there are any: round for one digit, a pill past that.
-    fn approvals_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let badge = (!self.approvals_waiting.is_empty()).then(|| {
-            let count = SharedString::from(badge_count(self.approvals_waiting.len()));
-            div()
-                .id("rail-approvals-badge")
-                .aria_label(count.clone())
-                .test_support()
-                .absolute()
-                .top(px(-2.))
-                .right(px(-2.))
-                .h(px(14.))
-                .min_w(px(14.))
-                .px(px(3.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.primary)
-                .text_color(theme.primary_foreground)
-                .text_size(px(10.))
-                .line_height(px(14.))
-                .child(count)
-        });
-        rail_button(
-            "rail-approvals",
-            Icons::Bot,
-            "MCP approvals",
-            None,
-            self.dock == Dock::Approvals,
-            cx,
-        )
-        .children(badge)
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_approvals(cx)))
     }
 
     /// MCP requests waiting for an answer, as the approvals poll last counted them.
@@ -9633,7 +9565,6 @@ fn relation_editor_height(window: &Window) -> Pixels {
 fn query_chrome() -> Pixels {
     TITLE_BAR + GUTTER + TAB_STRIP + TOOLBAR_HEIGHT + GUTTER + STATUS_HEIGHT
 }
-const RAIL_WIDTH: Pixels = px(44.);
 
 // A panel's slot inside its resizable panel: the gutter above and below, and `left` and
 // `right` at the sides.
@@ -9651,65 +9582,6 @@ pub(crate) fn panel_box(cx: &App) -> Div {
         .border_1()
         .border_color(theme.border)
         .bg(theme.sidebar)
-}
-
-// The rail badge's text: the count, capped so it stays a small pill.
-fn badge_count(n: usize) -> String {
-    if n > 99 {
-        "99+".to_owned()
-    } else {
-        n.to_string()
-    }
-}
-
-// A 32 px rail button with an 18 px icon, labelled `label`; its tooltip boxes `keys` when
-// the button has a shortcut. An active one wears the selection fill and a 2 px accent bar.
-fn rail_button(
-    id: &'static str,
-    name: IconName,
-    label: impl Into<SharedString>,
-    keys: Option<SharedString>,
-    active: bool,
-    cx: &App,
-) -> ObservedElement<Stateful<Div>> {
-    let label: SharedString = label.into();
-    let theme = cx.theme();
-    let (fg, dim, hover) = (theme.foreground, theme::dim(cx), theme.list_hover);
-    let bar = active.then(|| {
-        div()
-            .absolute()
-            .left(px(-6.))
-            .top_0()
-            .w(px(2.))
-            .h_full()
-            .bg(theme.primary)
-    });
-    let tip = label.clone();
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .test_support()
-        .relative()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(32.))
-        .rounded(theme.radius)
-        .cursor_pointer()
-        .when(active, |s| s.bg(theme.list_active))
-        .when(!active, |s| s.hover(|s| s.bg(hover)))
-        .children(bar)
-        // The icon names itself, so a test can read which glyph the rail shows.
-        .child(
-            div()
-                .id(SharedString::from(format!("{id}-icon")))
-                .aria_label(format!("{name:?}"))
-                .test_support()
-                .child(ui::icon(name, px(18.), if active { fg } else { dim })),
-        )
-        .tooltip(move |window, cx| theme::tooltip_keys(tip.clone(), keys.clone(), window, cx))
 }
 
 // The tab strip's context menu for the right-clicked handle; each row finds its tab again by

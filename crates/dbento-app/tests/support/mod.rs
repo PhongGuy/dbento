@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 pub mod filter;
 pub mod loaded_filter;
+pub mod rail;
 pub mod team;
 use dbento_app::app::{AppPaths, Services};
 use dbento_app::explorer::connection_id;
