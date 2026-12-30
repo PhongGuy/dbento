@@ -388,8 +388,8 @@ pub enum SyncError {
     /// The user and the server's commits both changed files no sync saves; nothing was
     /// overwritten. Without the user's file, a sync writes the team's.
     #[error(
-        "You and the team both changed {}, which Dbento does not sync. Move or rename yours, then \
-         sync again to get the team's. Your saved queries are sent after that.",
+        "You and the team both changed {}, which Dbento does not sync. Move yours out of the \
+         workspace, then sync again to get the team's. Your saved queries are sent after that.",
         few(paths)
     )]
     NotSynced {

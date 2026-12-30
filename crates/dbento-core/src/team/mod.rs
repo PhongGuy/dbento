@@ -171,8 +171,8 @@ impl std::fmt::Display for ReadBlock {
             ReadBlock::Edits(paths) => {
                 write!(
                     f,
-                    "You changed {}, and so did the team. You can only read here. Move or rename \
-                     yours, then sync again.",
+                    "You changed {}, and so did the team. You can only read here. Move yours \
+                     out of the workspace, then sync again.",
                     few(paths)
                 )
             }

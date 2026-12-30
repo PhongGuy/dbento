@@ -298,7 +298,7 @@ async fn a_read_member_with_a_colliding_edit_is_told_why_nothing_was_pulled() {
     assert!(
         stdout.contains(
             "read-only: acme/shared not updated. You changed dbento.toml, and so did the team. You \
-             can only read here. Move or rename yours, then sync again."
+             can only read here. Move yours out of the workspace, then sync again."
         ),
         "{stdout}"
     );

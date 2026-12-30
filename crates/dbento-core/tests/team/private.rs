@@ -781,6 +781,103 @@ mod renamed {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_way_through_is_for_that_very_name() {
+        const SHARED: &str = "queries/lite/private/OWN.sql";
+        let sb = Sandbox::new();
+        let w = lite(&sb, RULE);
+        write(&w, SHARED, "the team's\n");
+        write(&w, RULES, "*.tmp\n");
+        synced(&sb, &w);
+        sb.git(&w, &["add", SHARED]);
+        synced(&sb, &w);
+        assert!(has(&sb, &[SHARED]) && !has(&sb, &[OLD]), "the set-up");
+        rename(&sb, &w);
+        synced(&sb, &w);
+        assert!(has(&sb, &["queries/next/private/OWN.sql"]));
+        assert!(!has(&sb, &[NEW]), "the private file was sent");
+    }
+
+    #[test]
+    fn the_team_keeps_its_file_when_the_move_is_made_by_hand_later() {
+        const SHARED: &str = "queries/lite/private/shared.sql";
+        for kept in [true, false] {
+            let sb = Sandbox::new();
+            let w = lite(&sb, RULE);
+            write(&w, SHARED, "the team's\n");
+            write(&w, RULES, "*.tmp\n");
+            synced(&sb, &w);
+            if kept {
+                keep(&w);
+            }
+            sb.git(&w, &["add", SHARED]);
+            synced(&sb, &w);
+            let plan = plan(&w);
+            let hold = carry(&sb, &w, &plan, &sb.options()).unwrap();
+            plan.apply().unwrap();
+            drop(hold);
+            synced(&sb, &w);
+            fs::rename(w.join("queries/lite"), w.join("queries/next")).unwrap();
+            synced(&sb, &w);
+            assert!(!has(&sb, &[NEW]));
+            assert!(
+                has(&sb, &["queries/next/private/shared.sql"]) || has(&sb, &[SHARED]),
+                "the team lost its file (kept: {kept})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_move_that_never_came_lets_no_file_of_mine_through_at_that_name() {
+        const SHARED: &str = "queries/lite/private/shared.sql";
+        const THERE: &str = "queries/next/private/shared.sql";
+        let sb = Sandbox::new();
+        let w = lite(&sb, RULE);
+        write(&w, SHARED, "the team's\n");
+        write(&w, RULES, "*.tmp\n");
+        synced(&sb, &w);
+        sb.git(&w, &["add", SHARED]);
+        synced(&sb, &w);
+        drop(carry(&sb, &w, &plan(&w), &sb.options()).unwrap());
+        // The team's file is still where it was, so this is another one.
+        write(&w, THERE, "my own\n");
+        stays(&sb, &w, &[OLD, THERE]);
+        // Nor once that file is gone for good.
+        fs::remove_file(w.join(THERE)).unwrap();
+        remove(&w, &[SHARED]);
+        synced(&sb, &w);
+        assert!(!has(&sb, &[SHARED]));
+        write(&w, THERE, "my own\n");
+        stays(&sb, &w, &[OLD, THERE]);
+    }
+
+    #[test]
+    fn a_second_rename_before_any_sync_takes_the_team_s_file_along() {
+        const SHARED: &str = "queries/lite/private/shared.sql";
+        let sb = Sandbox::new();
+        let w = lite(&sb, RULE);
+        write(&w, SHARED, "the team's\n");
+        write(&w, RULES, "*.tmp\n");
+        synced(&sb, &w);
+        sb.git(&w, &["add", SHARED]);
+        synced(&sb, &w);
+        rename(&sb, &w);
+        let ws = Workspace::open(&w).unwrap();
+        let edit = Edit::PutConnection {
+            previous: Some("next".into()),
+            name: "last".into(),
+            spec: ws.connection_spec("next").unwrap(),
+        };
+        let again = plan_edit(&ws, &edit).unwrap();
+        let hold = carry(&sb, &w, &again, &sb.options()).unwrap();
+        again.apply().unwrap();
+        again.move_queries().unwrap();
+        drop(hold);
+        stays(&sb, &w, &["queries/last/private/own.sql"]);
+        assert!(has(&sb, &["queries/last/private/shared.sql"]) && !has(&sb, &[SHARED]));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_slow_git_ends_the_rename_in_time() {

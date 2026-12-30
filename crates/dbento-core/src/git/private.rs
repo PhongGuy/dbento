@@ -73,9 +73,6 @@ pub(super) enum Answer {
     Open,
     /// It stays here.
     Kept,
-    /// It is the team's and has just moved here with its connection, so nothing holds it back. The
-    /// commit that has it ends this.
-    Moved,
 }
 
 /// A path that was hidden, with a trailing `/` when it was a folder.
@@ -85,6 +82,14 @@ struct Entry {
     answer: Answer,
 }
 
+/// Where a file of the team's came from that moved with its connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Moved {
+    from: Vec<u8>,
+    /// Whether it is no longer there on disk. Until then the move has not come.
+    is_gone: bool,
+}
+
 /// What the note says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Note {
@@ -92,6 +97,9 @@ pub(super) struct Note {
     pub(super) head: Option<String>,
     /// By [`folded`] path, so that a disk that ignores case cannot free a file.
     entries: BTreeMap<Vec<u8>, Entry>,
+    /// The team's files that move with their connection, by their new names. Nothing holds them back,
+    /// so they are kept apart from what is private and found by the very bytes of the name.
+    moved: BTreeMap<Vec<u8>, Moved>,
 }
 
 /// `path` without a trailing `/` and without regard to case.
@@ -113,16 +121,15 @@ fn folded(path: &[u8]) -> Vec<u8> {
 impl Note {
     /// What the longest entry that fits says of `path`: each covers its own path and all below it.
     pub(super) fn answer(&self, path: &[u8]) -> Option<Answer> {
+        if self.has_moved(path) {
+            return None;
+        }
         let key = folded(path);
         let end = self.covering(&key)?;
         let entry = &self.entries[&key[..end]];
         // The answer about a file says nothing of a folder that took its place.
         let itself = end == key.len() || entry.path.ends_with(b"/");
-        match entry.answer {
-            Answer::Moved if itself => None,
-            answer if itself => Some(answer),
-            _ => Some(Answer::Open),
-        }
+        Some(if itself { entry.answer } else { Answer::Open })
     }
 
     /// Whether the user has said that `path` stays on this machine.
@@ -130,10 +137,18 @@ impl Note {
         self.answer(path) == Some(Answer::Kept)
     }
 
-    /// Whether `path` is a file of the team's that has just moved there.
+    /// Whether `path` is a file of the team's that has moved there with its connection.
     pub(super) fn has_moved(&self, path: &[u8]) -> bool {
-        let entry = self.entries.get(&folded(path));
-        entry.is_some_and(|e| e.answer == Answer::Moved)
+        self.moved.get(path).is_some_and(|m| m.is_gone)
+    }
+
+    /// Goes by the disk as it is: which common folders there are now, and which files have moved.
+    fn on(mut self, dir: &Path) -> Result<Note, SyncError> {
+        self.ask_about_common(dir);
+        for moved in self.moved.values_mut() {
+            moved.is_gone = spot(dir, &moved.from)? == Spot::Missing;
+        }
+        Ok(self)
     }
 
     /// How much of `key` is the longest entry that fits.
@@ -226,6 +241,12 @@ impl Note {
         }
     }
 
+    /// Notes that the team's file `from` is to move to `to`.
+    fn put_moved(&mut self, from: Vec<u8>, to: Vec<u8>) {
+        let is_gone = false;
+        self.moved.insert(to, Moved { from, is_gone });
+    }
+
     /// Enters each entry at or below `from`, a [`folded`] path of two parts, at `to` as well.
     fn carry(&mut self, from: &[u8], to: &[u8]) {
         let all = self.entries.iter();
@@ -267,11 +288,14 @@ impl Note {
             let mark = match entry.answer {
                 Answer::Open => b"? ",
                 Answer::Kept => b"k ",
-                Answer::Moved => b"m ",
             };
             [mark.as_slice(), &entry.path].concat()
         });
-        let all = [VERSION.into()].into_iter().chain(head).chain(entries);
+        let moved = self.moved.iter();
+        let moved =
+            moved.flat_map(|(to, m)| [[b"m ", &to[..]].concat(), [b"f ", &m.from[..]].concat()]);
+        let all = [VERSION.into()].into_iter().chain(head);
+        let all = all.chain(entries).chain(moved);
         let mut out = Vec::new();
         for record in all.chain([END.to_vec()]) {
             out.extend(record);
@@ -303,7 +327,12 @@ impl Note {
                 }
                 b"? " if !rest.is_empty() => note.put(rest.to_vec(), Answer::Open),
                 b"k " if !rest.is_empty() => note.put(rest.to_vec(), Answer::Kept),
-                b"m " if !rest.is_empty() => note.put(rest.to_vec(), Answer::Moved),
+                b"m " if !rest.is_empty() => {
+                    let from = records.next().and_then(|r| r.strip_prefix(b"f "));
+                    let from = from.filter(|from| !from.is_empty());
+                    let from = from.ok_or(NoteTrouble::Damaged)?;
+                    note.put_moved(from.to_vec(), rest.to_vec());
+                }
                 _ => {
                     let id = record.strip_prefix(b"head ");
                     let id = id.and_then(|id| std::str::from_utf8(id).ok());
@@ -564,13 +593,21 @@ pub(crate) fn carry(
         }
     }
     book.note.carry(&from, new.as_bytes());
+    // The team's files that came here with another rename just now, then those git has here.
+    let inside = [old.as_bytes(), b"/"].concat();
+    for (at, moved) in book.note.moved.clone() {
+        if let Some(rest) = at.strip_prefix(&inside[..]) {
+            let to = [new.as_bytes(), b"/", rest].concat();
+            book.note.put_moved(moved.from, to);
+        }
+    }
     for path in paths(&local(&["ls-files", "-z", "--", &old], dir, opts)?) {
         // One that is gone here does not move.
         if let Some(rest) = path.strip_prefix(old.as_bytes())
             && spot(dir, path)? != Spot::Missing
         {
             let to = [new.as_bytes(), rest].concat();
-            book.note.put(to, Answer::Moved);
+            book.note.put_moved(path.to_vec(), to);
         }
     }
     book.save()?;
@@ -671,9 +708,7 @@ fn load(path: &Path) -> Result<Note, SyncError> {
 
 /// What the note of `dir` says now. Takes no lock and writes nothing.
 pub(super) fn read(dir: &Path, opts: &GitOptions) -> Result<Note, SyncError> {
-    let mut note = load(&place(dir, opts)?)?;
-    note.ask_about_common(dir);
-    Ok(note)
+    load(&place(dir, opts)?)?.on(dir)
 }
 
 /// Puts `bytes` at `path` in one step, by way of a file beside it. `after` is told of each step, and
@@ -726,8 +761,7 @@ impl Notebook {
             }
         })?;
         let on_disk = load(&path)?;
-        let mut note = on_disk.clone();
-        note.ask_about_common(dir);
+        let note = on_disk.clone().on(dir)?;
         Ok(Notebook {
             path,
             on_disk,
@@ -800,9 +834,10 @@ impl Notebook {
         head: Option<&str>,
         opts: &GitOptions,
     ) -> Result<Vec<Vec<u8>>, SyncError> {
+        self.end_moves(dir, head, opts)?;
         let mut free = new.to_vec();
         free.retain(|path| match self.note.answer(path) {
-            Some(Answer::Kept | Answer::Moved) => false,
+            Some(Answer::Kept) => false,
             Some(Answer::Open) => agreed.contains(path),
             None => true,
         });
@@ -821,6 +856,29 @@ impl Notebook {
         Ok(free)
     }
 
+    /// Forgets each move of a file that commit `head` no longer has where it came from: it went with
+    /// the move or without one, and whatever comes to its new name later is another file.
+    fn end_moves(
+        &mut self,
+        dir: &Path,
+        head: Option<&str>,
+        opts: &GitOptions,
+    ) -> Result<(), SyncError> {
+        if self.note.moved.is_empty() {
+            return Ok(());
+        }
+        let mut there = BTreeSet::new();
+        if let Some(head) = head {
+            let list = ["ls-tree", "-r", "-z", "--name-only", head, "queries/"];
+            let list = local(&list, dir, opts)?;
+            there.extend(paths(&list).map(<[u8]>::to_vec));
+        }
+        self.note
+            .moved
+            .retain(|_, moved| there.contains(&moved.from));
+        Ok(())
+    }
+
     /// The save that was judged is commit `head`, so what the user `agreed` to is the team's now and a
     /// file made next is judged by the rules from here on. `held` are the files that stayed. An entry
     /// that goes may have stood for more, which gets entries of its own.
@@ -836,7 +894,7 @@ impl Notebook {
         for path in agreed {
             self.note.drop_covering(path);
         }
-        self.note.entries.retain(|_, e| e.answer != Answer::Moved);
+        self.end_moves(dir, Some(&head), opts)?;
         if self.note.entries.len() < entries {
             self.look(dir, opts)?;
         }
@@ -849,10 +907,11 @@ impl Notebook {
 
     /// Writes the note if it says something new.
     pub(super) fn save(&mut self) -> Result<(), SyncError> {
-        if self.note == self.on_disk {
+        let bytes = self.note.to_bytes();
+        if bytes == self.on_disk.to_bytes() {
             return Ok(());
         }
-        let written = replace(&self.path, &self.note.to_bytes(), &mut |_| Ok(()));
+        let written = replace(&self.path, &bytes, &mut |_| Ok(()));
         written.map_err(|e| SyncError::PrivateNote {
             path: self.path.clone(),
             why: NoteTrouble::Unwritable(e.to_string()),
@@ -898,6 +957,18 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_file_is_found_by_its_very_name_once_it_is_gone_from_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut all = note(None, &[(b"queries/new/", Kept)]);
+        all.put_moved(b"queries/old/A.sql".to_vec(), b"queries/new/A.sql".to_vec());
+        assert_eq!(Note::from_bytes(&all.to_bytes()), Ok(all.clone()));
+        assert_eq!(all.answer(b"queries/new/A.sql"), Some(Kept));
+        let all = all.on(dir.path()).unwrap();
+        assert_eq!(all.answer(b"queries/new/A.sql"), None);
+        assert_eq!(all.answer(b"queries/new/a.sql"), Some(Kept));
+    }
+
+    #[test]
     fn a_note_cut_anywhere_or_of_another_version_is_refused() {
         let whole = note(Some("12ab"), &[(b"queries/private/", Open), (b"q/x", Kept)]).to_bytes();
         for end in 0..whole.len() {
@@ -908,6 +979,8 @@ mod tests {
             (&b"2\0anything\0"[..], NoteTrouble::Newer),
             (b"1\0! queries/a\0end\0", NoteTrouble::Damaged),
             (b"1\0? \0end\0", NoteTrouble::Damaged),
+            (b"1\0m queries/a\0end\0", NoteTrouble::Damaged),
+            (b"1\0m queries/a\0f \0end\0", NoteTrouble::Damaged),
             (b"1\0head --all\0end\0", NoteTrouble::Damaged),
             (b"1\0end\0? queries/a\0", NoteTrouble::Damaged),
             (b"\0\0\0\0", NoteTrouble::Damaged),
