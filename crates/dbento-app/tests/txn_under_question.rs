@@ -191,7 +191,7 @@ fn what_was_agreed_is_not_asked_about_after_the_transaction(cx: &mut TestAppCont
 
 #[gpui_kit::test]
 fn an_agreed_export_is_not_asked_about_after_the_transaction(cx: &mut TestAppContext) {
-    for way in [Way::Switch, Way::Welcome, Way::Window] {
+    for way in [Way::Switch, Way::Welcome, Way::Tabs, Way::Window] {
         let to = out();
         let extra = format!(
             "{MANUAL}\n[connections.two]\nengine = \"sqlite\"\npath = \"data/app.db\"\n\

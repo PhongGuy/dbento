@@ -1,7 +1,7 @@
 //! Closing tabs, disconnecting and unlocking: each asks about what it ends in one question, and
 //! every answer starts over with what was agreed, so work begun meanwhile is asked about too.
 
-use super::at_stake::{TabRisk, covered};
+use super::at_stake::{TabRisk, cancels, covered};
 use super::replace::{field_detail, settle};
 use super::*;
 
@@ -30,6 +30,13 @@ fn typed_detail(verb: &str, risks: &[TabRisk]) -> [Option<String>; 2] {
     ]
 }
 
+// The sentence for the whole-result exports that `verb` cancels. One of loaded rows goes on.
+fn exports_detail(verb: &str, risks: &[TabRisk]) -> Option<String> {
+    let exports = risks.iter().filter_map(|r| r.export.as_ref());
+    let files: Vec<&str> = exports.map(|(_, file)| file.as_str()).collect();
+    cancels(verb, "export", "to", &files)
+}
+
 fn sentences(parts: impl IntoIterator<Item = Option<String>>) -> String {
     let parts: Vec<String> = parts.into_iter().flatten().collect();
     parts.join(" ")
@@ -54,7 +61,6 @@ impl Shell {
         if t.apply_dialog_open() {
             risk.edits = None;
         }
-        risk.export = None;
         risk.unkept = t.edited(cx).then(|| (t.title(), t.sql(cx)));
         risk
     }
@@ -100,6 +106,7 @@ impl Shell {
             drafts,
             fields,
             running_detail("Closing", &running(&risks)),
+            exports_detail(VERB, &risks),
             edited.then(|| unsaved_detail(binding.as_ref())),
         ]);
         let answers = Answers { keep: "Keep", go };
@@ -179,6 +186,7 @@ impl Shell {
             drafts,
             fields,
             running_detail(verb, &running(&risks)),
+            exports_detail(verb, &risks),
             unsaved,
         ]);
         let answers = Answers { keep: "Keep", go };
@@ -262,7 +270,6 @@ impl Shell {
     fn retire_risks(&self, conn: &str, cx: &App) -> Vec<TabRisk> {
         let risk = |tab: &Entity<QueryTab>| {
             let mut risk = self.tab_risk(tab, Vec::new(), cx);
-            risk.export = None;
             risk.drafts.clear();
             risk
         };
@@ -285,6 +292,7 @@ fn retire_question(
     let detail = sentences([
         (staged > 0).then(|| discard_drops(verb, staged)),
         running_detail(verb, &running(risks)),
+        exports_detail(verb, risks),
     ]);
     (title, go, detail)
 }

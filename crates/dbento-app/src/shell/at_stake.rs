@@ -3,7 +3,7 @@
 
 use super::replace::{field_detail, settle};
 use super::*;
-use crate::open_work::{self, Held, Work};
+use crate::open_work::{self, Held, ImportStage, Work};
 use crate::record_form::OpenField;
 
 /// What is about to go: the window with everything in it, or only the open workspace, which
@@ -111,11 +111,16 @@ impl Stakes {
         let mut exports: Vec<&str> = (tabs().filter_map(|t| t.export.as_ref()))
             .map(|(_, file)| file.as_str())
             .collect();
-        let (mut imports, mut typed) = (Vec::new(), Vec::new());
+        let (mut loading, mut waiting) = (Vec::new(), Vec::new());
+        let (mut saves, mut typed) = (Vec::new(), Vec::new());
         for held in &self.work {
             match &held.work {
                 Work::LoadedExport(file) => exports.push(file),
-                Work::Import(table) => imports.push(table.as_str()),
+                Work::ValueFile(file) => saves.push(file.as_str()),
+                Work::Import { table, stage } => match stage {
+                    ImportStage::Loading => loading.push(table.as_str()),
+                    ImportStage::Waiting => waiting.push(table.as_str()),
+                },
                 Work::Name(title) => typed.push(format!(
                     "{verb} drops the text typed in \"{}\".",
                     display_key(title)
@@ -145,23 +150,32 @@ impl Stakes {
         }));
         parts.extend(running_detail(verb, &running));
         parts.extend(cancels(verb, "export", "to", &exports));
-        parts.extend(cancels(verb, "import", "into", &imports));
+        parts.extend(cancels(verb, "save", "to", &saves));
+        parts.extend(cancels(verb, "import", "into", &loading));
+        parts.extend(named("import", "into", &waiting).map(|imports| {
+            let wait = if waiting.len() == 1 { "waits" } else { "wait" };
+            format!("{verb} rolls back {imports}, which {wait} for Commit.")
+        }));
         parts.extend(cancels(verb, "download", "of", &downloads));
         (title, go, parts.join(" "))
     }
 }
 
-// "`verb` cancels the `noun` `to` ..." with each name escaped: both of two, else the first and a
-// count of the rest; None for none.
-fn cancels(verb: &str, noun: &str, to: &str, names: &[&str]) -> Option<String> {
+/// "the `noun` `to` ..." with each name escaped: both of two, else the first and a count of the
+/// rest; None for none.
+pub(super) fn named(noun: &str, to: &str, names: &[&str]) -> Option<String> {
     let shown: Vec<String> = names.iter().map(|n| display_key(n)).collect();
-    let text = match shown.as_slice() {
+    Some(match shown.as_slice() {
         [] => return None,
         [one] => format!("the {noun} {to} {one}"),
         [a, b] => format!("the {noun}s {to} {a} and {b}"),
         [a, rest @ ..] => format!("the {noun} {to} {a} and {} others", rest.len()),
-    };
-    Some(format!("{verb} cancels {text}."))
+    })
+}
+
+/// The sentence naming what `verb` cancels, as [`named`] words it; None for none.
+pub(super) fn cancels(verb: &str, noun: &str, to: &str, names: &[&str]) -> Option<String> {
+    named(noun, to, names).map(|text| format!("{verb} cancels {text}."))
 }
 
 // The question's sentence when `lost` tabs' drafts could not be written.
@@ -285,7 +299,7 @@ impl Shell {
             return;
         }
         let work = open_work::held(window, cx);
-        if self.import_open() || work.iter().any(|h| matches!(h.work, Work::Import(_))) {
+        if self.import_open() || work.iter().any(|h| matches!(h.work, Work::Import { .. })) {
             self.form_dialog.close(window, cx);
         } else {
             window.close_all_dialogs(cx);

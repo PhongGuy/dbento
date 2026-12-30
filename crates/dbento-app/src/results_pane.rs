@@ -2586,7 +2586,7 @@ impl ResultsPane {
         let whole = m.whole_export(stmt).is_some();
         let store = store.snapshot();
         let held = open_work::hold(Work::LoadedExport(file.clone()), |_| true, window, cx);
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             let written = cx
                 .background_spawn(
                     async move { export_rows(&store, &format, &path, escape_formulas) },
@@ -2617,7 +2617,8 @@ impl ResultsPane {
                     kind: ui::NoticeKind::Warning,
                 },
             };
-            let _ = this.update_in(cx, |_, window, cx| ui::notice(window, cx, notice));
+            // Told by the window, since the tab may have closed while the file was written.
+            let _ = cx.update(|window, cx| ui::notice(window, cx, notice));
         })
         .detach();
     }

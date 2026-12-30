@@ -389,6 +389,7 @@ mod whole_export_model;
 mod whole_export_view;
 mod widths;
 mod window_identity;
+mod work_named;
 mod workspace_banner;
 mod workspace_reload;
 mod workspace_switch;

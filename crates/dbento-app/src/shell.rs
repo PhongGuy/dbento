@@ -146,6 +146,7 @@ use crate::workspace_reload::{
 mod at_stake;
 mod end_tabs;
 mod focus;
+mod import_commit;
 mod left_tabs;
 mod quit;
 mod replace;
@@ -824,6 +825,10 @@ pub struct Shell {
     // on the transaction question; a later request while either is up replaces the path.
     os_open_pending: Option<PathBuf>,
     close_confirmed: bool,
+    // A close waits for imports whose Commit was sent, so a second request does nothing.
+    commit_waiting: bool,
+    // The entries of imports whose Commit never answered, which no close waits for again.
+    commits_waived: HashSet<u64>,
     // What Close on the window close question agreed to lose, until the close it starts reads it.
     close_agreed: Option<Stakes>,
     // Tabs are being reopened from the saved session, which is saved once at the end.
@@ -1142,6 +1147,8 @@ impl Shell {
             txn_os_open: false,
             os_open_pending: None,
             close_confirmed: false,
+            commit_waiting: false,
+            commits_waived: HashSet::new(),
             close_agreed: None,
             form_dialog: DialogSlot::default(),
             team_slot: DialogSlot::default(),
@@ -1210,7 +1217,8 @@ impl Shell {
     }
 
     /// Whether the window may close now. Every tab's draft is written first; when any cannot
-    /// be, it asks, answering false; Close then continues below, Keep open cancels. The first
+    /// be, it asks, answering false; Close then continues below, Keep open cancels. An import whose
+    /// Commit was sent is waited for next, answering false. The first
     /// request with tabs, a catalog session or a running download closes them all, shows
     /// "closing sessions" when there is a tab, answers false, and removes the window once every
     /// closing resolves or `QUIT_CAP` passes. With neither, or on a second request, it answers true. Another
@@ -1220,6 +1228,9 @@ impl Shell {
         if self.closing {
             self.flush_late(cx);
             return true;
+        }
+        if self.commit_waiting {
+            return false;
         }
         match self.asking.take() {
             Some(q) if q.window_close => {
@@ -1243,10 +1254,13 @@ impl Shell {
         }
         if !self.close_confirmed {
             let now = self.stakes(Leaving::Window, window, cx);
-            if !now.is_nothing() && !agreed.is_some_and(|a| now.within(&a)) {
+            if !now.is_nothing() && !agreed.as_ref().is_some_and(|a| now.within(a)) {
                 self.ask_close(now, waived, window, cx);
                 return false;
             }
+        }
+        if self.waits_for_commits(agreed, waived, window, cx) {
+            return false;
         }
         self.save_layout(window, cx);
         self.flush_saved();
