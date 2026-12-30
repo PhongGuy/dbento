@@ -21,11 +21,11 @@ use dbento_core::{
     RelationKind, RelationRef, RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl,
     SessionOptions, Sort, Verdict, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher,
     WriteError, ai_follow, ai_guidance, apply_ai_follow, apply_proxy_follow, bind_ca,
-    bind_key_from_disk, connect, display_key, file_session_dir, file_workspace,
-    migrate_legacy_passwords, move_secret, plan_edit, probe_writable, proxy_follow,
-    proxy_secret_for, read_ca, read_text_file, resolve_key_passphrase, resolve_secret,
-    secret_env_var, secret_renames, seen_text, seen_workspace, sniff, suggested_file_name,
-    team_carry_private, team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
+    bind_key_from_disk, connect, display_key, file_session_dir, file_workspace, move_secret,
+    plan_edit, probe_writable, proxy_follow, proxy_secret_for, read_ca, read_text_file,
+    resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
+    seen_workspace, sniff, suggested_file_name, team_carry_private, team_logout,
+    tls_key_is_encrypted, trust_host_key, write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -766,10 +766,6 @@ pub struct Shell {
     unlocking: bool,
     // The installed workspace's connection list as the session keeps it, computed once per install.
     seen: Option<String>,
-    // The pre-upgrade connection list frozen at open, until a migration pass clears it.
-    legacy_baseline: Option<String>,
-    // The open's legacy password pass while it runs, shared so a keychain reader can await it.
-    migration: Option<Shared<Task<()>>>,
     sidebar: Option<Entity<Sidebar>>,
     tabs: Vec<Entity<QueryTab>>,
     // Per tab, index for index: the model observation the status bar follows, the tab's own
@@ -1121,8 +1117,6 @@ impl Shell {
             workspace: None,
             file: None,
             seen: None,
-            legacy_baseline: None,
-            migration: None,
             sidebar: None,
             tabs: Vec::new(),
             tab_observes: Vec::new(),
@@ -1496,58 +1490,6 @@ impl Shell {
         save_state(&self.state_file);
     }
 
-    // Moves legacy passwords under the pins the pre-upgrade file gave them, off the UI thread.
-    // The queued freeze is written first, so the baseline is on disk before the keychain is.
-    fn start_legacy_pass(
-        &mut self,
-        ws: &Arc<Workspace>,
-        cx: &mut Context<Self>,
-    ) -> Option<Shared<Task<()>>> {
-        let text = self.legacy_baseline.clone()?;
-        let (store, file, current) = (
-            Arc::clone(&self.services.store),
-            Arc::clone(&self.state_file),
-            Arc::clone(ws),
-        );
-        let (dir, generation) = (ws.dir().to_path_buf(), self.watch_generation);
-        // On the blocking pool, as the runner's lookups are, so a slow keychain holds no UI work.
-        let pass = crate::tokio_bridge::spawn(cx, async move {
-            tokio::task::spawn_blocking(move || {
-                save_state(&file);
-                let Some(baseline) = seen_workspace(&text, &current) else {
-                    return true;
-                };
-                migrate_legacy_passwords(&*store, &baseline)
-                    .iter()
-                    .all(|(_, r)| r.is_ok())
-            })
-            .await
-            .unwrap_or(false)
-        });
-        let task = cx.spawn(async move |this, cx| {
-            let clean = matches!(pass.await, Ok(true));
-            let _ = this.update(cx, |s, cx| {
-                if s.watch_generation == generation {
-                    s.migration = None;
-                    if clean {
-                        s.legacy_baseline = None;
-                    }
-                }
-                if clean {
-                    s.update_saved(
-                        move |st| {
-                            if let Some(x) = st.sessions.iter_mut().find(|x| x.workspace == dir) {
-                                x.legacy_baseline = None;
-                            }
-                        },
-                        cx,
-                    );
-                }
-            });
-        });
-        Some(task.shared())
-    }
-
     // Records the open tabs as this workspace's session, so the next start reopens them.
     fn save_session(&mut self, cx: &mut Context<Self>) {
         let Some(ws) = &self.workspace else {
@@ -1592,7 +1534,6 @@ impl Shell {
                 .unwrap_or_default(),
             seen: self.seen.clone(),
             pin_epoch: PIN_EPOCH,
-            legacy_baseline: self.legacy_baseline.clone(),
         };
         if self.file.is_some() {
             self.update_saved(move |s| s.put_file_session(session.clone()), cx);
@@ -2070,7 +2011,7 @@ impl Shell {
         self.tab_scroll.scroll_to_item(ix);
         let model = tab.read(cx).model().clone();
         if model.read(cx).events().is_none() {
-            self.preconnect(&model, cx);
+            model.update(cx, |m, cx| m.connect(cx));
         }
         let editor = tab.read(cx).editor().clone();
         if !self.covered() {
@@ -2083,25 +2024,6 @@ impl Shell {
         self.follow_active(window, cx);
         self.save_session(cx);
         cx.notify();
-    }
-
-    // Connects `model` now, or once the open-time pass ends while one runs, so a restored tab
-    // reads its password only after legacy entries are pinned. A session started meanwhile wins.
-    fn preconnect(&mut self, model: &Entity<TabModel>, cx: &mut Context<Self>) {
-        let Some(gate) = self.migration.clone() else {
-            model.update(cx, |m, cx| m.connect(cx));
-            return;
-        };
-        let model = model.downgrade();
-        cx.spawn(async move |_, cx| {
-            gate.await;
-            let _ = model.update(cx, |m, cx| {
-                if m.events().is_none() {
-                    m.connect(cx);
-                }
-            });
-        })
-        .detach();
     }
 
     // One Ctrl+Tab step: shows the next tab of the walk, back to older or forward to newer.
@@ -4157,8 +4079,6 @@ impl Shell {
         self.workspace = None;
         self.file = None;
         self.seen = None;
-        self.legacy_baseline = None;
-        self.migration = None;
         self.left_out = Vec::new();
         self.sidebar = None;
         self._sidebar_events = None;
@@ -4501,7 +4421,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         // A file's workspace is built in memory over no folder, so none of a folder's
-        // watching, team sync, legacy passwords or remembering applies to it.
+        // watching, team sync or remembering applies to it.
         let dir = match source {
             Source::Folder(dir) => {
                 self.file = None;
@@ -4515,12 +4435,6 @@ impl Shell {
         // Read the last installed list before any save of this folder replaces it.
         let session = dir.as_ref().and(self.saved.session(ws.dir()));
         let previous = session.and_then(|s| s.seen.clone());
-        // A session an older app wrote holds the evidence its passwords sit unpinned;
-        // a newer one carries the evidence it froze, until a pass clears it.
-        let frozen = session.and_then(|s| match s.pin_epoch {
-            0 => s.seen.clone(),
-            _ => s.legacy_baseline.clone(),
-        });
         let ws = Arc::new(ws);
         let opened = Arc::clone(&ws);
         let services = self.services.clone();
@@ -4659,12 +4573,10 @@ impl Shell {
         // Recent entries name the real folder, so a link or `..` path adds no duplicate.
         let real = ws.dir().to_path_buf();
         self.seen = seen_text(&ws);
-        self.legacy_baseline = frozen.clone();
         self.workspace = Some(ws);
         self.watch_generation = self.watch_generation.wrapping_add(1);
         self.error = None;
         let Some(dir) = dir else {
-            self.migration = None;
             self.restore_tabs(window, cx);
             return;
         };
@@ -4685,16 +4597,12 @@ impl Shell {
             move |s| {
                 s.remember_workspace(&real);
                 s.last_workspace = Some(dir.clone());
-                // Freezing here, on a write no restore skips, keeps the snapshot on
-                // disk even when the restore that follows saves nothing.
                 if let Some(kept) = s.sessions.iter_mut().find(|k| k.workspace == real) {
                     kept.pin_epoch = PIN_EPOCH;
-                    kept.legacy_baseline = frozen.clone();
                 }
             },
             cx,
         );
-        self.migration = self.start_legacy_pass(&opened, cx);
         self.restore_tabs(window, cx);
         // A rename made while this folder was not open moves its secrets now, unless
         // the window is closing or the list is the one last installed.
@@ -5482,14 +5390,9 @@ impl Shell {
         let home = self.services.ssh.home().cloned();
         let store = Arc::clone(&self.services.store);
         let env = Arc::clone(&self.services.env);
-        let gate = self.migration.clone();
         cx.spawn_in(window, async move |this, cx| {
-            // The probe pairs pinned keys, so it waits for the open-time pass to pin legacy
-            // entries under the old name first. Resolving an SSH login reads ~/.ssh/config, so
-            // pairing the keys runs off the UI thread too.
-            if let Some(gate) = gate {
-                gate.await;
-            }
+            // Resolving an SSH login reads ~/.ssh/config, so pairing the keys runs off the UI
+            // thread like the keychain's reads.
             let probing = Arc::clone(&store);
             let jobs = cx
                 .background_executor()

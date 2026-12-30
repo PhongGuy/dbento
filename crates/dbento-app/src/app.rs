@@ -243,11 +243,9 @@ pub struct WorkspaceSession {
     /// comments; absent from sessions saved before it was kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seen: Option<String>,
-    /// 0 for a session last written before passwords were pinned; every save writes PIN_EPOCH.
+    /// Every save writes PIN_EPOCH: Dbento 0.3 to 0.9 take a lower one for proof that this
+    /// folder's passwords are unpinned, and would pin them to what `seen` says.
     pub pin_epoch: u8,
-    /// The pre-upgrade `seen` text, kept until a migration pass finishes cleanly.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub legacy_baseline: Option<String>,
 }
 
 /// One saved tab: where it runs, its draft id and the saved query it edits.

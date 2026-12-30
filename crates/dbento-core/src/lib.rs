@@ -105,9 +105,7 @@ pub use ai_policy::{
 };
 
 mod legacy_secret;
-pub use legacy_secret::{
-    LegacyMigration, adopt_legacy_password, adoption_sources, migrate_legacy_passwords,
-};
+pub use legacy_secret::{adopt_legacy_password, adoption_sources};
 
 mod rename_secret;
 pub use rename_secret::{
