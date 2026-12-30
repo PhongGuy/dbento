@@ -9,9 +9,10 @@ use std::time::{Duration, SystemTime};
 
 use crate::ssh_support::password;
 use dbento_core::{
-    ConnectError, ConnectionConfig, History, HistoryEntry, HistoryOutcome, Secret, SessionOptions,
-    SshChainCheck, SshEnv, SshHome, SshPrompt, SshPromptCancelled, SshPromptRequest, SshPrompter,
-    SshSecrets, StatePaths, Workspace, connect, resolve_ssh,
+    ConnectError, ConnectionConfig, History, HistoryEntry, HistoryOutcome, HostKeyStatus,
+    MemoryEnvTargets, MemoryStore, Secret, SessionOptions, SshChainCheck, SshEnv, SshHome,
+    SshPrompt, SshPromptCancelled, SshPromptRequest, SshPrompter, SshSecrets, StatePaths,
+    Workspace, connect, jump_password_env_var, probe_host_key, resolve_ssh, resolve_ssh_secrets,
 };
 use dbento_testkit::PlantedSsh;
 use tempfile::TempDir;
@@ -27,8 +28,13 @@ struct Tunnelled {
 
 impl Tunnelled {
     fn new(user: &str, port: u16) -> Tunnelled {
+        Tunnelled::with(user, port, "")
+    }
+
+    /// As `new`, with `rest` at the end of the ssh table.
+    fn with(user: &str, port: u16, rest: &str) -> Tunnelled {
         let text = format!(
-            "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"db\"\nuser = \"app\"\ndatabase = \"d\"\nssh = {{ host = \"127.0.0.1\", port = {port}, user = \"{user}\" }}\n"
+            "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"db\"\nuser = \"app\"\ndatabase = \"d\"\nssh = {{ host = \"127.0.0.1\", port = {port}, user = \"{user}\"{rest} }}\n"
         );
         let ws = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text);
         Tunnelled {
@@ -179,4 +185,34 @@ async fn the_stored_password_still_signs_in() {
         .await
         .unwrap_err();
     assert!(!format!("{e}\n{e:?}").contains("ops:team"), "{e:?}");
+}
+
+#[tokio::test]
+async fn a_host_key_prompt_masks_the_route() {
+    let bastion = PlantedSsh::start(QUESTION, "right").await;
+    let target = PlantedSsh::start(QUESTION, "right").await;
+    for (user, shown) in [("ops:hunter2", "(withheld)"), ("ops", "ops")] {
+        let jump = format!(", jump = [\"{user}@localhost:{}\"]", bastion.port());
+        let t = Tunnelled::with("u", target.port(), &jump);
+        std::fs::write(t.known_hosts(), bastion.known_hosts_line("localhost")).unwrap();
+        let resolved = resolve_ssh(t.conn(), t.ws.dir(), &t.plain_home()).unwrap();
+        let alias = resolved.jumps[0].alias.clone();
+        let secrets = resolve_ssh_secrets(
+            &t.ws,
+            t.conn(),
+            &resolved,
+            &MemoryStore::new(),
+            &move |v| (v == jump_password_env_var(&alias)).then(|| "right".to_owned()),
+            &MemoryEnvTargets::new(),
+        )
+        .unwrap();
+        let env = SshEnv::new(t.plain_home(), t.known_hosts());
+        let key = match probe_host_key(&t.ws, t.conn(), &env, &secrets).await {
+            Ok(HostKeyStatus::Unknown(key)) => key,
+            other => panic!("expected the target's unknown key: {other:?}"),
+        };
+        assert_eq!(key.port(), target.port());
+        assert_eq!(key.via(), [format!("{shown}@localhost:{}", bastion.port())]);
+        assert!(!format!("{key:?}").contains(CANARY), "{key:?}");
+    }
 }

@@ -10,9 +10,10 @@ use crate::secrets::{
     HintAudience, Secret, SecretError, SecretKey, ai_password_env_var, database_env_var,
     jump_password_env_var, proxy_password_env_var, ssh_password_env_var,
 };
+use crate::session::withheld::login_shown;
 use crate::ssh::{ResolvedSsh, SshHop, replace_file};
 use crate::workspace::{ConnectionConfig, Engine, SecretPin, SecretSource, TlsMode};
-use dbento_workspace::{FieldKind, shown as masked, shown_login};
+use dbento_workspace::{FieldKind, shown as masked};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -157,21 +158,21 @@ impl EnvTarget {
     }
 
     /// The SSH server an SSH password logs in to.
-    pub fn ssh(resolved: &ResolvedSsh) -> EnvTarget {
+    pub fn ssh(conn: &ConnectionConfig, resolved: &ResolvedSsh) -> EnvTarget {
         let login = resolved.login();
         EnvTarget {
             tagged: format!("ssh:{login}"),
-            readable: shown(&format!("ssh {}", shown_login(&login))),
+            readable: shown(&format!("ssh {}", login_shown(conn, &login))),
         }
     }
 
     /// The jump host a hop password logs in to: tagged like an SSH server, so a pin follows
     /// the login, and named as a jump in messages.
-    pub fn jump(hop: &SshHop) -> EnvTarget {
+    pub fn jump(conn: &ConnectionConfig, hop: &SshHop) -> EnvTarget {
         let login = hop.login();
         EnvTarget {
             tagged: format!("ssh:{login}"),
-            readable: shown(&format!("ssh jump {}", shown_login(&login))),
+            readable: shown(&format!("ssh jump {}", login_shown(conn, &login))),
         }
     }
 
@@ -473,11 +474,13 @@ pub fn pinned_env_uses(
     // The same variable and target each resolver would hand to `admit_env_value`.
     let owner = conn.secret_owner();
     let route = resolved.filter(|_| conn.ssh().is_some());
-    let ssh = route.map(|r| (ssh_password_env_var(owner), EnvTarget::ssh(r)));
-    let jumps = route
-        .into_iter()
-        .flat_map(|r| &r.jumps)
-        .map(|hop| (jump_password_env_var(&hop.alias), EnvTarget::jump(hop)));
+    let ssh = route.map(|r| (ssh_password_env_var(owner), EnvTarget::ssh(conn, r)));
+    let jumps = route.into_iter().flat_map(|r| &r.jumps).map(|hop| {
+        (
+            jump_password_env_var(&hop.alias),
+            EnvTarget::jump(conn, hop),
+        )
+    });
     let proxy = EnvTarget::proxy(conn).map(|t| (proxy_password_env_var(owner), t));
     let ca = read_ca(conn).ok().flatten();
     let database = database_env_var(conn).zip(EnvTarget::database(conn, ca.as_ref()).ok());

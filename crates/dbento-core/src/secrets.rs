@@ -943,7 +943,7 @@ pub fn resolve_ssh_secrets(
     let owner = conn.secret_owner();
     // Each slot reads the keychain, then the environment. The password's value only goes to
     // the SSH server it was first sent to; the passphrase unlocks a local key, so has no pin.
-    let server = EnvTarget::ssh(resolved);
+    let server = EnvTarget::ssh(conn, resolved);
     let slot = |key: SecretKey, variable: String, pin: Option<&EnvTarget>| match store.get(&key) {
         Ok(Some(secret)) => Ok(Some(secret)),
         Ok(None) | Err(SecretError::Unavailable { .. }) => match pin {
@@ -975,7 +975,7 @@ pub fn resolve_ssh_secrets(
         let password = slot(
             SecretKey::ssh_jump_password_for(ws, conn, &hop_login),
             jump_password_env_var(&hop.alias),
-            Some(&EnvTarget::jump(hop)),
+            Some(&EnvTarget::jump(conn, hop)),
         )?;
         let passphrase = slot(
             SecretKey::ssh_jump_key_passphrase_for(ws, conn, &hop_login),

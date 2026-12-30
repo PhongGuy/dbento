@@ -1600,18 +1600,21 @@ pub async fn connect(
 /// Refuses a login in a host that this machine would look up itself, where it can never work. A
 /// socket path, or a host that SSH or a proxy looks up, may work and is only masked.
 fn refuse_login_host(conn: &ConnectionConfig) -> Result<(), ConnectError> {
-    let fields = conn.login_fields();
-    let flagged = |key: &str| fields.iter().any(|field| field.key() == key);
     let direct = conn.ssh().is_none()
         && conn.proxy().is_none()
         && conn.host().is_some_and(|host| !host.starts_with('/'));
-    if flagged("proxy.host") {
-        return Err(ConnectError::LoginInField {
-            field: "proxy.host",
-        });
-    }
-    if direct && flagged("host") {
+    refuse_login_proxy(conn)?;
+    if direct && conn.login_fields().iter().any(|f| f.key() == "host") {
         return Err(ConnectError::LoginInField { field: "host" });
+    }
+    Ok(())
+}
+
+/// Refuses a login in `proxy.host`, which this machine always looks up itself.
+pub(crate) fn refuse_login_proxy(conn: &ConnectionConfig) -> Result<(), ConnectError> {
+    let field = "proxy.host";
+    if conn.login_fields().iter().any(|f| f.key() == field) {
+        return Err(ConnectError::LoginInField { field });
     }
     Ok(())
 }

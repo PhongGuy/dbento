@@ -8,7 +8,7 @@
 //! resolves to, so an answer covers only the call that was shown, against the database it
 //! was shown for. Every write is a temp file renamed into place.
 
-use dbento_workspace::{FieldKind, shown};
+use dbento_workspace::{FieldKind, WITHHELD, shown};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::hash::BuildHasher;
@@ -222,7 +222,7 @@ impl ApprovalTarget {
             display = format!("{region}{rest}");
         }
         if let Some(route) = &facts.route {
-            display.push_str(&format!(" through {}", route.shown()));
+            display.push_str(&format!(" through {}", route.shown(conn)));
         }
         if let Some(ai) = conn.ai() {
             binding.push('\n');
@@ -338,6 +338,24 @@ impl ApprovalRequest {
             unguarded,
             waits: false,
         }
+    }
+
+    /// This request as it may be shown while its connection reads `conn`: an older version stored
+    /// the target as written, so with a flagged field its text gives way to the one of now, or to
+    /// `(withheld)` when the connection has another target by now. The call itself stays the same.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn shown_for(mut self, conn: &ConnectionConfig) -> Self {
+        // The note at the end of a target says it was masked when it was filed.
+        let masked = format!(" of `{}` in dbento.toml)", conn.name());
+        if withheld_note(conn, true).is_some() && !self.target.display.ends_with(&masked) {
+            let now = ApprovalTarget::of(conn);
+            self.target.display = match self.target.compare(&now) {
+                TargetMatch::Different => WITHHELD.to_owned(),
+                TargetMatch::Same | TargetMatch::NeedsSession => now.display,
+            };
+        }
+        self
     }
 
     /// The same request filed at `at` (millisecond precision).

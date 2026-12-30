@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::support::{pg_fixture, run};
 use dbento_core::{
-    ConnectError, Limits, Secret, Session, SessionOptions, SshEnv, SshHome, StatePaths, Workspace,
-    connect,
+    ConnectError, Limits, Secret, Session, SessionOptions, SshChainCheck, SshEnv, SshHome,
+    SshSecrets, StatePaths, Workspace, connect, probe_host_key, resolve_ssh, ssh_channel_check,
 };
 use dbento_testkit::pg_db;
 
@@ -176,4 +176,54 @@ async fn a_legal_colon_user_connects() {
         r[0].as_ref().unwrap().rows[0][0],
         crate::support::text(&user)
     );
+}
+
+#[tokio::test]
+async fn a_url_as_host_does_not_leak_from_a_tls_error() {
+    for host in [
+        "postgres://hunter2@db/shop",
+        "jdbc:postgresql://db/shop?user=u&password=hunter2",
+    ] {
+        // The TLS file fails before the proxy is dialled.
+        let ws = workspace(&format!(
+            "engine = \"postgres\"\nhost = \"{host}\"\nuser = \"u\"\ndatabase = \"d\"\ntls_cert = \"none.pem\"\ntls_key = \"none.key\"\nproxy = {{ type = \"http\", host = \"127.0.0.1\", port = 1 }}"
+        ));
+        let e = failed(open(&ws, SessionOptions::default()).await);
+        assert!(matches!(e, ConnectError::TlsFile { .. }), "{e:?}");
+    }
+}
+
+#[test]
+fn a_flagged_proxy_host_is_refused_on_every_way_to_an_ssh_server() {
+    let (home, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let env = SshEnv::new(
+        SshHome::new(home.path(), "tester"),
+        StatePaths::in_dir(state.path()).ssh_known_hosts,
+    );
+    let ws = workspace(
+        "engine = \"postgres\"\nhost = \"db\"\nuser = \"u\"\ndatabase = \"d\"\nssh = { host = \"127.0.0.1\", port = 1, user = \"u\" }\nproxy = { type = \"http\", host = \"me:hunter2@127.0.0.1\", port = 1 }",
+    );
+    let conn = ws.declared("c").unwrap();
+    let secrets = SshSecrets::default();
+    let resolved = resolve_ssh(conn, ws.dir(), env.home()).unwrap();
+    // This runtime has no I/O and no timers, so a lookup or a dial panics.
+    let bare = || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    };
+    let probed = bare().block_on(probe_host_key(&ws, conn, &env, &secrets));
+    let checked = bare().block_on(ssh_channel_check(&ws, conn, &env, &secrets, "db", 1));
+    let opened = bare().block_on(SshChainCheck::open(conn, &resolved, &env, &secrets));
+    for e in [probed.err(), checked.err(), opened.err()] {
+        assert!(
+            matches!(
+                e,
+                Some(ConnectError::LoginInField {
+                    field: "proxy.host"
+                })
+            ),
+            "{e:?}"
+        );
+    }
 }

@@ -6,8 +6,8 @@ use dbento_app::app::AppPaths;
 use dbento_app::approvals::{
     AGAIN_NOTE, ANSWER_HOLD, APPROVAL_POLL, CHANGED_NOTE, Countdown, Standing,
     answered_elsewhere_notice, approve_is_danger, approved_notice, class_label, countdown,
-    countdown_line, denied_notice, headline, next_pending, pending_count, read_again,
-    standing_after, too_late_notice,
+    countdown_line, denied_notice, headline, next_pending, pending_count, pending_requests,
+    read_again, standing_after, too_late_notice,
 };
 use dbento_app::confirm::DIALOG_TOP;
 use dbento_app::ssh_prompt::ask_ssh_prompt;
@@ -2481,3 +2481,56 @@ fn the_dialog_names_the_connection_of_a_masked_target(cx: &mut TestAppContext) {
 }
 
 const FLAGGED: &str = "dbento = 1\n[connections.shop]\nengine = \"postgres\"\nhost = \"h\"\nuser = \"u\"\ndatabase = \"app:hunter2@h\"\n";
+
+#[test]
+fn an_older_requests_target_is_shown_masked() {
+    let (dir, approvals) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let toml = dir.path().join("dbento.toml");
+    let shown = || {
+        let listed = pending_requests(approvals.path()).pop().unwrap();
+        let asked = next_pending(approvals.path()).unwrap().request;
+        let again = read_again(approvals.path(), asked.clone()).unwrap().request;
+        assert_eq!(listed.target().display(), asked.target().display());
+        assert_eq!(listed.target().display(), again.target().display());
+        assert_eq!(
+            (listed.connection(), listed.id()),
+            ("shop", asked.id()),
+            "the call stays the same"
+        );
+        listed.target().clone()
+    };
+    std::fs::write(&toml, FLAGGED).unwrap();
+    let filed = crate::support::approval_target(dir.path(), "shop");
+    let r = ApprovalRequest::new(
+        dir.path(),
+        "shop",
+        filed.clone(),
+        "DROP TABLE t",
+        Writes::Yes,
+        vec![],
+    );
+    ApprovalStore::open(approvals.path())
+        .unwrap()
+        .request(&r)
+        .unwrap();
+    // An older version stored the target as written.
+    let file = approvals
+        .path()
+        .join("inbox")
+        .join(format!("{}.json", r.id()));
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    raw["target_display"] = "u@h:5432/app:hunter2@h".into();
+    std::fs::write(&file, raw.to_string()).unwrap();
+
+    assert_eq!(shown().display(), filed.display(), "the target of now");
+    assert_eq!(shown().fingerprint(), filed.fingerprint());
+    std::fs::write(&toml, FLAGGED.replace("\"u\"", "\"other\"")).unwrap();
+    assert_eq!(shown().display(), "(withheld)", "another target by now");
+    std::fs::write(&toml, FLAGGED.replace("app:hunter2@h", "d")).unwrap();
+    assert_eq!(
+        shown().display(),
+        "u@h:5432/app:hunter2@h",
+        "nothing is flagged, so the text is not judged"
+    );
+}

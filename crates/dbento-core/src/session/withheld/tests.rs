@@ -35,6 +35,15 @@ fn auth(hop: Option<(usize, usize)>, missing: Vec<&'static str>) -> ConnectError
     }
 }
 
+fn mongo(uri: &str) -> ConnectionConfig {
+    let text = format!("dbento = 1\n[connections.m]\nengine = \"mongodb\"\nuri = \"{uri}\"\n");
+    Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text)
+        .unwrap()
+        .declared("m")
+        .unwrap()
+        .clone()
+}
+
 /// Every variant, a password in each text a server, a driver or a field may have put there.
 fn every_variant() -> Vec<ConnectError> {
     let c = || format!("said {CANARY}");
@@ -56,6 +65,17 @@ fn every_variant() -> Vec<ConnectError> {
         ConnectError::Tls {
             host: host(),
             message: c(),
+        },
+        // Neither URL has the user and password that a MongoDB `uri` would be searched for.
+        ConnectError::Tls {
+            host: format!("postgres://{CANARY}@db/shop"),
+            message: c(),
+        },
+        ConnectError::TlsFile {
+            host: format!("jdbc:postgresql://db/shop?password={CANARY}"),
+            setting: TlsSetting::Cert,
+            path: "/w/none.pem".into(),
+            reason: c(),
         },
         ConnectError::Tls {
             host: format!("mongodb://u%3A{CANARY}@h/d"),
@@ -269,13 +289,6 @@ fn each_withheld_text_reads_as_planned() {
             "TLS with h failed: could not connect. W",
         ),
         (
-            ConnectError::Tls {
-                host: "mongodb://u%3Ahunter2@h/d".into(),
-                message: c(),
-            },
-            "TLS with mongodb://(withheld)@h/d failed: could not connect. W",
-        ),
-        (
             ConnectError::TlsFile {
                 host: "h".into(),
                 setting: TlsSetting::Ca,
@@ -336,6 +349,16 @@ fn each_withheld_text_reads_as_planned() {
             assert_eq!(error.remedy(), None);
         }
     }
+    // MongoDB puts its whole `uri` where the others put a host.
+    let tls = ConnectError::Tls {
+        host: "mongodb://u%3Ahunter2@h/d".into(),
+        message: c(),
+    };
+    assert_eq!(
+        tls.withheld(&mongo("mongodb://u%3Ahunter2@h/d"))
+            .to_string(),
+        "TLS with mongodb://(withheld)@h/d failed: could not connect. Its message is withheld, because `uri` may hold a password."
+    );
     let sure = conn_with_database();
     assert_eq!(
         ConnectError::Open { message: c() }
@@ -384,10 +407,7 @@ fn a_reason_is_as_sure_as_its_field() {
         let sure = because(field.key()).contains("looks like it holds a login");
         assert_eq!(sure, field.is_sure(), "{field:?}");
     }
-    let mongo =
-        "dbento = 1\n[connections.m]\nengine = \"mongodb\"\nuri = \"mongodb://a%3Ab@h/d\"\n";
-    let ws = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), mongo).unwrap();
-    let [field] = ws.declared("m").unwrap().login_fields()[..] else {
+    let [field] = mongo("mongodb://a%3Ab@h/d").login_fields()[..] else {
         panic!("one field");
     };
     assert!(!field.is_sure() && because(field.key()).contains("may hold a password"));

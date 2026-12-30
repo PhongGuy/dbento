@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use super::ConnectError;
-use crate::ConnectionConfig;
+use crate::{ConnectionConfig, Engine};
 use dbento_workspace::{FieldKind, WITHHELD, shown, shown_login};
 
 /// Why a message is missing, naming the flagged `field`.
@@ -24,8 +24,10 @@ pub(crate) fn first_flagged(conn: &ConnectionConfig) -> Option<&'static str> {
     conn.login_fields().first().map(|field| field.key())
 }
 
-/// The SSH `login` as `conn` may show it to the person signing in: masked with a flagged field.
-pub(crate) fn login_shown<'a>(conn: &ConnectionConfig, login: &'a str) -> Cow<'a, str> {
+/// The SSH `login` as `conn` may show it: masked with a flagged field. Otherwise a `:` in it can
+/// only come from the user's own SSH config, and the text stays.
+#[doc(hidden)]
+pub fn login_shown<'a>(conn: &ConnectionConfig, login: &'a str) -> Cow<'a, str> {
     match first_flagged(conn) {
         Some(_) => Cow::Owned(shown_login(login)),
         None => Cow::Borrowed(login),
@@ -62,7 +64,7 @@ impl ConnectError {
             ConnectError::Tls { host, message } => {
                 drop(message);
                 ConnectError::Tls {
-                    host: host_shown(&host),
+                    host: host_shown(conn, &host),
                     message: failed(),
                 }
             }
@@ -74,7 +76,7 @@ impl ConnectError {
             } => {
                 drop(reason);
                 ConnectError::TlsFile {
-                    host: host_shown(&host),
+                    host: host_shown(conn, &host),
                     setting,
                     path: path_shown(&path),
                     reason: failed(),
@@ -179,12 +181,11 @@ impl ConnectError {
     }
 }
 
-/// The host of a TLS error; MongoDB's names its whole `uri`, whose hosts may stay.
-fn host_shown(host: &str) -> String {
-    let kind = if host.contains("://") {
-        FieldKind::Uri
-    } else {
-        FieldKind::Host
+/// The host of a TLS error, which on MongoDB is its whole `uri`, whose hosts may stay.
+fn host_shown(conn: &ConnectionConfig, host: &str) -> String {
+    let kind = match conn.engine() {
+        Engine::Mongodb => FieldKind::Uri,
+        _ => FieldKind::Host,
     };
     shown(kind, host).into_owned()
 }
@@ -200,11 +201,10 @@ fn address_shown(kind: FieldKind, address: &str) -> String {
 }
 
 fn path_shown(path: &Path) -> PathBuf {
-    match shown(FieldKind::Path, &path.to_string_lossy()) {
-        Cow::Owned(text) => PathBuf::from(text),
-        Cow::Borrowed(text) if text == WITHHELD => PathBuf::from(text),
-        Cow::Borrowed(_) => path.to_path_buf(),
+    if shown(FieldKind::Path, &path.to_string_lossy()) == WITHHELD {
+        return PathBuf::from(WITHHELD);
     }
+    path.to_path_buf()
 }
 
 /// The database file of `conn`. Joining it to the workspace may have dropped a slash that marks

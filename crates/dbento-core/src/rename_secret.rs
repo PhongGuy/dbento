@@ -5,7 +5,7 @@
 
 use crate::{
     ConnectionConfig, Engine, Secret, SecretError, SecretKey, SecretSource, SecretStore, SshHome,
-    Workspace, bind_key_from_disk, move_secret, resolve_ssh, shown_login,
+    Workspace, bind_key_from_disk, login_shown, move_secret, resolve_ssh,
 };
 
 /// How closely a renamed connection matches the one it replaced.
@@ -367,9 +367,9 @@ pub fn adopt_ssh_secrets(
             r,
             &format!(
                 "it logged in as {}, `{}` as {}",
-                shown_login(&was),
+                login_shown(from, &was),
                 r.to,
-                shown_login(&now)
+                login_shown(to, &now)
             ),
         ),
         (Err(reason), _) | (_, Err(reason)) => kept(r, &reason),

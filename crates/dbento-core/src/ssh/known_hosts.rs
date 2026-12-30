@@ -1154,4 +1154,31 @@ mod tests {
         assert_eq!(key.proxy_command(), Some("nc 10.0.0.5 22"));
         assert!(key.via().is_empty(), "the command is not a jump host");
     }
+
+    #[test]
+    fn a_flagged_ssh_user_hides_the_command_and_no_other_field_does() {
+        let shown = |user: &str, ssh_user: &str| {
+            let text = format!(
+                "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"{user}\"\nssh = {{ host = \"b\", user = \"{ssh_user}\" }}\n"
+            );
+            let ws = crate::Workspace::from_text(
+                PathBuf::from("/w"),
+                Path::new("/w/dbento.toml"),
+                &text,
+            )
+            .unwrap();
+            let key = HostKey::from_openssh("b", 22, A)
+                .unwrap()
+                .with_via(vec!["o:hunter2@one:22".to_owned()])
+                .with_proxy_command(Some("nc -u o:hunter2".to_owned()));
+            key.shown_for(ws.declared("c").unwrap())
+        };
+        let ssh = shown("u", "o:hunter2");
+        assert_eq!(ssh.via(), ["a ProxyCommand", "(withheld)@one:22"]);
+        assert_eq!(ssh.proxy_command(), None);
+        assert!(!format!("{ssh:?}").contains("hunter2"), "{ssh:?}");
+        let database = shown("u:hunter2", "o");
+        assert_eq!(database.via(), ["(withheld)@one:22"]);
+        assert_eq!(database.proxy_command(), Some("nc -u o:hunter2"));
+    }
 }

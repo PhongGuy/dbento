@@ -11,7 +11,7 @@ use crate::pool::Reusable;
 use crate::proxy_route::{PROXY_CONNECT_TIMEOUT, ProxyRoute};
 use crate::reached::SshRoute;
 use crate::secrets::SshSecrets;
-use crate::session::ConnectError;
+use crate::session::{ConnectError, refuse_login_proxy};
 use crate::workspace::{ConnectionConfig, Workspace};
 use russh::client::{self, Handle, Msg};
 use russh::keys::{Algorithm, HashAlg, PublicKey, PublicKeyOrCertificate};
@@ -246,7 +246,7 @@ impl SshLink {
         secrets: &SshSecrets,
         prompter: Option<&SshPrompter>,
     ) -> Result<SshLink, ConnectError> {
-        let route = first_route(conn, secrets);
+        let route = first_route(conn, secrets)?;
         let (mut link, via) =
             SshLink::open_hops(conn, resolved, env, secrets, prompter, route.as_ref()).await?;
         let end = Endpoint::target(resolved, &via, route.as_ref());
@@ -571,7 +571,7 @@ pub async fn probe_host_key(
     // A key the gate refused comes back as its refusal error, which the probe reports as a
     // status; only a failure unrelated to the key stays an error.
     let probed = async {
-        let route = first_route(conn, secrets);
+        let route = first_route(conn, secrets)?;
         let (link, via) =
             SshLink::open_hops(conn, &resolved, env, secrets, None, route.as_ref()).await?;
         let end = Endpoint::target(&resolved, &via, route.as_ref());
@@ -640,10 +640,16 @@ fn route_proxy(resolved: &ResolvedSsh) -> Option<&str> {
         })
 }
 
-/// The proxy `conn` names, which carries the TCP dial to the first SSH server of its route.
-fn first_route(conn: &ConnectionConfig, secrets: &SshSecrets) -> Option<ProxyRoute> {
-    conn.proxy()
-        .map(|p| ProxyRoute::from_config(p, secrets.proxy_password.clone()))
+/// The proxy `conn` names, which carries the TCP dial to the first SSH server of its route. Every
+/// way to that server passes here, so a login in the proxy's host is refused before a lookup.
+fn first_route(
+    conn: &ConnectionConfig,
+    secrets: &SshSecrets,
+) -> Result<Option<ProxyRoute>, ConnectError> {
+    refuse_login_proxy(conn)?;
+    Ok(conn
+        .proxy()
+        .map(|p| ProxyRoute::from_config(p, secrets.proxy_password.clone())))
 }
 
 impl<'a> Endpoint<'a> {

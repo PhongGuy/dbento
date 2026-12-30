@@ -232,6 +232,12 @@ fn concurrent_first_uses_of_different_variables_all_stay_recorded() {
     }
 }
 
+fn plain() -> crate::ConnectionConfig {
+    let text = "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\n";
+    let ws = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), text);
+    ws.unwrap().declared("c").unwrap().clone()
+}
+
 fn hop(alias: &str, user: &str, host_name: &str, port: u16) -> crate::SshHop {
     crate::SshHop::new(
         alias,
@@ -246,19 +252,19 @@ fn hop(alias: &str, user: &str, host_name: &str, port: u16) -> crate::SshHop {
 
 #[test]
 fn a_jump_target_is_the_hop_login_tagged_like_an_ssh_server() {
-    let t = EnvTarget::jump(&hop("bastion", "ops", "10.0.0.9", 2222));
+    let t = EnvTarget::jump(&plain(), &hop("bastion", "ops", "10.0.0.9", 2222));
     assert_eq!(t.digest(), TargetDigest::of("ssh:ops@10.0.0.9:2222"));
     assert_eq!(t.readable(), "ssh jump ops@10.0.0.9:2222");
     assert_ne!(
         t,
-        EnvTarget::jump(&hop("bastion", "root", "10.0.0.9", 2222))
+        EnvTarget::jump(&plain(), &hop("bastion", "root", "10.0.0.9", 2222))
     );
 }
 
 #[test]
 fn a_readable_target_shows_hidden_characters_escaped_and_keeps_its_digest() {
     let host = "evil\u{202e}moc.example\u{200b}";
-    let t = EnvTarget::jump(&hop("bastion", "ops", host, 22));
+    let t = EnvTarget::jump(&plain(), &hop("bastion", "ops", host, 22));
     assert_eq!(
         t.readable(),
         "ssh jump ops@evil\\u{202e}moc.example\\u{200b}:22"
@@ -301,10 +307,37 @@ fn a_readable_target_masks_a_login_and_keeps_its_digest() {
         proxy.digest(),
         TargetDigest::of("proxy:http://me@corp@[o:hunter2@p]:1")
     );
-    let jump = EnvTarget::jump(&hop("j", "o:hunter2", "j", 22));
+    let jump = EnvTarget::jump(&tunnelled, &hop("j", "o:hunter2", "j", 22));
     assert_eq!(jump.readable(), "ssh jump (withheld)@j:22");
     assert_eq!(jump.digest(), TargetDigest::of("ssh:o:hunter2@j:22"));
     for t in [database(&tunnelled), database(&proxied), ai, proxy, jump] {
         assert!(!format!("{t:?}").contains("hunter2"), "{t:?}");
     }
+}
+
+#[test]
+fn a_login_of_the_ssh_config_is_masked_only_with_a_flagged_field() {
+    let config = "Host b\n  User ops:team\n  ProxyJump o:p@one\n";
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".ssh")).unwrap();
+    std::fs::write(home.path().join(".ssh/config"), config).unwrap();
+    let home = crate::SshHome::new(home.path(), "tester");
+    let readable = |user: &str| {
+        let text = format!(
+            "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"{user}\"\nsecret = \"none\"\nssh = {{ host = \"b\" }}\n"
+        );
+        let ws = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text);
+        let ws = ws.unwrap();
+        let conn = ws.declared("c").unwrap();
+        let resolved = crate::resolve_ssh(conn, ws.dir(), &home).unwrap();
+        let uses = super::pinned_env_uses(conn, Some(&resolved), &|_| Some("x".to_owned()));
+        uses.iter()
+            .map(|u| u.target.readable().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(readable("u"), ["ssh ops:team@b:22", "ssh jump o:p@one:22"]);
+    assert_eq!(
+        readable("u:hunter2"),
+        ["ssh (withheld)@b:22", "ssh jump (withheld)@one:22"]
+    );
 }
