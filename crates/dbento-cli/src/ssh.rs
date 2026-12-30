@@ -1,11 +1,14 @@
 //! `dbento ssh trust|forget`: Dbento's own record of SSH host keys, and the environment every
 //! command reads SSH from.
 
+use std::borrow::Cow;
+
 use anyhow::Context;
 use dbento_core::{
-    ConnectError, ConnectionConfig, HostKey, HostKeyProblem, HostKeyStatus, MAX_JUMPS, ResolvedSsh,
-    SshEnv, SshSecrets, StatePaths, Workspace, forget_host_key, probe_host_key, proxy_secret_for,
-    resolve_ssh, resolve_ssh_secrets, trust_host_key, user_known_hosts_lists,
+    ConnectError, ConnectionConfig, HostKey, HostKeyProblem, HostKeyStatus, LoginFieldKind,
+    MAX_JUMPS, ResolvedSsh, SshEnv, SshSecrets, StatePaths, WITHHELD, Workspace, forget_host_key,
+    known_hosts_line_fix, probe_host_key, proxy_secret_for, resolve_ssh, resolve_ssh_secrets,
+    shown_field, trust_host_key, user_known_hosts_lists,
 };
 
 use crate::Exit;
@@ -55,6 +58,11 @@ fn known_hosts_name(host: &str, port: u16) -> String {
     } else {
         format!("[{host}]:{port}")
     }
+}
+
+/// An SSH server's name as it may be printed; the real one is stored and compared.
+fn shown_host(host: &str) -> Cow<'_, str> {
+    shown_field(LoginFieldKind::SshHost, host)
 }
 
 /// Probes the route's keys outermost first and stores each unknown one once it is checked:
@@ -112,22 +120,22 @@ pub(crate) async fn trust(
                     line,
                     problem,
                 };
-                let hint = refusal_hint(name, &paths, &e, (&ssh.host_name, ssh.port));
+                let hint = refusal_hint(name, &paths, &e, (&shown_host(&ssh.host_name), ssh.port));
                 Err(crate::secret::with_hint(e, hint))
             }
             _ => anyhow::bail!(
                 "the SSH host key of {}:{} cannot be judged",
-                ssh.host_name,
+                shown_host(&ssh.host_name),
                 ssh.port
             ),
         }
     };
     let store = async |key: HostKey| -> anyhow::Result<Option<Exit>> {
         let presented = key.fingerprint();
-        let shown = format!("{}:{}{}", key.host(), key.port(), route(&key));
+        let host = shown_host(key.host());
+        let shown = format!("{host}:{}{}", key.port(), route(&key));
         eprintln!(
-            "{}:{} {} {presented}{}",
-            key.host(),
+            "{host}:{} {} {presented}{}",
             key.port(),
             key.algorithm(),
             route(&key)
@@ -154,7 +162,7 @@ pub(crate) async fn trust(
         trust_host_key(&paths, &key)?;
         eprintln!(
             "trusted {presented} for {}",
-            known_hosts_name(key.host(), key.port())
+            known_hosts_name(&host, key.port())
         );
         Ok(None)
     };
@@ -163,7 +171,11 @@ pub(crate) async fn trust(
         Walked::Stopped(exit) => Ok(exit),
         Walked::Trusted { stored } => {
             if stored == 0 {
-                eprintln!("{}:{} already trusted", ssh.host_name, ssh.port);
+                eprintln!(
+                    "{}:{} already trusted",
+                    shown_host(&ssh.host_name),
+                    ssh.port
+                );
             }
             Ok(Exit::Ok)
         }
@@ -207,7 +219,10 @@ async fn trust_each<K>(
         };
         let (host, port) = place(&key);
         if stored.contains(&(host.clone(), port)) {
-            anyhow::bail!("{host}:{port} still presents an untrusted key after it was stored");
+            anyhow::bail!(
+                "{}:{port} still presents an untrusted key after it was stored",
+                shown_host(&host)
+            );
         }
         if let Some(exit) = store(key).await? {
             return Ok(Walked::Stopped(exit));
@@ -259,10 +274,7 @@ fn refusal_hint(
     let retrust = format!("`dbento ssh trust {name}`");
     let rotated = format!("if the key was rotated, check {fingerprint} with the server's admin");
     let ours = *file == paths.ssh_known_hosts;
-    let fix_line = format!(
-        "fix or delete line {line} of {}, then run {retrust}",
-        file.display()
-    );
+    let fix_line = format!("{}, then run {retrust}", known_hosts_line_fix(file, *line));
     match problem {
         HostKeyProblem::Changed if ours && (host.as_str(), *port) != target => {
             Some(format!("{rotated}, then {fix_line}"))
@@ -270,6 +282,8 @@ fn refusal_hint(
         HostKeyProblem::Changed if ours => Some(format!(
             "{rotated}, run `dbento ssh forget {name}`, then {retrust}"
         )),
+        // `ssh-keygen` would need the name, which holds a login.
+        HostKeyProblem::Changed if host == WITHHELD => Some(format!("{rotated}, then {fix_line}")),
         HostKeyProblem::Changed => Some(format!(
             "{rotated}, run ssh-keygen -R '{}', then {retrust}",
             known_hosts_name(host, *port)
@@ -304,13 +318,18 @@ pub(crate) fn forget(ws: &Workspace, name: &str) -> anyhow::Result<Exit> {
     let env = require_env()?;
     let (_, ssh) = resolved(ws, name, &env)?;
     let paths = state_paths()?;
-    let id = known_hosts_name(&ssh.host_name, ssh.port);
+    let id = known_hosts_name(&shown_host(&ssh.host_name), ssh.port);
     match forget_host_key(&paths, &ssh.host_name, ssh.port)? {
         0 => eprintln!("no stored key for {id}"),
         n => eprintln!("removed {n} stored key(s) for {id}"),
     }
     if user_known_hosts_lists(env.home(), &ssh.host_name, ssh.port) {
-        eprintln!("~/.ssh/known_hosts still lists {id}; remove it with ssh-keygen -R '{id}'");
+        let remedy = if shown_host(&ssh.host_name) == WITHHELD {
+            "delete its line there".to_owned()
+        } else {
+            format!("remove it with ssh-keygen -R '{id}'")
+        };
+        eprintln!("~/.ssh/known_hosts still lists {id}; {remedy}");
     }
     Ok(Exit::Ok)
 }
@@ -363,6 +382,25 @@ mod tests {
         let walked = trust_each(probe, |_: &usize| ("h".to_owned(), 22), async |_| Ok(None)).await;
         let message = walked.map(|_| ()).unwrap_err().to_string();
         assert!(message.contains("h:22 still presents"), "{message}");
+    }
+
+    #[test]
+    fn a_withheld_host_is_never_handed_to_ssh_keygen() {
+        let paths = StatePaths::in_dir(std::path::Path::new("/s"));
+        let changed = |host: &str| ConnectError::SshHostKeyChanged {
+            host: host.into(),
+            port: 22,
+            fingerprint: "SHA256:k".into(),
+            file: "/h/.ssh/known_hosts".into(),
+            line: 4,
+            problem: HostKeyProblem::Changed,
+        };
+        let hint = |host| refusal_hint("pg", &paths, &changed(host), (host, 22)).unwrap();
+        assert!(hint("db").contains("ssh-keygen -R 'db'"));
+        assert_eq!(
+            hint(WITHHELD),
+            "if the key was rotated, check SHA256:k with the server's admin, then fix or delete line 4 of /h/.ssh/known_hosts, then run `dbento ssh trust pg`"
+        );
     }
 
     #[test]

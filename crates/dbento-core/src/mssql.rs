@@ -832,6 +832,7 @@ mod tests {
                 | ConnectError::Unsupported { .. }
                 | ConnectError::SshConnect { .. }
                 | ConnectError::SshAuth { .. }
+                | ConnectError::LoginInField { .. }
                 | ConnectError::SshUnsupported { .. }
                 | ConnectError::SshHostKeyUnknown { .. }
                 | ConnectError::SshHostKeyChanged { .. }
@@ -862,6 +863,7 @@ mod tests {
             | ConnectError::Unsupported { .. }
             | ConnectError::SshConnect { .. }
             | ConnectError::SshAuth { .. }
+            | ConnectError::LoginInField { .. }
             | ConnectError::SshUnsupported { .. }
             | ConnectError::SshHostKeyUnknown { .. }
             | ConnectError::SshHostKeyChanged { .. }
@@ -940,6 +942,7 @@ mod tests {
             | ConnectError::Unsupported { .. }
             | ConnectError::SshConnect { .. }
             | ConnectError::SshAuth { .. }
+            | ConnectError::LoginInField { .. }
             | ConnectError::SshUnsupported { .. }
             | ConnectError::SshHostKeyUnknown { .. }
             | ConnectError::SshHostKeyChanged { .. }

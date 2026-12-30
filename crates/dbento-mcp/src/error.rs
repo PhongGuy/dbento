@@ -187,18 +187,18 @@ impl ToolError {
             ConnectError::SshConnect { address, .. } => {
                 ToolError::new("ssh", format!("cannot reach the SSH server {address}"))
             }
-            ConnectError::SshAuth { message } => {
+            ConnectError::SshAuth { message, hop, .. } => {
                 let advice = "SSH login to this connection's server failed; run `dbento query` \
                               on it or open it in the app to see which methods were tried";
                 // A jump host's failure keeps the core message's head, which names only the
-                // hop's login; the tried steps after it can hold local key paths.
-                let hop = message
-                    .split_once("; tried")
-                    .map(|(head, _)| head)
-                    .filter(|head| head.contains("(jump host "));
-                let text = match hop {
-                    Some(head) => format!("{head}: {advice}"),
-                    None => advice.to_owned(),
+                // hop's login; the tried steps after it can hold local key paths. A withheld
+                // message has no such head, so the place alone is told.
+                let text = match (hop, message.split_once("; tried")) {
+                    (Some(_), Some((head, _))) => format!("{head}: {advice}"),
+                    (Some((n, m)), None) => {
+                        format!("the SSH sign-in failed (jump host {n} of {m}): {advice}")
+                    }
+                    (None, _) => advice.to_owned(),
                 };
                 ToolError::new("ssh", text)
             }
@@ -794,6 +794,8 @@ mod tests {
             (
                 ConnectError::SshAuth {
                     message: "m".into(),
+                    hop: None,
+                    missing: Vec::new(),
                 },
                 "ssh",
             ),
@@ -835,6 +837,8 @@ mod tests {
         }
         let auth = ToolError::from_connect(&ConnectError::SshAuth {
             message: "key /home/u/.ssh/id_ed25519: rejected".into(),
+            hop: None,
+            missing: Vec::new(),
         });
         let unsupported = ToolError::from_connect(&ConnectError::SshUnsupported {
             message: "Match in /home/u/.ssh/config is not supported yet".into(),
@@ -853,6 +857,8 @@ mod tests {
             message: "could not sign in as u@h:22 (jump host 1 of 2); tried key /home/x/.ssh/id: \
                       rejected"
                 .into(),
+            hop: Some((1, 2)),
+            missing: Vec::new(),
         });
         assert!(
             hop.message()
@@ -862,6 +868,8 @@ mod tests {
         );
         let target = ToolError::from_connect(&ConnectError::SshAuth {
             message: "could not sign in as u@h:22; tried key /home/x/.ssh/id: rejected".into(),
+            hop: None,
+            missing: Vec::new(),
         });
         assert!(
             target
@@ -873,6 +881,24 @@ mod tests {
         for t in [&changed, &auth, &unsupported, &connect, &hop, &target] {
             assert!(!t.message().contains("/home"), "{}", t.message());
         }
+    }
+
+    #[test]
+    fn a_withheld_jump_host_failure_still_names_its_place() {
+        let hop = ToolError::from_connect(&ConnectError::SshAuth {
+            message: "on jump host 1 of 2, the error message is withheld, because `ssh.jump` may \
+                      hold a password."
+                .into(),
+            hop: Some((1, 2)),
+            missing: vec!["--ssh-password"],
+        });
+        assert!(
+            hop.message().starts_with(
+                "the SSH sign-in failed (jump host 1 of 2): SSH login to this connection's server"
+            ),
+            "{}",
+            hop.message()
+        );
     }
 
     #[test]

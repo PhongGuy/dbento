@@ -10,10 +10,14 @@ use crate::secrets::{
     HintAudience, Secret, SecretError, SecretKey, ai_password_env_var, database_env_var,
     jump_password_env_var, proxy_password_env_var, ssh_password_env_var,
 };
+use crate::session::withheld::login_shown;
+use crate::session::{has_host_to_correct, refuses_host};
 use crate::ssh::{ResolvedSsh, SshHop, replace_file};
 use crate::workspace::{ConnectionConfig, Engine, SecretPin, SecretSource, TlsMode};
+use dbento_workspace::{FieldKind, shown as masked};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -47,12 +51,21 @@ impl TargetDigest {
 }
 
 /// Where an environment secret is about to be sent: the tagged pin that is digested, and a
-/// readable form for messages.
+/// readable form for messages, where a field that may hold a login is withheld. `Debug` prints
+/// only the readable form.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnvTarget {
     tagged: String,
     readable: String,
+}
+
+impl fmt::Debug for EnvTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvTarget")
+            .field("readable", &self.readable)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EnvTarget {
@@ -62,7 +75,7 @@ impl EnvTarget {
     pub fn database(conn: &ConnectionConfig, ca: Option<&CaPem>) -> Result<EnvTarget, SecretError> {
         let mut readable = format!("{} {}", conn.engine_label(), conn.display_target());
         if let Some(ssh) = conn.ssh() {
-            readable.push_str(&format!(" via {}", ssh.host()));
+            readable.push_str(&format!(" via {}", masked(FieldKind::SshHost, ssh.host())));
             if let Some(port) = ssh.port() {
                 readable.push_str(&format!(":{port}"));
             }
@@ -70,7 +83,7 @@ impl EnvTarget {
             readable.push_str(&format!(
                 " through {}://{}:{}",
                 proxy.kind.name(),
-                bracketed(&proxy.host),
+                bracketed(&masked(FieldKind::Host, &proxy.host)),
                 proxy.port
             ));
         }
@@ -92,9 +105,10 @@ impl EnvTarget {
             return Ok(None);
         };
         let readable = format!(
-            "{} {} as AI login {user}{}",
+            "{} {} as AI login {}{}",
             conn.engine_label(),
             conn.display_target(),
+            masked(FieldKind::User, user),
             tls_suffix(conn, ca)
         );
         Ok(Some(EnvTarget {
@@ -126,9 +140,10 @@ impl EnvTarget {
         Some(EnvTarget {
             tagged: format!("db:{}", pin.as_str()),
             readable: shown(&format!(
-                "{} {} as AI login {user}",
+                "{} {} as AI login {}",
                 conn.engine_label(),
-                conn.display_target()
+                conn.display_target(),
+                masked(FieldKind::User, user)
             )),
         })
     }
@@ -144,30 +159,31 @@ impl EnvTarget {
     }
 
     /// The SSH server an SSH password logs in to.
-    pub fn ssh(resolved: &ResolvedSsh) -> EnvTarget {
+    pub fn ssh(conn: &ConnectionConfig, resolved: &ResolvedSsh) -> EnvTarget {
         let login = resolved.login();
         EnvTarget {
             tagged: format!("ssh:{login}"),
-            readable: shown(&format!("ssh {login}")),
+            readable: shown(&format!("ssh {}", login_shown(conn, &login))),
         }
     }
 
     /// The jump host a hop password logs in to: tagged like an SSH server, so a pin follows
     /// the login, and named as a jump in messages.
-    pub fn jump(hop: &SshHop) -> EnvTarget {
+    pub fn jump(conn: &ConnectionConfig, hop: &SshHop) -> EnvTarget {
         let login = hop.login();
         EnvTarget {
             tagged: format!("ssh:{login}"),
-            readable: shown(&format!("ssh jump {login}")),
+            readable: shown(&format!("ssh jump {}", login_shown(conn, &login))),
         }
     }
 
     /// The proxy a proxy password logs in to; `None` without a proxy user.
     pub fn proxy(conn: &ConnectionConfig) -> Option<EnvTarget> {
-        let login = conn.proxy()?.login()?;
+        let proxy = conn.proxy()?;
+        let login = proxy.login()?;
         Some(EnvTarget {
             tagged: format!("proxy:{login}"),
-            readable: shown(&format!("proxy {login}")),
+            readable: shown(&format!("proxy {}", proxy.shown_login()?)),
         })
     }
 
@@ -398,6 +414,7 @@ impl EnvTargets for MemoryEnvTargets {
 /// `value` back only when `variable` may go to `target`: no value touches nothing, no record
 /// records `target` first, a known target passes, anything else is EnvTargetChanged. A record
 /// holding `earlier` (the same target under an older pin) gains `target` and passes.
+/// A host that holds a login is never recorded, or its correction would read as a new target.
 /// `connection` and `owner` in the error are `conn.name()` and `conn.secret_owner()`.
 pub(crate) fn admit_env_value(
     targets: &dyn EnvTargets,
@@ -411,11 +428,17 @@ pub(crate) fn admit_env_value(
     let Some(secret) = value.map(Secret::new) else {
         return Ok(None);
     };
+    // The connect refuses this host and sends nothing, so its error is the one to show.
+    if refuses_host(conn) {
+        return Ok(Some(secret));
+    }
     let digest = target.digest();
     let trusted = targets.trusted(variable)?;
     let carried = earlier.is_some_and(|e| trusted.contains(&e.digest()));
     if trusted.is_empty() || (carried && !trusted.contains(&digest)) {
-        targets.add(variable, &digest)?;
+        if !has_host_to_correct(conn) {
+            targets.add(variable, &digest)?;
+        }
     } else if !trusted.contains(&digest) {
         return Err(SecretError::EnvTargetChanged {
             variable: variable.to_owned(),
@@ -459,11 +482,13 @@ pub fn pinned_env_uses(
     // The same variable and target each resolver would hand to `admit_env_value`.
     let owner = conn.secret_owner();
     let route = resolved.filter(|_| conn.ssh().is_some());
-    let ssh = route.map(|r| (ssh_password_env_var(owner), EnvTarget::ssh(r)));
-    let jumps = route
-        .into_iter()
-        .flat_map(|r| &r.jumps)
-        .map(|hop| (jump_password_env_var(&hop.alias), EnvTarget::jump(hop)));
+    let ssh = route.map(|r| (ssh_password_env_var(owner), EnvTarget::ssh(conn, r)));
+    let jumps = route.into_iter().flat_map(|r| &r.jumps).map(|hop| {
+        (
+            jump_password_env_var(&hop.alias),
+            EnvTarget::jump(conn, hop),
+        )
+    });
     let proxy = EnvTarget::proxy(conn).map(|t| (proxy_password_env_var(owner), t));
     let ca = read_ca(conn).ok().flatten();
     let database = database_env_var(conn).zip(EnvTarget::database(conn, ca.as_ref()).ok());
@@ -492,6 +517,9 @@ pub fn refused_env_uses(
     env: &dyn Fn(&str) -> Option<String>,
     targets: &dyn EnvTargets,
 ) -> Result<Vec<EnvUse>, SecretError> {
+    if refuses_host(conn) {
+        return Ok(Vec::new());
+    }
     // Same rule as `admit_env_value`: an empty set would be pinned on first use, not refused.
     // Twin hops share a variable, so each set is read once.
     // A set holding the v1 target the resolver would carry over is admitted, not refused.

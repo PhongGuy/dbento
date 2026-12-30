@@ -284,9 +284,68 @@ pub enum AiAccessError {
         /// Why the check could not run.
         message: String,
     },
+    /// Any of the above on a connection with a field that may hold a login: the kind of finding
+    /// alone, since its names and its SQL come from the server.
+    #[error("{reason} {}", crate::session::withheld::because(field))]
+    Withheld {
+        /// The flagged field's key in `dbento.toml`, never its value.
+        field: &'static str,
+        /// The kind of finding, in fixed words.
+        reason: &'static str,
+    },
 }
 
 impl AiAccessError {
+    /// The kind of this finding alone, for a connection whose `field` may hold a login.
+    pub(crate) fn withheld(self, field: &'static str) -> AiAccessError {
+        let reason = match &self {
+            AiAccessError::MissingColumn { .. } => {
+                "a hidden column does not exist; fix its name in `ai.hidden`."
+            }
+            AiAccessError::NotATable { .. } => "a hidden column is not in an ordinary table.",
+            AiAccessError::Superuser { .. } => "a hidden column is readable by a superuser role.",
+            AiAccessError::ServerFiles { .. } => {
+                "a hidden column is readable by a role that reaches the server's files."
+            }
+            AiAccessError::CreateRole { .. } => {
+                "a hidden column is readable by a role with CREATEROLE."
+            }
+            AiAccessError::ColumnPrivilege { .. } => "a hidden column is readable by a role.",
+            AiAccessError::View { .. } => "a hidden column is readable through a view.",
+            AiAccessError::Routine { .. } => {
+                "a hidden column is readable through a SECURITY DEFINER routine."
+            }
+            AiAccessError::ExtendedStats { .. } => {
+                "a hidden column has values visible in extended statistics."
+            }
+            AiAccessError::GeneratedColumn { .. } => {
+                "a hidden column is readable through a generated column."
+            }
+            AiAccessError::UnseenColumn { .. } => {
+                "a hidden column is not visible to the AI login, so the check cannot confirm it exists."
+            }
+            AiAccessError::ServerPrivilege { .. } => {
+                "a hidden column is readable through a privilege on the whole server."
+            }
+            AiAccessError::HandlerRead { .. } => "a hidden column is readable through HANDLER.",
+            AiAccessError::Histogram { .. } => "a hidden column has values in a histogram.",
+            AiAccessError::DatabasePrivilege { .. } => {
+                "a hidden column is readable through a permission on the database."
+            }
+            AiAccessError::DatabaseSetting { .. } => {
+                "a hidden column is not protected while a database or server setting is on."
+            }
+            AiAccessError::CopiedColumn { .. } => {
+                "a hidden column has values copied into another structure."
+            }
+            AiAccessError::CheckFailed { .. } => {
+                "the hidden column check could not run, so the session is refused."
+            }
+            AiAccessError::Withheld { reason, .. } => reason,
+        };
+        AiAccessError::Withheld { field, reason }
+    }
+
     /// The statement or step that closes the path, for variants that carry one.
     pub fn remedy(&self) -> Option<&str> {
         match self {
@@ -307,7 +366,8 @@ impl AiAccessError {
             | AiAccessError::CopiedColumn { remedy, .. } => Some(remedy),
             AiAccessError::MissingColumn { .. }
             | AiAccessError::NotATable { .. }
-            | AiAccessError::CheckFailed { .. } => None,
+            | AiAccessError::CheckFailed { .. }
+            | AiAccessError::Withheld { .. } => None,
         }
     }
 }
@@ -601,7 +661,8 @@ mod tests {
             other @ (AiAccessError::MissingColumn { .. }
             | AiAccessError::NotATable { .. }
             | AiAccessError::GeneratedColumn { .. }
-            | AiAccessError::CheckFailed { .. }) => panic!("no remedy: {other}"),
+            | AiAccessError::CheckFailed { .. }
+            | AiAccessError::Withheld { .. }) => panic!("no remedy: {other}"),
         }
     }
 

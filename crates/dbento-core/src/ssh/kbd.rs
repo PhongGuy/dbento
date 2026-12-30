@@ -46,6 +46,7 @@ pub(crate) fn kbd_mode(
 /// What answering one round may use.
 pub(crate) struct Round<'a> {
     pub connection: &'a str,
+    /// The login as the person may see it.
     pub login: &'a str,
     pub hop: Option<(usize, usize)>,
     pub mode: KbdMode,
