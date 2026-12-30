@@ -90,6 +90,15 @@ impl Shell {
         self.tabs.iter().map(text).collect()
     }
 
+    /// Whether a close of the window has begun: it asks something, or waits for a commit or the
+    /// sessions. A question about open transactions counts whatever asked it.
+    pub(crate) fn close_under_way(&self) -> bool {
+        self.closing
+            || self.commit_waiting
+            || self.txn_asking
+            || self.asking.as_ref().is_some_and(|q| q.window_close)
+    }
+
     /// Begins the wait for the sessions, remembering the text that was written or agreed to be
     /// lost by now; which close it is.
     pub(super) fn begin_closing(&mut self, cx: &mut Context<Self>) -> u64 {

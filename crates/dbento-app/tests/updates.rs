@@ -347,7 +347,11 @@ fn stepped() -> (Stager, async_channel::Sender<()>) {
 fn preparing(cx: &mut TestAppContext, dir: &Path) -> (Entity<Updates>, async_channel::Sender<()>) {
     let (s, go) = stepped();
     let (c, _) = checker(Ok(CheckResult::Available(offer("99.0.0"))));
-    let u = model(cx, dir, UpdateHooks::checking(c).with_stager(s));
+    // A copy that installs updates always has a sweeper too; this one is not started.
+    let hooks = UpdateHooks::checking(c)
+        .with_stager(s)
+        .with_sweeper(sweeps().hook);
+    let u = model(cx, dir, hooks);
     due(cx, &u, true, T0);
     u.update(cx, |u, cx| u.prepare(|_, _| {}, cx));
     cx.run_until_parked();
@@ -426,6 +430,19 @@ fn a_build_that_does_not_install_leaves_the_mark_alone(cx: &mut TestAppContext) 
     u.update(cx, |u, cx| u.sweep_unfinished(cx));
     cx.run_until_parked();
     assert!(unfinished(dir.path()), "nothing was swept");
+}
+
+// Nothing would ever clear the mark there, so every start would check.
+#[gpui_kit::test]
+fn a_build_that_does_not_install_checks_once_a_day_whatever_the_mark(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    drop(preparing(cx, dir.path()));
+    let (c, calls) = checker(Ok(CheckResult::UpToDate));
+    let u = model(cx, dir.path(), UpdateHooks::checking(c));
+    due(cx, &u, true, T0 + 60);
+    assert_eq!(calls.get(), 0);
+    due(cx, &u, true, T0 + DAY + 1);
+    assert_eq!(calls.get(), 1);
 }
 
 // Both copies share the state file; the one that sweeps must not forget the other's update.

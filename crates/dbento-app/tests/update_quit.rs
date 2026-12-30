@@ -408,11 +408,23 @@ fn the_windows_installer_starts_once_the_window_is_closed(cx: &mut TestAppContex
     assert_eq!(calls(&old.launched), [expected]);
 }
 
-// Download and restart over a running statement, so the close it begins asks first.
-fn asked(cx: &mut TestAppContext) -> (Rig, Rc<Recorder>, Opened) {
+// An update offered over a running statement, so a close asks first; its download waits for
+// `gate` if there is one.
+fn busy(
+    cx: &mut TestAppContext,
+    gate: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> (Rig, Rc<Recorder>, Opened) {
     let program = PathBuf::from("/tmp/dbento-update-99.0.0-setup.exe");
     let args = vec![OsString::from("/P"), OsString::from("/R")];
-    let (r, launched) = rig(cx, Relaunch::Installer { program, args });
+    let launched = Rc::new(Recorder::default());
+    let l = Rc::clone(&launched);
+    let r = rig_with(
+        cx,
+        Relaunch::Installer { program, args },
+        gate,
+        false,
+        move |h| h.with_launcher(l as Rc<dyn Launcher>),
+    );
     support::init_tokio(cx);
     let (fx, files) = (support::fixture("", ""), tempfile::tempdir().unwrap());
     let target = Some(dbento_app::launch::Target::Workspace(fx.dir.path().into()));
@@ -432,11 +444,188 @@ fn asked(cx: &mut TestAppContext) -> (Rig, Rc<Recorder>, Opened) {
     wait_real(cx, "the running row", |cx| {
         m.read_with(cx, |m, _| m.running())
     });
-    click_id(cx, o.win, "update-install");
+    (r, launched, o)
+}
+
+fn question(cx: &mut TestAppContext, o: &Opened) {
     wait_real(cx, "the close question", |cx| {
         present(cx, o.win, "confirm-dialog")
     });
+}
+
+// Download and restart, whose close asks about the running statement.
+fn asked(cx: &mut TestAppContext) -> (Rig, Rc<Recorder>, Opened) {
+    let (r, launched, o) = busy(cx, None);
+    click_id(cx, o.win, "update-install");
+    question(cx, &o);
     (r, launched, o)
+}
+
+// The user closes the window while the release downloads, and is asked about the statement when
+// the download ends.
+fn closed_during_the_download(cx: &mut TestAppContext) -> (Rig, Rc<Recorder>, Opened) {
+    let (go, gate) = tokio::sync::oneshot::channel();
+    let (r, launched, o) = busy(cx, Some(gate));
+    click_id(cx, o.win, "update-install");
+    VisualTestContext::from_window(o.win, cx).simulate_close();
+    question(cx, &o);
+    go.send(()).unwrap();
+    wait_real(cx, "the release", |cx| armed(cx, &r));
+    (r, launched, o)
+}
+
+#[gpui_kit::test]
+fn a_close_by_hand_during_the_download_is_not_followed_by_a_restart(cx: &mut TestAppContext) {
+    let (_r, launched, o) = closed_during_the_download(cx);
+    click_id(cx, o.win, "discard-close");
+    wait_real(cx, "the window to close", closed);
+    cx.quit();
+    let expected = format!(r#"{SETUP} ["/P"]"#);
+    assert_eq!(calls(&launched), [expected], "it would start again");
+}
+
+#[gpui_kit::test]
+fn a_window_gone_before_the_download_ends_is_not_followed_by_a_restart(cx: &mut TestAppContext) {
+    let (go, gate) = tokio::sync::oneshot::channel();
+    let (r, launched, o) = busy(cx, Some(gate));
+    click_id(cx, o.win, "update-install");
+    cx.update_window(o.win, |_, w, _| w.remove_window())
+        .unwrap();
+    go.send(()).unwrap();
+    wait_real(cx, "the release", |cx| armed(cx, &r));
+    cx.quit();
+    let expected = format!(r#"{SETUP} ["/P"]"#);
+    assert_eq!(calls(&launched), [expected], "it would start again");
+}
+
+// Once the user kept the window open, their close is over and Download and restart goes on.
+#[gpui_kit::test]
+fn a_close_taken_back_during_the_download_leaves_the_restart(cx: &mut TestAppContext) {
+    let (go, gate) = tokio::sync::oneshot::channel();
+    let (_r, launched, o) = busy(cx, Some(gate));
+    click_id(cx, o.win, "update-install");
+    VisualTestContext::from_window(o.win, cx).simulate_close();
+    question(cx, &o);
+    click_id(cx, o.win, "discard-keep");
+    o.model(cx).update(cx, |m, _| m.cancel());
+    o.idle(cx);
+    go.send(()).unwrap();
+    wait_real(cx, "the window to close", closed);
+    cx.quit();
+    assert_eq!(calls(&launched), [format!(r#"{SETUP} ["/P", "/R"]"#)]);
+}
+
+// Takes away the staged file, so the install fails and the installed app is left alone.
+fn spoil(old: &ArmedApp) {
+    for entry in std::fs::read_dir(old.dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("dbento-update-"))
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+fn close_window(cx: &mut TestAppContext) {
+    let (_files, win) = show_window(cx);
+    cx.update_window(win, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui_kit::test]
+fn a_failed_install_after_download_and_restart_starts_the_old_app(cx: &mut TestAppContext) {
+    let old = ArmedApp::armed(cx);
+    spoil(&old);
+    close_window(cx);
+    cx.quit();
+    assert_eq!(old.installed(), b"old image");
+    let image = old.dir.path().join("Dbento.AppImage");
+    let expected = format!("restart {}", image.display());
+    assert_eq!(calls(&old.launched), [expected]);
+    // What starts then only offers the release again: it prepares, arms and launches nothing.
+    let state = old.rig._dir.path().join("update-state.json");
+    let checker: updates::Checker =
+        Rc::new(|_| Task::ready(Ok(crate::update_arm::available("99.0.0"))));
+    let (stager, staged) = crate::update_arm::stager(Relaunch::Nothing, None, false);
+    let hooks = updates::UpdateHooks::checking(checker)
+        .with_stager(stager)
+        .with_sweeper(Rc::new(|_| Task::ready(false)));
+    let next = cx.new(|_| updates::Updates::new(Some(state), hooks));
+    next.update(cx, |u, cx| {
+        u.sweep_unfinished(cx);
+        u.check_if_due(true, std::time::SystemTime::now(), cx);
+    });
+    cx.run_until_parked();
+    let (offered, armed) = next.read_with(cx, |u, _| (u.offer().is_some(), u.armed()));
+    assert_eq!((offered, armed, staged.get()), (true, false, 0));
+}
+
+#[gpui_kit::test]
+fn a_failed_install_after_another_quit_starts_nothing(cx: &mut TestAppContext) {
+    let old = ArmedApp::armed(cx);
+    spoil(&old);
+    cx.update(updates::closing_by_hand);
+    cx.quit();
+    assert_eq!(old.installed(), b"old image");
+    assert!(
+        calls(&old.launched).is_empty(),
+        "{:?}",
+        calls(&old.launched)
+    );
+}
+
+#[gpui_kit::test]
+fn a_failed_install_with_the_window_open_starts_nothing(cx: &mut TestAppContext) {
+    let old = ArmedApp::armed(cx);
+    spoil(&old);
+    let _open = show_window(cx);
+    cx.quit();
+    assert!(
+        calls(&old.launched).is_empty(),
+        "{:?}",
+        calls(&old.launched)
+    );
+}
+
+#[gpui_kit::test]
+fn an_app_that_is_gone_is_not_started(cx: &mut TestAppContext) {
+    let old = ArmedApp::armed(cx);
+    spoil(&old);
+    std::fs::remove_file(old.dir.path().join("Dbento.AppImage")).unwrap();
+    cx.quit();
+    assert!(
+        calls(&old.launched).is_empty(),
+        "{:?}",
+        calls(&old.launched)
+    );
+}
+
+/// The child: quits as Windows does at a sign-out, with a window open and an installer armed.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn child_that_discards_an_installer(cx: &mut TestAppContext) {
+    if crate::exit_stop::child_dir("child_that_discards_an_installer").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let s = stages(InstallKind::WindowsNsis, "nsis", dir.path());
+    let _old = ArmedApp::over(cx, dir, s);
+    let _open = show_window(cx);
+    cx.quit();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_installer_discarded_at_a_sign_out_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("home/run")).unwrap();
+    let name = "child_that_discards_an_installer";
+    let mut child = crate::exit_stop::spawn_child_of("update_quit", name, dir.path());
+    let (_, out) = crate::exit_stop::finish(&mut child, Duration::from_secs(30));
+    let line = "dbento: update 99.0.0 was not installed, since the window was still open; \
+                the next check offers it again";
+    assert!(out.contains(line), "{out}");
 }
 
 fn closed(cx: &mut TestAppContext) -> bool {
@@ -691,6 +880,24 @@ mod bundle {
         assert!(!armed(cx, &r), "a release that failed was armed");
         assert_eq!(names(dir.path()), ["Dbento.app"]);
         assert_eq!(says(&bundle), "old app");
+    }
+
+    #[gpui_kit::test]
+    fn an_app_that_refuses_the_swap_at_the_quit_is_started_again(cx: &mut TestAppContext) {
+        let (dir, bundle) = old_app();
+        let s = stages(&bundle, archive());
+        let armed_app = ArmedApp::over(cx, dir, s);
+        std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root may write anywhere, so nothing is refused.
+        let root = std::fs::write(bundle.join("probe"), "").is_ok();
+        cx.quit();
+        std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if root {
+            return;
+        }
+        assert_eq!(says(&bundle), "old app");
+        let expected = format!("restart {}", bundle.display());
+        assert_eq!(calls(&armed_app.launched), [expected]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
-//! The app's update check: at most one automatic check a day over a state file, a manual
-//! check that reports its result, the offer the banner shows, and the release prepared from
-//! that offer and armed for install when the app quits.
+//! The app's update check: one automatic check a day over a state file and one at each start
+//! that finds an update left unfinished, a manual check that reports its result, the offer the
+//! banner shows, and the release prepared from that offer and armed for install when the app
+//! quits.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::persist::{self, ChangeQueue};
+use crate::quit_save::report;
 use crate::shell::Shell;
 use crate::{exit, settings_store, ui};
 
@@ -188,6 +190,16 @@ impl Prepared {
             Install::Staged(InstallKind::WindowsNsis, _)
                 | Install::Only(Relaunch::Installer { .. }, _)
         )
+    }
+
+    // The installed app this release would replace, if the app itself does the installing.
+    fn installed_app(&self) -> Option<PathBuf> {
+        match &self.how {
+            Install::Staged(InstallKind::AppImage(app) | InstallKind::MacApp(app), _) => {
+                Some(app.clone())
+            }
+            Install::Staged(..) | Install::Only(..) => None,
+        }
     }
 
     // The release holds `version` throughout, including the staged file inside it.
@@ -575,7 +587,8 @@ impl Updates {
             .unwrap_or_default();
         Updates {
             file: state_path.map(ChangeQueue::new),
-            check_early: state.unfinished.is_some(),
+            // Without a sweeper the mark would stay for good and bring every check forward.
+            check_early: state.unfinished.is_some() && hooks.sweeper.is_some(),
             state,
             checker: hooks.checker,
             offer: None,
@@ -615,7 +628,7 @@ impl Updates {
 
     /// Automatic: only when `enabled`, a checker exists, and the last check is more than
     /// CHECK_INTERVAL before `now` or an earlier run left an update unfinished, which brings one
-    /// check forward. Hides a skipped release and only logs an error.
+    /// check forward where updates are installed. Hides a skipped release and only logs an error.
     pub fn check_if_due(&mut self, enabled: bool, now: SystemTime, cx: &mut Context<Self>) {
         if !enabled || self.checker.is_none() {
             return;
@@ -1053,7 +1066,8 @@ fn unix_secs(time: SystemTime) -> u64 {
 /// Installs the armed release; nothing when none is armed. Dbento starts again only after the
 /// close that [`download_and_restart`] began. A signal, or a quit around an open window such as
 /// a logout's, installs without a restart, but discards a release that needs the Windows
-/// installer. It runs while the app quits, so it touches no window and works synchronously.
+/// installer. If the install fails where Dbento would have started again, the app that is still
+/// there starts instead; it offers the release anew and installs nothing by itself. It runs while the app quits, so it touches no window and works synchronously.
 pub fn quit_install(cx: &mut App) {
     let Some(updates) = global(cx) else {
         return;
@@ -1068,29 +1082,35 @@ pub fn quit_install(cx: &mut App) {
     // Windows ends an installer that is still running when the user signs out, which leaves a
     // broken app.
     if !closed && prepared.runs_installer() {
+        report(&format!(
+            "update {} was not installed, since the window was still open; the next check \
+             offers it again",
+            prepared.version()
+        ));
         prepared.discard();
         return;
     }
-    let launched = prepared
-        .install()
-        .map_err(|e| e.to_string())
-        .and_then(|relaunch| {
-            // Asked again: a signal during the install ends the session the app would start in.
-            let relaunch = if restart && closed && exit::signalled().is_none() {
-                relaunch
-            } else {
-                relaunch.without_restart()
-            };
-            match relaunch {
-                Relaunch::Restart(path) => launcher.restart(&path),
-                Relaunch::Installer { program, args } => launcher.start_installer(&program, &args),
-                Relaunch::Nothing => Ok(()),
-                _ => Ok(()),
-            }
-            .map_err(|e| e.to_string())
-        });
+    let old = prepared.installed_app();
+    let installed = prepared.install();
+    // Asked again: a signal during the install ends the session the app would start in.
+    let again = restart && closed && exit::signalled().is_none();
+    let relaunch = match installed {
+        Ok(relaunch) if again => relaunch,
+        Ok(relaunch) => relaunch.without_restart(),
+        Err(e) => {
+            report(&format!("update install: {e}"));
+            old.filter(|app| again && app.exists())
+                .map_or(Relaunch::Nothing, Relaunch::Restart)
+        }
+    };
+    let launched = match relaunch {
+        Relaunch::Restart(path) => launcher.restart(&path),
+        Relaunch::Installer { program, args } => launcher.start_installer(&program, &args),
+        Relaunch::Nothing => Ok(()),
+        _ => Ok(()),
+    };
     if let Err(e) = launched {
-        log::error!("update install: {e}");
+        report(&format!("update relaunch: {e}"));
     }
 }
 
@@ -1104,7 +1124,8 @@ pub fn closing_by_hand(cx: &mut App) {
 
 /// Prepares the offered release and, once it is ready, arms it and closes the window the way
 /// the title bar does. A close the user keeps open leaves the release armed for a later quit,
-/// which then installs without a restart.
+/// which then installs without a restart. So does a close the user began during the download,
+/// which goes on by itself.
 pub fn download_and_restart(shell: &Entity<Shell>, window: &mut Window, cx: &mut App) {
     let Some(updates) = global(cx) else {
         return;
@@ -1117,9 +1138,18 @@ pub fn download_and_restart(shell: &Entity<Shell>, window: &mut Window, cx: &mut
                     return;
                 }
                 armer.update(cx, |u, cx| u.arm(cx));
-                let _ = handle.update(cx, |_, window, cx| {
-                    shell.update(cx, |s, cx| s.title_close(window, cx));
+                let closes = handle.update(cx, |_, window, cx| {
+                    shell.update(cx, |s, cx| {
+                        let begins = !s.close_under_way();
+                        if begins {
+                            s.title_close(window, cx);
+                        }
+                        begins
+                    })
                 });
+                if !matches!(closes, Ok(true)) {
+                    closing_by_hand(cx);
+                }
             },
             cx,
         );
