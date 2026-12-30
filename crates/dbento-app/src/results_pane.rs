@@ -1339,7 +1339,7 @@ impl ResultsPane {
                 let stmt = displayed(self.model.read(cx).results(), self.selected).unwrap_or(0);
                 self.record
                     .update(cx, |f, cx| f.show(stmt, row, window, cx));
-                self.record.read(cx).focus_handle(cx).focus(window, cx);
+                self.record.update(cx, |f, cx| f.take_keys(window, cx));
             }
             // The grid comes back on the record's row, in the column it was on.
             ResultView::Grid => {
@@ -1421,7 +1421,7 @@ impl ResultsPane {
     }
 
     /// Moves the record view by `delta` rows within the displayed result and selects that row
-    /// in the grid; false at either end.
+    /// in the grid; false at either end, or while the open field's text cannot be staged.
     pub fn step_record(
         &mut self,
         delta: isize,
@@ -1435,10 +1435,13 @@ impl ResultsPane {
         else {
             return false;
         };
-        self.record
+        let shows = self
+            .record
             .update(cx, |f, cx| f.show(stmt, next, window, cx));
-        self.select_grid_row(next, cx);
-        true
+        if shows {
+            self.select_grid_row(next, cx);
+        }
+        shows
     }
 
     // Selects table row `row`, keeping a cell selection's column so the cell stays selected
@@ -3010,7 +3013,7 @@ impl ResultsPane {
     /// row would address different data.
     fn drop_record_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for form in self.forms().collect::<Vec<_>>() {
-            form.update(cx, |f, cx| f.finish_edit(false, window, cx));
+            form.update(cx, |f, cx| f.drop_moved(window, cx));
         }
     }
 
@@ -3830,7 +3833,7 @@ impl ResultsPane {
                 .when(last, |b| b.w(NARROW_BUTTON))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.step_record(delta, window, cx);
-                    this.record.read(cx).focus_handle(cx).focus(window, cx);
+                    this.record.update(cx, |f, cx| f.take_keys(window, cx));
                 }))
         };
         Some(

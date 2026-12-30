@@ -14,7 +14,7 @@ use std::path::Path;
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, pic BLOB); \
                  INSERT INTO t VALUES (1, 'b', x'01'), (2, 'a', NULL);";
-const T_SQL: &str = "SELECT *\nFROM main.t\nORDER BY id ASC";
+pub(crate) const T_SQL: &str = "SELECT *\nFROM main.t\nORDER BY id ASC";
 
 /// The ways out that ask before the tabs go.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,7 +70,7 @@ fn type_text(cx: &mut TestAppContext, o: &Opened, text: &str) {
     cx.run_until_parked();
 }
 // Opens the record view's field of result column `col` and types `text` over its value.
-fn type_in_field(cx: &mut TestAppContext, o: &Opened, col: usize, text: &str) {
+pub(crate) fn type_in_field(cx: &mut TestAppContext, o: &Opened, col: usize, text: &str) {
     click_id(cx, o.win, "row-view-expand");
     click_id(cx, o.win, ("record-value", col));
     type_text(cx, o, text);
@@ -86,7 +86,7 @@ fn type_in_cell(cx: &mut TestAppContext, o: &Opened) {
     type_text(cx, o, "typed");
 }
 // The open record field and its text.
-fn field(cx: &mut TestAppContext, o: &Opened) -> Option<(usize, String)> {
+pub(crate) fn field(cx: &mut TestAppContext, o: &Opened) -> Option<(usize, String)> {
     o.shell.read_with(cx, |s, cx| {
         let pane = s.tab()?.read(cx).results_pane().read(cx);
         let form = pane.record_form().read(cx);
@@ -302,18 +302,18 @@ fn a_window_close_settles_the_transaction_before_the_open_editor(cx: &mut TestAp
 }
 
 // Focus events reach listeners only in an active window, as the app's is when clicked.
-fn clicked(cx: &mut TestAppContext, extra: &str) -> Opened {
+pub(crate) fn clicked(cx: &mut TestAppContext, extra: &str) -> Opened {
     let o = browsing(cx, extra);
     cx.update_window(o.win, |_, w, _| w.activate_window())
         .unwrap();
     cx.run_until_parked();
     o
 }
-fn inspector_form(cx: &mut TestAppContext, o: &Opened) -> Entity<RecordForm> {
+pub(crate) fn inspector_form(cx: &mut TestAppContext, o: &Opened) -> Entity<RecordForm> {
     (o.shell).read_with(cx, |s, cx| s.inspector().read(cx).form().unwrap().clone())
 }
 // Selects table row 0 and types text that cannot be staged into the inspector's `pic`.
-fn type_in_inspector(cx: &mut TestAppContext, o: &Opened) {
+pub(crate) fn type_in_inspector(cx: &mut TestAppContext, o: &Opened) {
     click_id(cx, o.win, "inspector-toggle");
     let table = (o.shell).read_with(cx, |s, cx| {
         let pane = s.tab().unwrap().read(cx).results_pane().read(cx);
@@ -324,16 +324,17 @@ fn type_in_inspector(cx: &mut TestAppContext, o: &Opened) {
     click_id(cx, o.win, ("inspector-value", 2usize));
     type_text(cx, o, "zz");
 }
-fn inspected(cx: &mut TestAppContext, o: &Opened) -> Option<(usize, String)> {
+pub(crate) fn inspected(cx: &mut TestAppContext, o: &Opened) -> Option<(usize, String)> {
     inspector_form(cx, o).read_with(cx, |f, cx| {
         let text = f.editor().read(cx).value().to_string();
         f.editing().map(|col| (col, text))
     })
 }
-fn staged(cx: &mut TestAppContext, o: &Opened) -> usize {
+pub(crate) fn staged(cx: &mut TestAppContext, o: &Opened) -> usize {
     o.model(cx).read_with(cx, |m, _| m.edits().len())
 }
-const BAD: &str = "bytes are written as \\x and hex digits";
+pub(crate) const DROPPED: &str = "The text typed in \"pic\" was dropped because its rows changed.";
+pub(crate) const BAD: &str = "bytes are written as \\x and hex digits";
 
 // Clicks `way`, which closes the tab whose field holds text that cannot be staged.
 fn asks_on_click(cx: &mut TestAppContext, way: &'static str) {
@@ -531,7 +532,7 @@ fn a_second_field_opens_only_once_the_first_can_be_staged(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn another_row_or_run_takes_no_text_over(cx: &mut TestAppContext) {
+fn text_stays_on_its_row_and_goes_with_its_run(cx: &mut TestAppContext) {
     for way in ["row", "sort", "filter"] {
         for record in [false, true] {
             let o = clicked(cx, "");
@@ -557,8 +558,17 @@ fn another_row_or_run_takes_no_text_over(cx: &mut TestAppContext) {
                     m.read_with(cx, |m, _| m.run_id() != run && !m.running())
                 });
             }
-            let open = (field(cx, &o), inspected(cx, &o));
-            assert_eq!(open, (None, None), "{way}, record: {record}");
+            let open = if record {
+                field(cx, &o)
+            } else {
+                inspected(cx, &o)
+            };
+            let says = label_of(cx, o.win, "notice");
+            let (kept, notice) = match way {
+                "row" => (Some((2, "zz".to_owned())), None),
+                _ => (None, Some(DROPPED.to_owned())),
+            };
+            assert_eq!((open, says), (kept, notice), "{way}, record: {record}");
             assert_eq!(staged(cx, &o), 0, "{way}, record: {record}");
         }
     }

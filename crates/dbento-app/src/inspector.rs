@@ -156,9 +156,36 @@ impl Inspector {
         self.form.as_ref()
     }
 
-    /// Points the form at the followed row. A new run, result, sort or inserted-row count first
-    /// drops its open field unstaged, as the results pane does, since its row would address
-    /// different data.
+    /// The (result, table row) the inspector shows and acts on: the form's own while a field is
+    /// open in it, else the results pane's.
+    fn row(&self, cx: &App) -> Option<(usize, usize)> {
+        let form = self.form.as_ref()?.read(cx);
+        if form.editing().is_some() {
+            return Some(form.shown());
+        }
+        self.pane_row(cx)
+    }
+
+    /// The followed pane's displayed result and current row.
+    fn pane_row(&self, cx: &App) -> Option<(usize, usize)> {
+        let pane = self.tab.as_ref()?.read(cx).results_pane().read(cx);
+        Some((pane.displayed(cx)?, pane.current_row(cx)?))
+    }
+
+    /// Why the form is on another row than the pane, given the form's row as titled.
+    fn held_text(&self, title: &str, cx: &App) -> Option<String> {
+        let name = self.form.as_ref()?.read(cx).editing_name()?;
+        (self.row(cx) != self.pane_row(cx)).then(|| {
+            format!(
+                "{title} stays here until the text in \"{name}\" is corrected. Press Escape in \
+                 the field to drop it."
+            )
+        })
+    }
+
+    /// Points the form at the followed row, where text that cannot be staged keeps it on its
+    /// own. A new run, result, sort or inserted-row count first drops its open field unstaged,
+    /// as the results pane does, since its row would address different data.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(tab), Some(form)) = (&self.tab, &self.form) else {
             return cx.notify();
@@ -169,9 +196,12 @@ impl Inspector {
         let sort = stmt.and_then(|ix| m.results()[ix].store.local_sort());
         let key = (m.run_id(), stmt, sort, m.edits().inserted());
         if self.seen.replace(key).is_some_and(|seen| seen != key) {
-            form.update(cx, |f, cx| f.finish_edit(false, window, cx));
+            form.update(cx, |f, cx| f.drop_moved(window, cx));
         }
-        if let (Some(stmt), Some(row)) = (stmt, row) {
+        // A correction still being typed may already parse, so it waits for its key or the blur.
+        if let (Some(stmt), Some(row)) = (stmt, row)
+            && !form.read(cx).correcting(window, cx)
+        {
             form.update(cx, |f, cx| f.show(stmt, row, window, cx));
         }
         cx.notify();
@@ -203,7 +233,7 @@ impl Inspector {
         }
     }
 
-    /// Edit, Duplicate or Delete on the followed row.
+    /// Edit, Duplicate or Delete on the shown row.
     fn act(&mut self, action: Act, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(tab), Some(form)) = (self.tab.clone(), self.form.clone()) else {
             return;
@@ -212,7 +242,7 @@ impl Inspector {
             tab.read(cx).model().clone(),
             tab.read(cx).results_pane().clone(),
         );
-        let Some(row) = pane.read(cx).current_row(cx) else {
+        let Some((_, row)) = self.row(cx) else {
             return;
         };
         let at = record_at(model.read(cx), 0, row);
@@ -230,6 +260,12 @@ impl Inspector {
                 }
             }
             Act::Duplicate => {
+                // The copy takes the open field's text along, so text that cannot be staged
+                // comes first.
+                if !form.update(cx, |f, cx| f.finish_edit(true, window, cx)) {
+                    form.update(cx, |f, cx| f.take_keys(window, cx));
+                    return;
+                }
                 // Inserted rows lead the table, so the copy's index is its table row.
                 if let Some(ix) = model.update(cx, |m, cx| m.duplicate_row(at, cx)) {
                     pane.update(cx, |p, cx| p.select_row(ix, window, cx));
@@ -250,7 +286,7 @@ enum Act {
     Delete,
 }
 
-// The header of the followed row: its position, and on a browse result its table and, for a
+// The header of the shown row: its position, and on a browse result its table and, for a
 // loaded row, its identity from the loaded cells.
 struct Header {
     title: String,
@@ -258,9 +294,7 @@ struct Header {
     identity: Option<String>,
 }
 
-fn header(tab: &QueryTab, cx: &App) -> Option<Header> {
-    let pane = tab.results_pane().read(cx);
-    let (stmt, row) = (pane.displayed(cx)?, pane.current_row(cx)?);
+fn header(tab: &QueryTab, (stmt, row): (usize, usize), cx: &App) -> Header {
     let m = tab.model().read(cx);
     let at = record_at(m, stmt, row);
     let title = match at {
@@ -288,11 +322,11 @@ fn header(tab: &QueryTab, cx: &App) -> Option<Header> {
         }
         _ => None,
     };
-    Some(Header {
+    Header {
         title,
         table,
         identity,
-    })
+    }
 }
 
 // One References row: its direction, its label "<far table> <key text>" split in two, and
@@ -304,11 +338,10 @@ struct Ref {
     follow: Option<InspectorEvent>,
 }
 
-fn refs(tab: &QueryTab, cx: &App) -> Vec<Ref> {
-    let pane = tab.results_pane().read(cx);
-    let (Some(0), Some(row)) = (pane.displayed(cx), pane.current_row(cx)) else {
+fn refs(tab: &QueryTab, (stmt, row): (usize, usize), cx: &App) -> Vec<Ref> {
+    if stmt != 0 {
         return Vec::new();
-    };
+    }
     let m = tab.model().read(cx);
     let Some(home) = m
         .browse()
@@ -342,12 +375,12 @@ fn refs(tab: &QueryTab, cx: &App) -> Vec<Ref> {
 
 impl Render for Inspector {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let head = self.tab.as_ref().and_then(|t| header(t.read(cx), cx));
-        let links = self
-            .tab
-            .as_ref()
-            .map(|t| refs(t.read(cx), cx))
+        let shown = self.tab.as_ref().zip(self.row(cx));
+        let head = shown.map(|(t, at)| header(t.read(cx), at, cx));
+        let links = shown
+            .map(|(t, at)| refs(t.read(cx), at, cx))
             .unwrap_or_default();
+        let held = head.as_ref().and_then(|h| self.held_text(&h.title, cx));
         let dim = theme::dim(cx);
         let editable = head.is_some()
             && self
@@ -459,6 +492,18 @@ impl Render for Inspector {
                 .px_3()
                 .pb_2()
                 .children(h.table.clone().map(|t| mono_line("inspector-table", t)))
+        });
+        // It wraps, as it says what to do.
+        let held = held.map(|text| {
+            div()
+                .id("inspector-held")
+                .aria_label(text.clone())
+                .test_support()
+                .flex_none()
+                .px_3()
+                .pb_2()
+                .text_xs()
+                .child(text)
         });
         let empty = head.is_none().then(|| {
             div()
@@ -623,6 +668,7 @@ impl Render for Inspector {
             .text_color(fg)
             .child(top)
             .children(detail)
+            .children(held)
             .children(empty)
             .children(form)
             .children(references)

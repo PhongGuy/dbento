@@ -150,6 +150,7 @@ mod gutter;
 mod harness;
 mod header_divider;
 mod header_menu;
+mod held_text;
 mod history_log;
 mod history_mcp;
 mod history_open;
