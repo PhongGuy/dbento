@@ -286,3 +286,41 @@ async fn a_no_after_a_yes_that_was_not_sent_yet_keeps_the_file_here() {
     assert!(status.contains("kept here by you: 1 file; "), "{status}");
     assert!(!status.contains("saved for the team"), "{status}");
 }
+
+#[tokio::test]
+async fn keeping_my_version_of_a_team_file_in_a_kept_folder_sends_it() {
+    for both in [false, true] {
+        let e = asking().await;
+        e.write(TWO, "v1\n");
+        e.sync_with(&[]).await;
+        assert_eq!(e.sync_with(&["--keep-here"]).await.0, 0);
+        git(&e.ws, &["add", TWO]);
+        assert_eq!(e.sync_with(&[]).await.0, 0);
+        assert_eq!(e.origin_show(TWO), "v1\n", "the set-up");
+        let mate = e.root.path().join("mate");
+        git(&mate, &["pull", "-q", "--rebase", "origin", "main"]);
+        if both {
+            std::fs::write(mate.join(TWO), "theirs\n").unwrap();
+        } else {
+            std::fs::remove_file(mate.join(TWO)).unwrap();
+        }
+        git(&mate, &["commit", "-q", "-am", "mate"]);
+        git(&mate, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        e.write(TWO, "mine\n");
+        assert_eq!(e.sync_with(&[]).await.0, 4, "a conflict");
+        let how = if both { "--keep-both" } else { "--keep-mine" };
+        let (exit, _, stderr) = e.run(Some(&e.tok), &["resolve", TWO, how]).await;
+        assert_eq!(exit, 0, "{stderr}");
+        let at = if both {
+            "queries/private/two_mine.sql"
+        } else {
+            TWO
+        };
+        assert!(
+            e.sent().contains(at),
+            "{how}: {at} never left: {}",
+            e.sent()
+        );
+        assert!(!e.sent().contains(OWN));
+    }
+}

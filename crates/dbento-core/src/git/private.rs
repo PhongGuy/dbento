@@ -594,6 +594,19 @@ pub(crate) fn unsent(binding: &Binding, opts: &GitOptions) -> Result<Option<Held
     Ok(Some(HeldBack { files, stand }).filter(|held| !held.files.is_empty()))
 }
 
+/// Stages the file at `path`, which the user has chosen for the team, where an entry would hold it
+/// back otherwise. One that a rule hides stays as it is.
+pub(crate) fn stage(dir: &Path, path: &[u8], opts: &GitOptions) -> Result<(), SyncError> {
+    if read(dir, opts)?.answer(path).is_none() {
+        return Ok(());
+    }
+    if sendable(dir, opts)?.iter().any(|new| new == path) {
+        let list = pathspec_file([path])?;
+        local(&with_paths(&["add"], &list), dir, opts)?;
+    }
+    Ok(())
+}
+
 /// The team's branch as last fetched or pushed.
 fn team_ref(binding: &Binding) -> String {
     format!("refs/remotes/origin/{}", binding.branch)
