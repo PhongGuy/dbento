@@ -50,19 +50,28 @@ fn press(
     at: Bounds<Pixels>,
     modifiers: Modifiers,
 ) -> [gpui_kit::PlatformInput; 2] {
+    presses(button, at, modifiers, 1)
+}
+/// The press and release that end `click_count` quick clicks.
+fn presses(
+    button: MouseButton,
+    at: Bounds<Pixels>,
+    modifiers: Modifiers,
+    click_count: usize,
+) -> [gpui_kit::PlatformInput; 2] {
     let position = at.center();
     let down = MouseDownEvent {
         button,
         position,
         modifiers,
-        click_count: 1,
+        click_count,
         first_mouse: false,
     };
     let up = MouseUpEvent {
         button,
         position,
         modifiers,
-        click_count: 1,
+        click_count,
     };
     [down.to_platform_input(), up.to_platform_input()]
 }
@@ -569,4 +578,179 @@ fn the_cursor_reads_its_row_before_the_pane_has_caught_up(cx: &mut TestAppContex
         seen.iter().all(|s| (s.0, s.1) == (Some(1), true)),
         "{seen:?}"
     );
+}
+
+fn dispatch(cx: &mut TestAppContext, o: &Opened, input: gpui_kit::PlatformInput) {
+    cx.update_window(o.win, |_, w, cx| w.dispatch_event(input, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+/// Lets the rows of `sql` land and the pane hear of it, then sends `inputs` to the frame before.
+fn undrawn(cx: &mut TestAppContext, o: &Opened, sql: &str, inputs: [gpui_kit::PlatformInput; 2]) {
+    let (m, win) = (o.model(cx), o.win);
+    let waiting = Rc::new(RefCell::new(Some(inputs)));
+    let left = Rc::clone(&waiting);
+    let landed = cx.update(|cx| {
+        cx.observe(&m, move |m, cx| {
+            if m.read(cx).results()[0].store.unplaced() > 0 {
+                return;
+            }
+            let Some(inputs) = waiting.borrow_mut().take() else {
+                return;
+            };
+            // A test draws once no effect is left, so this runs after the pane's and before that.
+            cx.defer(move |cx| {
+                cx.defer(move |cx| {
+                    cx.defer(move |cx| {
+                        win.update(cx, |_, w, cx| {
+                            for input in inputs {
+                                w.dispatch_event(input, cx);
+                            }
+                        })
+                        .unwrap();
+                    });
+                });
+            });
+        })
+    });
+    m.update(cx, |m, cx| bring(m, sql, cx));
+    cx.run_until_parked();
+    drop(landed);
+    assert!(left.borrow().is_none(), "the rows land");
+}
+
+/// Every press here meets a frame drawn before the rows landed above.
+#[gpui_kit::test]
+fn a_press_takes_the_row_that_was_drawn_under_it(cx: &mut TestAppContext) {
+    let secondary = cx.update(|cx| Modifiers::secondary_key(cx));
+    let plain = Modifiers::default();
+    let o = sorted(cx);
+    let at = bounds(cx, &o, cell(1, 1));
+    undrawn(cx, &o, ABOVE, press(MouseButton::Left, at, plain));
+    assert_eq!(copied(cx, &o).as_deref(), Some("bob"));
+    assert_eq!(selection(cx, &o), TableSelection::Cell(2, 2));
+
+    let o = sorted(cx);
+    click(cx, &o, 0, 1, plain);
+    let at = bounds(cx, &o, cell(2, 1));
+    let shift = press(MouseButton::Left, at, Modifiers::shift());
+    undrawn(cx, &o, ABOVE, shift);
+    assert_eq!(copied(cx, &o).as_deref(), Some("ann\nbob\nJoanna"));
+
+    let o = sorted(cx);
+    click(cx, &o, 0, 1, plain);
+    let at = bounds(cx, &o, cell(2, 1));
+    undrawn(cx, &o, ABOVE, press(MouseButton::Left, at, secondary));
+    let rows = copied(cx, &o).expect("two whole rows");
+    assert!(rows.contains("ann") && rows.contains("Joanna"), "{rows}");
+    assert!(!rows.contains("bob") && !rows.contains("Zed"), "{rows}");
+
+    let o = sorted(cx);
+    let at = bounds(cx, &o, cell(1, 1));
+    undrawn(cx, &o, ABOVE, press(MouseButton::Right, at, plain));
+    click_id(cx, o.win, "grid-menu-copy");
+    assert_eq!(clipboard(cx).as_deref(), Some("bob"));
+}
+
+#[gpui_kit::test]
+fn a_scrolled_press_takes_the_row_that_was_drawn_under_it(cx: &mut TestAppContext) {
+    let o = long(cx);
+    let pitch = drawn_at(cx, &o, 1) - drawn_at(cx, &o, 0);
+    for (button, row) in [(MouseButton::Left, 25), (MouseButton::Right, 36)] {
+        scroll_to(cx, &o, (5. - row as f32) * pitch);
+        let at = bounds(cx, &o, cell(row, 0));
+        undrawn(cx, &o, TEN_ABOVE, press(button, at, Modifiers::default()));
+        assert_eq!(selection(cx, &o), TableSelection::Cell(row + 10, 1));
+    }
+}
+
+/// Rows land and are drawn while the button is down: at the top another row comes under the
+/// pointer, further down the same row gets another place.
+#[gpui_kit::test]
+fn rows_landing_during_a_click_do_not_take_it(cx: &mut TestAppContext) {
+    let o = long(cx);
+    let pitch = drawn_at(cx, &o, 1) - drawn_at(cx, &o, 0);
+    for (y, row) in [(0., 5), (-20. * pitch, 25)] {
+        scroll_to(cx, &o, y);
+        let at = bounds(cx, &o, cell(row, 0));
+        let [down, up] = press(MouseButton::Left, at, Modifiers::default());
+        dispatch(cx, &o, down);
+        land(cx, &o, TEN_ABOVE);
+        bounds(cx, &o, "result-grid");
+        dispatch(cx, &o, up);
+        assert_eq!(selection(cx, &o), TableSelection::Cell(row + 10, 1));
+    }
+}
+
+/// Right of the last column a press picks the whole row, as it does on a cell already picked.
+#[gpui_kit::test]
+fn a_press_that_picks_a_whole_row_follows_too(cx: &mut TestAppContext) {
+    let o = long(cx);
+    let cell_at = bounds(cx, &o, cell(5, 0));
+    let grid = bounds(cx, &o, "result-grid");
+    let mut beside = cell_at;
+    beside.origin.x = grid.right() - px(60.);
+    assert!(beside.left() > cell_at.right(), "room beside the column");
+    let plain = Modifiers::default();
+    let [down, up] = press(MouseButton::Left, beside, plain);
+    dispatch(cx, &o, down);
+    land(cx, &o, TEN_ABOVE);
+    bounds(cx, &o, "result-grid");
+    dispatch(cx, &o, up);
+    assert_eq!(selection(cx, &o), TableSelection::Row(15));
+
+    let o = long(cx);
+    undrawn(cx, &o, TEN_ABOVE, press(MouseButton::Left, beside, plain));
+    assert_eq!(selection(cx, &o), TableSelection::Row(15));
+
+    let o = long(cx);
+    click(cx, &o, 5, 0, plain);
+    let [down, up] = press(MouseButton::Left, cell_at, plain);
+    dispatch(cx, &o, down);
+    land(cx, &o, TEN_ABOVE);
+    bounds(cx, &o, "result-grid");
+    dispatch(cx, &o, up);
+    assert_eq!(selection(cx, &o), TableSelection::Row(15));
+}
+
+#[gpui_kit::test]
+fn a_double_click_opens_the_note_on_the_row_drawn_under_it(cx: &mut TestAppContext) {
+    let o = sorted(cx);
+    click(cx, &o, 1, 1, Modifiers::default());
+    let at = bounds(cx, &o, cell(1, 1));
+    let second = presses(MouseButton::Left, at, Modifiers::default(), 2);
+    undrawn(cx, &o, ABOVE, second);
+    assert_eq!(selection(cx, &o), TableSelection::Cell(2, 2));
+    assert!(
+        present(cx, o.win, "readonly-note"),
+        "the double-click is heard"
+    );
+}
+
+#[gpui_kit::test]
+fn rows_landing_during_a_click_on_a_header_do_not_stop_its_sort(cx: &mut TestAppContext) {
+    let o = long(cx);
+    let at = bounds(cx, &o, ("result-col", 0usize));
+    let [down, up] = press(MouseButton::Left, at, Modifiers::default());
+    dispatch(cx, &o, down);
+    land(cx, &o, TEN_ABOVE);
+    bounds(cx, &o, "result-grid");
+    dispatch(cx, &o, up);
+    let sort = o
+        .model(cx)
+        .read_with(cx, |m, _| m.results()[0].store.local_sort());
+    assert_eq!(sort, Some((0, true)));
+}
+
+/// The picked cell has moved to the place where the press finds another row still drawn; to the
+/// kit that was a second click on it, which picks the row.
+#[gpui_kit::test]
+fn a_click_beside_a_picked_cell_that_moved_picks_a_cell(cx: &mut TestAppContext) {
+    let o = sorted(cx);
+    click(cx, &o, 0, 1, Modifiers::default());
+    let at = bounds(cx, &o, cell(1, 1));
+    let click = press(MouseButton::Left, at, Modifiers::default());
+    undrawn(cx, &o, ABOVE, click);
+    assert_eq!(selection(cx, &o), TableSelection::Cell(2, 2));
+    assert_eq!(copied(cx, &o).as_deref(), Some("bob"));
 }

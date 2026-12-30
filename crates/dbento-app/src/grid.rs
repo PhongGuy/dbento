@@ -13,14 +13,15 @@ use dbento_core::{
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::actions::{SelectNextColumn, SelectPrevColumn};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::table::{Column, TableDelegate, TableSelection, TableState};
+use gpui_kit::component::table::{Column, TableDelegate, TableEvent, TableSelection, TableState};
 use gpui_kit::component::{ActiveTheme as _, Size, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, Edges, Entity, Focusable as _, FontWeight,
     InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, ParentElement, Pixels, Role, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, TestSupportExt, Window, canvas, div, fill, point, px, size,
+    MouseMoveEvent, ParentElement, Pixels, Role, ScrollHandle, ScrollStrategy, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, TestSupportExt, Window, canvas, div, fill, point,
+    px, size,
 };
 
 use crate::ai_settings::clip_error;
@@ -539,6 +540,95 @@ fn modifier_click(
     cx.notify();
 }
 
+/// A row as the grid drew it. Rows land between frames, and a press is meant for the row that was
+/// on screen, whichever table row it is by then.
+#[derive(Clone, Copy)]
+struct DrawnRow {
+    run: u64,
+    stmt: usize,
+    row: usize,
+    /// None for an inserted row, which keeps its table row.
+    loaded: Option<u64>,
+}
+
+/// Answers a press on the cell at `col` of `drawn`. The kit picks on the release, by a table row
+/// that others may have taken since, so the press picks and stops there: a release alone is
+/// nothing to the kit.
+fn press_cell(
+    table: &mut TableState<ResultsDelegate>,
+    drawn: Option<DrawnRow>,
+    col: usize,
+    e: &MouseDownEvent,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultsDelegate>>,
+) {
+    let grid = table.delegate();
+    let Some(row) = drawn.and_then(|drawn| grid.row_now(drawn, cx)) else {
+        cx.stop_propagation();
+        return;
+    };
+    // The open editor's cell keeps its presses, which place the caret and select text.
+    let full = grid.data(col, cx).map_or(0, |data| data + 1);
+    if (grid.editing.as_ref()).is_some_and(|(r, c, _)| (*r, *c) == (row, full)) {
+        return;
+    }
+    if e.modifiers.shift || e.modifiers.secondary(cx) {
+        modifier_click(table, row, col, e.modifiers, window, cx);
+        return;
+    }
+    cx.stop_propagation();
+    window.focus(&table.focus_handle(cx), cx);
+    let grid = table.delegate_mut();
+    grid.range = None;
+    let pinned = grid.menu_cell.take().is_some();
+    // As the kit has it: a second click on the picked cell picks its row, a double one opens it.
+    let double = e.click_count == 2;
+    if !pinned && !double && table.selected_cell() == Some((row, col)) {
+        pick_row(table, row, cx);
+        return;
+    }
+    table.set_selected_cell(row, col, cx);
+    (table.vertical_scroll_handle).scroll_to_item(row, ScrollStrategy::Center);
+    table.scroll_to_col(col, cx);
+    if double {
+        cx.emit(TableEvent::DoubleClickedCell(row, col));
+    }
+}
+
+/// Answers a press on `drawn` beside its cells, which picks the whole row.
+fn press_row(
+    table: &mut TableState<ResultsDelegate>,
+    drawn: Option<DrawnRow>,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultsDelegate>>,
+) {
+    let grid = table.delegate();
+    let row = drawn.and_then(|drawn| grid.row_now(drawn, cx));
+    // A press in the open editor passes its cell and comes here.
+    if row.is_some_and(|row| grid.editing.as_ref().is_some_and(|(r, ..)| *r == row)) {
+        return;
+    }
+    cx.stop_propagation();
+    window.focus(&table.focus_handle(cx), cx);
+    if let Some(row) = row {
+        pick_row(table, row, cx);
+    }
+}
+
+/// Selects table row `row` and brings a cut-off one into view at the edge it is cut off by.
+fn pick_row(
+    table: &mut TableState<ResultsDelegate>,
+    row: usize,
+    cx: &mut Context<TableState<ResultsDelegate>>,
+) {
+    let edge = match table.selected_row() {
+        Some(before) if row <= before => ScrollStrategy::Top,
+        _ => ScrollStrategy::Bottom,
+    };
+    table.set_selected_row(row, cx);
+    table.vertical_scroll_handle.scroll_to_item(row, edge);
+}
+
 /// How far either side of a header boundary the divider takes the hover colour, matching
 /// the kit's resize band.
 const DIVIDER_REACH: Pixels = px(4.);
@@ -672,6 +762,38 @@ impl ResultsDelegate {
             self.model.read(cx).grid_row(row)
         } else {
             GridRow::Loaded(row as u64)
+        }
+    }
+
+    /// What a press on table row `row` of the frame being drawn is meant for.
+    fn drawn_row(&self, row: usize, cx: &App) -> Option<DrawnRow> {
+        let loaded = match self.grid_row(row, cx) {
+            GridRow::Loaded(shown) => Some(self.store(cx)?.loaded_row(shown)?),
+            GridRow::Inserted(_) => None,
+        };
+        Some(DrawnRow {
+            run: self.model.read(cx).run_id(),
+            stmt: self.stmt,
+            row,
+            loaded,
+        })
+    }
+
+    /// The table row that shows `drawn` now; None once a run, another result or a filter took it
+    /// away.
+    fn row_now(&self, drawn: DrawnRow, cx: &App) -> Option<usize> {
+        let m = self.model.read(cx);
+        if (drawn.run, drawn.stmt) != (m.run_id(), self.stmt) {
+            return None;
+        }
+        let inserted = if self.stmt == 0 {
+            m.edits().inserted()
+        } else {
+            0
+        };
+        match drawn.loaded {
+            Some(loaded) => Some(self.store(cx)?.shown_row(loaded)? as usize + inserted),
+            None => Some(drawn.row).filter(|&row| row < inserted),
         }
     }
 
@@ -872,6 +994,23 @@ impl TableDelegate for ResultsDelegate {
             .children(self.field_out_of_view(window, cx))
     }
 
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let drawn = self.drawn_row(row_ix, cx);
+        // A layer under the cells: its press is over before the kit's row hears of it.
+        let beside = div().absolute().inset_0().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |table, _: &MouseDownEvent, window, cx| {
+                press_row(table, drawn, window, cx);
+            }),
+        );
+        div().id(("row", row_ix)).child(beside)
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
@@ -885,18 +1024,20 @@ impl TableDelegate for ResultsDelegate {
         // Targets and the editor count every column, hidden ones included.
         let full = self.data(col_ix, cx).map_or(0, |d| d + 1);
         let menu_target = Rc::clone(&self.menu_target);
+        let drawn = self.drawn_row(row_ix, cx);
         let target = cell_layer()
-            .on_mouse_down(MouseButton::Right, move |_, _, _| {
-                menu_target.set(GridTarget::Cell(row_ix, full));
-            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |table, _: &MouseDownEvent, _, cx| {
+                    if let Some(row) = drawn.and_then(|d| table.delegate().row_now(d, cx)) {
+                        menu_target.set(GridTarget::Cell(row, full));
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |table, e: &MouseDownEvent, window, cx| {
-                    // Shift+click inside the open editor selects its text instead.
-                    let editing = table.delegate().editing.as_ref();
-                    if editing.is_none_or(|(r, c, _)| (*r, *c) != (row_ix, full)) {
-                        modifier_click(table, row_ix, col_ix, e.modifiers, window, cx);
-                    }
+                    press_cell(table, drawn, col_ix, e, window, cx);
                 }),
             );
         let (mono, mono_size) = settings::grid_font(cx);
