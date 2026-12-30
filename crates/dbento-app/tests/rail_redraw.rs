@@ -1,7 +1,8 @@
 //! The side bar redraws by itself: these tests read the frame the window drew, never force one.
 use crate::support::opened;
-use crate::support::rail::{Bar, activate, bar, bounds, card_as_drawn};
+use crate::support::rail::{Bar, CARD, activate, bar, bounds, card_as_drawn};
 use dbento_app::rail::card::HOVER_DELAY;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AppContext as _, Focusable as _, InputEvent as _, MouseMoveEvent, TestAppContext,
@@ -91,4 +92,36 @@ fn a_hover_card_goes_in_the_frame_that_moves_its_icon(cx: &mut TestAppContext) {
     b.hovered(cx, "rail-settings");
     cx.simulate_window_resize(b.win, size(px(600.), px(400.)));
     assert_eq!(card_as_drawn(cx, b.win), None);
+}
+
+#[gpui_kit::test]
+fn a_dialog_opening_as_the_window_returns_gives_the_card_back(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    activate(cx, o.win);
+    let rail = o.shell.read_with(cx, |s, _| s.rail().clone());
+    cx.update_window(o.win, |_, w, cx| rail.focus_handle(cx).focus(w, cx))
+        .unwrap();
+    cx.simulate_keystrokes(o.win, "down");
+    VisualTestContext::from_window(o.win, cx).deactivate_window();
+    let _opens = cx
+        .update_window(o.win, |_, w, cx| {
+            rail.update(cx, |_, cx| {
+                cx.observe_window_activation(w, |_, w, cx| {
+                    if w.is_window_active() {
+                        w.open_dialog(cx, |d, _, _| d.title("Modal"));
+                    }
+                })
+            })
+        })
+        .unwrap();
+    activate(cx, o.win);
+    let open = |cx: &mut TestAppContext| {
+        cx.update_window(o.win, |_, w, cx| w.has_active_dialog(cx))
+            .unwrap()
+    };
+    assert!(open(cx));
+    cx.simulate_keystrokes(o.win, "escape");
+    assert!(!open(cx));
+    let card = crate::support::label_of(cx, o.win, CARD);
+    assert_eq!(card.as_deref(), Some("Saved queries"), "the focus moved");
 }

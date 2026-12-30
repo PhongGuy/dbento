@@ -234,10 +234,18 @@ impl Rail {
         // Interceptors hear the keys of every window, and before any binding takes them.
         let (view, home) = (cx.weak_entity(), window.window_handle());
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle() == home && !window.has_active_dialog(cx) {
-                view.update(cx, |this, cx| this.key_went_down(event, cx))
-                    .ok();
+            if window.window_handle() != home {
+                return;
             }
+            let dialog = window.has_active_dialog(cx);
+            view.update(cx, |this, cx| {
+                // The focus may have moved before gpui told of it, so any key ends the return.
+                this.returning = None;
+                if !dialog {
+                    this.key_went_down(event, cx);
+                }
+            })
+            .ok();
         });
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -293,8 +301,6 @@ impl Rail {
     }
 
     fn key_went_down(&mut self, event: &KeystrokeEvent, cx: &mut Context<Self>) {
-        // The focus may have moved before gpui told of it, so a key ends the return as well.
-        self.returning = None;
         let key = &event.keystroke;
         if key.key != "escape" || key.modifiers.modified() {
             self.change_card(cx, Card::key);
