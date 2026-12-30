@@ -47,7 +47,8 @@ fn logged() -> Vec<String> {
         log::set_logger(&LOG).unwrap();
         log::set_max_level(log::LevelFilter::Debug);
         log::debug!(target: "dbento_probe", "{CANARY}");
-        assert_eq!(std::mem::take(&mut *LOG.0.lock().unwrap()).len(), 1);
+        let caught = std::mem::take(&mut *LOG.0.lock().unwrap());
+        assert_eq!(caught.len(), 1, "the capture works");
     });
     LOG.0.lock().unwrap().clone()
 }
