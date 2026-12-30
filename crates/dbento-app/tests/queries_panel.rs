@@ -534,6 +534,33 @@ fn emptying_the_filter_clears_the_highlight(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn hiding_the_panel_clears_the_filter_and_the_highlight(cx: &mut TestAppContext) {
+    let p = shown(cx, &["queries/top.sql", "queries/lite/a.sql"]);
+    let reopen = |cx: &mut TestAppContext| {
+        for visible in [false, true] {
+            p.view.update(cx, |v, cx| v.set_visible(visible, cx));
+            cx.run_until_parked();
+        }
+    };
+    let all = ["[No connection]", "top.sql", "[lite]", "a.sql"];
+    p.type_in(cx, "lite");
+    // Showing it again while it shows, or a reload of the workspace, leaves both alone.
+    p.view.update(cx, |v, cx| v.set_visible(true, cx));
+    let again = Arc::new(Workspace::open(p.dir.path()).unwrap());
+    p.view.update(cx, |v, cx| v.set_workspace(again, cx));
+    assert_eq!(p.lines(cx), ["[lite]", "> a.sql"]);
+    assert_eq!(p.filter(cx), "lite");
+    reopen(cx);
+    assert_eq!(p.filter(cx), "");
+    assert_eq!(p.lines(cx), all);
+    p.focus_filter(cx);
+    press(cx, p.win, "down");
+    assert_eq!(p.lines(cx)[1], "> top.sql");
+    reopen(cx);
+    assert_eq!(p.lines(cx), all, "a highlight without a filter goes too");
+}
+
+#[gpui_kit::test]
 fn a_read_that_moves_the_highlighted_row_keeps_it_in_view(cx: &mut TestAppContext) {
     let files = many();
     let files: Vec<&str> = files.iter().map(String::as_str).collect();

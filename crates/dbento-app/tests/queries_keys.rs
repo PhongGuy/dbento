@@ -200,8 +200,8 @@ fn the_focus_moves_in_the_frames_the_window_draws_itself(cx: &mut TestAppContext
     assert!(typed("escape escape", "one").1.contains("one"), "Escape");
     assert_eq!(typed(KEYS, "b").0, "b");
     assert!(typed(KEYS, "two").1.contains("two"), "the key again");
-    // Closed with "b" in it, the filter still holds that.
-    assert_eq!(typed(KEYS, "c").0, "bc");
+    // Closed with "b" in it, the filter opens empty.
+    assert_eq!(typed(KEYS, "c").0, "c");
     let swapped = typed("secondary-shift-h", "three").1;
     assert!(swapped.contains("three"), "another panel");
 }

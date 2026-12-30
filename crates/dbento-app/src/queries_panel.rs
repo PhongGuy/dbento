@@ -12,9 +12,9 @@ use gpui_kit::component::input::{Escape, InputEvent, InputState, MoveDown, MoveU
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, ParentElement, Render, Role, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt,
     UniformListScrollHandle, Window, div, uniform_list,
 };
 
@@ -87,6 +87,7 @@ pub enum QueriesPanelEvent {
 pub struct QueriesPanel {
     // On the root, so the shell can tell whether the focus is anywhere inside.
     focus: FocusHandle,
+    window: AnyWindowHandle,
     workspace: Option<Arc<Workspace>>,
     filter: Entity<InputState>,
     // None until the first read ends, so the panel never claims there are no files too early.
@@ -128,6 +129,7 @@ impl QueriesPanel {
         });
         QueriesPanel {
             focus: cx.focus_handle(),
+            window: window.window_handle(),
             workspace: ws,
             filter,
             queries: None,
@@ -144,11 +146,22 @@ impl QueriesPanel {
         }
     }
 
-    /// Shows or hides the panel; showing it reads the folder, hidden it reads nothing.
+    /// Shows or hides the panel; showing it reads the folder, hidden it reads nothing. Hiding
+    /// clears the filter and the highlight, so an old filter never hides a file saved since.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let hidden = self.visible && !visible;
         self.visible = visible;
         if visible {
             self.refresh(cx);
+        }
+        if hidden {
+            // The box needs its window to change, which the caller may be holding right now.
+            let (panel, window) = (cx.weak_entity(), self.window);
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    panel.update(cx, |panel, cx| panel.clear_filter(window, cx))
+                });
+            });
         }
     }
 
@@ -288,6 +301,10 @@ impl QueriesPanel {
         if self.filter.read(cx).value().is_empty() {
             return cx.emit(QueriesPanelEvent::Close);
         }
+        self.clear_filter(window, cx);
+    }
+
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter.update(cx, |f, cx| f.set_value("", window, cx));
         // `set_value` emits no change, so the list catches up here.
         self.filter_changed(cx);

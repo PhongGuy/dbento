@@ -231,6 +231,30 @@ fn a_database_file_has_no_saved_queries(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_panel_opens_without_the_filter_it_was_closed_with(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    write(o.fx.dir.path(), "queries/lite/a.sql", "SELECT 1");
+    write(o.fx.dir.path(), "queries/lite/b.sql", "SELECT 2");
+    activate(cx, o.win);
+    // The icon hides the panel, and another panel takes its place.
+    for away in ["rail-queries", "history-toggle"] {
+        click_id(cx, o.win, "rail-queries");
+        let filter = o.shell.read_with(cx, |s, cx| {
+            s.queries_panel().unwrap().read(cx).filter_state().clone()
+        });
+        cx.update_window(o.win, |_, w, cx| filter.focus_handle(cx).focus(w, cx))
+            .unwrap();
+        cx.simulate_input(o.win, "b.sql");
+        assert_eq!(rows(cx, o.win), ["b.sql"]);
+        click_id(cx, o.win, away);
+        assert!(!present(cx, o.win, "queries-panel"));
+        click_id(cx, o.win, "rail-queries");
+        assert_eq!(rows(cx, o.win), ["a.sql", "b.sql"], "{away}");
+        click_id(cx, o.win, "rail-queries");
+    }
+}
+
+#[gpui_kit::test]
 fn the_close_button_stays_in_a_narrow_window(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     cx.simulate_window_resize(o.win, size(px(480.), px(320.)));
