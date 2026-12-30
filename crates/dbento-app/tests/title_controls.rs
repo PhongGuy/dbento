@@ -3,6 +3,7 @@
 use crate::support;
 use dbento_app::window_controls::{CloseAction, Controls, over_dialogs, over_kit};
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, IntoElement, ParentElement as _, Render, Role,
@@ -107,4 +108,28 @@ fn with_a_dialog_open_the_close_control_runs_the_close_flow(cx: &mut TestAppCont
         .update_window(win, |_, w, cx| w.has_active_dialog(cx))
         .unwrap();
     assert!(open, "the click did not land on the backdrop");
+}
+
+#[gpui_kit::test]
+fn a_press_on_the_close_control_leaves_the_focus_in_the_dialog(cx: &mut TestAppContext) {
+    let (win, closes) = host(cx);
+    let input = cx
+        .update_window(win, |_, w, cx| {
+            let input = cx.new(|cx| InputState::new(w, cx));
+            let shown = input.clone();
+            w.open_dialog(cx, move |d, _, _| d.title("Open").child(Input::new(&shown)));
+            input
+        })
+        .unwrap();
+    assert!(support::present(cx, win, "window-close"));
+    cx.update_window(win, |_, w, cx| {
+        input.update(cx, |i, cx| i.focus(w, cx));
+        w.render_frame(cx);
+        w.click("window-close", cx);
+        w.input("x", cx);
+    })
+    .unwrap();
+    assert_eq!(closes.get(), 1);
+    let text = input.read_with(cx, |i, _| i.value().to_string());
+    assert_eq!(text, "x", "typing still reaches the field");
 }
