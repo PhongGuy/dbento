@@ -12,11 +12,12 @@ use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AvailableSpace, Context, EventEmitter, FocusHandle, Focusable, FontWeight,
-    Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement, KeyDownEvent, KeystrokeEvent,
-    MouseMoveEvent, Orientation, ParentElement as _, Pixels, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Toggled, Window, canvas, deferred, div, point, px, size,
+    AnyElement, App, AvailableSpace, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement, KeyDownEvent,
+    KeystrokeEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent, Orientation,
+    ParentElement as _, Pixels, Point, Render, Role, ScrollEvent, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, TestSupportExt as _, Toggled,
+    Window, canvas, deferred, div, point, px, size,
 };
 
 use self::card::{Card, HOVER_DELAY};
@@ -172,6 +173,15 @@ pub struct Used(pub Entry);
 // Where each button is in the frame being drawn, filled at prepaint.
 type Spots = Rc<RefCell<Vec<(Entry, Hitbox)>>>;
 
+// Asks for the hitbox at `position`: `is_hovered` answers false after a key press.
+fn entry_at(spots: &Spots, position: Point<Pixels>, window: &Window) -> Option<Entry> {
+    let spots = spots.borrow();
+    let mut spots = spots.iter();
+    spots
+        .find(|(_, hitbox)| hitbox.is_hovered_at(position, window))
+        .map(|(entry, _)| *entry)
+}
+
 /// The side bar. One Tab stop, which remembers the last entry; the arrows, Home and End move
 /// within it, and a mouse press never moves the focus.
 pub struct Rail {
@@ -183,6 +193,9 @@ pub struct Rail {
     card: Card,
     // Ends the wait of the newest hover.
     timer: Option<Task<()>>,
+    // The entry that had the focus as the window became active, until gpui tells of it again.
+    returning: Option<usize>,
+    _activation: Subscription,
     _focused: [[Subscription; 2]; 6],
     _keys: Subscription,
 }
@@ -204,7 +217,8 @@ impl Rail {
             let entry = Entry::ALL[ix];
             let on = cx.on_focus(&focus[ix], window, move |this, window, cx| {
                 this.stop = ix;
-                if window.last_input_was_keyboard() {
+                let moved = this.returning.take() != Some(ix);
+                if moved && window.last_input_was_keyboard() {
                     this.card.focused(entry);
                 }
                 // The space between the groups is a child of the column too.
@@ -225,6 +239,16 @@ impl Rail {
                     .ok();
             }
         });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.returning = this.focus.iter().position(|focus| focus.is_focused(window));
+            } else {
+                this.change_card(cx, |card| {
+                    card.hide();
+                    card.lose_pointer();
+                });
+            }
+        });
         Self {
             shows: Shows::default(),
             focus,
@@ -232,6 +256,8 @@ impl Rail {
             scroll: ScrollHandle::new(),
             card: Card::default(),
             timer: None,
+            returning: None,
+            _activation: activation,
             _focused: focused,
             _keys: keys,
         }
@@ -245,6 +271,11 @@ impl Rail {
         }
     }
 
+    /// Hides the card, whether hover or focus put it up. For the moment a panel opens.
+    pub fn hide_card(&mut self, cx: &mut Context<Self>) {
+        self.change_card(cx, Card::hide);
+    }
+
     // Every event reaches the card through here, so the bar redraws only when the card changed.
     fn change_card<R>(&mut self, cx: &mut Context<Self>, event: impl FnOnce(&mut Card) -> R) -> R {
         let before = self.card.shown();
@@ -256,6 +287,8 @@ impl Rail {
     }
 
     fn key_went_down(&mut self, event: &KeystrokeEvent, cx: &mut Context<Self>) {
+        // The focus may have moved before gpui told of it, so a key ends the return as well.
+        self.returning = None;
         let key = &event.keystroke;
         if key.key != "escape" || key.modifiers.modified() {
             self.change_card(cx, Card::key);
@@ -264,22 +297,7 @@ impl Rail {
         }
     }
 
-    // Asks for the hitbox at the pointer's place: `is_hovered` answers false after a key press.
-    fn pointer_moved(
-        &mut self,
-        spots: &Spots,
-        event: &MouseMoveEvent,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        if event.pressed_button.is_some() {
-            return;
-        }
-        let over = spots
-            .borrow()
-            .iter()
-            .find(|(_, hitbox)| hitbox.is_hovered_at(event.position, window))
-            .map(|(entry, _)| *entry);
+    fn pointer_on(&mut self, over: Option<Entry>, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         if let Some(ticket) = self.change_card(cx, |card| card.pointer(over, now)) {
             self.timer = Some(cx.spawn(async move |this, cx| {
@@ -403,12 +421,35 @@ impl Render for Rail {
         let moved = cx.listener({
             let spots = Rc::clone(&spots);
             move |this, event: &MouseMoveEvent, window, cx| {
-                this.pointer_moved(&spots, event, window, cx);
+                if event.pressed_button.is_none() {
+                    this.pointer_on(entry_at(&spots, event.position, window), cx);
+                }
+            }
+        });
+        let left = cx.listener(|this, _: &MouseExitEvent, _, cx| this.pointer_on(None, cx));
+        let scrolled = cx.listener(|this, _: &ScrollEvent, _, cx| this.hide_card(cx));
+        let pressed = cx.listener({
+            let spots = Rc::clone(&spots);
+            move |this, event: &MouseDownEvent, window, cx| {
+                // Before any button's own focus listener, so the caret stays where it was.
+                window.prevent_default();
+                let on = entry_at(&spots, event.position, window);
+                this.change_card(cx, |card| card.press(on));
             }
         });
         let listen = canvas(
-            |_, _, _| {},
-            move |_, (), window, _| {
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, bar, window, _| {
+                window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
+                    if phase.capture() {
+                        left(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    if phase.capture() && bar.should_handle_scroll(window) {
+                        scrolled(event, window, cx);
+                    }
+                });
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase.capture() {
                         moved(event, window, cx);
@@ -430,10 +471,8 @@ impl Render for Rail {
             }
             column = column.child(self.button(ix, entry, &spots, window, cx));
         }
-        let card = self
-            .card
-            .shown()
-            .map(|(entry, _)| card_beside(entry, face(entry, &self.shows, cx), spots, cx));
+        let shown = self.card.shown();
+        let body = shown.map(|(entry, _)| card_body(face(entry, &self.shows, cx), cx));
         div()
             .id("rail")
             .role(Role::Toolbar)
@@ -443,19 +482,16 @@ impl Render for Rail {
             .flex_none()
             .w(WIDTH)
             .h_full()
-            // Before any button's own focus listener, so a press leaves the caret where it was.
-            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .capture_any_mouse_down(pressed)
             .on_key_down(cx.listener(Self::walk))
             // First, so its listeners run before those of the scrolled column.
-            .child(listen.absolute().size_0())
+            .child(listen.absolute().inset_0())
             .child(column.scrolls_with(ScrollbarAxis::Vertical, &self.scroll))
-            .children(card)
+            .child(card_beside(body, spots, cx.entity()))
     }
 }
 
-// The card of `entry`, to the right of its icon. Deferred and laid out at prepaint, when `spots`
-// holds the places of this frame.
-fn card_beside(entry: Entry, face: Face, spots: Spots, cx: &App) -> impl IntoElement + use<> {
+fn card_body(face: Face, cx: &App) -> impl IntoElement + Styled + use<> {
     let theme = cx.theme();
     let keys = face.keys.map(|keys| {
         let text = SharedString::from(chip_keys(&keys));
@@ -489,7 +525,7 @@ fn card_beside(entry: Entry, face: Face, spots: Spots, cx: &App) -> impl IntoEle
             .test_support()
             .child(waiting)
     });
-    let body = div()
+    div()
         .id("rail-card")
         .role(Role::Tooltip)
         .aria_label(face.name)
@@ -508,13 +544,31 @@ fn card_beside(entry: Entry, face: Face, spots: Spots, cx: &App) -> impl IntoEle
         .shadow_md()
         .child(title)
         .child(line)
-        .children(waiting);
+        .children(waiting)
+}
+
+// Puts the card to the right of its icon. Deferred and laid out at prepaint, when `spots` holds
+// the places of this frame; there without a card too, since a wait also ends as its icon moves.
+fn card_beside<B: IntoElement + Styled + 'static>(
+    body: Option<B>,
+    spots: Spots,
+    rail: Entity<Rail>,
+) -> impl IntoElement + use<B> {
     let place = move |_, window: &mut Window, cx: &mut App| {
-        let icon = spots
-            .borrow()
-            .iter()
-            .find(|(at, _)| *at == entry)
-            .map(|(_, hitbox)| hitbox.bounds.intersect(&hitbox.content_mask.bounds))?;
+        let spots = spots.borrow();
+        let spot = |entry| {
+            let (_, hitbox) = spots.iter().find(|(at, _)| *at == entry)?;
+            Some(hitbox.bounds.intersect(&hitbox.content_mask.bounds))
+        };
+        let shown = rail.update(cx, |rail, _| {
+            let under = rail.card.hovered().and_then(spot);
+            if under.is_some_and(|icon| !icon.contains(&window.mouse_position())) {
+                rail.card.lose_pointer();
+            }
+            rail.card.shown()
+        });
+        let ((entry, _), body) = shown.zip(body)?;
+        let icon = spot(entry)?;
         // Never wider than the room beside the icon, or it would be pushed over the icon.
         let room = content_size(window).width - icon.right() - CARD_OFFSET - CARD_MARGIN;
         let wide = CARD_WIDTH.min(room);

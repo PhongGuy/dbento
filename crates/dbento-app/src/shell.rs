@@ -1760,6 +1760,9 @@ impl Shell {
     // saved kind as closed, since neither is ever restored.
     fn set_dock(&mut self, dock: Dock, cx: &mut Context<Self>) {
         self.dock = dock;
+        if dock != Dock::Closed {
+            self.rail.update(cx, Rail::hide_card);
+        }
         let (history, inspector, value) = (
             dock == Dock::History,
             dock == Dock::Inspector,

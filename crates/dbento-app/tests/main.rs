@@ -258,6 +258,7 @@ mod quit_save;
 mod quit_signals;
 mod rail;
 mod rail_card;
+mod rail_card_ends;
 mod rail_state;
 mod readonly_note;
 mod recent_tabs;
