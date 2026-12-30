@@ -488,12 +488,14 @@ impl Notebook {
     pub(super) fn open(dir: &Path, opts: &GitOptions) -> Result<Notebook, SyncError> {
         let path = place(dir, opts)?;
         let lock = path.with_extension("lock");
-        let lock = hold(&lock, opts).map_err(|e| match e {
-            SyncError::Io(e) => SyncError::PrivateNote {
+        let lock = hold(&lock, opts).map_err(|e| {
+            let SyncError::Io(e) = &e else {
+                return e;
+            };
+            SyncError::PrivateNote {
                 path: path.clone(),
                 why: NoteTrouble::Unwritable(e.to_string()),
-            },
-            e => e,
+            }
         })?;
         let note = load(&path)?;
         Ok(Notebook {

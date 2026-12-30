@@ -39,6 +39,15 @@ async fn a_sync_and_the_status_name_what_stays_here_until_the_advice_is_followed
     e.write(".gitignore", "*.db\n");
     let (code, stdout, stderr) = e.run(Some(&e.tok), &["sync"]).await;
     assert_eq!((code, &*stdout), (0, "synced acme/shared\n"), "{stderr}");
+    // The line is gone, but nobody has said that the file it kept here goes.
+    let sent = git(
+        &e.ws,
+        &["ls-tree", "-r", "--name-only", "origin/main", "queries"],
+    );
+    assert!(!sent.contains("new.sql"), "{sent}");
+    git(&e.ws, &["add", "-f", "queries/new.sql"]);
+    let (code, stdout, stderr) = e.run(Some(&e.tok), &["sync"]).await;
+    assert_eq!((code, &*stdout), (0, "synced acme/shared\n"), "{stderr}");
     assert_eq!(e.origin_show("queries/new.sql"), "select 1;\n");
     let status = e.run(Some(&e.tok), &["status"]).await.1;
     assert!(
