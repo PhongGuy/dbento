@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use dbento_core::{Engine, ExecuteError, History, HistoryEntry, HistoryFilter, HistoryOutcome};
 use gpui_kit::{App, AppContext as _, Context, Task};
 
+use crate::quit_save::{Job, report};
 use crate::runner::{StatementEnd, StopReason};
 use crate::tab_model::Aftermath;
 
@@ -56,6 +57,18 @@ impl HistoryLog {
                     cx.notify();
                 }
             });
+        })
+    }
+
+    /// Writes whatever is queued when it runs, after any write already under way.
+    pub(crate) fn flush_job(&self) -> Job {
+        let (path, history, queue) = (
+            self.path.clone(),
+            Arc::clone(&self.history),
+            Arc::clone(&self.queue),
+        );
+        Box::new(move || {
+            write_queue(&path, &history, &queue);
         })
     }
 
@@ -148,6 +161,10 @@ fn write_queue(
 ) -> u64 {
     let mut slot = lock(history);
     let entries = std::mem::take(&mut *lock(queue));
+    // Nothing queued opens no file, which opening would create.
+    if entries.is_empty() {
+        return 0;
+    }
     let Some(h) = opened(path, &mut slot) else {
         return 0;
     };
@@ -158,7 +175,7 @@ fn write_queue(
             Ok(()) => written += 1,
             Err(e) if !warned => {
                 warned = true;
-                eprintln!("dbento: cannot write the query history: {e}");
+                report(&format!("cannot write the query history: {e}"));
             }
             Err(_) => {}
         }
@@ -171,7 +188,7 @@ fn opened<'a>(path: &std::path::Path, slot: &'a mut Option<History>) -> Option<&
     if slot.is_none() {
         match History::open(path) {
             Ok(h) => *slot = Some(h),
-            Err(e) => eprintln!("dbento: cannot write the query history: {e}"),
+            Err(e) => report(&format!("cannot write the query history: {e}")),
         }
     }
     slot.as_mut()

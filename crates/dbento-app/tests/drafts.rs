@@ -137,6 +137,37 @@ fn a_superseded_write_does_nothing() {
     assert_eq!(sqls(&drafts.load(Path::new("/ws"))), ["SELECT 2"]);
 }
 
+#[test]
+fn a_draft_already_on_disk_is_not_written_again() {
+    let (_dir, drafts) = store();
+    let slot = DraftSlot::new(drafts.clone(), Drafts::new_id());
+    let at = |saved_at_ms, sql: &str, label| {
+        let d = draft(slot.id(), sql).with_label(label);
+        Draft { saved_at_ms, ..d }
+    };
+    let on_disk = || drafts.load(Path::new("/ws")).pop();
+    let first = at(1, "SELECT 1", None);
+    slot.write_later(first.clone())().unwrap();
+    slot.write_later(at(2, "SELECT 1", None))().unwrap();
+    assert_eq!(on_disk(), Some(first), "the same text");
+    // Any change is written, and so is the same draft once its file is gone or is another's.
+    for d in [
+        at(3, "SELECT 2", None),
+        at(4, "SELECT 2", Some("named")),
+        at(5, "SELECT 2", None),
+    ] {
+        slot.write_later(d.clone())().unwrap();
+        assert_eq!(on_disk(), Some(d));
+    }
+    let path = drafts.path_of(slot.id()).unwrap();
+    fs::write(&path, "{").unwrap();
+    slot.write_later(at(6, "SELECT 2", None))().unwrap();
+    assert_eq!(on_disk(), Some(at(6, "SELECT 2", None)), "a broken file");
+    fs::remove_file(&path).unwrap();
+    slot.write_later(at(7, "SELECT 2", None))().unwrap();
+    assert_eq!(on_disk(), Some(at(7, "SELECT 2", None)), "a missing file");
+}
+
 #[cfg(unix)]
 #[test]
 fn load_skips_a_fifo_without_blocking() {

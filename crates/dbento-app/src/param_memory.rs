@@ -1,16 +1,22 @@
 //! The query parameter values a tab or file was last run with, kept for this process only.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dbento_core::ParamValues;
 use gpui_kit::Global;
 
-/// What a set of values is remembered under: a saved file's path, or an unsaved tab's id.
+/// What a set of values is remembered under: a file in one workspace, or an unsaved tab's id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MemoryKey {
-    /// The file a tab is bound to.
-    File(PathBuf),
+    /// The file a tab is bound to, in the workspace it was opened in: another workspace may hold
+    /// the same path, or open the same outside script, against another database.
+    File {
+        /// The workspace folder.
+        workspace: PathBuf,
+        /// The saved query's path in it, or an outside script's own.
+        path: PathBuf,
+    },
     /// An unbound tab, by its entity id.
     Tab(u64),
 }
@@ -47,6 +53,23 @@ impl ParamMemory {
             self.values.insert(to, values);
         }
     }
+
+    /// The files under folder `from` of `workspace` were moved to under `to`: their values go
+    /// along, so a new file at an old path is offered none.
+    pub fn folder_moved(&mut self, workspace: &Path, from: &Path, to: &Path) {
+        let moved = |key: &MemoryKey| match key {
+            MemoryKey::File { workspace: w, path } if w == workspace => {
+                let path = to.join(path.strip_prefix(from).ok()?);
+                let workspace = w.clone();
+                Some((key.clone(), MemoryKey::File { workspace, path }))
+            }
+            MemoryKey::File { .. } | MemoryKey::Tab(_) => None,
+        };
+        let moves: Vec<_> = self.values.keys().filter_map(moved).collect();
+        for (old, new) in moves {
+            self.moved(&old, new);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -57,6 +80,12 @@ mod tests {
         let mut p = ParamValues::default();
         p.set(ParamName::Named(name.into()), ParamValue::Text(v.into()));
         p
+    }
+    fn file() -> MemoryKey {
+        MemoryKey::File {
+            workspace: "/w".into(),
+            path: "queries/lite/q.sql".into(),
+        }
     }
     #[test]
     fn values_come_back_per_key_and_merge() {
@@ -79,7 +108,7 @@ mod tests {
     #[test]
     fn a_move_carries_the_values_to_the_new_key() {
         let mut m = ParamMemory::default();
-        let file = MemoryKey::File("queries/lite/q.sql".into());
+        let file = file();
         m.remember(file.clone(), &one(":a", "old"));
         m.remember(MemoryKey::Tab(1), &one(":a", "1"));
         m.moved(&MemoryKey::Tab(1), file.clone());
@@ -89,7 +118,7 @@ mod tests {
     #[test]
     fn a_move_onto_the_same_key_keeps_the_values() {
         let mut m = ParamMemory::default();
-        let file = MemoryKey::File("queries/lite/q.sql".into());
+        let file = file();
         m.remember(file.clone(), &one(":a", "1"));
         m.moved(&file, file.clone());
         assert_eq!(

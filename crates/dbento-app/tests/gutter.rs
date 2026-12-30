@@ -50,6 +50,7 @@ fn the_gutter_is_column_zero_and_ids_keep_data_indexes(cx: &mut TestAppContext) 
             selection: Default::default(),
             range: None,
             editing: None,
+            away: Default::default(),
             menu_target: Default::default(),
             menu_cell: None,
             divider_hover: Default::default(),
