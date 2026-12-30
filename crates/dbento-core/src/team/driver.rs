@@ -23,9 +23,9 @@ use super::team_file::TeamFile;
 use super::told::Told;
 use super::{Binding, OpenConflict, Role, SyncOutcome, git_text, sync_steps};
 use crate::git::{
-    CancelFlag, GitError, GitOptions, LeftOut, SAVE_MESSAGE, SyncError, TeamDeletes, bring_back,
-    commit_pending, ensure_on_branch, git_available_with, left_out, open_question, remote_tip,
-    repo_lock, unpushed,
+    CancelFlag, GitError, GitOptions, HeldBack, KeptHere, LeftOut, SAVE_MESSAGE, SyncError,
+    TeamDeletes, bring_back, commit_pending, ensure_on_branch, git_available_with, held_back,
+    keep_here, left_out, look, open_question, remote_tip, repo_lock, unpushed, unsent,
 };
 use crate::paths::StatePaths;
 
@@ -130,6 +130,8 @@ enum Msg {
     Settle(String, Settle),
     DeleteForEveryone(TeamDeletes),
     BringBack,
+    Share(HeldBack),
+    KeepHere,
     /// From the reader thread.
     Notice(Notice),
     Stop,
@@ -215,6 +217,7 @@ impl TeamSync {
             file,
             git: config.git.cancel(cancel.clone()),
             delete: None,
+            share: None,
             asked: None,
             recorded: failed.clone(),
             report: Report {
@@ -225,6 +228,9 @@ impl TeamSync {
                 note: None,
                 conflicts: Vec::new(),
                 left_out: Vec::new(),
+                held_back: None,
+                unsent: None,
+                kept_here: None,
                 choice: None,
                 told: Told::new(failed),
                 waiting: false,
@@ -279,6 +285,18 @@ impl TeamSync {
     pub fn bring_back(&self) {
         let _ = self.tx.send(Msg::BringBack);
     }
+
+    /// Answers [`SyncStatus::held_back`] with yes: syncs now and sends the files `held` names. If they
+    /// are others by then, it sends none of them and the question stands.
+    pub fn share(&self, held: HeldBack) {
+        let _ = self.tx.send(Msg::Share(held));
+    }
+
+    /// Answers [`SyncStatus::held_back`] with no: its files stay on this machine for good.
+    /// [`SyncStatus::kept_here`] tells what that means for new ones.
+    pub fn keep_here(&self) {
+        let _ = self.tx.send(Msg::KeepHere);
+    }
 }
 
 impl Drop for TeamSync {
@@ -302,6 +320,12 @@ struct Report {
     conflicts: Vec<OpenConflict>,
     /// The files that stay on this machine, as last found.
     left_out: Vec<LeftOut>,
+    /// The files held back for want of an answer, as last found.
+    held_back: Option<HeldBack>,
+    /// The files that were shared and are not sent yet, as last found.
+    unsent: Option<HeldBack>,
+    /// What the user kept last, until there is another question about such files.
+    kept_here: Option<KeptHere>,
     /// The user's last choice, if it failed, until something new happens.
     choice: Option<FailedChoice>,
     told: Told,
@@ -333,13 +357,27 @@ impl Report {
             }
         }
         let well = matches!(state, SyncState::Synced | SyncState::ReadOnly);
+        // One question at a time.
+        let asks = matches!(
+            state,
+            SyncState::Unconfirmed(_) | SyncState::BackBlocked { .. }
+        );
+        let held_back = self.held_back.clone().filter(|_| !asks);
+        // Found at different moments, the two could tell of the same file. A reason that does is out
+        // of date, and the look that is due finds what is left of it.
+        let asked = held_back.as_ref().map(HeldBack::paths).unwrap_or_default();
+        let mut left_out = self.left_out.clone();
+        left_out.retain(|left| !left.paths.iter().any(|path| asked.contains(path)));
         let status = SyncStatus {
             state,
             unpushed: self.unpushed,
             last_synced: self.last_synced,
             note: self.note.clone(),
             conflicts,
-            left_out: self.left_out.clone(),
+            left_out,
+            held_back,
+            unsent: self.unsent.clone(),
+            kept_here: self.kept_here.clone(),
             failed: self.told.shown(well).cloned(),
             waiting: self.waiting,
         };
@@ -372,6 +410,8 @@ struct Driver {
     git: GitOptions,
     /// The viewer's yes, for the next cycle only.
     delete: Option<TeamDeletes>,
+    /// The viewer's yes to files that a rule kept here, for the next cycle only.
+    share: Option<HeldBack>,
     /// The question asked last, until it is answered or a cycle gets past it, whatever is shown
     /// meanwhile.
     asked: Option<TeamDeletes>,
@@ -398,7 +438,9 @@ impl Driver {
                 }
             }
             self.machine.attend(
-                !self.report.conflicts.is_empty() || self.report.has_left_out(),
+                !self.report.conflicts.is_empty()
+                    || self.report.has_left_out()
+                    || self.report.held_back.is_some(),
                 self.report.told.may_be_over(),
             );
             let got = match self.machine.next(Instant::now()) {
@@ -409,6 +451,7 @@ impl Driver {
                 Action::Look => {
                     self.look();
                     self.look_for_left_out();
+                    self.look_for_private();
                     self.look_for_missing();
                     continue;
                 }
@@ -418,10 +461,11 @@ impl Driver {
                     self.end(ended);
                     self.look();
                     self.look_for_left_out();
+                    self.look_for_private();
                     continue;
                 }
                 Action::Wait(Some(at)) => {
-                    self.delete = None;
+                    (self.delete, self.share) = (None, None);
                     match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                         Ok(msg) => msg,
                         Err(RecvTimeoutError::Timeout) => continue,
@@ -429,7 +473,7 @@ impl Driver {
                     }
                 }
                 Action::Wait(None) => {
-                    self.delete = None;
+                    (self.delete, self.share) = (None, None);
                     match rx.recv() {
                         Ok(msg) => msg,
                         Err(_) => return,
@@ -444,6 +488,8 @@ impl Driver {
                 | Msg::Settle(..)
                 | Msg::DeleteForEveryone(_)
                 | Msg::BringBack
+                | Msg::Share(_)
+                | Msg::KeepHere
                 | Msg::Notice(_)) => self.take(msg),
             }
         }
@@ -495,6 +541,23 @@ impl Driver {
                     return self.show();
                 }
             },
+            Msg::Share(held) => {
+                self.share = Some(held);
+                Input::Answered
+            }
+            Msg::KeepHere => {
+                match keep_here(&self.binding, &self.git) {
+                    Ok(kept) => {
+                        self.list_held_back();
+                        self.report.kept_here = kept;
+                    }
+                    Err(e) => {
+                        self.end(ended_by(&e));
+                        self.record_failure();
+                    }
+                }
+                return self.show();
+            }
             Msg::Notice(notice) => return self.notice(notice),
             Msg::Stop => return,
         };
@@ -507,6 +570,8 @@ impl Driver {
         if self.binding.role == Role::Read {
             // A reader sends nothing, so nothing is left out.
             self.report.left_out.clear();
+            self.report.held_back = None;
+            self.report.unsent = None;
             self.report.told.looked(None);
         }
         self.report.waiting = self.machine.waiting();
@@ -588,6 +653,31 @@ impl Driver {
             self.end(ended);
         }
         self.show();
+    }
+
+    /// Notes what git hides by now, so that a rule that goes without a sync frees nothing. The next
+    /// sync tells of a note that cannot be used.
+    fn look_for_private(&mut self) {
+        let _ = look(&self.binding.dir, &self.git);
+        self.list_held_back();
+        self.show();
+    }
+
+    /// Works out afresh what waits for an answer whether it goes to the team, and what a yes has not
+    /// sent yet. An error keeps the last list.
+    fn list_held_back(&mut self) {
+        if let Ok(held) = held_back(&self.binding, &self.git) {
+            if held.is_some() {
+                self.report.kept_here = None;
+            }
+            self.report.held_back = held;
+        }
+        if let Ok(unsent) = unsent(&self.binding, &self.git) {
+            if unsent.is_some() {
+                self.report.kept_here = None;
+            }
+            self.report.unsent = unsent;
+        }
     }
 
     /// Lets a sync run once the missing files are back, as if the folder watcher had told. While the
@@ -866,6 +956,7 @@ impl Driver {
         if let Ok(n) = unpushed(&self.binding, &self.git) {
             self.report.unpushed = n;
         }
+        self.list_held_back();
         let listed = self.list_conflicts();
         if let (Err(why), Ended::Synced | Ended::ReadOnly | Ended::Blocked(_)) = (listed, &ended) {
             ended = Ended::Failed(why);
@@ -891,10 +982,14 @@ impl Driver {
     /// How the cycle ended, and whether the folder matched the server then.
     fn carry_out(&mut self, cycle: Cycle) -> (Ended, bool) {
         // An answer is for this cycle alone, even when it ends before it gets to use it.
-        let git = match self.delete.take() {
-            Some(asked) => self.git.clone().delete_for_everyone(asked),
-            None => self.git.clone(),
-        };
+        let mut git = self.git.clone();
+        if let Some(held) = self.share.take() {
+            git = git.share(held);
+        }
+        let save = git.clone();
+        if let Some(asked) = self.delete.take() {
+            git = git.delete_for_everyone(asked);
+        }
         if let Err(GitError::Missing) = git_available_with(&git) {
             return (Ended::GitMissing, false);
         }
@@ -905,7 +1000,7 @@ impl Driver {
         );
         let binding = match cycle {
             Cycle::CommitOnly => {
-                return match self.commit_only() {
+                return match self.commit_only(&save) {
                     Ok(()) => (Ended::SignedOut, false),
                     Err(e) => (ended_by(&e), false),
                 };
@@ -938,11 +1033,11 @@ impl Driver {
     /// Signed out, local changes are still committed, under the lock, without the server. A save
     /// that would have to ask waits for the first sync after the next sign-in. Nothing is shown
     /// while another holds the lock.
-    fn commit_only(&mut self) -> Result<(), SyncError> {
-        let _lock = repo_lock(&self.binding.dir, &self.git)?;
+    fn commit_only(&mut self, git: &GitOptions) -> Result<(), SyncError> {
+        let _lock = repo_lock(&self.binding.dir, git)?;
         self.report.show(SyncState::Committing);
-        ensure_on_branch(&self.binding, &self.git)?;
-        match commit_pending(&self.binding, SAVE_MESSAGE, &self.git) {
+        ensure_on_branch(&self.binding, git)?;
+        match commit_pending(&self.binding, SAVE_MESSAGE, git) {
             Ok(_) | Err(SyncError::Unconfirmed { .. }) => Ok(()),
             Err(e) => Err(e),
         }
@@ -1001,6 +1096,7 @@ pub(super) fn ended_by(e: &SyncError) -> Ended {
         | SyncError::NotSynced { .. }
         | SyncError::HeldInGit { .. }
         | SyncError::FlaggedRules { .. }
+        | SyncError::PrivateNote { .. }
         | SyncError::InUse { .. }
         | SyncError::Locked { .. }
         | SyncError::Unrelated

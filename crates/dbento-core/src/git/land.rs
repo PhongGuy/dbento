@@ -96,17 +96,17 @@ pub(super) fn changes(
 /// Refuses, with nothing touched, over what of the user's own stands where the two commits differ,
 /// as [`refusal`] tells it. After any other error the folder is back at `from`,
 /// with `PutBack` when that replaced something, or [`undo_landing`] still has to put it there. A
-/// cancel does not stop it.
+/// cancel does not stop it. Returns whether it changed a `.gitignore`.
 pub(crate) fn land(
     binding: &Binding,
     from: &str,
     to: &str,
     opts: &GitOptions,
-) -> Result<(), SyncError> {
+) -> Result<bool, SyncError> {
     let dir = binding.dir.as_path();
     // Looked at before the journal exists: an undo could not tell an empty file of the user's
     // from one git had only begun to write.
-    refusal(binding, from, to, opts)?;
+    let rules = refusal(binding, from, to, opts)?;
     let steady = &steady(opts);
     begin(binding, from, to, steady)?;
     // The user's options for merges of this branch are for merges of their own.
@@ -127,12 +127,12 @@ pub(crate) fn land(
     // Only the branch tells whether it landed: git can be stopped just after it moved it.
     match (merged, undo_landing(dir, opts)) {
         (_, Err(e @ SyncError::PutBack { .. })) => Err(e),
-        (_, Ok(true)) | (Ok(_), Err(_)) => Ok(()),
+        (_, Ok(true)) | (Ok(_), Err(_)) => Ok(rules),
         (Ok(_), Ok(false)) => Err(unexpected("merge left the branch where it was")),
         (Err(e @ SyncError::Git(GitError::Failed { .. })), Ok(false)) => {
             // Something of the user's may have come in the way since the first look.
             Err(match refusal(binding, from, to, opts) {
-                Err(SyncError::Git(_) | SyncError::Io(_)) | Ok(()) => e,
+                Err(SyncError::Git(_) | SyncError::Io(_)) | Ok(_) => e,
                 Err(why) => why,
             })
         }

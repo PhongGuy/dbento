@@ -9,6 +9,7 @@ mod deletes;
 mod land;
 mod left_out;
 mod lock;
+mod private;
 mod push;
 mod rebase;
 mod refusal;
@@ -22,7 +23,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) use base::{InBranch, hold_on_disk, in_branch};
 pub(crate) use clone::set_up;
@@ -36,6 +37,8 @@ pub(crate) use left_out::left_out;
 pub use left_out::{LeftOut, LeftOutWhy};
 pub(crate) use lock::git_dir;
 pub use lock::{RepoLock, repo_lock};
+pub use private::{HeldBack, KeptHere, NoteTrouble, PrivateHold};
+pub(crate) use private::{carry, held_back, keep_here, kept, look, pushed, stage, unsent};
 pub use push::{PushOutcome, push, remote_tip, squash_unpushed, unpushed};
 pub(crate) use push::{send, squash};
 pub use rebase::{ConflictFile, ConflictKind, Pulled, pull_rebase};
@@ -55,8 +58,12 @@ pub struct GitOptions {
     cancel: Option<CancelFlag>,
     /// The index file a call uses in place of the repository's.
     index: Option<PathBuf>,
+    /// When every call has to be over, whatever its own limit.
+    deadline: Option<Instant>,
     /// The files a sync may delete or empty for the whole team.
     delete: Option<Arc<TeamDeletes>>,
+    /// The files a sync may send though a rule kept them here.
+    share: Option<Arc<HeldBack>>,
 }
 
 // The env may carry a team token in an injected config value, so the debug form hides every
@@ -85,7 +92,9 @@ impl fmt::Debug for GitOptions {
             .field("lock_wait", &self.lock_wait)
             .field("cancel", &self.cancel)
             .field("index", &self.index)
+            .field("deadline", &self.deadline)
             .field("delete", &self.delete)
+            .field("share", &self.share)
             .finish()
     }
 }
@@ -99,7 +108,9 @@ impl Default for GitOptions {
             lock_wait: Duration::from_secs(10),
             cancel: None,
             index: None,
+            deadline: None,
             delete: None,
+            share: None,
         }
     }
 }
@@ -148,6 +159,13 @@ impl GitOptions {
     /// only.
     pub fn delete_for_everyone(mut self, asked: TeamDeletes) -> GitOptions {
         self.delete = Some(Arc::new(asked));
+        self
+    }
+
+    /// Answers [`HeldBack`] with yes: a sync sends exactly these files. If others wait for an answer by
+    /// then, or are kept here, it sends none of them and the question stands.
+    pub fn share(mut self, held: HeldBack) -> GitOptions {
+        self.share = Some(Arc::new(held));
         self
     }
 
@@ -331,11 +349,20 @@ pub enum SyncError {
         /// is not safe in every shell.
         commands: Vec<String>,
     },
+    /// The note of what git hides here cannot be read or written. Without it, a file that a rule kept on
+    /// this machine could go to the team; nothing was sent.
+    #[error("{}", private::told(path, why))]
+    PrivateNote {
+        /// The note, which must stay where it is.
+        path: PathBuf,
+        /// What is wrong with it.
+        why: NoteTrouble,
+    },
     /// Something stands where files are to be brought back, or a log beside a database among them;
     /// nothing was overwritten.
     #[error(
-        "{} {} in the way of the files to bring back. Move or rename {}, then try again. Nothing \
-         was overwritten.",
+        "{} {} in the way of the files to bring back. Move {} out of the workspace, then try again. \
+         Nothing was overwritten.",
         few(paths),
         if paths.len() == 1 { "is" } else { "are" },
         if paths.len() == 1 { "it" } else { "them" }
@@ -361,8 +388,8 @@ pub enum SyncError {
     /// The user and the server's commits both changed files no sync saves; nothing was
     /// overwritten. Without the user's file, a sync writes the team's.
     #[error(
-        "You and the team both changed {}, which Dbento does not sync. Move or rename yours, then \
-         sync again to get the team's. Your saved queries are sent after that.",
+        "You and the team both changed {}, which Dbento does not sync. Move yours out of the \
+         workspace, then sync again to get the team's. Your saved queries are sent after that.",
         few(paths)
     )]
     NotSynced {
@@ -566,7 +593,9 @@ pub(crate) fn in_the_way(paths: &[String]) -> String {
     } else {
         format!("The team added files where you have your own: {both}.")
     };
-    format!("{what} Rename or move yours, then sync again. Nothing was overwritten")
+    // A sync leaves only its own kind of file untouched here: one that it never sends. Under another
+    // name in the workspace it could be sent.
+    format!("{what} Move yours out of the workspace, then sync again. Nothing was overwritten")
 }
 
 fn flagged_rules(

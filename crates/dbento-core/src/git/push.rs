@@ -6,6 +6,7 @@ use std::path::Path;
 
 use super::commit::{ensure_on_branch, failed, local, with_identity};
 use super::land::undo_landing;
+use super::private::moved;
 use super::shape::paths;
 use super::{GitError, GitOptions, Refusal, SAVE_MESSAGE, SyncError, parse_refusal, run};
 use crate::team::Binding;
@@ -158,7 +159,12 @@ pub(crate) fn squash(
     // Git moves the branch only while it is still at `old`.
     let why = "dbento: join unsent saves";
     match local(&["update-ref", "-m", why, &branch, &new, &old], dir, opts) {
-        Ok(_) => Ok(Squashed { send, moved: true }),
+        Ok(_) => {
+            // The commit judged last may be one of those that leave the branch, and git clears such
+            // a commit away in time.
+            moved(dir, &old, &new, opts);
+            Ok(Squashed { send, moved: true })
+        }
         Err(e @ SyncError::Git(GitError::Failed { .. })) => {
             if [old, new].contains(&rev(dir, &branch, opts)?) {
                 Err(e)

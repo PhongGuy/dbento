@@ -806,7 +806,7 @@ fn an_ignored_database_comes_back_too_and_whatever_is_in_the_way_stays() {
         assert_eq!(
             got.to_string(),
             format!(
-                "{named} is in the way of the files to bring back. Move or rename it, then try \
+                "{named} is in the way of the files to bring back. Move it out of the workspace, then try \
                  again. Nothing was overwritten."
             )
         );
@@ -889,19 +889,25 @@ mod unix {
             publish(&sb, &w);
             change(&w);
             let log = sb.path().join("calls");
-            let body = format!("echo x >> '{}'\nexec \"$real\" \"$@\"", log.display());
+            let body = format!("echo \"$*\" >> '{}'\nexec \"$real\" \"$@\"", log.display());
             let got = sync(&sb, &w, &sb.wrapped(&body));
             assert!(matches!(got, Ok(SyncOutcome::Synced)), "{got:?}");
-            fs::read_to_string(log).unwrap().lines().count()
+            let log = fs::read_to_string(log).unwrap();
+            // The one call that notes what git hides, whatever there is to do.
+            let looks = log.lines().filter(|c| c.contains(" --ignored=matching "));
+            assert_eq!(looks.count(), 1, "{log}");
+            log.lines().count()
         };
-        assert_eq!(calls(&|_| {}), 42, "nothing to do");
+        assert_eq!(calls(&|_| {}), 42 + 1, "nothing to do");
+        // With one more to tell which commit the save became.
         let edit = calls(&|w| write(w, A, "edited\n"));
-        assert_eq!(edit, 52, "one edit");
+        assert_eq!(edit, 52 + 2, "one edit");
         assert_eq!(calls(&|w| write(w, A, "")), edit, "one emptied file");
         // The last look before a push asks git twice who deleted what.
         assert_eq!(calls(&|w| remove(w, &[A])), edit + 2, "one deleted file");
         let rules = "queries/private/\n*.tmp\n";
-        assert_eq!(calls(&|w| write(w, ".gitignore", rules)), edit, "the rules");
+        // What they hid until then is judged once more after the commit.
+        assert_eq!(calls(&|w| write(w, ".gitignore", rules)), edit + 1, "rules");
     }
 
     #[test]
