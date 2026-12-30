@@ -395,11 +395,11 @@ impl QueriesPanel {
             (Some(_), Some(queries)) if queries.is_empty() => {
                 match all_keys_for(&SaveQuery, cx).first() {
                     Some(keys) => format!(
-                        "No saved queries yet. {} saves the current one here.",
+                        "No saved queries yet. Save a query with {} and it shows here.",
                         plus_keys(keys)
                     )
                     .into(),
-                    None => "Save a query tab and it shows here.".into(),
+                    None => "No saved queries yet. Save a query and it shows here.".into(),
                 }
             }
             (Some(_), Some(_)) if self.lines.is_empty() => "No matching queries".into(),

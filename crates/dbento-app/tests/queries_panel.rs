@@ -233,7 +233,7 @@ fn each_empty_state_says_what_to_do(cx: &mut TestAppContext) {
     .unwrap();
     assert_eq!(
         says(cx, &p).as_deref(),
-        Some("No saved queries yet. Ctrl+S saves the current one here.")
+        Some("No saved queries yet. Save a query with Ctrl+S and it shows here.")
     );
     let p = shown(cx, &FILES);
     p.type_in(cx, "zzz");
@@ -309,9 +309,12 @@ fn the_empty_text_names_the_save_key_as_bound_now(cx: &mut TestAppContext) {
     for (keys, says) in [
         (
             r#"["ctrl-alt-s"]"#,
-            "No saved queries yet. Ctrl+Alt+S saves the current one here.",
+            "No saved queries yet. Save a query with Ctrl+Alt+S and it shows here.",
         ),
-        ("[]", "Save a query tab and it shows here."),
+        (
+            "[]",
+            "No saved queries yet. Save a query and it shows here.",
+        ),
     ] {
         std::fs::write(&file, format!(r#"{{"query.save": {keys}}}"#)).unwrap();
         cx.update(|cx| keymap::install_user(Some(file.clone()), cx));
