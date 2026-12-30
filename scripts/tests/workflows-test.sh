@@ -171,6 +171,12 @@ test_release_profile_trims_build_paths() {
     || fail "the release profile keeps build paths"
 }
 
+# Shipped binaries lose their debug info and keep the symbol table a crash report reads names from.
+test_release_profile_strips_debug_info_only() {
+  sed -n '/^\[profile\.release\]$/,/^$/p' "$ROOT/Cargo.toml" | grep -qxF 'strip = "debuginfo"' \
+    || fail "the release profile does not strip debug info only"
+}
+
 # The Windows run has no condition and no dispatch input, so it can be a required check. It
 # builds what the release ships with the release's Windows features, and runs only tests that
 # need no database server, since the runner has no podman: the updater, add to workspace,

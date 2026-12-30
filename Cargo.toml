@@ -163,7 +163,8 @@ inherits = "release"
 debug-assertions = true
 
 [profile.release]
-strip = true
+# The symbol table stays, so a crash report can name the functions on the stack.
+strip = "debuginfo"
 lto = "thin"
 # Panic messages keep the file and line, without the folders of the machine that built it.
 trim-paths = "object"
