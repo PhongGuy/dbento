@@ -118,11 +118,16 @@ impl Applied {
     }
 }
 
-/// The error `e` that `engine` ended the COMMIT with, by what the verdict on it proves.
+/// The error `e` that `engine` ended the COMMIT with, by what the verdict on it proves. A stop
+/// proves nothing here: the bound COMMIT's "done" is not told apart from one that came after it.
 pub(super) fn commit_error(engine: Engine, e: ExecuteError) -> ApplyError {
+    let stopped = matches!(
+        e,
+        ExecuteError::Cancelled | ExecuteError::Timeout | ExecuteError::StoppedAtDrainCap
+    );
     match e.write_fate(engine, "COMMIT") {
-        WriteFate::NotSaved => ApplyError::CommitFailed(e),
-        WriteFate::Saved | WriteFate::Unknown => ApplyError::CommitUnknown(e),
+        WriteFate::NotSaved if !stopped => ApplyError::CommitFailed(e),
+        WriteFate::NotSaved | WriteFate::Saved | WriteFate::Unknown => ApplyError::CommitUnknown(e),
     }
 }
 
@@ -464,6 +469,7 @@ fn failure_message(e: ExecuteError) -> String {
         | ExecuteError::ReadOnlyEscaped
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
+        | ExecuteError::StopPending { .. }
         | ExecuteError::SessionEnded { .. }
         | ExecuteError::AnswerLost { .. }
         | ExecuteError::IncompleteResult { .. }) => other.to_string(),

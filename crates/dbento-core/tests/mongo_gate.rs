@@ -44,6 +44,7 @@ async fn a_reader_is_refused_every_write_before_it_is_sent() {
             | ExecuteError::StoppedAtDrainCap
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
+            | ExecuteError::StopPending { .. }
             | ExecuteError::SessionEnded { .. }
             | _) => panic!("{statement}: {other:?}"),
         }
@@ -106,6 +107,7 @@ async fn a_command_the_gate_cannot_read_is_refused_by_the_server_for_a_reader() 
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
+        | ExecuteError::StopPending { .. }
         | ExecuteError::SessionEnded { .. }
         | _) => panic!("{other:?}"),
     }

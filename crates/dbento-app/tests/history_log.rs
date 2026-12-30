@@ -8,10 +8,11 @@ use dbento_app::tab_model::{Aftermath, CUT_WRITE, DroppedIn, HELD_WRITE, TabMode
 use dbento_app::txn::COMMIT_UNCONFIRMED;
 use dbento_core::{
     Engine, ExecuteError, ExplainMode, History, HistoryEntry, HistoryFilter, HistoryOutcome,
-    Outcome, Writes, explain_request,
+    Outcome, Workspace, Writes, explain_request,
 };
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 const T: &str = "CREATE TABLE t(x); INSERT INTO t VALUES (1),(2),(3);";
@@ -587,6 +588,316 @@ fn a_stop_before_the_tab_heard_of_the_connection_ends_the_statement(cx: &mut Tes
     let e = entries(&path);
     assert_eq!((e[0].sql(), e[0].outcome()), ("CALL p()", &failed(&unsure)));
     m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 1));
+}
+
+/// The app's tokio runtime. A test enters it before it makes a database, whose drop needs it.
+fn runtime(cx: &mut TestAppContext) -> tokio::runtime::Handle {
+    init_tokio(cx);
+    cx.update(|cx| dbento_app::tokio_bridge::handle(cx))
+}
+
+/// A Postgres tab whose first run sleeps for 30 s on the server while the tab has heard nothing.
+struct Unheard {
+    rt: tokio::runtime::Handle,
+    admin: dbento_testkit::PgClient,
+    m: Entity<TabModel>,
+    path: PathBuf,
+    /// Dropped last, so the database, the workspace and the history file outlive the tab.
+    _keep: (dbento_testkit::PgDb, tempfile::TempDir, tempfile::TempDir),
+}
+
+impl Unheard {
+    /// Creates `p()`, which commits and then sleeps, and a tab that has run nothing.
+    fn idle(cx: &mut TestAppContext, rt: &tokio::runtime::Handle) -> Unheard {
+        let (db, ws, spec) = rt.block_on(support::pg_spec(""));
+        let admin = rt.block_on(db.admin());
+        let setup = "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ \
+                     BEGIN COMMIT; PERFORM pg_sleep(30); END $$";
+        rt.block_on(admin.batch_execute(setup)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (m, path) = logged_on(cx, spec, dir.path());
+        Unheard {
+            rt: rt.clone(),
+            admin,
+            m,
+            path,
+            _keep: (db, ws, dir),
+        }
+    }
+
+    /// `idle`, then runs `p()` until it sleeps.
+    fn asleep(cx: &mut TestAppContext, rt: &tokio::runtime::Handle) -> Unheard {
+        let tab = Unheard::idle(cx, rt);
+        tab.call(cx);
+        tab.m.read_with(cx, |m, _| {
+            assert_eq!(m.read_only(), None, "the tab already heard of the session");
+        });
+        tab
+    }
+
+    /// Runs `p()` and waits until it sleeps. Nothing here lets the tab read its events.
+    fn call(&self, cx: &mut TestAppContext) {
+        self.m.update(cx, |m, cx| m.run("CALL p()".into(), cx));
+        self.sleepers_reach(1);
+    }
+
+    fn sleepers_reach(&self, wanted: i64) {
+        let probe = "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event = 'PgSleep'";
+        let reached = self.rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while self
+                    .admin
+                    .query_one(probe, &[])
+                    .await
+                    .unwrap()
+                    .get::<_, i64>(0)
+                    != wanted
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+        });
+        assert!(reached.is_ok(), "the server never had {wanted} sleepers");
+    }
+
+    /// The tab has heard of a session, which the server then ends without the tab hearing of it.
+    fn session_ends_unheard(&self, cx: &mut TestAppContext) {
+        self.m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+        wait_real(cx, "the first run", |cx| {
+            self.m.read_with(cx, |m, _| !m.running())
+        });
+        let end = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND pid <> pg_backend_pid()";
+        let ended = self.rt.block_on(self.admin.query(end, &[])).unwrap();
+        assert_eq!(ended.len(), 1, "the tab had one session");
+    }
+
+    fn call_is_in_doubt(&self) {
+        let unsure = failed(CUT_WRITE);
+        let calls: Vec<_> = entries(&self.path)
+            .into_iter()
+            .filter(|e| e.sql() == "CALL p()")
+            .collect();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].outcome(), &unsure, "the call may have written");
+    }
+}
+
+/// A run replaced before the tab heard that it connected is stopped all the same, and since its
+/// statement had started, the history says that its write is in doubt.
+#[gpui_kit::test]
+fn a_run_replaced_before_the_tab_heard_of_the_connection_is_stopped(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let tab = Unheard::asleep(cx, &rt);
+    tab.m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "the second run", |cx| {
+        tab.m.read_with(cx, |m, _| !m.running())
+    });
+    tab.m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 1));
+    wait_real(cx, "both entries", |_| entries(&tab.path).len() == 2);
+    let e = entries(&tab.path);
+    let ok = |e: &&HistoryEntry| matches!(e.outcome(), HistoryOutcome::Ok { rows: 1, .. });
+    assert!(
+        e.iter()
+            .find(|e| e.sql() == "SELECT 1")
+            .is_some_and(|e| ok(&e)),
+        "{e:?}"
+    );
+    tab.call_is_in_doubt();
+}
+
+#[gpui_kit::test]
+fn a_run_replaced_by_an_explain_before_the_tab_heard_of_the_connection_is_stopped(
+    cx: &mut TestAppContext,
+) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let tab = Unheard::asleep(cx, &rt);
+    let request = explain_request(Engine::Postgres, "SELECT 1", ExplainMode::Plan).unwrap();
+    tab.m
+        .update(cx, |m, cx| assert!(m.request_explain(request, 0, cx)));
+    wait_real(cx, "the plan", |cx| {
+        tab.m.read_with(cx, |m, _| !m.running())
+    });
+    tab.m.read_with(cx, |m, _| {
+        assert_eq!(m.cancels_fired(), 1);
+        let end = m.results()[0].store.end();
+        assert!(matches!(end, Some(StatementEnd::Planned)), "{end:?}");
+    });
+    tab.call_is_in_doubt();
+}
+
+#[gpui_kit::test]
+fn closing_the_tab_before_it_heard_of_the_connection_ends_the_statement(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let tab = Unheard::asleep(cx, &rt);
+    let _closing = tab.m.update(cx, |m, cx| m.close(cx));
+    tab.sleepers_reach(0);
+    tab.m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 1));
+}
+
+/// The tab still holds the ended session's handle, which reaches nothing of the reopened one.
+#[gpui_kit::test]
+fn a_run_replaced_before_the_tab_heard_of_its_reopened_session_is_stopped(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let tab = Unheard::idle(cx, &rt);
+    tab.session_ends_unheard(cx);
+    tab.call(cx);
+    tab.m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "the second run", |cx| {
+        tab.m.read_with(cx, |m, _| !m.running())
+    });
+    tab.m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 1));
+}
+
+/// The Stop waits for `Connected` to fire, and the new run fires in its place. `Connected` must
+/// then fire nothing, or it would hit the new run.
+#[gpui_kit::test]
+fn a_stop_and_a_new_run_before_the_tab_heard_of_the_connection_fire_one_cancel(
+    cx: &mut TestAppContext,
+) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let tab = Unheard::asleep(cx, &rt);
+    tab.m.update(cx, |m, cx| {
+        m.cancel();
+        assert_eq!(m.cancels_fired(), 0);
+        m.run("SELECT 1".into(), cx);
+        assert_eq!(m.cancels_fired(), 1);
+    });
+    wait_real(cx, "the second run", |cx| {
+        tab.m.read_with(cx, |m, _| !m.running())
+    });
+    tab.m.read_with(cx, |m, _| {
+        assert!(m.read_only().is_some(), "the tab heard of the session");
+        assert_eq!(m.cancels_fired(), 1);
+        let end = m.results()[0].store.end();
+        assert!(matches!(end, Some(StatementEnd::Complete(_))), "{end:?}");
+    });
+}
+
+/// The replacing run lands anywhere from before the connect to after the statement's start, and
+/// whichever side of the hand-over it meets, the first run neither holds it up nor cancels it.
+#[gpui_kit::test]
+fn a_run_replaced_at_any_moment_of_its_connect_lets_the_next_one_run(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let tab = Unheard::idle(cx, &rt);
+    let ws = Arc::new(Workspace::open(tab._keep.1.path()).unwrap());
+    for ms in 0..40 {
+        tab.m.update(cx, |m, cx| {
+            let _closing = m.reconnect(Arc::clone(&ws), cx);
+            m.run("CALL p()".into(), cx);
+        });
+        std::thread::sleep(Duration::from_millis(ms));
+        tab.m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+        wait_real_or(
+            cx,
+            |cx| tab.m.read_with(cx, |m, _| !m.running()),
+            |_| format!("the run that came after {ms} ms"),
+        );
+        tab.m.read_with(cx, |m, _| {
+            let end = m.results()[0].store.end();
+            assert!(
+                matches!(end, Some(StatementEnd::Complete(_))),
+                "{ms}: {end:?}"
+            );
+        });
+    }
+    tab.sleepers_reach(0);
+}
+
+/// The connect is held until the first run is replaced, so its statement never runs.
+#[gpui_kit::test]
+fn a_run_replaced_while_its_connect_is_held_never_reaches_the_server(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (db, ws, mut spec) = rt.block_on(support::pg_spec(""));
+    let gate = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let file = ws.path().join("dbento.toml");
+    let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
+    let held = format!(
+        "host = \"127.0.0.1\"\nport = {}\n",
+        gate.local_addr().unwrap().port()
+    );
+    let toml = std::fs::read_to_string(&file).unwrap();
+    assert!(toml.contains(&direct), "{toml}");
+    std::fs::write(&file, toml.replace(&direct, &held)).unwrap();
+    spec.workspace = Arc::new(Workspace::open(ws.path()).unwrap());
+
+    let dir = tempfile::tempdir().unwrap();
+    let (m, _path) = logged_on(cx, spec, dir.path());
+    m.update(cx, |m, cx| m.run("CREATE TABLE made(x int)".into(), cx));
+    let (mut client, _) = rt.block_on(gate.accept()).unwrap();
+    m.update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    let (host, port) = (db.host().to_owned(), db.port());
+    rt.spawn(async move {
+        let mut server = tokio::net::TcpStream::connect((host, port)).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    });
+    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.cancels_fired(), 0);
+        let end = m.results()[0].store.end();
+        assert!(matches!(end, Some(StatementEnd::Complete(_))), "{end:?}");
+    });
+    let made = "SELECT to_regclass('made') IS NOT NULL";
+    let admin = rt.block_on(db.admin());
+    let row = rt.block_on(admin.query_one(made, &[])).unwrap();
+    assert!(!row.get::<_, bool>(0), "the first run reached the server");
+}
+
+/// A confirmed write is recorded in doubt as it is replaced; hearing later that it had started
+/// adds no second entry, while one that nobody was asked about gets its only entry then.
+#[gpui_kit::test]
+fn a_replaced_runs_write_heard_of_late_is_recorded_in_doubt_once(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture(T, ""), tempfile::tempdir().unwrap());
+    let (m, path) = logged(cx, &fx, dir.path());
+    m.update(cx, |m, cx| m.run("DELETE FROM t".into(), cx));
+    wait_real(cx, "the question", |cx| {
+        m.read_with(cx, |m, _| m.confirm().is_some())
+    });
+    let old = m.update(cx, |m, cx| {
+        m.answer(true, cx);
+        let old = m.run_id();
+        m.run("SELECT 1".into(), cx);
+        old
+    });
+    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+    let count = |path: &Path| entries(path).len();
+    wait_real(cx, "two entries", |_| count(&path) == 2);
+    // The runner may have read the new run before the delete began, so it is told here.
+    let insert = "INSERT INTO t VALUES (9)";
+    m.update(cx, |m, cx| {
+        for (stmt, sql, can_persist) in [
+            (0, "DELETE FROM t", true),
+            (1, insert, true),
+            (2, "SELECT 2", false),
+        ] {
+            m.apply(Event::Executing {
+                run_id: old,
+                stmt,
+                sql: sql.into(),
+                writes: if can_persist { Writes::Yes } else { Writes::No },
+                can_persist,
+            });
+        }
+        m.flush_history(cx);
+    });
+    wait_real(cx, "the insert's entry", |_| count(&path) == 3);
+    let e = entries(&path);
+    assert_eq!((e[0].sql(), e[0].outcome()), (insert, &failed(CUT_WRITE)));
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.results().len(), 1, "the new run's results are its own");
+    });
 }
 
 #[gpui_kit::test]

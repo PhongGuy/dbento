@@ -143,6 +143,8 @@ pub(crate) fn error_code(e: &ExecuteError, engine: Engine) -> (String, String) {
         ExecuteError::UnboundParameters { .. } => {
             ("unbound_parameters".to_owned(), e.message_for(engine))
         }
+        // Never sent, and the session goes on, so a caller can tell it from a closed one.
+        ExecuteError::StopPending { .. } => ("stop_pending".to_owned(), e.message_for(engine)),
         ExecuteError::SessionClosed
         | ExecuteError::WriteUnconfirmed
         | ExecuteError::SessionEnded { .. }
@@ -336,6 +338,16 @@ mod tests {
         let (code, message) = error_code(&ExecuteError::WriteUnconfirmed, Engine::Postgres);
         assert_eq!(code, "session_closed");
         assert!(message.contains("check the data"), "{message}");
+    }
+
+    #[test]
+    fn a_statement_held_back_for_a_stop_has_its_own_code() {
+        for stranded in [false, true] {
+            let e = ExecuteError::StopPending { stranded };
+            let (code, message) = error_code(&e, Engine::Postgres);
+            assert_eq!(code, "stop_pending");
+            assert_eq!(message, e.to_string());
+        }
     }
 
     #[test]
@@ -537,6 +549,20 @@ mod tests {
             assert_eq!(failed_json(e, true)["error"], want);
             assert_eq!(failed_json(e, false)["statements"][0]["error"], want);
         }
+    }
+
+    #[test]
+    fn a_session_that_ended_in_doubt_is_marked_with_its_own_words() {
+        let mut e = ExecuteError::answer_lost("an earlier statement failed: it may stand", false);
+        if let ExecuteError::AnswerLost { doubt_told, .. } = &mut e {
+            *doubt_told = true;
+        }
+        let want = serde_json::json!({
+            "code": "session_closed",
+            "message": "the session is closed: an earlier statement failed: it may stand",
+            "write_unconfirmed": true,
+        });
+        assert_eq!(failed_json(&e, true)["error"], want);
     }
 
     #[test]

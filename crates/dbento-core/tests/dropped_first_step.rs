@@ -1986,6 +1986,7 @@ mod postgres {
             dropped_settle(&mut held.s, Duration::from_millis(100)).await;
             let r = tokio::time::timeout(Duration::from_secs(5), held.s.settle()).await;
             assert!(matches!(r, Ok(Err(ExecuteError::SessionClosed))), "{r:?}");
+            assert_eq!(held.s.transaction_state(), TxnState::Unknown);
             let again = settled(&mut held.s).await;
             assert!(
                 matches!(again, Err(ExecuteError::SessionClosed)),
