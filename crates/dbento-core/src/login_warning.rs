@@ -6,7 +6,7 @@ use crate::{ConnectionConfig, SecretSource, Workspace};
 use dbento_workspace::LoginField;
 
 /// A plain field that holds, or may hold, a login. Its `Display` names the connection and the
-/// field and says what to do, never what the field holds.
+/// field and says what to do there, never what the field holds; [`login_advice`] says the rest.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginWarning {
@@ -36,21 +36,13 @@ impl LoginWarning {
 impl fmt::Display for LoginWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let field = self.field();
-        let how = if self.settable {
-            format!(" (`dbento secret set {}`)", self.connection)
-        } else {
-            String::new()
-        };
-        let keep = format!(
-            "a password belongs in the keychain{how}, never in dbento.toml. If this file was ever shared, by git or team sync, change the password too: the history keeps the old one."
-        );
         write!(f, "connection `{}`: `{field}` ", self.connection)?;
         if self.is_sure() {
             let fix = match field {
                 "host" | "proxy.host" | "ssh.host" => "Keep only the address there",
                 _ => "Take the login out of it",
             };
-            return write!(f, "looks like it holds a login. {fix}; {keep}");
+            return write!(f, "looks like it holds a login. {fix}.");
         }
         let (why, otherwise) = match login_reason(self.field) {
             Some(reason) => (format!(", because of {reason}"), "If the `:` belongs there"),
@@ -58,7 +50,7 @@ impl fmt::Display for LoginWarning {
         };
         write!(
             f,
-            "may hold a password{why}. If it does, take it out; {keep} {otherwise}, nothing needs to change."
+            "may hold a password{why}. If it does, take it out. {otherwise}, nothing needs to change."
         )
     }
 }
@@ -67,11 +59,12 @@ impl fmt::Display for LoginWarning {
 /// that is meant, since a URI and a jump host hold others. None for a folder, which is judged by
 /// more than a `:`.
 pub fn login_reason(field: LoginField) -> Option<&'static str> {
-    match field.key() {
-        "folder" => None,
-        "uri" => Some("the `:`, written `%3A`, in its user"),
-        "ssh.jump" => Some("the `:` in its user"),
-        _ => Some("the `:` in it"),
+    match (field.key(), field.is_encoded()) {
+        ("folder", _) => None,
+        ("uri" | "ssh.jump", true) => Some("the `:` (written `%3A`) in its user"),
+        ("uri" | "ssh.jump", false) => Some("the `:` in its user"),
+        (_, true) => Some("the `:` (written `%3A`) in it"),
+        (_, false) => Some("the `:` in it"),
     }
 }
 
@@ -103,12 +96,26 @@ pub fn login_warnings(ws: &Workspace, all: bool) -> Vec<LoginWarning> {
     ws.connections().iter().flat_map(of).collect()
 }
 
+/// What to do about the passwords behind `warnings`, said once for all of them. None without any.
+pub fn login_advice(warnings: &[LoginWarning]) -> Option<String> {
+    let first = warnings.first()?;
+    // The command is left out where it would store none of these passwords.
+    let how = if warnings.iter().any(|w| w.settable) {
+        let one = warnings.iter().all(|w| w.connection == first.connection);
+        let name = if one { first.connection() } else { "<name>" };
+        format!(" (`dbento secret set {name}`)")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "A password belongs in the keychain{how}, never in dbento.toml. If this file was ever shared, by git or team sync, change the password too: the history keeps the old one."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
-
-    const SHARED: &str = "If this file was ever shared, by git or team sync, change the password too: the history keeps the old one.";
 
     fn ws(tables: &str) -> Workspace {
         let text = format!("dbento = 1\n{tables}");
@@ -133,28 +140,85 @@ mod tests {
 
     #[test]
     fn each_kind_of_field_has_its_text() {
-        let set = " (`dbento secret set prod`)";
         let address = |field: &str| {
-            // The SSH server's and the proxy's passwords have flags of their own.
-            let how = if field == "host" { set } else { "" };
             format!(
-                "connection `prod`: `{field}` looks like it holds a login. Keep only the address there; a password belongs in the keychain{how}, never in dbento.toml. {SHARED}"
+                "connection `prod`: `{field}` looks like it holds a login. Keep only the address there."
             )
         };
         assert_eq!(
             told(&prod(ADDRESSES), true),
             ["host", "proxy.host", "ssh.host"].map(address)
         );
-        let user = format!(
-            "connection `prod`: `user` may hold a password, because of the `:` in it. If it does, take it out; a password belongs in the keychain{set}, never in dbento.toml. {SHARED} If the `:` belongs there, nothing needs to change."
+        assert_eq!(
+            told(&prod(OTHERS), true),
+            [
+                "connection `prod`: `user` may hold a password, because of the `:` in it. If it does, take it out. If the `:` belongs there, nothing needs to change.",
+                "connection `prod`: `database` looks like it holds a login. Take the login out of it.",
+                "connection `prod`: `folder` may hold a password. If it does, take it out. If it holds none, nothing needs to change.",
+            ]
         );
-        let database = format!(
-            "connection `prod`: `database` looks like it holds a login. Take the login out of it; a password belongs in the keychain{set}, never in dbento.toml. {SHARED}"
-        );
-        let folder = format!(
-            "connection `prod`: `folder` may hold a password. If it does, take it out; a password belongs in the keychain, never in dbento.toml. {SHARED} If it holds none, nothing needs to change."
-        );
-        assert_eq!(told(&prod(OTHERS), true), [user, database, folder]);
+    }
+
+    /// A user's `:` is named as the file writes it, so that it can be found there.
+    #[test]
+    fn an_encoded_colon_is_named_as_written() {
+        for (user, jump, in_it, in_its_user) in [
+            (
+                "me:pw",
+                "me:pw@j:22",
+                "the `:` in it",
+                "the `:` in its user",
+            ),
+            (
+                "me%3Apw",
+                "me%3apw@j:22",
+                "the `:` (written `%3A`) in it",
+                "the `:` (written `%3A`) in its user",
+            ),
+            (
+                "me:pw%3A",
+                "me:pw%3A@j:22",
+                "the `:` in it",
+                "the `:` in its user",
+            ),
+        ] {
+            let ws = prod(&format!(
+                "host = \"h\"\ndatabase = \"d\"\nuser = \"{user}\"\nssh = {{ host = \"b\", user = \"me\", jump = [\"{jump}\"] }}\n"
+            ));
+            let fields = ws.connections()[0].login_fields();
+            let reasons: Vec<Option<&str>> = fields.into_iter().map(login_reason).collect();
+            assert_eq!(reasons, [Some(in_it), Some(in_its_user)], "{user}");
+        }
+    }
+
+    #[test]
+    fn the_advice_is_said_once_for_all() {
+        let bad = "host = \"h\"\nuser = \"u\"\ndatabase = \"u:hunter2@d\"\n";
+        let table = |name: &str, rest: &str| {
+            format!("[connections.{name}]\nengine = \"postgres\"\n{bad}{rest}")
+        };
+        let advice = |how: &str| {
+            Some(format!(
+                "A password belongs in the keychain{how}, never in dbento.toml. If this file was ever shared, by git or team sync, change the password too: the history keeps the old one."
+            ))
+        };
+        let none = "secret = \"none\"\n";
+        for (tables, expected) in [
+            (String::new(), None),
+            (
+                table("a", "folder = \"pwd=x\"\n"),
+                advice(" (`dbento secret set a`)"),
+            ),
+            (
+                table("a", "") + &table("b", none),
+                advice(" (`dbento secret set <name>`)"),
+            ),
+            (table("a", none) + &table("b", none), advice("")),
+            (table("a", none), advice("")),
+        ] {
+            let said = login_advice(&login_warnings(&ws(&tables), true));
+            assert_eq!(said, expected, "{tables}");
+        }
     }
 
     #[test]
@@ -169,7 +233,7 @@ mod tests {
         assert_eq!(
             reasons,
             [
-                ("uri", Some("the `:`, written `%3A`, in its user")),
+                ("uri", Some("the `:` (written `%3A`) in its user")),
                 ("user", Some("the `:` in it")),
                 ("ai.user", Some("the `:` in it")),
                 ("ssh.user", Some("the `:` in it")),
@@ -229,12 +293,13 @@ mod tests {
                 false,
             ),
         ] {
-            let said = told(&ws(&format!("[connections.c]\n{body}")), true);
-            assert_eq!(said.len(), 1, "{body}");
+            let warnings = login_warnings(&ws(&format!("[connections.c]\n{body}")), true);
+            assert_eq!(warnings.len(), 1, "{body}");
+            let advice = login_advice(&warnings).unwrap();
             assert_eq!(
-                said[0].contains("`dbento secret set c`"),
+                advice.contains("(`dbento secret set c`)"),
                 named,
-                "{body}{said:?}"
+                "{body}{advice}"
             );
         }
     }

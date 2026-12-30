@@ -40,8 +40,8 @@ use std::process::ExitCode;
 use anyhow::Context;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum, ValueHint};
 use dbento_core::{
-    Color, ConnectionConfig, Databases, LoginFieldKind, Workspace, login_shown, login_warnings,
-    shown_field,
+    Color, ConnectionConfig, Databases, LoginFieldKind, Workspace, login_advice, login_shown,
+    login_warnings, shown_field,
 };
 use serde::Serialize;
 
@@ -274,6 +274,11 @@ enum ListFormat {
 /// printing a warning for each ssh setting that will not travel to another machine and each
 /// plain field that holds a login.
 fn open_workspace(flag: Option<&Path>) -> anyhow::Result<Workspace> {
+    open_and_warn(flag, false)
+}
+
+/// [`open_workspace`], with `all` also warning for the fields that only may hold a login.
+fn open_and_warn(flag: Option<&Path>, all: bool) -> anyhow::Result<Workspace> {
     let ws = match flag {
         Some(dir) => Workspace::open(dir)?,
         None => Workspace::discover(std::env::current_dir()?)?,
@@ -283,8 +288,12 @@ fn open_workspace(flag: Option<&Path>) -> anyhow::Result<Workspace> {
             eprintln!("warning: {line}");
         }
     }
-    for warning in login_warnings(&ws, false) {
+    let warnings = login_warnings(&ws, all);
+    for warning in &warnings {
         eprintln!("warning: {warning}");
+    }
+    if let Some(advice) = login_advice(&warnings) {
+        eprintln!("{advice}");
     }
     Ok(ws)
 }
@@ -647,11 +656,8 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
             eprintln!("created dbento.toml and queries/ in {}", dir.display());
         }
         Command::Connections { format } => {
-            let ws = open_workspace(cli.workspace.as_deref())?;
-            // A `:` in a user is often right, so only this command tells it; opening told the rest.
-            for warning in login_warnings(&ws, true).iter().filter(|w| !w.is_sure()) {
-                eprintln!("warning: {warning}");
-            }
+            // A `:` in a user is often right, so only this command tells it.
+            let ws = open_and_warn(cli.workspace.as_deref(), true)?;
             connections(&ws, format)?;
         }
         Command::Query { conn, sql, exec } => {
