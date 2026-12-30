@@ -2,6 +2,7 @@
 use crate::support::filter::{
     FIELD, browsed, editing, grid_focused, landed, open_field, selection, typed,
 };
+use crate::support::loaded_filter::{rest, shown};
 use crate::support::{click_id, label_of, opened, present};
 use dbento_app::settings::Density;
 use dbento_app::settings_store;
@@ -72,13 +73,13 @@ fn a_right_click_in_a_field_opens_it_and_no_grid_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_query_has_no_filter_row(cx: &mut TestAppContext) {
+fn a_query_has_a_filter_row_too(cx: &mut TestAppContext) {
     let o = opened(cx, crate::support::filter::T, "", 0);
     o.run(cx, "SELECT id FROM t");
     o.idle(cx);
     assert!(present(cx, o.win, ("result-col", 0usize)));
-    assert!(!present(cx, o.win, (FIELD, 0usize)));
-    assert!(!present(cx, o.win, "column-filters-toggle"));
+    assert!(present(cx, o.win, (FIELD, 0usize)));
+    assert!(present(cx, o.win, "column-filters-toggle"));
 }
 
 #[gpui_kit::test]
@@ -269,16 +270,26 @@ fn typing_over_the_fields_menu_edits_no_cell(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_browse_that_ends_without_a_run_closes_its_field(cx: &mut TestAppContext) {
+fn a_browse_that_ends_without_a_run_leaves_blank_fields_over_its_rows(cx: &mut TestAppContext) {
     let o = browsed(cx, "t");
     let model = o.model(cx);
     let run = model.read_with(cx, |m, _| m.run_id());
     click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_input(o.win, "ann");
     cx.simulate_keystrokes(o.win, "secondary-/");
     cx.run_until_parked();
-    assert!(!present(cx, o.win, (FIELD, 1usize)));
-    assert_eq!(model.read_with(cx, |m, _| m.run_id()), run, "no new run");
-    assert_eq!(open_field(cx, &o), None);
-    assert!(present(cx, o.win, "cell-0-1"), "the rows stay");
+    assert_eq!(open_field(cx, &o), None, "its kind changed under it");
     assert!(grid_focused(cx, &o));
+    rest(cx);
+    assert_eq!(
+        label_of(cx, o.win, (FIELD, 1usize)).as_deref(),
+        Some("Filter name"),
+        "the draft was for the database"
+    );
+    assert_eq!(shown(cx, &o), 3, "the rows stay");
+    click_id(cx, o.win, (FIELD, 1usize));
+    cx.simulate_input(o.win, "ann");
+    rest(cx);
+    assert_eq!(shown(cx, &o), 2, "now the loaded rows are searched");
+    assert_eq!(model.read_with(cx, |m, _| m.run_id()), run, "no new run");
 }

@@ -87,6 +87,7 @@ pub use crate::labels::group_digits;
 mod column_filter;
 mod filter_chip;
 
+pub use column_filter::LOADED_HINT;
 pub use filter_chip::filters_text;
 
 /// A row count with thousands separators and the right noun: "1 row", "1,000 rows".
@@ -1044,6 +1045,10 @@ pub struct ResultsPane {
     filter_field: Entity<InputState>,
     /// The field to open again once the run it asked for shows its rows.
     field_return: Option<column_filter::FieldReturn>,
+    /// The field whose Enter was refused over loaded rows.
+    refused_field: Option<column_filter::RefusedField>,
+    /// Whether the shown result's fields asked the database at the last sync.
+    built_browses: bool,
     /// Takes the keys while neither the grid nor the WHERE bar can.
     keys: FocusHandle,
     /// The in-cell editor's input, reused by every edit; the delegate says where it is open.
@@ -1241,6 +1246,8 @@ impl ResultsPane {
             typed_where: None,
             filter_field,
             field_return: None,
+            refused_field: None,
+            built_browses: false,
             keys: cx.focus_handle(),
             cell_editor,
             editing: None,
@@ -2050,44 +2057,15 @@ impl ResultsPane {
         let pane = cx.entity().downgrade();
         let dim = theme::dim(cx);
         let theme = cx.theme();
-        let (border, accent, danger, muted) = (
-            theme.border,
-            theme.primary,
-            theme.danger,
-            theme.muted_foreground,
-        );
+        let (border, accent, muted) = (theme.border, theme.primary, theme.muted_foreground);
         let (mono, mono_size, raised) = (
             theme.mono_font_family.clone(),
             theme.mono_font_size,
             theme.popover,
         );
         let error = self.model.read(cx).filter_error().map(|e| {
-            div()
-                .flex()
-                .flex_none()
-                .items_start()
-                .gap_2()
-                .px_3()
-                .py_0p5()
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .id("browse-filter-error")
-                        .aria_label(e.to_owned())
-                        .test_support()
-                        // As tall as the button beside it, so a reason of one line is level
-                        // with its words.
-                        .flex()
-                        .flex_1()
-                        .items_center()
-                        .min_h(ui::TOOL_HEIGHT)
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(danger)
-                        .child(div().min_w_0().child(e.to_owned())),
-                )
-                .children(self.remove_misfits_button(cx))
+            let remedy = self.remove_misfits_button(cx);
+            column_filter::refusal_strip("browse-filter-error", e.to_owned(), remedy, cx)
         });
         let row = div()
             .id("browse-filter")
@@ -3129,8 +3107,11 @@ impl ResultsPane {
                 t.refresh(cx);
             });
         }
-        // Editing the SQL can end the browse without a run, and the filter row goes with it.
-        if !self.table.read(cx).delegate().filter_row(cx) {
+        // Editing the SQL can end the browse without a run. Its fields then turn into ones over the
+        // loaded rows, so a text typed for the database may not go on in the open one.
+        let browses = key.is_some_and(|(_, ix, ..)| self.model.read(cx).asks_database(ix));
+        let turned = std::mem::replace(&mut self.built_browses, browses) != browses;
+        if turned || !self.table.read(cx).delegate().filter_row(cx) {
             self.close_filter_field(window, cx);
         }
         // A hidden, shown, fitted or dragged column rebuilds the kit's columns; a changed set of
@@ -4135,6 +4116,7 @@ impl Render for ResultsPane {
         let strip_level = self.strip.level_for(strip_contents);
         let strip_narrow = strip_level >= STRIP_LEVELS;
         let (edit_strip, banner) = (self.edit_strip(strip_level, cx), self.edit_banner(cx));
+        let field_error = self.field_error_line(cx);
         let kept = self.kept_band(cx);
         let export = self.export_button(strip_narrow, cx);
         let value_panel = self.value_panel_button(strip_narrow, cx);
@@ -5078,6 +5060,7 @@ impl Render for ResultsPane {
             .children(banner)
             .children(readonly)
             .children(where_bar)
+            .children(field_error)
             .children(kept)
             .map(|d| match (plan_shown.clone(), self.view) {
                 (Some(plan), _) => d.child(div().flex_1().min_h_0().child(plan)),

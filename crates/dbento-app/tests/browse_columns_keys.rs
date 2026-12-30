@@ -224,7 +224,7 @@ fn escape_puts_back_the_applied_text_over_a_refused_one(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn the_filter_key_does_nothing_over_a_query(cx: &mut TestAppContext) {
+fn the_filter_key_opens_a_field_over_a_query(cx: &mut TestAppContext) {
     let o = opened(cx, crate::support::filter::T, "", 0);
     o.run(cx, "SELECT id FROM t");
     o.idle(cx);
@@ -233,9 +233,12 @@ fn the_filter_key_does_nothing_over_a_query(cx: &mut TestAppContext) {
     click_id(cx, o.win, "cell-0-0");
     cx.simulate_keystrokes(o.win, "secondary-f");
     cx.run_until_parked();
-    assert_eq!(open_field(cx, &o), None);
-    assert!(grid_focused(cx, &o));
-    assert!(!store.read_with(cx, |s, _| s.get().column_filters));
+    assert_eq!(open_field(cx, &o), Some(0));
+    assert!(!grid_focused(cx, &o));
+    assert!(
+        store.read_with(cx, |s, _| s.get().column_filters),
+        "the row shows again"
+    );
 }
 
 #[gpui_kit::test]

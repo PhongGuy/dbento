@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gpui_kit::{AppContext as _, Context, Task};
 
-use super::TabModel;
+use super::{StatementResult, TabModel};
 use crate::results::FilterScan;
 
 /// How long typing rests before it filters the loaded rows.
@@ -23,12 +23,31 @@ pub(super) struct Resting {
 impl TabModel {
     // Whether the loaded rows of result `stmt` may be filtered. A browse asks the database, a
     // table on its way brings other rows, and staged edits are keyed by the row's position.
-    fn takes_loaded(&self, stmt: usize) -> bool {
+    pub(super) fn takes_loaded(&self, stmt: usize) -> bool {
         self.open_result(stmt).is_some_and(|r| {
             r.plan.is_none() && !r.store.released() && !r.store.columns().is_empty()
         }) && self.message_view.is_none()
             && !self.awaits_other_rows()
             && (stmt != 0 || !self.browse_result() && self.edits.is_empty())
+    }
+
+    /// The result whose loaded rows data column `col` filters; None where typing asks the
+    /// database, or nothing.
+    pub(super) fn loaded_column(&self, stmt: usize, col: usize) -> Option<&StatementResult> {
+        let result = self.results.get(stmt).filter(|_| self.takes_loaded(stmt))?;
+        (col < result.store.columns().len()).then_some(result)
+    }
+
+    /// Whether data column `col` has a field: a browsed table's column or any loaded one.
+    pub fn has_field(&self, stmt: usize, col: usize) -> bool {
+        self.browse_column(stmt, col).is_some() || self.loaded_column(stmt, col).is_some()
+    }
+
+    /// The text column `col`'s loaded rows are filtered by, which an error leaves in force; None
+    /// without one and over a browsed table.
+    pub fn loaded_applied(&self, stmt: usize, col: usize) -> Option<&str> {
+        let store = &self.loaded_column(stmt, col)?.store;
+        store.column_field(col)?.applied()
     }
 
     // Whether a table asked for, or its run, is about to replace the rows.
@@ -45,7 +64,7 @@ impl TabModel {
         text: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.takes_loaded(stmt) || col >= self.results[stmt].store.columns().len() {
+        if self.loaded_column(stmt, col).is_none() {
             return false;
         }
         // The user went on to another result, so the first need not wait any longer.

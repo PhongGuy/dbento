@@ -22,8 +22,10 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, TestSupportExt, Window, canvas, div, fill, point, px, size,
 };
 
+use crate::ai_settings::clip_error;
 use crate::grid_menu::GridTarget;
 use crate::results::ResultStore;
+use crate::results_pane::LOADED_HINT;
 use crate::runner::RunnerTuning;
 use crate::staged::{GridRow, RowEdit, was_fresh_text};
 use crate::tab_model::TabModel;
@@ -1068,19 +1070,34 @@ fn filter_keys(field: Stateful<Div>) -> Stateful<Div> {
         .on_action(|_: &SelectNextColumn, _, _| {})
 }
 
-/// What a filter field is read out as; `pending` is a typed text that is not applied.
-fn field_label(name: &str, text: &str, error: Option<FilterTextError>, pending: bool) -> String {
+/// What a filter field is read out as; `pending` is a typed text that is not applied, `applied`
+/// the filter an error leaves in force.
+fn field_label(
+    name: &str,
+    text: &str,
+    error: Option<FilterTextError>,
+    pending: bool,
+    applied: Option<&str>,
+) -> String {
     let mut label = format!("Filter {name}");
     if !text.trim().is_empty() {
         _ = write!(label, ": {text}");
     }
     if let Some(e) = error {
-        _ = write!(label, ", {e}");
+        _ = write!(label, ", {}", field_mistake(e, applied));
     }
     if pending {
         label.push_str(", not applied yet");
     }
     label
+}
+
+/// "type a value, still filtered by <=2".
+fn field_mistake(error: FilterTextError, applied: Option<&str>) -> String {
+    match applied {
+        Some(applied) => format!("{error}, still filtered by {}", clip_error(applied)),
+        None => error.to_string(),
+    }
 }
 
 impl ResultsDelegate {
@@ -1105,11 +1122,18 @@ impl ResultsDelegate {
         let filter = self.filter.as_ref().filter(|f| !f.drawn)?;
         let data = filter.open.filter(|&data| self.is_live(data, window, cx))?;
         let m = self.model.read(cx);
-        let name = m.browse_column(self.stmt, data)?;
         let (text, error) = m.field_at(self.stmt, data)?;
+        let name = m
+            .results()
+            .get(self.stmt)?
+            .store
+            .columns()
+            .get(data)?
+            .name();
+        let applied = m.loaded_applied(self.stmt, data);
         let field = filter_keys(div().id(("column-filter-away", data)))
             .role(Role::Group)
-            .aria_label(field_label(name, text, error, false))
+            .aria_label(field_label(name, text, error, false, applied))
             .test_support()
             .absolute()
             .size_0()
@@ -1151,7 +1175,8 @@ impl ResultsDelegate {
                 .child(ui::icon(ui::Icons::Search, px(12.), dim))
                 .into_any_element();
         };
-        let field = self.model.read(cx).field_at(self.stmt, data);
+        let m = self.model.read(cx);
+        let field = m.field_at(self.stmt, data);
         let (Some(filter), Some(info), Some((text, error))) =
             (&self.filter, self.info(col_ix, cx), field)
         else {
@@ -1159,10 +1184,10 @@ impl ResultsDelegate {
         };
         let blank = text.trim().is_empty();
         // The open field is still being typed in; a mistake has words of its own.
-        let pending = error.is_none()
-            && filter.open != Some(data)
-            && self.model.read(cx).field_pending(self.stmt, data);
-        let label = field_label(info.name(), text, error, pending);
+        let pending =
+            error.is_none() && filter.open != Some(data) && m.field_pending(self.stmt, data);
+        let applied = m.loaded_applied(self.stmt, data);
+        let label = field_label(info.name(), text, error, pending, applied);
         let theme = cx.theme();
         // A text still being typed is no mistake yet.
         let color = match error {
@@ -1205,7 +1230,11 @@ impl ResultsDelegate {
                 d.tooltip(move |window, cx| theme::tooltip(how, window, cx))
             })
             .when_some(error, |d, e| {
-                d.tooltip(move |window, cx| theme::tooltip(e.to_string(), window, cx))
+                let mistake = SharedString::from(field_mistake(e, applied));
+                d.tooltip(move |window, cx| theme::tooltip(mistake.clone(), window, cx))
+            })
+            .when(error.is_none() && !m.asks_database(self.stmt), |d| {
+                d.tooltip(|window, cx| theme::tooltip(LOADED_HINT, window, cx))
             });
         let content = if live {
             Input::new(&filter.input)

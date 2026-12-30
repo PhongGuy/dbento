@@ -1,18 +1,30 @@
 //! The grid's filter row: which column's field is open and what typing into it does. The typed
-//! texts live in the tab model by column name, and one input serves every field.
+//! texts live in the tab model, and one input serves every field. A browsed table's fields ask the
+//! database on Enter; any other result's filter its loaded rows while typing.
 
 use std::rc::Rc;
 
 use dbento_core::RelationRef;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::table::{TableDelegate as _, TableSelection};
-use gpui_kit::{App, AppContext as _, Context, Entity, Focusable as _, WeakEntity, Window};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, WeakEntity, Window, div,
+};
 
 use super::{ResultView, ResultsPane, displayed};
+use crate::ai_settings::clip_error;
 use crate::grid::{FieldOpener, data_col};
 use crate::result_body::{ResultBody, result_body};
-use crate::settings_store;
 use crate::tab_model::Discard;
+use crate::{settings_store, ui};
+
+/// The tooltip of a field over loaded rows that has no error.
+pub const LOADED_HINT: &str = "Text to find, or = != > >= < <= and a value, null, !null. \
+    != leaves out NULL, = minds upper and lower case, and =2026-12-28 finds no time of that day.";
 
 /// A field whose Enter asked for a run, to be opened again on that run's rows.
 pub(super) struct FieldReturn {
@@ -22,6 +34,14 @@ pub(super) struct FieldReturn {
     /// The run before the one asked for, and in `Wait::Rows` the run itself.
     run: u64,
     wait: Wait,
+}
+
+/// A field over loaded rows whose Enter was refused: its run, result and data column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RefusedField {
+    run: u64,
+    stmt: usize,
+    col: usize,
 }
 
 /// What a `FieldReturn` waits for.
@@ -62,8 +82,14 @@ impl ResultsPane {
     }
 
     /// Enter in a field: browses with the WHERE bar's text and every field. A text that its
-    /// column does not take runs nothing: its field opens and the WHERE bar says why.
+    /// column does not take runs nothing: its field opens and the WHERE bar says why. Over loaded
+    /// rows it filters them now and asks no database.
     pub fn run_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.filter_focused(window, cx)
+            && let Some((stmt, col)) = self.open_loaded_field(cx)
+        {
+            return self.enter_loaded(stmt, col, cx);
+        }
         let asked_from = self
             .open_filter_column(cx)
             .filter(|_| self.filter_focused(window, cx))
@@ -100,6 +126,56 @@ impl ResultsPane {
                 run,
                 wait,
             });
+    }
+
+    /// The result and data column of the open field, when it filters loaded rows.
+    fn open_loaded_field(&self, cx: &App) -> Option<(usize, usize)> {
+        let stmt = self.table.read(cx).delegate().stmt;
+        let col = self.open_filter_column(cx)?;
+        let m = self.model.read(cx);
+        (m.has_field(stmt, col) && !m.asks_database(stmt)).then_some((stmt, col))
+    }
+
+    // The field stays open either way: the grid under it is not replaced, and a mistake is
+    // corrected where it was made.
+    fn enter_loaded(&mut self, stmt: usize, col: usize, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| m.apply_loaded(stmt, cx));
+        let m = self.model.read(cx);
+        let failed = m.field_at(stmt, col).is_some_and(|(_, e)| e.is_some());
+        let run = m.run_id();
+        self.refused_field = failed.then_some(RefusedField { run, stmt, col });
+        if failed {
+            self.show_open_field(cx);
+        }
+        cx.notify();
+    }
+
+    // Leaving a field over loaded rows does not wait for the typing to rest.
+    fn apply_open_field(&mut self, cx: &mut Context<Self>) {
+        if let Some((stmt, _)) = self.open_loaded_field(cx) {
+            self.model.update(cx, |m, cx| m.apply_loaded(stmt, cx));
+        }
+    }
+
+    /// Why Enter was refused in a field over loaded rows, under the WHERE bar's place, for as
+    /// long as that field has the error.
+    pub(super) fn field_error_line(&self, cx: &App) -> Option<AnyElement> {
+        let at = self.refused_field?;
+        let table = self.table.read(cx).delegate();
+        let m = self.model.read(cx);
+        let drawn = self.view() == ResultView::Grid && table.filter_row(cx);
+        if !drawn || (at.run, at.stmt) != (m.run_id(), table.stmt) || m.asks_database(at.stmt) {
+            return None;
+        }
+        let (text, error) = m.field_at(at.stmt, at.col)?;
+        let column = m.results().get(at.stmt)?.store.columns().get(at.col)?;
+        let why = format!(
+            "the filter on {}: {} (typed: {})",
+            column.name(),
+            error?,
+            clip_error(text)
+        );
+        Some(refusal_strip("column-filter-error", why, None, cx))
     }
 
     /// Opens no field again: the run it waited for was refused.
@@ -281,11 +357,11 @@ impl ResultsPane {
         let Some(text) = m.field_at(stmt, col).map(|(text, _)| text.to_owned()) else {
             return;
         };
-        let hint = if m.field_equals(stmt, col) {
-            "equals"
-        } else {
-            "contains"
-        };
+        let equals = m.field_equals(stmt, col);
+        let hint = if equals { "equals" } else { "contains" };
+        if self.open_filter_column(cx) != Some(col) {
+            self.apply_open_field(cx);
+        }
         self.set_filter_open(Some(col), cx);
         self.filter_field.update(cx, |s, cx| {
             s.set_placeholder(hint, window, cx);
@@ -342,6 +418,9 @@ impl ResultsPane {
     /// Puts the applied text back into the open field and its draft; a field that holds it
     /// already closes.
     pub(super) fn revert_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((stmt, col)) = self.open_loaded_field(cx) {
+            return self.revert_loaded(stmt, col, window, cx);
+        }
         let stmt = self.table.read(cx).delegate().stmt;
         let model = self.model.read(cx);
         let Some(column) = self
@@ -362,13 +441,33 @@ impl ResultsPane {
             .update(cx, |s, cx| s.set_value(applied, window, cx));
     }
 
+    fn revert_loaded(
+        &mut self,
+        stmt: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let applied = self.model.read(cx).loaded_applied(stmt, col);
+        let applied = applied.unwrap_or_default().to_owned();
+        if self.filter_field.read(cx).value() == applied.as_str() {
+            return self.close_filter_field(window, cx);
+        }
+        self.model.update(cx, |m, cx| {
+            m.type_loaded(stmt, col, &applied, cx);
+            m.apply_loaded(stmt, cx);
+        });
+        self.filter_field
+            .update(cx, |s, cx| s.set_value(applied, window, cx));
+    }
+
     /// The shown columns that have a field, left to right, as table and data column.
     fn filter_fields(&self, cx: &App) -> Vec<(usize, usize)> {
         let table = self.table.read(cx).delegate();
         let model = self.model.read(cx);
         (1..table.columns_count(cx))
             .filter_map(|ix| Some((ix, table.data(ix, cx)?)))
-            .filter(|&(_, data)| model.browse_column(table.stmt, data).is_some())
+            .filter(|&(_, data)| model.has_field(table.stmt, data))
             .collect()
     }
 
@@ -390,13 +489,14 @@ impl ResultsPane {
             && (self.filter_field.read(cx)).has_selection_focus(window, cx)
     }
 
-    /// Closes the field, whose text stays a draft. The grid takes a focus the field had, unless
-    /// the last close hid the pane: then the editor has the keys.
+    /// Closes the field, whose text stays a draft or, over loaded rows, applies now. The grid
+    /// takes a focus the field had, unless the last close hid the pane: then the editor has it.
     pub(super) fn close_filter_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open_filter_column(cx).is_none() {
             return;
         }
         let focused = self.filter_focused(window, cx);
+        self.apply_open_field(cx);
         self.set_filter_open(None, cx);
         if focused && !self.model.read(cx).pane_closed() {
             self.table.read(cx).focus_handle(cx).focus(window, cx);
@@ -413,25 +513,69 @@ impl ResultsPane {
         cx.notify();
     }
 
-    // Typing only fills the draft: the database is asked on Enter.
+    // The field may have been scrolled out of view since it opened.
+    fn show_open_field(&self, cx: &mut Context<Self>) {
+        let open = self.open_filter_column(cx);
+        let fields = self.filter_fields(cx);
+        if let Some(&(ix, _)) = fields.iter().find(|&&(_, data)| Some(data) == open) {
+            self.table.update(cx, |t, cx| t.scroll_to_col(ix, cx));
+        }
+    }
+
+    // Typing only fills a browsed table's draft: the database is asked on Enter. Loaded rows
+    // follow once the typing rests.
     fn filter_typed(&mut self, cx: &mut Context<Self>) {
         let stmt = self.table.read(cx).delegate().stmt;
         let Some(col) = self.open_filter_column(cx) else {
             return;
         };
-        // The field may have been scrolled out of view since it opened.
-        if let Some(&(ix, _)) = self
-            .filter_fields(cx)
-            .iter()
-            .find(|&&(_, data)| data == col)
-        {
-            self.table.update(cx, |t, cx| t.scroll_to_col(ix, cx));
-        }
+        self.show_open_field(cx);
+        // A reason names the text Enter refused, and that one is no longer typed.
+        self.refused_field = None;
         let text = self.filter_field.read(cx).value();
         self.model.update(cx, |m, cx| {
             if let Some(column) = m.browse_column(stmt, col).map(str::to_owned) {
                 m.set_column_draft(&column, &text, cx);
+            } else {
+                m.type_loaded(stmt, col, &text, cx);
             }
         });
     }
+}
+
+/// The line over the grid that says why filters were refused, with `remedy` at its end.
+pub(super) fn refusal_strip(
+    id: &'static str,
+    why: String,
+    remedy: Option<Button>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .flex()
+        .flex_none()
+        .items_start()
+        .gap_2()
+        .px_3()
+        .py_0p5()
+        .border_b_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .id(id)
+                .aria_label(why.clone())
+                .test_support()
+                // As tall as the button beside it, so a reason of one line is level with its
+                // words.
+                .flex()
+                .flex_1()
+                .items_center()
+                .min_h(ui::TOOL_HEIGHT)
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.danger)
+                .child(div().min_w_0().child(why)),
+        )
+        .children(remedy)
+        .into_any_element()
 }
