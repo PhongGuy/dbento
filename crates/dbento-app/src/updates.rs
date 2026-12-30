@@ -19,8 +19,9 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use crate::persist::{self, ChangeQueue};
 use crate::shell::Shell;
-use crate::{exit, persist, settings_store, ui};
+use crate::{exit, settings_store, ui};
 
 /// When updates were last checked and which release the user chose to skip.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -30,6 +31,9 @@ pub struct UpdateState {
     pub last_check: Option<u64>,
     /// The release version the user skipped.
     pub skipped_version: Option<String>,
+    /// Set while an update may have left files behind: a mark of the copy that last began one.
+    /// It never says what to install.
+    pub unfinished: Option<String>,
 }
 
 /// A newer release, as the banner presents it.
@@ -82,6 +86,9 @@ pub type Stager = Rc<dyn Fn(&mut App, String, Progress) -> Task<Result<Prepared,
 /// Fetches the release notes for the offered version: Ok(None) when the release lists none.
 pub type Notes = Rc<dyn Fn(&mut App, String) -> Task<Result<Option<ReleaseNotes>, String>>>;
 
+/// Removes what earlier updates left behind; true when something was kept for a later sweep.
+pub type Sweeper = Rc<dyn Fn(&mut App) -> Task<bool>>;
+
 /// Where the offered release's notes stand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotesState {
@@ -127,12 +134,18 @@ enum Install {
 }
 
 impl Prepared {
-    /// The release `staged` for the install `kind`.
-    pub fn new(version: String, kind: InstallKind, staged: Staged) -> Self {
-        Prepared {
+    /// The release `staged` for the install `kind`, unpacked first where that is the slow part,
+    /// so the quit never has to. It needs a tokio runtime.
+    pub async fn new(
+        version: String,
+        kind: InstallKind,
+        staged: Staged,
+    ) -> Result<Self, InstallError> {
+        let staged = update::unpack(&kind, staged).await?;
+        Ok(Prepared {
             version,
             how: Install::Staged(kind, staged),
-        }
+        })
     }
 
     /// Installs nothing and relaunches as given; for tests.
@@ -191,6 +204,11 @@ impl Prepared {
         if let Install::Staged(_, staged) = self.how {
             staged.discard();
         }
+    }
+
+    // As `discard`, off the main thread: an unpacked app is a large folder.
+    fn discard_apart(self, cx: &App) {
+        cx.background_spawn(async move { self.discard() }).detach();
     }
 }
 
@@ -276,6 +294,7 @@ pub struct UpdateHooks {
     checker: Option<Checker>,
     stager: Option<Stager>,
     notes: Option<Notes>,
+    sweeper: Option<Sweeper>,
     launcher: Rc<dyn Launcher>,
 }
 
@@ -286,6 +305,7 @@ impl UpdateHooks {
             checker: None,
             stager: None,
             notes: None,
+            sweeper: None,
             launcher: Rc::new(NoLauncher),
         }
     }
@@ -296,6 +316,7 @@ impl UpdateHooks {
             checker: Some(checker),
             stager: None,
             notes: None,
+            sweeper: None,
             launcher: Rc::new(NoLauncher),
         }
     }
@@ -316,6 +337,14 @@ impl UpdateHooks {
         }
     }
 
+    /// Clears up after an unfinished update with `s`.
+    pub fn with_sweeper(self, s: Sweeper) -> Self {
+        UpdateHooks {
+            sweeper: Some(s),
+            ..self
+        }
+    }
+
     /// Starts processes with `l`.
     pub fn with_launcher(self, l: Rc<dyn Launcher>) -> Self {
         UpdateHooks {
@@ -326,7 +355,7 @@ impl UpdateHooks {
 
     /// The checker over `build_config(Product::App)`; none when this build is not configured.
     /// A configuration that is present but invalid gives a checker that reports why. The
-    /// stager is added only when the app owns its install (AppImage, `.app` or NSIS).
+    /// stager and the sweeper are added only when the app owns its install (AppImage, `.app` or NSIS).
     pub fn real() -> Self {
         let cfg = match update::build_config(Product::App) {
             Ok(cfg) => cfg,
@@ -341,7 +370,7 @@ impl UpdateHooks {
             kind,
             InstallKind::AppImage(_) | InstallKind::MacApp(_) | InstallKind::WindowsNsis
         );
-        let stager = owned.then(|| real_stager(cfg.clone(), kind));
+        let stager = owned.then(|| (real_stager(cfg.clone(), kind.clone()), real_sweeper(kind)));
         // The notes hook reads the release the last check found, so it needs no check of its own.
         let found: Arc<Mutex<Option<Available>>> = Arc::default();
         let notes = real_notes(Arc::clone(&found));
@@ -368,20 +397,17 @@ impl UpdateHooks {
             .with_notes(notes)
             .with_launcher(Rc::new(SystemLauncher));
         match stager {
-            Some(s) => hooks.with_stager(s),
+            Some((stager, sweeper)) => hooks.with_stager(stager).with_sweeper(sweeper),
             None => hooks,
         }
     }
 }
 
-// Sweeps stale staged files, checks again so only the release still offered for this install
-// is fetched, then downloads and verifies it beside the target.
+// Checks again, so only the release still offered for this install is fetched, then prepares it.
 fn real_stager(cfg: update::UpdateConfig, kind: InstallKind) -> Stager {
     Rc::new(move |cx: &mut App, version: String, progress: Progress| {
         let (cfg, kind) = (cfg.clone(), kind.clone());
         let job = crate::tokio_bridge::spawn(cx, async move {
-            let dir = update::staging_dir(&kind).map_err(|e| e.to_string())?;
-            update::sweep_staged(&dir);
             let a = match update::check(&cfg).await {
                 Ok(Some(a)) => a,
                 Ok(None) => return Err("no newer release is available".to_string()),
@@ -390,16 +416,41 @@ fn real_stager(cfg: update::UpdateConfig, kind: InstallKind) -> Stager {
             if a.version() != version {
                 return Err(format!("the newest release is now {}", a.version()));
             }
-            if !kind.accepts(a.format()) {
-                return Err("the release is not packaged for this install".to_string());
-            }
-            let staged = update::download(&a, &dir, progress)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(Prepared::new(version, kind, staged))
+            stage(kind, a, progress).await
         });
         cx.background_spawn(async move { job.await.map_err(|e| e.to_string())? })
     })
+}
+
+fn real_sweeper(kind: InstallKind) -> Sweeper {
+    Rc::new(move |cx: &mut App| {
+        let kind = kind.clone();
+        cx.background_spawn(async move { update::sweep(&kind) })
+    })
+}
+
+/// Downloads and verifies the release `a` beside the install `kind` and gets it ready, so the
+/// quit has little left to do; the error is a message for the user. An install that cannot be
+/// replaced is refused before the download. It needs a tokio runtime.
+pub async fn stage(
+    kind: InstallKind,
+    a: Available,
+    progress: Progress,
+) -> Result<Prepared, String> {
+    if !kind.accepts(a.format()) {
+        return Err("the release is not packaged for this install".to_string());
+    }
+    let dir = update::staging_dir(&kind).map_err(|e| e.to_string())?;
+    update::check_replaceable(&kind).map_err(|e| e.to_string())?;
+    // Best effort, and what it had to keep is swept at a later start.
+    let leftovers = kind.clone();
+    let _ = tokio::task::spawn_blocking(move || update::sweep(&leftovers)).await;
+    let staged = update::download(&a, &dir, progress)
+        .await
+        .map_err(|e| e.to_string())?;
+    Prepared::new(a.version().to_owned(), kind, staged)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // Fetches the notes of the release the checker stored and refuses any other version, so the
@@ -487,14 +538,19 @@ pub fn check_result(
 
 /// The update check's state, its checker and the offer currently shown.
 pub struct Updates {
-    path: Option<PathBuf>,
+    // Other copies of the app write the same file, so only changes go into it.
+    file: Option<ChangeQueue<UpdateState>>,
     state: UpdateState,
+    /// The next automatic check does not wait for its day.
+    check_early: bool,
     checker: Option<Checker>,
     offer: Option<Offer>,
     report: Option<Report>,
     in_flight: Option<Task<()>>,
     manual_pending: bool,
     stager: Option<Stager>,
+    sweeper: Option<Sweeper>,
+    sweeping: Option<Task<()>>,
     launcher: Rc<dyn Launcher>,
     phase: InstallPhase,
     prepared: Option<Prepared>,
@@ -518,7 +574,8 @@ impl Updates {
             .map(|p| persist::load_json::<UpdateState>(p).value)
             .unwrap_or_default();
         Updates {
-            path: state_path,
+            file: state_path.map(ChangeQueue::new),
+            check_early: state.unfinished.is_some(),
             state,
             checker: hooks.checker,
             offer: None,
@@ -526,6 +583,8 @@ impl Updates {
             in_flight: None,
             manual_pending: false,
             stager: hooks.stager,
+            sweeper: hooks.sweeper,
+            sweeping: None,
             launcher: hooks.launcher,
             phase: InstallPhase::Idle,
             prepared: None,
@@ -555,20 +614,46 @@ impl Updates {
     }
 
     /// Automatic: only when `enabled`, a checker exists, and the last check is more than
-    /// CHECK_INTERVAL before `now`. Hides a skipped release and only logs an error.
+    /// CHECK_INTERVAL before `now` or an earlier run left an update unfinished, which brings one
+    /// check forward. Hides a skipped release and only logs an error.
     pub fn check_if_due(&mut self, enabled: bool, now: SystemTime, cx: &mut Context<Self>) {
         if !enabled || self.checker.is_none() {
             return;
         }
         let now = unix_secs(now);
         // A last check in the future means the clock moved back, so it does not block one now.
-        let due = self.state.last_check.is_none_or(|last| {
-            now.checked_sub(last)
-                .is_none_or(|since| since > CHECK_INTERVAL.as_secs())
-        });
+        let due = self.check_early
+            || self.state.last_check.is_none_or(|last| {
+                now.checked_sub(last)
+                    .is_none_or(|since| since > CHECK_INTERVAL.as_secs())
+            });
         if due {
             self.start(false, now, cx);
         }
+    }
+
+    /// Removes in the background what an unfinished update of an earlier run left behind; a
+    /// no-op without one, since looking through the app's folder unasked may raise a privacy
+    /// prompt on macOS. What had to be kept is swept again at the next start.
+    pub fn sweep_unfinished(&mut self, cx: &mut Context<Self>) {
+        let (Some(mark), Some(sweeper)) = (self.state.unfinished.clone(), self.sweeper.clone())
+        else {
+            return;
+        };
+        let job = sweeper(cx);
+        self.sweeping = Some(cx.spawn(async move |this, cx| {
+            if job.await {
+                return;
+            }
+            // Another mark belongs to an update that began after this sweep did.
+            let _ = this.update(cx, |u, _| {
+                u.change(move |s| {
+                    if s.unfinished.as_ref() == Some(&mark) {
+                        s.unfinished = None;
+                    }
+                });
+            });
+        }));
     }
 
     /// Manual: ignores the setting and the skip, and reports its result.
@@ -592,11 +677,10 @@ impl Updates {
     /// disarmed and discarded, so the quit never installs a skipped release.
     pub fn skip(&mut self, cx: &mut Context<Self>) {
         if let Some(offer) = self.offer.take() {
-            self.state.skipped_version = Some(offer.version);
-            self.save();
+            self.change(move |s| s.skipped_version = Some(offer.version.clone()));
         }
         self.clear_notes();
-        self.drop_release();
+        self.drop_release(cx);
         cx.notify();
     }
 
@@ -635,8 +719,9 @@ impl Updates {
         // A release prepared for an older offer is stale; the new offer is fetched afresh.
         self.armed = false;
         if let Some(stale) = self.prepared.take() {
-            stale.discard();
+            stale.discard_apart(cx);
         }
+        self.mark_unfinished();
         self.phase = InstallPhase::Downloading {
             received: 0,
             total: 0,
@@ -646,10 +731,16 @@ impl Updates {
         // task mirrors it into the phase until the sender drops or the preparation ends.
         let (tx, mut rx) = watch::channel((0u64, 0u64));
         self.progress = Some(cx.spawn(async move |this, cx| {
+            let mut begun = false;
             while rx.changed().await.is_ok() {
                 let (received, total) = *rx.borrow_and_update();
                 let shown = this.update(cx, |u, cx| {
                     if matches!(u.phase, InstallPhase::Downloading { .. }) {
+                        // Another copy's sweep may have found no file yet and dropped the mark;
+                        // from here on it finds the locked download.
+                        if !std::mem::replace(&mut begun, true) {
+                            u.mark_unfinished();
+                        }
                         u.phase = InstallPhase::Downloading { received, total };
                         cx.notify();
                     }
@@ -717,7 +808,7 @@ impl Updates {
         let offered = self.offer.as_ref().map(|o| o.version.as_str());
         let ok = match result {
             Ok(prepared) if !prepared.holds(requested) || offered != Some(requested) => {
-                prepared.discard();
+                prepared.discard_apart(cx);
                 self.phase = InstallPhase::Failed(format!(
                     "the downloaded release is not version {}",
                     offered.unwrap_or(requested)
@@ -744,7 +835,7 @@ impl Updates {
         match &offer {
             None => {
                 self.clear_notes();
-                self.drop_release();
+                self.drop_release(cx);
             }
             Some(new) => {
                 let fresh = self.offer.as_ref().is_none_or(|o| o.version != new.version);
@@ -758,7 +849,7 @@ impl Updates {
                 {
                     self.armed = false;
                     if let Some(stale) = self.prepared.take() {
-                        stale.discard();
+                        stale.discard_apart(cx);
                     }
                     self.phase = InstallPhase::Idle;
                 }
@@ -809,11 +900,11 @@ impl Updates {
     }
 
     // The release the user turned down: no download, nothing prepared, nothing armed.
-    fn drop_release(&mut self) {
+    fn drop_release(&mut self, cx: &App) {
         self.cancel_download();
         self.armed = false;
         if let Some(dropped) = self.prepared.take() {
-            dropped.discard();
+            dropped.discard_apart(cx);
         }
         self.phase = InstallPhase::Idle;
     }
@@ -829,8 +920,8 @@ impl Updates {
             self.manual_pending |= manual;
             return;
         }
-        self.state.last_check = Some(now);
-        self.save();
+        self.check_early = false;
+        self.change(move |s| s.last_check = Some(now));
         let job = checker(cx);
         self.in_flight = Some(cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -874,12 +965,25 @@ impl Updates {
         cx.notify();
     }
 
-    // A state file that cannot be written only costs an extra check next run.
-    fn save(&self) {
-        if let Some(path) = &self.path
-            && let Err(e) = persist::save_json(path, &self.state)
-        {
-            log::warn!("update state not saved to {}: {e}", path.display());
+    // Saved before the first file is written, so whatever cuts the update off, the next start
+    // knows to look. The mark is new each time, which tells one update from the next.
+    fn mark_unfinished(&mut self) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mark = format!("{}-{nanos:x}", std::process::id());
+        self.change(move |s| s.unfinished = Some(mark.clone()));
+    }
+
+    // Applies `change` here and to the file as it is now. A file that cannot be written only
+    // costs an extra check or a leftover file.
+    fn change(&mut self, change: impl Fn(&mut UpdateState) + Send + 'static) {
+        change(&mut self.state);
+        if let Some(file) = &self.file {
+            file.push(Box::new(change));
+            if let Err(e) = file.write() {
+                log::warn!("update state not saved: {e}");
+            }
         }
     }
 }
@@ -891,7 +995,7 @@ struct Installed {
 }
 impl Global for Installed {}
 
-/// Creates the global [`Updates`] and its schedule: every POLL_INTERVAL, starting at once, a
+/// Creates the global [`Updates`], sweeps after an unfinished update, and starts the schedule: every POLL_INTERVAL, starting at once, a
 /// check runs if due. A tick before the settings store exists is skipped, so no check goes
 /// out before the user's `check_for_updates` is read. A second call returns the installed one.
 pub fn install(state_path: Option<PathBuf>, hooks: UpdateHooks, cx: &mut App) -> Entity<Updates> {
@@ -899,6 +1003,7 @@ pub fn install(state_path: Option<PathBuf>, hooks: UpdateHooks, cx: &mut App) ->
         return updates;
     }
     let updates = cx.new(|_| Updates::new(state_path, hooks));
+    updates.update(cx, |u, cx| u.sweep_unfinished(cx));
     let weak = updates.downgrade();
     let schedule = cx.spawn(async move |cx| {
         loop {

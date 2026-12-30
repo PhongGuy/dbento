@@ -302,7 +302,8 @@ pub(crate) fn stages(kind: InstallKind, format: &str, dir: &Path) -> Stager {
     let (release, server) = served(NEW.to_vec(), format);
     let staged = block_on(dbento_core::update::download(&release, dir, |_, _| {})).unwrap();
     server.join().unwrap();
-    let release = RefCell::new(Some(Prepared::new("99.0.0".into(), kind, staged)));
+    let release = block_on(Prepared::new("99.0.0".into(), kind, staged)).unwrap();
+    let release = RefCell::new(Some(release));
     Rc::new(move |_, _, _| Task::ready(Ok(release.take().unwrap())))
 }
 
@@ -554,5 +555,159 @@ fn a_signal_before_or_during_the_install_leaves_out_the_restart() {
         let (_, out) = crate::exit_stop::finish(&mut child, Duration::from_secs(30));
         let said = std::fs::read_to_string(dir.path().join("said")).unwrap_or_default();
         assert_eq!(said, "installs 1, launches []", "during: {during}: {out}");
+    }
+}
+
+#[test]
+fn a_release_packaged_for_another_install_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = InstallKind::AppImage(dir.path().join("Dbento.AppImage"));
+    let (release, _server) = served(NEW.to_vec(), "app");
+    let refused = block_on(updates::stage(kind, release, Box::new(|_, _| {}))).unwrap_err();
+    assert_eq!(refused, "the release is not packaged for this install");
+}
+
+#[test]
+fn staging_a_release_first_removes_what_an_earlier_one_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("Dbento.AppImage");
+    std::fs::write(&image, "old image").unwrap();
+    let stale = dir.path().join("dbento-update-98.0.0.AppImage.part");
+    let file = std::fs::File::create(&stale).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
+    drop(file);
+    let (release, _server) = served(NEW.to_vec(), "appimage");
+    let kind = InstallKind::AppImage(image);
+    let ready = block_on(updates::stage(kind, release, Box::new(|_, _| {}))).unwrap();
+    assert_eq!(ready.version(), "99.0.0");
+    assert!(!stale.exists(), "the stale download is still there");
+}
+
+/// The macOS side, which runs the same code on any Unix.
+#[cfg(unix)]
+mod bundle {
+    use super::{ArmedApp, armed, block_on, calls, open_window, served};
+    use crate::update_arm::{phase, prepare, rig_with};
+    use dbento_app::updates::{self, InstallPhase, Stager};
+    use dbento_core::update::{InstallKind, Relaunch};
+    use gpui_kit::{Task, TestAppContext};
+    use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::rc::Rc;
+
+    fn app(at: &Path, says: &str) {
+        std::fs::create_dir_all(at.join("Contents/MacOS")).unwrap();
+        std::fs::write(at.join("Contents/Info.plist"), "plist").unwrap();
+        std::fs::write(at.join("Contents/MacOS/dbento-app"), says).unwrap();
+    }
+
+    fn says(app: &Path) -> String {
+        std::fs::read_to_string(app.join("Contents/MacOS/dbento-app")).unwrap()
+    }
+
+    /// A folder with an old app in it.
+    fn old_app() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Dbento.app");
+        app(&bundle, "old app");
+        (dir, bundle)
+    }
+
+    fn archive() -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        app(&dir.path().join("Dbento.app"), "new app");
+        let made = Command::new("tar")
+            .args(["-czf", "a.tar.gz", "Dbento.app"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(made.success(), "tar failed");
+        std::fs::read(dir.path().join("a.tar.gz")).unwrap()
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    fn stages(bundle: &Path, body: Vec<u8>) -> Stager {
+        let (release, _server) = served(body, "app");
+        let kind = InstallKind::MacApp(bundle.to_path_buf());
+        let staged = block_on(updates::stage(kind, release, Box::new(|_, _| {})));
+        let staged = RefCell::new(Some(staged));
+        Rc::new(move |_, _, _| Task::ready(staged.take().unwrap()))
+    }
+
+    // What takes long is done before the quit, which only swaps the two apps.
+    #[gpui_kit::test]
+    fn a_ready_release_is_unpacked_and_the_quit_swaps_it_in(cx: &mut TestAppContext) {
+        let (dir, bundle) = old_app();
+        let s = stages(&bundle, archive());
+        let there = names(dir.path());
+        assert!(
+            there.iter().any(|n| n.starts_with(".dbento-update-")),
+            "it is not unpacked: {there:?}"
+        );
+        assert_eq!(there.len(), 2, "the archive is still there: {there:?}");
+        assert_eq!(says(&bundle), "old app");
+        let armed_app = ArmedApp::over(cx, dir, s);
+        let _open = open_window(cx);
+        cx.quit();
+        assert_eq!(says(&bundle), "new app");
+        assert!(calls(&armed_app.launched).is_empty(), "it started again");
+        assert_eq!(names(armed_app.dir.path()), ["Dbento.app"]);
+    }
+
+    #[gpui_kit::test]
+    fn skipping_an_unpacked_release_removes_it(cx: &mut TestAppContext) {
+        let (dir, bundle) = old_app();
+        let s = stages(&bundle, archive());
+        let armed_app = ArmedApp::over(cx, dir, s);
+        armed_app.rig.updates.update(cx, |u, cx| u.skip(cx));
+        cx.run_until_parked();
+        assert_eq!(names(armed_app.dir.path()), ["Dbento.app"]);
+        assert_eq!(says(&bundle), "old app");
+    }
+
+    // The failure is shown while Dbento still runs, not only logged at the quit.
+    #[gpui_kit::test]
+    fn a_release_that_does_not_unpack_fails_while_preparing(cx: &mut TestAppContext) {
+        let (dir, bundle) = old_app();
+        let s = stages(&bundle, b"no archive".to_vec());
+        let r = rig_with(cx, Relaunch::Nothing, None, false, |h| h.with_stager(s));
+        let done = prepare(cx, &r);
+        assert_eq!(done.get(), Some(false));
+        let shown = phase(cx, &r);
+        assert!(
+            matches!(&shown, InstallPhase::Failed(m) if m.starts_with("could not install ")),
+            "{shown:?}"
+        );
+        r.updates.update(cx, |u, cx| u.arm(cx));
+        assert!(!armed(cx, &r), "a release that failed was armed");
+        assert_eq!(names(dir.path()), ["Dbento.app"]);
+        assert_eq!(says(&bundle), "old app");
+    }
+
+    #[test]
+    fn an_app_that_cannot_be_replaced_is_refused_before_the_download() {
+        let (_dir, bundle) = old_app();
+        std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root may write anywhere, so there is nothing to refuse.
+        let root = std::fs::write(bundle.join("probe"), "").is_ok();
+        let (release, server) = served(archive(), "app");
+        let kind = InstallKind::MacApp(bundle.clone());
+        let staged = block_on(updates::stage(kind, release, Box::new(|_, _| {})));
+        std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if root {
+            return;
+        }
+        let expected = format!("cannot write the update into {}", bundle.display());
+        assert_eq!(staged.unwrap_err(), expected);
+        assert!(!server.is_finished(), "the release was downloaded");
     }
 }
