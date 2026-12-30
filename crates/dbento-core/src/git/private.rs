@@ -14,7 +14,9 @@ use super::commit::{
     WORKSPACE_PATHS, ensure_on_branch, local, rev, sendable, unstage, with_identity, with_paths,
 };
 use super::land::undo_landing;
-use super::left_out::{by_name, has_own_rules, hidden, is_no_other, named_folder, our_name};
+use super::left_out::{
+    by_name, has_own_rules, hidden, is_no_other, named_folder, our_name, retain_not_private,
+};
 use super::lock::{git_dir, hold, repo_lock};
 use super::rules::hid_by;
 use super::run::git_fed;
@@ -173,7 +175,7 @@ impl Note {
 
     /// The files of the team's that have moved with their connection to a name under which git does not
     /// take them as new, unlike those of `new`. They count while commit `head` has them under the old
-    /// name and the index not yet under the new one.
+    /// name and the index not yet under the new one, and where no rule of the user's own hides them.
     pub(super) fn arrived(
         &self,
         dir: &Path,
@@ -186,22 +188,30 @@ impl Note {
             .moved
             .iter()
             .filter(|(to, moved)| moved.is_gone && !new.contains(to) && is_plain_file(dir, to));
-        let mut came: Vec<(&Vec<u8>, &Moved)> = came.collect();
+        let came: Vec<(&Vec<u8>, &Moved)> = came.collect();
         if came.is_empty() {
             return Ok(Vec::new());
         }
         let team = files_of(dir, head, opts)?;
         let held = local(&["ls-files", "-z", "--", "queries"], dir, opts)?;
         let held: BTreeSet<&[u8]> = paths(&held).collect();
-        came.retain(|(to, moved)| team.contains(&moved.from) && !held.contains(to.as_slice()));
-        Ok(came.into_iter().map(|(to, _)| to.clone()).collect())
+        let is_due = |to: &[u8], moved: &Moved| team.contains(&moved.from) && !held.contains(to);
+        let due = came.into_iter().filter(|(to, moved)| is_due(to, moved));
+        let mut due: Vec<&[u8]> = due.map(|(to, _)| to.as_slice()).collect();
+        retain_not_private(dir, &mut due, opts)?;
+        Ok(due.into_iter().map(<[u8]>::to_vec).collect())
     }
 
-    /// Goes by the disk as it is: which common folders there are now, and which files have moved.
+    /// Goes by the disk as it is: which common folders there are now, and which files have moved. A
+    /// move is still to come with the file where it was, and has come with it at its new name alone.
+    /// It has ended with one at both or at neither: whatever is at the new name then is another file.
     fn on(mut self, dir: &Path) -> Result<Note, SyncError> {
         self.ask_about_common(dir);
-        for moved in self.moved.values_mut() {
+        for (to, mut moved) in std::mem::take(&mut self.moved) {
             moved.is_gone = spot(dir, &moved.from)? == Spot::Missing;
+            if moved.is_gone != (spot(dir, &to)? == Spot::Missing) {
+                self.moved.insert(to, moved);
+            }
         }
         Ok(self)
     }
@@ -614,7 +624,11 @@ impl fmt::Display for Named {
             _ => Some("one of these folders"),
         };
         if let Some(folder) = folder {
-            write!(f, "If you rename {folder}, its queries go to the team. ")?;
+            write!(
+                f,
+                "If you rename {folder}, everything in it but databases and keys goes to the team, \
+                 also what you kept. "
+            )?;
         }
         let (n, those) = self.those_of(Owner::Database);
         let it = if names.len() == 1 { "It" } else { &those };
@@ -970,19 +984,49 @@ pub(crate) fn look(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
 }
 
 /// Holds the note of private files while a connection's saved queries move, so that no sync judges
-/// them halfway. Drop it once they have moved.
+/// them halfway. Drop it once they have moved: that ends what the note said of the old name.
 #[derive(Debug)]
 #[non_exhaustive]
 #[must_use = "the note is free again once this is dropped"]
 pub struct PrivateHold {
     /// Boxed, as the app hands this around by value.
-    _book: Option<Box<Notebook>>,
+    rename: Option<Box<Rename>>,
+}
+
+#[derive(Debug)]
+struct Rename {
+    book: Notebook,
+    dir: PathBuf,
+    /// The folder that moves.
+    old: Vec<u8>,
+}
+
+impl Rename {
+    /// Once the folder has moved, no file of the team's is to come to its old name any more, and one
+    /// that is back where it was has not moved. Otherwise the user may still move it by hand.
+    fn end(&mut self) -> Result<(), SyncError> {
+        if spot(&self.dir, &self.old)? != Spot::Missing {
+            return Ok(());
+        }
+        let moved = &mut self.book.note.moved;
+        moved.retain(|to, moved| !under(to, &self.old) && *to != moved.from);
+        self.book.save()
+    }
+}
+
+impl Drop for PrivateHold {
+    fn drop(&mut self) {
+        // Where this fails, the next look at the disk still ends most of them.
+        if let Some(rename) = &mut self.rename {
+            let _ = rename.end();
+        }
+    }
 }
 
 impl PrivateHold {
     /// For a folder that no team syncs, which has no note.
     pub fn none() -> PrivateHold {
-        PrivateHold { _book: None }
+        PrivateHold { rename: None }
     }
 }
 
@@ -1078,7 +1122,11 @@ pub(crate) fn carry(
     }
     book.save()?;
     Ok(PrivateHold {
-        _book: Some(Box::new(book)),
+        rename: Some(Box::new(Rename {
+            book,
+            dir: dir.to_owned(),
+            old: old.into_bytes(),
+        })),
     })
 }
 
@@ -1577,9 +1625,22 @@ mod tests {
         all.put_moved(b"queries/old/A.sql".to_vec(), b"queries/new/A.sql".to_vec());
         assert_eq!(Note::from_bytes(&all.to_bytes()), Ok(all.clone()));
         assert_eq!(all.answer(b"queries/new/A.sql"), Some(Kept));
-        let all = all.on(dir.path()).unwrap();
-        assert_eq!(all.answer(b"queries/new/A.sql"), None);
-        assert_eq!(all.answer(b"queries/new/a.sql"), Some(Kept));
+        for folder in ["queries/new", "queries/old"] {
+            fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        // With a file at neither name or at both, the move has ended, and none at the new one is it.
+        let ended = all.clone().on(dir.path()).unwrap();
+        assert!(ended.moved.is_empty());
+        fs::write(dir.path().join("queries/new/A.sql"), "x").unwrap();
+        let came = all.clone().on(dir.path()).unwrap();
+        assert_eq!(came.answer(b"queries/new/A.sql"), None);
+        assert_eq!(came.answer(b"queries/new/a.sql"), Some(Kept));
+        fs::write(dir.path().join("queries/old/A.sql"), "x").unwrap();
+        let ended = all.clone().on(dir.path()).unwrap();
+        assert_eq!(ended.answer(b"queries/new/A.sql"), Some(Kept));
+        fs::remove_file(dir.path().join("queries/old/A.sql")).unwrap();
+        let after = ended.on(dir.path()).unwrap();
+        assert_eq!(after.answer(b"queries/new/A.sql"), Some(Kept));
     }
 
     #[test]
@@ -1795,7 +1856,8 @@ mod tests {
             (
                 &[(b, Nobody)],
                 format!(
-                    "Dbento keeps {b} {one} If you rename the folder, its queries go to the team. "
+                    "Dbento keeps {b} {one} If you rename the folder, everything in it but \
+                     databases and keys goes to the team, also what you kept. "
                 ),
             ),
             (
@@ -1816,7 +1878,7 @@ mod tests {
                 &[(a, Nobody), (b, Nobody), (c, Nobody)],
                 format!(
                     "Dbento keeps {a} and 2 more folders {more} If you rename one of these folders, \
-                     its queries go to the team. "
+                     everything in it but databases and keys goes to the team, also what you kept. "
                 ),
             ),
             (
@@ -1830,8 +1892,8 @@ mod tests {
                 &[(a, Connection), (b, Nobody), (c, Database)],
                 format!(
                     "Dbento keeps {a} and 2 more folders {more} After you rename the connection of \
-                     {a}, new queries there sync as usual. If you rename {b}, its queries go to the \
-                     team. {c} is for a database of the connection srv, so leave its name. "
+                     {a}, new queries there sync as usual. If you rename {b}, everything in it but \
+                     databases and keys goes to the team, also what you kept. {c} is for a database of the connection srv, so leave its name. "
                 ),
             ),
         ] {

@@ -1189,6 +1189,71 @@ mod renamed {
     }
 
     #[test]
+    fn my_file_under_a_name_that_a_rename_left_never_goes_unasked() {
+        let mine = "queries/trade-journal/a.sql";
+        for last in ["pg", "live"] {
+            for (synced_between, keeps) in
+                [(false, true), (false, false), (true, true), (true, false)]
+            {
+                let case = format!("{last}, {synced_between}, {keeps}");
+                let sb = Sandbox::new();
+                let w = called(&sb, SIDE, "pg");
+                for name in ["a.sql", "b.sql", "c.sql"] {
+                    write(&w, &format!("queries/pg/{name}"), "the team's\n");
+                }
+                synced(&sb, &w);
+                for (from, to) in [("pg", "trade-journal"), ("trade-journal", last)] {
+                    rename_from(&sb, &w, from, to);
+                    if synced_between {
+                        synced(&sb, &w);
+                    }
+                }
+                write(&w, mine, "my own\n");
+                stays(&sb, &w, &[mine]);
+                if keeps {
+                    let paths = bind(&sb, &w, "write");
+                    team_keep_here(&paths, &w, &sb.options()).unwrap().unwrap();
+                }
+                let left: &[&str] = if keeps { &[] } else { &[mine] };
+                // Then nothing is left where the team's file came from.
+                for name in ["pg", "live"] {
+                    let _ = fs::remove_file(w.join(format!("queries/{name}/a.sql")));
+                }
+                for _ in 0..2 {
+                    synced(&sb, &w);
+                    assert_eq!(held(&sb, &w), left, "{case}");
+                    assert!(!has(&sb, &[mine]), "{case}");
+                }
+                assert_eq!(team_has(&sb, last), ["b.sql", "c.sql"], "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_of_the_user_s_holds_for_what_moves_below_it() {
+        for (name, at, rules) in [
+            ("scratch", RULES, "queries/scratch/\n"),
+            ("scratch", ".git/info/exclude", "queries/scratch/\n"),
+            ("scratch-wal", RULES, "queries/scratch-wal/\n*-wal\n"),
+            ("scratch-wal", ".git/info/exclude", "queries/scratch-wal/\n"),
+        ] {
+            let sb = Sandbox::new();
+            let w = called(&sb, SIDE, "pg");
+            write(&w, at, rules);
+            write(&w, "queries/pg/a.sql", "the team's\n");
+            synced(&sb, &w);
+            rename_from(&sb, &w, "pg", name);
+            let there = format!("queries/{name}/a.sql");
+            write(&w, &there, "edited in private\n");
+            for _ in 0..2 {
+                synced(&sb, &w);
+                assert!(!has(&sb, &[&there]), "{at}: {name}");
+                assert!(w.join(&there).exists());
+            }
+        }
+    }
+
+    #[test]
     fn a_plain_folder_in_such_a_folder_is_not_private_after_the_rename() {
         for shared in [false, true] {
             let sb = Sandbox::new();

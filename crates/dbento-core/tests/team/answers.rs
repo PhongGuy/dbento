@@ -1155,8 +1155,8 @@ mod named {
              Dbento keeps queries/pg/old-wal/ and 1 more folder here because their names look like \
              those of private files, such as databases or keys. After you rename the connection of \
              queries/trade-journal/, new queries there sync as usual. If you rename \
-             queries/pg/old-wal/, its queries go to the team. Share them with the team, or keep \
-             them here?"
+             queries/pg/old-wal/, everything in it but databases and keys goes to the team, also \
+             what you kept. Share them with the team, or keep them here?"
         );
         assert_eq!(
             kept(&sb, &w),
@@ -1513,10 +1513,8 @@ mod named {
         fs::rename(&folder, sb.path().join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(sb.path().join("elsewhere"), &folder).unwrap();
         let refused = share(&sb, &w, yes).unwrap_err().to_string();
-        assert!(
-            refused.starts_with("queries/trade-journal is a link"),
-            "{refused}"
-        );
+        let said = "queries/trade-journal is a link. Replace it with a copy of what it points to,";
+        assert!(refused.starts_with(said), "{refused}");
         assert_eq!(sent(&sb), 0);
     }
 }

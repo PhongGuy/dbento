@@ -537,21 +537,52 @@ pub(super) fn by_name(dir: &Path, opts: &GitOptions) -> Result<Vec<Vec<u8>>, Syn
         return Ok(Vec::new());
     }
     let exclude = exclude_file(dir, opts)?;
-    let rules = hidden(dir, found.iter().copied(), opts)?;
-    found.retain(|path| {
-        let rule = rules.get(*path);
-        rule.is_none_or(|rule| rule.is_of_a_join(&exclude))
-    });
-    // Where no rule says so, the patterns that a save always adds may still keep one here.
-    if found.iter().any(|path| !rules.contains_key(*path)) {
+    // Where no rule hides one, the patterns that a save always adds may still keep it here.
+    if retain_hidden_by_a_join(dir, &mut found, &exclude, &[&exclude], opts)? {
         let free: HashSet<Vec<u8>> = sendable(dir, opts)?.into_iter().collect();
         found.retain(|path| !free.contains(*path));
     }
-    if !found.is_empty() {
-        let silent = hidden_by_own_lines(dir, &[&exclude], opts)?;
-        found.retain(|path| !silent.contains(*path));
-    }
     Ok(found.into_iter().map(<[u8]>::to_vec).collect())
+}
+
+/// Leaves in `files` those that no rule of the user's own hides, neither the one that git goes by nor
+/// any in the files `own`, which a line of Dbento's may cover up. Tells whether no rule at all hides
+/// one of them.
+fn retain_hidden_by_a_join(
+    dir: &Path,
+    files: &mut Vec<&[u8]>,
+    exclude: &[u8],
+    own: &[&[u8]],
+    opts: &GitOptions,
+) -> Result<bool, SyncError> {
+    if files.is_empty() {
+        return Ok(false);
+    }
+    let rules = hidden(dir, files.iter().copied(), opts)?;
+    files.retain(|path| {
+        let rule = rules.get(*path);
+        rule.is_none_or(|rule| rule.is_of_a_join(exclude))
+    });
+    if !files.is_empty() {
+        let silent = hidden_by_own_lines(dir, own, opts)?;
+        files.retain(|path| !silent.contains(*path));
+    }
+    Ok(files.iter().any(|path| !rules.contains_key(*path)))
+}
+
+/// Leaves in `files` those that no rule of the user's own hides, in the workspace's `.gitignore`
+/// either.
+pub(super) fn retain_not_private(
+    dir: &Path,
+    files: &mut Vec<&[u8]>,
+    opts: &GitOptions,
+) -> Result<(), SyncError> {
+    if !files.is_empty() {
+        let exclude = exclude_file(dir, opts)?;
+        let own = [exclude.as_slice(), GITIGNORE.as_bytes()];
+        retain_hidden_by_a_join(dir, files, &exclude, &own, opts)?;
+    }
+    Ok(())
 }
 
 /// The outermost folder of `path` whose own name matches one of Dbento's patterns, in any case, as

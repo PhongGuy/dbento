@@ -298,6 +298,25 @@ async fn joining_again_behind_a_team_that_has_a_gitignore_by_now_gets_that() {
 }
 
 #[tokio::test]
+async fn joining_again_before_the_team_s_first_gitignore_is_fetched_replaces_it_nowhere() {
+    let mut e = joined().await;
+    let half = e.half();
+    e.sb.teammate(&e.mate, ".gitignore", Some(THEIRS));
+    e.join("acme/shared", half.clone()).await.unwrap();
+    e.ws = half;
+    let done = e.sync().await.unwrap();
+    let SyncOutcome::Conflicted(files) = &done.outcome else {
+        panic!("replaced without a word: {:?}", done.outcome)
+    };
+    let files: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(files, [".gitignore"]);
+    e.sync().await.unwrap();
+    assert_eq!(e.origin_show(".gitignore"), THEIRS);
+    let there = std::fs::read(e.ws.join(".gitignore")).unwrap();
+    assert_eq!(there, THEIRS.as_bytes());
+}
+
+#[tokio::test]
 async fn joining_again_leaves_a_gitignore_that_is_a_link() {
     let e = joined().await;
     let half = e.half();

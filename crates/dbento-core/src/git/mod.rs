@@ -574,8 +574,8 @@ fn unusable(path: &str, found: Found) -> String {
 fn no_file(found: Found) -> &'static str {
     match found {
         Found::Link => {
-            "is a link. Replace it with a copy of the file it points to, then sync again. Nothing \
-             was synced."
+            "is a link. Replace it with a copy of what it points to, then sync again. Nothing was \
+             synced."
         }
         Found::Folder | Found::Unreadable => {
             "is a folder. Put the file back, then sync again. Nothing was synced."

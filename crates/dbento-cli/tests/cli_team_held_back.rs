@@ -141,8 +141,8 @@ async fn queries_kept_here_by_the_name_of_their_folder() {
     let asked = format!(
         "2 files stay on this machine for now: {one}, {two}. They were left out of the sync until \
          now. Dbento keeps queries/trade-journal/ here because its name looks like that of a \
-         private file, such as a database or a key. If you rename the folder, its queries go to the \
-         team. Share them with the team, or keep them here?\n  \
+         private file, such as a database or a key. If you rename the folder, everything in it but \
+         databases and keys goes to the team, also what you kept. Share them with the team, or keep them here?\n  \
          {one}\n  {two}\n\
          Run \"dbento team --workspace {ws} sync --share {share}\" to share them, or \
          \"dbento team --workspace {ws} sync --keep-here\" to keep them here.\n\
