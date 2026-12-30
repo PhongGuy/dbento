@@ -45,8 +45,15 @@ pub enum InspectorEvent {
     },
 }
 
-/// (run, displayed result, its local sort, inserted rows): a change re-addresses every row.
-type Seen = (u64, Option<usize>, Option<(usize, bool)>, usize);
+/// (run, displayed result, its local sort, its filter, inserted rows): a change re-addresses
+/// every row.
+type Seen = (
+    u64,
+    Option<usize>,
+    Option<(usize, bool)>,
+    Option<u64>,
+    usize,
+);
 
 /// The form of a tab no longer followed, kept for the text in its field that cannot be staged.
 struct Held {
@@ -156,7 +163,7 @@ impl Inspector {
         self.form.as_ref()
     }
 
-    /// Points the form at the followed row. A new run, result, sort or inserted-row count first
+    /// Points the form at the followed row. A new run, result, sort, filter or inserted-row count first
     /// drops its open field unstaged, as the results pane does, since its row would address
     /// different data.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -167,7 +174,8 @@ impl Inspector {
         let (stmt, row) = (pane.displayed(cx), pane.current_row(cx));
         let m = tab.read(cx).model().read(cx);
         let sort = stmt.and_then(|ix| m.results()[ix].store.local_sort());
-        let key = (m.run_id(), stmt, sort, m.edits().inserted());
+        let filter = stmt.and_then(|ix| m.results()[ix].store.filter_mark());
+        let key = (m.run_id(), stmt, sort, filter, m.edits().inserted());
         if self.seen.replace(key).is_some_and(|seen| seen != key) {
             form.update(cx, |f, cx| f.finish_edit(false, window, cx));
         }

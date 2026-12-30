@@ -57,6 +57,11 @@ fn shown_cell<'a>(m: &'a TabModel, at: &CursorCell) -> Option<CellRef<'a>> {
     }
 }
 
+/// The filter the rows of `at`'s result follow.
+fn filter_mark(m: &TabModel, at: &CursorCell) -> Option<u64> {
+    m.results().get(at.stmt)?.store.filter_mark()
+}
+
 /// Why the model will not let the panel change the cell at `at`, or None.
 fn model_block(m: &TabModel, at: &CursorCell) -> Option<&'static str> {
     if let Some(block) = m.edit_block() {
@@ -108,20 +113,21 @@ struct Target {
     row_id: Option<u64>,
 }
 
-// A cell's identity, cheap to compare on every notify: the run, the staged edits' stamp, the
-// position and the shown slice's address and length, so a re-staged or reloaded value reads as
+// A cell's identity, cheap to compare on every notify: the run, the filter the shown rows follow
+// (it decides which row is at a position), the staged edits' stamp, the position and the shown slice's address and length, so a re-staged or reloaded value reads as
 // a new cell. Stamps only ever compare for equality: undo brings an older one back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CellKey {
     run: u64,
+    filter: Option<u64>,
     stamp: u64,
     at: CursorCell,
     cell: (u8, usize, usize),
 }
 
 impl CellKey {
-    fn new(run: u64, stamp: u64, at: CursorCell, cell: Option<CellRef<'_>>) -> Self {
-        let cell = match cell {
+    fn new(m: &TabModel, at: CursorCell) -> Self {
+        let cell = match shown_cell(m, &at) {
             None => (0, 0, 0),
             Some(CellRef::Null) => (1, 0, 0),
             Some(CellRef::Text(s)) => (2, s.as_ptr() as usize, s.len()),
@@ -129,8 +135,9 @@ impl CellKey {
             Some(_) => (4, 0, 0),
         };
         Self {
-            run,
-            stamp,
+            run: m.run_id(),
+            filter: filter_mark(m, &at),
+            stamp: m.edits().stamp(),
             at,
             cell,
         }
@@ -551,7 +558,7 @@ impl ValuePanel {
     }
 
     /// Asks where to save the shown value and writes it whole there, never opening the file;
-    /// the value is read from the model once the dialog closes, on an unchanged run.
+    /// the value is read from the model once the dialog closes, on an unchanged run and filter.
     pub fn save_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (State::Ready(p), Some(at), Some(declared), Some(key), Some(model)) = (
             &self.state,
@@ -587,7 +594,8 @@ impl ValuePanel {
             };
             // The shown value may be a staged edit, which only the model's thread can read.
             let copy = model.read_with(cx, |m, _| {
-                let row = draft_row(m, at.row, row_id).filter(|_| m.run_id() == key.run)?;
+                let same = m.run_id() == key.run && filter_mark(m, &at) == key.filter;
+                let row = draft_row(m, at.row, row_id).filter(|_| same)?;
                 shown_cell(m, &CursorCell { row, ..at }).map(whole_copy)
             });
             let Some(copy) = copy else {
@@ -819,12 +827,7 @@ impl ValuePanel {
         };
         let key = at.and_then(|at| {
             let m = self.tab.as_ref()?.read(cx).model().read(cx);
-            Some(CellKey::new(
-                m.run_id(),
-                m.edits().stamp(),
-                at,
-                shown_cell(m, &at),
-            ))
+            Some(CellKey::new(m, at))
         });
         // The why line follows a save starting or ending even when the cell is the same.
         if key == self.key && matches!(unparked, Unparked::Nothing) {

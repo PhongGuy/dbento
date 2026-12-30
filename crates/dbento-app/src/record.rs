@@ -98,7 +98,7 @@ pub fn record_fields(m: &TabModel, stmt: usize, row: usize) -> Vec<RecordField> 
     let at = record_at(m, stmt, row);
     let exists = match at {
         GridRow::Inserted(ix) => ix < edits.inserted(),
-        GridRow::Loaded(r) => r < store.rows(),
+        GridRow::Loaded(r) => r < store.shown(),
     };
     if !exists {
         return Vec::new();
@@ -225,7 +225,7 @@ pub fn references(m: &TabModel, at: GridRow) -> Vec<RefLink> {
         return Vec::new();
     };
     let store = &result.store;
-    if !m.browse_result() || row >= store.rows() {
+    if !m.browse_result() || row >= store.shown() {
         return Vec::new();
     }
     let engine = state.target().engine();
@@ -309,10 +309,10 @@ pub fn key_text(key: &[(String, EditValue)]) -> String {
         .join(", ")
 }
 
-/// "Row i of N" for `Loaded(i - 1)` with `loaded` rows; "New row j" for `Inserted(j - 1)`.
-pub fn record_position(at: GridRow, loaded: u64) -> String {
+/// "Row i of N" for `Loaded(i - 1)` with `shown` rows; "New row j" for `Inserted(j - 1)`.
+pub fn record_position(at: GridRow, shown: u64) -> String {
     match at {
-        GridRow::Loaded(row) => format!("Row {} of {loaded}", row + 1),
+        GridRow::Loaded(row) => format!("Row {} of {shown}", row + 1),
         GridRow::Inserted(ix) => format!("New row {}", ix + 1),
     }
 }

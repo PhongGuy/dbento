@@ -127,7 +127,7 @@ pub fn menu_sections(m: &TabModel, stmt: usize, target: GridTarget, cx: &App) ->
     let copyable = match target {
         GridTarget::Cell(row, _) => row
             .checked_sub(inserted)
-            .is_some_and(|r| (r as u64) < store.rows()),
+            .is_some_and(|r| (r as u64) < store.shown()),
         GridTarget::Header(col) => data_col(col).is_some(),
         GridTarget::Field | GridTarget::Below => false,
     };
@@ -152,8 +152,8 @@ pub fn menu_sections(m: &TabModel, stmt: usize, target: GridTarget, cx: &App) ->
         ]
         .into_iter()
         .chain(sql_result.then(|| entry("grid-menu-copy-sql", "Copy as SQL INSERT", sql)))
-        // Export writes every loaded row, so it needs rows rather than a target.
-        .chain([entry("grid-menu-export", "Export…", store.rows() > 0)])
+        // Export writes every shown row, so it needs rows rather than a target.
+        .chain([entry("grid-menu-export", "Export…", store.shown() > 0)])
         .collect(),
     });
     sections

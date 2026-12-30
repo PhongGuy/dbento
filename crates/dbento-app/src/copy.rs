@@ -42,7 +42,7 @@ fn row_text(store: &ResultStore, row: u64) -> Option<String> {
 }
 
 /// The text for `sel`, with table columns mapped through `grid::data_col`. A cell is raw. A row
-/// (or a gutter cell) is its data cells joined by tabs. A data column is its loaded rows joined
+/// (or a gutter cell) is its data cells joined by tabs. A data column is its shown rows joined
 /// by newlines. Row and column fields holding a tab, CR, LF or `"` are quoted, with `"` doubled.
 /// None for nothing selected, the gutter column, or out-of-range indexes.
 pub fn copy_text(store: &ResultStore, sel: TableSelection) -> Option<String> {
@@ -52,7 +52,7 @@ pub fn copy_text(store: &ResultStore, sel: TableSelection) -> Option<String> {
         TableSelection::Cell(row, col) => store.cell(row as u64, data_col(col)?).map(cell_copy),
         TableSelection::Column(col) => {
             let col = data_col(col).filter(|c| *c < store.columns().len())?;
-            let fields: Vec<String> = (0..store.rows())
+            let fields: Vec<String> = (0..store.shown())
                 .filter_map(|row| store.cell(row, col).map(field))
                 .collect();
             Some(fields.join("\n"))
@@ -60,7 +60,7 @@ pub fn copy_text(store: &ResultStore, sel: TableSelection) -> Option<String> {
     }
 }
 
-/// The loaded rows and data columns a selection covers, resolved once so an INSERT's checks
+/// The shown rows and data columns a selection covers, resolved once so an INSERT's checks
 /// and its text read the same cells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyBlock {
@@ -68,9 +68,9 @@ pub struct CopyBlock {
     cols: Vec<usize>,
 }
 
-/// The block range `sel` covers: its loaded rows (table rows below `inserted` are inserted rows
+/// The block range `sel` covers: its shown rows (table rows below `inserted` are inserted rows
 /// and left out) over its visible data columns, mapped through `view`; whole rows take every
-/// visible column. None when no loaded row or column is covered.
+/// visible column. None when no shown row or column is covered.
 pub fn range_block(
     store: &ResultStore,
     sel: &GridSelection,
@@ -78,13 +78,13 @@ pub fn range_block(
     inserted: usize,
 ) -> Option<CopyBlock> {
     let width = store.columns().len();
-    // Table rows past the inserted ones are loaded rows; the rest have no loaded value.
+    // Table rows past the inserted ones are shown rows; the rest have no loaded value.
     let rows: Vec<u64> = sel
         .rows()
         .into_iter()
         .filter_map(|r| r.checked_sub(inserted))
         .map(|r| r as u64)
-        .filter(|&r| r < store.rows())
+        .filter(|&r| r < store.shown())
         .collect();
     let data = |ix: usize| match view {
         Some(view) => view.data_col(ix),
@@ -193,7 +193,7 @@ pub enum CopyFormat {
 }
 
 /// Rows `rows` and data columns `cols` of `store` as `format`, as `copy_as` renders them. Rows
-/// past the loaded ones, unknown columns, a row missing a cell (as in `copy_text`) are left out;
+/// past the shown ones, unknown columns, a row missing a cell (as in `copy_text`) are left out;
 /// `headers` adds a header line to TSV and CSV, while the other formats always name columns. An
 /// INSERT on an engine without one, or mapping no column, is empty: callers check `insert_refusal`.
 pub fn copy_rows(
@@ -203,14 +203,14 @@ pub fn copy_rows(
     format: &CopyFormat,
     headers: bool,
 ) -> String {
-    let loaded = rows.start.min(store.rows())..rows.end.min(store.rows());
-    render_rows(store, loaded, cols, format, headers)
+    let shown = rows.start.min(store.shown())..rows.end.min(store.shown());
+    render_rows(store, shown, cols, format, headers)
 }
 
-/// `copy_rows` over any ascending run of loaded rows, so a range with gaps renders as a block.
+/// `copy_rows` over any ascending run of shown rows, so a range with gaps renders as a block.
 fn render_rows(
     store: &ResultStore,
-    loaded: impl Iterator<Item = u64> + Clone,
+    rows: impl Iterator<Item = u64> + Clone,
     cols: &[usize],
     format: &CopyFormat,
     headers: bool,
@@ -243,8 +243,8 @@ fn render_rows(
     // Rows that all carry a stored document copy it whole, since the cells are only a flat
     // view of it; one row without a document puts every row back on its cells.
     let documents = *format == CopyFormat::Json
-        && loaded.clone().next().is_some()
-        && loaded.clone().all(|row| store.document(row).is_some());
+        && rows.clone().next().is_some()
+        && rows.clone().all(|row| store.document(row).is_some());
     let infos: Vec<ColumnInfo> = cols.iter().map(|&c| columns[c].clone()).collect();
     let options = ExportOptions::default()
         .with_headers(headers)
@@ -255,7 +255,7 @@ fn render_rows(
     let Ok(mut writer) = ExportWriter::new(&export, &infos, options, &mut out) else {
         return String::new();
     };
-    for row in loaded {
+    for row in rows {
         // A row the store cannot supply whole is skipped rather than given a made-up cell.
         let Some(cells) = cols
             .iter()
@@ -281,7 +281,7 @@ fn render_rows(
 
 /// The selection (table indexes, gutter at 0) as `format`; Tsv without headers equals
 /// `copy_text`. A cell is one value, a row (or gutter cell) every column, a data column every
-/// loaded row. None for nothing selected, the gutter column, or out-of-range indexes.
+/// shown row. None for nothing selected, the gutter column, or out-of-range indexes.
 pub fn copy_as(
     store: &ResultStore,
     sel: TableSelection,
@@ -375,14 +375,14 @@ pub fn insert_target(engine: Engine, table: &RelationRef) -> String {
     )
 }
 
-/// The loaded rows and data columns `sel` (table indexes, gutter at 0) covers; None for nothing
+/// The shown rows and data columns `sel` (table indexes, gutter at 0) covers; None for nothing
 /// selected, the gutter column, or out-of-range indexes.
 fn selected(store: &ResultStore, sel: TableSelection) -> Option<(Range<u64>, Vec<usize>)> {
     let width = store.columns().len();
     let data = |col| data_col(col).filter(|c| *c < width);
     let one = |row: usize| {
         Some(row as u64)
-            .filter(|r| *r < store.rows())
+            .filter(|r| *r < store.shown())
             .map(|r| r..r + 1)
     };
     let (rows, cols) = match sel {
@@ -391,7 +391,7 @@ fn selected(store: &ResultStore, sel: TableSelection) -> Option<(Range<u64>, Vec
             (one(row)?, (0..width).collect())
         }
         TableSelection::Cell(row, col) => (one(row)?, vec![data(col)?]),
-        TableSelection::Column(col) => (0..store.rows(), vec![data(col)?]),
+        TableSelection::Column(col) => (0..store.shown(), vec![data(col)?]),
     };
     Some((rows, cols))
 }

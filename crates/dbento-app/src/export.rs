@@ -1,4 +1,4 @@
-//! Writing a result's loaded rows to a file through core's encoders; nothing re-runs.
+//! Writing a result's shown rows to a file through core's encoders; nothing re-runs.
 
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -37,11 +37,14 @@ pub struct Done {
     pub sheet_full: bool,
     /// Cells cut to the XLSX cell limit.
     pub cells_cut: u64,
+    /// Loaded rows the column filters left out; None without a filter.
+    pub left_out: Option<u64>,
 }
 
 /// The completion notice for `done` written to `file`; when the result has more, it says only
 /// the loaded rows went and points at Whole result when offered, else at Fetch all when that
-/// would load the rest, then names what the XLSX limits left out.
+/// would load the rest. A filtered one counts what the column filters left out instead. Then it
+/// names what the XLSX limits left out.
 pub fn export_notice(done: &Done, file: &str) -> String {
     let rows = done.rows;
     let loaded = || {
@@ -51,14 +54,29 @@ pub fn export_notice(done: &Done, file: &str) -> String {
             file_rows = if rows == 1 { "row" } else { "rows" }
         )
     };
-    let mut text = match done.rest {
-        Rest::None => format!("Exported {} to {file}", format_rows(rows)),
-        Rest::Fetchable | Rest::Withheld if done.whole => format!(
+    let filtered = |left_out| {
+        let kind = |n| plural(n, "row", "rows");
+        let more = match done.rest {
+            Rest::None => "",
+            Rest::Fetchable | Rest::Withheld => " More rows are not loaded.",
+        };
+        format!(
+            "Exported {} filtered {} to {file}; the column filters left out {} loaded {}.{more}",
+            group_digits(rows),
+            kind(rows),
+            group_digits(left_out),
+            kind(left_out)
+        )
+    };
+    let mut text = match (done.left_out, done.rest) {
+        (Some(left_out), _) => filtered(left_out),
+        (None, Rest::None) => format!("Exported {} to {file}", format_rows(rows)),
+        (None, Rest::Fetchable | Rest::Withheld) if done.whole => format!(
             "{} Pick Whole result in Export to write everything.",
             loaded()
         ),
-        Rest::Fetchable => format!("{} Fetch all first to export everything.", loaded()),
-        Rest::Withheld => loaded(),
+        (None, Rest::Fetchable) => format!("{} Fetch all first to export everything.", loaded()),
+        (None, Rest::Withheld) => loaded(),
     };
     let mut extra = Vec::new();
     if done.sheet_full {
@@ -284,7 +302,7 @@ impl Failed {
     }
 }
 
-/// Every loaded row of `store` as `format`, CSV and TSV formula cells escaped when
+/// Every shown row of `store`, all loaded ones without a filter, as `format`, CSV and TSV formula cells escaped when
 /// `escape_formulas` asks, through a [`Landing`], so a reader never sees half a file and a failed
 /// export leaves the old one whole. A database file and a read-only one are refused.
 pub fn export_rows(
@@ -302,7 +320,7 @@ pub fn export_rows(
     let landing =
         Landing::begin(path, Over::Writable, false).map_err(|e| Failed::landing(0, &e))?;
     // Stored documents replace the cells only when every row has one, as copying does.
-    let documents = store.rows() > 0 && (0..store.rows()).all(|r| store.document(r).is_some());
+    let documents = store.shown() > 0 && (0..store.shown()).all(|r| store.document(r).is_some());
     let options = ExportOptions::default()
         .with_documents(documents)
         .with_escape_formulas(escape_formulas)
@@ -310,7 +328,7 @@ pub fn export_rows(
     let mut writer = ExportWriter::new(format, store.columns(), options, landing.file())
         .map_err(|e| failed(0, &e))?;
     let width = store.columns().len();
-    for row in 0..store.rows() {
+    for row in 0..store.shown() {
         // A row the store cannot supply whole is skipped rather than given a made-up cell.
         let Some(cells) = (0..width)
             .map(|c| store.cell(row, c))

@@ -1026,6 +1026,8 @@ pub struct ResultsPane {
     built_view: Option<ColumnView>,
     /// The shown result's local sort when the grid last drew it.
     built_sort: Option<(usize, bool)>,
+    /// The filter the shown rows followed at the last sync.
+    built_mark: Option<u64>,
     /// The model's count of fresh runs when the grid last placed itself for one.
     built_fresh: u64,
     /// The table's vertical scroll handle, which the wheel layer eases notches into.
@@ -1230,6 +1232,7 @@ impl ResultsPane {
             built: None,
             built_view: None,
             built_sort: None,
+            built_mark: None,
             built_fresh,
             scroll_handle,
             wheel: Rc::default(),
@@ -1403,7 +1406,7 @@ impl ResultsPane {
         let store = &m.open_result(stmt)?.store;
         let row = record_at(m, stmt, row);
         let exists = match row {
-            GridRow::Loaded(r) => r < store.rows(),
+            GridRow::Loaded(r) => r < store.shown(),
             GridRow::Inserted(ix) => ix < m.edits().inserted(),
         };
         (exists && col < store.columns().len()).then_some(CursorCell { stmt, row, col })
@@ -1564,7 +1567,8 @@ impl ResultsPane {
             .update(cx, |m, cx| m.set_column_widths(stmt, &changed, cx));
     }
 
-    /// The rows the grid shows for result `stmt`: loaded, plus inserted on the browse result.
+    /// The rows the grid shows for result `stmt`: the loaded ones the column filters leave, plus
+    /// inserted on the browse result.
     fn record_rows(&self, stmt: usize, cx: &App) -> usize {
         let m = self.model.read(cx);
         let inserted = if stmt == 0 && m.browse_result() {
@@ -1574,7 +1578,7 @@ impl ResultsPane {
         };
         m.results()
             .get(stmt)
-            .map_or(0, |r| r.store.rows() as usize + inserted)
+            .map_or(0, |r| r.store.shown() as usize + inserted)
     }
 
     /// The in-cell editor's input.
@@ -1684,7 +1688,7 @@ impl ResultsPane {
             TableSelection::None | TableSelection::Column(_) => return None,
         };
         let live = match m.grid_row(row) {
-            GridRow::Loaded(r) => r < m.results()[0].store.rows(),
+            GridRow::Loaded(r) => r < m.results()[0].store.shown(),
             GridRow::Inserted(ix) => ix < m.edits().inserted(),
         };
         live.then_some((row, col))
@@ -2203,13 +2207,16 @@ impl ResultsPane {
     /// reconnect keeps its own column names. A notice says why nothing was copied.
     pub fn copy_selection_as_insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let stmt = self.table.read(cx).delegate().stmt;
+        let mark = filter_mark(self.model.read(cx), stmt);
         self.with_insert_columns(
             stmt,
             window,
             cx,
             move |p, engine, table, names, window, cx| {
-                // The copy reads the grid's selection, which another shown result does not hold.
-                if p.table.read(cx).delegate().stmt == stmt {
+                // The copy reads the grid's selection, which another shown result does not hold
+                // and which names other rows once the filter changed.
+                let same = filter_mark(p.model.read(cx), stmt) == mark;
+                if same && p.table.read(cx).delegate().stmt == stmt {
                     p.finish_insert_copy(engine, table, names, window, cx);
                 }
             },
@@ -2342,23 +2349,24 @@ impl ResultsPane {
     /// Asks which rows and format, then for a file in the workspace folder, and writes result
     /// `stmt` there in the format the file's extension asks for (`export::export_kind`, else the
     /// picked one); a `.sql` file names its INSERT columns as Copy as INSERT does first. The
-    /// loaded rows are written as they are; the whole result runs the statement again through
+    /// loaded rows are written as they are shown; the whole result runs the statement again through
     /// the tab model, whose strip shows progress. A notice says how it went.
     fn export_result(&mut self, stmt: usize, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
         let Some(loaded_rows) = m
             .open_result(stmt)
             .filter(|r| !r.store.columns().is_empty())
-            .map(|r| r.store.rows())
+            .map(|r| r.store.shown())
         else {
             return;
         };
         let insert = insert_table(m, stmt).is_some_and(|(e, _)| InsertTarget::supports(e));
-        let run = m.run_id();
+        let picked = Picked::new(m, stmt);
         let ask = ExportAsk {
             insert,
             initial: ExportFormatKind::Csv,
             loaded_rows,
+            filtered: picked.mark.is_some(),
             whole: m.whole_export(stmt),
         };
         let answer = ask_export(ask, window, cx);
@@ -2368,12 +2376,11 @@ impl ResultsPane {
                 return;
             };
             let _ = this.update_in(cx, |p, window, cx| {
-                let m = p.model.read(cx);
-                if m.run_id() != run || m.open_result(stmt).is_none() {
+                if !picked.holds(p.model.read(cx), choice.whole) {
                     return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
                 }
                 if choice.kind != ExportFormatKind::Insert {
-                    return p.save_export(stmt, run, choice, None, window, cx);
+                    return p.save_export(picked, choice, None, window, cx);
                 }
                 // INSERT names its columns before the file is asked for, so a result that maps
                 // none says so without a dialog; a run replacing it meanwhile drops it silently.
@@ -2384,7 +2391,7 @@ impl ResultsPane {
                     move |p, engine, relation, columns, window, cx| {
                         let target = insert_target(engine, &relation);
                         match InsertTarget::new(engine, relation, columns) {
-                            Some(t) => p.save_export(stmt, run, choice, Some(t), window, cx),
+                            Some(t) => p.save_export(picked, choice, Some(t), window, cx),
                             None => warn(
                                 format!(
                                     "Nothing exported: no column of the result comes from {target}"
@@ -2401,14 +2408,13 @@ impl ResultsPane {
         .detach();
     }
 
-    /// Asks where to save result `stmt` of run `run`, suggesting a name for the chosen kind,
+    /// Asks where to save the `picked` result, suggesting a name for the chosen kind,
     /// then exports the chosen rows in the format the chosen name's extension gives, else that
     /// kind. A name that asks for INSERT uses `insert` when it was resolved already, else
     /// resolves it now.
     fn save_export(
         &mut self,
-        stmt: usize,
-        run: u64,
+        picked: Picked,
         choice: ExportChoice,
         insert: Option<InsertTarget>,
         window: &mut Window,
@@ -2420,7 +2426,11 @@ impl ResultsPane {
             escape_formulas: escape,
         } = choice;
         let m = self.model.read(cx);
-        let table = insert_table(m, stmt).map(|(_, t)| t.name().to_owned());
+        // Naming the columns of an INSERT took a while, so no file is asked for in vain.
+        if !picked.holds(m, whole) {
+            return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
+        }
+        let table = insert_table(m, picked.stmt).map(|(_, t)| t.name().to_owned());
         let name = export_file_name(table.as_deref(), kind);
         let reply = cx.prompt_for_new_path(m.spec().workspace.dir(), Some(&name));
         cx.spawn_in(window, async move |this, cx| {
@@ -2438,34 +2448,34 @@ impl ResultsPane {
                     Some(format) => format,
                     None => match insert {
                         Some(target) => ExportFormat::Insert(target),
-                        None => return p.export_as_insert(stmt, run, path, whole, window, cx),
+                        None => return p.export_as_insert(picked, path, whole, window, cx),
                     },
                 };
                 if whole {
-                    p.export_whole(stmt, run, path, format, escape, window, cx);
+                    p.export_whole(picked, path, format, escape, window, cx);
                 } else {
-                    p.export_loaded(stmt, run, path, format, escape, window, cx);
+                    p.export_loaded(picked, path, format, escape, window, cx);
                 }
             });
         })
         .detach();
     }
 
-    /// Exports result `stmt` of run `run` to `path` as SQL INSERT into its single table, once
-    /// its columns are named. A run that replaced the result while the dialog was open fails it
+    /// Exports the `picked` result to `path` as SQL INSERT into its single table, once its
+    /// columns are named. A run or filter that replaced its rows while the dialog was open fails it
     /// as it fails every format; one that replaces it while the columns are named drops it
     /// silently, as Copy as INSERT does. A result with no table, or none of its columns, says so.
     fn export_as_insert(
         &mut self,
-        stmt: usize,
-        run: u64,
+        picked: Picked,
         path: PathBuf,
         whole: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let stmt = picked.stmt;
         let m = self.model.read(cx);
-        if m.run_id() != run || m.open_result(stmt).is_none() {
+        if !picked.holds(m, whole) {
             return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
         }
         let file = file_label(&path);
@@ -2486,9 +2496,9 @@ impl ResultsPane {
                     Some(t) => {
                         let format = ExportFormat::Insert(t);
                         if whole {
-                            p.export_whole(stmt, run, path, format, false, window, cx);
+                            p.export_whole(picked, path, format, false, window, cx);
                         } else {
-                            p.export_loaded(stmt, run, path, format, false, window, cx);
+                            p.export_loaded(picked, path, format, false, window, cx);
                         }
                     }
                     None => warn(
@@ -2502,14 +2512,12 @@ impl ResultsPane {
         );
     }
 
-    /// Starts the whole-result export of result `stmt` of run `run` to `path` as `format`; the
+    /// Starts the whole-result export of the `picked` result to `path` as `format`; the
     /// strip then shows its progress and `sync` its notice. A result that can no longer run
     /// again (its session closed, another export started) says so instead.
-    #[allow(clippy::too_many_arguments)]
     fn export_whole(
         &mut self,
-        stmt: usize,
-        run: u64,
+        picked: Picked,
         path: PathBuf,
         format: ExportFormat,
         escape_formulas: bool,
@@ -2517,8 +2525,9 @@ impl ResultsPane {
         cx: &mut Context<Self>,
     ) {
         let file = file_label(&path);
+        let stmt = picked.stmt;
         let m = self.model.read(cx);
-        if m.run_id() != run || m.open_result(stmt).is_none() {
+        if !picked.holds(m, true) {
             return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
         }
         let engine = m.whole_export(stmt).map(|w| w.engine);
@@ -2535,14 +2544,12 @@ impl ResultsPane {
         }
     }
 
-    /// Writes a snapshot of result `stmt`'s loaded rows to `path` as `format` off the main
-    /// thread, so a large result never stalls the window; a run that replaced the rows since
-    /// `run` fails it.
-    #[allow(clippy::too_many_arguments)]
+    /// Writes a snapshot of the `picked` result's shown rows to `path` as `format` off the main
+    /// thread, so a large result never stalls the window; a run or filter that replaced the rows
+    /// since they were picked fails it.
     fn export_loaded(
         &mut self,
-        stmt: usize,
-        run: u64,
+        picked: Picked,
         path: PathBuf,
         format: ExportFormat,
         escape_formulas: bool,
@@ -2551,10 +2558,11 @@ impl ResultsPane {
     ) {
         let file = file_label(&path);
         // A parked stream can Fetch all; a cut-short end or rows still arriving leave rows out too.
+        let stmt = picked.stmt;
         let m = self.model.read(cx);
         let Some(store) = m
             .open_result(stmt)
-            .filter(|_| m.run_id() == run)
+            .filter(|_| picked.holds(m, false))
             .map(|r| &r.store)
         else {
             return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
@@ -2565,6 +2573,7 @@ impl ResultsPane {
             _ => Rest::None,
         };
         let whole = m.whole_export(stmt).is_some();
+        let left_out = store.is_filtered().then(|| store.rows() - store.shown());
         let store = store.snapshot();
         cx.spawn_in(window, async move |this, cx| {
             let written = cx
@@ -2580,6 +2589,7 @@ impl ResultsPane {
                         whole,
                         sheet_full: w.sheet_full,
                         cells_cut: w.cells_cut,
+                        left_out,
                     };
                     let complete = rest == Rest::None && !w.sheet_full && w.cells_cut == 0;
                     ui::Notice {
@@ -2601,10 +2611,11 @@ impl ResultsPane {
         .detach();
     }
 
-    /// The run and inserted-row count that fix which row each table row shows.
-    fn row_layout(&self, cx: &Context<Self>) -> (u64, usize) {
+    /// The run, filter and inserted-row count that fix which row each table row shows.
+    fn row_layout(&self, cx: &Context<Self>) -> RowLayout {
         let m = self.model.read(cx);
-        (m.run_id(), m.edits().inserted())
+        let mark = filter_mark(m, self.table.read(cx).delegate().stmt);
+        (m.run_id(), mark, m.edits().inserted())
     }
 
     /// Capture-phase mouse down on the grid: clears the menu target, and on a right-click
@@ -2744,7 +2755,7 @@ impl ResultsPane {
     }
 
     /// Runs menu item `id` on `target`, after staging an open editor; nothing runs once a
-    /// re-run or a changed inserted-row count has moved the rows under the open menu.
+    /// re-run, a filter or a changed inserted-row count has moved the rows under the open menu.
     fn menu_action(
         &mut self,
         id: &str,
@@ -3086,7 +3097,8 @@ impl ResultsPane {
         });
         // The menu acts on the run and result it opened over, so either changing closes it.
         let result = |k: Option<(u64, usize, usize, bool)>| k.map(|(run, ix, ..)| (run, ix));
-        if result(key) != result(self.built) {
+        let switched = result(key) != result(self.built);
+        if switched {
             self.close_grid_menu(window, cx);
             self.close_filter_field(window, cx);
             // Results share one scroll offset, so a switched-to result has not scrolled: mark
@@ -3151,11 +3163,28 @@ impl ResultsPane {
                 t.clear_selection(cx);
             });
         }
+        // Another filter shows other rows: nothing picked among the rows before may act on them,
+        // and the grid has not scrolled. A switched-to result starts clean above.
+        let mark = key.and_then(|(_, ix, ..)| filter_mark(self.model.read(cx), ix));
+        let refiltered = std::mem::replace(&mut self.built_mark, mark) != mark && !switched;
+        if refiltered {
+            self.close_grid_menu(window, cx);
+            self.drop_editor(window, cx);
+            self.drop_record_edit(window, cx);
+            self.table.update(cx, |t, cx| {
+                t.delegate_mut().selection = TableSelection::None;
+                t.delegate_mut().range = None;
+                t.delegate_mut().editing = None;
+                t.clear_selection(cx);
+            });
+            let y = f32::from(self.scroll_handle.offset().y);
+            self.model.update(cx, |m, _| m.set_auto_y(y));
+        }
         // The record view follows the displayed result and stays on one of its rows.
         if self.view == ResultView::Record {
             let stmt = key.map_or(0, |(_, ix, ..)| ix);
             let (_, row) = self.record.read(cx).shown();
-            let row = if restarted { 0 } else { row };
+            let row = if restarted || refiltered { 0 } else { row };
             let rows = self.record_rows(stmt, cx);
             let row = if rows > 0 { row.min(rows - 1) } else { row };
             self.record
@@ -3181,7 +3210,7 @@ impl ResultsPane {
             .select_single
             .filter(|&(run, _)| m.run_id() != run && !m.running());
         if let Some((_, row)) = landed {
-            let rows = m.results().first().map_or(0, |r| r.store.rows());
+            let rows = m.results().first().map_or(0, |r| r.store.shown());
             self.select_single = None;
             match row {
                 Some(row) if (row as u64) < rows => self.select_row(row, window, cx),
@@ -3766,12 +3795,12 @@ impl ResultsPane {
     }
 
     /// The strip's Export button over the displayed result; disabled, like the menu's Export,
-    /// while it has no rows.
+    /// while it shows no rows.
     fn export_button(&self, narrow: bool, cx: &Context<Self>) -> AnyElement {
         let stmt = self.displayed(cx);
         let rows = stmt
             .and_then(|ix| self.model.read(cx).results().get(ix))
-            .is_some_and(|r| r.store.rows() > 0);
+            .is_some_and(|r| r.store.shown() > 0);
         icon_button("result-export", ui::Icons::Download, "Export", rows, cx)
             .when(narrow, |b| b.w(NARROW_BUTTON))
             .tooltip("Export")
@@ -3816,11 +3845,11 @@ impl ResultsPane {
             return None;
         }
         let m = self.model.read(cx);
-        let loaded = m.results().get(stmt).map_or(0, |r| r.store.rows());
+        let total = m.results().get(stmt).map_or(0, |r| r.store.shown());
         let at = record_at(m, stmt, row);
-        let text = record_position(at, loaded);
+        let text = record_position(at, total);
         let shown = match (last, at) {
-            (true, GridRow::Loaded(row)) => format!("{}/{loaded}", row + 1),
+            (true, GridRow::Loaded(row)) => format!("{}/{total}", row + 1),
             (true, GridRow::Inserted(_)) | (false, _) => text.clone(),
         };
         let dim = theme::dim(cx);
@@ -5152,11 +5181,45 @@ struct PlanKey {
     waiting: bool,
 }
 
+/// What fixes which row each table row shows: `ResultsPane::row_layout`.
+type RowLayout = (u64, Option<u64>, usize);
+
+/// The filter the shown rows of result `stmt` follow.
+fn filter_mark(m: &TabModel, stmt: usize) -> Option<u64> {
+    m.results().get(stmt)?.store.filter_mark()
+}
+
+/// The result an export was asked for and the filter its rows followed then.
+#[derive(Clone, Copy)]
+struct Picked {
+    stmt: usize,
+    run: u64,
+    mark: Option<u64>,
+}
+
+impl Picked {
+    fn new(m: &TabModel, stmt: usize) -> Self {
+        Picked {
+            stmt,
+            run: m.run_id(),
+            mark: filter_mark(m, stmt),
+        }
+    }
+
+    /// Whether `m` still holds that result and, unless the `whole` one runs again, still shows
+    /// the rows that were picked.
+    fn holds(self, m: &TabModel, whole: bool) -> bool {
+        m.run_id() == self.run
+            && m.open_result(self.stmt).is_some()
+            && (whole || filter_mark(m, self.stmt) == self.mark)
+    }
+}
+
 /// Where a context menu opened and the row layout it saw.
 #[derive(Clone, Copy)]
 struct MenuTarget {
     grid: GridTarget,
-    layout: (u64, usize),
+    layout: RowLayout,
 }
 
 /// The glyph a grid menu item leads with, by its id.

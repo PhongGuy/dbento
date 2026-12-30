@@ -536,9 +536,17 @@ impl RecordForm {
     }
 }
 
-/// What a cached document text was rendered for: run id, epoch, result, shown row, local sort
-/// and, under a sort, the loaded row count.
-type DocumentKey = (u64, u64, usize, u64, Option<(usize, bool)>, u64);
+/// What a cached document text was rendered for: run id, epoch, result, shown row, local sort,
+/// under a sort the loaded row count, and the filter the shown rows follow.
+type DocumentKey = (
+    u64,
+    u64,
+    usize,
+    u64,
+    Option<(usize, bool)>,
+    u64,
+    Option<u64>,
+);
 
 /// The shared line height, so the sans name and the mono type and value sit on one baseline.
 const LINE: gpui_kit::Pixels = px(18.);
@@ -636,7 +644,8 @@ impl Render for RecordForm {
                 // A sorted store reorders as rows arrive, so its shown rows key by count too.
                 let sorted = store.local_sort();
                 let rows = if sorted.is_some() { store.rows() } else { 0 };
-                let key = (m.run_id(), m.epoch(), self.stmt, r, sorted, rows);
+                let filter = store.filter_mark();
+                let key = (m.run_id(), m.epoch(), self.stmt, r, sorted, rows, filter);
                 match &self.document_cache {
                     Some((k, text)) if *k == key => Some(text.clone()),
                     _ => {

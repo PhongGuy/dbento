@@ -701,7 +701,7 @@ impl TableDelegate for ResultsDelegate {
             0 => self.model.read(cx).edits().inserted(),
             _ => 0,
         };
-        self.store(cx).map_or(0, |s| s.rows() as usize + inserted)
+        self.store(cx).map_or(0, |s| s.shown() as usize + inserted)
     }
 
     fn column(&self, col_ix: usize, cx: &App) -> Column {
