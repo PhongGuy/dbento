@@ -51,6 +51,10 @@ fn a_stream_key_opens_newest_first_and_pages_back_to_its_start(cx: &mut TestAppC
     let m = cx.new(|_| TabModel::new(spec));
     open_stream(cx, &m, db.index(), "big:stream");
     assert_eq!(rows(cx, &m), u64::from(MESSAGE_PAGE));
+    m.update(cx, |m, cx| {
+        assert!(!m.can_filter_columns(0), "a stream tab has no filter row");
+        assert!(!m.type_loaded(0, 0, "1", cx));
+    });
     assert_eq!(
         (id_at(cx, &m, 0).as_deref(), id_at(cx, &m, 499).as_deref()),
         (Some("1-3000"), Some("1-2501"))

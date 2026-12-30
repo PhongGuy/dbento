@@ -269,10 +269,13 @@ fn the_toggle_shows_only_over_a_grid_with_a_filter_row(cx: &mut TestAppContext) 
         assert_eq!(present(cx, o.win, "column-filters-toggle"), shows);
     }
     let o = crate::support::opened(cx, crate::support::filter::T, "", 0);
+    assert!(
+        !present(cx, o.win, "column-filters-toggle"),
+        "no result yet"
+    );
     o.run(cx, "SELECT * FROM t");
     o.idle(cx);
-    assert!(present(cx, o.win, "row-view-expand"));
-    assert!(!present(cx, o.win, "column-filters-toggle"));
+    assert!(present(cx, o.win, "column-filters-toggle"));
 }
 
 #[gpui_kit::test]

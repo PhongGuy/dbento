@@ -96,18 +96,22 @@ pub(crate) fn builder(columns: usize) -> BatchBuilder {
     BatchBuilder::new(columns).with_document_format(DocFormat::DynamoJson)
 }
 
-/// The DynamoDB type every item that has `name` gives it, `mixed` when they differ, and empty
-/// when none has it.
+/// The DynamoDB type every item with a value for `name` gives it, `mixed` when they differ,
+/// `NULL` when all of them are null, and empty when none has it.
 fn shared_type(items: &[Map<String, Value>], name: &str) -> &'static str {
-    let mut seen = items
+    let mut common = "";
+    for kind in items
         .iter()
         .filter_map(|item| item.get(name))
-        .map(render::type_name);
-    match seen.next() {
-        None => "",
-        Some(first) if seen.all(|kind| kind == first) => first,
-        Some(_) => "mixed",
+        .map(render::type_name)
+    {
+        if matches!(common, "" | "NULL") {
+            common = kind;
+        } else if kind != common && kind != "NULL" {
+            return "mixed";
+        }
     }
+    common
 }
 
 #[cfg(test)]

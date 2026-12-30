@@ -648,6 +648,26 @@ pub fn discard_title(n: usize) -> String {
     format!("Discard {}?", pending_label(n))
 }
 
+/// The question's title when only the text of `n` open fields would go.
+pub fn discard_fields_title(n: usize) -> String {
+    match n {
+        1 => "Discard text in an open field?".to_owned(),
+        n => format!("Discard text in {n} open fields?"),
+    }
+}
+
+/// The sentence naming the text of the `n` open fields that `verb` drops; None for none.
+pub fn field_detail(verb: &str, n: usize) -> Option<String> {
+    let fields = match n {
+        0 => return None,
+        1 => "an open field".to_owned(),
+        n => format!("{n} open fields"),
+    };
+    Some(format!(
+        "{verb} drops text in {fields} that cannot be staged."
+    ))
+}
+
 /// "`verb` drops it." or "drops them.": what the discard question says of `n` pending changes.
 pub fn discard_drops(verb: &str, n: usize) -> String {
     format!("{verb} drops {}.", if n == 1 { "it" } else { "them" })

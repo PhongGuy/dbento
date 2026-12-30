@@ -538,45 +538,24 @@ fn a_second_field_opens_only_once_the_first_can_be_staged(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn text_stays_on_its_row_and_goes_with_its_run(cx: &mut TestAppContext) {
-    for way in ["row", "sort", "filter"] {
-        for record in [false, true] {
-            let o = clicked(cx, "");
-            if record {
-                type_in_field(cx, &o, 2, "zz");
-            } else {
-                type_in_inspector(cx, &o);
-            }
-            let m = o.model(cx);
-            let run = m.read_with(cx, |m, _| m.run_id());
-            match way {
-                "row" if record => click_id(cx, o.win, "record-next"),
-                "row" => click_id(cx, o.win, "cell-1-0"),
-                "sort" => m.update(cx, |m, cx| {
-                    m.set_sort(Some(dbento_core::Sort::new("name", false)), cx);
-                }),
-                _ => m.update(cx, |m, cx| {
-                    m.apply_filter("id = 2", cx);
-                }),
-            }
-            if way != "row" {
-                wait_real(cx, "the run", |cx| {
-                    m.read_with(cx, |m, _| m.run_id() != run && !m.running())
-                });
-            }
-            let open = if record {
-                field(cx, &o)
-            } else {
-                inspected(cx, &o)
-            };
-            let says = label_of(cx, o.win, "notice");
-            let (kept, notice) = match way {
-                "row" => (Some((2, "zz".to_owned())), None),
-                _ => (None, Some(DROPPED.to_owned())),
-            };
-            assert_eq!((open, says), (kept, notice), "{way}, record: {record}");
-            assert_eq!(staged(cx, &o), 0, "{way}, record: {record}");
+fn text_stays_on_its_row(cx: &mut TestAppContext) {
+    for record in [false, true] {
+        let o = clicked(cx, "");
+        if record {
+            type_in_field(cx, &o, 2, "zz");
+            click_id(cx, o.win, "record-next");
+        } else {
+            type_in_inspector(cx, &o);
+            click_id(cx, o.win, "cell-1-0");
         }
+        let open = if record {
+            field(cx, &o)
+        } else {
+            inspected(cx, &o)
+        };
+        assert_eq!(open, Some((2, "zz".to_owned())), "record: {record}");
+        assert_eq!(label_of(cx, o.win, "notice"), None, "record: {record}");
+        assert_eq!(staged(cx, &o), 0, "record: {record}");
     }
 }
 

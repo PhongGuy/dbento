@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 
 use crate::late_open;
+use crate::support::filter::{FIELD, open_field, typed};
+use crate::support::loaded_filter::{queried, rest, shown};
 use crate::support::team::{TeamStarted, start_on, team_fx_with};
 use crate::support::{
     Fx, Opened, app_sqlite, click_id, fill, fixture, form, gear, label_of, launched, opened,
@@ -750,4 +752,58 @@ fn a_switch_leaves_a_waiting_import_alone(cx: &mut TestAppContext) {
     assert!(!present(cx, o.win, "conn-name"), "the named form is closed");
     click_id(cx, o.win, "apply-commit");
     wait_real(cx, "the rows", |_| import_dialog::table(&o) == "1:a");
+}
+
+/// A way out that would end the tab.
+#[derive(Debug, Clone, Copy)]
+enum Out {
+    Tab,
+    Window,
+    Workspace,
+}
+
+#[gpui_kit::test]
+fn a_filter_typed_over_loaded_rows_is_never_asked_about(cx: &mut TestAppContext) {
+    // Resting, applied, and refused; each with the field still open.
+    for (text, rests, rows) in [("ann", false, 3), ("ann", true, 2), ("=", true, 3)] {
+        for out in [Out::Tab, Out::Window, Out::Workspace] {
+            let case = format!("{text:?}, rested {rests}, {out:?}");
+            let o = queried(cx);
+            let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+            tab.update(cx, |t, cx| t.mark_saved(cx));
+            click_id(cx, o.win, (FIELD, 1usize));
+            type_text(cx, o.win, text);
+            if rests {
+                rest(cx);
+            }
+            assert_eq!(open_field(cx, &o), Some(1), "{case}");
+            assert_eq!(
+                (typed(cx, &o).as_str(), shown(cx, &o)),
+                (text, rows),
+                "{case}"
+            );
+            match out {
+                Out::Tab => {
+                    let count =
+                        |cx: &mut TestAppContext| o.shell.read_with(cx, |s, _| s.tabs().len());
+                    let before = count(cx);
+                    act(cx, o.win, &o.shell, |s, w, cx| s.close_tab_at(0, w, cx));
+                    assert_eq!(asked(cx, o.win), None, "{case}");
+                    assert_eq!(count(cx), before - 1, "{case}");
+                }
+                Out::Window => {
+                    close(cx, &o);
+                    wait_real(cx, &format!("no question, {case}"), |cx| {
+                        cx.update_window(o.win, |_, _, _| ()).is_err()
+                    });
+                }
+                Out::Workspace => {
+                    let (other, before) = (fixture("", ""), folder(cx, &o));
+                    switch(cx, &o, &other);
+                    assert_eq!(asked(cx, o.win), None, "{case}");
+                    assert_ne!(folder(cx, &o), before, "{case}");
+                }
+            }
+        }
+    }
 }

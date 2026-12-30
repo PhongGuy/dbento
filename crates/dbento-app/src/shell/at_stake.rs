@@ -1,10 +1,11 @@
 //! What leaving the window or the workspace would lose, and the one question that names all of
 //! it. Open transactions have their own question, which comes first.
 
-use super::replace::{field_detail, settle};
+use super::replace::settle;
 use super::*;
 use crate::open_work::{self, Held, ImportStage, Work};
 use crate::record_form::OpenField;
+use crate::staged::field_detail;
 
 /// What is about to go: the window with everything in it, or only the open workspace, which
 /// leaves downloads, imports, exports of loaded rows and the team dialog as they are.
@@ -195,13 +196,15 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stakes {
-        let tabs = (self.tabs.iter())
-            .map(|tab| {
-                let fields = settle(tab, window, cx);
-                let unkept = tab.update(cx, |t, cx| t.flush_draft(cx)).is_err();
+        let fields: Vec<_> = (self.tabs.iter())
+            .map(|tab| settle(tab, window, cx))
+            .collect();
+        let unkept = self.write_drafts(Vec::new(), cx);
+        let tabs = (self.tabs.iter().zip(fields))
+            .map(|(tab, fields)| {
                 let mut risk = self.tab_risk(tab, fields, cx);
                 let t = tab.read(cx);
-                risk.unkept = unkept.then(|| (t.title(), t.sql(cx)));
+                risk.unkept = (unkept.contains(&tab.entity_id())).then(|| (t.title(), t.sql(cx)));
                 risk
             })
             .collect();

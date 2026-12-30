@@ -275,6 +275,45 @@ fn a_key_tab_loads_more_until_the_value_ends(cx: &mut TestAppContext) {
     );
 }
 
+// Each page that lands under a column filter is searched too, in the background.
+#[gpui_kit::test]
+fn a_key_tabs_next_page_follows_its_column_filter(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _inside = rt.enter();
+    let db = rt.block_on(redis_db());
+    let items: String = (0..600).map(|i| format!(" item{i:03}")).collect();
+    rt.block_on(seed(&db, &format!("RPUSH mk:filtered{items}")));
+    let (_dir, spec) = spec(&db);
+    let m = cx.new(|_| TabModel::new(spec));
+    let index = db.index();
+    m.update(cx, |m, cx| m.open_key(index, b"mk:filtered".to_vec(), cx));
+    let landed = |m: &TabModel, rows: u64| {
+        let result = m.results().first();
+        result.is_some_and(|r| r.store.rows() >= rows)
+    };
+    wait_real(cx, "the first page", |cx| {
+        m.read_with(cx, |m, _| landed(m, 1))
+    });
+    m.update(cx, |m, cx| {
+        assert!(m.type_loaded(0, 1, "7", cx));
+        m.apply_loaded(0, cx);
+    });
+    cx.run_until_parked();
+    while m.update(cx, |m, cx| m.load_more_value(cx)) {
+        let before = m.read_with(cx, |m, _| m.results()[0].store.rows());
+        wait_real(cx, "the next page", |cx| {
+            m.read_with(cx, |m, _| landed(m, before + 1))
+        });
+    }
+    m.read_with(cx, |m, _| {
+        let store = &m.results()[0].store;
+        let sevens = (0..600).filter(|i| format!("{i:03}").contains('7')).count();
+        assert_eq!((store.rows(), store.searched()), (600, 600));
+        assert_eq!(store.shown(), sevens as u64);
+    });
+}
+
 // A key that turns into another kind between pages answers WRONGTYPE on the old cursor; the
 // runner restarts from the top and the tab replaces result 0 with the new kind's rows.
 #[gpui_kit::test]

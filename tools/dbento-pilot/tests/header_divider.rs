@@ -105,11 +105,10 @@ async fn data_columns_draw_a_divider_on_their_right_edge() {
         let (lit, _) = line_at(name).await;
         assert_ne!(lit, idle, "{name}: hovering the band lights the divider");
     }
+    // The pointer leaves for the column's name: the filter field below it opens a tooltip, whose
+    // shadow falls on the divider.
     pilot
-        .ok(
-            "hover",
-            json!({ "target": { "x": cell.x + cell.w / 2., "y": y } }),
-        )
+        .ok("hover", json!({ "target": { "id": ["result-col-0"] } }))
         .await;
     assert_eq!(
         line_at("away.png").await.0,
