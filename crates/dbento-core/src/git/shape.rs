@@ -22,11 +22,26 @@ enum Kind {
     Repository,
 }
 
+/// The ids git gives a file without a single byte, in a SHA-1 and in a SHA-256 repository.
+const EMPTY: [&str; 2] = [
+    "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+];
+
+/// Whether `id` is that of a file of 0 bytes.
+pub(super) fn is_empty_id(id: &str) -> bool {
+    EMPTY.contains(&id)
+}
+
 /// One path a commit holds.
 pub(super) struct Held {
     /// The path relative to the workspace, `/`-separated, as git's bytes.
     pub(super) path: Vec<u8>,
+    /// Whether the commit has 0 bytes there.
+    pub(super) empty: bool,
     kind: Kind,
+    /// The commit id of a repository.
+    pub(super) commit: Option<String>,
 }
 
 impl Held {
@@ -44,7 +59,7 @@ pub(super) fn held(
     opts: &GitOptions,
 ) -> Result<Vec<Held>, SyncError> {
     let list = ["ls-tree", "-r", "-z", commit, "--"];
-    // Each entry is the mode, more fields, a tab and the path.
+    // Each entry is the mode, the type and the id with a space between, a tab and the path.
     Ok(paths(&local(&[&list, roots].concat(), dir, opts)?)
         .filter_map(|entry| {
             let tab = entry.iter().position(|&b| b == b'\t')?;
@@ -53,8 +68,12 @@ pub(super) fn held(
                 b"160" => Kind::Repository,
                 _ => Kind::File,
             };
+            let id = entry[..tab].rsplit(|&b| b == b' ').next()?;
+            let id = String::from_utf8_lossy(id);
             Some(Held {
                 path: entry[tab + 1..].to_vec(),
+                empty: is_empty_id(&id),
+                commit: (kind == Kind::Repository).then(|| id.into_owned()),
                 kind,
             })
         })
@@ -75,7 +94,7 @@ pub(super) fn check_shapes(dir: &Path, held: &[Held]) -> Result<(), SyncError> {
             });
         }
     }
-    for Held { path, kind } in held {
+    for Held { path, kind, .. } in held {
         let at = on_disk(dir, path);
         let Ok(meta) = at.symlink_metadata() else {
             continue;
@@ -96,15 +115,34 @@ pub(super) fn check_shapes(dir: &Path, held: &[Held]) -> Result<(), SyncError> {
 }
 
 /// Whether git takes the folder at `path` for a repository of its own.
-fn is_repository(path: &Path) -> bool {
+pub(super) fn is_repository(path: &Path) -> bool {
     path.join(".git").symlink_metadata().is_ok()
+}
+
+/// What is left on disk of a file git holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Left {
+    /// Nothing git can commit in that name: no file, or a plain folder.
+    Nothing,
+    /// A regular file of 0 bytes.
+    Empty,
+    /// Anything else.
+    Something,
+}
+
+/// What is left at `path`, told without reading a file.
+pub(super) fn left(dir: &Path, path: &[u8]) -> Left {
+    let at = on_disk(dir, path);
+    match at.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => Left::Empty,
+        Ok(meta) if !meta.is_dir() || is_repository(&at) => Left::Something,
+        _ => Left::Nothing,
+    }
 }
 
 /// Whether something git can commit in its own name is at `path`: anything but a plain folder.
 pub(super) fn is_committable(dir: &Path, path: &[u8]) -> bool {
-    let at = on_disk(dir, path);
-    at.symlink_metadata()
-        .is_ok_and(|meta| !meta.is_dir() || is_repository(&at))
+    left(dir, path) != Left::Nothing
 }
 
 /// The paths of `changed`, which differ between `HEAD` and the index, that a commit has to name.

@@ -1,6 +1,7 @@
 //! Team mode's git layer: one hardened runner for every git call, and reading what a Potluck
 //! server says when it refuses a push.
 
+mod ahead;
 mod base;
 mod clone;
 mod commit;
@@ -10,6 +11,7 @@ mod lock;
 mod push;
 mod rebase;
 mod refusal;
+mod rules;
 pub(crate) mod run;
 mod shape;
 mod way;
@@ -21,12 +23,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub(crate) use base::hold_on_disk;
+pub(crate) use base::{InBranch, hold_on_disk, in_branch};
 pub(crate) use clone::set_up;
 pub use clone::{CloneError, clone};
 pub use commit::commit_pending;
 pub(crate) use commit::{ensure_on_branch, is_synced};
-pub use deletes::TeamDeletes;
+pub use deletes::{BroughtBack, TeamDeletes};
 pub(crate) use deletes::{before_push, bring_back, open_question};
 pub(crate) use land::{land, undo_landing};
 pub(crate) use lock::git_dir;
@@ -50,7 +52,7 @@ pub struct GitOptions {
     cancel: Option<CancelFlag>,
     /// The index file a call uses in place of the repository's.
     index: Option<PathBuf>,
-    /// The files a sync may delete for the whole team.
+    /// The files a sync may delete or empty for the whole team.
     delete: Option<Arc<TeamDeletes>>,
 }
 
@@ -138,8 +140,9 @@ impl GitOptions {
         self
     }
 
-    /// Answer yes to the question `asked`: a sync may delete exactly these files for the whole
-    /// team, and asks anew about any others. For one sync only.
+    /// Answer yes to the question `asked`: a sync may delete or empty exactly these files for the
+    /// whole team and send the private ones it named, and asks anew about any others. For one sync
+    /// only.
     pub fn delete_for_everyone(mut self, asked: TeamDeletes) -> GitOptions {
         self.delete = Some(Arc::new(asked));
         self
@@ -300,14 +303,30 @@ pub enum SyncError {
         /// What is there.
         found: Found,
     },
-    /// Many of the team's files are missing here, and the sync would delete them for everyone.
-    /// Nothing was sent; `GitOptions::delete_for_everyone` and `team_bring_back` answer it.
+    /// Many of the team's files are missing or empty here, or its `.gitignore` is, and the sync would
+    /// take them from everyone. Nothing was sent; `GitOptions::delete_for_everyone` and
+    /// `team_bring_back` answer it.
     #[error("{deletes}{}", met_before(conflicts))]
     Unconfirmed {
         /// The files in question.
         deletes: TeamDeletes,
         /// The paths on which the same sync had met a conflict before that, still to be settled.
         conflicts: Vec<String>,
+    },
+    /// A `.gitignore` is gone or empty here, and git was told not to look at it. A sync would send
+    /// the user's own files it kept here, and could neither ask about its loss nor bring it back;
+    /// nothing was sent.
+    #[error("{}", flagged_rules(rules, flags, follows, commands))]
+    FlaggedRules {
+        /// Each such `.gitignore` relative to the workspace, `/`-separated.
+        rules: Vec<String>,
+        /// The names git has for the flags they carry.
+        flags: Vec<&'static str>,
+        /// The user's own files, in the same form and sorted.
+        follows: Vec<String>,
+        /// The commands that take the flags off, for the workspace folder, in turn; none when a path
+        /// is not safe in every shell.
+        commands: Vec<String>,
     },
     /// Something stands where files are to be brought back, or a log beside a database among them;
     /// nothing was overwritten.
@@ -545,6 +564,37 @@ pub(crate) fn in_the_way(paths: &[String]) -> String {
         format!("The team added files where you have your own: {both}.")
     };
     format!("{what} Rename or move yours, then sync again. Nothing was overwritten")
+}
+
+fn flagged_rules(
+    rules: &[String],
+    flags: &[&str],
+    follows: &[String],
+    commands: &[String],
+) -> String {
+    let (is, it, they) = if rules.len() == 1 {
+        ("is", "it", "it")
+    } else {
+        ("are", "them", "they")
+    };
+    let help = if commands.is_empty() {
+        "Take that off in git".to_owned()
+    } else {
+        let quoted = commands.iter().map(|command| {
+            // Quotes of its own would end the double ones early.
+            let mark = if command.contains('"') { '`' } else { '"' };
+            format!("{mark}{command}{mark}")
+        });
+        let quoted: Vec<String> = quoted.collect();
+        format!("In the workspace folder run {}", quoted.join(", then "))
+    };
+    format!(
+        "{} {is} gone or empty here, but {} in git, so git does not look at {it}. Syncing would send \
+         what {they} kept on this machine: {}. Nothing was sent. {help}, then sync again to be asked.",
+        few(rules),
+        flags.join(" and "),
+        few(follows),
+    )
 }
 
 fn met_before(conflicts: &[String]) -> String {

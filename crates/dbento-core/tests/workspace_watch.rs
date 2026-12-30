@@ -104,6 +104,21 @@ fn a_removed_then_recreated_queries_folder_is_followed() {
 }
 
 #[test]
+fn the_gitignore_beside_dbento_toml_is_followed() {
+    let (_tmp, root) = workspace();
+    let (_w, rx) = start(&root);
+    let rules = root.join(".gitignore");
+    fs::write(&rules, "queries/private/\n").unwrap();
+    changed(&rx, "a new one");
+    drain(&rx);
+    fs::write(&rules, "").unwrap();
+    changed(&rx, "emptied");
+    drain(&rx);
+    fs::remove_file(&rules).unwrap();
+    changed(&rx, "deleted");
+}
+
+#[test]
 fn siblings_are_ignored() {
     let (_tmp, root) = workspace();
     let (_w, rx) = start(&root);

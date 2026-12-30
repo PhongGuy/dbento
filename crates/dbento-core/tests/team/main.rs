@@ -8,6 +8,7 @@ mod clone;
 mod commit;
 mod conflicts;
 mod deletes;
+mod emptied;
 mod folder;
 #[cfg(unix)]
 #[path = "../holder.rs"]
@@ -29,6 +30,8 @@ mod shapes;
 mod squash;
 mod status;
 mod stub;
+#[cfg(unix)]
+mod submodules;
 mod support;
 mod sync;
 mod two_bases;
