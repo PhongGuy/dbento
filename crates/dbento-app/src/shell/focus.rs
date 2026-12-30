@@ -13,24 +13,34 @@ pub(super) struct FocusRepair {
     // The workspace changed and no frame since has shown a living focus, so the caret belongs to
     // the new content rather than to whatever a menu or dialog hands it back to.
     landing: bool,
+    // A dialog outlives that change and keeps the keys: the tab shown behind it takes none.
+    covered: bool,
+    // The shell has been drawn. Before that the window has no dialogs, nor can it be asked.
+    started: bool,
     // Runs while nothing has the focus.
     wait: Option<Task<()>>,
 }
 
 impl Shell {
-    /// Takes the focus off a workspace being closed, unless a dialog that outlives it holds the
-    /// window; the tabs opened next take it from the shell. The welcome view has nothing to take
-    /// it off, and at a start the window cannot be asked about dialogs yet.
+    /// Takes the focus off a workspace being closed; the tabs opened next take it from the shell.
+    /// A dialog that outlives the workspace keeps it, and hands it to those tabs as it closes.
     pub(super) fn land_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_repair.landing = true;
-        if self.sidebar.is_some() && !window.has_active_dialog(cx) {
+        self.focus_repair.covered = self.focus_repair.started && window.has_active_dialog(cx);
+        if !self.focus_repair.covered {
             window.focus(&self.focus, cx);
         }
     }
 
+    /// The focus of a dialog that outlived a workspace change, which no tab may take from it.
+    pub(super) fn covering_focus(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        window.focused(cx).filter(|_| self.focus_repair.covered)
+    }
+
     /// Judges the focus once the frame being rendered is drawn. Moving the focus redraws every
     /// view, so each new place it goes to is judged.
-    pub(super) fn watch_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_repair.started = true;
         let seen = window.focused(cx);
         cx.defer_in(window, move |this, window, cx| {
             // Moved since: the frame that draws its new place judges it.
@@ -48,11 +58,20 @@ impl Shell {
     ) {
         // An open dialog keeps the focus inside itself.
         if window.has_active_dialog(cx) {
+            // A wait begun before it opened would end in the middle of its own closing.
+            self.focus_repair.wait = None;
             return;
         }
         match seen {
+            // The dialog gave the keys back to the shell, which had them before the new tabs came.
+            Some(focus) if self.focus_repair.covered && focus == self.focus => {
+                self.focus_repair.covered = false;
+                self.send_focus_home(window, cx);
+            }
             Some(focus) if focus.is_rendered(window) => {
-                self.focus_repair = FocusRepair::default();
+                self.focus_repair.covered = false;
+                self.focus_repair.landing = false;
+                self.focus_repair.wait = None;
             }
             Some(_) => self.send_focus_home(window, cx),
             None if self.focus_repair.wait.is_none() => {

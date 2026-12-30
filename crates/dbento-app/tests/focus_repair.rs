@@ -7,6 +7,7 @@ use crate::support::{
 use crate::txn_prompts::open_txn;
 use dbento_app::team_dialog::{TeamDialogEvent, TeamDialogMode};
 use dbento_core::RelationKind;
+use gpui_kit::base::actions::Confirm;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Focusable as _, TestAppContext};
 use std::path::{Path, PathBuf};
@@ -462,4 +463,89 @@ fn an_alive_focus_is_left_alone(cx: &mut TestAppContext) {
     palette_answers(cx, o.win);
     cx.simulate_input(o.win, "li");
     assert_eq!(filter.read_with(cx, |i, _| i.value().to_string()), "li");
+}
+
+// Confirms the open dialog, which gives the focus back only once its closing animation ends (a
+// cancelled one does at once), then lets `ms` pass.
+fn confirm_for(cx: &mut TestAppContext, win: AnyWindowHandle, ms: u64) {
+    cx.update_window(win, |_, w, cx| {
+        w.dispatch_action(Box::new(Confirm { secondary: false }), cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    pass(cx, win, ms);
+}
+fn pass(cx: &mut TestAppContext, win: AnyWindowHandle, ms: u64) {
+    cx.update_window(win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_dialog_opened_while_another_closes_gives_the_caret_back(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let gone = o.files.path().join("gone");
+    let refused = |cx: &mut TestAppContext| {
+        let (shell, gone) = (o.shell.clone(), gone.clone());
+        cx.update_window(o.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.switch_workspace(gone, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    refused(cx);
+    settle(cx, o.win);
+    // The first dialog's end, 300 ms after its close, falls into the second one's closing.
+    confirm_for(cx, o.win, 100);
+    refused(cx);
+    pass(cx, o.win, 185);
+    assert!(present(cx, o.win, "save-error-ok"), "the second dialog");
+    confirm_for(cx, o.win, 60);
+    settle(cx, o.win);
+    assert!(!present(cx, o.win, "save-error-ok"));
+    typing_lands_in_the_editor(cx, &o);
+}
+
+#[gpui_kit::test]
+fn a_dialog_that_outlives_a_switch_keeps_the_keys_until_it_closes(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let home = o.fx.dir.path().to_path_buf();
+    let other = fixture("", "");
+    // From another workspace, then from the welcome view, back to the restored tab.
+    for from_welcome in [false, true] {
+        if from_welcome {
+            keys(cx, o.win, "secondary-k f");
+        } else {
+            folder_prompt_answers(cx, o.win, Some(other.dir.path()));
+        }
+        settle(cx, o.win);
+        let (shell, dir) = (o.shell.clone(), home.clone());
+        cx.update_window(o.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.open_settings(w, cx))
+        })
+        .unwrap();
+        settle(cx, o.win);
+        let shell2 = shell.clone();
+        cx.update_window(o.win, |_, w, cx| {
+            shell2.update(cx, |s, cx| s.switch_workspace(dir, w, cx))
+        })
+        .unwrap();
+        settle(cx, o.win);
+        assert_in(cx, &o, &home);
+        let before = sql(cx, &o);
+        cx.simulate_input(o.win, "x");
+        assert_eq!(sql(cx, &o), before, "nothing typed behind the dialog");
+        // The first Escape may only empty the settings search that took the letter.
+        keys(cx, o.win, "escape");
+        settle(cx, o.win);
+        if shell.read_with(cx, |s, _| s.settings_view().is_some()) {
+            keys(cx, o.win, "escape");
+            settle(cx, o.win);
+        }
+        assert!(shell.read_with(cx, |s, _| s.settings_view().is_none()));
+        typing_lands_in_the_editor(cx, &o);
+        palette_answers(cx, o.win);
+    }
 }
