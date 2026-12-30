@@ -3112,7 +3112,6 @@ impl TabModel {
             let _ = this.update(cx, |m, cx| {
                 m.message_task = None;
                 m.browse_landed(answer, want, first, sent, cx);
-                m.search_new(cx);
                 m.flush_follow(cx);
                 cx.notify();
             });
