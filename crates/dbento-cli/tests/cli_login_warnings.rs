@@ -22,8 +22,8 @@ database = \"u:hunter2@d\"
 user = \"u\"
 ";
 const SURE: [&str; 2] = [
-    "warning: connection `prod`: `host` looks like it holds a login. Keep only the address there; a password belongs in the keychain, never in dbento.toml. If this file was ever shared, by git or team sync, change the password too: the history keeps the old one.",
-    "warning: connection `shop`: `database` looks like it holds a login. Take the login out of it; a password belongs in the keychain, never in dbento.toml. If this file was ever shared, by git or team sync, change the password too: the history keeps the old one.",
+    "warning: connection `prod`: `host` looks like it holds a login. Keep only the address there; a password belongs in the keychain (`dbento secret set prod`), never in dbento.toml. If this file was ever shared, by git or team sync, change the password too: the history keeps the old one.",
+    "warning: connection `shop`: `database` looks like it holds a login. Take the login out of it; a password belongs in the keychain (`dbento secret set shop`), never in dbento.toml. If this file was ever shared, by git or team sync, change the password too: the history keeps the old one.",
 ];
 
 /// A workspace whose `lite` opens, followed by `more`, and a home of its own.

@@ -7,8 +7,9 @@ use dbento_app::connection_dialog::Field;
 use dbento_app::explorer::{connection_id, part_id};
 use dbento_app::sidebar::connection_tooltip;
 use dbento_core::Workspace;
+use dbento_testkit::canary_fields;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, TestAppContext, px, size};
+use gpui_kit::{AppContext as _, ElementId, SharedString, TestAppContext, px, size};
 use std::path::{Path, PathBuf};
 
 const HEADING: &str = "Passwords may be in dbento.toml";
@@ -69,11 +70,8 @@ fn the_block_names_connection_and_field_but_no_value(cx: &mut TestAppContext) {
         label_of(cx, s.win, "login-heading").as_deref(),
         Some(HEADING)
     );
-    assert_eq!(
-        row(cx, &s, "prod").as_deref(),
-        Some("`prod`: `host`, `database`")
-    );
-    assert_eq!(row(cx, &s, "shop").as_deref(), Some("`shop`: `database`"));
+    assert_eq!(row(cx, &s, "prod").as_deref(), Some("prod: host, database"));
+    assert_eq!(row(cx, &s, "shop").as_deref(), Some("shop: database"));
     assert_eq!(row(cx, &s, "clean"), None);
     assert_eq!(
         label_of(cx, s.win, "login-advice").as_deref(),
@@ -161,6 +159,89 @@ fn a_new_field_brings_the_block_back(cx: &mut TestAppContext) {
     assert!(shown(cx, &s), "the same mistake again");
 }
 
+/// A name is part of what was hidden, so a renamed connection is told once more.
+#[gpui_kit::test]
+fn a_renamed_connection_brings_the_block_back(cx: &mut TestAppContext) {
+    let s = started(cx, &toml(&[bad("a")]));
+    click_id(cx, s.win, "login-hide");
+    reload(cx, &s, &toml(&[bad("b")]));
+    assert_eq!(row(cx, &s, "b").as_deref(), Some("b: host"));
+}
+
+/// A field the form doesn't show gets a line that says so, and no Edit that leads nowhere.
+#[gpui_kit::test]
+fn a_field_the_form_leaves_out_is_edited_in_the_file(cx: &mut TestAppContext) {
+    let settings = "settings = { application_name = \"password=hunter2\" }\n";
+    let tables = [good("a") + settings, bad("b") + settings, bad("c")];
+    let s = started(cx, &toml(&tables));
+    let hand = |cx: &mut TestAppContext, name: &str| {
+        let id = part_id("login-by-hand", name);
+        let edit = present(cx, s.win, part_id("login-edit", name));
+        let says = present(cx, s.win, id.clone()).then(|| label_of(cx, s.win, id).unwrap());
+        (edit, says)
+    };
+    let says = Some("Edit settings in dbento.toml itself; the form doesn't show it.".to_owned());
+    assert_eq!(row(cx, &s, "a").as_deref(), Some("a: settings"));
+    assert_eq!(hand(cx, "a"), (false, says.clone()));
+    assert_eq!(row(cx, &s, "b").as_deref(), Some("b: host, settings"));
+    assert_eq!(hand(cx, "b"), (true, says));
+    assert_eq!(hand(cx, "c"), (true, None));
+}
+
+/// For every field the block can name, Edit is there exactly where the form has an input for it.
+#[gpui_kit::test]
+fn edit_is_offered_exactly_where_the_form_holds_the_text(cx: &mut TestAppContext) {
+    let s = started(cx, &toml(&[good("clean")]));
+    let mut seen = Vec::new();
+    for field in canary_fields(1) {
+        reload(
+            cx,
+            &s,
+            &toml(&[format!("[connections.c]\n{}\n", field.body)]),
+        );
+        if !shown(cx, &s) {
+            continue;
+        }
+        let edit = present(cx, s.win, part_id("login-edit", "c"));
+        let shell = s.shell.clone();
+        cx.update_window(s.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.edit_connection("c", w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let id = match field.key {
+            "ssh.identity_file" => "conn-ssh-identity".to_owned(),
+            key => format!("conn-{}", key.replace(['.', '_'], "-")),
+        };
+        assert_eq!(
+            present(cx, s.win, SharedString::from(id)),
+            edit,
+            "{}",
+            field.key
+        );
+        cx.update_window(s.win, |_, w, cx| w.press("escape", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!present(cx, s.win, "conn-name"), "the form closes");
+        seen.push(field.key);
+    }
+    for key in [
+        "host",
+        "proxy.host",
+        "ssh.host",
+        "database",
+        "namespace",
+        "settings",
+        "region",
+        "path",
+        "ssh.identity_file",
+        "access_key_id",
+        "profile",
+    ] {
+        assert!(seen.contains(&key), "{key} was not looked at");
+    }
+}
+
 #[gpui_kit::test]
 fn opening_the_workspace_again_shows_it_again(cx: &mut TestAppContext) {
     let s = started(cx, &toml(&[bad("a")]));
@@ -185,7 +266,7 @@ fn a_colon_in_a_user_shows_no_block_but_a_tooltip(cx: &mut TestAppContext) {
     assert_eq!(
         label_of(cx, s.win, "tooltip-text").as_deref(),
         Some(
-            "postgres \u{b7} (withheld)@h:5432/d \u{b7} Enter to open a query tab\n`user` may hold a password, because of the `:` in it. If it does, take it out and change it."
+            "postgres \u{b7} (withheld)@h:5432/d \u{b7} Enter to open a query tab\nuser may hold a password, because of the \":\" in it. If it does, take it out and change it."
         )
     );
 }
@@ -198,7 +279,7 @@ fn a_folders_tooltip_points_at_no_colon() {
     let lines: Vec<&str> = tip.lines().skip(1).collect();
     assert_eq!(
         lines,
-        ["`folder` may hold a password. If it does, take it out and change it."]
+        ["folder may hold a password. If it does, take it out and change it."]
     );
 }
 
@@ -244,8 +325,44 @@ fn the_buttons_are_reached_by_tab(cx: &mut TestAppContext) {
     assert!(!shown(cx, &s));
 }
 
+/// In a low, narrow window the rows scroll, and Tab brings each Edit into view.
+#[gpui_kit::test]
+fn tab_scrolls_an_edit_into_view(cx: &mut TestAppContext) {
+    let s = started(cx, &toml(&["a", "b", "c"].map(bad)));
+    cx.simulate_window_resize(s.win, size(px(900.), px(320.)));
+    cx.run_until_parked();
+    let split = s.shell.read_with(cx, |s, _| s.split_state().clone());
+    cx.update_window(s.win, |_, w, cx| {
+        split.update(cx, |s, cx| s.resize_panel(0, px(100.), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let last = part_id("login-edit", "c");
+    let look = |cx: &mut TestAppContext| {
+        cx.update_window(s.win, |_, w, cx| {
+            w.render_frame(cx);
+            let area = w.find("login-details").bounds();
+            let edit = w.find(last.clone());
+            let b = edit.bounds();
+            let inside = b.top() >= area.top() && b.bottom() <= area.bottom();
+            (inside, edit.focused() == Some(true))
+        })
+        .unwrap()
+    };
+    assert_eq!(look(cx), (false, false), "it starts out of view");
+    let reached = (0..12).any(|_| {
+        cx.update_window(s.win, |_, w, cx| w.press("tab", cx))
+            .unwrap();
+        cx.run_until_parked();
+        look(cx).1
+    });
+    assert!(reached, "Tab reaches it");
+    cx.run_until_parked();
+    assert_eq!(look(cx), (true, true));
+}
+
 /// At the explorer's narrowest and in a low window, the connections keep room, Hide stays inside
-/// the block and each Edit can be scrolled to.
+/// the block and the Edits inside its width.
 #[gpui_kit::test]
 fn a_narrow_explorer_keeps_the_buttons_and_the_list(cx: &mut TestAppContext) {
     let names = ["a", "b", "c", "d", "e"];

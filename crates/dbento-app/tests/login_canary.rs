@@ -107,7 +107,7 @@ fn block_texts(cx: &mut TestAppContext, s: &Started) -> Vec<String> {
         }
         for name in names {
             let row = label_of(cx, s.win, part_id("login-text", name)).unwrap();
-            assert!(row.starts_with(&format!("`{name}`: `")), "{row}");
+            assert!(row.starts_with(&format!("{name}: ")), "{row}");
             texts.push(row);
             toml = without(&toml, name);
         }

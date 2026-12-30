@@ -27,7 +27,7 @@ pub use dbento_workspace::{
 pub use session::{refuse_login_host, withheld::login_shown};
 
 mod login_warning;
-pub use login_warning::{LoginWarning, login_warnings};
+pub use login_warning::{LoginWarning, login_reason, login_warnings};
 
 mod folder;
 pub use folder::{FolderPath, FolderPathError, WorkspaceItem};

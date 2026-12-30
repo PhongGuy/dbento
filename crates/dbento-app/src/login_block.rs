@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use dbento_core::{Workspace, login_warnings};
+use dbento_core::{ConnectionConfig, Workspace};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
@@ -13,6 +13,7 @@ use gpui_kit::{
     Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, px, relative,
 };
 
+use crate::connection_dialog::form_shows;
 use crate::explorer::{part_a11y_id, part_id};
 use crate::scroll::ScrollArea as _;
 use crate::sidebar::{Sidebar, SidebarEvent};
@@ -28,9 +29,17 @@ const NAMED: usize = 3;
 /// A connection and one of its flagged fields.
 type Pair = (String, &'static str);
 
+/// A connection that holds a login, with its flagged fields.
+struct Flagged {
+    name: String,
+    fields: Vec<&'static str>,
+    // Those of `fields` that the connection form doesn't show.
+    by_hand: Vec<String>,
+}
+
 /// What the block names, and what the user has hidden. Kept in memory only.
 pub(crate) struct LoginBlock {
-    pairs: Vec<Pair>,
+    flagged: Vec<Flagged>,
     // Every pair that was flagged at Hide and still is; None while the block may show.
     hidden: Option<HashSet<Pair>>,
 }
@@ -38,7 +47,7 @@ pub(crate) struct LoginBlock {
 impl LoginBlock {
     pub(crate) fn new(ws: &Workspace) -> LoginBlock {
         LoginBlock {
-            pairs: sure_pairs(ws),
+            flagged: flagged(ws),
             hidden: None,
         }
     }
@@ -46,40 +55,47 @@ impl LoginBlock {
     /// Takes `ws` in. A hidden block stays hidden until a pair joins that it didn't hold; a pair
     /// that is gone is forgotten, so the same mistake made again counts as new.
     pub(crate) fn set_workspace(&mut self, ws: &Workspace) {
-        self.pairs = sure_pairs(ws);
-        if let Some(hidden) = &self.hidden {
-            let known = self.pairs.iter().all(|pair| hidden.contains(pair));
-            self.hidden = known.then(|| self.pairs.iter().cloned().collect());
+        self.flagged = flagged(ws);
+        if let Some(hidden) = self.hidden.take() {
+            let now = self.pairs();
+            self.hidden = now.is_subset(&hidden).then_some(now);
         }
     }
 
     fn hide(&mut self) {
-        self.hidden = Some(self.pairs.iter().cloned().collect());
+        self.hidden = Some(self.pairs());
     }
 
-    /// Element `login-block`: for each of the first connections `login-text` and `login-edit`,
-    /// keyed by its name with `part_id`, then `login-more`, `login-advice` and `login-hide`. None
+    fn pairs(&self) -> HashSet<Pair> {
+        let of = |c: &Flagged| -> Vec<Pair> {
+            let pair = |field: &&'static str| (c.name.clone(), *field);
+            c.fields.iter().map(pair).collect()
+        };
+        self.flagged.iter().flat_map(of).collect()
+    }
+
+    /// Element `login-block`: for each of the first connections `login-text`, `login-edit`
+    /// and `login-by-hand`, keyed by its name with `part_id`, then `login-more`, `login-advice` and `login-hide`. None
     /// while hidden or with nothing to tell.
     pub(crate) fn view(&self, cx: &Context<Sidebar>) -> Option<AnyElement> {
-        if self.pairs.is_empty() || self.hidden.is_some() {
+        if self.flagged.is_empty() || self.hidden.is_some() {
             return None;
         }
-        // The pairs of one connection stand together, so each run of a name is one row.
-        let connections: Vec<&[Pair]> = self.pairs.chunk_by(|a, b| a.0 == b.0).collect();
-        let more = connections.len().saturating_sub(NAMED);
-        let fg = cx.theme().sidebar_foreground;
-        let rows = connections.into_iter().take(NAMED).map(|pairs| {
-            let name = &pairs[0].0;
-            let fields: Vec<String> = pairs.iter().map(|(_, key)| format!("`{key}`")).collect();
-            let says = format!("`{name}`: {}", fields.join(", "));
-            h_flex()
-                .gap_2()
-                .child(v_flex().flex_1().min_w_0().child(label(
-                    part_id("login-text", name),
-                    says,
-                    fg,
-                )))
-                .child(edit_button(name, cx))
+        let more = self.flagged.len().saturating_sub(NAMED);
+        let (fg, dim) = (cx.theme().sidebar_foreground, theme::dim(cx));
+        let rows = self.flagged.iter().take(NAMED).map(|c| {
+            let says = format!("{}: {}", c.name, c.fields.join(", "));
+            // Edit is there only while the form shows at least one of the fields.
+            let edit = (c.by_hand.len() < c.fields.len()).then(|| edit_button(&c.name, cx));
+            let text =
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(label(part_id("login-text", &c.name), says, fg));
+            let by_hand = by_hand_text(&c.by_hand);
+            v_flex()
+                .child(h_flex().gap_2().child(text).children(edit))
+                .children(by_hand.map(|t| label(part_id("login-by-hand", &c.name), t, dim)))
         });
         let details = v_flex()
             .id("login-details")
@@ -93,7 +109,7 @@ impl LoginBlock {
             .when(more > 0, |d| {
                 d.child(label("login-more", format!("and {more} more"), fg))
             })
-            .child(label("login-advice", ADVICE.to_owned(), theme::dim(cx)));
+            .child(label("login-advice", ADVICE.to_owned(), dim));
         let hide = ui::secondary(Button::new("login-hide"))
             .accessibility_id("login-hide")
             .xsmall()
@@ -143,9 +159,25 @@ fn edit_button(name: &str, cx: &Context<Sidebar>) -> Button {
         }))
 }
 
-fn sure_pairs(ws: &Workspace) -> Vec<Pair> {
-    let warnings = login_warnings(ws, false).into_iter();
-    warnings
-        .map(|w| (w.connection().to_owned(), w.field()))
-        .collect()
+/// What to do about `fields`, which the form doesn't show; None without any.
+fn by_hand_text(fields: &[String]) -> Option<String> {
+    let them = if fields.len() > 1 { "them" } else { "it" };
+    ui::and_list(fields)
+        .map(|names| format!("Edit {names} in dbento.toml itself; the form doesn't show {them}."))
+}
+
+/// The connections of `ws` with a sure field, in its order.
+fn flagged(ws: &Workspace) -> Vec<Flagged> {
+    let of = |conn: &ConnectionConfig| {
+        let sure = conn.login_fields().into_iter().filter(|f| f.is_sure());
+        let fields: Vec<&'static str> = sure.map(|f| f.key()).collect();
+        let unshown = fields.iter().filter(|key| !form_shows(conn, key));
+        let by_hand = unshown.map(|key| (*key).to_owned()).collect();
+        (!fields.is_empty()).then(|| Flagged {
+            name: conn.name().to_owned(),
+            fields,
+            by_hand,
+        })
+    };
+    ws.connections().iter().filter_map(of).collect()
 }

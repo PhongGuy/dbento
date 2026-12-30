@@ -9,7 +9,7 @@ use std::sync::Arc;
 use dbento_core::{
     AiColumnState, Color, ConnectionConfig, Databases, Definition, Engine, FolderPath,
     HiddenColumn, KeyKind, ObjectKey, ObjectRef, RelationKind, RelationRef, Workspace,
-    WorkspaceItem, ai_column_state, ddl, quote_ident, quote_literal,
+    WorkspaceItem, ai_column_state, ddl, login_reason, quote_ident, quote_literal,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1915,7 +1915,6 @@ impl Sidebar {
                 let selected =
                     self.selection.as_ref() == Some(&Selection::Connection(c.name().to_owned()));
                 let paint = Self::row_paint(c.effective_color(), selected, cx);
-                let tip: SharedString = connection_tooltip(c).into();
                 // The edit button shows only on the hovered or selected row, and keeps its click
                 // to itself so it never opens a tab. Its kinds start outside `connection-`, so
                 // the pilot's `kind-name` spelling never matches a connection named `edit-x`.
@@ -2000,7 +1999,12 @@ impl Sidebar {
                     }))
                     .tooltip_show_delay(TREE_TOOLTIP_DELAY)
                     .when(show_tip, |row| {
-                        row.tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
+                        // Built when it opens: judging the fields for each row and frame is waste.
+                        let (ws, name) = (Arc::clone(&self.workspace), c.name().to_owned());
+                        row.tooltip(move |window, cx| {
+                            let tip = ws.connection(&name).map(|c| connection_tooltip(&c));
+                            theme::tooltip(tip.unwrap_or_else(|| name.clone()), window, cx)
+                        })
                     })
                     .child(toggle)
                     .child(Self::glyph(Some(engine_icon(c.engine())), muted))
@@ -2656,16 +2660,14 @@ pub fn connection_tooltip(c: &ConnectionConfig) -> String {
         c.engine_label(),
         c.display_target()
     );
-    for field in c.login_fields().iter().filter(|f| !f.is_sure()) {
+    for field in c.login_fields().into_iter().filter(|f| !f.is_sure()) {
         let key = field.key();
-        // A folder is judged by more than a `:`, so its line can't point at one.
-        let why = if key == "folder" {
-            ""
-        } else {
-            ", because of the `:` in it"
-        };
+        // Core's words are for a terminal; here a backtick reads as a stray mark.
+        let why = login_reason(field).map_or_else(String::new, |reason| {
+            format!(", because of {}", reason.replace('`', "\""))
+        });
         tip.push_str(&format!(
-            "\n`{key}` may hold a password{why}. If it does, take it out and change it."
+            "\n{key} may hold a password{why}. If it does, take it out and change it."
         ));
     }
     tip
