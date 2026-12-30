@@ -189,14 +189,25 @@ fn the_inspector_reads_the_row_shown_there_now(cx: &mut TestAppContext) {
     );
 }
 
-/// Lets the grid draw a while, then says how many rows are loaded.
-fn settled(cx: &mut TestAppContext, o: &Opened) -> u64 {
-    for _ in 0..5 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(present(cx, o.win, "result-grid"), "the grid is drawn");
-    }
+/// Draws the grid and says how many rows are loaded.
+fn drawn_rows(cx: &mut TestAppContext, o: &Opened) -> u64 {
+    assert!(present(cx, o.win, "result-grid"), "the grid is drawn");
+    cx.run_until_parked();
     let m = o.model(cx);
     m.read_with(cx, |m, _| m.results()[0].store.rows())
+}
+
+/// Asserts that drawing the grid asks for no rows. A load marks itself under way as it is asked
+/// for, before any row comes, so there is nothing to wait for.
+#[track_caller]
+fn asks_for_nothing(cx: &mut TestAppContext, o: &Opened, loaded: u64, why: &str) {
+    let m = o.model(cx);
+    // The grid asks from a frame, and what that frame changes is drawn in the next.
+    for _ in 0..3 {
+        assert_eq!(drawn_rows(cx, o), loaded, "{why}");
+        let idle = m.read_with(cx, |m, _| m.has_more() || m.parked_at_cap().is_some());
+        assert!(idle, "a load is under way: {why}");
+    }
 }
 
 /// Filters the `loaded` rows, scrolls to the end, clears the filter, then scrolls again.
@@ -206,12 +217,14 @@ fn clear_at_the_end(cx: &mut TestAppContext, o: &Opened, loaded: u64) {
     narrow(cx, &m, 0, 0, &format!("<={last}"));
     m.update(cx, |m, _| m.set_load_on_scroll(true));
     grid_table(cx, o).update(cx, |t, cx| t.scroll_to_row(last - 1, cx));
-    assert_eq!(settled(cx, o), loaded, "the pause holds at the end");
+    asks_for_nothing(cx, o, loaded, "the pause holds at the end");
     assert_ne!(grid_offset(cx, o), 0.0, "the grid scrolled");
     m.update(cx, |m, cx| m.clear_loaded_filters(0, cx));
-    assert_eq!(settled(cx, o), loaded, "clearing is no scroll");
+    asks_for_nothing(cx, o, loaded, "clearing is no scroll");
     grid_table(cx, o).update(cx, |t, cx| t.scroll_to_row(loaded as usize - 1, cx));
-    wait_real(cx, "the rows a scroll loads", |cx| settled(cx, o) > loaded);
+    wait_real(cx, "the rows a scroll loads", |cx| {
+        drawn_rows(cx, o) > loaded
+    });
 }
 
 #[gpui_kit::test]

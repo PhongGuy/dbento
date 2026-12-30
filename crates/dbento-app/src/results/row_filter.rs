@@ -85,12 +85,21 @@ pub struct FilterScan {
 
 impl FilterScan {
     /// Tests every batch the scan holds; None once the store wants another answer or is gone.
-    pub fn run(mut self) -> Option<FilterScan> {
+    pub fn run(self) -> Option<FilterScan> {
+        self.run_watched(|| ())
+    }
+
+    /// `run` that calls `look` right before each look at the stop flag, which comes at least
+    /// every 256 rows.
+    pub fn run_watched(mut self, mut look: impl FnMut()) -> Option<FilterScan> {
         for batch in std::mem::take(&mut self.todo) {
             let mut bits = Vec::with_capacity(words(&batch));
             for word in 0..words(&batch) {
-                if word % WORDS_PER_LOOK == 0 && self.stopped() {
-                    return None;
+                if word % WORDS_PER_LOOK == 0 {
+                    look();
+                    if self.stopped() {
+                        return None;
+                    }
                 }
                 bits.push(test_word(&batch, &self.tests, word));
             }

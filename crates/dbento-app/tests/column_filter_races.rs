@@ -202,11 +202,8 @@ fn save_value_over(
     let out = o.files.path().join("value.txt");
     let target = out.clone();
     cx.simulate_new_path_selection(move |_| Some(target));
-    // A refusal leaves its word in the panel, or with no cell in it, at least no file.
-    for _ in 0..50 {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        cx.run_until_parked();
-    }
+    // The panel reads and writes on the test's own executor, so all of it is over once that parks.
+    cx.run_until_parked();
     std::fs::read_to_string(&out).ok()
 }
 

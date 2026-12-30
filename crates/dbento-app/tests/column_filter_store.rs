@@ -2,7 +2,6 @@
 use crate::support;
 use dbento_app::results::{FilterScan, ResultLedger, ResultStore};
 use dbento_core::{CellRef, Engine, FilterTextError, ResultBatch};
-use std::time::Instant;
 
 const ROWS: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
      SELECT x AS id, CASE x % 5 WHEN 0 THEN NULL ELSE 'item ' || (x * 7919 % 5000) END AS name, \
@@ -511,27 +510,30 @@ fn the_ledger_follows_a_filtered_push_and_sort() {
 
 #[test]
 fn a_scan_stops_midway() {
-    let (columns, batches) = support::batches(ROWS);
-    let mut s = ResultStore::new(columns);
-    for _ in 0..40 {
-        for b in &batches {
-            s.push(b.clone());
-        }
-    }
-    // A busy machine can stretch either run, so one of a few tries has to be clearly shorter.
-    let stopped_early = (0..5).any(|_| {
-        let whole = ask(&mut s, 1, "nowhere").unwrap();
-        let start = Instant::now();
-        assert!(whole.run().is_some());
-        let whole = start.elapsed();
+    let mut s = full();
+    let mut looks = 0;
+    let whole = ask(&mut s, 1, "nowhere").unwrap();
+    assert!(whole.run_watched(|| looks += 1).is_some());
+    // Rows can be megabytes each, so a scan may not go far between two looks at its stop.
+    assert!(looks >= 5000 / 256, "{looks} looks at 5,000 rows");
+    // Each way to give a scan up ends it at the look in which it happens.
+    type GivesUp = fn(&mut ResultStore);
+    let ways: [GivesUp; 3] = [
+        ResultStore::clear_column_filters,
+        ResultStore::release_rows,
+        |s| assert!(ask(s, 1, "elsewhere").is_some()),
+    ];
+    for gives_up in ways {
+        let mut s = full();
         let scan = ask(&mut s, 1, "nothing").unwrap();
-        let running = std::thread::spawn(move || (scan.run().is_none(), Instant::now()));
-        std::thread::sleep(whole / 10);
-        let raised = Instant::now();
-        s.clear_column_filters();
-        let (stopped, end) = running.join().unwrap();
-        // A scan that ended before the flag was raised proves nothing either way.
-        stopped && end.saturating_duration_since(raised) < whole / 3
-    });
-    assert!(stopped_early);
+        let mut looks = 0;
+        let stopped = scan.run_watched(|| {
+            looks += 1;
+            if looks == 7 {
+                gives_up(&mut s);
+            }
+        });
+        assert!(stopped.is_none());
+        assert_eq!(looks, 7, "it went on");
+    }
 }
