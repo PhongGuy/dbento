@@ -398,11 +398,11 @@ fn a_late_disconnect_keeps_the_sessions_of_another_workspace(cx: &mut TestAppCon
     })
     .unwrap();
     assert!(present(cx, o.win, "confirm-dialog"), "the edit is at risk");
-    // Nothing is at risk any more when the switch comes, so only the old question is left.
+    // A switch waits for the question, so the other workspace is opened past it.
     o.model(cx).update(cx, |m, cx| m.revert_edits(cx));
     let dir = other.dir.path().to_path_buf();
     cx.update_window(o.win, |_, w, cx| {
-        shell.update(cx, |sh, cx| sh.switch_workspace(dir, w, cx))
+        shell.update(cx, |sh, cx| sh.open_workspace(dir, w, cx))
     })
     .unwrap();
     cx.run_until_parked();

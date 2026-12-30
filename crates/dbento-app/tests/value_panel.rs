@@ -1,5 +1,6 @@
 //! The value panel: its dock slot, toggles, following the cursor, views and image lifetime.
 use crate::support;
+use crate::support::loaded_filter::{narrow, shown};
 use crate::support::{
     Opened, click_id, fixture, label_of, launched, opened, palette_pick, palette_rows, png,
     present, ready, value_of, wait_idle, wait_prompt, wait_real,
@@ -1947,4 +1948,29 @@ fn a_new_tab_starts_with_the_value_panel_mirror_set(cx: &mut TestAppContext) {
 #[test]
 fn the_palette_and_the_button_share_the_label() {
     assert_eq!(PaletteCommand::ToggleValuePanel.label(), VALUE_PANEL_LABEL);
+}
+
+/// A changed draft stays on its cell while a filter puts another row in that cell's place.
+#[gpui_kit::test]
+fn a_filter_leaves_a_draft_and_no_other_row_takes_it(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    let m = o.model(cx);
+    select(cx, &o, 0, 3);
+    type_draft(cx, &o, "typed");
+    assert!(m.update(cx, |m, cx| m.request_clear_browse(cx)));
+    cx.run_until_parked();
+    let dir = tempfile::tempdir().unwrap();
+    for text in ["=2", "=3"] {
+        narrow(cx, &m, 0, 0, text);
+        assert_eq!(shown(cx, &o), 1, "{text}: row 1 is hidden");
+        assert!(!present(cx, o.win, "confirm-detail"), "{text}");
+        assert_eq!(draft_text(cx, &o).as_deref(), Some("typed"), "{text}");
+        assert!(!panel(cx, &o).update(cx, |p, cx| p.apply(cx)), "{text}");
+        assert!(nothing_staged(cx, &o), "{text}");
+        let to = dir.path().join("value.txt");
+        assert!(save_value(cx, &o, &to).is_some(), "{text}: refused");
+        assert!(!to.exists(), "{text}: no other row's value is saved");
+    }
+    m.update(cx, |m, cx| m.clear_loaded_filters(0, cx));
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("typed"));
 }

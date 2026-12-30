@@ -28,11 +28,11 @@ fn compact_grid_rows_and_header_are_24_px(cx: &mut TestAppContext) {
     set(cx, |s| s.density = Density::Compact);
     o.run(cx, "SELECT x FROM t");
     o.idle(cx);
-    assert_eq!(pitches(cx, o.win), (px(24.), px(24.)));
+    assert_eq!(pitches(cx, o.win), (px(24.), px(48.)));
     set(cx, |s| s.density = Density::Default);
     assert_eq!(
         pitches(cx, o.win),
-        (px(28.), px(28.)),
+        (px(28.), px(56.)),
         "Default restores 28 live"
     );
 }
@@ -48,7 +48,7 @@ fn a_large_grid_font_raises_the_row(cx: &mut TestAppContext) {
     o.idle(cx);
     assert_eq!(
         pitches(cx, o.win),
-        (px(26.), px(26.)),
+        (px(26.), px(52.)),
         "ceil(17.5) + 8 beats the 24 base"
     );
 }

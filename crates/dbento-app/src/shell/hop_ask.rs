@@ -1,0 +1,65 @@
+//! What a followed link, Back or Forward meets in the tab it loads into: a session that takes no
+//! load, or text typed in an open editor, which is staged, or named in a question when it cannot
+//! be.
+
+use dbento_core::RelationRef;
+use gpui_kit::{Context, Entity, Window};
+
+use super::replace::settle;
+use super::{Answers, Shell};
+use crate::query_tab::QueryTab;
+use crate::staged::{discard_fields_title, field_detail};
+use crate::tab_model::{fence_text, showing};
+use crate::ui;
+
+/// Whether a hop may load into its tab.
+pub(super) enum HopRoom {
+    /// The session no longer matches the workspace, which a notice says.
+    Fenced,
+    /// Nothing is typed there.
+    Free,
+    /// Typed text was staged, and the tab keeps its edits.
+    Staged,
+    /// A question is up; its Discard starts the hop over.
+    Asked,
+}
+
+impl Shell {
+    /// Settles the open editors of `tab` before a hop to `rel` replaces its rows. Edits staged
+    /// earlier are left to the load's own question. `again` runs once the user agrees to lose the
+    /// text that cannot be staged.
+    pub(super) fn free_for_hop(
+        &mut self,
+        tab: &Entity<QueryTab>,
+        rel: &RelationRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        again: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> HopRoom {
+        let model = tab.read(cx).model().clone();
+        if let Some(fence) = model.read(cx).fence() {
+            let (text, kind) = (fence_text(fence).to_owned(), ui::NoticeKind::Warning);
+            ui::notice(window, cx, ui::Notice { text, kind });
+            return HopRoom::Fenced;
+        }
+        let before = model.read(cx).edits().len();
+        let fields = settle(tab, window, cx).len();
+        if model.read(cx).edits().len() != before {
+            return HopRoom::Staged;
+        }
+        let Some(detail) = field_detail(&showing(rel), fields) else {
+            return HopRoom::Free;
+        };
+        let answers = Answers {
+            keep: "Keep",
+            go: "Discard",
+        };
+        let pane = tab.read(cx).results_pane().clone();
+        let title = discard_fields_title(fields);
+        self.ask_once(title, detail, answers, window, cx, move |s, w, cx| {
+            pane.update(cx, |p, cx| p.discard_editors(w, cx));
+            again(s, w, cx);
+        });
+        HopRoom::Asked
+    }
+}
