@@ -3,7 +3,9 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
-use gpui_kit::{App, ClickEvent, Context, ParentElement as _, Styled as _, Window, div, px};
+use gpui_kit::{
+    App, ClickEvent, Context, Focusable as _, ParentElement as _, Styled as _, Window, div, px,
+};
 
 use super::{ResultView, ResultsPane};
 use crate::{settings_store, theme, ui};
@@ -35,22 +37,50 @@ impl ResultsPane {
     pub(super) fn column_filters_chip(&self, short: bool, cx: &Context<Self>) -> Option<Button> {
         let n = self.model.read(cx).column_filters().len();
         (n > 0).then(|| {
-            let words = format!("Clear {}", filters_text(n));
-            let id = "column-filters-clear";
-            let chip = if short {
-                let cross = ui::icon(ui::Icons::X, px(12.), cx.theme().muted_foreground);
-                let counted = div().flex().items_center().gap_1();
-                ghost_button(id, words.clone())
-                    .child(counted.child(n.to_string()).child(cross))
-                    .tooltip(words)
-            } else {
-                text_button(id, words)
-            };
+            let chip = filters_chip("column-filters-clear", n, short, cx);
             chip.on_click(cx.listener(|this, e, window, cx| {
                 this.leave_button(e, window, cx);
                 this.model.update(cx, |m, cx| m.clear_column_filters(cx));
             }))
         })
+    }
+
+    /// The same chip for the filters over the loaded rows of result `stmt`; None while its rows
+    /// follow none. A WHERE bar with a chip of its own may show beside it.
+    pub(super) fn loaded_filters_chip(
+        &self,
+        stmt: usize,
+        short: bool,
+        cx: &Context<Self>,
+    ) -> Option<Button> {
+        let m = self.model.read(cx);
+        let store = &m.results().get(stmt)?.store;
+        store.is_filtered().then(|| {
+            let n = store.column_filters().count();
+            let chip = filters_chip("loaded-filters-clear", n, short, cx);
+            chip.on_click(
+                cx.listener(move |this, e, window, cx| this.clear_loaded(stmt, e, window, cx)),
+            )
+        })
+    }
+
+    /// Shows every loaded row of result `stmt` again and empties the open field.
+    pub(super) fn clear_loaded(
+        &mut self,
+        stmt: usize,
+        e: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A record stays where it is, so it takes the keys at once.
+        if self.view == ResultView::Record && matches!(e, ClickEvent::Keyboard(_)) {
+            self.record.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.leave_button(e, window, cx);
+        }
+        self.model
+            .update(cx, |m, cx| m.clear_loaded_filters(stmt, cx));
+        self.reset_field(window, cx);
     }
 
     /// The button that takes away only the filters a held tab's table did not take; None when
@@ -81,7 +111,7 @@ impl ResultsPane {
     /// Whether the shown grid has a filter row to show or hide.
     pub(super) fn offers_filter_row(&self, cx: &App) -> bool {
         let stmt = self.table.read(cx).delegate().stmt;
-        self.view == ResultView::Grid && self.model.read(cx).can_filter_columns(stmt)
+        self.draws_grid(cx) && self.model.read(cx).can_filter_columns(stmt)
     }
 
     /// The footer button that shows or hides the filter row in every tab; the filters stay.
@@ -105,6 +135,19 @@ impl ResultsPane {
         });
         Some(button)
     }
+}
+
+/// "Clear 2 column filters", or when `short` the count and a cross with those words as tooltip.
+fn filters_chip(id: &'static str, n: usize, short: bool, cx: &App) -> Button {
+    let words = format!("Clear {}", filters_text(n));
+    if !short {
+        return text_button(id, words);
+    }
+    let cross = ui::icon(ui::Icons::X, px(12.), cx.theme().muted_foreground);
+    let counted = div().flex().items_center().gap_1();
+    ghost_button(id, words.clone())
+        .child(counted.child(n.to_string()).child(cross))
+        .tooltip(words)
 }
 
 /// A ghost text button as tall as the tool buttons.

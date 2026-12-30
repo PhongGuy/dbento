@@ -920,13 +920,23 @@ impl Sidebar {
     }
 
     /// Closes every catalog runner; each closing resolves once its session has closed.
-    /// No catalog runner starts afterwards.
+    /// No catalog runner starts afterwards, until `reopen_catalogs`.
     pub fn close_catalogs(&mut self) -> Vec<CatalogClosing> {
         self.closed = true;
         self.catalogs
             .drain()
             .map(|(_, (runner, _pump))| runner.close())
             .collect()
+    }
+
+    /// Lets catalog runners start again, with every connection as `disconnect` leaves it, since no
+    /// load that was under way will be answered.
+    pub fn reopen_catalogs(&mut self, cx: &mut Context<Self>) {
+        self.closed = false;
+        for c in Arc::clone(&self.workspace).connections() {
+            drop(self.disconnect(c.name()));
+        }
+        cx.notify();
     }
 
     /// Whether a catalog session of exactly `conn` is open.

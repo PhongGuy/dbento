@@ -1,6 +1,7 @@
 //! The results footer at the total memory cap: its words at every width, and after a memory end.
 use crate::support::{
-    MANY, Opened, batches, click_id, hover, label_of, launched, opened, present, wait_real,
+    MANY, Opened, batches, click_id, has_tip, hover, label_of, launched, opened, present, resize,
+    wait_real,
 };
 use dbento_app::results::{OwnLimit, ResultStore, own_pause};
 use dbento_app::results_pane::{
@@ -36,14 +37,6 @@ fn parked_on(cx: &mut TestAppContext, extra: &str) -> Opened {
     });
     o
 }
-fn resize(cx: &mut TestAppContext, o: &Opened, w: f32) {
-    cx.simulate_window_resize(o.win, size(px(w), px(800.)));
-    for _ in 0..3 {
-        cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
-            .unwrap();
-        cx.run_until_parked();
-    }
-}
 /// The drawn width of the pause note.
 fn width(cx: &mut TestAppContext, o: &Opened) -> f32 {
     cx.update_window(o.win, |_, w, _| {
@@ -51,13 +44,6 @@ fn width(cx: &mut TestAppContext, o: &Opened) -> f32 {
             .map_or(0., |e| f32::from(e.bounds().size.width))
     })
     .unwrap()
-}
-/// Whether hovering `id` raises a tooltip.
-fn has_tip(cx: &mut TestAppContext, o: &Opened, id: &'static str) -> bool {
-    hover(cx, o.win, id);
-    cx.executor().advance_clock(Duration::from_secs(2));
-    cx.run_until_parked();
-    present(cx, o.win, "tooltip")
 }
 /// Narrows the window until the pause note is neither whole nor an icon: the middle level.
 fn to_the_middle_level(cx: &mut TestAppContext, o: &Opened) {
