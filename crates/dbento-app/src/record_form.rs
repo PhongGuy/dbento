@@ -68,10 +68,24 @@ const MARKER_GAP: gpui_kit::Pixels = px(4.);
 /// The text of a field left open because it cannot be staged, and which field it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenField {
-    form: EntityId,
+    /// The form, or the results pane for a cell.
+    view: EntityId,
     /// The statement, table row and result column.
     at: (usize, usize, usize),
     text: SharedString,
+}
+
+/// Says that the text typed in column `name` went with its rows, never what it was.
+pub(crate) fn say_dropped(name: &str, window: &mut Window, cx: &mut App) {
+    let text = format!("The text typed in \"{name}\" was dropped because its rows changed.");
+    let kind = ui::NoticeKind::Warning;
+    ui::notice(window, cx, ui::Notice { text, kind });
+}
+
+impl OpenField {
+    pub(crate) fn new(view: EntityId, at: (usize, usize, usize), text: SharedString) -> Self {
+        Self { view, at, text }
+    }
 }
 
 /// The field whose value the editor holds.
@@ -267,12 +281,7 @@ impl RecordForm {
         if let Some(open) = &self.editing
             && self.editor.read(cx).value() != open.opened
         {
-            let text = format!(
-                "The text typed in \"{}\" was dropped because its rows changed.",
-                open.name
-            );
-            let kind = ui::NoticeKind::Warning;
-            ui::notice(window, cx, ui::Notice { text, kind });
+            say_dropped(&open.name, window, cx);
         }
         self.finish_edit(false, window, cx);
     }
@@ -287,11 +296,9 @@ impl RecordForm {
         if self.finish_edit(true, window, cx) {
             return None;
         }
-        Some(OpenField {
-            form: cx.entity_id(),
-            at: (self.stmt, self.row, self.editing()?),
-            text: self.editor.read(cx).value(),
-        })
+        let at = (self.stmt, self.row, self.editing()?);
+        let text = self.editor.read(cx).value();
+        Some(OpenField::new(cx.entity_id(), at, text))
     }
 
     /// The result column being edited.

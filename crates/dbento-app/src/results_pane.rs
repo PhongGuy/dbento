@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::export::{ExportFormat, ExportFormatKind, InsertTarget};
 use dbento_core::{
-    ColumnInfo, EditValue, Engine, EnvUse, Outcome, RelationKind, RelationRef, Sort,
+    ColumnInfo, EditValue, Engine, EnvUse, Outcome, RelationKind, RelationRef, Sort, display_key,
     named_source_columns, quote_ident,
 };
 use gpui_kit::ClipboardItem;
@@ -63,7 +63,7 @@ use crate::open_work::{self, Work};
 use crate::plan_view::PlanView;
 use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
-use crate::record_form::{OpenField, RecordForm, held_line};
+use crate::record_form::{OpenField, RecordForm, held_line, say_dropped};
 use crate::result_body::{
     ErrorView, ResultBody, Unloaded, body_subject, changed_rows, code_label, dml_text, empty_text,
     error_copy_text, error_view_timed, jump_target, none_match, result_body,
@@ -1103,6 +1103,8 @@ pub struct ResultsPane {
     cell_editor: Entity<InputState>,
     /// The open editor's table row and full table column (data + 1).
     editing: Option<(usize, usize)>,
+    /// The open cell's column name, and its text as it opened, so one left as it was holds nothing.
+    cell_opened: (String, SharedString),
     /// The inserted-row count `sync` last saw; a change moves every loaded row.
     inserted: usize,
     /// Where the last right-click on the grid landed: a cell, a header or below the rows.
@@ -1307,6 +1309,7 @@ impl ResultsPane {
             keys: cx.focus_handle(),
             cell_editor,
             editing: None,
+            cell_opened: Default::default(),
             inserted: 0,
             menu_target,
             tab_menu_target: None,
@@ -1689,29 +1692,43 @@ impl ResultsPane {
         let Some(text) = m.cell_text_at(m.grid_row(row), data) else {
             return false;
         };
-        if self.editing.is_some() {
-            self.finish_edit(true, false, window, cx);
+        let column = m.results()[0].store.columns().get(data);
+        let name = column.map_or_else(String::new, |c| display_key(c.name()));
+        if !self.finish_edit(true, false, window, cx) {
+            return false;
         }
-        self.cell_editor.update(cx, |s, cx| {
+        let opened = self.cell_editor.update(cx, |s, cx| {
             s.set_value(text, window, cx);
             s.focus(window, cx);
             s.select_all(window, cx);
+            s.value()
         });
+        self.cell_opened = (name, opened);
         self.set_editing(Some((row, col)), cx);
         true
     }
 
     /// Closes the editor, staging its text when `stage`; `right` then selects the next cell.
+    /// Changed text that cannot be staged keeps it open with a notice. Returns whether it closed.
     pub fn finish_edit(
         &mut self,
         stage: bool,
         right: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some((row, col)) = self.editing else {
-            return;
+            return true;
         };
+        if stage && self.held_cell(cx).is_some() {
+            let name = &self.cell_opened.0;
+            let text = format!(
+                "The text typed in \"{name}\" cannot be staged now. Press Escape in it to drop it."
+            );
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+            return false;
+        }
         // Cleared first, so the selection events below no longer see an open editor.
         self.set_editing(None, cx);
         if stage && let Some(data) = data_col(col) {
@@ -1731,6 +1748,7 @@ impl ResultsPane {
                 }
             });
         }
+        true
     }
 
     /// Marks the selection's rows deleted, every row of a range as one undo step.
@@ -1979,7 +1997,9 @@ impl ResultsPane {
         let Some((row, col)) = self.editing else {
             return;
         };
-        self.finish_edit(true, false, window, cx);
+        if !self.finish_edit(true, false, window, cx) {
+            return;
+        }
         let count = self.table.read(cx).delegate().columns_count(cx);
         // Steps run over visible columns, while the editor opens on full ones. Only the final
         // cell is selected: a passing selection would stage the new editor.
@@ -2034,11 +2054,14 @@ impl ResultsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<OpenField> {
-        self.close_cell(true, window, cx);
+        let cell = self.held_cell(cx);
+        if cell.is_none() {
+            self.close_cell(true, window, cx);
+        }
         let forms: Vec<_> = self.forms().collect();
-        (forms.iter())
-            .filter_map(|form| form.update(cx, |f, cx| f.settle(window, cx)))
-            .collect()
+        let fields =
+            (forms.iter()).filter_map(|form| form.update(cx, |f, cx| f.settle(window, cx)));
+        cell.into_iter().chain(fields).collect()
     }
 
     /// Whether the cell editor or any form's field is open; history steps wait for it.
@@ -2823,7 +2846,10 @@ impl ResultsPane {
         cx: &mut Context<Self>,
     ) {
         self.unpin_menu_cell(cx);
-        self.finish_edit(true, false, window, cx);
+        // A cell whose text cannot be staged stays open; an entry that would drop it asks.
+        if self.held_cell(cx).is_none() {
+            self.finish_edit(true, false, window, cx);
+        }
         if self.row_layout(cx) != target.layout {
             return;
         }
@@ -3084,8 +3110,9 @@ impl ResultsPane {
         }
     }
 
-    /// Closes the editor without staging; the dropped input is no longer rendered, so the
-    /// grid takes its focus back, or arrows, F2, Delete and Ctrl+S would reach nothing.
+    /// Closes the editor without staging, and says so when its text had changed. The dropped input
+    /// is no longer rendered, so the grid takes its focus back, or arrows, F2, Delete and Ctrl+S
+    /// would reach nothing.
     fn drop_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let editor_focused = self
             .cell_editor
@@ -3094,6 +3121,9 @@ impl ResultsPane {
             .is_focused(window);
         if self.editing.take().is_none() {
             return;
+        }
+        if self.cell_editor.read(cx).value() != self.cell_opened.1 {
+            say_dropped(&self.cell_opened.0, window, cx);
         }
         self.note_cell(false, cx);
         if editor_focused {

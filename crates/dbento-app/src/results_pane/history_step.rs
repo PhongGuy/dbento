@@ -6,6 +6,7 @@ use gpui_kit::{App, Context, Focusable as _, Window};
 
 use super::ResultsPane;
 use crate::grid::data_col;
+use crate::record_form::OpenField;
 use crate::ui;
 
 /// What an open editor's text waits for.
@@ -46,6 +47,16 @@ impl ResultsPane {
         if let Some(keys) = keys.filter(|keys| *keys != own) {
             keys.focus(window, cx);
         }
+    }
+
+    // The open cell when its changed text cannot be staged, as after an edit of the SQL.
+    pub(super) fn held_cell(&self, cx: &Context<Self>) -> Option<OpenField> {
+        let (row, col) = self.editing?;
+        let data = data_col(col)?;
+        let text = self.cell_editor.read(cx).value();
+        let m = self.model.read(cx);
+        (text != self.cell_opened.1 && m.cell_text_at(m.grid_row(row), data).is_none())
+            .then(|| OpenField::new(cx.entity_id(), (0, row, data), text))
     }
 
     /// Closes the cell editor and every form's open field unstaged and without a notice: the
