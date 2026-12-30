@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::persist::save_json;
+use crate::quit_save::report;
 
 /// How long a tab's text must rest before its draft is written.
 pub const DRAFT_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -125,9 +126,22 @@ impl Drafts {
         // so a failed sync is logged rather than reported as a draft that was not kept.
         #[cfg(unix)]
         if let Err(e) = std::fs::File::open(&self.dir).and_then(|d| d.sync_all()) {
-            eprintln!("dbento: cannot sync the drafts folder: {e}");
+            report(&format!("cannot sync the drafts folder: {e}"));
         }
         Ok(())
+    }
+
+    // Whether the file of `draft` already holds all of it but the time it was made.
+    fn holds(&self, draft: &Draft) -> bool {
+        let file = self.path_of(&draft.id).and_then(|path| read_regular(&path));
+        file.and_then(|text| serde_json::from_str::<Draft>(&text).ok())
+            .is_some_and(|kept| {
+                let saved_at_ms = draft.saved_at_ms;
+                Draft {
+                    saved_at_ms,
+                    ..kept
+                } == *draft
+            })
     }
 
     /// Removes draft `id`; a missing file is Ok. An invalid id is `InvalidInput`.
@@ -185,9 +199,13 @@ impl DraftSlot {
         &self.id
     }
 
-    /// An operation that writes `draft` unless a later one was made before it runs.
+    /// An operation that writes `draft` unless a later one was made before it runs, or its file
+    /// already holds it: a write waits for the disk, and a quit has only so long.
     pub fn write_later(&self, draft: Draft) -> impl FnOnce() -> io::Result<()> + Send + 'static {
-        self.op(move |drafts, _| drafts.write(&draft))
+        self.op(move |drafts, _| match drafts.holds(&draft) {
+            true => Ok(()),
+            false => drafts.write(&draft),
+        })
     }
 
     /// An operation that removes the draft unless a later one was made before it runs.

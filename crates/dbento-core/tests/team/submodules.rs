@@ -790,7 +790,8 @@ fn a_workspace_without_a_repository_asks_git_nothing_more() {
     assert!(saved.unwrap());
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(!calls.contains("merge-base"), "{calls}");
-    assert_eq!(calls.lines().count(), 27, "{calls}");
+    // Two of them for the note of what git hides: the look, and which commit the save became.
+    assert_eq!(calls.lines().count(), 29, "{calls}");
 }
 
 #[cfg(unix)]

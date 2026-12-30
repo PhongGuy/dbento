@@ -4,7 +4,8 @@ use dbento_app::launch::Target;
 
 use crate::support::{click_id, label_of, present, wait_real};
 use dbento_app::connection_dialog::Field;
-use dbento_core::MemoryStore;
+use dbento_app::param_memory::{MemoryKey, ParamMemory};
+use dbento_core::{MemoryStore, ParamName, ParamValue, ParamValues};
 use dbento_core::{Secret, SecretError, SecretKey, SecretStore};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::test::TestWindowExt as _;
@@ -35,7 +36,7 @@ fn idle_app(
 }
 
 /// Opens the edit dialog through the row's edit button, as a user does.
-fn edit_form(
+pub(crate) fn edit_form(
     cx: &mut TestAppContext,
     win: AnyWindowHandle,
     shell: &Entity<dbento_app::shell::Shell>,
@@ -46,7 +47,7 @@ fn edit_form(
     shell.read_with(cx, |s, _| s.connection_form().cloned().unwrap())
 }
 
-fn set(
+pub(crate) fn set(
     cx: &mut TestAppContext,
     win: AnyWindowHandle,
     f: &Entity<dbento_app::connection_dialog::ConnectionForm>,
@@ -107,6 +108,47 @@ fn a_rename_moves_the_secret_and_the_saved_queries(cx: &mut TestAppContext) {
         0,
         "the edit button opened no tab"
     );
+}
+
+#[gpui_kit::test]
+fn a_rename_moves_the_parameter_values_of_its_queries(cx: &mut TestAppContext) {
+    let (fx, _files, win, shell) = idle_app(cx, Arc::new(MemoryStore::new()));
+    let dir = fx.ws.dir().to_path_buf();
+    std::fs::create_dir_all(dir.join("queries/nopg")).unwrap();
+    std::fs::write(dir.join("queries/nopg/a.sql"), "SELECT :n").unwrap();
+    let key = |workspace: &str, path: &str| MemoryKey::File {
+        workspace: dir.join(workspace),
+        path: path.into(),
+    };
+    let mut values = ParamValues::default();
+    values.set(ParamName::Named(":n".into()), ParamValue::Text("7".into()));
+    let old = key("", "queries/nopg/a.sql");
+    // Another connection's file and the same path in another workspace stay as they are.
+    let others = [
+        key("", "queries/nopg2/a.sql"),
+        key("elsewhere", "queries/nopg/a.sql"),
+    ];
+    cx.update(|cx| {
+        let memory = cx.default_global::<ParamMemory>();
+        for key in others.iter().chain([&old]) {
+            memory.remember(key.clone(), &values);
+        }
+    });
+    let f = edit_form(cx, win, &shell, "nopg");
+    set(cx, win, &f, Field::Name, "pg2");
+    click_id(cx, win, "conn-save");
+    wait_real(cx, "the moved folder", |_| {
+        dir.join("queries/pg2/a.sql").exists()
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let memory = cx.default_global::<ParamMemory>();
+        assert_eq!(memory.recall(&key("", "queries/pg2/a.sql")), values);
+        assert!(memory.recall(&old).is_empty(), "the old path offers none");
+        for key in &others {
+            assert_eq!(memory.recall(key), values, "{key:?}");
+        }
+    });
 }
 
 #[gpui_kit::test]

@@ -1,14 +1,14 @@
 //! What the app shows of a team sync: the status-bar chip with its retry, the panel listing why
 //! the server refused a push, the banner of any other failure, the question before many files are
-//! deleted or emptied for the team, a row per saved version of a conflicted file, and a quiet row per
-//! reason files stay on this machine.
+//! deleted or emptied for the team, a row per saved version of a conflicted file, the question about
+//! files that a rule kept here until it went, and a quiet row per reason files stay on this machine.
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use dbento_core::{
-    ConflictKind, LeftOut, LeftOutWhy, OpenConflict, Refusal, SubmoduleMove, SubmoduleThere,
-    SyncError, SyncState, display_key,
+    ConflictKind, HeldBack, LeftOut, LeftOutWhy, OpenConflict, Refusal, SubmoduleMove,
+    SubmoduleThere, SyncError, SyncState, display_key,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollbarAxis;
@@ -16,9 +16,10 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    px,
+    Window, px,
 };
 
+use crate::confirm::{Ask, Choice, ask};
 use crate::explorer::part_id;
 use crate::scroll::ScrollArea as _;
 use crate::shell::Shell;
@@ -49,15 +50,14 @@ pub fn chip_label(view: Option<&TeamView>) -> String {
             n => format!("Conflicts in {n} files"),
         },
         SyncState::Synced if view.waiting => "Not synced yet".to_owned(),
-        SyncState::Synced => match view
-            .left_out
-            .iter()
-            .map(|left| left.paths.len())
-            .sum::<usize>()
-        {
-            0 => "Synced".to_owned(),
-            n => format!("Synced, {n} only here"),
-        },
+        SyncState::Synced => {
+            let left = view.left_out.iter().map(|left| left.paths.len());
+            let held = view.held_back.iter().map(|held| held.paths().len());
+            match left.chain(held).sum::<usize>() {
+                0 => "Synced".to_owned(),
+                n => format!("Synced, {n} only here"),
+            }
+        }
         SyncState::Committing => "Saving".to_owned(),
         SyncState::Pulling => "Pulling".to_owned(),
         SyncState::Pushing => "Pushing".to_owned(),
@@ -89,14 +89,15 @@ pub fn chip_detail(view: &TeamView) -> Option<String> {
     match &view.state {
         SyncState::Unconfirmed(asked) => Some(asked.to_string()),
         SyncState::ReadOnly => view.note.clone(),
-        SyncState::Synced if !view.left_out.is_empty() => {
+        SyncState::Synced if !view.left_out.is_empty() || view.held_back.is_some() => {
+            let held = view.held_back.iter().map(ToString::to_string);
             let left = view.left_out.iter().take(TOLD).map(ToString::to_string);
             let more = match view.left_out.len().saturating_sub(TOLD) {
                 0 => None,
                 1 => Some("and 1 more reason".to_owned()),
                 n => Some(format!("and {n} more reasons")),
             };
-            Some(left.chain(more).collect::<Vec<_>>().join("\n"))
+            Some(held.chain(left).chain(more).collect::<Vec<_>>().join("\n"))
         }
         _ => None,
     }
@@ -353,6 +354,109 @@ pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
         )
         .child(h_flex().flex_none().gap_2().children(buttons));
     Some(banner.into_any_element())
+}
+
+/// `team-held-back` (Role::Status), one row for the files that a rule kept here until it went: the
+/// question as `team-held-back-text` with `team-held-back-keep` and `team-held-back-share`, which
+/// first lists every file, or what the user has just kept, with `team-held-back-hide`. Shared files
+/// that are not sent yet are told as `team-unsent-text`, and keep takes them back too. Whatever the
+/// sync is doing, it stays, so nothing below moves. None otherwise.
+pub fn held_back_row(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElement> {
+    let team = session.read(cx);
+    let unsent = team.view()?.unsent.as_ref();
+    let count = |held: &HeldBack| held.paths().len();
+    let on_way = unsent.map_or(0, count);
+    let keep = |files: usize| {
+        let text = if files == 1 {
+            "Keep it here"
+        } else {
+            "Keep them here"
+        };
+        let keep = session.clone();
+        button("team-held-back-keep".into(), text)
+            .on_click(move |_, _, cx| keep.read(cx).keep_here())
+    };
+    let way = unsent.map(|unsent| {
+        label(
+            "team-unsent-text",
+            unsent.to_string(),
+            cx.theme().foreground,
+        )
+    });
+    let (says, buttons) = if let Some(held) = &team.view()?.held_back {
+        let share_text = if count(held) == 1 {
+            "Share it"
+        } else {
+            "Share them"
+        };
+        let keep = keep(count(held) + on_way);
+        // The yes is to the files on screen, not to whatever waits by then.
+        let (team, files) = (session.clone(), held.clone());
+        let share = button("team-held-back-share".into(), share_text)
+            .on_click(move |_, window, cx| ask_share(&team, files.clone(), window, cx));
+        let says = label(
+            "team-held-back-text",
+            held.to_string(),
+            cx.theme().foreground,
+        );
+        (Some(says), vec![keep, share])
+    } else if on_way > 0 {
+        (None, vec![keep(on_way)])
+    } else {
+        let kept = team.kept_here()?.to_string();
+        let hide = session.clone();
+        let hide = button("team-held-back-hide".into(), "Hide")
+            .accessibility_label("Hide what was kept here")
+            .on_click(move |_, _, cx| hide.update(cx, |t, cx| t.hide_kept_here(cx)));
+        let says = label("team-held-back-text", kept, theme::dim(cx));
+        (Some(says), vec![hide])
+    };
+    let text = bounded("team-held-back-reason", says.into_iter().chain(way));
+    let row = banner_row("team-held-back", cx)
+        .role(Role::Status)
+        .test_support()
+        .child(v_flex().flex_1().min_w_0().child(text))
+        .child(h_flex().flex_none().gap_2().children(buttons));
+    Some(row.into_any_element())
+}
+
+/// Lists every file of `held`, and shares them with the team once the user agrees.
+fn ask_share(session: &Entity<TeamSession>, held: HeldBack, window: &mut Window, cx: &mut App) {
+    let paths: Vec<String> = held.paths().iter().map(|path| display_key(path)).collect();
+    let title = match paths.len() {
+        1 => "Share this file with the team?".to_owned(),
+        n => format!("Share these {n} files with the team?"),
+    };
+    let choice = |id, label: &'static str| Choice {
+        id,
+        label: label.into(),
+        danger: false,
+    };
+    let reply = ask(
+        Ask {
+            title: title.into(),
+            detail: Some(
+                "This cannot be taken back: the team's history keeps what it gets.".into(),
+            ),
+            sql: Some(paths.join("\n").into()),
+            language: "text",
+            choices: vec![
+                choice("team-share-cancel", "Cancel"),
+                choice("team-share-confirm", "Share"),
+            ],
+            default: 0,
+            cancel: 0,
+        },
+        window,
+        cx,
+    );
+    let team = session.downgrade();
+    cx.spawn(async move |cx| {
+        if let Ok(1) = reply.recv().await {
+            let _ = team.update(cx, |team, _| team.share(&held));
+        }
+    })
+    .detach();
 }
 
 /// The banner line for conflicted `path`: where the server's side and mine each went.

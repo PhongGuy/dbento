@@ -280,7 +280,8 @@ impl EditPlan {
         .map_err(|e| e.relative_to(dir))
     }
 
-    /// For a rename, moves `queries/<old>/` to `queries/<new>/` when the first exists.
+    /// For a rename, moves `queries/<old>/` to `queries/<new>/` when the first exists. In a workspace
+    /// that a team may sync, `team_carry_private` has to come first, before the plan is applied.
     pub fn move_queries(&self) -> Result<(), WriteError> {
         let Some((old, new)) = &self.renamed else {
             return Ok(());

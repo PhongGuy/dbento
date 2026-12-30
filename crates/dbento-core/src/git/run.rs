@@ -179,12 +179,13 @@ fn spawn(
         set.push((INDEX.into(), index.into()));
         remove = &SCRUBBED[1..];
     }
+    let own = Instant::now() + limit;
     let call = outside::Call {
         program: OsStr::new("git"),
         args: argv,
         cwd,
         input,
-        deadline: Instant::now() + limit,
+        deadline: opts.deadline.map_or(own, |all| all.min(own)),
         env: outside::Env {
             set: &set,
             remove,

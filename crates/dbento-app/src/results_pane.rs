@@ -63,7 +63,7 @@ use crate::open_work::{self, Work};
 use crate::plan_view::PlanView;
 use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
-use crate::record_form::{OpenField, RecordForm};
+use crate::record_form::{OpenField, RecordForm, held_line};
 use crate::result_body::{
     ErrorView, ResultBody, Unloaded, body_subject, changed_rows, code_label, dml_text, empty_text,
     error_copy_text, error_view_timed, jump_target, none_match, result_body,
@@ -86,6 +86,7 @@ const TICK: Duration = Duration::from_millis(100);
 pub use crate::labels::group_digits;
 
 mod column_filter;
+mod edited_cell;
 mod filter_chip;
 mod history_step;
 
@@ -1152,6 +1153,7 @@ impl ResultsPane {
             selection: Default::default(),
             range: None,
             editing: None,
+            away: Default::default(),
             menu_target: Rc::clone(&menu_target),
             menu_cell: None,
             divider_hover: Default::default(),
@@ -1267,6 +1269,12 @@ impl ResultsPane {
             }
         });
         let cell_editor = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe(&cell_editor, |this, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                this.show_edited_cell(cx);
+            }
+        })
+        .detach();
         let scroll_handle = table
             .read(cx)
             .vertical_scroll_handle
@@ -1399,7 +1407,7 @@ impl ResultsPane {
                 let stmt = displayed(self.model.read(cx).results(), self.selected).unwrap_or(0);
                 self.record
                     .update(cx, |f, cx| f.show(stmt, row, window, cx));
-                self.record.read(cx).focus_handle(cx).focus(window, cx);
+                self.record.update(cx, |f, cx| f.take_keys(window, cx));
             }
             // The grid comes back on the record's row, in the column it was on.
             ResultView::Grid => {
@@ -1486,7 +1494,7 @@ impl ResultsPane {
     }
 
     /// Moves the record view by `delta` rows within the displayed result and selects that row
-    /// in the grid; false at either end.
+    /// in the grid; false at either end, or while the open field's text cannot be staged.
     pub fn step_record(
         &mut self,
         delta: isize,
@@ -1500,10 +1508,13 @@ impl ResultsPane {
         else {
             return false;
         };
-        self.record
+        let shows = self
+            .record
             .update(cx, |f, cx| f.show(stmt, next, window, cx));
-        self.select_grid_row(next, cx);
-        true
+        if shows {
+            self.select_grid_row(next, cx);
+        }
+        shows
     }
 
     // Selects table row `row`, keeping a cell selection's column so the cell stays selected
@@ -2613,7 +2624,7 @@ impl ResultsPane {
         let unsearched = store.unsearched();
         let store = store.snapshot();
         let held = open_work::hold(Work::LoadedExport(file.clone()), |_| true, window, cx);
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             let written = cx
                 .background_spawn(
                     async move { export_rows(&store, &format, &path, escape_formulas) },
@@ -2647,7 +2658,8 @@ impl ResultsPane {
                     kind: ui::NoticeKind::Warning,
                 },
             };
-            let _ = this.update_in(cx, |_, window, cx| ui::notice(window, cx, notice));
+            // Told by the window, since the tab may have closed while the file was written.
+            let _ = cx.update(|window, cx| ui::notice(window, cx, notice));
         })
         .detach();
     }
@@ -3062,7 +3074,7 @@ impl ResultsPane {
     /// row would address different data.
     fn drop_record_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for form in self.forms().collect::<Vec<_>>() {
-            form.update(cx, |f, cx| f.finish_edit(false, window, cx));
+            form.update(cx, |f, cx| f.drop_moved(window, cx));
         }
     }
 
@@ -3904,6 +3916,14 @@ impl ResultsPane {
             .into_any_element()
     }
 
+    /// Why the record view shows another row than the one selected in the grid, while an open
+    /// field keeps it there.
+    fn record_held(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let form = self.record.read(cx);
+        (self.grid_row_selected(cx)).filter(|&row| row != form.shown().1)?;
+        Some(held_line("record-held", form.held_text(cx)?))
+    }
+
     /// The record view's footer group: its position, then previous and next; None without
     /// a row to show. At the `last` footer level the position is only its numbers.
     fn record_nav(&self, last: bool, cx: &Context<Self>) -> Option<AnyElement> {
@@ -3926,7 +3946,7 @@ impl ResultsPane {
                 .when(last, |b| b.w(NARROW_BUTTON))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.step_record(delta, window, cx);
-                    this.record.read(cx).focus_handle(cx).focus(window, cx);
+                    this.record.update(cx, |f, cx| f.take_keys(window, cx));
                 }))
         };
         Some(
@@ -5233,7 +5253,9 @@ impl Render for ResultsPane {
             .children(kept)
             .map(|d| match (plan_shown.clone(), self.view) {
                 (Some(plan), _) => d.child(div().flex_1().min_h_0().child(plan)),
-                (None, ResultView::Record | ResultView::Plan) => d.child(self.record.clone()),
+                (None, ResultView::Record | ResultView::Plan) => {
+                    d.children(self.record_held(cx)).child(self.record.clone())
+                }
                 // The context menu belongs to the grid alone, so the form has none.
                 (None, ResultView::Grid) => d.child(
                     div()

@@ -83,6 +83,8 @@ impl PilotApp for Dbento {
             Ok(prepared) => prepared,
             Err(e) => return Task::ready(Err(e)),
         };
+        // Before the updater, as in the real binary, so a quit saves before it installs.
+        dbento_app::quit_save::install(cx);
         // The updater keeps its state beside the app's; with no feed in the launch env a
         // debug build stays Disabled, so a scenario reaches the network only when it asks.
         updates::install(

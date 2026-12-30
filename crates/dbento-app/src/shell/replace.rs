@@ -1,5 +1,6 @@
-//! Replacing what the window has open with a picked file or script target: the answer may come
-//! long after the question, so the work open by then is asked about before anything closes.
+//! Replacing what the window has open with another workspace, a file or a script's target, or
+//! with the welcome view. An answer may come long after its question, so each one starts over
+//! with what was agreed, and what began meanwhile is asked about before anything closes.
 
 use super::*;
 use crate::record_form::OpenField;
@@ -7,8 +8,21 @@ use crate::record_form::OpenField;
 /// What the questions say drops the work when a file is opened over it.
 pub(super) const OPENING: &str = "Opening a file";
 
-// What a settled question goes on to do; boxed, since settling a transaction starts it over.
 type Then = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)>;
+
+/// One way out of the open workspace, carried from answer to answer.
+pub(super) struct Exit {
+    /// What the questions name as ending the work.
+    pub(super) verb: &'static str,
+    /// The folder of the workspace being left, None when none was open.
+    pub(super) dir: Option<PathBuf>,
+    /// The folder about to open, which must still open when the work goes.
+    pub(super) into: Option<PathBuf>,
+    /// Whether the file in `os_open_pending` is what opens.
+    pub(super) os_open: bool,
+    /// Closes the workspace and opens what follows.
+    pub(super) then: Then,
+}
 
 // Stages what is typed in `tab`'s open cell and field editors, so it counts as an edit; the
 // fields whose text cannot be staged stay open and are returned.
@@ -19,16 +33,6 @@ pub(super) fn settle(
 ) -> Vec<OpenField> {
     let pane = tab.read(cx).results_pane().clone();
     pane.update(cx, |p, cx| p.settle_editors(window, cx))
-}
-
-/// Stages what is typed in the open editors of `tabs`, and counts the fields that stay open
-/// because their text cannot be staged.
-pub(super) fn settle_all<'a>(
-    tabs: impl Iterator<Item = &'a Entity<QueryTab>>,
-    window: &mut Window,
-    cx: &mut Context<Shell>,
-) -> usize {
-    tabs.map(|tab| settle(tab, window, cx).len()).sum()
 }
 
 /// The sentence naming the text of the `n` open fields that `verb` drops; None for none.
@@ -103,34 +107,97 @@ impl Shell {
                 shell.open_script_in(workspace, &conn, script, text, window, cx)
             }
         };
-        self.replace_open(agreed, Box::new(open), window, cx);
+        if self.asking.is_some() {
+            eprintln!("dbento: skipped opening a script: another question is open");
+            return;
+        }
+        let exit = Exit {
+            verb: OPENING,
+            dir: self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()),
+            into: None,
+            os_open: false,
+            then: Box::new(open),
+        };
+        self.leave_workspace_for(exit, Some(agreed), window, cx);
     }
 
-    // Runs `then`, which closes what is open, once every open transaction is settled and work
-    // not in `agreed` was asked about. Another question on screen keeps the user's attention.
-    fn replace_open(
+    /// Runs `exit.then` once every open transaction has ended and work not in `agreed` was asked
+    /// about. Every answer comes back here, so it ends only what was named. Nothing happens once
+    /// the window closes, another workspace is open or another question is on screen.
+    pub(super) fn leave_workspace_for(
         &mut self,
-        agreed: Stakes,
-        then: Then,
+        exit: Exit,
+        agreed: Option<Stakes>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.closing {
             return;
         }
-        if self.asking.is_some() {
-            eprintln!("dbento: skipped opening a script: another question is open");
+        let dir = exit.dir.as_deref();
+        if !dir.is_none_or(|dir| self.still_in(dir, STALE_DIALOG, window, cx)) {
             return;
         }
+        let (verb, os_open) = (exit.verb, exit.os_open);
         let open = open_txns(self.tabs.iter(), cx);
         if !open.is_empty() {
-            return self.ask_txn(open, OPENING, window, cx, move |shell, window, cx| {
-                shell.replace_open(agreed, then, window, cx)
+            if self.asking.is_some() || self.txn_asking {
+                return;
+            }
+            self.ask_txn(open, verb, window, cx, move |shell, window, cx| {
+                shell.leave_workspace_for(exit, agreed, window, cx)
             });
+            self.txn_os_open = os_open;
+            return;
         }
-        if self.stakes(Leaving::Workspace, window, cx).within(&agreed) {
-            return then(self, window, cx);
+        let now = self.stakes(Leaving::Workspace, window, cx);
+        if !now.is_nothing() && !agreed.is_some_and(|a| now.within(&a)) {
+            if self.asking.is_some() {
+                return;
+            }
+            let (title, go, detail) = now.question(verb);
+            let answers = Answers { keep: "Keep", go };
+            self.ask_once(title, detail, answers, window, cx, move |s, w, cx| {
+                s.leave_workspace_for(exit, Some(now), w, cx);
+            });
+            if let Some(q) = &mut self.asking {
+                q.os_open = os_open;
+            }
+            return;
         }
-        self.guard_discard(OPENING, window, cx, then);
+        if exit
+            .into
+            .is_some_and(|dir| self.cannot_open(&dir, window, cx))
+        {
+            return;
+        }
+        // Closed now, so a later step finds only what was opened since.
+        if now.form {
+            self.shut_connection_form(window, cx);
+        }
+        for held in &now.work {
+            held.dialog.close(window, cx);
+        }
+        (exit.then)(self, window, cx);
+    }
+
+    /// Whether `dir` cannot open in place of the open workspace, which an error then says. The
+    /// welcome view shows its own error instead.
+    pub(super) fn cannot_open(
+        &mut self,
+        dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.workspace.is_none() {
+            return false;
+        }
+        let Err(e) = Workspace::open(dir) else {
+            return false;
+        };
+        self.refresh_recents();
+        cx.notify();
+        show_error("Cannot open workspace", e.to_string(), window, cx);
+        true
     }
 }

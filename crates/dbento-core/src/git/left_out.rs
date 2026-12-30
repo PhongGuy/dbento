@@ -8,6 +8,7 @@ use std::path::Path;
 
 use super::ahead::not_ahead;
 use super::commit::{ALWAYS_LOCAL, failed, local};
+use super::private::read;
 use super::rules::is_rules;
 use super::shape::{found, is_plain_file, missing_or_readable, on_disk, paths, under};
 use super::way::few;
@@ -41,9 +42,6 @@ pub struct LeftOut {
     /// The files relative to the workspace, `/`-separated and sorted; the folders for the reasons
     /// that are about folders.
     pub paths: Vec<String>,
-    /// The other files here that a rule which hides ordinary names hides too, sorted: the team gets
-    /// them once it is gone.
-    others: Vec<String>,
     /// Where git reads the rules of this machine alone, as a user in the workspace names it.
     exclude: String,
     /// What to add there: the rule itself, or the line that hides the first of `paths` alone.
@@ -139,17 +137,13 @@ impl fmt::Display for LeftOut {
                 } else {
                     ("files stay", "these", "each")
                 };
-                let others = match &self.others[..] {
-                    [] => String::new(),
-                    [a, b] => format!("{} and {} from here, and ", display_key(a), display_key(b)),
-                    all => format!("{} from here, and ", few(all)),
-                };
                 write!(
                     f,
                     "{} {stay} on this machine: {named}. Line {line_no} of {}, \"{}\", hides new files \
                      like {like}. To share {them}, run git add -f on {each}, then sync. To share all \
-                     such files, remove the line; that can also send {others}files it hides for \
-                     teammates. To keep such files to yourself, add \"{line}\" to {exclude}.",
+                     such files, remove the line. Dbento then asks about the ones here, but it can \
+                     also send files it hides for teammates with an older Dbento. To keep such files \
+                     to yourself, add \"{line}\" to {exclude}.",
                     self.paths.len(),
                     display_key(file),
                     display_key(pattern),
@@ -307,7 +301,7 @@ fn own_rule(rule: &Rule) -> String {
 
 /// A rule by which git ignores a path.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Rule {
+pub(super) struct Rule {
     /// The file it is in, as git names it: from the workspace on, or an absolute path.
     file: Vec<u8>,
     line: u32,
@@ -387,7 +381,6 @@ pub(crate) fn left_out(
         .retain(|path| rules.get(path).is_none_or(is_loud));
 
     let mut by_rule: BTreeMap<(bool, Rule), Vec<Vec<u8>>> = BTreeMap::new();
-    let mut others: HashMap<Rule, Vec<Vec<u8>>> = HashMap::new();
     let mut by_name: BTreeMap<&str, Vec<Vec<u8>>> = BTreeMap::new();
     // Links and repositories, each with the rule that hides it.
     let mut odd_ones: Vec<(LeftOutWhy, &[u8], Option<Rule>)> = Vec::new();
@@ -418,16 +411,11 @@ pub(crate) fn left_out(
         }
         if let (Some(_), Some(ours)) = (kind, rule.is_ours()) {
             by_name.entry(ours).or_default().push(path.into());
-        } else {
-            if !is_news && is_loud(&rule) && !is_no_other(path) {
-                others.entry(rule.clone()).or_default().push(path.into());
-            }
-            if is_news || (all && kind.is_some()) {
-                by_rule
-                    .entry((!is_news, rule))
-                    .or_default()
-                    .push(path.into());
-            }
+        } else if is_news || (all && kind.is_some()) {
+            by_rule
+                .entry((!is_news, rule))
+                .or_default()
+                .push(path.into());
         }
     }
 
@@ -492,7 +480,6 @@ pub(crate) fn left_out(
                 narrow,
             };
             left.push(Kept {
-                others: others.remove(&rule).filter(|_| !narrow).unwrap_or_default(),
                 line: Some(own_rule(&rule)),
                 ..Kept::new(why, files)
             });
@@ -544,9 +531,12 @@ pub(crate) fn left_out(
     }
     let exclude = exclude_file(dir, opts)?;
     let silent = silent(dir, &exclude, opts)?;
+    // What the user keeps here is no news. A note that cannot be read stops the next sync, which tells.
+    let note = read(dir, opts).unwrap_or_default();
     for found in &mut left {
-        found.paths.retain(|path| !silent.contains(path));
-        found.others.retain(|path| !silent.contains(path));
+        found
+            .paths
+            .retain(|path| !silent.contains(path) && !note.is_kept(path));
     }
     left.retain(|found| !found.paths.is_empty());
     let exclude = text(&exclude);
@@ -621,7 +611,6 @@ fn odd_one(dir: &Path, path: &[u8]) -> Option<LeftOutWhy> {
 struct Kept {
     why: LeftOutWhy,
     paths: Vec<Vec<u8>>,
-    others: Vec<Vec<u8>>,
     /// What hides all of `paths`, if one line does.
     line: Option<String>,
 }
@@ -631,19 +620,16 @@ impl Kept {
         Kept {
             why,
             paths,
-            others: Vec::new(),
             line: None,
         }
     }
 
     fn told(mut self, exclude: &str) -> LeftOut {
         self.paths.sort();
-        self.others.sort();
         let first = self.paths.first().map(|path| line_for(path));
         LeftOut {
             why: self.why,
             paths: self.paths.iter().map(|path| text(path)).collect(),
-            others: self.others.iter().map(|path| text(path)).collect(),
             exclude: exclude.to_owned(),
             line: self.line.or(first).unwrap_or_default(),
         }
@@ -695,7 +681,7 @@ fn is_temporary(name: &[u8]) -> bool {
 
 /// Whether nobody needs to hear that a new file at `path` may go to the team: a save leaves it out,
 /// or an editor or Dbento writes it beside an open file and takes it away again.
-fn is_no_other(path: &[u8]) -> bool {
+pub(super) fn is_no_other(path: &[u8]) -> bool {
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
     let ends = |all: &[&str]| all.iter().any(|end| name.ends_with(end.as_bytes()));
     let is_swap = name.starts_with(b".") && ends(&[".swp", ".swo", ".swx"]);
@@ -705,7 +691,7 @@ fn is_no_other(path: &[u8]) -> bool {
 
 /// The pattern of [`ALWAYS_LOCAL`] by which a save leaves out a new file at `path` whatever the rules
 /// say: one that a name on the path matches.
-fn our_name(path: &[u8]) -> Option<&'static str> {
+pub(super) fn our_name(path: &[u8]) -> Option<&'static str> {
     let matches = |name: &[u8], pattern: &str| {
         pattern.strip_prefix('*').map_or_else(
             || name.starts_with(pattern.trim_end_matches('*').as_bytes()),
@@ -738,7 +724,7 @@ fn always_local(
 
 /// Those of `asked` that git ignores, each with the rule that decides. The index has no say, and a
 /// path need not be there.
-fn hidden<'a>(
+pub(super) fn hidden<'a>(
     dir: &Path,
     asked: impl Iterator<Item = &'a [u8]>,
     opts: &GitOptions,

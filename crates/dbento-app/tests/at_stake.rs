@@ -27,7 +27,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Context, Entity, TestAppContext
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a');";
 const HUGE: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 200000000) SELECT x FROM r";
 
-fn act(
+pub(crate) fn act(
     cx: &mut TestAppContext,
     win: AnyWindowHandle,
     shell: &Entity<Shell>,
@@ -49,7 +49,7 @@ fn switch(cx: &mut TestAppContext, o: &Opened, to: &Fx) {
 }
 /// The question's sentences, or None while none is up. A prompt to commit may lie beside it, so
 /// the detail is the one that shares most of its path with the question's own button.
-fn asked(cx: &mut TestAppContext, win: AnyWindowHandle) -> Option<String> {
+pub(crate) fn asked(cx: &mut TestAppContext, win: AnyWindowHandle) -> Option<String> {
     cx.run_until_parked();
     cx.update_window(win, |_, w, cx| {
         w.render_frame(cx);
@@ -64,7 +64,7 @@ fn asked(cx: &mut TestAppContext, win: AnyWindowHandle) -> Option<String> {
     })
     .unwrap()
 }
-fn closed(cx: &mut TestAppContext) -> bool {
+pub(crate) fn closed(cx: &mut TestAppContext) -> bool {
     cx.update(|cx| cx.windows().is_empty())
 }
 fn type_text(cx: &mut TestAppContext, win: AnyWindowHandle, text: &str) {
@@ -76,7 +76,7 @@ fn folder(cx: &mut TestAppContext, o: &Opened) -> PathBuf {
         .read_with(cx, |s, _| s.workspace().unwrap().dir().to_path_buf())
 }
 /// Parks a long read of `m` at its row cap and exports the whole of it to `out`.
-fn export_whole(cx: &mut TestAppContext, m: &Entity<TabModel>, out: PathBuf) {
+pub(crate) fn export_whole(cx: &mut TestAppContext, m: &Entity<TabModel>, out: PathBuf) {
     m.update(cx, |m, cx| {
         m.set_max_rows(Some(1_000));
         m.run(HUGE.into(), cx);
@@ -107,7 +107,7 @@ fn unlocked(o: &Opened) -> bool {
     let db = rusqlite::Connection::open(support::db(&o.fx)).unwrap();
     db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok()
 }
-fn commit_prompt(cx: &mut TestAppContext, o: &Opened) {
+pub(crate) fn commit_prompt(cx: &mut TestAppContext, o: &Opened) {
     wait_real(cx, "the commit prompt", |cx| {
         present(cx, o.win, "apply-commit")
     });
@@ -228,7 +228,7 @@ fn a_switch_names_a_running_export(cx: &mut TestAppContext) {
     assert!(!out.exists());
 }
 
-fn at_risk(cx: &mut TestAppContext, win: AnyWindowHandle) -> Vec<Work> {
+pub(crate) fn at_risk(cx: &mut TestAppContext, win: AnyWindowHandle) -> Vec<Work> {
     cx.update_window(win, |_, w, cx| {
         let held = open_work::held(w, cx);
         held.into_iter().map(|h| h.work).collect()
@@ -237,7 +237,7 @@ fn at_risk(cx: &mut TestAppContext, win: AnyWindowHandle) -> Vec<Work> {
 }
 
 /// Exports the loaded rows to `rows.csv` and stops the executor before they are written.
-fn writing_loaded(cx: &mut TestAppContext, o: &Opened) -> PathBuf {
+pub(crate) fn writing_loaded(cx: &mut TestAppContext, o: &Opened) -> PathBuf {
     let out = o.files.path().join("rows.csv");
     let to = out.clone();
     click_id(cx, o.win, "result-export");
@@ -303,7 +303,7 @@ fn closing_names_an_import_waiting_for_commit(cx: &mut TestAppContext) {
     close(cx, &o);
     assert_eq!(
         asked(cx, o.win).as_deref(),
-        Some("Closing Dbento cancels the import into t.")
+        Some("Closing Dbento rolls back the import into t, which waits for Commit.")
     );
     click_id(cx, o.win, "discard-keep");
     click_id(cx, o.win, "apply-commit");

@@ -52,12 +52,12 @@ fn goes_through(sb: &Sandbox, w: &Path, rel: &str, role: Role) {
 fn not_synced(rel: &str, role: Role) -> String {
     match role {
         Role::Read => format!(
-            "You changed {rel}, and so did the team. You can only read here. Move or rename \
-             yours, then sync again."
+            "You changed {rel}, and so did the team. You can only read here. Move yours \
+             out of the workspace, then sync again."
         ),
         _ => format!(
-            "You and the team both changed {rel}, which Dbento does not sync. Move or rename \
-             yours, then sync again to get the team's. Your saved queries are sent after that."
+            "You and the team both changed {rel}, which Dbento does not sync. Move yours out \
+             of the workspace, then sync again to get the team's. Your saved queries are sent after that."
         ),
     }
 }

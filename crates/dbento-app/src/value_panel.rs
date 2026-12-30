@@ -18,6 +18,7 @@ use gpui_kit::{
 
 use crate::export::land_error_text;
 use crate::objects::size_words;
+use crate::open_work::{self, Work};
 use crate::query_tab::QueryTab;
 use crate::results_pane::{CursorCell, filter_mark};
 use crate::scroll::scroll_list;
@@ -599,7 +600,9 @@ impl ValuePanel {
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(e)) => {
                     let why = format!("Could not save the file: {e}");
-                    let _ = this.update(cx, |this, cx| this.file_failed(why, cx));
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.save_failed(this.generation, why, window, cx);
+                    });
                     return;
                 }
             };
@@ -612,9 +615,20 @@ impl ValuePanel {
                 shown_cell(m, &CursorCell { row, ..at }).map(whole_copy)
             });
             let Some(copy) = copy else {
-                let _ = this.update(cx, |this, cx| {
-                    this.file_failed(RESULT_CHANGED.to_owned(), cx)
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.save_failed(this.generation, RESULT_CHANGED.to_owned(), window, cx);
                 });
+                return;
+            };
+            let file = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |f| f.to_string_lossy().into_owned(),
+            );
+            // The write outlives the tab and the panel's cell, but not the window.
+            let Ok((at, held)) = this.update_in(cx, |this, window, cx| {
+                let work = Work::ValueFile(file.clone());
+                (this.generation, open_work::hold(work, |_| true, window, cx))
+            }) else {
                 return;
             };
             let to = path.clone();
@@ -626,10 +640,7 @@ impl ValuePanel {
                         .map_err(|e| format!("Could not save the file: {}", land_error_text(&e)))
                 })
                 .await;
-            let file = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |f| f.to_string_lossy().into_owned(),
-            );
+            drop(held);
             let _ = this.update_in(cx, |this, window, cx| match written {
                 Ok(len) => {
                     let len = u64::try_from(len).unwrap_or(u64::MAX);
@@ -639,7 +650,7 @@ impl ValuePanel {
                     };
                     ui::notice(window, cx, notice);
                 }
-                Err(why) => this.file_failed(why, cx),
+                Err(why) => this.save_failed(at, why, window, cx),
             });
         })
         .detach();
@@ -740,6 +751,16 @@ impl ValuePanel {
             && draft_row(m, d.at.row, d.row_id) == draft_row(m, target.at.row, target.row_id)
     }
 
+    // Says why a save begun on generation `at` failed: on the error line while the panel still
+    // shows that value, else in a notice.
+    fn save_failed(&mut self, at: u64, why: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open && self.generation == at {
+            return self.file_failed(why, cx);
+        }
+        let kind = ui::NoticeKind::Warning;
+        ui::notice(window, cx, ui::Notice { text: why, kind });
+    }
+
     // Shows why a Save or Replace from file did nothing.
     fn file_failed(&mut self, why: String, cx: &mut Context<Self>) {
         self.file_error = Some(why);
@@ -793,6 +814,7 @@ impl ValuePanel {
     fn forget(&mut self, cx: &mut Context<Self>) {
         self.key = None;
         self.showing = None;
+        self.generation += 1;
         self.clear(cx);
     }
 
