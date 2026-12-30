@@ -2798,8 +2798,10 @@ impl Shell {
         let hop = t.nav().current();
         // A quick second link within the table gives up the first one's table and shows itself.
         if m.browse()
-            .is_some_and(|b| hop.is_some_and(|hop| !shows(m, b, hop)))
+            .is_some_and(|b| !hop.is_some_and(|hop| shows(m, b, hop)))
         {
+            let pane = t.results_pane().clone();
+            pane.update(cx, |p, _| p.forget_landed());
             tab.update(cx, |t, _| t.nav_mut().give_up());
         }
         let picked = (self.sidebar.as_ref())

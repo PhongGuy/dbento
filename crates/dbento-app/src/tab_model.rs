@@ -3252,7 +3252,7 @@ impl TabModel {
     }
 
     /// Has the load just asked for leave the tab on the table it shows, with a notice, when the
-    /// connection fails or the table is gone. A later load is asked for afresh.
+    /// connection fails or changes, or the table is gone. A later load is asked for afresh.
     pub fn stay_if_unfound(&mut self) {
         self.stays_if_unfound = true;
     }
@@ -4945,7 +4945,10 @@ impl TabModel {
         let cut = matches!(landed, Err(NotLanded::Cut(_)));
         let unfound = self.stays_if_unfound
             && self.browse.is_some()
-            && matches!(landed, Err(NotLanded::Failed(_)));
+            && matches!(
+                landed,
+                Err(NotLanded::Failed(_) | NotLanded::Cut(LOAD_FENCED))
+            );
         match state {
             // The rows and edits shown are the browse's, so the table waits for the answer.
             Ok(state) if edited => {
@@ -5016,6 +5019,8 @@ impl TabModel {
     // a disconnect, starts none for that.
     fn stay(&mut self, cx: &mut Context<Self>) {
         self.restore_browse(cx);
+        // The load cleared the chip for its own table.
+        self.not_editable = self.browse.as_ref().and_then(not_editable_reason);
         self.target_landed = None;
         self.target_browse = Browse::default();
         self.stale |= std::mem::take(&mut self.announce_fresh);

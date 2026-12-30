@@ -1326,6 +1326,11 @@ impl ResultsPane {
         self.select_single = Some((self.model.read(cx).run_id(), row));
     }
 
+    /// Selects no row for a hop whose table did not open.
+    pub fn forget_landed(&mut self) {
+        self.select_single = None;
+    }
+
     /// The record view's form.
     pub fn record_form(&self) -> &Entity<RecordForm> {
         &self.record

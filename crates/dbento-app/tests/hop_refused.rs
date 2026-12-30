@@ -3,7 +3,8 @@
 use crate::support::{Opened, exec, files_changed, label_of, launched, rewrite, wait_real};
 use dbento_app::shell::Shell;
 use dbento_app::tab_model::{Fence, fence_text};
-use dbento_core::{RelationKind, RelationRef};
+use dbento_core::{RelationKind, RelationRef, Sort};
+use gpui_kit::component::table::TableSelection;
 use gpui_kit::{AppContext as _, Context, TestAppContext, Window};
 
 const T: &str = "CREATE TABLE a(id INTEGER PRIMARY KEY, name TEXT); \
@@ -160,6 +161,74 @@ fn a_link_whose_connection_fails_leaves_the_tab_as_it_was(cx: &mut TestAppContex
     follow(cx, &o, "b", "a_id = 1");
     not_opened(cx, &o, "b");
     assert_eq!(shown(cx, &o), before);
+}
+
+// The row belongs to the table that did not open, not to the next rows of the one shown.
+#[gpui_kit::test]
+fn a_back_that_did_not_open_selects_no_row_later(cx: &mut TestAppContext) {
+    let o = launched(cx, T, "");
+    exec(&o.fx, "INSERT INTO a VALUES (3, 'z')");
+    o.open_relation(cx, "b", RelationKind::Table);
+    o.wait_browse(cx, B);
+    let table = |cx: &mut TestAppContext| {
+        (o.shell).read_with(cx, |s, cx| {
+            let pane = s.tab().unwrap().read(cx).results_pane().read(cx);
+            pane.table().clone()
+        })
+    };
+    table(cx).update(cx, |t, cx| t.set_selected_row(2, cx));
+    cx.run_until_parked();
+    assert!(follow(cx, &o, "a", "id > 0"), "the link opens");
+    o.wait_browse(
+        cx,
+        "SELECT *\nFROM main.a\nWHERE (\nid > 0\n)\nORDER BY id ASC",
+    );
+    exec(&o.fx, "DROP TABLE b");
+    assert!(act(cx, &o, |s, w, cx| s.nav_back(w, cx)), "steps back");
+    not_opened(cx, &o, "b");
+    let m = o.model(cx);
+    let run = m.read_with(cx, |m, _| m.run_id());
+    let by = Some(Sort::new("name", true));
+    assert!(m.update(cx, |m, cx| m.set_sort(by, cx)), "sorts");
+    wait_real(cx, "the sorted rows", |cx| {
+        m.read_with(cx, |m, _| {
+            m.run_id() != run && !m.running() && m.results()[0].store.rows() == 3
+        })
+    });
+    cx.run_until_parked();
+    let selected = table(cx).read_with(cx, |t, _| t.selection());
+    assert_eq!(selected, TableSelection::None);
+}
+
+// The link waits for the running statement to end, and the settings change before it does.
+#[gpui_kit::test]
+fn a_link_queued_when_the_settings_change_leaves_the_tab_as_it_was(cx: &mut TestAppContext) {
+    let o = on_a(cx);
+    let before = shown(cx, &o);
+    let m = o.model(cx);
+    let b = RelationRef::new("main", "b");
+    act(cx, &o, |s, w, cx| {
+        m.update(cx, |m, cx| m.run(A1.into(), cx));
+        assert!(m.read(cx).running(), "a statement runs");
+        s.open_filtered("lite", &b, "a_id = 1".into(), w, cx);
+        let now_read_only = false;
+        m.update(cx, |m, cx| {
+            m.set_fence(Some(Fence::Changed { now_read_only }), cx)
+        });
+    });
+    let says = not_opened(cx, &o, "b");
+    assert!(
+        says.ends_with("the connection changed before the table loaded"),
+        "{says}"
+    );
+    // The run it stopped may have ended before its rows came.
+    let (columns, rows) = (Vec::new(), 0);
+    let kept = |s: Shown| Shown {
+        columns: columns.clone(),
+        rows,
+        ..s
+    };
+    assert_eq!(kept(shown(cx, &o)), kept(before));
 }
 
 // The SQL itself fails, so the tab has left its rows, and Back is the way to them.
