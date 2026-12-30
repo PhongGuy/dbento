@@ -16,7 +16,7 @@ use gpui_kit::{
 use crate::keymap::{CancelRecordEdit, CommitRecordEdit};
 use crate::record::{
     DOCUMENT_CAP, Marker, RecordField, Was, capped_document, display_text, edit_text,
-    edits_as_bytes, more_fields_text, parse_edit, record_at, record_fields,
+    edits_as_bytes, more_fields_text, parse_edit, record_at, record_fields, row_title,
 };
 use crate::scroll::ScrollArea as _;
 use crate::staged::{self, GridRow};
@@ -84,12 +84,6 @@ struct Editing {
     opened: SharedString,
 }
 
-/// Why an open edit could not stage, and the text that could not.
-struct Refused {
-    why: String,
-    text: SharedString,
-}
-
 /// The form over one table row of one result of a tab.
 pub struct RecordForm {
     model: Entity<TabModel>,
@@ -100,7 +94,8 @@ pub struct RecordForm {
     editing: Option<Editing>,
     /// Whether Enter types a newline in the open field rather than staging it.
     multiline: bool,
-    refused: Option<Refused>,
+    /// Why the open edit could not stage.
+    error: Option<String>,
     /// The first word of every element id: `record` or `inspector`.
     prefix: &'static str,
     /// Each field as a name line over a filled value box, for a narrow dock.
@@ -133,7 +128,13 @@ impl RecordForm {
         cx: &mut Context<Self>,
     ) -> Self {
         // Staged edits and arriving rows change what the shown row reads.
-        let observe = cx.observe(&model, |_, _, cx| cx.notify());
+        let observe = cx.observe(&model, |this, _, cx| {
+            // A save that ended or a deletion taken back can lift the reason.
+            if this.error.is_some() && this.stages(cx) {
+                this.error = None;
+            }
+            cx.notify();
+        });
         // The keymap decides Enter: it stages unless the editor's context says `multiline`.
         let editor = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -168,7 +169,7 @@ impl RecordForm {
             editor,
             editing: None,
             multiline: false,
-            refused: None,
+            error: None,
             prefix,
             stacked,
             document_mode: false,
@@ -192,8 +193,7 @@ impl RecordForm {
             return true;
         }
         // Followers ask on every notify, so text already refused is not tried again.
-        let text = self.editor.read(cx).value();
-        if self.refused.as_ref().is_some_and(|r| r.text == text) {
+        if self.error.is_some() && !self.stages(cx) {
             return false;
         }
         if !self.finish_edit(true, window, cx) {
@@ -255,7 +255,7 @@ impl RecordForm {
             name: display_key(&field.name),
             opened: self.editor.read(cx).value(),
         });
-        self.refused = None;
+        self.error = None;
         cx.notify();
         true
     }
@@ -305,12 +305,32 @@ impl RecordForm {
 
     /// Why the open edit could not stage.
     pub fn error(&self) -> Option<&str> {
-        self.refused.as_ref().map(|r| r.why.as_str())
+        self.error.as_deref()
     }
 
-    /// Whether a refused text is being corrected: its field is open and has the keys.
-    pub fn correcting(&self, window: &Window, cx: &App) -> bool {
-        self.refused.is_some() && self.editor.read(cx).focus_handle(cx).is_focused(window)
+    /// Whether a field is open and has the keys.
+    pub fn typing(&self, window: &Window, cx: &App) -> bool {
+        self.editing.is_some() && self.editor.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// Why the form stays on its row while another is selected, and how to let it go; None with
+    /// no field open.
+    pub fn held_text(&self, cx: &App) -> Option<String> {
+        let open = self.editing.as_ref()?;
+        let title = row_title(record_at(self.model.read(cx), self.stmt, self.row));
+        let name = &open.name;
+        let parses = (self.field_at(open.col, cx)).is_none_or(|f| self.parsed(&f, cx).is_ok());
+        Some(if parses {
+            format!(
+                "{title} stays here while the field \"{name}\" is open. Press Escape in the \
+                 field to drop its text."
+            )
+        } else {
+            format!(
+                "{title} stays here until the text in \"{name}\" is corrected. Press Escape in \
+                 the field to drop it."
+            )
+        })
     }
 
     /// Whether the open field's text could be staged as it stands; true with none open.
@@ -343,14 +363,33 @@ impl RecordForm {
             .find(|f| f.col == col)
     }
 
-    /// What the editor's text stages over the open `field`: None for no change.
-    fn typed_value(&self, field: &RecordField, cx: &App) -> Result<Option<EditValue>, String> {
+    /// What the editor's text reads as over the open `field`: None for no change.
+    fn parsed(&self, field: &RecordField, cx: &App) -> Result<Option<EditValue>, String> {
         let text = self.editor.read(cx).value();
         parse_edit(&text, &field.value, edits_as_bytes(field))
     }
 
+    /// As `parsed`, but a change to a field that takes none just now is refused with the reason.
+    fn typed_value(&self, field: &RecordField, cx: &App) -> Result<Option<EditValue>, String> {
+        let value = self.parsed(field, cx)?;
+        if value.is_none() || field.editable {
+            return Ok(value);
+        }
+        let m = self.model.read(cx);
+        let deleted = matches!(record_at(m, self.stmt, self.row),
+            GridRow::Loaded(r) if m.edits().is_deleted(r));
+        let why = if m.save_state() != SaveState::Idle {
+            "The staged edits are being saved, so nothing can change until that ends."
+        } else if deleted {
+            "This row is marked for deletion, so its values cannot change."
+        } else {
+            "This value cannot be changed now."
+        };
+        Err(why.to_owned())
+    }
+
     /// Closes the editor, staging its text through `set_value` (one undo step) when `stage`;
-    /// text that does not parse keeps it open with the error instead. Returns whether it closed.
+    /// text that cannot be staged keeps it open with the error instead. Returns whether it closed.
     pub fn finish_edit(
         &mut self,
         stage: bool,
@@ -372,8 +411,7 @@ impl RecordForm {
                 }
                 Ok(None) => {}
                 Err(why) => {
-                    let text = self.editor.read(cx).value();
-                    self.refused = Some(Refused { why, text });
+                    self.error = Some(why);
                     cx.notify();
                     return false;
                 }
@@ -384,7 +422,7 @@ impl RecordForm {
             self.focus.focus(window, cx);
         }
         self.editing = None;
-        self.refused = None;
+        self.error = None;
         cx.notify();
         true
     }
@@ -608,6 +646,20 @@ impl RecordForm {
 /// What a cached document text was rendered for: run id, epoch, result, shown row, local sort
 /// and, under a sort, the loaded row count.
 type DocumentKey = (u64, u64, usize, u64, Option<(usize, bool)>, u64);
+
+/// The line `id` over a form that stays on its row while another is selected. It wraps, as it
+/// says what to do.
+pub fn held_line(id: &'static str, text: String) -> impl IntoElement {
+    div()
+        .id(id)
+        .aria_label(text.clone())
+        .test_support()
+        .flex_none()
+        .px_3()
+        .py_1()
+        .text_xs()
+        .child(text)
+}
 
 /// The shared line height, so the sans name and the mono type and value sit on one baseline.
 const LINE: gpui_kit::Pixels = px(18.);

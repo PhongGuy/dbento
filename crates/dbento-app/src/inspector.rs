@@ -19,8 +19,8 @@ use crate::keymap::{
     NavBack, NavForward, RedoEdit, SaveEdits, ToggleValuePanel, UndoEdit, keys_for, plus_keys,
 };
 use crate::query_tab::QueryTab;
-use crate::record::{key_text, record_at, record_fields, references};
-use crate::record_form::RecordForm;
+use crate::record::{key_text, record_at, record_fields, references, row_title};
+use crate::record_form::{RecordForm, held_line};
 use crate::scroll::ScrollArea as _;
 use crate::shell::panel_box;
 use crate::staged::{GridRow, edit_value};
@@ -63,6 +63,8 @@ pub struct Inspector {
     /// What the form's row was last read from.
     seen: Option<Seen>,
     held: Vec<Held>,
+    // Whether the shell showed the panel at the last refresh.
+    open: bool,
     // The panel's own focus, so Alt+Left and Alt+Right reach it outside its inputs.
     focus: FocusHandle,
     // The followed tab's model, results pane and grid state; any change re-renders.
@@ -85,6 +87,7 @@ impl Inspector {
             form: None,
             seen: None,
             held: Vec::new(),
+            open: false,
             focus: cx.focus_handle(),
             _follows: Vec::new(),
         }
@@ -142,6 +145,8 @@ impl Inspector {
             }
             None => (Vec::new(), None),
         };
+        // Another tab's pane may not have been told yet, which closes nothing.
+        self.open = false;
         self.tab = tab;
         self.refresh(window, cx);
     }
@@ -172,15 +177,25 @@ impl Inspector {
         Some((pane.displayed(cx)?, pane.current_row(cx)?))
     }
 
-    /// Why the form is on another row than the pane, given the form's row as titled.
-    fn held_text(&self, title: &str, cx: &App) -> Option<String> {
-        let name = self.form.as_ref()?.read(cx).editing_name()?;
-        (self.row(cx) != self.pane_row(cx)).then(|| {
-            format!(
-                "{title} stays here until the text in \"{name}\" is corrected. Press Escape in \
-                 the field to drop it."
-            )
-        })
+    /// Why the form is on another row than the pane, while it is.
+    fn held_text(&self, cx: &App) -> Option<String> {
+        if self.row(cx) == self.pane_row(cx) {
+            return None;
+        }
+        self.form.as_ref()?.read(cx).held_text(cx)
+    }
+
+    /// Stages the open field as the panel closes, and says that text which cannot be is kept.
+    fn closed(form: &Entity<RecordForm>, window: &mut Window, cx: &mut App) {
+        form.update(cx, |f, cx| f.stage_open(window, cx));
+        if let Some(name) = form.read(cx).editing_name() {
+            let text = format!(
+                "The row inspector keeps the text in \"{name}\", which cannot be staged. Open it \
+                 again to correct or drop the text."
+            );
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
     }
 
     /// Points the form at the followed row, where text that cannot be staged keeps it on its
@@ -192,15 +207,19 @@ impl Inspector {
         };
         let pane = tab.read(cx).results_pane().read(cx);
         let (stmt, row) = (pane.displayed(cx), pane.current_row(cx));
+        let open = pane.inspector_open();
         let m = tab.read(cx).model().read(cx);
         let sort = stmt.and_then(|ix| m.results()[ix].store.local_sort());
         let key = (m.run_id(), stmt, sort, m.edits().inserted());
         if self.seen.replace(key).is_some_and(|seen| seen != key) {
             form.update(cx, |f, cx| f.drop_moved(window, cx));
         }
-        // A correction still being typed may already parse, so it waits for its key or the blur.
+        if std::mem::replace(&mut self.open, open) && !open {
+            Self::closed(form, window, cx);
+        }
+        // Text still being typed may already parse, so it waits for its key or the blur.
         if let (Some(stmt), Some(row)) = (stmt, row)
-            && !form.read(cx).correcting(window, cx)
+            && !form.read(cx).typing(window, cx)
         {
             form.update(cx, |f, cx| f.show(stmt, row, window, cx));
         }
@@ -297,10 +316,6 @@ struct Header {
 fn header(tab: &QueryTab, (stmt, row): (usize, usize), cx: &App) -> Header {
     let m = tab.model().read(cx);
     let at = record_at(m, stmt, row);
-    let title = match at {
-        GridRow::Loaded(i) => format!("Row {}", i + 1),
-        GridRow::Inserted(j) => format!("New row {}", j + 1),
-    };
     let browse = m.browse().filter(|_| stmt == 0 && m.browse_result());
     let table = browse.map(|b| {
         let rel = b.target().relation();
@@ -323,7 +338,7 @@ fn header(tab: &QueryTab, (stmt, row): (usize, usize), cx: &App) -> Header {
         _ => None,
     };
     Header {
-        title,
+        title: row_title(at),
         table,
         identity,
     }
@@ -380,7 +395,7 @@ impl Render for Inspector {
         let links = shown
             .map(|(t, at)| refs(t.read(cx), at, cx))
             .unwrap_or_default();
-        let held = head.as_ref().and_then(|h| self.held_text(&h.title, cx));
+        let held = self.held_text(cx).map(|t| held_line("inspector-held", t));
         let dim = theme::dim(cx);
         let editable = head.is_some()
             && self
@@ -493,18 +508,6 @@ impl Render for Inspector {
                 .pb_2()
                 .children(h.table.clone().map(|t| mono_line("inspector-table", t)))
         });
-        // It wraps, as it says what to do.
-        let held = held.map(|text| {
-            div()
-                .id("inspector-held")
-                .aria_label(text.clone())
-                .test_support()
-                .flex_none()
-                .px_3()
-                .pb_2()
-                .text_xs()
-                .child(text)
-        });
         let empty = head.is_none().then(|| {
             div()
                 .id("inspector-empty")
@@ -575,7 +578,15 @@ impl Render for Inspector {
                     Some(event) => row
                         .cursor_pointer()
                         .hover(|s| s.bg(hover))
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone()))),
+                        // A press that took the keys from an open field would stage its text and
+                        // move the form on, putting another row's link under the release.
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(form) = &this.form {
+                                form.update(cx, |f, cx| f.stage_open(window, cx));
+                            }
+                            cx.emit(event.clone());
+                        })),
                     None => row,
                 }
             });

@@ -7,10 +7,15 @@ use crate::open_editors::{
 use crate::support::{Opened, click_id, label_of, launched, present, wait_real};
 use dbento_app::record_form::RecordForm;
 use dbento_app::results_pane::ResultsPane;
+use dbento_app::staged::GridRow;
+use dbento_app::tab_model::SaveState;
 use dbento_core::{EditValue, RelationKind};
 use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext};
+use gpui_kit::{
+    AppContext as _, ElementId, Entity, Focusable as _, InputEvent as _, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, TestAppContext,
+};
 
 const HELD: &str = "Row 1 stays here until the text in \"pic\" is corrected. Press Escape in the \
                     field to drop it.";
@@ -87,7 +92,7 @@ fn a_button_pressed_after_the_correction_acts_on_the_row_it_was_pressed_on(
     ] {
         let (o, form) = held(cx);
         retype(cx, &o, &form, "\\x0a");
-        click_id(cx, o.win, id);
+        press_then_release(cx, &o, id);
         let got = (o.model(cx)).read_with(cx, |m, _| {
             let e = m.edits();
             let copy = match e.new_cell(0, 2) {
@@ -257,4 +262,220 @@ fn a_run_says_that_it_drops_the_text(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(inspected(cx, &o), None);
     assert_eq!(label(cx, &o, "notice").as_deref(), Some(DROPPED));
+}
+
+// Presses and releases `id` as two events with their effects between, as a mouse does; one
+// `click` holds the effects of the press back until after the release.
+fn press_then_release(cx: &mut TestAppContext, o: &Opened, id: impl Into<ElementId>) {
+    let id = id.into();
+    let position = cx
+        .update_window(o.win, |_, w, cx| {
+            w.render_frame(cx);
+            w.find(id).bounds().center()
+        })
+        .unwrap();
+    let down = MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    let up = MouseUpEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    };
+    for event in [down.to_platform_input(), up.to_platform_input()] {
+        cx.update_window(o.win, |_, w, cx| {
+            w.dispatch_event(event, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // Leaving a field is only noticed as the next frame is drawn.
+        cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+fn bytes(cx: &mut TestAppContext, o: &Opened) -> Option<EditValue> {
+    (o.model(cx)).read_with(cx, |m, _| m.edits().cell(0, 2).cloned())
+}
+
+#[gpui_kit::test]
+fn a_link_pressed_after_the_correction_opens_the_row_it_was_pressed_on(cx: &mut TestAppContext) {
+    let setup = "CREATE TABLE a(id INTEGER PRIMARY KEY); INSERT INTO a VALUES (1), (2); \
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, pic BLOB, \
+                 a_id INTEGER REFERENCES a(id)); \
+                 INSERT INTO t VALUES (1, 'b', x'01', 1), (2, 'a', NULL, 2);";
+    let o = launched(cx, setup, "");
+    o.open_relation(cx, "t", RelationKind::Table);
+    o.wait_browse(cx, T_SQL);
+    cx.update_window(o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    type_in_inspector(cx, &o);
+    let form = inspector_form(cx, &o);
+    click_id(cx, o.win, "cell-1-0");
+    let link = ("ref-out", 0usize);
+    assert_eq!(label_of(cx, o.win, link).as_deref(), Some("a id = 1"));
+    retype(cx, &o, &form, "\\x0a");
+    let from = o.model(cx);
+    press_then_release(cx, &o, link);
+    o.wait_browse(
+        cx,
+        "SELECT *\nFROM main.a\nWHERE (\nid = 1\n)\nORDER BY id ASC",
+    );
+    let cell = from.read_with(cx, |m, _| m.edits().cell(0, 2).cloned());
+    assert_eq!(cell, Some(EditValue::Bytes(vec![10])), "the text is staged");
+}
+
+#[gpui_kit::test]
+fn text_for_a_row_marked_deleted_stays_with_the_reason(cx: &mut TestAppContext) {
+    let (o, form) = held(cx);
+    click_id(cx, o.win, "inspector-delete");
+    retype(cx, &o, &form, "\\x0a");
+    press(cx, &o, "enter");
+    assert_eq!(inspected(cx, &o), Some((2, "\\x0a".to_owned())));
+    assert_eq!(
+        label(cx, &o, "inspector-error").as_deref(),
+        Some("This row is marked for deletion, so its values cannot change.")
+    );
+    assert_eq!(
+        label(cx, &o, "inspector-held").as_deref(),
+        Some(
+            "Row 1 stays here while the field \"pic\" is open. Press Escape in the field to drop \
+             its text."
+        )
+    );
+    // Taking the deletion back lets the text through.
+    let m = o.model(cx);
+    m.update(cx, |m, cx| m.revert_row(GridRow::Loaded(0), cx));
+    cx.run_until_parked();
+    assert_eq!(label(cx, &o, "inspector-error"), None);
+    press(cx, &o, "enter");
+    assert_eq!(bytes(cx, &o), Some(EditValue::Bytes(vec![10])));
+}
+
+#[gpui_kit::test]
+fn text_corrected_during_a_save_waits_for_it(cx: &mut TestAppContext) {
+    let (o, form) = held(cx);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "z", cx)));
+    m.update(cx, |m, cx| m.save(cx));
+    wait_real(cx, "the apply prompt", |cx| {
+        m.read_with(cx, |m, _| m.apply_prompt().is_some())
+    });
+    let finishes = cx.update_window(o.win, |_, w, cx| {
+        form.update(cx, |f, cx| {
+            f.editor()
+                .clone()
+                .update(cx, |e, cx| e.set_value("\\x0a", w, cx));
+            f.finish_edit(true, w, cx)
+        })
+    });
+    assert!(!finishes.unwrap(), "it stays open");
+    assert_eq!(inspected(cx, &o), Some((2, "\\x0a".to_owned())));
+    let why = form.read_with(cx, |f, _| f.error().map(str::to_owned));
+    assert_eq!(
+        why.as_deref(),
+        Some("The staged edits are being saved, so nothing can change until that ends.")
+    );
+    m.update(cx, |m, cx| m.rollback(cx));
+    wait_real(cx, "the rollback", |cx| {
+        m.read_with(cx, |m, _| m.save_state() == SaveState::Idle)
+    });
+    cx.run_until_parked();
+    let done = cx.update_window(o.win, |_, w, cx| {
+        form.update(cx, |f, cx| f.finish_edit(true, w, cx))
+    });
+    assert!(done.unwrap());
+    assert_eq!(bytes(cx, &o), Some(EditValue::Bytes(vec![10])));
+}
+
+#[gpui_kit::test]
+fn another_field_of_the_held_row_stays_open_after_the_correction(cx: &mut TestAppContext) {
+    // The second text is the field's own, which stages nothing.
+    for (text, first) in [("\\x0a", Some(EditValue::Bytes(vec![10]))), ("\\x01", None)] {
+        let (o, form) = held(cx);
+        retype(cx, &o, &form, text);
+        press_then_release(cx, &o, ("inspector-value", 1usize));
+        assert_eq!(bytes(cx, &o), first, "{text}");
+        assert_eq!(inspected(cx, &o), Some((1, "b".to_owned())), "{text}");
+        assert!(has_keys(cx, &o, &form), "{text}");
+        assert_eq!(
+            label(cx, &o, "inspector-held").as_deref(),
+            Some(
+                "Row 1 stays here while the field \"name\" is open. Press Escape in the field to \
+                 drop its text."
+            ),
+            "{text}"
+        );
+        cx.update_window(o.win, |_, w, cx| w.input("q", cx))
+            .unwrap();
+        pane(cx, &o).update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(inspected(cx, &o), Some((1, "q".to_owned())), "{text}");
+        press(cx, &o, "enter");
+        let name = (o.model(cx)).read_with(cx, |m, _| m.edits().cell(0, 1).cloned());
+        assert_eq!(name, Some(EditValue::Text("q".into())), "{text}");
+        assert_eq!(
+            label(cx, &o, "inspector-title").as_deref(),
+            Some("Row 2"),
+            "{text}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn the_record_view_says_why_it_shows_another_row(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    type_in_field(cx, &o, 2, "zz");
+    assert!(!present(cx, o.win, "record-held"), "one row");
+    click_id(cx, o.win, "row-view-expand");
+    click_id(cx, o.win, "cell-1-0");
+    click_id(cx, o.win, "row-view-expand");
+    assert_eq!(
+        label(cx, &o, "record-position").as_deref(),
+        Some("Row 1 of 2")
+    );
+    assert_eq!(label(cx, &o, "record-held").as_deref(), Some(HELD));
+    press(cx, &o, "escape");
+    assert_eq!(field(cx, &o), None);
+    assert!(!present(cx, o.win, "record-held"));
+}
+
+#[gpui_kit::test]
+fn closing_the_inspector_keeps_its_text_and_says_so(cx: &mut TestAppContext) {
+    for way in ["inspector-close", "inspector-value-panel"] {
+        let (o, _) = held(cx);
+        click_id(cx, o.win, way);
+        assert!(!present(cx, o.win, "inspector-panel"), "{way}");
+        assert_eq!(
+            label(cx, &o, "notice").as_deref(),
+            Some(
+                "The row inspector keeps the text in \"pic\", which cannot be staged. Open it \
+                 again to correct or drop the text."
+            ),
+            "{way}"
+        );
+        click_id(cx, o.win, "inspector-toggle");
+        assert_eq!(inspected(cx, &o), zz(), "{way}");
+        assert_eq!(
+            label(cx, &o, "inspector-held").as_deref(),
+            Some(HELD),
+            "{way}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn closing_the_inspector_stages_text_that_can_be(cx: &mut TestAppContext) {
+    let o = clicked(cx, "");
+    type_in_inspector(cx, &o);
+    let form = inspector_form(cx, &o);
+    retype(cx, &o, &form, "\\x0a");
+    click_id(cx, o.win, "inspector-close");
+    assert_eq!(bytes(cx, &o), Some(EditValue::Bytes(vec![10])));
+    assert_eq!(label(cx, &o, "notice"), None);
 }

@@ -63,7 +63,7 @@ use crate::open_work::{self, Work};
 use crate::plan_view::PlanView;
 use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
-use crate::record_form::{OpenField, RecordForm};
+use crate::record_form::{OpenField, RecordForm, held_line};
 use crate::result_body::{
     ErrorView, ResultBody, Unloaded, body_subject, changed_rows, code_label, dml_text, empty_text,
     error_copy_text, error_view_timed, jump_target, result_body,
@@ -3829,6 +3829,14 @@ impl ResultsPane {
             .into_any_element()
     }
 
+    /// Why the record view shows another row than the one selected in the grid, while an open
+    /// field keeps it there.
+    fn record_held(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let form = self.record.read(cx);
+        (self.grid_row_selected(cx)).filter(|&row| row != form.shown().1)?;
+        Some(held_line("record-held", form.held_text(cx)?))
+    }
+
     /// The record view's footer group: its position, then previous and next; None without
     /// a row to show. At the `last` footer level the position is only its numbers.
     fn record_nav(&self, last: bool, cx: &Context<Self>) -> Option<AnyElement> {
@@ -5060,7 +5068,9 @@ impl Render for ResultsPane {
             .children(kept)
             .map(|d| match (plan_shown.clone(), self.view) {
                 (Some(plan), _) => d.child(div().flex_1().min_h_0().child(plan)),
-                (None, ResultView::Record | ResultView::Plan) => d.child(self.record.clone()),
+                (None, ResultView::Record | ResultView::Plan) => {
+                    d.children(self.record_held(cx)).child(self.record.clone())
+                }
                 // The context menu belongs to the grid alone, so the form has none.
                 (None, ResultView::Grid) => d.child(
                     div()
