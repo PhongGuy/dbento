@@ -105,6 +105,7 @@ use crate::query_tab::{
     FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, notify_after_frame, toolbar_level,
 };
 use crate::recent_tabs::Recent;
+use crate::record_form::{ROWS_CHANGED, say_dropped};
 use crate::rename_secret::{
     adopt_held, bind_rename_keys, env_lines, env_notice, move_ask, not_moved_text, probe,
     rename_keys, stays_line, still_renamed,
@@ -1079,13 +1080,20 @@ impl Shell {
             panel
         });
         // The X goes the rail's way, so it is saved alike.
-        let value_panel_events = cx.subscribe(&value_panel, |this, _, event, cx| match event {
-            ValuePanelEvent::Close => {
-                if this.dock == Dock::Value {
-                    this.toggle_value_panel(cx);
+        let value_panel_events = cx.subscribe_in(
+            &value_panel,
+            window,
+            |this, _, event, window, cx| match event {
+                ValuePanelEvent::Close => {
+                    if this.dock == Dock::Value {
+                        this.toggle_value_panel(cx);
+                    }
                 }
-            }
-        });
+                ValuePanelEvent::Dropped(column) => {
+                    say_dropped(column, ROWS_CHANGED, window, cx);
+                }
+            },
+        );
         // A walk ends on releasing Ctrl, and on any keystroke other than its own steps.
         let walk_keys = cx.observe_keystrokes(|this: &mut Shell, e, _, _| {
             let step = e.action.as_ref().is_some_and(|a| {
@@ -10062,15 +10070,6 @@ fn unsaved_detail(binding: Option<&FileBinding>) -> String {
     match file.and_then(Path::file_name) {
         Some(name) => format!("Changes to {} are not saved.", name.to_string_lossy()),
         None => "Its SQL is not saved anywhere.".to_owned(),
-    }
-}
-
-// The sentence naming the `n` unapplied value panel drafts that `verb` drops; None for none.
-fn draft_detail(verb: &str, n: usize) -> Option<String> {
-    match n {
-        0 => None,
-        1 => Some(format!("{verb} drops an unapplied value panel draft.")),
-        n => Some(format!("{verb} drops {n} unapplied value panel drafts.")),
     }
 }
 

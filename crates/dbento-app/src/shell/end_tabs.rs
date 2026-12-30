@@ -4,7 +4,7 @@
 use super::at_stake::{TabRisk, cancels, covered};
 use super::replace::settle;
 use super::*;
-use crate::staged::field_detail;
+use crate::staged::{draft_detail, field_detail};
 
 /// The tabs one close ends, by identity, and the tab active afterwards.
 pub(super) struct TabClose {

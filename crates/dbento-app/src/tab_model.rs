@@ -506,6 +506,8 @@ pub struct PendingDiscard {
     pub detail: String,
     /// How many open fields it names, whose text cannot be staged.
     pub fields: usize,
+    /// How many unapplied value panel drafts it names.
+    pub drafts: usize,
     /// False until the view has staged what the open editors hold; only then is it asked.
     pub settled: bool,
     /// What Discard goes on to do.
@@ -931,6 +933,8 @@ pub struct TabModel {
     stays_if_unfound: bool,
     /// The views with an open cell or field editor over this tab's rows.
     editors: HashSet<EntityId>,
+    /// How many texts changed in the value panel and not applied sit on this tab's rows.
+    panel_drafts: usize,
     /// The continuation the current run is, if any; a new run or a retired runner clears it.
     append: Option<Append>,
     /// Committed updates waiting for the commit's re-run to start.
@@ -1199,6 +1203,7 @@ impl TabModel {
             discards: 0,
             stays_if_unfound: false,
             editors: HashSet::new(),
+            panel_drafts: 0,
             append: None,
             kept_next: Vec::new(),
             rerun_due: false,
@@ -1390,6 +1395,7 @@ impl TabModel {
         self.replaced_write = confirmed.or(self.replaced_write);
         self.run_id += 1;
         self.fresh_runs += 1;
+        self.panel_drafts = 0;
         self.fresh_keeps = keep_next;
         self.running = true;
         self.unstarted = None;
@@ -1961,6 +1967,7 @@ impl TabModel {
         // A new run id and fresh run make the pane drop its pick and start at the top.
         self.run_id += 1;
         self.fresh_runs += 1;
+        self.panel_drafts = 0;
         self.fresh_keeps = false;
         self.results.clear();
         self.resting = None;
@@ -3533,8 +3540,8 @@ impl TabModel {
         self.set_browse(next, cx);
     }
 
-    /// True when nothing is staged and no editor is open over the rows, so a guarded action may go
-    /// ahead (a question left over from edits since dropped goes with it, and the table it asked
+    /// True when nothing is staged and nothing typed is open over the rows, so a guarded action may
+    /// go ahead (a question left over from edits since dropped goes with it, and the table it asked
     /// to show). Otherwise records the question, unless one is already pending, and returns false.
     fn ask_discard(&mut self, action: Discard, cx: &mut Context<Self>) -> bool {
         let typed = self.typed_over(&action);
@@ -3554,6 +3561,7 @@ impl TabModel {
                 title: staged::discard_title(self.edits.len()),
                 detail: tab_question::UNSAVED.to_owned(),
                 fields: 0,
+                drafts: 0,
                 settled: !typed,
                 action,
             });
@@ -3700,8 +3708,8 @@ impl TabModel {
             return None;
         }
         let action = self.discard.take()?.action;
-        if discard && tab_question::replaces_rows(&action) {
-            self.editors.clear();
+        if discard {
+            self.agree_to(&action);
         }
         let answered = self.settle_discard(action, discard, cx);
         // A table that landed meanwhile waited for this answer.
@@ -4986,9 +4994,10 @@ impl TabModel {
                     })
             }),
         };
-        // An open field holds its table as staged edits do. A reload of the same table is the
-        // app's own, so only the edits hold that back.
-        let typed = !self.editors.is_empty() && !(self.announce_fresh && landed.is_ok());
+        // An open field or a value panel draft holds its table as staged edits do. A reload of the
+        // same table is the app's own, so only the edits hold that back.
+        let open = !self.editors.is_empty() || self.panel_drafts > 0;
+        let typed = open && !(self.announce_fresh && landed.is_ok());
         let edited = self.browse.is_some() && (!self.edits.is_empty() || typed);
         let cut = matches!(landed, Err(NotLanded::Cut(_)));
         let unfound = self.stays_if_unfound

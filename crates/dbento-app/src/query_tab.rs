@@ -73,6 +73,7 @@ use crate::tab_model::{
     CountState, CountTool, Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text,
 };
 use crate::txn::{TxnReport, indicator_text, mode_tip};
+use crate::value_panel::ValuePanel;
 use crate::workspace_reload::DiskBanner;
 use crate::{staged, theme, ui, update_banner};
 
@@ -800,6 +801,8 @@ pub struct QueryTab {
     /// The id of the discard question whose dialog is on screen.
     discarding: Option<u64>,
     discarding_dialog: DialogSlot,
+    // The value panel that follows or followed this tab, which holds its unapplied drafts.
+    value_panel: Option<WeakEntity<ValuePanel>>,
     /// The parameter question whose dialog is on screen.
     asking_params: Option<ParamAsk>,
     params_dialog: DialogSlot,
@@ -1023,6 +1026,7 @@ impl QueryTab {
             prompting_dialog: DialogSlot::default(),
             discarding: None,
             discarding_dialog: DialogSlot::default(),
+            value_panel: None,
             asking_params: None,
             params_dialog: DialogSlot::default(),
             param_warning: None,
@@ -2036,6 +2040,20 @@ impl QueryTab {
 }
 
 impl QueryTab {
+    /// Records the panel that follows this tab.
+    pub(crate) fn followed_by(&mut self, panel: WeakEntity<ValuePanel>) {
+        self.value_panel = Some(panel);
+    }
+
+    /// Drops this tab's value panel drafts without a notice: the user agreed to lose them.
+    pub(crate) fn drop_drafts(&mut self, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, _| m.note_drafts(0));
+        let id = cx.entity_id();
+        if let Some(panel) = self.value_panel.as_ref().and_then(WeakEntity::upgrade) {
+            panel.update(cx, |p, cx| p.drop_drafts(id, cx));
+        }
+    }
+
     /// Whether the tab's discard question is on screen.
     pub(crate) fn asks_discard(&self) -> bool {
         self.discarding.is_some()
@@ -2118,10 +2136,14 @@ impl QueryTab {
         cx: &mut Context<Self>,
     ) {
         let question = self.model.read(cx).discard_question();
-        let named = question.is_some_and(|q| q.id == id && q.fields > 0);
+        let (fields, drafts) = (question.filter(|q| q.id == id))
+            .map_or((false, false), |q| (q.fields > 0, q.drafts > 0));
         let answered = (self.model).update(cx, |m, cx| m.answer_discard(id, discard, cx));
-        if discard && named && answered.is_some() {
+        if discard && fields && answered.is_some() {
             (self.results).update(cx, |p, cx| p.discard_editors(window, cx));
+        }
+        if discard && drafts && answered.is_some() {
+            self.drop_drafts(cx);
         }
         match answered {
             Some(Discard::Edit) if !discard => {

@@ -1,6 +1,6 @@
 //! What a followed link, Back or Forward meets in the tab it loads into: a session that takes no
-//! load, or text typed in an open editor, which is staged, or named in a question when it cannot
-//! be.
+//! load, or typed text: an open editor's is staged, or named in a question when it cannot be, as
+//! a value panel draft is.
 
 use dbento_core::RelationRef;
 use gpui_kit::{Context, Entity, Window};
@@ -8,7 +8,7 @@ use gpui_kit::{Context, Entity, Window};
 use super::replace::settle;
 use super::{Answers, Shell};
 use crate::query_tab::QueryTab;
-use crate::staged::{discard_fields_title, field_detail};
+use crate::staged::{discard_drafts_title, discard_fields_title, draft_detail, field_detail};
 use crate::tab_model::{fence_text, showing};
 use crate::ui;
 
@@ -48,17 +48,26 @@ impl Shell {
             return HopRoom::Staged;
         }
         let names: Vec<_> = fields.iter().map(|f| f.name.as_str()).collect();
-        let Some(detail) = field_detail(&showing(rel), &names) else {
+        let drafts = model.read(cx).panel_drafts();
+        let verb = showing(rel);
+        let parts = [draft_detail(&verb, drafts), field_detail(&verb, &names)];
+        let detail = parts.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        if detail.is_empty() {
             return HopRoom::Free;
-        };
+        }
         let answers = Answers {
             keep: "Keep",
             go: "Discard",
         };
-        let pane = tab.read(cx).results_pane().clone();
-        let title = discard_fields_title(names.len());
+        let title = match names.len() {
+            0 => discard_drafts_title(drafts),
+            n => discard_fields_title(n),
+        };
+        let tab = tab.clone();
         self.ask_once(title, detail, answers, window, cx, move |s, w, cx| {
+            let pane = tab.read(cx).results_pane().clone();
             pane.update(cx, |p, cx| p.discard_editors(w, cx));
+            tab.update(cx, |t, cx| t.drop_drafts(cx));
             again(s, w, cx);
         });
         HopRoom::Asked
