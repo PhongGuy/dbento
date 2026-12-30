@@ -1089,10 +1089,16 @@ impl ValuePanel {
             DraftCheck::Fine
         };
         d.hidden = has_hidden(&value);
+        let clean = !d.dirty;
         self.action_error = None;
         self.format_error = None;
         self.file_error = None;
         cx.notify();
+        // Only a changed draft holds the panel on its cell. Rows or the cursor may have moved
+        // meanwhile, and what is shown is what Save to file reads.
+        if clean {
+            self.refresh(cx);
+        }
     }
 
     // The draft's error and warning, then Format on a JSON draft, Set NULL where the cell takes

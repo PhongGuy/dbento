@@ -786,7 +786,10 @@ fn editable_values() -> String {
 }
 /// The browse of `v` with the panel open; `extra` goes into the connection's table.
 pub(crate) fn browsing_v(cx: &mut TestAppContext, extra: &str) -> Opened {
-    let o = launched(cx, &editable_values(), extra);
+    browsing_values(cx, &editable_values(), extra)
+}
+fn browsing_values(cx: &mut TestAppContext, setup: &str, extra: &str) -> Opened {
+    let o = launched(cx, setup, extra);
     o.open_relation(cx, "v", RelationKind::Table);
     o.wait_browse(cx, "SELECT *\nFROM main.v\nORDER BY id ASC");
     o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
@@ -2026,6 +2029,57 @@ fn a_changed_text_is_saved_as_shown_whatever_moved_its_row(cx: &mut TestAppConte
     }
     let shown = ways.map(|(way, _)| (way, None, Some("typed".to_owned())));
     assert_eq!(wrote, shown);
+}
+
+/// A text back at what the cell held no longer keeps the panel there, so the panel shows the cell
+/// the cursor is on by now, and the file gets that one.
+#[gpui_kit::test]
+fn a_text_taken_back_after_its_row_moved_is_saved_as_shown(cx: &mut TestAppContext) {
+    for sorts in [true, false] {
+        for undo in [false, true] {
+            let what = format!("sorts: {sorts}, undo: {undo}");
+            let other = " INSERT INTO v(id, note) VALUES (5, 'other');";
+            let o = browsing_values(cx, &(editable_values() + other), "");
+            let m = o.model(cx);
+            select(cx, &o, 0, 3);
+            let stored = draft_text(cx, &o).unwrap();
+            type_draft(cx, &o, "typed");
+            assert!(m.update(cx, |m, cx| m.request_clear_browse(cx)));
+            cx.run_until_parked();
+            if sorts {
+                assert!(m.update(cx, |m, cx| m.sort_loaded(0, 0, Some(true), cx)));
+                select(cx, &o, 0, 3);
+            } else {
+                narrow(cx, &m, 0, 0, "=5");
+                select(cx, &o, 0, 3);
+            }
+            assert_eq!(draft_text(cx, &o).as_deref(), Some("typed"), "{what}");
+            if undo {
+                let editor = draft(cx, &o).unwrap();
+                cx.update_window(o.win, |_, w, cx| {
+                    editor.read(cx).focus_handle(cx).focus(w, cx);
+                })
+                .unwrap();
+                // Undo may take the typing back in more than one step.
+                for _ in 0.."typed".len() {
+                    if pinned(cx, &o).is_some() {
+                        cx.simulate_keystrokes(o.win, "secondary-z");
+                        cx.run_until_parked();
+                    }
+                }
+            } else {
+                type_draft(cx, &o, &stored);
+            }
+            assert_eq!(pinned(cx, &o), None, "{what}: as it was");
+            settle(cx, &o);
+            let draft = draft_text(cx, &o);
+            let shown = draft.or_else(|| shown_text(cx, &o)).expect("a text");
+            assert_eq!(shown, "other", "{what}: the row now under the cursor");
+            let to = o.files.path().join("value.txt");
+            assert_eq!(save_value(cx, &o, &to), None, "{what}");
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), shown, "{what}");
+        }
+    }
 }
 
 /// Format works on the text alone, so the sorted rows do not reach it.
