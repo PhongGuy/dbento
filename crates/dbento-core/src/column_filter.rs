@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 
 use crate::Engine;
 use crate::value::{CellRef, ColumnInfo};
+use crate::workspace::is_identifier;
 
 /// The longest field text, in characters.
 pub const MAX_FILTER_TEXT: usize = 8_192;
@@ -471,7 +472,8 @@ fn iso_date(text: &str) -> Option<&str> {
 type Wrappers = &'static [(&'static str, &'static str)];
 
 /// The wrappers of `engine` in a column without one type: MongoDB's identifiers, binary values,
-/// arrays and documents, and DynamoDB's lists, maps and sets.
+/// arrays and documents, DynamoDB's lists, maps and sets, and SurrealDB's arrays, objects, sets,
+/// geometries and files.
 fn wrappers(engine: Option<Engine>) -> Wrappers {
     match engine {
         Some(Engine::Mongodb) => &[
@@ -485,16 +487,46 @@ fn wrappers(engine: Option<Engine>) -> Wrappers {
             ("{}", ""),
         ],
         Some(Engine::Dynamodb) => &[("[", "]"), ("{", "}"), ("<<", ">>")],
+        Some(Engine::Surrealdb) => &[
+            ("[", "]"),
+            ("{", "}"),
+            ("<set>[", "]"),
+            ("(", ")"),
+            ("f'", "'"),
+        ],
         _ => &[],
     }
 }
 
-fn is_wrapped(text: &str, wrappers: Wrappers) -> bool {
+/// Whether `text` shows a value that no order reaches in a column of `engine` without one type.
+fn is_wrapped(text: &str, engine: Option<Engine>) -> bool {
     let within = |&(start, end): &(&str, &str)| match end {
         "" => text == start,
         end => text.starts_with(start) && text.ends_with(end),
     };
-    wrappers.iter().any(within)
+    wrappers(engine).iter().any(within) || engine == Some(Engine::Surrealdb) && is_record(text)
+}
+
+/// Whether `text` reads as a SurrealDB record such as `person:ann` or `⟨my table⟩:⟨a b⟩`. A
+/// string of that shape reads the same, since cells carry no type.
+fn is_record(text: &str) -> bool {
+    let quoted = |mark, end| {
+        text.starts_with(mark)
+            .then(|| text.split_once(end))
+            .flatten()
+    };
+    let key = if let Some((_, key)) = quoted('⟨', "⟩:").or_else(|| quoted('`', "`:")) {
+        key
+    } else {
+        match text.split_once(':') {
+            Some((table, key)) if is_identifier(table) => key,
+            _ => return false,
+        }
+    };
+    is_identifier(key) || key.parse::<i64>().is_ok() || {
+        let opens = ["⟨", "`", "[", "{", "u'"];
+        opens.iter().any(|open| key.starts_with(open))
+    }
 }
 
 /// A timestamp's text without the `Z` that marks it as UTC.
@@ -556,8 +588,8 @@ pub struct CellTest {
     kind: Kind,
     form: Form,
     ask: Ask,
-    /// The cells an order passes over, in a column that can hold values of several types.
-    unordered: Wrappers,
+    /// The engine whose wrapped values an order passes over; None in a column of one type.
+    mixed: Option<Engine>,
 }
 
 impl CellTest {
@@ -574,16 +606,13 @@ impl CellTest {
     ) -> Result<CellTest, FilterTextError> {
         let kind = Kind::of(column, engine);
         let form = Form::of(column, engine, kind);
-        let unordered = match kind {
-            Kind::Loose => wrappers(engine),
-            Kind::Bool | Kind::Bytes | Kind::Number { .. } | Kind::Text { .. } => &[],
-        };
+        let mixed = engine.filter(|_| kind == Kind::Loose);
         let ready = |ask| {
             Ok(CellTest {
                 kind,
                 form,
                 ask,
-                unordered,
+                mixed,
             })
         };
         let (op, value) = match test {
@@ -638,7 +667,7 @@ impl CellTest {
             Ask::Contains(needle) => folded(text).contains(needle.as_str()),
             Ask::Bool { op, value } => boolean(text).is_some_and(|cell| op.holds(cell.cmp(value))),
             // These engines order values of one type only, and the one asked for is none of these.
-            Ask::Cmp { op, .. } if op.orders() && is_wrapped(text, self.unordered) => false,
+            Ask::Cmp { op, .. } if op.orders() && is_wrapped(text, self.mixed) => false,
             Ask::Cmp { op, value, number } => {
                 op.holds(self.order(text, stored_number, value, number.as_ref()))
             }
