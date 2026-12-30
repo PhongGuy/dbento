@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use dbento_core::{
     ApprovalTarget, ConnectError, History, HistoryEntry, HistoryOutcome, Secret, SessionOptions,
-    SshEnv, SshHome, StatePaths, Workspace, connect, ssh_warnings,
+    SshEnv, SshHome, StatePaths, Workspace, connect, login_warnings, ssh_warnings,
 };
 use dbento_testkit::{CANARY_SECRET, canary_fields, canary_toml, closed_port, holds_canary};
 
@@ -45,6 +45,8 @@ impl Canaries {
     async fn texts(&self) -> Vec<String> {
         let ws = self.workspace();
         let mut texts = ssh_warnings(&ws, &self.home());
+        let told = login_warnings(&ws, true);
+        texts.extend(told.iter().map(|w| format!("{w}\n{w:?}")));
         for field in canary_fields(self.port) {
             let conn = ws.declared(&field.name).unwrap();
             texts.push(format!("{}: {}", field.name, conn.display_target()));
@@ -90,6 +92,10 @@ async fn no_field_leaks_its_canary() {
     assert!(texts.len() > canary_fields(port).len(), "{texts:?}");
     let leaks: Vec<&String> = texts.iter().filter(|t| holds_canary(t)).collect();
     assert!(leaks.is_empty(), "{leaks:#?}");
+    for field in canary_fields(port) {
+        let told = format!("connection `{}`: `{}` ", field.name, field.key);
+        assert!(texts.iter().any(|t| t.starts_with(&told)), "{told}");
+    }
     for name in ["region: ", "access-key-id: "] {
         assert!(
             (texts.iter()).any(|t| t.starts_with(name) && t.contains("could not connect")),

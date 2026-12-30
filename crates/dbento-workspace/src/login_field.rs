@@ -23,7 +23,8 @@ impl LoginField {
         self.key
     }
 
-    /// Whether the text can hardly be anything but a login. A `:` in a user is legal, so it is not.
+    /// Whether the text can hardly be anything but a login. A user may hold a `:`, and a folder's
+    /// name anything at all, so neither is sure.
     pub fn is_sure(self) -> bool {
         self.sure
     }
@@ -181,7 +182,7 @@ impl ConnectionConfig {
             .filter(|(kind, _, texts)| texts(self).into_iter().any(|t| holds_login(*kind, t)))
             .map(|(kind, key, _)| LoginField {
                 key,
-                sure: !matches!(kind, FieldKind::User | FieldKind::Uri),
+                sure: *key != "folder" && !matches!(kind, FieldKind::User | FieldKind::Uri),
             })
             .collect()
     }

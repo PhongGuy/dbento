@@ -70,7 +70,7 @@ fn each_field_is_told_by_its_key() {
     let cases = [
         (
             format!("{PG}host = \"app:hunter2@db\"\ndatabase = \"u:hunter2@h\"\nuser = \"a:hunter2\"\nsettings = {{ application_name = \"password=hunter2\", work_mem = \"u:hunter2@h\" }}\nfolder = \"u:hunter2@h\"\n"),
-            vec!["host", "user?", "database", "settings", "folder"],
+            vec!["host", "user?", "database", "settings", "folder?"],
         ),
         (
             format!("{PG}{server}proxy = {{ type = \"socks5\", host = \"u:hunter2@p\", port = 1 }}\n"),
