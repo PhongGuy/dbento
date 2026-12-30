@@ -20,6 +20,7 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+use toml::de::{DeString, DeTable, DeValue};
 
 /// The database engine a connection talks to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,7 +501,8 @@ pub enum OpenError {
         "`{key}`: passwords never go in dbento.toml; store it with `dbento secret set <connection>`"
     )]
     Password {
-        /// The dotted path of the key.
+        /// The dotted path of the key; a name in it that may hold a login reads
+        /// `(withheld, line N)`.
         key: String,
     },
     /// The `dbento` format version is not one this build reads.
@@ -512,7 +514,7 @@ pub enum OpenError {
     /// A connection name has characters outside `[A-Za-z0-9_-]`.
     #[error("connection name `{name}` must match [A-Za-z0-9_-]+")]
     InvalidName {
-        /// The rejected name, or `(withheld)` where it may hold a login.
+        /// The rejected name, or `(withheld, line N)` where it may hold a login.
         name: String,
     },
     /// A connection's keys are inconsistent for its engine.
@@ -526,7 +528,7 @@ pub enum OpenError {
     /// A `[folders]` table has a bad path or colour.
     #[error("folder `{folder}`: {message}")]
     InvalidFolder {
-        /// The folder key as written, or `(withheld)` where it may hold a login.
+        /// The folder key as written, or `(withheld, line N)` where it may hold a login.
         folder: String,
         /// What is wrong.
         message: String,
@@ -1237,16 +1239,35 @@ fn toml_reason(text: &str, error: &toml::de::Error) -> String {
         None => message,
     };
     match error.span() {
-        Some(span) => {
-            let line = text
-                .bytes()
-                .take(span.start)
-                .filter(|b| *b == b'\n')
-                .count()
-                + 1;
-            format!("line {line}: {message}")
-        }
+        Some(span) => format!("line {}: {message}", line_at(text, span.start)),
         None => message,
+    }
+}
+
+/// The line of `text`, from 1, that holds byte `at`.
+fn line_at(text: &str, at: usize) -> usize {
+    text.bytes().take(at).filter(|b| *b == b'\n').count() + 1
+}
+
+/// The written `key` as an error may name it; a withheld one keeps its line, so it can be found.
+fn shown_key(text: &str, key: &toml::Spanned<DeString<'_>>) -> String {
+    match refused_text(key.get_ref()) {
+        shown if shown == WITHHELD => {
+            format!("(withheld, line {})", line_at(text, key.span().start))
+        }
+        shown => shown.into_owned(),
+    }
+}
+
+/// The key `name` of the top-level table `table`, as [`shown_key`] says it.
+fn shown_name(text: &str, root: &DeTable<'_>, table: &str, name: &str) -> String {
+    let key = root
+        .get(table)
+        .and_then(|t| t.get_ref().as_table())
+        .and_then(|t| t.get_key_value(name));
+    match key {
+        Some((key, _)) => shown_key(text, key),
+        None => refused_text(name).into_owned(),
     }
 }
 
@@ -1343,7 +1364,10 @@ impl Workspace {
                 ));
             }
         }
-        if let Some(key) = find_password(&toml::Value::Table(table), "") {
+        // Read again with each key's place, which the untyped table does not keep.
+        let spanned = DeTable::parse(text).map_err(|e| parse(toml_reason(text, &e)))?;
+        let root = spanned.get_ref();
+        if let Some(key) = password_in(text, root, "") {
             return Err(OpenError::Password { key });
         }
 
@@ -1351,7 +1375,7 @@ impl Workspace {
         let mut declared = BTreeMap::new();
         for (key, folder) in raw.folders {
             let invalid = |message: String| OpenError::InvalidFolder {
-                folder: refused_text(&key).into_owned(),
+                folder: shown_name(text, root, "folders", &key),
                 message,
             };
             let path = parse_written(&key).map_err(|e| invalid(format!("{e}")))?;
@@ -1366,6 +1390,11 @@ impl Workspace {
         }
         let mut connections = Vec::new();
         for (name, conn) in raw.connections {
+            if !valid_name(&name) {
+                return Err(OpenError::InvalidName {
+                    name: shown_name(text, root, "connections", &name),
+                });
+            }
             connections.push(ConnectionConfig::build(name, conn, &canonical)?);
         }
 
@@ -1865,28 +1894,34 @@ fn collect_queries(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> std::io::
     Ok(())
 }
 
-/// Dotted path of the first key named `password` at any depth.
-fn find_password(value: &toml::Value, prefix: &str) -> Option<String> {
+/// Dotted path of the first key named `password` at any depth of `table`.
+fn password_in(text: &str, table: &DeTable<'_>, prefix: &str) -> Option<String> {
+    table.iter().find_map(|(key, value)| {
+        let shown = shown_key(text, key);
+        let path = if prefix.is_empty() {
+            shown
+        } else {
+            format!("{prefix}.{shown}")
+        };
+        if key.get_ref().eq_ignore_ascii_case("password") {
+            Some(path)
+        } else {
+            password_below(text, value.get_ref(), &path)
+        }
+    })
+}
+
+fn password_below(text: &str, value: &DeValue<'_>, path: &str) -> Option<String> {
     match value {
-        toml::Value::Table(t) => t.iter().find_map(|(k, v)| {
-            let shown = refused_text(k);
-            let path = if prefix.is_empty() {
-                shown.into_owned()
-            } else {
-                format!("{prefix}.{shown}")
-            };
-            if k.eq_ignore_ascii_case("password") {
-                Some(path)
-            } else {
-                find_password(v, &path)
-            }
-        }),
-        toml::Value::Array(a) => a.iter().find_map(|v| find_password(v, prefix)),
-        toml::Value::String(_)
-        | toml::Value::Integer(_)
-        | toml::Value::Float(_)
-        | toml::Value::Boolean(_)
-        | toml::Value::Datetime(_) => None,
+        DeValue::Table(t) => password_in(text, t, path),
+        DeValue::Array(a) => a
+            .iter()
+            .find_map(|v| password_below(text, v.get_ref(), path)),
+        DeValue::String(_)
+        | DeValue::Integer(_)
+        | DeValue::Float(_)
+        | DeValue::Boolean(_)
+        | DeValue::Datetime(_) => None,
     }
 }
 
@@ -2023,12 +2058,8 @@ pub fn timeout_in_range(d: Duration) -> bool {
 }
 
 impl ConnectionConfig {
+    // `name` is a valid one, so any message may quote it.
     fn build(name: String, raw: RawConnection, dir: &Path) -> Result<Self, OpenError> {
-        if !valid_name(&name) {
-            return Err(OpenError::InvalidName {
-                name: refused_text(&name).into_owned(),
-            });
-        }
         let invalid = |message: String| OpenError::Invalid {
             connection: name.clone(),
             message,

@@ -118,27 +118,67 @@ fn an_auth_level_and_a_bad_unit_keep_a_login_to_themselves() {
 }
 
 #[test]
-fn a_login_as_a_name_is_withheld() {
+fn a_login_as_a_name_is_withheld_and_told_by_its_line() {
     for login in LOGINS {
-        let name = told(&format!("[connections.\"{login}\"]\nengine = \"sqlite\"\n"));
-        assert!(name.contains("connection name `(withheld)`"), "{name}");
-        let folder = told(&format!("[folders.\"{login}\"]\ncolor = \"pink\"\n"));
+        // The lines before the name make its line more than the first possible one.
+        let name = told(&format!(
+            "{PG}[connections.\"{login}\"]\nengine = \"sqlite\"\n"
+        ));
+        assert_eq!(
+            name,
+            "connection name `(withheld, line 7)` must match [A-Za-z0-9_-]+"
+        );
+        let folder = told(&format!("{PG}[folders.\"{login}\"]\ncolor = \"pink\"\n"));
         // The URL's `//` is refused before the colour.
         let why = if login.contains("//") {
             "folder path `(withheld)` has an empty segment"
         } else {
             "unknown color `pink`"
         };
-        assert_eq!(folder, format!("folder `(withheld)`: {why}"));
+        assert_eq!(folder, format!("folder `(withheld, line 7)`: {why}"));
         let folder = told(&format!("[folders.\"{login}//x\"]\n"));
-        assert!(folder.contains("has an empty segment"), "{folder}");
-        // A key under such a name still says which key is wrong.
-        let key = told(&format!("[connections.\"{login}\"]\npassword = \"x\"\n"));
-        assert!(key.contains("`connections.(withheld).password`"), "{key}");
-        let port = told(&format!(
-            "[connections.\"{login}\"]\nengine = \"mysql\"\nport = \"x\"\n"
+        assert_eq!(
+            folder,
+            "folder `(withheld, line 2)`: folder path `(withheld)` has an empty segment"
+        );
+    }
+}
+
+#[test]
+fn a_password_key_under_a_withheld_name_is_told_by_the_names_line() {
+    for login in LOGINS {
+        let key = told(&format!(
+            "{PG}[connections.\"{login}\"]\na = 1\npassword = \"x\"\n"
         ));
-        assert!(port.contains("line 4: "), "{port}");
+        assert!(
+            key.starts_with("`connections.(withheld, line 7).password`: "),
+            "{key}"
+        );
+        // Below an inline table and a list, where the name shares its line with the key.
+        let deep = told(&format!(
+            "{PG}a = [1, {{ \"{login}\" = {{ Password = 1 }} }}]\n"
+        ));
+        assert!(
+            deep.starts_with("`connections.prod.a.(withheld, line 7).Password`: "),
+            "{deep}"
+        );
+    }
+}
+
+#[test]
+fn a_bad_key_under_a_withheld_name_is_told_by_its_line() {
+    for login in LOGINS {
+        for (rest, line) in [
+            ("engine = \"mysql\"\nport = \"x\"\n", "line 9: "),
+            ("engine = \"mysql\"\nhots = \"x\"\n", "line 9: "),
+            // A missing key has no line of its own, so the table's is told.
+            ("path = \"x\"\n", "line 7: "),
+        ] {
+            let text = told(&format!("{PG}[connections.\"{login}\"]\n{rest}"));
+            assert!(text.contains(line), "{rest}: {text}");
+        }
+        let text = told(&format!("{PG}[folders.\"{login}\"]\ncolour = \"red\"\n"));
+        assert!(text.contains("line 8: "), "{text}");
     }
 }
 

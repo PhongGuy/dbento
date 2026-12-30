@@ -505,8 +505,9 @@ No error message quotes the value of a libsql `url` either.
 
 Any other text an error quotes from the file, such as an unknown engine, key or colour, is replaced
 by `(withheld)` where it may hold a login: with a `:` or an `@` in it, `%3A` and `%40` included, or a
-password set by name, as in `pwd=x`. That covers the `name`, `folder` and `key` of an error too. A
-withheld entry of `databases` or `ai.hidden` is named by its place in the list. An entry of `ssh.jump`
+password set by name, as in `pwd=x`. That covers the `name`, `folder` and `key` of an error too:
+there a withheld part also gives its line, as in `(withheld, line 7)`. A withheld
+entry of `databases` or `ai.hidden` is named by its place in the list. An entry of `ssh.jump`
 is always named that way, and neither a refused Redis `database` nor a value of the wrong type is ever
 quoted.
 
