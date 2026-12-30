@@ -80,8 +80,9 @@ fn a_query_kept_here_by_the_name_of_its_folder(cx: &mut TestAppContext) {
     let s = team_started(cx, &fx);
     ask(cx, &s);
     let said = "queries/trade-journal/a.sql stays on this machine for now. It was left out of the \
-                sync until now. Dbento keeps queries/trade-journal/ here because its name ends like \
-                a database file. Renaming the folder ends this question. Share it with the team, or \
+                sync until now. Dbento keeps queries/trade-journal/ here because its name looks \
+                like that of a private file, such as a database or a key. If you rename the folder, \
+                its queries go to the team. Share it with the team, or \
                 keep it here?";
     assert_eq!(text(cx, &s).as_deref(), Some(said));
     assert!(!present(cx, s.win, "team-left-out"), "told once");

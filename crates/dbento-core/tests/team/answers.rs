@@ -1037,9 +1037,9 @@ mod named {
         assert_eq!(
             question(&sb, &w).to_string(),
             "queries/trade-journal/a.sql stays on this machine for now. It was left out of the sync \
-             until now. Dbento keeps queries/trade-journal/ here because its name ends like a \
-             database file. Renaming the connection ends this question. Share it with the team, or \
-             keep it here?"
+             until now. Dbento keeps queries/trade-journal/ here because its name looks like \
+             that of a private file, such as a database or a key. After you rename the connection, \
+             new queries there sync as usual. Share it with the team, or keep it here?"
         );
         assert_eq!(question(&sb, &w).add_command(), "git add -f");
         // The folder that counts is the one with the name, not the one the query is in.
@@ -1058,8 +1058,10 @@ mod named {
             question(&sb, &w).to_string(),
             "3 files stay on this machine for now: queries/pg/old-wal/c.sql, \
              queries/trade-journal/a.sql and 1 more. They were left out of the sync until now. \
-             Dbento keeps queries/pg/old-wal/ and 1 more folder here because their names end like a \
-             database file. Renaming them ends this question. Share them with the team, or keep \
+             Dbento keeps queries/pg/old-wal/ and 1 more folder here because their names look like \
+             those of private files, such as databases or keys. After you rename the connection of \
+             queries/trade-journal/, new queries there sync as usual. If you rename \
+             queries/pg/old-wal/, its queries go to the team. Share them with the team, or keep \
              them here?"
         );
         assert_eq!(
@@ -1088,6 +1090,22 @@ mod named {
         stays(&sb, &w, &[]);
         write(&w, "queries/trade-journal/later.sql", "later\n");
         stays(&sb, &w, &["queries/trade-journal/later.sql"]);
+    }
+
+    #[test]
+    fn the_folder_of_a_listed_database_is_no_folder_to_rename() {
+        let sb = Sandbox::new();
+        let w = ruled(&sb, JOIN);
+        write(
+            &w,
+            "dbento.toml",
+            &CONNECTIONS.replace("\"app\"", "\"app-wal\""),
+        );
+        write(&w, "queries/srv/app-wal/a.sql", "one\n");
+        stays(&sb, &w, &["queries/srv/app-wal/a.sql"]);
+        let said = question(&sb, &w).to_string();
+        let why = "It is for a database of the connection srv, so leave its name.";
+        assert!(said.contains(why) && !said.contains("rename"), "{said}");
     }
 
     /// Puts something else in the place of the query [`J`]: a folder, a link or a repository.

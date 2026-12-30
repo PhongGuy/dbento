@@ -521,10 +521,21 @@ enum Stand {
     Unsent,
 }
 
-/// Folders that Dbento keeps here since their names end like a database file, each with a `/` at its
-/// end and whether it is a connection's own.
+/// Whose queries a folder is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// A connection's own, which gets a new name with it.
+    Connection,
+    /// A database's that a connection names, so its name is not the user's to choose.
+    Database,
+    /// None that Dbento knows of.
+    Nobody,
+}
+
+/// Folders that Dbento keeps here since their names match one of [`super::ALWAYS_LOCAL`], each with a
+/// `/` at its end.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Named(BTreeMap<String, bool>);
+struct Named(BTreeMap<String, Owner>);
 
 impl Named {
     /// Those of `files` in the workspace `dir`.
@@ -534,41 +545,96 @@ impl Named {
             return Named::default();
         }
         let common = Common::of(dir);
-        let is_connection = |folder: &[u8]| common.connections.contains(&folded(folder));
+        let owner = |folder: &[u8]| {
+            let folder = folded(folder);
+            if common.connections.contains(&folder) {
+                Owner::Connection
+            } else if common.has(&folder) {
+                Owner::Database
+            } else {
+                Owner::Nobody
+            }
+        };
         let all = folders.into_iter();
-        Named(all.map(|f| (shown(f), is_connection(f))).collect())
+        Named(all.map(|f| (shown(f), owner(f))).collect())
+    }
+
+    /// Those of `owner`: how many there are, and a name for them all.
+    fn those_of(&self, owner: Owner) -> (usize, String) {
+        let those = self.0.iter().filter(|(_, is)| **is == owner);
+        let names: Vec<String> = those.map(|(name, _)| name.clone()).collect();
+        let more = match names.len() {
+            0 => return (0, String::new()),
+            1 => "",
+            2 => " folder",
+            _ => " folders",
+        };
+        (names.len(), first(&names, 1) + more)
     }
 }
 
-/// Why they stay and how to end the question, or nothing where there are none.
+/// Why they stay and what a rename does, or nothing where there are none.
 impl fmt::Display for Named {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<String> = self.0.keys().cloned().collect();
-        let named = match names.len() {
+        let all = first(&names, 1);
+        match names.len() {
             0 => return Ok(()),
-            1 => first(&names, 1),
-            2 => format!("{} folder", first(&names, 1)),
-            _ => format!("{} folders", first(&names, 1)),
+            1 => write!(
+                f,
+                "Dbento keeps {all} here because its name looks like that of a private file, such as \
+                 a database or a key. "
+            )?,
+            n => write!(
+                f,
+                "Dbento keeps {all} folder{} here because their names look like those of private \
+                 files, such as databases or keys. ",
+                if n == 2 { "" } else { "s" }
+            )?,
+        }
+        // With one kind alone there is no need to name them again.
+        let (n, those) = self.those_of(Owner::Connection);
+        let of = match n {
+            0 => None,
+            _ if n < names.len() => Some(format!("the connection of {those}")),
+            1 => Some("the connection".to_owned()),
+            _ => Some("a connection".to_owned()),
         };
-        let is_one = names.len() == 1;
-        let ends = if is_one {
-            "its name ends"
-        } else {
-            "their names end"
+        if let Some(of) = of {
+            write!(
+                f,
+                "After you rename {of}, new queries there sync as usual. "
+            )?;
+        }
+        let (n, those) = self.those_of(Owner::Nobody);
+        let folder = match n {
+            0 => None,
+            1 if names.len() == 1 => Some("the folder"),
+            1 => Some(&*those),
+            _ => Some("one of these folders"),
         };
-        let any = |is: bool| self.0.values().any(|connection| *connection == is);
-        let what = match (any(true), any(false)) {
-            (true, true) => "them",
-            (true, false) if is_one => "the connection",
-            (true, false) => "their connections",
-            (false, _) if is_one => "the folder",
-            (false, _) => "the folders",
-        };
-        write!(
-            f,
-            "Dbento keeps {named} here because {ends} like a database file. Renaming {what} ends \
-             this question. "
-        )
+        if let Some(folder) = folder {
+            write!(f, "If you rename {folder}, its queries go to the team. ")?;
+        }
+        let (n, those) = self.those_of(Owner::Database);
+        let it = if names.len() == 1 { "It" } else { &those };
+        match n {
+            0 => Ok(()),
+            1 => {
+                let of = those.split('/').nth(1).unwrap_or_default();
+                write!(
+                    f,
+                    "{it} is for a database of the connection {of}, so leave its name. "
+                )
+            }
+            _ if n == names.len() => {
+                f.write_str("They are for databases of your connections, so leave their names. ")
+            }
+            _ => write!(
+                f,
+                "{those} are for databases of your connections, so leave their names. "
+            ),
+        }
     }
 }
 
@@ -1682,43 +1748,69 @@ mod tests {
     }
 
     #[test]
-    fn the_question_says_which_names_keep_files_here_and_what_ends_that() {
-        let said = |folders: &[(&str, bool)]| {
-            let named = folders.iter().map(|(name, is)| ((*name).to_owned(), *is));
+    fn the_question_says_which_names_keep_files_here_and_what_a_rename_does() {
+        use Owner::{Connection, Database, Nobody};
+        let said = |folders: &[(&str, Owner)]| {
+            let named = folders
+                .iter()
+                .map(|(name, owner)| ((*name).to_owned(), *owner));
             Named(named.collect()).to_string()
         };
-        let (a, b, c) = ("queries/a-wal/", "queries/b-shm/", "queries/c-journal/");
+        let one = "here because its name looks like that of a private file, such as a database or a \
+                   key.";
+        let more = "here because their names look like those of private files, such as databases or \
+                    keys.";
+        let (a, b, c) = ("queries/a-wal/", "queries/b.key/", "queries/srv/c-journal/");
         for (folders, text) in [
-            (&[][..], ""),
+            (&[][..], String::new()),
             (
-                &[(c, true)],
-                "Dbento keeps queries/c-journal/ here because its name ends like a database file. \
-                 Renaming the connection ends this question. ",
+                &[(a, Connection)],
+                format!(
+                    "Dbento keeps {a} {one} After you rename the connection, new queries there sync \
+                     as usual. "
+                ),
             ),
             (
-                &[(c, false)],
-                "Dbento keeps queries/c-journal/ here because its name ends like a database file. \
-                 Renaming the folder ends this question. ",
+                &[(b, Nobody)],
+                format!(
+                    "Dbento keeps {b} {one} If you rename the folder, its queries go to the team. "
+                ),
             ),
             (
-                &[(a, true), (b, true)],
-                "Dbento keeps queries/a-wal/ and 1 more folder here because their names end like a \
-                 database file. Renaming their connections ends this question. ",
+                &[(c, Database)],
+                format!(
+                    "Dbento keeps {c} {one} It is for a database of the connection srv, so leave its \
+                     name. "
+                ),
             ),
             (
-                &[(a, true), (b, true), (c, true)],
-                "Dbento keeps queries/a-wal/ and 2 more folders here because their names end like a \
-                 database file. Renaming their connections ends this question. ",
+                &[(a, Connection), (b, Connection)],
+                format!(
+                    "Dbento keeps {a} and 1 more folder {more} After you rename a connection, new \
+                     queries there sync as usual. "
+                ),
             ),
             (
-                &[(a, false), (b, false), (c, false)],
-                "Dbento keeps queries/a-wal/ and 2 more folders here because their names end like a \
-                 database file. Renaming the folders ends this question. ",
+                &[(a, Nobody), (b, Nobody), (c, Nobody)],
+                format!(
+                    "Dbento keeps {a} and 2 more folders {more} If you rename one of these folders, \
+                     its queries go to the team. "
+                ),
             ),
             (
-                &[(a, false), (b, true)],
-                "Dbento keeps queries/a-wal/ and 1 more folder here because their names end like a \
-                 database file. Renaming them ends this question. ",
+                &[(a, Database), (c, Database)],
+                format!(
+                    "Dbento keeps {a} and 1 more folder {more} They are for databases of your \
+                     connections, so leave their names. "
+                ),
+            ),
+            (
+                &[(a, Connection), (b, Nobody), (c, Database)],
+                format!(
+                    "Dbento keeps {a} and 2 more folders {more} After you rename the connection of \
+                     {a}, new queries there sync as usual. If you rename {b}, its queries go to the \
+                     team. {c} is for a database of the connection srv, so leave its name. "
+                ),
             ),
         ] {
             assert_eq!(said(folders), text);
