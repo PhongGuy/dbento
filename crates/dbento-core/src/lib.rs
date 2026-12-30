@@ -19,7 +19,10 @@ pub use file_open::{
 #[doc(hidden)]
 pub use dbento_workspace::file_look;
 #[doc(hidden)]
-pub use dbento_workspace::{LandError, Landing, Over, busy_hint, refuse_database};
+pub use dbento_workspace::{
+    FieldKind as LoginFieldKind, LandError, Landing, Over, busy_hint, refuse_database,
+    shown as shown_field, shown_login,
+};
 
 mod folder;
 pub use folder::{FolderPath, FolderPathError, WorkspaceItem};

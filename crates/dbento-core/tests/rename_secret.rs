@@ -635,3 +635,24 @@ fn a_failed_write_keeps_the_old_entry() {
     assert!(apply_proxy_follow(&deleting, &f, Some(&Secret::new("new"))).is_err());
     assert_eq!(value(&deleting, &target(&bob, "a")).as_deref(), Some("new"));
 }
+
+#[test]
+fn a_rename_note_masks_both_logins() {
+    let (old, new, r) = tunnel_rename("ops:hunter2", "dev:hunter3");
+    let (_d, home) = ssh_home("");
+    let store = MemoryStore::new();
+    let moved = dbento_core::adopt_ssh_secrets(&store, &old, &new, &r, &home).unwrap();
+    let dbento_core::SshPasswordMove::Kept { message } = &moved.password else {
+        panic!("{:?}", moved.password);
+    };
+    assert!(
+        message.contains("it logged in as (withheld)@jump:22, `b` as (withheld)@jump:22"),
+        "{message}"
+    );
+    let flagged = renames(
+        &pg("a", "h", "u:hunter2", "d", ""),
+        &pg("b", "h", "u:hunter2", "d", ""),
+    );
+    assert_eq!(flagged[0].from_target, "(withheld)@h:5432/d");
+    assert_eq!(flagged[0].to_target, "(withheld)@h:5432/d");
+}

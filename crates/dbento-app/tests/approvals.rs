@@ -2464,3 +2464,20 @@ fn an_unlimited_merge_says_so_in_the_dialog(cx: &mut TestAppContext) {
         &[Unguarded::MergeWithoutCondition]
     ));
 }
+
+#[gpui_kit::test]
+fn the_dialog_names_the_connection_of_a_masked_target(cx: &mut TestAppContext) {
+    let s = started(cx, FLAGGED);
+    file(&s, "shop", "DELETE FROM t WHERE a = 1", vec![], 1);
+    tick(cx);
+    assert_eq!(
+        label_of(cx, s.win, "approval-connection").as_deref(),
+        Some("shop \u{B7} DELETE")
+    );
+    assert_eq!(
+        label_of(cx, s.win, "approval-target").as_deref(),
+        Some("u@h:5432/(withheld) (withheld: `database` of `shop` in dbento.toml)")
+    );
+}
+
+const FLAGGED: &str = "dbento = 1\n[connections.shop]\nengine = \"postgres\"\nhost = \"h\"\nuser = \"u\"\ndatabase = \"app:hunter2@h\"\n";

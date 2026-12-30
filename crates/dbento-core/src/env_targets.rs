@@ -12,8 +12,10 @@ use crate::secrets::{
 };
 use crate::ssh::{ResolvedSsh, SshHop, replace_file};
 use crate::workspace::{ConnectionConfig, Engine, SecretPin, SecretSource, TlsMode};
+use dbento_workspace::{FieldKind, shown as masked, shown_login};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -47,12 +49,21 @@ impl TargetDigest {
 }
 
 /// Where an environment secret is about to be sent: the tagged pin that is digested, and a
-/// readable form for messages.
+/// readable form for messages, where a field that may hold a login is withheld. `Debug` prints
+/// only the readable form.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnvTarget {
     tagged: String,
     readable: String,
+}
+
+impl fmt::Debug for EnvTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvTarget")
+            .field("readable", &self.readable)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EnvTarget {
@@ -62,7 +73,7 @@ impl EnvTarget {
     pub fn database(conn: &ConnectionConfig, ca: Option<&CaPem>) -> Result<EnvTarget, SecretError> {
         let mut readable = format!("{} {}", conn.engine_label(), conn.display_target());
         if let Some(ssh) = conn.ssh() {
-            readable.push_str(&format!(" via {}", ssh.host()));
+            readable.push_str(&format!(" via {}", masked(FieldKind::SshHost, ssh.host())));
             if let Some(port) = ssh.port() {
                 readable.push_str(&format!(":{port}"));
             }
@@ -70,7 +81,7 @@ impl EnvTarget {
             readable.push_str(&format!(
                 " through {}://{}:{}",
                 proxy.kind.name(),
-                bracketed(&proxy.host),
+                bracketed(&masked(FieldKind::Host, &proxy.host)),
                 proxy.port
             ));
         }
@@ -92,9 +103,10 @@ impl EnvTarget {
             return Ok(None);
         };
         let readable = format!(
-            "{} {} as AI login {user}{}",
+            "{} {} as AI login {}{}",
             conn.engine_label(),
             conn.display_target(),
+            masked(FieldKind::User, user),
             tls_suffix(conn, ca)
         );
         Ok(Some(EnvTarget {
@@ -126,9 +138,10 @@ impl EnvTarget {
         Some(EnvTarget {
             tagged: format!("db:{}", pin.as_str()),
             readable: shown(&format!(
-                "{} {} as AI login {user}",
+                "{} {} as AI login {}",
                 conn.engine_label(),
-                conn.display_target()
+                conn.display_target(),
+                masked(FieldKind::User, user)
             )),
         })
     }
@@ -148,7 +161,7 @@ impl EnvTarget {
         let login = resolved.login();
         EnvTarget {
             tagged: format!("ssh:{login}"),
-            readable: shown(&format!("ssh {login}")),
+            readable: shown(&format!("ssh {}", shown_login(&login))),
         }
     }
 
@@ -158,16 +171,17 @@ impl EnvTarget {
         let login = hop.login();
         EnvTarget {
             tagged: format!("ssh:{login}"),
-            readable: shown(&format!("ssh jump {login}")),
+            readable: shown(&format!("ssh jump {}", shown_login(&login))),
         }
     }
 
     /// The proxy a proxy password logs in to; `None` without a proxy user.
     pub fn proxy(conn: &ConnectionConfig) -> Option<EnvTarget> {
-        let login = conn.proxy()?.login()?;
+        let proxy = conn.proxy()?;
+        let login = proxy.login()?;
         Some(EnvTarget {
             tagged: format!("proxy:{login}"),
-            readable: shown(&format!("proxy {login}")),
+            readable: shown(&format!("proxy {}", proxy.shown_login()?)),
         })
     }
 

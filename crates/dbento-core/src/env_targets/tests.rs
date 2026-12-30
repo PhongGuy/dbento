@@ -265,3 +265,46 @@ fn a_readable_target_shows_hidden_characters_escaped_and_keeps_its_digest() {
     );
     assert_eq!(t.digest(), TargetDigest::of(&format!("ssh:ops@{host}:22")));
 }
+
+#[test]
+fn a_readable_target_masks_a_login_and_keeps_its_digest() {
+    let body = |host: &str, via: &str| {
+        let text = format!(
+            "dbento = 1\n[connections.prod]\nengine = \"postgres\"\nhost = \"{host}\"\ndatabase = \"d\"\nuser = \"u:hunter2\"\nai = {{ user = \"bot:hunter2\" }}\n{via}\n"
+        );
+        let w = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text);
+        w.unwrap().declared("prod").unwrap().clone()
+    };
+    let tunnelled = body("h", "ssh = { host = \"o:hunter2@b\", port = 23 }");
+    let proxied = body(
+        "h",
+        "proxy = { type = \"http\", host = \"o:hunter2@p\", port = 1, user = \"me@corp\" }",
+    );
+    let database = |c| EnvTarget::database(c, None).unwrap();
+    assert_eq!(
+        database(&tunnelled).readable(),
+        "postgres (withheld)@h:5432/d via (withheld):23 [tls verify]"
+    );
+    assert_eq!(
+        database(&proxied).readable(),
+        "postgres (withheld)@h:5432/d through http://(withheld):1 [tls verify]"
+    );
+    let ai = EnvTarget::ai(&tunnelled, None).unwrap().unwrap();
+    assert_eq!(
+        ai.readable(),
+        "postgres (withheld)@h:5432/d as AI login (withheld) [tls verify]"
+    );
+    // A proxy user may hold an `@` of its own, which is no login.
+    let proxy = EnvTarget::proxy(&proxied).unwrap();
+    assert_eq!(proxy.readable(), "proxy http://me@corp@(withheld):1");
+    assert_eq!(
+        proxy.digest(),
+        TargetDigest::of("proxy:http://me@corp@[o:hunter2@p]:1")
+    );
+    let jump = EnvTarget::jump(&hop("j", "o:hunter2", "j", 22));
+    assert_eq!(jump.readable(), "ssh jump (withheld)@j:22");
+    assert_eq!(jump.digest(), TargetDigest::of("ssh:o:hunter2@j:22"));
+    for t in [database(&tunnelled), database(&proxied), ai, proxy, jump] {
+        assert!(!format!("{t:?}").contains("hunter2"), "{t:?}");
+    }
+}
