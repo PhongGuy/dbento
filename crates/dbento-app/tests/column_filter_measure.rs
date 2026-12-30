@@ -1,6 +1,6 @@
 //! The longest single blocks of the main thread under column filters over many loaded rows; run
 //! by hand on a release build.
-use crate::support::filter::{FIELD, open_field};
+use crate::support::filter::{FIELD, open_field, pane};
 use crate::support::loaded_filter::{narrow, rest, shown};
 use crate::support::{Opened, batches, click_id, opened};
 use dbento_app::runner::Event;
@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 const ROWS: u64 = 500_000;
 const REPEATS: usize = 20;
+/// How many large batches come at once, and how often. Each time adds some 10,000 rows.
 const BURST: usize = 10;
+const BURSTS: usize = 10;
+const SORTS: usize = 5;
 /// The longest the main thread may be kept in one frame.
 const FRAME: Duration = Duration::from_micros(6_900);
 /// The columns of [`rows`] after `k`, which stands in no order and is the one sorted by.
@@ -33,27 +36,39 @@ fn rows(first: u64, count: u64, chars: usize) -> String {
     )
 }
 
-/// Prints the median and the worst of `times`; a missed budget is said and stops nothing.
-fn report(what: &str, mut times: Vec<Duration>) {
+/// Prints the median and the worst of `times`, and `verdict` of the worst.
+fn line(what: &str, mut times: Vec<Duration>, verdict: impl Fn(Duration) -> &'static str) {
     times.sort();
-    let Some(worst) = times.last() else {
-        return println!("{what:<54} no sample");
+    let Some(&worst) = times.last() else {
+        return println!("{what:<58} no sample");
     };
-    let median = times[times.len() / 2];
-    let verdict = if *worst > FRAME { "OVER" } else { "ok" };
     println!(
-        "{what:<54} n {:>3}  median {median:>9.3?}  worst {worst:>9.3?}  {verdict}",
+        "{what:<58} n {:>3}  median {:>9.3?}  worst {worst:>9.3?}  {}",
         times.len(),
+        times[times.len() / 2],
+        verdict(worst)
     );
 }
 
-/// What the pump does with a batch: the store takes it, and a search is asked for.
-fn pump(m: &mut TabModel, batch: ResultBatch, cx: &mut Context<TabModel>) {
-    m.apply(Event::Batch {
-        run_id: m.run_id(),
-        stmt: 0,
-        batch,
-    });
+/// [`line`] for blocks of the main thread; a missed budget is said and stops nothing.
+fn report(what: &str, times: Vec<Duration>) {
+    line(
+        what,
+        times,
+        |worst| if worst > FRAME { "OVER" } else { "ok" },
+    );
+}
+
+/// One turn of the pump: the store takes all the batches queued, then one search is asked for
+/// and one frame.
+fn pump(m: &mut TabModel, queued: Vec<ResultBatch>, cx: &mut Context<TabModel>) {
+    for batch in queued {
+        m.apply(Event::Batch {
+            run_id: m.run_id(),
+            stmt: 0,
+            batch,
+        });
+    }
     m.search_new(cx);
     cx.notify();
 }
@@ -63,9 +78,7 @@ fn start(cx: &mut TestAppContext, o: &Opened, base: &[ResultBatch], sorted: bool
     o.run(cx, &rows(1, 1, 100));
     o.idle(cx);
     o.model(cx).update(cx, |m, cx| {
-        for batch in base {
-            pump(m, batch.clone(), cx);
-        }
+        pump(m, base.to_vec(), cx);
         if sorted {
             assert!(m.sort_loaded(0, 0, Some(false), cx), "sorted");
         }
@@ -109,40 +122,71 @@ struct Case {
     letter: &'static str,
 }
 
-/// Rows arrive under a filter: one small batch at a time, then ten large ones at once.
-fn arriving(
-    cx: &mut TestAppContext,
-    o: &Opened,
-    (what, case): (&str, &Case),
-    small: &ResultBatch,
-    large: &[ResultBatch],
-) {
+/// Filters by `case`, which about half the rows pass.
+fn filter(cx: &mut TestAppContext, o: &Opened, case: &Case) {
     let m = o.model(cx);
     narrow(cx, &m, 0, case.col, case.whole);
     let half = ROWS * 9 / 20..ROWS * 11 / 20;
     assert!(half.contains(&shown(cx, o)), "{} rows", shown(cx, o));
+}
+
+/// Small batches arrive under a filter, one at a time.
+fn catching_up(cx: &mut TestAppContext, o: &Opened, what: &str, small: &ResultBatch) {
+    let m = o.model(cx);
     let mut lands = Vec::new();
     for _ in 0..REPEATS {
-        m.update(cx, |m, cx| pump(m, small.clone(), cx));
+        m.update(cx, |m, cx| pump(m, vec![small.clone()], cx));
         lands.extend(landing(cx, o));
         cx.run_until_parked();
     }
     report(&format!("landing of a catch-up, {what}"), lands);
+}
+
+/// Scrolls on by a page and draws the frame.
+fn scroll(cx: &mut TestAppContext, o: &Opened, row: &mut usize) -> Duration {
+    let table = pane(cx, o).read_with(cx, |p, _| p.table().clone());
+    *row += 40;
+    let at = Instant::now();
+    table.update(cx, |t, cx| t.scroll_to_row(*row, cx));
+    cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    at.elapsed()
+}
+
+/// Bursts of large batches arrive while the grid scrolls, each burst in one turn of the pump.
+fn bursts(cx: &mut TestAppContext, o: &Opened, what: &str, large: &[ResultBatch]) {
+    let m = o.model(cx);
     let (mut pumps, mut lands) = (Vec::new(), Vec::new());
-    for _ in 0..REPEATS / BURST {
-        for batch in large.iter().cloned() {
-            let at = Instant::now();
-            m.update(cx, |m, cx| pump(m, batch, cx));
-            pumps.push(at.elapsed());
-        }
+    let (mut frames, mut searched) = (Vec::new(), Vec::new());
+    let mut row = 1_000;
+    for _ in 0..BURSTS {
+        let queued = large.to_vec();
+        let begun = Instant::now();
+        m.update(cx, |m, cx| pump(m, queued, cx));
+        pumps.push(begun.elapsed());
+        // The rows scroll on before the scan ends and after it landed.
+        frames.extend((0..3).map(|_| scroll(cx, o, &mut row)));
         while let Some(took) = landing(cx, o) {
             lands.push(took);
+            frames.push(scroll(cx, o, &mut row));
+            let waiting = m.read_with(cx, |m, _| m.results()[0].store.unsearched());
+            if waiting == 0 {
+                searched.push(begun.elapsed());
+            }
         }
     }
     let waiting = m.read_with(cx, |m, _| m.results()[0].store.unsearched());
     assert_eq!(waiting, 0, "every row was searched");
-    report(&format!("pump with a batch of the burst, {what}"), pumps);
-    report(&format!("landing in the burst, {what}"), lands);
+    report(&format!("pump with ten 8 MiB batches, {what}"), pumps);
+    report(&format!("frame scrolled in the burst, {what}"), frames);
+    if !lands.is_empty() {
+        report(&format!("landing in the burst, {what}"), lands);
+        line(
+            &format!("until the last batch is searched, {what}"),
+            searched,
+            |_| "",
+        );
+    }
 }
 
 /// Someone types a letter in a field and takes it back, over and over.
@@ -171,6 +215,22 @@ fn typing(cx: &mut TestAppContext, o: &Opened, (what, case): (&str, &Case)) {
     assert_eq!(lands.len(), REPEATS, "each letter filtered anew");
     report(&format!("key in a field, {what}"), keys);
     report(&format!("landing of a new filter, {what}"), lands);
+}
+
+/// Someone sorts the loaded rows by a click on the header of `k`, with the frames a click draws.
+fn sorting(cx: &mut TestAppContext, o: &Opened, what: &str) {
+    let m = o.model(cx);
+    let mut clicks = Vec::new();
+    for _ in 0..SORTS {
+        let at = Instant::now();
+        click_id(cx, o.win, ("result-col", 0usize));
+        clicks.push(at.elapsed());
+        let sorted = m.read_with(cx, |m, _| m.results()[0].store.local_sort());
+        assert_eq!(sorted, Some((0, false)), "the click sorted");
+        m.update(cx, |m, cx| m.sort_loaded(0, 0, None, cx));
+        cx.run_until_parked();
+    }
+    report(&format!("click that sorts, {what}"), clicks);
 }
 
 #[gpui_kit::test]
@@ -212,8 +272,22 @@ fn main_thread_blocks_at_500_000_rows(cx: &mut TestAppContext) {
             start(cx, &o, &base, sorted);
             typing(cx, &o, (&what, case));
             start(cx, &o, &base, sorted);
-            arriving(cx, &o, (&what, case), &small, &large);
+            filter(cx, &o, case);
+            catching_up(cx, &o, &what, &small);
+            bursts(cx, &o, &what, &large);
         }
+        // What the same rows cost without a filter; only the difference is the filter's.
+        start(cx, &o, &base, sorted);
+        bursts(cx, &o, &format!("no filter, {order}"), &large);
+    }
+    start(cx, &o, &base, false);
+    sorting(cx, &o, "no filter");
+    for case in &cases {
+        filter(cx, &o, case);
+        sorting(cx, &o, &format!("{} filter", case.letters));
+        o.model(cx)
+            .update(cx, |m, cx| m.clear_loaded_filters(0, cx));
+        cx.run_until_parked();
     }
     println!("total {:.1?}", begun.elapsed());
 }
