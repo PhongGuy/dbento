@@ -3992,7 +3992,7 @@ mod tests {
         let cause = "Access denied for user 'app:hunter2'@'h'";
         assert_eq!(
             unreachable_line("(withheld)@h:3306/d", Some("user"), cause),
-            "dbento: cannot reach (withheld)@h:3306/d to stop the statement: could not connect. Its message is withheld, because `user` may hold a password."
+            "dbento: cannot reach (withheld)@h:3306/d to stop the statement: could not connect. The error message is withheld, because `user` may hold a password."
         );
         assert_eq!(
             unreachable_line("app@h:3306/d", None, "timed out"),

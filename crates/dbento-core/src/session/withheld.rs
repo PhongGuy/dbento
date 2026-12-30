@@ -8,20 +8,29 @@ use super::ConnectError;
 use crate::{ConnectionConfig, Engine};
 use dbento_workspace::{FieldKind, WITHHELD, shown, shown_login};
 
-/// Why a message is missing, naming the flagged `field`.
+/// Why a message is missing, naming the flagged `field`: a sentence of its own.
 pub(crate) fn because(field: &str) -> String {
+    format!("The {}", why_withheld(field))
+}
+
+/// [`because`] without its article, to follow a part of a sentence.
+fn why_withheld(field: &str) -> String {
     match field {
-        // A `:` in a user is legal, so these only may hold a password.
+        // A `:` in a user is legal, so these only may hold a password, and may be right as they are.
         "user" | "read_only_user" | "ai.user" | "ssh.user" | "ssh.jump" | "uri" => {
-            format!("Its message is withheld, because `{field}` may hold a password.")
+            format!("error message is withheld, because `{field}` may hold a password.")
         }
-        _ => format!("Its message is withheld, because `{field}` looks like it holds a login."),
+        _ => format!(
+            "error message is withheld, because `{field}` looks like it holds a login. Correct that field to see it."
+        ),
     }
 }
 
-/// The first field of `conn` that may hold a login.
+/// The first field of `conn` that may hold a login and that a server, a driver or `ssh` may
+/// repeat. None of them sees the folder.
 pub(crate) fn first_flagged(conn: &ConnectionConfig) -> Option<&'static str> {
-    conn.login_fields().first().map(|field| field.key())
+    let mut keys = conn.login_fields().into_iter().map(|field| field.key());
+    keys.find(|key| *key != "folder")
 }
 
 /// The SSH `login` as `conn` may show it: masked with a flagged field. Otherwise a `:` in it can
@@ -79,7 +88,7 @@ impl ConnectError {
                     host: host_shown(conn, &host),
                     setting,
                     path: path_shown(&path),
-                    reason: failed(),
+                    reason: say("the file could not be used."),
                 }
             }
             ConnectError::InvalidTimeout { timeout } => ConnectError::InvalidTimeout { timeout },
@@ -101,7 +110,9 @@ impl ConnectError {
                 missing,
             } => {
                 drop(message);
-                let mut message = say(&format!("the SSH sign-in failed{}.", super::place(hop)));
+                let place =
+                    hop.map_or_else(String::new, |(n, m)| format!("on jump host {n} of {m}, "));
+                let mut message = format!("{place}the {}", why_withheld(field));
                 let advice: Vec<String> = missing
                     .iter()
                     .map(|flag| crate::ssh::set_with(conn.secret_owner(), hop, flag))

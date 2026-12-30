@@ -6,8 +6,8 @@ use std::sync::Arc;
 use dbento_core::{
     ConnectError, ConnectionConfig, EnvTargets, EnvUse, FileEnvTargets, HostKey, HostKeyProblem,
     MemoryEnvTargets, ResolvedSsh, Secret, SecretError, SecretKey, SecretStore, SessionOptions,
-    SshEnv, SshHome, SshHop, SshLinks, SshSecrets, StatePaths, Workspace, move_secret,
-    refused_env_uses, resolve_ssh, ssh_secrets_for,
+    SshEnv, SshHome, SshHop, SshLinks, SshSecrets, StatePaths, WITHHELD, Workspace,
+    known_hosts_line_fix, move_secret, refused_env_uses, resolve_ssh, ssh_secrets_for,
 };
 
 use crate::host_keys::{HostKeyAnswer, HostKeyGate, HostKeyPrompt};
@@ -247,7 +247,13 @@ fn changed_hint(
         } else {
             format!("'[{host}]:{port}'")
         };
-        Some(if ours {
+        Some(if host == WITHHELD && !ours {
+            // `ssh-keygen` would need the name, which holds a login.
+            let fix = known_hosts_line_fix(file, line);
+            format!(
+                "The SSH server's host key changed. If it was rotated on purpose, {fix}, then connect again."
+            )
+        } else if ours {
             format!(
                 "The SSH server's host key changed. If it was rotated on purpose, run `dbento ssh forget {conn}`, then connect again to check the new fingerprint."
             )

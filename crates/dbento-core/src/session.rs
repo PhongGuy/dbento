@@ -1597,6 +1597,17 @@ pub async fn connect(
     opened.map_err(|e| e.withheld(conn))
 }
 
+/// Whether [`connect`] refuses `conn` for a login in a host, before anything is sent.
+pub(crate) fn refuses_host(conn: &ConnectionConfig) -> bool {
+    refuse_login_host(conn).is_err()
+}
+
+/// Whether a host of `conn` holds a login and will be corrected, so nothing should be bound to it.
+/// `ssh.host` counts although a connect without an `ssh` program does not refuse it.
+pub(crate) fn has_host_to_correct(conn: &ConnectionConfig) -> bool {
+    refuses_host(conn) || conn.login_fields().iter().any(|f| f.key() == "ssh.host")
+}
+
 /// Refuses a login in a host that this machine would look up itself, where it can never work. A
 /// socket path, or a host that SSH or a proxy looks up, may work and is only masked.
 fn refuse_login_host(conn: &ConnectionConfig) -> Result<(), ConnectError> {

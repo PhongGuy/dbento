@@ -132,6 +132,31 @@ fn no_field_leaks_its_canary() {
     assert_eq!(now, toml.as_bytes());
 }
 
+/// Following the refusal's advice is all it takes: no hint stores a password for the bad host, and
+/// the environment's goes to the corrected one.
+#[test]
+fn a_corrected_host_connects_with_no_more_ado() {
+    let port = closed_port();
+    let at = |host: &str| {
+        format!(
+            "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"{host}\"\nport = {port}\nuser = \"u\"\ndatabase = \"d\"\ntls = \"off\"\n"
+        )
+    };
+    let c = Cli::new(&at(&format!("u:{CANARY}@127.0.0.1")));
+    let query = ["query", "c", "SELECT 1"];
+    let bare = c.says(&query, "", &[]);
+    let refused = c.says(&query, "", &[("DBENTO_SECRET_C", "typed")]);
+    for said in [&bare, &refused] {
+        assert!(
+            said.contains("`host` looks like it holds a login") && !said.contains("hint:"),
+            "{said}"
+        );
+    }
+    std::fs::write(c.ws.path().join("dbento.toml"), at("127.0.0.1")).unwrap();
+    let said = c.says(&query, "", &[("DBENTO_SECRET_C", "typed")]);
+    assert!(said.contains("cannot open the database"), "{said}");
+}
+
 // The commands run as blocking children, so the SSH servers need threads of their own.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ssh_servers_question_never_reaches_stderr() {

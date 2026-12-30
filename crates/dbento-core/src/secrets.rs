@@ -683,7 +683,7 @@ pub fn secret_hint(
 
 /// For a keychain connection with a password, where a missing secret can be supplied, worded
 /// for `audience`, plus the keychain's reason when it is unavailable; `None` for
-/// `secret = "none"`, `{ env }` and SQLite. An unreadable `tls_ca`, or a password saved before
+/// `secret = "none"`, `{ env }`, SQLite and a host that holds a login. An unreadable `tls_ca`, or a password saved before
 /// pinning, before TLS was pinned or for the other TLS mode, changes the text.
 pub fn secret_hint_for(
     ws: &Workspace,
@@ -693,6 +693,8 @@ pub fn secret_hint_for(
 ) -> Option<String> {
     if !conn.engine().capabilities().password
         || !matches!(conn.secret_source(), SecretSource::Keychain)
+        // A password stored now would be bound to the host that is about to be corrected.
+        || crate::session::has_host_to_correct(conn)
     {
         return None;
     }

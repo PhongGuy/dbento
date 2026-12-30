@@ -48,7 +48,7 @@ async fn a_real_connect_with_a_flagged_user_tells_the_ai_no_words() {
         "{text}"
     );
     assert!(
-        text.contains("Its message is withheld, because `user` may hold a password."),
+        text.contains("The error message is withheld, because `user` may hold a password."),
         "{text}"
     );
 }

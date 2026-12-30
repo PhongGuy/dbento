@@ -7,8 +7,8 @@ use anyhow::Context;
 use dbento_core::{
     ConnectError, ConnectionConfig, HostKey, HostKeyProblem, HostKeyStatus, LoginFieldKind,
     MAX_JUMPS, ResolvedSsh, SshEnv, SshSecrets, StatePaths, WITHHELD, Workspace, forget_host_key,
-    probe_host_key, proxy_secret_for, resolve_ssh, resolve_ssh_secrets, shown_field,
-    trust_host_key, user_known_hosts_lists,
+    known_hosts_line_fix, probe_host_key, proxy_secret_for, resolve_ssh, resolve_ssh_secrets,
+    shown_field, trust_host_key, user_known_hosts_lists,
 };
 
 use crate::Exit;
@@ -274,10 +274,7 @@ fn refusal_hint(
     let retrust = format!("`dbento ssh trust {name}`");
     let rotated = format!("if the key was rotated, check {fingerprint} with the server's admin");
     let ours = *file == paths.ssh_known_hosts;
-    let fix_line = format!(
-        "fix or delete line {line} of {}, then run {retrust}",
-        file.display()
-    );
+    let fix_line = format!("{}, then run {retrust}", known_hosts_line_fix(file, *line));
     match problem {
         HostKeyProblem::Changed if ours && (host.as_str(), *port) != target => {
             Some(format!("{rotated}, then {fix_line}"))

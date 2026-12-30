@@ -201,7 +201,7 @@ fn a_failing_ssh_that_repeats_the_user_is_not_quoted() {
     let e = resolve(&c, &fake.home(None)).unwrap_err();
     assert_eq!(
         e.to_string(),
-        "the SSH settings could not be read. Its message is withheld, because `ssh.user` may hold a password."
+        "the SSH settings could not be read. The error message is withheld, because `ssh.user` may hold a password."
     );
     assert!(!format!("{e:?}").contains("hunter2"), "{e:?}");
     assert!(!fake.calls().is_empty(), "ssh ran and spoke");

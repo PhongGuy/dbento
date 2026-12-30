@@ -49,8 +49,9 @@ pub use ssh::{
     ForgetHostKeyError, HostKey, HostKeyProblem, HostKeyStatus, IdentityAgent, MAX_JUMPS,
     ResolvedSsh, SshChainCheck, SshEnv, SshHome, SshHop, SshLinks, SshPrompt, SshPromptCancelled,
     SshPromptField, SshPromptRequest, SshPrompter, SshResolveError, TrustHostKeyError,
-    forget_host_key, probe_host_key, resolve_ssh, ssh_channel_check, ssh_secrets_for, ssh_tunnels,
-    ssh_warnings, stop_proxies, stopping_proxies, trust_host_key, user_known_hosts_lists,
+    forget_host_key, known_hosts_line_fix, probe_host_key, resolve_ssh, ssh_channel_check,
+    ssh_secrets_for, ssh_tunnels, ssh_warnings, stop_proxies, stopping_proxies, trust_host_key,
+    user_known_hosts_lists,
 };
 
 mod form;

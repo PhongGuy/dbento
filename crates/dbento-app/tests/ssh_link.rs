@@ -200,6 +200,25 @@ fn a_changed_key_in_dbentos_file_points_at_forget() {
 }
 
 #[test]
+fn a_changed_key_of_a_withheld_host_points_at_its_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = ConnectError::SshHostKeyChanged {
+        host: "(withheld)".into(),
+        port: 22,
+        fingerprint: "SHA256:k".into(),
+        file: "/home/u/.ssh/known_hosts".into(),
+        line: 4,
+        problem: HostKeyProblem::Changed,
+    };
+    assert_eq!(
+        ssh_hint("tun", &e, &ctx(dir.path())).as_deref(),
+        Some(
+            "The SSH server's host key changed. If it was rotated on purpose, fix or delete line 4 of /home/u/.ssh/known_hosts, then connect again."
+        )
+    );
+}
+
+#[test]
 fn a_changed_key_in_another_file_points_at_ssh_keygen() {
     let dir = tempfile::tempdir().unwrap();
     let e = changed(

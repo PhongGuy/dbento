@@ -11,6 +11,7 @@ use crate::secrets::{
     jump_password_env_var, proxy_password_env_var, ssh_password_env_var,
 };
 use crate::session::withheld::login_shown;
+use crate::session::{has_host_to_correct, refuses_host};
 use crate::ssh::{ResolvedSsh, SshHop, replace_file};
 use crate::workspace::{ConnectionConfig, Engine, SecretPin, SecretSource, TlsMode};
 use dbento_workspace::{FieldKind, shown as masked};
@@ -413,6 +414,7 @@ impl EnvTargets for MemoryEnvTargets {
 /// `value` back only when `variable` may go to `target`: no value touches nothing, no record
 /// records `target` first, a known target passes, anything else is EnvTargetChanged. A record
 /// holding `earlier` (the same target under an older pin) gains `target` and passes.
+/// A host that holds a login is never recorded, or its correction would read as a new target.
 /// `connection` and `owner` in the error are `conn.name()` and `conn.secret_owner()`.
 pub(crate) fn admit_env_value(
     targets: &dyn EnvTargets,
@@ -426,11 +428,17 @@ pub(crate) fn admit_env_value(
     let Some(secret) = value.map(Secret::new) else {
         return Ok(None);
     };
+    // The connect refuses this host and sends nothing, so its error is the one to show.
+    if refuses_host(conn) {
+        return Ok(Some(secret));
+    }
     let digest = target.digest();
     let trusted = targets.trusted(variable)?;
     let carried = earlier.is_some_and(|e| trusted.contains(&e.digest()));
     if trusted.is_empty() || (carried && !trusted.contains(&digest)) {
-        targets.add(variable, &digest)?;
+        if !has_host_to_correct(conn) {
+            targets.add(variable, &digest)?;
+        }
     } else if !trusted.contains(&digest) {
         return Err(SecretError::EnvTargetChanged {
             variable: variable.to_owned(),
@@ -509,6 +517,9 @@ pub fn refused_env_uses(
     env: &dyn Fn(&str) -> Option<String>,
     targets: &dyn EnvTargets,
 ) -> Result<Vec<EnvUse>, SecretError> {
+    if refuses_host(conn) {
+        return Ok(Vec::new());
+    }
     // Same rule as `admit_env_value`: an empty set would be pinned on first use, not refused.
     // Twin hops share a variable, so each set is read once.
     // A set holding the v1 target the resolver would carry over is admitted, not refused.

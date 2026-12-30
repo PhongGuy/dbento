@@ -28,7 +28,7 @@ mod ssh_g;
 pub(crate) mod stream;
 pub use known_hosts::{
     ForgetHostKeyError, HostKey, HostKeyProblem, HostKeyStatus, TrustHostKeyError, forget_host_key,
-    trust_host_key, user_known_hosts_lists,
+    known_hosts_line_fix, trust_host_key, user_known_hosts_lists,
 };
 pub(crate) use link::{Dialer, SshLink, SshStream, resolved, tunnel_target};
 pub use link::{SshChainCheck, SshEnv, probe_host_key, ssh_channel_check};

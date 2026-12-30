@@ -6,6 +6,7 @@
 
 use super::model::{ImportField, SkipReason};
 use crate::{Engine, PasteInto, read_pasted_connection};
+use dbento_workspace::names_password;
 use percent_encoding::percent_decode_str;
 use std::borrow::Cow;
 use std::net::Ipv6Addr;
@@ -76,9 +77,9 @@ pub(crate) fn name_cuts_login(query: &str) -> bool {
     names.any(cuts_login)
 }
 
-/// Whether `text` holds a login, a connection string or a URL's options.
+/// Whether `text` holds a login, a connection string, a named password or a URL's options.
 pub(crate) fn holds_secret(text: &str) -> bool {
-    either(text, |t| is_login(t) || has_option(t))
+    either(text, |t| is_login(t) || has_option(t) || names_password(t))
 }
 
 fn refuse(field: ImportField, refused: bool) -> Result<(), SkipReason> {
