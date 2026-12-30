@@ -232,6 +232,28 @@ pub(super) fn is_plain_file(dir: &Path, path: &[u8]) -> bool {
         && folders_of(path).all(|(_, folder)| is(folder, std::fs::Metadata::is_dir))
 }
 
+/// Refuses when something other than a regular file has taken the place of one of `paths`, which the
+/// user gave to the team. One that is gone is fine.
+pub(super) fn refuse_swapped<'a>(
+    dir: &Path,
+    paths: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), SyncError> {
+    for path in paths {
+        if !is_plain_file(dir, path) && spot(dir, path)? != Spot::Missing {
+            // It may be a folder above it that is something else.
+            let mut folders = folders_of(path).map(|(_, folder)| folder);
+            let is_dir = |at: &[u8]| {
+                let meta = on_disk(dir, at).symlink_metadata();
+                meta.is_ok_and(|meta| meta.is_dir())
+            };
+            let path = folders.find(|folder| !is_dir(folder)).unwrap_or(path);
+            let there = on_disk(dir, path).symlink_metadata();
+            return Err(linked_file(path, there.map_or(Found::Other, found)));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `inner` is in the folder `outer`.
 pub(super) fn under(inner: &[u8], outer: &[u8]) -> bool {
     inner

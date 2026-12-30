@@ -11,14 +11,18 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use super::commit::{
-    WORKSPACE_PATHS, ensure_on_branch, local, rev, sendable, with_identity, with_paths,
+    WORKSPACE_PATHS, ensure_on_branch, local, rev, sendable, unstage, with_identity, with_paths,
 };
 use super::land::undo_landing;
-use super::left_out::{hidden, is_no_other, our_name};
+use super::left_out::{
+    by_name, has_own_rules, hidden, is_no_other, named_folder, our_name, retain_not_private,
+};
 use super::lock::{git_dir, hold, repo_lock};
 use super::rules::hid_by;
 use super::run::git_fed;
-use super::shape::{Spot, folders_of, paths, pathspec_file, spot, under};
+use super::shape::{
+    Spot, folders_of, is_plain_file, paths, pathspec_file, refuse_swapped, spot, under,
+};
 use super::way::{few, first};
 use super::{GitError, GitOptions, SAVE_MESSAGE, SyncError};
 use crate::team::{Binding, Role};
@@ -117,6 +121,11 @@ pub(super) struct Note {
     sent: BTreeMap<Vec<u8>, Sent>,
 }
 
+/// The folder `path` as a text names it, with a `/` at its end.
+fn shown(path: &[u8]) -> String {
+    format!("{}/", String::from_utf8_lossy(path))
+}
+
 /// `path` without a trailing `/` and without regard to case.
 fn folded(path: &[u8]) -> Vec<u8> {
     let path = path.strip_suffix(b"/").unwrap_or(path);
@@ -157,11 +166,52 @@ impl Note {
         self.moved.get(path).is_some_and(|m| m.is_gone)
     }
 
-    /// Goes by the disk as it is: which common folders there are now, and which files have moved.
+    /// Notes that `path` waits for an answer, unless an entry covers it or it is the team's.
+    fn ask_about(&mut self, path: &[u8]) {
+        if !self.has_moved(path) {
+            self.add(path);
+        }
+    }
+
+    /// The files of the team's that have moved with their connection to a name under which git does not
+    /// take them as new, unlike those of `new`. They count while commit `head` has them under the old
+    /// name and the index not yet under the new one, and where no rule of the user's own hides them.
+    pub(super) fn arrived(
+        &self,
+        dir: &Path,
+        head: &str,
+        new: &[Vec<u8>],
+        opts: &GitOptions,
+    ) -> Result<Vec<Vec<u8>>, SyncError> {
+        let new: BTreeSet<&Vec<u8>> = new.iter().collect();
+        let came = self
+            .moved
+            .iter()
+            .filter(|(to, moved)| moved.is_gone && !new.contains(to) && is_plain_file(dir, to));
+        let came: Vec<(&Vec<u8>, &Moved)> = came.collect();
+        if came.is_empty() {
+            return Ok(Vec::new());
+        }
+        let team = files_of(dir, head, opts)?;
+        let held = local(&["ls-files", "-z", "--", "queries"], dir, opts)?;
+        let held: BTreeSet<&[u8]> = paths(&held).collect();
+        let is_due = |to: &[u8], moved: &Moved| team.contains(&moved.from) && !held.contains(to);
+        let due = came.into_iter().filter(|(to, moved)| is_due(to, moved));
+        let mut due: Vec<&[u8]> = due.map(|(to, _)| to.as_slice()).collect();
+        retain_not_private(dir, &mut due, opts)?;
+        Ok(due.into_iter().map(<[u8]>::to_vec).collect())
+    }
+
+    /// Goes by the disk as it is: which common folders there are now, and which files have moved. A
+    /// move is still to come with the file where it was, and has come with it at its new name alone.
+    /// It has ended with one at both or at neither: whatever is at the new name then is another file.
     fn on(mut self, dir: &Path) -> Result<Note, SyncError> {
         self.ask_about_common(dir);
-        for moved in self.moved.values_mut() {
+        for (to, mut moved) in std::mem::take(&mut self.moved) {
             moved.is_gone = spot(dir, &moved.from)? == Spot::Missing;
+            if moved.is_gone != (spot(dir, &to)? == Spot::Missing) {
+                self.moved.insert(to, moved);
+            }
         }
         Ok(self)
     }
@@ -200,10 +250,10 @@ impl Note {
     /// The user keeps `files` here, which open entries cover. A folder of their own is kept whole, with
     /// what will ever be in it. Of a common one only the files are, and its entry goes, which the
     /// second value tells.
-    fn keep(&mut self, files: &[Vec<u8>], common: &Common) -> (KeptHere, bool) {
+    fn keep(&mut self, files: &Askable, common: &Common) -> (KeptHere, bool) {
         let mut kept = KeptHere::default();
         let mut gone = BTreeSet::new();
-        for file in files {
+        for file in &files.all {
             let (key, mut whole) = (folded(file), false);
             for (_, folder) in folders_of(&key) {
                 let Some(entry) = self.entries.get_mut(folder) else {
@@ -231,7 +281,10 @@ impl Note {
             }
             if !whole {
                 self.put(file.clone(), Answer::Kept);
-                kept.files = true;
+                match named_folder(file).filter(|_| files.by_name.contains(file)) {
+                    Some(folder) => drop(kept.named.insert(shown(folder))),
+                    None => kept.files = true,
+                }
             } else if let Some(entry) = self.entries.get_mut(&key) {
                 entry.answer = Answer::Kept;
             }
@@ -395,13 +448,18 @@ impl Note {
 }
 
 /// The folders where Dbento itself puts queries: a new file there is meant for the team.
-struct Common(BTreeSet<Vec<u8>>);
+struct Common {
+    all: BTreeSet<Vec<u8>>,
+    /// Those that have the name of a connection.
+    connections: BTreeSet<Vec<u8>>,
+}
 
 impl Common {
     /// Those of the workspace `dir`: the roots, and one for each connection it has now and for each
     /// database that such a one names. Without a `dbento.toml` that can be read, the roots alone.
     fn of(dir: &Path) -> Common {
         let mut all = BTreeSet::from([b"queries".to_vec(), b"snippets".to_vec()]);
+        let mut connections = BTreeSet::new();
         let ws = Workspace::open(dir).ok();
         for connection in ws.iter().flat_map(|ws| ws.connections()) {
             let folder = format!("queries/{}", connection.name());
@@ -412,14 +470,15 @@ impl Common {
                         .map(|n| folded(format!("{folder}/{n}").as_bytes())),
                 );
             }
-            all.insert(folded(folder.as_bytes()));
+            connections.insert(folded(folder.as_bytes()));
         }
-        Common(all)
+        all.extend(connections.iter().cloned());
+        Common { all, connections }
     }
 
     /// Whether the [`folded`] path `folder` is one.
     fn has(&self, folder: &[u8]) -> bool {
-        self.0.contains(folder)
+        self.all.contains(folder)
     }
 }
 
@@ -429,22 +488,35 @@ impl Common {
 pub struct KeptHere {
     /// The folders kept whole, each with a `/` at its end.
     own: BTreeSet<String>,
-    /// Whether there are files that are kept by themselves.
+    /// The folders whose name keeps new files here too, in the same form: their queries that were
+    /// there are kept one by one.
+    named: BTreeSet<String>,
+    /// Whether there are other files that are kept by themselves.
     files: bool,
 }
 
 impl fmt::Display for KeptHere {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let own: Vec<String> = self.own.iter().cloned().collect();
-        let own = few(&own);
-        match (self.own.is_empty(), self.files) {
-            (true, _) => f.write_str("Kept here. New files go to the team."),
-            (false, false) => write!(f, "Kept here. New files in {own} stay here too."),
-            (false, true) => write!(
+        let list = |folders: &BTreeSet<String>| {
+            let folders: Vec<String> = folders.iter().cloned().collect();
+            few(&folders)
+        };
+        let (own, named) = (list(&self.own), list(&self.named));
+        match (self.own.is_empty(), self.named.is_empty()) {
+            (true, true) => return f.write_str("Kept here. New files go to the team."),
+            (false, true) => write!(f, "Kept here. New files in {own} stay here too")?,
+            (true, false) => write!(f, "Kept here. New queries in {named} are asked about again")?,
+            (false, false) => write!(
                 f,
-                "Kept here. New files in {own} stay here too; other new files go to the team."
-            ),
+                "Kept here. New files in {own} stay here too, and new queries in {named} are asked \
+                 about again"
+            )?,
         }
+        f.write_str(if self.files {
+            "; other new files go to the team."
+        } else {
+            "."
+        })
     }
 }
 
@@ -459,18 +531,152 @@ enum Stand {
     Unsent,
 }
 
-/// Files that a rule kept on this machine and that no rule hides any more. A sync leaves them here
-/// until the user has said whether they go to the team, or for good once the user keeps them. Its text
-/// is the question, or tells that they are kept or on their way.
+/// Whose queries a folder is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// A connection's own, which gets a new name with it.
+    Connection,
+    /// A database's that a connection names, so its name is not the user's to choose.
+    Database,
+    /// None that Dbento knows of.
+    Nobody,
+}
+
+/// Folders that Dbento keeps here since their names match one of [`super::ALWAYS_LOCAL`], each with a
+/// `/` at its end.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Named(BTreeMap<String, Owner>);
+
+impl Named {
+    /// Those of `files` in the workspace `dir`.
+    fn of<'a>(dir: &Path, files: impl Iterator<Item = &'a Vec<u8>>) -> Named {
+        let folders: BTreeSet<&[u8]> = files.filter_map(|path| named_folder(path)).collect();
+        if folders.is_empty() {
+            return Named::default();
+        }
+        let common = Common::of(dir);
+        let owner = |folder: &[u8]| {
+            let folder = folded(folder);
+            if common.connections.contains(&folder) {
+                Owner::Connection
+            } else if common.has(&folder) {
+                Owner::Database
+            } else {
+                Owner::Nobody
+            }
+        };
+        let all = folders.into_iter();
+        Named(all.map(|f| (shown(f), owner(f))).collect())
+    }
+
+    /// Those of `owner`: how many there are, and a name for them all.
+    fn those_of(&self, owner: Owner) -> (usize, String) {
+        let those = self.0.iter().filter(|(_, is)| **is == owner);
+        let names: Vec<String> = those.map(|(name, _)| name.clone()).collect();
+        let more = match names.len() {
+            0 => return (0, String::new()),
+            1 => "",
+            2 => " folder",
+            _ => " folders",
+        };
+        (names.len(), first(&names, 1) + more)
+    }
+}
+
+/// Why they stay and what a rename does, or nothing where there are none.
+impl fmt::Display for Named {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<String> = self.0.keys().cloned().collect();
+        let all = first(&names, 1);
+        match names.len() {
+            0 => return Ok(()),
+            1 => write!(
+                f,
+                "Dbento keeps {all} here because its name looks like that of a private file, such as \
+                 a database or a key. "
+            )?,
+            n => write!(
+                f,
+                "Dbento keeps {all} folder{} here because their names look like those of private \
+                 files, such as databases or keys. ",
+                if n == 2 { "" } else { "s" }
+            )?,
+        }
+        // With one kind alone there is no need to name them again.
+        let (n, those) = self.those_of(Owner::Connection);
+        let of = match n {
+            0 => None,
+            _ if n < names.len() => Some(format!("the connection of {those}")),
+            1 => Some("the connection".to_owned()),
+            _ => Some("a connection".to_owned()),
+        };
+        if let Some(of) = of {
+            write!(
+                f,
+                "After you rename {of} in Dbento, new queries there sync as usual. "
+            )?;
+        }
+        let (n, those) = self.those_of(Owner::Nobody);
+        let folder = match n {
+            0 => None,
+            1 if names.len() == 1 => Some("the folder"),
+            1 => Some(&*those),
+            _ => Some("one of these folders"),
+        };
+        if let Some(folder) = folder {
+            write!(
+                f,
+                "If you rename {folder}, everything in it but databases and keys goes to the team, \
+                 also what you kept. "
+            )?;
+        }
+        let (n, those) = self.those_of(Owner::Database);
+        let it = if names.len() == 1 { "It" } else { &those };
+        match n {
+            0 => Ok(()),
+            1 => {
+                let of = those.split('/').nth(1).unwrap_or_default();
+                write!(
+                    f,
+                    "{it} is for a database of the connection {of}, so leave its name. "
+                )
+            }
+            _ if n == names.len() => {
+                f.write_str("They are for databases of your connections, so leave their names. ")
+            }
+            _ => write!(
+                f,
+                "{those} are for databases of your connections, so leave their names. "
+            ),
+        }
+    }
+}
+
+/// Files that a sync leaves on this machine though it could send them: a rule hid them until it went,
+/// they are saved queries in a folder with a name that Dbento keeps here, or were in a repository of
+/// their own. They stay until the user has said whether they go to the team, or for good once the user
+/// keeps them. Its text is the question, or tells that they are kept or on their way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HeldBack {
     /// Sorted, and never empty.
     files: Vec<Vec<u8>>,
     stand: Stand,
+    /// The folders whose names keep some of them here.
+    named: Named,
 }
 
 impl HeldBack {
+    /// The command that adds some of the files in git by themselves, but for their names: git takes
+    /// one that a rule still hides only by force.
+    pub fn add_command(&self) -> &'static str {
+        if self.named.0.is_empty() {
+            "git add"
+        } else {
+            "git add -f"
+        }
+    }
+
     /// The files relative to the workspace, `/`-separated and sorted.
     pub fn paths(&self) -> Vec<String> {
         let paths = self.files.iter().map(|path| String::from_utf8_lossy(path));
@@ -497,13 +703,15 @@ impl fmt::Display for HeldBack {
             (Stand::Kept, n) => write!(f, "kept here by you: {n} files"),
             (Stand::Asked, 1) => write!(
                 f,
-                "{named} stays on this machine for now. No rule hides it any more. Share it with \
-                 the team, or keep it here?"
+                "{named} stays on this machine for now. It was left out of the sync until now. \
+                 {}Share it with the team, or keep it here?",
+                self.named
             ),
             (Stand::Asked, n) => write!(
                 f,
-                "{n} files stay on this machine for now: {named}. No rule hides them any more. \
-                 Share them with the team, or keep them here?"
+                "{n} files stay on this machine for now: {named}. They were left out of the sync \
+                 until now. {}Share them with the team, or keep them here?",
+                self.named
             ),
             (Stand::Unsent, 1) => write!(
                 f,
@@ -533,6 +741,22 @@ pub(crate) fn kept(binding: &Binding, opts: &GitOptions) -> Result<Option<HeldBa
     with_answer(binding, Answer::Kept, opts)
 }
 
+/// The new files that an answer may be about.
+struct Askable {
+    /// Those that a save would take, and those of `by_name`, sorted.
+    all: Vec<Vec<u8>>,
+    /// The saved queries that only the name of their folder keeps here.
+    by_name: Vec<Vec<u8>>,
+}
+
+fn askable(dir: &Path, opts: &GitOptions) -> Result<Askable, SyncError> {
+    let (mut all, by_name) = (sendable(dir, opts)?, by_name(dir, opts)?);
+    all.extend(by_name.iter().cloned());
+    all.sort_unstable();
+    all.dedup();
+    Ok(Askable { all, by_name })
+}
+
 fn with_answer(
     binding: &Binding,
     answer: Answer,
@@ -547,9 +771,10 @@ fn with_answer(
         return Ok(None);
     }
     // First the files, then the note, so that it knows of all that was moved up to then.
-    let files = sendable(dir, opts)?;
+    let files = askable(dir, opts)?;
     let note = read(dir, opts)?;
-    let mut files = note.those_of(&files, answer);
+    let by_name = files.by_name;
+    let mut files = note.those_of(&files.all, answer);
     // A `keep_here` that was cut short may leave one out of the index that is still in the save.
     let unsent = note.unsent(binding, opts)?;
     files.retain(|path| !unsent.contains(path));
@@ -557,7 +782,15 @@ fn with_answer(
         Answer::Open => Stand::Asked,
         Answer::Kept => Stand::Kept,
     };
-    Ok(Some(HeldBack { files, stand }).filter(|held| !held.files.is_empty()))
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let named = Named::of(dir, files.iter().filter(|path| by_name.contains(path)));
+    Ok(Some(HeldBack {
+        files,
+        stand,
+        named,
+    }))
 }
 
 /// The files that the user has shared and that are saved for the team, but not sent yet: the next sync
@@ -569,8 +802,12 @@ pub(crate) fn unsent(binding: &Binding, opts: &GitOptions) -> Result<Option<Held
     }
     let files = read(&binding.dir, opts)?.unsent(binding, opts)?;
     let files: Vec<Vec<u8>> = files.into_iter().collect();
-    let stand = Stand::Unsent;
-    Ok(Some(HeldBack { files, stand }).filter(|held| !held.files.is_empty()))
+    let held = HeldBack {
+        files,
+        stand: Stand::Unsent,
+        named: Named::default(),
+    };
+    Ok(Some(held).filter(|held| !held.files.is_empty()))
 }
 
 /// Stages the file at `path`, which the user has chosen for the team, where an entry would hold it
@@ -587,12 +824,16 @@ pub(crate) fn stage(dir: &Path, path: &[u8], opts: &GitOptions) -> Result<(), Sy
 }
 
 /// The team's branch as last fetched or pushed.
-fn team_ref(binding: &Binding) -> String {
+pub(super) fn team_ref(binding: &Binding) -> String {
     format!("refs/remotes/origin/{}", binding.branch)
 }
 
 /// Every file of commit `rev`.
-fn files_of(dir: &Path, rev: &str, opts: &GitOptions) -> Result<BTreeSet<Vec<u8>>, SyncError> {
+pub(super) fn files_of(
+    dir: &Path,
+    rev: &str,
+    opts: &GitOptions,
+) -> Result<BTreeSet<Vec<u8>>, SyncError> {
     let list = local(&["ls-tree", "-r", "-z", "--name-only", rev], dir, opts)?;
     Ok(paths(&list).map(<[u8]>::to_vec).collect())
 }
@@ -695,6 +936,10 @@ pub(crate) fn keep_here(
     let _lock = repo_lock(dir, opts)?;
     undo_landing(dir, opts)?;
     let mut book = Notebook::open(dir, opts)?;
+    // On another branch, or amid a merge, the index is not the one of a save.
+    if ensure_on_branch(binding, opts).is_ok() {
+        book.unstage_unsaved(dir, opts)?;
+    }
     book.look(dir, opts)?;
     book.landed(binding, opts)?;
     let unsent = book.note.unsent(binding, opts)?;
@@ -713,11 +958,12 @@ pub(crate) fn keep_here(
         }
         book.note.sent.retain(|path, _| !unsent.contains(path));
     }
-    let mut asked = book.note.those_of(&sendable(dir, opts)?, Answer::Open);
-    asked.retain(|path| !unsent.contains(path));
-    asked.extend(unsent);
-    asked.sort_unstable();
-    if asked.is_empty() {
+    let mut asked = askable(dir, opts)?;
+    asked.all = book.note.those_of(&asked.all, Answer::Open);
+    asked.all.retain(|path| !unsent.contains(path));
+    asked.all.extend(unsent);
+    asked.all.sort_unstable();
+    if asked.all.is_empty() {
         book.save()?;
         return Ok(None);
     }
@@ -738,19 +984,49 @@ pub(crate) fn look(dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
 }
 
 /// Holds the note of private files while a connection's saved queries move, so that no sync judges
-/// them halfway. Drop it once they have moved.
+/// them halfway. Drop it once they have moved: that ends what the note said of the old name.
 #[derive(Debug)]
 #[non_exhaustive]
 #[must_use = "the note is free again once this is dropped"]
 pub struct PrivateHold {
     /// Boxed, as the app hands this around by value.
-    _book: Option<Box<Notebook>>,
+    rename: Option<Box<Rename>>,
+}
+
+#[derive(Debug)]
+struct Rename {
+    book: Notebook,
+    dir: PathBuf,
+    /// The folder that moves.
+    old: Vec<u8>,
+}
+
+impl Rename {
+    /// Once the folder has moved, no file of the team's is to come to its old name any more, and one
+    /// that is back where it was has not moved. Otherwise the user may still move it by hand.
+    fn end(&mut self) -> Result<(), SyncError> {
+        if spot(&self.dir, &self.old)? != Spot::Missing {
+            return Ok(());
+        }
+        let moved = &mut self.book.note.moved;
+        moved.retain(|to, moved| !under(to, &self.old) && *to != moved.from);
+        self.book.save()
+    }
+}
+
+impl Drop for PrivateHold {
+    fn drop(&mut self) {
+        // Where this fails, the next look at the disk still ends most of them.
+        if let Some(rename) = &mut self.rename {
+            let _ = rename.end();
+        }
+    }
 }
 
 impl PrivateHold {
     /// For a folder that no team syncs, which has no note.
     pub fn none() -> PrivateHold {
-        PrivateHold { _book: None }
+        PrivateHold { rename: None }
     }
 }
 
@@ -775,21 +1051,50 @@ pub(crate) fn carry(
     };
     let (old, new) = (format!("queries/{old}"), format!("queries/{new}"));
     let mut book = Notebook::open(dir, opts)?;
-    book.look_past(dir, old.as_bytes(), opts)?;
-    // The old rules say nothing of the new name, so what they alone hid is judged now.
     let from = folded(old.as_bytes());
-    let mut files = sendable(dir, opts)?;
+    let before = book.note.clone();
+    book.look_past(dir, old.as_bytes(), opts)?;
+    // Where the old name alone hid the folder, nothing in it is private but what is there now.
+    let is_new_folder = |key: &Vec<u8>, entry: &Entry| {
+        let is_new = entry.path.ends_with(b"/") && !before.entries.contains_key(key);
+        is_new && (*key == from || under(key, &from))
+    };
+    let mut entries = book.note.entries.iter();
+    if entries.any(|(key, entry)| is_new_folder(key, entry))
+        && !has_own_rules(dir, old.as_bytes(), opts)?
+    {
+        let entries = &mut book.note.entries;
+        entries.retain(|key, entry| !is_new_folder(key, entry));
+    }
+    // The old rules say nothing of the new name, so what they alone hid is judged now.
+    let free = sendable(dir, opts)?;
+    let mut files = free.clone();
     files.retain(|path| under(&folded(path), &from) && book.note.answer(path).is_none());
-    if let Some(head) = rev(dir, "HEAD", opts)? {
+    let head = rev(dir, "HEAD", opts)?;
+    if let Some(head) = &head {
         let files: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
         let judged = book.note.head.as_deref();
-        for path in hidden_since(dir, judged, &head, &files, opts)? {
+        for path in hidden_since(dir, judged, head, &files, opts)? {
             book.note.add(&path);
+        }
+    }
+    // The rest of the folder stays here by its name or by a rule, and either may end with the old name.
+    // A database, a key or the like stays here under any.
+    let free: BTreeSet<&[u8]> = free.iter().map(Vec::as_slice).collect();
+    for path in paths(&local(&["ls-files", "-z", "-o", "--", &old], dir, opts)?) {
+        let bare = path.strip_suffix(b"/").unwrap_or(path);
+        let name = bare.rsplit(|&b| b == b'/').next().unwrap_or(bare);
+        if !free.contains(path) && our_name(name).is_none() {
+            book.note.ask_about(path);
         }
     }
     book.note.carry(&from, new.as_bytes());
     // The team's files that came here with another rename just now, then those git has here.
     let inside = [old.as_bytes(), b"/"].concat();
+    let saved = match &head {
+        Some(head) if !book.note.moved.is_empty() => files_of(dir, head, opts)?,
+        _ => BTreeSet::new(),
+    };
     for (at, moved) in book.note.moved.clone() {
         if let Some(rest) = at.strip_prefix(&inside[..]) {
             let to = [new.as_bytes(), b"/", rest].concat();
@@ -800,6 +1105,10 @@ pub(crate) fn carry(
         }
     }
     for path in paths(&local(&["ls-files", "-z", "--", &old], dir, opts)?) {
+        // One that a stopped save has only staged here still comes from where it was.
+        if before.moved.contains_key(path) && !saved.contains(path) {
+            continue;
+        }
         // One that is gone here does not move.
         if let Some(rest) = path.strip_prefix(old.as_bytes())
             && spot(dir, path)? != Spot::Missing
@@ -813,7 +1122,11 @@ pub(crate) fn carry(
     }
     book.save()?;
     Ok(PrivateHold {
-        _book: Some(Box::new(book)),
+        rename: Some(Box::new(Rename {
+            book,
+            dir: dir.to_owned(),
+            old: old.into_bytes(),
+        })),
     })
 }
 
@@ -945,6 +1258,15 @@ fn replace(
     Ok(())
 }
 
+/// The files of a yes that a save sends.
+#[derive(Debug, Default)]
+pub(super) struct Shared {
+    /// Those that git takes as new.
+    pub(super) new: Vec<Vec<u8>>,
+    /// Those that a pattern of Dbento's own hides by the name of their folder.
+    pub(super) by_name: Vec<Vec<u8>>,
+}
+
 /// The note under its lock, which is taken after the repository's where both are held. Whoever
 /// moves private files or decides what goes holds it all the while.
 #[derive(Debug)]
@@ -980,22 +1302,48 @@ impl Notebook {
         })
     }
 
-    /// The files that the user has said go to the team, if those are still exactly the ones of `new`
-    /// that wait for an answer, or exactly the ones that are kept.
-    pub(super) fn shared<'a>(&self, new: &[Vec<u8>], opts: &'a GitOptions) -> &'a [Vec<u8>] {
+    /// [`Note::arrived`].
+    pub(super) fn arrived(
+        &self,
+        dir: &Path,
+        head: &str,
+        new: &[Vec<u8>],
+        opts: &GitOptions,
+    ) -> Result<Vec<Vec<u8>>, SyncError> {
+        self.note.arrived(dir, head, new, opts)
+    }
+
+    /// The files that the user has said go to the team, if those are still exactly the ones here that
+    /// wait for an answer, or exactly the ones that are kept. `new` are all that git would take as
+    /// new. Refuses where something else took the place of one that git is given by its very name.
+    pub(super) fn shared(
+        &self,
+        dir: &Path,
+        new: &[Vec<u8>],
+        opts: &GitOptions,
+    ) -> Result<Shared, SyncError> {
         let Some(share) = &opts.share else {
-            return &[];
+            return Ok(Shared::default());
         };
-        let is_all = |answer| self.note.those_of(new, answer) == share.files;
-        if is_all(Answer::Open) || is_all(Answer::Kept) {
-            &share.files
-        } else {
-            &[]
+        let by_folder = share.files.iter().filter(|p| named_folder(p).is_some());
+        refuse_swapped(dir, by_folder.map(Vec::as_slice))?;
+        let named = by_name(dir, opts)?;
+        let mut all = [new, &named].concat();
+        all.sort_unstable();
+        all.dedup();
+        let is_all = |answer| self.note.those_of(&all, answer) == share.files;
+        if !is_all(Answer::Open) && !is_all(Answer::Kept) {
+            return Ok(Shared::default());
         }
+        let files = share.files.iter().cloned();
+        let (by_name, new) = files.partition(|path| named.contains(path));
+        Ok(Shared { new, by_name })
     }
 
     /// Notes what git hides now, but for databases, keys and what programs write beside a file: a
-    /// folder counts as one where a rule hides the folder itself.
+    /// folder counts as one where a rule hides the folder itself, but for one that has the name of
+    /// such a file, whose saved queries count one by one. A repository inside the workspace is noted
+    /// too.
     pub(super) fn look(&mut self, dir: &Path, opts: &GitOptions) -> Result<(), SyncError> {
         self.look_past(dir, b"", opts)
     }
@@ -1016,7 +1364,14 @@ impl Notebook {
         ];
         let status = local(&[&status, &WORKSPACE_PATHS[..]].concat(), dir, opts)?;
         let (mut files, mut folders) = (Vec::new(), BTreeSet::new());
-        for path in paths(&status).filter_map(|record| record.strip_prefix(b"!! ")) {
+        for record in paths(&status) {
+            // A repository of its own: once it is none any more, its files are as new as private ones.
+            if let Some(path) = record.strip_prefix(b"?? ").filter(|p| p.ends_with(b"/")) {
+                self.note.add(path);
+            }
+            let Some(path) = record.strip_prefix(b"!! ") else {
+                continue;
+            };
             match path.strip_suffix(b"/") {
                 Some(folder) if !is_ours(folder) => self.note.add(path),
                 None if !is_no_other(path) && self.note.answer(path).is_none() => {
@@ -1036,6 +1391,9 @@ impl Notebook {
         }
         for path in files {
             self.note.add(path);
+        }
+        for path in by_name(dir, opts)? {
+            self.note.ask_about(&path);
         }
         Ok(())
     }
@@ -1096,21 +1454,52 @@ impl Notebook {
         Ok(())
     }
 
-    /// Writes down which private files the commit that comes next takes along: those of `new` that an
-    /// entry covers, and those the user `agreed` to. Before it, so that no stop leaves one untold.
+    /// Writes down that the user has said yes to `files`, which are staged next.
+    pub(super) fn agree(&mut self, files: &[Vec<u8>]) -> Result<(), SyncError> {
+        for path in files {
+            self.note.send(path, Sent::Yes);
+        }
+        self.save()
+    }
+
+    /// Writes down which other private files the commit that comes next takes along: those of `new`
+    /// that an entry covers. Before it, so that no stop leaves one untold.
     pub(super) fn sends<'a>(
         &mut self,
         new: impl Iterator<Item = &'a [u8]>,
-        agreed: &[Vec<u8>],
     ) -> Result<(), SyncError> {
         for path in new {
-            if self.note.answer(path).is_some() {
+            if self.note.answer(path).is_some() && !self.note.sent.contains_key(path) {
                 self.note.send(path, Sent::Alone);
             }
         }
-        for path in agreed {
-            self.note.send(path, Sent::Yes);
+        self.save()
+    }
+
+    /// Takes the files of a yes that came into no commit out of the index again, as a stopped save
+    /// leaves them there, and forgets the yes. So it does with one of an unsent save that `HEAD` was moved
+    /// back from. One staged by hand that no yes was about stays. `HEAD` has to be the bound branch.
+    pub(super) fn unstage_unsaved(
+        &mut self,
+        dir: &Path,
+        opts: &GitOptions,
+    ) -> Result<(), SyncError> {
+        let sent = self.note.sent.iter();
+        let yes =
+            sent.filter(|(path, how)| **how == Sent::Yes && !self.note.moved.contains_key(*path));
+        let mut left: Vec<Vec<u8>> = yes.map(|(path, _)| path.clone()).collect();
+        if left.is_empty() {
+            return Ok(());
         }
+        if let Some(head) = rev(dir, "HEAD", opts)? {
+            let saved = files_of(dir, &head, opts)?;
+            left.retain(|path| !saved.contains(path));
+        }
+        if left.is_empty() {
+            return Ok(());
+        }
+        unstage(dir, left.iter().map(Vec::as_slice), opts)?;
+        self.note.sent.retain(|path, _| !left.contains(path));
         self.save()
     }
 
@@ -1128,7 +1517,7 @@ impl Notebook {
         let dir = binding.dir.as_path();
         let ends = there.values().any(|how| *how == Sent::Yes);
         let asked = if ends {
-            self.note.those_of(&sendable(dir, opts)?, Answer::Open)
+            self.note.those_of(&askable(dir, opts)?.all, Answer::Open)
         } else {
             Vec::new()
         };
@@ -1236,9 +1625,22 @@ mod tests {
         all.put_moved(b"queries/old/A.sql".to_vec(), b"queries/new/A.sql".to_vec());
         assert_eq!(Note::from_bytes(&all.to_bytes()), Ok(all.clone()));
         assert_eq!(all.answer(b"queries/new/A.sql"), Some(Kept));
-        let all = all.on(dir.path()).unwrap();
-        assert_eq!(all.answer(b"queries/new/A.sql"), None);
-        assert_eq!(all.answer(b"queries/new/a.sql"), Some(Kept));
+        for folder in ["queries/new", "queries/old"] {
+            fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        // With a file at neither name or at both, the move has ended, and none at the new one is it.
+        let ended = all.clone().on(dir.path()).unwrap();
+        assert!(ended.moved.is_empty());
+        fs::write(dir.path().join("queries/new/A.sql"), "x").unwrap();
+        let came = all.clone().on(dir.path()).unwrap();
+        assert_eq!(came.answer(b"queries/new/A.sql"), None);
+        assert_eq!(came.answer(b"queries/new/a.sql"), Some(Kept));
+        fs::write(dir.path().join("queries/old/A.sql"), "x").unwrap();
+        let ended = all.clone().on(dir.path()).unwrap();
+        assert_eq!(ended.answer(b"queries/new/A.sql"), Some(Kept));
+        fs::remove_file(dir.path().join("queries/old/A.sql")).unwrap();
+        let after = ended.on(dir.path()).unwrap();
+        assert_eq!(after.answer(b"queries/new/A.sql"), Some(Kept));
     }
 
     #[test]
@@ -1402,12 +1804,13 @@ mod tests {
         let held = |paths: &[&str]| HeldBack {
             files: paths.iter().map(|p| p.as_bytes().to_vec()).collect(),
             stand: Stand::Asked,
+            named: Named::default(),
         };
         let one = held(&["queries/private/a.sql"]);
         assert_eq!(
             one.to_string(),
-            "queries/private/a.sql stays on this machine for now. No rule hides it any more. Share \
-             it with the team, or keep it here?"
+            "queries/private/a.sql stays on this machine for now. It was left out of the sync until \
+             now. Share it with the team, or keep it here?"
         );
         let two = held(&["q/a", "q/b"]);
         assert!(two.to_string().contains(": q/a, q/b. "), "{two}");
@@ -1419,11 +1822,128 @@ mod tests {
         assert_eq!(
             three.to_string(),
             "3 files stay on this machine for now: queries/private/a.sql, queries/private/b.sql and \
-             1 more. No rule hides them any more. Share them with the team, or keep them here?"
+             1 more. They were left out of the sync until now. Share them with the team, or keep \
+             them here?"
         );
         assert_eq!(three.code().len(), 8);
         assert_ne!(two.code(), held(&["q/a"]).code());
         assert_ne!(two.code(), held(&["q/a", "q/c"]).code());
+    }
+
+    #[test]
+    fn the_question_says_which_names_keep_files_here_and_what_a_rename_does() {
+        use Owner::{Connection, Database, Nobody};
+        let said = |folders: &[(&str, Owner)]| {
+            let named = folders
+                .iter()
+                .map(|(name, owner)| ((*name).to_owned(), *owner));
+            Named(named.collect()).to_string()
+        };
+        let one = "here because its name looks like that of a private file, such as a database or a \
+                   key.";
+        let more = "here because their names look like those of private files, such as databases or \
+                    keys.";
+        let (a, b, c) = ("queries/a-wal/", "queries/b.key/", "queries/srv/c-journal/");
+        for (folders, text) in [
+            (&[][..], String::new()),
+            (
+                &[(a, Connection)],
+                format!(
+                    "Dbento keeps {a} {one} After you rename the connection \
+                     in Dbento, new queries there sync \
+                     as usual. "
+                ),
+            ),
+            (
+                &[(b, Nobody)],
+                format!(
+                    "Dbento keeps {b} {one} If you rename the folder, everything in it but \
+                     databases and keys goes to the team, also what you kept. "
+                ),
+            ),
+            (
+                &[(c, Database)],
+                format!(
+                    "Dbento keeps {c} {one} It is for a database of the connection srv, so leave its \
+                     name. "
+                ),
+            ),
+            (
+                &[(a, Connection), (b, Connection)],
+                format!(
+                    "Dbento keeps {a} and 1 more folder {more} After you rename a connection \
+                     in Dbento, new \
+                     queries there sync as usual. "
+                ),
+            ),
+            (
+                &[(a, Nobody), (b, Nobody), (c, Nobody)],
+                format!(
+                    "Dbento keeps {a} and 2 more folders {more} If you rename one of these folders, \
+                     everything in it but databases and keys goes to the team, also what you kept. "
+                ),
+            ),
+            (
+                &[(a, Database), (c, Database)],
+                format!(
+                    "Dbento keeps {a} and 1 more folder {more} They are for databases of your \
+                     connections, so leave their names. "
+                ),
+            ),
+            (
+                &[(a, Connection), (b, Nobody), (c, Database)],
+                format!(
+                    "Dbento keeps {a} and 2 more folders {more} After you rename the connection of \
+                     {a} \
+                     in Dbento, new queries there sync as usual. If you rename {b}, everything in it but \
+                     databases and keys goes to the team, also what you kept. {c} is for a database of the connection srv, so leave its name. "
+                ),
+            ),
+        ] {
+            assert_eq!(said(folders), text);
+        }
+    }
+
+    #[test]
+    fn what_was_kept_says_what_becomes_of_new_files() {
+        let set = |all: &[&str]| all.iter().map(|f| (*f).to_owned()).collect();
+        let said = |own: &[&str], named: &[&str], files| {
+            let (own, named) = (set(own), set(named));
+            KeptHere { own, named, files }.to_string()
+        };
+        let (own, named) = (&["queries/private/"][..], &["queries/trade-journal/"][..]);
+        for (kept, text) in [
+            (said(&[], &[], true), "New files go to the team."),
+            (
+                said(own, &[], false),
+                "New files in queries/private/ stay here too.",
+            ),
+            (
+                said(own, &[], true),
+                "New files in queries/private/ stay here too; other new files go to the team.",
+            ),
+            (
+                said(&[], named, false),
+                "New queries in queries/trade-journal/ are asked about again.",
+            ),
+            (
+                said(&[], named, true),
+                "New queries in queries/trade-journal/ are asked about again; other new files go to \
+                 the team.",
+            ),
+            (
+                said(own, named, false),
+                "New files in queries/private/ stay here too, and new queries in \
+                 queries/trade-journal/ are asked about again.",
+            ),
+            (
+                said(own, named, true),
+                "New files in queries/private/ stay here too, and new queries in \
+                 queries/trade-journal/ are asked about again; other new files go to the team.",
+            ),
+        ] {
+            assert_eq!(kept, format!("Kept here. {text}"));
+        }
     }
 
     #[test]

@@ -356,8 +356,8 @@ pub fn deletes_banner(session: &Entity<TeamSession>, cx: &App) -> Option<AnyElem
     Some(banner.into_any_element())
 }
 
-/// `team-held-back` (Role::Status), one row for the files that a rule kept here until it went: the
-/// question as `team-held-back-text` with `team-held-back-keep` and `team-held-back-share`, which
+/// `team-held-back` (Role::Status), one row for the files that were left out of the sync until now:
+/// the question as `team-held-back-text` with `team-held-back-keep` and `team-held-back-share`, which
 /// first lists every file, or what the user has just kept, with `team-held-back-hide`. Shared files
 /// that are not sent yet are told as `team-unsent-text`, and keep takes them back too. Whatever the
 /// sync is doing, it stays, so nothing below moves. None otherwise.
@@ -592,7 +592,6 @@ fn hide_name(left: &LeftOut) -> String {
             format!("\"{}\" in {}", display_key(pattern), display_key(file))
         }
         LeftOutWhy::Link => "links".to_owned(),
-        LeftOutWhy::Name { pattern } => format!("names like \"{}\"", display_key(pattern)),
         LeftOutWhy::Repository => "git repositories".to_owned(),
         LeftOutWhy::Unreadable => "folders that cannot be read".to_owned(),
         LeftOutWhy::RootRepository { .. }
