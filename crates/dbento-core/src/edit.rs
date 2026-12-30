@@ -308,7 +308,8 @@ pub fn plan_edit(ws: &Workspace, edit: &Edit) -> Result<EditPlan, EditError> {
     let mut doc: DocumentMut =
         base.parse()
             .map_err(|e: toml_edit::TomlError| EditError::Invalid {
-                message: e.to_string(),
+                // Its `Display` prints the line, which may hold a login.
+                message: e.message().to_owned(),
             })?;
     let mut unchanged = false;
     let mut renamed = None;

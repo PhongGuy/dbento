@@ -167,3 +167,33 @@ fn the_file_keeps_its_bytes() {
         assert_eq!(ws.toml(), before, "{args:?}");
     }
 }
+
+#[test]
+fn a_file_that_cannot_be_opened_is_told_without_the_login_in_it() {
+    const PG: &str = "[connections.prod]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"me\"\n";
+    for (line, key) in [
+        (
+            "ssh = { host = \"b\", jump = [\"appuser:hunter2\"] }",
+            "connection `prod`: `ssh.jump` entry 1 needs a port",
+        ),
+        (
+            "databases = [\"appuser:hunter2@h\"]",
+            "connection `prod`: `databases` entry 1 must match",
+        ),
+        (
+            "uri = \"mongodb://appuser:hunter2@h",
+            "dbento.toml: line 10: ",
+        ),
+        (
+            "\"appuser:hunter2@h\" = 1",
+            "`connections.prod`: unknown field `(withheld)`",
+        ),
+    ] {
+        let ws = Ws::new(&format!("{PG}{line}\n"));
+        for args in [&["connections"][..], &["mcp"]] {
+            let err = ws.stderr(args);
+            assert!(err.contains(key), "{args:?}: {err}");
+            assert!(!err.contains("appuser"), "{args:?}: {err}");
+        }
+    }
+}

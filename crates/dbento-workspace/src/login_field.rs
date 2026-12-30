@@ -53,6 +53,9 @@ pub enum FieldKind {
     Uri,
     /// An AWS access key id.
     Key,
+    /// A text refused where it stands, such as an unknown engine or a wrong key: a login pasted
+    /// there may be any part of one, so each mark of a login counts on its own.
+    Refused,
 }
 
 /// `text` as it may be shown: itself, or [`WITHHELD`] where it may hold a login. A `uri` keeps
@@ -72,6 +75,19 @@ pub fn shown(kind: FieldKind, text: &str) -> Cow<'_, str> {
         Cow::Borrowed(WITHHELD)
     } else {
         Cow::Borrowed(text)
+    }
+}
+
+/// A refused `text` as an error may quote it.
+pub(crate) fn refused_text(text: &str) -> Cow<'_, str> {
+    shown(FieldKind::Refused, text)
+}
+
+/// The refused entry `at` of the list `key`, by its text or, where that is withheld, its place.
+pub(crate) fn refused_entry(key: &str, at: usize, text: &str) -> String {
+    match refused_text(text) {
+        text if text == WITHHELD => format!("`{key}` entry {}", at + 1),
+        text => format!("`{key}` entry `{text}`"),
     }
 }
 
@@ -227,6 +243,7 @@ fn holds_login(kind: FieldKind, text: &str) -> bool {
             let id = t.to_ascii_uppercase();
             id.contains(':') && (id.starts_with("AKIA") || id.starts_with("ASIA"))
         }),
+        FieldKind::Refused => either(text, |t| t.contains([':', '@']) || names_password(t)),
     }
 }
 

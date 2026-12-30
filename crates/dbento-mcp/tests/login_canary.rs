@@ -147,3 +147,34 @@ async fn tool_answers_carry_no_login_warning() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_file_that_stops_opening_is_told_without_the_login_in_it() {
+    let head = "dbento = 1\n[connections.c]\nengine = \"redis\"\n";
+    let server = TestServer::start(head).await;
+    for (line, key) in [
+        (
+            format!("database = \"appuser:{CANARY}@h\""),
+            "connection `c`: redis `database`",
+        ),
+        (
+            format!("ssh = {{ host = \"b\", jump = [\"appuser:{CANARY}@h x\"] }}"),
+            "connection `c`: `ssh.jump` entry 1 ",
+        ),
+        (
+            format!("\"appuser:{CANARY}\" = 1"),
+            "`connections.c`: unknown field `(withheld)`",
+        ),
+    ] {
+        std::fs::write(server.root().join("dbento.toml"), format!("{head}{line}\n")).unwrap();
+        for (tool, args) in [
+            ("list_connections", json!({})),
+            ("query", json!({"connection": "c", "sql": "PING"})),
+        ] {
+            let answer = text(&server.call(tool, args).await);
+            assert!(answer.contains(key), "{tool}: {answer}");
+            assert!(!answer.contains("appuser"), "{tool}: {answer}");
+            assert!(!holds_canary(&answer), "{tool}: {answer}");
+        }
+    }
+}

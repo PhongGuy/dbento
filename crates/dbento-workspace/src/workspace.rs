@@ -11,6 +11,7 @@ use crate::kinds::{
     Capabilities, ConstraintKind, DefinitionKind, QueryLanguage, ReadOnlyEnforcement,
 };
 use crate::landing::{LandError, Landing, Over};
+use crate::login_field::{WITHHELD, refused_entry, refused_text};
 use crate::spec::{ConnectionSpec, ProxySpec, SshSpec};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -511,7 +512,7 @@ pub enum OpenError {
     /// A connection name has characters outside `[A-Za-z0-9_-]`.
     #[error("connection name `{name}` must match [A-Za-z0-9_-]+")]
     InvalidName {
-        /// The rejected name.
+        /// The rejected name, or `(withheld)` where it may hold a login.
         name: String,
     },
     /// A connection's keys are inconsistent for its engine.
@@ -525,7 +526,7 @@ pub enum OpenError {
     /// A `[folders]` table has a bad path or colour.
     #[error("folder `{folder}`: {message}")]
     InvalidFolder {
-        /// The folder key as written.
+        /// The folder key as written, or `(withheld)` where it may hold a login.
         folder: String,
         /// What is wrong.
         message: String,
@@ -554,7 +555,7 @@ pub enum OpenError {
     InvalidHidden {
         /// The connection name.
         connection: String,
-        /// The entry as written.
+        /// The entry as written, or `(withheld)` where it may hold a login.
         name: String,
         /// What is wrong.
         message: String,
@@ -1031,13 +1032,15 @@ fn ssh_config(raw: RawSsh) -> Result<SshConfig, String> {
     if raw.port == Some(0) {
         return Err("`ssh.port` must be between 1 and 65535".to_owned());
     }
-    let auth =
-        match raw.auth.as_deref() {
-            None => None,
-            Some(word) => Some(SshAuth::parse(word).ok_or_else(|| {
-                format!("auth `{word}` must be \"agent\", \"key\" or \"password\"")
-            })?),
-        };
+    let auth = match raw.auth.as_deref() {
+        None => None,
+        Some(word) => Some(SshAuth::parse(word).ok_or_else(|| {
+            format!(
+                "auth `{}` must be \"agent\", \"key\" or \"password\"",
+                refused_text(word)
+            )
+        })?),
+    };
     if raw.identity_file.is_some() && matches!(auth, Some(SshAuth::Agent | SshAuth::Password)) {
         return Err("`identity_file` needs auth = \"key\" or no auth".to_owned());
     }
@@ -1046,9 +1049,11 @@ fn ssh_config(raw: RawSsh) -> Result<SshConfig, String> {
         .map(|entries| {
             entries
                 .iter()
-                .map(|entry| {
+                .enumerate()
+                .map(|(at, entry)| {
+                    // A jump host is written like a login, so a bad one is never quoted.
                     JumpSpec::parse(entry)
-                        .map_err(|why| format!("`ssh.jump` entry `{entry}` {why}"))
+                        .map_err(|why| format!("`ssh.jump` entry {} {why}", at + 1))
                 })
                 .collect::<Result<Vec<_>, _>>()
         })
@@ -1077,8 +1082,12 @@ struct RawProxy {
 // The proxy table's own rules; which engines and routes may carry one is the caller's check.
 // No hostname holds whitespace, and a `:` in the user would split Basic's `user:password` pair.
 fn proxy_config(raw: RawProxy) -> Result<ProxyConfig, String> {
-    let kind = ProxyKind::parse(&raw.kind)
-        .ok_or_else(|| format!("proxy `type` `{}` must be \"socks5\" or \"http\"", raw.kind))?;
+    let kind = ProxyKind::parse(&raw.kind).ok_or_else(|| {
+        format!(
+            "proxy `type` `{}` must be \"socks5\" or \"http\"",
+            refused_text(&raw.kind)
+        )
+    })?;
     if raw.host.trim().is_empty() {
         return Err("`proxy.host` must not be empty".to_owned());
     }
@@ -1141,7 +1150,8 @@ fn databases(raw: RawDatabases, engine: Engine) -> Result<Databases, String> {
     for (i, name) in names.iter().enumerate() {
         if !valid_name(name) {
             return Err(format!(
-                "`databases` entry `{name}` must match [A-Za-z0-9_-]+"
+                "{} must match [A-Za-z0-9_-]+",
+                refused_entry("databases", i, name)
             ));
         }
         for earlier in &names[..i] {
@@ -1177,7 +1187,7 @@ fn bucket_names(names: &[String]) -> Result<(), String> {
             );
         }
         if names[..i].contains(name) {
-            return Err(format!("`buckets` lists `{name}` twice"));
+            return Err(format!("`buckets` lists `{}` twice", refused_text(name)));
         }
     }
     Ok(())
@@ -1194,7 +1204,10 @@ fn tls_mode(word: &str) -> Result<TlsMode, String> {
     match word {
         "verify" => Ok(TlsMode::Verify),
         "off" => Ok(TlsMode::Off),
-        other => Err(format!("tls `{other}` must be \"verify\" or \"off\"")),
+        other => Err(format!(
+            "tls `{}` must be \"verify\" or \"off\"",
+            refused_text(other)
+        )),
     }
 }
 
@@ -1216,15 +1229,12 @@ fn secret_source(raw: Option<RawSecret>) -> Result<SecretSource, String> {
 }
 
 // toml's own Display prints the offending line, which can hold a password no later check has
-// seen, so only the line number and the message leave this file. The message quotes a wrong-typed
-// string value in double quotes, which go too; key names sit in backticks and stay.
+// seen, so only the line number, the key and the masked message leave this file.
 fn toml_reason(text: &str, error: &toml::de::Error) -> String {
-    let message = error.message();
-    let message = match (message.find('"'), message.rfind('"')) {
-        (Some(open), Some(close)) if open < close => {
-            format!("{}\"...\"{}", &message[..open], &message[close + 1..])
-        }
-        _ => message.to_owned(),
+    let message = toml_message(error.message());
+    let message = match toml_key(error) {
+        Some(key) => format!("`{key}`: {message}"),
+        None => message,
     };
     match error.span() {
         Some(span) => {
@@ -1238,6 +1248,44 @@ fn toml_reason(text: &str, error: &toml::de::Error) -> String {
         }
         None => message,
     }
+}
+
+/// The message with every text that came from the file masked: an unknown word stays where it can
+/// hold no login, and the value of a wrong type never does.
+fn toml_message(message: &str) -> String {
+    for start in ["unknown field `", "unknown variant `"] {
+        // The word may hold a backtick, so it ends at the last place the expected ones can start.
+        if let Some((word, expected)) = message
+            .strip_prefix(start)
+            .and_then(|rest| rest.rsplit_once("`, expected "))
+        {
+            return format!("{start}{}`, expected {expected}", refused_text(word));
+        }
+    }
+    // A text is quoted, a number or bool of the wrong type stands in backticks.
+    let quote = if message.contains('"') { '"' } else { '`' };
+    let value = message.find(quote).zip(message.rfind(quote));
+    match value {
+        Some((open, close))
+            if open < close && (quote == '"' || message.starts_with("invalid type: ")) =>
+        {
+            format!("{}...{}", &message[..=open], &message[close..])
+        }
+        _ => message.to_owned(),
+    }
+}
+
+/// The dotted key the error is at. None for a syntax error, and where a name in it is withheld.
+fn toml_key(error: &toml::de::Error) -> Option<String> {
+    // Only the text of an error without its input tells the key.
+    let mut bare = error.clone();
+    bare.set_input(None);
+    let bare = bare.to_string();
+    let key = bare
+        .strip_prefix(error.message())?
+        .strip_prefix("\nin `")?
+        .strip_suffix("`\n")?;
+    (refused_text(key) != WITHHELD).then(|| key.to_owned())
 }
 
 impl Workspace {
@@ -1303,15 +1351,16 @@ impl Workspace {
         let mut declared = BTreeMap::new();
         for (key, folder) in raw.folders {
             let invalid = |message: String| OpenError::InvalidFolder {
-                folder: key.clone(),
+                folder: refused_text(&key).into_owned(),
                 message,
             };
             let path = parse_written(&key).map_err(|e| invalid(format!("{e}")))?;
             let color = match folder.color.as_deref() {
                 None => None,
-                Some(c) => {
-                    Some(parse_color(c).ok_or_else(|| invalid(format!("unknown color `{c}`")))?)
-                }
+                Some(c) => Some(
+                    parse_color(c)
+                        .ok_or_else(|| invalid(format!("unknown color `{}`", refused_text(c))))?,
+                ),
             };
             declared.insert(path, color);
         }
@@ -1820,10 +1869,11 @@ fn collect_queries(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> std::io::
 fn find_password(value: &toml::Value, prefix: &str) -> Option<String> {
     match value {
         toml::Value::Table(t) => t.iter().find_map(|(k, v)| {
+            let shown = refused_text(k);
             let path = if prefix.is_empty() {
-                k.clone()
+                shown.into_owned()
             } else {
-                format!("{prefix}.{k}")
+                format!("{prefix}.{shown}")
             };
             if k.eq_ignore_ascii_case("password") {
                 Some(path)
@@ -1975,7 +2025,9 @@ pub fn timeout_in_range(d: Duration) -> bool {
 impl ConnectionConfig {
     fn build(name: String, raw: RawConnection, dir: &Path) -> Result<Self, OpenError> {
         if !valid_name(&name) {
-            return Err(OpenError::InvalidName { name });
+            return Err(OpenError::InvalidName {
+                name: refused_text(&name).into_owned(),
+            });
         }
         let invalid = |message: String| OpenError::Invalid {
             connection: name.clone(),
@@ -1990,12 +2042,15 @@ impl ConnectionConfig {
         let engine = Engine::parse(&raw.engine).ok_or_else(|| {
             invalid(format!(
                 "unknown engine `{}`; use postgres, mysql, mssql, sqlite, duckdb, mongodb, surrealdb, redis, dynamodb, s3 or libsql",
-                raw.engine
+                refused_text(&raw.engine)
             ))
         })?;
         let color = match raw.color.as_deref() {
             None => None,
-            Some(c) => Some(parse_color(c).ok_or_else(|| invalid(format!("unknown color `{c}`")))?),
+            Some(c) => Some(
+                parse_color(c)
+                    .ok_or_else(|| invalid(format!("unknown color `{}`", refused_text(c))))?,
+            ),
         };
         let folder = match raw.folder.as_deref() {
             None => None,
@@ -2004,11 +2059,18 @@ impl ConnectionConfig {
         let statement_timeout = match raw.statement_timeout.as_deref() {
             None => None,
             Some(t) => {
-                let d = parse_duration(t)
-                    .map_err(|e| invalid(format!("statement_timeout `{t}`: {e}")))?;
+                let shown = refused_text(t);
+                // The reason may quote a part of the text, so it goes where the text does.
+                let d = parse_duration(t).map_err(|e| {
+                    invalid(if shown == WITHHELD {
+                        format!("statement_timeout `{WITHHELD}` is not a duration such as `30s`")
+                    } else {
+                        format!("statement_timeout `{shown}`: {e}")
+                    })
+                })?;
                 if !timeout_in_range(d) {
                     return Err(invalid(format!(
-                        "statement_timeout `{t}` must be above zero and at most 2147483647ms"
+                        "statement_timeout `{shown}` must be above zero and at most 2147483647ms"
                     )));
                 }
                 Some(d)
@@ -2278,7 +2340,8 @@ impl ConnectionConfig {
                 for (key, value) in raw.settings.unwrap_or_default() {
                     if !valid_setting_name(&key) {
                         return Err(invalid(format!(
-                            "settings name `{key}` is not an identifier"
+                            "settings name `{}` is not an identifier",
+                            refused_text(&key)
                         )));
                     }
                     if RESERVED_SETTINGS
@@ -2379,7 +2442,8 @@ impl ConnectionConfig {
                     (Some(_), Some(word)) => {
                         let level = AuthLevel::parse(&word).ok_or_else(|| {
                             invalid(format!(
-                                "auth_level `{word}` must be \"root\", \"namespace\" or \"database\""
+                                "auth_level `{}` must be \"root\", \"namespace\" or \"database\"",
+                                refused_text(&word)
                             ))
                         })?;
                         (Some(level), secret_source(raw.secret).map_err(invalid)?)
@@ -2417,9 +2481,7 @@ impl ConnectionConfig {
                 // The DB index is stored canonical so `007` and `7` are the same session.
                 let database = raw.database.unwrap_or_else(|| "0".to_owned());
                 let index = database.parse::<u32>().map_err(|_| {
-                    invalid(format!(
-                        "redis `database` must be a DB index (0, 1, ...), not `{database}`"
-                    ))
+                    invalid("redis `database` must be a DB index (0, 1, ...)".to_owned())
                 })?;
                 config.database = Some(index.to_string());
                 // A blank user is the server's `default` user.
@@ -2703,11 +2765,11 @@ impl ConnectionConfig {
             ));
         }
         let mut hidden: Vec<HiddenColumn> = Vec::with_capacity(raw.hidden.len());
-        for name in raw.hidden {
+        for (at, name) in raw.hidden.into_iter().enumerate() {
             let refuse = |message: String| OpenError::InvalidHidden {
                 connection: self.name.clone(),
-                name: name.clone(),
-                message: format!("`ai.hidden` entry `{name}` {message}"),
+                name: refused_text(&name).into_owned(),
+                message: format!("{} {message}", refused_entry("ai.hidden", at, &name)),
             };
             let column = HiddenColumn::parse(&name, engine).map_err(refuse)?;
             if self.databases.is_some() && column.database().is_none() {
