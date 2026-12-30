@@ -1,0 +1,233 @@
+//! `dbento team` asks about the files that a rule kept here until it went, and takes the answers.
+
+use std::io::{BufRead as _, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use crate::cli_team_folder::{Env, joined};
+use crate::common::team::git;
+
+const OWN: &str = "queries/private/own.sql";
+const TWO: &str = "queries/private/two.sql";
+
+impl Env {
+    async fn sync_with(&self, args: &[&str]) -> (i32, String, String) {
+        self.run(Some(&self.tok), &[&["sync"], args].concat()).await
+    }
+
+    /// What the team has below `queries/`.
+    fn sent(&self) -> String {
+        let args = ["ls-tree", "-r", "--name-only", "main", "queries/"];
+        git(&self.bare, &args)
+    }
+}
+
+/// A workspace whose rule for its private file has just gone.
+async fn asking() -> Env {
+    let e = joined().await;
+    e.write(".gitignore", "*.db\nqueries/private/\n");
+    e.write(OWN, "my own\n");
+    let (code, stdout, stderr) = e.sync_with(&[]).await;
+    assert_eq!((code, &*stdout), (0, "synced acme/shared\n"), "{stderr}");
+    e.write(".gitignore", "*.db\n");
+    e
+}
+
+/// The code in `said` after `--share `.
+fn code_in(said: &str) -> String {
+    let rest = said.split_once("--share ").expect(said).1;
+    rest.chars().take(8).collect()
+}
+
+#[tokio::test]
+async fn a_sync_and_the_status_ask_and_a_no_is_kept() {
+    let e = asking().await;
+    e.write(TWO, "two\n");
+    let (code, stdout, stderr) = e.sync_with(&[]).await;
+    let ws = e.ws.display();
+    let share = code_in(&stdout);
+    let asked = format!(
+        "2 files stay on this machine for now: {OWN}, {TWO}. A rule that hid them is gone. Share \
+         them with the team, or keep them here?\n  {OWN}\n  {TWO}\n\
+         Run \"dbento team --workspace {ws} sync --share {share}\" to share them, or \
+         \"dbento team --workspace {ws} sync --keep-here\" to keep them here.\n"
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, format!("synced acme/shared\n{asked}"));
+    let status = e.status().await;
+    assert!(status.ends_with(&format!("\n{asked}")), "{status}");
+
+    let (code, stdout, stderr) = e.sync_with(&["--keep-here"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    let kept = "Kept here. New files in queries/private/ stay here too.\nsynced acme/shared\n";
+    assert_eq!(stdout, kept);
+    assert_eq!(e.sent(), "");
+    let status = e.status().await;
+    let code = code_in(&status);
+    assert_eq!(code, share, "the same files have the same code");
+    let told = format!(
+        "\nkept here by you: 2 files; \"dbento team --workspace {ws} sync --share {code}\" shares \
+         them\n  {OWN}\n  {TWO}\n"
+    );
+    assert!(status.ends_with(&told), "{status}");
+    let (code, stdout, _) = e.sync_with(&["--keep-here"]).await;
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "nothing waits for an answer\nsynced acme/shared\n");
+
+    // Changing one's mind.
+    let (code, stdout, stderr) = e.sync_with(&["--share", &share]).await;
+    assert_eq!((code, &*stdout), (0, "synced acme/shared\n"), "{stderr}");
+    assert_eq!(e.origin_show(OWN), "my own\n");
+    assert_eq!(e.origin_show(TWO), "two\n");
+    let status = e.status().await;
+    assert!(!status.contains("private"), "{status}");
+}
+
+#[tokio::test]
+async fn a_code_counts_only_for_the_files_it_was_shown_for() {
+    let e = asking().await;
+    let (_, stdout, _) = e.sync_with(&[]).await;
+    let (old, one) = (code_in(&stdout), "A rule that hid it is gone.");
+    assert!(stdout.contains(one), "{stdout}");
+    e.write(TWO, "two\n");
+    e.write("queries/new.sql", "new\n");
+    let (code, stdout, stderr) = e.sync_with(&["--share", &old]).await;
+    assert_eq!(code, 6, "{stdout}{stderr}");
+    let changed =
+        "error: the files changed since that code was shown; nothing of them was shared\n";
+    assert_eq!(stderr, changed);
+    assert_eq!(e.sent(), "queries/new.sql\n", "the rest goes all the same");
+    let now = code_in(&stdout);
+    assert_ne!(now, old);
+    let (code, stdout, stderr) = e.sync_with(&["--share", &now]).await;
+    assert_eq!((code, &*stdout), (0, "synced acme/shared\n"), "{stderr}");
+    assert_eq!(e.origin_show(TWO), "two\n");
+    // Given once more, it has nothing left to share.
+    let (code, stdout, stderr) = e.sync_with(&["--share", &now]).await;
+    assert_eq!((code, &*stdout), (6, "synced acme/shared\n"));
+    assert_eq!(stderr, changed);
+}
+
+#[tokio::test]
+async fn one_file_and_a_common_folder() {
+    let e = joined().await;
+    e.write(".gitignore", "*.db\nqueries/\n");
+    e.write("queries/own.sql", "my own\n");
+    e.sync_with(&[]).await;
+    e.write(".gitignore", "*.db\n");
+    let (_, stdout, _) = e.sync_with(&[]).await;
+    assert!(stdout.contains(" to share it, or "), "{stdout}");
+    assert!(stdout.ends_with(" to keep it here.\n"), "{stdout}");
+    let (code, stdout, stderr) = e.sync_with(&["--keep-here"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    let kept = "Kept here: 1 file. New files in queries/ go to the team.\n";
+    assert!(stdout.starts_with(kept), "{stdout}");
+    let status = e.status().await;
+    assert!(status.contains("kept here by you: 1 file; "), "{status}");
+    assert!(status.contains(" shares it\n"), "{status}");
+}
+
+#[tokio::test]
+async fn the_question_about_missing_files_comes_first() {
+    let e = asking().await;
+    let share = code_in(&e.sync_with(&[]).await.1);
+    std::fs::remove_file(e.ws.join("dbento.toml")).unwrap();
+    let (code, stdout, stderr) = e.sync_with(&["--share", &share]).await;
+    assert_eq!(code, 6);
+    assert!(stderr.contains("dbento.toml"), "{stderr}");
+    let status = e.status().await;
+    for said in [stdout, stderr, status] {
+        assert!(!said.contains("private"), "{said}");
+    }
+    assert_eq!(e.sent(), "");
+    let (code, stdout, stderr) = e.sync_with(&["--bring-back"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(code_in(&stdout), share);
+}
+
+#[tokio::test]
+async fn the_answers_exclude_the_others_and_the_help_tells_them() {
+    let e = joined().await;
+    let all: [&[&str]; 5] = [
+        &["--watch"],
+        &["--delete", "3f9a1c2e"],
+        &["--bring-back"],
+        &["--keep-here"],
+        &["--share", "3f9a1c2e"],
+    ];
+    for (at, one) in all.iter().enumerate() {
+        for other in &all[at + 1..] {
+            let (code, _, stderr) = e.sync_with(&[*one, *other].concat()).await;
+            assert_eq!(code, 3, "{one:?} {other:?}: {stderr}");
+        }
+    }
+    let help = e.sync_with(&["--help"]).await.1;
+    for said in ["--share <CODE>", "--keep-here", "the code of other files"] {
+        assert!(help.contains(said), "{said} in {help}");
+    }
+}
+
+/// Reads lines until one has `part`, and returns them.
+fn until(lines: &Receiver<String>, part: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    while !out.last().is_some_and(|l: &String| l.contains(part)) {
+        let line = lines.recv_timeout(Duration::from_secs(30));
+        out.push(line.unwrap_or_else(|_| panic!("{part:?} after {out:?}")));
+    }
+    out
+}
+
+#[tokio::test]
+async fn watch_asks_whenever_the_files_are_others() {
+    let e = asking().await;
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin("dbento"));
+    command
+        .env("DBENTO_STATE_DIR", &e.state)
+        .env("DBENTO_TEST_TOKEN_STORE", "memory")
+        .env("DBENTO_TEST_TEAM_TOKEN", &e.tok)
+        .env("DBENTO_TEST_POLL_MS", "300")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["team", "--workspace", e.ws.to_str().unwrap()])
+        .args(["sync", "--watch"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
+    let (tx, lines) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let is_question = |l: &&String| l.contains("for now");
+    let first = tokio::task::spawn_blocking(move || {
+        let first = until(&lines, "--share");
+        (first, lines)
+    });
+    let (first, lines) = first.await.unwrap();
+    assert_eq!(first.iter().filter(is_question).count(), 1, "{first:?}");
+    let ws = e.ws.clone();
+    let rest = tokio::task::spawn_blocking(move || {
+        // An ordinary sync is no reason to ask again, and another file is.
+        std::fs::write(ws.join("queries/new.sql"), "new\n").unwrap();
+        let quiet = until(&lines, "synced");
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::write(ws.join(TWO), "two\n").unwrap();
+        let again = until(&lines, "--share");
+        (quiet, again, lines)
+    });
+    let (quiet, again, lines) = rest.await.unwrap();
+    assert_eq!(quiet.iter().filter(is_question).count(), 0, "{quiet:?}");
+    assert_eq!(again.iter().filter(is_question).count(), 1, "{again:?}");
+    // The answer from another terminal ends it here too.
+    let (code, _, stderr) = e.sync_with(&["--keep-here"]).await;
+    assert_eq!(code, 0, "{stderr}");
+    let over = tokio::task::spawn_blocking(move || until(&lines, "no file waits"));
+    let over = over.await;
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(over.unwrap().iter().filter(is_question).count(), 0);
+}

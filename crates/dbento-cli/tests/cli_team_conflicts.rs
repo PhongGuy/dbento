@@ -30,7 +30,7 @@ impl Env {
         self.run(Some(&self.tok), &["sync"]).await
     }
 
-    async fn status(&self) -> String {
+    pub(crate) async fn status(&self) -> String {
         let (code, stdout, stderr) = self.run(Some(&self.tok), &["status"]).await;
         assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
         stdout

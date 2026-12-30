@@ -12,7 +12,7 @@ const NOTE: &str = "1 file stays on this machine: queries/new.sql. Line 2 of .gi
                     \"queries/\", hides new files like it. ";
 
 impl Env {
-    fn write(&self, rel: &str, text: &str) {
+    pub(crate) fn write(&self, rel: &str, text: &str) {
         let at = self.ws.join(rel);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(at, text).unwrap();
@@ -38,8 +38,10 @@ async fn a_sync_and_the_status_name_what_stays_here_until_the_advice_is_followed
 
     e.write(".gitignore", "*.db\n");
     let (code, stdout, stderr) = e.run(Some(&e.tok), &["sync"]).await;
-    assert_eq!((code, &*stdout), (0, "synced acme/shared\n"), "{stderr}");
     // The line is gone, but nobody has said that the file it kept here goes.
+    let asked = "synced acme/shared\nqueries/new.sql stays on this machine for now. ";
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.starts_with(asked), "{stdout}");
     let sent = git(
         &e.ws,
         &["ls-tree", "-r", "--name-only", "origin/main", "queries"],
@@ -209,7 +211,12 @@ async fn watch_prints_the_note_once_and_when_it_is_over() {
     })
     .await
     .unwrap();
-    let notes: Vec<&String> = out.iter().filter(|line| line.contains("stay")).collect();
+    // Without the line the files are asked about, once.
+    let (asked, notes): (Vec<&String>, Vec<&String>) = out
+        .iter()
+        .filter(|line| line.contains("stay"))
+        .partition(|line| line.contains("for now"));
+    assert_eq!(asked.len(), 1, "{out:?}");
     assert_eq!(notes.len(), 4, "{out:?}");
     assert!(notes[0].starts_with(NOTE), "{out:?}");
     assert_eq!(
