@@ -8,6 +8,7 @@ use crate::support::{Opened, click_id, label_of, launched, present, wait_real};
 use dbento_app::record_form::RecordForm;
 use dbento_app::results_pane::ResultsPane;
 use dbento_app::shell::Shell;
+use dbento_app::tab_model::Fence;
 use dbento_core::{RelationKind, RelationRef, Sort};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Context, Entity, Focusable as _, TestAppContext, Window};
@@ -370,6 +371,41 @@ fn sorting_rows_the_sql_has_left_asks_about_the_field(cx: &mut TestAppContext) {
     click_id(cx, o.win, "discard-edits");
     assert_eq!((sorted(cx), inspected(cx, &o)), (true, None));
     assert_eq!(notice(cx, &o), None);
+}
+
+// Loaded rows sort without a session, so one that needs Reconnect holds nothing back.
+#[gpui_kit::test]
+fn sorting_loaded_rows_needs_no_reconnect(cx: &mut TestAppContext) {
+    for bad in [false, true] {
+        let o = clicked(cx, "");
+        let m = o.model(cx);
+        if bad {
+            type_in_inspector(cx, &o);
+        } else {
+            click_id(cx, o.win, "row-view-expand");
+            click_id(cx, o.win, ("record-value", 1usize));
+            assert!(field(cx, &o).is_some(), "open");
+        }
+        m.update(cx, |m, cx| {
+            m.request_clear_browse(cx);
+            let now_read_only = false;
+            m.set_fence(Some(Fence::Changed { now_read_only }), cx);
+            m.sort_loaded(0, 1, Some(false), cx);
+        });
+        cx.run_until_parked();
+        if bad {
+            asks(cx, &o, FIELD, &drops("Sorting"), "bad text");
+            click_id(cx, o.win, "discard-edits");
+        }
+        assert_eq!(question(cx, &o), None, "bad: {bad}");
+        m.update(cx, |_, cx| cx.notify());
+        assert_eq!(question(cx, &o), None, "bad: {bad}: it does not come back");
+        m.read_with(cx, |m, _| {
+            assert!(m.discard_question().is_none(), "bad: {bad}");
+            let sort = m.results()[0].store.local_sort();
+            assert_eq!(sort, Some((1, false)), "bad: {bad}: it sorted");
+        });
+    }
 }
 
 // The text is valid, so correcting it would not let the step through.
