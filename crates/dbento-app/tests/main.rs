@@ -36,6 +36,7 @@ mod browse_view;
 mod budget;
 mod carriage_return;
 mod catalog;
+mod cell_editor_away;
 mod cell_filter;
 mod chrome;
 mod close_other_results;

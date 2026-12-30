@@ -9,6 +9,7 @@ pub mod ai_settings;
 pub mod app;
 pub mod approvals;
 pub mod approvals_panel;
+pub mod away_editor;
 #[cfg(feature = "bench")]
 pub mod bench;
 pub mod bench_driver;

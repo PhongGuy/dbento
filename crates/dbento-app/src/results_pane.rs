@@ -1096,6 +1096,7 @@ impl ResultsPane {
             selection: Default::default(),
             range: None,
             editing: None,
+            away: Default::default(),
             menu_target: Rc::clone(&menu_target),
             menu_cell: None,
             divider_hover: Default::default(),
@@ -1211,6 +1212,12 @@ impl ResultsPane {
             }
         });
         let cell_editor = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe(&cell_editor, |this, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                this.show_edited_cell(cx);
+            }
+        })
+        .detach();
         let scroll_handle = table
             .read(cx)
             .vertical_scroll_handle
@@ -1620,6 +1627,17 @@ impl ResultsPane {
         });
         self.set_editing(Some((row, col)), cx);
         true
+    }
+
+    /// Typing in an editor scrolled out of view brings its cell back.
+    fn show_edited_cell(&self, cx: &mut Context<Self>) {
+        let at = self.editing;
+        if let Some((row, ix)) = at.and_then(|(row, col)| Some((row, self.table_col(col, cx)?))) {
+            self.table.update(cx, |t, cx| {
+                t.scroll_to_row(row, cx);
+                t.scroll_to_col(ix, cx);
+            });
+        }
     }
 
     /// Closes the editor, staging its text when `stage`; `right` then selects the next cell.
