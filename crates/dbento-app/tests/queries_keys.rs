@@ -1,8 +1,10 @@
 //! Ctrl+Shift+O: the panel with the caret in its filter, and where the focus goes afterwards.
 use crate::support::rail::{activate, focused, press};
 use crate::support::{self, Opened, click_id, opened, present, wait_real};
+use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::keymap::{ToggleSavedQueries, keys_for};
 use dbento_app::palette::PaletteCommand;
+use dbento_app::persist::load_json;
 use dbento_app::rail::{Entry, Shows, face};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Focusable as _, TestAppContext};
@@ -235,4 +237,32 @@ fn a_focus_given_back_too_late_stays_in_the_open_panel(cx: &mut TestAppContext) 
     type_text(cx, &o, "b");
     assert_eq!(filter(cx, &o), "b");
     assert_eq!(editor(cx, &o), before);
+}
+
+#[gpui_kit::test]
+fn without_a_workspace_the_key_and_the_command_change_nothing(cx: &mut TestAppContext) {
+    for open in [false, true] {
+        let o = started(cx);
+        if open {
+            keys(cx, &o, KEYS);
+        }
+        cx.simulate_keystrokes(o.win, "secondary-k f");
+        settle(cx, &o);
+        assert!(present(cx, o.win, "welcome-open"));
+        let kept = |cx: &mut TestAppContext, by: &str| {
+            assert_eq!(o.shell.read_with(cx, |s, _| s.queries_open()), open, "{by}");
+            let saved: SavedState = load_json(&AppPaths::in_dir(o.files.path()).state).value;
+            assert_eq!(saved.queries_open, open, "{by}, saved");
+        };
+        keys(cx, &o, KEYS);
+        kept(cx, "the key");
+        cx.update_window(o.win, |_, w, cx| {
+            let command = PaletteCommand::ToggleSavedQueries;
+            o.shell
+                .update(cx, |s, cx| s.run_palette_command(command, w, cx))
+        })
+        .unwrap();
+        settle(cx, &o);
+        kept(cx, "the command");
+    }
 }

@@ -1692,12 +1692,13 @@ impl Shell {
     }
 
     // The key's and the palette's toggle, which also puts the caret in the filter; closing
-    // leaves the focus to its repair.
+    // leaves the focus to its repair. Without a workspace there is no panel, so it does nothing.
     fn toggle_queries_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.queries_panel.clone() else {
+            return;
+        };
         self.toggle_queries(cx);
-        if self.queries_open()
-            && let Some(panel) = &self.queries_panel
-        {
+        if self.queries_open() {
             let filter = panel.read(cx).filter_state().clone();
             filter.update(cx, |f, cx| f.focus(window, cx));
         }
