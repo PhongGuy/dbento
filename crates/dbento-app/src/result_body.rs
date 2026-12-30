@@ -160,11 +160,14 @@ pub fn empty_text(
     let r = &results[body_subject(results, selected)?];
     if none_match(&r.store) {
         let (searched, left) = (r.store.searched(), r.store.unsearched());
-        let verb = if searched == 1 { "matches" } else { "match" };
         let mut sentences = Vec::new();
-        if searched > 0 {
-            let searched = loaded_rows(searched);
-            sentences.push(format!("None of the {searched} {verb} the column filters"));
+        match searched {
+            0 => {}
+            1 => sentences.push("The 1 loaded row does not match the column filters".to_owned()),
+            n => sentences.push(format!(
+                "None of the {} match the column filters",
+                loaded_rows(n)
+            )),
         }
         if left > 0 {
             let be = if left == 1 { "is" } else { "are" };

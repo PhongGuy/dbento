@@ -61,7 +61,7 @@ mod tab_txn;
 use loaded_filter::Resting;
 use tab_filter::{Refusal, filtered, not_editable_reason};
 
-pub use loaded_filter::FILTER_DEBOUNCE;
+pub use loaded_filter::{FILTER_DEBOUNCE, filter_hint};
 pub use tab_count::{
     COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FAILED, COUNT_FENCED, COUNT_IN_TXN,
     COUNT_LOADING, COUNT_NO_RESULT, COUNT_NOT_ENFORCED, COUNT_NOTHING, COUNT_REFUSED, COUNT_RERUN,

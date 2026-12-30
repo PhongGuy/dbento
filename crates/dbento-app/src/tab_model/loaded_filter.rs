@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use dbento_core::CellTest;
+use dbento_core::{CellTest, ColumnInfo, Engine, FilterTimes};
 use gpui_kit::{AppContext as _, Context, Task};
 
 use super::{StatementResult, TabModel};
@@ -19,6 +19,54 @@ pub(super) struct Resting {
     /// The rest is over and only the table holds the text back.
     over: bool,
     _timer: Task<()>,
+}
+
+/// What the field over a loaded `column` searches, and the texts it takes.
+pub fn filter_hint(column: &ColumnInfo, engine: Option<Engine>) -> String {
+    const ONLY: &str = "Searches the loaded rows only.";
+    let takes = CellTest::accepts(column, engine);
+    if !takes.values {
+        return format!("{ONLY} Use null or !null.");
+    }
+    let equals = CellTest::plain_equals(column, engine);
+    let plain = if equals && !takes.orders {
+        "A plain true or false finds the cells equal to it."
+    } else if equals {
+        "A plain value finds the cells equal to it."
+    } else if CellTest::plain_number_equals(column, engine) {
+        "Plain text finds the cells that contain it, a plain number the cells equal to it."
+    } else {
+        "Plain text finds the cells that contain it."
+    };
+    let signs = if takes.orders {
+        "= != > >= < <="
+    } else {
+        "= !="
+    };
+    let (value, times) = match takes.times {
+        FilterTimes::Date => ("a date", ""),
+        FilterTimes::Stamp => (
+            "a date or a date and time",
+            " A date alone means its midnight.",
+        ),
+        FilterTimes::Utc => (
+            "a date or a date and time",
+            " A date alone means its midnight. A value without an offset is in UTC.",
+        ),
+        FilterTimes::Text => (
+            "a value",
+            " Dates compare as text here: =2026-12-28 finds no cell with a time.",
+        ),
+        _ => ("a value", ""),
+    };
+    let case = if takes.minds_case {
+        " = minds upper and lower case."
+    } else {
+        ""
+    };
+    format!(
+        "{ONLY} {plain} Or use {signs} and {value}, null, !null. != leaves out NULL.{case}{times}"
+    )
 }
 
 impl TabModel {
@@ -48,19 +96,7 @@ impl TabModel {
     /// filter loaded rows.
     pub fn loaded_hint(&self, stmt: usize, col: usize) -> Option<String> {
         let result = self.loaded_column(stmt, col)?;
-        let (column, engine) = (&result.store.columns()[col], result.engine);
-        let plain = if CellTest::plain_equals(column, engine) {
-            "A plain value finds the cells equal to it."
-        } else if CellTest::plain_number_equals(column, engine) {
-            "Plain text finds the cells that contain it, a plain number the cells equal to it."
-        } else {
-            "Plain text finds the cells that contain it."
-        };
-        Some(format!(
-            "Searches the loaded rows only. {plain} Or use = != > >= < <= and a value, null, \
-             !null. != leaves out NULL, = minds upper and lower case, and =2026-12-28 finds no \
-             time of that day."
-        ))
+        Some(filter_hint(&result.store.columns()[col], result.engine))
     }
 
     /// The text column `col`'s loaded rows are filtered by, which an error leaves in force; None

@@ -629,6 +629,36 @@ fn boolean(text: &str) -> Option<bool> {
     }
 }
 
+/// How a column of loaded cells reads the dates and times a comparison asks for.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterTimes {
+    /// It holds none, or not only them.
+    None,
+    /// As days; a value has no time.
+    Date,
+    /// As times; a date alone is its midnight.
+    Stamp,
+    /// The same, and a value without an offset is in UTC.
+    Utc,
+    /// As the text that is stored.
+    Text,
+}
+
+/// What the filter field of a loaded column takes, for telling it beside the field.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterAccepts {
+    /// Whether it takes any value, not only `null` and `!null`.
+    pub values: bool,
+    /// Whether it takes `>`, `>=`, `<` and `<=`.
+    pub orders: bool,
+    /// Whether `=` tells upper from lower case.
+    pub minds_case: bool,
+    /// How it reads dates and times.
+    pub times: FilterTimes,
+}
+
 /// What a cell is asked, its value read once for every row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Ask {
@@ -671,6 +701,33 @@ impl CellTest {
             Kind::Number { .. } => true,
             Kind::Loose => samples_types(engine),
             Kind::Bool | Kind::Bytes | Kind::Text { .. } => false,
+        }
+    }
+
+    /// What a field over `column`'s loaded cells takes, as `new` then does.
+    pub fn accepts(column: &ColumnInfo, engine: Option<Engine>) -> FilterAccepts {
+        let kind = Kind::of(column, engine);
+        let form = Form::of(column, engine, kind);
+        let name = column.type_name().to_ascii_lowercase();
+        let base = base_name(&name);
+        let lite = matches!(engine, Some(Engine::Sqlite | Engine::Libsql));
+        let times = match form {
+            Form::Date => FilterTimes::Date,
+            Form::Stamp(Zone::Stored) => FilterTimes::Utc,
+            Form::Stamp(_) => FilterTimes::Stamp,
+            Form::IsoDate if kind != Kind::Loose => FilterTimes::Stamp,
+            _ if lite && (base == "date" || STAMP_TYPES.contains(&base)) => FilterTimes::Text,
+            _ => FilterTimes::None,
+        };
+        let text = matches!(kind, Kind::Text { .. } | Kind::Loose);
+        FilterAccepts {
+            values: kind != Kind::Bytes,
+            orders: !matches!(
+                kind,
+                Kind::Bytes | Kind::Bool | Kind::Text { ordered: false }
+            ),
+            minds_case: text && form != Form::Uuid && times == FilterTimes::None,
+            times,
         }
     }
 

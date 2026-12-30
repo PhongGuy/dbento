@@ -2599,6 +2599,8 @@ impl ResultsPane {
         let rest = match (m.cap_view(stmt), store.end()) {
             (Some(CapView::Parked { .. }), _) => Rest::Fetchable,
             (_, None | Some(StatementEnd::Truncated(_))) => Rest::Withheld,
+            // The footer says that the filters did not search it, so this does too.
+            (_, end) if store.is_filtered() && rest_unsearched(end) => Rest::Withheld,
             _ => Rest::None,
         };
         let whole = m.whole_export(stmt).is_some();

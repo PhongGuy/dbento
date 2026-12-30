@@ -3,7 +3,8 @@ use crate::support::filter::{FIELD, browsed, open_field, selection};
 use crate::support::loaded_filter::{T, queried, rest, shown};
 use crate::support::{Opened, click_id, has_tip, hover, label_of, opened, present, wait_real};
 use dbento_app::runner::StatementEnd;
-use dbento_app::tab_model::TabModel;
+use dbento_app::tab_model::{TabModel, filter_hint};
+use dbento_core::Engine;
 use gpui_kit::component::table::TableSelection;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -182,6 +183,8 @@ fn the_tooltip_says_what_is_searched_and_how_plain_text_is_read(cx: &mut TestApp
         assert!(tip.contains("!= leaves out NULL"), "{tip}");
     }
     assert!(number.contains("finds the cells equal to it"), "{number}");
+    assert!(!number.contains("upper and lower"), "a number has no case");
+    assert!(text.contains("= minds upper and lower case"), "{text}");
     assert!(text.contains("finds the cells that contain it"), "{text}");
     let o = browsed(cx, "t");
     assert_eq!(
@@ -233,4 +236,72 @@ fn hiding_the_column_of_a_refused_enter_takes_the_reason_along(cx: &mut TestAppC
     assert!(present(cx, o.win, "column-filter-error"), "another column");
     m.update(cx, |m, cx| assert!(m.hide_column(0, 0, cx)));
     assert!(!present(cx, o.win, "column-filter-error"));
+}
+
+#[gpui_kit::test]
+fn the_tooltip_names_only_what_the_column_takes(cx: &mut TestAppContext) {
+    // SQLite passes on whatever type name a table declares, so its columns stand in for others.
+    let names = [
+        "bytea",
+        "boolean",
+        "json",
+        "integer",
+        "date",
+        "timestamp",
+        "datetimeoffset(7)",
+        "long",
+    ];
+    let columns: Vec<_> = (names.iter().enumerate())
+        .map(|(ix, name)| format!("c{ix} {name}"))
+        .collect();
+    let table = format!("CREATE TABLE d({});", columns.join(", "));
+    let o = opened(cx, &table, "", 0);
+    o.run(cx, "SELECT * FROM d");
+    o.idle(cx);
+    let columns = o
+        .model(cx)
+        .read_with(cx, |m, _| m.results()[0].store.columns().to_vec());
+    let hint = |engine, name: &str| {
+        let at = names.iter().position(|n| *n == name).unwrap();
+        let tip = filter_hint(&columns[at], Some(engine));
+        tip.strip_prefix("Searches the loaded rows only. ")
+            .unwrap_or_else(|| panic!("{tip}"))
+            .to_owned()
+    };
+    let duck = Engine::Duckdb;
+    assert_eq!(hint(duck, "bytea"), "Use null or !null.");
+    assert_eq!(
+        hint(duck, "boolean"),
+        "A plain true or false finds the cells equal to it. Or use = != and a value, null, \
+         !null. != leaves out NULL."
+    );
+    assert_eq!(
+        hint(duck, "json"),
+        "Plain text finds the cells that contain it. Or use = != and a value, null, !null. \
+         != leaves out NULL. = minds upper and lower case."
+    );
+    assert_eq!(
+        hint(duck, "integer"),
+        "A plain value finds the cells equal to it. Or use = != > >= < <= and a value, null, \
+         !null. != leaves out NULL."
+    );
+    assert_eq!(
+        hint(duck, "date"),
+        "Plain text finds the cells that contain it. Or use = != > >= < <= and a date, null, \
+         !null. != leaves out NULL."
+    );
+    assert_eq!(
+        hint(duck, "timestamp"),
+        "Plain text finds the cells that contain it. Or use = != > >= < <= and a date or a date \
+         and time, null, !null. != leaves out NULL. A date alone means its midnight."
+    );
+    assert!(
+        hint(Engine::Mssql, "datetimeoffset(7)")
+            .ends_with("A date alone means its midnight. A value without an offset is in UTC.")
+    );
+    assert!(
+        hint(Engine::Sqlite, "timestamp")
+            .ends_with("Dates compare as text here: =2026-12-28 finds no cell with a time.")
+    );
+    assert!(hint(Engine::Mongodb, "long").starts_with("Plain text finds the cells that"));
 }

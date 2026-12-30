@@ -627,3 +627,42 @@ fn a_filter_before_the_first_row_admits_that_nothing_was_searched(cx: &mut TestA
         Some("2 loaded rows are not searched yet.")
     );
 }
+
+#[gpui_kit::test]
+fn a_single_searched_row_is_one_row(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    o.run(cx, "SELECT 1 AS a");
+    o.idle(cx);
+    let m = o.model(cx);
+    narrow(cx, &m, 0, 0, "5");
+    assert_eq!(
+        empty(cx, &o).as_deref(),
+        Some("The 1 loaded row does not match the column filters")
+    );
+}
+
+/// The export and the footer agree on whether rows are left, also for a result that was stopped.
+#[gpui_kit::test]
+fn the_export_of_a_stopped_result_admits_the_rest(cx: &mut TestAppContext) {
+    let o = part(cx, 10_000, "<=12");
+    let m = o.model(cx);
+    m.update(cx, |m, cx| {
+        m.cancel();
+        cx.notify();
+    });
+    wait_real(cx, "the stop", |cx| {
+        m.read_with(cx, |m, _| m.results()[0].store.end().is_some())
+    });
+    click_id(cx, o.win, "result-export");
+    click_id(cx, o.win, "export-save");
+    let target = o.files.path().join("rows.csv");
+    cx.simulate_new_path_selection(move |_| Some(target));
+    wait_real(cx, "the notice", |cx| present(cx, o.win, "notice"));
+    assert_eq!(
+        label_of(cx, o.win, "notice").as_deref(),
+        Some(
+            "Exported 12 filtered rows to rows.csv; the column filters left out 2,036 loaded \
+             rows. More rows are not loaded."
+        )
+    );
+}

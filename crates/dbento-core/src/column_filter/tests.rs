@@ -930,3 +930,112 @@ fn sqlite_compares_the_text_it_holds() {
         }
     }
 }
+
+#[test]
+fn a_column_says_what_it_takes() {
+    let said = |engine, name: &str, oid| {
+        let a = CellTest::accepts(&column(name, oid), Some(engine));
+        (a.values, a.orders, a.minds_case, a.times)
+    };
+    let pg = Engine::Postgres;
+    for (engine, name, oid, want) in [
+        (pg, "int4", Some(23), (true, true, false, FilterTimes::None)),
+        (
+            pg,
+            "bool",
+            Some(16),
+            (true, false, false, FilterTimes::None),
+        ),
+        (
+            pg,
+            "bytea",
+            Some(17),
+            (false, false, false, FilterTimes::None),
+        ),
+        (pg, "text", Some(25), (true, true, true, FilterTimes::None)),
+        (
+            pg,
+            "uuid",
+            Some(2950),
+            (true, true, false, FilterTimes::None),
+        ),
+        (
+            pg,
+            "jsonb",
+            Some(3802),
+            (true, false, true, FilterTimes::None),
+        ),
+        (
+            pg,
+            "date",
+            Some(1082),
+            (true, true, false, FilterTimes::Date),
+        ),
+        (
+            pg,
+            "timestamp",
+            Some(1114),
+            (true, true, false, FilterTimes::Stamp),
+        ),
+        (
+            Engine::Mongodb,
+            "date",
+            None,
+            (true, true, false, FilterTimes::Stamp),
+        ),
+        (
+            Engine::Mongodb,
+            "mixed",
+            None,
+            (true, true, true, FilterTimes::None),
+        ),
+        (
+            Engine::Mssql,
+            "DATETIMEOFFSET(7)",
+            None,
+            (true, true, false, FilterTimes::Utc),
+        ),
+        (
+            Engine::Mssql,
+            "UNIQUEIDENTIFIER",
+            None,
+            (true, false, false, FilterTimes::None),
+        ),
+        (
+            Engine::Mysql,
+            "enum('a')",
+            None,
+            (true, false, true, FilterTimes::None),
+        ),
+        (
+            Engine::Sqlite,
+            "TEXT",
+            None,
+            (true, true, true, FilterTimes::None),
+        ),
+        (
+            Engine::Sqlite,
+            "DATETIME",
+            None,
+            (true, true, false, FilterTimes::Text),
+        ),
+        (
+            Engine::Libsql,
+            "DATE",
+            None,
+            (true, true, false, FilterTimes::Text),
+        ),
+    ] {
+        assert_eq!(said(engine, name, oid), want, "{engine:?} {name}");
+        // What it says of an order is what a field then does.
+        let ask = ColumnTest::Cmp(Gt, "2026-12-28".into());
+        let taken = CellTest::new(&ask, &column(name, oid), Some(engine));
+        let refused = matches!(
+            taken,
+            Err(FilterTextError::OnlyEquals
+                | FilterTextError::Bytes
+                | FilterTextError::NotABoolean)
+        );
+        assert_eq!(refused, !want.1, "{engine:?} {name}");
+    }
+}
