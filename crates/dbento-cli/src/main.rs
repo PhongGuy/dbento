@@ -27,6 +27,8 @@ mod team;
 mod team_conflicts;
 #[cfg(feature = "team")]
 mod team_folder;
+#[cfg(feature = "team")]
+mod team_left_out;
 
 use std::ffi::OsString;
 use std::io::IsTerminal;

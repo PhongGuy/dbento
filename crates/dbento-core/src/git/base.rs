@@ -6,7 +6,7 @@ use std::io::{Seek as _, Write as _};
 use std::path::Path;
 
 use super::commit::{failed, local, unexpected, with_identity};
-use super::shape::paths;
+use super::shape::{on_disk, paths};
 use super::way::Spots;
 use super::{GitError, GitOptions, SyncError, run};
 use crate::team::Binding;
@@ -151,6 +151,39 @@ pub(crate) fn hold_on_disk(
         }
     }
     Ok(hold)
+}
+
+/// What a commit holds at one path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InBranch {
+    /// A repository, by its commit id.
+    Repository(String),
+    /// A file or a link, by its git id.
+    File(String),
+    Folder,
+}
+
+/// What the branch holds at `path` now; `None` for nothing.
+pub(crate) fn in_branch(
+    dir: &Path,
+    path: &[u8],
+    opts: &GitOptions,
+) -> Result<Option<InBranch>, SyncError> {
+    let mut list: Vec<OsString> = ["ls-tree", "-z", "HEAD", "--"].map(OsString::from).into();
+    list.push(on_disk(Path::new(""), path).into());
+    let out = local(&list, dir, opts)?;
+    // The entry is the mode, the kind, the id, a tab and the path.
+    Ok(paths(&out).find_map(|entry| {
+        let tab = entry.iter().position(|&b| b == b'\t')?;
+        let about = String::from_utf8_lossy(&entry[..tab]);
+        let mut fields = about.split(' ').skip(1);
+        let (kind, id) = (fields.next()?, fields.next()?.to_owned());
+        (entry[tab + 1..] == *path).then_some(match kind {
+            "commit" => InBranch::Repository(id),
+            "tree" => InBranch::Folder,
+            _ => InBranch::File(id),
+        })
+    }))
 }
 
 /// The git ids that the files `paths` have as they are in the workspace now, with or without

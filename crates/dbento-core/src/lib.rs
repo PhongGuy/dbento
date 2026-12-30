@@ -143,10 +143,11 @@ pub use watch::{WATCH_DEBOUNCE, WatchError, WatchEvent, WorkspaceWatcher};
 mod git;
 #[cfg(feature = "team")]
 pub use git::{
-    CancelFlag, CloneError, ConflictFile, ConflictKind, Finding, Found, GitError, GitOptions,
-    GitVersion, Pulled, PushOutcome, Refusal, RepoLock, SAVE_MESSAGE, SyncError, TeamDeletes,
-    clone, commit_pending, git_available, git_available_with, parse_refusal, pull_rebase, push,
-    redact_token, remote_tip, repo_lock, rule_text, squash_unpushed, unpushed,
+    BroughtBack, CancelFlag, CloneError, ConflictFile, ConflictKind, Finding, Found, GitError,
+    GitOptions, GitVersion, LeftOut, LeftOutWhy, Pulled, PushOutcome, Refusal, RepoLock,
+    SAVE_MESSAGE, SyncError, TeamDeletes, clone, commit_pending, git_available, git_available_with,
+    parse_refusal, pull_rebase, push, redact_token, remote_tip, repo_lock, rule_text,
+    squash_unpushed, unpushed,
 };
 #[cfg(feature = "team")]
 mod team;
@@ -157,11 +158,12 @@ pub use team::{
     AccountRecord, ApiError, Binding, BindingRecord, ConflictList, ConflictStore, Credential,
     FailureRecord, FolderSync, FolderSyncError, JoinError, LoginError, LogoutError, LogoutReport,
     MemoryTokenStore, OpenConflict, PotluckClient, PotluckInfo, ReadBlock, RefreshError,
-    RemoteWorkspace, Resolution, Role, ServerUrl, ServerUrlError, Settle, SignIn, SyncConfig,
-    SyncFailure, SyncOutcome, SyncState, SyncStatus, TeamAccount, TeamData, TeamError, TeamFile,
-    TeamFileError, TeamResolveError, TeamSync, TeamToken, TimedTokenStore, TokenStore,
-    WorkspacesError, public_url_of, refresh_role, sync_once, team_bring_back, team_conflicts,
-    team_join, team_login, team_logout, team_question, team_resolve, team_sync, team_workspaces,
+    RemoteWorkspace, Resolution, Role, ServerUrl, ServerUrlError, Settle, SignIn, SubmoduleMove,
+    SubmoduleThere, SyncConfig, SyncFailure, SyncOutcome, SyncState, SyncStatus, TeamAccount,
+    TeamData, TeamError, TeamFile, TeamFileError, TeamResolveError, TeamSync, TeamToken,
+    TimedTokenStore, TokenStore, WorkspacesError, public_url_of, refresh_role, sync_once,
+    team_bring_back, team_conflicts, team_join, team_kept_here, team_left_out, team_login,
+    team_logout, team_question, team_resolve, team_sync, team_workspaces,
 };
 
 mod ai_access;

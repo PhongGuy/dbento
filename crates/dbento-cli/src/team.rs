@@ -73,27 +73,30 @@ pub(crate) enum TeamCommand {
     Status,
     /// Save, pull and push the folder once.
     ///
-    /// When many of the team's files, or `dbento.toml`, are missing from the folder, the sync asks
-    /// before it deletes them for the whole team. Without a terminal, and with `--watch`, it stops
-    /// there with exit code 6 and prints the two commands that answer.
+    /// When many of the team's files, or `dbento.toml` or `.gitignore` alone, are missing from the
+    /// folder or empty there, the sync asks before it takes them from the whole team. Without a
+    /// terminal, and with `--watch`, it stops there with exit code 6 and prints the two commands
+    /// that answer.
     #[command(after_long_help = "\
 Exit codes:
   0  the folder is in sync, or Ctrl-C ended --watch
-  1  the sync failed or was interrupted, or a saved conflict cannot be read
+  1  the sync failed or was interrupted, or a saved conflict or what stays on this machine
+     cannot be read
   2  the server refused the push
   3  the command line is wrong
   4  a conflict is open
   5  signed out of the server
-  6  files are missing and the question about them has no answer yet")]
+  6  files are missing or empty and the question about them has no answer yet")]
     Sync {
         /// Keep syncing on every save and server change until Ctrl-C.
         #[arg(long, conflicts_with_all = ["delete", "bring_back"])]
         watch: bool,
-        /// Delete the missing files for the whole team. The code comes from the question, and
-        /// counts only for the files that one named.
+        /// Sync anyway: delete the missing files and empty the empty ones for the whole team. The
+        /// code comes from the question, and counts only for the files that one named.
         #[arg(long, value_name = "CODE", conflicts_with = "bring_back")]
         delete: Option<String>,
-        /// Put every missing file of the team's back first, a single one too.
+        /// Put every missing file of the team's back first, and the text of every empty one, a
+        /// single one too.
         #[arg(long)]
         bring_back: bool,
     },
@@ -101,7 +104,16 @@ Exit codes:
     /// drop it.
     ///
     /// `sync` and `status` print the commands for every open conflict and where your version is.
-    #[command(group(clap::ArgGroup::new("choice").required(true)))]
+    /// Afterwards the conflicts that are left are listed.
+    #[command(group(clap::ArgGroup::new("choice").required(true)), after_long_help = "\
+Exit codes:
+  0  the conflict is settled and no other is left
+  1  it failed, or another saved conflict or what stays on this machine cannot be read
+  2  the server refused the push
+  3  the command line is wrong
+  4  the conflict is settled and another conflict is open
+  5  signed out of the server
+  6  files are missing or empty and the question about them has no answer yet")]
     Resolve {
         /// The path relative to the workspace, as `sync` printed it. A code alone will do as well.
         #[arg(required_unless_present = "copy")]
